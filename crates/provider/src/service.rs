@@ -13,8 +13,8 @@ use crate::types::{
     WireStreamOptions,
 };
 use cordis::core::{
-    App as CordisApp, BoxFuture, CancelToken, Config, Context as CordisContext, Ctx, ExternService,
-    PushOutcome, ResolveError, SpawnScopedError, StreamSink,
+    App as CordisApp, BoxFuture, CancelToken, Config, Ctx, ExternService, Fiber, PushOutcome,
+    ResolveError, SpawnScopedError, StreamSink,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -71,9 +71,10 @@ struct RegistryState {
 pub struct ProviderService {
     transport: Arc<dyn HttpTransport>,
     state: Arc<RwLock<RegistryState>>,
-    /// Weak reference to the owning Cordis `Ctx` so `stream()` spawns tasks via `Ctx::spawn_scoped`
-    /// without pinning a disposed `Context <-> Service` cycle.
-    owner_ctx: Weak<CordisContext>,
+    /// Weak reference to the owning Cordis `Fiber` so `stream()` spawns tasks via
+    /// `Fiber::spawn_scoped` without pinning a `Fiber <-> Service` cycle and without breaking
+    /// when a temporary derived `Ctx` (`extend`/`isolate`/`with_correlation`) is dropped.
+    owner_fiber: Weak<Fiber>,
     /// Retained only for standalone (`new` / `with_transport`) instances created outside a Cordis
     /// `App`; plugin-mounted instances (`with_ctx` / `ProviderPlugin`) set this to `None`.
     _owned_app: Option<Arc<CordisApp>>,
@@ -100,10 +101,11 @@ impl ProviderService {
         svc
     }
 
-    /// Create a `ProviderService` bound weakly to a Cordis plugin fiber's [`Ctx`].
+    /// Create a `ProviderService` bound weakly to the Cordis [`Fiber`] of `ctx`.
     ///
-    /// All streaming requests spawned by this service run via [`Ctx::spawn_scoped`] on that fiber,
-    /// ensuring fiber unload / `App::close()` cancels and awaits every in-flight stream task.
+    /// All streaming requests spawned by this service run via [`Fiber::spawn_scoped`] on that fiber,
+    /// ensuring fiber unload / restart / `App::close()` cancels and awaits every in-flight stream
+    /// task even if `ctx` itself was a temporary derived context.
     pub fn with_ctx(ctx: &Ctx, transport: Arc<dyn HttpTransport>) -> Self {
         let mut state = RegistryState::default();
         let oai_chat: Arc<dyn ApiAdapter> = Arc::new(OpenAiCompletionsAdapter);
@@ -118,10 +120,14 @@ impl ProviderService {
         state
             .adapters
             .insert(anthropic.api().as_str().to_string(), anthropic);
+        let owner_fiber = ctx
+            .fiber_opt()
+            .map(|fiber| Arc::downgrade(&fiber))
+            .unwrap_or_default();
         Self {
             transport,
             state: Arc::new(RwLock::new(state)),
-            owner_ctx: ctx.downgrade(),
+            owner_fiber,
             _owned_app: None,
             lifecycle_cancel: CancelToken::new(),
             inflight_batch_cancel: Arc::new(std::sync::Mutex::new(CancelToken::new())),
@@ -132,7 +138,7 @@ impl ProviderService {
         Self {
             transport: Arc::clone(&self.transport),
             state: Arc::clone(&self.state),
-            owner_ctx: Weak::clone(&self.owner_ctx),
+            owner_fiber: Weak::clone(&self.owner_fiber),
             _owned_app: self._owned_app.clone(),
             lifecycle_cancel: self.lifecycle_cancel.clone(),
             inflight_batch_cancel: Arc::clone(&self.inflight_batch_cancel),
@@ -465,23 +471,21 @@ impl ProviderService {
                 "provider service fiber is closed or disposed",
             ));
         }
-        let owner_ctx = self.owner_ctx.upgrade().ok_or_else(|| {
+        let owner_fiber = self.owner_fiber.upgrade().ok_or_else(|| {
             ProviderError::cancelled("provider service fiber is closed or disposed")
         })?;
 
         // Propagate correlation_id with strict 2-level precedence (ADR 0011):
-        // 1. Active Cordis host scope (`current_correlation_id()`)
-        // 2. Explicit `options.correlation_id` fallback (never reads `caller_meta`)
-        let correlation_id = cordis::core::current_correlation_id().or_else(|| {
+        // 1. Active Cordis host scope (`current_correlation_id()`, inherited by `Fiber::spawn_scoped`)
+        // 2. Explicit `options.correlation_id` fallback (never reads `caller_meta` or mount-time `Ctx`)
+        let fallback_cid = if cordis::core::current_correlation_id().is_none() {
             options
                 .correlation_id
                 .as_deref()
                 .filter(|s| !s.is_empty())
                 .map(Arc::<str>::from)
-        });
-        let spawn_ctx = match correlation_id {
-            Some(cid) => owner_ctx.with_correlation(cid),
-            None => owner_ctx,
+        } else {
+            None
         };
 
         let transport = Arc::clone(&self.transport);
@@ -490,16 +494,16 @@ impl ProviderService {
         let lifecycle_cancel = self.lifecycle_cancel.clone();
         let user_cancel = options.cancel.clone();
 
-        // Spawn onto the owning Cordis fiber via `Ctx::spawn_scoped` so unload / `App::close()`
-        // cancels and awaits every in-flight stream task (zero detached raw spawns).
-        spawn_ctx
+        // Spawn onto the owning Cordis fiber via `Fiber::spawn_scoped` so unload / restart /
+        // `App::close()` cancels and awaits every in-flight stream task (zero detached raw spawns).
+        owner_fiber
             .spawn_scoped(move |scope_cancel| {
                 let mut tokens = vec![scope_cancel, lifecycle_cancel, batch_cancel, drop_cancel];
                 if let Some(user_cancel) = user_cancel {
                     tokens.push(user_cancel);
                 }
                 let cancel_group = CancelGroup::new(tokens);
-                async move {
+                let fut = async move {
                     run_stream(
                         transport,
                         adapter,
@@ -513,6 +517,12 @@ impl ProviderService {
                         producer,
                     )
                     .await;
+                };
+                async move {
+                    match fallback_cid {
+                        Some(cid) => cordis::core::scope_correlation(cid, fut).await,
+                        None => fut.await,
+                    }
                 }
             })
             .map_err(|err| match err {

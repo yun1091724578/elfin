@@ -228,6 +228,171 @@ async fn stage2_app_close_cancels_and_awaits_scoped_provider_stream_task() {
     assert_eq!(err.kind, ProviderErrorKind::Cancelled);
 }
 
+/// Stage 2 review regressions:
+/// 1. `ProviderService::with_ctx` binds weakly to the `Fiber`, NOT the derived `Ctx`, so dropping
+///    a temporary derived `Ctx` never breaks an active service.
+/// 2. Mounting `ProviderPlugin` under a correlated `Ctx` never leaks mount-time `correlation_id`
+///    into uncorrelated calls.
+/// 3. `fiber.restart()` permanently disables stale handles while the new generation works cleanly.
+#[tokio::test]
+async fn stage2_with_ctx_survives_derived_ctx_drop_no_mount_cid_leak_and_restart_isolation() {
+    struct CaptureAmbientCidTransport(Arc<Mutex<Vec<Option<String>>>>);
+
+    #[async_trait]
+    impl HttpTransport for CaptureAmbientCidTransport {
+        async fn send(&self, _req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+            self.0
+                .lock()
+                .unwrap()
+                .push(cordis::core::current_correlation_id().map(|s| s.to_string()));
+            Ok(ok_sse_response("ok"))
+        }
+    }
+
+    // 1. Derived `Ctx` dropped immediately after `ProviderService::with_ctx`.
+    let app = App::new();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let svc = {
+        let derived = app
+            .root
+            .extend()
+            .isolate("custom", None)
+            .with_correlation("ephemeral-derived-cid");
+        ProviderService::with_ctx(&derived, Arc::new(CaptureAmbientCidTransport(seen.clone())))
+        // `derived` is dropped right here while `app.root_fiber()` remains Active!
+    };
+    let model = Model::openai_completions("gpt-4o", "http://mock.local/v1");
+    let msg = svc
+        .complete(
+            model,
+            Context {
+                messages: vec![Message::user_text("after derived drop")],
+                ..Default::default()
+            },
+            StreamOptions::default(),
+        )
+        .await
+        .expect("service must stay alive after temporary derived Ctx is dropped");
+    assert_eq!(msg.text(), "ok");
+    assert_eq!(
+        seen.lock().unwrap().as_slice(),
+        &[None],
+        "derived Ctx's mount-time correlation_id must NOT leak into uncorrelated requests"
+    );
+    app.close().await;
+
+    // 2. ProviderPlugin mounted under correlated Ctx + fiber.restart() generation isolation.
+    let app2 = App::new();
+    let seen2 = Arc::new(Mutex::new(Vec::new()));
+    let mount_ctx = app2.root.with_correlation("mount-only-cid");
+    let fiber = mount_ctx
+        .plugin_and_await(
+            Arc::new(ProviderPlugin::with_transport(Arc::new(
+                CaptureAmbientCidTransport(seen2.clone()),
+            ))),
+            json!({
+                "providers": {
+                    "oai": { "api": "openai-completions", "base_url": "http://mock.local/v1" }
+                },
+                "models": {
+                    "m": { "id": "gpt-4o", "provider": "oai" }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+
+    let gen1_svc = ProviderService::of(&app2.root).unwrap();
+
+    // Uncorrelated request -> must see `None`, NOT `"mount-only-cid"`.
+    gen1_svc
+        .complete(
+            "m",
+            Context {
+                messages: vec![Message::user_text("uncorrelated")],
+                ..Default::default()
+            },
+            StreamOptions::default(),
+        )
+        .await
+        .unwrap();
+
+    // Explicit `options.correlation_id` -> must see `"opt-cid"`.
+    gen1_svc
+        .complete(
+            "m",
+            Context {
+                messages: vec![Message::user_text("opt-only")],
+                ..Default::default()
+            },
+            StreamOptions {
+                correlation_id: Some("opt-cid".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    // Host scope `scope_correlation` -> overrides `options.correlation_id`.
+    cordis::core::scope_correlation("host-scope-cid", async {
+        gen1_svc
+            .complete(
+                "m",
+                Context {
+                    messages: vec![Message::user_text("host-scope")],
+                    ..Default::default()
+                },
+                StreamOptions {
+                    correlation_id: Some("opt-cid-ignored".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+    })
+    .await;
+
+    assert_eq!(
+        seen2.lock().unwrap().as_slice(),
+        &[
+            None,
+            Some("opt-cid".to_string()),
+            Some("host-scope-cid".to_string()),
+        ]
+    );
+
+    // 3. Restart the provider fiber: stale `gen1_svc` is permanently disabled, `gen2_svc` works.
+    fiber.restart().await.unwrap();
+    let stale_err = gen1_svc
+        .complete(
+            "m",
+            Context {
+                messages: vec![Message::user_text("stale handle")],
+                ..Default::default()
+            },
+            StreamOptions::default(),
+        )
+        .await
+        .expect_err("stale gen1 handle must be rejected after fiber.restart()");
+    assert_eq!(stale_err.kind, ProviderErrorKind::Cancelled);
+
+    let gen2_svc = ProviderService::of(&app2.root).unwrap();
+    let gen2_msg = gen2_svc
+        .complete(
+            "m",
+            Context {
+                messages: vec![Message::user_text("gen2 handle")],
+                ..Default::default()
+            },
+            StreamOptions::default(),
+        )
+        .await
+        .expect("fresh gen2 handle after restart must work");
+    assert_eq!(gen2_msg.text(), "ok");
+
+    app2.close().await;
+}
+
 /// Batch 1 · #5: Config & options Debug outputs redact secrets, URL credentials, and auth headers;
 /// env interpolation errors do not echo raw config values; config serde roundtrip preserves inputs.
 #[test]
