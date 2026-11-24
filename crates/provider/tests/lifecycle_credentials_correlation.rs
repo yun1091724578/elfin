@@ -1208,10 +1208,10 @@ async fn loopback_guard_bypasses_injected_proxy_and_blocks_injected_redirects() 
     let _ = target_task.await;
 }
 
-/// P1: Config validation and `redact_url` / `list_models` must agree on WHATWG-ignored ASCII
-/// whitespace (`\t`, `\n`, `\r`) and C0 control characters so credentials can never leak.
+/// P1: Config validation and `redact_url` / `list_models` must agree on leading/trailing/embedded
+/// ASCII and Unicode whitespace, control characters, and BOM so credentials can never leak.
 #[tokio::test]
-async fn url_validation_and_redaction_agree_on_ascii_whitespace_and_controls() {
+async fn url_validation_and_redaction_agree_on_ascii_and_unicode_whitespace_and_controls() {
     use cordis::core::Plugin;
     let plugin = ProviderPlugin::new();
     let cases = [
@@ -1222,6 +1222,13 @@ async fn url_validation_and_redaction_agree_on_ascii_whitespace_and_controls() {
         "https://user:pw999@\nexample.com/v1",
         "https:///user:pw999@example.com/v1",
         "\x01https://user:pw999@example.com/v1",
+        " https://user:pw999@example.com/v1",
+        "https://user:pw999@example.com/v1 ",
+        "\u{00A0}https://user:pw999@example.com/v1",
+        "\u{3000}https://user:pw999@example.com/v1",
+        "\u{2003}https://user:pw999@example.com/v1\u{00A0}",
+        "\u{FEFF}https://user:pw999@example.com/v1",
+        "\u{0085}https://user:pw999@example.com/v1",
     ];
     for sneaky in cases {
         let err = plugin
@@ -1232,6 +1239,19 @@ async fn url_validation_and_redaction_agree_on_ascii_whitespace_and_controls() {
             }))
             .expect_err(&format!("config validate must reject `{sneaky:?}`"));
         assert!(err.to_string().contains("base_url"));
+
+        let err_model = plugin
+            .validate(json!({
+                "models": {
+                    "m": {
+                        "provider": "p",
+                        "api": "openai-completions",
+                        "base_url": sneaky
+                    }
+                }
+            }))
+            .expect_err(&format!("model base_url validate must reject `{sneaky:?}`"));
+        assert!(err_model.to_string().contains("base_url"));
 
         let redacted = cordis_agent_ir::redact_url(sneaky);
         assert!(
@@ -1373,6 +1393,84 @@ async fn direct_provider_service_with_ctx_is_bound_to_mount_generation_across_re
         dead.lifecycle_token().is_cancelled(),
         "with_ctx on an inactive/disposed fiber must fail closed"
     );
+
+    app.close().await;
+}
+
+/// P2: Dropping a `ProviderService` created via `with_ctx()` must immediately unregister its
+/// generation effect from the host `Fiber` (no unbounded `effect_count()` growth on long-lived
+/// fibers), while dropping a temporary handle must not spuriously cancel in-flight streams.
+#[tokio::test]
+async fn provider_service_drop_unregisters_generation_effect_without_leaking_on_long_lived_fiber() {
+    use cordis::core::App;
+
+    struct SlowOkTransport(Duration);
+    #[async_trait]
+    impl HttpTransport for SlowOkTransport {
+        async fn send(&self, _req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+            if !self.0.is_zero() {
+                tokio::time::sleep(self.0).await;
+            }
+            Ok(ok_sse_response("done"))
+        }
+    }
+
+    let app = App::new();
+    let root_fiber = app.root_fiber();
+    let baseline = root_fiber.effect_count();
+
+    // 1. Create and drop 100 services on the same long-lived root fiber.
+    for _ in 0..100 {
+        let svc = ProviderService::with_ctx(&app.root, Arc::new(SlowOkTransport(Duration::ZERO)));
+        assert_eq!(
+            root_fiber.effect_count(),
+            baseline + 1,
+            "active ProviderService must register exactly one generation effect"
+        );
+        drop(svc);
+        assert_eq!(
+            root_fiber.effect_count(),
+            baseline,
+            "dropping ProviderService must immediately unregister its generation effect"
+        );
+    }
+    assert_eq!(
+        root_fiber.effect_count(),
+        baseline,
+        "100 create/drop cycles must not accumulate effects on the host fiber"
+    );
+
+    // 2. Dropping a temporary ProviderService handle while an in-flight stream is running must
+    //    unregister the effect WITHOUT spuriously cancelling the in-flight stream.
+    let mut in_flight = {
+        let svc = ProviderService::with_ctx(
+            &app.root,
+            Arc::new(SlowOkTransport(Duration::from_millis(25))),
+        );
+        svc.register_model(
+            "m",
+            Model::openai_completions("gpt-4o", "http://127.0.0.1/v1"),
+        );
+        svc.stream(
+            "m",
+            Context {
+                messages: vec![Message::user_text("hi")],
+                ..Default::default()
+            },
+            StreamOptions::default(),
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        root_fiber.effect_count(),
+        baseline,
+        "dropped temporary service must leave zero effect entries on root fiber"
+    );
+    let msg = in_flight
+        .result()
+        .await
+        .expect("dropping temporary ProviderService must not spuriously cancel in-flight stream");
+    assert_eq!(msg.text(), "done");
 
     app.close().await;
 }

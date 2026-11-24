@@ -19,9 +19,35 @@ use cordis::core::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock, Weak};
 
 pub const PROVIDER_SERVICE_KEY: &str = "provider@1";
+
+/// Owns the generation-scoped effect registration on the host Cordis `Fiber`.
+///
+/// When the last `ProviderService` handle drops, `Drop` marks the closure detached and polls
+/// `Disposable::run()` once synchronously (`effect_handle` removes the entry from `fiber.disposables`
+/// synchronously and our inner disposer is `Disposable::sync`, completing on the first poll with
+/// zero runtime dependency). Marking detached before running prevents dropping a temporary
+/// `ProviderService` handle from spuriously cancelling in-flight streams (which remain bound to
+/// the fiber via `Fiber::spawn_scoped`'s `scope_cancel`).
+struct LifecycleEffectGuard {
+    detached: Arc<AtomicBool>,
+    disposable: std::sync::Mutex<Option<cordis::core::Disposable>>,
+}
+
+impl Drop for LifecycleEffectGuard {
+    fn drop(&mut self) {
+        self.detached.store(true, Ordering::SeqCst);
+        if let Some(disposable) = self.disposable.lock().unwrap().take() {
+            let mut fut = std::pin::pin!(disposable.run());
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            let _ = fut.as_mut().poll(&mut cx);
+        }
+    }
+}
 
 #[derive(Clone)]
 struct ProviderKeyEntry {
@@ -79,6 +105,9 @@ pub struct ProviderService {
     /// `App`; plugin-mounted instances (`with_ctx` / `ProviderPlugin`) set this to `None`.
     _owned_app: Option<Arc<CordisApp>>,
     lifecycle_cancel: CancelToken,
+    /// Shared RAII handle that unregisters the generation effect from `owner_fiber` when the last
+    /// `ProviderService` handle drops so long-lived fibers do not accumulate leaked effects.
+    lifecycle_effect: Option<Arc<LifecycleEffectGuard>>,
     /// Shared per-batch token swapped atomically by `cancel_all()` so cancelling in-flight
     /// requests never permanently disables future calls on this service instance.
     inflight_batch_cancel: Arc<std::sync::Mutex<CancelToken>>,
@@ -121,23 +150,35 @@ impl ProviderService {
             .adapters
             .insert(anthropic.api().as_str().to_string(), anthropic);
         let lifecycle_cancel = CancelToken::new();
+        let mut lifecycle_effect = None;
         let owner_fiber = match ctx.fiber_opt() {
             Some(fiber) => {
                 // Bind `lifecycle_cancel` directly to the current mount generation of `fiber`
                 // via `try_effect`: on fiber unload, `fiber.restart()`, or `App::close()`, the
                 // disposer permanently cancels this service handle so stale handles can never
-                // launch requests against a restarted fiber generation. If the fiber is already
-                // inactive/disposed, fail closed immediately.
+                // launch requests against a restarted fiber generation. Retain the returned
+                // `Disposable` in `LifecycleEffectGuard` so dropping the service unregisters
+                // the effect from long-lived fibers. If the fiber is already inactive/disposed,
+                // fail closed immediately.
                 let token = lifecycle_cancel.clone();
-                if fiber
-                    .try_effect(move |_| {
-                        cordis::core::Disposable::sync(move || {
+                let detached = Arc::new(AtomicBool::new(false));
+                let detached_in = Arc::clone(&detached);
+                match fiber.try_effect(move |_| {
+                    cordis::core::Disposable::sync(move || {
+                        if !detached_in.load(Ordering::SeqCst) {
                             token.cancel();
-                        })
+                        }
                     })
-                    .is_err()
-                {
-                    lifecycle_cancel.cancel();
+                }) {
+                    Ok(disposable) => {
+                        lifecycle_effect = Some(Arc::new(LifecycleEffectGuard {
+                            detached,
+                            disposable: std::sync::Mutex::new(Some(disposable)),
+                        }));
+                    }
+                    Err(_) => {
+                        lifecycle_cancel.cancel();
+                    }
                 }
                 Arc::downgrade(&fiber)
             }
@@ -152,6 +193,7 @@ impl ProviderService {
             owner_fiber,
             _owned_app: None,
             lifecycle_cancel,
+            lifecycle_effect,
             inflight_batch_cancel: Arc::new(std::sync::Mutex::new(CancelToken::new())),
         }
     }
@@ -163,6 +205,7 @@ impl ProviderService {
             owner_fiber: Weak::clone(&self.owner_fiber),
             _owned_app: self._owned_app.clone(),
             lifecycle_cancel: self.lifecycle_cancel.clone(),
+            lifecycle_effect: self.lifecycle_effect.clone(),
             inflight_batch_cancel: Arc::clone(&self.inflight_batch_cancel),
         }
     }

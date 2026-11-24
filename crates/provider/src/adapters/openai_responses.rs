@@ -396,10 +396,66 @@ impl OpenAiResponsesDecoder {
         }
     }
 
+    fn is_slot_closed(&self, content_idx: usize) -> bool {
+        self.closed_slots
+            .get(&content_idx)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    fn is_slot_active_with_content(&self, content_idx: usize) -> bool {
+        if self.is_slot_closed(content_idx) {
+            return false;
+        }
+        if self
+            .started_slots
+            .get(&content_idx)
+            .copied()
+            .unwrap_or(false)
+        {
+            return true;
+        }
+        matches!(
+            self.message.content.get(content_idx),
+            Some(ContentBlock::Text { text, .. }) if !text.is_empty()
+        )
+    }
+
+    fn close_open_fallback_slots_for_new_part(
+        &mut self,
+        output_index: usize,
+        content_index: usize,
+        sink: &mut DecoderSink,
+    ) {
+        let mut to_close = Vec::new();
+        for want_refusal in [false, true] {
+            if let Some(&idx) =
+                self.split_content_slots
+                    .get(&(output_index, content_index, want_refusal))
+            {
+                if self.is_slot_active_with_content(idx) {
+                    to_close.push(idx);
+                }
+            }
+        }
+        if let Some(&idx) = self
+            .message_content_slots
+            .get(&(output_index, content_index))
+        {
+            if self.is_slot_active_with_content(idx) && !to_close.contains(&idx) {
+                to_close.push(idx);
+            }
+        }
+        for idx in to_close {
+            self.close_slot(idx, sink);
+        }
+    }
+
     fn ensure_message_part_slot(
         &mut self,
         output_index: usize,
         content_index: usize,
+        content_index_omitted: bool,
         want_refusal: bool,
         emit_start: bool,
         sink: &mut DecoderSink,
@@ -412,7 +468,8 @@ impl OpenAiResponsesDecoder {
         let key = (output_index, content_index);
 
         let idx = if let Some(&existing_idx) = self.message_content_slots.get(&key) {
-            let needs_split = matches!(
+            let existing_closed = self.is_slot_closed(existing_idx);
+            let needs_type_split = matches!(
                 self.message.content.get(existing_idx),
                 Some(ContentBlock::Text {
                     text,
@@ -420,9 +477,14 @@ impl OpenAiResponsesDecoder {
                     ..
                 }) if *is_refusal != want_refusal && !text.is_empty()
             );
+            let needs_split = needs_type_split || (content_index_omitted && existing_closed);
             if needs_split {
                 let split_key = (output_index, content_index, want_refusal);
-                if let Some(&split_idx) = self.split_content_slots.get(&split_key) {
+                if let Some(&split_idx) = self
+                    .split_content_slots
+                    .get(&split_key)
+                    .filter(|&&idx| !self.is_slot_closed(idx))
+                {
                     if let Some(ContentBlock::Text { phase, item_id, .. }) =
                         self.message.content.get_mut(split_idx)
                     {
@@ -520,15 +582,15 @@ impl OpenAiResponsesDecoder {
     }
 
     fn close_slot(&mut self, content_idx: usize, sink: &mut DecoderSink) {
-        if self
-            .closed_slots
-            .get(&content_idx)
-            .copied()
-            .unwrap_or(false)
-        {
+        if self.is_slot_closed(content_idx) {
             return;
         }
         self.closed_slots.insert(content_idx, true);
+        // Once a fallback split slot is closed, evict it so any subsequent independent part
+        // (e.g. a second refusal on an omitted-`content_index` stream) allocates a fresh slot
+        // instead of emitting `TextDelta` after `TextEnd`.
+        self.split_content_slots
+            .retain(|_, idx| *idx != content_idx);
         let was_started = self
             .started_slots
             .get(&content_idx)
@@ -708,19 +770,22 @@ impl SseDecoder for OpenAiResponsesDecoder {
                     .get("output_index")
                     .and_then(|v| v.as_u64())
                     .unwrap_or(0) as usize;
-                let content_index = payload
-                    .get("content_index")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0) as usize;
+                let raw_content_index = payload.get("content_index").and_then(|v| v.as_u64());
+                let content_index_omitted = raw_content_index.is_none();
+                let content_index = raw_content_index.unwrap_or(0) as usize;
                 let part_type = payload
                     .pointer("/part/type")
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
+                if content_index_omitted && matches!(part_type, "output_text" | "refusal") {
+                    self.close_open_fallback_slots_for_new_part(output_index, content_index, sink);
+                }
                 match part_type {
                     "output_text" => {
                         self.ensure_message_part_slot(
                             output_index,
                             content_index,
+                            content_index_omitted,
                             false,
                             false,
                             sink,
@@ -739,6 +804,7 @@ impl SseDecoder for OpenAiResponsesDecoder {
                             self.ensure_message_part_slot(
                                 output_index,
                                 content_index,
+                                content_index_omitted,
                                 true,
                                 false,
                                 sink,
@@ -747,6 +813,7 @@ impl SseDecoder for OpenAiResponsesDecoder {
                             let idx = self.ensure_message_part_slot(
                                 output_index,
                                 content_index,
+                                content_index_omitted,
                                 true,
                                 true,
                                 sink,
@@ -773,10 +840,9 @@ impl SseDecoder for OpenAiResponsesDecoder {
                     .get("output_index")
                     .and_then(|v| v.as_u64())
                     .unwrap_or(0) as usize;
-                let content_index = payload
-                    .get("content_index")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0) as usize;
+                let raw_content_index = payload.get("content_index").and_then(|v| v.as_u64());
+                let content_index_omitted = raw_content_index.is_none();
+                let content_index = raw_content_index.unwrap_or(0) as usize;
                 let part_type = payload.pointer("/part/type").and_then(|v| v.as_str());
                 let want_refusal = match part_type {
                     Some("refusal") => Some(true),
@@ -792,6 +858,7 @@ impl SseDecoder for OpenAiResponsesDecoder {
                         let idx = self.ensure_message_part_slot(
                             output_index,
                             content_index,
+                            content_index_omitted,
                             true,
                             true,
                             sink,
@@ -826,6 +893,16 @@ impl SseDecoder for OpenAiResponsesDecoder {
                         self.message_content_slots
                             .get(&(output_index, content_index))
                             .copied()
+                            .filter(|&idx| !self.is_slot_closed(idx))
+                    })
+                    .or_else(|| {
+                        self.split_content_slots
+                            .get(&(output_index, content_index, true))
+                            .or_else(|| {
+                                self.split_content_slots
+                                    .get(&(output_index, content_index, false))
+                            })
+                            .copied()
                     });
                 if let Some(idx) = target_idx {
                     self.close_slot(idx, sink);
@@ -836,15 +913,15 @@ impl SseDecoder for OpenAiResponsesDecoder {
                     .get("output_index")
                     .and_then(|v| v.as_u64())
                     .unwrap_or(0) as usize;
-                let content_index = payload
-                    .get("content_index")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0) as usize;
+                let raw_content_index = payload.get("content_index").and_then(|v| v.as_u64());
+                let content_index_omitted = raw_content_index.is_none();
+                let content_index = raw_content_index.unwrap_or(0) as usize;
                 if let Some(delta) = payload.get("delta").and_then(|v| v.as_str()) {
                     if !delta.is_empty() {
                         let idx = self.ensure_message_part_slot(
                             output_index,
                             content_index,
+                            content_index_omitted,
                             false,
                             true,
                             sink,
@@ -866,16 +943,16 @@ impl SseDecoder for OpenAiResponsesDecoder {
                     .get("output_index")
                     .and_then(|v| v.as_u64())
                     .unwrap_or(0) as usize;
-                let content_index = payload
-                    .get("content_index")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0) as usize;
+                let raw_content_index = payload.get("content_index").and_then(|v| v.as_u64());
+                let content_index_omitted = raw_content_index.is_none();
+                let content_index = raw_content_index.unwrap_or(0) as usize;
                 if let Some(delta) = payload.get("delta").and_then(|v| v.as_str()) {
                     if !delta.is_empty() {
                         self.message.stop_reason = StopReason::Refusal;
                         let idx = self.ensure_message_part_slot(
                             output_index,
                             content_index,
+                            content_index_omitted,
                             true,
                             true,
                             sink,
@@ -899,10 +976,9 @@ impl SseDecoder for OpenAiResponsesDecoder {
                     .get("output_index")
                     .and_then(|v| v.as_u64())
                     .unwrap_or(0) as usize;
-                let content_index = payload
-                    .get("content_index")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0) as usize;
+                let raw_content_index = payload.get("content_index").and_then(|v| v.as_u64());
+                let content_index_omitted = raw_content_index.is_none();
+                let content_index = raw_content_index.unwrap_or(0) as usize;
                 if let Some(refusal_text) = payload
                     .get("refusal")
                     .and_then(|v| v.as_str())
@@ -911,6 +987,7 @@ impl SseDecoder for OpenAiResponsesDecoder {
                     let idx = self.ensure_message_part_slot(
                         output_index,
                         content_index,
+                        content_index_omitted,
                         true,
                         true,
                         sink,

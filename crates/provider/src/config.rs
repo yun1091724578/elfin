@@ -163,25 +163,28 @@ pub fn validate_config_static(cfg: &ProviderPluginConfig) -> std::result::Result
 }
 
 fn is_valid_http_base_url(url: &str) -> bool {
-    let trimmed = url.trim();
-    // Reject any embedded ASCII whitespace or control characters (including `\t`, `\n`, `\r`,
-    // spaces, and leading/trailing non-whitespace C0 controls like `\x00`..`\x1f`) so WHATWG
-    // URL preprocessing can never silently rewrite authority boundaries differently from redaction.
-    if trimmed.bytes().any(|b| b <= 0x20 || b == 0x7F) {
+    // Reject any leading, trailing, or embedded whitespace (ASCII or Unicode), control
+    // characters (C0/DEL/C1), or BOM (U+FEFF) on the RAW string (without `.trim()`), so
+    // stored `base_url`, WHATWG URL parsing, and `redact_url` always interpret scheme and
+    // authority boundaries identically.
+    if url.is_empty()
+        || url
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == '\u{FEFF}')
+    {
         return false;
     }
     // Require explicit canonical `http://` or `https://` prefix (reject WHATWG-canonicalized
     // quirks like `http:user:pass@host`, `https:/host`, `https:///host`, or `http:\\host` so
     // config validation and URL redaction always agree on authority boundaries).
-    let Some(rest) = trimmed
+    let Some(rest) = url
         .get(..7)
         .filter(|p| p.eq_ignore_ascii_case("http://"))
-        .map(|_| &trimmed[7..])
+        .map(|_| &url[7..])
         .or_else(|| {
-            trimmed
-                .get(..8)
+            url.get(..8)
                 .filter(|p| p.eq_ignore_ascii_case("https://"))
-                .map(|_| &trimmed[8..])
+                .map(|_| &url[8..])
         })
     else {
         return false;
@@ -189,11 +192,11 @@ fn is_valid_http_base_url(url: &str) -> bool {
     if rest.starts_with('/') {
         return false;
     }
-    let authority_end = rest.find('/').unwrap_or(rest.len());
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     if rest[..authority_end].contains('\\') {
         return false;
     }
-    reqwest::Url::parse(trimmed)
+    reqwest::Url::parse(url)
         .map(|u| matches!(u.scheme(), "http" | "https") && u.has_host())
         .unwrap_or(false)
 }
@@ -204,7 +207,7 @@ pub(crate) fn canonical_endpoint(url: &str) -> Option<String> {
     if !is_valid_http_base_url(url) {
         return None;
     }
-    let parsed = reqwest::Url::parse(url.trim()).ok()?;
+    let parsed = reqwest::Url::parse(url).ok()?;
     if !matches!(parsed.scheme(), "http" | "https") {
         return None;
     }

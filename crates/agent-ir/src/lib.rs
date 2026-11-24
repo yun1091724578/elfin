@@ -51,15 +51,20 @@ mod tests {
             "https:/user:secret@example.com/v1",
             "http:\\\\user:secret@example.com/v1",
             "https://user:secret@example.com\\v1",
+            "\u{00A0}https://user:secret@example.com/v1",
+            "\u{3000}https://user:secret@example.com/v1\u{00A0}",
+            "\u{2003}http://user:secret@example.com/v1",
+            "\u{FEFF}https://user:secret@example.com/v1",
+            "\u{0085}https://user:secret@example.com/v1",
         ] {
             let out = redact_url(sneaky);
             assert!(
                 !out.contains("secret"),
-                "password leaked in `{out}` for `{sneaky}`"
+                "password leaked in `{out}` for `{sneaky:?}`"
             );
             assert!(
                 out.contains("[REDACTED]@example.com"),
-                "expected redaction in `{out}`"
+                "expected redaction in `{out}` for `{sneaky:?}`"
             );
         }
         assert_eq!(

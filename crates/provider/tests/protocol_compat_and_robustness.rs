@@ -2336,3 +2336,276 @@ fn responses_omitted_content_index_coalesces_consecutive_refusal_deltas_into_one
     assert_eq!(parts[1]["type"], "refusal");
     assert_eq!(parts[1]["refusal"], "Cannot answer the rest.");
 }
+
+/// P2: On an omitted-`content_index` stream, once a fallback refusal slot closes via
+/// `response.content_part.done`, a subsequent independent refusal part must allocate a fresh slot
+/// (never emit `TextDelta` after `TextEnd`, never miss a `TextEnd`, and never merge two separate
+/// refusal blocks into one).
+#[test]
+fn responses_omitted_content_index_does_not_reuse_closed_fallback_refusal_slot() {
+    use std::collections::BTreeSet;
+
+    let assert_stream_invariants = |events: &[AssistantMessageEvent]| {
+        let mut started: BTreeSet<usize> = BTreeSet::new();
+        let mut closed: BTreeSet<usize> = BTreeSet::new();
+        for ev in events {
+            match ev {
+                AssistantMessageEvent::TextStart { content_index } => {
+                    assert!(
+                        !closed.contains(content_index),
+                        "TextStart emitted on already-closed slot {content_index}: {events:?}"
+                    );
+                    assert!(
+                        started.insert(*content_index),
+                        "duplicate TextStart on slot {content_index}: {events:?}"
+                    );
+                }
+                AssistantMessageEvent::TextDelta { content_index, .. } => {
+                    assert!(
+                        started.contains(content_index),
+                        "TextDelta before TextStart on slot {content_index}: {events:?}"
+                    );
+                    assert!(
+                        !closed.contains(content_index),
+                        "TextDelta emitted AFTER TextEnd on slot {content_index}: {events:?}"
+                    );
+                }
+                AssistantMessageEvent::TextEnd { content_index, .. } => {
+                    assert!(
+                        started.contains(content_index),
+                        "TextEnd without TextStart on slot {content_index}: {events:?}"
+                    );
+                    assert!(
+                        closed.insert(*content_index),
+                        "duplicate TextEnd on slot {content_index}: {events:?}"
+                    );
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(
+            started, closed,
+            "every started text slot must have a matching TextEnd: {events:?}"
+        );
+    };
+
+    let model = Model::openai_responses("gpt-4.1", "http://mock.local/v1");
+
+    // Case 1: output_text + two independent refusal parts with `content_part.added` and
+    // `content_part.done`, all omitting `content_index`.
+    {
+        let mut decoder = OpenAiResponsesAdapter.new_decoder(&model);
+        let mut sink = DecoderSink::default();
+        let events = [
+            json!({
+                "type": "response.output_item.added",
+                "output_index": 0,
+                "item": { "id": "msg_two_refusals", "type": "message", "role": "assistant" }
+            }),
+            json!({
+                "type": "response.content_part.added",
+                "output_index": 0,
+                "part": { "type": "output_text", "text": "" }
+            }),
+            json!({
+                "type": "response.output_text.delta",
+                "output_index": 0,
+                "delta": "Safe intro."
+            }),
+            json!({
+                "type": "response.content_part.done",
+                "output_index": 0,
+                "part": { "type": "output_text", "text": "Safe intro." }
+            }),
+            // First refusal part (omitted content_index).
+            json!({
+                "type": "response.content_part.added",
+                "output_index": 0,
+                "part": { "type": "refusal", "refusal": "" }
+            }),
+            json!({
+                "type": "response.refusal.delta",
+                "output_index": 0,
+                "delta": "First "
+            }),
+            json!({
+                "type": "response.refusal.delta",
+                "output_index": 0,
+                "delta": "refusal."
+            }),
+            json!({
+                "type": "response.refusal.done",
+                "output_index": 0,
+                "refusal": "First refusal."
+            }),
+            json!({
+                "type": "response.content_part.done",
+                "output_index": 0,
+                "part": { "type": "refusal", "refusal": "First refusal." }
+            }),
+            // Second independent refusal part (omitted content_index).
+            json!({
+                "type": "response.content_part.added",
+                "output_index": 0,
+                "part": { "type": "refusal", "refusal": "" }
+            }),
+            json!({
+                "type": "response.refusal.delta",
+                "output_index": 0,
+                "delta": "Second "
+            }),
+            json!({
+                "type": "response.refusal.delta",
+                "output_index": 0,
+                "delta": "refusal."
+            }),
+            json!({
+                "type": "response.refusal.done",
+                "output_index": 0,
+                "refusal": "Second refusal."
+            }),
+            json!({
+                "type": "response.content_part.done",
+                "output_index": 0,
+                "part": { "type": "refusal", "refusal": "Second refusal." }
+            }),
+            json!({
+                "type": "response.output_item.done",
+                "output_index": 0,
+                "item": { "id": "msg_two_refusals", "type": "message" }
+            }),
+            json!({
+                "type": "response.completed",
+                "response": { "status": "completed" }
+            }),
+        ];
+        for payload in events {
+            decoder
+                .on_event(
+                    &cordis_agent_provider::sse::SseEvent {
+                        event: None,
+                        data: payload.to_string(),
+                        id: None,
+                    },
+                    &mut sink,
+                )
+                .unwrap();
+        }
+        assert_stream_invariants(&sink.events);
+
+        let (msg, saw_terminal) = decoder.finish();
+        assert!(saw_terminal);
+        assert_eq!(msg.stop_reason, StopReason::Refusal);
+        assert_eq!(
+            msg.content.len(),
+            3,
+            "two independent refusal parts must not merge into one block: {:?}",
+            msg.content
+        );
+        assert!(matches!(
+            &msg.content[0],
+            ContentBlock::Text { text, is_refusal: false, item_id: Some(id), .. }
+                if text == "Safe intro." && id == "msg_two_refusals"
+        ));
+        assert!(matches!(
+            &msg.content[1],
+            ContentBlock::Text { text, is_refusal: true, item_id: Some(id), .. }
+                if text == "First refusal." && id == "msg_two_refusals"
+        ));
+        assert!(matches!(
+            &msg.content[2],
+            ContentBlock::Text { text, is_refusal: true, item_id: Some(id), .. }
+                if text == "Second refusal." && id == "msg_two_refusals"
+        ));
+
+        // Next-turn replay must reassemble all 3 parts under one assistant message item.
+        let ctx = Context {
+            system_prompt: None,
+            messages: vec![
+                Message::user_text("q"),
+                Message::Assistant(msg),
+                Message::user_text("next"),
+            ],
+            tools: vec![],
+            ..Default::default()
+        };
+        let req = OpenAiResponsesAdapter
+            .build_request(&model, &ctx, &StreamOptions::default(), None)
+            .unwrap();
+        let input = req.payload["input"].as_array().unwrap();
+        let assistant_msg = input
+            .iter()
+            .find(|item| item["type"] == "message" && item["role"] == "assistant")
+            .expect("assistant message must be replayed");
+        let parts = assistant_msg["content"].as_array().unwrap();
+        assert_eq!(parts.len(), 3, "expected 3 replayed parts: {parts:?}");
+        assert_eq!(parts[0]["type"], "output_text");
+        assert_eq!(parts[0]["text"], "Safe intro.");
+        assert_eq!(parts[1]["type"], "refusal");
+        assert_eq!(parts[1]["refusal"], "First refusal.");
+        assert_eq!(parts[2]["type"], "refusal");
+        assert_eq!(parts[2]["refusal"], "Second refusal.");
+    }
+
+    // Case 2: two consecutive omitted-`content_index` refusal parts WITHOUT preceding output_text
+    // (and without `content_part.added` on the second refusal).
+    {
+        let mut decoder = OpenAiResponsesAdapter.new_decoder(&model);
+        let mut sink = DecoderSink::default();
+        let events = [
+            json!({
+                "type": "response.output_item.added",
+                "output_index": 0,
+                "item": { "id": "msg_only_refusals", "type": "message", "role": "assistant" }
+            }),
+            json!({
+                "type": "response.refusal.delta",
+                "output_index": 0,
+                "delta": "R1"
+            }),
+            json!({
+                "type": "response.content_part.done",
+                "output_index": 0,
+                "part": { "type": "refusal", "refusal": "R1" }
+            }),
+            json!({
+                "type": "response.refusal.delta",
+                "output_index": 0,
+                "delta": "R2"
+            }),
+            json!({
+                "type": "response.content_part.done",
+                "output_index": 0,
+                "part": { "type": "refusal", "refusal": "R2" }
+            }),
+            json!({
+                "type": "response.completed",
+                "response": { "status": "completed" }
+            }),
+        ];
+        for payload in events {
+            decoder
+                .on_event(
+                    &cordis_agent_provider::sse::SseEvent {
+                        event: None,
+                        data: payload.to_string(),
+                        id: None,
+                    },
+                    &mut sink,
+                )
+                .unwrap();
+        }
+        assert_stream_invariants(&sink.events);
+        let (msg, saw_terminal) = decoder.finish();
+        assert!(saw_terminal);
+        assert_eq!(msg.content.len(), 2, "{:?}", msg.content);
+        assert!(matches!(
+            &msg.content[0],
+            ContentBlock::Text { text, is_refusal: true, .. } if text == "R1"
+        ));
+        assert!(matches!(
+            &msg.content[1],
+            ContentBlock::Text { text, is_refusal: true, .. } if text == "R2"
+        ));
+    }
+}

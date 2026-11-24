@@ -8,10 +8,12 @@ use std::collections::BTreeMap;
 /// backslash authority terminators like `https://user:pass@host\path`) so redaction stays
 /// aligned with WHATWG URL parsing even on unvalidated strings.
 pub fn redact_url(raw: &str) -> String {
-    // Mirror WHATWG URL preprocessing: strip leading/trailing C0 control and space
-    // (U+0000..=U+0020) and remove all ASCII tab/LF/CR anywhere in the input, so authority
-    // parsing in redaction can never diverge from `url::Url::parse` on whitespace/controls.
-    let trimmed = raw.trim_matches(|c: char| (c as u32) <= 0x20);
+    // Strip leading/trailing whitespace (ASCII + Unicode), control characters (C0/DEL/C1),
+    // and BOM (U+FEFF), then remove all ASCII tab/LF/CR anywhere in the input (WHATWG URL
+    // preprocessing). This guarantees leading Unicode whitespace or control chars can never
+    // mask the scheme or cause redaction to diverge from config validation / URL parsing.
+    let trimmed =
+        raw.trim_matches(|c: char| c.is_whitespace() || c.is_control() || c == '\u{FEFF}');
     let cleaned: String = trimmed
         .chars()
         .filter(|&c| !matches!(c, '\t' | '\n' | '\r'))
