@@ -175,6 +175,14 @@ pub async fn run_stream(
 /// Tokio timer wheel registrations never overflow or panic on any platform.
 const MAX_SAFE_TIMEOUT: Duration = Duration::from_secs(365 * 24 * 3600);
 
+async fn read_stream_to_text(body: &mut crate::transport::ByteStream) -> Result<String> {
+    let mut buf = Vec::new();
+    while let Some(chunk) = body.next().await {
+        buf.extend_from_slice(&chunk?);
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
 pub(crate) fn validate_timeouts(timeouts: TimeoutConfig) -> Result<()> {
     let now = Instant::now();
     for (name, dur) in [
@@ -230,9 +238,9 @@ async fn run_single_attempt(
         )
     };
 
+    let abort_reason: Arc<std::sync::Mutex<Option<ProviderError>>> =
+        Arc::new(std::sync::Mutex::new(None));
     let resp = {
-        let abort_reason: Arc<std::sync::Mutex<Option<ProviderError>>> =
-            Arc::new(std::sync::Mutex::new(None));
         let send_fut = transport.send_with_abort_reason(request.clone(), Arc::clone(&abort_reason));
         tokio::pin!(send_fut);
         let outcome = tokio::select! {
@@ -266,8 +274,9 @@ async fn run_single_attempt(
             .idle
             .min(ERROR_BODY_READ_CAP)
             .min(remaining_until(total_deadline));
+        let mut err_body = resp.body;
         let body_text = match race_timeout_cancel(
-            resp.read_all_text(),
+            read_stream_to_text(&mut err_body),
             read_budget,
             TimeoutPhase::Idle,
             cancel,
@@ -277,9 +286,15 @@ async fn run_single_attempt(
             Ok(Ok(text)) => text,
             Ok(Err(_)) => String::new(),
             Err(err) if matches!(err.kind, ProviderErrorKind::Cancelled) => {
+                *abort_reason.lock().unwrap() = Some(err.clone());
+                drop(err_body);
                 return Err((err, AssistantMessage::empty_for(model)));
             }
-            Err(_) => String::new(),
+            Err(err) => {
+                *abort_reason.lock().unwrap() = Some(err);
+                drop(err_body);
+                String::new()
+            }
         };
         return Err((
             ProviderError::from_http_status(status, &body_text, retry_after),
@@ -299,15 +314,22 @@ async fn run_single_attempt(
             .idle
             .min(ERROR_BODY_READ_CAP)
             .min(remaining_until(total_deadline));
-        let body_text = race_timeout_cancel(
-            resp.read_all_text(),
+        let mut json_body = resp.body;
+        let body_text = match race_timeout_cancel(
+            read_stream_to_text(&mut json_body),
             read_budget,
             TimeoutPhase::Idle,
             cancel,
         )
         .await
-        .map_err(|e| (e, AssistantMessage::empty_for(model)))?
-        .map_err(|e| (e, AssistantMessage::empty_for(model)))?;
+        {
+            Ok(res) => res.map_err(|e| (e, AssistantMessage::empty_for(model)))?,
+            Err(err) => {
+                *abort_reason.lock().unwrap() = Some(err.clone());
+                drop(json_body);
+                return Err((err, AssistantMessage::empty_for(model)));
+            }
+        };
 
         if let Ok(v) = serde_json::from_str::<Value>(&body_text) {
             if v.get("error").is_some() {
@@ -340,10 +362,9 @@ async fn run_single_attempt(
     'stream_loop: loop {
         let rem_total = remaining_until(total_deadline);
         if rem_total.is_zero() {
-            return Err((
-                ProviderError::timeout(TimeoutPhase::Total, "total stream timeout exceeded"),
-                decoder.partial_message(),
-            ));
+            let err = ProviderError::timeout(TimeoutPhase::Total, "total stream timeout exceeded");
+            *abort_reason.lock().unwrap() = Some(err.clone());
+            return Err((err, decoder.partial_message()));
         }
         let (step_budget, phase) = if saw_any_chunk {
             if rem_total <= timeouts.idle {
@@ -356,13 +377,12 @@ async fn run_single_attempt(
         } else {
             let rem_first = remaining_until(raw_first_deadline);
             if rem_first.is_zero() {
-                return Err((
-                    ProviderError::timeout(
-                        TimeoutPhase::FirstChunk,
-                        "first chunk timeout exceeded",
-                    ),
-                    decoder.partial_message(),
-                ));
+                let err = ProviderError::timeout(
+                    TimeoutPhase::FirstChunk,
+                    "first chunk timeout exceeded",
+                );
+                *abort_reason.lock().unwrap() = Some(err.clone());
+                return Err((err, decoder.partial_message()));
             } else {
                 (rem_first, TimeoutPhase::FirstChunk)
             }
@@ -370,7 +390,10 @@ async fn run_single_attempt(
 
         let next_item = race_timeout_cancel(body.next(), step_budget, phase, cancel)
             .await
-            .map_err(|e| (e, decoder.partial_message()))?;
+            .map_err(|e| {
+                *abort_reason.lock().unwrap() = Some(e.clone());
+                (e, decoder.partial_message())
+            })?;
 
         match next_item {
             Some(Ok(bytes)) => {
@@ -409,6 +432,7 @@ async fn run_single_attempt(
                             )
                             .await
                             {
+                                *abort_reason.lock().unwrap() = Some(err.clone());
                                 return Err((err, decoder.partial_message()));
                             }
                             if decoder.is_done() {

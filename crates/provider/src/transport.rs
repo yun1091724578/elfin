@@ -5,8 +5,10 @@ use futures_util::{Stream, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub type ByteStream = Pin<Box<dyn Stream<Item = Result<Bytes>> + Send>>;
@@ -194,16 +196,70 @@ pub trait HttpTransport: Send + Sync {
     }
 }
 
+/// DNS resolver used in loopback-only mode: resolves `localhost` directly to `[127.0.0.1, ::1]`
+/// without touching OS DNS or `/etc/hosts`, allows loopback IP literals, and blocks all other hosts.
+struct LoopbackOnlyResolver;
+
+impl reqwest::dns::Resolve for LoopbackOnlyResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            if host.eq_ignore_ascii_case("localhost") || host.eq_ignore_ascii_case("localhost.") {
+                let addrs = vec![
+                    SocketAddr::from(([127, 0, 0, 1], 0)),
+                    SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], 0)),
+                ];
+                return Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs);
+            }
+            if let Ok(ip) = host.parse::<IpAddr>() {
+                let is_loopback = match ip {
+                    IpAddr::V4(v4) => v4.is_loopback(),
+                    IpAddr::V6(v6) => {
+                        v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+                    }
+                };
+                if is_loopback {
+                    return Ok(
+                        Box::new(std::iter::once(SocketAddr::new(ip, 0))) as reqwest::dns::Addrs
+                    );
+                }
+            }
+            Err(Box::new(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("loopback-only DNS resolver blocked non-loopback host `{host}`"),
+            )) as Box<dyn std::error::Error + Send + Sync>)
+        })
+    }
+}
+
+fn build_loopback_hardened_client() -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(30))
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .dns_resolver(Arc::new(LoopbackOnlyResolver))
+        .build()
+        .map_err(|e| {
+            ProviderError::new(
+                ProviderErrorKind::Config,
+                format!("failed to build loopback-only reqwest client: {e}"),
+            )
+        })
+}
+
 /// Production `reqwest` HTTP transport using `native-tls` (Windows Schannel on Windows).
 ///
 /// Disables automatic HTTP redirects (`redirect::Policy::none()`) so custom auth headers
 /// (`x-api-key`, `authorization`, etc.) and POST bodies are never forwarded across origins.
 ///
 /// When `loopback_only` is enabled or `CORDIS_TEST_BLOCK_EXTERNAL_EGRESS` is truthy (`1`/`true`/`yes`),
-/// non-loopback destinations are rejected immediately before any DNS lookup or socket I/O.
+/// requests are checked for loopback URLs AND routed through a dedicated hardened client that
+/// enforces `.no_proxy()`, `redirect::Policy::none()`, and `LoopbackOnlyResolver` — preventing
+/// system proxies, injected `with_client` proxy/redirect policies, or DNS rebinding from escaping.
 #[derive(Clone)]
 pub struct ReqwestTransport {
     client: reqwest::Client,
+    loopback_client: Arc<OnceLock<reqwest::Client>>,
     loopback_only: bool,
 }
 
@@ -221,6 +277,7 @@ impl ReqwestTransport {
             })?;
         Ok(Self {
             client,
+            loopback_client: Arc::new(OnceLock::new()),
             loopback_only: false,
         })
     }
@@ -228,15 +285,27 @@ impl ReqwestTransport {
     pub fn with_client(client: reqwest::Client) -> Self {
         Self {
             client,
+            loopback_client: Arc::new(OnceLock::new()),
             loopback_only: false,
         }
     }
 
     /// Force this transport instance to allow only loopback destinations (`127.0.0.0/8`,
-    /// `::1`, `::ffff:127.0.0.0/8`, `localhost`) regardless of environment variables.
+    /// `::1`, `::ffff:127.0.0.0/8`, `localhost`) with proxies, redirects, and external DNS disabled.
     pub fn with_loopback_only(mut self, loopback_only: bool) -> Self {
         self.loopback_only = loopback_only;
         self
+    }
+
+    fn effective_client(&self, enforce_loopback: bool) -> Result<&reqwest::Client> {
+        if !enforce_loopback {
+            return Ok(&self.client);
+        }
+        if let Some(existing) = self.loopback_client.get() {
+            return Ok(existing);
+        }
+        let hardened = build_loopback_hardened_client()?;
+        Ok(self.loopback_client.get_or_init(|| hardened))
     }
 }
 
@@ -264,9 +333,9 @@ pub(crate) fn is_loopback_url(url: &reqwest::Url) -> bool {
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
         .unwrap_or(host);
-    match bare.parse::<std::net::IpAddr>() {
-        Ok(std::net::IpAddr::V4(v4)) => v4.is_loopback(),
-        Ok(std::net::IpAddr::V6(v6)) => {
+    match bare.parse::<IpAddr>() {
+        Ok(IpAddr::V4(v4)) => v4.is_loopback(),
+        Ok(IpAddr::V6(v6)) => {
             v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
         }
         Err(_) => false,
@@ -277,7 +346,9 @@ pub(crate) fn is_loopback_url(url: &reqwest::Url) -> bool {
 impl HttpTransport for ReqwestTransport {
     async fn send(&self, request: HttpRequest) -> Result<HttpResponse> {
         let safe_url = redact_url(&request.url);
-        let mut builder = self.client.post(&request.url);
+        let enforce_loopback = self.loopback_only || env_blocks_external_egress();
+        let active_client = self.effective_client(enforce_loopback)?;
+        let mut builder = active_client.post(&request.url);
         for (k, v) in &request.headers {
             builder = builder.header(k, v);
         }
@@ -287,8 +358,7 @@ impl HttpTransport for ReqwestTransport {
                 format!("invalid HTTP request for {safe_url}: {}", e.without_url()),
             )
         })?;
-        if (self.loopback_only || env_blocks_external_egress()) && !is_loopback_url(built_req.url())
-        {
+        if enforce_loopback && !is_loopback_url(built_req.url()) {
             return Err(ProviderError::new(
                 ProviderErrorKind::Network,
                 format!(
@@ -296,7 +366,7 @@ impl HttpTransport for ReqwestTransport {
                 ),
             ));
         }
-        let resp = self.client.execute(built_req).await.map_err(|e| {
+        let resp = active_client.execute(built_req).await.map_err(|e| {
             ProviderError::new(
                 ProviderErrorKind::Network,
                 format!("HTTP request to {safe_url} failed: {}", e.without_url()),
@@ -489,7 +559,7 @@ impl HttpTransport for TapeRecorder {
 
         let resp = match self
             .inner
-            .send_with_abort_reason(request, abort_reason)
+            .send_with_abort_reason(request, Arc::clone(&abort_reason))
             .await
         {
             Ok(resp) => {
@@ -510,15 +580,72 @@ impl HttpTransport for TapeRecorder {
             guard[entry_idx].response_headers = redact_headers(&resp.headers);
         }
 
-        let entries = Arc::clone(&self.entries);
-        let recording_stream = resp.body.map(move |item| {
-            let mut guard = entries.lock().unwrap();
-            match &item {
-                Ok(bytes) => guard[entry_idx].chunks.push(bytes.to_vec()),
-                Err(err) => guard[entry_idx].stream_error = Some(RecordedError::from(err)),
+        // Wrap the response body stream so post-header timeouts/cancellations recorded in
+        // `abort_reason` before the executor drops the body are persisted as `stream_error`
+        // (while normal early drop after `[DONE]` leaves `abort_reason == None` and records
+        // no synthetic error).
+        struct RecordingBodyStream {
+            inner: ByteStream,
+            entries: Arc<Mutex<Vec<TapeEntry>>>,
+            abort_reason: Arc<Mutex<Option<ProviderError>>>,
+            entry_idx: usize,
+            finished: bool,
+        }
+
+        impl Stream for RecordingBodyStream {
+            type Item = Result<Bytes>;
+
+            fn poll_next(
+                mut self: Pin<&mut Self>,
+                cx: &mut TaskContext<'_>,
+            ) -> Poll<Option<Self::Item>> {
+                let this = self.as_mut().get_mut();
+                match this.inner.as_mut().poll_next(cx) {
+                    Poll::Pending => Poll::Pending,
+                    Poll::Ready(None) => {
+                        this.finished = true;
+                        Poll::Ready(None)
+                    }
+                    Poll::Ready(Some(item)) => {
+                        let mut guard = this.entries.lock().unwrap();
+                        match &item {
+                            Ok(bytes) => guard[this.entry_idx].chunks.push(bytes.to_vec()),
+                            Err(err) => {
+                                this.finished = true;
+                                guard[this.entry_idx].stream_error = Some(RecordedError::from(err));
+                            }
+                        }
+                        Poll::Ready(Some(item))
+                    }
+                }
             }
-            item
-        });
+        }
+
+        impl Drop for RecordingBodyStream {
+            fn drop(&mut self) {
+                if self.finished {
+                    return;
+                }
+                let maybe_reason = self.abort_reason.lock().ok().and_then(|g| g.clone());
+                if let Some(reason) = maybe_reason {
+                    if let Ok(mut guard) = self.entries.lock() {
+                        if let Some(entry) = guard.get_mut(self.entry_idx) {
+                            if entry.stream_error.is_none() {
+                                entry.stream_error = Some(RecordedError::from(&reason));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let recording_stream = RecordingBodyStream {
+            inner: resp.body,
+            entries: Arc::clone(&self.entries),
+            abort_reason,
+            entry_idx,
+            finished: false,
+        };
 
         Ok(HttpResponse {
             status: resp.status,

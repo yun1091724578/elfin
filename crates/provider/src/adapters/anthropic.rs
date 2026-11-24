@@ -777,10 +777,13 @@ impl SseDecoder for AnthropicDecoder {
                         self.message.usage.cache_write = cw;
                     }
                 }
-                self.message.usage.total_tokens = self.message.usage.input
-                    + self.message.usage.output
-                    + self.message.usage.cache_read
-                    + self.message.usage.cache_write;
+                self.message.usage.total_tokens = self
+                    .message
+                    .usage
+                    .input
+                    .saturating_add(self.message.usage.output)
+                    .saturating_add(self.message.usage.cache_read)
+                    .saturating_add(self.message.usage.cache_write);
                 self.message.usage.compute_cost(&self.model.cost);
             }
             "message_stop" => {

@@ -331,7 +331,11 @@ pub struct Usage {
 impl Usage {
     pub fn compute_cost(&mut self, pricing: &ModelCost) {
         if self.total_tokens == 0 {
-            self.total_tokens = self.input + self.output + self.cache_read + self.cache_write;
+            self.total_tokens = self
+                .input
+                .saturating_add(self.output)
+                .saturating_add(self.cache_read)
+                .saturating_add(self.cache_write);
         }
         if pricing.input == 0.0
             && pricing.output == 0.0

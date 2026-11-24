@@ -564,3 +564,124 @@ async fn concurrent_tape_abort_isolation() {
         "Request B must record its own Total timeout"
     );
 }
+
+/// P2: Post-header body timeout (`Timeout::FirstChunk` after HTTP 200 headers) must be recorded
+/// as `TapeEntry.stream_error` so Tape replay reproduces the exact error kind and retry branch
+/// even when `retry_on_empty_response` is `false`.
+#[tokio::test]
+async fn tape_records_post_header_timeout_and_replay_preserves_error_and_retry_branch() {
+    struct StallOnceAfterHeaders(AtomicUsize);
+    #[async_trait]
+    impl HttpTransport for StallOnceAfterHeaders {
+        async fn send(&self, _req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+            let attempt = self.0.fetch_add(1, Ordering::SeqCst);
+            let mut h = BTreeMap::new();
+            h.insert("content-type".to_string(), "text/event-stream".to_string());
+            if attempt == 0 {
+                // Return 200 SSE headers immediately, then stall before any body chunk arrives.
+                let stalled = futures_util::stream::pending();
+                Ok(HttpResponse {
+                    status: 200,
+                    headers: h,
+                    body: Box::pin(stalled),
+                })
+            } else {
+                let sse = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"recovered\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                Ok(HttpResponse {
+                    status: 200,
+                    headers: h,
+                    body: Box::pin(futures_util::stream::iter(vec![Ok(Bytes::from(sse))])),
+                })
+            }
+        }
+    }
+
+    let recorder = Arc::new(TapeRecorder::new(Arc::new(StallOnceAfterHeaders(
+        AtomicUsize::new(0),
+    ))));
+    let svc = ProviderService::with_transport(recorder.clone());
+    let model = Model::openai_completions("gpt-4o", "http://mock.local/v1");
+    let opts = StreamOptions {
+        timeouts: Some(TimeoutConfig {
+            first_chunk: Duration::from_millis(50),
+            idle: Duration::from_secs(5),
+            total: Duration::from_secs(5),
+        }),
+        retry: Some(RetryConfig {
+            max_retries: 1,
+            initial_backoff: Duration::from_millis(1),
+            max_backoff: Duration::from_millis(5),
+            retry_on_empty_response: false,
+        }),
+        ..Default::default()
+    };
+
+    let live_msg = svc
+        .complete(
+            model.clone(),
+            Context {
+                messages: vec![Message::user_text("hi")],
+                ..Default::default()
+            },
+            opts.clone(),
+        )
+        .await
+        .expect("live run must retry FirstChunk timeout even with retry_on_empty_response=false");
+    assert_eq!(live_msg.text(), "recovered");
+
+    let entries = recorder.entries();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].status, 200);
+    assert_eq!(
+        entries[0].stream_error.as_ref().map(|e| e.kind.clone()),
+        Some(ProviderErrorKind::Timeout {
+            phase: cordis_agent_provider::TimeoutPhase::FirstChunk
+        }),
+        "post-header timeout must be persisted as TapeEntry.stream_error"
+    );
+
+    // 1. Replaying just entry 0 with max_retries=0 must yield Timeout::FirstChunk (NOT PrematureEof).
+    let single_replay = ProviderService::with_transport(Arc::new(TapeReplayTransport::new(vec![
+        entries[0].clone(),
+    ])));
+    let replay_err = single_replay
+        .complete(
+            model.clone(),
+            Context {
+                messages: vec![Message::user_text("hi")],
+                ..Default::default()
+            },
+            StreamOptions {
+                retry: Some(RetryConfig {
+                    max_retries: 0,
+                    retry_on_empty_response: false,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("entry 0 replay must fail with recorded timeout");
+    assert_eq!(
+        replay_err.kind,
+        ProviderErrorKind::Timeout {
+            phase: cordis_agent_provider::TimeoutPhase::FirstChunk
+        }
+    );
+
+    // 2. Replaying both entries with retry_on_empty_response=false must follow the exact same
+    //    retry branch as the live execution and recover!
+    let full_replay = ProviderService::with_transport(Arc::new(TapeReplayTransport::new(entries)));
+    let replay_msg = full_replay
+        .complete(
+            model,
+            Context {
+                messages: vec![Message::user_text("hi")],
+                ..Default::default()
+            },
+            opts,
+        )
+        .await
+        .expect("replay must retry recorded FirstChunk timeout identically");
+    assert_eq!(replay_msg.text(), "recovered");
+}

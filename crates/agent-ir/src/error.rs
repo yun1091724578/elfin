@@ -175,6 +175,51 @@ impl ProviderError {
             .with_retry_after(retry_after)
             .with_provider_code(provider_code)
     }
+
+    /// Classify an in-band SSE JSON error object (e.g. Chat Completions `{"error": {...}}`
+    /// or Responses `response.failed`) using the same error-code taxonomy as HTTP errors.
+    /// Does not fabricate an HTTP `status` unless the error object explicitly carries one.
+    pub fn from_sse_error_object(err_obj: &serde_json::Value, fallback_msg: &str) -> Self {
+        let (provider_code, extracted_msg, embedded_status) = extract_error_fields(Some(err_obj));
+        let msg = extracted_msg.unwrap_or_else(|| fallback_msg.to_string());
+        let lower = msg.to_ascii_lowercase();
+        let code_lower = provider_code.as_deref().unwrap_or("").to_ascii_lowercase();
+
+        let kind = if matches!(embedded_status, Some(401 | 403))
+            || code_lower.contains("auth")
+            || code_lower.contains("invalid_api_key")
+            || code_lower.contains("permission")
+        {
+            ProviderErrorKind::Auth
+        } else if embedded_status == Some(429)
+            || code_lower.contains("rate_limit")
+            || code_lower.contains("too_many_requests")
+            || lower.contains("rate limit")
+        {
+            ProviderErrorKind::RateLimited
+        } else if is_context_length_error(&lower, &code_lower) {
+            ProviderErrorKind::ContextLengthExceeded
+        } else if embedded_status.is_some_and(|st| (400..500).contains(&st) && st != 408)
+            || code_lower.contains("invalid_request")
+            || code_lower.contains("bad_request")
+        {
+            ProviderErrorKind::BadRequest
+        } else if code_lower.contains("overloaded") {
+            ProviderErrorKind::Upstream {
+                status: embedded_status.or(Some(529)),
+            }
+        } else {
+            ProviderErrorKind::Upstream {
+                status: embedded_status,
+            }
+        };
+
+        let mut err = Self::new(kind, msg).with_provider_code(provider_code);
+        if let Some(st) = embedded_status {
+            err = err.with_status(st);
+        }
+        err
+    }
 }
 
 fn extract_error_fields(

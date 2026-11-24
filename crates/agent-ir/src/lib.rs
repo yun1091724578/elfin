@@ -46,6 +46,37 @@ mod tests {
             redact_url("https://user:pass@example.com/v1?key=abc#frag"),
             "https://[REDACTED]@example.com/v1?[REDACTED]"
         );
+        for sneaky in [
+            "http:user:secret@example.com/v1",
+            "https:/user:secret@example.com/v1",
+            "http:\\\\user:secret@example.com/v1",
+            "https://user:secret@example.com\\v1",
+        ] {
+            let out = redact_url(sneaky);
+            assert!(
+                !out.contains("secret"),
+                "password leaked in `{out}` for `{sneaky}`"
+            );
+            assert!(
+                out.contains("[REDACTED]@example.com"),
+                "expected redaction in `{out}`"
+            );
+        }
+        assert_eq!(
+            redact_url("https://api.openai.com/v1/models@latest"),
+            "https://api.openai.com/v1/models@latest"
+        );
+
+        let mut huge_usage = Usage {
+            input: u64::MAX,
+            output: 10,
+            cache_read: 5,
+            cache_write: 5,
+            total_tokens: 0,
+            cost: None,
+        };
+        huge_usage.compute_cost(&ModelCost::default());
+        assert_eq!(huge_usage.total_tokens, u64::MAX);
 
         let err =
             ProviderError::from_http_status(429, r#"{"error":{"message":"slow down"}}"#, None);

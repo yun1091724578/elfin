@@ -21,12 +21,27 @@ use syn::visit::{self, Visit};
 const WORKFLOW_WRITE_GRANTS: &[(&str, &str)] = &[];
 const JOB_WRITE_GRANTS: &[(&str, &str, &str)] = &[];
 
-/// Liveness-pinned inventory of production task/thread spawn sites under `crates/*/src/`.
+#[derive(Debug, Clone, Copy)]
+struct SpawnAllowEntry {
+    file: &'static str,
+    enclosing_fn: &'static str,
+    call_kind: &'static str,
+    count: usize,
+    boundary: &'static str,
+}
+
+/// Liveness-pinned call-site inventory of production task/thread spawns under `crates/*/src/`.
 ///
-/// Format: `(repo-relative POSIX path, exact production spawn call count)`.
-/// Stage 2 will migrate `service.rs` onto `Ctx::spawn_scoped` and remove this entry;
-/// liveness pinning guarantees the allowlist turns red the moment the count drops or grows.
-const PRODUCTION_SPAWN_ALLOWLIST: &[(&str, usize)] = &[("crates/provider/src/service.rs", 2)];
+/// Keyed by `(file, enclosing_symbol, call_kind)` rather than file totals, so replacing an
+/// allowlisted spawn with an unregistered one elsewhere in the same file always fails CI.
+/// Stage 2 will migrate `ProviderService::stream` onto `Ctx::spawn_scoped` and remove this entry.
+const PRODUCTION_SPAWN_ALLOWLIST: &[SpawnAllowEntry] = &[SpawnAllowEntry {
+    file: "crates/provider/src/service.rs",
+    enclosing_fn: "ProviderService::stream",
+    call_kind: ".spawn()",
+    count: 2,
+    boundary: "owner=ProviderService; exit=CancelGroup(lifecycle+batch+drop+user); Stage 2 -> Ctx::spawn_scoped",
+}];
 
 #[derive(Debug, Clone, Copy)]
 struct CrateRule {
@@ -81,10 +96,20 @@ pub fn check_repo(repo_root: &Path) -> Vec<String> {
         .iter()
         .map(|(f, j, s)| ((*f).to_string(), (*j).to_string(), (*s).to_string()))
         .collect();
-    let spawn_allow: BTreeMap<String, usize> = PRODUCTION_SPAWN_ALLOWLIST
-        .iter()
-        .map(|(p, n)| ((*p).to_string(), *n))
-        .collect();
+    let spawn_allow: BTreeMap<(String, String, String), (usize, String)> =
+        PRODUCTION_SPAWN_ALLOWLIST
+            .iter()
+            .map(|e| {
+                (
+                    (
+                        e.file.to_string(),
+                        e.enclosing_fn.to_string(),
+                        e.call_kind.to_string(),
+                    ),
+                    (e.count, e.boundary.to_string()),
+                )
+            })
+            .collect();
 
     violations.extend(check_workspace_crate_dag(repo_root));
     violations.extend(check_adapter_boundaries(repo_root));
@@ -170,47 +195,72 @@ fn check_metadata_dag(metadata: &JsonValue, repo_root: &Path, rules: &[CrateRule
             ));
             continue;
         };
-        let Some(deps) = pkg.get("dependencies").and_then(JsonValue::as_array) else {
-            continue;
-        };
-        for dep in deps {
-            if dep.get("kind").and_then(JsonValue::as_str) == Some("dev") {
-                continue;
-            }
-            let Some(dep_name) = dep.get("name").and_then(JsonValue::as_str) else {
-                continue;
-            };
-            if let Some(allowed) = rule.allowed_deps_only {
-                if !allowed.contains(&dep_name) {
-                    violations.push(format!(
-                        "Tier-0 纯度违规：{name} 仅允许依赖 {allowed:?}，发现未授权依赖 `{dep_name}`"
-                    ));
+        let mut tokio_dep_keys: BTreeSet<String> = BTreeSet::from(["tokio".to_string()]);
+        if let Some(deps) = pkg.get("dependencies").and_then(JsonValue::as_array) {
+            for dep in deps {
+                if dep.get("kind").and_then(JsonValue::as_str) == Some("dev") {
+                    continue;
+                }
+                let Some(dep_name) = dep.get("name").and_then(JsonValue::as_str) else {
+                    continue;
+                };
+                if let Some(allowed) = rule.allowed_deps_only {
+                    if !allowed.contains(&dep_name) {
+                        violations.push(format!(
+                            "Tier-0 纯度违规：{name} 仅允许依赖 {allowed:?}，发现未授权依赖 `{dep_name}`"
+                        ));
+                    }
+                }
+                if rule.forbidden_deps.contains(&dep_name) {
+                    violations.push(format!("{name} (tier {}) 禁止依赖 `{dep_name}`", rule.tier));
+                }
+                if dep_name == "tokio" {
+                    if let Some(rename) = dep.get("rename").and_then(JsonValue::as_str) {
+                        tokio_dep_keys.insert(rename.to_string());
+                    }
+                    if let Some(features) = dep.get("features").and_then(JsonValue::as_array) {
+                        for feat in features.iter().filter_map(JsonValue::as_str) {
+                            if rule.forbidden_tokio_features.contains(&feat) {
+                                violations.push(format!(
+                                    "{name} (tier {}) 禁止开启 tokio 的 `{feat}` feature",
+                                    rule.tier
+                                ));
+                            }
+                        }
+                    }
+                }
+                if let Some(target_rule) = rule_map.get(dep_name) {
+                    adj.entry(name.to_string())
+                        .or_default()
+                        .push(dep_name.to_string());
+                    if target_rule.tier > rule.tier {
+                        violations.push(format!(
+                            "逆向跨层依赖：{name} (tier {}) 不得依赖 {dep_name} (tier {})",
+                            rule.tier, target_rule.tier
+                        ));
+                    }
                 }
             }
-            if rule.forbidden_deps.contains(&dep_name) {
-                violations.push(format!("{name} (tier {}) 禁止依赖 `{dep_name}`", rule.tier));
-            }
-            if dep_name == "tokio" {
-                if let Some(features) = dep.get("features").and_then(JsonValue::as_array) {
-                    for feat in features.iter().filter_map(JsonValue::as_str) {
-                        if rule.forbidden_tokio_features.contains(&feat) {
+        }
+
+        // 检查 Cargo `[features]` 转发（如 `feat = ["tokio/full"]`、`["tokio?/full"]` 或重命名别名转发）。
+        if let Some(pkg_features) = pkg.get("features").and_then(JsonValue::as_object) {
+            for (feat_name, entries) in pkg_features {
+                let Some(list) = entries.as_array() else {
+                    continue;
+                };
+                for entry in list.iter().filter_map(JsonValue::as_str) {
+                    if let Some((raw_dep, forwarded_feat)) = entry.split_once('/') {
+                        let dep_key = raw_dep.strip_suffix('?').unwrap_or(raw_dep);
+                        if tokio_dep_keys.contains(dep_key)
+                            && rule.forbidden_tokio_features.contains(&forwarded_feat)
+                        {
                             violations.push(format!(
-                                "{name} (tier {}) 禁止开启 tokio 的 `{feat}` feature",
+                                "{name} (tier {}) 的 Cargo feature `{feat_name}` 转发开启了禁止的 tokio feature `{forwarded_feat}`（`{entry}`）",
                                 rule.tier
                             ));
                         }
                     }
-                }
-            }
-            if let Some(target_rule) = rule_map.get(dep_name) {
-                adj.entry(name.to_string())
-                    .or_default()
-                    .push(dep_name.to_string());
-                if target_rule.tier > rule.tier {
-                    violations.push(format!(
-                        "逆向跨层依赖：{name} (tier {}) 不得依赖 {dep_name} (tier {})",
-                        rule.tier, target_rule.tier
-                    ));
                 }
             }
         }
@@ -308,50 +358,104 @@ fn normalize_crate_path(segments: &[String], module_parts: &[String]) -> Option<
     }
 }
 
-fn flatten_use_tree(prefix: &mut Vec<String>, tree: &syn::UseTree, out: &mut Vec<Vec<String>>) {
-    match tree {
-        syn::UseTree::Path(p) => {
-            prefix.push(p.ident.to_string());
-            flatten_use_tree(prefix, &p.tree, out);
-            prefix.pop();
+/// Extract every symbol exported at crate root in `lib.rs` via `pub use` whose path starts
+/// with one of `restricted_roots` (e.g. `pub use service::{ProviderService, PROVIDER_SERVICE_KEY}`).
+fn collect_restricted_root_reexports(
+    lib_source: &str,
+    restricted_roots: &[&str],
+) -> Result<BTreeSet<String>, String> {
+    let ast =
+        syn::parse_file(lib_source).map_err(|err| format!("lib.rs syn AST 解析失败: {err}"))?;
+    let mut reexports = BTreeSet::new();
+
+    fn walk_reexport(
+        prefix: &mut Vec<String>,
+        tree: &syn::UseTree,
+        restricted: &[&str],
+        out: &mut BTreeSet<String>,
+    ) {
+        let root_is_restricted = |p: &[String]| -> bool {
+            let trimmed = match p.first().map(String::as_str) {
+                Some("crate") | Some("self") => &p[1..],
+                _ => p,
+            };
+            trimmed
+                .first()
+                .is_some_and(|first| restricted.contains(&first.as_str()))
+        };
+        match tree {
+            syn::UseTree::Path(p) => {
+                prefix.push(p.ident.to_string());
+                walk_reexport(prefix, &p.tree, restricted, out);
+                prefix.pop();
+            }
+            syn::UseTree::Name(n) => {
+                if root_is_restricted(prefix) {
+                    out.insert(n.ident.to_string());
+                }
+            }
+            syn::UseTree::Rename(r) => {
+                if root_is_restricted(prefix) {
+                    out.insert(r.rename.to_string());
+                }
+            }
+            syn::UseTree::Group(g) => {
+                for item in &g.items {
+                    walk_reexport(prefix, item, restricted, out);
+                }
+            }
+            syn::UseTree::Glob(_) => {}
         }
-        syn::UseTree::Name(n) => {
-            let mut full = prefix.clone();
-            full.push(n.ident.to_string());
-            out.push(full);
-        }
-        syn::UseTree::Rename(r) => {
-            let mut full = prefix.clone();
-            full.push(r.ident.to_string());
-            out.push(full);
-        }
-        syn::UseTree::Glob(_) => {
-            out.push(prefix.clone());
-        }
-        syn::UseTree::Group(g) => {
-            for item in &g.items {
-                flatten_use_tree(prefix, item, out);
+    }
+
+    for item in &ast.items {
+        if let syn::Item::Use(item_use) = item {
+            if !matches!(item_use.vis, syn::Visibility::Inherited) {
+                let mut prefix = Vec::new();
+                walk_reexport(
+                    &mut prefix,
+                    &item_use.tree,
+                    restricted_roots,
+                    &mut reexports,
+                );
             }
         }
     }
+    Ok(reexports)
 }
 
 struct AdapterBoundaryVisitor<'a> {
     file_label: &'a str,
     module_parts: Vec<String>,
     forbidden_roots: &'a [&'a str],
+    forbidden_root_reexports: &'a BTreeSet<String>,
     violations: Vec<String>,
 }
 
 impl<'a> AdapterBoundaryVisitor<'a> {
-    fn check_segments(&mut self, segments: &[String]) {
+    fn check_segments(&mut self, segments: &[String], is_glob: bool) {
         let Some(resolved) = normalize_crate_path(segments, &self.module_parts) else {
             return;
         };
+        if resolved.is_empty() && is_glob {
+            self.violations.push(format!(
+                "{}: adapter 层禁止对 crate 根使用通配导入（`{}::*` 会引入受限重导出）",
+                self.file_label,
+                segments.join("::")
+            ));
+            return;
+        }
         if let Some(root) = resolved.first() {
             if self.forbidden_roots.contains(&root.as_str()) {
                 self.violations.push(format!(
                     "{}: adapter 层禁止引用 `crate::{}`（命中路径 `{}`）",
+                    self.file_label,
+                    resolved.join("::"),
+                    segments.join("::")
+                ));
+            } else if self.forbidden_root_reexports.contains(root.as_str()) {
+                self.violations.push(format!(
+                    "{}: adapter 层禁止通过 crate 根重导出引用受限符号 `crate::{}`（命中路径 `{}`）",
                     self.file_label,
                     resolved.join("::"),
                     segments.join("::")
@@ -361,25 +465,62 @@ impl<'a> AdapterBoundaryVisitor<'a> {
     }
 }
 
+fn flatten_use_tree_with_glob(
+    prefix: &mut Vec<String>,
+    tree: &syn::UseTree,
+    out: &mut Vec<(Vec<String>, bool)>,
+) {
+    match tree {
+        syn::UseTree::Path(p) => {
+            prefix.push(p.ident.to_string());
+            flatten_use_tree_with_glob(prefix, &p.tree, out);
+            prefix.pop();
+        }
+        syn::UseTree::Name(n) => {
+            let mut full = prefix.clone();
+            full.push(n.ident.to_string());
+            out.push((full, false));
+        }
+        syn::UseTree::Rename(r) => {
+            let mut full = prefix.clone();
+            full.push(r.ident.to_string());
+            out.push((full, false));
+        }
+        syn::UseTree::Glob(_) => {
+            out.push((prefix.clone(), true));
+        }
+        syn::UseTree::Group(g) => {
+            for item in &g.items {
+                flatten_use_tree_with_glob(prefix, item, out);
+            }
+        }
+    }
+}
+
 impl<'ast> Visit<'ast> for AdapterBoundaryVisitor<'_> {
     fn visit_item_use(&mut self, node: &'ast syn::ItemUse) {
         let mut paths = Vec::new();
         let mut prefix = Vec::new();
-        flatten_use_tree(&mut prefix, &node.tree, &mut paths);
-        for segs in paths {
-            self.check_segments(&segs);
+        flatten_use_tree_with_glob(&mut prefix, &node.tree, &mut paths);
+        for (segs, is_glob) in paths {
+            self.check_segments(&segs, is_glob);
         }
         visit::visit_item_use(self, node);
     }
 
     fn visit_path(&mut self, node: &'ast syn::Path) {
         let segs: Vec<String> = node.segments.iter().map(|s| s.ident.to_string()).collect();
-        self.check_segments(&segs);
+        self.check_segments(&segs, false);
         visit::visit_path(self, node);
     }
 }
 
-fn check_adapter_source(source: &str, file_label: &str, module_parts: Vec<String>) -> Vec<String> {
+fn check_adapter_source(
+    source: &str,
+    file_label: &str,
+    module_parts: Vec<String>,
+    forbidden_root_reexports: &BTreeSet<String>,
+) -> Vec<String> {
     let ast = match syn::parse_file(source) {
         Ok(f) => f,
         Err(err) => return vec![format!("{file_label}: syn AST 解析失败: {err}")],
@@ -388,6 +529,7 @@ fn check_adapter_source(source: &str, file_label: &str, module_parts: Vec<String
         file_label,
         module_parts,
         forbidden_roots: &["service", "plugin"],
+        forbidden_root_reexports,
         violations: Vec::new(),
     };
     visitor.visit_file(&ast);
@@ -414,6 +556,22 @@ fn module_parts_for_src_file(src_root: &Path, file: &Path) -> Vec<String> {
 
 fn check_adapter_boundaries(repo_root: &Path) -> Vec<String> {
     let src_root = repo_root.join("crates").join("provider").join("src");
+    let lib_rs_path = src_root.join("lib.rs");
+    let lib_source = match std::fs::read_to_string(&lib_rs_path) {
+        Ok(s) => s,
+        Err(err) => {
+            return vec![format!(
+                "无法读取 {} 以扫描受限根重导出: {err}",
+                lib_rs_path.display()
+            )];
+        }
+    };
+    let forbidden_root_reexports =
+        match collect_restricted_root_reexports(&lib_source, &["service", "plugin"]) {
+            Ok(set) => set,
+            Err(err) => return vec![err],
+        };
+
     let adapters_dir = src_root.join("adapters");
     let mut files = Vec::new();
     collect_rs_files(&adapters_dir, &mut files);
@@ -434,7 +592,12 @@ fn check_adapter_boundaries(repo_root: &Path) -> Vec<String> {
             }
         };
         let parts = module_parts_for_src_file(&src_root, &file);
-        violations.extend(check_adapter_source(&source, &label, parts));
+        violations.extend(check_adapter_source(
+            &source,
+            &label,
+            parts,
+            &forbidden_root_reexports,
+        ));
     }
     violations
 }
@@ -490,19 +653,63 @@ fn eval_cfg_test_only(meta: &syn::meta::ParseNestedMeta<'_>) -> bool {
     false
 }
 
-const SPAWN_FN_NAMES: &[&str] = &["spawn", "spawn_blocking", "spawn_local", "spawn_pinned"];
+const SPAWN_FN_NAMES: &[&str] = &[
+    "spawn",
+    "spawn_blocking",
+    "spawn_local",
+    "spawn_pinned",
+    "spawn_on",
+];
 const SPAWN_METHOD_NAMES: &[&str] = &["spawn", "spawn_blocking", "spawn_local", "spawn_on"];
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct ObservedSpawn {
+    enclosing_fn: String,
+    call_kind: String,
+}
+
+fn impl_scope_label(item_impl: &syn::ItemImpl) -> String {
+    let self_ty = match &*item_impl.self_ty {
+        syn::Type::Path(tp) => tp
+            .path
+            .segments
+            .last()
+            .map(|s| s.ident.to_string())
+            .unwrap_or_else(|| "<impl>".to_string()),
+        _ => "<impl>".to_string(),
+    };
+    if let Some((_, trait_path, _)) = &item_impl.trait_ {
+        let tr = trait_path
+            .segments
+            .last()
+            .map(|s| s.ident.to_string())
+            .unwrap_or_else(|| "<trait>".to_string());
+        format!("<{self_ty} as {tr}>")
+    } else {
+        self_ty
+    }
+}
 
 struct SpawnInventoryVisitor {
     imported_spawn_idents: BTreeSet<String>,
-    spawns: Vec<String>,
+    scope_stack: Vec<String>,
+    spawns: Vec<ObservedSpawn>,
 }
 
 impl SpawnInventoryVisitor {
     fn new() -> Self {
         Self {
             imported_spawn_idents: BTreeSet::new(),
+            scope_stack: Vec::new(),
             spawns: Vec::new(),
+        }
+    }
+
+    fn current_scope(&self) -> String {
+        if self.scope_stack.is_empty() {
+            "<top-level>".to_string()
+        } else {
+            self.scope_stack.join("::")
         }
     }
 
@@ -533,7 +740,7 @@ impl SpawnInventoryVisitor {
             syn::UseTree::Glob(_) => {
                 if prefix
                     .iter()
-                    .any(|s| s == "tokio" || s == "task" || s == "thread")
+                    .any(|s| s == "tokio" || s == "task" || s == "thread" || s == "runtime")
                 {
                     for name in SPAWN_FN_NAMES {
                         self.imported_spawn_idents.insert((*name).to_string());
@@ -548,7 +755,7 @@ fn is_spawn_import(prefix: &[String], leaf: &str) -> bool {
     SPAWN_FN_NAMES.contains(&leaf)
         && prefix
             .iter()
-            .any(|s| s == "tokio" || s == "task" || s == "thread")
+            .any(|s| s == "tokio" || s == "task" || s == "thread" || s == "runtime")
 }
 
 impl<'ast> Visit<'ast> for SpawnInventoryVisitor {
@@ -556,28 +763,36 @@ impl<'ast> Visit<'ast> for SpawnInventoryVisitor {
         if has_cfg_test(&node.attrs) {
             return;
         }
+        self.scope_stack.push(node.ident.to_string());
         visit::visit_item_mod(self, node);
+        self.scope_stack.pop();
     }
 
     fn visit_item_fn(&mut self, node: &'ast syn::ItemFn) {
         if has_cfg_test(&node.attrs) {
             return;
         }
+        self.scope_stack.push(node.sig.ident.to_string());
         visit::visit_item_fn(self, node);
+        self.scope_stack.pop();
     }
 
     fn visit_impl_item_fn(&mut self, node: &'ast syn::ImplItemFn) {
         if has_cfg_test(&node.attrs) {
             return;
         }
+        self.scope_stack.push(node.sig.ident.to_string());
         visit::visit_impl_item_fn(self, node);
+        self.scope_stack.pop();
     }
 
     fn visit_item_impl(&mut self, node: &'ast syn::ItemImpl) {
         if has_cfg_test(&node.attrs) {
             return;
         }
+        self.scope_stack.push(impl_scope_label(node));
         visit::visit_item_impl(self, node);
+        self.scope_stack.pop();
     }
 
     fn visit_item_use(&mut self, node: &'ast syn::ItemUse) {
@@ -598,15 +813,17 @@ impl<'ast> Visit<'ast> for SpawnInventoryVisitor {
                 .map(|s| s.ident.to_string())
                 .collect();
             if let Some(last) = segs.last() {
-                let is_qualified_spawn = segs.len() > 1
-                    && SPAWN_FN_NAMES.contains(&last.as_str())
-                    && segs
-                        .iter()
-                        .any(|s| s == "tokio" || s == "task" || s == "thread");
+                // Fail closed on ANY qualified `TypeOrMod::spawn*` call (covering `tokio::spawn`,
+                // `std::thread::spawn`, `Handle::spawn`, `JoinSet::spawn`, `Runtime::spawn`, etc.)
+                // as well as bare imported `spawn` / renamed aliases.
+                let is_qualified_spawn = segs.len() > 1 && SPAWN_FN_NAMES.contains(&last.as_str());
                 let is_imported_spawn =
                     segs.len() == 1 && self.imported_spawn_idents.contains(last);
                 if is_qualified_spawn || is_imported_spawn {
-                    self.spawns.push(format!("{}()", segs.join("::")));
+                    self.spawns.push(ObservedSpawn {
+                        enclosing_fn: self.current_scope(),
+                        call_kind: format!("{}()", segs.join("::")),
+                    });
                 }
             }
         }
@@ -616,16 +833,19 @@ impl<'ast> Visit<'ast> for SpawnInventoryVisitor {
     fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
         let method = node.method.to_string();
         if SPAWN_METHOD_NAMES.contains(&method.as_str()) {
-            self.spawns.push(format!(".{method}()"));
+            self.spawns.push(ObservedSpawn {
+                enclosing_fn: self.current_scope(),
+                call_kind: format!(".{method}()"),
+            });
         }
         visit::visit_expr_method_call(self, node);
     }
 }
 
-fn count_production_spawns_in_source(
+fn collect_production_spawns_in_source(
     source: &str,
     file_label: &str,
-) -> Result<Vec<String>, String> {
+) -> Result<Vec<ObservedSpawn>, String> {
     let ast =
         syn::parse_file(source).map_err(|err| format!("{file_label}: syn AST 解析失败: {err}"))?;
     let mut visitor = SpawnInventoryVisitor::new();
@@ -633,7 +853,10 @@ fn count_production_spawns_in_source(
     Ok(visitor.spawns)
 }
 
-fn check_production_spawns(repo_root: &Path, allowlist: &BTreeMap<String, usize>) -> Vec<String> {
+fn check_production_spawns(
+    repo_root: &Path,
+    allowlist: &BTreeMap<(String, String, String), (usize, String)>,
+) -> Vec<String> {
     let crates_dir = repo_root.join("crates");
     let Ok(crate_entries) = std::fs::read_dir(&crates_dir) else {
         return vec![format!("未找到 crates 目录: {}", crates_dir.display())];
@@ -651,7 +874,7 @@ fn check_production_spawns(repo_root: &Path, allowlist: &BTreeMap<String, usize>
     }
 
     let mut violations = Vec::new();
-    let mut observed: BTreeMap<String, usize> = BTreeMap::new();
+    let mut observed: BTreeMap<(String, String, String), usize> = BTreeMap::new();
 
     for file in src_files {
         let label = rel_posix(&file, repo_root);
@@ -662,32 +885,34 @@ fn check_production_spawns(repo_root: &Path, allowlist: &BTreeMap<String, usize>
                 continue;
             }
         };
-        match count_production_spawns_in_source(&source, &label) {
+        match collect_production_spawns_in_source(&source, &label) {
             Ok(spawns) => {
-                if !spawns.is_empty() {
-                    observed.insert(label.clone(), spawns.len());
-                    match allowlist.get(&label) {
-                        None => violations.push(format!(
-                            "{label}: 未登记的生产任务 spawn（共 {} 处: {}）— 请收敛到受管生命周期或显式登记白名单",
-                            spawns.len(),
-                            spawns.join(", ")
-                        )),
-                        Some(&expected) if spawns.len() != expected => violations.push(format!(
-                            "{label}: 生产任务 spawn 数量与白名单不一致（期望 {expected}，实际 {}）— 请同步更新或收紧白名单",
-                            spawns.len()
-                        )),
-                        Some(_) => {}
-                    }
+                for sp in spawns {
+                    *observed
+                        .entry((label.clone(), sp.enclosing_fn, sp.call_kind))
+                        .or_insert(0) += 1;
                 }
             }
             Err(err) => violations.push(err),
         }
     }
 
-    for (allowed_file, expected) in allowlist {
-        if !observed.contains_key(allowed_file) {
+    for (key @ (file, enclosing, call_kind), actual) in &observed {
+        match allowlist.get(key) {
+            None => violations.push(format!(
+                "{file}::{enclosing}: 未登记的生产任务 spawn `{call_kind}`（共 {actual} 处）— 请收敛到受管生命周期或在 PRODUCTION_SPAWN_ALLOWLIST 登记所有者与退出边界"
+            )),
+            Some((expected, _)) if actual != expected => violations.push(format!(
+                "{file}::{enclosing}: 生产任务 spawn `{call_kind}` 数量与白名单不一致（期望 {expected}，实际 {actual}）"
+            )),
+            Some(_) => {}
+        }
+    }
+
+    for (key @ (file, enclosing, call_kind), (expected, boundary)) in allowlist {
+        if !observed.contains_key(key) {
             violations.push(format!(
-                "白名单中的 spawn 条目已过期：{allowed_file}（期望 {expected} 处，实际 0 处）— 请立即删除该豁免"
+                "白名单中的 spawn 条目已过期：{file}::{enclosing} `{call_kind}`（期望 {expected} 处，实际 0 处；原边界: {boundary}）— 请立即删除该豁免"
             ));
         }
     }
@@ -1158,6 +1383,24 @@ fn parse_toml_string_field(text: &str, section: &str, key: &str) -> Result<Optio
     Ok(found)
 }
 
+fn yaml_str<'a>(map: &'a serde_yaml::Mapping, key: &str) -> Option<&'a str> {
+    map.get(YamlValue::String(key.to_string()))
+        .and_then(YamlValue::as_str)
+}
+
+fn yaml_env_var<'a>(map: &'a serde_yaml::Mapping, var: &str) -> Option<&'a str> {
+    map.get(YamlValue::String("env".to_string()))
+        .and_then(YamlValue::as_mapping)
+        .and_then(|env| yaml_str(env, var))
+}
+
+fn step_verifies_rustc_version(run_script: &str, expected_version: &str) -> bool {
+    let escaped = expected_version.replace('.', "\\.");
+    run_script.contains("rustc --version")
+        && (run_script.contains(&format!("rustc {expected_version}"))
+            || run_script.contains(&format!("rustc {escaped}")))
+}
+
 fn check_toolchain_and_ci_egress(repo_root: &Path, workflows_dir: &Path) -> Vec<String> {
     let mut problems = Vec::new();
     let toolchain_path = repo_root.join("rust-toolchain.toml");
@@ -1190,32 +1433,96 @@ fn check_toolchain_and_ci_egress(repo_root: &Path, workflows_dir: &Path) -> Vec<
         let Ok(text) = std::fs::read_to_string(&path) else {
             continue;
         };
-        for (line_no, action_ref, comment) in scanned_uses(&text) {
-            if action_ref.starts_with("dtolnay/rust-toolchain@") && comment != pinned_channel {
+        let scanned = scanned_uses(&text);
+        for (line_no, action_ref, comment) in &scanned {
+            if action_ref.starts_with("dtolnay/rust-toolchain@") && comment != &pinned_channel {
                 problems.push(format!(
                     "{name}:{line_no}: dtolnay/rust-toolchain 尾注 `{comment}` 必须与 rust-toolchain.toml (`{pinned_channel}`) 一致"
                 ));
             }
         }
-        if name == "ci.yml" {
-            if let Ok(doc) = serde_yaml::from_str::<YamlValue>(&text) {
-                let test_egress = doc
-                    .as_mapping()
-                    .and_then(|m| m.get(YamlValue::String("jobs".to_string())))
-                    .and_then(YamlValue::as_mapping)
-                    .and_then(|j| j.get(YamlValue::String("test".to_string())))
-                    .and_then(YamlValue::as_mapping)
-                    .and_then(|t| t.get(YamlValue::String("env".to_string())))
-                    .and_then(YamlValue::as_mapping)
-                    .and_then(|e| {
-                        e.get(YamlValue::String(
-                            "CORDIS_TEST_BLOCK_EXTERNAL_EGRESS".to_string(),
-                        ))
-                    })
-                    .and_then(YamlValue::as_str);
-                if test_egress == Some("1") {
-                    saw_ci_egress_guard = true;
+        let Ok(doc) = serde_yaml::from_str::<YamlValue>(&text) else {
+            continue;
+        };
+        let Some(root_map) = doc.as_mapping() else {
+            continue;
+        };
+        if let Some(top_tc) = yaml_env_var(root_map, "RUSTUP_TOOLCHAIN") {
+            if top_tc != pinned_channel {
+                problems.push(format!(
+                    "{name}: workflow 顶层 `env.RUSTUP_TOOLCHAIN` 为 `{top_tc}`，会覆盖精确锁版 `{pinned_channel}`"
+                ));
+            }
+        }
+        let Some(jobs) = root_map
+            .get(YamlValue::String("jobs".to_string()))
+            .and_then(YamlValue::as_mapping)
+        else {
+            continue;
+        };
+        for (job_key, job_val) in jobs {
+            let (Some(job_name), Some(job_map)) = (job_key.as_str(), job_val.as_mapping()) else {
+                continue;
+            };
+            if let Some(job_tc) = yaml_env_var(job_map, "RUSTUP_TOOLCHAIN") {
+                if job_tc != pinned_channel {
+                    problems.push(format!(
+                        "{name}:{job_name}: job 级 `env.RUSTUP_TOOLCHAIN` 为 `{job_tc}`，会覆盖精确锁版 `{pinned_channel}`"
+                    ));
                 }
+            }
+            if name == "ci.yml"
+                && job_name == "test"
+                && yaml_env_var(job_map, "CORDIS_TEST_BLOCK_EXTERNAL_EGRESS") == Some("1")
+            {
+                saw_ci_egress_guard = true;
+            }
+
+            let Some(steps) = job_map
+                .get(YamlValue::String("steps".to_string()))
+                .and_then(YamlValue::as_sequence)
+            else {
+                continue;
+            };
+            let mut uses_rust_toolchain = false;
+            let mut has_rustc_version_check = false;
+            for step in steps {
+                let Some(step_map) = step.as_mapping() else {
+                    continue;
+                };
+                if let Some(step_tc) = yaml_env_var(step_map, "RUSTUP_TOOLCHAIN") {
+                    if step_tc != pinned_channel {
+                        problems.push(format!(
+                            "{name}:{job_name}: step 级 `env.RUSTUP_TOOLCHAIN` 为 `{step_tc}`，会覆盖精确锁版 `{pinned_channel}`"
+                        ));
+                    }
+                }
+                if let Some(uses_val) = yaml_str(step_map, "uses") {
+                    if uses_val.starts_with("dtolnay/rust-toolchain@") {
+                        uses_rust_toolchain = true;
+                        if let Some(with_tc) = step_map
+                            .get(YamlValue::String("with".to_string()))
+                            .and_then(YamlValue::as_mapping)
+                            .and_then(|w| yaml_str(w, "toolchain"))
+                        {
+                            if with_tc != pinned_channel {
+                                problems.push(format!(
+                                    "{name}:{job_name}: dtolnay/rust-toolchain 的 `with.toolchain` 为 `{with_tc}`，与锁版 `{pinned_channel}` 不一致"
+                                ));
+                            }
+                        }
+                    }
+                }
+                if let Some(run_script) = yaml_str(step_map, "run") {
+                    if step_verifies_rustc_version(run_script, &pinned_channel) {
+                        has_rustc_version_check = true;
+                    }
+                }
+            }
+            if name == "ci.yml" && uses_rust_toolchain && !has_rustc_version_check {
+                problems.push(format!(
+                    "{name}:{job_name}: ci.yml 中安装 Rust 工具链的 job 必须显式校验实际生效的 `rustc --version` 为 `{pinned_channel}`"
+                ));
             }
         }
     }
@@ -1341,8 +1648,60 @@ mod tests {
     }
 
     #[test]
-    fn adapter_boundary_ast_guard_catches_use_groups_super_paths_and_inline_paths() {
+    fn crate_dag_guard_rejects_feature_forwarded_tokio_full() {
+        let root = PathBuf::from("/repo");
+        let forwarded_metadata = json!({
+            "packages": [
+                {
+                    "name": "cordis-agent-ir",
+                    "manifest_path": "/repo/crates/agent-ir/Cargo.toml",
+                    "dependencies": [
+                        { "name": "serde", "kind": null, "features": [] }
+                    ]
+                },
+                {
+                    "name": "cordis-agent-provider",
+                    "manifest_path": "/repo/crates/provider/Cargo.toml",
+                    "dependencies": [
+                        { "name": "cordis-agent-ir", "kind": null, "features": [] },
+                        { "name": "tokio", "rename": "tk", "kind": null, "features": ["rt"] }
+                    ],
+                    "features": {
+                        "stealth": ["tokio/full"],
+                        "stealth_opt": ["tk?/full"]
+                    }
+                }
+            ]
+        });
+        let violations = check_metadata_dag(&forwarded_metadata, &root, CRATE_RULES);
+        assert!(
+            violations
+                .iter()
+                .any(|v| v.contains("stealth") && v.contains("tokio/full")),
+            "{violations:?}"
+        );
+        assert!(
+            violations
+                .iter()
+                .any(|v| v.contains("stealth_opt") && v.contains("tk?/full")),
+            "{violations:?}"
+        );
+    }
+
+    #[test]
+    fn adapter_boundary_ast_guard_catches_use_groups_super_paths_inline_paths_and_root_reexports() {
         let parts = || vec!["adapters".to_string(), "openai_completions".to_string()];
+        let lib_src = r#"
+            pub use plugin::ProviderPlugin;
+            pub use service::{ProviderService, PROVIDER_SERVICE_KEY};
+            pub use types::Model;
+        "#;
+        let restricted_reexports =
+            collect_restricted_root_reexports(lib_src, &["service", "plugin"]).unwrap();
+        assert!(restricted_reexports.contains("ProviderService"));
+        assert!(restricted_reexports.contains("ProviderPlugin"));
+        assert!(restricted_reexports.contains("PROVIDER_SERVICE_KEY"));
+        assert!(!restricted_reexports.contains("Model"));
 
         for bad_src in [
             "use crate::service::ProviderService;",
@@ -1350,8 +1709,16 @@ mod tests {
             "use super::super::service::PROVIDER_SERVICE_KEY;",
             "fn f() -> &'static str { crate::service::PROVIDER_SERVICE_KEY }",
             "fn g(_: crate::plugin::ProviderPlugin) {}",
+            // Crate-root re-exports of service/plugin must also be blocked!
+            "use crate::ProviderService;",
+            "use crate::ProviderPlugin;",
+            "use crate::PROVIDER_SERVICE_KEY;",
+            "use super::super::ProviderService;",
+            "fn h() -> &'static str { crate::PROVIDER_SERVICE_KEY }",
+            "use crate::*;",
         ] {
-            let violations = check_adapter_source(bad_src, "adapter.rs", parts());
+            let violations =
+                check_adapter_source(bad_src, "adapter.rs", parts(), &restricted_reexports);
             assert!(
                 !violations.is_empty(),
                 "expected violation for `{bad_src}`, got none"
@@ -1361,29 +1728,30 @@ mod tests {
         let good_src = r#"
             use crate::adapters::ApiAdapter;
             use crate::error::ProviderError;
-            use crate::types::Model;
+            use crate::Model;
             use super::BuiltRequest;
             fn ok(_: &Model) -> Option<BuiltRequest> { None }
         "#;
         assert!(
-            check_adapter_source(good_src, "adapter.rs", parts()).is_empty(),
+            check_adapter_source(good_src, "adapter.rs", parts(), &restricted_reexports).is_empty(),
             "valid adapter imports must pass"
         );
     }
 
     #[test]
-    fn spawn_inventory_ast_guard_catches_unregistered_spawns_skips_cfg_test_and_enforces_liveness()
-    {
+    fn spawn_inventory_ast_guard_catches_handle_spawn_same_file_swap_and_stale_allowlist() {
         let bad_cases = [
             "fn f() { tokio::spawn(async {}); }",
             "fn f() { tokio::task::spawn_blocking(|| {}); }",
             "fn f() { std::thread::spawn(|| {}); }",
+            "fn f(h: &Handle) { Handle::spawn(h, async {}); }",
+            "fn f(js: &mut JoinSet<()>) { JoinSet::spawn(js, async {}); }",
             "use tokio::spawn as launch; fn f() { launch(async {}); }",
             "fn f(h: Handle) { h.spawn(async {}); }",
             "#[cfg(not(test))] fn f() { tokio::spawn(async {}); }",
         ];
         for src in bad_cases {
-            let spawns = count_production_spawns_in_source(src, "probe.rs").unwrap();
+            let spawns = collect_production_spawns_in_source(src, "probe.rs").unwrap();
             assert!(!spawns.is_empty(), "expected spawn detection for `{src}`");
         }
 
@@ -1392,6 +1760,7 @@ mod tests {
             mod tests {
                 fn t() {
                     tokio::spawn(async {});
+                    Handle::spawn(&h, async {});
                     std::thread::spawn(|| {});
                 }
             }
@@ -1399,23 +1768,57 @@ mod tests {
             fn t2() { tokio::spawn(async {}); }
         "#;
         assert!(
-            count_production_spawns_in_source(test_only, "probe.rs")
+            collect_production_spawns_in_source(test_only, "probe.rs")
                 .unwrap()
                 .is_empty(),
             "#[cfg(test)] spawns must be skipped"
         );
 
-        // Liveness check on a temp workspace with stale allowlist entry.
-        let tmp = TempDir::new("spawn-liveness");
+        // Same-file swap test: deleting 1 spawn in `Service::allowed` and adding 1 in
+        // `Service::rogue` keeps file total == 2, but MUST fail both liveness and unregistered checks!
+        let tmp = TempDir::new("spawn-callsite-swap");
         let src_dir = tmp.path.join("crates").join("demo").join("src");
         std::fs::create_dir_all(&src_dir).unwrap();
-        std::fs::write(src_dir.join("lib.rs"), "pub fn pure() -> usize { 1 }\n").unwrap();
-        let allow = BTreeMap::from([("crates/demo/src/lib.rs".to_string(), 1)]);
+        std::fs::write(
+            src_dir.join("lib.rs"),
+            r#"
+                struct Service;
+                impl Service {
+                    fn allowed(&self, h: Handle) { h.spawn(async {}); }
+                    fn rogue(&self, h: Handle) { h.spawn(async {}); }
+                }
+            "#,
+        )
+        .unwrap();
+        let allow = BTreeMap::from([(
+            (
+                "crates/demo/src/lib.rs".to_string(),
+                "Service::allowed".to_string(),
+                ".spawn()".to_string(),
+            ),
+            (2usize, "owner=Service".to_string()),
+        )]);
         let violations = check_production_spawns(&tmp.path, &allow);
         assert!(
-            violations.iter().any(|v| v.contains("已过期")),
+            violations
+                .iter()
+                .any(|v| v.contains("Service::allowed") && v.contains("期望 2，实际 1")),
             "{violations:?}"
         );
+        assert!(
+            violations
+                .iter()
+                .any(|v| v.contains("Service::rogue") && v.contains("未登记")),
+            "{violations:?}"
+        );
+
+        // Stale entry liveness check.
+        let tmp2 = TempDir::new("spawn-liveness");
+        let src_dir2 = tmp2.path.join("crates").join("demo").join("src");
+        std::fs::create_dir_all(&src_dir2).unwrap();
+        std::fs::write(src_dir2.join("lib.rs"), "pub fn pure() -> usize { 1 }\n").unwrap();
+        let stale_v = check_production_spawns(&tmp2.path, &allow);
+        assert!(stale_v.iter().any(|v| v.contains("已过期")), "{stale_v:?}");
     }
 
     #[test]
@@ -1487,10 +1890,16 @@ version = "0.59.0"
         let stale_v = check_workflow_permissions(&wf_dir2, &stale_wf, &BTreeSet::new());
         assert!(stale_v.iter().any(|p| p.contains("已过期")), "{stale_v:?}");
 
-        // Missing CORDIS_TEST_BLOCK_EXTERNAL_EGRESS in ci.yml must fail.
+        // Missing CORDIS_TEST_BLOCK_EXTERNAL_EGRESS, top-level RUSTUP_TOOLCHAIN override,
+        // and missing rustc --version check in ci.yml must all fail.
         std::fs::write(
             tmp2.path.join("rust-toolchain.toml"),
             "[toolchain]\nchannel = \"1.98.1\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            wf_dir2.join("ci.yml"),
+            "permissions:\n  contents: read\nenv:\n  RUSTUP_TOOLCHAIN: stable\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1\n",
         )
         .unwrap();
         let egress_v = check_toolchain_and_ci_egress(&tmp2.path, &wf_dir2);
@@ -1498,6 +1907,16 @@ version = "0.59.0"
             egress_v
                 .iter()
                 .any(|p| p.contains("CORDIS_TEST_BLOCK_EXTERNAL_EGRESS")),
+            "{egress_v:?}"
+        );
+        assert!(
+            egress_v
+                .iter()
+                .any(|p| p.contains("顶层 `env.RUSTUP_TOOLCHAIN`")),
+            "{egress_v:?}"
+        );
+        assert!(
+            egress_v.iter().any(|p| p.contains("rustc --version")),
             "{egress_v:?}"
         );
     }

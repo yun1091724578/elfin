@@ -438,20 +438,10 @@ impl SseDecoder for OpenAiCompletionsDecoder {
 
         // Handle in-band error object returned inside HTTP 200 SSE stream.
         if let Some(err_obj) = chunk.get("error").filter(|v| !v.is_null()) {
-            let msg = err_obj
-                .get("message")
-                .and_then(|m| m.as_str())
-                .unwrap_or("upstream error in SSE stream");
-            let code = err_obj
-                .get("code")
-                .or_else(|| err_obj.get("type"))
-                .and_then(|c| c.as_str())
-                .map(str::to_string);
-            return Err(ProviderError::new(
-                ProviderErrorKind::Upstream { status: None },
-                msg.to_string(),
-            )
-            .with_provider_code(code));
+            return Err(ProviderError::from_sse_error_object(
+                err_obj,
+                "upstream error in SSE stream",
+            ));
         }
 
         if let Some(id) = chunk.get("id").and_then(|v| v.as_str()) {
@@ -461,6 +451,7 @@ impl SseDecoder for OpenAiCompletionsDecoder {
         }
 
         // Usage chunk (often arrives on the final chunk with empty `choices`).
+        // Saturating arithmetic prevents overflow panics on malformed/adversarial upstream counts.
         if let Some(usage) = chunk.get("usage").filter(|u| u.is_object()) {
             let prompt_tokens = usage
                 .get("prompt_tokens")
@@ -480,7 +471,7 @@ impl SseDecoder for OpenAiCompletionsDecoder {
             self.message.usage.total_tokens = usage
                 .get("total_tokens")
                 .and_then(|v| v.as_u64())
-                .unwrap_or(prompt_tokens + completion_tokens);
+                .unwrap_or_else(|| prompt_tokens.saturating_add(completion_tokens));
             self.message.usage.compute_cost(&self.model.cost);
         }
 

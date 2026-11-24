@@ -3,12 +3,12 @@ use bytes::Bytes;
 use cordis::core::{App, CancelToken};
 use cordis_agent_provider::{
     parse_retry_after, transform_messages, AnthropicAdapter, Api, ApiAdapter, AssistantMessage,
-    AssistantMessageEvent, CacheRetention, ContentBlock, Context, HttpRequest, HttpResponse,
-    HttpTransport, ImageContent, Message, Model, OpenAiCompletionsAdapter, OpenAiResponsesAdapter,
-    ProviderError, ProviderErrorKind, ProviderPlugin, ProviderPluginConfig, ProviderService,
-    ReasoningEffort, ReqwestTransport, RetryConfig, SecretString, StopReason, StreamOptions,
-    TapeEntry, TapeRecorder, TapeReplayTransport, TimeoutConfig, ToolResultMessage, Usage,
-    UserContent, PROVIDER_SERVICE_KEY,
+    AssistantMessageEvent, CacheRetention, ContentBlock, Context, DecoderSink, HttpRequest,
+    HttpResponse, HttpTransport, ImageContent, Message, Model, OpenAiCompletionsAdapter,
+    OpenAiResponsesAdapter, ProviderError, ProviderErrorExt, ProviderErrorKind, ProviderPlugin,
+    ProviderPluginConfig, ProviderService, ReasoningEffort, ReqwestTransport, RetryConfig,
+    SecretString, StopReason, StreamOptions, TapeEntry, TapeRecorder, TapeReplayTransport,
+    TimeoutConfig, ToolResultMessage, Usage, UserContent, PROVIDER_SERVICE_KEY,
 };
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -1811,4 +1811,304 @@ async fn eof_valid_events_empty_assistant_batch_responses_incomplete_and_tape_na
     .expect("legacy RecordedError deserializes");
     let legacy_err = ProviderError::from(legacy_rec);
     assert_eq!(legacy_err.retry_after, Some(Duration::from_millis(42)));
+}
+
+/// P2: OpenAI Responses preserves distinct `content_index` parts (`output_text` + `refusal`) inside
+/// a single output item and reassembles them into one `message` item on next-turn replay.
+#[test]
+fn responses_preserves_mixed_content_parts_and_reassembles_single_message_on_replay() {
+    use cordis_agent_provider::sse::SseEvent;
+
+    let adapter = OpenAiResponsesAdapter;
+    let model = Model::openai_responses("gpt-5.4", "https://api.openai.com/v1");
+    let mut dec = adapter.new_decoder(&model);
+    let mut sink = DecoderSink::default();
+
+    let events = [
+        json!({ "type": "response.created", "response": { "id": "resp_mixed" } }),
+        json!({
+            "type": "response.output_item.added",
+            "output_index": 0,
+            "item": { "type": "message", "id": "msg_mixed", "role": "assistant", "phase": "final_answer" }
+        }),
+        json!({
+            "type": "response.content_part.added",
+            "output_index": 0,
+            "content_index": 0,
+            "part": { "type": "output_text", "text": "" }
+        }),
+        json!({
+            "type": "response.output_text.delta",
+            "output_index": 0,
+            "content_index": 0,
+            "delta": "Safe prefix. "
+        }),
+        json!({
+            "type": "response.content_part.done",
+            "output_index": 0,
+            "content_index": 0
+        }),
+        json!({
+            "type": "response.content_part.added",
+            "output_index": 0,
+            "content_index": 1,
+            "part": { "type": "refusal", "refusal": "" }
+        }),
+        json!({
+            "type": "response.refusal.delta",
+            "output_index": 0,
+            "content_index": 1,
+            "delta": "Cannot assist further."
+        }),
+        json!({
+            "type": "response.content_part.done",
+            "output_index": 0,
+            "content_index": 1
+        }),
+        json!({
+            "type": "response.output_item.done",
+            "output_index": 0,
+            "item": { "type": "message", "id": "msg_mixed", "phase": "final_answer" }
+        }),
+        json!({
+            "type": "response.completed",
+            "response": { "status": "completed" }
+        }),
+    ];
+    for ev in events {
+        dec.on_event(
+            &SseEvent {
+                event: None,
+                data: ev.to_string(),
+                id: None,
+            },
+            &mut sink,
+        )
+        .unwrap();
+    }
+    let (msg, done) = dec.finish();
+    assert!(done);
+    assert_eq!(msg.stop_reason, StopReason::Refusal);
+    assert_eq!(msg.content.len(), 2, "must keep text and refusal separate");
+    assert!(matches!(
+        &msg.content[0],
+        ContentBlock::Text { text, is_refusal: false, item_id, phase }
+            if text == "Safe prefix. "
+                && item_id.as_deref() == Some("msg_mixed")
+                && phase.as_deref() == Some("final_answer")
+    ));
+    assert!(matches!(
+        &msg.content[1],
+        ContentBlock::Text { text, is_refusal: true, item_id, phase }
+            if text == "Cannot assist further."
+                && item_id.as_deref() == Some("msg_mixed")
+                && phase.as_deref() == Some("final_answer")
+    ));
+
+    // Next-turn replay must reassemble both parts into ONE `message` item with original `id`.
+    let next_ctx = Context {
+        messages: vec![
+            Message::user_text("ask"),
+            Message::Assistant(msg),
+            Message::user_text("follow up"),
+        ],
+        ..Default::default()
+    };
+    let req = adapter
+        .build_request(&model, &next_ctx, &StreamOptions::default(), None)
+        .unwrap();
+    let body = &req.payload;
+    let assistant_items: Vec<&serde_json::Value> = body["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|it| it.get("role").and_then(|r| r.as_str()) == Some("assistant"))
+        .collect();
+    assert_eq!(
+        assistant_items.len(),
+        1,
+        "parts from the same output item must reassemble into one message item: {assistant_items:?}"
+    );
+    assert_eq!(assistant_items[0]["id"], "msg_mixed");
+    let content_parts = assistant_items[0]["content"].as_array().unwrap();
+    assert_eq!(content_parts.len(), 2);
+    assert_eq!(content_parts[0]["type"], "output_text");
+    assert_eq!(content_parts[0]["text"], "Safe prefix. ");
+    assert_eq!(content_parts[1]["type"], "refusal");
+    assert_eq!(content_parts[1]["refusal"], "Cannot assist further.");
+}
+
+/// P2: Chat Completions classifies in-band SSE error objects (`invalid_api_key` -> `Auth`)
+/// without retrying and preserves `provider.auth` on `ErrorPayload`.
+#[tokio::test]
+async fn chat_completions_sse_inband_auth_error_is_classified_and_not_retried() {
+    struct CountingAuthErrTransport(Arc<AtomicUsize>);
+    #[async_trait]
+    impl HttpTransport for CountingAuthErrTransport {
+        async fn send(&self, _req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            let mut h = BTreeMap::new();
+            h.insert("content-type".to_string(), "text/event-stream".to_string());
+            let sse = "data: {\"error\":{\"code\":\"invalid_api_key\",\"message\":\"Incorrect API key\"}}\n\n";
+            Ok(HttpResponse {
+                status: 200,
+                headers: h,
+                body: Box::pin(futures_util::stream::iter(vec![Ok(Bytes::from(sse))])),
+            })
+        }
+    }
+
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let svc =
+        ProviderService::with_transport(Arc::new(CountingAuthErrTransport(Arc::clone(&attempts))));
+    let model = Model::openai_completions("gpt-4o", "http://mock.local/v1");
+    let err = svc
+        .complete(
+            model,
+            Context {
+                messages: vec![Message::user_text("hi")],
+                ..Default::default()
+            },
+            StreamOptions {
+                retry: Some(RetryConfig {
+                    max_retries: 2,
+                    initial_backoff: Duration::from_millis(1),
+                    max_backoff: Duration::from_millis(5),
+                    retry_on_empty_response: true,
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("in-band invalid_api_key must fail");
+
+    assert_eq!(
+        attempts.load(Ordering::SeqCst),
+        1,
+        "in-band auth error must NEVER be retried"
+    );
+    assert_eq!(err.kind, ProviderErrorKind::Auth);
+    assert_eq!(err.to_abi_error_payload().code, "provider.auth");
+}
+
+/// P2: All three protocol decoders saturate overflowing `u64` token counters without panicking,
+/// and OpenAI decoders evaluate fallback sums lazily when `total_tokens` is explicitly supplied.
+#[test]
+fn all_three_decoders_handle_overflowing_token_usage_without_panic() {
+    use cordis_agent_provider::sse::SseEvent;
+
+    // 1. OpenAI Completions: explicit total_tokens (lazy fallback) + missing total_tokens (saturate)
+    let cc_model = Model::openai_completions("gpt-4o", "http://mock.local/v1");
+    let mut cc_dec = OpenAiCompletionsAdapter.new_decoder(&cc_model);
+    let mut sink = DecoderSink::default();
+    cc_dec
+        .on_event(
+            &SseEvent {
+                event: None,
+                data: json!({
+                    "choices": [],
+                    "usage": {
+                        "prompt_tokens": u64::MAX,
+                        "completion_tokens": 100u64,
+                        "total_tokens": 42u64
+                    }
+                })
+                .to_string(),
+                id: None,
+            },
+            &mut sink,
+        )
+        .unwrap();
+    assert_eq!(cc_dec.partial_message().usage.total_tokens, 42);
+    cc_dec
+        .on_event(
+            &SseEvent {
+                event: None,
+                data: json!({
+                    "choices": [],
+                    "usage": {
+                        "prompt_tokens": u64::MAX,
+                        "completion_tokens": 100u64
+                    }
+                })
+                .to_string(),
+                id: None,
+            },
+            &mut sink,
+        )
+        .unwrap();
+    assert_eq!(cc_dec.partial_message().usage.total_tokens, u64::MAX);
+
+    // 2. OpenAI Responses: explicit total_tokens + missing total_tokens
+    let resp_model = Model::openai_responses("gpt-5.4", "http://mock.local/v1");
+    let mut resp_dec = OpenAiResponsesAdapter.new_decoder(&resp_model);
+    resp_dec
+        .on_event(
+            &SseEvent {
+                event: None,
+                data: json!({
+                    "type": "response.completed",
+                    "response": {
+                        "status": "completed",
+                        "usage": {
+                            "input_tokens": u64::MAX,
+                            "output_tokens": 100u64,
+                            "total_tokens": 77u64
+                        }
+                    }
+                })
+                .to_string(),
+                id: None,
+            },
+            &mut sink,
+        )
+        .unwrap();
+    assert_eq!(resp_dec.partial_message().usage.total_tokens, 77);
+    let mut resp_dec2 = OpenAiResponsesAdapter.new_decoder(&resp_model);
+    resp_dec2
+        .on_event(
+            &SseEvent {
+                event: None,
+                data: json!({
+                    "type": "response.completed",
+                    "response": {
+                        "status": "completed",
+                        "usage": {
+                            "input_tokens": u64::MAX,
+                            "output_tokens": 100u64
+                        }
+                    }
+                })
+                .to_string(),
+                id: None,
+            },
+            &mut sink,
+        )
+        .unwrap();
+    assert_eq!(resp_dec2.partial_message().usage.total_tokens, u64::MAX);
+
+    // 3. Anthropic Messages: saturating sum on message_delta
+    let anth_model = Model::anthropic_messages("claude-sonnet-4-6", "http://mock.local");
+    let mut anth_dec = AnthropicAdapter.new_decoder(&anth_model);
+    anth_dec
+        .on_event(
+            &SseEvent {
+                event: Some("message_delta".into()),
+                data: json!({
+                    "type": "message_delta",
+                    "delta": { "stop_reason": "end_turn" },
+                    "usage": {
+                        "input_tokens": u64::MAX,
+                        "output_tokens": 50u64,
+                        "cache_read_input_tokens": 10u64,
+                        "cache_creation_input_tokens": 10u64
+                    }
+                })
+                .to_string(),
+                id: None,
+            },
+            &mut sink,
+        )
+        .unwrap();
+    assert_eq!(anth_dec.partial_message().usage.total_tokens, u64::MAX);
 }

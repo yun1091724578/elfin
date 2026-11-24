@@ -22,11 +22,19 @@ use std::sync::{Arc, RwLock};
 
 pub const PROVIDER_SERVICE_KEY: &str = "provider@1";
 
+#[derive(Clone)]
+struct ProviderKeyEntry {
+    secret: SecretString,
+    /// Canonical endpoint (`scheme://host:port/path`) bound when configured via `apply_config`.
+    /// `None` only for explicit programmatic `register_api_key`.
+    bound_endpoint: Option<String>,
+}
+
 #[derive(Default)]
 struct RegistryState {
     adapters: BTreeMap<String, Arc<dyn ApiAdapter>>,
     models: BTreeMap<String, Model>,
-    provider_keys: BTreeMap<String, SecretString>,
+    provider_keys: BTreeMap<String, ProviderKeyEntry>,
     default_model: Option<String>,
     default_timeouts: TimeoutConfig,
     default_retry: RetryConfig,
@@ -142,10 +150,24 @@ impl ProviderService {
             ));
         }
         let mut staged_keys = BTreeMap::new();
+        let mut staged_provider_endpoints = BTreeMap::new();
         for (prov_name, prov) in &cfg.providers {
+            let endpoint = crate::config::canonical_endpoint(&prov.base_url).ok_or_else(|| {
+                ProviderError::new(
+                    ProviderErrorKind::Config,
+                    format!("provider `{prov_name}` has invalid base_url"),
+                )
+            })?;
+            staged_provider_endpoints.insert(prov_name.clone(), endpoint.clone());
             if let Some(raw_key) = &prov.api_key {
                 let expanded = expand_env_vars(raw_key)?;
-                staged_keys.insert(prov_name.clone(), SecretString::new(expanded));
+                staged_keys.insert(
+                    prov_name.clone(),
+                    ProviderKeyEntry {
+                        secret: SecretString::new(expanded),
+                        bound_endpoint: Some(endpoint),
+                    },
+                );
             }
         }
 
@@ -218,8 +240,56 @@ impl ProviderService {
             staged_models.insert(alias.clone(), model);
         }
 
-        // Validate default_model against existing + staged models before committing.
+        // Validate default_model and credential-to-endpoint binding before committing.
         let mut guard = self.state.write().unwrap();
+
+        // 1. Existing model aliases that survive this `apply_config` must not point to a different
+        //    endpoint than an updated provider entry of the same name (otherwise a rotated provider
+        //    credential would be sent to the stale endpoint).
+        for (alias, existing) in &guard.models {
+            if staged_models.contains_key(alias) {
+                continue;
+            }
+            if let Some(new_endpoint) = staged_provider_endpoints.get(&existing.provider) {
+                let existing_ep = crate::config::canonical_endpoint(&existing.base_url);
+                if existing_ep.as_deref() != Some(new_endpoint.as_str()) {
+                    return Err(ProviderError::new(
+                        ProviderErrorKind::Config,
+                        format!(
+                            "provider `{}` endpoint changed while existing model alias `{alias}` still points to a different endpoint; update `{alias}` in the same config",
+                            existing.provider
+                        ),
+                    ));
+                }
+            }
+        }
+
+        // 2. Staged models that override `base_url` to a different endpoint than their provider's
+        //    configured credential cannot silently inherit that credential.
+        for (alias, staged) in &staged_models {
+            let staged_ep = crate::config::canonical_endpoint(&staged.base_url);
+            let effective_key_ep = staged_keys
+                .get(&staged.provider)
+                .and_then(|k| k.bound_endpoint.as_deref())
+                .or_else(|| {
+                    guard
+                        .provider_keys
+                        .get(&staged.provider)
+                        .and_then(|k| k.bound_endpoint.as_deref())
+                });
+            if let Some(key_ep) = effective_key_ep {
+                if staged_ep.as_deref() != Some(key_ep) {
+                    return Err(ProviderError::new(
+                        ProviderErrorKind::Config,
+                        format!(
+                            "model alias `{alias}` endpoint differs from provider `{}` credential endpoint",
+                            staged.provider
+                        ),
+                    ));
+                }
+            }
+        }
+
         if let Some(dm) = &cfg.default_model {
             if !staged_models.contains_key(dm) && !guard.models.contains_key(dm) {
                 return Err(ProviderError::new(
@@ -256,11 +326,13 @@ impl ProviderService {
 
     /// Dynamically register a provider-level API key.
     pub fn register_api_key(&self, provider: impl Into<String>, key: SecretString) {
-        self.state
-            .write()
-            .unwrap()
-            .provider_keys
-            .insert(provider.into(), key);
+        self.state.write().unwrap().provider_keys.insert(
+            provider.into(),
+            ProviderKeyEntry {
+                secret: key,
+                bound_endpoint: None,
+            },
+        );
     }
 
     /// Dynamically register a custom wire protocol adapter.
@@ -342,7 +414,13 @@ impl ProviderService {
                     )
                 })?;
             let api_key = if is_registered {
-                let configured_key = guard.provider_keys.get(&model.provider);
+                let model_ep = crate::config::canonical_endpoint(&model.base_url);
+                let configured_key = guard.provider_keys.get(&model.provider).and_then(|entry| {
+                    match entry.bound_endpoint.as_deref() {
+                        Some(bound) if model_ep.as_deref() != Some(bound) => None,
+                        _ => Some(&entry.secret),
+                    }
+                });
                 resolve_api_key(options.api_key.as_ref(), configured_key, &model)
             } else {
                 // Inline models only receive explicitly provided credentials; never leak host keys.

@@ -119,24 +119,64 @@ impl ApiAdapter for OpenAiResponsesAdapter {
                                 is_refusal,
                             } => {
                                 if !text.is_empty() {
-                                    // Preserve exact output item boundaries, original `id`, and refusal content type.
+                                    // Preserve exact output item boundaries, original `id`, and per-part
+                                    // `output_text` vs `refusal` content types:
+                                    // - Consecutive Text blocks sharing the same `Some(item_id)` (and
+                                    //   matching `phase`) are reassembled into a single ResponseOutputMessage
+                                    //   item's `content` array in original part order.
                                     // - Refusal blocks always encode `{ "type": "refusal", "refusal": text }`.
-                                    // - With `item_id`: documented ResponseOutputMessage shape (`id` + `status` + content array).
-                                    // - Without `item_id` (plain/cross-provider history): EasyInputMessage shape (`content: text`).
-                                    let mut msg_obj = Map::new();
-                                    msg_obj.insert(
-                                        "type".to_string(),
-                                        Value::String("message".to_string()),
-                                    );
-                                    msg_obj.insert(
-                                        "role".to_string(),
-                                        Value::String("assistant".to_string()),
-                                    );
-                                    if let Some(p) = phase {
-                                        msg_obj
-                                            .insert("phase".to_string(), Value::String(p.clone()));
+                                    // - Without `item_id` (plain/cross-provider history): EasyInputMessage shape.
+                                    let part_json = if *is_refusal {
+                                        json!({
+                                            "type": "refusal",
+                                            "refusal": text
+                                        })
+                                    } else {
+                                        json!({
+                                            "type": "output_text",
+                                            "text": text,
+                                            "annotations": []
+                                        })
+                                    };
+
+                                    let mut merged_into_prev = false;
+                                    if let Some(id) = item_id {
+                                        if let Some(Value::Object(prev)) = input_items.last_mut() {
+                                            let same_msg = prev.get("type").and_then(Value::as_str)
+                                                == Some("message")
+                                                && prev.get("role").and_then(Value::as_str)
+                                                    == Some("assistant")
+                                                && prev.get("id").and_then(Value::as_str)
+                                                    == Some(id.as_str())
+                                                && prev.get("phase").and_then(Value::as_str)
+                                                    == phase.as_deref();
+                                            if same_msg {
+                                                if let Some(Value::Array(arr)) =
+                                                    prev.get_mut("content")
+                                                {
+                                                    arr.push(part_json.clone());
+                                                    merged_into_prev = true;
+                                                }
+                                            }
+                                        }
                                     }
-                                    if *is_refusal {
+
+                                    if !merged_into_prev {
+                                        let mut msg_obj = Map::new();
+                                        msg_obj.insert(
+                                            "type".to_string(),
+                                            Value::String("message".to_string()),
+                                        );
+                                        msg_obj.insert(
+                                            "role".to_string(),
+                                            Value::String("assistant".to_string()),
+                                        );
+                                        if let Some(p) = phase {
+                                            msg_obj.insert(
+                                                "phase".to_string(),
+                                                Value::String(p.clone()),
+                                            );
+                                        }
                                         if let Some(id) = item_id {
                                             msg_obj.insert(
                                                 "id".to_string(),
@@ -146,35 +186,23 @@ impl ApiAdapter for OpenAiResponsesAdapter {
                                                 "status".to_string(),
                                                 Value::String("completed".to_string()),
                                             );
+                                            msg_obj.insert(
+                                                "content".to_string(),
+                                                Value::Array(vec![part_json]),
+                                            );
+                                        } else if *is_refusal {
+                                            msg_obj.insert(
+                                                "content".to_string(),
+                                                Value::Array(vec![part_json]),
+                                            );
+                                        } else {
+                                            msg_obj.insert(
+                                                "content".to_string(),
+                                                Value::String(text.clone()),
+                                            );
                                         }
-                                        msg_obj.insert(
-                                            "content".to_string(),
-                                            json!([{
-                                                "type": "refusal",
-                                                "refusal": text
-                                            }]),
-                                        );
-                                    } else if let Some(id) = item_id {
-                                        msg_obj.insert("id".to_string(), Value::String(id.clone()));
-                                        msg_obj.insert(
-                                            "status".to_string(),
-                                            Value::String("completed".to_string()),
-                                        );
-                                        msg_obj.insert(
-                                            "content".to_string(),
-                                            json!([{
-                                                "type": "output_text",
-                                                "text": text,
-                                                "annotations": []
-                                            }]),
-                                        );
-                                    } else {
-                                        msg_obj.insert(
-                                            "content".to_string(),
-                                            Value::String(text.clone()),
-                                        );
+                                        input_items.push(Value::Object(msg_obj));
                                     }
-                                    input_items.push(Value::Object(msg_obj));
                                 }
                             }
                             ContentBlock::ToolCall {
@@ -333,8 +361,13 @@ impl ApiAdapter for OpenAiResponsesAdapter {
 struct OpenAiResponsesDecoder {
     model: Model,
     message: AssistantMessage,
-    /// Maps Responses `output_index` -> `message.content` index.
+    /// Maps non-message Responses `output_index` (`reasoning`, `function_call`) -> `message.content` index.
     output_slots: BTreeMap<usize, usize>,
+    /// Per-message output item metadata (`output_index` -> `(phase, item_id)`).
+    message_meta: BTreeMap<usize, (Option<String>, Option<String>)>,
+    /// Maps message `(output_index, content_index)` -> `message.content` index so multiple
+    /// parts (`output_text`, `refusal`) inside one output item never overwrite each other.
+    message_content_slots: BTreeMap<(usize, usize), usize>,
     /// Track which content indices have emitted their `*Start` event.
     started_slots: BTreeMap<usize, bool>,
     /// Track which content indices have emitted their `*End` event.
@@ -349,6 +382,8 @@ impl OpenAiResponsesDecoder {
             message: AssistantMessage::empty_for(model),
             model: model.clone(),
             output_slots: BTreeMap::new(),
+            message_meta: BTreeMap::new(),
+            message_content_slots: BTreeMap::new(),
             started_slots: BTreeMap::new(),
             closed_slots: BTreeMap::new(),
             saw_terminal: false,
@@ -356,40 +391,80 @@ impl OpenAiResponsesDecoder {
         }
     }
 
-    fn ensure_text_slot(
+    fn ensure_message_part_slot(
         &mut self,
         output_index: usize,
-        phase: Option<String>,
-        item_id: Option<String>,
+        content_index: usize,
+        want_refusal: bool,
         emit_start: bool,
         sink: &mut DecoderSink,
     ) -> usize {
-        let idx = if let Some(&idx) = self.output_slots.get(&output_index) {
-            if let Some(ContentBlock::Text {
-                phase: slot_p,
-                item_id: slot_id,
-                ..
-            }) = self.message.content.get_mut(idx)
-            {
-                if let Some(p) = phase {
-                    *slot_p = Some(p);
+        let (meta_phase, meta_id) = self
+            .message_meta
+            .get(&output_index)
+            .cloned()
+            .unwrap_or((None, None));
+        let key = (output_index, content_index);
+
+        let idx = if let Some(&existing_idx) = self.message_content_slots.get(&key) {
+            let needs_split = matches!(
+                self.message.content.get(existing_idx),
+                Some(ContentBlock::Text {
+                    text,
+                    is_refusal,
+                    ..
+                }) if *is_refusal != want_refusal && !text.is_empty()
+            );
+            if needs_split {
+                let next_part_idx = self
+                    .message_content_slots
+                    .range((output_index, 0)..=(output_index, usize::MAX))
+                    .map(|((_, ci), _)| *ci)
+                    .max()
+                    .map(|m| m.saturating_add(1))
+                    .unwrap_or(content_index.saturating_add(1));
+                let idx = self.message.content.len();
+                self.message.content.push(ContentBlock::Text {
+                    text: String::new(),
+                    phase: meta_phase,
+                    item_id: meta_id,
+                    is_refusal: want_refusal,
+                });
+                self.message_content_slots
+                    .insert((output_index, next_part_idx), idx);
+                idx
+            } else {
+                if let Some(ContentBlock::Text {
+                    phase,
+                    item_id,
+                    is_refusal,
+                    ..
+                }) = self.message.content.get_mut(existing_idx)
+                {
+                    if phase.is_none() {
+                        *phase = meta_phase;
+                    }
+                    if item_id.is_none() {
+                        *item_id = meta_id;
+                    }
+                    if want_refusal {
+                        *is_refusal = true;
+                    }
                 }
-                if let Some(id) = item_id {
-                    *slot_id = Some(id);
-                }
+                existing_idx
             }
-            idx
         } else {
             let idx = self.message.content.len();
             self.message.content.push(ContentBlock::Text {
                 text: String::new(),
-                phase,
-                item_id,
-                is_refusal: false,
+                phase: meta_phase,
+                item_id: meta_id,
+                is_refusal: want_refusal,
             });
-            self.output_slots.insert(output_index, idx);
+            self.message_content_slots.insert(key, idx);
             idx
         };
+
         if emit_start && !self.started_slots.get(&idx).copied().unwrap_or(false) {
             self.started_slots.insert(idx, true);
             sink.push(AssistantMessageEvent::TextStart { content_index: idx });
@@ -519,7 +594,7 @@ impl OpenAiResponsesDecoder {
         self.message.usage.total_tokens = usage
             .get("total_tokens")
             .and_then(|v| v.as_u64())
-            .unwrap_or(input_tokens + output_tokens);
+            .unwrap_or_else(|| input_tokens.saturating_add(output_tokens));
         self.message.usage.compute_cost(&self.model.cost);
     }
 }
@@ -565,9 +640,11 @@ impl SseDecoder for OpenAiResponsesDecoder {
                             .and_then(|v| v.as_str())
                             .map(str::to_string);
                         let item_id = item.get("id").and_then(|v| v.as_str()).map(str::to_string);
-                        // Defer TextStart until actual text/refusal delta arrives so zero-content
-                        // responses remain eligible for retry_on_empty_response.
-                        self.ensure_text_slot(output_index, phase, item_id, false, sink);
+                        // Record item metadata; individual content part slots are created per
+                        // `(output_index, content_index)` on `content_part.added` or deltas so
+                        // mixed `output_text` + `refusal` parts never collide and zero-content
+                        // responses stay eligible for `retry_on_empty_response`.
+                        self.message_meta.insert(output_index, (phase, item_id));
                     }
                     Some("reasoning") => {
                         let item_id = item.get("id").and_then(|v| v.as_str()).map(str::to_string);
@@ -605,14 +682,76 @@ impl SseDecoder for OpenAiResponsesDecoder {
                     _ => {}
                 }
             }
+            "response.content_part.added" => {
+                let output_index = payload
+                    .get("output_index")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0) as usize;
+                let content_index = payload
+                    .get("content_index")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0) as usize;
+                let part_type = payload
+                    .pointer("/part/type")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                match part_type {
+                    "output_text" => {
+                        self.ensure_message_part_slot(
+                            output_index,
+                            content_index,
+                            false,
+                            false,
+                            sink,
+                        );
+                    }
+                    "refusal" => {
+                        self.message.stop_reason = StopReason::Refusal;
+                        self.ensure_message_part_slot(
+                            output_index,
+                            content_index,
+                            true,
+                            false,
+                            sink,
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            "response.content_part.done" => {
+                let output_index = payload
+                    .get("output_index")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0) as usize;
+                let content_index = payload
+                    .get("content_index")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0) as usize;
+                if let Some(&idx) = self
+                    .message_content_slots
+                    .get(&(output_index, content_index))
+                {
+                    self.close_slot(idx, sink);
+                }
+            }
             "response.output_text.delta" => {
                 let output_index = payload
                     .get("output_index")
                     .and_then(|v| v.as_u64())
                     .unwrap_or(0) as usize;
+                let content_index = payload
+                    .get("content_index")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0) as usize;
                 if let Some(delta) = payload.get("delta").and_then(|v| v.as_str()) {
                     if !delta.is_empty() {
-                        let idx = self.ensure_text_slot(output_index, None, None, true, sink);
+                        let idx = self.ensure_message_part_slot(
+                            output_index,
+                            content_index,
+                            false,
+                            true,
+                            sink,
+                        );
                         if let Some(ContentBlock::Text { text, .. }) =
                             self.message.content.get_mut(idx)
                         {
@@ -631,9 +770,19 @@ impl SseDecoder for OpenAiResponsesDecoder {
                     .get("output_index")
                     .and_then(|v| v.as_u64())
                     .unwrap_or(0) as usize;
+                let content_index = payload
+                    .get("content_index")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0) as usize;
                 if let Some(delta) = payload.get("delta").and_then(|v| v.as_str()) {
                     if !delta.is_empty() {
-                        let idx = self.ensure_text_slot(output_index, None, None, true, sink);
+                        let idx = self.ensure_message_part_slot(
+                            output_index,
+                            content_index,
+                            true,
+                            true,
+                            sink,
+                        );
                         if let Some(ContentBlock::Text {
                             text, is_refusal, ..
                         }) = self.message.content.get_mut(idx)
@@ -694,19 +843,52 @@ impl SseDecoder for OpenAiResponsesDecoder {
                     .get("output_index")
                     .and_then(|v| v.as_u64())
                     .unwrap_or(0) as usize;
-                if let Some(&idx) = self.output_slots.get(&output_index) {
-                    // Capture phase / item_id / opaque encrypted_content / final arguments if present on the done item.
-                    if let Some(item) = payload.get("item") {
+                let msg_part_indices: Vec<usize> = self
+                    .message_content_slots
+                    .range((output_index, 0)..=(output_index, usize::MAX))
+                    .map(|(_, &idx)| idx)
+                    .collect();
+                let is_message_item = !msg_part_indices.is_empty()
+                    || self.message_meta.contains_key(&output_index)
+                    || payload.pointer("/item/type").and_then(|v| v.as_str()) == Some("message");
+
+                if is_message_item {
+                    let done_phase = payload
+                        .pointer("/item/phase")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string);
+                    let done_id = payload
+                        .pointer("/item/id")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string);
+                    let entry = self
+                        .message_meta
+                        .entry(output_index)
+                        .or_insert((None, None));
+                    if let Some(p) = done_phase.clone() {
+                        entry.0 = Some(p);
+                    }
+                    if let Some(id) = done_id.clone() {
+                        entry.1 = Some(id);
+                    }
+                    let (final_phase, final_id) = entry.clone();
+                    for idx in msg_part_indices {
                         if let Some(ContentBlock::Text { phase, item_id, .. }) =
                             self.message.content.get_mut(idx)
                         {
-                            if let Some(p) = item.get("phase").and_then(|v| v.as_str()) {
-                                *phase = Some(p.to_string());
+                            if let Some(p) = &final_phase {
+                                *phase = Some(p.clone());
                             }
-                            if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
-                                *item_id = Some(id.to_string());
+                            if let Some(id) = &final_id {
+                                *item_id = Some(id.clone());
                             }
-                        } else if let Some(ContentBlock::Thinking {
+                        }
+                        self.close_slot(idx, sink);
+                    }
+                } else if let Some(&idx) = self.output_slots.get(&output_index) {
+                    // Capture opaque encrypted_content / item_id / final arguments if present on the done item.
+                    if let Some(item) = payload.get("item") {
+                        if let Some(ContentBlock::Thinking {
                             signature, item_id, ..
                         }) = self.message.content.get_mut(idx)
                         {
@@ -817,26 +999,10 @@ impl SseDecoder for OpenAiResponsesDecoder {
                     .pointer("/response/error")
                     .or_else(|| payload.get("error"))
                     .unwrap_or(&payload);
-                let msg = err_obj
-                    .get("message")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("OpenAI Responses stream failed");
-                let code = err_obj
-                    .get("code")
-                    .or_else(|| err_obj.get("type"))
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string);
-                let code_lower = code.as_deref().unwrap_or("").to_ascii_lowercase();
-                let kind = if code_lower.contains("rate_limit") {
-                    ProviderErrorKind::RateLimited
-                } else if code_lower.contains("context_length") {
-                    ProviderErrorKind::ContextLengthExceeded
-                } else if code_lower.contains("auth") || code_lower.contains("invalid_api_key") {
-                    ProviderErrorKind::Auth
-                } else {
-                    ProviderErrorKind::Upstream { status: None }
-                };
-                return Err(ProviderError::new(kind, msg.to_string()).with_provider_code(code));
+                return Err(ProviderError::from_sse_error_object(
+                    err_obj,
+                    "OpenAI Responses stream failed",
+                ));
             }
             _ => {
                 // Tolerate unknown forward-compatible event types.

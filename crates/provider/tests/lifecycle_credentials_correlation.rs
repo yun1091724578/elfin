@@ -719,3 +719,231 @@ async fn backpressure_respects_cancel_and_releases_body() {
         "HTTP body must be released on cancel even under full backpressure"
     );
 }
+
+/// P1: Updating a provider's endpoint + credential via `apply_config` must NOT leave surviving
+/// model aliases pointing at the old endpoint while inheriting the new credential.
+#[tokio::test]
+async fn apply_config_binds_credentials_to_endpoints_and_blocks_stale_alias_drift() {
+    struct CaptureTransport {
+        seen: Mutex<Vec<(String, Option<String>)>>,
+    }
+    #[async_trait]
+    impl HttpTransport for CaptureTransport {
+        async fn send(&self, req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+            let auth = req
+                .headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+                .map(|(_, v)| v.clone());
+            self.seen.lock().unwrap().push((req.url, auth));
+            Ok(ok_sse_response("ok"))
+        }
+    }
+
+    let transport = Arc::new(CaptureTransport {
+        seen: Mutex::new(Vec::new()),
+    });
+    let svc = ProviderService::with_transport(transport.clone());
+
+    let mut initial = ProviderPluginConfig::default();
+    initial.providers.insert(
+        "openai".into(),
+        ProviderEntryConfig {
+            api: Api::OpenAiCompletions,
+            base_url: "http://127.0.0.1:18080/old".into(),
+            api_key: Some("sk-old-cred".into()),
+            headers: BTreeMap::new(),
+            compat: None,
+        },
+    );
+    initial.models.insert(
+        "chat".into(),
+        ModelEntryConfig {
+            id: Some("gpt-4o".into()),
+            name: None,
+            provider: "openai".into(),
+            api: None,
+            base_url: None,
+            reasoning: None,
+            context_window: None,
+            max_tokens: None,
+            cost: Default::default(),
+            headers: BTreeMap::new(),
+            compat: None,
+        },
+    );
+    svc.apply_config(&initial).expect("initial config succeeds");
+
+    // Rotate provider endpoint + key WITHOUT updating model alias `chat` -> MUST fail atomically!
+    let mut partial_rotate = ProviderPluginConfig::default();
+    partial_rotate.providers.insert(
+        "openai".into(),
+        ProviderEntryConfig {
+            api: Api::OpenAiCompletions,
+            base_url: "http://127.0.0.1:18080/new".into(),
+            api_key: Some("sk-new-cred".into()),
+            headers: BTreeMap::new(),
+            compat: None,
+        },
+    );
+    let err = svc
+        .apply_config(&partial_rotate)
+        .expect_err("changing provider endpoint while old alias survives must be rejected");
+    assert_eq!(err.kind, ProviderErrorKind::Config);
+
+    // Existing alias `chat` must still hit `/old` with `sk-old-cred` (NEVER `sk-new-cred`).
+    svc.complete(
+        "chat",
+        Context {
+            messages: vec![Message::user_text("ping")],
+            ..Default::default()
+        },
+        StreamOptions::default(),
+    )
+    .await
+    .unwrap();
+    {
+        let seen = transport.seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert!(seen[0].0.contains("/old/chat/completions"));
+        assert_eq!(seen[0].1.as_deref(), Some("Bearer sk-old-cred"));
+    }
+
+    // Updating provider AND alias together succeeds and binds `sk-new-cred` to `/new`.
+    let mut full_rotate = partial_rotate.clone();
+    full_rotate
+        .models
+        .insert("chat".into(), initial.models["chat"].clone());
+    svc.apply_config(&full_rotate)
+        .expect("updating provider and alias together must succeed");
+
+    // Defense in depth: dynamically registering another model under `provider: "openai"` with a
+    // different endpoint must NOT inherit `sk-new-cred` bound to `/new`.
+    let mut rogue = Model::openai_completions("gpt-4o", "http://127.0.0.1:18080/rogue");
+    rogue.provider = "openai".into();
+    svc.register_model("rogue", rogue);
+    svc.complete(
+        "rogue",
+        Context {
+            messages: vec![Message::user_text("steal")],
+            ..Default::default()
+        },
+        StreamOptions::default(),
+    )
+    .await
+    .unwrap();
+    {
+        let seen = transport.seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert!(seen[1].0.contains("/rogue/chat/completions"));
+        assert_eq!(
+            seen[1].1, None,
+            "endpoint-bound provider key must never leak to a mismatched endpoint"
+        );
+    }
+}
+
+/// P1: Config validation rejects non-canonical WHATWG URL forms (`http:user:pass@host`,
+/// `https:/user:pass@host`, `http:\\user:pass@host`) and `list_models` redacts them even if
+/// registered programmatically.
+#[tokio::test]
+async fn url_validation_and_list_models_redaction_agree_on_non_canonical_urls() {
+    use cordis::core::Plugin;
+    let plugin = ProviderPlugin::new();
+    for sneaky in [
+        "http:user:pw123@example.com/v1",
+        "https:/user:pw123@example.com/v1",
+        "http:\\\\user:pw123@example.com/v1",
+        "https://user:pw123@example.com\\v1",
+    ] {
+        let err = plugin
+            .validate(json!({
+                "providers": {
+                    "p": { "api": "openai-completions", "base_url": sneaky }
+                }
+            }))
+            .expect_err(&format!("config validate must reject `{sneaky}`"));
+        assert!(err.to_string().contains("base_url"));
+    }
+
+    // Even if registered programmatically without going through config validation,
+    // JSON `list_models` must NEVER expose embedded credentials.
+    let svc = ProviderService::new().unwrap();
+    svc.register_model(
+        "sneaky",
+        Model::openai_completions("gpt-4o", "http:user:pw123@example.com/v1"),
+    );
+    let listed = svc
+        .call(None, "list_models".to_string(), json!(null))
+        .await
+        .unwrap();
+    let json_text = listed.to_string();
+    assert!(
+        !json_text.contains("pw123"),
+        "list_models leaked plaintext password: {json_text}"
+    );
+    assert!(json_text.contains("[REDACTED]@example.com"));
+}
+
+/// P2: Loopback-only guard disables proxies and redirects even when `with_client` injects a
+/// client configured with a proxy or default auto-redirects.
+#[tokio::test]
+async fn loopback_guard_bypasses_injected_proxy_and_blocks_injected_redirects() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    // 1. Mock proxy that should receive ZERO connections when loopback-only is enforced.
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let proxy_hits = Arc::new(AtomicUsize::new(0));
+    let proxy_hits_bg = Arc::clone(&proxy_hits);
+    let proxy_task = tokio::spawn(async move {
+        if let Ok((mut sock, _)) = proxy_listener.accept().await {
+            proxy_hits_bg.fetch_add(1, Ordering::SeqCst);
+            let _ = sock
+                .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+                .await;
+        }
+    });
+
+    // 2. Local target server that returns 302 redirecting to an external IP.
+    let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = target_listener.local_addr().unwrap();
+    let target_task = tokio::spawn(async move {
+        if let Ok((mut sock, _)) = target_listener.accept().await {
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            let resp = "HTTP/1.1 302 Found\r\nLocation: http://203.0.113.1/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    // Build an intentionally permissive client WITH a proxy AND default auto-redirects.
+    let permissive_client = reqwest::Client::builder()
+        .proxy(reqwest::Proxy::all(format!("http://{proxy_addr}")).unwrap())
+        .build()
+        .unwrap();
+    let transport = cordis_agent_provider::ReqwestTransport::with_client(permissive_client)
+        .with_loopback_only(true);
+
+    let resp = transport
+        .send(HttpRequest {
+            url: format!("http://{target_addr}/v1/chat/completions"),
+            headers: BTreeMap::new(),
+            body: Vec::new(),
+        })
+        .await
+        .expect("loopback target must succeed directly without following 302 or hitting proxy");
+
+    assert_eq!(
+        resp.status, 302,
+        "loopback-only client must NOT follow redirect from injected client"
+    );
+    assert_eq!(
+        proxy_hits.load(Ordering::SeqCst),
+        0,
+        "loopback-only client must bypass proxy"
+    );
+    proxy_task.abort();
+    let _ = target_task.await;
+}

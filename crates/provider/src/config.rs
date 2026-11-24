@@ -164,9 +164,42 @@ pub fn validate_config_static(cfg: &ProviderPluginConfig) -> std::result::Result
 
 fn is_valid_http_base_url(url: &str) -> bool {
     let trimmed = url.trim();
+    // Require explicit canonical `http://` or `https://` prefix (reject WHATWG-canonicalized
+    // quirks like `http:user:pass@host`, `https:/host`, or `http:\\host` so config validation
+    // and URL redaction always agree on authority boundaries).
+    let Some(rest) = trimmed
+        .get(..7)
+        .filter(|p| p.eq_ignore_ascii_case("http://"))
+        .map(|_| &trimmed[7..])
+        .or_else(|| {
+            trimmed
+                .get(..8)
+                .filter(|p| p.eq_ignore_ascii_case("https://"))
+                .map(|_| &trimmed[8..])
+        })
+    else {
+        return false;
+    };
+    let authority_end = rest.find('/').unwrap_or(rest.len());
+    if rest[..authority_end].contains('\\') {
+        return false;
+    }
     reqwest::Url::parse(trimmed)
         .map(|u| matches!(u.scheme(), "http" | "https") && u.has_host())
         .unwrap_or(false)
+}
+
+/// Canonical endpoint key `(scheme, lower-host, effective-port, trimmed-path)` with userinfo,
+/// query, and fragment stripped. Used to bind provider API keys to their configured endpoint.
+pub(crate) fn canonical_endpoint(url: &str) -> Option<String> {
+    let parsed = reqwest::Url::parse(url.trim()).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    let port = parsed.port_or_known_default()?;
+    let path = parsed.path().trim_end_matches('/');
+    Some(format!("{}://{}:{}{}", parsed.scheme(), host, port, path))
 }
 
 /// Expand `${VAR}` references using `std::env::var`.
