@@ -120,16 +120,38 @@ impl ProviderService {
         state
             .adapters
             .insert(anthropic.api().as_str().to_string(), anthropic);
-        let owner_fiber = ctx
-            .fiber_opt()
-            .map(|fiber| Arc::downgrade(&fiber))
-            .unwrap_or_default();
+        let lifecycle_cancel = CancelToken::new();
+        let owner_fiber = match ctx.fiber_opt() {
+            Some(fiber) => {
+                // Bind `lifecycle_cancel` directly to the current mount generation of `fiber`
+                // via `try_effect`: on fiber unload, `fiber.restart()`, or `App::close()`, the
+                // disposer permanently cancels this service handle so stale handles can never
+                // launch requests against a restarted fiber generation. If the fiber is already
+                // inactive/disposed, fail closed immediately.
+                let token = lifecycle_cancel.clone();
+                if fiber
+                    .try_effect(move |_| {
+                        cordis::core::Disposable::sync(move || {
+                            token.cancel();
+                        })
+                    })
+                    .is_err()
+                {
+                    lifecycle_cancel.cancel();
+                }
+                Arc::downgrade(&fiber)
+            }
+            None => {
+                lifecycle_cancel.cancel();
+                Weak::new()
+            }
+        };
         Self {
             transport,
             state: Arc::new(RwLock::new(state)),
             owner_fiber,
             _owned_app: None,
-            lifecycle_cancel: CancelToken::new(),
+            lifecycle_cancel,
             inflight_batch_cancel: Arc::new(std::sync::Mutex::new(CancelToken::new())),
         }
     }

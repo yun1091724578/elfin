@@ -368,6 +368,10 @@ struct OpenAiResponsesDecoder {
     /// Maps message `(output_index, content_index)` -> `message.content` index so multiple
     /// parts (`output_text`, `refusal`) inside one output item never overwrite each other.
     message_content_slots: BTreeMap<(usize, usize), usize>,
+    /// Tracks split fallback slots when a compatible endpoint omits `content_index` and collides
+    /// on `(output_index, content_index)` with a different part kind (`output_text` vs `refusal`),
+    /// ensuring consecutive deltas of the split kind append into the same slot.
+    split_content_slots: BTreeMap<(usize, usize, bool), usize>,
     /// Track which content indices have emitted their `*Start` event.
     started_slots: BTreeMap<usize, bool>,
     /// Track which content indices have emitted their `*End` event.
@@ -384,6 +388,7 @@ impl OpenAiResponsesDecoder {
             output_slots: BTreeMap::new(),
             message_meta: BTreeMap::new(),
             message_content_slots: BTreeMap::new(),
+            split_content_slots: BTreeMap::new(),
             started_slots: BTreeMap::new(),
             closed_slots: BTreeMap::new(),
             saw_terminal: false,
@@ -416,23 +421,39 @@ impl OpenAiResponsesDecoder {
                 }) if *is_refusal != want_refusal && !text.is_empty()
             );
             if needs_split {
-                let next_part_idx = self
-                    .message_content_slots
-                    .range((output_index, 0)..=(output_index, usize::MAX))
-                    .map(|((_, ci), _)| *ci)
-                    .max()
-                    .map(|m| m.saturating_add(1))
-                    .unwrap_or(content_index.saturating_add(1));
-                let idx = self.message.content.len();
-                self.message.content.push(ContentBlock::Text {
-                    text: String::new(),
-                    phase: meta_phase,
-                    item_id: meta_id,
-                    is_refusal: want_refusal,
-                });
-                self.message_content_slots
-                    .insert((output_index, next_part_idx), idx);
-                idx
+                let split_key = (output_index, content_index, want_refusal);
+                if let Some(&split_idx) = self.split_content_slots.get(&split_key) {
+                    if let Some(ContentBlock::Text { phase, item_id, .. }) =
+                        self.message.content.get_mut(split_idx)
+                    {
+                        if phase.is_none() {
+                            *phase = meta_phase;
+                        }
+                        if item_id.is_none() {
+                            *item_id = meta_id;
+                        }
+                    }
+                    split_idx
+                } else {
+                    let next_part_idx = self
+                        .message_content_slots
+                        .range((output_index, 0)..=(output_index, usize::MAX))
+                        .map(|((_, ci), _)| *ci)
+                        .max()
+                        .map(|m| m.saturating_add(1))
+                        .unwrap_or(content_index.saturating_add(1));
+                    let idx = self.message.content.len();
+                    self.message.content.push(ContentBlock::Text {
+                        text: String::new(),
+                        phase: meta_phase,
+                        item_id: meta_id,
+                        is_refusal: want_refusal,
+                    });
+                    self.message_content_slots
+                        .insert((output_index, next_part_idx), idx);
+                    self.split_content_slots.insert(split_key, idx);
+                    idx
+                }
             } else {
                 if let Some(ContentBlock::Text {
                     phase,
@@ -706,14 +727,43 @@ impl SseDecoder for OpenAiResponsesDecoder {
                         );
                     }
                     "refusal" => {
-                        self.message.stop_reason = StopReason::Refusal;
-                        self.ensure_message_part_slot(
-                            output_index,
-                            content_index,
-                            true,
-                            false,
-                            sink,
-                        );
+                        // Only mark `StopReason::Refusal` once actual non-empty refusal content
+                        // arrives; an empty placeholder part followed by `response.incomplete`
+                        // (`max_output_tokens`) must still surface as empty / truncated rather
+                        // than masquerading as a successful refusal.
+                        let initial = payload
+                            .pointer("/part/refusal")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        if initial.is_empty() {
+                            self.ensure_message_part_slot(
+                                output_index,
+                                content_index,
+                                true,
+                                false,
+                                sink,
+                            );
+                        } else {
+                            let idx = self.ensure_message_part_slot(
+                                output_index,
+                                content_index,
+                                true,
+                                true,
+                                sink,
+                            );
+                            if let Some(ContentBlock::Text {
+                                text, is_refusal, ..
+                            }) = self.message.content.get_mut(idx)
+                            {
+                                text.push_str(initial);
+                                *is_refusal = true;
+                            }
+                            self.message.stop_reason = StopReason::Refusal;
+                            sink.push(AssistantMessageEvent::TextDelta {
+                                content_index: idx,
+                                delta: initial.to_string(),
+                            });
+                        }
                     }
                     _ => {}
                 }
@@ -727,10 +777,57 @@ impl SseDecoder for OpenAiResponsesDecoder {
                     .get("content_index")
                     .and_then(|v| v.as_u64())
                     .unwrap_or(0) as usize;
-                if let Some(&idx) = self
-                    .message_content_slots
-                    .get(&(output_index, content_index))
-                {
+                let part_type = payload.pointer("/part/type").and_then(|v| v.as_str());
+                let want_refusal = match part_type {
+                    Some("refusal") => Some(true),
+                    Some("output_text") => Some(false),
+                    _ => None,
+                };
+                if part_type == Some("refusal") {
+                    if let Some(refusal_text) = payload
+                        .pointer("/part/refusal")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                    {
+                        let idx = self.ensure_message_part_slot(
+                            output_index,
+                            content_index,
+                            true,
+                            true,
+                            sink,
+                        );
+                        let is_empty = matches!(
+                            self.message.content.get(idx),
+                            Some(ContentBlock::Text { text, .. }) if text.is_empty()
+                        );
+                        if is_empty {
+                            if let Some(ContentBlock::Text {
+                                text, is_refusal, ..
+                            }) = self.message.content.get_mut(idx)
+                            {
+                                text.push_str(refusal_text);
+                                *is_refusal = true;
+                            }
+                            sink.push(AssistantMessageEvent::TextDelta {
+                                content_index: idx,
+                                delta: refusal_text.to_string(),
+                            });
+                        }
+                        self.message.stop_reason = StopReason::Refusal;
+                    }
+                }
+                let target_idx = want_refusal
+                    .and_then(|wr| {
+                        self.split_content_slots
+                            .get(&(output_index, content_index, wr))
+                            .copied()
+                    })
+                    .or_else(|| {
+                        self.message_content_slots
+                            .get(&(output_index, content_index))
+                            .copied()
+                    });
+                if let Some(idx) = target_idx {
                     self.close_slot(idx, sink);
                 }
             }
@@ -765,7 +862,6 @@ impl SseDecoder for OpenAiResponsesDecoder {
                 }
             }
             "response.refusal.delta" => {
-                self.message.stop_reason = StopReason::Refusal;
                 let output_index = payload
                     .get("output_index")
                     .and_then(|v| v.as_u64())
@@ -776,6 +872,7 @@ impl SseDecoder for OpenAiResponsesDecoder {
                     .unwrap_or(0) as usize;
                 if let Some(delta) = payload.get("delta").and_then(|v| v.as_str()) {
                     if !delta.is_empty() {
+                        self.message.stop_reason = StopReason::Refusal;
                         let idx = self.ensure_message_part_slot(
                             output_index,
                             content_index,
@@ -795,6 +892,47 @@ impl SseDecoder for OpenAiResponsesDecoder {
                             delta: delta.to_string(),
                         });
                     }
+                }
+            }
+            "response.refusal.done" => {
+                let output_index = payload
+                    .get("output_index")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0) as usize;
+                let content_index = payload
+                    .get("content_index")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0) as usize;
+                if let Some(refusal_text) = payload
+                    .get("refusal")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    let idx = self.ensure_message_part_slot(
+                        output_index,
+                        content_index,
+                        true,
+                        true,
+                        sink,
+                    );
+                    let is_empty = matches!(
+                        self.message.content.get(idx),
+                        Some(ContentBlock::Text { text, .. }) if text.is_empty()
+                    );
+                    if is_empty {
+                        if let Some(ContentBlock::Text {
+                            text, is_refusal, ..
+                        }) = self.message.content.get_mut(idx)
+                        {
+                            text.push_str(refusal_text);
+                            *is_refusal = true;
+                        }
+                        sink.push(AssistantMessageEvent::TextDelta {
+                            content_index: idx,
+                            delta: refusal_text.to_string(),
+                        });
+                    }
+                    self.message.stop_reason = StopReason::Refusal;
                 }
             }
             "response.reasoning_summary_text.delta" => {

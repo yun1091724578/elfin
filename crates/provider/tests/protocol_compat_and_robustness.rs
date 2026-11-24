@@ -2112,3 +2112,227 @@ fn all_three_decoders_handle_overflowing_token_usage_without_panic() {
         .unwrap();
     assert_eq!(anth_dec.partial_message().usage.total_tokens, u64::MAX);
 }
+
+/// P2: An empty `response.content_part.added` (`part.type == "refusal"`) placeholder followed by
+/// `response.incomplete` (`max_output_tokens`) with zero refusal text must NOT set
+/// `StopReason::Refusal` or bypass empty-response detection/retry.
+#[tokio::test]
+async fn responses_empty_refusal_placeholder_followed_by_incomplete_is_empty_not_refusal() {
+    use cordis_agent_provider::{
+        EmptyResponseReason, HttpRequest, HttpResponse, HttpTransport, ProviderErrorKind,
+        ProviderService, RetryConfig, StreamOptions,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct EmptyRefusalOnceTransport(AtomicUsize);
+    #[async_trait::async_trait]
+    impl HttpTransport for EmptyRefusalOnceTransport {
+        async fn send(&self, _req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+            let attempt = self.0.fetch_add(1, Ordering::SeqCst);
+            let mut headers = BTreeMap::new();
+            headers.insert("content-type".to_string(), "text/event-stream".to_string());
+            let sse = if attempt == 0 {
+                concat!(
+                    "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\"}}\n\n",
+                    "data: {\"type\":\"response.content_part.added\",\"output_index\":0,\"content_index\":0,\"part\":{\"type\":\"refusal\",\"refusal\":\"\"}}\n\n",
+                    "data: {\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"max_output_tokens\"}}}\n\n",
+                )
+            } else {
+                concat!(
+                    "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"msg_2\",\"type\":\"message\",\"role\":\"assistant\"}}\n\n",
+                    "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"content_index\":0,\"delta\":\"recovered\"}\n\n",
+                    "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"msg_2\",\"type\":\"message\"}}\n\n",
+                    "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n",
+                )
+            };
+            Ok(HttpResponse {
+                status: 200,
+                headers,
+                body: Box::pin(futures_util::stream::iter(vec![Ok(
+                    bytes::Bytes::from_static(sse.as_bytes()),
+                )])),
+            })
+        }
+    }
+
+    let model = Model::openai_responses("gpt-4.1", "http://mock.local/v1");
+
+    // 1. Without retry: must fail as EmptyResponse::NoContent (NOT Ok(StopReason::Refusal)).
+    let svc_no_retry =
+        ProviderService::with_transport(Arc::new(EmptyRefusalOnceTransport(AtomicUsize::new(0))));
+    let err = svc_no_retry
+        .complete(
+            model.clone(),
+            Context {
+                messages: vec![Message::user_text("hi")],
+                ..Default::default()
+            },
+            StreamOptions {
+                retry: Some(RetryConfig {
+                    max_retries: 0,
+                    retry_on_empty_response: false,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err(
+            "empty refusal placeholder + incomplete(max_output_tokens) must be empty error",
+        );
+    assert_eq!(
+        err.kind,
+        ProviderErrorKind::EmptyResponse {
+            reason: EmptyResponseReason::NoContent
+        }
+    );
+
+    // 2. With retry_on_empty_response=true: retries and succeeds on attempt 2.
+    let svc_retry =
+        ProviderService::with_transport(Arc::new(EmptyRefusalOnceTransport(AtomicUsize::new(0))));
+    let msg = svc_retry
+        .complete(
+            model,
+            Context {
+                messages: vec![Message::user_text("hi")],
+                ..Default::default()
+            },
+            StreamOptions {
+                retry: Some(RetryConfig {
+                    max_retries: 1,
+                    initial_backoff: std::time::Duration::from_millis(1),
+                    max_backoff: std::time::Duration::from_millis(5),
+                    retry_on_empty_response: true,
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("empty refusal placeholder must trigger empty-response retry");
+    assert_eq!(msg.text(), "recovered");
+    assert_eq!(msg.stop_reason, StopReason::Stop);
+}
+
+/// P2: When a compatible Responses endpoint omits `content_index`, consecutive `response.refusal.delta`
+/// events following non-empty `output_text` in the same output item must coalesce into ONE split
+/// refusal slot rather than creating a new block per delta.
+#[test]
+fn responses_omitted_content_index_coalesces_consecutive_refusal_deltas_into_one_slot() {
+    let model = Model::openai_responses("gpt-4.1", "http://mock.local/v1");
+    let mut decoder = OpenAiResponsesAdapter.new_decoder(&model);
+    let mut sink = DecoderSink::default();
+
+    let events = [
+        json!({
+            "type": "response.output_item.added",
+            "output_index": 0,
+            "item": { "id": "msg_mix", "type": "message", "role": "assistant" }
+        }),
+        // Omit `content_index` on every delta (compatible endpoint behavior).
+        json!({
+            "type": "response.output_text.delta",
+            "output_index": 0,
+            "delta": "Safe prefix. "
+        }),
+        json!({
+            "type": "response.output_text.delta",
+            "output_index": 0,
+            "delta": "More safe text."
+        }),
+        json!({
+            "type": "response.refusal.delta",
+            "output_index": 0,
+            "delta": "Cannot "
+        }),
+        json!({
+            "type": "response.refusal.delta",
+            "output_index": 0,
+            "delta": "answer "
+        }),
+        json!({
+            "type": "response.refusal.delta",
+            "output_index": 0,
+            "delta": "the rest."
+        }),
+        json!({
+            "type": "response.output_item.done",
+            "output_index": 0,
+            "item": { "id": "msg_mix", "type": "message" }
+        }),
+        json!({
+            "type": "response.completed",
+            "response": { "status": "completed" }
+        }),
+    ];
+
+    for payload in events {
+        decoder
+            .on_event(
+                &cordis_agent_provider::sse::SseEvent {
+                    event: None,
+                    data: payload.to_string(),
+                    id: None,
+                },
+                &mut sink,
+            )
+            .unwrap();
+    }
+
+    let (msg, saw_terminal) = decoder.finish();
+    assert!(saw_terminal);
+    assert_eq!(msg.stop_reason, StopReason::Refusal);
+    assert_eq!(
+        msg.content.len(),
+        2,
+        "consecutive omitted-content_index refusal deltas must share ONE split slot, got: {:?}",
+        msg.content
+    );
+    assert!(matches!(
+        &msg.content[0],
+        ContentBlock::Text {
+            text,
+            is_refusal: false,
+            item_id: Some(id),
+            ..
+        } if text == "Safe prefix. More safe text." && id == "msg_mix"
+    ));
+    assert!(matches!(
+        &msg.content[1],
+        ContentBlock::Text {
+            text,
+            is_refusal: true,
+            item_id: Some(id),
+            ..
+        } if text == "Cannot answer the rest." && id == "msg_mix"
+    ));
+
+    // Verify next-turn replay reassembles ONE message with ONE output_text part and ONE refusal part.
+    let ctx = Context {
+        system_prompt: None,
+        messages: vec![
+            Message::user_text("question"),
+            Message::Assistant(msg),
+            Message::user_text("follow-up"),
+        ],
+        tools: vec![],
+        ..Default::default()
+    };
+    let req = OpenAiResponsesAdapter
+        .build_request(&model, &ctx, &StreamOptions::default(), None)
+        .unwrap();
+    let input = req.payload["input"].as_array().unwrap();
+    let assistant_msg = input
+        .iter()
+        .find(|item| item["type"] == "message" && item["role"] == "assistant")
+        .expect("assistant message must be replayed");
+    let parts = assistant_msg["content"].as_array().unwrap();
+    assert_eq!(
+        parts.len(),
+        2,
+        "replay must contain exactly 2 parts: {parts:?}"
+    );
+    assert_eq!(parts[0]["type"], "output_text");
+    assert_eq!(parts[0]["text"], "Safe prefix. More safe text.");
+    assert_eq!(parts[1]["type"], "refusal");
+    assert_eq!(parts[1]["refusal"], "Cannot answer the rest.");
+}

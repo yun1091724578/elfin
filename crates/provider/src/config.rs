@@ -164,9 +164,15 @@ pub fn validate_config_static(cfg: &ProviderPluginConfig) -> std::result::Result
 
 fn is_valid_http_base_url(url: &str) -> bool {
     let trimmed = url.trim();
+    // Reject any embedded ASCII whitespace or control characters (including `\t`, `\n`, `\r`,
+    // spaces, and leading/trailing non-whitespace C0 controls like `\x00`..`\x1f`) so WHATWG
+    // URL preprocessing can never silently rewrite authority boundaries differently from redaction.
+    if trimmed.bytes().any(|b| b <= 0x20 || b == 0x7F) {
+        return false;
+    }
     // Require explicit canonical `http://` or `https://` prefix (reject WHATWG-canonicalized
-    // quirks like `http:user:pass@host`, `https:/host`, or `http:\\host` so config validation
-    // and URL redaction always agree on authority boundaries).
+    // quirks like `http:user:pass@host`, `https:/host`, `https:///host`, or `http:\\host` so
+    // config validation and URL redaction always agree on authority boundaries).
     let Some(rest) = trimmed
         .get(..7)
         .filter(|p| p.eq_ignore_ascii_case("http://"))
@@ -180,6 +186,9 @@ fn is_valid_http_base_url(url: &str) -> bool {
     else {
         return false;
     };
+    if rest.starts_with('/') {
+        return false;
+    }
     let authority_end = rest.find('/').unwrap_or(rest.len());
     if rest[..authority_end].contains('\\') {
         return false;
@@ -192,6 +201,9 @@ fn is_valid_http_base_url(url: &str) -> bool {
 /// Canonical endpoint key `(scheme, lower-host, effective-port, trimmed-path)` with userinfo,
 /// query, and fragment stripped. Used to bind provider API keys to their configured endpoint.
 pub(crate) fn canonical_endpoint(url: &str) -> Option<String> {
+    if !is_valid_http_base_url(url) {
+        return None;
+    }
     let parsed = reqwest::Url::parse(url.trim()).ok()?;
     if !matches!(parsed.scheme(), "http" | "https") {
         return None;

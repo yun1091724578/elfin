@@ -1,7 +1,7 @@
 use crate::config::{validate_config_static, ProviderPluginConfig};
 use crate::service::{ProviderService, PROVIDER_SERVICE_KEY};
 use crate::transport::HttpTransport;
-use cordis::core::{BoxFuture, Config, Ctx, Disposable, Dyn, Plugin, ValidationError};
+use cordis::core::{BoxFuture, Config, Ctx, Dyn, Plugin, ValidationError};
 use std::sync::Arc;
 
 /// T1 Cordis plugin that mounts [`ProviderService`] on key `"provider@1"`.
@@ -67,13 +67,6 @@ impl Plugin for ProviderPlugin {
                     .apply_config(&parsed)
                     .map_err(|e| -> cordis::core::Error { e.to_string().into() })?;
             }
-
-            let lifecycle = service.lifecycle_token();
-            ctx.effect(move |_| {
-                Disposable::sync(move || {
-                    lifecycle.cancel();
-                })
-            });
 
             let dyn_service = Dyn::shared(Arc::clone(&service)).with_adapter(service);
             ctx.provide(PROVIDER_SERVICE_KEY, dyn_service)?;

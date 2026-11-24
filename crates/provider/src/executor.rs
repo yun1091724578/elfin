@@ -284,6 +284,11 @@ async fn run_single_attempt(
         .await
         {
             Ok(Ok(text)) => text,
+            Ok(Err(err)) if matches!(err.kind, ProviderErrorKind::Cancelled) => {
+                *abort_reason.lock().unwrap() = Some(err.clone());
+                drop(err_body);
+                return Err((err, AssistantMessage::empty_for(model)));
+            }
             Ok(Err(_)) => String::new(),
             Err(err) if matches!(err.kind, ProviderErrorKind::Cancelled) => {
                 *abort_reason.lock().unwrap() = Some(err.clone());

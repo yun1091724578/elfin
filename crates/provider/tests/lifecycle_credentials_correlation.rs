@@ -1207,3 +1207,172 @@ async fn loopback_guard_bypasses_injected_proxy_and_blocks_injected_redirects() 
     proxy_task.abort();
     let _ = target_task.await;
 }
+
+/// P1: Config validation and `redact_url` / `list_models` must agree on WHATWG-ignored ASCII
+/// whitespace (`\t`, `\n`, `\r`) and C0 control characters so credentials can never leak.
+#[tokio::test]
+async fn url_validation_and_redaction_agree_on_ascii_whitespace_and_controls() {
+    use cordis::core::Plugin;
+    let plugin = ProviderPlugin::new();
+    let cases = [
+        "https://\n/user:pw999@example.com/v1",
+        "https://\t/user:pw999@example.com/v1",
+        "https://\r\n/user:pw999@example.com/v1",
+        "https://user:pw999\t@example.com/v1",
+        "https://user:pw999@\nexample.com/v1",
+        "https:///user:pw999@example.com/v1",
+        "\x01https://user:pw999@example.com/v1",
+    ];
+    for sneaky in cases {
+        let err = plugin
+            .validate(json!({
+                "providers": {
+                    "p": { "api": "openai-completions", "base_url": sneaky }
+                }
+            }))
+            .expect_err(&format!("config validate must reject `{sneaky:?}`"));
+        assert!(err.to_string().contains("base_url"));
+
+        let redacted = cordis_agent_ir::redact_url(sneaky);
+        assert!(
+            !redacted.contains("pw999"),
+            "redact_url leaked plaintext password for `{sneaky:?}` -> `{redacted}`"
+        );
+        assert!(
+            redacted.contains("[REDACTED]@example.com"),
+            "redact_url must redact authority userinfo for `{sneaky:?}` -> `{redacted}`"
+        );
+    }
+
+    // Even if registered directly via `register_model`, JSON `list_models` must never leak `pw999`.
+    let svc = ProviderService::new().unwrap();
+    for (idx, sneaky) in cases.iter().enumerate() {
+        svc.register_model(
+            format!("sneaky-{idx}"),
+            Model::openai_completions("gpt-4o", *sneaky),
+        );
+    }
+    let listed = svc
+        .call(None, "list_models".to_string(), json!(null))
+        .await
+        .unwrap();
+    let json_text = listed.to_string();
+    assert!(
+        !json_text.contains("pw999"),
+        "list_models leaked plaintext password: {json_text}"
+    );
+}
+
+/// P2: Direct callers of `ProviderService::with_ctx(&ctx, transport)` (without going through
+/// `ProviderPlugin`) must STILL be bound to the fiber's mount generation: after `fiber.restart()`,
+/// the old service handle is permanently cancelled and cannot issue requests on the new generation.
+#[tokio::test]
+async fn direct_provider_service_with_ctx_is_bound_to_mount_generation_across_restart() {
+    use cordis::core::{plugin_fn, App, Config, Inject};
+
+    struct CountingTransport(Arc<AtomicUsize>);
+    #[async_trait]
+    impl HttpTransport for CountingTransport {
+        async fn send(&self, _req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(ok_sse_response("ok"))
+        }
+    }
+
+    let app = App::new();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let services: Arc<Mutex<Vec<Arc<ProviderService>>>> = Arc::new(Mutex::new(Vec::new()));
+    let hits_in = Arc::clone(&hits);
+    let services_in = Arc::clone(&services);
+
+    let fiber = app
+        .plugin(
+            plugin_fn("direct-with-ctx", Inject::default(), move |ctx, _| {
+                let hits = Arc::clone(&hits_in);
+                let services = Arc::clone(&services_in);
+                Box::pin(async move {
+                    let svc = Arc::new(ProviderService::with_ctx(
+                        &ctx,
+                        Arc::new(CountingTransport(hits)),
+                    ));
+                    svc.register_model(
+                        "m",
+                        Model::openai_completions("gpt-4o", "http://127.0.0.1/v1"),
+                    );
+                    services.lock().unwrap().push(svc);
+                    Ok(())
+                })
+            }),
+            Config::Null,
+        )
+        .await
+        .unwrap();
+
+    let gen1 = services.lock().unwrap()[0].clone();
+    assert!(!gen1.lifecycle_token().is_cancelled());
+    let msg1 = gen1
+        .complete(
+            "m",
+            Context {
+                messages: vec![Message::user_text("gen1")],
+                ..Default::default()
+            },
+            StreamOptions::default(),
+        )
+        .await
+        .expect("gen1 service must work while generation 1 is active");
+    assert_eq!(msg1.text(), "ok");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // Restart the fiber: generation 1's effect disposer MUST permanently cancel `gen1`.
+    fiber.restart().await.unwrap();
+    let gen2 = services.lock().unwrap()[1].clone();
+
+    assert!(
+        gen1.lifecycle_token().is_cancelled(),
+        "direct with_ctx handle must be cancelled after fiber.restart()"
+    );
+    let err = gen1
+        .complete(
+            "m",
+            Context {
+                messages: vec![Message::user_text("stale")],
+                ..Default::default()
+            },
+            StreamOptions::default(),
+        )
+        .await
+        .expect_err("stale gen1 service must not run requests after fiber.restart()");
+    assert_eq!(err.kind, ProviderErrorKind::Cancelled);
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "stale gen1 handle must fail closed without touching transport"
+    );
+
+    // Generation 2's fresh `with_ctx` service must work cleanly.
+    let msg2 = gen2
+        .complete(
+            "m",
+            Context {
+                messages: vec![Message::user_text("gen2")],
+                ..Default::default()
+            },
+            StreamOptions::default(),
+        )
+        .await
+        .expect("gen2 service must work after restart");
+    assert_eq!(msg2.text(), "ok");
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+    // Constructing `with_ctx` on an already-disposed fiber must fail closed immediately.
+    let disposed_ctx = fiber.ctx();
+    fiber.dispose().await;
+    let dead = ProviderService::with_ctx(&disposed_ctx, Arc::new(CountingTransport(hits)));
+    assert!(
+        dead.lifecycle_token().is_cancelled(),
+        "with_ctx on an inactive/disposed fiber must fail closed"
+    );
+
+    app.close().await;
+}

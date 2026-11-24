@@ -699,3 +699,105 @@ async fn tape_records_post_header_timeout_and_replay_preserves_error_and_retry_b
         .expect("replay must retry recorded FirstChunk timeout identically");
     assert_eq!(replay_msg.text(), "recovered");
 }
+
+/// P2: When a non-2xx HTTP response (e.g. 500) is cancelled after headers while reading the error
+/// body, Tape replay must preserve `ProviderErrorKind::Cancelled` instead of swallowing it and
+/// reclassifying the entry as retryable `Upstream { status: Some(500) }`.
+#[tokio::test]
+async fn tape_replay_preserves_cancelled_on_non_2xx_error_body() {
+    use cordis::core::CancelToken;
+    use tokio::sync::Notify;
+
+    struct Stalled500Transport {
+        headers_sent: Arc<Notify>,
+    }
+    #[async_trait]
+    impl HttpTransport for Stalled500Transport {
+        async fn send(&self, _req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+            let mut h = BTreeMap::new();
+            h.insert("content-type".to_string(), "application/json".to_string());
+            self.headers_sent.notify_one();
+            let stalled = futures_util::stream::pending::<cordis_agent_provider::Result<Bytes>>();
+            Ok(HttpResponse {
+                status: 500,
+                headers: h,
+                body: Box::pin(stalled),
+            })
+        }
+    }
+
+    let headers_sent = Arc::new(Notify::new());
+    let recorder = Arc::new(TapeRecorder::new(Arc::new(Stalled500Transport {
+        headers_sent: Arc::clone(&headers_sent),
+    })));
+    let svc = ProviderService::with_transport(Arc::clone(&recorder) as Arc<dyn HttpTransport>);
+    let model = Model::openai_completions("gpt-4o", "http://mock.local/v1");
+
+    let cancel = CancelToken::new();
+    let cancel_bg = cancel.clone();
+    let headers_sent_bg = Arc::clone(&headers_sent);
+    tokio::spawn(async move {
+        headers_sent_bg.notified().await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        cancel_bg.cancel();
+    });
+
+    let live_err = svc
+        .complete(
+            model.clone(),
+            Context {
+                messages: vec![Message::user_text("hi")],
+                ..Default::default()
+            },
+            StreamOptions {
+                cancel: Some(cancel),
+                retry: Some(RetryConfig {
+                    max_retries: 2,
+                    initial_backoff: Duration::from_millis(1),
+                    max_backoff: Duration::from_millis(5),
+                    retry_on_empty_response: false,
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("live run cancelled during HTTP 500 error body must fail with Cancelled");
+    assert_eq!(live_err.kind, ProviderErrorKind::Cancelled);
+
+    let entries = recorder.entries();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].status, 500);
+    assert_eq!(
+        entries[0].stream_error.as_ref().map(|e| e.kind.clone()),
+        Some(ProviderErrorKind::Cancelled),
+        "Tape must record Cancelled on post-header non-2xx abort"
+    );
+
+    // Replay with retries enabled: if Cancelled were misclassified as HTTP 500, the executor would
+    // retry and exhaust the single-entry tape (failing with Protocol/Upstream instead of Cancelled).
+    let replay_svc = ProviderService::with_transport(Arc::new(TapeReplayTransport::new(entries)));
+    let replay_err = replay_svc
+        .complete(
+            model,
+            Context {
+                messages: vec![Message::user_text("hi")],
+                ..Default::default()
+            },
+            StreamOptions {
+                retry: Some(RetryConfig {
+                    max_retries: 2,
+                    initial_backoff: Duration::from_millis(1),
+                    max_backoff: Duration::from_millis(5),
+                    retry_on_empty_response: false,
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("replay must preserve Cancelled on non-2xx abort");
+    assert_eq!(
+        replay_err.kind,
+        ProviderErrorKind::Cancelled,
+        "Tape replay must preserve Cancelled on HTTP 500 error body instead of reclassifying as Upstream(500)"
+    );
+}
