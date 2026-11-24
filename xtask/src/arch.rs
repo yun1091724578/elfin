@@ -34,14 +34,8 @@ struct SpawnAllowEntry {
 ///
 /// Keyed by `(file, enclosing_symbol, call_kind)` rather than file totals, so replacing an
 /// allowlisted spawn with an unregistered one elsewhere in the same file always fails CI.
-/// Stage 2 will migrate `ProviderService::stream` onto `Ctx::spawn_scoped` and remove this entry.
-const PRODUCTION_SPAWN_ALLOWLIST: &[SpawnAllowEntry] = &[SpawnAllowEntry {
-    file: "crates/provider/src/service.rs",
-    enclosing_fn: "ProviderService::stream",
-    call_kind: ".spawn()",
-    count: 2,
-    boundary: "owner=ProviderService; exit=CancelGroup(lifecycle+batch+drop+user); Stage 2 -> Ctx::spawn_scoped",
-}];
+/// Empty since Stage 2: all production background tasks run via fiber-scoped `Ctx::spawn_scoped`.
+const PRODUCTION_SPAWN_ALLOWLIST: &[SpawnAllowEntry] = &[];
 
 #[derive(Debug, Clone, Copy)]
 struct CrateRule {

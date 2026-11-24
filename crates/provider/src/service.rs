@@ -13,12 +13,13 @@ use crate::types::{
     WireStreamOptions,
 };
 use cordis::core::{
-    BoxFuture, CancelToken, Config, Ctx, ExternService, PushOutcome, ResolveError, StreamSink,
+    App as CordisApp, BoxFuture, CancelToken, Config, Context as CordisContext, Ctx, ExternService,
+    PushOutcome, ResolveError, SpawnScopedError, StreamSink,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, RwLock, Weak};
 
 pub const PROVIDER_SERVICE_KEY: &str = "provider@1";
 
@@ -56,13 +57,11 @@ struct RegistryState {
 ///     are returned directly from the invocation entry point.
 ///   - `call_iface`: delegates to `complete` and returns the final `AssistantMessage`.
 ///
-/// ## Wire Error Contract (Intentional ADR 0004 Deviation)
-/// On failure, `ExternService` returns [`cordis::abi::ErrorPayload`] carrying structured `code`,
-/// `category`, `certainty`, `retry`, and `detail` (recognized by the Cordis host `payload_of`).
-/// `ErrorPayload.error` intentionally retains `ProviderError::to_wire_json()` (`{ error, message,
-/// status, provider_code, retry_after_ms }`) rather than plain text so legacy string callers and
-/// `StreamSink::fail(String)` (e.g. `call_stream("complete")` failures) keep full classification
-/// metadata; the plain human-readable message is in `detail.message`.
+/// ## Wire Error Contract (ADR 0004)
+/// On failure, `ExternService` returns [`cordis::abi::ErrorPayload`] on both `call_iface` and
+/// `call_iface_stream` (via [`StreamSink::fail_error`]), carrying plain human-readable text in
+/// `ErrorPayload.error` and structured `code`, `category`, `certainty`, `retry`, and `detail`
+/// fields (recognized end-to-end by Cordis host `payload_of` and `AsyncStream::next`).
 ///
 /// ## Correlation ID Precedence
 /// 1. Active Cordis host scope (`cordis::core::current_correlation_id()`)
@@ -72,6 +71,12 @@ struct RegistryState {
 pub struct ProviderService {
     transport: Arc<dyn HttpTransport>,
     state: Arc<RwLock<RegistryState>>,
+    /// Weak reference to the owning Cordis `Ctx` so `stream()` spawns tasks via `Ctx::spawn_scoped`
+    /// without pinning a disposed `Context <-> Service` cycle.
+    owner_ctx: Weak<CordisContext>,
+    /// Retained only for standalone (`new` / `with_transport`) instances created outside a Cordis
+    /// `App`; plugin-mounted instances (`with_ctx` / `ProviderPlugin`) set this to `None`.
+    _owned_app: Option<Arc<CordisApp>>,
     lifecycle_cancel: CancelToken,
     /// Shared per-batch token swapped atomically by `cancel_all()` so cancelling in-flight
     /// requests never permanently disables future calls on this service instance.
@@ -79,15 +84,27 @@ pub struct ProviderService {
 }
 
 impl ProviderService {
-    /// Create a new `ProviderService` backed by the default `ReqwestTransport` and
+    /// Create a new standalone `ProviderService` backed by the default `ReqwestTransport` and
     /// pre-registered built-in adapters (`openai-completions`, `openai-responses`, `anthropic-messages`).
     pub fn new() -> Result<Self> {
         let transport: Arc<dyn HttpTransport> = Arc::new(ReqwestTransport::new()?);
         Ok(Self::with_transport(transport))
     }
 
-    /// Create a new `ProviderService` with a custom `HttpTransport` (e.g. `TapeRecorder`, `TapeReplayTransport`).
+    /// Create a new standalone `ProviderService` with a custom `HttpTransport` (e.g. `TapeRecorder`,
+    /// `TapeReplayTransport`), owning a private Cordis fiber for scoped stream task execution.
     pub fn with_transport(transport: Arc<dyn HttpTransport>) -> Self {
+        let app = Arc::new(CordisApp::new());
+        let mut svc = Self::with_ctx(&app.root, transport);
+        svc._owned_app = Some(app);
+        svc
+    }
+
+    /// Create a `ProviderService` bound weakly to a Cordis plugin fiber's [`Ctx`].
+    ///
+    /// All streaming requests spawned by this service run via [`Ctx::spawn_scoped`] on that fiber,
+    /// ensuring fiber unload / `App::close()` cancels and awaits every in-flight stream task.
+    pub fn with_ctx(ctx: &Ctx, transport: Arc<dyn HttpTransport>) -> Self {
         let mut state = RegistryState::default();
         let oai_chat: Arc<dyn ApiAdapter> = Arc::new(OpenAiCompletionsAdapter);
         let oai_resp: Arc<dyn ApiAdapter> = Arc::new(OpenAiResponsesAdapter);
@@ -104,6 +121,8 @@ impl ProviderService {
         Self {
             transport,
             state: Arc::new(RwLock::new(state)),
+            owner_ctx: ctx.downgrade(),
+            _owned_app: None,
             lifecycle_cancel: CancelToken::new(),
             inflight_batch_cancel: Arc::new(std::sync::Mutex::new(CancelToken::new())),
         }
@@ -113,6 +132,8 @@ impl ProviderService {
         Self {
             transport: Arc::clone(&self.transport),
             state: Arc::clone(&self.state),
+            owner_ctx: Weak::clone(&self.owner_ctx),
+            _owned_app: self._owned_app.clone(),
             lifecycle_cancel: self.lifecycle_cancel.clone(),
             inflight_batch_cancel: Arc::clone(&self.inflight_batch_cancel),
         }
@@ -439,23 +460,14 @@ impl ProviderService {
         crate::executor::validate_timeouts(timeouts)?;
         let retry = options.retry.unwrap_or(default_retry);
 
-        // Production and mock streams spawn their execution loop onto the active Tokio runtime
-        // (with I/O and timer support); return a structured error instead of panicking if absent.
-        let rt_handle = tokio::runtime::Handle::try_current().map_err(|_| {
-            ProviderError::new(
-                ProviderErrorKind::Config,
-                "ProviderService::stream requires an active Tokio runtime (with I/O and time drivers)",
-            )
-        })?;
-
-        let transport = Arc::clone(&self.transport);
-        let (producer, stream, drop_cancel) = AssistantMessageEventStream::channel(64);
-        let batch_cancel = self.inflight_batch_cancel.lock().unwrap().clone();
-        let mut tokens = vec![self.lifecycle_cancel.clone(), batch_cancel, drop_cancel];
-        if let Some(user_cancel) = options.cancel.clone() {
-            tokens.push(user_cancel);
+        if self.lifecycle_cancel.is_cancelled() {
+            return Err(ProviderError::cancelled(
+                "provider service fiber is closed or disposed",
+            ));
         }
-        let cancel_group = CancelGroup::new(tokens);
+        let owner_ctx = self.owner_ctx.upgrade().ok_or_else(|| {
+            ProviderError::cancelled("provider service fiber is closed or disposed")
+        })?;
 
         // Propagate correlation_id with strict 2-level precedence (ADR 0011):
         // 1. Active Cordis host scope (`current_correlation_id()`)
@@ -467,28 +479,52 @@ impl ProviderService {
                 .filter(|s| !s.is_empty())
                 .map(Arc::<str>::from)
         });
-
-        let fut = async move {
-            run_stream(
-                transport,
-                adapter,
-                model,
-                context,
-                options,
-                timeouts,
-                retry,
-                api_key,
-                cancel_group,
-                producer,
-            )
-            .await;
+        let spawn_ctx = match correlation_id {
+            Some(cid) => owner_ctx.with_correlation(cid),
+            None => owner_ctx,
         };
 
-        if let Some(cid) = correlation_id {
-            rt_handle.spawn(cordis::core::scope_correlation(cid, fut));
-        } else {
-            rt_handle.spawn(fut);
-        }
+        let transport = Arc::clone(&self.transport);
+        let (producer, stream, drop_cancel) = AssistantMessageEventStream::channel(64);
+        let batch_cancel = self.inflight_batch_cancel.lock().unwrap().clone();
+        let lifecycle_cancel = self.lifecycle_cancel.clone();
+        let user_cancel = options.cancel.clone();
+
+        // Spawn onto the owning Cordis fiber via `Ctx::spawn_scoped` so unload / `App::close()`
+        // cancels and awaits every in-flight stream task (zero detached raw spawns).
+        spawn_ctx
+            .spawn_scoped(move |scope_cancel| {
+                let mut tokens = vec![scope_cancel, lifecycle_cancel, batch_cancel, drop_cancel];
+                if let Some(user_cancel) = user_cancel {
+                    tokens.push(user_cancel);
+                }
+                let cancel_group = CancelGroup::new(tokens);
+                async move {
+                    run_stream(
+                        transport,
+                        adapter,
+                        model,
+                        context,
+                        options,
+                        timeouts,
+                        retry,
+                        api_key,
+                        cancel_group,
+                        producer,
+                    )
+                    .await;
+                }
+            })
+            .map_err(|err| match err {
+                SpawnScopedError::NoRuntime => ProviderError::new(
+                    ProviderErrorKind::Config,
+                    "ProviderService::stream requires an active Tokio runtime (with I/O and time drivers)",
+                ),
+                SpawnScopedError::InactiveFiber => {
+                    ProviderError::cancelled("provider service fiber is closed or disposed")
+                }
+                other => ProviderError::new(ProviderErrorKind::Config, other.to_string()),
+            })?;
 
         Ok(stream)
     }
@@ -631,9 +667,14 @@ impl ExternService for ProviderService {
                             }
                             ModelRef::Inline(m) => Some((**m).clone()),
                         };
-                        let mut stream = svc.stream(model_ref, context, options).map_err(
-                            |e| -> cordis::core::Error { Box::new(e.to_abi_error_payload()) },
-                        )?;
+                        let mut stream = match svc.stream(model_ref, context, options) {
+                            Ok(s) => s,
+                            Err(e) => {
+                                let payload = e.to_abi_error_payload();
+                                sink.fail_error(payload.clone());
+                                return Err(Box::new(payload) as cordis::core::Error);
+                            }
+                        };
                         let mut saw_terminal = false;
                         while let Some(ev) = stream.next().await {
                             if matches!(
@@ -692,13 +733,14 @@ impl ExternService for ProviderService {
                     }),
                     Err(e) => Box::pin(async move {
                         let payload = e.to_abi_error_payload();
-                        sink.fail(payload.error.clone());
+                        sink.fail_error(payload.clone());
                         Err(Box::new(payload) as cordis::core::Error)
                     }),
                 }
             }
             "complete" | "list_models" => {
-                // Restore Cordis SDK default 1-element stream wrapping for value methods.
+                // Restore Cordis SDK default 1-element stream wrapping for value methods,
+                // preserving structured ADR 0004 `ErrorPayload` on failure via `fail_error`.
                 let fut = self.call(caller_meta, method, args);
                 Box::pin(async move {
                     match fut.await {
@@ -708,7 +750,11 @@ impl ExternService for ProviderService {
                             Ok(())
                         }
                         Err(e) => {
-                            sink.fail(e.to_string());
+                            if let Some(payload) = e.downcast_ref::<cordis::abi::ErrorPayload>() {
+                                sink.fail_error(payload.clone());
+                            } else {
+                                sink.fail(e.to_string());
+                            }
                             Err(e)
                         }
                     }

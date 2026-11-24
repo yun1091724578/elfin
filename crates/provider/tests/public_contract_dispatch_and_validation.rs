@@ -289,11 +289,11 @@ async fn batch3_slow_json_consumer_receives_deltas_and_terminal_error_partial() 
     app.close().await;
 }
 
-/// Batch 3 · #3 (Step 2): `ProviderService` returns `cordis::abi::ErrorPayload` directly as
-/// `cordis::core::Error` (recognized by Cordis host `payload_of` in SDK 0.1.5) while keeping
-/// `err.to_string()` backward-compatible with legacy JSON-string callers.
+/// Batch 3 · #3 / Stage 2: `ProviderService` conforms strictly to Cordis ADR 0004 on BOTH
+/// `call_iface` and `call_iface_stream` (via `StreamSink::fail_error`): `ErrorPayload.error`
+/// is plain human-readable text and all machine-readable classification lives in structured fields.
 #[tokio::test]
-async fn batch3_structured_abi_error_payload_and_legacy_string_compat() {
+async fn batch3_structured_abi_error_payload_and_stream_fail_error_contract() {
     struct RateLimitTransport;
     #[async_trait]
     impl HttpTransport for RateLimitTransport {
@@ -322,36 +322,52 @@ async fn batch3_structured_abi_error_payload_and_legacy_string_compat() {
     .await
     .unwrap();
 
-    // 1. Upstream 429 rate-limit -> structured ErrorPayload + legacy JSON string.
+    let rl_req = json!({
+        "model": "m",
+        "context": { "messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}]}] },
+        "options": { "retry": { "max_retries": 0, "initial_backoff": {"secs": 0, "nanos": 1000}, "max_backoff": {"secs": 1, "nanos": 0}, "retry_on_empty_response": false } }
+    });
+
+    // 1a. Upstream 429 rate-limit on `call_iface("complete")` -> clean ADR 0004 ErrorPayload.
     let err_rl = app
         .root
-        .call_iface(
-            PROVIDER_SERVICE_KEY,
-            1,
-            "complete",
-            json!({
-                "model": "m",
-                "context": { "messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}]}] },
-                "options": { "retry": { "max_retries": 0, "initial_backoff": {"secs": 0, "nanos": 1000}, "max_backoff": {"secs": 1, "nanos": 0}, "retry_on_empty_response": false } }
-            }),
-        )
+        .call_iface(PROVIDER_SERVICE_KEY, 1, "complete", rl_req.clone())
         .await
         .unwrap_err();
     let payload = err_rl
         .downcast_ref::<cordis::abi::ErrorPayload>()
         .expect("cordis::core::Error must carry structured abi::ErrorPayload");
+    assert_eq!(payload.error, "too many requests");
+    assert_eq!(err_rl.to_string(), "too many requests");
     assert_eq!(payload.code, "provider.rate_limited");
     assert_eq!(payload.category, "business");
     assert_eq!(payload.certainty, "reported");
     assert_eq!(payload.retry, "safe");
+    assert_eq!(payload.detail["kind"]["kind"], "rate_limited");
     assert_eq!(payload.detail["status"], 429);
     assert_eq!(payload.detail["provider_code"], "rate_limit_exceeded");
     assert_eq!(payload.detail["retry_after_ms"], 15_000);
 
-    // Legacy string caller still parses inner JSON from `err.to_string()`.
-    let legacy: Value = serde_json::from_str(&err_rl.to_string()).unwrap();
-    assert_eq!(legacy["error"]["kind"], "rate_limited");
-    assert_eq!(legacy["retry_after_ms"], 15_000);
+    // 1b. Same upstream 429 on `call_iface_stream("complete")` -> StreamSink::fail_error preserves
+    //     the exact ADR 0004 ErrorPayload end-to-end on `AsyncStream::next()`.
+    let mut err_stream = app
+        .root
+        .call_iface_stream(PROVIDER_SERVICE_KEY, 1, "complete", rl_req)
+        .expect("stream handle opens before async complete failure");
+    let stream_err = err_stream
+        .next()
+        .await
+        .expect_err("async complete failure must settle stream with ErrorPayload");
+    let stream_payload = stream_err
+        .downcast_ref::<cordis::abi::ErrorPayload>()
+        .expect("AsyncStream::next() must preserve structured abi::ErrorPayload");
+    assert_eq!(stream_payload.error, "too many requests");
+    assert_eq!(stream_payload.code, "provider.rate_limited");
+    assert_eq!(stream_payload.category, "business");
+    assert_eq!(stream_payload.certainty, "reported");
+    assert_eq!(stream_payload.retry, "safe");
+    assert_eq!(stream_payload.detail["status"], 429);
+    assert_eq!(stream_payload.detail["retry_after_ms"], 15_000);
 
     // 2. Local validation failure (inline model rejected on JSON face) -> reported / never
     //    (ADR 0003: `not_executed` is reserved for pre-dispatch rejections; Provider itself always
@@ -461,8 +477,15 @@ async fn atomic_config_structured_t2_error_and_header_dedup() {
         )
         .await
         .unwrap_err();
-    let err_json: serde_json::Value = serde_json::from_str(&err.to_string()).unwrap();
-    assert_eq!(err_json["error"]["kind"], "model_not_found");
+    let payload = err
+        .downcast_ref::<cordis::abi::ErrorPayload>()
+        .expect("model_not_found must carry structured abi::ErrorPayload");
+    assert_eq!(payload.code, "provider.model_not_found");
+    assert_eq!(payload.detail["kind"]["kind"], "model_not_found");
+    assert!(
+        err.to_string().contains("missing_alias"),
+        "ErrorPayload.error must be plain human-readable text: {err}"
+    );
     app.close().await;
 
     // 3. Anthropic rejects forced tool_choice when extended thinking is enabled.

@@ -3,15 +3,10 @@ pub use cordis_agent_ir::error::*;
 /// Extension trait adapting pure Tier-0 [`ProviderError`] into Cordis ADR 0004
 /// [`cordis::abi::ErrorPayload`].
 pub trait ProviderErrorExt {
-    /// Convert this error into a Cordis ADR 0004 [`cordis::abi::ErrorPayload`] so the Cordis
-    /// host propagates structured `code`, `category`, `certainty`, `retry`, and `detail` fields
-    /// to T2 callers.
-    ///
-    /// Intentional ADR 0004 deviation: `ErrorPayload.error` retains the inner JSON string from
-    /// [`ProviderError::to_wire_json`] (rather than plain human-readable text) so both legacy
-    /// string-based T2 callers and `StreamSink::fail(String)` (used by streaming calls such as
-    /// `call_stream("complete")`) preserve machine-readable error metadata. The plain human-readable
-    /// message is always available at `detail.message`.
+    /// Convert this error into a Cordis ADR 0004 [`cordis::abi::ErrorPayload`] so both
+    /// `call_iface` and `call_iface_stream` (via `StreamSink::fail_error`) propagate structured
+    /// `code`, `category`, `certainty`, `retry`, and `detail` fields with plain human-readable
+    /// text in `ErrorPayload.error`.
     fn to_abi_error_payload(&self) -> cordis::abi::ErrorPayload;
 }
 
@@ -103,7 +98,7 @@ pub fn to_abi_error_payload(err: &ProviderError) -> cordis::abi::ErrorPayload {
         "provider_code": err.provider_code,
         "retry_after_ms": err.retry_after.map(|d| d.as_millis() as u64),
     });
-    cordis::abi::ErrorPayload::new(err.to_wire_json())
+    cordis::abi::ErrorPayload::new(err.message.clone())
         .with_code(code)
         .with_category(category)
         .with_certainty(certainty)

@@ -49,13 +49,14 @@ impl Plugin for ProviderPlugin {
     fn apply(&self, ctx: Ctx, config: Config) -> BoxFuture<cordis::core::Result<()>> {
         let transport = self.transport.clone();
         Box::pin(async move {
-            let service = match transport {
-                Some(t) => Arc::new(ProviderService::with_transport(t)),
+            let transport = match transport {
+                Some(t) => t,
                 None => Arc::new(
-                    ProviderService::new()
+                    crate::transport::ReqwestTransport::new()
                         .map_err(|e| -> cordis::core::Error { e.to_string().into() })?,
                 ),
             };
+            let service = Arc::new(ProviderService::with_ctx(&ctx, transport));
 
             if !config.is_null() {
                 let parsed: ProviderPluginConfig =

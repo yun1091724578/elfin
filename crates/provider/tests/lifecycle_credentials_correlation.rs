@@ -7,7 +7,7 @@ use cordis_agent_provider::{
     ModelEntryConfig, ProviderEntryConfig, ProviderErrorKind, ProviderPlugin, ProviderPluginConfig,
     ProviderService, SecretString, StreamOptions, WireStreamOptions, PROVIDER_SERVICE_KEY,
 };
-use serde_json::{json, Value};
+use serde_json::json;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -138,6 +138,94 @@ async fn batch1_cancel_all_cancels_inflight_without_disabling_service() {
         .await
         .expect_err("requests on unloaded service handle must be rejected");
     assert_eq!(err_after_close.kind, ProviderErrorKind::Cancelled);
+}
+
+/// Stage 2: `ProviderService::stream` tasks are spawned via `Ctx::spawn_scoped` onto the plugin's
+/// Cordis fiber, so `App::close()` cancels AND awaits in-flight stream teardown before returning.
+#[tokio::test]
+async fn stage2_app_close_cancels_and_awaits_scoped_provider_stream_task() {
+    use std::sync::atomic::AtomicBool;
+
+    struct DropFlag(Arc<AtomicBool>);
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    struct BlockingScopedTransport {
+        entered: Arc<Notify>,
+        dropped: Arc<AtomicBool>,
+    }
+
+    #[async_trait]
+    impl HttpTransport for BlockingScopedTransport {
+        async fn send(&self, _req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+            let _guard = DropFlag(Arc::clone(&self.dropped));
+            self.entered.notify_one();
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            unreachable!("task must be cancelled by fiber dispose")
+        }
+    }
+
+    let entered = Arc::new(Notify::new());
+    let dropped = Arc::new(AtomicBool::new(false));
+    let app = App::new();
+    let provider_fiber = app
+        .plugin(
+            Arc::new(ProviderPlugin::with_transport(Arc::new(
+                BlockingScopedTransport {
+                    entered: Arc::clone(&entered),
+                    dropped: Arc::clone(&dropped),
+                },
+            ))),
+            json!({
+                "providers": {
+                    "oai": { "api": "openai-completions", "base_url": "http://mock.local/v1" }
+                },
+                "models": {
+                    "m": { "id": "gpt-4o", "provider": "oai" }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+
+    let svc = ProviderService::of(&app.root).unwrap();
+    let mut stream = svc
+        .stream(
+            "m",
+            Context {
+                messages: vec![Message::user_text("in-flight during close")],
+                ..Default::default()
+            },
+            StreamOptions::default(),
+        )
+        .expect("stream starts");
+    entered.notified().await;
+    assert_eq!(
+        provider_fiber.scoped_task_count(),
+        1,
+        "in-flight stream task must be tracked by provider fiber"
+    );
+
+    // Close the App WITHOUT dropping `stream` first: `App::close()` must cancel and await the
+    // scoped task before returning, leaving zero background residue.
+    tokio::time::timeout(Duration::from_secs(2), app.close())
+        .await
+        .expect("App::close must not hang on in-flight stream");
+
+    assert!(
+        dropped.load(Ordering::SeqCst),
+        "in-flight transport future must be torn down before App::close() returns"
+    );
+    assert_eq!(provider_fiber.scoped_task_count(), 0);
+
+    let err = stream
+        .result()
+        .await
+        .expect_err("in-flight stream must settle as Cancelled on fiber unload");
+    assert_eq!(err.kind, ProviderErrorKind::Cancelled);
 }
 
 /// Batch 1 · #5: Config & options Debug outputs redact secrets, URL credentials, and auth headers;
@@ -608,8 +696,15 @@ async fn host_credential_binding_blocks_inline_exfiltration() {
         )
         .await
         .unwrap_err();
-    let err_json: Value = serde_json::from_str(&err.to_string()).unwrap();
-    assert_eq!(err_json["error"]["kind"], "bad_request");
+    let payload = err
+        .downcast_ref::<cordis::abi::ErrorPayload>()
+        .expect("inline model rejection must carry structured abi::ErrorPayload");
+    assert_eq!(payload.code, "provider.bad_request");
+    assert_eq!(payload.detail["kind"]["kind"], "bad_request");
+    assert!(
+        err.to_string().contains("registered model aliases"),
+        "ErrorPayload.error must be plain human-readable text: {err}"
+    );
 
     // 2. T1 inline model must NEVER inherit host provider_keys ("sk-HOST-SECRET").
     let svc = ProviderService::of(&app.root).unwrap();

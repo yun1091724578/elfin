@@ -7,7 +7,7 @@ use cordis_agent_provider::{
     ProviderErrorKind, ProviderPlugin, ProviderService, RetryConfig, StopReason, StreamOptions,
     TapeRecorder, TapeReplayTransport, TimeoutConfig, PROVIDER_SERVICE_KEY,
 };
-use serde_json::{json, Value};
+use serde_json::json;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -83,16 +83,30 @@ async fn url_redaction_timeout_validation_http_date_http200_and_refusal_replay()
         )
         .await
         .unwrap_err();
-    let bad_json: Value = serde_json::from_str(&bad_timeout_err.to_string()).unwrap();
-    assert_eq!(bad_json["error"]["kind"], "bad_request");
+    let bad_payload = bad_timeout_err
+        .downcast_ref::<cordis::abi::ErrorPayload>()
+        .expect("complete timeout validation failure must carry ErrorPayload");
+    assert_eq!(bad_payload.code, "provider.bad_request");
+    assert_eq!(bad_payload.detail["kind"]["kind"], "bad_request");
+    assert!(
+        bad_timeout_err.to_string().contains("timeout"),
+        "ErrorPayload.error must be plain text: {bad_timeout_err}"
+    );
 
     let bad_stream_err = app
         .root
         .call_iface_stream(PROVIDER_SERVICE_KEY, 1, "stream", bad_timeout_args)
         .err()
         .expect("stream with out-of-range timeout must fail synchronously");
-    let bad_stream_json: Value = serde_json::from_str(&bad_stream_err.to_string()).unwrap();
-    assert_eq!(bad_stream_json["error"]["kind"], "bad_request");
+    let bad_stream_payload = bad_stream_err
+        .downcast_ref::<cordis::abi::ErrorPayload>()
+        .expect("stream timeout validation failure must carry ErrorPayload");
+    assert_eq!(bad_stream_payload.code, "provider.bad_request");
+    assert_eq!(bad_stream_payload.detail["kind"]["kind"], "bad_request");
+    assert!(
+        bad_stream_err.to_string().contains("timeout"),
+        "ErrorPayload.error must be plain text: {bad_stream_err}"
+    );
     app.close().await;
 
     // 3. Out-of-range RFC 9110 Retry-After HTTP dates must never panic.
