@@ -1,0 +1,55 @@
+//! Tier-0 pure contract crate for `cordis-agent`.
+//!
+//! Holds provider-agnostic IR types (`Model`, `Message`, `ContentBlock`, `AssistantMessage`,
+//! `AssistantMessageEvent`, `Context`, `ToolDefinition`), error taxonomy (`ProviderError`,
+//! `ProviderErrorKind`), and credential-redaction primitives (`SecretString`, `redact_url`,
+//! `redact_headers`).
+//!
+//! Strictly zero async runtime (`tokio`), zero HTTP (`reqwest`), and zero `rust-cordis-*`
+//! dependencies — enforced by `cargo xtask arch`.
+
+pub mod error;
+pub mod redact;
+pub mod secret;
+pub mod types;
+
+pub use error::{EmptyResponseReason, ProviderError, ProviderErrorKind, Result, TimeoutPhase};
+pub use redact::{redact_headers, redact_url};
+pub use secret::{serialize_wire_opt, SecretString};
+pub use types::{
+    now_ms, Api, AssistantMessage, AssistantMessageEvent, CacheRetention, ContentBlock, Context,
+    ImageContent, MaxTokensField, Message, Model, ModelCost, ModelRef, OpenAiCompat,
+    ReasoningEffort, RetryConfig, StopReason, ThinkingFormat, TimeoutConfig, ToolChoice,
+    ToolDefinition, ToolResultMessage, Usage, UsageCost, UserContent, WireStreamOptions,
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn tier0_ir_redaction_and_error_classification_work_without_runtime() {
+        let mut headers = BTreeMap::new();
+        headers.insert("Authorization".to_string(), "Bearer sk-secret".to_string());
+        headers.insert("Content-Type".to_string(), "application/json".to_string());
+        let redacted = redact_headers(&headers);
+        assert_eq!(
+            redacted.get("Authorization").map(String::as_str),
+            Some("[REDACTED]")
+        );
+        assert_eq!(
+            redacted.get("Content-Type").map(String::as_str),
+            Some("application/json")
+        );
+        assert_eq!(
+            redact_url("https://user:pass@example.com/v1?key=abc#frag"),
+            "https://[REDACTED]@example.com/v1?[REDACTED]"
+        );
+
+        let err =
+            ProviderError::from_http_status(429, r#"{"error":{"message":"slow down"}}"#, None);
+        assert_eq!(err.kind, ProviderErrorKind::RateLimited);
+        assert!(err.is_retryable_before_first_chunk(false));
+    }
+}

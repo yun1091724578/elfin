@@ -1,0 +1,46 @@
+//! Unified multi-provider LLM plugin for `rust-cordis` (`0.1.5`).
+//!
+//! Supports:
+//! - OpenAI Chat Completions (`openai-completions`) + OpenAI-compatible third-party endpoints
+//! - OpenAI Responses API (`openai-responses`) with stateless replay + `reasoning.encrypted_content`
+//! - Anthropic Messages API (`anthropic-messages`) with thinking signatures + prompt caching
+
+pub mod adapters;
+pub mod config;
+pub mod error;
+pub mod executor;
+pub mod partial_json;
+pub mod plugin;
+pub mod secret;
+pub mod service;
+pub mod sse;
+pub mod stream;
+pub mod transform;
+pub mod transport;
+pub mod types;
+
+pub use adapters::anthropic::AnthropicAdapter;
+pub use adapters::openai_completions::OpenAiCompletionsAdapter;
+pub use adapters::openai_responses::OpenAiResponsesAdapter;
+pub use adapters::{ApiAdapter, BuiltRequest, DecoderSink, SseDecoder};
+pub use config::{ModelEntryConfig, ProviderEntryConfig, ProviderPluginConfig};
+pub use error::{
+    to_abi_error_payload, EmptyResponseReason, ProviderError, ProviderErrorExt, ProviderErrorKind,
+    Result, TimeoutPhase,
+};
+pub use plugin::ProviderPlugin;
+pub use secret::SecretString;
+pub use service::{ProviderService, PROVIDER_SERVICE_KEY};
+pub use stream::AssistantMessageEventStream;
+pub use transform::{canonicalize_json, normalize_tool_call_id, transform_messages};
+pub use transport::{
+    parse_retry_after, HttpRequest, HttpResponse, HttpTransport, RecordedError, ReqwestTransport,
+    TapeEntry, TapeRecorder, TapeReplayTransport,
+};
+pub use types::{
+    Api, AssistantMessage, AssistantMessageEvent, CacheRetention, ContentBlock, Context,
+    ImageContent, MaxTokensField, Message, Model, ModelCost, ModelRef, OpenAiCompat, PayloadHook,
+    ReasoningEffort, RetryConfig, StopReason, StreamOptions, ThinkingFormat, TimeoutConfig,
+    ToolChoice, ToolDefinition, ToolResultMessage, Usage, UsageCost, UserContent,
+    WireStreamOptions,
+};

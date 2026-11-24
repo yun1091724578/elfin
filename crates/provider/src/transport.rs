@@ -1,0 +1,642 @@
+use crate::error::{ProviderError, ProviderErrorKind, Result};
+use async_trait::async_trait;
+use bytes::Bytes;
+use futures_util::{Stream, StreamExt};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, VecDeque};
+use std::fmt;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+pub type ByteStream = Pin<Box<dyn Stream<Item = Result<Bytes>> + Send>>;
+
+#[derive(Clone)]
+pub struct HttpRequest {
+    pub url: String,
+    pub headers: BTreeMap<String, String>,
+    pub body: Vec<u8>,
+}
+
+impl fmt::Debug for HttpRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HttpRequest")
+            .field("url", &redact_url(&self.url))
+            .field("headers", &redact_headers(&self.headers))
+            .field("body_len", &self.body.len())
+            .finish()
+    }
+}
+
+pub struct HttpResponse {
+    pub status: u16,
+    pub headers: BTreeMap<String, String>,
+    pub body: ByteStream,
+}
+
+impl HttpResponse {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        let lower = name.to_ascii_lowercase();
+        self.headers
+            .iter()
+            .find(|(k, _)| k.to_ascii_lowercase() == lower)
+            .map(|(_, v)| v.as_str())
+    }
+
+    /// Parse RFC 9110 `Retry-After` header (either delay-seconds or IMF-fixdate HTTP-date).
+    pub fn retry_after(&self) -> Option<Duration> {
+        let raw = self.header("retry-after")?.trim();
+        parse_retry_after(raw, SystemTime::now())
+    }
+
+    pub fn is_sse(&self) -> bool {
+        self.header("content-type")
+            .map(|ct| ct.to_ascii_lowercase().contains("text/event-stream"))
+            .unwrap_or(false)
+    }
+
+    pub async fn read_all_text(mut self) -> Result<String> {
+        let mut buf = Vec::new();
+        while let Some(chunk) = self.body.next().await {
+            buf.extend_from_slice(&chunk?);
+        }
+        Ok(String::from_utf8_lossy(&buf).into_owned())
+    }
+}
+
+/// Parse RFC 9110 §10.2.3 `Retry-After` value (delay-seconds or IMF-fixdate HTTP-date).
+pub fn parse_retry_after(raw: &str, now: SystemTime) -> Option<Duration> {
+    let trimmed = raw.trim();
+    if let Ok(secs) = trimmed.parse::<u64>() {
+        return Some(Duration::from_secs(secs));
+    }
+    if let Ok(secs_f) = trimmed.parse::<f64>() {
+        return Duration::try_from_secs_f64(secs_f).ok();
+    }
+    let target = parse_http_date(trimmed)?;
+    Some(target.duration_since(now).unwrap_or(Duration::ZERO))
+}
+
+/// Parse IMF-fixdate (`Sun, 06 Nov 1994 08:49:37 GMT`, RFC 9110 §5.6.7) into `SystemTime`.
+fn parse_http_date(s: &str) -> Option<SystemTime> {
+    let parts: Vec<&str> = s.split_whitespace().collect();
+    if parts.len() != 6 || parts[5] != "GMT" {
+        return None;
+    }
+    if !matches!(
+        parts[0],
+        "Mon," | "Tue," | "Wed," | "Thu," | "Fri," | "Sat," | "Sun,"
+    ) {
+        return None;
+    }
+    if parts[1].len() != 2 || !parts[1].bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if parts[3].len() != 4 || !parts[3].bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let day: i64 = parts[1].parse().ok()?;
+    let month: i64 = match parts[2] {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    let year: i64 = parts[3].parse().ok()?;
+    let hms: Vec<&str> = parts[4].split(':').collect();
+    if hms.len() != 3
+        || hms
+            .iter()
+            .any(|seg| seg.len() != 2 || !seg.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    let hour: i64 = hms[0].parse().ok()?;
+    let min: i64 = hms[1].parse().ok()?;
+    let sec: i64 = hms[2].parse().ok()?;
+    let max_day = days_in_month(year, month)?;
+    if !(1..=max_day).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&min)
+        || !(0..=60).contains(&sec)
+    {
+        return None;
+    }
+    let days = days_from_civil(year, month, day)?;
+    let total_secs = days
+        .checked_mul(86_400)?
+        .checked_add(hour.checked_mul(3_600)?)?
+        .checked_add(min.checked_mul(60)?)?
+        .checked_add(sec)?;
+    let secs_u64 = u64::try_from(total_secs).ok()?;
+    UNIX_EPOCH.checked_add(Duration::from_secs(secs_u64))
+}
+
+fn days_in_month(year: i64, month: i64) -> Option<i64> {
+    let is_leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => Some(31),
+        4 | 6 | 9 | 11 => Some(30),
+        2 => Some(if is_leap { 29 } else { 28 }),
+        _ => None,
+    }
+}
+
+/// Howard Hinnant's civil-from-days inverse: days since 1970-01-01 (checked arithmetic).
+fn days_from_civil(year: i64, month: i64, day: i64) -> Option<i64> {
+    if !(1970..=9999).contains(&year) {
+        return None;
+    }
+    let y = if month <= 2 {
+        year.checked_sub(1)?
+    } else {
+        year
+    };
+    let era = y.div_euclid(400);
+    let yoe = y.checked_sub(era.checked_mul(400)?)?;
+    let m = month;
+    let doy = (153i64.checked_mul(if m > 2 { m - 3 } else { m + 9 })? + 2) / 5 + day - 1;
+    let doe = yoe
+        .checked_mul(365)?
+        .checked_add(yoe / 4)?
+        .checked_sub(yoe / 100)?
+        .checked_add(doy)?;
+    era.checked_mul(146_097)?
+        .checked_add(doe)?
+        .checked_sub(719_468)
+}
+
+/// Pluggable HTTP transport abstraction (supports real `reqwest`, wire-level
+/// recording, and deterministic offline tape replay for RSI evaluations).
+#[async_trait]
+pub trait HttpTransport: Send + Sync {
+    async fn send(&self, request: HttpRequest) -> Result<HttpResponse>;
+
+    /// Per-request variant invoked by the executor with a dedicated `abort_reason` slot.
+    /// Before dropping an in-flight future on timeout or cancellation, the executor writes
+    /// the exact abort `ProviderError` into `abort_reason`, allowing concurrent requests on
+    /// the same recorder (such as `TapeRecorder`) to attribute each abort to its own entry.
+    async fn send_with_abort_reason(
+        &self,
+        request: HttpRequest,
+        _abort_reason: Arc<Mutex<Option<ProviderError>>>,
+    ) -> Result<HttpResponse> {
+        self.send(request).await
+    }
+}
+
+/// Production `reqwest` HTTP transport using `native-tls` (Windows Schannel on Windows).
+///
+/// Disables automatic HTTP redirects (`redirect::Policy::none()`) so custom auth headers
+/// (`x-api-key`, `authorization`, etc.) and POST bodies are never forwarded across origins.
+///
+/// When `loopback_only` is enabled or `CORDIS_TEST_BLOCK_EXTERNAL_EGRESS` is truthy (`1`/`true`/`yes`),
+/// non-loopback destinations are rejected immediately before any DNS lookup or socket I/O.
+#[derive(Clone)]
+pub struct ReqwestTransport {
+    client: reqwest::Client,
+    loopback_only: bool,
+}
+
+impl ReqwestTransport {
+    pub fn new() -> Result<Self> {
+        let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|e| {
+                ProviderError::new(
+                    ProviderErrorKind::Config,
+                    format!("failed to build reqwest client: {e}"),
+                )
+            })?;
+        Ok(Self {
+            client,
+            loopback_only: false,
+        })
+    }
+
+    pub fn with_client(client: reqwest::Client) -> Self {
+        Self {
+            client,
+            loopback_only: false,
+        }
+    }
+
+    /// Force this transport instance to allow only loopback destinations (`127.0.0.0/8`,
+    /// `::1`, `::ffff:127.0.0.0/8`, `localhost`) regardless of environment variables.
+    pub fn with_loopback_only(mut self, loopback_only: bool) -> Self {
+        self.loopback_only = loopback_only;
+        self
+    }
+}
+
+fn env_blocks_external_egress() -> bool {
+    std::env::var("CORDIS_TEST_BLOCK_EXTERNAL_EGRESS")
+        .map(|v| {
+            let trimmed = v.trim();
+            trimmed == "1"
+                || trimmed.eq_ignore_ascii_case("true")
+                || trimmed.eq_ignore_ascii_case("yes")
+        })
+        .unwrap_or(false)
+}
+
+/// True iff `url` targets a strictly local loopback host (`127.0.0.0/8`, `::1`,
+/// IPv4-mapped loopback `::ffff:127.0.0.0/8`, or `localhost`).
+pub(crate) fn is_loopback_url(url: &reqwest::Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    if host.eq_ignore_ascii_case("localhost") || host.eq_ignore_ascii_case("localhost.") {
+        return true;
+    }
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    match bare.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => v4.is_loopback(),
+        Ok(std::net::IpAddr::V6(v6)) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+        Err(_) => false,
+    }
+}
+
+#[async_trait]
+impl HttpTransport for ReqwestTransport {
+    async fn send(&self, request: HttpRequest) -> Result<HttpResponse> {
+        let safe_url = redact_url(&request.url);
+        let mut builder = self.client.post(&request.url);
+        for (k, v) in &request.headers {
+            builder = builder.header(k, v);
+        }
+        let built_req = builder.body(request.body).build().map_err(|e| {
+            ProviderError::new(
+                ProviderErrorKind::BadRequest,
+                format!("invalid HTTP request for {safe_url}: {}", e.without_url()),
+            )
+        })?;
+        if (self.loopback_only || env_blocks_external_egress()) && !is_loopback_url(built_req.url())
+        {
+            return Err(ProviderError::new(
+                ProviderErrorKind::Network,
+                format!(
+                    "network egress blocked by loopback-only guard for non-loopback host in {safe_url}"
+                ),
+            ));
+        }
+        let resp = self.client.execute(built_req).await.map_err(|e| {
+            ProviderError::new(
+                ProviderErrorKind::Network,
+                format!("HTTP request to {safe_url} failed: {}", e.without_url()),
+            )
+        })?;
+
+        let status = resp.status().as_u16();
+        let mut headers = BTreeMap::new();
+        for (k, v) in resp.headers() {
+            if let Ok(val) = v.to_str() {
+                headers.insert(k.as_str().to_ascii_lowercase(), val.to_string());
+            }
+        }
+        let stream = resp.bytes_stream().map(move |item| {
+            item.map_err(|e| {
+                ProviderError::new(
+                    ProviderErrorKind::Network,
+                    format!(
+                        "HTTP response stream from {safe_url} failed: {}",
+                        e.without_url()
+                    ),
+                )
+            })
+        });
+        Ok(HttpResponse {
+            status,
+            headers,
+            body: Box::pin(stream),
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecordedError {
+    pub kind: ProviderErrorKind,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+    /// Millisecond representation retained for backward compatibility with existing tapes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after_ms: Option<u64>,
+    /// Exact nanosecond representation of `retry_after` (takes precedence over `retry_after_ms`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after_nanos: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_code: Option<String>,
+}
+
+impl From<&ProviderError> for RecordedError {
+    fn from(err: &ProviderError) -> Self {
+        Self {
+            kind: err.kind.clone(),
+            message: err.message.clone(),
+            status: err.status,
+            retry_after_ms: err
+                .retry_after
+                .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
+            retry_after_nanos: err
+                .retry_after
+                .and_then(|d| u64::try_from(d.as_nanos()).ok()),
+            provider_code: err.provider_code.clone(),
+        }
+    }
+}
+
+impl From<RecordedError> for ProviderError {
+    fn from(rec: RecordedError) -> Self {
+        let retry_after = rec
+            .retry_after_nanos
+            .map(Duration::from_nanos)
+            .or_else(|| rec.retry_after_ms.map(Duration::from_millis));
+        let mut err = ProviderError::new(rec.kind, rec.message)
+            .with_retry_after(retry_after)
+            .with_provider_code(rec.provider_code);
+        if let Some(status) = rec.status {
+            err = err.with_status(status);
+        }
+        err
+    }
+}
+
+/// A single recorded wire-level HTTP/SSE exchange (request & response secrets redacted,
+/// transport send/stream errors preserved for faithful replay).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TapeEntry {
+    pub url: String,
+    pub request_headers: BTreeMap<String, String>,
+    pub request_body: String,
+    pub status: u16,
+    pub response_headers: BTreeMap<String, String>,
+    /// Raw UTF-8/byte response chunks as delivered on the wire.
+    pub chunks: Vec<Vec<u8>>,
+    /// Transport error if `send()` failed before receiving HTTP status/headers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub send_error: Option<RecordedError>,
+    /// Transport error if the response body stream failed mid-stream after `chunks`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_error: Option<RecordedError>,
+}
+
+pub(crate) use cordis_agent_ir::redact::{redact_headers, redact_url};
+
+/// Wraps any `HttpTransport` and records exact request payloads, redacted headers,
+/// raw response byte chunks, and transport failures for debugging or deterministic replay.
+pub struct TapeRecorder {
+    inner: Arc<dyn HttpTransport>,
+    entries: Arc<Mutex<Vec<TapeEntry>>>,
+}
+
+impl TapeRecorder {
+    pub fn new(inner: Arc<dyn HttpTransport>) -> Self {
+        Self {
+            inner,
+            entries: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    pub fn entries(&self) -> Vec<TapeEntry> {
+        self.entries.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl HttpTransport for TapeRecorder {
+    async fn send(&self, request: HttpRequest) -> Result<HttpResponse> {
+        self.send_with_abort_reason(request, Arc::new(Mutex::new(None)))
+            .await
+    }
+
+    async fn send_with_abort_reason(
+        &self,
+        request: HttpRequest,
+        abort_reason: Arc<Mutex<Option<ProviderError>>>,
+    ) -> Result<HttpResponse> {
+        let entry_idx = {
+            let mut guard = self.entries.lock().unwrap();
+            let idx = guard.len();
+            guard.push(TapeEntry {
+                url: redact_url(&request.url),
+                request_headers: redact_headers(&request.headers),
+                request_body: String::from_utf8_lossy(&request.body).into_owned(),
+                status: 0,
+                response_headers: BTreeMap::new(),
+                chunks: Vec::new(),
+                send_error: None,
+                stream_error: None,
+            });
+            idx
+        };
+
+        // Ensure that if this future is dropped before response headers arrive, this request's
+        // tape entry records the exact per-request `abort_reason` populated by the executor
+        // (or falls back to `Cancelled` when dropped for an unknown reason).
+        struct SendAbortGuard {
+            entries: Arc<Mutex<Vec<TapeEntry>>>,
+            abort_reason: Arc<Mutex<Option<ProviderError>>>,
+            idx: usize,
+            completed: bool,
+        }
+        impl Drop for SendAbortGuard {
+            fn drop(&mut self) {
+                if !self.completed {
+                    let reason = self
+                        .abort_reason
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.clone())
+                        .unwrap_or_else(|| {
+                            ProviderError::new(
+                                ProviderErrorKind::Cancelled,
+                                "recorded request aborted before response headers arrived",
+                            )
+                        });
+                    if let Ok(mut guard) = self.entries.lock() {
+                        if let Some(entry) = guard.get_mut(self.idx) {
+                            if entry.status == 0 && entry.send_error.is_none() {
+                                entry.send_error = Some(RecordedError::from(&reason));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut abort_guard = SendAbortGuard {
+            entries: Arc::clone(&self.entries),
+            abort_reason: Arc::clone(&abort_reason),
+            idx: entry_idx,
+            completed: false,
+        };
+
+        let resp = match self
+            .inner
+            .send_with_abort_reason(request, abort_reason)
+            .await
+        {
+            Ok(resp) => {
+                abort_guard.completed = true;
+                resp
+            }
+            Err(err) => {
+                abort_guard.completed = true;
+                let mut guard = self.entries.lock().unwrap();
+                guard[entry_idx].send_error = Some(RecordedError::from(&err));
+                return Err(err);
+            }
+        };
+
+        {
+            let mut guard = self.entries.lock().unwrap();
+            guard[entry_idx].status = resp.status;
+            guard[entry_idx].response_headers = redact_headers(&resp.headers);
+        }
+
+        let entries = Arc::clone(&self.entries);
+        let recording_stream = resp.body.map(move |item| {
+            let mut guard = entries.lock().unwrap();
+            match &item {
+                Ok(bytes) => guard[entry_idx].chunks.push(bytes.to_vec()),
+                Err(err) => guard[entry_idx].stream_error = Some(RecordedError::from(err)),
+            }
+            item
+        });
+
+        Ok(HttpResponse {
+            status: resp.status,
+            headers: resp.headers,
+            body: Box::pin(recording_stream),
+        })
+    }
+}
+
+pub type CapturedRequest = (String, BTreeMap<String, String>, String);
+
+/// Offline deterministic transport that replays recorded `TapeEntry` responses in FIFO order,
+/// including recorded `send_error` and mid-stream `stream_error`.
+pub struct TapeReplayTransport {
+    queue: Mutex<VecDeque<TapeEntry>>,
+    recorded_requests: Mutex<Vec<CapturedRequest>>,
+}
+
+impl TapeReplayTransport {
+    pub fn new(entries: impl IntoIterator<Item = TapeEntry>) -> Self {
+        Self {
+            queue: Mutex::new(entries.into_iter().collect()),
+            recorded_requests: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub fn captured_requests(&self) -> Vec<CapturedRequest> {
+        self.recorded_requests.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl HttpTransport for TapeReplayTransport {
+    async fn send(&self, request: HttpRequest) -> Result<HttpResponse> {
+        self.recorded_requests.lock().unwrap().push((
+            redact_url(&request.url),
+            redact_headers(&request.headers),
+            String::from_utf8_lossy(&request.body).into_owned(),
+        ));
+        let entry = self.queue.lock().unwrap().pop_front().ok_or_else(|| {
+            ProviderError::new(
+                ProviderErrorKind::Protocol,
+                "TapeReplayTransport exhausted: no more recorded responses",
+            )
+        })?;
+        if let Some(send_err) = entry.send_error {
+            return Err(send_err.into());
+        }
+        if entry.status == 0 {
+            return Err(ProviderError::new(
+                ProviderErrorKind::Protocol,
+                "recorded tape entry has status 0 (request did not complete before headers)",
+            ));
+        }
+        let mut items: Vec<Result<Bytes>> = entry
+            .chunks
+            .into_iter()
+            .map(|c| Ok(Bytes::from(c)))
+            .collect();
+        if let Some(stream_err) = entry.stream_error {
+            items.push(Err(stream_err.into()));
+        }
+        Ok(HttpResponse {
+            status: entry.status,
+            headers: entry.response_headers,
+            body: Box::pin(futures_util::stream::iter(items)),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loopback_url_classifier_allows_local_and_blocks_external() {
+        for allowed in [
+            "http://127.0.0.1:8080/v1/chat/completions",
+            "http://127.255.1.2/v1",
+            "http://[::1]:8080/v1",
+            "http://[::ffff:127.0.0.1]:8080/v1",
+            "http://localhost:3000/v1",
+            "http://LOCALHOST./v1",
+        ] {
+            let url = reqwest::Url::parse(allowed).unwrap();
+            assert!(is_loopback_url(&url), "expected loopback for {allowed}");
+        }
+        for blocked in [
+            "https://api.openai.com/v1/chat/completions",
+            "http://203.0.113.1/v1",
+            "http://0.0.0.0:8080/v1",
+            "http://[::]:8080/v1",
+            "http://localhost.evil.com/v1",
+            "http://169.254.169.254/latest/meta-data",
+        ] {
+            let url = reqwest::Url::parse(blocked).unwrap();
+            assert!(
+                !is_loopback_url(&url),
+                "expected non-loopback for {blocked}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn reqwest_transport_loopback_guard_rejects_external_host_without_io() {
+        let transport = ReqwestTransport::new().unwrap().with_loopback_only(true);
+        let err = transport
+            .send(HttpRequest {
+                url: "https://user:secret@203.0.113.1/v1?api_key=sk-123".to_string(),
+                headers: BTreeMap::new(),
+                body: Vec::new(),
+            })
+            .await
+            .err()
+            .expect("external egress must be rejected");
+        assert_eq!(err.kind, ProviderErrorKind::Network);
+        assert!(err.message.contains("network egress blocked"));
+        assert!(!err.message.contains("secret"));
+        assert!(!err.message.contains("sk-123"));
+    }
+}

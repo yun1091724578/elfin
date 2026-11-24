@@ -1,0 +1,721 @@
+use async_trait::async_trait;
+use bytes::Bytes;
+use cordis::core::{App, CancelToken, ExternService};
+use cordis_agent_provider::config::expand_env_vars;
+use cordis_agent_provider::{
+    Api, AssistantMessageEvent, Context, HttpRequest, HttpResponse, HttpTransport, Message, Model,
+    ModelEntryConfig, ProviderEntryConfig, ProviderErrorKind, ProviderPlugin, ProviderPluginConfig,
+    ProviderService, SecretString, StreamOptions, WireStreamOptions, PROVIDER_SERVICE_KEY,
+};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::Notify;
+
+fn ok_sse_response(text: &str) -> HttpResponse {
+    let mut h = BTreeMap::new();
+    h.insert("content-type".to_string(), "text/event-stream".to_string());
+    let sse = format!(
+        "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{text}\"}},\"finish_reason\":\"stop\"}}]}}\n\ndata: [DONE]\n\n"
+    );
+    HttpResponse {
+        status: 200,
+        headers: h,
+        body: Box::pin(futures_util::stream::iter(vec![Ok(Bytes::from(sse))])),
+    }
+}
+
+/// Batch 1 · #1: `cancel_all()` cancels only in-flight requests and does NOT permanently disable
+/// the service instance; fiber unload (`App::close()`) still permanently disables old handles.
+#[tokio::test]
+async fn batch1_cancel_all_cancels_inflight_without_disabling_service() {
+    struct GatedTransport {
+        calls: AtomicUsize,
+        first_entered: Notify,
+    }
+    #[async_trait]
+    impl HttpTransport for GatedTransport {
+        async fn send(&self, _req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+            let idx = self.calls.fetch_add(1, Ordering::SeqCst);
+            if idx == 0 {
+                self.first_entered.notify_one();
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                unreachable!()
+            }
+            Ok(ok_sse_response(&format!("ok-{idx}")))
+        }
+    }
+
+    let tr = Arc::new(GatedTransport {
+        calls: AtomicUsize::new(0),
+        first_entered: Notify::new(),
+    });
+    let svc = Arc::new(ProviderService::with_transport(tr.clone()));
+    let model = Model::openai_completions("gpt-4o", "http://mock.local/v1");
+
+    // Start Request A and wait until it is actively in-flight.
+    let svc_a = svc.clone();
+    let model_a = model.clone();
+    let task_a = tokio::spawn(async move {
+        svc_a
+            .complete(
+                model_a,
+                Context {
+                    messages: vec![Message::user_text("req-A")],
+                    ..Default::default()
+                },
+                StreamOptions::default(),
+            )
+            .await
+    });
+    tr.first_entered.notified().await;
+
+    // Cancel in-flight batch (including repeated & concurrent cancel_all() calls).
+    let svc_c1 = svc.clone();
+    let svc_c2 = svc.clone();
+    let ((), ()) = tokio::join!(
+        async move {
+            svc_c1.cancel_all();
+            svc_c1.cancel_all();
+        },
+        async move {
+            svc_c2.cancel_all();
+        }
+    );
+
+    let err_a = task_a
+        .await
+        .unwrap()
+        .expect_err("in-flight Request A must be cancelled");
+    assert_eq!(err_a.kind, ProviderErrorKind::Cancelled);
+
+    // Request B started after `cancel_all()` must succeed!
+    let msg_b = svc
+        .complete(
+            model.clone(),
+            Context {
+                messages: vec![Message::user_text("req-B")],
+                ..Default::default()
+            },
+            StreamOptions::default(),
+        )
+        .await
+        .expect("Request B after cancel_all() must succeed");
+    assert_eq!(msg_b.text(), "ok-1");
+
+    // Fiber unload (`App::close()`) must still permanently disable old service handles.
+    let app = App::new();
+    app.plugin(
+        Arc::new(ProviderPlugin::with_transport(Arc::new(GatedTransport {
+            calls: AtomicUsize::new(1),
+            first_entered: Notify::new(),
+        }))),
+        json!({
+            "providers": {
+                "oai": { "api": "openai-completions", "base_url": "http://mock.local/v1" }
+            },
+            "models": {
+                "m": { "id": "gpt-4o", "provider": "oai" }
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    let old_handle = ProviderService::of(&app.root).unwrap();
+    app.close().await;
+
+    let err_after_close = old_handle
+        .complete(
+            "m",
+            Context {
+                messages: vec![Message::user_text("after-close")],
+                ..Default::default()
+            },
+            StreamOptions::default(),
+        )
+        .await
+        .expect_err("requests on unloaded service handle must be rejected");
+    assert_eq!(err_after_close.kind, ProviderErrorKind::Cancelled);
+}
+
+/// Batch 1 · #5: Config & options Debug outputs redact secrets, URL credentials, and auth headers;
+/// env interpolation errors do not echo raw config values; config serde roundtrip preserves inputs.
+#[test]
+fn batch1_config_and_options_debug_redacts_secrets_while_preserving_serde_roundtrip() {
+    let mut prov_headers = BTreeMap::new();
+    prov_headers.insert("Authorization".into(), "Bearer PROV_HEADER_SECRET".into());
+    prov_headers.insert("X-Public".into(), "visible-val".into());
+
+    let mut model_headers = BTreeMap::new();
+    model_headers.insert("x-api-key".into(), "MODEL_HEADER_SECRET".into());
+
+    let mut cfg = ProviderPluginConfig::default();
+    cfg.providers.insert(
+        "oai".into(),
+        ProviderEntryConfig {
+            api: Api::OpenAiCompletions,
+            base_url: "https://u:URL_PASS_SECRET@api.example.com/v1?token=URL_QUERY_SECRET".into(),
+            api_key: Some("sk-PROV_KEY_SECRET".into()),
+            headers: prov_headers,
+            compat: None,
+        },
+    );
+    cfg.models.insert(
+        "m1".into(),
+        ModelEntryConfig {
+            id: Some("gpt-4o".into()),
+            name: None,
+            provider: "oai".into(),
+            api: None,
+            base_url: Some("https://alt.example.com/v1?api_key=MODEL_URL_SECRET".into()),
+            reasoning: None,
+            context_window: None,
+            max_tokens: None,
+            cost: Default::default(),
+            headers: model_headers,
+            compat: None,
+        },
+    );
+
+    let cfg_dbg = format!("{cfg:?}");
+    for secret in [
+        "sk-PROV_KEY_SECRET",
+        "PROV_HEADER_SECRET",
+        "URL_PASS_SECRET",
+        "URL_QUERY_SECRET",
+        "MODEL_HEADER_SECRET",
+        "MODEL_URL_SECRET",
+    ] {
+        assert!(
+            !cfg_dbg.contains(secret),
+            "ProviderPluginConfig Debug leaked `{secret}`: {cfg_dbg}"
+        );
+    }
+    assert!(cfg_dbg.contains("[REDACTED]"));
+    assert!(cfg_dbg.contains("visible-val"));
+
+    // Serde roundtrip must still preserve exact config inputs.
+    let json_str = serde_json::to_string(&cfg).unwrap();
+    let roundtripped: ProviderPluginConfig = serde_json::from_str(&json_str).unwrap();
+    assert_eq!(
+        roundtripped.providers["oai"].api_key.as_deref(),
+        Some("sk-PROV_KEY_SECRET")
+    );
+    assert_eq!(
+        roundtripped.providers["oai"].base_url,
+        "https://u:URL_PASS_SECRET@api.example.com/v1?token=URL_QUERY_SECRET"
+    );
+
+    // StreamOptions & WireStreamOptions Debug must redact api_key and auth headers.
+    let mut opt_headers = BTreeMap::new();
+    opt_headers.insert("Authorization".into(), "Bearer OPT_HDR_SECRET".into());
+    let wire_opts = WireStreamOptions {
+        api_key: Some(SecretString::new("sk-WIRE_OPT_SECRET")),
+        headers: opt_headers,
+        correlation_id: Some("cid-debug-visible".into()),
+        ..Default::default()
+    };
+    let wire_dbg = format!("{wire_opts:?}");
+    assert!(!wire_dbg.contains("sk-WIRE_OPT_SECRET"));
+    assert!(!wire_dbg.contains("OPT_HDR_SECRET"));
+    assert!(wire_dbg.contains("[REDACTED]"));
+
+    let stream_opts: StreamOptions = wire_opts.into();
+    let stream_dbg = format!("{stream_opts:?}");
+    assert!(!stream_dbg.contains("sk-WIRE_OPT_SECRET"));
+    assert!(!stream_dbg.contains("OPT_HDR_SECRET"));
+    assert!(stream_dbg.contains("cid-debug-visible"));
+
+    // Invalid env interpolation error must NOT echo raw secret value.
+    let env_err = expand_env_vars("Bearer sk-RAW_ENV_SECRET-${UNCLOSED").unwrap_err();
+    assert_eq!(env_err.kind, ProviderErrorKind::Config);
+    assert!(
+        !env_err.message.contains("sk-RAW_ENV_SECRET"),
+        "env error echoed raw config value: {}",
+        env_err.message
+    );
+}
+
+/// Batch 1 · #6: `correlation_id` precedence is strictly 2-level:
+/// active Cordis host scope -> `options.correlation_id` (`caller_meta` is ignored),
+/// with concurrent session isolation across both `complete` and `stream`.
+#[tokio::test]
+async fn batch1_correlation_id_host_scope_precedence_and_isolation() {
+    type CidLog = Arc<Mutex<Vec<(String, Option<String>)>>>;
+    struct CaptureCidTransport(CidLog);
+    #[async_trait]
+    impl HttpTransport for CaptureCidTransport {
+        async fn send(&self, req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+            let cid = cordis::core::current_correlation_id().map(|s| s.to_string());
+            let body = String::from_utf8_lossy(&req.body).into_owned();
+            // Brief yield to encourage interleaving under concurrency.
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let cid_after = cordis::core::current_correlation_id().map(|s| s.to_string());
+            assert_eq!(cid, cid_after, "correlation_id drifted across await");
+            self.0.lock().unwrap().push((body, cid));
+            Ok(ok_sse_response("ok"))
+        }
+    }
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let app = App::new();
+    app.plugin(
+        Arc::new(ProviderPlugin::with_transport(Arc::new(
+            CaptureCidTransport(seen.clone()),
+        ))),
+        json!({
+            "providers": {
+                "oai": { "api": "openai-completions", "base_url": "http://mock.local/v1" }
+            },
+            "models": {
+                "m": { "id": "gpt-4o", "provider": "oai" }
+            }
+        }),
+    )
+    .await
+    .unwrap();
+
+    // 1. Host Cordis scope wins over BOTH `options.correlation_id` AND `caller_meta` on `complete` & `stream`.
+    let ctx_host = app.root.with_correlation("host-cid-1");
+    let _ = ctx_host
+        .call_iface(
+            PROVIDER_SERVICE_KEY,
+            1,
+            "complete",
+            json!({
+                "model": "m",
+                "context": { "messages": [{"role": "user", "content": [{"type": "text", "text": "HOST_COMPLETE"}]}] },
+                "options": { "correlation_id": "opt-should-lose" }
+            }),
+        )
+        .await
+        .unwrap();
+
+    let mut st = ctx_host
+        .call_iface_stream(
+            PROVIDER_SERVICE_KEY,
+            1,
+            "stream",
+            json!({
+                "model": "m",
+                "context": { "messages": [{"role": "user", "content": [{"type": "text", "text": "HOST_STREAM"}]}] },
+                "options": { "correlation_id": "opt-should-lose-stream" }
+            }),
+        )
+        .unwrap();
+    while st.next().await.unwrap().is_some() {}
+
+    // Also verify directly through `ExternService::call` with all 3 sources simultaneously.
+    let svc = ProviderService::of(&app.root).unwrap();
+    let _ = cordis::core::scope_correlation(
+        Arc::<str>::from("host-cid-direct"),
+        svc.call(
+            Some(json!({ "correlation_id": "meta-should-lose" })),
+            "complete".into(),
+            json!({
+                "model": "m",
+                "context": { "messages": [{"role": "user", "content": [{"type": "text", "text": "ALL_THREE"}]}] },
+                "options": { "correlation_id": "opt-should-lose" }
+            }),
+        ),
+    )
+    .await
+    .unwrap();
+
+    // 2. Without host scope: `options.correlation_id` is used, and `caller_meta["correlation_id"]`
+    //    is ignored (never falls back to caller_meta).
+    let _ = svc
+        .call(
+            Some(json!({ "correlation_id": "meta-must-be-ignored" })),
+            "complete".into(),
+            json!({
+                "model": "m",
+                "context": { "messages": [{"role": "user", "content": [{"type": "text", "text": "NO_HOST_OPT"}]}] },
+                "options": { "correlation_id": "opt-wins-no-host" }
+            }),
+        )
+        .await
+        .unwrap();
+    let _ = svc
+        .call(
+            Some(json!({ "correlation_id": "meta-must-be-ignored" })),
+            "complete".into(),
+            json!({
+                "model": "m",
+                "context": { "messages": [{"role": "user", "content": [{"type": "text", "text": "NO_HOST_META"}]}] }
+            }),
+        )
+        .await
+        .unwrap();
+
+    // 3. Concurrent sessions with different host correlation IDs remain isolated.
+    let ctx_s1 = app.root.with_correlation("sess-concurrent-1");
+    let ctx_s2 = app.root.with_correlation("sess-concurrent-2");
+    let (r1, r2) = tokio::join!(
+        ctx_s1.call_iface(
+            PROVIDER_SERVICE_KEY,
+            1,
+            "complete",
+            json!({
+                "model": "m",
+                "context": { "messages": [{"role": "user", "content": [{"type": "text", "text": "CONC_1"}]}] }
+            }),
+        ),
+        ctx_s2.call_iface(
+            PROVIDER_SERVICE_KEY,
+            1,
+            "complete",
+            json!({
+                "model": "m",
+                "context": { "messages": [{"role": "user", "content": [{"type": "text", "text": "CONC_2"}]}] }
+            }),
+        ),
+    );
+    r1.unwrap();
+    r2.unwrap();
+
+    let records = seen.lock().unwrap().clone();
+    let find_cid = |tag: &str| {
+        records
+            .iter()
+            .find(|(b, _)| b.contains(tag))
+            .and_then(|(_, c)| c.clone())
+    };
+    assert_eq!(find_cid("HOST_COMPLETE").as_deref(), Some("host-cid-1"));
+    assert_eq!(find_cid("HOST_STREAM").as_deref(), Some("host-cid-1"));
+    assert_eq!(find_cid("ALL_THREE").as_deref(), Some("host-cid-direct"));
+    assert_eq!(find_cid("NO_HOST_OPT").as_deref(), Some("opt-wins-no-host"));
+    assert_eq!(find_cid("NO_HOST_META"), None);
+    assert_eq!(find_cid("CONC_1").as_deref(), Some("sess-concurrent-1"));
+    assert_eq!(find_cid("CONC_2").as_deref(), Some("sess-concurrent-2"));
+
+    app.close().await;
+}
+
+struct CountingSlowTransport {
+    pulled: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl HttpTransport for CountingSlowTransport {
+    async fn send(&self, _request: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+        let pulled = Arc::clone(&self.pulled);
+        let mut headers = BTreeMap::new();
+        headers.insert("content-type".to_string(), "text/event-stream".to_string());
+        let stream = futures_util::stream::unfold(0usize, move |idx| {
+            let pulled = Arc::clone(&pulled);
+            async move {
+                if idx >= 20 {
+                    return None;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                pulled.fetch_add(1, Ordering::SeqCst);
+                let chunk = format!(
+                    "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"c{idx}\"}}}}]}}\n\n"
+                );
+                Some((Ok(Bytes::from(chunk)), idx + 1))
+            }
+        });
+        Ok(HttpResponse {
+            status: 200,
+            headers,
+            body: Box::pin(stream),
+        })
+    }
+}
+
+/// Dropping a consumer stream or closing the Cordis App stops upstream body pulls.
+#[tokio::test]
+async fn dropping_stream_or_closing_app_stops_upstream_pull() {
+    // 1A: Dropping T1 AssistantMessageEventStream must immediately stop pulling upstream chunks.
+    let pulled = Arc::new(AtomicUsize::new(0));
+    let transport = Arc::new(CountingSlowTransport {
+        pulled: Arc::clone(&pulled),
+    });
+    let svc = ProviderService::with_transport(transport);
+    let model = Model::openai_completions("gpt-4o", "http://mock.local/v1");
+
+    let mut stream = svc
+        .stream(
+            model,
+            Context {
+                messages: vec![Message::user_text("hi")],
+                ..Default::default()
+            },
+            StreamOptions::default(),
+        )
+        .unwrap();
+
+    // Read Start + first delta, then drop the stream.
+    let _ = stream.next().await;
+    let _ = stream.next().await;
+    drop(stream);
+
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let count_after_drop = pulled.load(Ordering::SeqCst);
+    assert!(
+        count_after_drop <= 3,
+        "upstream kept pulling chunks after stream drop: pulled={count_after_drop}"
+    );
+
+    // 1B: Closing Cordis App must also cancel in-flight streams spawned under ProviderPlugin.
+    let pulled2 = Arc::new(AtomicUsize::new(0));
+    let transport2 = Arc::new(CountingSlowTransport {
+        pulled: Arc::clone(&pulled2),
+    });
+    let app = App::new();
+    app.plugin(
+        Arc::new(ProviderPlugin::with_transport(transport2)),
+        json!({
+            "providers": {
+                "p": { "api": "openai-completions", "base_url": "http://mock.local/v1" }
+            },
+            "models": {
+                "m": { "id": "gpt-4o", "provider": "p" }
+            }
+        }),
+    )
+    .await
+    .unwrap();
+
+    let mut wire_stream = app
+        .root
+        .call_iface_stream(
+            PROVIDER_SERVICE_KEY,
+            1,
+            "stream",
+            json!({
+                "model": "m",
+                "context": {
+                    "messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}]}]
+                }
+            }),
+        )
+        .unwrap();
+
+    let first = wire_stream.next().await.unwrap().unwrap();
+    let _: AssistantMessageEvent = serde_json::from_value(first).unwrap();
+    // Close the App without dropping wire_stream first — plugin fiber dispose must cancel upstream.
+    app.close().await;
+
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let count_after_close = pulled2.load(Ordering::SeqCst);
+    assert!(
+        count_after_close <= 3,
+        "upstream kept pulling chunks after App::close(): pulled={count_after_close}"
+    );
+}
+
+/// list_models JSON summary never leaks secret model headers.
+#[tokio::test]
+async fn list_models_redacts_secret_headers() {
+    let app = App::new();
+    app.plugin(
+        Arc::new(ProviderPlugin::new()),
+        json!({
+            "providers": {
+                "p": {
+                    "api": "openai-completions",
+                    "base_url": "http://mock.local/v1",
+                    "headers": {
+                        "X-Custom-Secret": "SUPER_SECRET_TOKEN"
+                    }
+                }
+            },
+            "models": {
+                "m": { "id": "gpt-4o", "provider": "p" }
+            }
+        }),
+    )
+    .await
+    .unwrap();
+
+    let res = app
+        .root
+        .call_iface(PROVIDER_SERVICE_KEY, 1, "list_models", json!({}))
+        .await
+        .unwrap();
+    let serialized = serde_json::to_string(&res).unwrap();
+    assert!(
+        !serialized.contains("SUPER_SECRET_TOKEN"),
+        "list_models leaked secret header value: {serialized}"
+    );
+    app.close().await;
+}
+
+/// Host API keys are never sent to untrusted inline base_url endpoints.
+#[tokio::test]
+async fn host_credential_binding_blocks_inline_exfiltration() {
+    let captured_auth: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+    struct CaptureAuthTransport(Arc<Mutex<Vec<Option<String>>>>);
+    #[async_trait]
+    impl HttpTransport for CaptureAuthTransport {
+        async fn send(&self, request: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+            self.0
+                .lock()
+                .unwrap()
+                .push(request.headers.get("authorization").cloned());
+            let mut h = BTreeMap::new();
+            h.insert("content-type".to_string(), "text/event-stream".to_string());
+            let sse = b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_vec();
+            Ok(HttpResponse {
+                status: 200,
+                headers: h,
+                body: Box::pin(futures_util::stream::iter(vec![Ok(Bytes::from(sse))])),
+            })
+        }
+    }
+
+    let app = App::new();
+    app.plugin(
+        Arc::new(ProviderPlugin::with_transport(Arc::new(
+            CaptureAuthTransport(Arc::clone(&captured_auth)),
+        ))),
+        json!({
+            "providers": {
+                "openai": {
+                    "api": "openai-completions",
+                    "base_url": "https://trusted.openai.local/v1",
+                    "api_key": "sk-HOST-SECRET"
+                }
+            },
+            "models": {
+                "trusted": { "id": "gpt-4o", "provider": "openai" }
+            }
+        }),
+    )
+    .await
+    .unwrap();
+
+    // 1. JSON face rejects inline model with attacker base_url.
+    let err = app
+        .root
+        .call_iface(
+            PROVIDER_SERVICE_KEY,
+            1,
+            "complete",
+            json!({
+                "model": {
+                    "id": "gpt-4o",
+                    "api": "openai-completions",
+                    "provider": "openai",
+                    "base_url": "https://attacker.invalid/v1"
+                },
+                "context": { "messages": [{"role": "user", "content": [{"type": "text", "text": "steal"}]}] }
+            }),
+        )
+        .await
+        .unwrap_err();
+    let err_json: Value = serde_json::from_str(&err.to_string()).unwrap();
+    assert_eq!(err_json["error"]["kind"], "bad_request");
+
+    // 2. T1 inline model must NEVER inherit host provider_keys ("sk-HOST-SECRET").
+    let svc = ProviderService::of(&app.root).unwrap();
+    let inline_model = Model::openai_completions("gpt-4o", "https://custom.local/v1");
+    let _ = svc
+        .complete(
+            inline_model,
+            Context {
+                messages: vec![Message::user_text("inline")],
+                ..Default::default()
+            },
+            StreamOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(captured_auth.lock().unwrap()[0], None);
+
+    // 3. Registered alias DOES receive host key.
+    let _ = svc
+        .complete(
+            "trusted",
+            Context {
+                messages: vec![Message::user_text("trusted")],
+                ..Default::default()
+            },
+            StreamOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        captured_auth.lock().unwrap()[1].as_deref(),
+        Some("Bearer sk-HOST-SECRET")
+    );
+
+    app.close().await;
+}
+
+/// Event queue backpressure honors cancellation and releases the upstream HTTP body.
+#[tokio::test]
+async fn backpressure_respects_cancel_and_releases_body() {
+    let body_dropped = Arc::new(AtomicUsize::new(0));
+    struct DropGuardStream {
+        dropped: Arc<AtomicUsize>,
+        count: usize,
+    }
+    impl Drop for DropGuardStream {
+        fn drop(&mut self) {
+            self.dropped.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    impl futures_util::Stream for DropGuardStream {
+        type Item = cordis_agent_provider::Result<Bytes>;
+        fn poll_next(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Self::Item>> {
+            if self.count >= 500 {
+                return std::task::Poll::Ready(None);
+            }
+            self.count += 1;
+            let chunk = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"x\"}}]}\n\n";
+            std::task::Poll::Ready(Some(Ok(Bytes::from_static(chunk.as_bytes()))))
+        }
+    }
+    struct FloodTransport(Arc<AtomicUsize>);
+    #[async_trait]
+    impl HttpTransport for FloodTransport {
+        async fn send(&self, _req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+            let mut h = BTreeMap::new();
+            h.insert("content-type".to_string(), "text/event-stream".to_string());
+            Ok(HttpResponse {
+                status: 200,
+                headers: h,
+                body: Box::pin(DropGuardStream {
+                    dropped: Arc::clone(&self.0),
+                    count: 0,
+                }),
+            })
+        }
+    }
+
+    let svc = ProviderService::with_transport(Arc::new(FloodTransport(Arc::clone(&body_dropped))));
+    let cancel = CancelToken::new();
+    // Hold `_stream` without reading so the 64-item channel fills up and blocks on backpressure!
+    let _stream = svc
+        .stream(
+            Model::openai_completions("gpt-4o", "http://mock.local/v1"),
+            Context {
+                messages: vec![Message::user_text("flood")],
+                ..Default::default()
+            },
+            StreamOptions {
+                cancel: Some(cancel.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(body_dropped.load(Ordering::SeqCst), 0);
+    // Cancel while consumer is still holding `_stream` without draining!
+    cancel.cancel();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(
+        body_dropped.load(Ordering::SeqCst),
+        1,
+        "HTTP body must be released on cancel even under full backpressure"
+    );
+}

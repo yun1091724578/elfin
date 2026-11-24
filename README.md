@@ -1,0 +1,23 @@
+# cordis-agent
+
+基于 [`rust-cordis-sdk`](https://crates.io/crates/rust-cordis-sdk) `0.1.5` 的模块化 AI Agent 工程。
+
+## 契约锚点（`provider@1`）
+
+- **方法矩阵**：`complete`、`stream`、`list_models` 均同时支持 `call_iface` 与 `call_iface_stream`（值方法在流面为单元素流；`stream` 在值面委托给 `complete`）。
+- **凭证安全**：JSON 面仅接受已注册模型别名，拒绝内联模型；对外摘要、`Debug`、错误消息与 Tape 均脱敏密钥与 URL 凭据；默认禁用 HTTP 自动重定向。
+- **归因优先级**：仅两级——**宿主 Cordis 作用域 (`current_correlation_id()`) → `options.correlation_id`**，不读取 `caller_meta`。
+- **错误契约（对 ADR 0004 的有意偏离）**：`ExternService` 返回 `cordis::abi::ErrorPayload`（透传 `code` / `category` / `certainty` / `retry` / `detail`；`certainty` 遵循 ADR 0003 仅标 `reported` 或 `unknown`）。为兼容旧版字符串调用方与 `StreamSink::fail(String)`，`ErrorPayload.error` 有意保留内层 JSON 字符串，纯文本消息在 `detail.message`。
+- **流式终态**：已启动的 `stream` 总是以唯一 `Done` 或 `Error`（含 `partial`）事件结算后关闭；调用方以终态事件判定业务成功或失败。
+
+## 构建与门禁
+
+Windows GNU 工具链请统一通过 `.\cargo.cmd` 执行（避免中文路径与缺失独立 MinGW 链接器问题，且勿对 `Cargo.lock` 执行无过滤 `cargo update` 触发 `windows-sys 0.61`）：
+
+```powershell
+.\cargo.cmd fmt --all -- --check
+.\cargo.cmd run --locked --offline -p xtask -- arch
+.\cargo.cmd run --locked --offline -p xtask -- test
+.\cargo.cmd clippy --workspace --all-targets --locked --offline -- -D warnings
+```
+

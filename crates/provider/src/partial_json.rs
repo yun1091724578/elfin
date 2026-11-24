@@ -1,0 +1,126 @@
+use serde_json::Value;
+
+/// Best-effort incremental parser for partial JSON strings streamed in tool call deltas.
+///
+/// Returns `Some(Value)` whenever the prefix can be safely closed into valid JSON,
+/// or `None` if not enough structure has arrived yet.
+pub fn parse_partial_json(input: &str) -> Option<Value> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+        return Some(v);
+    }
+
+    let mut stack: Vec<char> = Vec::new();
+    let mut in_string = false;
+    let mut escaped = false;
+
+    for ch in trimmed.chars() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '{' => stack.push('}'),
+            '[' => stack.push(']'),
+            '}' | ']' if stack.last() == Some(&ch) => {
+                stack.pop();
+            }
+            _ => {}
+        }
+    }
+
+    let mut candidate = trimmed.to_string();
+    if in_string {
+        if escaped {
+            candidate.pop();
+        }
+        candidate.push('"');
+    }
+
+    // Try closing directly, then with trailing punctuation trimmed if needed.
+    for _ in 0..4 {
+        let mut attempt = candidate.clone();
+        for &closer in stack.iter().rev() {
+            attempt.push(closer);
+        }
+        if let Ok(v) = serde_json::from_str::<Value>(&attempt) {
+            return Some(v);
+        }
+
+        // Trim trailing incomplete separator / colon / dangling key.
+        let t = candidate.trim_end();
+        if let Some(stripped) = t.strip_suffix(',') {
+            candidate = stripped.to_string();
+        } else if let Some(stripped) = t.strip_suffix(':') {
+            // Append `null` for an incomplete object value, e.g. `{"a":` -> `{"a":null}`
+            let mut with_null = stripped.to_string();
+            with_null.push_str(":null");
+            for &closer in stack.iter().rev() {
+                with_null.push(closer);
+            }
+            if let Ok(v) = serde_json::from_str::<Value>(&with_null) {
+                return Some(v);
+            }
+            // Otherwise strip the dangling key before the colon.
+            if let Some(last_comma) = stripped.rfind(',') {
+                candidate = stripped[..last_comma].to_string();
+            } else if let Some(last_brace) = stripped.rfind('{') {
+                candidate = stripped[..=last_brace].to_string();
+            } else {
+                break;
+            }
+        } else if t.ends_with('"') && stack.last() == Some(&'}') {
+            // Possibly a dangling key in an object like `{"a":1,"b"` -> strip `,"b"`.
+            if let Some(last_comma) = t.rfind(',') {
+                candidate = t[..last_comma].to_string();
+            } else if let Some(last_brace) = t.rfind('{') {
+                candidate = t[..=last_brace].to_string();
+            } else {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+
+    None
+}
+
+/// Capped wrapper around [`parse_partial_json`] to guarantee O(1)-bounded work per chunk
+/// and avoid quadratic blowup / oversized queue snapshots on large tool arguments.
+///
+/// Parses incrementally while `raw.len() <= 4096`; above that cap returns `None` and
+/// defers full parsing until `ToolCallEnd`.
+pub fn maybe_parse_partial_json(raw: &str, _delta: &str) -> Option<Value> {
+    if raw.len() <= 4096 {
+        parse_partial_json(raw)
+    } else {
+        None
+    }
+}
+
+/// Parse the finalized raw tool call argument string.
+///
+/// - Empty / whitespace-only string -> `{}` (valid 0-argument tool call, `parse_error = None`).
+/// - Valid JSON -> `(value, None)`.
+/// - Malformed / truncated JSON -> `(Value::Null, Some(err_msg))` while caller preserves `raw_arguments`.
+pub fn parse_final_tool_args(raw: &str) -> (Value, Option<String>) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return (Value::Object(serde_json::Map::new()), None);
+    }
+    match serde_json::from_str::<Value>(trimmed) {
+        Ok(value) => (value, None),
+        Err(err) => (Value::Null, Some(err.to_string())),
+    }
+}
