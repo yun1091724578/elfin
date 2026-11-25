@@ -34,6 +34,10 @@ impl Plugin for ProviderPlugin {
         "cordis-agent-provider"
     }
 
+    fn provision(&self) -> Vec<String> {
+        vec![PROVIDER_SERVICE_KEY.to_string()]
+    }
+
     fn validate(&self, raw: Config) -> std::result::Result<Config, ValidationError> {
         if raw.is_null() {
             return Ok(raw);

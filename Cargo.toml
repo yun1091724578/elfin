@@ -23,11 +23,3 @@ futures-util = "0.3"
 bytes = "1"
 thiserror = "2"
 async-trait = "0.1"
-
-# Pre-publish Stage 2 local patch for end-to-end integration against rust-cordis 0.1.6.
-# Remove once rust-cordis 0.1.6 is published to crates.io and re-lock against registry.
-[patch.crates-io]
-rust-cordis-abi = { path = "../rust-cordis/crates/abi" }
-rust-cordis-core = { path = "../rust-cordis/crates/core" }
-rust-cordis-macros = { path = "../rust-cordis/crates/macros" }
-rust-cordis-sdk = { path = "../rust-cordis/crates/sdk" }
