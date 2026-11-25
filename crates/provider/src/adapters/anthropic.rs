@@ -67,7 +67,9 @@ impl ApiAdapter for AnthropicAdapter {
         let cache_ctrl = cache_control_value(options.cache_retention);
         let transformed = transform_messages(&context.messages, model);
 
-        // Anthropic requires consecutive tool results to be merged into a single `user` message.
+        // Anthropic requires strictly alternating `user` / `assistant` roles; consecutive
+        // same-role messages (e.g. ToolResult followed by User, or Users separated by an
+        // empty/errored Assistant message) are merged into a single message's content array.
         let mut wire_messages: Vec<Value> = Vec::new();
         let mut idx = 0;
         while idx < transformed.len() {
@@ -80,7 +82,7 @@ impl ApiAdapter for AnthropicAdapter {
                             "Anthropic user message must contain at least one non-empty text or image block",
                         ));
                     }
-                    wire_messages.push(json!({ "role": "user", "content": blocks }));
+                    push_or_merge_wire_message(&mut wire_messages, "user", blocks);
                     idx += 1;
                 }
                 Message::ToolResult(_) => {
@@ -110,7 +112,7 @@ impl ApiAdapter for AnthropicAdapter {
                             break;
                         }
                     }
-                    wire_messages.push(json!({ "role": "user", "content": blocks }));
+                    push_or_merge_wire_message(&mut wire_messages, "user", blocks);
                 }
                 Message::Assistant(asst) => {
                     let mut blocks: Vec<Value> = Vec::new();
@@ -169,7 +171,7 @@ impl ApiAdapter for AnthropicAdapter {
                         }
                     }
                     if !blocks.is_empty() {
-                        wire_messages.push(json!({ "role": "assistant", "content": blocks }));
+                        push_or_merge_wire_message(&mut wire_messages, "assistant", blocks);
                     }
                     idx += 1;
                 }
@@ -311,6 +313,18 @@ impl ApiAdapter for AnthropicAdapter {
     fn new_decoder(&self, model: &Model) -> Box<dyn SseDecoder> {
         Box::new(AnthropicDecoder::new(model))
     }
+}
+
+fn push_or_merge_wire_message(wire_messages: &mut Vec<Value>, role: &str, mut blocks: Vec<Value>) {
+    if let Some(last) = wire_messages.last_mut() {
+        if last.get("role").and_then(|r| r.as_str()) == Some(role) {
+            if let Some(arr) = last.get_mut("content").and_then(|c| c.as_array_mut()) {
+                arr.append(&mut blocks);
+                return;
+            }
+        }
+    }
+    wire_messages.push(json!({ "role": role, "content": blocks }));
 }
 
 /// Extract the `(major, minor)` version pair from any Claude model ID, regardless of
@@ -792,23 +806,10 @@ impl SseDecoder for AnthropicDecoder {
             }
             "error" => {
                 let err_obj = payload.get("error").unwrap_or(&payload);
-                let msg = err_obj
-                    .get("message")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("Anthropic SSE error event");
-                let err_type = err_obj
-                    .get("type")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string);
-                let kind = match err_type.as_deref() {
-                    Some("rate_limit_error") => ProviderErrorKind::RateLimited,
-                    Some("authentication_error") | Some("permission_error") => {
-                        ProviderErrorKind::Auth
-                    }
-                    Some("overloaded_error") => ProviderErrorKind::Upstream { status: Some(529) },
-                    _ => ProviderErrorKind::Upstream { status: None },
-                };
-                return Err(ProviderError::new(kind, msg.to_string()).with_provider_code(err_type));
+                return Err(ProviderError::from_sse_error_object(
+                    err_obj,
+                    "Anthropic SSE error event",
+                ));
             }
             _ => {
                 // Tolerate unknown future Anthropic events.

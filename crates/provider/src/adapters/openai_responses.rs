@@ -736,8 +736,13 @@ impl SseDecoder for OpenAiResponsesDecoder {
                     Some("function_call") => {
                         let call_id = item
                             .get("call_id")
-                            .or_else(|| item.get("id"))
                             .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| {
+                                item.get("id")
+                                    .and_then(|v| v.as_str())
+                                    .filter(|s| !s.is_empty())
+                            })
                             .unwrap_or("call_0")
                             .to_string();
                         let name = item
@@ -1181,32 +1186,31 @@ impl SseDecoder for OpenAiResponsesDecoder {
                 }
                 if let Some(resp) = payload.get("response") {
                     self.apply_usage(resp);
-                    let status = resp.get("status").and_then(|v| v.as_str()).unwrap_or("");
-                    let has_tool_call = self.message.content.iter().any(|b| {
-                        matches!(
-                            b,
-                            ContentBlock::ToolCall {
-                                incomplete: false,
-                                ..
-                            }
-                        )
-                    });
-                    if self.message.stop_reason != StopReason::Refusal {
-                        self.message.stop_reason = if status == "incomplete" {
-                            match resp
-                                .pointer("/incomplete_details/reason")
-                                .and_then(|v| v.as_str())
-                            {
-                                Some("max_output_tokens") => StopReason::Length,
-                                Some("content_filter") => StopReason::ContentFilter,
-                                _ => StopReason::Length,
-                            }
-                        } else if has_tool_call {
-                            StopReason::ToolUse
-                        } else {
-                            StopReason::Stop
-                        };
-                    }
+                }
+                let has_tool_call = self.message.content.iter().any(|b| {
+                    matches!(
+                        b,
+                        ContentBlock::ToolCall {
+                            incomplete: false,
+                            ..
+                        }
+                    )
+                });
+                if self.message.stop_reason != StopReason::Refusal {
+                    self.message.stop_reason = if is_incomplete {
+                        match payload
+                            .pointer("/response/incomplete_details/reason")
+                            .and_then(|v| v.as_str())
+                        {
+                            Some("max_output_tokens") => StopReason::Length,
+                            Some("content_filter") => StopReason::ContentFilter,
+                            _ => StopReason::Length,
+                        }
+                    } else if has_tool_call {
+                        StopReason::ToolUse
+                    } else {
+                        StopReason::Stop
+                    };
                 }
             }
             "response.failed" | "error" => {

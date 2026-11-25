@@ -104,21 +104,8 @@ pub fn validate_config_static(cfg: &ProviderPluginConfig) -> std::result::Result
     }
 
     if let Some(retry) = cfg.default_retry {
-        let max_safe = std::time::Duration::from_secs(365 * 24 * 3600);
-        if retry.initial_backoff > max_safe {
-            issues.push(
-                "default_retry.initial_backoff: exceeds maximum supported duration".to_string(),
-            );
-        }
-        if retry.max_backoff > max_safe {
-            issues
-                .push("default_retry.max_backoff: exceeds maximum supported duration".to_string());
-        }
-        if retry.initial_backoff > retry.max_backoff {
-            issues.push(
-                "default_retry.initial_backoff: must be less than or equal to max_backoff"
-                    .to_string(),
-            );
+        if let Err(err) = crate::executor::validate_retry(retry) {
+            issues.push(format!("default_retry.{}", err.message));
         }
     }
 
@@ -245,10 +232,12 @@ where
                 "empty env placeholder `${}` in config",
             ));
         }
-        let val = lookup(var_name).ok_or_else(|| {
+        let val = lookup(var_name).filter(|v| !v.is_empty()).ok_or_else(|| {
             ProviderError::new(
                 ProviderErrorKind::Config,
-                format!("environment variable `{var_name}` referenced in config is not set"),
+                format!(
+                    "environment variable `{var_name}` referenced in config is not set or empty"
+                ),
             )
         })?;
         out.push_str(&val);

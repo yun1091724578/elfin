@@ -175,10 +175,22 @@ pub async fn run_stream(
 /// Tokio timer wheel registrations never overflow or panic on any platform.
 const MAX_SAFE_TIMEOUT: Duration = Duration::from_secs(365 * 24 * 3600);
 
+/// Upper bound on error response bodies buffered into memory (256 KiB).
+const MAX_ERROR_BODY_BYTES: usize = 256 * 1024;
+
 async fn read_stream_to_text(body: &mut crate::transport::ByteStream) -> Result<String> {
     let mut buf = Vec::new();
     while let Some(chunk) = body.next().await {
-        buf.extend_from_slice(&chunk?);
+        let chunk = chunk?;
+        let remaining = MAX_ERROR_BODY_BYTES.saturating_sub(buf.len());
+        if remaining == 0 {
+            break;
+        }
+        let take = chunk.len().min(remaining);
+        buf.extend_from_slice(&chunk[..take]);
+        if buf.len() >= MAX_ERROR_BODY_BYTES {
+            break;
+        }
     }
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
@@ -196,6 +208,28 @@ pub(crate) fn validate_timeouts(timeouts: TimeoutConfig) -> Result<()> {
                 format!("timeout `{name}` exceeds maximum supported duration"),
             ));
         }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_retry(retry: RetryConfig) -> Result<()> {
+    let now = Instant::now();
+    for (name, dur) in [
+        ("initial_backoff", retry.initial_backoff),
+        ("max_backoff", retry.max_backoff),
+    ] {
+        if dur > MAX_SAFE_TIMEOUT || now.checked_add(dur).is_none() {
+            return Err(ProviderError::new(
+                ProviderErrorKind::Config,
+                format!("{name}: exceeds maximum supported duration"),
+            ));
+        }
+    }
+    if retry.initial_backoff > retry.max_backoff {
+        return Err(ProviderError::new(
+            ProviderErrorKind::Config,
+            "initial_backoff: must be less than or equal to max_backoff",
+        ));
     }
     Ok(())
 }
@@ -337,11 +371,14 @@ async fn run_single_attempt(
         };
 
         if let Ok(v) = serde_json::from_str::<Value>(&body_text) {
-            if v.get("error").is_some() {
-                return Err((
-                    ProviderError::from_http_status(200, &body_text, retry_after),
-                    AssistantMessage::empty_for(model),
-                ));
+            if v.get("error").filter(|e| !e.is_null()).is_some() {
+                let fallback_msg = format!(
+                    "HTTP 200 error payload: {}",
+                    body_text.chars().take(256).collect::<String>()
+                );
+                let err = ProviderError::from_sse_error_object(&v, &fallback_msg)
+                    .with_retry_after(retry_after);
+                return Err((err, AssistantMessage::empty_for(model)));
             }
         }
         return Err((

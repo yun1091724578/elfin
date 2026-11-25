@@ -242,6 +242,7 @@ impl ProviderService {
             ));
         }
         let mut staged_keys = BTreeMap::new();
+        let mut staged_removed_keys = std::collections::BTreeSet::new();
         let mut staged_provider_endpoints = BTreeMap::new();
         for (prov_name, prov) in &cfg.providers {
             let endpoint = crate::config::canonical_endpoint(&prov.base_url).ok_or_else(|| {
@@ -260,6 +261,8 @@ impl ProviderService {
                         bound_endpoint: Some(endpoint),
                     },
                 );
+            } else {
+                staged_removed_keys.insert(prov_name.clone());
             }
         }
 
@@ -364,10 +367,14 @@ impl ProviderService {
                 .get(&staged.provider)
                 .and_then(|k| k.bound_endpoint.as_deref())
                 .or_else(|| {
-                    guard
-                        .provider_keys
-                        .get(&staged.provider)
-                        .and_then(|k| k.bound_endpoint.as_deref())
+                    if staged_removed_keys.contains(&staged.provider) {
+                        None
+                    } else {
+                        guard
+                            .provider_keys
+                            .get(&staged.provider)
+                            .and_then(|k| k.bound_endpoint.as_deref())
+                    }
                 });
             if let Some(key_ep) = effective_key_ep {
                 if staged_ep.as_deref() != Some(key_ep) {
@@ -400,6 +407,9 @@ impl ProviderService {
         }
         if let Some(dm) = &cfg.default_model {
             guard.default_model = Some(dm.clone());
+        }
+        for removed in &staged_removed_keys {
+            guard.provider_keys.remove(removed);
         }
         guard.provider_keys.extend(staged_keys);
         guard.models.extend(staged_models);
@@ -530,6 +540,7 @@ impl ProviderService {
         let timeouts = options.timeouts.unwrap_or(default_timeouts);
         crate::executor::validate_timeouts(timeouts)?;
         let retry = options.retry.unwrap_or(default_retry);
+        crate::executor::validate_retry(retry)?;
 
         if self.lifecycle_cancel.is_cancelled() {
             return Err(ProviderError::cancelled(

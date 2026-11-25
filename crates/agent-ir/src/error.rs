@@ -202,6 +202,8 @@ impl ProviderError {
         } else if embedded_status.is_some_and(|st| (400..500).contains(&st) && st != 408)
             || code_lower.contains("invalid_request")
             || code_lower.contains("bad_request")
+            || code_lower.contains("not_found")
+            || code_lower.contains("request_too_large")
         {
             ProviderErrorKind::BadRequest
         } else if code_lower.contains("overloaded") {

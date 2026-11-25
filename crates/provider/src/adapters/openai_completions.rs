@@ -611,6 +611,7 @@ impl SseDecoder for OpenAiCompletionsDecoder {
                         } else {
                             let i = self.message.content.len();
                             let call_id = id_part
+                                .filter(|s| !s.is_empty())
                                 .map(str::to_string)
                                 .unwrap_or_else(|| format!("call_{wire_index}"));
                             let call_name = name_part.unwrap_or("").to_string();
