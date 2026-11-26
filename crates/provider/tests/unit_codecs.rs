@@ -642,3 +642,262 @@ fn r2_p3_usage_compute_cost_ignores_non_finite_rates() {
         usage.cost
     );
 }
+
+#[test]
+fn r3_p2_openai_completions_empty_finish_reason_and_max_index_safety() {
+    use cordis_agent_provider::adapters::openai_completions::OpenAiCompletionsAdapter;
+    use cordis_agent_provider::adapters::{ApiAdapter, DecoderSink};
+    use cordis_agent_provider::sse::SseEvent;
+    use cordis_agent_provider::AssistantMessageEvent;
+
+    let model = Model::openai_completions("gpt-4o", "https://api.openai.com/v1");
+    let adapter = OpenAiCompletionsAdapter;
+
+    // Case 1: Empty `finish_reason: ""` on an intermediate delta must NOT prematurely terminate
+    // or close the active text block.
+    let mut decoder = adapter.new_decoder(&model);
+    let mut sink = DecoderSink::default();
+    decoder
+        .on_event(
+            &SseEvent {
+                event: None,
+                data: r#"{"choices":[{"index":0,"delta":{"content":"hel"},"finish_reason":""}]}"#
+                    .to_string(),
+                id: None,
+            },
+            &mut sink,
+        )
+        .unwrap();
+    let events_mid = std::mem::take(&mut sink.events);
+    assert!(
+        !events_mid
+            .iter()
+            .any(|e| matches!(e, AssistantMessageEvent::TextEnd { .. })),
+        "empty finish_reason must not emit premature TextEnd: {events_mid:?}"
+    );
+    decoder
+        .on_event(
+            &SseEvent {
+                event: None,
+                data:
+                    r#"{"choices":[{"index":0,"delta":{"content":"lo"},"finish_reason":"stop"}]}"#
+                        .to_string(),
+                id: None,
+            },
+            &mut sink,
+        )
+        .unwrap();
+    let (msg, saw_terminal) = decoder.finish();
+    assert!(saw_terminal);
+    assert_eq!(msg.text(), "hello");
+
+    // Case 2: Explicit `index: usize::MAX` followed by omitted-index tool call must NOT panic with overflow.
+    let mut dec2 = adapter.new_decoder(&model);
+    let mut sink2 = DecoderSink::default();
+    let max_idx_chunk = format!(
+        r#"{{"choices":[{{"index":0,"delta":{{"tool_calls":[{{"index":{},"id":"call_max","function":{{"name":"a","arguments":"{{}}"}}}}]}}}}]}}"#,
+        usize::MAX
+    );
+    dec2.on_event(
+        &SseEvent {
+            event: None,
+            data: max_idx_chunk,
+            id: None,
+        },
+        &mut sink2,
+    )
+    .unwrap();
+    // Follow-up tool call omitting `index` with a new id must allocate a free slot (or return Err), never panic.
+    let res = dec2.on_event(
+        &SseEvent {
+            event: None,
+            data: r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"id":"call_next","function":{"name":"b","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}"#
+                .to_string(),
+            id: None,
+        },
+        &mut sink2,
+    );
+    assert!(
+        res.is_ok(),
+        "omitted index after usize::MAX should allocate free slot without panicking: {res:?}"
+    );
+    let (msg2, _) = dec2.finish();
+    let tool_count = msg2
+        .content
+        .iter()
+        .filter(|b| matches!(b, ContentBlock::ToolCall { .. }))
+        .count();
+    assert_eq!(tool_count, 2);
+}
+
+#[test]
+fn r3_p2_openai_responses_incomplete_item_stays_incomplete_after_completed() {
+    use cordis_agent_provider::adapters::openai_responses::OpenAiResponsesAdapter;
+    use cordis_agent_provider::adapters::{ApiAdapter, DecoderSink};
+    use cordis_agent_provider::sse::SseEvent;
+    use cordis_agent_provider::AssistantMessageEvent;
+
+    let model = Model::openai_responses("gpt-4o", "https://api.openai.com/v1");
+    let mut decoder = OpenAiResponsesAdapter.new_decoder(&model);
+    let mut sink = DecoderSink::default();
+
+    for data in [
+        r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"call_inc","name":"run"}}"#,
+        r#"{"type":"response.function_call_arguments.delta","output_index":0,"delta":"{\"a\":1"}"#,
+        r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","call_id":"call_inc","name":"run","status":"incomplete"}}"#,
+        r#"{"type":"response.completed","response":{"status":"completed"}}"#,
+    ] {
+        decoder
+            .on_event(
+                &SseEvent {
+                    event: None,
+                    data: data.to_string(),
+                    id: None,
+                },
+                &mut sink,
+            )
+            .unwrap();
+    }
+    decoder.on_eof(&mut sink).unwrap();
+    let events = std::mem::take(&mut sink.events);
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, AssistantMessageEvent::ToolCallEnd { .. })),
+        "incomplete output_item must NEVER emit ToolCallEnd on response.completed or EOF: {events:?}"
+    );
+    let (msg, _) = decoder.finish();
+    match &msg.content[0] {
+        ContentBlock::ToolCall {
+            incomplete,
+            arguments,
+            parse_error,
+            ..
+        } => {
+            assert!(*incomplete, "incomplete flag must stay true");
+            assert_eq!(*arguments, serde_json::Value::Null);
+            assert!(parse_error.is_some());
+        }
+        other => panic!("expected ToolCall, got {other:?}"),
+    }
+}
+
+#[test]
+fn r3_p2_p3_sse_bom_only_first_line_and_single_buffer_event_limit() {
+    use cordis_agent_provider::sse::SseParser;
+
+    // 1. BOM stripped on line 1, preserved on subsequent lines (WHATWG SSE spec).
+    let mut parser = SseParser::new();
+    let items = parser.push("\u{FEFF}data: first\n\u{FEFF}data: second\n\n".as_bytes());
+    assert_eq!(items.len(), 1);
+    match &items[0] {
+        cordis_agent_provider::sse::SseItem::Event(ev) => {
+            assert_eq!(
+                ev.data, "first",
+                "UTF-8 BOM must ONLY be stripped on the very first line of the stream"
+            );
+        }
+        other => panic!("expected Event, got {other:?}"),
+    }
+
+    // 2. Empty `data:\n` flood must still enforce max_event_bytes strictly without Vec amplification.
+    let mut limited = SseParser::with_limits(1024, 16);
+    let flood = "data:\n".repeat(32);
+    let err = limited
+        .push_checked(flood.as_bytes())
+        .expect_err("32 empty data lines must exceed 16-byte event limit");
+    assert_eq!(err.kind, cordis_agent_provider::ProviderErrorKind::Protocol);
+}
+
+#[test]
+fn r3_p3_partial_json_nested_dangling_key_preserves_inner_object() {
+    let parsed =
+        cordis_agent_provider::partial_json::parse_partial_json(r#"{"outer":1,"inner":{"k""#)
+            .expect("nested partial object should parse");
+    assert_eq!(
+        parsed,
+        json!({"outer": 1, "inner": {}}),
+        "dangling key inside nested object must NOT slice back to the outer comma"
+    );
+}
+
+#[test]
+fn r3_p3_anthropic_region_prefixed_model_version_and_empty_tool_id() {
+    use cordis_agent_provider::adapters::anthropic::AnthropicAdapter;
+    use cordis_agent_provider::adapters::{ApiAdapter, DecoderSink};
+    use cordis_agent_provider::sse::SseEvent;
+    use cordis_agent_provider::{Context, Message, ReasoningEffort, StreamOptions};
+
+    let adapter = AnthropicAdapter;
+    let ctx = Context {
+        messages: vec![Message::user_text("hi")],
+        ..Default::default()
+    };
+
+    // 1. `us-east-5/claude-sonnet-4-5` must parse as (4, 5) -> manual thinking (`enabled`), NOT adaptive!
+    let m45 = Model::anthropic_messages("us-east-5/claude-sonnet-4-5", "https://api.anthropic.com");
+    let req45 = adapter
+        .build_request(
+            &m45,
+            &ctx,
+            &StreamOptions {
+                max_tokens: Some(4096),
+                reasoning_effort: Some(ReasoningEffort::High),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        req45.payload["thinking"]["type"],
+        json!("enabled"),
+        "region prefix `us-east-5/` must not misclassify claude-sonnet-4-5 as Claude 5 adaptive: {}",
+        req45.payload
+    );
+
+    // 2. `us-east-1/claude-opus-4-7` must parse as (4, 7) -> adaptive + native `xhigh`!
+    let m47 = Model::anthropic_messages("us-east-1/claude-opus-4-7", "https://api.anthropic.com");
+    let req47 = adapter
+        .build_request(
+            &m47,
+            &ctx,
+            &StreamOptions {
+                max_tokens: Some(4096),
+                reasoning_effort: Some(ReasoningEffort::XHigh),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        req47.payload["thinking"]["type"],
+        json!("adaptive"),
+        "region prefix `us-east-1/` must not misclassify claude-opus-4-7 as Claude 1: {}",
+        req47.payload
+    );
+    assert_eq!(req47.payload["output_config"]["effort"], json!("xhigh"));
+
+    // 3. Empty `tool_use` `id: ""` must fall back to non-empty synthetic id `"toolu_0"`.
+    let mut dec = adapter.new_decoder(&m47);
+    let mut sink = DecoderSink::default();
+    dec.on_event(
+        &SseEvent {
+            event: None,
+            data: r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"","name":"ls"}}"#
+                .to_string(),
+            id: None,
+        },
+        &mut sink,
+    )
+    .unwrap();
+    let (msg, _) = dec.finish();
+    match &msg.content[0] {
+        ContentBlock::ToolCall { id, .. } => {
+            assert!(
+                !id.is_empty(),
+                "empty tool_use id must fall back to non-empty id"
+            );
+        }
+        other => panic!("expected ToolCall, got {other:?}"),
+    }
+}

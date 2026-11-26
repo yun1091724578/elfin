@@ -483,7 +483,11 @@ impl SseDecoder for OpenAiCompletionsDecoder {
             return Ok(());
         };
 
-        if let Some(reason) = choice.get("finish_reason").and_then(|r| r.as_str()) {
+        if let Some(reason) = choice
+            .get("finish_reason")
+            .and_then(|r| r.as_str())
+            .filter(|s| !s.is_empty())
+        {
             self.saw_finish_reason = true;
             // Preserve Refusal if delta.refusal was already observed; OpenAI sends
             // `finish_reason: "stop"` after refusal deltas.
@@ -624,11 +628,22 @@ impl SseDecoder for OpenAiCompletionsDecoder {
                                 } else if self.tool_call_slots.is_empty() {
                                     0
                                 } else {
-                                    self.tool_call_slots
+                                    match self
+                                        .tool_call_slots
                                         .keys()
                                         .next_back()
-                                        .map(|&k| k + 1)
-                                        .unwrap_or(0)
+                                        .and_then(|&k| k.checked_add(1))
+                                    {
+                                        Some(next) => next,
+                                        None => (0usize..)
+                                            .find(|cand| !self.tool_call_slots.contains_key(cand))
+                                            .ok_or_else(|| {
+                                                ProviderError::new(
+                                                    ProviderErrorKind::Protocol,
+                                                    "tool call index space exhausted",
+                                                )
+                                            })?,
+                                    }
                                 }
                             } else {
                                 self.tool_call_slots

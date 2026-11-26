@@ -1708,3 +1708,90 @@ async fn r2_p2_apply_config_refreshes_provider_headers_on_surviving_model_aliase
         Some("keep")
     );
 }
+
+#[tokio::test]
+async fn r3_p2_incremental_model_apply_config_inherits_existing_provider_headers() {
+    let seen: Arc<Mutex<Vec<BTreeMap<String, String>>>> = Arc::new(Mutex::new(Vec::new()));
+    struct CaptureHeaders(Arc<Mutex<Vec<BTreeMap<String, String>>>>);
+    #[async_trait]
+    impl HttpTransport for CaptureHeaders {
+        async fn send(&self, req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+            self.0.lock().unwrap().push(req.headers);
+            Ok(ok_sse_response("ok"))
+        }
+    }
+
+    let svc = ProviderService::with_transport(Arc::new(CaptureHeaders(Arc::clone(&seen))));
+    let cfg1 = ProviderPluginConfig {
+        providers: BTreeMap::from([(
+            "oai".to_string(),
+            ProviderEntryConfig {
+                api: Api::OpenAiCompletions,
+                base_url: "http://mock.local/v1".to_string(),
+                api_key: None,
+                headers: BTreeMap::from([("X-Tenant".to_string(), "tenant-1".to_string())]),
+                compat: None,
+            },
+        )]),
+        models: BTreeMap::from([(
+            "m1".to_string(),
+            ModelEntryConfig {
+                id: Some("gpt-4o".to_string()),
+                name: None,
+                provider: "oai".to_string(),
+                api: None,
+                base_url: None,
+                reasoning: None,
+                context_window: None,
+                max_tokens: None,
+                cost: Default::default(),
+                headers: BTreeMap::new(),
+                compat: None,
+            },
+        )]),
+        ..Default::default()
+    };
+    svc.apply_config(&cfg1).unwrap();
+
+    // Incremental model-only update (providers omitted) pointing at the SAME provider endpoint
+    // must inherit existing provider_headers (`x-tenant: tenant-1`) while preserving own headers.
+    let cfg2 = ProviderPluginConfig {
+        providers: BTreeMap::new(),
+        models: BTreeMap::from([(
+            "m2".to_string(),
+            ModelEntryConfig {
+                id: Some("gpt-4o-mini".to_string()),
+                name: None,
+                provider: "oai".to_string(),
+                api: Some(Api::OpenAiCompletions),
+                base_url: Some("http://mock.local/v1".to_string()),
+                reasoning: None,
+                context_window: None,
+                max_tokens: None,
+                cost: Default::default(),
+                headers: BTreeMap::from([("X-Model-Opt".to_string(), "opt2".to_string())]),
+                compat: None,
+            },
+        )]),
+        ..Default::default()
+    };
+    svc.apply_config(&cfg2).unwrap();
+
+    svc.complete(
+        "m2",
+        Context {
+            messages: vec![Message::user_text("hi")],
+            ..Default::default()
+        },
+        StreamOptions::default(),
+    )
+    .await
+    .unwrap();
+    let h = seen.lock().unwrap().last().unwrap().clone();
+    assert_eq!(
+        h.get("x-tenant").map(String::as_str),
+        Some("tenant-1"),
+        "incremental model update must inherit existing provider headers: {h:?}"
+    );
+    assert_eq!(h.get("x-model-opt").map(String::as_str), Some("opt2"));
+}

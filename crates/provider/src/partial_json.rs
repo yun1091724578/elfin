@@ -1,9 +1,11 @@
 use serde_json::Value;
 
-/// Find the last byte offset of `target` in `s` that lies OUTSIDE JSON string literals.
-fn rfind_outside_strings(s: &str, target: char) -> Option<usize> {
+/// Find the last byte offset of `target` in `s` that lies OUTSIDE JSON string literals
+/// and strictly INSIDE the currently open innermost container at `target_depth`.
+fn rfind_in_innermost_container(s: &str, target_depth: usize, target: char) -> Option<usize> {
     let mut in_string = false;
     let mut escaped = false;
+    let mut depth = 0usize;
     let mut last = None;
     for (idx, ch) in s.char_indices() {
         if in_string {
@@ -16,10 +18,24 @@ fn rfind_outside_strings(s: &str, target: char) -> Option<usize> {
             }
             continue;
         }
-        if ch == '"' {
-            in_string = true;
-        } else if ch == target {
-            last = Some(idx);
+        match ch {
+            '"' => in_string = true,
+            '{' | '[' => {
+                depth += 1;
+                if depth == target_depth {
+                    last = if ch == target { Some(idx) } else { None };
+                }
+            }
+            '}' | ']' => {
+                if depth == target_depth {
+                    last = None;
+                }
+                depth = depth.saturating_sub(1);
+            }
+            _ if ch == target && depth == target_depth => {
+                last = Some(idx);
+            }
+            _ => {}
         }
     }
     last
@@ -96,19 +112,21 @@ pub fn parse_partial_json(input: &str) -> Option<Value> {
             if let Ok(v) = serde_json::from_str::<Value>(&with_null) {
                 return Some(v);
             }
-            // Otherwise strip the dangling key before the colon (never slicing inside a string).
-            if let Some(last_comma) = rfind_outside_strings(stripped, ',') {
+            // Otherwise strip the dangling key before the colon within the innermost open object.
+            let depth = stack.len();
+            if let Some(last_comma) = rfind_in_innermost_container(stripped, depth, ',') {
                 candidate = stripped[..last_comma].to_string();
-            } else if let Some(last_brace) = rfind_outside_strings(stripped, '{') {
+            } else if let Some(last_brace) = rfind_in_innermost_container(stripped, depth, '{') {
                 candidate = stripped[..=last_brace].to_string();
             } else {
                 break;
             }
         } else if t.ends_with('"') && stack.last() == Some(&'}') {
             // Possibly a dangling key or invalid value in an object like `{"a":1,"b"` -> strip `,"b"`.
-            if let Some(last_comma) = rfind_outside_strings(t, ',') {
+            let depth = stack.len();
+            if let Some(last_comma) = rfind_in_innermost_container(t, depth, ',') {
                 candidate = t[..last_comma].to_string();
-            } else if let Some(last_brace) = rfind_outside_strings(t, '{') {
+            } else if let Some(last_brace) = rfind_in_innermost_container(t, depth, '{') {
                 candidate = t[..=last_brace].to_string();
             } else {
                 break;

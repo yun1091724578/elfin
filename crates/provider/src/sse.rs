@@ -31,10 +31,15 @@ pub struct SseParser {
     line_buf: String,
     /// Previous chunk ended with `\r`; skip a leading `\n` on the next chunk.
     pending_lf: bool,
+    /// Tracks whether the first line of the stream has been processed (UTF-8 BOM is stripped
+    /// only on the first line per the WHATWG SSE specification).
+    seen_first_line: bool,
     event_type: Option<String>,
-    data_lines: Vec<String>,
+    /// Single contiguous data buffer for the active event (avoids `Vec<String>` + `join` peak
+    /// memory doubling and enforces strict `max_event_bytes` overhead).
+    data_buf: String,
+    has_data: bool,
     last_id: Option<String>,
-    event_bytes: usize,
     max_line_bytes: usize,
     max_event_bytes: usize,
 }
@@ -56,10 +61,11 @@ impl SseParser {
             utf8_buf: Vec::new(),
             line_buf: String::new(),
             pending_lf: false,
+            seen_first_line: false,
             event_type: None,
-            data_lines: Vec::new(),
+            data_buf: String::new(),
+            has_data: false,
             last_id: None,
-            event_bytes: 0,
             max_line_bytes,
             max_event_bytes,
         }
@@ -244,8 +250,13 @@ impl SseParser {
     }
 
     fn process_line_inner(&mut self, line: &str, enforce_limits: bool) -> Result<Option<SseItem>> {
-        // Strip UTF-8 BOM on the very first line if present.
-        let line = line.strip_prefix('\u{FEFF}').unwrap_or(line);
+        // Strip UTF-8 BOM only on the very first line of the stream (WHATWG SSE spec).
+        let line = if !self.seen_first_line {
+            self.seen_first_line = true;
+            line.strip_prefix('\u{FEFF}').unwrap_or(line)
+        } else {
+            line
+        };
 
         if line.is_empty() {
             return Ok(self.flush_event().map(SseItem::Event));
@@ -271,14 +282,16 @@ impl SseParser {
                 self.event_type = Some(value.to_string());
             }
             "data" => {
-                let added = value
+                let sep = usize::from(self.has_data);
+                let next_bytes = self
+                    .data_buf
                     .len()
-                    .saturating_add(usize::from(!self.data_lines.is_empty()));
-                let next_bytes = self.event_bytes.saturating_add(added);
+                    .saturating_add(sep)
+                    .saturating_add(value.len());
                 if enforce_limits && next_bytes > self.max_event_bytes {
-                    self.data_lines.clear();
+                    self.data_buf.clear();
+                    self.has_data = false;
                     self.event_type = None;
-                    self.event_bytes = 0;
                     return Err(ProviderError::new(
                         ProviderErrorKind::Protocol,
                         format!(
@@ -287,8 +300,11 @@ impl SseParser {
                         ),
                     ));
                 }
-                self.event_bytes = next_bytes;
-                self.data_lines.push(value.to_string());
+                if self.has_data {
+                    self.data_buf.push('\n');
+                }
+                self.data_buf.push_str(value);
+                self.has_data = true;
             }
             "id" if !value.contains('\0') => {
                 self.last_id = Some(value.to_string());
@@ -300,13 +316,12 @@ impl SseParser {
     }
 
     fn flush_event(&mut self) -> Option<SseEvent> {
-        self.event_bytes = 0;
-        if self.data_lines.is_empty() {
+        if !self.has_data {
             self.event_type = None;
             return None;
         }
-        let data = self.data_lines.join("\n");
-        self.data_lines.clear();
+        self.has_data = false;
+        let data = std::mem::take(&mut self.data_buf);
         let event = self.event_type.take();
         let id = self.last_id.clone();
         Some(SseEvent { event, data, id })

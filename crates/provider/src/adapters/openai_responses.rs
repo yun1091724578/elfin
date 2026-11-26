@@ -376,6 +376,9 @@ struct OpenAiResponsesDecoder {
     started_slots: BTreeMap<usize, bool>,
     /// Track which content indices have emitted their `*End` event.
     closed_slots: BTreeMap<usize, bool>,
+    /// Tool-call content indices explicitly marked `status: "incomplete"` on `output_item.done`.
+    /// Must never be closed or emit `ToolCallEnd` on a subsequent `response.completed` or EOF.
+    incomplete_tool_slots: std::collections::BTreeSet<usize>,
     saw_terminal: bool,
     response_incomplete: bool,
 }
@@ -391,6 +394,7 @@ impl OpenAiResponsesDecoder {
             split_content_slots: BTreeMap::new(),
             started_slots: BTreeMap::new(),
             closed_slots: BTreeMap::new(),
+            incomplete_tool_slots: std::collections::BTreeSet::new(),
             saw_terminal: false,
             response_incomplete: false,
         }
@@ -1146,6 +1150,7 @@ impl SseDecoder for OpenAiResponsesDecoder {
                                 *parse_error =
                                     Some("tool call incomplete (response truncated)".to_string());
                             }
+                            self.incomplete_tool_slots.insert(idx);
                             return Ok(());
                         }
                     }
@@ -1162,6 +1167,9 @@ impl SseDecoder for OpenAiResponsesDecoder {
                 }
                 let indices: Vec<usize> = (0..self.message.content.len()).collect();
                 for idx in indices {
+                    if self.incomplete_tool_slots.contains(&idx) {
+                        continue;
+                    }
                     // On `response.incomplete`, keep uncompleted tool calls open (never fabricate
                     // `ToolCallEnd`) and mark their incomplete/parse_error state explicitly.
                     // Completed tool calls were already closed on `response.output_item.done`.
@@ -1179,6 +1187,7 @@ impl SseDecoder for OpenAiResponsesDecoder {
                                 *parse_error =
                                     Some("tool call incomplete (response truncated)".to_string());
                             }
+                            self.incomplete_tool_slots.insert(idx);
                             continue;
                         }
                     }
@@ -1234,11 +1243,12 @@ impl SseDecoder for OpenAiResponsesDecoder {
     fn on_eof(&mut self, sink: &mut DecoderSink) -> Result<()> {
         let indices: Vec<usize> = (0..self.message.content.len()).collect();
         for idx in indices {
-            if self.response_incomplete
-                && matches!(
-                    self.message.content.get(idx),
-                    Some(ContentBlock::ToolCall { .. })
-                )
+            if self.incomplete_tool_slots.contains(&idx)
+                || (self.response_incomplete
+                    && matches!(
+                        self.message.content.get(idx),
+                        Some(ContentBlock::ToolCall { .. })
+                    ))
             {
                 continue;
             }

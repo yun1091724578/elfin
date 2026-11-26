@@ -331,21 +331,22 @@ fn push_or_merge_wire_message(wire_messages: &mut Vec<Value>, role: &str, mut bl
 /// family name (`opus`, `sonnet`, `haiku`, `fable`, `mythos`, or future alphabetic families).
 fn claude_version_pair(model_id: &str) -> Option<(u32, u32)> {
     let lower = model_id.to_ascii_lowercase();
-    if !lower.contains("claude") {
-        return None;
-    }
     let tokens: Vec<&str> = lower
         .split(['-', '.', '_', '/', ':'])
         .filter(|s| !s.is_empty())
         .collect();
-    for (idx, tok) in tokens.iter().enumerate() {
+    // Only inspect tokens AFTER the `claude` token so region/endpoint prefixes like
+    // `us-east-5/claude-sonnet-4-5` never misclassify the region number as a Claude major version.
+    let claude_pos = tokens.iter().position(|&t| t == "claude")?;
+    for (offset, tok) in tokens[claude_pos + 1..].iter().enumerate() {
+        let idx = claude_pos + 1 + offset;
         if let Ok(major) = tok.parse::<u32>() {
             // Skip 8-digit date stamps like 20250514.
             if major >= 100 {
                 continue;
             }
             // Accept any preceding alphabetic token (e.g. `claude`, `opus`, `sonnet`, `haiku`, `fable`, `mythos`).
-            let prev = idx.checked_sub(1).and_then(|i| tokens.get(i)).copied();
+            let prev = tokens.get(idx - 1).copied();
             if !prev.is_some_and(|p| p.chars().all(|c| c.is_ascii_alphabetic())) {
                 continue;
             }
@@ -641,6 +642,7 @@ impl SseDecoder for AnthropicDecoder {
                         let id = cb
                             .get("id")
                             .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
                             .unwrap_or("toolu_0")
                             .to_string();
                         let name = cb

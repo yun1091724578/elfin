@@ -12,13 +12,13 @@ use cordis_agent_provider::{
     Api, AssistantMessage, AssistantMessageEvent, CacheRetention, ContentBlock, Context,
     MaxTokensField, Message, Model, ModelCost, ModelEntryConfig, OpenAiCompat, ProviderEntryConfig,
     ProviderErrorKind, ProviderPlugin, ProviderPluginConfig, ProviderService, ReqwestTransport,
-    StopReason, StreamOptions, TapeRecorder, TapeReplayTransport, ThinkingFormat, TimeoutConfig,
-    ToolChoice, ToolDefinition, Usage,
+    RetryConfig, StopReason, StreamOptions, TapeRecorder, TapeReplayTransport, ThinkingFormat,
+    TimeoutConfig, ToolChoice, ToolDefinition, Usage,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -264,6 +264,30 @@ fn cost_of(u: &Usage) -> f64 {
     copy.cost.map(|c| c.total).unwrap_or(0.0)
 }
 
+fn contains_exact_int(text: &str, expected: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit()
+            || (bytes[i] == b'-' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit())
+        {
+            let start = i;
+            if bytes[i] == b'-' {
+                i += 1;
+            }
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            if &text[start..i] == expected {
+                return true;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
 fn extract_rust_code(text: &str) -> String {
     if let Some(start) = text.find("```rust") {
         let after = &text[start + 7..];
@@ -327,9 +351,38 @@ fn main() {{
         ));
     }
 
-    let run = Command::new(&bin_path)
-        .output()
-        .map_err(|e| format!("run compiled binary failed: {e}"))?;
+    let mut child = Command::new(&bin_path)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("spawn compiled binary failed: {e}"))?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let timed_out = loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break false,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break true;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = std::fs::remove_dir_all(&dir);
+                return Err(format!("wait compiled binary failed: {e}"));
+            }
+        }
+    };
+    if timed_out {
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err("compiled binary timed out after 10s (possible infinite loop)".to_string());
+    }
+    let run = child
+        .wait_with_output()
+        .map_err(|e| format!("collect compiled binary output failed: {e}"))?;
     let _ = std::fs::remove_dir_all(&dir);
     if !run.status.success() {
         return Err(format!(
@@ -967,7 +1020,8 @@ fn drain_on_timeout(instance: &Instance) {
         }
         let total_ms = started.elapsed().as_millis() as u64;
         // 25 + 40 + 17 = 82
-        let passed = err_msg.is_none() && parallel_count >= 2 && final_text.contains("82");
+        let passed =
+            err_msg.is_none() && parallel_count == 3 && contains_exact_int(&final_text, "82");
         results.push(EvalResult {
             id: "E06_parallel_tool_calls".to_string(),
             category: "tool-calling".to_string(),
@@ -1128,7 +1182,7 @@ fn drain_on_timeout(instance: &Instance) {
                     m1.thinking_deltas, m1.text_deltas
                 ));
             }
-            if !ans1.contains("10") {
+            if !contains_exact_int(&ans1, "10") {
                 return Err(format!("turn 1 wrong math answer: {ans1:?}"));
             }
 
@@ -1140,7 +1194,7 @@ fn drain_on_timeout(instance: &Instance) {
             let (msg2, _m2) = run_one_stream(&svc, "ds-reasoner", ctx, default_opts(2048)).await?;
             sum_usage(&mut usage, &msg2.usage);
             let ans2 = msg2.text();
-            if !ans2.contains("17") {
+            if !contains_exact_int(&ans2, "17") {
                 return Err(format!("turn 2 wrong answer: {ans2:?}"));
             }
             Ok((
@@ -1412,17 +1466,14 @@ fn drain_on_timeout(instance: &Instance) {
                 .map(|t| t.elapsed().as_millis() as u64)
                 .unwrap_or(0);
             let res = stream.result().await;
-            let close_start = Instant::now();
-            tokio::time::timeout(Duration::from_secs(3), cancel_app.close())
-                .await
-                .map_err(|_| "App::close() timed out after live stream cancel".to_string())?;
-            let close_ms = close_start.elapsed().as_millis() as u64;
 
             if deltas < 5 {
                 return Err(format!("stream finished before 5 deltas (deltas={deltas})"));
             }
             if terminal_err_kind != Some(ProviderErrorKind::Cancelled) {
-                return Err(format!("expected Cancelled terminal event, got {terminal_err_kind:?}"));
+                return Err(format!(
+                    "expected Cancelled terminal event, got {terminal_err_kind:?}"
+                ));
             }
             if partial_len == 0 {
                 return Err("cancelled terminal event lost partial text".to_string());
@@ -1431,10 +1482,18 @@ fn drain_on_timeout(instance: &Instance) {
                 return Err(format!("expected Err(Cancelled), got {res:?}"));
             }
             Ok(format!(
-                "cancelled after {deltas} deltas (cancel_latency={cancel_ms}ms, partial_chars={partial_len}, app_close={close_ms}ms)"
+                "cancelled after {deltas} deltas (cancel_latency={cancel_ms}ms, partial_chars={partial_len})"
             ))
         }
         .await;
+        let close_start = Instant::now();
+        let close_res = tokio::time::timeout(Duration::from_secs(3), cancel_app.close()).await;
+        let close_ms = close_start.elapsed().as_millis() as u64;
+        let outcome = match (outcome, close_res) {
+            (Ok(detail), Ok(())) => Ok(format!("{detail}, app_close={close_ms}ms")),
+            (Ok(_), Err(_)) => Err("App::close() timed out after live stream cancel".to_string()),
+            (Err(e), _) => Err(e),
+        };
         let total_ms = started.elapsed().as_millis() as u64;
         results.push(EvalResult {
             id: "E11_live_cancel_and_close".to_string(),
@@ -1482,8 +1541,12 @@ fn drain_on_timeout(instance: &Instance) {
         let mut usage = Usage::default();
         let mut ttft_ms = 0u64;
         let outcome: std::result::Result<String, String> = async {
-            let (live_msg, m) =
-                run_one_stream(&rec_svc, "ds-chat", ctx.clone(), default_opts(128)).await?;
+            let mut rec_opts = default_opts(128);
+            rec_opts.retry = Some(RetryConfig {
+                max_retries: 0,
+                ..Default::default()
+            });
+            let (live_msg, m) = run_one_stream(&rec_svc, "ds-chat", ctx.clone(), rec_opts).await?;
             ttft_ms = m.ttft_ms;
             sum_usage(&mut usage, &live_msg.usage);
             let entries = tap_rec.entries();
@@ -1508,20 +1571,23 @@ fn drain_on_timeout(instance: &Instance) {
             replay_model.provider = "deepseek-oai".to_string();
             replay_model.compat = Some(deepseek_compat());
             replay_model.cost = deepseek_cost();
-            replay_app
-                .plugin(
-                    Arc::new(ProviderPlugin::with_transport(replay)),
-                    json!(null),
-                )
-                .await
-                .map_err(|e| format!("mount replay plugin: {e}"))?;
-            let replay_svc = ProviderService::of(&replay_app.root).expect("resolve replay");
-            replay_svc.register_model("ds-chat", replay_model);
-
-            let (replayed_msg, _) =
-                run_one_stream(&replay_svc, "ds-chat", ctx, default_opts(128)).await?;
+            let replay_res: std::result::Result<AssistantMessage, String> = async {
+                replay_app
+                    .plugin(
+                        Arc::new(ProviderPlugin::with_transport(replay)),
+                        json!(null),
+                    )
+                    .await
+                    .map_err(|e| format!("mount replay plugin: {e}"))?;
+                let replay_svc = ProviderService::of(&replay_app.root).expect("resolve replay");
+                replay_svc.register_model("ds-chat", replay_model);
+                let (replayed_msg, _) =
+                    run_one_stream(&replay_svc, "ds-chat", ctx, default_opts(128)).await?;
+                Ok(replayed_msg)
+            }
+            .await;
             replay_app.close().await;
-            rec_app.close().await;
+            let replayed_msg = replay_res?;
 
             if replayed_msg.content != live_msg.content
                 || replayed_msg.stop_reason != live_msg.stop_reason
@@ -1535,6 +1601,7 @@ fn drain_on_timeout(instance: &Instance) {
             ))
         }
         .await;
+        rec_app.close().await;
         let total_ms = started.elapsed().as_millis() as u64;
         results.push(EvalResult {
             id: "E12_tape_record_and_replay".to_string(),
@@ -1640,7 +1707,13 @@ fn drain_on_timeout(instance: &Instance) {
                 .iter()
                 .filter(|b| matches!(b, ContentBlock::Thinking { thinking, .. } if !thinking.is_empty()))
                 .count();
-            if !msg1.text().contains("53") {
+            if think_blocks == 0 || m1.thinking_deltas == 0 {
+                return Err(format!(
+                    "expected non-empty Thinking block & deltas on Anthropic reasoner (think_blocks={think_blocks} deltas={})",
+                    m1.thinking_deltas
+                ));
+            }
+            if !contains_exact_int(&msg1.text(), "53") {
                 return Err(format!("turn 1 wrong answer: {:?}", msg1.text()));
             }
             ctx.messages.push(Message::Assistant(msg1));
@@ -1650,7 +1723,7 @@ fn drain_on_timeout(instance: &Instance) {
             let (msg2, _) =
                 run_one_stream(&svc, "ds-anthropic-reasoner", ctx, default_opts(2048)).await?;
             sum_usage(&mut usage, &msg2.usage);
-            if !msg2.text().contains("106") {
+            if !contains_exact_int(&msg2.text(), "106") {
                 return Err(format!("turn 2 wrong answer: {:?}", msg2.text()));
             }
             Ok(format!(

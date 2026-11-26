@@ -66,6 +66,9 @@ struct RegistryState {
     model_own_headers: BTreeMap<String, BTreeMap<String, String>>,
     /// Lowercased, env-expanded headers currently configured on each provider.
     provider_headers: BTreeMap<String, BTreeMap<String, String>>,
+    /// Canonical endpoint (`scheme://host:port/path`) currently configured on each provider,
+    /// used to ensure incremental model updates only inherit provider headers for matching endpoints.
+    provider_endpoints: BTreeMap<String, String>,
     provider_keys: BTreeMap<String, ProviderKeyEntry>,
     default_model: Option<String>,
     default_timeouts: TimeoutConfig,
@@ -426,8 +429,32 @@ impl ProviderService {
         }
         guard.provider_keys.extend(staged_keys);
         guard
+            .provider_endpoints
+            .extend(staged_provider_endpoints.clone());
+        guard
             .provider_headers
             .extend(staged_provider_headers.clone());
+        // Inherit previously configured provider-level headers for staged models that reference
+        // an existing provider omitted from this incremental `apply_config`, provided endpoints match.
+        for (alias, staged) in &mut staged_models {
+            if staged_provider_headers.contains_key(&staged.provider) {
+                continue;
+            }
+            if let Some(existing_prov_headers) = guard.provider_headers.get(&staged.provider) {
+                let staged_ep = crate::config::canonical_endpoint(&staged.base_url);
+                let ep_matches = match guard.provider_endpoints.get(&staged.provider) {
+                    Some(bound_ep) => staged_ep.as_deref() == Some(bound_ep.as_str()),
+                    None => true,
+                };
+                if ep_matches {
+                    let mut merged = existing_prov_headers.clone();
+                    if let Some(own) = staged_model_own_headers.get(alias) {
+                        merged.extend(own.clone());
+                    }
+                    staged.headers = merged;
+                }
+            }
+        }
         // Refresh inherited provider headers on surviving model aliases whose provider was updated,
         // preserving each alias's own explicit model headers.
         let own_headers_snapshot = guard.model_own_headers.clone();

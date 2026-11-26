@@ -1419,6 +1419,9 @@ fn fallback_explicitly_fails(rhs: &str) -> bool {
         .or_else(|| rhs.strip_prefix('(').and_then(|s| s.strip_suffix(')')))
         .unwrap_or(rhs)
         .trim();
+    if contains_unquoted_seq(body, b"&&") || contains_unquoted_seq(body, b"||") {
+        return false;
+    }
     let clauses: Vec<&str> = body
         .split(';')
         .map(str::trim)
@@ -1460,24 +1463,52 @@ fn fallback_explicitly_fails(rhs: &str) -> bool {
     parse_nonzero_exit(last).unwrap_or(false)
 }
 
-fn contains_unquoted_semicolon(s: &str) -> bool {
+fn find_unquoted_seq(s: &str, needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() {
+        return None;
+    }
+    let bytes = s.as_bytes();
     let mut in_single = false;
     let mut in_double = false;
     let mut escaped = false;
-    for b in s.bytes() {
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
         if escaped {
             escaped = false;
+            i += 1;
             continue;
         }
         match b {
-            b'\\' if !in_single => escaped = true,
-            b'\'' if !in_double => in_single = !in_single,
-            b'"' if !in_single => in_double = !in_double,
-            b';' if !in_single && !in_double => return true,
-            _ => {}
+            b'\\' if !in_single => {
+                escaped = true;
+                i += 1;
+            }
+            b'\'' if !in_double => {
+                in_single = !in_single;
+                i += 1;
+            }
+            b'"' if !in_single => {
+                in_double = !in_double;
+                i += 1;
+            }
+            _ if !in_single
+                && !in_double
+                && i + needle.len() <= bytes.len()
+                && &bytes[i..i + needle.len()] == needle =>
+            {
+                return Some(i);
+            }
+            _ => {
+                i += 1;
+            }
         }
     }
-    false
+    None
+}
+
+fn contains_unquoted_seq(s: &str, needle: &[u8]) -> bool {
+    find_unquoted_seq(s, needle).is_some()
 }
 
 fn suppresses_failure(line: &str) -> bool {
@@ -1485,16 +1516,126 @@ fn suppresses_failure(line: &str) -> bool {
     if trimmed.ends_with('&') && !trimmed.ends_with("&&") {
         return true;
     }
-    if let Some((lhs, rhs)) = trimmed.split_once("||") {
-        if contains_unquoted_semicolon(lhs) {
+    if let Some(idx) = find_unquoted_seq(trimmed, b"||") {
+        let lhs = &trimmed[..idx];
+        let rhs = &trimmed[idx + 2..];
+        if contains_unquoted_seq(lhs, b";") || contains_unquoted_seq(lhs, b"&&") {
             return true;
         }
         return !fallback_explicitly_fails(rhs);
     }
-    if contains_unquoted_semicolon(trimmed) {
+    if contains_unquoted_seq(trimmed, b";") || contains_unquoted_seq(trimmed, b"&&") {
         return true;
     }
     false
+}
+
+fn shell_tokens(s: &str) -> Vec<(String, bool)> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_tok = false;
+    let mut was_quoted = false;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for ch in s.chars() {
+        if escaped {
+            cur.push(ch);
+            in_tok = true;
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if !in_single => {
+                escaped = true;
+                in_tok = true;
+            }
+            '\'' if !in_double => {
+                in_single = !in_single;
+                in_tok = true;
+                was_quoted = true;
+            }
+            '"' if !in_single => {
+                in_double = !in_double;
+                in_tok = true;
+                was_quoted = true;
+            }
+            c if c.is_ascii_whitespace() && !in_single && !in_double => {
+                if in_tok {
+                    out.push((std::mem::take(&mut cur), was_quoted));
+                    in_tok = false;
+                    was_quoted = false;
+                }
+            }
+            c => {
+                cur.push(c);
+                in_tok = true;
+            }
+        }
+    }
+    if in_tok {
+        out.push((cur, was_quoted));
+    }
+    out
+}
+
+fn parse_heredoc_start(line: &str) -> Option<(String, bool)> {
+    let bytes = line.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        let b = bytes[i];
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\\' if !in_single => {
+                escaped = true;
+                i += 1;
+            }
+            b'\'' if !in_double => {
+                in_single = !in_single;
+                i += 1;
+            }
+            b'"' if !in_single => {
+                in_double = !in_double;
+                i += 1;
+            }
+            b'<' if !in_single && !in_double && bytes[i + 1] == b'<' => {
+                if i + 2 < bytes.len() && bytes[i + 2] == b'<' {
+                    i += 3;
+                    continue;
+                }
+                let mut j = i + 2;
+                let strip_tabs = if j < bytes.len() && bytes[j] == b'-' {
+                    j += 1;
+                    true
+                } else {
+                    false
+                };
+                let rest = line[j..].trim_start();
+                let mut delim = String::new();
+                for ch in rest.chars() {
+                    if ch.is_ascii_whitespace() || ch == ';' || ch == '&' || ch == '|' {
+                        break;
+                    }
+                    if ch != '\'' && ch != '"' && ch != '\\' {
+                        delim.push(ch);
+                    }
+                }
+                if !delim.is_empty() {
+                    return Some((delim, strip_tabs));
+                }
+                i = j;
+            }
+            _ => i += 1,
+        }
+    }
+    None
 }
 
 fn workflow_triggers_on_push_or_pr(root_map: &serde_yaml::Mapping) -> bool {
@@ -1526,7 +1667,10 @@ fn line_disables_errexit(line: &str) -> bool {
     if tokens.first().copied() != Some("set") {
         return false;
     }
-    tokens.iter().skip(1).any(|&tok| tok == "+e")
+    tokens
+        .iter()
+        .skip(1)
+        .any(|&tok| tok.starts_with('+') && !tok.starts_with("++") && tok[1..].contains('e'))
         || tokens.windows(2).any(|w| w[0] == "+o" && w[1] == "errexit")
 }
 
@@ -1576,26 +1720,116 @@ fn is_grep_assertion(rhs: &str, expected_version: &str) -> bool {
     else {
         return false;
     };
-    for token in rest.split_whitespace() {
-        if token == "--invert-match" {
-            return false;
+    let tokens = shell_tokens(rest);
+    let mut expect_pattern = false;
+    let mut after_double_dash = false;
+    for (token, was_quoted) in &tokens {
+        if expect_pattern {
+            if token.is_empty() {
+                return false;
+            }
+            expect_pattern = false;
+            continue;
         }
-        if token.starts_with('-') && !token.starts_with("--") && token[1..].contains('v') {
-            return false;
-        }
-        if !token.starts_with('-') {
-            break;
+        if !after_double_dash && !*was_quoted {
+            if token == "--" {
+                after_double_dash = true;
+                continue;
+            }
+            if token == "--invert-match"
+                || token == "-f"
+                || token == "--file"
+                || token.starts_with("--file=")
+            {
+                return false;
+            }
+            if token == "-e" || token == "--regexp" {
+                expect_pattern = true;
+                continue;
+            }
+            if let Some(pat) = token.strip_prefix("--regexp=") {
+                if pat.is_empty() {
+                    return false;
+                }
+                continue;
+            }
+            if token.starts_with('-') && !token.starts_with("--") {
+                let flags = &token[1..];
+                if flags.contains('v') || flags.contains('f') {
+                    return false;
+                }
+                if let Some(idx) = flags.find('e') {
+                    if flags[idx + 1..].is_empty() {
+                        expect_pattern = true;
+                    }
+                }
+            }
         }
     }
+    if expect_pattern {
+        return false;
+    }
     contains_version_token(rest, expected_version)
+}
+
+fn update_block_depth(line: &str, block_depth: &mut usize) -> bool {
+    let first = line
+        .split(|c: char| c.is_ascii_whitespace() || c == ';')
+        .next()
+        .unwrap_or("");
+    let closes_block = matches!(first, "fi" | "done" | "esac" | "}");
+    let opens_block = matches!(first, "if" | "for" | "while" | "until" | "case")
+        || line == "{"
+        || line.ends_with(" {");
+    if closes_block {
+        *block_depth = block_depth.saturating_sub(1);
+        return true;
+    }
+    if opens_block {
+        let closed_same_line = line.ends_with("; fi")
+            || line.ends_with(" fi")
+            || line.ends_with("; done")
+            || line.ends_with(" done")
+            || line.ends_with("; esac")
+            || line.ends_with(" esac")
+            || line.ends_with('}');
+        if !closed_same_line {
+            *block_depth += 1;
+        }
+        return true;
+    }
+    false
 }
 
 fn step_verifies_rustc_version(run_script: &str, expected_version: &str) -> bool {
     let mut captured_vars: Vec<String> = Vec::new();
     let mut errexit_disabled = false;
+    let mut heredoc_end: Option<(String, bool)> = None;
+    let mut block_depth: usize = 0;
     for raw_line in run_script.lines() {
+        if let Some((ref delim, strip_tabs)) = heredoc_end {
+            let candidate = if strip_tabs {
+                raw_line.trim_start_matches('\t')
+            } else {
+                raw_line
+            };
+            if candidate == delim {
+                heredoc_end = None;
+            }
+            continue;
+        }
         let line = strip_inline_comment(raw_line).trim();
         if line.is_empty() {
+            continue;
+        }
+        if let Some(hd) = parse_heredoc_start(line) {
+            heredoc_end = Some(hd);
+            continue;
+        }
+        if update_block_depth(line, &mut block_depth) {
+            continue;
+        }
+        if block_depth > 0 {
             continue;
         }
         if line_disables_errexit(line) {
@@ -1609,7 +1843,7 @@ fn step_verifies_rustc_version(run_script: &str, expected_version: &str) -> bool
         if suppresses_failure(line) {
             continue;
         }
-        if errexit_disabled && !line.contains("||") {
+        if errexit_disabled && !contains_unquoted_seq(line, b"||") {
             continue;
         }
         if let Some((lhs, rhs)) = line.split_once('=') {
@@ -1626,20 +1860,40 @@ fn step_verifies_rustc_version(run_script: &str, expected_version: &str) -> bool
         if let Some((lhs, rhs)) = line.split_once('|') {
             if !rhs.starts_with('|') {
                 let lhs = lhs.trim();
-                let grep_stage = rhs.split("||").next().unwrap_or(rhs).trim();
+                let grep_stage = match find_unquoted_seq(rhs, b"||") {
+                    Some(idx) => rhs[..idx].trim(),
+                    None => rhs.trim(),
+                };
                 if lhs == "rustc --version"
-                    && !grep_stage.contains('|')
+                    && !contains_unquoted_seq(grep_stage, b"|")
                     && is_grep_assertion(grep_stage, expected_version)
                 {
                     return true;
                 }
             }
         }
-        let expr = line.split("||").next().unwrap_or(line).trim();
-        if (expr.starts_with("[[ ") && expr.ends_with(" ]]"))
-            || (expr.starts_with("[ ") && expr.ends_with(" ]"))
-            || expr.starts_with("test ")
-        {
+        let expr = match find_unquoted_seq(line, b"||") {
+            Some(idx) => line[..idx].trim(),
+            None => line.trim(),
+        };
+        let inner = expr
+            .strip_prefix("[[ ")
+            .and_then(|s| s.strip_suffix(" ]]"))
+            .or_else(|| expr.strip_prefix("[ ").and_then(|s| s.strip_suffix(" ]")))
+            .or_else(|| expr.strip_prefix("test "));
+        if let Some(inner) = inner {
+            let tokens = shell_tokens(inner);
+            let has_unsafe_op = tokens.iter().any(|(tok, quoted)| {
+                !*quoted
+                    && (tok == "!"
+                        || tok == "!="
+                        || tok == "-o"
+                        || tok == "||"
+                        || tok.starts_with('!'))
+            });
+            if has_unsafe_op {
+                continue;
+            }
             let references_rustc = expr.contains("$(rustc --version)")
                 || expr.contains("`rustc --version`")
                 || captured_vars.iter().any(|v| {
@@ -1762,8 +2016,7 @@ fn check_toolchain_and_ci_egress(repo_root: &Path, workflows_dir: &Path) -> Vec<
             }
         }
         let is_ci_workflow = name == "ci.yml" || workflow_triggers_on_push_or_pr(root_map);
-        let top_blocks_egress =
-            yaml_env_var(root_map, "CORDIS_TEST_BLOCK_EXTERNAL_EGRESS") == Some("1");
+        let top_egress = yaml_env_var(root_map, "CORDIS_TEST_BLOCK_EXTERNAL_EGRESS");
         let Some(jobs) = root_map
             .get(YamlValue::String("jobs".to_string()))
             .and_then(YamlValue::as_mapping)
@@ -1781,11 +2034,9 @@ fn check_toolchain_and_ci_egress(repo_root: &Path, workflows_dir: &Path) -> Vec<
                     ));
                 }
             }
-            let job_blocks_egress = top_blocks_egress
-                || yaml_env_var(job_map, "CORDIS_TEST_BLOCK_EXTERNAL_EGRESS") == Some("1");
-            if name == "ci.yml" && job_name == "test" && job_blocks_egress {
-                saw_ci_egress_guard = true;
-            }
+            // GitHub Actions `env` 遵循最内层覆盖外层：step > job > workflow。
+            let job_egress =
+                yaml_env_var(job_map, "CORDIS_TEST_BLOCK_EXTERNAL_EGRESS").or(top_egress);
 
             let Some(steps) = job_map
                 .get(YamlValue::String("steps".to_string()))
@@ -1833,13 +2084,23 @@ fn check_toolchain_and_ci_egress(repo_root: &Path, workflows_dir: &Path) -> Vec<
                     }
                     if step_runs_cargo_tests(run_script) {
                         runs_cargo_tests = true;
-                        let step_blocks_egress = job_blocks_egress
-                            || yaml_env_var(step_map, "CORDIS_TEST_BLOCK_EXTERNAL_EGRESS")
-                                == Some("1");
-                        if !step_blocks_egress {
+                        let step_egress =
+                            yaml_env_var(step_map, "CORDIS_TEST_BLOCK_EXTERNAL_EGRESS")
+                                .or(job_egress);
+                        if step_egress != Some("1") {
                             all_test_steps_block_egress = false;
                         }
                     }
+                }
+            }
+            if name == "ci.yml" && job_name == "test" {
+                let ci_test_blocks_egress = if runs_cargo_tests {
+                    all_test_steps_block_egress
+                } else {
+                    job_egress == Some("1")
+                };
+                if ci_test_blocks_egress {
+                    saw_ci_egress_guard = true;
                 }
             }
             if is_ci_workflow && uses_rust_toolchain && !has_rustc_version_check {
@@ -2416,6 +2677,64 @@ version = "0.59.0"
                     .iter()
                     .any(|p| p.contains(name) && p.contains("CORDIS_TEST_BLOCK_EXTERNAL_EGRESS")),
                 "{name} ({trigger}) 运行 cargo test 的 job 必须要求 CORDIS_TEST_BLOCK_EXTERNAL_EGRESS：{problems:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn r3_p3_egress_env_innermost_precedence_and_hardened_rustc_guard() {
+        for bypass in [
+            "set +eu\nrustc --version | grep -q '^rustc 1\\.98\\.1 '",
+            "rustc --version | grep -q '^rustc 1\\.98\\.1 ' && echo ok",
+            "rustc --version | grep -q '^rustc 1\\.98\\.1 ' || { true && exit 0; exit 1; }",
+            "[[ ! \"$(rustc --version)\" == \"rustc 1.98.1 \"* ]]",
+            "[ \"$(rustc --version)\" = \"rustc 1.98.1 \" -o 1 = 1 ]",
+            "rustc --version | grep -q '^rustc 1\\.98\\.1 ' -v",
+            "rustc --version | grep -q -e '' -e '^rustc 1\\.98\\.1 '",
+            "if false; then\n  rustc --version | grep -q '^rustc 1\\.98\\.1 '\nfi",
+            "cat <<'EOF'\nrustc --version | grep -q '^rustc 1\\.98\\.1 '\nEOF",
+        ] {
+            assert!(
+                !step_verifies_rustc_version(bypass, "1.98.1"),
+                "绕过写法 `{bypass}` 必须被 rustc --version 守卫拒绝"
+            );
+        }
+
+        // Innermost env override (`CORDIS_TEST_BLOCK_EXTERNAL_EGRESS: '0'` at job or step level)
+        // MUST override workflow-level `'1'` and fail the egress guard!
+        for (label, job_env, step_env) in [
+            (
+                "job-override-zero",
+                "    env:\n      CORDIS_TEST_BLOCK_EXTERNAL_EGRESS: '0'\n",
+                "",
+            ),
+            (
+                "step-override-zero",
+                "",
+                "        env:\n          CORDIS_TEST_BLOCK_EXTERNAL_EGRESS: '0'\n",
+            ),
+        ] {
+            let tmp = TempDir::new(label);
+            let wf_dir = tmp.path.join(".github").join("workflows");
+            std::fs::create_dir_all(&wf_dir).unwrap();
+            std::fs::write(
+                tmp.path.join("rust-toolchain.toml"),
+                "[toolchain]\nchannel = \"1.98.1\"\n",
+            )
+            .unwrap();
+            std::fs::write(
+                wf_dir.join("ci.yml"),
+                format!(
+                    "on: [push, pull_request]\npermissions:\n  contents: read\nenv:\n  CORDIS_TEST_BLOCK_EXTERNAL_EGRESS: '1'\njobs:\n  test:\n    runs-on: ubuntu-latest\n{job_env}    steps:\n      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1\n      - run: \"rustc --version | grep -q '^rustc 1\\\\.98\\\\.1 '\"\n      - run: cargo test --workspace --locked\n{step_env}"
+                ),
+            )
+            .unwrap();
+            let problems = check_toolchain_and_ci_egress(&tmp.path, &wf_dir);
+            assert!(
+                problems
+                    .iter()
+                    .any(|p| p.contains("CORDIS_TEST_BLOCK_EXTERNAL_EGRESS")),
+                "{label} 将外网阻断变量覆写为 0 必须被拒绝：{problems:?}"
             );
         }
     }
