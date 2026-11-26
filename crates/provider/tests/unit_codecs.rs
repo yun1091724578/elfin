@@ -412,3 +412,233 @@ fn anthropic_cache_control_merging_and_deterministic_serialization() {
     assert_eq!(s1, s2);
     assert!(s1.find("\"a\"").unwrap() < s1.find("\"z\"").unwrap());
 }
+
+// ============================================================================
+// Round-2 Review TDD Regression Tests (Codecs / Adapters / Types)
+// ============================================================================
+
+#[test]
+fn r2_p2_empty_tool_calls_array_does_not_shatter_text_block() {
+    use cordis_agent_provider::adapters::DecoderSink;
+    use cordis_agent_provider::sse::SseEvent;
+    use cordis_agent_provider::AssistantMessageEvent;
+
+    let model = Model::openai_completions("gpt-4o", "https://api.openai.com/v1");
+    let mut decoder = OpenAiCompletionsAdapter.new_decoder(&model);
+    let mut sink = DecoderSink::default();
+
+    decoder
+        .on_event(
+            &SseEvent {
+                event: None,
+                data: r#"{"choices":[{"index":0,"delta":{"content":"Hello ","tool_calls":[]}}]}"#
+                    .to_string(),
+                id: None,
+            },
+            &mut sink,
+        )
+        .unwrap();
+    decoder
+        .on_event(
+            &SseEvent {
+                event: None,
+                data: r#"{"choices":[{"index":0,"delta":{"content":"world","tool_calls":[]},"finish_reason":"stop"}]}"#
+                    .to_string(),
+                id: None,
+            },
+            &mut sink,
+        )
+        .unwrap();
+    let (msg, _) = decoder.finish();
+
+    assert_eq!(
+        msg.content.len(),
+        1,
+        "empty `tool_calls: []` must NOT close and shatter active text block: {:?}",
+        msg.content
+    );
+    assert_eq!(msg.text(), "Hello world");
+    let text_starts = sink
+        .events
+        .iter()
+        .filter(|e| matches!(e, AssistantMessageEvent::TextStart { .. }))
+        .count();
+    assert_eq!(text_starts, 1, "expected a single TextStart event");
+}
+
+#[test]
+fn r2_p2_parse_partial_json_ignores_commas_and_braces_inside_strings() {
+    // Dangling key containing commas must slice at the structural comma before the key,
+    // NOT inside the string literal.
+    assert_eq!(
+        parse_partial_json(r#"{"a":"ok","key,with,comma""#),
+        Some(json!({"a": "ok"})),
+        "must find structural comma outside string"
+    );
+    // Dangling first key containing `{` must slice at the outer `{`, NOT inside the string.
+    assert_eq!(
+        parse_partial_json(r#"{"key{with{brace""#),
+        Some(json!({})),
+        "must find structural opening brace outside string"
+    );
+    // Truncated unicode escape in value containing comma must fall back to previous complete field,
+    // NOT slice inside the value string.
+    assert_eq!(
+        parse_partial_json(r#"{"a":"ok","b":"val,ue\u12"#),
+        Some(json!({"a": "ok"})),
+        "must not slice comma inside value string"
+    );
+}
+
+#[test]
+fn r2_p3_retry_after_ms_saturates_instead_of_truncating() {
+    use cordis_agent_provider::{ProviderError, ProviderErrorExt, ProviderErrorKind};
+    use std::time::Duration;
+
+    let huge = Duration::from_secs(u64::MAX);
+    let err = ProviderError::new(ProviderErrorKind::RateLimited, "slow down")
+        .with_retry_after(Some(huge));
+    let wire: Value = serde_json::from_str(&err.to_wire_json()).unwrap();
+    assert_eq!(
+        wire["retry_after_ms"],
+        json!(u64::MAX),
+        "to_wire_json must saturate retry_after_ms to u64::MAX"
+    );
+    let abi_payload = err.to_abi_error_payload();
+    let detail = abi_payload.detail;
+    assert_eq!(
+        detail["retry_after_ms"],
+        json!(u64::MAX),
+        "to_abi_error_payload must saturate retry_after_ms to u64::MAX"
+    );
+}
+
+#[test]
+fn r2_p3_anthropic_omits_whitespace_only_unsigned_thinking_fallback() {
+    let model = Model::anthropic_messages("claude-sonnet-4", "https://api.anthropic.com");
+    let ctx = Context {
+        system_prompt: None,
+        messages: vec![
+            Message::user_text("hi"),
+            Message::Assistant(AssistantMessage {
+                content: vec![
+                    ContentBlock::Thinking {
+                        thinking: "   \n\t  ".to_string(),
+                        signature: None,
+                        item_id: None,
+                    },
+                    ContentBlock::Text {
+                        text: "real answer".to_string(),
+                        phase: None,
+                        item_id: None,
+                        is_refusal: false,
+                    },
+                ],
+                api: Api::AnthropicMessages,
+                provider: "anthropic".to_string(),
+                model: "claude-sonnet-4".to_string(),
+                usage: Usage::default(),
+                stop_reason: StopReason::Stop,
+                error_message: None,
+                response_id: None,
+                timestamp: 1,
+            }),
+            Message::user_text("follow-up"),
+        ],
+        tools: vec![],
+        tool_choice: None,
+    };
+    let built = AnthropicAdapter
+        .build_request(
+            &model,
+            &ctx,
+            &StreamOptions::default(),
+            Some(&SecretString::new("sk-ant")),
+        )
+        .unwrap();
+    let asst_blocks = built.payload["messages"][1]["content"].as_array().unwrap();
+    assert_eq!(
+        asst_blocks.len(),
+        1,
+        "whitespace-only unsigned thinking must NOT emit an empty/whitespace text block: {asst_blocks:?}"
+    );
+    assert_eq!(asst_blocks[0]["text"], "real answer");
+}
+
+#[test]
+fn r2_p3_openai_completions_omitted_index_with_distinct_id_allocates_new_slot() {
+    use cordis_agent_provider::adapters::DecoderSink;
+    use cordis_agent_provider::sse::SseEvent;
+
+    let model = Model::openai_completions("gpt-4o", "https://api.openai.com/v1");
+    let mut decoder = OpenAiCompletionsAdapter.new_decoder(&model);
+    let mut sink = DecoderSink::default();
+
+    decoder
+        .on_event(
+            &SseEvent {
+                event: None,
+                data: r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"id":"call_1","function":{"name":"fn_a","arguments":"{\"x\":1}"}}]}}]}"#
+                    .to_string(),
+                id: None,
+            },
+            &mut sink,
+        )
+        .unwrap();
+    decoder
+        .on_event(
+            &SseEvent {
+                event: None,
+                data: r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"id":"call_2","function":{"name":"fn_b","arguments":"{\"y\":2}"}}]},"finish_reason":"tool_calls"}]}"#
+                    .to_string(),
+                id: None,
+            },
+            &mut sink,
+        )
+        .unwrap();
+    let (msg, _) = decoder.finish();
+    let calls: Vec<_> = msg
+        .content
+        .iter()
+        .filter(|b| matches!(b, ContentBlock::ToolCall { .. }))
+        .collect();
+    assert_eq!(
+        calls.len(),
+        2,
+        "distinct tool call ids without `index` must allocate distinct slots: {calls:?}"
+    );
+}
+
+#[test]
+fn r2_p3_usage_compute_cost_ignores_non_finite_rates() {
+    use cordis_agent_provider::ModelCost;
+
+    let mut usage = Usage {
+        input: 1000,
+        output: 500,
+        ..Default::default()
+    };
+    usage.compute_cost(&ModelCost {
+        input: f64::NAN,
+        output: 1.0,
+        cache_read: 0.0,
+        cache_write: 0.0,
+    });
+    assert!(
+        usage.cost.is_none(),
+        "NaN pricing rate must not produce non-finite UsageCost: {:?}",
+        usage.cost
+    );
+
+    usage.compute_cost(&ModelCost {
+        input: f64::INFINITY,
+        output: 1.0,
+        cache_read: 0.0,
+        cache_write: 0.0,
+    });
+    assert!(
+        usage.cost.is_none(),
+        "Infinite pricing rate must not produce non-finite UsageCost: {:?}",
+        usage.cost
+    );
+}

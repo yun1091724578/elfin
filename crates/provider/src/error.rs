@@ -96,7 +96,9 @@ pub fn to_abi_error_payload(err: &ProviderError) -> cordis::abi::ErrorPayload {
         "message": err.message,
         "status": err.status,
         "provider_code": err.provider_code,
-        "retry_after_ms": err.retry_after.map(|d| d.as_millis() as u64),
+        "retry_after_ms": err
+            .retry_after
+            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
     });
     cordis::abi::ErrorPayload::new(err.message.clone())
         .with_code(code)

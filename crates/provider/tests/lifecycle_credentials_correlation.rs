@@ -1474,3 +1474,237 @@ async fn provider_service_drop_unregisters_generation_effect_without_leaking_on_
 
     app.close().await;
 }
+
+// ============================================================================
+// Round-2 Review TDD Regression Tests (Executor / SSE Bounds / Header Drift)
+// ============================================================================
+
+#[tokio::test]
+async fn r2_p1_executor_rejects_unbounded_sse_line_and_event_buffers() {
+    struct OversizedSseTransport {
+        mode: &'static str,
+    }
+    #[async_trait]
+    impl HttpTransport for OversizedSseTransport {
+        async fn send(&self, _req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+            let mut headers = BTreeMap::new();
+            headers.insert("content-type".to_string(), "text/event-stream".to_string());
+            let chunks: Vec<cordis_agent_provider::Result<Bytes>> = if self.mode == "line" {
+                // 5 MiB single unterminated SSE line (no newline) -> exceeds 4 MiB line limit.
+                let chunk = Bytes::from(vec![b'a'; 1024 * 1024]);
+                (0..5).map(|_| Ok(chunk.clone())).collect()
+            } else {
+                // 17 MiB of `data:` lines without a blank-line event terminator -> exceeds 16 MiB event limit.
+                let mut line = Vec::with_capacity(6 + 1024 * 1024 + 1);
+                line.extend_from_slice(b"data: ");
+                line.resize(6 + 1024 * 1024, b'x');
+                line.push(b'\n');
+                let chunk = Bytes::from(line);
+                (0..17).map(|_| Ok(chunk.clone())).collect()
+            };
+            Ok(HttpResponse {
+                status: 200,
+                headers,
+                body: Box::pin(futures_util::stream::iter(chunks)),
+            })
+        }
+    }
+
+    for mode in ["line", "event"] {
+        let svc = ProviderService::with_transport(Arc::new(OversizedSseTransport { mode }));
+        let model = Model::openai_completions("gpt-4o", "http://mock.local/v1");
+        let err = svc
+            .complete(
+                model,
+                Context {
+                    messages: vec![Message::user_text("hi")],
+                    ..Default::default()
+                },
+                StreamOptions::default(),
+            )
+            .await
+            .expect_err("oversized SSE buffer must fail");
+        assert_eq!(
+            err.kind,
+            ProviderErrorKind::Protocol,
+            "mode={mode}: oversized SSE frame must fail with Protocol error, got: {err:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn r2_p2_http_200_json_error_body_reports_total_timeout_when_total_budget_smaller_than_idle()
+{
+    use cordis_agent_provider::{TimeoutConfig, TimeoutPhase};
+
+    struct HangingJsonTransport;
+    #[async_trait]
+    impl HttpTransport for HangingJsonTransport {
+        async fn send(&self, _req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+            let mut headers = BTreeMap::new();
+            headers.insert("content-type".to_string(), "application/json".to_string());
+            Ok(HttpResponse {
+                status: 200,
+                headers,
+                body: Box::pin(futures_util::stream::pending()),
+            })
+        }
+    }
+
+    let svc = ProviderService::with_transport(Arc::new(HangingJsonTransport));
+    let model = Model::openai_completions("gpt-4o", "http://mock.local/v1");
+    let opts = StreamOptions {
+        timeouts: Some(TimeoutConfig {
+            first_chunk: Duration::from_secs(5),
+            idle: Duration::from_secs(5),
+            total: Duration::from_millis(40),
+        }),
+        ..Default::default()
+    };
+    let err = svc
+        .complete(
+            model,
+            Context {
+                messages: vec![Message::user_text("hi")],
+                ..Default::default()
+            },
+            opts,
+        )
+        .await
+        .expect_err("hanging 200 application/json body must time out");
+    assert_eq!(
+        err.kind,
+        ProviderErrorKind::Timeout {
+            phase: TimeoutPhase::Total
+        },
+        "total deadline expired before idle cap, so phase must be TimeoutPhase::Total, got: {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn r2_p2_apply_config_refreshes_provider_headers_on_surviving_model_aliases() {
+    struct CaptureHeadersTransport {
+        seen: Arc<Mutex<Vec<BTreeMap<String, String>>>>,
+    }
+    #[async_trait]
+    impl HttpTransport for CaptureHeadersTransport {
+        async fn send(&self, req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+            self.seen.lock().unwrap().push(req.headers);
+            Ok(ok_sse_response("ok"))
+        }
+    }
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let svc =
+        ProviderService::with_transport(Arc::new(CaptureHeadersTransport { seen: seen.clone() }));
+
+    // Config 1: provider sets `x-tenant: secret-v1`, model `m1` sets `x-model-opt: keep`.
+    let cfg1 = ProviderPluginConfig {
+        providers: BTreeMap::from([(
+            "oai".to_string(),
+            ProviderEntryConfig {
+                api: Api::OpenAiCompletions,
+                base_url: "http://mock.local/v1".to_string(),
+                api_key: None,
+                headers: BTreeMap::from([("X-Tenant".to_string(), "secret-v1".to_string())]),
+                compat: None,
+            },
+        )]),
+        models: BTreeMap::from([(
+            "m1".to_string(),
+            ModelEntryConfig {
+                id: Some("gpt-4o".to_string()),
+                name: None,
+                provider: "oai".to_string(),
+                api: None,
+                base_url: None,
+                reasoning: None,
+                context_window: None,
+                max_tokens: None,
+                cost: Default::default(),
+                headers: BTreeMap::from([("X-Model-Opt".to_string(), "keep".to_string())]),
+                compat: None,
+            },
+        )]),
+        ..Default::default()
+    };
+    svc.apply_config(&cfg1).unwrap();
+
+    // Config 2: rotate provider `x-tenant` to `secret-v2` WITHOUT re-listing `m1` in `models`.
+    let cfg2 = ProviderPluginConfig {
+        providers: BTreeMap::from([(
+            "oai".to_string(),
+            ProviderEntryConfig {
+                api: Api::OpenAiCompletions,
+                base_url: "http://mock.local/v1".to_string(),
+                api_key: None,
+                headers: BTreeMap::from([("X-Tenant".to_string(), "secret-v2".to_string())]),
+                compat: None,
+            },
+        )]),
+        models: BTreeMap::new(),
+        ..Default::default()
+    };
+    svc.apply_config(&cfg2).unwrap();
+
+    svc.complete(
+        "m1",
+        Context {
+            messages: vec![Message::user_text("hi")],
+            ..Default::default()
+        },
+        StreamOptions::default(),
+    )
+    .await
+    .unwrap();
+
+    let h_after_rotate = seen.lock().unwrap().last().unwrap().clone();
+    assert_eq!(
+        h_after_rotate.get("x-tenant").map(String::as_str),
+        Some("secret-v2"),
+        "surviving model alias `m1` must receive rotated provider header, not stale secret-v1: {h_after_rotate:?}"
+    );
+    assert_eq!(
+        h_after_rotate.get("x-model-opt").map(String::as_str),
+        Some("keep"),
+        "model's own explicit header must be preserved: {h_after_rotate:?}"
+    );
+
+    // Config 3: remove `x-tenant` from provider -> surviving alias `m1` must no longer send it!
+    let cfg3 = ProviderPluginConfig {
+        providers: BTreeMap::from([(
+            "oai".to_string(),
+            ProviderEntryConfig {
+                api: Api::OpenAiCompletions,
+                base_url: "http://mock.local/v1".to_string(),
+                api_key: None,
+                headers: BTreeMap::new(),
+                compat: None,
+            },
+        )]),
+        models: BTreeMap::new(),
+        ..Default::default()
+    };
+    svc.apply_config(&cfg3).unwrap();
+
+    svc.complete(
+        "m1",
+        Context {
+            messages: vec![Message::user_text("hi2")],
+            ..Default::default()
+        },
+        StreamOptions::default(),
+    )
+    .await
+    .unwrap();
+
+    let h_after_remove = seen.lock().unwrap().last().unwrap().clone();
+    assert!(
+        !h_after_remove.contains_key("x-tenant"),
+        "removed provider header must not linger on surviving model alias `m1`: {h_after_remove:?}"
+    );
+    assert_eq!(
+        h_after_remove.get("x-model-opt").map(String::as_str),
+        Some("keep")
+    );
+}

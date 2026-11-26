@@ -337,6 +337,14 @@ impl Usage {
                 .saturating_add(self.cache_read)
                 .saturating_add(self.cache_write);
         }
+        if !pricing.input.is_finite()
+            || !pricing.output.is_finite()
+            || !pricing.cache_read.is_finite()
+            || !pricing.cache_write.is_finite()
+        {
+            self.cost = None;
+            return;
+        }
         if pricing.input == 0.0
             && pricing.output == 0.0
             && pricing.cache_read == 0.0
@@ -348,12 +356,22 @@ impl Usage {
         let output = (self.output as f64 / 1_000_000.0) * pricing.output;
         let cache_read = (self.cache_read as f64 / 1_000_000.0) * pricing.cache_read;
         let cache_write = (self.cache_write as f64 / 1_000_000.0) * pricing.cache_write;
+        let total = input + output + cache_read + cache_write;
+        if !input.is_finite()
+            || !output.is_finite()
+            || !cache_read.is_finite()
+            || !cache_write.is_finite()
+            || !total.is_finite()
+        {
+            self.cost = None;
+            return;
+        }
         self.cost = Some(UsageCost {
             input,
             output,
             cache_read,
             cache_write,
-            total: input + output + cache_read + cache_write,
+            total,
         });
     }
 }

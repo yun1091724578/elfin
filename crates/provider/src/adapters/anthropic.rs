@@ -129,7 +129,7 @@ impl ApiAdapter for AnthropicAdapter {
                                         "thinking": thinking,
                                         "signature": sig,
                                     }));
-                                } else if !thinking.is_empty() {
+                                } else if !thinking.trim().is_empty() {
                                     blocks.push(json!({
                                         "type": "text",
                                         "text": thinking,

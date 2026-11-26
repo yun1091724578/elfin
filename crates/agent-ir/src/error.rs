@@ -92,7 +92,9 @@ impl ProviderError {
             "message": self.message,
             "status": self.status,
             "provider_code": self.provider_code,
-            "retry_after_ms": self.retry_after.map(|d| d.as_millis() as u64),
+            "retry_after_ms": self
+                .retry_after
+                .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
         })
         .to_string()
     }

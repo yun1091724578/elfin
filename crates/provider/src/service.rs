@@ -61,6 +61,11 @@ struct ProviderKeyEntry {
 struct RegistryState {
     adapters: BTreeMap<String, Arc<dyn ApiAdapter>>,
     models: BTreeMap<String, Model>,
+    /// Model-specific headers declared directly on each model alias (excluding provider-inherited headers),
+    /// so rotating or removing provider-level headers cleanly refreshes surviving aliases.
+    model_own_headers: BTreeMap<String, BTreeMap<String, String>>,
+    /// Lowercased, env-expanded headers currently configured on each provider.
+    provider_headers: BTreeMap<String, BTreeMap<String, String>>,
     provider_keys: BTreeMap<String, ProviderKeyEntry>,
     default_model: Option<String>,
     default_timeouts: TimeoutConfig,
@@ -244,6 +249,7 @@ impl ProviderService {
         let mut staged_keys = BTreeMap::new();
         let mut staged_removed_keys = std::collections::BTreeSet::new();
         let mut staged_provider_endpoints = BTreeMap::new();
+        let mut staged_provider_headers = BTreeMap::new();
         for (prov_name, prov) in &cfg.providers {
             let endpoint = crate::config::canonical_endpoint(&prov.base_url).ok_or_else(|| {
                 ProviderError::new(
@@ -252,6 +258,11 @@ impl ProviderService {
                 )
             })?;
             staged_provider_endpoints.insert(prov_name.clone(), endpoint.clone());
+            let mut expanded_headers = BTreeMap::new();
+            for (k, v) in &prov.headers {
+                expanded_headers.insert(k.to_ascii_lowercase(), expand_env_vars(v)?);
+            }
+            staged_provider_headers.insert(prov_name.clone(), expanded_headers);
             if let Some(raw_key) = &prov.api_key {
                 let expanded = expand_env_vars(raw_key)?;
                 staged_keys.insert(
@@ -267,6 +278,7 @@ impl ProviderService {
         }
 
         let mut staged_models = BTreeMap::new();
+        let mut staged_model_own_headers = BTreeMap::new();
         for (alias, m) in &cfg.models {
             let prov = cfg.providers.get(&m.provider);
             let api = m
@@ -296,15 +308,16 @@ impl ProviderService {
                     )
                 })?;
 
-            let mut headers = BTreeMap::new();
-            if let Some(p) = prov {
-                for (k, v) in &p.headers {
-                    headers.insert(k.to_ascii_lowercase(), expand_env_vars(v)?);
-                }
-            }
+            let mut own_headers = BTreeMap::new();
             for (k, v) in &m.headers {
-                headers.insert(k.to_ascii_lowercase(), expand_env_vars(v)?);
+                own_headers.insert(k.to_ascii_lowercase(), expand_env_vars(v)?);
             }
+            let mut headers = staged_provider_headers
+                .get(&m.provider)
+                .cloned()
+                .unwrap_or_default();
+            headers.extend(own_headers.clone());
+            staged_model_own_headers.insert(alias.clone(), own_headers);
 
             let compat = m
                 .compat
@@ -412,6 +425,25 @@ impl ProviderService {
             guard.provider_keys.remove(removed);
         }
         guard.provider_keys.extend(staged_keys);
+        guard
+            .provider_headers
+            .extend(staged_provider_headers.clone());
+        // Refresh inherited provider headers on surviving model aliases whose provider was updated,
+        // preserving each alias's own explicit model headers.
+        let own_headers_snapshot = guard.model_own_headers.clone();
+        for (alias, existing) in &mut guard.models {
+            if staged_models.contains_key(alias) {
+                continue;
+            }
+            if let Some(new_prov_headers) = staged_provider_headers.get(&existing.provider) {
+                let mut merged = new_prov_headers.clone();
+                if let Some(own) = own_headers_snapshot.get(alias) {
+                    merged.extend(own.clone());
+                }
+                existing.headers = merged;
+            }
+        }
+        guard.model_own_headers.extend(staged_model_own_headers);
         guard.models.extend(staged_models);
 
         Ok(())
@@ -419,11 +451,15 @@ impl ProviderService {
 
     /// Dynamically register or override a model alias at runtime.
     pub fn register_model(&self, alias: impl Into<String>, model: Model) {
-        self.state
-            .write()
-            .unwrap()
-            .models
-            .insert(alias.into(), model);
+        let alias = alias.into();
+        let own_headers = model
+            .headers
+            .iter()
+            .map(|(k, v)| (k.to_ascii_lowercase(), v.clone()))
+            .collect();
+        let mut guard = self.state.write().unwrap();
+        guard.model_own_headers.insert(alias.clone(), own_headers);
+        guard.models.insert(alias, model);
     }
 
     /// Dynamically register a provider-level API key.
@@ -746,77 +782,101 @@ impl ExternService for ProviderService {
                 let parsed = parse_wire_request(args, self);
                 let svc = self.clone_handle();
                 match parsed {
-                    Ok((model_ref, context, options)) => Box::pin(async move {
-                        let fallback_model = match &model_ref {
-                            ModelRef::Alias(alias) => {
-                                svc.state.read().unwrap().models.get(alias).cloned()
-                            }
-                            ModelRef::Inline(m) => Some((**m).clone()),
-                        };
-                        let mut stream = match svc.stream(model_ref, context, options) {
-                            Ok(s) => s,
-                            Err(e) => {
-                                let payload = e.to_abi_error_payload();
-                                sink.fail_error(payload.clone());
-                                return Err(Box::new(payload) as cordis::core::Error);
-                            }
-                        };
-                        let mut saw_terminal = false;
-                        while let Some(ev) = stream.next().await {
-                            if matches!(
-                                ev,
-                                crate::types::AssistantMessageEvent::Done { .. }
-                                    | crate::types::AssistantMessageEvent::Error { .. }
-                            ) {
-                                saw_terminal = true;
-                            }
-                            let val = serde_json::to_value(&ev).unwrap_or(Value::Null);
-                            if sink.send(val).await != PushOutcome::Sent {
-                                // Consumer dropped the stream; `stream` drops immediately and cancels upstream.
-                                return Ok(());
-                            }
-                        }
-                        if !saw_terminal {
-                            // Defensive settlement: if producer vanished abnormally without a Done
-                            // or Error event, emit a Protocol Error event so consumers never
-                            // mistake an abnormal termination for a clean completion.
-                            let mut partial = match &fallback_model {
-                                Some(m) => crate::types::AssistantMessage::empty_for(m),
-                                None => crate::types::AssistantMessage {
-                                    content: Vec::new(),
-                                    api: crate::types::Api::OpenAiCompletions,
-                                    provider: String::new(),
-                                    model: String::new(),
-                                    usage: crate::types::Usage::default(),
-                                    stop_reason: crate::types::StopReason::Error,
-                                    error_message: None,
-                                    response_id: None,
-                                    timestamp: crate::types::now_ms(),
-                                },
+                    Ok((model_ref, context, options)) => {
+                        Box::pin(async move {
+                            let fallback_model = match &model_ref {
+                                ModelRef::Alias(alias) => {
+                                    svc.state.read().unwrap().models.get(alias).cloned()
+                                }
+                                ModelRef::Inline(m) => Some((**m).clone()),
                             };
-                            partial.stop_reason = crate::types::StopReason::Error;
-                            partial.error_message = Some(
-                                "provider stream ended without a terminal Done/Error event"
-                                    .to_string(),
-                            );
-                            let fallback = crate::types::AssistantMessageEvent::Error {
-                                reason: crate::types::StopReason::Error,
-                                error: ProviderErrorKind::Protocol,
-                                message:
+                            let mut stream = match svc.stream(model_ref, context, options) {
+                                Ok(s) => s,
+                                Err(e) => {
+                                    let payload = e.to_abi_error_payload();
+                                    sink.fail_error(payload.clone());
+                                    return Err(Box::new(payload) as cordis::core::Error);
+                                }
+                            };
+                            let mut saw_terminal = false;
+                            while let Some(ev) = stream.next().await {
+                                if matches!(
+                                    ev,
+                                    crate::types::AssistantMessageEvent::Done { .. }
+                                        | crate::types::AssistantMessageEvent::Error { .. }
+                                ) {
+                                    saw_terminal = true;
+                                }
+                                let val = match serde_json::to_value(&ev) {
+                                    Ok(v) => v,
+                                    Err(err) => {
+                                        let pe = ProviderError::new(
+                                            ProviderErrorKind::Protocol,
+                                            format!("failed to serialize stream event: {err}"),
+                                        );
+                                        let payload = pe.to_abi_error_payload();
+                                        sink.fail_error(payload.clone());
+                                        return Err(Box::new(payload) as cordis::core::Error);
+                                    }
+                                };
+                                if sink.send(val).await != PushOutcome::Sent {
+                                    // Consumer dropped the stream; `stream` drops immediately and cancels upstream.
+                                    return Ok(());
+                                }
+                            }
+                            if !saw_terminal {
+                                // Defensive settlement: if producer vanished abnormally without a Done
+                                // or Error event, emit a Protocol Error event so consumers never
+                                // mistake an abnormal termination for a clean completion.
+                                let mut partial = match &fallback_model {
+                                    Some(m) => crate::types::AssistantMessage::empty_for(m),
+                                    None => crate::types::AssistantMessage {
+                                        content: Vec::new(),
+                                        api: crate::types::Api::OpenAiCompletions,
+                                        provider: String::new(),
+                                        model: String::new(),
+                                        usage: crate::types::Usage::default(),
+                                        stop_reason: crate::types::StopReason::Error,
+                                        error_message: None,
+                                        response_id: None,
+                                        timestamp: crate::types::now_ms(),
+                                    },
+                                };
+                                partial.stop_reason = crate::types::StopReason::Error;
+                                partial.error_message = Some(
                                     "provider stream ended without a terminal Done/Error event"
                                         .to_string(),
-                                status: None,
-                                provider_code: None,
-                                retry_after_ms: None,
-                                partial,
-                            };
-                            let _ = sink
-                                .send(serde_json::to_value(&fallback).unwrap_or(Value::Null))
-                                .await;
-                        }
-                        sink.close();
-                        Ok(())
-                    }),
+                                );
+                                let fallback = crate::types::AssistantMessageEvent::Error {
+                                    reason: crate::types::StopReason::Error,
+                                    error: ProviderErrorKind::Protocol,
+                                    message:
+                                        "provider stream ended without a terminal Done/Error event"
+                                            .to_string(),
+                                    status: None,
+                                    provider_code: None,
+                                    retry_after_ms: None,
+                                    partial,
+                                };
+                                match serde_json::to_value(&fallback) {
+                                    Ok(v) => {
+                                        let _ = sink.send(v).await;
+                                    }
+                                    Err(err) => {
+                                        let pe = ProviderError::new(
+                                        ProviderErrorKind::Protocol,
+                                        format!("failed to serialize terminal fallback event: {err}"),
+                                    );
+                                        let payload = pe.to_abi_error_payload();
+                                        sink.fail_error(payload.clone());
+                                        return Err(Box::new(payload) as cordis::core::Error);
+                                    }
+                                }
+                            }
+                            sink.close();
+                            Ok(())
+                        })
+                    }
                     Err(e) => Box::pin(async move {
                         let payload = e.to_abi_error_payload();
                         sink.fail_error(payload.clone());

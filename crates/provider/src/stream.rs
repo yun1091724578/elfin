@@ -170,7 +170,9 @@ impl EventStreamProducer {
                 message: err.message.clone(),
                 status: err.status,
                 provider_code: err.provider_code.clone(),
-                retry_after_ms: err.retry_after.map(|d| d.as_millis() as u64),
+                retry_after_ms: err
+                    .retry_after
+                    .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
                 partial,
             });
         }

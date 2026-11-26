@@ -597,11 +597,48 @@ impl SseDecoder for OpenAiCompletionsDecoder {
             }
 
             // 4. Tool call deltas (supports interleaved parallel tool calls indexed by `index`).
-            if let Some(tool_calls) = delta.get("tool_calls").and_then(|v| v.as_array()) {
+            if let Some(tool_calls) = delta
+                .get("tool_calls")
+                .and_then(|v| v.as_array())
+                .filter(|arr| !arr.is_empty())
+            {
                 self.close_text_active(sink);
                 for tc in tool_calls {
-                    let wire_index = tc.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                    let explicit_index =
+                        tc.get("index").and_then(|v| v.as_u64()).map(|v| v as usize);
                     let id_part = tc.get("id").and_then(|v| v.as_str());
+                    let non_empty_id = id_part.filter(|s| !s.is_empty());
+                    let wire_index = match explicit_index {
+                        Some(idx) => idx,
+                        None => {
+                            if let Some(new_id) = non_empty_id {
+                                if let Some((&idx, _)) =
+                                    self.tool_call_slots.iter().find(|(_, &ci)| {
+                                        matches!(
+                                            self.message.content.get(ci),
+                                            Some(ContentBlock::ToolCall { id, .. }) if id == new_id
+                                        )
+                                    })
+                                {
+                                    idx
+                                } else if self.tool_call_slots.is_empty() {
+                                    0
+                                } else {
+                                    self.tool_call_slots
+                                        .keys()
+                                        .next_back()
+                                        .map(|&k| k + 1)
+                                        .unwrap_or(0)
+                                }
+                            } else {
+                                self.tool_call_slots
+                                    .keys()
+                                    .next_back()
+                                    .copied()
+                                    .unwrap_or(0)
+                            }
+                        }
+                    };
                     let name_part = tc.pointer("/function/name").and_then(|v| v.as_str());
                     let args_part = tc.pointer("/function/arguments").and_then(|v| v.as_str());
 

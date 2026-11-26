@@ -349,15 +349,18 @@ async fn run_single_attempt(
             .unwrap_or(false)
     {
         let retry_after = resp.retry_after();
-        let read_budget = timeouts
-            .idle
-            .min(ERROR_BODY_READ_CAP)
-            .min(remaining_until(total_deadline));
+        let rem_total = remaining_until(total_deadline);
+        let idle_cap = timeouts.idle.min(ERROR_BODY_READ_CAP);
+        let (read_budget, phase) = if rem_total <= idle_cap {
+            (rem_total, TimeoutPhase::Total)
+        } else {
+            (idle_cap, TimeoutPhase::Idle)
+        };
         let mut json_body = resp.body;
         let body_text = match race_timeout_cancel(
             read_stream_to_text(&mut json_body),
             read_budget,
-            TimeoutPhase::Idle,
+            phase,
             cancel,
         )
         .await
@@ -443,7 +446,9 @@ async fn run_single_attempt(
                     continue;
                 }
                 saw_any_chunk = true;
-                let sse_items = parser.push(&bytes);
+                let sse_items = parser
+                    .push_checked(&bytes)
+                    .map_err(|err| (err, decoder.partial_message()))?;
                 for item in sse_items {
                     match item {
                         SseItem::Comment(_) => {
@@ -491,7 +496,10 @@ async fn run_single_attempt(
             }
             None => {
                 // Stream reached HTTP EOF. Process any trailing buffered SSE event first.
-                for item in parser.finish() {
+                let trailing = parser
+                    .finish_checked()
+                    .map_err(|err| (err, decoder.partial_message()))?;
+                for item in trailing {
                     if let SseItem::Event(ev) = item {
                         if let Err(err) = decoder.on_event(&ev, &mut sink) {
                             return Err((err, decoder.partial_message()));

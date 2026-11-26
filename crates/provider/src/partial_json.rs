@@ -1,5 +1,30 @@
 use serde_json::Value;
 
+/// Find the last byte offset of `target` in `s` that lies OUTSIDE JSON string literals.
+fn rfind_outside_strings(s: &str, target: char) -> Option<usize> {
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut last = None;
+    for (idx, ch) in s.char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        if ch == '"' {
+            in_string = true;
+        } else if ch == target {
+            last = Some(idx);
+        }
+    }
+    last
+}
+
 /// Best-effort incremental parser for partial JSON strings streamed in tool call deltas.
 ///
 /// Returns `Some(Value)` whenever the prefix can be safely closed into valid JSON,
@@ -71,19 +96,19 @@ pub fn parse_partial_json(input: &str) -> Option<Value> {
             if let Ok(v) = serde_json::from_str::<Value>(&with_null) {
                 return Some(v);
             }
-            // Otherwise strip the dangling key before the colon.
-            if let Some(last_comma) = stripped.rfind(',') {
+            // Otherwise strip the dangling key before the colon (never slicing inside a string).
+            if let Some(last_comma) = rfind_outside_strings(stripped, ',') {
                 candidate = stripped[..last_comma].to_string();
-            } else if let Some(last_brace) = stripped.rfind('{') {
+            } else if let Some(last_brace) = rfind_outside_strings(stripped, '{') {
                 candidate = stripped[..=last_brace].to_string();
             } else {
                 break;
             }
         } else if t.ends_with('"') && stack.last() == Some(&'}') {
-            // Possibly a dangling key in an object like `{"a":1,"b"` -> strip `,"b"`.
-            if let Some(last_comma) = t.rfind(',') {
+            // Possibly a dangling key or invalid value in an object like `{"a":1,"b"` -> strip `,"b"`.
+            if let Some(last_comma) = rfind_outside_strings(t, ',') {
                 candidate = t[..last_comma].to_string();
-            } else if let Some(last_brace) = t.rfind('{') {
+            } else if let Some(last_brace) = rfind_outside_strings(t, '{') {
                 candidate = t[..=last_brace].to_string();
             } else {
                 break;
