@@ -686,11 +686,11 @@ impl SseDecoder for AnthropicDecoder {
                                     self.message.content.get_mut(idx)
                                 {
                                     text.push_str(t);
+                                    sink.push(AssistantMessageEvent::TextDelta {
+                                        content_index: idx,
+                                        delta: t.to_string(),
+                                    });
                                 }
-                                sink.push(AssistantMessageEvent::TextDelta {
-                                    content_index: idx,
-                                    delta: t.to_string(),
-                                });
                             }
                         }
                     }
@@ -701,11 +701,11 @@ impl SseDecoder for AnthropicDecoder {
                                     self.message.content.get_mut(idx)
                                 {
                                     thinking.push_str(t);
+                                    sink.push(AssistantMessageEvent::ThinkingDelta {
+                                        content_index: idx,
+                                        delta: t.to_string(),
+                                    });
                                 }
-                                sink.push(AssistantMessageEvent::ThinkingDelta {
-                                    content_index: idx,
-                                    delta: t.to_string(),
-                                });
                             }
                         }
                     }

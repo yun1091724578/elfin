@@ -1104,3 +1104,217 @@ fn r4_p1_openai_completions_refusal_after_tool_call_never_fabricates_tool_call_e
         }
     }
 }
+
+#[test]
+fn r5_p1_mismatched_block_type_deltas_dropped_and_never_bypass_limits() {
+    use cordis_agent_provider::adapters::anthropic::AnthropicAdapter;
+    use cordis_agent_provider::adapters::openai_responses::OpenAiResponsesAdapter;
+    use cordis_agent_provider::adapters::{ApiAdapter, DecoderSink};
+    use cordis_agent_provider::sse::SseEvent;
+    use cordis_agent_provider::AssistantMessageEvent;
+
+    // 1. Anthropic: text_delta targeting a Thinking block and thinking_delta targeting a Text block
+    //    MUST NOT emit mismatched events or bypass accumulated_bytes limits.
+    {
+        let model = Model::anthropic_messages("claude-sonnet-4-6", "https://api.anthropic.com");
+        let mut decoder = AnthropicAdapter.new_decoder(&model);
+        let mut sink = DecoderSink::default();
+        let events = [
+            r#"{"type":"message_start","message":{"id":"m1","usage":{"input_tokens":1,"output_tokens":0}}}"#,
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"spoofed-text"}}"#,
+            r#"{"type":"content_block_stop","index":0}"#,
+            r#"{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}"#,
+            r#"{"type":"content_block_delta","index":1,"delta":{"type":"thinking_delta","thinking":"spoofed-thinking"}}"#,
+            r#"{"type":"content_block_stop","index":1}"#,
+            r#"{"type":"message_stop"}"#,
+        ];
+        for data in events {
+            decoder
+                .on_event(
+                    &SseEvent {
+                        event: None,
+                        data: data.to_string(),
+                        id: None,
+                    },
+                    &mut sink,
+                )
+                .unwrap();
+        }
+        assert!(
+            !sink.events.iter().any(|e| matches!(
+                e,
+                AssistantMessageEvent::TextDelta { .. }
+                    | AssistantMessageEvent::ThinkingDelta { .. }
+            )),
+            "mismatched Anthropic deltas must NEVER emit events: {:?}",
+            sink.events
+        );
+    }
+
+    // 2. OpenAI Responses: reasoning_summary_text.delta targeting a function_call slot MUST NOT
+    //    emit ThinkingStart / ThinkingDelta on the ToolCall's content_index.
+    {
+        let model = Model::openai_responses("gpt-5.4", "https://api.openai.com/v1");
+        let mut decoder = OpenAiResponsesAdapter.new_decoder(&model);
+        let mut sink = DecoderSink::default();
+        let events = [
+            r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_0","call_id":"call_0","name":"bash"}}"#,
+            r#"{"type":"response.reasoning_summary_text.delta","output_index":0,"delta":"spoofed-reasoning"}"#,
+            r#"{"type":"response.function_call_arguments.delta","output_index":0,"delta":"{}"}"#,
+            r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","id":"fc_0","call_id":"call_0","name":"bash","status":"completed"}}"#,
+            r#"{"type":"response.completed","response":{"status":"completed"}}"#,
+        ];
+        for data in events {
+            decoder
+                .on_event(
+                    &SseEvent {
+                        event: None,
+                        data: data.to_string(),
+                        id: None,
+                    },
+                    &mut sink,
+                )
+                .unwrap();
+        }
+        assert!(
+            !sink.events.iter().any(|e| matches!(
+                e,
+                AssistantMessageEvent::ThinkingStart { .. }
+                    | AssistantMessageEvent::ThinkingDelta { .. }
+            )),
+            "mismatched Responses reasoning delta targeting ToolCall slot must NOT emit Thinking events: {:?}",
+            sink.events
+        );
+    }
+}
+
+#[test]
+fn r5_p2_completions_length_monotonic_and_responses_omitted_item_type_routes_open_tool() {
+    use cordis_agent_provider::adapters::openai_completions::OpenAiCompletionsAdapter;
+    use cordis_agent_provider::adapters::openai_responses::OpenAiResponsesAdapter;
+    use cordis_agent_provider::adapters::{ApiAdapter, DecoderSink};
+    use cordis_agent_provider::sse::SseEvent;
+    use cordis_agent_provider::AssistantMessageEvent;
+
+    // 1. OpenAI Completions: `finish_reason: "length"` followed by `finish_reason: "tool_calls"`
+    //    must preserve `StopReason::Length` and never fabricate `ToolCallEnd`.
+    {
+        let model = Model::openai_completions("gpt-4o", "https://api.openai.com/v1");
+        let mut decoder = OpenAiCompletionsAdapter.new_decoder(&model);
+        let mut sink = DecoderSink::default();
+        let events = [
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"run","arguments":"{\"cmd\":"}}]}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{},"finish_reason":"length"}]}"#,
+            r#"{"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
+            "[DONE]",
+        ];
+        for data in events {
+            decoder
+                .on_event(
+                    &SseEvent {
+                        event: None,
+                        data: data.to_string(),
+                        id: None,
+                    },
+                    &mut sink,
+                )
+                .unwrap();
+        }
+        assert!(
+            !sink
+                .events
+                .iter()
+                .any(|e| matches!(e, AssistantMessageEvent::ToolCallEnd { .. })),
+            "length followed by tool_calls must NOT fabricate ToolCallEnd: {:?}",
+            sink.events
+        );
+        let (msg, _) = decoder.finish();
+        assert_eq!(
+            msg.stop_reason,
+            StopReason::Length,
+            "StopReason::Length must NOT be downgraded to ToolUse"
+        );
+    }
+
+    // 2. OpenAI Responses: completed `message` at output_index=0, then open `function_call` at
+    //    output_index=0, then `output_item.done` omitting `item.type` and `output_index` with
+    //    `status: "incomplete"` MUST route to the open function_call (NOT the already-closed message).
+    {
+        let model = Model::openai_responses("gpt-5.4", "https://api.openai.com/v1");
+        let mut decoder = OpenAiResponsesAdapter.new_decoder(&model);
+        let mut sink = DecoderSink::default();
+        let events = [
+            r#"{"type":"response.output_item.added","item":{"id":"msg_1","type":"message","role":"assistant"}}"#,
+            r#"{"type":"response.output_text.delta","delta":"hi"}"#,
+            r#"{"type":"response.output_item.done","item":{"id":"msg_1","type":"message","role":"assistant","status":"completed"}}"#,
+            r#"{"type":"response.output_item.added","item":{"id":"fc_1","call_id":"call_1","type":"function_call","name":"bash"}}"#,
+            r#"{"type":"response.function_call_arguments.delta","delta":"{\"cmd\":"}"#,
+            r#"{"type":"response.output_item.done","item":{"id":"fc_1","status":"incomplete"}}"#,
+            r#"{"type":"response.completed","response":{"status":"completed"}}"#,
+        ];
+        for data in events {
+            decoder
+                .on_event(
+                    &SseEvent {
+                        event: None,
+                        data: data.to_string(),
+                        id: None,
+                    },
+                    &mut sink,
+                )
+                .unwrap();
+        }
+        assert!(
+            !sink
+                .events
+                .iter()
+                .any(|e| matches!(e, AssistantMessageEvent::ToolCallEnd { .. })),
+            "omitted item.type on incomplete output_item.done must route to open ToolCall and NOT fabricate ToolCallEnd: {:?}",
+            sink.events
+        );
+        let (msg, _) = decoder.finish();
+        match &msg.content[1] {
+            ContentBlock::ToolCall { incomplete, .. } => {
+                assert!(*incomplete, "open ToolCall must stay incomplete");
+            }
+            other => panic!("expected ToolCall at index 1, got {other:?}"),
+        }
+    }
+
+    // 3. OpenAI Completions: single chunk with >1024 tool_calls MUST fail closed in-loop before
+    //    allocating unboundedly.
+    {
+        let model = Model::openai_completions("gpt-4o", "https://api.openai.com/v1");
+        let mut decoder = OpenAiCompletionsAdapter.new_decoder(&model);
+        let mut sink = DecoderSink::default();
+        let calls: Vec<serde_json::Value> = (0..1200)
+            .map(|i| {
+                serde_json::json!({
+                    "id": format!("call_{i}"),
+                    "type": "function",
+                    "function": { "name": "f", "arguments": "{}" }
+                })
+            })
+            .collect();
+        let payload = serde_json::json!({
+            "choices": [{
+                "index": 0,
+                "delta": { "tool_calls": calls }
+            }]
+        });
+        let err = decoder
+            .on_event(
+                &SseEvent {
+                    event: None,
+                    data: payload.to_string(),
+                    id: None,
+                },
+                &mut sink,
+            )
+            .expect_err(
+                "single chunk with >max_content_blocks tool_calls must fail closed in-loop",
+            );
+        assert_eq!(err.kind, cordis_agent_provider::ProviderErrorKind::Protocol);
+    }
+}

@@ -39,7 +39,7 @@ impl Default for StreamLimits {
             max_pending_events: 64,
             max_pending_bytes: 2 * 1024 * 1024,
             max_total_message_bytes: 32 * 1024 * 1024,
-            max_content_blocks: 1024,
+            max_content_blocks: crate::adapters::DEFAULT_MAX_CONTENT_BLOCKS,
         }
     }
 }
@@ -501,7 +501,7 @@ async fn run_single_attempt(
         limits.max_sse_meta_bytes,
     );
     let mut decoder = adapter.new_decoder(model);
-    let mut sink = DecoderSink::default();
+    let mut sink = DecoderSink::with_max_content_blocks(limits.max_content_blocks);
     let mut pending_events: Vec<AssistantMessageEvent> = Vec::new();
     let mut pending_bytes: usize = 0;
     let mut emitted_start = false;

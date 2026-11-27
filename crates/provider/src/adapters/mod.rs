@@ -29,13 +29,37 @@ impl fmt::Debug for BuiltRequest {
     }
 }
 
+/// Default upper bound on content blocks per decoded assistant message.
+pub const DEFAULT_MAX_CONTENT_BLOCKS: usize = 1024;
+
 /// Sink passed to `SseDecoder` to collect emitted `AssistantMessageEvent`s.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct DecoderSink {
     pub events: Vec<AssistantMessageEvent>,
+    max_content_blocks: usize,
+}
+
+impl Default for DecoderSink {
+    fn default() -> Self {
+        Self {
+            events: Vec::new(),
+            max_content_blocks: DEFAULT_MAX_CONTENT_BLOCKS,
+        }
+    }
 }
 
 impl DecoderSink {
+    pub fn with_max_content_blocks(max_content_blocks: usize) -> Self {
+        Self {
+            events: Vec::new(),
+            max_content_blocks,
+        }
+    }
+
+    pub fn max_content_blocks(&self) -> usize {
+        self.max_content_blocks
+    }
+
     pub fn push(&mut self, event: AssistantMessageEvent) {
         self.events.push(event);
     }

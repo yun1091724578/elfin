@@ -16,7 +16,14 @@ use serde_yaml::Value as YamlValue;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use syn::ext::IdentExt;
 use syn::visit::{self, Visit};
+
+/// Normalize a `syn::Ident` by stripping any `r#` raw-identifier prefix so `r#service` and
+/// `r#spawn` cannot bypass AST boundary or spawn inventory guards.
+fn ident_name(ident: &syn::Ident) -> String {
+    ident.unraw().to_string()
+}
 
 const WORKFLOW_WRITE_GRANTS: &[(&str, &str)] = &[];
 const JOB_WRITE_GRANTS: &[(&str, &str, &str)] = &[];
@@ -358,10 +365,10 @@ fn normalize_crate_path(
     }
 }
 
-/// Extract every symbol exported at crate root in `lib.rs` via `pub use` whose path starts
-/// with one of `restricted_roots` (e.g. `pub use service::{ProviderService, PROVIDER_SERVICE_KEY}`
-/// or `pub use service as svc;`). Fails closed if `lib.rs` glob-reexports a restricted root
-/// (`pub use service::*;`) or crate root (`pub use crate::*;`).
+/// Extract every symbol brought into crate root in `lib.rs` via `use` (both `pub use` AND
+/// private `use`, since private crate-root items are still visible to child modules like
+/// `crate::adapters::*`) whose path starts with one of `restricted_roots`. Fails closed if
+/// `lib.rs` glob-imports a restricted root (`use service::*;`) or crate root (`use crate::*;`).
 fn collect_restricted_root_reexports(
     lib_source: &str,
     restricted_roots: &[&str],
@@ -390,12 +397,12 @@ fn collect_restricted_root_reexports(
         let prefix_is_crate_root = trimmed.is_empty();
         match tree {
             syn::UseTree::Path(p) => {
-                prefix.push(p.ident.to_string());
+                prefix.push(ident_name(&p.ident));
                 walk_reexport(prefix, &p.tree, restricted, out)?;
                 prefix.pop();
             }
             syn::UseTree::Name(n) => {
-                let name = n.ident.to_string();
+                let name = ident_name(&n.ident);
                 if root_is_restricted
                     || (prefix_is_crate_root && restricted.contains(&name.as_str()))
                 {
@@ -403,11 +410,11 @@ fn collect_restricted_root_reexports(
                 }
             }
             syn::UseTree::Rename(r) => {
-                let orig = r.ident.to_string();
+                let orig = ident_name(&r.ident);
                 if root_is_restricted
                     || (prefix_is_crate_root && restricted.contains(&orig.as_str()))
                 {
-                    out.insert(r.rename.to_string());
+                    out.insert(ident_name(&r.rename));
                 }
             }
             syn::UseTree::Group(g) => {
@@ -418,7 +425,7 @@ fn collect_restricted_root_reexports(
             syn::UseTree::Glob(_) => {
                 if root_is_restricted || prefix_is_crate_root {
                     return Err(format!(
-                        "lib.rs 禁止对受限模块或 crate 根使用通配重导出 `pub use {}::*`（fail closed）",
+                        "lib.rs 禁止对受限模块或 crate 根使用通配重导出 `use {}::*`（fail closed）",
                         prefix.join("::")
                     ));
                 }
@@ -429,15 +436,16 @@ fn collect_restricted_root_reexports(
 
     for item in &ast.items {
         if let syn::Item::Use(item_use) = item {
-            if !matches!(item_use.vis, syn::Visibility::Inherited) {
-                let mut prefix = Vec::new();
-                walk_reexport(
-                    &mut prefix,
-                    &item_use.tree,
-                    restricted_roots,
-                    &mut reexports,
-                )?;
+            if has_cfg_test(&item_use.attrs) {
+                continue;
             }
+            let mut prefix = Vec::new();
+            walk_reexport(
+                &mut prefix,
+                &item_use.tree,
+                restricted_roots,
+                &mut reexports,
+            )?;
         }
     }
     Ok(reexports)
@@ -450,12 +458,12 @@ struct ExternCrateAliasCollector<'a> {
 
 impl<'ast> Visit<'ast> for ExternCrateAliasCollector<'_> {
     fn visit_item_extern_crate(&mut self, node: &'ast syn::ItemExternCrate) {
-        let orig = node.ident.to_string();
+        let orig = ident_name(&node.ident);
         if orig == "self" || orig == self.crate_ident {
             let alias = node
                 .rename
                 .as_ref()
-                .map(|(_, id)| id.to_string())
+                .map(|(_, id)| ident_name(id))
                 .unwrap_or(orig);
             self.aliases.insert(alias);
         }
@@ -475,7 +483,7 @@ fn parse_path_segment_ident(input: syn::parse::ParseStream<'_>) -> Option<String
         Some("super".to_string())
     } else if input.peek(syn::Ident) {
         let id: syn::Ident = input.parse().ok()?;
-        Some(id.to_string())
+        Some(ident_name(&id))
     } else {
         None
     }
@@ -596,18 +604,18 @@ fn flatten_use_tree_with_glob(
 ) {
     match tree {
         syn::UseTree::Path(p) => {
-            prefix.push(p.ident.to_string());
+            prefix.push(ident_name(&p.ident));
             flatten_use_tree_with_glob(prefix, &p.tree, out);
             prefix.pop();
         }
         syn::UseTree::Name(n) => {
             let mut full = prefix.clone();
-            full.push(n.ident.to_string());
+            full.push(ident_name(&n.ident));
             out.push((full, false));
         }
         syn::UseTree::Rename(r) => {
             let mut full = prefix.clone();
-            full.push(r.ident.to_string());
+            full.push(ident_name(&r.ident));
             out.push((full, false));
         }
         syn::UseTree::Glob(_) => {
@@ -624,7 +632,7 @@ fn flatten_use_tree_with_glob(
 impl<'ast> Visit<'ast> for AdapterBoundaryVisitor<'_> {
     fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
         if node.content.is_some() {
-            self.module_parts.push(node.ident.to_string());
+            self.module_parts.push(ident_name(&node.ident));
             visit::visit_item_mod(self, node);
             self.module_parts.pop();
         } else {
@@ -643,7 +651,7 @@ impl<'ast> Visit<'ast> for AdapterBoundaryVisitor<'_> {
     }
 
     fn visit_path(&mut self, node: &'ast syn::Path) {
-        let segs: Vec<String> = node.segments.iter().map(|s| s.ident.to_string()).collect();
+        let segs: Vec<String> = node.segments.iter().map(|s| ident_name(&s.ident)).collect();
         self.check_segments(&segs, false);
         visit::visit_path(self, node);
     }
@@ -833,7 +841,7 @@ fn impl_scope_label(item_impl: &syn::ItemImpl) -> String {
             .path
             .segments
             .last()
-            .map(|s| s.ident.to_string())
+            .map(|s| ident_name(&s.ident))
             .unwrap_or_else(|| "<impl>".to_string()),
         _ => "<impl>".to_string(),
     };
@@ -841,7 +849,7 @@ fn impl_scope_label(item_impl: &syn::ItemImpl) -> String {
         let tr = trait_path
             .segments
             .last()
-            .map(|s| s.ident.to_string())
+            .map(|s| ident_name(&s.ident))
             .unwrap_or_else(|| "<trait>".to_string());
         format!("<{self_ty} as {tr}>")
     } else {
@@ -849,46 +857,37 @@ fn impl_scope_label(item_impl: &syn::ItemImpl) -> String {
     }
 }
 
-struct SpawnInventoryVisitor {
+/// Pass 1 of production spawn inventory: pre-collect ALL non-`#[cfg(test)]` `use` imports of
+/// spawn functions/aliases anywhere in the file so declaration order (`fn f() { go(); } use ... as go;`)
+/// can never evade Pass 2.
+struct SpawnImportCollector {
     imported_spawn_idents: BTreeSet<String>,
-    scope_stack: Vec<String>,
-    spawns: Vec<ObservedSpawn>,
 }
 
-impl SpawnInventoryVisitor {
+impl SpawnImportCollector {
     fn new() -> Self {
         Self {
             imported_spawn_idents: BTreeSet::new(),
-            scope_stack: Vec::new(),
-            spawns: Vec::new(),
-        }
-    }
-
-    fn current_scope(&self) -> String {
-        if self.scope_stack.is_empty() {
-            "<top-level>".to_string()
-        } else {
-            self.scope_stack.join("::")
         }
     }
 
     fn record_use_tree(&mut self, prefix: &mut Vec<String>, tree: &syn::UseTree) {
         match tree {
             syn::UseTree::Path(p) => {
-                prefix.push(p.ident.to_string());
+                prefix.push(ident_name(&p.ident));
                 self.record_use_tree(prefix, &p.tree);
                 prefix.pop();
             }
             syn::UseTree::Name(n) => {
-                let name = n.ident.to_string();
+                let name = ident_name(&n.ident);
                 if is_spawn_import(prefix, &name) {
                     self.imported_spawn_idents.insert(name);
                 }
             }
             syn::UseTree::Rename(r) => {
-                let orig = r.ident.to_string();
+                let orig = ident_name(&r.ident);
                 if is_spawn_import(prefix, &orig) {
-                    self.imported_spawn_idents.insert(r.rename.to_string());
+                    self.imported_spawn_idents.insert(ident_name(&r.rename));
                 }
             }
             syn::UseTree::Group(g) => {
@@ -908,6 +907,70 @@ impl SpawnInventoryVisitor {
             }
         }
     }
+}
+
+impl<'ast> Visit<'ast> for SpawnImportCollector {
+    fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
+        if has_cfg_test(&node.attrs) {
+            return;
+        }
+        visit::visit_item_mod(self, node);
+    }
+
+    fn visit_item_fn(&mut self, node: &'ast syn::ItemFn) {
+        if has_cfg_test(&node.attrs) {
+            return;
+        }
+        visit::visit_item_fn(self, node);
+    }
+
+    fn visit_impl_item_fn(&mut self, node: &'ast syn::ImplItemFn) {
+        if has_cfg_test(&node.attrs) {
+            return;
+        }
+        visit::visit_impl_item_fn(self, node);
+    }
+
+    fn visit_item_impl(&mut self, node: &'ast syn::ItemImpl) {
+        if has_cfg_test(&node.attrs) {
+            return;
+        }
+        visit::visit_item_impl(self, node);
+    }
+
+    fn visit_item_use(&mut self, node: &'ast syn::ItemUse) {
+        if has_cfg_test(&node.attrs) {
+            return;
+        }
+        let mut prefix = Vec::new();
+        self.record_use_tree(&mut prefix, &node.tree);
+        visit::visit_item_use(self, node);
+    }
+}
+
+struct SpawnInventoryVisitor {
+    imported_spawn_idents: BTreeSet<String>,
+    scope_stack: Vec<String>,
+    spawns: Vec<ObservedSpawn>,
+}
+
+impl SpawnInventoryVisitor {
+    fn new(imported_spawn_idents: BTreeSet<String>) -> Self {
+        Self {
+            imported_spawn_idents,
+            scope_stack: Vec::new(),
+            spawns: Vec::new(),
+        }
+    }
+
+    fn current_scope(&self) -> String {
+        if self.scope_stack.is_empty() {
+            "<top-level>".to_string()
+        } else {
+            self.scope_stack.join("::")
+        }
+    }
+
     fn record_path_spawn(&mut self, segs: &[String], has_qself_or_leading_sep: bool) {
         if let Some(last) = segs.last() {
             // Fail closed on ANY qualified `TypeOrMod::spawn*` path (both direct calls and
@@ -949,7 +1012,7 @@ impl SpawnInventoryVisitor {
                     let _: syn::Token![.] = input.parse()?;
                     if input.peek(syn::Ident) {
                         let ident: syn::Ident = input.parse()?;
-                        let name = ident.to_string();
+                        let name = ident_name(&ident);
                         if SPAWN_METHOD_NAMES.contains(&name.as_str())
                             && (input.peek(syn::token::Paren) || input.peek(syn::Token![::]))
                         {
@@ -1016,7 +1079,7 @@ impl<'ast> Visit<'ast> for SpawnInventoryVisitor {
         if has_cfg_test(&node.attrs) {
             return;
         }
-        self.scope_stack.push(node.ident.to_string());
+        self.scope_stack.push(ident_name(&node.ident));
         visit::visit_item_mod(self, node);
         self.scope_stack.pop();
     }
@@ -1025,7 +1088,7 @@ impl<'ast> Visit<'ast> for SpawnInventoryVisitor {
         if has_cfg_test(&node.attrs) {
             return;
         }
-        self.scope_stack.push(node.sig.ident.to_string());
+        self.scope_stack.push(ident_name(&node.sig.ident));
         visit::visit_item_fn(self, node);
         self.scope_stack.pop();
     }
@@ -1034,7 +1097,7 @@ impl<'ast> Visit<'ast> for SpawnInventoryVisitor {
         if has_cfg_test(&node.attrs) {
             return;
         }
-        self.scope_stack.push(node.sig.ident.to_string());
+        self.scope_stack.push(ident_name(&node.sig.ident));
         visit::visit_impl_item_fn(self, node);
         self.scope_stack.pop();
     }
@@ -1052,8 +1115,6 @@ impl<'ast> Visit<'ast> for SpawnInventoryVisitor {
         if has_cfg_test(&node.attrs) {
             return;
         }
-        let mut prefix = Vec::new();
-        self.record_use_tree(&mut prefix, &node.tree);
         visit::visit_item_use(self, node);
     }
 
@@ -1102,14 +1163,14 @@ impl<'ast> Visit<'ast> for SpawnInventoryVisitor {
             .path
             .segments
             .iter()
-            .map(|s| s.ident.to_string())
+            .map(|s| ident_name(&s.ident))
             .collect();
         self.record_path_spawn(&segs, node.qself.is_some());
         visit::visit_expr_path(self, node);
     }
 
     fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
-        let method = node.method.to_string();
+        let method = ident_name(&node.method);
         if SPAWN_METHOD_NAMES.contains(&method.as_str()) {
             self.spawns.push(ObservedSpawn {
                 enclosing_fn: self.current_scope(),
@@ -1126,7 +1187,9 @@ fn collect_production_spawns_in_source(
 ) -> Result<Vec<ObservedSpawn>, String> {
     let ast =
         syn::parse_file(source).map_err(|err| format!("{file_label}: syn AST 解析失败: {err}"))?;
-    let mut visitor = SpawnInventoryVisitor::new();
+    let mut import_collector = SpawnImportCollector::new();
+    import_collector.visit_file(&ast);
+    let mut visitor = SpawnInventoryVisitor::new(import_collector.imported_spawn_idents);
     visitor.visit_file(&ast);
     Ok(visitor.spawns)
 }
@@ -1666,6 +1729,7 @@ enum YamlScalarLookup<'a> {
     Missing,
     Str(&'a str),
     NonString(&'a YamlValue),
+    DuplicateCaseKeys,
 }
 
 fn yaml_str<'a>(map: &'a serde_yaml::Mapping, key: &str) -> Option<&'a str> {
@@ -1681,6 +1745,9 @@ fn yaml_lookup_str<'a>(map: &'a serde_yaml::Mapping, key: &str) -> YamlScalarLoo
     }
 }
 
+/// Case-insensitive YAML `env:` lookup (prevents Windows runner lowercase overrides such as
+/// `cordis_test_block_external_egress: '0'` or `rustup_toolchain: stable`). Fails closed if two
+/// case-variant keys coexist in the same `env:` mapping.
 fn yaml_lookup_env_var<'a>(map: &'a serde_yaml::Mapping, var: &str) -> YamlScalarLookup<'a> {
     let Some(env_val) = map.get(YamlValue::String("env".to_string())) else {
         return YamlScalarLookup::Missing;
@@ -1688,7 +1755,17 @@ fn yaml_lookup_env_var<'a>(map: &'a serde_yaml::Mapping, var: &str) -> YamlScala
     let Some(env_map) = env_val.as_mapping() else {
         return YamlScalarLookup::NonString(env_val);
     };
-    yaml_lookup_str(env_map, var)
+    let mut matched: Option<&'a YamlValue> = None;
+    for (k, v) in env_map {
+        if k.as_str().is_some_and(|s| s.eq_ignore_ascii_case(var)) && matched.replace(v).is_some() {
+            return YamlScalarLookup::DuplicateCaseKeys;
+        }
+    }
+    match matched {
+        None => YamlScalarLookup::Missing,
+        Some(YamlValue::String(s)) => YamlScalarLookup::Str(s.as_str()),
+        Some(other) => YamlScalarLookup::NonString(other),
+    }
 }
 
 fn merge_env_lookup<'a>(
@@ -1699,256 +1776,6 @@ fn merge_env_lookup<'a>(
         YamlScalarLookup::Missing => outer,
         other => other,
     }
-}
-
-fn contains_version_token(haystack: &str, expected_version: &str) -> bool {
-    let escaped = expected_version.replace('.', "\\.");
-    let needles = [
-        format!("rustc {expected_version}"),
-        format!("rustc {escaped}"),
-    ];
-    for needle in &needles {
-        let mut rest = haystack;
-        while let Some(idx) = rest.find(needle.as_str()) {
-            let after = &rest[idx + needle.len()..];
-            // 禁止前缀误匹配（例如 1.98.1 误匹配 1.98.10）。
-            if !after.as_bytes().first().is_some_and(u8::is_ascii_digit) {
-                return true;
-            }
-            rest = after;
-        }
-    }
-    false
-}
-
-fn fallback_explicitly_fails(rhs: &str) -> bool {
-    let rhs = rhs.trim();
-    if rhs.ends_with('&') && !rhs.ends_with("&&") {
-        return false;
-    }
-    let body = rhs
-        .strip_prefix('{')
-        .and_then(|s| s.strip_suffix('}'))
-        .or_else(|| rhs.strip_prefix('(').and_then(|s| s.strip_suffix(')')))
-        .unwrap_or(rhs)
-        .trim();
-    if contains_unquoted_seq(body, b"&&") || contains_unquoted_seq(body, b"||") {
-        return false;
-    }
-    let clauses: Vec<&str> = body
-        .split(';')
-        .map(str::trim)
-        .filter(|part| !part.is_empty())
-        .collect();
-    if clauses.is_empty() {
-        return false;
-    }
-    let parse_nonzero_exit = |stmt: &str| -> Option<bool> {
-        let code = stmt.strip_prefix("exit")?;
-        if !code.is_empty() && !code.starts_with(char::is_whitespace) {
-            return None;
-        }
-        let trimmed = code.trim();
-        if trimmed.is_empty() {
-            return Some(false);
-        }
-        let n = trimmed.parse::<i32>().ok()?;
-        Some(n.rem_euclid(256) != 0)
-    };
-    let is_return_stmt = |stmt: &str| -> bool {
-        stmt.strip_prefix("return")
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
-    };
-    for &clause in &clauses[..clauses.len() - 1] {
-        if is_return_stmt(clause) {
-            return false;
-        }
-        if let Some(nonzero) = parse_nonzero_exit(clause) {
-            if !nonzero {
-                return false;
-            }
-        }
-    }
-    let last = *clauses.last().unwrap();
-    if last == "false" {
-        return true;
-    }
-    parse_nonzero_exit(last).unwrap_or(false)
-}
-
-fn find_unquoted_seq(s: &str, needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() {
-        return None;
-    }
-    let bytes = s.as_bytes();
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut escaped = false;
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if escaped {
-            escaped = false;
-            i += 1;
-            continue;
-        }
-        match b {
-            b'\\' if !in_single => {
-                escaped = true;
-                i += 1;
-            }
-            b'\'' if !in_double => {
-                in_single = !in_single;
-                i += 1;
-            }
-            b'"' if !in_single => {
-                in_double = !in_double;
-                i += 1;
-            }
-            _ if !in_single
-                && !in_double
-                && i + needle.len() <= bytes.len()
-                && &bytes[i..i + needle.len()] == needle =>
-            {
-                return Some(i);
-            }
-            _ => {
-                i += 1;
-            }
-        }
-    }
-    None
-}
-
-fn contains_unquoted_seq(s: &str, needle: &[u8]) -> bool {
-    find_unquoted_seq(s, needle).is_some()
-}
-
-fn suppresses_failure(line: &str) -> bool {
-    let trimmed = line.trim();
-    if trimmed.ends_with('&') && !trimmed.ends_with("&&") {
-        return true;
-    }
-    if let Some(idx) = find_unquoted_seq(trimmed, b"||") {
-        let lhs = &trimmed[..idx];
-        let rhs = &trimmed[idx + 2..];
-        if contains_unquoted_seq(lhs, b";") || contains_unquoted_seq(lhs, b"&&") {
-            return true;
-        }
-        return !fallback_explicitly_fails(rhs);
-    }
-    if contains_unquoted_seq(trimmed, b";") || contains_unquoted_seq(trimmed, b"&&") {
-        return true;
-    }
-    false
-}
-
-fn shell_tokens(s: &str) -> Vec<(String, bool)> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut in_tok = false;
-    let mut was_quoted = false;
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut escaped = false;
-    for ch in s.chars() {
-        if escaped {
-            cur.push(ch);
-            in_tok = true;
-            escaped = false;
-            continue;
-        }
-        match ch {
-            '\\' if !in_single => {
-                escaped = true;
-                in_tok = true;
-            }
-            '\'' if !in_double => {
-                in_single = !in_single;
-                in_tok = true;
-                was_quoted = true;
-            }
-            '"' if !in_single => {
-                in_double = !in_double;
-                in_tok = true;
-                was_quoted = true;
-            }
-            c if c.is_ascii_whitespace() && !in_single && !in_double => {
-                if in_tok {
-                    out.push((std::mem::take(&mut cur), was_quoted));
-                    in_tok = false;
-                    was_quoted = false;
-                }
-            }
-            c => {
-                cur.push(c);
-                in_tok = true;
-            }
-        }
-    }
-    if in_tok {
-        out.push((cur, was_quoted));
-    }
-    out
-}
-
-fn parse_heredoc_start(line: &str) -> Option<(String, bool)> {
-    let bytes = line.as_bytes();
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut escaped = false;
-    let mut i = 0;
-    while i + 1 < bytes.len() {
-        let b = bytes[i];
-        if escaped {
-            escaped = false;
-            i += 1;
-            continue;
-        }
-        match b {
-            b'\\' if !in_single => {
-                escaped = true;
-                i += 1;
-            }
-            b'\'' if !in_double => {
-                in_single = !in_single;
-                i += 1;
-            }
-            b'"' if !in_single => {
-                in_double = !in_double;
-                i += 1;
-            }
-            b'<' if !in_single && !in_double && bytes[i + 1] == b'<' => {
-                if i + 2 < bytes.len() && bytes[i + 2] == b'<' {
-                    i += 3;
-                    continue;
-                }
-                let mut j = i + 2;
-                let strip_tabs = if j < bytes.len() && bytes[j] == b'-' {
-                    j += 1;
-                    true
-                } else {
-                    false
-                };
-                let rest = line[j..].trim_start();
-                let mut delim = String::new();
-                for ch in rest.chars() {
-                    if ch.is_ascii_whitespace() || ch == ';' || ch == '&' || ch == '|' {
-                        break;
-                    }
-                    if ch != '\'' && ch != '"' && ch != '\\' {
-                        delim.push(ch);
-                    }
-                }
-                if !delim.is_empty() {
-                    return Some((delim, strip_tabs));
-                }
-                i = j;
-            }
-            _ => i += 1,
-        }
-    }
-    None
 }
 
 fn workflow_triggers_on_push_or_pr(root_map: &serde_yaml::Mapping) -> bool {
@@ -1975,528 +1802,92 @@ fn workflow_triggers_on_push_or_pr(root_map: &serde_yaml::Mapping) -> bool {
     }
 }
 
-fn line_disables_errexit(line: &str) -> bool {
-    let tokens: Vec<&str> = line.split_whitespace().collect();
-    if tokens.first().copied() != Some("set") {
-        return false;
-    }
-    tokens
-        .iter()
-        .skip(1)
-        .any(|&tok| tok.starts_with('+') && !tok.starts_with("++") && tok[1..].contains('e'))
-        || tokens.windows(2).any(|w| w[0] == "+o" && w[1] == "errexit")
+fn is_standard_ci_shell(shell: &str) -> bool {
+    matches!(shell.trim(), "bash" | "sh" | "pwsh" | "cmd")
 }
 
-fn line_enables_errexit(line: &str) -> bool {
-    let tokens: Vec<&str> = line.split_whitespace().collect();
-    if tokens.first().copied() != Some("set") {
-        return false;
-    }
-    tokens
-        .iter()
-        .skip(1)
-        .any(|&tok| tok.starts_with('-') && !tok.starts_with("--") && tok[1..].contains('e'))
-        || tokens.windows(2).any(|w| w[0] == "-o" && w[1] == "errexit")
-}
-
-fn split_shell_command_segments(line: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    let bytes = line.as_bytes();
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut escaped = false;
-    let mut start = 0usize;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if escaped {
-            escaped = false;
-            i += 1;
-            continue;
-        }
-        match b {
-            b'\\' if !in_single => {
-                escaped = true;
-                i += 1;
-            }
-            b'\'' if !in_double => {
-                in_single = !in_single;
-                i += 1;
-            }
-            b'"' if !in_single => {
-                in_double = !in_double;
-                i += 1;
-            }
-            b';' | b'|' | b'&' if !in_single && !in_double => {
-                let seg = line[start..i].trim();
-                if !seg.is_empty() {
-                    out.push(seg);
-                }
-                if i + 1 < bytes.len() && bytes[i + 1] == b && (b == b'|' || b == b'&') {
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-                start = i;
-            }
-            _ => i += 1,
-        }
-    }
-    let tail = line[start..].trim();
-    if !tail.is_empty() {
-        out.push(tail);
-    }
-    out
-}
-
-fn normalize_cmd_basename(token: &str) -> String {
-    let base = token
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(token)
-        .to_ascii_lowercase();
-    for suffix in [".exe", ".cmd", ".bat", ".ps1"] {
-        if let Some(stripped) = base.strip_suffix(suffix) {
-            return stripped.to_string();
-        }
-    }
-    base
-}
-
-fn is_env_assignment_token(tok: &str) -> bool {
-    let Some((lhs, _)) = tok.split_once('=') else {
+/// Prevent custom `defaults.run.shell: "true {0}"` from swallowing canonical steps.
+fn defaults_shell_is_safe(map: &serde_yaml::Mapping) -> bool {
+    let Some(defaults) = map.get(YamlValue::String("defaults".to_string())) else {
+        return true;
+    };
+    let Some(defaults_map) = defaults.as_mapping() else {
         return false;
     };
-    !lhs.is_empty() && lhs.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-}
-
-/// Command-line tokenizer that preserves Windows backslashes inside unquoted paths
-/// (e.g. `.\cargo.cmd` or `C:\tools\cargo.exe`) while still respecting quotes.
-fn cmd_tokens(s: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut in_tok = false;
-    let mut in_single = false;
-    let mut in_double = false;
-    let chars: Vec<char> = s.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        let ch = chars[i];
-        match ch {
-            '\\' if !in_single
-                && chars.get(i + 1).is_some_and(|next| {
-                    next.is_ascii_whitespace() || matches!(next, '"' | '\'' | '\\')
-                }) =>
-            {
-                cur.push(chars[i + 1]);
-                in_tok = true;
-                i += 2;
-            }
-            '\'' if !in_double => {
-                in_single = !in_single;
-                in_tok = true;
-                i += 1;
-            }
-            '"' if !in_single => {
-                in_double = !in_double;
-                in_tok = true;
-                i += 1;
-            }
-            c if c.is_ascii_whitespace() && !in_single && !in_double => {
-                if in_tok {
-                    out.push(std::mem::take(&mut cur));
-                    in_tok = false;
-                }
-                i += 1;
-            }
-            c => {
-                cur.push(c);
-                in_tok = true;
-                i += 1;
-            }
-        }
-    }
-    if in_tok {
-        out.push(cur);
-    }
-    out
-}
-
-fn step_runs_cargo_tests(run_script: &str) -> bool {
-    for raw_line in run_script.lines() {
-        let line = strip_inline_comment(raw_line).trim();
-        if line.is_empty() {
-            continue;
-        }
-        for segment in split_shell_command_segments(line) {
-            let tokens = cmd_tokens(segment);
-            let mut idx = 0usize;
-            // Skip leading shell prefixes (`KEY=VAL`, `env [-i] [-u VAR] ...`, `command`, `exec`).
-            while idx < tokens.len() {
-                let tok = tokens[idx].as_str();
-                if is_env_assignment_token(tok) || matches!(tok, "command" | "exec") {
-                    idx += 1;
-                } else if tok == "env" {
-                    idx += 1;
-                    while idx < tokens.len() {
-                        let flag = tokens[idx].as_str();
-                        if matches!(flag, "-u" | "--unset" | "-C" | "--chdir") {
-                            idx += 2;
-                        } else if flag.starts_with('-') || is_env_assignment_token(flag) {
-                            idx += 1;
-                        } else {
-                            break;
-                        }
-                    }
-                } else {
-                    break;
-                }
-            }
-            let Some(cmd_raw) = tokens.get(idx) else {
-                continue;
-            };
-            let cmd = if matches!(cmd_raw.as_str(), "$CARGO" | "${CARGO}" | "$env:CARGO") {
-                "cargo".to_string()
-            } else {
-                normalize_cmd_basename(cmd_raw)
-            };
-            let args = &tokens[idx + 1..];
-            if cmd == "cargo" {
-                let mut a = 0usize;
-                let mut subcmd: Option<&str> = None;
-                while a < args.len() {
-                    let arg = args[a].as_str();
-                    if arg == "--" {
-                        break;
-                    }
-                    if arg.starts_with('+') {
-                        a += 1;
-                        continue;
-                    }
-                    if matches!(
-                        arg,
-                        "-C" | "--manifest-path"
-                            | "--config"
-                            | "--color"
-                            | "--target-dir"
-                            | "-Z"
-                            | "--explain"
-                    ) {
-                        a += 2;
-                        continue;
-                    }
-                    if arg.starts_with('-') {
-                        a += 1;
-                        continue;
-                    }
-                    subcmd = Some(arg);
-                    a += 1;
-                    break;
-                }
-                match subcmd {
-                    Some("test" | "nextest") => return true,
-                    Some("xtask") if args[a..].iter().any(|t| t == "test") => return true,
-                    Some("run")
-                        if args[a..].iter().any(|t| t == "xtask")
-                            && args[a..].iter().any(|t| t == "test") =>
-                    {
-                        return true;
-                    }
-                    _ => {}
-                }
-            } else if cmd == "xtask" && args.iter().any(|t| t == "test") {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-/// Detects inline shell weakening of `CORDIS_TEST_BLOCK_EXTERNAL_EGRESS` inside a step `run:`
-/// script (including `unset`, `env -u`/`-i`, `CORDIS_TEST_BLOCK_EXTERNAL_EGRESS=<non-1>`,
-/// `$GITHUB_ENV` mutations, and PowerShell `$env:CORDIS_TEST_BLOCK_EXTERNAL_EGRESS` / `Remove-Item`).
-fn script_weakens_egress_guard(run_script: &str) -> bool {
-    const VAR: &str = "CORDIS_TEST_BLOCK_EXTERNAL_EGRESS";
-    for raw_line in run_script.lines() {
-        let line = strip_inline_comment(raw_line).trim();
-        if line.is_empty() || !line.contains(VAR) {
-            continue;
-        }
-        // Check PowerShell / shell assignments after `VAR` (including `$env:VAR = '0'`,
-        // `VAR=0`, `export VAR=`, or `echo 'VAR=0' >> "$GITHUB_ENV"`).
-        let mut rest = line;
-        while let Some(pos) = rest.find(VAR) {
-            let after = &rest[pos + VAR.len()..];
-            let trimmed_after = after.trim_start();
-            if let Some(rhs) = trimmed_after.strip_prefix('=') {
-                let val_tok = rhs
-                    .trim_start()
-                    .split(|c: char| c.is_ascii_whitespace() || matches!(c, ';' | '|' | '&'))
-                    .next()
-                    .unwrap_or("")
-                    .trim_matches(|c| matches!(c, '\'' | '"'));
-                if val_tok != "1" {
-                    return true;
-                }
-            }
-            rest = after;
-        }
-
-        // Check `unset VAR`, `env -u VAR`, `env -i`, PowerShell `Remove-Item`/`Clear-Item`/`del`/`ri`.
-        for segment in split_shell_command_segments(line) {
-            if !segment.contains(VAR) {
-                continue;
-            }
-            let tokens: Vec<String> = shell_tokens(segment).into_iter().map(|(t, _)| t).collect();
-            let Some(first) = tokens.first() else {
-                continue;
-            };
-            let cmd = first.to_ascii_lowercase();
-            if cmd == "unset" && tokens[1..].iter().any(|t| t == VAR) {
-                return true;
-            }
-            if cmd == "env" {
-                let mut i = 1usize;
-                while i < tokens.len() {
-                    let t = tokens[i].as_str();
-                    if t == "-i" || t == "--ignore-environment" {
-                        return true;
-                    }
-                    if matches!(t, "-u" | "--unset") && tokens.get(i + 1).is_some_and(|v| v == VAR)
-                    {
-                        return true;
-                    }
-                    if t == format!("--unset={VAR}") || t == format!("-u{VAR}") {
-                        return true;
-                    }
-                    i += 1;
-                }
-            }
-            if matches!(cmd.as_str(), "remove-item" | "clear-item" | "del" | "ri")
-                && tokens[1..]
-                    .iter()
-                    .any(|t| t.to_ascii_uppercase().contains(VAR))
-            {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-fn strip_inline_comment(line: &str) -> &str {
-    let mut in_single = false;
-    let mut in_double = false;
-    let bytes = line.as_bytes();
-    for (i, &b) in bytes.iter().enumerate() {
-        match b {
-            b'\'' if !in_double => in_single = !in_single,
-            b'"' if !in_single => in_double = !in_double,
-            b'#' if !in_single && !in_double && (i == 0 || bytes[i - 1].is_ascii_whitespace()) => {
-                return &line[..i];
-            }
-            _ => {}
-        }
-    }
-    line
-}
-
-fn is_grep_assertion(rhs: &str, expected_version: &str) -> bool {
-    let rhs = rhs.trim();
-    let Some(rest) = rhs
-        .strip_prefix("grep")
-        .filter(|r| r.is_empty() || r.starts_with(char::is_whitespace))
-    else {
+    let Some(run_val) = defaults_map.get(YamlValue::String("run".to_string())) else {
+        return true;
+    };
+    let Some(run_map) = run_val.as_mapping() else {
         return false;
     };
-    let tokens = shell_tokens(rest);
-    let mut expect_pattern = false;
-    let mut after_double_dash = false;
-    for (token, was_quoted) in &tokens {
-        if expect_pattern {
-            if token.is_empty() {
-                return false;
-            }
-            expect_pattern = false;
-            continue;
-        }
-        if !after_double_dash && !*was_quoted {
-            if token == "--" {
-                after_double_dash = true;
-                continue;
-            }
-            if token == "--invert-match"
-                || token == "-f"
-                || token == "--file"
-                || token.starts_with("--file=")
-            {
-                return false;
-            }
-            if token == "-e" || token == "--regexp" {
-                expect_pattern = true;
-                continue;
-            }
-            if let Some(pat) = token.strip_prefix("--regexp=") {
-                if pat.is_empty() {
-                    return false;
-                }
-                continue;
-            }
-            if token.starts_with('-') && !token.starts_with("--") {
-                let flags = &token[1..];
-                if flags.contains('v') || flags.contains('f') {
-                    return false;
-                }
-                if let Some(idx) = flags.find('e') {
-                    if flags[idx + 1..].is_empty() {
-                        expect_pattern = true;
-                    }
-                }
-            }
-        }
+    match run_map.get(YamlValue::String("shell".to_string())) {
+        None => true,
+        Some(YamlValue::String(s)) => is_standard_ci_shell(s),
+        Some(_) => false,
     }
-    if expect_pattern {
+}
+
+fn step_shell_is_safe(step_map: &serde_yaml::Mapping) -> bool {
+    match step_map.get(YamlValue::String("shell".to_string())) {
+        None => true,
+        Some(YamlValue::String(s)) => is_standard_ci_shell(s),
+        Some(_) => false,
+    }
+}
+
+/// Canonical single-line toolchain verification contract (replaces hand-rolled bash analysis).
+fn step_is_canonical_toolchain_verify(
+    step_map: &serde_yaml::Mapping,
+    expected_version: &str,
+) -> bool {
+    if !step_is_unconditional_and_blocking(step_map) || !step_shell_is_safe(step_map) {
         return false;
     }
-    contains_version_token(rest, expected_version)
+    let Some(run_script) = yaml_str(step_map, "run") else {
+        return false;
+    };
+    let trimmed = run_script.trim();
+    if trimmed.contains('\n') || trimmed.contains('\r') {
+        return false;
+    }
+    trimmed == format!("cargo run --locked -p xtask -- verify-toolchain {expected_version}")
+        || trimmed == format!("cargo xtask verify-toolchain {expected_version}")
 }
 
-fn update_block_depth(line: &str, block_depth: &mut usize) -> bool {
-    let first = line
-        .split(|c: char| c.is_ascii_whitespace() || c == ';')
-        .next()
-        .unwrap_or("");
-    let closes_block = matches!(first, "fi" | "done" | "esac" | "}");
-    let opens_block = matches!(first, "if" | "for" | "while" | "until" | "case")
-        || line == "{"
-        || line.ends_with(" {");
-    if closes_block {
-        *block_depth = block_depth.saturating_sub(1);
-        return true;
+/// Canonical single-line CI test entrypoint contract: forces all CI test runs through `xtask test`,
+/// which unconditionally injects `CORDIS_TEST_BLOCK_EXTERNAL_EGRESS=1` at runtime.
+fn step_is_canonical_test_run(step_map: &serde_yaml::Mapping) -> bool {
+    if !step_is_unconditional_and_blocking(step_map) || !step_shell_is_safe(step_map) {
+        return false;
     }
-    if opens_block {
-        let closed_same_line = line.ends_with("; fi")
-            || line.ends_with(" fi")
-            || line.ends_with("; done")
-            || line.ends_with(" done")
-            || line.ends_with("; esac")
-            || line.ends_with(" esac")
-            || line.ends_with('}');
-        if !closed_same_line {
-            *block_depth += 1;
-        }
-        return true;
+    let Some(run_script) = yaml_str(step_map, "run") else {
+        return false;
+    };
+    let trimmed = run_script.trim();
+    if trimmed.contains('\n') || trimmed.contains('\r') {
+        return false;
     }
-    false
+    trimmed == "cargo run --locked -p xtask -- test" || trimmed == "cargo xtask test"
 }
 
-fn step_verifies_rustc_version(run_script: &str, expected_version: &str) -> bool {
-    let mut captured_vars: Vec<String> = Vec::new();
-    let mut errexit_disabled = false;
-    let mut heredoc_end: Option<(String, bool)> = None;
-    let mut block_depth: usize = 0;
-    for raw_line in run_script.lines() {
-        if let Some((ref delim, strip_tabs)) = heredoc_end {
-            let candidate = if strip_tabs {
-                raw_line.trim_start_matches('\t')
-            } else {
-                raw_line
-            };
-            if candidate == delim {
-                heredoc_end = None;
-            }
-            continue;
-        }
-        let line = strip_inline_comment(raw_line).trim();
-        if line.is_empty() {
-            continue;
-        }
-        if let Some(hd) = parse_heredoc_start(line) {
-            heredoc_end = Some(hd);
-            continue;
-        }
-        if update_block_depth(line, &mut block_depth) {
-            continue;
-        }
-        if block_depth > 0 {
-            continue;
-        }
-        if line_disables_errexit(line) {
-            errexit_disabled = true;
-            continue;
-        }
-        if line_enables_errexit(line) {
-            errexit_disabled = false;
-            continue;
-        }
-        if suppresses_failure(line) {
-            continue;
-        }
-        if errexit_disabled && !contains_unquoted_seq(line, b"||") {
-            continue;
-        }
-        if let Some((lhs, rhs)) = line.split_once('=') {
-            let var = lhs.trim();
-            let rhs_trimmed = rhs.trim().trim_matches('"').trim_matches('\'');
-            if !var.is_empty()
-                && var.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-                && (rhs_trimmed == "$(rustc --version)" || rhs_trimmed == "`rustc --version`")
-            {
-                captured_vars.push(var.to_string());
-                continue;
-            }
-        }
-        if let Some((lhs, rhs)) = line.split_once('|') {
-            if !rhs.starts_with('|') {
-                let lhs = lhs.trim();
-                let grep_stage = match find_unquoted_seq(rhs, b"||") {
-                    Some(idx) => rhs[..idx].trim(),
-                    None => rhs.trim(),
-                };
-                if lhs == "rustc --version"
-                    && !contains_unquoted_seq(grep_stage, b"|")
-                    && is_grep_assertion(grep_stage, expected_version)
-                {
-                    return true;
-                }
-            }
-        }
-        let expr = match find_unquoted_seq(line, b"||") {
-            Some(idx) => line[..idx].trim(),
-            None => line.trim(),
-        };
-        let inner = expr
-            .strip_prefix("[[ ")
-            .and_then(|s| s.strip_suffix(" ]]"))
-            .or_else(|| expr.strip_prefix("[ ").and_then(|s| s.strip_suffix(" ]")))
-            .or_else(|| expr.strip_prefix("test "));
-        if let Some(inner) = inner {
-            let tokens = shell_tokens(inner);
-            let has_unsafe_op = tokens.iter().any(|(tok, quoted)| {
-                !*quoted
-                    && (tok == "!"
-                        || tok == "!="
-                        || tok == "-o"
-                        || tok == "||"
-                        || tok.starts_with('!'))
-            });
-            if has_unsafe_op {
-                continue;
-            }
-            let references_rustc = expr.contains("$(rustc --version)")
-                || expr.contains("`rustc --version`")
-                || captured_vars.iter().any(|v| {
-                    expr.contains(&format!("${v}")) || expr.contains(&format!("${{{v}}}"))
-                });
-            let is_positive_cmp =
-                expr.contains("==") || expr.contains(" = ") || expr.contains("=~");
-            if references_rustc && is_positive_cmp && contains_version_token(expr, expected_version)
-            {
-                return true;
-            }
-        }
-    }
-    false
+/// Any mention of `CORDIS_TEST_BLOCK_EXTERNAL_EGRESS` inside a CI `run:` script is forbidden:
+/// the guard is owned exclusively by YAML `env:` and `xtask test`.
+fn script_touches_egress_var(run_script: &str) -> bool {
+    run_script
+        .to_ascii_uppercase()
+        .contains("CORDIS_TEST_BLOCK_EXTERNAL_EGRESS")
+}
+
+/// Reject non-canonical direct `cargo test` / `nextest` calls in CI workflows so tests cannot
+/// bypass `cargo run --locked -p xtask -- test` and its runtime egress guard.
+fn script_invokes_direct_cargo_test(run_script: &str) -> bool {
+    let words: BTreeSet<String> = run_script
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect();
+    words.contains("nextest")
+        || (words.contains("cargo") && (words.contains("test") || words.contains("t")))
 }
 
 fn yaml_is_explicit_false(val: &YamlValue) -> bool {
@@ -2597,6 +1988,7 @@ fn check_toolchain_and_ci_egress(repo_root: &Path, workflows_dir: &Path) -> Vec<
         let Some(root_map) = doc.as_mapping() else {
             continue;
         };
+        let root_shell_safe = defaults_shell_is_safe(root_map);
         match yaml_lookup_env_var(root_map, "RUSTUP_TOOLCHAIN") {
             YamlScalarLookup::Missing => {}
             YamlScalarLookup::Str(top_tc) => {
@@ -2611,13 +2003,26 @@ fn check_toolchain_and_ci_egress(repo_root: &Path, workflows_dir: &Path) -> Vec<
                     "{name}: workflow 顶层 `env.RUSTUP_TOOLCHAIN` 必须是字符串，实际为非字符串 YAML 值 `{val:?}`（fail closed）"
                 ));
             }
+            YamlScalarLookup::DuplicateCaseKeys => {
+                problems.push(format!(
+                    "{name}: workflow 顶层 `env` 中存在多个大小写不同的 `RUSTUP_TOOLCHAIN` 键（fail closed）"
+                ));
+            }
         }
         let is_ci_workflow = name == "ci.yml" || workflow_triggers_on_push_or_pr(root_map);
         let top_egress = yaml_lookup_env_var(root_map, "CORDIS_TEST_BLOCK_EXTERNAL_EGRESS");
-        if let YamlScalarLookup::NonString(val) = top_egress {
-            problems.push(format!(
-                "{name}: workflow 顶层 `env.CORDIS_TEST_BLOCK_EXTERNAL_EGRESS` 必须是字符串 `'1'`，实际为非字符串 YAML 值 `{val:?}`（fail closed）"
-            ));
+        match top_egress {
+            YamlScalarLookup::NonString(val) => {
+                problems.push(format!(
+                    "{name}: workflow 顶层 `env.CORDIS_TEST_BLOCK_EXTERNAL_EGRESS` 必须是字符串 `'1'`，实际为非字符串 YAML 值 `{val:?}`（fail closed）"
+                ));
+            }
+            YamlScalarLookup::DuplicateCaseKeys => {
+                problems.push(format!(
+                    "{name}: workflow 顶层 `env` 中存在多个大小写不同的 `CORDIS_TEST_BLOCK_EXTERNAL_EGRESS` 键（fail closed）"
+                ));
+            }
+            _ => {}
         }
         let Some(jobs) = root_map
             .get(YamlValue::String("jobs".to_string()))
@@ -2629,6 +2034,7 @@ fn check_toolchain_and_ci_egress(repo_root: &Path, workflows_dir: &Path) -> Vec<
             let (Some(job_name), Some(job_map)) = (job_key.as_str(), job_val.as_mapping()) else {
                 continue;
             };
+            let job_shell_safe = root_shell_safe && defaults_shell_is_safe(job_map);
             match yaml_lookup_env_var(job_map, "RUSTUP_TOOLCHAIN") {
                 YamlScalarLookup::Missing => {}
                 YamlScalarLookup::Str(job_tc) => {
@@ -2643,13 +2049,26 @@ fn check_toolchain_and_ci_egress(repo_root: &Path, workflows_dir: &Path) -> Vec<
                         "{name}:{job_name}: job 级 `env.RUSTUP_TOOLCHAIN` 必须是字符串，实际为非字符串 YAML 值 `{val:?}`（fail closed）"
                     ));
                 }
+                YamlScalarLookup::DuplicateCaseKeys => {
+                    problems.push(format!(
+                        "{name}:{job_name}: job 级 `env` 中存在多个大小写不同的 `RUSTUP_TOOLCHAIN` 键（fail closed）"
+                    ));
+                }
             }
-            // GitHub Actions `env` 遵循最内层覆盖外层：step > job > workflow（非字符串标量同样覆盖外层且 fail closed）。
+            // GitHub Actions `env` 遵循最内层覆盖外层：step > job > workflow（大小写不敏感，非字符串或重复键均 fail closed）。
             let job_egress_raw = yaml_lookup_env_var(job_map, "CORDIS_TEST_BLOCK_EXTERNAL_EGRESS");
-            if let YamlScalarLookup::NonString(val) = job_egress_raw {
-                problems.push(format!(
-                    "{name}:{job_name}: job 级 `env.CORDIS_TEST_BLOCK_EXTERNAL_EGRESS` 必须是字符串 `'1'`，实际为非字符串 YAML 值 `{val:?}`（fail closed）"
-                ));
+            match job_egress_raw {
+                YamlScalarLookup::NonString(val) => {
+                    problems.push(format!(
+                        "{name}:{job_name}: job 级 `env.CORDIS_TEST_BLOCK_EXTERNAL_EGRESS` 必须是字符串 `'1'`，实际为非字符串 YAML 值 `{val:?}`（fail closed）"
+                    ));
+                }
+                YamlScalarLookup::DuplicateCaseKeys => {
+                    problems.push(format!(
+                        "{name}:{job_name}: job 级 `env` 中存在多个大小写不同的 `CORDIS_TEST_BLOCK_EXTERNAL_EGRESS` 键（fail closed）"
+                    ));
+                }
+                _ => {}
             }
             let job_egress = merge_env_lookup(job_egress_raw, top_egress);
 
@@ -2661,9 +2080,10 @@ fn check_toolchain_and_ci_egress(repo_root: &Path, workflows_dir: &Path) -> Vec<
             };
             let mut uses_rust_toolchain = false;
             let mut has_rustc_version_check = false;
-            let mut runs_cargo_tests = false;
+            let mut has_canonical_test = false;
             let mut all_test_steps_block_egress = true;
-            let mut job_weakens_egress = false;
+            let mut job_touches_egress_in_script = false;
+            let mut job_uses_non_canonical_test = false;
             for step in steps {
                 let Some(step_map) = step.as_mapping() else {
                     continue;
@@ -2680,6 +2100,11 @@ fn check_toolchain_and_ci_egress(repo_root: &Path, workflows_dir: &Path) -> Vec<
                     YamlScalarLookup::NonString(val) => {
                         problems.push(format!(
                             "{name}:{job_name}: step 级 `env.RUSTUP_TOOLCHAIN` 必须是字符串，实际为非字符串 YAML 值 `{val:?}`（fail closed）"
+                        ));
+                    }
+                    YamlScalarLookup::DuplicateCaseKeys => {
+                        problems.push(format!(
+                            "{name}:{job_name}: step 级 `env` 中存在多个大小写不同的 `RUSTUP_TOOLCHAIN` 键（fail closed）"
                         ));
                     }
                 }
@@ -2708,60 +2133,81 @@ fn check_toolchain_and_ci_egress(repo_root: &Path, workflows_dir: &Path) -> Vec<
                                         "{name}:{job_name}: dtolnay/rust-toolchain 的 `with.toolchain` 必须是字符串，实际为非字符串 YAML 值 `{val:?}`（fail closed）"
                                     ));
                                 }
+                                YamlScalarLookup::DuplicateCaseKeys => {}
                             }
                         }
                     }
                 }
                 let step_egress_raw =
                     yaml_lookup_env_var(step_map, "CORDIS_TEST_BLOCK_EXTERNAL_EGRESS");
-                if let YamlScalarLookup::NonString(val) = step_egress_raw {
-                    problems.push(format!(
-                        "{name}:{job_name}: step 级 `env.CORDIS_TEST_BLOCK_EXTERNAL_EGRESS` 必须是字符串 `'1'`，实际为非字符串 YAML 值 `{val:?}`（fail closed）"
-                    ));
+                match step_egress_raw {
+                    YamlScalarLookup::NonString(val) => {
+                        problems.push(format!(
+                            "{name}:{job_name}: step 级 `env.CORDIS_TEST_BLOCK_EXTERNAL_EGRESS` 必须是字符串 `'1'`，实际为非字符串 YAML 值 `{val:?}`（fail closed）"
+                        ));
+                    }
+                    YamlScalarLookup::DuplicateCaseKeys => {
+                        problems.push(format!(
+                            "{name}:{job_name}: step 级 `env` 中存在多个大小写不同的 `CORDIS_TEST_BLOCK_EXTERNAL_EGRESS` 键（fail closed）"
+                        ));
+                    }
+                    _ => {}
                 }
                 if let Some(run_script) = yaml_str(step_map, "run") {
-                    if script_weakens_egress_guard(run_script) {
-                        job_weakens_egress = true;
+                    if script_touches_egress_var(run_script) {
+                        job_touches_egress_in_script = true;
                     }
-                    if job_is_blocking_ci(job_map)
-                        && step_is_unconditional_and_blocking(step_map)
-                        && step_verifies_rustc_version(run_script, &pinned_channel)
+                    if job_shell_safe
+                        && job_is_blocking_ci(job_map)
+                        && step_is_canonical_toolchain_verify(step_map, &pinned_channel)
                     {
                         has_rustc_version_check = true;
                     }
-                    if step_runs_cargo_tests(run_script) {
-                        runs_cargo_tests = true;
+                    if job_shell_safe
+                        && job_is_blocking_ci(job_map)
+                        && step_is_canonical_test_run(step_map)
+                    {
+                        has_canonical_test = true;
                         let step_egress = merge_env_lookup(step_egress_raw, job_egress);
                         if !matches!(step_egress, YamlScalarLookup::Str("1")) {
                             all_test_steps_block_egress = false;
                         }
+                    } else if script_invokes_direct_cargo_test(run_script) {
+                        job_uses_non_canonical_test = true;
                     }
                 }
             }
-            if job_weakens_egress {
+            if job_touches_egress_in_script {
                 all_test_steps_block_egress = false;
                 if is_ci_workflow || (name == "ci.yml" && job_name == "test") {
                     problems.push(format!(
-                        "{name}:{job_name}: step 脚本中检测到削弱或取消 `CORDIS_TEST_BLOCK_EXTERNAL_EGRESS` 的语句（fail closed）"
+                        "{name}:{job_name}: CI step 脚本禁止直接操作 `CORDIS_TEST_BLOCK_EXTERNAL_EGRESS`（必须仅由 YAML `env` 与 `xtask test` 管控，fail closed）"
                     ));
                 }
             }
+            if job_uses_non_canonical_test
+                && (is_ci_workflow || (name == "ci.yml" && job_name == "test"))
+            {
+                all_test_steps_block_egress = false;
+                problems.push(format!(
+                    "{name}:{job_name}: CI 测试必须统一走规范单行入口 `cargo run --locked -p xtask -- test`，禁止直接调用 `cargo test` / `nextest`（fail closed）"
+                ));
+            }
             if name == "ci.yml" && job_name == "test" {
-                let ci_test_blocks_egress = if runs_cargo_tests {
-                    all_test_steps_block_egress
-                } else {
-                    matches!(job_egress, YamlScalarLookup::Str("1")) && !job_weakens_egress
-                };
+                let ci_test_blocks_egress = has_canonical_test
+                    && all_test_steps_block_egress
+                    && !job_touches_egress_in_script
+                    && !job_uses_non_canonical_test;
                 if ci_test_blocks_egress {
                     saw_ci_egress_guard = true;
                 }
             }
             if is_ci_workflow && uses_rust_toolchain && !has_rustc_version_check {
                 problems.push(format!(
-                    "{name}:{job_name}: CI workflow 中安装 Rust 工具链的 job 必须显式校验实际生效的 `rustc --version` 为 `{pinned_channel}`"
+                    "{name}:{job_name}: CI workflow 中安装 Rust 工具链的 job 必须包含无条件阻断的规范校验步骤 `cargo run --locked -p xtask -- verify-toolchain {pinned_channel}`"
                 ));
             }
-            if is_ci_workflow && runs_cargo_tests && !all_test_steps_block_egress {
+            if is_ci_workflow && has_canonical_test && !all_test_steps_block_egress {
                 problems.push(format!(
                     "{name}:{job_name}: CI workflow 中运行测试的 job 必须设置 `env.CORDIS_TEST_BLOCK_EXTERNAL_EGRESS: '1'` 以阻断外网出站"
                 ));
@@ -2770,7 +2216,7 @@ fn check_toolchain_and_ci_egress(repo_root: &Path, workflows_dir: &Path) -> Vec<
     }
     if !saw_ci_egress_guard {
         problems.push(
-            "ci.yml 的 `test` job 必须设置 `env.CORDIS_TEST_BLOCK_EXTERNAL_EGRESS: '1'` 以阻断测试期意外外网出站".to_string(),
+            "ci.yml 的 `test` job 必须包含规范测试步骤 `cargo run --locked -p xtask -- test` 并设置 `env.CORDIS_TEST_BLOCK_EXTERNAL_EGRESS: '1'`".to_string(),
         );
     }
     problems
@@ -3158,268 +2604,113 @@ version = "0.59.0"
             "{egress_v:?}"
         );
         assert!(
-            egress_v.iter().any(|p| p.contains("rustc --version")),
+            egress_v
+                .iter()
+                .any(|p| p.contains("verify-toolchain 1.98.1")),
             "{egress_v:?}"
         );
     }
 
     #[test]
-    fn rustc_version_guard_rejects_echo_comments_and_non_failing_steps() {
-        assert!(step_verifies_rustc_version(
-            "rustc --version | grep -q '^rustc 1\\.98\\.1 '",
-            "1.98.1"
-        ));
-        assert!(step_verifies_rustc_version(
-            "[[ \"$(rustc --version)\" == \"rustc 1.98.1 \"* ]]",
-            "1.98.1"
-        ));
-        assert!(step_verifies_rustc_version(
-            "ver=\"$(rustc --version)\"\n[[ \"$ver\" == \"rustc 1.98.1 \"* ]] || exit 1",
-            "1.98.1"
-        ));
+    fn r5_canonical_ci_toolchain_and_test_contracts_replace_shell_heuristics() {
+        let make_step = |yaml: &str| -> serde_yaml::Mapping {
+            serde_yaml::from_str::<YamlValue>(yaml)
+                .unwrap()
+                .as_mapping()
+                .unwrap()
+                .clone()
+        };
 
+        // 1. Canonical verify-toolchain contract accepts ONLY exact canonical steps.
+        assert!(step_is_canonical_toolchain_verify(
+            &make_step("run: cargo run --locked -p xtask -- verify-toolchain 1.98.1\n"),
+            "1.98.1"
+        ));
+        assert!(step_is_canonical_toolchain_verify(
+            &make_step("continue-on-error: false\nshell: bash\nrun: cargo run --locked -p xtask -- verify-toolchain 1.98.1\n"),
+            "1.98.1"
+        ));
         for bad in [
-            "echo \"hint: rustc --version should be rustc 1.98.1\"",
-            "printf 'rustc --version | grep -q \"^rustc 1.98.1 \"\\n'",
-            "# rustc --version | grep -q '^rustc 1\\.98\\.1 '",
-            "rustc --version | grep -q '^rustc 1\\.98\\.1 ' || true",
-            "rustc --version | grep -q '^rustc 1\\.98\\.1 ' | cat",
-            "rustc --version | grep -qv '^rustc 1\\.98\\.1 '",
-            "rustc --version | grep -q '^rustc 1\\.98\\.10 '",
-            "rustc --version; echo \"expected rustc 1.98.1\"",
+            "run: \"rustc --version | grep -q '^rustc 1\\\\.98\\\\.1 '\"\n",
+            "run: cargo run --locked -p xtask -- verify-toolchain 1.98.1 || true\n",
+            "run: cargo run --locked -p xtask -- verify-toolchain 1.98.10\n",
+            "shell: true {0}\nrun: cargo run --locked -p xtask -- verify-toolchain 1.98.1\n",
+            "if: false\nrun: cargo run --locked -p xtask -- verify-toolchain 1.98.1\n",
+            "continue-on-error: true\nrun: cargo run --locked -p xtask -- verify-toolchain 1.98.1\n",
         ] {
             assert!(
-                !step_verifies_rustc_version(bad, "1.98.1"),
-                "非失败断言 `{bad}` 必须被工具链守卫拒绝"
+                !step_is_canonical_toolchain_verify(&make_step(bad), "1.98.1"),
+                "非规范工具链校验步骤必须被拒绝:\n{bad}"
             );
         }
 
-        let tmp = TempDir::new("echo-rustc-guard");
-        let wf_dir = tmp.path.join(".github").join("workflows");
-        std::fs::create_dir_all(&wf_dir).unwrap();
-        std::fs::write(
-            tmp.path.join("rust-toolchain.toml"),
-            "[toolchain]\nchannel = \"1.98.1\"\n",
-        )
-        .unwrap();
-        std::fs::write(
-            wf_dir.join("ci.yml"),
-            "permissions:\n  contents: read\njobs:\n  test:\n    runs-on: ubuntu-latest\n    env:\n      CORDIS_TEST_BLOCK_EXTERNAL_EGRESS: '1'\n    steps:\n      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1\n      - run: 'echo \"hint: rustc --version should be rustc 1.98.1\"'\n",
-        )
-        .unwrap();
-        let problems = check_toolchain_and_ci_egress(&tmp.path, &wf_dir);
-        assert!(
-            problems.iter().any(|p| p.contains("rustc --version")),
-            "仅含 echo 提示的 workflow 必须触发版本校验缺失告警：{problems:?}"
-        );
+        // 2. Canonical test step contract + rejection of non-canonical cargo test / nextest.
+        assert!(step_is_canonical_test_run(&make_step(
+            "run: cargo run --locked -p xtask -- test\n"
+        )));
+        assert!(!step_is_canonical_test_run(&make_step(
+            "run: cargo test --workspace --locked\n"
+        )));
+        assert!(!step_is_canonical_test_run(&make_step(
+            "shell: true {0}\nrun: cargo run --locked -p xtask -- test\n"
+        )));
+        for direct_test in [
+            "cargo test --workspace --locked",
+            "cargo --locked test --workspace",
+            "cargo +1.98.1 -q test",
+            "cargo --offline --locked nextest run",
+            ".\\cargo.cmd test --locked",
+        ] {
+            assert!(
+                script_invokes_direct_cargo_test(direct_test),
+                "`{direct_test}` 必须被拦截为非规范测试入口"
+            );
+        }
 
-        // 带 `if: false`、`if: ${{ false }}`、条件 `if:`、`continue-on-error: true`、
-        // `continue-on-error: ${{ true }}` 或 job 级 `continue-on-error: true` 的版本断言
-        // 不能阻断 CI，必须全部拒绝。
-        for (label, job_extra, step_extra) in [
-            ("step-if-false", "", "        if: false\n"),
-            ("step-if-expr-false", "", "        if: ${{ false }}\n"),
+        // 3. End-to-end: non-blocking steps, custom defaults.run.shell, lowercase Windows env
+        //    shadowing (`cordis_test_block_external_egress`, `rustup_toolchain`), duplicate case
+        //    keys, non-string YAML scalars, direct `cargo test`, and inline egress manipulation
+        //    MUST ALL fail closed.
+        let bad_workflows = [
             (
-                "step-if-cond",
-                "",
-                "        if: github.event_name == 'release'\n",
-            ),
-            ("step-coe-true", "", "        continue-on-error: true\n"),
-            (
-                "step-coe-expr",
-                "",
-                "        continue-on-error: ${{ true }}\n",
-            ),
-            ("job-coe-true", "    continue-on-error: true\n", ""),
-            ("job-if-false", "    if: false\n", ""),
-            ("job-if-expr-false", "    if: ${{ false }}\n", ""),
-        ] {
-            let tmp_nb = TempDir::new(label);
-            let wf_nb = tmp_nb.path.join(".github").join("workflows");
-            std::fs::create_dir_all(&wf_nb).unwrap();
-            std::fs::write(
-                tmp_nb.path.join("rust-toolchain.toml"),
-                "[toolchain]\nchannel = \"1.98.1\"\n",
-            )
-            .unwrap();
-            let yaml = format!(
-                "permissions:\n  contents: read\njobs:\n  test:\n    runs-on: ubuntu-latest\n{job_extra}    env:\n      CORDIS_TEST_BLOCK_EXTERNAL_EGRESS: '1'\n    steps:\n      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1\n      - run: \"rustc --version | grep -q '^rustc 1\\\\.98\\\\.1 '\"\n{step_extra}"
-            );
-            std::fs::write(wf_nb.join("ci.yml"), yaml).unwrap();
-            let nb_problems = check_toolchain_and_ci_egress(&tmp_nb.path, &wf_nb);
-            assert!(
-                nb_problems.iter().any(|p| p.contains("rustc --version")),
-                "非阻断版本断言夹具 `{label}` 必须被拒绝：{nb_problems:?}"
-            );
-        }
-
-        // 显式 `continue-on-error: false` 且无 `if:` 的版本断言可阻断 CI，应放行。
-        let tmp_ok = TempDir::new("step-coe-false");
-        let wf_ok = tmp_ok.path.join(".github").join("workflows");
-        std::fs::create_dir_all(&wf_ok).unwrap();
-        std::fs::write(
-            tmp_ok.path.join("rust-toolchain.toml"),
-            "[toolchain]\nchannel = \"1.98.1\"\n",
-        )
-        .unwrap();
-        std::fs::write(
-            wf_ok.join("ci.yml"),
-            "permissions:\n  contents: read\njobs:\n  test:\n    runs-on: ubuntu-latest\n    env:\n      CORDIS_TEST_BLOCK_EXTERNAL_EGRESS: '1'\n    steps:\n      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1\n      - continue-on-error: false\n        run: \"rustc --version | grep -q '^rustc 1\\\\.98\\\\.1 '\"\n",
-        )
-        .unwrap();
-        let ok_problems = check_toolchain_and_ci_egress(&tmp_ok.path, &wf_ok);
-        assert!(
-            ok_problems.is_empty(),
-            "显式 continue-on-error: false 的阻断断言应放行：{ok_problems:?}"
-        );
-    }
-
-    #[test]
-    fn r2_p1_ci_guard_rejects_toolchain_and_egress_bypasses() {
-        for bypass in [
-            "rustc --version | grep -q '^rustc 1\\.98\\.1 ' || exit 0",
-            "rustc --version | grep -q '^rustc 1\\.98\\.1 ' || { exit 0; exit 1; }",
-            "rustc --version | grep -q '^rustc 1\\.98\\.1 ' || exit 256",
-            "rustc --version | grep -q '^rustc 1\\.98\\.1 ' || exit -256",
-            "rustc --version | grep -q '^rustc 1\\.98\\.1 '; true",
-            "rustc --version | grep -q '^rustc 1\\.98\\.1 '; exit 0",
-            "rustc --version | grep -q '^rustc 1\\.98\\.1 ' &",
-            "set +e\nrustc --version | grep -q '^rustc 1\\.98\\.1 '",
-            "set +o errexit\nrustc --version | grep -q '^rustc 1\\.98\\.1 '",
-        ] {
-            assert!(
-                !step_verifies_rustc_version(bypass, "1.98.1"),
-                "绕过写法 `{bypass}` 必须被 rustc --version 守卫拒绝"
-            );
-        }
-
-        // Renamed push/pull_request/merge_group/workflow_call workflows running cargo test
-        // MUST enforce BOTH `rustc --version` AND `CORDIS_TEST_BLOCK_EXTERNAL_EGRESS: '1'`.
-        for (name, trigger) in [
-            ("pr-tests.yml", "on: [push, pull_request]"),
-            ("merge-q.yml", "on: merge_group"),
-            ("reusable.yml", "on: workflow_call"),
-        ] {
-            let tmp = TempDir::new(name);
-            let wf_dir = tmp.path.join(".github").join("workflows");
-            std::fs::create_dir_all(&wf_dir).unwrap();
-            std::fs::write(
-                tmp.path.join("rust-toolchain.toml"),
-                "[toolchain]\nchannel = \"1.98.1\"\n",
-            )
-            .unwrap();
-            std::fs::write(
-                wf_dir.join("ci.yml"),
-                "on: [push, pull_request]\npermissions:\n  contents: read\njobs:\n  test:\n    runs-on: ubuntu-latest\n    env:\n      CORDIS_TEST_BLOCK_EXTERNAL_EGRESS: '1'\n    steps:\n      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1\n      - run: \"rustc --version | grep -q '^rustc 1\\\\.98\\\\.1 '\"\n      - run: cargo test --workspace --locked\n",
-            )
-            .unwrap();
-            std::fs::write(
-                wf_dir.join(name),
-                format!("{trigger}\npermissions:\n  contents: read\njobs:\n  verify:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1\n      - run: cargo test --workspace --locked\n"),
-            )
-            .unwrap();
-            let problems = check_toolchain_and_ci_egress(&tmp.path, &wf_dir);
-            assert!(
-                problems
-                    .iter()
-                    .any(|p| p.contains(name) && p.contains("rustc --version")),
-                "{name} ({trigger}) 必须要求 rustc --version 校验：{problems:?}"
-            );
-            assert!(
-                problems
-                    .iter()
-                    .any(|p| p.contains(name) && p.contains("CORDIS_TEST_BLOCK_EXTERNAL_EGRESS")),
-                "{name} ({trigger}) 运行 cargo test 的 job 必须要求 CORDIS_TEST_BLOCK_EXTERNAL_EGRESS：{problems:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn r3_p3_egress_env_innermost_precedence_and_hardened_rustc_guard() {
-        for bypass in [
-            "set +eu\nrustc --version | grep -q '^rustc 1\\.98\\.1 '",
-            "rustc --version | grep -q '^rustc 1\\.98\\.1 ' && echo ok",
-            "rustc --version | grep -q '^rustc 1\\.98\\.1 ' || { true && exit 0; exit 1; }",
-            "[[ ! \"$(rustc --version)\" == \"rustc 1.98.1 \"* ]]",
-            "[ \"$(rustc --version)\" = \"rustc 1.98.1 \" -o 1 = 1 ]",
-            "rustc --version | grep -q '^rustc 1\\.98\\.1 ' -v",
-            "rustc --version | grep -q -e '' -e '^rustc 1\\.98\\.1 '",
-            "if false; then\n  rustc --version | grep -q '^rustc 1\\.98\\.1 '\nfi",
-            "cat <<'EOF'\nrustc --version | grep -q '^rustc 1\\.98\\.1 '\nEOF",
-        ] {
-            assert!(
-                !step_verifies_rustc_version(bypass, "1.98.1"),
-                "绕过写法 `{bypass}` 必须被 rustc --version 守卫拒绝"
-            );
-        }
-
-        // Innermost env override (`CORDIS_TEST_BLOCK_EXTERNAL_EGRESS: '0'` at job or step level)
-        // MUST override workflow-level `'1'` and fail the egress guard!
-        for (label, job_env, step_env) in [
-            (
-                "job-override-zero",
-                "    env:\n      CORDIS_TEST_BLOCK_EXTERNAL_EGRESS: '0'\n",
-                "",
+                "step-if-false",
+                "jobs:\n  test:\n    runs-on: ubuntu-latest\n    env:\n      CORDIS_TEST_BLOCK_EXTERNAL_EGRESS: '1'\n    steps:\n      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1\n      - if: false\n        run: cargo run --locked -p xtask -- verify-toolchain 1.98.1\n      - run: cargo run --locked -p xtask -- test\n",
             ),
             (
-                "step-override-zero",
-                "",
-                "        env:\n          CORDIS_TEST_BLOCK_EXTERNAL_EGRESS: '0'\n",
+                "custom-defaults-shell",
+                "defaults:\n  run:\n    shell: true {0}\njobs:\n  test:\n    runs-on: ubuntu-latest\n    env:\n      CORDIS_TEST_BLOCK_EXTERNAL_EGRESS: '1'\n    steps:\n      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1\n      - run: cargo run --locked -p xtask -- verify-toolchain 1.98.1\n      - run: cargo run --locked -p xtask -- test\n",
             ),
-        ] {
-            let tmp = TempDir::new(label);
-            let wf_dir = tmp.path.join(".github").join("workflows");
-            std::fs::create_dir_all(&wf_dir).unwrap();
-            std::fs::write(
-                tmp.path.join("rust-toolchain.toml"),
-                "[toolchain]\nchannel = \"1.98.1\"\n",
-            )
-            .unwrap();
-            std::fs::write(
-                wf_dir.join("ci.yml"),
-                format!(
-                    "on: [push, pull_request]\npermissions:\n  contents: read\nenv:\n  CORDIS_TEST_BLOCK_EXTERNAL_EGRESS: '1'\njobs:\n  test:\n    runs-on: ubuntu-latest\n{job_env}    steps:\n      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1\n      - run: \"rustc --version | grep -q '^rustc 1\\\\.98\\\\.1 '\"\n      - run: cargo test --workspace --locked\n{step_env}"
-                ),
-            )
-            .unwrap();
-            let problems = check_toolchain_and_ci_egress(&tmp.path, &wf_dir);
-            assert!(
-                problems
-                    .iter()
-                    .any(|p| p.contains("CORDIS_TEST_BLOCK_EXTERNAL_EGRESS")),
-                "{label} 将外网阻断变量覆写为 0 必须被拒绝：{problems:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn r4_p1_ci_egress_and_toolchain_guards_fail_closed_on_yaml_types_flags_and_inline_unset() {
-        // 1. Non-string YAML scalars (int `0`, bool `false`, `null`, float `1.90`) must fail closed
-        //    and NEVER fall back to outer workflow `'1'` or be silently ignored.
-        let yaml_cases = [
+            (
+                "lowercase-egress-override",
+                "env:\n  CORDIS_TEST_BLOCK_EXTERNAL_EGRESS: '1'\njobs:\n  test:\n    runs-on: windows-latest\n    env:\n      cordis_test_block_external_egress: '0'\n    steps:\n      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1\n      - run: cargo run --locked -p xtask -- verify-toolchain 1.98.1\n      - run: cargo run --locked -p xtask -- test\n",
+            ),
+            (
+                "duplicate-case-egress",
+                "jobs:\n  test:\n    runs-on: windows-latest\n    env:\n      CORDIS_TEST_BLOCK_EXTERNAL_EGRESS: '1'\n      cordis_test_block_external_egress: '0'\n    steps:\n      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1\n      - run: cargo run --locked -p xtask -- verify-toolchain 1.98.1\n      - run: cargo run --locked -p xtask -- test\n",
+            ),
             (
                 "step-egress-int-0",
-                "env:\n  CORDIS_TEST_BLOCK_EXTERNAL_EGRESS: '1'\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1\n      - run: \"rustc --version | grep -q '^rustc 1\\\\.98\\\\.1 '\"\n      - env:\n          CORDIS_TEST_BLOCK_EXTERNAL_EGRESS: 0\n        run: cargo test --workspace --locked\n",
+                "env:\n  CORDIS_TEST_BLOCK_EXTERNAL_EGRESS: '1'\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1\n      - run: cargo run --locked -p xtask -- verify-toolchain 1.98.1\n      - env:\n          CORDIS_TEST_BLOCK_EXTERNAL_EGRESS: 0\n        run: cargo run --locked -p xtask -- test\n",
             ),
             (
-                "job-egress-bool-false",
-                "env:\n  CORDIS_TEST_BLOCK_EXTERNAL_EGRESS: '1'\njobs:\n  test:\n    runs-on: ubuntu-latest\n    env:\n      CORDIS_TEST_BLOCK_EXTERNAL_EGRESS: false\n    steps:\n      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1\n      - run: \"rustc --version | grep -q '^rustc 1\\\\.98\\\\.1 '\"\n      - run: cargo test --workspace --locked\n",
+                "direct-cargo-test",
+                "env:\n  CORDIS_TEST_BLOCK_EXTERNAL_EGRESS: '1'\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1\n      - run: cargo run --locked -p xtask -- verify-toolchain 1.98.1\n      - run: cargo test --workspace --locked\n",
             ),
             (
-                "step-egress-null",
-                "env:\n  CORDIS_TEST_BLOCK_EXTERNAL_EGRESS: '1'\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1\n      - run: \"rustc --version | grep -q '^rustc 1\\\\.98\\\\.1 '\"\n      - env:\n          CORDIS_TEST_BLOCK_EXTERNAL_EGRESS: null\n        run: cargo test --workspace --locked\n",
+                "inline-egress-tamper",
+                "env:\n  CORDIS_TEST_BLOCK_EXTERNAL_EGRESS: '1'\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1\n      - run: echo 'CORDIS_TEST_BLOCK_EXTERNAL_EGRESS=0' >> \"$GITHUB_ENV\"\n      - run: cargo run --locked -p xtask -- test\n",
             ),
             (
                 "top-toolchain-float",
-                "env:\n  RUSTUP_TOOLCHAIN: 1.90\n  CORDIS_TEST_BLOCK_EXTERNAL_EGRESS: '1'\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1\n      - run: \"rustc --version | grep -q '^rustc 1\\\\.98\\\\.1 '\"\n      - run: cargo test --workspace --locked\n",
+                "env:\n  RUSTUP_TOOLCHAIN: 1.90\n  CORDIS_TEST_BLOCK_EXTERNAL_EGRESS: '1'\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1\n      - run: cargo run --locked -p xtask -- verify-toolchain 1.98.1\n      - run: cargo run --locked -p xtask -- test\n",
             ),
             (
-                "with-toolchain-float",
-                "env:\n  CORDIS_TEST_BLOCK_EXTERNAL_EGRESS: '1'\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1\n        with:\n          toolchain: 1.90\n      - run: \"rustc --version | grep -q '^rustc 1\\\\.98\\\\.1 '\"\n      - run: cargo test --workspace --locked\n",
+                "lowercase-rustup-toolchain",
+                "env:\n  rustup_toolchain: stable\n  CORDIS_TEST_BLOCK_EXTERNAL_EGRESS: '1'\njobs:\n  test:\n    runs-on: windows-latest\n    steps:\n      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1\n      - run: cargo run --locked -p xtask -- verify-toolchain 1.98.1\n      - run: cargo run --locked -p xtask -- test\n",
             ),
         ];
 
-        for (label, body) in yaml_cases {
+        for (label, body) in bad_workflows {
             let tmp = TempDir::new(label);
             let wf_dir = tmp.path.join(".github").join("workflows");
             std::fs::create_dir_all(&wf_dir).unwrap();
@@ -3436,68 +2727,75 @@ version = "0.59.0"
             let problems = check_toolchain_and_ci_egress(&tmp.path, &wf_dir);
             assert!(
                 !problems.is_empty(),
-                "非字符串 YAML 标量夹具 `{label}` 必须 fail-closed 报错，实际放行"
+                "违规 CI 夹具 `{label}` 必须 fail-closed 报错，实际放行"
             );
         }
 
-        // 2. Cargo flags before `test` subcommand must still be recognized as running cargo tests.
-        for cmd in [
-            "cargo --locked test --workspace",
-            "cargo +1.98.1 -q test",
-            "cargo --offline --locked nextest run",
-            ".\\cargo.cmd test --locked",
+        // 4. Canonical workflow passes cleanly.
+        let tmp_ok = TempDir::new("canonical-ok");
+        let wf_ok = tmp_ok.path.join(".github").join("workflows");
+        std::fs::create_dir_all(&wf_ok).unwrap();
+        std::fs::write(
+            tmp_ok.path.join("rust-toolchain.toml"),
+            "[toolchain]\nchannel = \"1.98.1\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            wf_ok.join("ci.yml"),
+            "on: [push, pull_request]\npermissions:\n  contents: read\njobs:\n  test:\n    runs-on: ubuntu-latest\n    env:\n      CORDIS_TEST_BLOCK_EXTERNAL_EGRESS: '1'\n    steps:\n      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1\n      - continue-on-error: false\n        run: cargo run --locked -p xtask -- verify-toolchain 1.98.1\n      - run: cargo run --locked -p xtask -- test\n",
+        )
+        .unwrap();
+        let ok_problems = check_toolchain_and_ci_egress(&tmp_ok.path, &wf_ok);
+        assert!(
+            ok_problems.is_empty(),
+            "规范 CI workflow 应完全通过：{ok_problems:?}"
+        );
+    }
+
+    #[test]
+    fn r5_ast_guards_catch_raw_idents_private_root_use_and_declaration_order_spawn() {
+        // 1. Private `use service::ProviderService;` in lib.rs MUST be captured (child modules can
+        //    import private crate-root items via `crate::ProviderService`), AND `r#service` raw
+        //    idents must be unrawed everywhere.
+        let lib_src = r#"
+            use service::ProviderService;
+            use r#plugin::ProviderPlugin;
+            pub use r#service as r#svc;
+        "#;
+        let reexports = collect_restricted_root_reexports(lib_src, &["service", "plugin"]).unwrap();
+        assert!(reexports.contains("ProviderService"), "{reexports:?}");
+        assert!(reexports.contains("ProviderPlugin"), "{reexports:?}");
+        assert!(reexports.contains("svc"), "{reexports:?}");
+
+        let parts = || vec!["adapters".to_string(), "openai_completions".to_string()];
+        for bad_adapter in [
+            "use crate::r#service::ProviderService;",
+            "use crate::r#plugin::ProviderPlugin;",
+            "use crate::r#ProviderService;",
+            "use crate::r#svc::ProviderService;",
+            "fn f() { let _ = crate::r#service::PROVIDER_SERVICE_KEY; }",
+            "fn f() { my_macro!(crate::r#service::ProviderService); }",
         ] {
+            let v = check_adapter_source(bad_adapter, "adapter.rs", parts(), &reexports);
             assert!(
-                step_runs_cargo_tests(cmd),
-                "`{cmd}` 必须被识别为测试执行命令"
+                !v.is_empty(),
+                "raw-ident / private-root-use 绕过 `{bad_adapter}` 必须被检出"
             );
         }
 
-        // 3. Inline shell weakening of `CORDIS_TEST_BLOCK_EXTERNAL_EGRESS` must fail even when
-        //    job-level `env.CORDIS_TEST_BLOCK_EXTERNAL_EGRESS: '1'` is set.
-        for (label, steps_yaml) in [
-            (
-                "inline-unset",
-                "      - run: |\n          unset CORDIS_TEST_BLOCK_EXTERNAL_EGRESS\n          cargo test --workspace --locked\n",
-            ),
-            (
-                "inline-override-zero",
-                "      - run: CORDIS_TEST_BLOCK_EXTERNAL_EGRESS=0 cargo test --workspace --locked\n",
-            ),
-            (
-                "inline-env-u",
-                "      - run: env -u CORDIS_TEST_BLOCK_EXTERNAL_EGRESS cargo test --workspace --locked\n",
-            ),
-            (
-                "prior-step-github-env",
-                "      - run: echo 'CORDIS_TEST_BLOCK_EXTERNAL_EGRESS=0' >> \"$GITHUB_ENV\"\n      - run: cargo test --workspace --locked\n",
-            ),
-            (
-                "pwsh-override",
-                "      - run: |\n          $env:CORDIS_TEST_BLOCK_EXTERNAL_EGRESS = '0'\n          cargo test --workspace --locked\n",
-            ),
+        // 2. Two-pass SpawnInventoryVisitor catches declaration-order `use` AFTER fn AND `r#spawn`.
+        for bad_spawn in [
+            "fn f() { go(async {}); }\nuse tokio::spawn as go;",
+            "fn f() { tokio::r#spawn(async {}); }",
+            "fn f(h: &Handle) { h.r#spawn(async {}); }",
+            "fn f() { r#go(async {}); }\nuse tokio::r#spawn as r#go;",
+            "fn f() { my_macro!(tokio::r#spawn(async {})); }",
+            "fn f(h: &Handle) { my_macro!(h.r#spawn(async {})); }",
         ] {
-            let tmp = TempDir::new(label);
-            let wf_dir = tmp.path.join(".github").join("workflows");
-            std::fs::create_dir_all(&wf_dir).unwrap();
-            std::fs::write(
-                tmp.path.join("rust-toolchain.toml"),
-                "[toolchain]\nchannel = \"1.98.1\"\n",
-            )
-            .unwrap();
-            std::fs::write(
-                wf_dir.join("ci.yml"),
-                format!(
-                    "on: [push, pull_request]\npermissions:\n  contents: read\njobs:\n  test:\n    runs-on: ubuntu-latest\n    env:\n      CORDIS_TEST_BLOCK_EXTERNAL_EGRESS: '1'\n    steps:\n      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1\n      - run: \"rustc --version | grep -q '^rustc 1\\\\.98\\\\.1 '\"\n{steps_yaml}"
-                ),
-            )
-            .unwrap();
-            let problems = check_toolchain_and_ci_egress(&tmp.path, &wf_dir);
+            let spawns = collect_production_spawns_in_source(bad_spawn, "probe.rs").unwrap();
             assert!(
-                problems
-                    .iter()
-                    .any(|p| p.contains("CORDIS_TEST_BLOCK_EXTERNAL_EGRESS")),
-                "内联削弱外网阻断变量 `{label}` 必须被拒绝：{problems:?}"
+                !spawns.is_empty(),
+                "声明顺序 / raw-ident spawn 绕过 `{bad_spawn}` 必须被检出"
             );
         }
     }

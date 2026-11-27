@@ -12,6 +12,8 @@ Commands:
   arch         Run all architecture & supply-chain guards (crate DAG, Tier-0 purity,
                adapter AST boundaries, production spawn inventory, Cargo.lock hygiene,
                rust-toolchain pin, GitHub Actions SHA & permissions)
+  verify-toolchain <ver>
+               Verify that the active `rustc --version` matches exact version `<ver>`
   lock-check   Run only the Cargo.lock Windows-GNU hygiene guard
   fmt          cargo fmt --all -- --check
   test         cargo test --workspace --locked (with CORDIS_TEST_BLOCK_EXTERNAL_EGRESS=1)
@@ -25,6 +27,7 @@ fn main() -> ExitCode {
         .unwrap_or_else(|| "help".to_string());
     let code = match command.as_str() {
         "arch" => arch_check(),
+        "verify-toolchain" => verify_toolchain_command(std::env::args().skip(2).collect()),
         "lock-check" => lock_check(),
         "fmt" => run(&["fmt", "--all", "--", "--check"], false),
         "test" => run(&["test", "--workspace", "--locked"], true),
@@ -95,6 +98,47 @@ fn arch_check() -> i32 {
         for violation in &violations {
             eprintln!("  - {violation}");
         }
+        1
+    }
+}
+
+fn verify_toolchain_command(args: Vec<String>) -> i32 {
+    let expected = match args.as_slice() {
+        [ver] => ver.as_str(),
+        [flag, ver] if flag == "--expected" => ver.as_str(),
+        _ => {
+            eprintln!(
+                "usage: cargo run --locked -p xtask -- verify-toolchain <version> (e.g. 1.98.1)"
+            );
+            return 2;
+        }
+    };
+    let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
+    let output = match Command::new(&rustc).arg("--version").output() {
+        Ok(o) => o,
+        Err(err) => {
+            eprintln!("failed to run `{rustc} --version`: {err}");
+            return 1;
+        }
+    };
+    if !output.status.success() {
+        eprintln!(
+            "`{rustc} --version` failed ({:?}): {}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+        return 1;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let actual = stdout.trim();
+    let required_prefix = format!("rustc {expected} ");
+    if actual.starts_with(&required_prefix) {
+        println!("toolchain verified: {actual}");
+        0
+    } else {
+        eprintln!(
+            "toolchain version mismatch: expected prefix `{required_prefix}`, got `{actual}`"
+        );
         1
     }
 }

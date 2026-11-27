@@ -565,8 +565,14 @@ impl OpenAiResponsesDecoder {
         item_id: Option<String>,
         emit_start: bool,
         sink: &mut DecoderSink,
-    ) -> usize {
+    ) -> Option<usize> {
         let idx = if let Some(&idx) = self.output_slots.get(&output_index) {
+            if !matches!(
+                self.message.content.get(idx),
+                Some(ContentBlock::Thinking { .. })
+            ) {
+                return None;
+            }
             idx
         } else {
             let idx = self.message.content.len();
@@ -582,7 +588,7 @@ impl OpenAiResponsesDecoder {
             self.started_slots.insert(idx, true);
             sink.push(AssistantMessageEvent::ThinkingStart { content_index: idx });
         }
-        idx
+        Some(idx)
     }
 
     fn close_slot(&mut self, content_idx: usize, sink: &mut DecoderSink) {
@@ -1028,16 +1034,18 @@ impl SseDecoder for OpenAiResponsesDecoder {
                     .unwrap_or(0) as usize;
                 if let Some(delta) = payload.get("delta").and_then(|v| v.as_str()) {
                     if !delta.is_empty() {
-                        let idx = self.ensure_thinking_slot(output_index, None, true, sink);
-                        if let Some(ContentBlock::Thinking { thinking, .. }) =
-                            self.message.content.get_mut(idx)
+                        if let Some(idx) = self.ensure_thinking_slot(output_index, None, true, sink)
                         {
-                            thinking.push_str(delta);
+                            if let Some(ContentBlock::Thinking { thinking, .. }) =
+                                self.message.content.get_mut(idx)
+                            {
+                                thinking.push_str(delta);
+                                sink.push(AssistantMessageEvent::ThinkingDelta {
+                                    content_index: idx,
+                                    delta: delta.to_string(),
+                                });
+                            }
                         }
-                        sink.push(AssistantMessageEvent::ThinkingDelta {
-                            content_index: idx,
-                            delta: delta.to_string(),
-                        });
                     }
                 }
             }
@@ -1080,8 +1088,19 @@ impl SseDecoder for OpenAiResponsesDecoder {
                     Some("message") => true,
                     Some(_) => false,
                     None => {
-                        !msg_part_indices.is_empty()
-                            || self.message_meta.contains_key(&output_index)
+                        let has_open_output_slot = self
+                            .output_slots
+                            .get(&output_index)
+                            .is_some_and(|&idx| !self.is_slot_closed(idx));
+                        let has_open_msg_part = msg_part_indices
+                            .iter()
+                            .any(|&idx| !self.is_slot_closed(idx));
+                        if has_open_output_slot && !has_open_msg_part {
+                            false
+                        } else {
+                            !msg_part_indices.is_empty()
+                                || self.message_meta.contains_key(&output_index)
+                        }
                     }
                 };
 
@@ -1271,11 +1290,22 @@ impl SseDecoder for OpenAiResponsesDecoder {
     }
 
     fn accumulated_bytes(&self) -> usize {
-        crate::adapters::message_content_bytes(&self.message)
+        let meta_bytes: usize = self
+            .message_meta
+            .values()
+            .map(|(phase, item_id)| {
+                phase
+                    .as_ref()
+                    .map_or(0, String::len)
+                    .saturating_add(item_id.as_ref().map_or(0, String::len))
+                    .saturating_add(64)
+            })
+            .fold(0usize, usize::saturating_add);
+        crate::adapters::message_content_bytes(&self.message).saturating_add(meta_bytes)
     }
 
     fn block_count(&self) -> usize {
-        self.message.content.len()
+        self.message.content.len().max(self.message_meta.len())
     }
 
     fn partial_message(&self) -> AssistantMessage {

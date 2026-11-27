@@ -2703,3 +2703,149 @@ async fn r4_p0_executor_caps_pending_events_and_total_message_bytes() {
         .expect_err("accumulated response exceeding total message byte cap must fail closed");
     assert_eq!(err2.kind, ProviderErrorKind::Protocol);
 }
+
+#[tokio::test]
+async fn r5_p1_responses_message_meta_and_tape_recorder_cannot_bypass_memory_caps() {
+    let mut headers = BTreeMap::new();
+    headers.insert("content-type".to_string(), "text/event-stream".to_string());
+
+    // 1. Over 1024 `response.output_item.added` (`type="message"`) entries must hit `max_content_blocks`
+    //    even with zero text deltas.
+    let mut meta_count_sse = String::new();
+    for i in 0..1200usize {
+        meta_count_sse.push_str(&format!(
+            "event: response.output_item.added\ndata: {{\"type\":\"response.output_item.added\",\"output_index\":{i},\"item\":{{\"type\":\"message\",\"id\":\"msg_{i}\",\"phase\":\"commentary\"}}}}\n\n"
+        ));
+    }
+    meta_count_sse.push_str(
+        "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"content_index\":0,\"delta\":\"ok\"}\n\n",
+    );
+    meta_count_sse.push_str(
+        "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n",
+    );
+    let tape_count = TapeEntry {
+        url: "http://mock.local/v1/responses".to_string(),
+        request_headers: BTreeMap::new(),
+        request_body: String::new(),
+        status: 200,
+        response_headers: headers.clone(),
+        chunks: vec![meta_count_sse.into_bytes()],
+        send_error: None,
+        stream_error: None,
+    };
+    let svc1 =
+        ProviderService::with_transport(Arc::new(TapeReplayTransport::new(vec![tape_count])));
+    let err1 = svc1
+        .complete(
+            Model::openai_responses("gpt-5.4", "http://mock.local/v1"),
+            Context {
+                messages: vec![Message::user_text("hi")],
+                ..Default::default()
+            },
+            StreamOptions::default(),
+        )
+        .await
+        .expect_err("message_meta entry count flood must fail closed with Protocol");
+    assert_eq!(err1.kind, ProviderErrorKind::Protocol);
+
+    // 2. Large `item.id` strings across `message_meta` entries exceeding 32 MiB must hit
+    //    `max_total_message_bytes` even with zero text deltas.
+    let big_id = "m".repeat(1024 * 1024);
+    let mut meta_bytes_chunks = Vec::with_capacity(42);
+    for i in 0..40usize {
+        meta_bytes_chunks.push(
+            format!(
+                "event: response.output_item.added\ndata: {{\"type\":\"response.output_item.added\",\"output_index\":{i},\"item\":{{\"type\":\"message\",\"id\":\"{big_id}\"}}}}\n\n"
+            )
+            .into_bytes(),
+        );
+    }
+    meta_bytes_chunks.push(
+        b"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"content_index\":0,\"delta\":\"ok\"}\n\n"
+            .to_vec(),
+    );
+    meta_bytes_chunks.push(
+        b"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n"
+            .to_vec(),
+    );
+    let tape_bytes = TapeEntry {
+        url: "http://mock.local/v1/responses".to_string(),
+        request_headers: BTreeMap::new(),
+        request_body: String::new(),
+        status: 200,
+        response_headers: headers.clone(),
+        chunks: meta_bytes_chunks,
+        send_error: None,
+        stream_error: None,
+    };
+    let svc2 =
+        ProviderService::with_transport(Arc::new(TapeReplayTransport::new(vec![tape_bytes])));
+    let err2 = svc2
+        .complete(
+            Model::openai_responses("gpt-5.4", "http://mock.local/v1"),
+            Context {
+                messages: vec![Message::user_text("hi")],
+                ..Default::default()
+            },
+            StreamOptions::default(),
+        )
+        .await
+        .expect_err("message_meta byte flood must fail closed with Protocol");
+    assert_eq!(err2.kind, ProviderErrorKind::Protocol);
+
+    // 3. TapeRecorder must enforce a bounded byte cap on recorded streams (e.g. SSE heartbeat flood).
+    struct HeartbeatFloodTransport {
+        chunk: Bytes,
+        count: usize,
+    }
+    #[async_trait]
+    impl HttpTransport for HeartbeatFloodTransport {
+        async fn send(&self, _req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+            let mut h = BTreeMap::new();
+            h.insert("content-type".to_string(), "text/event-stream".to_string());
+            let chunk = self.chunk.clone();
+            let total = self.count;
+            let stream = futures_util::stream::unfold(0usize, move |i| {
+                let chunk = chunk.clone();
+                async move {
+                    if i < total {
+                        Some((Ok(chunk), i + 1))
+                    } else {
+                        None
+                    }
+                }
+            });
+            Ok(HttpResponse {
+                status: 200,
+                headers: h,
+                body: Box::pin(stream),
+            })
+        }
+    }
+    let mut hb = Vec::with_capacity(1024 * 1024);
+    while hb.len() < 1024 * 1024 {
+        hb.extend_from_slice(b": keep-alive\n");
+    }
+    let recorder = Arc::new(TapeRecorder::new(Arc::new(HeartbeatFloodTransport {
+        chunk: Bytes::from(hb),
+        count: 70, // 70 MiB > 64 MiB default tape cap
+    })));
+    let svc3 = ProviderService::with_transport(recorder.clone());
+    let err3 = svc3
+        .complete(
+            Model::openai_completions("gpt-4o", "http://mock.local/v1"),
+            Context {
+                messages: vec![Message::user_text("hi")],
+                ..Default::default()
+            },
+            StreamOptions::default(),
+        )
+        .await
+        .expect_err("TapeRecorder must fail closed with Protocol when recording exceeds byte cap");
+    assert_eq!(err3.kind, ProviderErrorKind::Protocol);
+    let recorded_bytes: usize = recorder.entries()[0].chunks.iter().map(Vec::len).sum();
+    assert!(
+        recorded_bytes <= 64 * 1024 * 1024,
+        "TapeRecorder must stop recording at cap, observed {recorded_bytes} bytes"
+    );
+}

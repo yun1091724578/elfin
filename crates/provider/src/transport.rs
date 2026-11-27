@@ -469,11 +469,16 @@ pub struct TapeEntry {
 
 pub(crate) use cordis_agent_ir::redact::{redact_headers, redact_url};
 
+/// Default maximum response bytes recorded per `TapeEntry` (64 MiB) to prevent OOM on
+/// unbounded heartbeat/comment floods.
+pub const DEFAULT_MAX_TAPE_ENTRY_BYTES: usize = 64 * 1024 * 1024;
+
 /// Wraps any `HttpTransport` and records exact request payloads, redacted headers,
 /// raw response byte chunks, and transport failures for debugging or deterministic replay.
 pub struct TapeRecorder {
     inner: Arc<dyn HttpTransport>,
     entries: Arc<Mutex<Vec<TapeEntry>>>,
+    max_entry_bytes: usize,
 }
 
 impl TapeRecorder {
@@ -481,7 +486,13 @@ impl TapeRecorder {
         Self {
             inner,
             entries: Arc::new(Mutex::new(Vec::new())),
+            max_entry_bytes: DEFAULT_MAX_TAPE_ENTRY_BYTES,
         }
+    }
+
+    pub fn with_max_entry_bytes(mut self, max_entry_bytes: usize) -> Self {
+        self.max_entry_bytes = max_entry_bytes;
+        self
     }
 
     pub fn entries(&self) -> Vec<TapeEntry> {
@@ -589,6 +600,8 @@ impl HttpTransport for TapeRecorder {
             entries: Arc<Mutex<Vec<TapeEntry>>>,
             abort_reason: Arc<Mutex<Option<ProviderError>>>,
             entry_idx: usize,
+            recorded_bytes: usize,
+            max_entry_bytes: usize,
             finished: bool,
         }
 
@@ -600,6 +613,9 @@ impl HttpTransport for TapeRecorder {
                 cx: &mut TaskContext<'_>,
             ) -> Poll<Option<Self::Item>> {
                 let this = self.as_mut().get_mut();
+                if this.finished {
+                    return Poll::Ready(None);
+                }
                 match this.inner.as_mut().poll_next(cx) {
                     Poll::Pending => Poll::Pending,
                     Poll::Ready(None) => {
@@ -608,14 +624,34 @@ impl HttpTransport for TapeRecorder {
                     }
                     Poll::Ready(Some(item)) => {
                         let mut guard = this.entries.lock().unwrap();
-                        match &item {
-                            Ok(bytes) => guard[this.entry_idx].chunks.push(bytes.to_vec()),
+                        match item {
+                            Ok(bytes) => {
+                                if this.recorded_bytes.saturating_add(bytes.len())
+                                    > this.max_entry_bytes
+                                {
+                                    let err = ProviderError::new(
+                                        ProviderErrorKind::Protocol,
+                                        format!(
+                                            "tape recording exceeded maximum allowed entry size of {} bytes",
+                                            this.max_entry_bytes
+                                        ),
+                                    );
+                                    this.finished = true;
+                                    guard[this.entry_idx].stream_error =
+                                        Some(RecordedError::from(&err));
+                                    return Poll::Ready(Some(Err(err)));
+                                }
+                                this.recorded_bytes += bytes.len();
+                                guard[this.entry_idx].chunks.push(bytes.to_vec());
+                                Poll::Ready(Some(Ok(bytes)))
+                            }
                             Err(err) => {
                                 this.finished = true;
-                                guard[this.entry_idx].stream_error = Some(RecordedError::from(err));
+                                guard[this.entry_idx].stream_error =
+                                    Some(RecordedError::from(&err));
+                                Poll::Ready(Some(Err(err)))
                             }
                         }
-                        Poll::Ready(Some(item))
                     }
                 }
             }
@@ -644,6 +680,8 @@ impl HttpTransport for TapeRecorder {
             entries: Arc::clone(&self.entries),
             abort_reason,
             entry_idx,
+            recorded_bytes: 0,
+            max_entry_bytes: self.max_entry_bytes,
             finished: false,
         };
 

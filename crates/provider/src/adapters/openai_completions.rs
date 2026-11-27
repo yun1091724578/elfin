@@ -305,11 +305,13 @@ struct OpenAiCompletionsDecoder {
     message: AssistantMessage,
     active_text: Option<ActiveTextBlock>,
     tool_call_slots: BTreeMap<usize, usize>,
+    tool_call_ids: std::collections::HashMap<String, usize>,
     closed_tool_slots: BTreeMap<usize, bool>,
     saw_done: bool,
     saw_finish_reason: bool,
     /// Latches `true` whenever a truncating finish reason (`length` / `content_filter`) is seen so a
-    /// subsequent benign `finish_reason: "stop"` chunk or `[DONE]` can never fabricate `ToolCallEnd`.
+    /// subsequent benign `finish_reason: "stop"` / `"tool_calls"` chunk or `[DONE]` can never
+    /// downgrade the stop reason or fabricate `ToolCallEnd`.
     saw_truncated_finish: bool,
 }
 
@@ -320,6 +322,7 @@ impl OpenAiCompletionsDecoder {
             model: model.clone(),
             active_text: None,
             tool_call_slots: BTreeMap::new(),
+            tool_call_ids: std::collections::HashMap::new(),
             closed_tool_slots: BTreeMap::new(),
             saw_done: false,
             saw_finish_reason: false,
@@ -508,7 +511,9 @@ impl SseDecoder for OpenAiCompletionsDecoder {
                     "content_filter" => StopReason::ContentFilter,
                     _ => StopReason::Stop,
                 };
-                if !(self.saw_truncated_finish && mapped == StopReason::Stop) {
+                if !(self.saw_truncated_finish
+                    && matches!(mapped, StopReason::Stop | StopReason::ToolUse))
+                {
                     self.message.stop_reason = mapped;
                 }
             }
@@ -628,14 +633,7 @@ impl SseDecoder for OpenAiCompletionsDecoder {
                         Some(idx) => idx,
                         None => {
                             if let Some(new_id) = non_empty_id {
-                                if let Some((&idx, _)) =
-                                    self.tool_call_slots.iter().find(|(_, &ci)| {
-                                        matches!(
-                                            self.message.content.get(ci),
-                                            Some(ContentBlock::ToolCall { id, .. }) if id == new_id
-                                        )
-                                    })
-                                {
+                                if let Some(&idx) = self.tool_call_ids.get(new_id) {
                                     idx
                                 } else if self.tool_call_slots.is_empty() {
                                     0
@@ -673,6 +671,15 @@ impl SseDecoder for OpenAiCompletionsDecoder {
                         if let Some(&existing) = self.tool_call_slots.get(&wire_index) {
                             (existing, false)
                         } else {
+                            if self.message.content.len() >= sink.max_content_blocks() {
+                                return Err(ProviderError::new(
+                                    ProviderErrorKind::Protocol,
+                                    format!(
+                                    "stream content blocks exceeded maximum allowed limit of {}",
+                                    sink.max_content_blocks()
+                                ),
+                                ));
+                            }
                             let i = self.message.content.len();
                             let call_id = id_part
                                 .filter(|s| !s.is_empty())
@@ -688,6 +695,9 @@ impl SseDecoder for OpenAiCompletionsDecoder {
                                 incomplete: true,
                             });
                             self.tool_call_slots.insert(wire_index, i);
+                            if let Some(id_str) = non_empty_id {
+                                self.tool_call_ids.insert(id_str.to_string(), wire_index);
+                            }
                             sink.push(AssistantMessageEvent::ToolCallStart {
                                 content_index: i,
                                 id: call_id,
@@ -706,6 +716,7 @@ impl SseDecoder for OpenAiCompletionsDecoder {
                         if !newly_created {
                             if let Some(id_str) = id_part.filter(|s| !s.is_empty()) {
                                 *id = id_str.to_string();
+                                self.tool_call_ids.insert(id_str.to_string(), wire_index);
                             }
                             if let Some(name_str) = name_part.filter(|s| !s.is_empty()) {
                                 // Some compatible endpoints resend the full function name on every chunk.
