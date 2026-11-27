@@ -56,11 +56,62 @@ pub trait SseDecoder: Send {
         false
     }
 
+    /// Estimated total bytes currently accumulated in the decoder's in-progress `AssistantMessage`
+    /// (text, thinking, signatures, tool call arguments, IDs, names, redacted payloads).
+    fn accumulated_bytes(&self) -> usize {
+        0
+    }
+
+    /// Number of content blocks accumulated so far.
+    fn block_count(&self) -> usize {
+        0
+    }
+
     /// Snapshot of partial message accumulated so far (used when an error/cancel occurs mid-stream).
     fn partial_message(&self) -> AssistantMessage;
 
     /// Consume decoder and return `(final_message, saw_valid_terminal_event)`.
     fn finish(self: Box<Self>) -> (AssistantMessage, bool);
+}
+
+/// Compute approximate byte size of all accumulated content blocks on an `AssistantMessage`.
+pub(crate) fn message_content_bytes(message: &AssistantMessage) -> usize {
+    use crate::types::ContentBlock;
+    message
+        .content
+        .iter()
+        .map(|block| match block {
+            ContentBlock::Text {
+                text,
+                phase,
+                item_id,
+                ..
+            } => text
+                .len()
+                .saturating_add(phase.as_ref().map_or(0, String::len))
+                .saturating_add(item_id.as_ref().map_or(0, String::len)),
+            ContentBlock::Thinking {
+                thinking,
+                signature,
+                item_id,
+            } => thinking
+                .len()
+                .saturating_add(signature.as_ref().map_or(0, String::len))
+                .saturating_add(item_id.as_ref().map_or(0, String::len)),
+            ContentBlock::RedactedThinking { data } => data.len(),
+            ContentBlock::ToolCall {
+                id,
+                name,
+                raw_arguments,
+                parse_error,
+                ..
+            } => id
+                .len()
+                .saturating_add(name.len())
+                .saturating_add(raw_arguments.len())
+                .saturating_add(parse_error.as_ref().map_or(0, String::len)),
+        })
+        .fold(0usize, usize::saturating_add)
 }
 
 /// Extensible protocol adapter trait (built-in: OpenAI Completions, OpenAI Responses, Anthropic Messages).

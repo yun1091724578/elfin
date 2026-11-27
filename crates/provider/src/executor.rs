@@ -17,6 +17,103 @@ use std::time::{Duration, Instant};
 
 const ERROR_BODY_READ_CAP: Duration = Duration::from_secs(5);
 
+/// Unified memory and framing limits enforced fail-closed (`ProviderErrorKind::Protocol`)
+/// across SSE parsing, pre-`Start` event buffering, and cumulative decoded message size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamLimits {
+    pub max_sse_line_bytes: usize,
+    pub max_sse_event_bytes: usize,
+    pub max_sse_meta_bytes: usize,
+    pub max_pending_events: usize,
+    pub max_pending_bytes: usize,
+    pub max_total_message_bytes: usize,
+    pub max_content_blocks: usize,
+}
+
+impl Default for StreamLimits {
+    fn default() -> Self {
+        Self {
+            max_sse_line_bytes: crate::sse::MAX_SSE_LINE_BYTES,
+            max_sse_event_bytes: crate::sse::MAX_SSE_EVENT_BYTES,
+            max_sse_meta_bytes: crate::sse::MAX_SSE_META_BYTES,
+            max_pending_events: 64,
+            max_pending_bytes: 2 * 1024 * 1024,
+            max_total_message_bytes: 32 * 1024 * 1024,
+            max_content_blocks: 1024,
+        }
+    }
+}
+
+fn event_approx_bytes(ev: &AssistantMessageEvent) -> usize {
+    match ev {
+        AssistantMessageEvent::Start { partial } => {
+            crate::adapters::message_content_bytes(partial).saturating_add(64)
+        }
+        AssistantMessageEvent::TextStart { .. } | AssistantMessageEvent::ThinkingStart { .. } => 32,
+        AssistantMessageEvent::TextDelta { delta, .. }
+        | AssistantMessageEvent::ThinkingDelta { delta, .. } => delta.len().saturating_add(32),
+        AssistantMessageEvent::TextEnd { content, .. } => content.len().saturating_add(32),
+        AssistantMessageEvent::ThinkingEnd {
+            content, signature, ..
+        } => content
+            .len()
+            .saturating_add(signature.as_ref().map_or(0, String::len))
+            .saturating_add(32),
+        AssistantMessageEvent::ToolCallStart { id, name, .. } => {
+            id.len().saturating_add(name.len()).saturating_add(32)
+        }
+        AssistantMessageEvent::ToolCallDelta { delta, .. } => delta.len().saturating_add(64),
+        AssistantMessageEvent::ToolCallEnd {
+            id,
+            name,
+            raw_arguments,
+            parse_error,
+            ..
+        } => id
+            .len()
+            .saturating_add(name.len())
+            .saturating_add(raw_arguments.len())
+            .saturating_add(parse_error.as_ref().map_or(0, String::len))
+            .saturating_add(64),
+        AssistantMessageEvent::Done { message, .. } => {
+            crate::adapters::message_content_bytes(message).saturating_add(64)
+        }
+        AssistantMessageEvent::Error {
+            message, partial, ..
+        } => message
+            .len()
+            .saturating_add(crate::adapters::message_content_bytes(partial))
+            .saturating_add(64),
+    }
+}
+
+fn check_decoder_limits(
+    decoder: &dyn crate::adapters::SseDecoder,
+    limits: StreamLimits,
+) -> Result<()> {
+    let blocks = decoder.block_count();
+    if blocks > limits.max_content_blocks {
+        return Err(ProviderError::new(
+            ProviderErrorKind::Protocol,
+            format!(
+                "stream content blocks ({blocks}) exceeded maximum allowed limit of {}",
+                limits.max_content_blocks
+            ),
+        ));
+    }
+    let bytes = decoder.accumulated_bytes();
+    if bytes > limits.max_total_message_bytes {
+        return Err(ProviderError::new(
+            ProviderErrorKind::Protocol,
+            format!(
+                "accumulated response size ({bytes} bytes) exceeded maximum allowed limit of {} bytes",
+                limits.max_total_message_bytes
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Combines caller cancellation, stream-drop cancellation, and Cordis fiber lifecycle cancellation.
 #[derive(Clone, Default)]
 pub struct CancelGroup {
@@ -397,10 +494,16 @@ async fn run_single_attempt(
     }
 
     let mut body = resp.body;
-    let mut parser = SseParser::new();
+    let limits = StreamLimits::default();
+    let mut parser = SseParser::with_all_limits(
+        limits.max_sse_line_bytes,
+        limits.max_sse_event_bytes,
+        limits.max_sse_meta_bytes,
+    );
     let mut decoder = adapter.new_decoder(model);
     let mut sink = DecoderSink::default();
     let mut pending_events: Vec<AssistantMessageEvent> = Vec::new();
+    let mut pending_bytes: usize = 0;
     let mut emitted_start = false;
     let mut saw_any_chunk = false;
 
@@ -446,46 +549,59 @@ async fn run_single_attempt(
                     continue;
                 }
                 saw_any_chunk = true;
-                let sse_items = parser
-                    .push_checked(&bytes)
-                    .map_err(|err| (err, decoder.partial_message()))?;
-                for item in sse_items {
-                    match item {
-                        SseItem::Comment(_) => {
-                            // Heartbeat received; loop iteration naturally resets idle timer.
-                        }
-                        SseItem::Event(ev) => {
-                            if let Err(err) = decoder.on_event(&ev, &mut sink) {
-                                return Err((err, decoder.partial_message()));
+                // Step in bounded 4 KiB slices so a huge HTTP chunk packed with tiny `data:\n\n`
+                // frames cannot amplify peak `Vec<SseItem>` memory before limits/backpressure run.
+                const PARSE_SLICE_BYTES: usize = 4 * 1024;
+                for slice in bytes.chunks(PARSE_SLICE_BYTES) {
+                    let sse_items = parser.push_checked(slice).map_err(|err| {
+                        *abort_reason.lock().unwrap() = Some(err.clone());
+                        (err, decoder.partial_message())
+                    })?;
+                    for item in sse_items {
+                        match item {
+                            SseItem::Comment(_) => {
+                                // Heartbeat received; loop iteration naturally resets idle timer.
                             }
-                            let new_has_substantive = sink
-                                .events
-                                .iter()
-                                .any(AssistantMessageEvent::is_substantive);
-                            let start_partial = if !emitted_start && new_has_substantive {
-                                Some(decoder.partial_message())
-                            } else {
-                                None
-                            };
-                            if let Err(err) = flush_buffered_events(
-                                &mut sink,
-                                &mut pending_events,
-                                &mut emitted_start,
-                                new_has_substantive,
-                                start_partial,
-                                producer,
-                                cancel,
-                                total_deadline,
-                            )
-                            .await
-                            {
-                                *abort_reason.lock().unwrap() = Some(err.clone());
-                                return Err((err, decoder.partial_message()));
-                            }
-                            if decoder.is_done() {
-                                // Protocol terminal frame received; complete immediately without
-                                // waiting for HTTP keep-alive EOF.
-                                break 'stream_loop;
+                            SseItem::Event(ev) => {
+                                if let Err(err) = decoder.on_event(&ev, &mut sink) {
+                                    *abort_reason.lock().unwrap() = Some(err.clone());
+                                    return Err((err, decoder.partial_message()));
+                                }
+                                if let Err(err) = check_decoder_limits(decoder.as_ref(), limits) {
+                                    *abort_reason.lock().unwrap() = Some(err.clone());
+                                    return Err((err, decoder.partial_message()));
+                                }
+                                let new_has_substantive = sink
+                                    .events
+                                    .iter()
+                                    .any(AssistantMessageEvent::is_substantive);
+                                let start_partial = if !emitted_start && new_has_substantive {
+                                    Some(decoder.partial_message())
+                                } else {
+                                    None
+                                };
+                                if let Err(err) = flush_buffered_events(
+                                    &mut sink,
+                                    &mut pending_events,
+                                    &mut pending_bytes,
+                                    limits,
+                                    &mut emitted_start,
+                                    new_has_substantive,
+                                    start_partial,
+                                    producer,
+                                    cancel,
+                                    total_deadline,
+                                )
+                                .await
+                                {
+                                    *abort_reason.lock().unwrap() = Some(err.clone());
+                                    return Err((err, decoder.partial_message()));
+                                }
+                                if decoder.is_done() {
+                                    // Protocol terminal frame received; complete immediately without
+                                    // waiting for HTTP keep-alive EOF.
+                                    break 'stream_loop;
+                                }
                             }
                         }
                     }
@@ -496,12 +612,18 @@ async fn run_single_attempt(
             }
             None => {
                 // Stream reached HTTP EOF. Process any trailing buffered SSE event first.
-                let trailing = parser
-                    .finish_checked()
-                    .map_err(|err| (err, decoder.partial_message()))?;
+                let trailing = parser.finish_checked().map_err(|err| {
+                    *abort_reason.lock().unwrap() = Some(err.clone());
+                    (err, decoder.partial_message())
+                })?;
                 for item in trailing {
                     if let SseItem::Event(ev) = item {
                         if let Err(err) = decoder.on_event(&ev, &mut sink) {
+                            *abort_reason.lock().unwrap() = Some(err.clone());
+                            return Err((err, decoder.partial_message()));
+                        }
+                        if let Err(err) = check_decoder_limits(decoder.as_ref(), limits) {
+                            *abort_reason.lock().unwrap() = Some(err.clone());
                             return Err((err, decoder.partial_message()));
                         }
                     }
@@ -511,6 +633,7 @@ async fn run_single_attempt(
                 // we never emit a bogus `ToolCallEnd` before `Error(Protocol)`.
                 if decoder.is_done() {
                     if let Err(err) = decoder.on_eof(&mut sink) {
+                        *abort_reason.lock().unwrap() = Some(err.clone());
                         return Err((err, decoder.partial_message()));
                     }
                 }
@@ -530,6 +653,8 @@ async fn run_single_attempt(
                     if let Err(err) = flush_buffered_events(
                         &mut sink,
                         &mut pending_events,
+                        &mut pending_bytes,
+                        limits,
                         &mut emitted_start,
                         new_has_substantive,
                         start_partial,
@@ -539,6 +664,7 @@ async fn run_single_attempt(
                     )
                     .await
                     {
+                        *abort_reason.lock().unwrap() = Some(err.clone());
                         return Err((err, decoder.partial_message()));
                     }
                 }
@@ -625,6 +751,8 @@ async fn run_single_attempt(
 async fn flush_buffered_events(
     sink: &mut DecoderSink,
     pending_events: &mut Vec<AssistantMessageEvent>,
+    pending_bytes: &mut usize,
+    limits: StreamLimits,
     emitted_start: &mut bool,
     new_has_substantive: bool,
     start_partial: Option<AssistantMessage>,
@@ -635,13 +763,29 @@ async fn flush_buffered_events(
     if sink.events.is_empty() {
         return Ok(());
     }
-    pending_events.append(&mut sink.events);
-
-    // By invariant, `pending_events` before this call contained only non-substantive placeholders,
-    // so checking `new_has_substantive` avoids quadratic rescanning.
     if !*emitted_start && !new_has_substantive {
+        for ev in sink.events.drain(..) {
+            let approx = event_approx_bytes(&ev);
+            *pending_bytes = pending_bytes.saturating_add(approx);
+            pending_events.push(ev);
+            if pending_events.len() > limits.max_pending_events
+                || *pending_bytes > limits.max_pending_bytes
+            {
+                pending_events.clear();
+                *pending_bytes = 0;
+                return Err(ProviderError::new(
+                    ProviderErrorKind::Protocol,
+                    format!(
+                        "pre-start pending event buffer exceeded limit (max_events={}, max_bytes={})",
+                        limits.max_pending_events, limits.max_pending_bytes
+                    ),
+                ));
+            }
+        }
         return Ok(());
     }
+    pending_events.append(&mut sink.events);
+    *pending_bytes = 0;
 
     if let Some(partial) = start_partial {
         *emitted_start = true;

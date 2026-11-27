@@ -376,7 +376,7 @@ impl ProviderService {
         }
 
         // 2. Staged models that override `base_url` to a different endpoint than their provider's
-        //    configured credential cannot silently inherit that credential.
+        //    configured credentials (`api_key` or non-empty provider `headers`) cannot inherit them.
         for (alias, staged) in &staged_models {
             let staged_ep = crate::config::canonical_endpoint(&staged.base_url);
             let effective_key_ep = staged_keys
@@ -392,12 +392,28 @@ impl ProviderService {
                             .and_then(|k| k.bound_endpoint.as_deref())
                     }
                 });
-            if let Some(key_ep) = effective_key_ep {
-                if staged_ep.as_deref() != Some(key_ep) {
+            let effective_headers_ep = match staged_provider_headers.get(&staged.provider) {
+                Some(h) if !h.is_empty() => staged_provider_endpoints
+                    .get(&staged.provider)
+                    .map(String::as_str),
+                Some(_) => None,
+                None => guard
+                    .provider_headers
+                    .get(&staged.provider)
+                    .filter(|h| !h.is_empty())
+                    .and_then(|_| {
+                        guard
+                            .provider_endpoints
+                            .get(&staged.provider)
+                            .map(String::as_str)
+                    }),
+            };
+            if let Some(bound_ep) = effective_key_ep.or(effective_headers_ep) {
+                if staged_ep.as_deref() != Some(bound_ep) {
                     return Err(ProviderError::new(
                         ProviderErrorKind::Config,
                         format!(
-                            "model alias `{alias}` endpoint differs from provider `{}` credential endpoint",
+                            "model alias `{alias}` endpoint differs from provider `{}` credential/header endpoint",
                             staged.provider
                         ),
                     ));

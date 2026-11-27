@@ -1,9 +1,13 @@
 use crate::error::{ProviderError, ProviderErrorKind, Result};
+use std::sync::Arc;
 
 /// Default maximum byte length of a single SSE line before failing closed with `Protocol`.
 pub const MAX_SSE_LINE_BYTES: usize = 4 * 1024 * 1024;
 /// Default maximum accumulated byte length of a single SSE event across `data:` lines.
 pub const MAX_SSE_EVENT_BYTES: usize = 16 * 1024 * 1024;
+/// Default maximum byte length of SSE metadata fields (`id:` and `event:`) to prevent
+/// per-event memory amplification when an adversarial `id:` is repeated across every event.
+pub const MAX_SSE_META_BYTES: usize = 4 * 1024;
 
 /// Byte-level incremental Server-Sent Events (SSE) parser.
 ///
@@ -39,14 +43,15 @@ pub struct SseParser {
     /// memory doubling and enforces strict `max_event_bytes` overhead).
     data_buf: String,
     has_data: bool,
-    last_id: Option<String>,
+    last_id: Option<Arc<str>>,
     max_line_bytes: usize,
     max_event_bytes: usize,
+    max_meta_bytes: usize,
 }
 
 impl Default for SseParser {
     fn default() -> Self {
-        Self::with_limits(MAX_SSE_LINE_BYTES, MAX_SSE_EVENT_BYTES)
+        Self::with_all_limits(MAX_SSE_LINE_BYTES, MAX_SSE_EVENT_BYTES, MAX_SSE_META_BYTES)
     }
 }
 
@@ -57,6 +62,15 @@ impl SseParser {
 
     /// Construct a parser with explicit line and per-event byte limits for `push_checked` / `finish_checked`.
     pub fn with_limits(max_line_bytes: usize, max_event_bytes: usize) -> Self {
+        Self::with_all_limits(max_line_bytes, max_event_bytes, MAX_SSE_META_BYTES)
+    }
+
+    /// Construct a parser with explicit line, per-event, and metadata (`id:` / `event:`) byte limits.
+    pub fn with_all_limits(
+        max_line_bytes: usize,
+        max_event_bytes: usize,
+        max_meta_bytes: usize,
+    ) -> Self {
         Self {
             utf8_buf: Vec::new(),
             line_buf: String::new(),
@@ -68,14 +82,19 @@ impl SseParser {
             last_id: None,
             max_line_bytes,
             max_event_bytes,
+            max_meta_bytes,
         }
     }
 
-    /// Feed a raw byte chunk with strict line and event size caps, returning `Protocol` error on overflow.
-    pub fn push_checked(&mut self, chunk: &[u8]) -> Result<Vec<SseItem>> {
-        let mut items = Vec::new();
+    /// Feed a raw byte chunk with strict line, event, and metadata caps, delivering each parsed
+    /// item directly to `on_item` without allocating an intermediate `Vec<SseItem>`.
+    /// Returning `Ok(false)` from `on_item` stops parsing early.
+    pub fn push_checked_each<F>(&mut self, chunk: &[u8], mut on_item: F) -> Result<()>
+    where
+        F: FnMut(SseItem) -> Result<bool>,
+    {
         if chunk.is_empty() {
-            return Ok(items);
+            return Ok(());
         }
 
         // Process in bounded slices so `utf8_buf` never grows unboundedly on huge chunks.
@@ -86,15 +105,19 @@ impl SseParser {
             if decoded.is_empty() {
                 continue;
             }
-            self.consume_decoded(&decoded, true, &mut items)?;
+            if !self.consume_decoded_each(&decoded, true, &mut on_item)? {
+                break;
+            }
         }
-
-        Ok(items)
+        Ok(())
     }
 
-    /// Flush any remaining buffered line/event at EOF with strict size checks.
-    pub fn finish_checked(&mut self) -> Result<Vec<SseItem>> {
-        let mut items = Vec::new();
+    /// Flush any remaining buffered line/event at EOF with strict size checks, delivering items
+    /// directly to `on_item`.
+    pub fn finish_checked_each<F>(&mut self, mut on_item: F) -> Result<()>
+    where
+        F: FnMut(SseItem) -> Result<bool>,
+    {
         if !self.utf8_buf.is_empty() {
             let lossy = String::from_utf8_lossy(&self.utf8_buf).into_owned();
             self.utf8_buf.clear();
@@ -113,12 +136,34 @@ impl SseParser {
         if !self.line_buf.is_empty() {
             let line = std::mem::take(&mut self.line_buf);
             if let Some(item) = self.process_line_inner(&line, true)? {
-                items.push(item);
+                if !on_item(item)? {
+                    return Ok(());
+                }
             }
         }
         if let Some(ev) = self.flush_event() {
-            items.push(SseItem::Event(ev));
+            let _ = on_item(SseItem::Event(ev))?;
         }
+        Ok(())
+    }
+
+    /// Feed a raw byte chunk with strict line, event, and metadata size caps, returning `Protocol` error on overflow.
+    pub fn push_checked(&mut self, chunk: &[u8]) -> Result<Vec<SseItem>> {
+        let mut items = Vec::new();
+        self.push_checked_each(chunk, |item| {
+            items.push(item);
+            Ok(true)
+        })?;
+        Ok(items)
+    }
+
+    /// Flush any remaining buffered line/event at EOF with strict size checks.
+    pub fn finish_checked(&mut self) -> Result<Vec<SseItem>> {
+        let mut items = Vec::new();
+        self.finish_checked_each(|item| {
+            items.push(item);
+            Ok(true)
+        })?;
         Ok(items)
     }
 
@@ -134,7 +179,10 @@ impl SseParser {
         if decoded.is_empty() {
             return items;
         }
-        let _ = self.consume_decoded(&decoded, false, &mut items);
+        let _ = self.consume_decoded_each(&decoded, false, |item| {
+            items.push(item);
+            Ok(true)
+        });
         items
     }
 
@@ -158,12 +206,15 @@ impl SseParser {
         items
     }
 
-    fn consume_decoded(
+    fn consume_decoded_each<F>(
         &mut self,
         decoded: &str,
         enforce_limits: bool,
-        items: &mut Vec<SseItem>,
-    ) -> Result<()> {
+        mut on_item: F,
+    ) -> Result<bool>
+    where
+        F: FnMut(SseItem) -> Result<bool>,
+    {
         let mut chars = decoded.chars().peekable();
         if self.pending_lf {
             self.pending_lf = false;
@@ -177,7 +228,9 @@ impl SseParser {
                 '\n' => {
                     let line = std::mem::take(&mut self.line_buf);
                     if let Some(item) = self.process_line_inner(&line, enforce_limits)? {
-                        items.push(item);
+                        if !on_item(item)? {
+                            return Ok(false);
+                        }
                     }
                 }
                 '\r' => {
@@ -188,7 +241,9 @@ impl SseParser {
                     }
                     let line = std::mem::take(&mut self.line_buf);
                     if let Some(item) = self.process_line_inner(&line, enforce_limits)? {
-                        items.push(item);
+                        if !on_item(item)? {
+                            return Ok(false);
+                        }
                     }
                 }
                 other => {
@@ -209,7 +264,7 @@ impl SseParser {
                 }
             }
         }
-        Ok(())
+        Ok(true)
     }
 
     fn drain_valid_utf8(&mut self) -> String {
@@ -279,6 +334,16 @@ impl SseParser {
 
         match field {
             "event" => {
+                if enforce_limits && value.len() > self.max_meta_bytes {
+                    self.event_type = None;
+                    return Err(ProviderError::new(
+                        ProviderErrorKind::Protocol,
+                        format!(
+                            "SSE event field exceeded maximum allowed size of {} bytes",
+                            self.max_meta_bytes
+                        ),
+                    ));
+                }
                 self.event_type = Some(value.to_string());
             }
             "data" => {
@@ -307,7 +372,16 @@ impl SseParser {
                 self.has_data = true;
             }
             "id" if !value.contains('\0') => {
-                self.last_id = Some(value.to_string());
+                if enforce_limits && value.len() > self.max_meta_bytes {
+                    return Err(ProviderError::new(
+                        ProviderErrorKind::Protocol,
+                        format!(
+                            "SSE id field exceeded maximum allowed size of {} bytes",
+                            self.max_meta_bytes
+                        ),
+                    ));
+                }
+                self.last_id = Some(Arc::from(value));
             }
             _ => {}
         }
@@ -323,7 +397,7 @@ impl SseParser {
         self.has_data = false;
         let data = std::mem::take(&mut self.data_buf);
         let event = self.event_type.take();
-        let id = self.last_id.clone();
+        let id = self.last_id.as_deref().map(str::to_string);
         Some(SseEvent { event, data, id })
     }
 }

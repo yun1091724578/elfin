@@ -308,6 +308,9 @@ struct OpenAiCompletionsDecoder {
     closed_tool_slots: BTreeMap<usize, bool>,
     saw_done: bool,
     saw_finish_reason: bool,
+    /// Latches `true` whenever a truncating finish reason (`length` / `content_filter`) is seen so a
+    /// subsequent benign `finish_reason: "stop"` chunk or `[DONE]` can never fabricate `ToolCallEnd`.
+    saw_truncated_finish: bool,
 }
 
 impl OpenAiCompletionsDecoder {
@@ -320,6 +323,7 @@ impl OpenAiCompletionsDecoder {
             closed_tool_slots: BTreeMap::new(),
             saw_done: false,
             saw_finish_reason: false,
+            saw_truncated_finish: false,
         }
     }
 
@@ -355,10 +359,11 @@ impl OpenAiCompletionsDecoder {
 
     fn close_all_open(&mut self, sink: &mut DecoderSink) {
         self.close_text_active(sink);
-        let truncated = matches!(
-            self.message.stop_reason,
-            StopReason::Length | StopReason::ContentFilter
-        );
+        let truncated = self.saw_truncated_finish
+            || matches!(
+                self.message.stop_reason,
+                StopReason::Length | StopReason::ContentFilter | StopReason::Refusal
+            );
         let indices: Vec<usize> = self.tool_call_slots.values().copied().collect();
         for idx in indices {
             if truncated {
@@ -489,16 +494,23 @@ impl SseDecoder for OpenAiCompletionsDecoder {
             .filter(|s| !s.is_empty())
         {
             self.saw_finish_reason = true;
+            if matches!(reason, "length" | "content_filter") {
+                self.saw_truncated_finish = true;
+            }
             // Preserve Refusal if delta.refusal was already observed; OpenAI sends
-            // `finish_reason: "stop"` after refusal deltas.
+            // `finish_reason: "stop"` after refusal deltas. Also never downgrade a
+            // previously observed truncating finish reason to `Stop`.
             if self.message.stop_reason != StopReason::Refusal {
-                self.message.stop_reason = match reason {
+                let mapped = match reason {
                     "stop" => StopReason::Stop,
                     "length" => StopReason::Length,
                     "tool_calls" | "function_call" => StopReason::ToolUse,
                     "content_filter" => StopReason::ContentFilter,
                     _ => StopReason::Stop,
                 };
+                if !(self.saw_truncated_finish && mapped == StopReason::Stop) {
+                    self.message.stop_reason = mapped;
+                }
             }
         }
 
@@ -733,6 +745,14 @@ impl SseDecoder for OpenAiCompletionsDecoder {
     fn is_done(&self) -> bool {
         // Complete immediately on `[DONE]` (not `finish_reason`, so trailing `usage` chunks arrive).
         self.saw_done
+    }
+
+    fn accumulated_bytes(&self) -> usize {
+        crate::adapters::message_content_bytes(&self.message)
+    }
+
+    fn block_count(&self) -> usize {
+        self.message.content.len()
     }
 
     fn partial_message(&self) -> AssistantMessage {

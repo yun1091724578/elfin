@@ -830,6 +830,14 @@ impl SseDecoder for AnthropicDecoder {
         self.saw_message_stop
     }
 
+    fn accumulated_bytes(&self) -> usize {
+        crate::adapters::message_content_bytes(&self.message)
+    }
+
+    fn block_count(&self) -> usize {
+        self.message.content.len()
+    }
+
     fn partial_message(&self) -> AssistantMessage {
         self.message.clone()
     }

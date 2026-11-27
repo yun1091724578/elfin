@@ -325,12 +325,18 @@ fn rel_posix(path: &Path, root: &Path) -> String {
         .replace('\\', "/")
 }
 
-/// Resolve a `crate::` / `super::` / `self::` path segment list relative to `module_parts`
-/// (e.g. `["adapters", "openai_completions"]` or `["adapters"]` for `adapters/mod.rs`).
-fn normalize_crate_path(segments: &[String], module_parts: &[String]) -> Option<Vec<String>> {
+/// Resolve a `crate::` / `<crate_alias>::` / `super::` / `self::` path segment list relative to
+/// `module_parts` (e.g. `["adapters", "openai_completions"]` or `["adapters"]` for `adapters/mod.rs`).
+fn normalize_crate_path(
+    segments: &[String],
+    module_parts: &[String],
+    crate_root_aliases: &BTreeSet<String>,
+) -> Option<Vec<String>> {
     let first = segments.first()?.as_str();
+    if first == "crate" || crate_root_aliases.contains(first) {
+        return Some(segments[1..].to_vec());
+    }
     match first {
-        "crate" => Some(segments[1..].to_vec()),
         "self" => {
             let mut out = module_parts.to_vec();
             out.extend_from_slice(&segments[1..]);
@@ -353,7 +359,9 @@ fn normalize_crate_path(segments: &[String], module_parts: &[String]) -> Option<
 }
 
 /// Extract every symbol exported at crate root in `lib.rs` via `pub use` whose path starts
-/// with one of `restricted_roots` (e.g. `pub use service::{ProviderService, PROVIDER_SERVICE_KEY}`).
+/// with one of `restricted_roots` (e.g. `pub use service::{ProviderService, PROVIDER_SERVICE_KEY}`
+/// or `pub use service as svc;`). Fails closed if `lib.rs` glob-reexports a restricted root
+/// (`pub use service::*;`) or crate root (`pub use crate::*;`).
 fn collect_restricted_root_reexports(
     lib_source: &str,
     restricted_roots: &[&str],
@@ -362,44 +370,61 @@ fn collect_restricted_root_reexports(
         syn::parse_file(lib_source).map_err(|err| format!("lib.rs syn AST 解析失败: {err}"))?;
     let mut reexports = BTreeSet::new();
 
+    fn prefix_trimmed(p: &[String]) -> &[String] {
+        match p.first().map(String::as_str) {
+            Some("crate") | Some("self") => &p[1..],
+            _ => p,
+        }
+    }
+
     fn walk_reexport(
         prefix: &mut Vec<String>,
         tree: &syn::UseTree,
         restricted: &[&str],
         out: &mut BTreeSet<String>,
-    ) {
-        let root_is_restricted = |p: &[String]| -> bool {
-            let trimmed = match p.first().map(String::as_str) {
-                Some("crate") | Some("self") => &p[1..],
-                _ => p,
-            };
-            trimmed
-                .first()
-                .is_some_and(|first| restricted.contains(&first.as_str()))
-        };
+    ) -> Result<(), String> {
+        let trimmed = prefix_trimmed(prefix);
+        let root_is_restricted = trimmed
+            .first()
+            .is_some_and(|first| restricted.contains(&first.as_str()));
+        let prefix_is_crate_root = trimmed.is_empty();
         match tree {
             syn::UseTree::Path(p) => {
                 prefix.push(p.ident.to_string());
-                walk_reexport(prefix, &p.tree, restricted, out);
+                walk_reexport(prefix, &p.tree, restricted, out)?;
                 prefix.pop();
             }
             syn::UseTree::Name(n) => {
-                if root_is_restricted(prefix) {
-                    out.insert(n.ident.to_string());
+                let name = n.ident.to_string();
+                if root_is_restricted
+                    || (prefix_is_crate_root && restricted.contains(&name.as_str()))
+                {
+                    out.insert(name);
                 }
             }
             syn::UseTree::Rename(r) => {
-                if root_is_restricted(prefix) {
+                let orig = r.ident.to_string();
+                if root_is_restricted
+                    || (prefix_is_crate_root && restricted.contains(&orig.as_str()))
+                {
                     out.insert(r.rename.to_string());
                 }
             }
             syn::UseTree::Group(g) => {
                 for item in &g.items {
-                    walk_reexport(prefix, item, restricted, out);
+                    walk_reexport(prefix, item, restricted, out)?;
                 }
             }
-            syn::UseTree::Glob(_) => {}
+            syn::UseTree::Glob(_) => {
+                if root_is_restricted || prefix_is_crate_root {
+                    return Err(format!(
+                        "lib.rs 禁止对受限模块或 crate 根使用通配重导出 `pub use {}::*`（fail closed）",
+                        prefix.join("::")
+                    ));
+                }
+            }
         }
+        Ok(())
     }
 
     for item in &ast.items {
@@ -411,16 +436,55 @@ fn collect_restricted_root_reexports(
                     &item_use.tree,
                     restricted_roots,
                     &mut reexports,
-                );
+                )?;
             }
         }
     }
     Ok(reexports)
 }
 
+struct ExternCrateAliasCollector<'a> {
+    crate_ident: &'a str,
+    aliases: BTreeSet<String>,
+}
+
+impl<'ast> Visit<'ast> for ExternCrateAliasCollector<'_> {
+    fn visit_item_extern_crate(&mut self, node: &'ast syn::ItemExternCrate) {
+        let orig = node.ident.to_string();
+        if orig == "self" || orig == self.crate_ident {
+            let alias = node
+                .rename
+                .as_ref()
+                .map(|(_, id)| id.to_string())
+                .unwrap_or(orig);
+            self.aliases.insert(alias);
+        }
+        visit::visit_item_extern_crate(self, node);
+    }
+}
+
+fn parse_path_segment_ident(input: syn::parse::ParseStream<'_>) -> Option<String> {
+    if input.peek(syn::Token![crate]) {
+        let _: syn::Token![crate] = input.parse().ok()?;
+        Some("crate".to_string())
+    } else if input.peek(syn::Token![self]) {
+        let _: syn::Token![self] = input.parse().ok()?;
+        Some("self".to_string())
+    } else if input.peek(syn::Token![super]) {
+        let _: syn::Token![super] = input.parse().ok()?;
+        Some("super".to_string())
+    } else if input.peek(syn::Ident) {
+        let id: syn::Ident = input.parse().ok()?;
+        Some(id.to_string())
+    } else {
+        None
+    }
+}
+
 struct AdapterBoundaryVisitor<'a> {
     file_label: &'a str,
     module_parts: Vec<String>,
+    crate_root_aliases: BTreeSet<String>,
     forbidden_roots: &'a [&'a str],
     forbidden_root_reexports: &'a BTreeSet<String>,
     violations: Vec<String>,
@@ -428,7 +492,9 @@ struct AdapterBoundaryVisitor<'a> {
 
 impl<'a> AdapterBoundaryVisitor<'a> {
     fn check_segments(&mut self, segments: &[String], is_glob: bool) {
-        let Some(resolved) = normalize_crate_path(segments, &self.module_parts) else {
+        let Some(resolved) =
+            normalize_crate_path(segments, &self.module_parts, &self.crate_root_aliases)
+        else {
             return;
         };
         if resolved.is_empty() && is_glob {
@@ -456,6 +522,70 @@ impl<'a> AdapterBoundaryVisitor<'a> {
                 ));
             }
         }
+    }
+
+    fn scan_macro_tokens(&mut self, mac: &syn::Macro) {
+        fn scan_stream(
+            input: syn::parse::ParseStream<'_>,
+            visitor: &mut AdapterBoundaryVisitor<'_>,
+        ) -> syn::Result<()> {
+            while !input.is_empty() {
+                if input.peek(syn::token::Brace) {
+                    let content;
+                    syn::braced!(content in input);
+                    scan_stream(&content, visitor)?;
+                } else if input.peek(syn::token::Paren) {
+                    let content;
+                    syn::parenthesized!(content in input);
+                    scan_stream(&content, visitor)?;
+                } else if input.peek(syn::token::Bracket) {
+                    let content;
+                    syn::bracketed!(content in input);
+                    scan_stream(&content, visitor)?;
+                } else if input.peek(syn::Token![::])
+                    || input.peek(syn::Ident)
+                    || input.peek(syn::Token![crate])
+                    || input.peek(syn::Token![self])
+                    || input.peek(syn::Token![super])
+                {
+                    if input.peek(syn::Token![::]) {
+                        let _: syn::Token![::] = input.parse()?;
+                    }
+                    let mut segs = Vec::new();
+                    let mut is_glob = false;
+                    if let Some(first) = parse_path_segment_ident(input) {
+                        segs.push(first);
+                        while input.peek(syn::Token![::]) {
+                            let _: syn::Token![::] = input.parse()?;
+                            if input.peek(syn::Token![*]) {
+                                let _: syn::Token![*] = input.parse()?;
+                                is_glob = true;
+                                break;
+                            }
+                            if let Some(next) = parse_path_segment_ident(input) {
+                                segs.push(next);
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    if !segs.is_empty() {
+                        visitor.check_segments(&segs, is_glob);
+                    }
+                } else {
+                    input.step(|cursor| match cursor.token_tree() {
+                        Some((_, next)) => Ok(((), next)),
+                        None => Err(cursor.error("unexpected eof")),
+                    })?;
+                }
+            }
+            Ok(())
+        }
+
+        let _ = syn::parse::Parser::parse2(
+            |input: syn::parse::ParseStream<'_>| scan_stream(input, self),
+            mac.tokens.clone(),
+        );
     }
 }
 
@@ -492,6 +622,16 @@ fn flatten_use_tree_with_glob(
 }
 
 impl<'ast> Visit<'ast> for AdapterBoundaryVisitor<'_> {
+    fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
+        if node.content.is_some() {
+            self.module_parts.push(node.ident.to_string());
+            visit::visit_item_mod(self, node);
+            self.module_parts.pop();
+        } else {
+            visit::visit_item_mod(self, node);
+        }
+    }
+
     fn visit_item_use(&mut self, node: &'ast syn::ItemUse) {
         let mut paths = Vec::new();
         let mut prefix = Vec::new();
@@ -507,6 +647,11 @@ impl<'ast> Visit<'ast> for AdapterBoundaryVisitor<'_> {
         self.check_segments(&segs, false);
         visit::visit_path(self, node);
     }
+
+    fn visit_macro(&mut self, node: &'ast syn::Macro) {
+        self.scan_macro_tokens(node);
+        visit::visit_macro(self, node);
+    }
 }
 
 fn check_adapter_source(
@@ -519,9 +664,16 @@ fn check_adapter_source(
         Ok(f) => f,
         Err(err) => return vec![format!("{file_label}: syn AST 解析失败: {err}")],
     };
+    let mut alias_collector = ExternCrateAliasCollector {
+        crate_ident: "cordis_agent_provider",
+        aliases: BTreeSet::from(["cordis_agent_provider".to_string()]),
+    };
+    alias_collector.visit_file(&ast);
+
     let mut visitor = AdapterBoundaryVisitor {
         file_label,
         module_parts,
+        crate_root_aliases: alias_collector.aliases,
         forbidden_roots: &["service", "plugin"],
         forbidden_root_reexports,
         violations: Vec::new(),
@@ -653,8 +805,21 @@ const SPAWN_FN_NAMES: &[&str] = &[
     "spawn_local",
     "spawn_pinned",
     "spawn_on",
+    "spawn_blocking_on",
+    "spawn_local_on",
+    "spawn_named",
+    "spawn_unchecked",
 ];
-const SPAWN_METHOD_NAMES: &[&str] = &["spawn", "spawn_blocking", "spawn_local", "spawn_on"];
+const SPAWN_METHOD_NAMES: &[&str] = &[
+    "spawn",
+    "spawn_blocking",
+    "spawn_local",
+    "spawn_on",
+    "spawn_blocking_on",
+    "spawn_local_on",
+    "spawn_named",
+    "spawn_unchecked",
+];
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct ObservedSpawn {
@@ -743,6 +908,100 @@ impl SpawnInventoryVisitor {
             }
         }
     }
+    fn record_path_spawn(&mut self, segs: &[String], has_qself_or_leading_sep: bool) {
+        if let Some(last) = segs.last() {
+            // Fail closed on ANY qualified `TypeOrMod::spawn*` path (both direct calls and
+            // function-pointer values like `let f = tokio::spawn;`), UFCS `<Handle>::spawn`,
+            // as well as bare imported `spawn` / renamed aliases.
+            let is_qualified_spawn = (segs.len() > 1 || has_qself_or_leading_sep)
+                && SPAWN_FN_NAMES.contains(&last.as_str());
+            let is_imported_spawn = segs.len() == 1
+                && !has_qself_or_leading_sep
+                && self.imported_spawn_idents.contains(last);
+            if is_qualified_spawn || is_imported_spawn {
+                self.spawns.push(ObservedSpawn {
+                    enclosing_fn: self.current_scope(),
+                    call_kind: format!("{}()", segs.join("::")),
+                });
+            }
+        }
+    }
+
+    fn scan_macro_tokens(&mut self, mac: &syn::Macro) {
+        fn scan_stream(
+            input: syn::parse::ParseStream<'_>,
+            visitor: &mut SpawnInventoryVisitor,
+        ) -> syn::Result<()> {
+            while !input.is_empty() {
+                if input.peek(syn::token::Brace) {
+                    let content;
+                    syn::braced!(content in input);
+                    scan_stream(&content, visitor)?;
+                } else if input.peek(syn::token::Paren) {
+                    let content;
+                    syn::parenthesized!(content in input);
+                    scan_stream(&content, visitor)?;
+                } else if input.peek(syn::token::Bracket) {
+                    let content;
+                    syn::bracketed!(content in input);
+                    scan_stream(&content, visitor)?;
+                } else if input.peek(syn::Token![.]) {
+                    let _: syn::Token![.] = input.parse()?;
+                    if input.peek(syn::Ident) {
+                        let ident: syn::Ident = input.parse()?;
+                        let name = ident.to_string();
+                        if SPAWN_METHOD_NAMES.contains(&name.as_str())
+                            && (input.peek(syn::token::Paren) || input.peek(syn::Token![::]))
+                        {
+                            visitor.spawns.push(ObservedSpawn {
+                                enclosing_fn: visitor.current_scope(),
+                                call_kind: format!(".{name}()"),
+                            });
+                        }
+                    }
+                } else if input.peek(syn::Token![::])
+                    || input.peek(syn::Ident)
+                    || input.peek(syn::Token![crate])
+                    || input.peek(syn::Token![self])
+                    || input.peek(syn::Token![super])
+                {
+                    let leading_sep = input.peek(syn::Token![::]);
+                    if leading_sep {
+                        let _: syn::Token![::] = input.parse()?;
+                    }
+                    let mut segs = Vec::new();
+                    if let Some(first) = parse_path_segment_ident(input) {
+                        segs.push(first);
+                        while input.peek(syn::Token![::]) {
+                            let _: syn::Token![::] = input.parse()?;
+                            if input.peek(syn::Token![<]) {
+                                break;
+                            }
+                            if let Some(next) = parse_path_segment_ident(input) {
+                                segs.push(next);
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    if !segs.is_empty() {
+                        visitor.record_path_spawn(&segs, leading_sep);
+                    }
+                } else {
+                    input.step(|cursor| match cursor.token_tree() {
+                        Some((_, next)) => Ok(((), next)),
+                        None => Err(cursor.error("unexpected eof")),
+                    })?;
+                }
+            }
+            Ok(())
+        }
+
+        let _ = syn::parse::Parser::parse2(
+            |input: syn::parse::ParseStream<'_>| scan_stream(input, self),
+            mac.tokens.clone(),
+        );
+    }
 }
 
 fn is_spawn_import(prefix: &[String], leaf: &str) -> bool {
@@ -798,30 +1057,55 @@ impl<'ast> Visit<'ast> for SpawnInventoryVisitor {
         visit::visit_item_use(self, node);
     }
 
-    fn visit_expr_call(&mut self, node: &'ast syn::ExprCall) {
-        if let syn::Expr::Path(expr_path) = &*node.func {
-            let segs: Vec<String> = expr_path
-                .path
-                .segments
-                .iter()
-                .map(|s| s.ident.to_string())
-                .collect();
-            if let Some(last) = segs.last() {
-                // Fail closed on ANY qualified `TypeOrMod::spawn*` call (covering `tokio::spawn`,
-                // `std::thread::spawn`, `Handle::spawn`, `JoinSet::spawn`, `Runtime::spawn`, etc.)
-                // as well as bare imported `spawn` / renamed aliases.
-                let is_qualified_spawn = segs.len() > 1 && SPAWN_FN_NAMES.contains(&last.as_str());
-                let is_imported_spawn =
-                    segs.len() == 1 && self.imported_spawn_idents.contains(last);
-                if is_qualified_spawn || is_imported_spawn {
-                    self.spawns.push(ObservedSpawn {
-                        enclosing_fn: self.current_scope(),
-                        call_kind: format!("{}()", segs.join("::")),
-                    });
-                }
-            }
+    fn visit_item_const(&mut self, node: &'ast syn::ItemConst) {
+        if has_cfg_test(&node.attrs) {
+            return;
         }
-        visit::visit_expr_call(self, node);
+        visit::visit_item_const(self, node);
+    }
+
+    fn visit_item_static(&mut self, node: &'ast syn::ItemStatic) {
+        if has_cfg_test(&node.attrs) {
+            return;
+        }
+        visit::visit_item_static(self, node);
+    }
+
+    fn visit_item_macro(&mut self, node: &'ast syn::ItemMacro) {
+        if has_cfg_test(&node.attrs) {
+            return;
+        }
+        visit::visit_item_macro(self, node);
+    }
+
+    fn visit_stmt_macro(&mut self, node: &'ast syn::StmtMacro) {
+        if has_cfg_test(&node.attrs) {
+            return;
+        }
+        visit::visit_stmt_macro(self, node);
+    }
+
+    fn visit_expr_macro(&mut self, node: &'ast syn::ExprMacro) {
+        if has_cfg_test(&node.attrs) {
+            return;
+        }
+        visit::visit_expr_macro(self, node);
+    }
+
+    fn visit_macro(&mut self, node: &'ast syn::Macro) {
+        self.scan_macro_tokens(node);
+        visit::visit_macro(self, node);
+    }
+
+    fn visit_expr_path(&mut self, node: &'ast syn::ExprPath) {
+        let segs: Vec<String> = node
+            .path
+            .segments
+            .iter()
+            .map(|s| s.ident.to_string())
+            .collect();
+        self.record_path_spawn(&segs, node.qself.is_some());
+        visit::visit_expr_path(self, node);
     }
 
     fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
@@ -1377,15 +1661,44 @@ fn parse_toml_string_field(text: &str, section: &str, key: &str) -> Result<Optio
     Ok(found)
 }
 
+#[derive(Clone, Copy)]
+enum YamlScalarLookup<'a> {
+    Missing,
+    Str(&'a str),
+    NonString(&'a YamlValue),
+}
+
 fn yaml_str<'a>(map: &'a serde_yaml::Mapping, key: &str) -> Option<&'a str> {
     map.get(YamlValue::String(key.to_string()))
         .and_then(YamlValue::as_str)
 }
 
-fn yaml_env_var<'a>(map: &'a serde_yaml::Mapping, var: &str) -> Option<&'a str> {
-    map.get(YamlValue::String("env".to_string()))
-        .and_then(YamlValue::as_mapping)
-        .and_then(|env| yaml_str(env, var))
+fn yaml_lookup_str<'a>(map: &'a serde_yaml::Mapping, key: &str) -> YamlScalarLookup<'a> {
+    match map.get(YamlValue::String(key.to_string())) {
+        None => YamlScalarLookup::Missing,
+        Some(YamlValue::String(s)) => YamlScalarLookup::Str(s.as_str()),
+        Some(other) => YamlScalarLookup::NonString(other),
+    }
+}
+
+fn yaml_lookup_env_var<'a>(map: &'a serde_yaml::Mapping, var: &str) -> YamlScalarLookup<'a> {
+    let Some(env_val) = map.get(YamlValue::String("env".to_string())) else {
+        return YamlScalarLookup::Missing;
+    };
+    let Some(env_map) = env_val.as_mapping() else {
+        return YamlScalarLookup::NonString(env_val);
+    };
+    yaml_lookup_str(env_map, var)
+}
+
+fn merge_env_lookup<'a>(
+    inner: YamlScalarLookup<'a>,
+    outer: YamlScalarLookup<'a>,
+) -> YamlScalarLookup<'a> {
+    match inner {
+        YamlScalarLookup::Missing => outer,
+        other => other,
+    }
 }
 
 fn contains_version_token(haystack: &str, expected_version: &str) -> bool {
@@ -1686,13 +1999,289 @@ fn line_enables_errexit(line: &str) -> bool {
         || tokens.windows(2).any(|w| w[0] == "-o" && w[1] == "errexit")
 }
 
+fn split_shell_command_segments(line: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let bytes = line.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\\' if !in_single => {
+                escaped = true;
+                i += 1;
+            }
+            b'\'' if !in_double => {
+                in_single = !in_single;
+                i += 1;
+            }
+            b'"' if !in_single => {
+                in_double = !in_double;
+                i += 1;
+            }
+            b';' | b'|' | b'&' if !in_single && !in_double => {
+                let seg = line[start..i].trim();
+                if !seg.is_empty() {
+                    out.push(seg);
+                }
+                if i + 1 < bytes.len() && bytes[i + 1] == b && (b == b'|' || b == b'&') {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                start = i;
+            }
+            _ => i += 1,
+        }
+    }
+    let tail = line[start..].trim();
+    if !tail.is_empty() {
+        out.push(tail);
+    }
+    out
+}
+
+fn normalize_cmd_basename(token: &str) -> String {
+    let base = token
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(token)
+        .to_ascii_lowercase();
+    for suffix in [".exe", ".cmd", ".bat", ".ps1"] {
+        if let Some(stripped) = base.strip_suffix(suffix) {
+            return stripped.to_string();
+        }
+    }
+    base
+}
+
+fn is_env_assignment_token(tok: &str) -> bool {
+    let Some((lhs, _)) = tok.split_once('=') else {
+        return false;
+    };
+    !lhs.is_empty() && lhs.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// Command-line tokenizer that preserves Windows backslashes inside unquoted paths
+/// (e.g. `.\cargo.cmd` or `C:\tools\cargo.exe`) while still respecting quotes.
+fn cmd_tokens(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_tok = false;
+    let mut in_single = false;
+    let mut in_double = false;
+    let chars: Vec<char> = s.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        match ch {
+            '\\' if !in_single
+                && chars.get(i + 1).is_some_and(|next| {
+                    next.is_ascii_whitespace() || matches!(next, '"' | '\'' | '\\')
+                }) =>
+            {
+                cur.push(chars[i + 1]);
+                in_tok = true;
+                i += 2;
+            }
+            '\'' if !in_double => {
+                in_single = !in_single;
+                in_tok = true;
+                i += 1;
+            }
+            '"' if !in_single => {
+                in_double = !in_double;
+                in_tok = true;
+                i += 1;
+            }
+            c if c.is_ascii_whitespace() && !in_single && !in_double => {
+                if in_tok {
+                    out.push(std::mem::take(&mut cur));
+                    in_tok = false;
+                }
+                i += 1;
+            }
+            c => {
+                cur.push(c);
+                in_tok = true;
+                i += 1;
+            }
+        }
+    }
+    if in_tok {
+        out.push(cur);
+    }
+    out
+}
+
 fn step_runs_cargo_tests(run_script: &str) -> bool {
-    run_script.lines().any(|raw_line| {
+    for raw_line in run_script.lines() {
         let line = strip_inline_comment(raw_line).trim();
-        let tokens: Vec<&str> = line.split_whitespace().collect();
-        tokens.windows(2).any(|w| w[0] == "cargo" && w[1] == "test")
-            || (line.contains("xtask") && tokens.contains(&"test"))
-    })
+        if line.is_empty() {
+            continue;
+        }
+        for segment in split_shell_command_segments(line) {
+            let tokens = cmd_tokens(segment);
+            let mut idx = 0usize;
+            // Skip leading shell prefixes (`KEY=VAL`, `env [-i] [-u VAR] ...`, `command`, `exec`).
+            while idx < tokens.len() {
+                let tok = tokens[idx].as_str();
+                if is_env_assignment_token(tok) || matches!(tok, "command" | "exec") {
+                    idx += 1;
+                } else if tok == "env" {
+                    idx += 1;
+                    while idx < tokens.len() {
+                        let flag = tokens[idx].as_str();
+                        if matches!(flag, "-u" | "--unset" | "-C" | "--chdir") {
+                            idx += 2;
+                        } else if flag.starts_with('-') || is_env_assignment_token(flag) {
+                            idx += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                } else {
+                    break;
+                }
+            }
+            let Some(cmd_raw) = tokens.get(idx) else {
+                continue;
+            };
+            let cmd = if matches!(cmd_raw.as_str(), "$CARGO" | "${CARGO}" | "$env:CARGO") {
+                "cargo".to_string()
+            } else {
+                normalize_cmd_basename(cmd_raw)
+            };
+            let args = &tokens[idx + 1..];
+            if cmd == "cargo" {
+                let mut a = 0usize;
+                let mut subcmd: Option<&str> = None;
+                while a < args.len() {
+                    let arg = args[a].as_str();
+                    if arg == "--" {
+                        break;
+                    }
+                    if arg.starts_with('+') {
+                        a += 1;
+                        continue;
+                    }
+                    if matches!(
+                        arg,
+                        "-C" | "--manifest-path"
+                            | "--config"
+                            | "--color"
+                            | "--target-dir"
+                            | "-Z"
+                            | "--explain"
+                    ) {
+                        a += 2;
+                        continue;
+                    }
+                    if arg.starts_with('-') {
+                        a += 1;
+                        continue;
+                    }
+                    subcmd = Some(arg);
+                    a += 1;
+                    break;
+                }
+                match subcmd {
+                    Some("test" | "nextest") => return true,
+                    Some("xtask") if args[a..].iter().any(|t| t == "test") => return true,
+                    Some("run")
+                        if args[a..].iter().any(|t| t == "xtask")
+                            && args[a..].iter().any(|t| t == "test") =>
+                    {
+                        return true;
+                    }
+                    _ => {}
+                }
+            } else if cmd == "xtask" && args.iter().any(|t| t == "test") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Detects inline shell weakening of `CORDIS_TEST_BLOCK_EXTERNAL_EGRESS` inside a step `run:`
+/// script (including `unset`, `env -u`/`-i`, `CORDIS_TEST_BLOCK_EXTERNAL_EGRESS=<non-1>`,
+/// `$GITHUB_ENV` mutations, and PowerShell `$env:CORDIS_TEST_BLOCK_EXTERNAL_EGRESS` / `Remove-Item`).
+fn script_weakens_egress_guard(run_script: &str) -> bool {
+    const VAR: &str = "CORDIS_TEST_BLOCK_EXTERNAL_EGRESS";
+    for raw_line in run_script.lines() {
+        let line = strip_inline_comment(raw_line).trim();
+        if line.is_empty() || !line.contains(VAR) {
+            continue;
+        }
+        // Check PowerShell / shell assignments after `VAR` (including `$env:VAR = '0'`,
+        // `VAR=0`, `export VAR=`, or `echo 'VAR=0' >> "$GITHUB_ENV"`).
+        let mut rest = line;
+        while let Some(pos) = rest.find(VAR) {
+            let after = &rest[pos + VAR.len()..];
+            let trimmed_after = after.trim_start();
+            if let Some(rhs) = trimmed_after.strip_prefix('=') {
+                let val_tok = rhs
+                    .trim_start()
+                    .split(|c: char| c.is_ascii_whitespace() || matches!(c, ';' | '|' | '&'))
+                    .next()
+                    .unwrap_or("")
+                    .trim_matches(|c| matches!(c, '\'' | '"'));
+                if val_tok != "1" {
+                    return true;
+                }
+            }
+            rest = after;
+        }
+
+        // Check `unset VAR`, `env -u VAR`, `env -i`, PowerShell `Remove-Item`/`Clear-Item`/`del`/`ri`.
+        for segment in split_shell_command_segments(line) {
+            if !segment.contains(VAR) {
+                continue;
+            }
+            let tokens: Vec<String> = shell_tokens(segment).into_iter().map(|(t, _)| t).collect();
+            let Some(first) = tokens.first() else {
+                continue;
+            };
+            let cmd = first.to_ascii_lowercase();
+            if cmd == "unset" && tokens[1..].iter().any(|t| t == VAR) {
+                return true;
+            }
+            if cmd == "env" {
+                let mut i = 1usize;
+                while i < tokens.len() {
+                    let t = tokens[i].as_str();
+                    if t == "-i" || t == "--ignore-environment" {
+                        return true;
+                    }
+                    if matches!(t, "-u" | "--unset") && tokens.get(i + 1).is_some_and(|v| v == VAR)
+                    {
+                        return true;
+                    }
+                    if t == format!("--unset={VAR}") || t == format!("-u{VAR}") {
+                        return true;
+                    }
+                    i += 1;
+                }
+            }
+            if matches!(cmd.as_str(), "remove-item" | "clear-item" | "del" | "ri")
+                && tokens[1..]
+                    .iter()
+                    .any(|t| t.to_ascii_uppercase().contains(VAR))
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn strip_inline_comment(line: &str) -> &str {
@@ -2008,15 +2597,28 @@ fn check_toolchain_and_ci_egress(repo_root: &Path, workflows_dir: &Path) -> Vec<
         let Some(root_map) = doc.as_mapping() else {
             continue;
         };
-        if let Some(top_tc) = yaml_env_var(root_map, "RUSTUP_TOOLCHAIN") {
-            if top_tc != pinned_channel {
+        match yaml_lookup_env_var(root_map, "RUSTUP_TOOLCHAIN") {
+            YamlScalarLookup::Missing => {}
+            YamlScalarLookup::Str(top_tc) => {
+                if top_tc != pinned_channel {
+                    problems.push(format!(
+                        "{name}: workflow 顶层 `env.RUSTUP_TOOLCHAIN` 为 `{top_tc}`，会覆盖精确锁版 `{pinned_channel}`"
+                    ));
+                }
+            }
+            YamlScalarLookup::NonString(val) => {
                 problems.push(format!(
-                    "{name}: workflow 顶层 `env.RUSTUP_TOOLCHAIN` 为 `{top_tc}`，会覆盖精确锁版 `{pinned_channel}`"
+                    "{name}: workflow 顶层 `env.RUSTUP_TOOLCHAIN` 必须是字符串，实际为非字符串 YAML 值 `{val:?}`（fail closed）"
                 ));
             }
         }
         let is_ci_workflow = name == "ci.yml" || workflow_triggers_on_push_or_pr(root_map);
-        let top_egress = yaml_env_var(root_map, "CORDIS_TEST_BLOCK_EXTERNAL_EGRESS");
+        let top_egress = yaml_lookup_env_var(root_map, "CORDIS_TEST_BLOCK_EXTERNAL_EGRESS");
+        if let YamlScalarLookup::NonString(val) = top_egress {
+            problems.push(format!(
+                "{name}: workflow 顶层 `env.CORDIS_TEST_BLOCK_EXTERNAL_EGRESS` 必须是字符串 `'1'`，实际为非字符串 YAML 值 `{val:?}`（fail closed）"
+            ));
+        }
         let Some(jobs) = root_map
             .get(YamlValue::String("jobs".to_string()))
             .and_then(YamlValue::as_mapping)
@@ -2027,16 +2629,29 @@ fn check_toolchain_and_ci_egress(repo_root: &Path, workflows_dir: &Path) -> Vec<
             let (Some(job_name), Some(job_map)) = (job_key.as_str(), job_val.as_mapping()) else {
                 continue;
             };
-            if let Some(job_tc) = yaml_env_var(job_map, "RUSTUP_TOOLCHAIN") {
-                if job_tc != pinned_channel {
+            match yaml_lookup_env_var(job_map, "RUSTUP_TOOLCHAIN") {
+                YamlScalarLookup::Missing => {}
+                YamlScalarLookup::Str(job_tc) => {
+                    if job_tc != pinned_channel {
+                        problems.push(format!(
+                            "{name}:{job_name}: job 级 `env.RUSTUP_TOOLCHAIN` 为 `{job_tc}`，会覆盖精确锁版 `{pinned_channel}`"
+                        ));
+                    }
+                }
+                YamlScalarLookup::NonString(val) => {
                     problems.push(format!(
-                        "{name}:{job_name}: job 级 `env.RUSTUP_TOOLCHAIN` 为 `{job_tc}`，会覆盖精确锁版 `{pinned_channel}`"
+                        "{name}:{job_name}: job 级 `env.RUSTUP_TOOLCHAIN` 必须是字符串，实际为非字符串 YAML 值 `{val:?}`（fail closed）"
                     ));
                 }
             }
-            // GitHub Actions `env` 遵循最内层覆盖外层：step > job > workflow。
-            let job_egress =
-                yaml_env_var(job_map, "CORDIS_TEST_BLOCK_EXTERNAL_EGRESS").or(top_egress);
+            // GitHub Actions `env` 遵循最内层覆盖外层：step > job > workflow（非字符串标量同样覆盖外层且 fail closed）。
+            let job_egress_raw = yaml_lookup_env_var(job_map, "CORDIS_TEST_BLOCK_EXTERNAL_EGRESS");
+            if let YamlScalarLookup::NonString(val) = job_egress_raw {
+                problems.push(format!(
+                    "{name}:{job_name}: job 级 `env.CORDIS_TEST_BLOCK_EXTERNAL_EGRESS` 必须是字符串 `'1'`，实际为非字符串 YAML 值 `{val:?}`（fail closed）"
+                ));
+            }
+            let job_egress = merge_env_lookup(job_egress_raw, top_egress);
 
             let Some(steps) = job_map
                 .get(YamlValue::String("steps".to_string()))
@@ -2048,34 +2663,66 @@ fn check_toolchain_and_ci_egress(repo_root: &Path, workflows_dir: &Path) -> Vec<
             let mut has_rustc_version_check = false;
             let mut runs_cargo_tests = false;
             let mut all_test_steps_block_egress = true;
+            let mut job_weakens_egress = false;
             for step in steps {
                 let Some(step_map) = step.as_mapping() else {
                     continue;
                 };
-                if let Some(step_tc) = yaml_env_var(step_map, "RUSTUP_TOOLCHAIN") {
-                    if step_tc != pinned_channel {
+                match yaml_lookup_env_var(step_map, "RUSTUP_TOOLCHAIN") {
+                    YamlScalarLookup::Missing => {}
+                    YamlScalarLookup::Str(step_tc) => {
+                        if step_tc != pinned_channel {
+                            problems.push(format!(
+                                "{name}:{job_name}: step 级 `env.RUSTUP_TOOLCHAIN` 为 `{step_tc}`，会覆盖精确锁版 `{pinned_channel}`"
+                            ));
+                        }
+                    }
+                    YamlScalarLookup::NonString(val) => {
                         problems.push(format!(
-                            "{name}:{job_name}: step 级 `env.RUSTUP_TOOLCHAIN` 为 `{step_tc}`，会覆盖精确锁版 `{pinned_channel}`"
+                            "{name}:{job_name}: step 级 `env.RUSTUP_TOOLCHAIN` 必须是字符串，实际为非字符串 YAML 值 `{val:?}`（fail closed）"
                         ));
                     }
                 }
                 if let Some(uses_val) = yaml_str(step_map, "uses") {
                     if uses_val.starts_with("dtolnay/rust-toolchain@") {
                         uses_rust_toolchain = true;
-                        if let Some(with_tc) = step_map
-                            .get(YamlValue::String("with".to_string()))
-                            .and_then(YamlValue::as_mapping)
-                            .and_then(|w| yaml_str(w, "toolchain"))
+                        if let Some(with_val) = step_map.get(YamlValue::String("with".to_string()))
                         {
-                            if with_tc != pinned_channel {
+                            let Some(with_map) = with_val.as_mapping() else {
                                 problems.push(format!(
-                                    "{name}:{job_name}: dtolnay/rust-toolchain 的 `with.toolchain` 为 `{with_tc}`，与锁版 `{pinned_channel}` 不一致"
+                                    "{name}:{job_name}: dtolnay/rust-toolchain 的 `with` 必须是映射，实际为 `{with_val:?}`（fail closed）"
                                 ));
+                                continue;
+                            };
+                            match yaml_lookup_str(with_map, "toolchain") {
+                                YamlScalarLookup::Missing => {}
+                                YamlScalarLookup::Str(with_tc) => {
+                                    if with_tc != pinned_channel {
+                                        problems.push(format!(
+                                            "{name}:{job_name}: dtolnay/rust-toolchain 的 `with.toolchain` 为 `{with_tc}`，与锁版 `{pinned_channel}` 不一致"
+                                        ));
+                                    }
+                                }
+                                YamlScalarLookup::NonString(val) => {
+                                    problems.push(format!(
+                                        "{name}:{job_name}: dtolnay/rust-toolchain 的 `with.toolchain` 必须是字符串，实际为非字符串 YAML 值 `{val:?}`（fail closed）"
+                                    ));
+                                }
                             }
                         }
                     }
                 }
+                let step_egress_raw =
+                    yaml_lookup_env_var(step_map, "CORDIS_TEST_BLOCK_EXTERNAL_EGRESS");
+                if let YamlScalarLookup::NonString(val) = step_egress_raw {
+                    problems.push(format!(
+                        "{name}:{job_name}: step 级 `env.CORDIS_TEST_BLOCK_EXTERNAL_EGRESS` 必须是字符串 `'1'`，实际为非字符串 YAML 值 `{val:?}`（fail closed）"
+                    ));
+                }
                 if let Some(run_script) = yaml_str(step_map, "run") {
+                    if script_weakens_egress_guard(run_script) {
+                        job_weakens_egress = true;
+                    }
                     if job_is_blocking_ci(job_map)
                         && step_is_unconditional_and_blocking(step_map)
                         && step_verifies_rustc_version(run_script, &pinned_channel)
@@ -2084,20 +2731,26 @@ fn check_toolchain_and_ci_egress(repo_root: &Path, workflows_dir: &Path) -> Vec<
                     }
                     if step_runs_cargo_tests(run_script) {
                         runs_cargo_tests = true;
-                        let step_egress =
-                            yaml_env_var(step_map, "CORDIS_TEST_BLOCK_EXTERNAL_EGRESS")
-                                .or(job_egress);
-                        if step_egress != Some("1") {
+                        let step_egress = merge_env_lookup(step_egress_raw, job_egress);
+                        if !matches!(step_egress, YamlScalarLookup::Str("1")) {
                             all_test_steps_block_egress = false;
                         }
                     }
+                }
+            }
+            if job_weakens_egress {
+                all_test_steps_block_egress = false;
+                if is_ci_workflow || (name == "ci.yml" && job_name == "test") {
+                    problems.push(format!(
+                        "{name}:{job_name}: step 脚本中检测到削弱或取消 `CORDIS_TEST_BLOCK_EXTERNAL_EGRESS` 的语句（fail closed）"
+                    ));
                 }
             }
             if name == "ci.yml" && job_name == "test" {
                 let ci_test_blocks_egress = if runs_cargo_tests {
                     all_test_steps_block_egress
                 } else {
-                    job_egress == Some("1")
+                    matches!(job_egress, YamlScalarLookup::Str("1")) && !job_weakens_egress
                 };
                 if ci_test_blocks_egress {
                     saw_ci_egress_guard = true;
@@ -2735,6 +3388,174 @@ version = "0.59.0"
                     .iter()
                     .any(|p| p.contains("CORDIS_TEST_BLOCK_EXTERNAL_EGRESS")),
                 "{label} 将外网阻断变量覆写为 0 必须被拒绝：{problems:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn r4_p1_ci_egress_and_toolchain_guards_fail_closed_on_yaml_types_flags_and_inline_unset() {
+        // 1. Non-string YAML scalars (int `0`, bool `false`, `null`, float `1.90`) must fail closed
+        //    and NEVER fall back to outer workflow `'1'` or be silently ignored.
+        let yaml_cases = [
+            (
+                "step-egress-int-0",
+                "env:\n  CORDIS_TEST_BLOCK_EXTERNAL_EGRESS: '1'\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1\n      - run: \"rustc --version | grep -q '^rustc 1\\\\.98\\\\.1 '\"\n      - env:\n          CORDIS_TEST_BLOCK_EXTERNAL_EGRESS: 0\n        run: cargo test --workspace --locked\n",
+            ),
+            (
+                "job-egress-bool-false",
+                "env:\n  CORDIS_TEST_BLOCK_EXTERNAL_EGRESS: '1'\njobs:\n  test:\n    runs-on: ubuntu-latest\n    env:\n      CORDIS_TEST_BLOCK_EXTERNAL_EGRESS: false\n    steps:\n      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1\n      - run: \"rustc --version | grep -q '^rustc 1\\\\.98\\\\.1 '\"\n      - run: cargo test --workspace --locked\n",
+            ),
+            (
+                "step-egress-null",
+                "env:\n  CORDIS_TEST_BLOCK_EXTERNAL_EGRESS: '1'\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1\n      - run: \"rustc --version | grep -q '^rustc 1\\\\.98\\\\.1 '\"\n      - env:\n          CORDIS_TEST_BLOCK_EXTERNAL_EGRESS: null\n        run: cargo test --workspace --locked\n",
+            ),
+            (
+                "top-toolchain-float",
+                "env:\n  RUSTUP_TOOLCHAIN: 1.90\n  CORDIS_TEST_BLOCK_EXTERNAL_EGRESS: '1'\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1\n      - run: \"rustc --version | grep -q '^rustc 1\\\\.98\\\\.1 '\"\n      - run: cargo test --workspace --locked\n",
+            ),
+            (
+                "with-toolchain-float",
+                "env:\n  CORDIS_TEST_BLOCK_EXTERNAL_EGRESS: '1'\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1\n        with:\n          toolchain: 1.90\n      - run: \"rustc --version | grep -q '^rustc 1\\\\.98\\\\.1 '\"\n      - run: cargo test --workspace --locked\n",
+            ),
+        ];
+
+        for (label, body) in yaml_cases {
+            let tmp = TempDir::new(label);
+            let wf_dir = tmp.path.join(".github").join("workflows");
+            std::fs::create_dir_all(&wf_dir).unwrap();
+            std::fs::write(
+                tmp.path.join("rust-toolchain.toml"),
+                "[toolchain]\nchannel = \"1.98.1\"\n",
+            )
+            .unwrap();
+            std::fs::write(
+                wf_dir.join("ci.yml"),
+                format!("on: [push, pull_request]\npermissions:\n  contents: read\n{body}"),
+            )
+            .unwrap();
+            let problems = check_toolchain_and_ci_egress(&tmp.path, &wf_dir);
+            assert!(
+                !problems.is_empty(),
+                "非字符串 YAML 标量夹具 `{label}` 必须 fail-closed 报错，实际放行"
+            );
+        }
+
+        // 2. Cargo flags before `test` subcommand must still be recognized as running cargo tests.
+        for cmd in [
+            "cargo --locked test --workspace",
+            "cargo +1.98.1 -q test",
+            "cargo --offline --locked nextest run",
+            ".\\cargo.cmd test --locked",
+        ] {
+            assert!(
+                step_runs_cargo_tests(cmd),
+                "`{cmd}` 必须被识别为测试执行命令"
+            );
+        }
+
+        // 3. Inline shell weakening of `CORDIS_TEST_BLOCK_EXTERNAL_EGRESS` must fail even when
+        //    job-level `env.CORDIS_TEST_BLOCK_EXTERNAL_EGRESS: '1'` is set.
+        for (label, steps_yaml) in [
+            (
+                "inline-unset",
+                "      - run: |\n          unset CORDIS_TEST_BLOCK_EXTERNAL_EGRESS\n          cargo test --workspace --locked\n",
+            ),
+            (
+                "inline-override-zero",
+                "      - run: CORDIS_TEST_BLOCK_EXTERNAL_EGRESS=0 cargo test --workspace --locked\n",
+            ),
+            (
+                "inline-env-u",
+                "      - run: env -u CORDIS_TEST_BLOCK_EXTERNAL_EGRESS cargo test --workspace --locked\n",
+            ),
+            (
+                "prior-step-github-env",
+                "      - run: echo 'CORDIS_TEST_BLOCK_EXTERNAL_EGRESS=0' >> \"$GITHUB_ENV\"\n      - run: cargo test --workspace --locked\n",
+            ),
+            (
+                "pwsh-override",
+                "      - run: |\n          $env:CORDIS_TEST_BLOCK_EXTERNAL_EGRESS = '0'\n          cargo test --workspace --locked\n",
+            ),
+        ] {
+            let tmp = TempDir::new(label);
+            let wf_dir = tmp.path.join(".github").join("workflows");
+            std::fs::create_dir_all(&wf_dir).unwrap();
+            std::fs::write(
+                tmp.path.join("rust-toolchain.toml"),
+                "[toolchain]\nchannel = \"1.98.1\"\n",
+            )
+            .unwrap();
+            std::fs::write(
+                wf_dir.join("ci.yml"),
+                format!(
+                    "on: [push, pull_request]\npermissions:\n  contents: read\njobs:\n  test:\n    runs-on: ubuntu-latest\n    env:\n      CORDIS_TEST_BLOCK_EXTERNAL_EGRESS: '1'\n    steps:\n      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1\n      - run: \"rustc --version | grep -q '^rustc 1\\\\.98\\\\.1 '\"\n{steps_yaml}"
+                ),
+            )
+            .unwrap();
+            let problems = check_toolchain_and_ci_egress(&tmp.path, &wf_dir);
+            assert!(
+                problems
+                    .iter()
+                    .any(|p| p.contains("CORDIS_TEST_BLOCK_EXTERNAL_EGRESS")),
+                "内联削弱外网阻断变量 `{label}` 必须被拒绝：{problems:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn r4_p1_ast_guards_catch_inline_mod_extern_crate_glob_reexport_macros_and_fn_refs() {
+        // 1. Glob re-export of restricted module in lib.rs must fail closed.
+        assert!(
+            collect_restricted_root_reexports("pub use service::*;", &["service", "plugin"])
+                .is_err(),
+            "lib.rs 中 `pub use service::*;` 必须 fail-closed 报错"
+        );
+        // Module-level rename re-export `pub use service as svc;` must also be captured.
+        let renamed =
+            collect_restricted_root_reexports("pub use service as svc;", &["service", "plugin"])
+                .unwrap();
+        assert!(
+            renamed.contains("svc"),
+            "lib.rs 中 `pub use service as svc;` 必须进入受限根重导出集合：{renamed:?}"
+        );
+
+        let parts = || vec!["adapters".to_string(), "openai_completions".to_string()];
+        let reexports = collect_restricted_root_reexports(
+            "pub use service::ProviderService;\npub use service as svc;",
+            &["service", "plugin"],
+        )
+        .unwrap();
+
+        for bad_adapter in [
+            "mod inner { use super::super::super::service::ProviderService; }",
+            "mod a { mod b { fn f() { let _ = super::super::super::super::plugin::ProviderPlugin; } } }",
+            "extern crate self as me; use me::service::ProviderService;",
+            "use me::ProviderService; extern crate self as me;",
+            "use cordis_agent_provider::service::ProviderService;",
+            "use crate::svc::ProviderService;",
+            "fn f() { my_macro!(crate::service::ProviderService); }",
+        ] {
+            let v = check_adapter_source(bad_adapter, "adapter.rs", parts(), &reexports);
+            assert!(
+                !v.is_empty(),
+                "adapter 边界绕过写法 `{bad_adapter}` 必须被检出，实际漏过"
+            );
+        }
+
+        // 2. Spawn inventory must catch macro bodies, non-call fn pointer refs, and spawn_*_on/unchecked.
+        for bad_spawn in [
+            "fn f() { tokio::select! { _ = async { tokio::spawn(async {}) } => {} } }",
+            "fn f(h: &Handle) { tokio::select! { _ = h.spawn(async {}) => {} } }",
+            "fn f() { let launch = tokio::spawn; let _ = launch; }",
+            "use tokio::spawn as go; fn f() { let p = go; let _ = p; }",
+            "fn f(js: &mut JoinSet<()>, h: &Handle) { js.spawn_blocking_on(|| {}, h); }",
+            "fn f(js: &mut JoinSet<()>, h: &Handle) { js.spawn_local_on(async {}, h); }",
+            "fn f(b: std::thread::Builder) { unsafe { let _ = b.spawn_unchecked(|| {}); } }",
+        ] {
+            let spawns = collect_production_spawns_in_source(bad_spawn, "probe.rs").unwrap();
+            assert!(
+                !spawns.is_empty(),
+                "生产 spawn 绕过写法 `{bad_spawn}` 必须被检出，实际漏过"
             );
         }
     }

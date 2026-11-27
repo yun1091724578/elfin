@@ -70,23 +70,28 @@ impl AssistantMessageEventStream {
     }
 
     /// Wait for the stream to finish and return the finalized `AssistantMessage` (or error).
+    /// Cancel-safe: keeps `result_rx` inside `self` across `.await` so dropping a pending
+    /// `result()` future in `tokio::select!` never loses the final result.
     pub async fn result(&mut self) -> Result<AssistantMessage> {
         if let Some(res) = &self.final_result {
             return res.clone();
         }
         // Drain any unconsumed events so the producer is never blocked on backpressure.
         while self.next().await.is_some() {}
-        let res = match self.result_rx.take() {
-            Some(rx) => rx.await.unwrap_or_else(|_| {
+        let res = if let Some(rx) = self.result_rx.as_mut() {
+            let out = rx.await.unwrap_or_else(|_| {
                 Err(ProviderError::new(
                     ProviderErrorKind::Protocol,
                     "provider stream producer terminated without sending final result",
                 ))
-            }),
-            None => Err(ProviderError::new(
+            });
+            self.result_rx = None;
+            out
+        } else {
+            Err(ProviderError::new(
                 ProviderErrorKind::Protocol,
                 "stream result already consumed",
-            )),
+            ))
         };
         self.final_result = Some(res.clone());
         res
@@ -139,18 +144,17 @@ impl EventStreamProducer {
     }
 
     /// Close the delta channel and deliver `Done` via the non-blocking terminal slot.
+    /// Sends `result_tx` BEFORE `terminal_tx` and closing `events` so consumers observing
+    /// stream completion always find `result_rx` already populated.
     pub async fn finish_ok(mut self, message: AssistantMessage) {
         let reason = message.stop_reason;
-        self.events.take();
-        if let Some(tx) = self.terminal_tx.take() {
-            let _ = tx.send(AssistantMessageEvent::Done {
-                reason,
-                message: message.clone(),
-            });
-        }
         if let Some(tx) = self.result_tx.take() {
-            let _ = tx.send(Ok(message));
+            let _ = tx.send(Ok(message.clone()));
         }
+        if let Some(tx) = self.terminal_tx.take() {
+            let _ = tx.send(AssistantMessageEvent::Done { reason, message });
+        }
+        self.events.take();
     }
 
     /// Close the delta channel and deliver `Error` via the non-blocking terminal slot,
@@ -162,7 +166,9 @@ impl EventStreamProducer {
         };
         partial.stop_reason = reason;
         partial.error_message = Some(err.message.clone());
-        self.events.take();
+        if let Some(tx) = self.result_tx.take() {
+            let _ = tx.send(Err(err.clone()));
+        }
         if let Some(tx) = self.terminal_tx.take() {
             let _ = tx.send(AssistantMessageEvent::Error {
                 reason,
@@ -176,9 +182,7 @@ impl EventStreamProducer {
                 partial,
             });
         }
-        if let Some(tx) = self.result_tx.take() {
-            let _ = tx.send(Err(err));
-        }
+        self.events.take();
     }
 }
 
@@ -218,5 +222,39 @@ mod tests {
         // Subsequent `next()` must still receive the `Done` terminal event (old `.take()` dropped it).
         let ev = stream.next().await;
         assert!(matches!(ev, Some(AssistantMessageEvent::Done { .. })));
+    }
+
+    #[tokio::test]
+    async fn r4_p1_stream_result_is_cancel_safe_across_select() {
+        let (mut prod, mut stream, _cancel) = AssistantMessageEventStream::channel(4);
+        prod.events.take();
+        let msg = AssistantMessage::empty_for(&Model::openai_completions(
+            "gpt-4o",
+            "http://mock.local/v1",
+        ));
+        let term_tx = prod.terminal_tx.take().expect("terminal_tx present");
+        let _ = term_tx.send(AssistantMessageEvent::Done {
+            reason: StopReason::Stop,
+            message: msg.clone(),
+        });
+        let res_tx = prod.result_tx.take().expect("result_tx present");
+        let msg_send = msg.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            let _ = res_tx.send(Ok(msg_send));
+        });
+
+        // Cancel `stream.result()` while it is parked on `self.result_rx`.
+        tokio::select! {
+            _ = stream.result() => panic!("result_rx should not be ready at 10ms"),
+            _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+        }
+
+        // Subsequent `result()` must STILL succeed with the finalized message!
+        let final_msg = stream
+            .result()
+            .await
+            .expect("cancelled stream.result() must preserve result_rx across select!");
+        assert_eq!(final_msg.model, msg.model);
     }
 }

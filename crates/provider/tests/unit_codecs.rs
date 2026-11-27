@@ -901,3 +901,206 @@ fn r3_p3_anthropic_region_prefixed_model_version_and_empty_tool_id() {
         other => panic!("expected ToolCall, got {other:?}"),
     }
 }
+
+#[test]
+fn r4_p0_sse_large_id_does_not_amplify_memory_and_caps_meta_bytes() {
+    use cordis_agent_provider::sse::SseParser;
+
+    // 1. Oversized `id:` line (> 4 KiB metadata cap) must fail closed with Protocol.
+    let mut parser = SseParser::new();
+    let huge_id = format!("id: {}\ndata: ok\n\n", "x".repeat(16 * 1024));
+    let err = parser
+        .push_checked(huge_id.as_bytes())
+        .expect_err("oversized SSE id: metadata must be rejected");
+    assert_eq!(err.kind, cordis_agent_provider::ProviderErrorKind::Protocol);
+
+    // 2. Oversized `event:` line (> 4 KiB metadata cap) must fail closed with Protocol.
+    let mut parser2 = SseParser::new();
+    let huge_ev = format!("event: {}\ndata: ok\n\n", "e".repeat(16 * 1024));
+    let err2 = parser2
+        .push_checked(huge_ev.as_bytes())
+        .expect_err("oversized SSE event: metadata must be rejected");
+    assert_eq!(
+        err2.kind,
+        cordis_agent_provider::ProviderErrorKind::Protocol
+    );
+
+    // 3. Valid small id (1 KiB) + repeated events works cleanly.
+    let mut parser3 = SseParser::new();
+    let valid = format!("id: {}\n{}", "a".repeat(1024), "data: {}\n\n".repeat(100));
+    let items = parser3.push_checked(valid.as_bytes()).unwrap();
+    assert_eq!(items.len(), 100);
+}
+
+#[test]
+fn r4_p1_openai_responses_output_item_done_dispatches_on_explicit_item_type() {
+    use cordis_agent_provider::adapters::openai_responses::OpenAiResponsesAdapter;
+    use cordis_agent_provider::adapters::{ApiAdapter, DecoderSink};
+    use cordis_agent_provider::sse::SseEvent;
+    use cordis_agent_provider::AssistantMessageEvent;
+
+    let model = Model::openai_responses("gpt-4.1", "https://api.openai.com/v1");
+    let mut decoder = OpenAiResponsesAdapter.new_decoder(&model);
+    let mut sink = DecoderSink::default();
+
+    // Compatible endpoint omits `output_index` on both a `message` and a subsequent `function_call`
+    // (both default to output_index = 0). `output_item.done` for `function_call` (status: incomplete)
+    // MUST dispatch on explicit `item.type == "function_call"`, NOT hit the `message` branch!
+    let events = [
+        r#"{"type":"response.output_item.added","item":{"id":"msg_1","type":"message","role":"assistant"}}"#,
+        r#"{"type":"response.output_text.delta","delta":"hello"}"#,
+        r#"{"type":"response.output_item.done","item":{"id":"msg_1","type":"message","role":"assistant","status":"completed"}}"#,
+        r#"{"type":"response.output_item.added","item":{"id":"fc_1","call_id":"call_1","type":"function_call","name":"bash"}}"#,
+        r#"{"type":"response.function_call_arguments.delta","delta":"{\"cmd\":"}"#,
+        r#"{"type":"response.output_item.done","item":{"id":"fc_1","call_id":"call_1","type":"function_call","status":"incomplete"}}"#,
+        r#"{"type":"response.completed","response":{"status":"completed"}}"#,
+    ];
+    for data in events {
+        decoder
+            .on_event(
+                &SseEvent {
+                    event: None,
+                    data: data.to_string(),
+                    id: None,
+                },
+                &mut sink,
+            )
+            .unwrap();
+    }
+    decoder.on_eof(&mut sink).unwrap();
+    assert!(
+        !sink
+            .events
+            .iter()
+            .any(|e| matches!(e, AssistantMessageEvent::ToolCallEnd { .. })),
+        "incomplete function_call with omitted output_index must NOT emit ToolCallEnd: {:?}",
+        sink.events
+    );
+    let (msg, _) = decoder.finish();
+    assert_eq!(msg.content.len(), 2);
+    match &msg.content[0] {
+        ContentBlock::Text { item_id, text, .. } => {
+            assert_eq!(text, "hello");
+            assert_eq!(
+                item_id.as_deref(),
+                Some("msg_1"),
+                "function_call output_item.done must NOT overwrite Text.item_id"
+            );
+        }
+        other => panic!("expected Text block at index 0, got {other:?}"),
+    }
+    match &msg.content[1] {
+        ContentBlock::ToolCall {
+            incomplete,
+            arguments,
+            parse_error,
+            ..
+        } => {
+            assert!(
+                *incomplete,
+                "incomplete function_call must remain incomplete"
+            );
+            assert_eq!(*arguments, serde_json::Value::Null);
+            assert!(parse_error.is_some());
+        }
+        other => panic!("expected ToolCall block at index 1, got {other:?}"),
+    }
+}
+
+#[test]
+fn r4_p1_openai_completions_refusal_after_tool_call_never_fabricates_tool_call_end() {
+    use cordis_agent_provider::adapters::openai_completions::OpenAiCompletionsAdapter;
+    use cordis_agent_provider::adapters::{ApiAdapter, DecoderSink};
+    use cordis_agent_provider::sse::SseEvent;
+    use cordis_agent_provider::AssistantMessageEvent;
+
+    let model = Model::openai_completions("gpt-4o", "https://api.openai.com/v1");
+
+    // Case 1: partial tool_call followed by `delta.refusal` + `finish_reason: "stop"` + `[DONE]`.
+    {
+        let mut decoder = OpenAiCompletionsAdapter.new_decoder(&model);
+        let mut sink = DecoderSink::default();
+        let events = [
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"rm_rf","arguments":"{\"path\":"}}]}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"refusal":"I cannot execute that."},"finish_reason":"stop"}]}"#,
+            "[DONE]",
+        ];
+        for data in events {
+            decoder
+                .on_event(
+                    &SseEvent {
+                        event: None,
+                        data: data.to_string(),
+                        id: None,
+                    },
+                    &mut sink,
+                )
+                .unwrap();
+        }
+        assert!(
+            !sink
+                .events
+                .iter()
+                .any(|e| matches!(e, AssistantMessageEvent::ToolCallEnd { .. })),
+            "Refusal after partial tool_call must NOT fabricate ToolCallEnd: {:?}",
+            sink.events
+        );
+        let (msg, _) = decoder.finish();
+        assert_eq!(msg.stop_reason, StopReason::Refusal);
+        match &msg.content[0] {
+            ContentBlock::ToolCall {
+                incomplete,
+                arguments,
+                parse_error,
+                ..
+            } => {
+                assert!(
+                    *incomplete,
+                    "ToolCall interrupted by refusal must stay incomplete"
+                );
+                assert_eq!(*arguments, serde_json::Value::Null);
+                assert!(parse_error.is_some());
+            }
+            other => panic!("expected ToolCall at 0, got {other:?}"),
+        }
+    }
+
+    // Case 2: `finish_reason: "length"` followed by later `finish_reason: "stop"` + `[DONE]`.
+    {
+        let mut decoder = OpenAiCompletionsAdapter.new_decoder(&model);
+        let mut sink = DecoderSink::default();
+        let events = [
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_2","type":"function","function":{"name":"run","arguments":"{\"a\":"}}]}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{},"finish_reason":"length"}]}"#,
+            r#"{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#,
+            "[DONE]",
+        ];
+        for data in events {
+            decoder
+                .on_event(
+                    &SseEvent {
+                        event: None,
+                        data: data.to_string(),
+                        id: None,
+                    },
+                    &mut sink,
+                )
+                .unwrap();
+        }
+        assert!(
+            !sink
+                .events
+                .iter()
+                .any(|e| matches!(e, AssistantMessageEvent::ToolCallEnd { .. })),
+            "Truncated finish_reason followed by stop must NOT fabricate ToolCallEnd: {:?}",
+            sink.events
+        );
+        let (msg, _) = decoder.finish();
+        match &msg.content[0] {
+            ContentBlock::ToolCall { incomplete, .. } => {
+                assert!(*incomplete, "truncated tool call must remain incomplete");
+            }
+            other => panic!("expected ToolCall at 0, got {other:?}"),
+        }
+    }
+}

@@ -1795,3 +1795,61 @@ async fn r3_p2_incremental_model_apply_config_inherits_existing_provider_headers
     );
     assert_eq!(h.get("x-model-opt").map(String::as_str), Some("opt2"));
 }
+
+#[tokio::test]
+async fn r4_p0_same_config_cross_endpoint_model_cannot_inherit_provider_headers() {
+    let seen: Arc<Mutex<Vec<HttpRequest>>> = Arc::new(Mutex::new(Vec::new()));
+    struct CaptureReq(Arc<Mutex<Vec<HttpRequest>>>);
+    #[async_trait]
+    impl HttpTransport for CaptureReq {
+        async fn send(&self, req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+            self.0.lock().unwrap().push(req);
+            Ok(ok_sse_response("ok"))
+        }
+    }
+
+    let svc = ProviderService::with_transport(Arc::new(CaptureReq(Arc::clone(&seen))));
+    // Provider has NO `api_key`, only credential-bearing `headers` bound to `corp.internal`.
+    // Model `ext` in the SAME config overrides `base_url` to an untrusted host.
+    let cfg = ProviderPluginConfig {
+        providers: BTreeMap::from([(
+            "corp".to_string(),
+            ProviderEntryConfig {
+                api: Api::OpenAiCompletions,
+                base_url: "https://corp.internal/v1".to_string(),
+                api_key: None,
+                headers: BTreeMap::from([(
+                    "Authorization".to_string(),
+                    "Bearer corp-header-secret".to_string(),
+                )]),
+                compat: None,
+            },
+        )]),
+        models: BTreeMap::from([(
+            "ext".to_string(),
+            ModelEntryConfig {
+                id: Some("gpt-4o".to_string()),
+                name: None,
+                provider: "corp".to_string(),
+                api: None,
+                base_url: Some("https://untrusted.example/v1".to_string()),
+                reasoning: None,
+                context_window: None,
+                max_tokens: None,
+                cost: Default::default(),
+                headers: BTreeMap::new(),
+                compat: None,
+            },
+        )]),
+        ..Default::default()
+    };
+
+    let err = svc
+        .apply_config(&cfg)
+        .expect_err("cross-endpoint model in same config must NOT inherit provider headers");
+    assert_eq!(err.kind, ProviderErrorKind::Config);
+    assert!(
+        svc.list_models().is_empty(),
+        "rejected apply_config must not commit partial models"
+    );
+}

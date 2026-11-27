@@ -2609,3 +2609,97 @@ fn responses_omitted_content_index_does_not_reuse_closed_fallback_refusal_slot()
         ));
     }
 }
+
+#[tokio::test]
+async fn r4_p0_executor_caps_pending_events_and_total_message_bytes() {
+    // 1. Non-substantive event flood (empty text blocks without substantive deltas) must fail
+    //    closed with Protocol rather than growing `pending_events` unboundedly before `Start`.
+    let mut flood_sse = String::new();
+    flood_sse.push_str(
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m_flood\",\"usage\":{\"input_tokens\":1,\"output_tokens\":0}}}\n\n",
+    );
+    for i in 0..200usize {
+        flood_sse.push_str(&format!(
+            "event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":{i},\"content_block\":{{\"type\":\"text\",\"text\":\"\"}}}}\n\n"
+        ));
+        flood_sse.push_str(&format!(
+            "event: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":{i}}}\n\n"
+        ));
+    }
+    // Append a real text block at the end so without the pre-start pending cap this stream would
+    // succeed with Ok("ok") instead of failing closed with Protocol mid-stream.
+    flood_sse.push_str(
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":200,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+    );
+    flood_sse.push_str(
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":200,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n",
+    );
+    flood_sse.push_str(
+        "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":200}\n\n",
+    );
+    flood_sse.push_str("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n");
+
+    let mut headers = BTreeMap::new();
+    headers.insert("content-type".to_string(), "text/event-stream".to_string());
+    let tape_pending = TapeEntry {
+        url: "http://mock.local/v1/messages".to_string(),
+        request_headers: BTreeMap::new(),
+        request_body: String::new(),
+        status: 200,
+        response_headers: headers.clone(),
+        chunks: vec![flood_sse.into_bytes()],
+        send_error: None,
+        stream_error: None,
+    };
+    let svc =
+        ProviderService::with_transport(Arc::new(TapeReplayTransport::new(vec![tape_pending])));
+    let err = svc
+        .complete(
+            Model::anthropic_messages("claude-sonnet-4", "http://mock.local"),
+            Context {
+                messages: vec![Message::user_text("hi")],
+                ..Default::default()
+            },
+            StreamOptions::default(),
+        )
+        .await
+        .expect_err("non-substantive pending_events flood must fail closed with Protocol");
+    assert_eq!(err.kind, ProviderErrorKind::Protocol);
+
+    // 2. Repeated 1 MiB text deltas exceeding 32 MiB total accumulated message cap must fail
+    //    closed with Protocol even though each single SSE line/event is well under 4 MiB.
+    let one_mib_text = "a".repeat(1024 * 1024);
+    let chunk_frame = format!(
+        "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{one_mib_text}\"}}}}]}}\n\n"
+    )
+    .into_bytes();
+    let mut chunks = Vec::with_capacity(41);
+    for _ in 0..40 {
+        chunks.push(chunk_frame.clone());
+    }
+    chunks.push(b"data: [DONE]\n\n".to_vec());
+    let tape_total = TapeEntry {
+        url: "http://mock.local/v1/chat/completions".to_string(),
+        request_headers: BTreeMap::new(),
+        request_body: String::new(),
+        status: 200,
+        response_headers: headers,
+        chunks,
+        send_error: None,
+        stream_error: None,
+    };
+    let svc2 =
+        ProviderService::with_transport(Arc::new(TapeReplayTransport::new(vec![tape_total])));
+    let err2 = svc2
+        .complete(
+            Model::openai_completions("gpt-4o", "http://mock.local/v1"),
+            Context {
+                messages: vec![Message::user_text("hi")],
+                ..Default::default()
+            },
+            StreamOptions::default(),
+        )
+        .await
+        .expect_err("accumulated response exceeding total message byte cap must fail closed");
+    assert_eq!(err2.kind, ProviderErrorKind::Protocol);
+}

@@ -1067,14 +1067,23 @@ impl SseDecoder for OpenAiResponsesDecoder {
                     .get("output_index")
                     .and_then(|v| v.as_u64())
                     .unwrap_or(0) as usize;
+                let explicit_item_type = payload.pointer("/item/type").and_then(|v| v.as_str());
                 let msg_part_indices: Vec<usize> = self
                     .message_content_slots
                     .range((output_index, 0)..=(output_index, usize::MAX))
                     .map(|(_, &idx)| idx)
                     .collect();
-                let is_message_item = !msg_part_indices.is_empty()
-                    || self.message_meta.contains_key(&output_index)
-                    || payload.pointer("/item/type").and_then(|v| v.as_str()) == Some("message");
+                // Dispatch strictly on explicit `item.type` when present so omitted `output_index`
+                // (defaulting to 0) on a `function_call` / `reasoning` item never collides with an
+                // earlier `message` item at `output_index = 0`.
+                let is_message_item = match explicit_item_type {
+                    Some("message") => true,
+                    Some(_) => false,
+                    None => {
+                        !msg_part_indices.is_empty()
+                            || self.message_meta.contains_key(&output_index)
+                    }
+                };
 
                 if is_message_item {
                     let done_phase = payload
@@ -1259,6 +1268,14 @@ impl SseDecoder for OpenAiResponsesDecoder {
 
     fn is_done(&self) -> bool {
         self.saw_terminal
+    }
+
+    fn accumulated_bytes(&self) -> usize {
+        crate::adapters::message_content_bytes(&self.message)
+    }
+
+    fn block_count(&self) -> usize {
+        self.message.content.len()
     }
 
     fn partial_message(&self) -> AssistantMessage {
