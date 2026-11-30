@@ -1,5 +1,5 @@
 //! End-to-end real DeepSeek API evaluation harness for `cordis-agent-provider` (`provider@1`)
-//! jointly verified on local `rust-cordis` `0.1.7`.
+//! verified against `rust-cordis` `0.1.7`.
 //!
 //! Usage (Windows GNU):
 //!   .\cargo.cmd run --locked -p cordis-agent-provider --example eval_deepseek
