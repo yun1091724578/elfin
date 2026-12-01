@@ -1,9 +1,13 @@
 @echo off
 rem Local convenience wrapper for Windows GNU + non-ASCII workspace paths.
 setlocal
-if not defined CARGO_HOME set "CARGO_HOME=C:\cordis-rs-cargo-home"
+if not defined CARGO_HOME set "CARGO_HOME=E:\cordis-cache\cargo-home"
 if not exist "%CARGO_HOME%" mkdir "%CARGO_HOME%"
-if not defined CARGO_TARGET_DIR set "CARGO_TARGET_DIR=C:\cordis-agent-target"
+if not defined CARGO_TARGET_DIR set "CARGO_TARGET_DIR=E:\cordis-cache\cordis-agent-target"
+if not defined CORDIS_TMP_DIR set "CORDIS_TMP_DIR=E:\cordis-cache\tmp"
+if not exist "%CORDIS_TMP_DIR%" mkdir "%CORDIS_TMP_DIR%"
+set "TEMP=%CORDIS_TMP_DIR%"
+set "TMP=%CORDIS_TMP_DIR%"
 if not defined RUSTFLAGS set "RUSTFLAGS=-C prefer-dynamic=no"
 set "CORDIS_TOOLCHAIN="
 set "CORDIS_ARG=%~1"
