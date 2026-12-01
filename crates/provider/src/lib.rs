@@ -1,4 +1,4 @@
-//! Unified multi-provider LLM plugin for `rust-cordis` (`0.1.7`).
+//! Unified multi-provider LLM plugin for `rust-cordis` (`0.1.8`).
 //!
 //! Supports:
 //! - OpenAI Chat Completions (`openai-completions`) + OpenAI-compatible third-party endpoints
@@ -23,11 +23,15 @@ pub use adapters::anthropic::AnthropicAdapter;
 pub use adapters::openai_completions::OpenAiCompletionsAdapter;
 pub use adapters::openai_responses::OpenAiResponsesAdapter;
 pub use adapters::{ApiAdapter, BuiltRequest, DecoderSink, SseDecoder};
-pub use config::{ModelEntryConfig, ProviderEntryConfig, ProviderPluginConfig};
+pub use config::{
+    validate_config_complete, validate_config_static, ModelEntryConfig, ProviderEntryConfig,
+    ProviderPluginConfig,
+};
 pub use error::{
     to_abi_error_payload, EmptyResponseReason, ProviderError, ProviderErrorExt, ProviderErrorKind,
     Result, TimeoutPhase,
 };
+pub use executor::StreamLimits;
 pub use plugin::ProviderPlugin;
 pub use secret::SecretString;
 pub use service::{ProviderService, PROVIDER_SERVICE_KEY};

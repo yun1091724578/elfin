@@ -1,4 +1,7 @@
-use crate::adapters::{join_url_path, ApiAdapter, BuiltRequest, DecoderSink, SseDecoder};
+use crate::adapters::{
+    build_request_headers, join_url_path, resolve_tool_choice, ApiAdapter, AuthHeaderScheme,
+    BuiltRequest, DecoderSink, SseDecoder,
+};
 use crate::error::{ProviderError, ProviderErrorKind, Result};
 use crate::partial_json::{maybe_parse_partial_json, parse_final_tool_args};
 use crate::secret::SecretString;
@@ -30,22 +33,8 @@ impl ApiAdapter for OpenAiCompletionsAdapter {
     ) -> Result<BuiltRequest> {
         let compat = model.compat.clone().unwrap_or_default();
         let url = join_url_path(&model.base_url, "chat/completions", &["/chat/completions"]);
-
-        let mut headers = BTreeMap::new();
-        headers.insert("content-type".to_string(), "application/json".to_string());
-        headers.insert("accept".to_string(), "text/event-stream".to_string());
-        if let Some(key) = api_key {
-            headers.insert(
-                "authorization".to_string(),
-                format!("Bearer {}", key.expose()),
-            );
-        }
-        for (k, v) in &model.headers {
-            headers.insert(k.to_ascii_lowercase(), v.clone());
-        }
-        for (k, v) in &options.headers {
-            headers.insert(k.to_ascii_lowercase(), v.clone());
-        }
+        let headers =
+            build_request_headers(AuthHeaderScheme::Bearer, &[], model, options, api_key)?;
 
         let transformed = transform_messages(&context.messages, model);
         let mut wire_messages: Vec<Value> = Vec::new();
@@ -139,7 +128,7 @@ impl ApiAdapter for OpenAiCompletionsAdapter {
             body.insert("tools".to_string(), Value::Array(tools));
         }
 
-        if let Some(choice) = &context.tool_choice {
+        if let Some(choice) = resolve_tool_choice(&context.tools, context.tool_choice.as_ref())? {
             let val = match choice {
                 ToolChoice::Auto => Value::String("auto".to_string()),
                 ToolChoice::None => Value::String("none".to_string()),
@@ -218,13 +207,16 @@ fn encode_assistant_message(asst: &AssistantMessage, compat: &OpenAiCompat) -> O
                 name,
                 arguments,
                 raw_arguments,
+                parse_error,
                 ..
             } => {
-                let args_str = if !raw_arguments.is_empty() {
+                let args_str = if parse_error.is_none() && !raw_arguments.is_empty() {
                     raw_arguments.clone()
-                } else {
+                } else if arguments.is_object() {
                     serde_json::to_string(&canonicalize_json(arguments))
                         .unwrap_or_else(|_| "{}".to_string())
+                } else {
+                    "{}".to_string()
                 };
                 tool_calls.push(json!({
                     "id": id,
@@ -238,11 +230,13 @@ fn encode_assistant_message(asst: &AssistantMessage, compat: &OpenAiCompat) -> O
         }
     }
 
-    if text_buf.is_empty()
-        && refusal_buf.is_empty()
-        && tool_calls.is_empty()
-        && thinking_buf.is_empty()
-    {
+    let emit_thinking = !thinking_buf.is_empty()
+        && matches!(
+            compat.thinking_format,
+            crate::types::ThinkingFormat::ReasoningContent
+        );
+
+    if text_buf.is_empty() && refusal_buf.is_empty() && tool_calls.is_empty() && !emit_thinking {
         return None;
     }
 
@@ -258,12 +252,7 @@ fn encode_assistant_message(asst: &AssistantMessage, compat: &OpenAiCompat) -> O
     if !refusal_buf.is_empty() {
         obj.insert("refusal".to_string(), Value::String(refusal_buf));
     }
-    if !thinking_buf.is_empty()
-        && matches!(
-            compat.thinking_format,
-            crate::types::ThinkingFormat::ReasoningContent
-        )
-    {
+    if emit_thinking {
         obj.insert("reasoning_content".to_string(), Value::String(thinking_buf));
     }
     if !tool_calls.is_empty() {

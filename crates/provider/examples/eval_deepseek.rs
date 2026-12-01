@@ -1,5 +1,5 @@
 //! End-to-end real DeepSeek API evaluation harness for `cordis-agent-provider` (`provider@1`)
-//! verified against `rust-cordis` `0.1.7`.
+//! verified against `rust-cordis` `0.1.8`.
 //!
 //! Usage (Windows GNU):
 //!   .\cargo.cmd run --locked -p cordis-agent-provider --example eval_deepseek
@@ -163,6 +163,7 @@ fn build_plugin_config() -> ProviderPluginConfig {
             total: Duration::from_secs(180),
         }),
         default_retry: None,
+        default_limits: None,
     }
 }
 
@@ -494,12 +495,12 @@ async fn run_eval_suite() -> Vec<EvalResult> {
             cfg_json,
         )
         .await
-        .expect("mount ProviderPlugin on rust-cordis 0.1.7");
+        .expect("mount ProviderPlugin on rust-cordis 0.1.8");
     assert_eq!(fiber.state(), FiberState::Active);
     let svc = ProviderService::of(&app.root).expect("resolve provider@1");
 
     // -------------------------------------------------------------------------
-    // E01: Cordis 0.1.7 Dual-Face (call_iface + call_iface_stream + list_models + correlation_id)
+    // E01: Cordis 0.1.8 Dual-Face (call_iface + call_iface_stream + list_models + correlation_id)
     // -------------------------------------------------------------------------
     {
         let started = Instant::now();
@@ -1407,7 +1408,7 @@ fn drain_on_timeout(instance: &Instance) {
     }
 
     // -------------------------------------------------------------------------
-    // E11: Mid-stream CancelToken cancellation + `rust-cordis 0.1.7` App::close()
+    // E11: Mid-stream CancelToken cancellation + `rust-cordis 0.1.8` App::close()
     // -------------------------------------------------------------------------
     {
         let cancel_app = App::new();
@@ -1975,7 +1976,7 @@ async fn main() {
     }
 
     println!("==========================================================================");
-    println!(" cordis-agent provider@1 + rust-cordis 0.1.7 Real DeepSeek API Evaluation ");
+    println!(" cordis-agent provider@1 + rust-cordis 0.1.8 Real DeepSeek API Evaluation ");
     println!("==========================================================================");
 
     let suite_start = Instant::now();

@@ -1420,18 +1420,20 @@ async fn provider_service_drop_unregisters_generation_effect_without_leaking_on_
     let baseline = root_fiber.effect_count();
 
     // 1. Create and drop 100 services on the same long-lived root fiber.
+    //    Backed by native `Ctx::generation_cancel_token()`, active handles register ZERO
+    //    effect entries on the host fiber and never accumulate disposables.
     for _ in 0..100 {
         let svc = ProviderService::with_ctx(&app.root, Arc::new(SlowOkTransport(Duration::ZERO)));
         assert_eq!(
             root_fiber.effect_count(),
-            baseline + 1,
-            "active ProviderService must register exactly one generation effect"
+            baseline,
+            "generation_cancel_token-backed ProviderService must register zero fiber effects"
         );
         drop(svc);
         assert_eq!(
             root_fiber.effect_count(),
             baseline,
-            "dropping ProviderService must immediately unregister its generation effect"
+            "dropping ProviderService must leave zero effect entries on the host fiber"
         );
     }
     assert_eq!(

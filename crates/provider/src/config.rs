@@ -1,4 +1,5 @@
 use crate::error::{ProviderError, ProviderErrorKind, Result};
+use crate::executor::StreamLimits;
 use crate::secret::SecretString;
 use crate::transport::{redact_headers, redact_url};
 use crate::types::{Api, Model, ModelCost, OpenAiCompat, RetryConfig, TimeoutConfig};
@@ -18,6 +19,8 @@ pub struct ProviderPluginConfig {
     pub default_model: Option<String>,
     pub default_timeouts: Option<TimeoutConfig>,
     pub default_retry: Option<RetryConfig>,
+    /// Optional default streaming memory/framing limits for all requests on this service.
+    pub default_limits: Option<StreamLimits>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -93,7 +96,8 @@ impl fmt::Debug for ModelEntryConfig {
 }
 
 /// Static structural and range validation shared by `Plugin::validate` and
-/// `ProviderService::apply_config`. Returns a list of human-readable issues with field paths.
+/// `ProviderService::apply_config` (including incremental config deltas).
+/// Returns a list of human-readable issues with field paths without echoing raw secret values.
 pub fn validate_config_static(cfg: &ProviderPluginConfig) -> std::result::Result<(), Vec<String>> {
     let mut issues = Vec::new();
 
@@ -109,12 +113,34 @@ pub fn validate_config_static(cfg: &ProviderPluginConfig) -> std::result::Result
         }
     }
 
+    if let Some(limits) = cfg.default_limits {
+        if let Err(err) = crate::executor::validate_limits(limits) {
+            issues.push(format!("default_limits: {}", err.message));
+        }
+    }
+
     for (prov_name, prov) in &cfg.providers {
         if !is_valid_http_base_url(&prov.base_url) {
             issues.push(format!(
                 "providers.{prov_name}.base_url: must be a non-empty http:// or https:// URL"
             ));
         }
+        if let Some(raw_key) = &prov.api_key {
+            if let Err(msg) = validate_env_placeholder_syntax(raw_key) {
+                issues.push(format!("providers.{prov_name}.api_key: {msg}"));
+            } else if !raw_key.contains("${")
+                && reqwest::header::HeaderValue::from_str(raw_key).is_err()
+            {
+                issues.push(format!(
+                    "providers.{prov_name}.api_key: contains invalid HTTP header characters"
+                ));
+            }
+        }
+        validate_config_headers(
+            &prov.headers,
+            &format!("providers.{prov_name}.headers"),
+            &mut issues,
+        );
     }
 
     for (alias, m) in &cfg.models {
@@ -125,6 +151,15 @@ pub fn validate_config_static(cfg: &ProviderPluginConfig) -> std::result::Result
                 ));
             }
         }
+        if m.context_window == Some(0) {
+            issues.push(format!("models.{alias}.context_window: must be > 0"));
+        }
+        if m.max_tokens == Some(0) {
+            issues.push(format!("models.{alias}.max_tokens: must be > 0"));
+        }
+        validate_model_cost(&m.cost, &format!("models.{alias}.cost"), &mut issues);
+        validate_config_headers(&m.headers, &format!("models.{alias}.headers"), &mut issues);
+
         let prov = cfg.providers.get(&m.provider);
         if prov.is_none() {
             if m.api.is_none() {
@@ -149,7 +184,108 @@ pub fn validate_config_static(cfg: &ProviderPluginConfig) -> std::result::Result
     }
 }
 
-fn is_valid_http_base_url(url: &str) -> bool {
+/// Complete standalone config validation used by `ProviderPlugin::validate` (where there is no
+/// pre-existing registry state). Enforces all static rules plus `default_model` existence and
+/// intra-config credential-to-endpoint binding so invalid configs fail before fiber restart.
+pub fn validate_config_complete(
+    cfg: &ProviderPluginConfig,
+) -> std::result::Result<(), Vec<String>> {
+    let mut issues = match validate_config_static(cfg) {
+        Ok(()) => Vec::new(),
+        Err(v) => v,
+    };
+
+    if let Some(dm) = &cfg.default_model {
+        if !cfg.models.contains_key(dm) {
+            issues.push(format!(
+                "default_model: references unknown model alias `{dm}`"
+            ));
+        }
+    }
+
+    for (alias, m) in &cfg.models {
+        if let Some(prov) = cfg.providers.get(&m.provider) {
+            let has_creds_or_headers = prov.api_key.is_some() || !prov.headers.is_empty();
+            if has_creds_or_headers {
+                if let Some(override_url) = &m.base_url {
+                    let prov_ep = canonical_endpoint(&prov.base_url);
+                    let model_ep = canonical_endpoint(override_url);
+                    if prov_ep.is_some() && model_ep.is_some() && prov_ep != model_ep {
+                        issues.push(format!(
+                            "models.{alias}.base_url: endpoint differs from provider `{}` credential/header endpoint",
+                            m.provider
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    if issues.is_empty() {
+        Ok(())
+    } else {
+        Err(issues)
+    }
+}
+
+fn validate_model_cost(cost: &ModelCost, prefix: &str, issues: &mut Vec<String>) {
+    for (field, val) in [
+        ("input", cost.input),
+        ("output", cost.output),
+        ("cache_read", cost.cache_read),
+        ("cache_write", cost.cache_write),
+    ] {
+        if !val.is_finite() || val < 0.0 {
+            issues.push(format!(
+                "{prefix}.{field}: must be a finite non-negative number"
+            ));
+        }
+    }
+}
+
+fn validate_config_headers(
+    headers: &BTreeMap<String, String>,
+    prefix: &str,
+    issues: &mut Vec<String>,
+) {
+    for (k, v) in headers {
+        if crate::adapters::is_reserved_transport_header(k) {
+            issues.push(format!(
+                "{prefix}.{k}: cannot overwrite reserved transport header"
+            ));
+            continue;
+        }
+        if reqwest::header::HeaderName::from_bytes(k.as_bytes()).is_err() {
+            issues.push(format!("{prefix}.{k}: invalid HTTP header name"));
+            continue;
+        }
+        if let Err(msg) = validate_env_placeholder_syntax(v) {
+            issues.push(format!("{prefix}.{k}: {msg}"));
+        } else if !v.contains("${") && reqwest::header::HeaderValue::from_str(v).is_err() {
+            issues.push(format!(
+                "{prefix}.{k}: contains invalid HTTP header value characters"
+            ));
+        }
+    }
+}
+
+/// Validate `${VAR}` interpolation syntax without reading environment variables or echoing values.
+pub fn validate_env_placeholder_syntax(input: &str) -> std::result::Result<(), &'static str> {
+    let mut rest = input;
+    while let Some(start) = rest.find("${") {
+        let after = &rest[start + 2..];
+        let Some(end) = after.find('}') else {
+            return Err("unclosed env placeholder `${` in config value");
+        };
+        if after[..end].is_empty() {
+            return Err("empty env placeholder `${}` in config");
+        }
+        rest = &after[end + 1..];
+    }
+    Ok(())
+}
+
+pub(crate) fn is_valid_http_base_url(url: &str) -> bool {
     // Reject any leading, trailing, or embedded whitespace (ASCII or Unicode), control
     // characters (C0/DEL/C1), or BOM (U+FEFF) on the RAW string (without `.trim()`), so
     // stored `base_url`, WHATWG URL parsing, and `redact_url` always interpret scheme and
@@ -272,10 +408,20 @@ pub fn resolve_api_key(
         .map(SecretString::new)
 }
 
-/// Only allow automatic host env-var key fallback when `base_url` targets a known official host.
+/// Only allow automatic host env-var key fallback when `base_url` targets a known official host
+/// on the standard HTTPS port (443) without embedded URL credentials.
 pub fn official_env_var_for_base_url(base_url: &str) -> Option<&'static str> {
+    if !is_valid_http_base_url(base_url) {
+        return None;
+    }
     let parsed = reqwest::Url::parse(base_url).ok()?;
     if parsed.scheme() != "https" {
+        return None;
+    }
+    if parsed.port().is_some_and(|p| p != 443) {
+        return None;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
         return None;
     }
     let host = parsed.host_str()?.to_ascii_lowercase();

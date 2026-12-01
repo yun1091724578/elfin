@@ -2,14 +2,169 @@ pub mod anthropic;
 pub mod openai_completions;
 pub mod openai_responses;
 
-use crate::error::Result;
+use crate::error::{ProviderError, ProviderErrorKind, Result};
 use crate::secret::SecretString;
 use crate::sse::SseEvent;
 use crate::transport::{redact_headers, redact_url};
-use crate::types::{Api, AssistantMessage, AssistantMessageEvent, Context, Model, StreamOptions};
+use crate::types::{
+    Api, AssistantMessage, AssistantMessageEvent, Context, Model, StreamOptions, ToolChoice,
+    ToolDefinition,
+};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fmt;
+
+/// Transport-framing and hop-by-hop HTTP headers that callers/configs may never overwrite via
+/// custom `headers` maps (prevents Host spoofing, request smuggling, proxy-auth tampering, and
+/// breaking SSE content negotiation).
+pub(crate) const RESERVED_TRANSPORT_HEADERS: &[&str] = &[
+    "host",
+    "content-length",
+    "transfer-encoding",
+    "connection",
+    "te",
+    "upgrade",
+    "keep-alive",
+    "proxy-connection",
+    "proxy-authorization",
+    "content-type",
+    "accept",
+];
+
+pub(crate) fn is_reserved_transport_header(name: &str) -> bool {
+    RESERVED_TRANSPORT_HEADERS
+        .iter()
+        .any(|reserved| name.eq_ignore_ascii_case(reserved))
+}
+
+/// Validate a custom HTTP header name and value without echoing sensitive header values in errors.
+pub(crate) fn validate_custom_header(name: &str, value: &str) -> Result<()> {
+    if is_reserved_transport_header(name) {
+        return Err(ProviderError::new(
+            ProviderErrorKind::BadRequest,
+            format!("custom header `{name}` cannot overwrite reserved transport header"),
+        ));
+    }
+    reqwest::header::HeaderName::from_bytes(name.as_bytes()).map_err(|_| {
+        ProviderError::new(
+            ProviderErrorKind::BadRequest,
+            format!("invalid HTTP header name `{name}`"),
+        )
+    })?;
+    reqwest::header::HeaderValue::from_str(value).map_err(|_| {
+        ProviderError::new(
+            ProviderErrorKind::BadRequest,
+            format!("invalid HTTP header value for `{name}`"),
+        )
+    })?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AuthHeaderScheme {
+    Bearer,
+    XApiKey,
+}
+
+/// Centralized request header construction shared by all built-in adapters.
+///
+/// Precedence (lowest -> highest):
+/// 1. Fixed adapter defaults (`content-type`, `accept`, plus adapter-specific defaults)
+/// 2. Host/provider/env `resolved_api_key` (when `options.api_key` was not explicitly supplied)
+/// 3. `model.headers` (lowercased, validated, non-reserved)
+/// 4. Explicit per-request `options.api_key` (takes precedence over `model.headers`!)
+/// 5. Explicit per-request `options.headers` (lowercased, validated, non-reserved)
+pub(crate) fn build_request_headers(
+    scheme: AuthHeaderScheme,
+    extra_defaults: &[(&str, &str)],
+    model: &Model,
+    options: &StreamOptions,
+    resolved_api_key: Option<&SecretString>,
+) -> Result<BTreeMap<String, String>> {
+    let mut headers = BTreeMap::new();
+    headers.insert("content-type".to_string(), "application/json".to_string());
+    headers.insert("accept".to_string(), "text/event-stream".to_string());
+    for &(k, v) in extra_defaults {
+        headers.insert(k.to_ascii_lowercase(), v.to_string());
+    }
+
+    let formatted_auth = if let Some(key) = resolved_api_key {
+        let (header_name, header_val) = match scheme {
+            AuthHeaderScheme::Bearer => ("authorization", format!("Bearer {}", key.expose())),
+            AuthHeaderScheme::XApiKey => ("x-api-key", key.expose().to_string()),
+        };
+        reqwest::header::HeaderValue::from_str(&header_val).map_err(|_| {
+            ProviderError::new(
+                ProviderErrorKind::BadRequest,
+                format!("invalid HTTP header value for `{header_name}`"),
+            )
+        })?;
+        Some((header_name, header_val))
+    } else {
+        None
+    };
+
+    let has_explicit_request_key = options.api_key.as_ref().is_some_and(|k| !k.is_empty());
+    if !has_explicit_request_key {
+        if let Some((k, v)) = &formatted_auth {
+            headers.insert((*k).to_string(), v.clone());
+        }
+    }
+
+    for (k, v) in &model.headers {
+        validate_custom_header(k, v)?;
+        headers.insert(k.to_ascii_lowercase(), v.clone());
+    }
+
+    if has_explicit_request_key {
+        if let Some((k, v)) = formatted_auth {
+            headers.insert(k.to_string(), v);
+        }
+    }
+
+    for (k, v) in &options.headers {
+        validate_custom_header(k, v)?;
+        headers.insert(k.to_ascii_lowercase(), v.clone());
+    }
+
+    Ok(headers)
+}
+
+/// Centralized `tool_choice` validation shared by all built-in adapters.
+///
+/// - When `tools` is empty:
+///   - `Auto` / `None` is omitted (`Ok(None)`) because upstream APIs reject default `tool_choice`
+///     when no `tools` array is sent.
+///   - Explicit `Required` / `Tool { .. }` is passed through so callers injecting server-side
+///     built-in tools via `on_payload` (or unit tests) are not blocked, while adapter-specific
+///     rules (such as Anthropic manual thinking) still enforce constraints.
+/// - When `tools` is non-empty:
+///   - `Tool { name }` must match a declared tool in `tools`.
+pub(crate) fn resolve_tool_choice<'a>(
+    tools: &[ToolDefinition],
+    choice: Option<&'a ToolChoice>,
+) -> Result<Option<&'a ToolChoice>> {
+    let Some(choice) = choice else {
+        return Ok(None);
+    };
+    if tools.is_empty() {
+        return match choice {
+            ToolChoice::Auto | ToolChoice::None => Ok(None),
+            ToolChoice::Required | ToolChoice::Tool { .. } => Ok(Some(choice)),
+        };
+    }
+    if let ToolChoice::Tool { name } = choice {
+        if !tools.iter().any(|t| t.name == *name) {
+            return Err(ProviderError::new(
+                ProviderErrorKind::BadRequest,
+                format!(
+                    "tool_choice references unknown tool `{name}` not present in context.tools"
+                ),
+            ));
+        }
+    }
+    Ok(Some(choice))
+}
 
 /// Outgoing wire request produced by an `ApiAdapter` before `extra_body` / `on_payload` / serialization.
 #[derive(Clone)]

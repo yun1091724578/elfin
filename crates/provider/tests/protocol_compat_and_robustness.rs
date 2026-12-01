@@ -332,10 +332,25 @@ async fn batch2_invalid_header_is_non_retryable_bad_request_while_network_error_
     assert_eq!(err_hdr.kind, ProviderErrorKind::BadRequest);
     assert_eq!(
         tr.calls.load(Ordering::SeqCst),
-        1,
-        "invalid header build failure must NOT retry"
+        0,
+        "invalid header must fail fast before invoking transport or retrying"
     );
     assert!(!err_hdr.message.contains("SYNTH_HDR_TOKEN"));
+
+    // Defense-in-depth: direct `ReqwestTransport::send` with invalid header also returns
+    // non-retryable `BadRequest` with URL query token redacted.
+    let direct_err = tr
+        .inner
+        .send(HttpRequest {
+            url: model.base_url.clone(),
+            headers: BTreeMap::from([("x-bad".into(), "line1\r\nline2".into())]),
+            body: Vec::new(),
+        })
+        .await
+        .err()
+        .expect("direct transport must also reject CRLF header");
+    assert_eq!(direct_err.kind, ProviderErrorKind::BadRequest);
+    assert!(!direct_err.message.contains("SYNTH_HDR_TOKEN"));
 
     // 2. Valid headers to closed loopback port -> Network error, retried (1 + 2 = 3 attempts).
     tr.calls.store(0, Ordering::SeqCst);

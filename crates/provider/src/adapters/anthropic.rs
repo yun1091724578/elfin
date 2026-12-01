@@ -1,4 +1,7 @@
-use crate::adapters::{join_url_path, ApiAdapter, BuiltRequest, DecoderSink, SseDecoder};
+use crate::adapters::{
+    build_request_headers, join_url_path, resolve_tool_choice, ApiAdapter, AuthHeaderScheme,
+    BuiltRequest, DecoderSink, SseDecoder,
+};
 use crate::error::{ProviderError, ProviderErrorKind, Result};
 use crate::partial_json::{maybe_parse_partial_json, parse_final_tool_args};
 use crate::secret::SecretString;
@@ -47,22 +50,13 @@ impl ApiAdapter for AnthropicAdapter {
             join_url_path(&model.base_url, suffix, &["/v1/messages", "/messages"])
         };
 
-        let mut headers = BTreeMap::new();
-        headers.insert("content-type".to_string(), "application/json".to_string());
-        headers.insert("accept".to_string(), "text/event-stream".to_string());
-        headers.insert(
-            "anthropic-version".to_string(),
-            ANTHROPIC_VERSION.to_string(),
-        );
-        if let Some(key) = api_key {
-            headers.insert("x-api-key".to_string(), key.expose().to_string());
-        }
-        for (k, v) in &model.headers {
-            headers.insert(k.to_ascii_lowercase(), v.clone());
-        }
-        for (k, v) in &options.headers {
-            headers.insert(k.to_ascii_lowercase(), v.clone());
-        }
+        let headers = build_request_headers(
+            AuthHeaderScheme::XApiKey,
+            &[("anthropic-version", ANTHROPIC_VERSION)],
+            model,
+            options,
+            api_key,
+        )?;
 
         let cache_ctrl = cache_control_value(options.cache_retention);
         let transformed = transform_messages(&context.messages, model);
@@ -282,7 +276,7 @@ impl ApiAdapter for AnthropicAdapter {
             body.insert("tools".to_string(), Value::Array(tools));
         }
 
-        if let Some(choice) = &context.tool_choice {
+        if let Some(choice) = resolve_tool_choice(&context.tools, context.tool_choice.as_ref())? {
             // Manual extended thinking (`type: "enabled"`) rejects forced tool_choice;
             // adaptive thinking models have per-model support and are passed through.
             if options.reasoning_effort.is_some()
@@ -332,7 +326,7 @@ fn push_or_merge_wire_message(wire_messages: &mut Vec<Value>, role: &str, mut bl
 fn claude_version_pair(model_id: &str) -> Option<(u32, u32)> {
     let lower = model_id.to_ascii_lowercase();
     let tokens: Vec<&str> = lower
-        .split(['-', '.', '_', '/', ':'])
+        .split(['-', '.', '_', '/', ':', '@'])
         .filter(|s| !s.is_empty())
         .collect();
     // Only inspect tokens AFTER the `claude` token so region/endpoint prefixes like
@@ -563,6 +557,14 @@ impl SseDecoder for AnthropicDecoder {
                             .get("output_tokens")
                             .and_then(|v| v.as_u64())
                             .unwrap_or(0);
+                        self.message.usage.total_tokens = self
+                            .message
+                            .usage
+                            .input
+                            .saturating_add(self.message.usage.output)
+                            .saturating_add(self.message.usage.cache_read)
+                            .saturating_add(self.message.usage.cache_write);
+                        self.message.usage.compute_cost(&self.model.cost);
                     }
                 }
             }
@@ -650,12 +652,23 @@ impl SseDecoder for AnthropicDecoder {
                             .and_then(|v| v.as_str())
                             .unwrap_or("")
                             .to_string();
+                        // Standard Anthropic streams send `"input": {}` on `content_block_start`
+                        // followed by `input_json_delta` chunks. Only seed `raw_arguments` when a
+                        // proxy/gateway delivers a non-empty inline `input` object upfront.
+                        let initial_raw = cb
+                            .get("input")
+                            .and_then(|v| v.as_object())
+                            .filter(|map| !map.is_empty())
+                            .and_then(|_| {
+                                serde_json::to_string(&canonicalize_json(cb.get("input")?)).ok()
+                            })
+                            .unwrap_or_default();
                         let idx = self.message.content.len();
                         self.message.content.push(ContentBlock::ToolCall {
                             id: id.clone(),
                             name: name.clone(),
                             arguments: Value::Null,
-                            raw_arguments: String::new(),
+                            raw_arguments: initial_raw.clone(),
                             parse_error: None,
                             incomplete: true,
                         });
@@ -665,6 +678,14 @@ impl SseDecoder for AnthropicDecoder {
                             id,
                             name,
                         });
+                        if !initial_raw.is_empty() {
+                            let partial = maybe_parse_partial_json(&initial_raw, &initial_raw);
+                            sink.push(AssistantMessageEvent::ToolCallDelta {
+                                content_index: idx,
+                                delta: initial_raw,
+                                partial_arguments: partial,
+                            });
+                        }
                     }
                     _ => {}
                 }

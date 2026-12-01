@@ -4,13 +4,13 @@ use crate::adapters::openai_responses::OpenAiResponsesAdapter;
 use crate::adapters::ApiAdapter;
 use crate::config::{expand_env_vars, resolve_api_key, ProviderPluginConfig};
 use crate::error::{ProviderError, ProviderErrorExt, ProviderErrorKind, Result};
-use crate::executor::{run_stream, CancelGroup};
+use crate::executor::{run_stream, CancelGroup, StreamLimits};
 use crate::secret::SecretString;
 use crate::stream::AssistantMessageEventStream;
 use crate::transport::{HttpTransport, ReqwestTransport};
 use crate::types::{
-    AssistantMessage, Context, Model, ModelRef, RetryConfig, StreamOptions, TimeoutConfig,
-    WireStreamOptions,
+    Api, AssistantMessage, Context, Model, ModelRef, OpenAiCompat, RetryConfig, StreamOptions,
+    TimeoutConfig, WireStreamOptions,
 };
 use cordis::core::{
     App as CordisApp, BoxFuture, CancelToken, Config, Ctx, ExternService, Fiber, PushOutcome,
@@ -19,34 +19,20 @@ use cordis::core::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
-use std::future::Future;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
 
 pub const PROVIDER_SERVICE_KEY: &str = "provider@1";
 
-/// Owns the generation-scoped effect registration on the host Cordis `Fiber`.
-///
-/// When the last `ProviderService` handle drops, `Drop` marks the closure detached and polls
-/// `Disposable::run()` once synchronously (`effect_handle` removes the entry from `fiber.disposables`
-/// synchronously and our inner disposer is `Disposable::sync`, completing on the first poll with
-/// zero runtime dependency). Marking detached before running prevents dropping a temporary
-/// `ProviderService` handle from spuriously cancelling in-flight streams (which remain bound to
-/// the fiber via `Fiber::spawn_scoped`'s `scope_cancel`).
-struct LifecycleEffectGuard {
-    detached: Arc<AtomicBool>,
-    disposable: std::sync::Mutex<Option<cordis::core::Disposable>>,
+fn read_state(lock: &RwLock<RegistryState>) -> RwLockReadGuard<'_, RegistryState> {
+    lock.read().unwrap_or_else(|e| e.into_inner())
 }
 
-impl Drop for LifecycleEffectGuard {
-    fn drop(&mut self) {
-        self.detached.store(true, Ordering::SeqCst);
-        if let Some(disposable) = self.disposable.lock().unwrap().take() {
-            let mut fut = std::pin::pin!(disposable.run());
-            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-            let _ = fut.as_mut().poll(&mut cx);
-        }
-    }
+fn write_state(lock: &RwLock<RegistryState>) -> RwLockWriteGuard<'_, RegistryState> {
+    lock.write().unwrap_or_else(|e| e.into_inner())
+}
+
+fn lock_batch(lock: &Mutex<CancelToken>) -> MutexGuard<'_, CancelToken> {
+    lock.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 #[derive(Clone)]
@@ -64,8 +50,16 @@ struct RegistryState {
     /// Model-specific headers declared directly on each model alias (excluding provider-inherited headers),
     /// so rotating or removing provider-level headers cleanly refreshes surviving aliases.
     model_own_headers: BTreeMap<String, BTreeMap<String, String>>,
+    /// Model-specific `compat` override declared directly on each model alias (`None` = inherit provider).
+    model_own_compat: BTreeMap<String, Option<OpenAiCompat>>,
+    /// Model-specific `api` override declared directly on each model alias (`None` = inherit provider).
+    model_own_api: BTreeMap<String, Option<Api>>,
     /// Lowercased, env-expanded headers currently configured on each provider.
     provider_headers: BTreeMap<String, BTreeMap<String, String>>,
+    /// Compatibility flags currently configured on each provider.
+    provider_compat: BTreeMap<String, Option<OpenAiCompat>>,
+    /// Wire API currently configured on each provider.
+    provider_api: BTreeMap<String, Api>,
     /// Canonical endpoint (`scheme://host:port/path`) currently configured on each provider,
     /// used to ensure incremental model updates only inherit provider headers for matching endpoints.
     provider_endpoints: BTreeMap<String, String>,
@@ -73,6 +67,7 @@ struct RegistryState {
     default_model: Option<String>,
     default_timeouts: TimeoutConfig,
     default_retry: RetryConfig,
+    default_limits: StreamLimits,
 }
 
 /// Unified T1 Provider service exposed on Cordis key `"provider@1"`.
@@ -111,14 +106,14 @@ pub struct ProviderService {
     owner_fiber: Weak<Fiber>,
     /// Retained only for standalone (`new` / `with_transport`) instances created outside a Cordis
     /// `App`; plugin-mounted instances (`with_ctx` / `ProviderPlugin`) set this to `None`.
-    _owned_app: Option<Arc<CordisApp>>,
+    owned_app: Option<Arc<Mutex<Option<CordisApp>>>>,
+    /// Generation-scoped cancel token obtained directly from [`Ctx::generation_cancel_token`]
+    /// (zero effect registrations on long-lived fibers; fail-closed if the fiber is closed,
+    /// unloading, disposed, or failed).
     lifecycle_cancel: CancelToken,
-    /// Shared RAII handle that unregisters the generation effect from `owner_fiber` when the last
-    /// `ProviderService` handle drops so long-lived fibers do not accumulate leaked effects.
-    lifecycle_effect: Option<Arc<LifecycleEffectGuard>>,
     /// Shared per-batch token swapped atomically by `cancel_all()` so cancelling in-flight
     /// requests never permanently disables future calls on this service instance.
-    inflight_batch_cancel: Arc<std::sync::Mutex<CancelToken>>,
+    inflight_batch_cancel: Arc<Mutex<CancelToken>>,
 }
 
 impl ProviderService {
@@ -132,9 +127,9 @@ impl ProviderService {
     /// Create a new standalone `ProviderService` with a custom `HttpTransport` (e.g. `TapeRecorder`,
     /// `TapeReplayTransport`), owning a private Cordis fiber for scoped stream task execution.
     pub fn with_transport(transport: Arc<dyn HttpTransport>) -> Self {
-        let app = Arc::new(CordisApp::new());
+        let app = CordisApp::new();
         let mut svc = Self::with_ctx(&app.root, transport);
-        svc._owned_app = Some(app);
+        svc.owned_app = Some(Arc::new(Mutex::new(Some(app))));
         svc
     }
 
@@ -157,52 +152,18 @@ impl ProviderService {
         state
             .adapters
             .insert(anthropic.api().as_str().to_string(), anthropic);
-        let lifecycle_cancel = CancelToken::new();
-        let mut lifecycle_effect = None;
-        let owner_fiber = match ctx.fiber_opt() {
-            Some(fiber) => {
-                // Bind `lifecycle_cancel` directly to the current mount generation of `fiber`
-                // via `try_effect`: on fiber unload, `fiber.restart()`, or `App::close()`, the
-                // disposer permanently cancels this service handle so stale handles can never
-                // launch requests against a restarted fiber generation. Retain the returned
-                // `Disposable` in `LifecycleEffectGuard` so dropping the service unregisters
-                // the effect from long-lived fibers. If the fiber is already inactive/disposed,
-                // fail closed immediately.
-                let token = lifecycle_cancel.clone();
-                let detached = Arc::new(AtomicBool::new(false));
-                let detached_in = Arc::clone(&detached);
-                match fiber.try_effect(move |_| {
-                    cordis::core::Disposable::sync(move || {
-                        if !detached_in.load(Ordering::SeqCst) {
-                            token.cancel();
-                        }
-                    })
-                }) {
-                    Ok(disposable) => {
-                        lifecycle_effect = Some(Arc::new(LifecycleEffectGuard {
-                            detached,
-                            disposable: std::sync::Mutex::new(Some(disposable)),
-                        }));
-                    }
-                    Err(_) => {
-                        lifecycle_cancel.cancel();
-                    }
-                }
-                Arc::downgrade(&fiber)
-            }
-            None => {
-                lifecycle_cancel.cancel();
-                Weak::new()
-            }
-        };
+        let lifecycle_cancel = ctx.generation_cancel_token();
+        let owner_fiber = ctx
+            .fiber_opt()
+            .map(|fiber| Arc::downgrade(&fiber))
+            .unwrap_or_default();
         Self {
             transport,
             state: Arc::new(RwLock::new(state)),
             owner_fiber,
-            _owned_app: None,
+            owned_app: None,
             lifecycle_cancel,
-            lifecycle_effect,
-            inflight_batch_cancel: Arc::new(std::sync::Mutex::new(CancelToken::new())),
+            inflight_batch_cancel: Arc::new(Mutex::new(CancelToken::new())),
         }
     }
 
@@ -211,9 +172,8 @@ impl ProviderService {
             transport: Arc::clone(&self.transport),
             state: Arc::clone(&self.state),
             owner_fiber: Weak::clone(&self.owner_fiber),
-            _owned_app: self._owned_app.clone(),
+            owned_app: self.owned_app.clone(),
             lifecycle_cancel: self.lifecycle_cancel.clone(),
-            lifecycle_effect: self.lifecycle_effect.clone(),
             inflight_batch_cancel: Arc::clone(&self.inflight_batch_cancel),
         }
     }
@@ -223,13 +183,29 @@ impl ProviderService {
         self.lifecycle_cancel.clone()
     }
 
+    /// Deterministically cancel and await all in-flight stream tasks owned by a standalone
+    /// `ProviderService` (`new` / `with_transport`).
+    ///
+    /// For plugin-mounted instances (`with_ctx` / `ProviderPlugin`), the host Cordis `Fiber`
+    /// owns task drainage via `Fiber::dispose()` / `App::close()`, so this cancels only this
+    /// handle's active request batch without tearing down the host `App`.
+    pub async fn close(&self) {
+        self.cancel_all();
+        if let Some(slot) = &self.owned_app {
+            let app = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(app) = app {
+                app.close().await;
+            }
+        }
+    }
+
     /// Cancel all currently in-flight streams managed by this service without permanently
     /// disabling subsequent requests.
     ///
     /// A request belongs to the batch active at the moment `stream()` snapshots the batch token.
     pub fn cancel_all(&self) {
         let prev = {
-            let mut guard = self.inflight_batch_cancel.lock().unwrap();
+            let mut guard = lock_batch(&self.inflight_batch_cancel);
             std::mem::replace(&mut *guard, CancelToken::new())
         };
         prev.cancel();
@@ -253,6 +229,8 @@ impl ProviderService {
         let mut staged_removed_keys = std::collections::BTreeSet::new();
         let mut staged_provider_endpoints = BTreeMap::new();
         let mut staged_provider_headers = BTreeMap::new();
+        let mut staged_provider_compat = BTreeMap::new();
+        let mut staged_provider_api = BTreeMap::new();
         for (prov_name, prov) in &cfg.providers {
             let endpoint = crate::config::canonical_endpoint(&prov.base_url).ok_or_else(|| {
                 ProviderError::new(
@@ -261,13 +239,28 @@ impl ProviderService {
                 )
             })?;
             staged_provider_endpoints.insert(prov_name.clone(), endpoint.clone());
+            staged_provider_compat.insert(prov_name.clone(), prov.compat.clone());
+            staged_provider_api.insert(prov_name.clone(), prov.api.clone());
             let mut expanded_headers = BTreeMap::new();
             for (k, v) in &prov.headers {
-                expanded_headers.insert(k.to_ascii_lowercase(), expand_env_vars(v)?);
+                let expanded = expand_env_vars(v)?;
+                crate::adapters::validate_custom_header(k, &expanded).map_err(|e| {
+                    ProviderError::new(
+                        ProviderErrorKind::Config,
+                        format!("provider `{prov_name}` header error: {}", e.message),
+                    )
+                })?;
+                expanded_headers.insert(k.to_ascii_lowercase(), expanded);
             }
             staged_provider_headers.insert(prov_name.clone(), expanded_headers);
             if let Some(raw_key) = &prov.api_key {
                 let expanded = expand_env_vars(raw_key)?;
+                if reqwest::header::HeaderValue::from_str(&expanded).is_err() {
+                    return Err(ProviderError::new(
+                        ProviderErrorKind::Config,
+                        format!("provider `{prov_name}` api_key contains invalid HTTP header characters"),
+                    ));
+                }
                 staged_keys.insert(
                     prov_name.clone(),
                     ProviderKeyEntry {
@@ -282,6 +275,8 @@ impl ProviderService {
 
         let mut staged_models = BTreeMap::new();
         let mut staged_model_own_headers = BTreeMap::new();
+        let mut staged_model_own_compat = BTreeMap::new();
+        let mut staged_model_own_api = BTreeMap::new();
         for (alias, m) in &cfg.models {
             let prov = cfg.providers.get(&m.provider);
             let api = m
@@ -313,7 +308,14 @@ impl ProviderService {
 
             let mut own_headers = BTreeMap::new();
             for (k, v) in &m.headers {
-                own_headers.insert(k.to_ascii_lowercase(), expand_env_vars(v)?);
+                let expanded = expand_env_vars(v)?;
+                crate::adapters::validate_custom_header(k, &expanded).map_err(|e| {
+                    ProviderError::new(
+                        ProviderErrorKind::Config,
+                        format!("model `{alias}` header error: {}", e.message),
+                    )
+                })?;
+                own_headers.insert(k.to_ascii_lowercase(), expanded);
             }
             let mut headers = staged_provider_headers
                 .get(&m.provider)
@@ -321,6 +323,8 @@ impl ProviderService {
                 .unwrap_or_default();
             headers.extend(own_headers.clone());
             staged_model_own_headers.insert(alias.clone(), own_headers);
+            staged_model_own_compat.insert(alias.clone(), m.compat.clone());
+            staged_model_own_api.insert(alias.clone(), m.api.clone());
 
             let compat = m
                 .compat
@@ -352,7 +356,7 @@ impl ProviderService {
         }
 
         // Validate default_model and credential-to-endpoint binding before committing.
-        let mut guard = self.state.write().unwrap();
+        let mut guard = write_state(&self.state);
 
         // 1. Existing model aliases that survive this `apply_config` must not point to a different
         //    endpoint than an updated provider entry of the same name (otherwise a rotated provider
@@ -437,6 +441,9 @@ impl ProviderService {
         if let Some(r) = cfg.default_retry {
             guard.default_retry = r;
         }
+        if let Some(l) = cfg.default_limits {
+            guard.default_limits = l;
+        }
         if let Some(dm) = &cfg.default_model {
             guard.default_model = Some(dm.clone());
         }
@@ -450,30 +457,39 @@ impl ProviderService {
         guard
             .provider_headers
             .extend(staged_provider_headers.clone());
-        // Inherit previously configured provider-level headers for staged models that reference
-        // an existing provider omitted from this incremental `apply_config`, provided endpoints match.
+        guard.provider_compat.extend(staged_provider_compat.clone());
+        guard.provider_api.extend(staged_provider_api.clone());
+        // Inherit previously configured provider-level headers and compat for staged models that
+        // reference an existing provider omitted from this incremental `apply_config`, provided endpoints match.
         for (alias, staged) in &mut staged_models {
             if staged_provider_headers.contains_key(&staged.provider) {
                 continue;
             }
-            if let Some(existing_prov_headers) = guard.provider_headers.get(&staged.provider) {
-                let staged_ep = crate::config::canonical_endpoint(&staged.base_url);
-                let ep_matches = match guard.provider_endpoints.get(&staged.provider) {
-                    Some(bound_ep) => staged_ep.as_deref() == Some(bound_ep.as_str()),
-                    None => true,
-                };
-                if ep_matches {
+            let staged_ep = crate::config::canonical_endpoint(&staged.base_url);
+            let ep_matches = match guard.provider_endpoints.get(&staged.provider) {
+                Some(bound_ep) => staged_ep.as_deref() == Some(bound_ep.as_str()),
+                None => true,
+            };
+            if ep_matches {
+                if let Some(existing_prov_headers) = guard.provider_headers.get(&staged.provider) {
                     let mut merged = existing_prov_headers.clone();
                     if let Some(own) = staged_model_own_headers.get(alias) {
                         merged.extend(own.clone());
                     }
                     staged.headers = merged;
                 }
+                if staged.compat.is_none() {
+                    if let Some(existing_compat) = guard.provider_compat.get(&staged.provider) {
+                        staged.compat = existing_compat.clone();
+                    }
+                }
             }
         }
-        // Refresh inherited provider headers on surviving model aliases whose provider was updated,
-        // preserving each alias's own explicit model headers.
+        // Refresh inherited provider headers, compat, and api on surviving model aliases whose
+        // provider was updated, preserving each alias's own explicit overrides.
         let own_headers_snapshot = guard.model_own_headers.clone();
+        let own_compat_snapshot = guard.model_own_compat.clone();
+        let own_api_snapshot = guard.model_own_api.clone();
         for (alias, existing) in &mut guard.models {
             if staged_models.contains_key(alias) {
                 continue;
@@ -485,8 +501,18 @@ impl ProviderService {
                 }
                 existing.headers = merged;
             }
+            if let Some(new_prov_compat) = staged_provider_compat.get(&existing.provider) {
+                let own_compat = own_compat_snapshot.get(alias).and_then(|c| c.clone());
+                existing.compat = own_compat.or_else(|| new_prov_compat.clone());
+            }
+            if let Some(new_prov_api) = staged_provider_api.get(&existing.provider) {
+                let own_api = own_api_snapshot.get(alias).and_then(|a| a.clone());
+                existing.api = own_api.unwrap_or_else(|| new_prov_api.clone());
+            }
         }
         guard.model_own_headers.extend(staged_model_own_headers);
+        guard.model_own_compat.extend(staged_model_own_compat);
+        guard.model_own_api.extend(staged_model_own_api);
         guard.models.extend(staged_models);
 
         Ok(())
@@ -500,14 +526,18 @@ impl ProviderService {
             .iter()
             .map(|(k, v)| (k.to_ascii_lowercase(), v.clone()))
             .collect();
-        let mut guard = self.state.write().unwrap();
+        let own_compat = model.compat.clone();
+        let own_api = Some(model.api.clone());
+        let mut guard = write_state(&self.state);
         guard.model_own_headers.insert(alias.clone(), own_headers);
+        guard.model_own_compat.insert(alias.clone(), own_compat);
+        guard.model_own_api.insert(alias.clone(), own_api);
         guard.models.insert(alias, model);
     }
 
     /// Dynamically register a provider-level API key.
     pub fn register_api_key(&self, provider: impl Into<String>, key: SecretString) {
-        self.state.write().unwrap().provider_keys.insert(
+        write_state(&self.state).provider_keys.insert(
             provider.into(),
             ProviderKeyEntry {
                 secret: key,
@@ -518,18 +548,14 @@ impl ProviderService {
 
     /// Dynamically register a custom wire protocol adapter.
     pub fn register_adapter(&self, adapter: Arc<dyn ApiAdapter>) {
-        self.state
-            .write()
-            .unwrap()
+        write_state(&self.state)
             .adapters
             .insert(adapter.api().as_str().to_string(), adapter);
     }
 
     /// List all registered model aliases.
     pub fn list_models(&self) -> Vec<(String, Model)> {
-        self.state
-            .read()
-            .unwrap()
+        read_state(&self.state)
             .models
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))
@@ -540,10 +566,7 @@ impl ProviderService {
     pub fn resolve_model(&self, model_ref: &ModelRef) -> Result<Model> {
         match model_ref {
             ModelRef::Inline(m) => Ok((**m).clone()),
-            ModelRef::Alias(alias) => self
-                .state
-                .read()
-                .unwrap()
+            ModelRef::Alias(alias) => read_state(&self.state)
                 .models
                 .get(alias)
                 .cloned()
@@ -570,8 +593,8 @@ impl ProviderService {
         options: StreamOptions,
     ) -> Result<AssistantMessageEventStream> {
         let model_ref = model_ref.into();
-        let (model, adapter, api_key, default_timeouts, default_retry) = {
-            let guard = self.state.read().unwrap();
+        let (model, adapter, api_key, default_timeouts, default_retry, default_limits) = {
+            let guard = read_state(&self.state);
             let (model, is_registered) = match model_ref {
                 ModelRef::Alias(alias) => {
                     let m = guard.models.get(&alias).cloned().ok_or_else(|| {
@@ -613,6 +636,7 @@ impl ProviderService {
                 api_key,
                 guard.default_timeouts,
                 guard.default_retry,
+                guard.default_limits,
             )
         };
 
@@ -620,6 +644,26 @@ impl ProviderService {
         crate::executor::validate_timeouts(timeouts)?;
         let retry = options.retry.unwrap_or(default_retry);
         crate::executor::validate_retry(retry)?;
+        let limits = options.limits.unwrap_or(default_limits);
+        crate::executor::validate_limits(limits)?;
+        crate::executor::validate_extra_body(&options.extra_body)?;
+        for (k, v) in &options.headers {
+            crate::adapters::validate_custom_header(k, v)?;
+        }
+        if let Some(temp) = options.temperature {
+            if !temp.is_finite() {
+                return Err(ProviderError::new(
+                    ProviderErrorKind::BadRequest,
+                    "options.temperature must be a finite number",
+                ));
+            }
+        }
+        if options.max_tokens == Some(0) {
+            return Err(ProviderError::new(
+                ProviderErrorKind::BadRequest,
+                "options.max_tokens must be > 0",
+            ));
+        }
 
         if self.lifecycle_cancel.is_cancelled() {
             return Err(ProviderError::cancelled(
@@ -645,7 +689,7 @@ impl ProviderService {
 
         let transport = Arc::clone(&self.transport);
         let (producer, stream, drop_cancel) = AssistantMessageEventStream::channel(64);
-        let batch_cancel = self.inflight_batch_cancel.lock().unwrap().clone();
+        let batch_cancel = lock_batch(&self.inflight_batch_cancel).clone();
         let lifecycle_cancel = self.lifecycle_cancel.clone();
         let user_cancel = options.cancel.clone();
 
@@ -667,6 +711,7 @@ impl ProviderService {
                         options,
                         timeouts,
                         retry,
+                        limits,
                         api_key,
                         cancel_group,
                         producer,
@@ -707,6 +752,7 @@ impl ProviderService {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct WireCallRequest {
     model: Option<ModelRef>,
     context: Context,
@@ -769,6 +815,18 @@ impl ExternService for ProviderService {
         matches!(method, "complete" | "stream" | "list_models")
     }
 
+    fn stream_window(&self) -> usize {
+        64
+    }
+
+    fn is_async_stream(&self) -> bool {
+        true
+    }
+
+    fn trace_native_calls(&self) -> bool {
+        true
+    }
+
     fn call(
         &self,
         _caller_meta: Option<Config>,
@@ -782,9 +840,17 @@ impl ExternService for ProviderService {
                     .into_iter()
                     .map(|(alias, model)| WireModelSummary::from_model(alias, model))
                     .collect();
-                Box::pin(
-                    async move { serde_json::to_value(entries).map_err(|e| e.to_string().into()) },
-                )
+                Box::pin(async move {
+                    serde_json::to_value(entries).map_err(|e| -> cordis::core::Error {
+                        Box::new(
+                            ProviderError::new(
+                                ProviderErrorKind::Protocol,
+                                format!("failed to serialize model list: {e}"),
+                            )
+                            .to_abi_error_payload(),
+                        )
+                    })
+                })
             }
             "complete" | "stream" => {
                 let parsed = parse_wire_request(args, self);
@@ -799,7 +865,15 @@ impl ExternService for ProviderService {
                         let msg = stream.result().await.map_err(|e| -> cordis::core::Error {
                             Box::new(e.to_abi_error_payload())
                         })?;
-                        serde_json::to_value(msg).map_err(|e| e.to_string().into())
+                        serde_json::to_value(msg).map_err(|e| -> cordis::core::Error {
+                            Box::new(
+                                ProviderError::new(
+                                    ProviderErrorKind::Protocol,
+                                    format!("failed to serialize assistant message: {e}"),
+                                )
+                                .to_abi_error_payload(),
+                            )
+                        })
                     }),
                     Err(e) => Box::pin(async move {
                         Err(Box::new(e.to_abi_error_payload()) as cordis::core::Error)
@@ -807,8 +881,12 @@ impl ExternService for ProviderService {
                 }
             }
             other => {
-                let unknown = other.to_string();
-                Box::pin(async move { Err(format!("provider@1 has no method `{unknown}`").into()) })
+                let payload = ProviderError::new(
+                    ProviderErrorKind::BadRequest,
+                    format!("provider@1 has no method `{other}`"),
+                )
+                .to_abi_error_payload();
+                Box::pin(async move { Err(Box::new(payload) as cordis::core::Error) })
             }
         }
     }
@@ -829,7 +907,7 @@ impl ExternService for ProviderService {
                         Box::pin(async move {
                             let fallback_model = match &model_ref {
                                 ModelRef::Alias(alias) => {
-                                    svc.state.read().unwrap().models.get(alias).cloned()
+                                    read_state(&svc.state).models.get(alias).cloned()
                                 }
                                 ModelRef::Inline(m) => Some((**m).clone()),
                             };
@@ -858,7 +936,7 @@ impl ExternService for ProviderService {
                                             format!("failed to serialize stream event: {err}"),
                                         );
                                         let payload = pe.to_abi_error_payload();
-                                        sink.fail_error(payload.clone());
+                                        sink.fail_after_drain(payload.clone());
                                         return Err(Box::new(payload) as cordis::core::Error);
                                     }
                                 };
@@ -907,11 +985,13 @@ impl ExternService for ProviderService {
                                     }
                                     Err(err) => {
                                         let pe = ProviderError::new(
-                                        ProviderErrorKind::Protocol,
-                                        format!("failed to serialize terminal fallback event: {err}"),
-                                    );
+                                            ProviderErrorKind::Protocol,
+                                            format!(
+                                                "failed to serialize terminal fallback event: {err}"
+                                            ),
+                                        );
                                         let payload = pe.to_abi_error_payload();
-                                        sink.fail_error(payload.clone());
+                                        sink.fail_after_drain(payload.clone());
                                         return Err(Box::new(payload) as cordis::core::Error);
                                     }
                                 }
@@ -941,19 +1021,27 @@ impl ExternService for ProviderService {
                         Err(e) => {
                             if let Some(payload) = e.downcast_ref::<cordis::abi::ErrorPayload>() {
                                 sink.fail_error(payload.clone());
+                                Err(e)
                             } else {
-                                sink.fail(e.to_string());
+                                let payload =
+                                    ProviderError::new(ProviderErrorKind::Protocol, e.to_string())
+                                        .to_abi_error_payload();
+                                sink.fail_error(payload.clone());
+                                Err(Box::new(payload) as cordis::core::Error)
                             }
-                            Err(e)
                         }
                     }
                 })
             }
             other => {
-                let msg = format!("provider@1 has no method `{other}`");
+                let payload = ProviderError::new(
+                    ProviderErrorKind::BadRequest,
+                    format!("provider@1 has no method `{other}`"),
+                )
+                .to_abi_error_payload();
                 Box::pin(async move {
-                    sink.fail(msg.clone());
-                    Err(msg.into())
+                    sink.fail_error(payload.clone());
+                    Err(Box::new(payload) as cordis::core::Error)
                 })
             }
         }
@@ -984,21 +1072,74 @@ fn parse_wire_request(
             ));
         }
         None => {
-            let default_alias =
-                svc.state
-                    .read()
-                    .unwrap()
-                    .default_model
-                    .clone()
-                    .ok_or_else(|| {
-                        ProviderError::new(
-                            ProviderErrorKind::BadRequest,
-                            "missing `model` in request and no `default_model` configured",
-                        )
-                    })?;
+            let default_alias = read_state(&svc.state)
+                .default_model
+                .clone()
+                .ok_or_else(|| {
+                    ProviderError::new(
+                        ProviderErrorKind::BadRequest,
+                        "missing `model` in request and no `default_model` configured",
+                    )
+                })?;
             ModelRef::Alias(default_alias)
         }
     };
     let options: StreamOptions = req.options.into();
     Ok((model_ref, req.context, options))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transport::{HttpRequest, HttpResponse};
+    use async_trait::async_trait;
+
+    struct NoopTransport;
+    #[async_trait]
+    impl HttpTransport for NoopTransport {
+        async fn send(&self, _req: HttpRequest) -> Result<HttpResponse> {
+            Err(ProviderError::new(ProviderErrorKind::Network, "noop"))
+        }
+    }
+
+    #[tokio::test]
+    async fn s7_provider_service_recovers_from_poisoned_locks() {
+        let svc = ProviderService::with_transport(Arc::new(NoopTransport));
+
+        // Poison `state` RwLock, `inflight_batch_cancel` Mutex, and `owned_app` Mutex.
+        let state_arc = Arc::clone(&svc.state);
+        let _ = std::thread::spawn(move || {
+            let _g = state_arc.write().unwrap();
+            panic!("poison state lock");
+        })
+        .join();
+        assert!(svc.state.read().is_err());
+
+        let batch_arc = Arc::clone(&svc.inflight_batch_cancel);
+        let _ = std::thread::spawn(move || {
+            let _g = batch_arc.lock().unwrap();
+            panic!("poison batch cancel lock");
+        })
+        .join();
+        assert!(svc.inflight_batch_cancel.lock().is_err());
+
+        let app_arc = Arc::clone(svc.owned_app.as_ref().expect("standalone owns app"));
+        let _ = std::thread::spawn(move || {
+            let _g = app_arc.lock().unwrap();
+            panic!("poison owned_app lock");
+        })
+        .join();
+        assert!(svc.owned_app.as_ref().unwrap().lock().is_err());
+
+        // Operations must recover via `into_inner()` without panicking.
+        assert!(svc.list_models().is_empty());
+        svc.register_model(
+            "m",
+            Model::openai_completions("gpt-4o", "http://127.0.0.1/v1"),
+        );
+        assert_eq!(svc.list_models().len(), 1);
+        assert_eq!(svc.resolve_model(&"m".into()).unwrap().id, "gpt-4o");
+        svc.cancel_all();
+        svc.close().await;
+    }
 }

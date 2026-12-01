@@ -42,6 +42,15 @@ fn redact_authority_userinfo(base: &str) -> String {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'));
     if !is_valid_scheme {
+        // Handle schemeless `user:pass@host/path` strings safely without redacting paths
+        // like `models@latest`: require `:` strictly before `@` within the initial segment.
+        let authority_end = base.find(['/', '\\']).unwrap_or(base.len());
+        let authority = &base[..authority_end];
+        if let Some(at_pos) = authority.rfind('@') {
+            if authority[..at_pos].contains(':') {
+                return format!("[REDACTED]@{}", &base[at_pos + 1..]);
+            }
+        }
         return base.to_string();
     }
 
@@ -56,8 +65,16 @@ fn redact_authority_userinfo(base: &str) -> String {
     );
     // For special schemes (http/https/ws/wss/ftp), WHATWG parses authority after `:` and any
     // number of `/` or `\` characters (including 0, 1, or 2+). For non-special schemes, require
-    // an authority delimiter (`//` or `\\`).
+    // an authority delimiter (`//` or `\\`) — unless it is a schemeless `user:pass@host` where
+    // `user` happened to look like a valid scheme identifier!
     if !is_special_scheme && sep_len < 2 {
+        let authority_end = base.find(['/', '\\']).unwrap_or(base.len());
+        let authority = &base[..authority_end];
+        if let Some(at_pos) = authority.rfind('@') {
+            if colon_pos < at_pos {
+                return format!("[REDACTED]@{}", &base[at_pos + 1..]);
+            }
+        }
         return base.to_string();
     }
 

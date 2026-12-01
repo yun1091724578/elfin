@@ -615,7 +615,7 @@ impl Default for RetryConfig {
 
 /// Serializable subset of `StreamOptions` accepted over the JSON / `ExternService` face.
 #[derive(Clone, Default, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct WireStreamOptions {
     #[serde(
         default,

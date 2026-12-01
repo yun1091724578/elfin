@@ -1,4 +1,7 @@
-use crate::adapters::{join_url_path, ApiAdapter, BuiltRequest, DecoderSink, SseDecoder};
+use crate::adapters::{
+    build_request_headers, join_url_path, resolve_tool_choice, ApiAdapter, AuthHeaderScheme,
+    BuiltRequest, DecoderSink, SseDecoder,
+};
 use crate::error::{ProviderError, ProviderErrorKind, Result};
 use crate::partial_json::{maybe_parse_partial_json, parse_final_tool_args};
 use crate::secret::SecretString;
@@ -30,23 +33,10 @@ impl ApiAdapter for OpenAiResponsesAdapter {
         options: &StreamOptions,
         api_key: Option<&SecretString>,
     ) -> Result<BuiltRequest> {
+        let compat = model.compat.clone().unwrap_or_default();
         let url = join_url_path(&model.base_url, "responses", &["/responses"]);
-
-        let mut headers = BTreeMap::new();
-        headers.insert("content-type".to_string(), "application/json".to_string());
-        headers.insert("accept".to_string(), "text/event-stream".to_string());
-        if let Some(key) = api_key {
-            headers.insert(
-                "authorization".to_string(),
-                format!("Bearer {}", key.expose()),
-            );
-        }
-        for (k, v) in &model.headers {
-            headers.insert(k.to_ascii_lowercase(), v.clone());
-        }
-        for (k, v) in &options.headers {
-            headers.insert(k.to_ascii_lowercase(), v.clone());
-        }
+        let headers =
+            build_request_headers(AuthHeaderScheme::Bearer, &[], model, options, api_key)?;
 
         let transformed = transform_messages(&context.messages, model);
         let mut input_items: Vec<Value> = Vec::new();
@@ -210,17 +200,20 @@ impl ApiAdapter for OpenAiResponsesAdapter {
                                 name,
                                 arguments,
                                 raw_arguments,
+                                parse_error,
                                 incomplete,
-                                ..
                             } => {
                                 if *incomplete {
                                     continue;
                                 }
-                                let args_str = if !raw_arguments.is_empty() {
+                                let args_str = if parse_error.is_none() && !raw_arguments.is_empty()
+                                {
                                     raw_arguments.clone()
-                                } else {
+                                } else if arguments.is_object() {
                                     serde_json::to_string(&canonicalize_json(arguments))
                                         .unwrap_or_else(|_| "{}".to_string())
+                                } else {
+                                    "{}".to_string()
                                 };
                                 input_items.push(json!({
                                     "type": "function_call",
@@ -281,27 +274,35 @@ impl ApiAdapter for OpenAiResponsesAdapter {
         body.insert("model".to_string(), Value::String(model.id.clone()));
         body.insert("input".to_string(), Value::Array(input_items));
         body.insert("stream".to_string(), Value::Bool(true));
-        body.insert("store".to_string(), Value::Bool(false));
+        if compat.supports_store {
+            body.insert("store".to_string(), Value::Bool(false));
+        }
 
         if let Some(sys) = &context.system_prompt {
             if !sys.is_empty() {
                 body.insert("instructions".to_string(), Value::String(sys.clone()));
             }
         }
+        let reasoning_active = model.reasoning || options.reasoning_effort.is_some();
         if let Some(temp) = options.temperature {
-            body.insert("temperature".to_string(), json!(temp));
+            // OpenAI reasoning models reject explicit `temperature` parameter.
+            if !reasoning_active {
+                body.insert("temperature".to_string(), json!(temp));
+            }
         }
         if let Some(max_tokens) = options.max_tokens {
             body.insert("max_output_tokens".to_string(), json!(max_tokens));
         }
 
-        if model.reasoning || options.reasoning_effort.is_some() {
+        if reasoning_active {
             let mut reasoning = Map::new();
-            if let Some(effort) = options.reasoning_effort {
-                reasoning.insert(
-                    "effort".to_string(),
-                    Value::String(effort.as_openai_str().to_string()),
-                );
+            if compat.supports_reasoning_effort {
+                if let Some(effort) = options.reasoning_effort {
+                    reasoning.insert(
+                        "effort".to_string(),
+                        Value::String(effort.as_openai_str().to_string()),
+                    );
+                }
             }
             reasoning.insert("summary".to_string(), Value::String("auto".to_string()));
             body.insert("reasoning".to_string(), Value::Object(reasoning));
@@ -324,8 +325,10 @@ impl ApiAdapter for OpenAiResponsesAdapter {
                         Value::String(t.description.clone()),
                     );
                     obj.insert("parameters".to_string(), canonicalize_json(&t.parameters));
-                    if let Some(strict) = t.strict {
-                        obj.insert("strict".to_string(), Value::Bool(strict));
+                    if compat.supports_strict_tools {
+                        if let Some(strict) = t.strict {
+                            obj.insert("strict".to_string(), Value::Bool(strict));
+                        }
                     }
                     Value::Object(obj)
                 })
@@ -333,7 +336,7 @@ impl ApiAdapter for OpenAiResponsesAdapter {
             body.insert("tools".to_string(), Value::Array(tools));
         }
 
-        if let Some(choice) = &context.tool_choice {
+        if let Some(choice) = resolve_tool_choice(&context.tools, context.tool_choice.as_ref())? {
             let val = match choice {
                 ToolChoice::Auto => Value::String("auto".to_string()),
                 ToolChoice::None => Value::String("none".to_string()),
@@ -506,8 +509,22 @@ impl OpenAiResponsesDecoder {
                         .range((output_index, 0)..=(output_index, usize::MAX))
                         .map(|((_, ci), _)| *ci)
                         .max()
-                        .map(|m| m.saturating_add(1))
-                        .unwrap_or(content_index.saturating_add(1));
+                        .and_then(|m| m.checked_add(1))
+                        .or_else(|| content_index.checked_add(1))
+                        .filter(|&cand| {
+                            !self
+                                .message_content_slots
+                                .contains_key(&(output_index, cand))
+                        })
+                        .unwrap_or_else(|| {
+                            (0usize..)
+                                .find(|&cand| {
+                                    !self
+                                        .message_content_slots
+                                        .contains_key(&(output_index, cand))
+                                })
+                                .unwrap_or(usize::MAX)
+                        });
                     let idx = self.message.content.len();
                     self.message.content.push(ContentBlock::Text {
                         text: String::new(),
@@ -760,12 +777,18 @@ impl SseDecoder for OpenAiResponsesDecoder {
                             .and_then(|v| v.as_str())
                             .unwrap_or("")
                             .to_string();
+                        let initial_args = item
+                            .get("arguments")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("")
+                            .to_string();
                         let idx = self.message.content.len();
                         self.message.content.push(ContentBlock::ToolCall {
                             id: call_id.clone(),
                             name: name.clone(),
                             arguments: Value::Null,
-                            raw_arguments: String::new(),
+                            raw_arguments: initial_args.clone(),
                             parse_error: None,
                             incomplete: true,
                         });
@@ -776,6 +799,14 @@ impl SseDecoder for OpenAiResponsesDecoder {
                             id: call_id,
                             name,
                         });
+                        if !initial_args.is_empty() {
+                            let partial = maybe_parse_partial_json(&initial_args, &initial_args);
+                            sink.push(AssistantMessageEvent::ToolCallDelta {
+                                content_index: idx,
+                                delta: initial_args,
+                                partial_arguments: partial,
+                            });
+                        }
                     }
                     _ => {}
                 }
@@ -797,14 +828,38 @@ impl SseDecoder for OpenAiResponsesDecoder {
                 }
                 match part_type {
                     "output_text" => {
-                        self.ensure_message_part_slot(
-                            output_index,
-                            content_index,
-                            content_index_omitted,
-                            false,
-                            false,
-                            sink,
-                        );
+                        let initial = payload
+                            .pointer("/part/text")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        if initial.is_empty() {
+                            self.ensure_message_part_slot(
+                                output_index,
+                                content_index,
+                                content_index_omitted,
+                                false,
+                                false,
+                                sink,
+                            );
+                        } else {
+                            let idx = self.ensure_message_part_slot(
+                                output_index,
+                                content_index,
+                                content_index_omitted,
+                                false,
+                                true,
+                                sink,
+                            );
+                            if let Some(ContentBlock::Text { text, .. }) =
+                                self.message.content.get_mut(idx)
+                            {
+                                text.push_str(initial);
+                            }
+                            sink.push(AssistantMessageEvent::TextDelta {
+                                content_index: idx,
+                                delta: initial.to_string(),
+                            });
+                        }
                     }
                     "refusal" => {
                         // Only mark `StopReason::Refusal` once actual non-empty refusal content
@@ -897,6 +952,36 @@ impl SseDecoder for OpenAiResponsesDecoder {
                         }
                         self.message.stop_reason = StopReason::Refusal;
                     }
+                } else if part_type == Some("output_text") {
+                    if let Some(part_text) = payload
+                        .pointer("/part/text")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                    {
+                        let idx = self.ensure_message_part_slot(
+                            output_index,
+                            content_index,
+                            content_index_omitted,
+                            false,
+                            true,
+                            sink,
+                        );
+                        let is_empty = matches!(
+                            self.message.content.get(idx),
+                            Some(ContentBlock::Text { text, .. }) if text.is_empty()
+                        );
+                        if is_empty {
+                            if let Some(ContentBlock::Text { text, .. }) =
+                                self.message.content.get_mut(idx)
+                            {
+                                text.push_str(part_text);
+                            }
+                            sink.push(AssistantMessageEvent::TextDelta {
+                                content_index: idx,
+                                delta: part_text.to_string(),
+                            });
+                        }
+                    }
                 }
                 let target_idx = want_refusal
                     .and_then(|wr| {
@@ -949,6 +1034,44 @@ impl SseDecoder for OpenAiResponsesDecoder {
                         sink.push(AssistantMessageEvent::TextDelta {
                             content_index: idx,
                             delta: delta.to_string(),
+                        });
+                    }
+                }
+            }
+            "response.output_text.done" => {
+                let output_index = payload
+                    .get("output_index")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0) as usize;
+                let raw_content_index = payload.get("content_index").and_then(|v| v.as_u64());
+                let content_index_omitted = raw_content_index.is_none();
+                let content_index = raw_content_index.unwrap_or(0) as usize;
+                if let Some(full_text) = payload
+                    .get("text")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    let idx = self.ensure_message_part_slot(
+                        output_index,
+                        content_index,
+                        content_index_omitted,
+                        false,
+                        true,
+                        sink,
+                    );
+                    let is_empty = matches!(
+                        self.message.content.get(idx),
+                        Some(ContentBlock::Text { text, .. }) if text.is_empty()
+                    );
+                    if is_empty {
+                        if let Some(ContentBlock::Text { text, .. }) =
+                            self.message.content.get_mut(idx)
+                        {
+                            text.push_str(full_text);
+                        }
+                        sink.push(AssistantMessageEvent::TextDelta {
+                            content_index: idx,
+                            delta: full_text.to_string(),
                         });
                     }
                 }
@@ -1049,12 +1172,45 @@ impl SseDecoder for OpenAiResponsesDecoder {
                     }
                 }
             }
+            "response.reasoning_summary_text.done" => {
+                let output_index = payload
+                    .get("output_index")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0) as usize;
+                if let Some(full_summary) = payload
+                    .get("text")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    if let Some(idx) = self.ensure_thinking_slot(output_index, None, true, sink) {
+                        let is_empty = matches!(
+                            self.message.content.get(idx),
+                            Some(ContentBlock::Thinking { thinking, .. }) if thinking.is_empty()
+                        );
+                        if is_empty {
+                            if let Some(ContentBlock::Thinking { thinking, .. }) =
+                                self.message.content.get_mut(idx)
+                            {
+                                thinking.push_str(full_summary);
+                            }
+                            sink.push(AssistantMessageEvent::ThinkingDelta {
+                                content_index: idx,
+                                delta: full_summary.to_string(),
+                            });
+                        }
+                    }
+                }
+            }
             "response.function_call_arguments.delta" => {
                 let output_index = payload
                     .get("output_index")
                     .and_then(|v| v.as_u64())
                     .unwrap_or(0) as usize;
-                if let Some(delta) = payload.get("delta").and_then(|v| v.as_str()) {
+                if let Some(delta) = payload
+                    .get("delta")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                {
                     if let Some(&idx) = self.output_slots.get(&output_index) {
                         if let Some(ContentBlock::ToolCall { raw_arguments, .. }) =
                             self.message.content.get_mut(idx)
@@ -1070,13 +1226,40 @@ impl SseDecoder for OpenAiResponsesDecoder {
                     }
                 }
             }
+            "response.function_call_arguments.done" => {
+                let output_index = payload
+                    .get("output_index")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0) as usize;
+                if let Some(full_args) = payload
+                    .get("arguments")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    if let Some(&idx) = self.output_slots.get(&output_index) {
+                        if let Some(ContentBlock::ToolCall { raw_arguments, .. }) =
+                            self.message.content.get_mut(idx)
+                        {
+                            if raw_arguments.is_empty() {
+                                *raw_arguments = full_args.to_string();
+                                let partial = maybe_parse_partial_json(raw_arguments, full_args);
+                                sink.push(AssistantMessageEvent::ToolCallDelta {
+                                    content_index: idx,
+                                    delta: full_args.to_string(),
+                                    partial_arguments: partial,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
             "response.output_item.done" => {
                 let output_index = payload
                     .get("output_index")
                     .and_then(|v| v.as_u64())
                     .unwrap_or(0) as usize;
                 let explicit_item_type = payload.pointer("/item/type").and_then(|v| v.as_str());
-                let msg_part_indices: Vec<usize> = self
+                let mut msg_part_indices: Vec<usize> = self
                     .message_content_slots
                     .range((output_index, 0)..=(output_index, usize::MAX))
                     .map(|(_, &idx)| idx)
@@ -1124,6 +1307,76 @@ impl SseDecoder for OpenAiResponsesDecoder {
                         entry.1 = Some(id);
                     }
                     let (final_phase, final_id) = entry.clone();
+                    // Fallback: if a proxy emits a complete `message` only in `output_item.done`
+                    // without earlier `content_part`/`delta` events, materialize its parts.
+                    if msg_part_indices.is_empty() {
+                        if let Some(parts) =
+                            payload.pointer("/item/content").and_then(|v| v.as_array())
+                        {
+                            for (ci, part) in parts.iter().enumerate() {
+                                match part.get("type").and_then(|v| v.as_str()) {
+                                    Some("output_text") => {
+                                        if let Some(t) = part
+                                            .get("text")
+                                            .and_then(|v| v.as_str())
+                                            .filter(|s| !s.is_empty())
+                                        {
+                                            let idx = self.ensure_message_part_slot(
+                                                output_index,
+                                                ci,
+                                                false,
+                                                false,
+                                                true,
+                                                sink,
+                                            );
+                                            if let Some(ContentBlock::Text { text, .. }) =
+                                                self.message.content.get_mut(idx)
+                                            {
+                                                text.push_str(t);
+                                            }
+                                            sink.push(AssistantMessageEvent::TextDelta {
+                                                content_index: idx,
+                                                delta: t.to_string(),
+                                            });
+                                            msg_part_indices.push(idx);
+                                        }
+                                    }
+                                    Some("refusal") => {
+                                        if let Some(r) = part
+                                            .get("refusal")
+                                            .and_then(|v| v.as_str())
+                                            .filter(|s| !s.is_empty())
+                                        {
+                                            let idx = self.ensure_message_part_slot(
+                                                output_index,
+                                                ci,
+                                                false,
+                                                true,
+                                                true,
+                                                sink,
+                                            );
+                                            if let Some(ContentBlock::Text {
+                                                text,
+                                                is_refusal,
+                                                ..
+                                            }) = self.message.content.get_mut(idx)
+                                            {
+                                                text.push_str(r);
+                                                *is_refusal = true;
+                                            }
+                                            self.message.stop_reason = StopReason::Refusal;
+                                            sink.push(AssistantMessageEvent::TextDelta {
+                                                content_index: idx,
+                                                delta: r.to_string(),
+                                            });
+                                            msg_part_indices.push(idx);
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
                     for idx in msg_part_indices {
                         if let Some(ContentBlock::Text { phase, item_id, .. }) =
                             self.message.content.get_mut(idx)
@@ -1137,52 +1390,148 @@ impl SseDecoder for OpenAiResponsesDecoder {
                         }
                         self.close_slot(idx, sink);
                     }
-                } else if let Some(&idx) = self.output_slots.get(&output_index) {
-                    // Capture opaque encrypted_content / item_id / final arguments if present on the done item.
-                    if let Some(item) = payload.get("item") {
-                        if let Some(ContentBlock::Thinking {
-                            signature, item_id, ..
-                        }) = self.message.content.get_mut(idx)
-                        {
-                            if let Some(enc) =
-                                item.get("encrypted_content").and_then(|v| v.as_str())
+                } else {
+                    // Fallback: materialize `reasoning` or `function_call` item if upstream sent
+                    // `output_item.done` without a preceding `output_item.added`.
+                    if !self.output_slots.contains_key(&output_index) {
+                        if let Some(item) = payload.get("item") {
+                            match explicit_item_type {
+                                Some("reasoning") => {
+                                    let item_id =
+                                        item.get("id").and_then(|v| v.as_str()).map(str::to_string);
+                                    self.ensure_thinking_slot(output_index, item_id, false, sink);
+                                }
+                                Some("function_call") => {
+                                    let call_id = item
+                                        .get("call_id")
+                                        .and_then(|v| v.as_str())
+                                        .filter(|s| !s.is_empty())
+                                        .or_else(|| {
+                                            item.get("id")
+                                                .and_then(|v| v.as_str())
+                                                .filter(|s| !s.is_empty())
+                                        })
+                                        .unwrap_or("call_0")
+                                        .to_string();
+                                    let name = item
+                                        .get("name")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("")
+                                        .to_string();
+                                    let idx = self.message.content.len();
+                                    self.message.content.push(ContentBlock::ToolCall {
+                                        id: call_id.clone(),
+                                        name: name.clone(),
+                                        arguments: Value::Null,
+                                        raw_arguments: String::new(),
+                                        parse_error: None,
+                                        incomplete: true,
+                                    });
+                                    self.output_slots.insert(output_index, idx);
+                                    self.started_slots.insert(idx, true);
+                                    sink.push(AssistantMessageEvent::ToolCallStart {
+                                        content_index: idx,
+                                        id: call_id,
+                                        name,
+                                    });
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    if let Some(&idx) = self.output_slots.get(&output_index) {
+                        // Capture opaque encrypted_content / item_id / summary / final arguments if present on the done item.
+                        if let Some(item) = payload.get("item") {
+                            if let Some(ContentBlock::Thinking {
+                                thinking,
+                                signature,
+                                item_id,
+                            }) = self.message.content.get_mut(idx)
                             {
-                                *signature = Some(enc.to_string());
-                            }
-                            if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
-                                *item_id = Some(id.to_string());
-                            }
-                        } else if let Some(ContentBlock::ToolCall { raw_arguments, .. }) =
-                            self.message.content.get_mut(idx)
-                        {
-                            if raw_arguments.is_empty() {
-                                if let Some(args) = item.get("arguments").and_then(|v| v.as_str()) {
-                                    *raw_arguments = args.to_string();
+                                if let Some(enc) =
+                                    item.get("encrypted_content").and_then(|v| v.as_str())
+                                {
+                                    *signature = Some(enc.to_string());
+                                }
+                                if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
+                                    *item_id = Some(id.to_string());
+                                }
+                                if thinking.is_empty() {
+                                    if let Some(summary_arr) =
+                                        item.get("summary").and_then(|v| v.as_array())
+                                    {
+                                        let mut fallback_text = String::new();
+                                        for part in summary_arr {
+                                            if let Some(t) =
+                                                part.get("text").and_then(|v| v.as_str())
+                                            {
+                                                fallback_text.push_str(t);
+                                            }
+                                        }
+                                        if !fallback_text.is_empty() {
+                                            thinking.push_str(&fallback_text);
+                                            if !self
+                                                .started_slots
+                                                .get(&idx)
+                                                .copied()
+                                                .unwrap_or(false)
+                                            {
+                                                self.started_slots.insert(idx, true);
+                                                sink.push(AssistantMessageEvent::ThinkingStart {
+                                                    content_index: idx,
+                                                });
+                                            }
+                                            sink.push(AssistantMessageEvent::ThinkingDelta {
+                                                content_index: idx,
+                                                delta: fallback_text,
+                                            });
+                                        }
+                                    }
+                                }
+                            } else if let Some(ContentBlock::ToolCall { raw_arguments, .. }) =
+                                self.message.content.get_mut(idx)
+                            {
+                                if raw_arguments.is_empty() {
+                                    if let Some(args) = item
+                                        .get("arguments")
+                                        .and_then(|v| v.as_str())
+                                        .filter(|s| !s.is_empty())
+                                    {
+                                        *raw_arguments = args.to_string();
+                                        let partial = maybe_parse_partial_json(raw_arguments, args);
+                                        sink.push(AssistantMessageEvent::ToolCallDelta {
+                                            content_index: idx,
+                                            delta: args.to_string(),
+                                            partial_arguments: partial,
+                                        });
+                                    }
                                 }
                             }
                         }
-                    }
-                    let item_incomplete = payload.pointer("/item/status").and_then(|v| v.as_str())
-                        == Some("incomplete");
-                    if item_incomplete {
-                        if let Some(ContentBlock::ToolCall {
-                            arguments,
-                            parse_error,
-                            incomplete,
-                            ..
-                        }) = self.message.content.get_mut(idx)
-                        {
-                            *arguments = Value::Null;
-                            *incomplete = true;
-                            if parse_error.is_none() {
-                                *parse_error =
-                                    Some("tool call incomplete (response truncated)".to_string());
+                        let item_incomplete =
+                            payload.pointer("/item/status").and_then(|v| v.as_str())
+                                == Some("incomplete");
+                        if item_incomplete {
+                            if let Some(ContentBlock::ToolCall {
+                                arguments,
+                                parse_error,
+                                incomplete,
+                                ..
+                            }) = self.message.content.get_mut(idx)
+                            {
+                                *arguments = Value::Null;
+                                *incomplete = true;
+                                if parse_error.is_none() {
+                                    *parse_error = Some(
+                                        "tool call incomplete (response truncated)".to_string(),
+                                    );
+                                }
+                                self.incomplete_tool_slots.insert(idx);
+                                return Ok(());
                             }
-                            self.incomplete_tool_slots.insert(idx);
-                            return Ok(());
                         }
+                        self.close_slot(idx, sink);
                     }
-                    self.close_slot(idx, sink);
                 }
             }
             "response.completed" | "response.incomplete" => {
@@ -1249,6 +1598,14 @@ impl SseDecoder for OpenAiResponsesDecoder {
                         StopReason::Stop
                     };
                 }
+            }
+            "response.cancelled" => {
+                if let Some(resp) = payload.get("response") {
+                    self.apply_usage(resp);
+                }
+                return Err(ProviderError::cancelled(
+                    "OpenAI Responses stream cancelled by upstream",
+                ));
             }
             "response.failed" | "error" => {
                 let err_obj = payload

@@ -11,15 +11,47 @@ use crate::types::{
 };
 use cordis::core::CancelToken;
 use futures_util::StreamExt;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const ERROR_BODY_READ_CAP: Duration = Duration::from_secs(5);
 
+/// Protocol-owned top-level JSON request keys that `StreamOptions::extra_body` may never
+/// overwrite (prevents callers/T2 JSON requests from hijacking the model ID, disabling SSE
+/// streaming, or replacing prompt messages/tools). Trusted T1 Rust callers who genuinely need
+/// low-level mutation still have `StreamOptions::on_payload`.
+pub(crate) const RESERVED_EXTRA_BODY_KEYS: &[&str] = &[
+    "model",
+    "stream",
+    "messages",
+    "input",
+    "instructions",
+    "system",
+    "tools",
+    "tool_choice",
+    "stream_options",
+];
+
+pub(crate) fn validate_extra_body(extra_body: &BTreeMap<String, Value>) -> Result<()> {
+    for key in extra_body.keys() {
+        if RESERVED_EXTRA_BODY_KEYS.contains(&key.as_str()) {
+            return Err(ProviderError::new(
+                ProviderErrorKind::BadRequest,
+                format!("options.extra_body cannot overwrite protocol-reserved field `{key}`"),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Unified memory and framing limits enforced fail-closed (`ProviderErrorKind::Protocol`)
 /// across SSE parsing, pre-`Start` event buffering, and cumulative decoded message size.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct StreamLimits {
     pub max_sse_line_bytes: usize,
     pub max_sse_event_bytes: usize,
@@ -28,6 +60,30 @@ pub struct StreamLimits {
     pub max_pending_bytes: usize,
     pub max_total_message_bytes: usize,
     pub max_content_blocks: usize,
+}
+
+pub(crate) fn validate_limits(limits: StreamLimits) -> Result<()> {
+    for (name, val) in [
+        ("max_sse_line_bytes", limits.max_sse_line_bytes),
+        ("max_sse_event_bytes", limits.max_sse_event_bytes),
+        ("max_sse_meta_bytes", limits.max_sse_meta_bytes),
+        ("max_pending_events", limits.max_pending_events),
+        ("max_pending_bytes", limits.max_pending_bytes),
+        ("max_total_message_bytes", limits.max_total_message_bytes),
+        ("max_content_blocks", limits.max_content_blocks),
+    ] {
+        if val == 0 {
+            return Err(ProviderError::new(
+                ProviderErrorKind::Config,
+                format!("stream limit `{name}` must be > 0"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn set_abort_reason(slot: &Mutex<Option<ProviderError>>, err: ProviderError) {
+    *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(err);
 }
 
 impl Default for StreamLimits {
@@ -114,37 +170,41 @@ fn check_decoder_limits(
     Ok(())
 }
 
-/// Combines caller cancellation, stream-drop cancellation, and Cordis fiber lifecycle cancellation.
-#[derive(Clone, Default)]
+/// Combines caller cancellation, stream-drop cancellation, batch cancellation, and Cordis
+/// fiber lifecycle cancellation into a single linked [`CancelToken`] with zero per-await
+/// allocations.
+#[derive(Clone)]
 pub struct CancelGroup {
-    tokens: Vec<CancelToken>,
+    token: CancelToken,
+}
+
+impl Default for CancelGroup {
+    fn default() -> Self {
+        Self {
+            token: CancelToken::new(),
+        }
+    }
 }
 
 impl CancelGroup {
     pub fn new(tokens: impl IntoIterator<Item = CancelToken>) -> Self {
+        let collected: Vec<CancelToken> = tokens.into_iter().collect();
         Self {
-            tokens: tokens.into_iter().collect(),
+            token: CancelToken::link_all(collected.iter()),
         }
     }
 
     pub fn is_cancelled(&self) -> bool {
-        self.tokens.iter().any(|t| t.is_cancelled())
+        self.token.is_cancelled()
     }
 
     pub async fn cancelled(&self) {
-        if self.is_cancelled() {
-            return;
-        }
-        if self.tokens.is_empty() {
-            std::future::pending::<()>().await;
-            return;
-        }
-        let futs: Vec<_> = self
-            .tokens
-            .iter()
-            .map(|t| Box::pin(t.cancelled()))
-            .collect();
-        let _ = futures_util::future::select_all(futs).await;
+        self.token.cancelled().await;
+    }
+
+    /// Access the unified underlying [`CancelToken`].
+    pub fn token(&self) -> &CancelToken {
+        &self.token
     }
 }
 
@@ -157,10 +217,17 @@ pub async fn run_stream(
     options: StreamOptions,
     timeouts: TimeoutConfig,
     retry: RetryConfig,
+    limits: StreamLimits,
     api_key: Option<SecretString>,
     cancel_group: CancelGroup,
     mut producer: EventStreamProducer,
 ) {
+    if let Err(err) = validate_extra_body(&options.extra_body) {
+        producer
+            .finish_err(err, AssistantMessage::empty_for(&model))
+            .await;
+        return;
+    }
     let built = match adapter.build_request(&model, &context, &options, api_key.as_ref()) {
         Ok(b) => b,
         Err(err) => {
@@ -225,6 +292,7 @@ pub async fn run_stream(
             &model,
             &request,
             timeouts,
+            limits,
             &cancel_group,
             &mut producer,
         )
@@ -331,13 +399,14 @@ pub(crate) fn validate_retry(retry: RetryConfig) -> Result<()> {
     Ok(())
 }
 
-#[allow(clippy::result_large_err)]
+#[allow(clippy::result_large_err, clippy::too_many_arguments)]
 async fn run_single_attempt(
     transport: &Arc<dyn HttpTransport>,
     adapter: &Arc<dyn ApiAdapter>,
     model: &Model,
     request: &HttpRequest,
     timeouts: TimeoutConfig,
+    limits: StreamLimits,
     cancel: &CancelGroup,
     producer: &mut EventStreamProducer,
 ) -> std::result::Result<AssistantMessage, (ProviderError, AssistantMessage)> {
@@ -369,8 +438,7 @@ async fn run_single_attempt(
         )
     };
 
-    let abort_reason: Arc<std::sync::Mutex<Option<ProviderError>>> =
-        Arc::new(std::sync::Mutex::new(None));
+    let abort_reason: Arc<Mutex<Option<ProviderError>>> = Arc::new(Mutex::new(None));
     let resp = {
         let send_fut = transport.send_with_abort_reason(request.clone(), Arc::clone(&abort_reason));
         tokio::pin!(send_fut);
@@ -378,7 +446,7 @@ async fn run_single_attempt(
             biased;
             _ = cancel.cancelled() => {
                 let err = ProviderError::new(ProviderErrorKind::Cancelled, "stream cancelled");
-                *abort_reason.lock().unwrap() = Some(err.clone());
+                set_abort_reason(&abort_reason, err.clone());
                 Err(err)
             }
             res = &mut send_fut => res,
@@ -387,7 +455,7 @@ async fn run_single_attempt(
                     send_phase,
                     format!("stream timed out during {send_phase:?} phase"),
                 );
-                *abort_reason.lock().unwrap() = Some(err.clone());
+                set_abort_reason(&abort_reason, err.clone());
                 Err(err)
             }
         };
@@ -416,18 +484,18 @@ async fn run_single_attempt(
         {
             Ok(Ok(text)) => text,
             Ok(Err(err)) if matches!(err.kind, ProviderErrorKind::Cancelled) => {
-                *abort_reason.lock().unwrap() = Some(err.clone());
+                set_abort_reason(&abort_reason, err.clone());
                 drop(err_body);
                 return Err((err, AssistantMessage::empty_for(model)));
             }
             Ok(Err(_)) => String::new(),
             Err(err) if matches!(err.kind, ProviderErrorKind::Cancelled) => {
-                *abort_reason.lock().unwrap() = Some(err.clone());
+                set_abort_reason(&abort_reason, err.clone());
                 drop(err_body);
                 return Err((err, AssistantMessage::empty_for(model)));
             }
             Err(err) => {
-                *abort_reason.lock().unwrap() = Some(err);
+                set_abort_reason(&abort_reason, err);
                 drop(err_body);
                 String::new()
             }
@@ -438,63 +506,74 @@ async fn run_single_attempt(
         ));
     }
 
-    // Some proxies return HTTP 200 with `application/json` containing an error object.
-    if !resp.is_sse()
-        && resp
-            .header("content-type")
-            .map(|ct| ct.to_ascii_lowercase().contains("application/json"))
-            .unwrap_or(false)
-    {
-        let retry_after = resp.retry_after();
-        let rem_total = remaining_until(total_deadline);
-        let idle_cap = timeouts.idle.min(ERROR_BODY_READ_CAP);
-        let (read_budget, phase) = if rem_total <= idle_cap {
-            (rem_total, TimeoutPhase::Total)
+    // Handle any explicit non-SSE HTTP 2xx content-type fail-closed:
+    // - `application/json` / `*+json` (e.g. `application/problem+json`): parse structured error
+    //   envelope if present, otherwise return non-retryable `Protocol`.
+    // - Any other explicit non-SSE media type (e.g. `text/html` WAF/login page, `text/plain`,
+    //   `application/xml`): check for embedded JSON error envelope, otherwise fail closed with
+    //   non-retryable `Protocol` (never fall into `SseParser` -> retryable `EmptyResponse`).
+    // - Missing/empty `content-type` header remains tolerated as SSE for legacy/minimal endpoints.
+    let explicit_media_type = resp.header("content-type").and_then(|ct| {
+        let media = ct.split(';').next().unwrap_or("").trim();
+        if media.is_empty() {
+            None
         } else {
-            (idle_cap, TimeoutPhase::Idle)
-        };
-        let mut json_body = resp.body;
-        let body_text = match race_timeout_cancel(
-            read_stream_to_text(&mut json_body),
-            read_budget,
-            phase,
-            cancel,
-        )
-        .await
-        {
-            Ok(res) => res.map_err(|e| (e, AssistantMessage::empty_for(model)))?,
-            Err(err) => {
-                *abort_reason.lock().unwrap() = Some(err.clone());
-                drop(json_body);
-                return Err((err, AssistantMessage::empty_for(model)));
-            }
-        };
-
-        if let Ok(v) = serde_json::from_str::<Value>(&body_text) {
-            if v.get("error").filter(|e| !e.is_null()).is_some() {
-                let fallback_msg = format!(
-                    "HTTP 200 error payload: {}",
-                    body_text.chars().take(256).collect::<String>()
-                );
-                let err = ProviderError::from_sse_error_object(&v, &fallback_msg)
-                    .with_retry_after(retry_after);
-                return Err((err, AssistantMessage::empty_for(model)));
-            }
+            Some(media.to_ascii_lowercase())
         }
-        return Err((
-            ProviderError::new(
-                ProviderErrorKind::Protocol,
-                format!(
-                    "expected text/event-stream response, got application/json: {}",
-                    body_text.chars().take(256).collect::<String>()
+    });
+    if !resp.is_sse() {
+        if let Some(media_type) = explicit_media_type {
+            let retry_after = resp.retry_after();
+            let rem_total = remaining_until(total_deadline);
+            let idle_cap = timeouts.idle.min(ERROR_BODY_READ_CAP);
+            let (read_budget, phase) = if rem_total <= idle_cap {
+                (rem_total, TimeoutPhase::Total)
+            } else {
+                (idle_cap, TimeoutPhase::Idle)
+            };
+            let mut non_sse_body = resp.body;
+            let body_text = match race_timeout_cancel(
+                read_stream_to_text(&mut non_sse_body),
+                read_budget,
+                phase,
+                cancel,
+            )
+            .await
+            {
+                Ok(res) => res.map_err(|e| (e, AssistantMessage::empty_for(model)))?,
+                Err(err) => {
+                    set_abort_reason(&abort_reason, err.clone());
+                    drop(non_sse_body);
+                    return Err((err, AssistantMessage::empty_for(model)));
+                }
+            };
+
+            if let Ok(v) = serde_json::from_str::<Value>(&body_text) {
+                if v.get("error").filter(|e| !e.is_null()).is_some() {
+                    let fallback_msg = format!(
+                        "HTTP {} error payload: {}",
+                        resp.status,
+                        body_text.chars().take(256).collect::<String>()
+                    );
+                    let err = ProviderError::from_sse_error_object(&v, &fallback_msg)
+                        .with_retry_after(retry_after);
+                    return Err((err, AssistantMessage::empty_for(model)));
+                }
+            }
+            return Err((
+                ProviderError::new(
+                    ProviderErrorKind::Protocol,
+                    format!(
+                        "expected text/event-stream response, got {media_type}: {}",
+                        body_text.chars().take(256).collect::<String>()
+                    ),
                 ),
-            ),
-            AssistantMessage::empty_for(model),
-        ));
+                AssistantMessage::empty_for(model),
+            ));
+        }
     }
 
     let mut body = resp.body;
-    let limits = StreamLimits::default();
     let mut parser = SseParser::with_all_limits(
         limits.max_sse_line_bytes,
         limits.max_sse_event_bytes,
@@ -503,6 +582,7 @@ async fn run_single_attempt(
     let mut decoder = adapter.new_decoder(model);
     let mut sink = DecoderSink::with_max_content_blocks(limits.max_content_blocks);
     let mut pending_events: Vec<AssistantMessageEvent> = Vec::new();
+    let mut sse_items_buf: Vec<SseItem> = Vec::new();
     let mut pending_bytes: usize = 0;
     let mut emitted_start = false;
     let mut saw_any_chunk = false;
@@ -511,7 +591,7 @@ async fn run_single_attempt(
         let rem_total = remaining_until(total_deadline);
         if rem_total.is_zero() {
             let err = ProviderError::timeout(TimeoutPhase::Total, "total stream timeout exceeded");
-            *abort_reason.lock().unwrap() = Some(err.clone());
+            set_abort_reason(&abort_reason, err.clone());
             return Err((err, decoder.partial_message()));
         }
         let (step_budget, phase) = if saw_any_chunk {
@@ -529,7 +609,7 @@ async fn run_single_attempt(
                     TimeoutPhase::FirstChunk,
                     "first chunk timeout exceeded",
                 );
-                *abort_reason.lock().unwrap() = Some(err.clone());
+                set_abort_reason(&abort_reason, err.clone());
                 return Err((err, decoder.partial_message()));
             } else {
                 (rem_first, TimeoutPhase::FirstChunk)
@@ -539,7 +619,7 @@ async fn run_single_attempt(
         let next_item = race_timeout_cancel(body.next(), step_budget, phase, cancel)
             .await
             .map_err(|e| {
-                *abort_reason.lock().unwrap() = Some(e.clone());
+                set_abort_reason(&abort_reason, e.clone());
                 (e, decoder.partial_message())
             })?;
 
@@ -549,26 +629,33 @@ async fn run_single_attempt(
                     continue;
                 }
                 saw_any_chunk = true;
-                // Step in bounded 4 KiB slices so a huge HTTP chunk packed with tiny `data:\n\n`
-                // frames cannot amplify peak `Vec<SseItem>` memory before limits/backpressure run.
+                // Step in bounded 4 KiB slices reusing a single `sse_items_buf` via
+                // `push_checked_each` so a huge HTTP chunk packed with tiny `data:\n\n` frames
+                // cannot amplify peak memory or allocate per slice before limits/backpressure run.
                 const PARSE_SLICE_BYTES: usize = 4 * 1024;
                 for slice in bytes.chunks(PARSE_SLICE_BYTES) {
-                    let sse_items = parser.push_checked(slice).map_err(|err| {
-                        *abort_reason.lock().unwrap() = Some(err.clone());
-                        (err, decoder.partial_message())
-                    })?;
-                    for item in sse_items {
+                    sse_items_buf.clear();
+                    parser
+                        .push_checked_each(slice, |item| {
+                            sse_items_buf.push(item);
+                            Ok(true)
+                        })
+                        .map_err(|err| {
+                            set_abort_reason(&abort_reason, err.clone());
+                            (err, decoder.partial_message())
+                        })?;
+                    for item in sse_items_buf.drain(..) {
                         match item {
                             SseItem::Comment(_) => {
                                 // Heartbeat received; loop iteration naturally resets idle timer.
                             }
                             SseItem::Event(ev) => {
                                 if let Err(err) = decoder.on_event(&ev, &mut sink) {
-                                    *abort_reason.lock().unwrap() = Some(err.clone());
+                                    set_abort_reason(&abort_reason, err.clone());
                                     return Err((err, decoder.partial_message()));
                                 }
                                 if let Err(err) = check_decoder_limits(decoder.as_ref(), limits) {
-                                    *abort_reason.lock().unwrap() = Some(err.clone());
+                                    set_abort_reason(&abort_reason, err.clone());
                                     return Err((err, decoder.partial_message()));
                                 }
                                 let new_has_substantive = sink
@@ -594,7 +681,7 @@ async fn run_single_attempt(
                                 )
                                 .await
                                 {
-                                    *abort_reason.lock().unwrap() = Some(err.clone());
+                                    set_abort_reason(&abort_reason, err.clone());
                                     return Err((err, decoder.partial_message()));
                                 }
                                 if decoder.is_done() {
@@ -611,29 +698,26 @@ async fn run_single_attempt(
                 return Err((err, decoder.partial_message()));
             }
             None => {
-                // Stream reached HTTP EOF. Process any trailing buffered SSE event first.
-                let trailing = parser.finish_checked().map_err(|err| {
-                    *abort_reason.lock().unwrap() = Some(err.clone());
-                    (err, decoder.partial_message())
-                })?;
-                for item in trailing {
-                    if let SseItem::Event(ev) = item {
-                        if let Err(err) = decoder.on_event(&ev, &mut sink) {
-                            *abort_reason.lock().unwrap() = Some(err.clone());
-                            return Err((err, decoder.partial_message()));
+                // Stream reached HTTP EOF. Process any trailing buffered SSE event directly via
+                // `finish_checked_each` without allocating an intermediate `Vec<SseItem>`.
+                parser
+                    .finish_checked_each(|item| {
+                        if let SseItem::Event(ev) = item {
+                            decoder.on_event(&ev, &mut sink)?;
+                            check_decoder_limits(decoder.as_ref(), limits)?;
                         }
-                        if let Err(err) = check_decoder_limits(decoder.as_ref(), limits) {
-                            *abort_reason.lock().unwrap() = Some(err.clone());
-                            return Err((err, decoder.partial_message()));
-                        }
-                    }
-                }
+                        Ok(true)
+                    })
+                    .map_err(|err| {
+                        set_abort_reason(&abort_reason, err.clone());
+                        (err, decoder.partial_message())
+                    })?;
                 // Only close remaining open blocks on EOF if a protocol terminal frame was
                 // received; on premature truncated EOF, keep incomplete tool calls open so
                 // we never emit a bogus `ToolCallEnd` before `Error(Protocol)`.
                 if decoder.is_done() {
                     if let Err(err) = decoder.on_eof(&mut sink) {
-                        *abort_reason.lock().unwrap() = Some(err.clone());
+                        set_abort_reason(&abort_reason, err.clone());
                         return Err((err, decoder.partial_message()));
                     }
                 }
@@ -664,7 +748,7 @@ async fn run_single_attempt(
                     )
                     .await
                     {
-                        *abort_reason.lock().unwrap() = Some(err.clone());
+                        set_abort_reason(&abort_reason, err.clone());
                         return Err((err, decoder.partial_message()));
                     }
                 }
@@ -866,9 +950,30 @@ async fn sleep_cancellable(duration: Duration, cancel: &CancelGroup) -> bool {
     }
 }
 
+static JITTER_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// SplitMix64 mixer producing a fast, dependency-free jitter byte in `0..=255`.
+fn jitter_sample(attempt: u32) -> u64 {
+    let seq = JITTER_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64 ^ d.as_secs())
+        .unwrap_or(0);
+    let mut x = seq
+        .wrapping_add(nanos.rotate_left(17))
+        .wrapping_add(u64::from(attempt).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
 /// Compute retry wait duration. Returns `None` if a server-mandated `Retry-After` exceeds
 /// our wait budget (`max_backoff` or `timeouts.total`), so we never retry earlier than
-/// the server instructed.
+/// the server instructed. When no server `Retry-After` is present, applies bounded
+/// `[75%, 100%]` jitter to exponential backoff to prevent synchronized thundering herds
+/// without exceeding `max_backoff`.
 fn compute_backoff(
     attempt: u32,
     retry_after: Option<Duration>,
@@ -882,10 +987,102 @@ fn compute_backoff(
         return Some(ra);
     }
     let factor = 1u32.checked_shl(attempt).unwrap_or(u32::MAX);
-    Some(
-        retry
-            .initial_backoff
-            .saturating_mul(factor)
-            .min(retry.max_backoff),
-    )
+    let base = retry
+        .initial_backoff
+        .saturating_mul(factor)
+        .min(retry.max_backoff);
+    if base.is_zero() {
+        return Some(Duration::ZERO);
+    }
+    // Scale in [75%, 100%] of `base` (using u128 nanos to avoid overflow).
+    let base_nanos = base.as_nanos();
+    let quarter = base_nanos / 4;
+    let rand_part = quarter.saturating_mul(u128::from(jitter_sample(attempt) & 0xff)) / 255;
+    let jittered_nanos = base_nanos - quarter + rand_part;
+    let secs = (jittered_nanos / 1_000_000_000) as u64;
+    let sub_nanos = (jittered_nanos % 1_000_000_000) as u32;
+    Some(Duration::new(secs, sub_nanos).min(retry.max_backoff))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a6_compute_backoff_jitter_bounds_and_retry_after_preservation() {
+        let retry = RetryConfig {
+            max_retries: 5,
+            initial_backoff: Duration::from_millis(100),
+            max_backoff: Duration::from_millis(500),
+            retry_on_empty_response: false,
+        };
+        let timeouts = TimeoutConfig {
+            total: Duration::from_secs(10),
+            first_chunk: Duration::from_secs(5),
+            idle: Duration::from_secs(5),
+        };
+
+        // 1. Exponential base & bounded [75%, 100%] jitter never exceeds max_backoff.
+        for (attempt, expected_base_ms) in [(0, 100u128), (1, 200), (2, 400), (3, 500), (100, 500)]
+        {
+            let base_nanos = expected_base_ms * 1_000_000;
+            let min_nanos = base_nanos - base_nanos / 4;
+            let mut seen = std::collections::BTreeSet::new();
+            for _ in 0..64 {
+                let d = compute_backoff(attempt, None, retry, timeouts)
+                    .expect("without Retry-After, backoff must be Some");
+                assert!(
+                    d <= retry.max_backoff,
+                    "attempt={attempt}: {d:?} exceeded max_backoff {:?}",
+                    retry.max_backoff
+                );
+                let nanos = d.as_nanos();
+                assert!(
+                    (min_nanos..=base_nanos).contains(&nanos),
+                    "attempt={attempt}: {nanos}ns outside [{min_nanos}ns, {base_nanos}ns]"
+                );
+                seen.insert(nanos);
+            }
+            assert!(
+                seen.len() > 1,
+                "attempt={attempt}: expected jitter variation across 64 samples"
+            );
+        }
+
+        // 2. Zero initial backoff produces Duration::ZERO.
+        let zero_retry = RetryConfig {
+            initial_backoff: Duration::ZERO,
+            max_backoff: Duration::from_millis(100),
+            ..retry
+        };
+        assert_eq!(
+            compute_backoff(0, None, zero_retry, timeouts),
+            Some(Duration::ZERO)
+        );
+
+        // 3. Server Retry-After is honored verbatim (no jitter, no truncation) within budget.
+        let exact_ra = Duration::from_millis(321);
+        assert_eq!(
+            compute_backoff(0, Some(exact_ra), retry, timeouts),
+            Some(exact_ra)
+        );
+        assert_eq!(
+            compute_backoff(0, Some(retry.max_backoff), retry, timeouts),
+            Some(retry.max_backoff)
+        );
+
+        // 4. Server Retry-After exceeding max_backoff or timeouts.total returns None (fail fast).
+        assert_eq!(
+            compute_backoff(0, Some(Duration::from_millis(501)), retry, timeouts),
+            None
+        );
+        let tight_timeouts = TimeoutConfig {
+            total: Duration::from_millis(200),
+            ..timeouts
+        };
+        assert_eq!(
+            compute_backoff(0, Some(Duration::from_millis(250)), retry, tight_timeouts),
+            None
+        );
+    }
 }

@@ -149,17 +149,17 @@ impl ProviderError {
 
         let kind = if effective_status == 401
             || effective_status == 403
+            || code_lower.contains("invalid_api_key")
+            || code_lower.contains("authentication")
+            || code_lower.contains("permission_error")
             || ((200..300).contains(&effective_status)
-                && (code_lower.contains("auth")
-                    || code_lower.contains("invalid_api_key")
-                    || code_lower.contains("permission")))
+                && (code_lower.contains("auth") || code_lower.contains("permission")))
         {
             ProviderErrorKind::Auth
         } else if effective_status == 429
-            || ((200..300).contains(&effective_status)
-                && (code_lower.contains("rate_limit")
-                    || code_lower.contains("too_many_requests")
-                    || lower.contains("rate limit")))
+            || code_lower.contains("rate_limit")
+            || code_lower.contains("too_many_requests")
+            || ((200..300).contains(&effective_status) && lower.contains("rate limit"))
         {
             ProviderErrorKind::RateLimited
         } else if is_context_length_error(&lower, &code_lower) {

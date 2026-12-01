@@ -1,5 +1,6 @@
 pub use cordis_agent_ir::types::*;
 
+use crate::executor::StreamLimits;
 use crate::secret::SecretString;
 use cordis::core::CancelToken;
 use serde_json::Value;
@@ -20,6 +21,9 @@ pub struct StreamOptions {
     pub extra_body: BTreeMap<String, Value>,
     pub timeouts: Option<TimeoutConfig>,
     pub retry: Option<RetryConfig>,
+    /// Optional per-request streaming memory/framing limits override (T1 only; not exposed on
+    /// `WireStreamOptions` so untrusted JSON callers cannot raise host memory caps).
+    pub limits: Option<StreamLimits>,
     pub cancel: Option<CancelToken>,
     pub on_payload: Option<PayloadHook>,
     /// Optional fallback correlation_id used only when no active Cordis host scope
@@ -39,6 +43,7 @@ impl fmt::Debug for StreamOptions {
             .field("extra_body", &self.extra_body)
             .field("timeouts", &self.timeouts)
             .field("retry", &self.retry)
+            .field("limits", &self.limits)
             .field("cancel", &self.cancel.is_some())
             .field("on_payload", &self.on_payload.is_some())
             .field("correlation_id", &self.correlation_id)
@@ -58,6 +63,7 @@ impl From<WireStreamOptions> for StreamOptions {
             extra_body: w.extra_body,
             timeouts: w.timeouts,
             retry: w.retry,
+            limits: None,
             cancel: None,
             on_payload: None,
             correlation_id: w.correlation_id,

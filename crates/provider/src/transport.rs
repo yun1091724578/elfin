@@ -479,6 +479,7 @@ pub struct TapeRecorder {
     inner: Arc<dyn HttpTransport>,
     entries: Arc<Mutex<Vec<TapeEntry>>>,
     max_entry_bytes: usize,
+    max_entries: Option<usize>,
 }
 
 impl TapeRecorder {
@@ -487,6 +488,7 @@ impl TapeRecorder {
             inner,
             entries: Arc::new(Mutex::new(Vec::new())),
             max_entry_bytes: DEFAULT_MAX_TAPE_ENTRY_BYTES,
+            max_entries: None,
         }
     }
 
@@ -495,8 +497,18 @@ impl TapeRecorder {
         self
     }
 
+    /// Cap the maximum number of `TapeEntry` records retained by this recorder. Once reached,
+    /// subsequent requests pass through to the inner transport without growing recorded memory.
+    pub fn with_max_entries(mut self, max_entries: usize) -> Self {
+        self.max_entries = Some(max_entries);
+        self
+    }
+
     pub fn entries(&self) -> Vec<TapeEntry> {
-        self.entries.lock().unwrap().clone()
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 }
 
@@ -513,19 +525,30 @@ impl HttpTransport for TapeRecorder {
         abort_reason: Arc<Mutex<Option<ProviderError>>>,
     ) -> Result<HttpResponse> {
         let entry_idx = {
-            let mut guard = self.entries.lock().unwrap();
-            let idx = guard.len();
-            guard.push(TapeEntry {
-                url: redact_url(&request.url),
-                request_headers: redact_headers(&request.headers),
-                request_body: String::from_utf8_lossy(&request.body).into_owned(),
-                status: 0,
-                response_headers: BTreeMap::new(),
-                chunks: Vec::new(),
-                send_error: None,
-                stream_error: None,
-            });
-            idx
+            let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            if self.max_entries.is_some_and(|cap| guard.len() >= cap) {
+                None
+            } else {
+                let idx = guard.len();
+                guard.push(TapeEntry {
+                    url: redact_url(&request.url),
+                    request_headers: redact_headers(&request.headers),
+                    request_body: String::from_utf8_lossy(&request.body).into_owned(),
+                    status: 0,
+                    response_headers: BTreeMap::new(),
+                    chunks: Vec::new(),
+                    send_error: None,
+                    stream_error: None,
+                });
+                Some(idx)
+            }
+        };
+
+        let Some(entry_idx) = entry_idx else {
+            return self
+                .inner
+                .send_with_abort_reason(request, abort_reason)
+                .await;
         };
 
         // Ensure that if this future is dropped before response headers arrive, this request's
@@ -543,19 +566,18 @@ impl HttpTransport for TapeRecorder {
                     let reason = self
                         .abort_reason
                         .lock()
-                        .ok()
-                        .and_then(|g| g.clone())
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone()
                         .unwrap_or_else(|| {
                             ProviderError::new(
                                 ProviderErrorKind::Cancelled,
                                 "recorded request aborted before response headers arrived",
                             )
                         });
-                    if let Ok(mut guard) = self.entries.lock() {
-                        if let Some(entry) = guard.get_mut(self.idx) {
-                            if entry.status == 0 && entry.send_error.is_none() {
-                                entry.send_error = Some(RecordedError::from(&reason));
-                            }
+                    let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(entry) = guard.get_mut(self.idx) {
+                        if entry.status == 0 && entry.send_error.is_none() {
+                            entry.send_error = Some(RecordedError::from(&reason));
                         }
                     }
                 }
@@ -579,16 +601,20 @@ impl HttpTransport for TapeRecorder {
             }
             Err(err) => {
                 abort_guard.completed = true;
-                let mut guard = self.entries.lock().unwrap();
-                guard[entry_idx].send_error = Some(RecordedError::from(&err));
+                let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(entry) = guard.get_mut(entry_idx) {
+                    entry.send_error = Some(RecordedError::from(&err));
+                }
                 return Err(err);
             }
         };
 
         {
-            let mut guard = self.entries.lock().unwrap();
-            guard[entry_idx].status = resp.status;
-            guard[entry_idx].response_headers = redact_headers(&resp.headers);
+            let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = guard.get_mut(entry_idx) {
+                entry.status = resp.status;
+                entry.response_headers = redact_headers(&resp.headers);
+            }
         }
 
         // Wrap the response body stream so post-header timeouts/cancellations recorded in
@@ -623,7 +649,7 @@ impl HttpTransport for TapeRecorder {
                         Poll::Ready(None)
                     }
                     Poll::Ready(Some(item)) => {
-                        let mut guard = this.entries.lock().unwrap();
+                        let mut guard = this.entries.lock().unwrap_or_else(|e| e.into_inner());
                         match item {
                             Ok(bytes) => {
                                 if this.recorded_bytes.saturating_add(bytes.len())
@@ -637,18 +663,22 @@ impl HttpTransport for TapeRecorder {
                                         ),
                                     );
                                     this.finished = true;
-                                    guard[this.entry_idx].stream_error =
-                                        Some(RecordedError::from(&err));
+                                    if let Some(entry) = guard.get_mut(this.entry_idx) {
+                                        entry.stream_error = Some(RecordedError::from(&err));
+                                    }
                                     return Poll::Ready(Some(Err(err)));
                                 }
                                 this.recorded_bytes += bytes.len();
-                                guard[this.entry_idx].chunks.push(bytes.to_vec());
+                                if let Some(entry) = guard.get_mut(this.entry_idx) {
+                                    entry.chunks.push(bytes.to_vec());
+                                }
                                 Poll::Ready(Some(Ok(bytes)))
                             }
                             Err(err) => {
                                 this.finished = true;
-                                guard[this.entry_idx].stream_error =
-                                    Some(RecordedError::from(&err));
+                                if let Some(entry) = guard.get_mut(this.entry_idx) {
+                                    entry.stream_error = Some(RecordedError::from(&err));
+                                }
                                 Poll::Ready(Some(Err(err)))
                             }
                         }
@@ -662,13 +692,16 @@ impl HttpTransport for TapeRecorder {
                 if self.finished {
                     return;
                 }
-                let maybe_reason = self.abort_reason.lock().ok().and_then(|g| g.clone());
+                let maybe_reason = self
+                    .abort_reason
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
                 if let Some(reason) = maybe_reason {
-                    if let Ok(mut guard) = self.entries.lock() {
-                        if let Some(entry) = guard.get_mut(self.entry_idx) {
-                            if entry.stream_error.is_none() {
-                                entry.stream_error = Some(RecordedError::from(&reason));
-                            }
+                    let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(entry) = guard.get_mut(self.entry_idx) {
+                        if entry.stream_error.is_none() {
+                            entry.stream_error = Some(RecordedError::from(&reason));
                         }
                     }
                 }
@@ -711,24 +744,35 @@ impl TapeReplayTransport {
     }
 
     pub fn captured_requests(&self) -> Vec<CapturedRequest> {
-        self.recorded_requests.lock().unwrap().clone()
+        self.recorded_requests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 }
 
 #[async_trait]
 impl HttpTransport for TapeReplayTransport {
     async fn send(&self, request: HttpRequest) -> Result<HttpResponse> {
-        self.recorded_requests.lock().unwrap().push((
-            redact_url(&request.url),
-            redact_headers(&request.headers),
-            String::from_utf8_lossy(&request.body).into_owned(),
-        ));
-        let entry = self.queue.lock().unwrap().pop_front().ok_or_else(|| {
-            ProviderError::new(
-                ProviderErrorKind::Protocol,
-                "TapeReplayTransport exhausted: no more recorded responses",
-            )
-        })?;
+        self.recorded_requests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((
+                redact_url(&request.url),
+                redact_headers(&request.headers),
+                String::from_utf8_lossy(&request.body).into_owned(),
+            ));
+        let entry = self
+            .queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop_front()
+            .ok_or_else(|| {
+                ProviderError::new(
+                    ProviderErrorKind::Protocol,
+                    "TapeReplayTransport exhausted: no more recorded responses",
+                )
+            })?;
         if let Some(send_err) = entry.send_error {
             return Err(send_err.into());
         }
@@ -803,5 +847,88 @@ mod tests {
         assert!(err.message.contains("network egress blocked"));
         assert!(!err.message.contains("secret"));
         assert!(!err.message.contains("sk-123"));
+    }
+
+    #[tokio::test]
+    async fn s7_tape_recorder_and_replay_recover_from_poisoned_locks() {
+        struct SimpleTransport;
+        #[async_trait]
+        impl HttpTransport for SimpleTransport {
+            async fn send(&self, _req: HttpRequest) -> Result<HttpResponse> {
+                Ok(HttpResponse {
+                    status: 200,
+                    headers: BTreeMap::from([(
+                        "content-type".to_string(),
+                        "text/event-stream".to_string(),
+                    )]),
+                    body: Box::pin(futures_util::stream::iter(vec![Ok(Bytes::from_static(
+                        b"data: [DONE]\n\n",
+                    ))])),
+                })
+            }
+        }
+
+        // Poison TapeRecorder::entries and abort_reason mutexes.
+        let recorder = TapeRecorder::new(Arc::new(SimpleTransport));
+        let entries_arc = Arc::clone(&recorder.entries);
+        let _ = std::thread::spawn(move || {
+            let _g = entries_arc.lock().unwrap();
+            panic!("poison entries");
+        })
+        .join();
+        assert!(recorder.entries.lock().is_err());
+
+        let abort_reason = Arc::new(Mutex::new(None::<ProviderError>));
+        let abort_arc = Arc::clone(&abort_reason);
+        let _ = std::thread::spawn(move || {
+            let _g = abort_arc.lock().unwrap();
+            panic!("poison abort_reason");
+        })
+        .join();
+        assert!(abort_reason.lock().is_err());
+
+        let mut resp = recorder
+            .send_with_abort_reason(
+                HttpRequest {
+                    url: "http://127.0.0.1/v1".to_string(),
+                    headers: BTreeMap::new(),
+                    body: b"{}".to_vec(),
+                },
+                abort_reason,
+            )
+            .await
+            .unwrap();
+        while resp.body.next().await.is_some() {}
+        let recorded = recorder.entries();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].status, 200);
+
+        // Poison TapeReplayTransport queue and recorded_requests mutexes.
+        let replay = Arc::new(TapeReplayTransport::new(recorded));
+        let r1 = Arc::clone(&replay);
+        let _ = std::thread::spawn(move || {
+            let _g = r1.queue.lock().unwrap();
+            panic!("poison replay queue");
+        })
+        .join();
+        let r2 = Arc::clone(&replay);
+        let _ = std::thread::spawn(move || {
+            let _g = r2.recorded_requests.lock().unwrap();
+            panic!("poison replay recorded_requests");
+        })
+        .join();
+        assert!(replay.queue.lock().is_err());
+        assert!(replay.recorded_requests.lock().is_err());
+
+        let replayed = replay
+            .send(HttpRequest {
+                url: "http://127.0.0.1/v1".to_string(),
+                headers: BTreeMap::new(),
+                body: b"{}".to_vec(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(replayed.status, 200);
+        assert_eq!(replay.captured_requests().len(), 1);
     }
 }
