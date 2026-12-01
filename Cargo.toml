@@ -14,7 +14,7 @@ license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
 cordis-agent-ir = { path = "crates/agent-ir" }
-cordis = { package = "rust-cordis-sdk", version = "0.1.7" }
+cordis = { package = "rust-cordis-sdk", version = "0.1.8", default-features = false }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "sync", "time", "net", "io-util"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

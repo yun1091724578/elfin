@@ -828,44 +828,31 @@ dependencies = [
 
 [[package]]
 name = "rust-cordis-abi"
-version = "0.1.7"
+version = "0.1.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "df9054a8d7ed4e39587c173b5e0a5e1f85f9d568429a96362b4d4cac122323a1"
+checksum = "f2b13ea99af7109e4472168b79595885c67c94d782b3e98e33c5bc96dd02f766"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "rust-cordis-core"
-version = "0.1.7"
+version = "0.1.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "49a15fe6df7ec345f8725f9df519f6720e1adb0644e0d80fae70db5262afd994"
+checksum = "58b4a5262ecf6e7f95827d34884bf661c976ada307297b466d18a9933533f698"
 dependencies = [
  "serde_json",
  "tokio",
 ]
 
 [[package]]
-name = "rust-cordis-macros"
-version = "0.1.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6b66b9a897ec2c4766d5220bf6146625dac962616375aee759469b8a0fd908a2"
-dependencies = [
- "proc-macro2",
- "quote",
- "serde_json",
- "syn 3.0.10",
-]
-
-[[package]]
 name = "rust-cordis-sdk"
-version = "0.1.7"
+version = "0.1.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "29fdf3ce3d1bdf07051ee92d33a1700b99e1c3d12bdc52b2c16977cf7418b4c3"
+checksum = "09dffc80ee6d114b5cf9b686e5ea0e225a39861341fdbcc9c04a432212cb2f4f"
 dependencies = [
  "rust-cordis-abi",
  "rust-cordis-core",
- "rust-cordis-macros",
  "serde",
  "serde_json",
 ]

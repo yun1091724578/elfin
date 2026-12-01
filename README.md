@@ -1,6 +1,6 @@
 # cordis-agent
 
-基于 [`rust-cordis-sdk`](https://crates.io/crates/rust-cordis-sdk) `0.1.7` 的模块化 AI Agent 工程。
+基于 [`rust-cordis-sdk`](https://crates.io/crates/rust-cordis-sdk) `0.1.8` 的模块化 AI Agent 工程。
 
 ## 契约锚点（`provider@1`）
 
