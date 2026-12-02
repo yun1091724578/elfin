@@ -1,6 +1,7 @@
 use crate::error::{EngineError, EngineResult};
+use crate::policy::{ToolCallContext, ToolDecision, ToolPolicy, TOOL_DENIED_PREFIX};
 use crate::session::Clock;
-use cordis::core::Ctx;
+use cordis::core::{CallOptions, CancelToken, Ctx};
 use cordis_agent_ir::{
     ToolDefinition, ToolExecutionOutput, ToolExecutionRequest, ToolResultMessage, ToolSpec,
     UserContent,
@@ -44,12 +45,21 @@ impl FrozenToolCatalog {
 
 /// Snapshot `tools@1::list` once at the start of a run, sort deterministically by `name`,
 /// and fail closed if duplicate or empty tool names are returned.
-pub(crate) async fn snapshot_tool_catalog(ctx: &Ctx) -> EngineResult<FrozenToolCatalog> {
+pub(crate) async fn snapshot_tool_catalog(
+    ctx: &Ctx,
+    cancel: &CancelToken,
+) -> EngineResult<FrozenToolCatalog> {
     if ctx.get(TOOLS_SERVICE_KEY).is_none() {
         return Ok(FrozenToolCatalog::empty(false));
     }
     let raw = ctx
-        .call_iface(TOOLS_SERVICE_KEY, 1, "list", json!({}))
+        .call_iface_with(
+            TOOLS_SERVICE_KEY,
+            1,
+            "list",
+            json!({}),
+            CallOptions::new().with_cancel(cancel.clone()),
+        )
         .await
         .map_err(|err| EngineError::protocol(format!("tools@1::list failed: {err}")))?;
     let specs: Vec<ToolSpec> = serde_json::from_value(raw).map_err(|err| {
@@ -130,10 +140,10 @@ pub(crate) fn partition_barrier_segments(
     segments
 }
 
-/// Phase-2 `before_tool` hook seam: validates call arguments, tool existence, and `tools@1`
-/// availability before dispatching. Returns `Some(synthetic_error_output)` to short-circuit
-/// execution without invoking `tools@1::execute`.
-pub(crate) fn before_tool(
+/// Phase-3 async `before_tool` hook seam: validates call arguments, tool existence, and `tools@1`
+/// availability before dispatching (ready for async approval / permission checks). Returns
+/// `Some(synthetic_error_output)` to short-circuit execution without invoking `tools@1::execute`.
+pub(crate) async fn before_tool(
     call: &PendingCall,
     catalog: &FrozenToolCatalog,
 ) -> Option<ToolExecutionOutput> {
@@ -158,66 +168,161 @@ pub(crate) fn before_tool(
     None
 }
 
-/// Phase-2 `after_tool` hook seam: enforces UTF-8 safe byte truncation on tool outputs so a
-/// single oversized log cannot trigger OOM or blow up the context window.
-pub(crate) fn after_tool(
+/// Phase-3 async `after_tool` hook seam: enforces UTF-8 safe head+tail byte truncation and image
+/// payload bounds on tool outputs (ready for async large-output offload / redaction).
+pub(crate) async fn after_tool(
     mut output: ToolExecutionOutput,
     max_output_bytes: usize,
+    max_image_bytes: usize,
 ) -> ToolExecutionOutput {
-    truncate_tool_output(&mut output, max_output_bytes);
+    truncate_tool_output_with_limits(&mut output, max_output_bytes, max_image_bytes);
     output
 }
 
-/// Truncate total UTF-8 text bytes across `output.content` to at most `max_bytes`, preserving
-/// valid UTF-8 character boundaries and appending a deterministic truncation notice.
+/// Truncate total UTF-8 text bytes across `output.content` to at most `max_bytes` using a
+/// head+tail strategy (40% head / 60% tail, preserving valid UTF-8 character boundaries and
+/// keeping trailing errors/stack traces visible).
+#[cfg(test)]
 pub(crate) fn truncate_tool_output(output: &mut ToolExecutionOutput, max_bytes: usize) {
-    let total_text_bytes: usize = output
-        .content
+    truncate_content_blocks(&mut output.content, max_bytes, None);
+}
+
+pub(crate) fn truncate_tool_output_with_limits(
+    output: &mut ToolExecutionOutput,
+    max_text_bytes: usize,
+    max_image_bytes: usize,
+) {
+    truncate_content_blocks(&mut output.content, max_text_bytes, Some(max_image_bytes));
+}
+
+/// Deterministically enforce a turn-level total text byte cap across all `ToolResultMessage`s
+/// in model call order via water-filling: small tool outputs stay untouched while oversized
+/// outputs are trimmed with head+tail UTF-8 safe truncation.
+pub(crate) fn enforce_turn_tool_output_budget(
+    results: &mut [ToolResultMessage],
+    max_turn_bytes: usize,
+) {
+    if results.is_empty() {
+        return;
+    }
+    let sizes: Vec<usize> = results
+        .iter()
+        .map(|r| total_text_bytes(&r.content))
+        .collect();
+    let total: usize = sizes.iter().copied().fold(0usize, usize::saturating_add);
+    if total <= max_turn_bytes {
+        return;
+    }
+
+    let mut remaining_budget = max_turn_bytes;
+    let mut active: Vec<usize> = (0..results.len()).collect();
+    let mut over_indices: Vec<usize> = Vec::new();
+    let mut final_share = 0usize;
+    let mut final_rem = 0usize;
+
+    while !active.is_empty() {
+        let fair_share = remaining_budget / active.len();
+        let mut next_active = Vec::with_capacity(active.len());
+        let mut consumed_by_small = 0usize;
+        for idx in &active {
+            if sizes[*idx] <= fair_share {
+                consumed_by_small = consumed_by_small.saturating_add(sizes[*idx]);
+            } else {
+                next_active.push(*idx);
+            }
+        }
+        if next_active.len() == active.len() {
+            final_share = fair_share;
+            final_rem = remaining_budget % active.len();
+            over_indices = next_active;
+            break;
+        }
+        remaining_budget = remaining_budget.saturating_sub(consumed_by_small);
+        active = next_active;
+    }
+
+    for (pos, idx) in over_indices.into_iter().enumerate() {
+        let cap = final_share.saturating_add(usize::from(pos < final_rem));
+        truncate_content_blocks(&mut results[idx].content, cap, None);
+    }
+}
+
+fn total_text_bytes(content: &[UserContent]) -> usize {
+    content
         .iter()
         .map(|c| match c {
             UserContent::Text { text } => text.len(),
             UserContent::Image(_) => 0,
         })
-        .sum();
-    if total_text_bytes <= max_bytes {
+        .fold(0usize, usize::saturating_add)
+}
+
+fn truncate_content_blocks(
+    content: &mut Vec<UserContent>,
+    max_text_bytes: usize,
+    max_image_bytes: Option<usize>,
+) {
+    if let Some(img_cap) = max_image_bytes {
+        let mut used_img = 0usize;
+        let mut checked = Vec::with_capacity(content.len());
+        for item in content.drain(..) {
+            match item {
+                UserContent::Image(img) => {
+                    let sz = img.data.len();
+                    if used_img.saturating_add(sz) <= img_cap {
+                        used_img = used_img.saturating_add(sz);
+                        checked.push(UserContent::Image(img));
+                    } else {
+                        checked.push(UserContent::text(format!(
+                            "[image omitted: {sz} bytes exceeds max_tool_image_bytes ({img_cap})]"
+                        )));
+                    }
+                }
+                other => checked.push(other),
+            }
+        }
+        *content = checked;
+    }
+
+    let text_bytes = total_text_bytes(content);
+    if text_bytes <= max_text_bytes {
         return;
     }
 
-    let mut remaining = max_bytes;
-    let mut kept_bytes = 0usize;
-    let mut new_content = Vec::with_capacity(output.content.len() + 1);
-    for item in output.content.drain(..) {
+    let mut all_text = String::with_capacity(text_bytes);
+    let mut kept_images = Vec::new();
+    for item in content.drain(..) {
         match item {
-            UserContent::Image(img) => new_content.push(UserContent::Image(img)),
-            UserContent::Text { text } => {
-                if remaining == 0 {
-                    continue;
-                }
-                if text.len() <= remaining {
-                    remaining -= text.len();
-                    kept_bytes += text.len();
-                    new_content.push(UserContent::Text { text });
-                } else {
-                    let cut = floor_char_boundary(&text, remaining);
-                    kept_bytes += cut;
-                    remaining = 0;
-                    if cut > 0 {
-                        new_content.push(UserContent::Text {
-                            text: text[..cut].to_string(),
-                        });
-                    }
-                }
-            }
+            UserContent::Text { text } => all_text.push_str(&text),
+            UserContent::Image(img) => kept_images.push(UserContent::Image(img)),
         }
     }
-    let omitted = total_text_bytes.saturating_sub(kept_bytes);
-    let notice = format!("\n[truncated: {omitted} bytes omitted]");
-    if let Some(UserContent::Text { text }) = new_content.last_mut() {
-        text.push_str(&notice);
-    } else {
-        new_content.push(UserContent::text(notice.trim_start()));
-    }
-    output.content = new_content;
+
+    // Head+Tail split (40% head / 60% tail) keeps command preamble AND trailing errors/stack traces.
+    let head_budget = (max_text_bytes / 5).saturating_mul(2);
+    let tail_budget = max_text_bytes.saturating_sub(head_budget);
+    let head_end = floor_char_boundary(&all_text, head_budget);
+    let raw_tail_start = all_text.len().saturating_sub(tail_budget).max(head_end);
+    let tail_start = ceil_char_boundary(&all_text, raw_tail_start);
+    let kept_bytes = head_end.saturating_add(all_text.len().saturating_sub(tail_start));
+    let omitted = text_bytes.saturating_sub(kept_bytes);
+    let notice = format!("[truncated: {omitted} bytes omitted]");
+
+    let truncated_text = match (head_end > 0, tail_start < all_text.len()) {
+        (true, true) => format!(
+            "{}\n{notice}\n{}",
+            &all_text[..head_end],
+            &all_text[tail_start..]
+        ),
+        (true, false) => format!("{}\n{notice}", &all_text[..head_end]),
+        (false, true) => format!("{notice}\n{}", &all_text[tail_start..]),
+        (false, false) => notice,
+    };
+
+    content.push(UserContent::Text {
+        text: truncated_text,
+    });
+    content.extend(kept_images);
 }
 
 fn floor_char_boundary(s: &str, max_byte: usize) -> usize {
@@ -231,18 +336,43 @@ fn floor_char_boundary(s: &str, max_byte: usize) -> usize {
     idx
 }
 
-/// Dispatch a single validated tool call to `tools@1::execute`, enforcing `effective_timeout`
-/// and mapping transport/protocol/timeout failures into structured error outputs.
+fn ceil_char_boundary(s: &str, min_byte: usize) -> usize {
+    if min_byte >= s.len() {
+        return s.len();
+    }
+    let mut idx = min_byte;
+    while idx < s.len() && !s.is_char_boundary(idx) {
+        idx += 1;
+    }
+    idx
+}
+
+pub(crate) struct ToolInvocationMeta {
+    pub(crate) session_id: String,
+    pub(crate) run_id: String,
+    pub(crate) turn: u32,
+    pub(crate) consecutive_identical_calls: u32,
+}
+
+/// Dispatch a single validated tool call through [`ToolPolicy`] (`before_tool` / `after_tool`)
+/// and `tools@1::execute`, propagating cooperative cancellation (both run-level cancellation and
+/// per-tool timeout via `CallOptions::with_cancel` and Drop-to-Cancel) to T1 `CallContext::cancel()`
+/// and T2 `OP_CANCEL`, and enforcing kernel output/image truncation safety floors.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn execute_single_tool(
     ctx: &Ctx,
     call: &PendingCall,
+    meta: ToolInvocationMeta,
     catalog: &FrozenToolCatalog,
+    tool_policy: &dyn ToolPolicy,
     effective_timeout: Option<Duration>,
     max_output_bytes: usize,
+    max_image_bytes: usize,
+    run_cancel: &CancelToken,
     clock: &dyn Clock,
 ) -> ToolResultMessage {
-    if let Some(rejected) = before_tool(call, catalog) {
-        let output = after_tool(rejected, max_output_bytes);
+    if let Some(rejected) = before_tool(call, catalog).await {
+        let output = after_tool(rejected, max_output_bytes, max_image_bytes).await;
         return ToolResultMessage {
             tool_call_id: call.id.clone(),
             tool_name: call.name.clone(),
@@ -252,12 +382,62 @@ pub(crate) async fn execute_single_tool(
         };
     }
 
+    let spec = catalog.get(&call.name);
+    let mut tool_ctx = ToolCallContext {
+        session_id: meta.session_id,
+        run_id: meta.run_id,
+        turn: meta.turn,
+        tool_call_id: call.id.clone(),
+        tool_name: call.name.clone(),
+        arguments: call.arguments.clone(),
+        read_only: spec.is_some_and(|s| s.read_only),
+        parallel_safe: spec.is_some_and(|s| s.parallel_safe),
+        consecutive_identical_calls: meta.consecutive_identical_calls,
+    };
+
+    // Derive a child token from `run_cancel` so either run cancellation OR this tool's own
+    // `effective_timeout` immediately signals approval hooks and T1/T2 tool execution.
+    let tool_cancel = run_cancel.child();
+    match tool_policy
+        .before_tool(tool_ctx.clone(), tool_cancel.clone())
+        .await
+    {
+        Ok(ToolDecision::Allow) => {}
+        Ok(ToolDecision::AllowWithArgs(new_args)) => {
+            tool_ctx.arguments = new_args;
+        }
+        Ok(ToolDecision::Deny { reason }) => {
+            let denied = ToolExecutionOutput::err_text(format!("{TOOL_DENIED_PREFIX} {reason}"));
+            let output = after_tool(denied, max_output_bytes, max_image_bytes).await;
+            return ToolResultMessage {
+                tool_call_id: call.id.clone(),
+                tool_name: call.name.clone(),
+                content: output.content,
+                is_error: output.is_error,
+                timestamp: clock.now_ms(),
+            };
+        }
+        Err(err) => {
+            let denied = ToolExecutionOutput::err_text(format!(
+                "{TOOL_DENIED_PREFIX} tool policy error (fail-closed): {err}"
+            ));
+            let output = after_tool(denied, max_output_bytes, max_image_bytes).await;
+            return ToolResultMessage {
+                tool_call_id: call.id.clone(),
+                tool_name: call.name.clone(),
+                content: output.content,
+                is_error: output.is_error,
+                timestamp: clock.now_ms(),
+            };
+        }
+    }
+
     let timeout_ms =
         effective_timeout.map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX).max(1));
     let req = ToolExecutionRequest {
         tool_call_id: call.id.clone(),
         name: call.name.clone(),
-        arguments: call.arguments.clone(),
+        arguments: tool_ctx.arguments.clone(),
         timeout_ms,
     };
     let args_val = match serde_json::to_value(&req) {
@@ -271,12 +451,19 @@ pub(crate) async fn execute_single_tool(
         }
     };
 
-    let started = std::time::Instant::now();
-    let call_fut = ctx.call_iface(TOOLS_SERVICE_KEY, 1, "execute", args_val);
+    let started = tokio::time::Instant::now();
+    let call_fut = ctx.call_iface_with(
+        TOOLS_SERVICE_KEY,
+        1,
+        "execute",
+        args_val,
+        CallOptions::new().with_cancel(tool_cancel.clone()),
+    );
     let raw_outcome = match effective_timeout {
         Some(dur) => match tokio::time::timeout(dur, call_fut).await {
             Ok(res) => res,
             Err(_) => {
+                tool_cancel.cancel();
                 let elapsed_ms = started.elapsed().as_millis();
                 return make_error_result(
                     call,
@@ -301,7 +488,14 @@ pub(crate) async fn execute_single_tool(
         Err(err) => ToolExecutionOutput::err_text(format!("tool `{}` failed: {err}", call.name)),
     };
 
-    let output = after_tool(output, max_output_bytes);
+    let output = match tool_policy.after_tool(tool_ctx, output, tool_cancel).await {
+        Ok(shaped) => shaped,
+        Err(err) => {
+            ToolExecutionOutput::err_text(format!("tool post-policy error (fail-closed): {err}"))
+        }
+    };
+    // Kernel safety floor always runs AFTER policy shaping so byte/image limits are never bypassed.
+    let output = after_tool(output, max_output_bytes, max_image_bytes).await;
     ToolResultMessage {
         tool_call_id: call.id.clone(),
         tool_name: call.name.clone(),
@@ -352,16 +546,87 @@ fn make_error_result(call: &PendingCall, message: String, clock: &dyn Clock) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cordis_agent_ir::ImageContent;
 
     #[test]
-    fn truncate_tool_output_respects_utf8_char_boundaries() {
+    fn truncate_tool_output_head_tail_respects_utf8_char_boundaries() {
         let mut out = ToolExecutionOutput::ok_text("你好世界abcde");
-        // "你好" = 6 bytes, "你" = 3 bytes; max_bytes = 5 must cut cleanly at 3 bytes ("你").
-        truncate_tool_output(&mut out, 5);
+        // 17 bytes total; max_bytes = 10 -> head_budget=4 -> "你" (3B), tail_budget=6 -> "abcde" (5B).
+        truncate_tool_output(&mut out, 10);
         let UserContent::Text { text } = &out.content[0] else {
             panic!("expected text");
         };
-        assert!(text.starts_with("你\n[truncated:"));
-        assert!(text.contains("14 bytes omitted"));
+        assert!(
+            text.starts_with("你\n[truncated: 9 bytes omitted]\n"),
+            "{text}"
+        );
+        assert!(text.ends_with("abcde"), "{text}");
+    }
+
+    #[test]
+    fn truncate_tool_output_enforces_image_byte_limit() {
+        let mut out = ToolExecutionOutput {
+            content: vec![
+                UserContent::text("caption"),
+                UserContent::Image(ImageContent {
+                    mime_type: "image/png".to_string(),
+                    data: "a".repeat(2048),
+                    is_url: false,
+                }),
+            ],
+            is_error: false,
+        };
+        truncate_tool_output_with_limits(&mut out, 1024, 1024);
+        assert!(out
+            .content
+            .iter()
+            .all(|c| !matches!(c, UserContent::Image(_))));
+        assert!(out.content.iter().any(|c| match c {
+            UserContent::Text { text } => text.contains("[image omitted: 2048 bytes"),
+            _ => false,
+        }));
+    }
+
+    #[test]
+    fn enforce_turn_budget_water_fills_without_shrinking_small_results() {
+        let mut results = vec![
+            ToolResultMessage {
+                tool_call_id: "c1".to_string(),
+                tool_name: "small".to_string(),
+                content: vec![UserContent::text("ok")],
+                is_error: false,
+                timestamp: 1,
+            },
+            ToolResultMessage {
+                tool_call_id: "c2".to_string(),
+                tool_name: "big1".to_string(),
+                content: vec![UserContent::text(format!(
+                    "HEAD1_{}_TAIL1",
+                    "x".repeat(5000)
+                ))],
+                is_error: false,
+                timestamp: 2,
+            },
+            ToolResultMessage {
+                tool_call_id: "c3".to_string(),
+                tool_name: "big2".to_string(),
+                content: vec![UserContent::text(format!(
+                    "HEAD2_{}_TAIL2",
+                    "y".repeat(5000)
+                ))],
+                is_error: false,
+                timestamp: 3,
+            },
+        ];
+        enforce_turn_tool_output_budget(&mut results, 1002);
+        let t = |i: usize| match &results[i].content[0] {
+            UserContent::Text { text } => text.as_str(),
+            _ => panic!("expected text"),
+        };
+        assert_eq!(t(0), "ok", "small result must remain untouched");
+        assert!(t(1).starts_with("HEAD1_") && t(1).ends_with("_TAIL1"));
+        assert!(t(1).contains("[truncated:"));
+        assert!(t(2).starts_with("HEAD2_") && t(2).ends_with("_TAIL2"));
+        assert!(t(2).contains("[truncated:"));
     }
 }

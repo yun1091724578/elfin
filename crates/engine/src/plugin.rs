@@ -1,18 +1,21 @@
 use crate::config::{validate_config, EnginePluginConfig};
-use crate::loop_runner::PROVIDER_SERVICE_KEY;
+use crate::policy::{ContextPolicy, EnginePolicies, RunObserver, ToolPolicy};
+use crate::run::PROVIDER_SERVICE_KEY;
 use crate::service::{EngineService, ENGINE_SERVICE_KEY};
 use crate::session::{
-    AtomicRunIdGenerator, Clock, InMemorySessionStore, RunIdGenerator, SessionStore, SystemClock,
+    AtomicRunIdGenerator, Clock, CordisSessionStore, InMemorySessionStore, RunIdGenerator,
+    SessionStore, SystemClock, SESSION_SERVICE_KEY,
 };
+use crate::tools::TOOLS_SERVICE_KEY;
 use cordis::core::{BoxFuture, Config, Ctx, Dyn, Inject, Plugin, ValidationError};
 use std::sync::Arc;
 
 /// Cordis T2 plugin mounting [`EngineService`] on service key `"engine@1"`.
 ///
-/// - Declares `"provider@1"` as a required dependency (`Inject::of(&["provider@1"])`) and
-///   registers `"tools@1"` as an optional dependency (inside [`EngineService::with_dependencies`])
-///   so the engine mounts cleanly without tools (pure chat mode) and resolves `"tools@1"`
-///   dynamically via `ctx.call_iface` whenever present.
+/// - Statically declares `"provider@1"` as a required dependency (`Plugin::inject`) and `"tools@1"`
+///   as an optional dependency (`Plugin::optional_inject`) so pre-mount capability reviews
+///   (`Capabilities` / `inspect` / `loader.report` / `MethodAllowList`) see the complete dependency
+///   surface before `apply()` runs, while allowing pure-chat activation when `"tools@1"` is absent.
 /// - Note on Cordis lifecycle: because `"provider@1"` is a required dependency, unloading or
 ///   re-mounting `provider@1` restarts this plugin fiber and clears the default per-mount
 ///   [`InMemorySessionStore`]. Hosts that want sessions to survive plugin reloads may pass an
@@ -21,6 +24,7 @@ pub struct EnginePlugin {
     session_store: Option<Arc<dyn SessionStore>>,
     clock: Arc<dyn Clock>,
     run_id_gen: Arc<dyn RunIdGenerator>,
+    policies: EnginePolicies,
 }
 
 impl Default for EnginePlugin {
@@ -35,6 +39,7 @@ impl EnginePlugin {
             session_store: None,
             clock: Arc::new(SystemClock),
             run_id_gen: Arc::new(AtomicRunIdGenerator::new()),
+            policies: EnginePolicies::default(),
         }
     }
 
@@ -56,6 +61,31 @@ impl EnginePlugin {
         self.run_id_gen = gen;
         self
     }
+
+    /// Replace the in-process [`ContextPolicy`] (pruning, summarization, overflow recovery).
+    pub fn with_context_policy(mut self, policy: Arc<dyn ContextPolicy>) -> Self {
+        self.policies.context = policy;
+        self
+    }
+
+    /// Replace the in-process [`ToolPolicy`] (approval gating, doom-loop guard, output spill).
+    pub fn with_tool_policy(mut self, policy: Arc<dyn ToolPolicy>) -> Self {
+        self.policies.tool = policy;
+        self
+    }
+
+    /// Append an additional read-only [`RunObserver`] alongside the default [`CordisEventObserver`].
+    pub fn with_observer(mut self, observer: Arc<dyn RunObserver>) -> Self {
+        self.policies.observers.push(observer);
+        self
+    }
+
+    /// Replace the full list of read-only [`RunObserver`]s (pass empty `Vec` to disable Cordis
+    /// `agent/*` event emissions).
+    pub fn with_observers(mut self, observers: Vec<Arc<dyn RunObserver>>) -> Self {
+        self.policies.observers = observers;
+        self
+    }
 }
 
 impl Plugin for EnginePlugin {
@@ -63,8 +93,19 @@ impl Plugin for EnginePlugin {
         "cordis-agent-engine"
     }
 
+    fn version(&self) -> Option<&str> {
+        Some(env!("CARGO_PKG_VERSION"))
+    }
+
     fn inject(&self) -> Inject {
         Inject::of(&[PROVIDER_SERVICE_KEY])
+    }
+
+    fn optional_inject(&self) -> Vec<String> {
+        vec![
+            TOOLS_SERVICE_KEY.to_string(),
+            SESSION_SERVICE_KEY.to_string(),
+        ]
     }
 
     fn provision(&self) -> Vec<String> {
@@ -87,6 +128,7 @@ impl Plugin for EnginePlugin {
         let external_store = self.session_store.clone();
         let clock = Arc::clone(&self.clock);
         let run_id_gen = Arc::clone(&self.run_id_gen);
+        let policies = self.policies.clone();
         Box::pin(async move {
             let parsed: EnginePluginConfig = if config.is_null() {
                 EnginePluginConfig::default()
@@ -100,10 +142,23 @@ impl Plugin for EnginePlugin {
                     format!("invalid cordis-agent-engine config: {}", issues.join("; ")).into(),
                 );
             }
-            let store = external_store.unwrap_or_else(|| Arc::new(InMemorySessionStore::new()));
+            let store: Arc<dyn SessionStore> = if let Some(ext) = external_store {
+                ext
+            } else if ctx.get(SESSION_SERVICE_KEY).is_some() {
+                Arc::new(CordisSessionStore::new(ctx.clone()))
+            } else if parsed.require_session_service {
+                return Err(
+                    "require_session_service is true, but Cordis `session@1` service is not mounted (fail-closed)"
+                        .into(),
+                );
+            } else {
+                Arc::new(InMemorySessionStore::new())
+            };
             let service = Arc::new(
-                EngineService::with_dependencies(&ctx, parsed, store, clock, run_id_gen)
-                    .map_err(|e| -> cordis::core::Error { e.to_string().into() })?,
+                EngineService::with_dependencies_and_policies(
+                    &ctx, parsed, store, clock, run_id_gen, policies,
+                )
+                .map_err(|e| -> cordis::core::Error { e.to_string().into() })?,
             );
             let dyn_service = Dyn::shared(Arc::clone(&service)).with_adapter(service);
             ctx.provide(ENGINE_SERVICE_KEY, dyn_service)?;

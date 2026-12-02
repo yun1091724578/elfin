@@ -1,7 +1,14 @@
-use crate::error::{EngineError, EngineResult};
-use cordis::core::CancelToken;
-use cordis_agent_ir::{now_ms, CancelOutcome, Message, SessionSnapshot, SteerOutcome, UserContent};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use crate::config::EvictionPolicy;
+use crate::error::{EngineError, EngineErrorKind, EngineResult};
+use cordis::core::{BoxFuture, CallOptions, CancelToken, Ctx, ErrorPayload};
+use cordis_agent_ir::{
+    now_ms, CancelOutcome, Message, SessionAppendRequest, SessionAppendResponse,
+    SessionContainsRequest, SessionContainsResponse, SessionCountResponse, SessionEvictIdleRequest,
+    SessionEvictIdleResponse, SessionLoadRequest, SessionResetRequest, SessionSnapshot,
+    SteerOutcome, UserContent,
+};
+pub use cordis_agent_ir::{SessionAppend, SessionRecord, SESSION_SERVICE_KEY};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
@@ -51,37 +58,65 @@ impl RunIdGenerator for AtomicRunIdGenerator {
 }
 
 // ============================================================================
-// Narrow SessionStore Seam (ADR 0001 §2 Decision 2)
+// Narrow SessionStore Seam (ADR 0001 §2 Decision 2 + ADR 0002 Step C-2)
 // ============================================================================
 
-/// Persisted state of a single agent session.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct SessionRecord {
-    pub system_prompt: Option<String>,
-    pub messages: Vec<Message>,
-}
-
-/// Narrow storage abstraction allowing `cordis-agent-engine` to start with an in-memory store
-/// while preserving a zero-rewrite seam for Phase-2 `session@1` / persistent backends.
+/// Async, incremental, CAS-protected storage seam allowing `cordis-agent-engine` to run with
+/// either [`InMemorySessionStore`] or a Cordis `"session@1"` service ([`CordisSessionStore`]).
 ///
-/// Session admission capacity (`max_sessions`) is enforced centrally by [`SessionCoordinator`]
-/// from the active [`crate::config::EnginePluginConfig`] so hot config updates never split-brain
-/// against a stale store-side cap.
+/// Session admission capacity (`max_sessions`) and eviction mode (`session_eviction`) are
+/// enforced centrally by [`SessionCoordinator`] from the active
+/// [`crate::config::EnginePluginConfig`] so hot config updates never split-brain against stale
+/// store-side settings.
 pub trait SessionStore: Send + Sync + 'static {
-    fn load(&self, session_id: &str) -> EngineResult<Option<SessionRecord>>;
-    fn save(&self, session_id: &str, record: SessionRecord) -> EngineResult<()>;
-    fn reset(&self, session_id: &str) -> EngineResult<()>;
-    fn session_count(&self) -> usize;
+    /// Load the current session record (including its monotonic `version`).
+    fn load(&self, session_id: &str) -> BoxFuture<EngineResult<Option<SessionRecord>>>;
 
-    fn contains(&self, session_id: &str) -> bool {
-        self.load(session_id).ok().flatten().is_some()
+    /// Atomically append `delta` to `session_id` if and only if the stored revision matches
+    /// `expected_version` (`0` for a not-yet-created session), returning the new version.
+    ///
+    /// Must fail closed with [`EngineErrorKind::SessionBusy`] on version mismatch so concurrent
+    /// writers sharing a store never silently overwrite each other.
+    fn append(
+        &self,
+        session_id: &str,
+        expected_version: u64,
+        delta: SessionAppend,
+    ) -> BoxFuture<EngineResult<u64>>;
+
+    /// Delete all stored state for `session_id`.
+    fn reset(&self, session_id: &str) -> BoxFuture<EngineResult<()>>;
+
+    /// Current number of stored sessions.
+    fn session_count(&self) -> BoxFuture<EngineResult<usize>>;
+
+    /// Fast existence check (defaults to `load(...).is_some()`).
+    fn contains(&self, session_id: &str) -> BoxFuture<EngineResult<bool>> {
+        let fut = self.load(session_id);
+        Box::pin(async move { Ok(fut.await?.is_some()) })
+    }
+
+    /// Best-effort eviction of one idle session whose ID is NOT in `protected_ids` when
+    /// `EvictionPolicy::LruIdle` is enabled and `max_sessions` is reached.
+    /// Returns `Ok(true)` if an idle session was evicted, `Ok(false)` if none could be evicted.
+    fn evict_idle(&self, _protected_ids: &HashSet<String>) -> BoxFuture<EngineResult<bool>> {
+        Box::pin(async { Ok(false) })
     }
 }
 
-/// Poison-safe in-memory [`SessionStore`].
+struct StoredSession {
+    version: u64,
+    system_prompt: Option<String>,
+    messages: Vec<Message>,
+    last_access_seq: AtomicU64,
+}
+
+/// Poison-safe in-memory [`SessionStore`] with O(delta) append, optimistic CAS (`expected_version`),
+/// and read-lock-friendly LRU recency tracking for optional idle eviction.
 #[derive(Default)]
 pub struct InMemorySessionStore {
-    sessions: RwLock<BTreeMap<String, SessionRecord>>,
+    sessions: RwLock<BTreeMap<String, StoredSession>>,
+    access_seq: AtomicU64,
 }
 
 impl InMemorySessionStore {
@@ -89,36 +124,259 @@ impl InMemorySessionStore {
         Self::default()
     }
 
-    fn read_map(&self) -> RwLockReadGuard<'_, BTreeMap<String, SessionRecord>> {
+    fn next_access_seq(&self) -> u64 {
+        self.access_seq
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1)
+    }
+
+    fn read_map(&self) -> RwLockReadGuard<'_, BTreeMap<String, StoredSession>> {
         self.sessions.read().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn write_map(&self) -> RwLockWriteGuard<'_, BTreeMap<String, SessionRecord>> {
+    fn write_map(&self) -> RwLockWriteGuard<'_, BTreeMap<String, StoredSession>> {
         self.sessions.write().unwrap_or_else(|e| e.into_inner())
     }
 }
 
 impl SessionStore for InMemorySessionStore {
-    fn load(&self, session_id: &str) -> EngineResult<Option<SessionRecord>> {
-        Ok(self.read_map().get(session_id).cloned())
+    fn load(&self, session_id: &str) -> BoxFuture<EngineResult<Option<SessionRecord>>> {
+        let rec = self.read_map().get(session_id).map(|entry| {
+            entry
+                .last_access_seq
+                .store(self.next_access_seq(), Ordering::Relaxed);
+            SessionRecord {
+                version: entry.version,
+                system_prompt: entry.system_prompt.clone(),
+                messages: entry.messages.clone(),
+            }
+        });
+        Box::pin(async move { Ok(rec) })
     }
 
-    fn save(&self, session_id: &str, record: SessionRecord) -> EngineResult<()> {
-        self.write_map().insert(session_id.to_string(), record);
-        Ok(())
+    fn append(
+        &self,
+        session_id: &str,
+        expected_version: u64,
+        delta: SessionAppend,
+    ) -> BoxFuture<EngineResult<u64>> {
+        let mut map = self.write_map();
+        let seq = self.next_access_seq();
+        let res = match map.get_mut(session_id) {
+            Some(entry) => {
+                if entry.version != expected_version {
+                    Err(EngineError::new(
+                        EngineErrorKind::SessionBusy,
+                        format!(
+                            "optimistic concurrency conflict on session `{session_id}`: expected version {expected_version}, actual {}",
+                            entry.version
+                        ),
+                    ))
+                } else {
+                    if let Some(prompt) = delta.set_system_prompt {
+                        entry.system_prompt = prompt;
+                    }
+                    entry.messages.extend(delta.messages);
+                    entry.version = entry.version.saturating_add(1);
+                    entry.last_access_seq.store(seq, Ordering::Relaxed);
+                    Ok(entry.version)
+                }
+            }
+            None => {
+                if expected_version != 0 {
+                    Err(EngineError::new(
+                        EngineErrorKind::SessionBusy,
+                        format!(
+                            "optimistic concurrency conflict on session `{session_id}`: expected version {expected_version}, actual 0"
+                        ),
+                    ))
+                } else {
+                    let system_prompt = delta.set_system_prompt.flatten();
+                    map.insert(
+                        session_id.to_string(),
+                        StoredSession {
+                            version: 1,
+                            system_prompt,
+                            messages: delta.messages,
+                            last_access_seq: AtomicU64::new(seq),
+                        },
+                    );
+                    Ok(1)
+                }
+            }
+        };
+        Box::pin(async move { res })
     }
 
-    fn reset(&self, session_id: &str) -> EngineResult<()> {
+    fn reset(&self, session_id: &str) -> BoxFuture<EngineResult<()>> {
         self.write_map().remove(session_id);
-        Ok(())
+        Box::pin(async { Ok(()) })
     }
 
-    fn session_count(&self) -> usize {
-        self.read_map().len()
+    fn session_count(&self) -> BoxFuture<EngineResult<usize>> {
+        let len = self.read_map().len();
+        Box::pin(async move { Ok(len) })
     }
 
-    fn contains(&self, session_id: &str) -> bool {
-        self.read_map().contains_key(session_id)
+    fn contains(&self, session_id: &str) -> BoxFuture<EngineResult<bool>> {
+        let exists = self.read_map().contains_key(session_id);
+        Box::pin(async move { Ok(exists) })
+    }
+
+    fn evict_idle(&self, protected_ids: &HashSet<String>) -> BoxFuture<EngineResult<bool>> {
+        let mut map = self.write_map();
+        let victim = map
+            .iter()
+            .filter(|(id, _)| !protected_ids.contains(*id))
+            .min_by_key(|(_, entry)| entry.last_access_seq.load(Ordering::Relaxed))
+            .map(|(id, _)| id.clone());
+        let evicted = match victim {
+            Some(id) => map.remove(&id).is_some(),
+            None => false,
+        };
+        Box::pin(async move { Ok(evicted) })
+    }
+}
+
+/// Fail-closed [`SessionStore`] adapter delegating every operation to Cordis `"session@1"` via
+/// `Ctx::call_iface_with` (zero silent fallback to in-memory storage).
+#[derive(Clone)]
+pub struct CordisSessionStore {
+    ctx: Ctx,
+}
+
+impl CordisSessionStore {
+    pub fn new(ctx: Ctx) -> Self {
+        Self { ctx }
+    }
+
+    async fn call_session(
+        &self,
+        method: &'static str,
+        payload: serde_json::Value,
+    ) -> EngineResult<serde_json::Value> {
+        if self.ctx.get(SESSION_SERVICE_KEY).is_none() {
+            return Err(EngineError::lifecycle_unavailable(format!(
+                "session@1 service is not available for `{method}` (fail-closed)"
+            )));
+        }
+        self.ctx
+            .call_iface_with(SESSION_SERVICE_KEY, 1, method, payload, CallOptions::new())
+            .await
+            .map_err(|err| classify_session_call_error(method, &err))
+    }
+}
+
+fn classify_session_call_error(method: &str, err: &cordis::core::Error) -> EngineError {
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(err.as_ref());
+    while let Some(node) = current {
+        if let Some(payload) = node.downcast_ref::<ErrorPayload>() {
+            let kind = match payload.code.as_str() {
+                "session.busy" => EngineErrorKind::SessionBusy,
+                "session.bad_request" => EngineErrorKind::BadRequest,
+                "session.corrupt" | "session.protocol" => EngineErrorKind::Protocol,
+                "session.io" => EngineErrorKind::ResourceExhausted,
+                _ => EngineErrorKind::LifecycleUnavailable,
+            };
+            return EngineError::new(kind, payload.error.clone());
+        }
+        current = node.source();
+    }
+    EngineError::lifecycle_unavailable(format!("session@1::{method} failed: {err}"))
+}
+
+impl SessionStore for CordisSessionStore {
+    fn load(&self, session_id: &str) -> BoxFuture<EngineResult<Option<SessionRecord>>> {
+        let this = self.clone();
+        let req = SessionLoadRequest {
+            session_id: session_id.to_string(),
+        };
+        Box::pin(async move {
+            let payload = serde_json::to_value(req)
+                .map_err(|e| EngineError::protocol(format!("serialize session load: {e}")))?;
+            let raw = this.call_session("load", payload).await?;
+            serde_json::from_value(raw)
+                .map_err(|e| EngineError::protocol(format!("invalid session@1::load reply: {e}")))
+        })
+    }
+
+    fn append(
+        &self,
+        session_id: &str,
+        expected_version: u64,
+        delta: SessionAppend,
+    ) -> BoxFuture<EngineResult<u64>> {
+        let this = self.clone();
+        let req = SessionAppendRequest {
+            session_id: session_id.to_string(),
+            expected_version,
+            delta,
+        };
+        Box::pin(async move {
+            let payload = serde_json::to_value(req)
+                .map_err(|e| EngineError::protocol(format!("serialize session append: {e}")))?;
+            let raw = this.call_session("append", payload).await?;
+            let resp: SessionAppendResponse = serde_json::from_value(raw).map_err(|e| {
+                EngineError::protocol(format!("invalid session@1::append reply: {e}"))
+            })?;
+            Ok(resp.version)
+        })
+    }
+
+    fn reset(&self, session_id: &str) -> BoxFuture<EngineResult<()>> {
+        let this = self.clone();
+        let req = SessionResetRequest {
+            session_id: session_id.to_string(),
+        };
+        Box::pin(async move {
+            let payload = serde_json::to_value(req)
+                .map_err(|e| EngineError::protocol(format!("serialize session reset: {e}")))?;
+            let _ = this.call_session("reset", payload).await?;
+            Ok(())
+        })
+    }
+
+    fn session_count(&self) -> BoxFuture<EngineResult<usize>> {
+        let this = self.clone();
+        Box::pin(async move {
+            let raw = this.call_session("count", serde_json::json!({})).await?;
+            let resp: SessionCountResponse = serde_json::from_value(raw).map_err(|e| {
+                EngineError::protocol(format!("invalid session@1::count reply: {e}"))
+            })?;
+            Ok(resp.count)
+        })
+    }
+
+    fn contains(&self, session_id: &str) -> BoxFuture<EngineResult<bool>> {
+        let this = self.clone();
+        let req = SessionContainsRequest {
+            session_id: session_id.to_string(),
+        };
+        Box::pin(async move {
+            let payload = serde_json::to_value(req)
+                .map_err(|e| EngineError::protocol(format!("serialize session contains: {e}")))?;
+            let raw = this.call_session("contains", payload).await?;
+            let resp: SessionContainsResponse = serde_json::from_value(raw).map_err(|e| {
+                EngineError::protocol(format!("invalid session@1::contains reply: {e}"))
+            })?;
+            Ok(resp.exists)
+        })
+    }
+
+    fn evict_idle(&self, protected_ids: &HashSet<String>) -> BoxFuture<EngineResult<bool>> {
+        let this = self.clone();
+        let req = SessionEvictIdleRequest {
+            protected_ids: protected_ids.iter().cloned().collect(),
+        };
+        Box::pin(async move {
+            let payload = serde_json::to_value(req)
+                .map_err(|e| EngineError::protocol(format!("serialize session evict_idle: {e}")))?;
+            let raw = this.call_session("evict_idle", payload).await?;
+            let resp: SessionEvictIdleResponse = serde_json::from_value(raw).map_err(|e| {
+                EngineError::protocol(format!("invalid session@1::evict_idle reply: {e}"))
+            })?;
+            Ok(resp.evicted)
+        })
     }
 }
 
@@ -130,19 +388,24 @@ struct ActiveRunState {
     run_cancel: CancelToken,
     steer_queue: VecDeque<Vec<UserContent>>,
     max_steer_queue: usize,
+    /// True while this run's session has not yet been created in `SessionStore`, allowing
+    /// O(1) capacity admission without looping `store.contains()` under a synchronous mutex.
+    unpersisted: bool,
 }
 
 /// Coordinates active per-session runs, bounded steer queues, atomic exit checkpoints,
-/// single-source `max_sessions` admission, and RAII slot cleanup so a `session_id` can never
-/// become permanently stuck as busy.
+/// single-source `max_sessions` admission + optional LRU eviction, and RAII slot cleanup so a
+/// `session_id` can never become permanently stuck as busy.
 pub(crate) struct SessionCoordinator {
     active: Mutex<HashMap<String, ActiveRunState>>,
+    admission_gate: tokio::sync::Mutex<()>,
 }
 
 impl SessionCoordinator {
     pub(crate) fn new() -> Self {
         Self {
             active: Mutex::new(HashMap::new()),
+            admission_gate: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -151,33 +414,60 @@ impl SessionCoordinator {
     }
 
     /// Atomically acquire the active run slot for `session_id`, enforcing single-run-per-session
-    /// serialization and `max_sessions` capacity across both stored and in-flight new sessions.
-    pub(crate) fn try_acquire_run(
+    /// serialization, `max_sessions` capacity across stored and unpersisted in-flight sessions,
+    /// and optional `EvictionPolicy::LruIdle` without holding a synchronous mutex across `.await`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn try_acquire_run(
         self: &Arc<Self>,
         session_id: &str,
         run_cancel: CancelToken,
         max_steer_queue: usize,
         store: &dyn SessionStore,
         max_sessions: usize,
+        eviction: EvictionPolicy,
     ) -> EngineResult<SessionRunGuard> {
-        let mut active = self.lock_active();
-        if active.contains_key(session_id) {
+        if self.lock_active().contains_key(session_id) {
             return Err(EngineError::session_busy(session_id));
         }
-        if !store.contains(session_id) {
-            let active_unstored = active.keys().filter(|id| !store.contains(id)).count();
-            if store.session_count().saturating_add(active_unstored) >= max_sessions {
-                return Err(EngineError::resource_exhausted(format!(
-                    "session capacity reached (max_sessions={max_sessions})"
-                )));
+
+        let _gate = self.admission_gate.lock().await;
+        if self.lock_active().contains_key(session_id) {
+            return Err(EngineError::session_busy(session_id));
+        }
+
+        let exists_in_store = store.contains(session_id).await?;
+        if !exists_in_store {
+            let mut stored_count = store.session_count().await?;
+            let active_unpersisted = self
+                .lock_active()
+                .values()
+                .filter(|s| s.unpersisted)
+                .count();
+            if stored_count.saturating_add(active_unpersisted) >= max_sessions {
+                if eviction != EvictionPolicy::LruIdle {
+                    return Err(EngineError::resource_exhausted(format!(
+                        "session capacity reached (max_sessions={max_sessions})"
+                    )));
+                }
+                let protected: HashSet<String> = self.lock_active().keys().cloned().collect();
+                while stored_count.saturating_add(active_unpersisted) >= max_sessions {
+                    if !store.evict_idle(&protected).await? {
+                        return Err(EngineError::resource_exhausted(format!(
+                            "session capacity reached (max_sessions={max_sessions})"
+                        )));
+                    }
+                    stored_count = store.session_count().await?;
+                }
             }
         }
-        active.insert(
+
+        self.lock_active().insert(
             session_id.to_string(),
             ActiveRunState {
                 run_cancel,
                 steer_queue: VecDeque::new(),
                 max_steer_queue: max_steer_queue.max(1),
+                unpersisted: !exists_in_store,
             },
         );
         Ok(SessionRunGuard {
@@ -185,6 +475,13 @@ impl SessionCoordinator {
             session_id: session_id.to_string(),
             released: false,
         })
+    }
+
+    /// Clear the `unpersisted` flag once the session's first delta has been written to the store.
+    pub(crate) fn mark_session_persisted(&self, session_id: &str) {
+        if let Some(state) = self.lock_active().get_mut(session_id) {
+            state.unpersisted = false;
+        }
     }
 
     pub(crate) fn is_running(&self, session_id: &str) -> bool {
@@ -288,13 +585,13 @@ impl SessionCoordinator {
         }
     }
 
-    pub(crate) fn snapshot(
+    pub(crate) async fn snapshot(
         &self,
         session_id: &str,
         store: &dyn SessionStore,
     ) -> EngineResult<SessionSnapshot> {
         let is_running = self.is_running(session_id);
-        let rec = store.load(session_id)?.unwrap_or_default();
+        let rec = store.load(session_id).await?.unwrap_or_default();
         Ok(SessionSnapshot {
             session_id: session_id.to_string(),
             system_prompt: rec.system_prompt,
@@ -303,16 +600,16 @@ impl SessionCoordinator {
         })
     }
 
-    pub(crate) fn reset_if_idle(
+    pub(crate) async fn reset_if_idle(
         &self,
         session_id: &str,
         store: &dyn SessionStore,
     ) -> EngineResult<()> {
-        let active = self.lock_active();
-        if active.contains_key(session_id) {
+        let _gate = self.admission_gate.lock().await;
+        if self.lock_active().contains_key(session_id) {
             return Err(EngineError::session_busy(session_id));
         }
-        store.reset(session_id)
+        store.reset(session_id).await
     }
 }
 

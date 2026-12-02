@@ -1,0 +1,577 @@
+//! Barrier-partitioned, fiber-scoped tool execution phase (ADR 0001 §2 Decisions 5–6 +
+//! ADR 0002 §3 `tool_phase.rs`).
+
+use crate::policy::{count_consecutive_identical_calls, EnginePolicies};
+use crate::run::budget::{AbortReason, BudgetGuard};
+use crate::run::route::strip_incomplete_tool_calls;
+use crate::run::settle::TurnDirective;
+use crate::run::turn::run_with_correlation;
+use crate::run::{FrozenRunPlan, RunState};
+use crate::session::{Clock, SessionCoordinator};
+use crate::tools::{
+    enforce_turn_tool_output_budget, execute_single_tool, make_not_started_result,
+    make_outcome_unknown_result, partition_barrier_segments, BarrierSegment, FrozenToolCatalog,
+    PendingCall, ToolInvocationMeta,
+};
+use cordis::core::{CancelToken, Ctx, SpawnScopedError};
+use cordis_agent_ir::{
+    AgentEvent, AssistantMessage, BudgetExceededReason, ToolResultMessage, UserContent,
+};
+use futures_util::stream::{FuturesUnordered, StreamExt};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context as TaskContext, Poll};
+use std::time::Duration;
+use tokio::sync::oneshot;
+use tokio::time::Instant;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ToolInterrupt {
+    Steer,
+    Cancelled,
+    WallTime,
+}
+
+impl From<AbortReason> for ToolInterrupt {
+    fn from(reason: AbortReason) -> Self {
+        match reason {
+            AbortReason::Cancelled => Self::Cancelled,
+            AbortReason::WallTime => Self::WallTime,
+        }
+    }
+}
+
+pub(crate) struct ToolPhaseConfig<'a> {
+    pub(crate) session_id: &'a str,
+    pub(crate) run_id: &'a str,
+    pub(crate) correlation_id: Option<&'a str>,
+    pub(crate) tool_timeout: Option<Duration>,
+    pub(crate) cancel_grace: Duration,
+    pub(crate) max_parallel_tools: usize,
+    pub(crate) max_tool_output_bytes: usize,
+    pub(crate) max_turn_tool_output_bytes: usize,
+    pub(crate) max_tool_image_bytes: usize,
+}
+
+impl<'a> ToolPhaseConfig<'a> {
+    pub(crate) fn from_plan(plan: &'a FrozenRunPlan) -> Self {
+        Self {
+            session_id: &plan.session_id,
+            run_id: &plan.run_id,
+            correlation_id: plan.correlation_id.as_deref(),
+            tool_timeout: plan.tool_timeout,
+            cancel_grace: plan.cancel_grace,
+            max_parallel_tools: plan.max_parallel_tools,
+            max_tool_output_bytes: plan.max_tool_output_bytes,
+            max_turn_tool_output_bytes: plan.max_turn_tool_output_bytes,
+            max_tool_image_bytes: plan.max_tool_image_bytes,
+        }
+    }
+}
+
+pub(crate) struct ToolPhaseContext<'a> {
+    pub(crate) ctx: &'a Ctx,
+    pub(crate) catalog: &'a FrozenToolCatalog,
+    pub(crate) coordinator: &'a SessionCoordinator,
+    pub(crate) clock: &'a Arc<dyn Clock>,
+    pub(crate) policies: &'a EnginePolicies,
+    pub(crate) cfg: ToolPhaseConfig<'a>,
+}
+
+struct ToolPhaseOutcome {
+    ordered_results: Vec<ToolResultMessage>,
+    interrupted: Option<ToolInterrupt>,
+}
+
+/// Handle to a fiber-scoped in-flight tool call (`Ctx::spawn_scoped`), decoupling concurrent
+/// tool progress from `mpsc` event channel backpressure and cancelling the child token on drop.
+struct InFlightTool {
+    idx: usize,
+    cancel: CancelToken,
+    rx: oneshot::Receiver<(usize, Option<ToolResultMessage>)>,
+    completed: bool,
+}
+
+impl Future for InFlightTool {
+    type Output = (usize, Option<ToolResultMessage>);
+
+    fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        match Pin::new(&mut this.rx).poll(cx) {
+            Poll::Ready(Ok((idx, res))) => {
+                this.completed = true;
+                Poll::Ready((idx, res))
+            }
+            Poll::Ready(Err(_)) => {
+                this.completed = true;
+                Poll::Ready((this.idx, None))
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+impl Drop for InFlightTool {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.cancel.cancel();
+        }
+    }
+}
+
+/// Recover from a `max_tokens`-truncated tool turn without executing any tools: strips incomplete
+/// tool calls, commits `[TOOL_NOT_STARTED]` results + `<tool_call_truncated>` + steers atomically.
+pub(crate) async fn recover_truncated_tools(
+    env: &ToolPhaseContext<'_>,
+    turn: u32,
+    assistant_msg: AssistantMessage,
+    complete_calls: &[PendingCall],
+    incomplete_names: &[String],
+    state: &mut RunState,
+) -> TurnDirective {
+    if !state.budget.has_remaining_turn_budget() {
+        return TurnDirective::BudgetExceeded(BudgetExceededReason::MaxTurns);
+    }
+    let steers = env.coordinator.drain_steers(env.cfg.session_id);
+    let (synthetic_results, appended_steers) = match state
+        .journal
+        .commit_truncated_recovery(
+            assistant_msg,
+            complete_calls,
+            incomplete_names,
+            steers,
+            env.clock.as_ref(),
+        )
+        .await
+    {
+        Ok(out) => out,
+        Err(error) => {
+            return TurnDirective::Failed {
+                error,
+                partial: None,
+            };
+        }
+    };
+    for result in synthetic_results {
+        state
+            .sink
+            .emit(AgentEvent::ToolCallFinished { turn, result }, &state.budget)
+            .await;
+    }
+    if !appended_steers.is_empty() {
+        state
+            .sink
+            .emit(
+                AgentEvent::SteerApplied {
+                    turn,
+                    messages: appended_steers,
+                },
+                &state.budget,
+            )
+            .await;
+    }
+    TurnDirective::Continue
+}
+
+/// Full tool-execution phase: checks batch budgets, commits the assistant tool-call turn,
+/// executes barrier segments, stages three-state results, and commits `<turn_aborted>` or steers.
+pub(crate) async fn run_tool_phase(
+    env: &ToolPhaseContext<'_>,
+    turn: u32,
+    mut assistant_msg: AssistantMessage,
+    complete_calls: Vec<PendingCall>,
+    state: &mut RunState,
+) -> TurnDirective {
+    if let Some(reason) = state.budget.check_tool_batch(complete_calls.len()) {
+        return TurnDirective::BudgetExceeded(reason);
+    }
+    strip_incomplete_tool_calls(&mut assistant_msg);
+    if let Err(error) = state
+        .journal
+        .commit_and_persist_assistant(assistant_msg)
+        .await
+    {
+        return TurnDirective::Failed {
+            error,
+            partial: None,
+        };
+    }
+
+    let outcome = execute_tool_phase(env, turn, &complete_calls, state).await;
+    state.journal.stage_tool_results(outcome.ordered_results);
+
+    match outcome.interrupted {
+        Some(ToolInterrupt::Cancelled) => {
+            state
+                .journal
+                .append_turn_aborted_best_effort("cancelled", env.clock.as_ref())
+                .await;
+            TurnDirective::Cancelled { partial: None }
+        }
+        Some(ToolInterrupt::WallTime) => {
+            state
+                .journal
+                .append_turn_aborted_best_effort("wall_time_budget_exceeded", env.clock.as_ref())
+                .await;
+            TurnDirective::BudgetExceeded(BudgetExceededReason::WallTime)
+        }
+        Some(ToolInterrupt::Steer) | None => {
+            let steers = env.coordinator.drain_steers(env.cfg.session_id);
+            match state.journal.apply_steers(steers, env.clock.as_ref()).await {
+                Ok(appended) => {
+                    if !appended.is_empty() {
+                        state
+                            .sink
+                            .emit(
+                                AgentEvent::SteerApplied {
+                                    turn,
+                                    messages: appended,
+                                },
+                                &state.budget,
+                            )
+                            .await;
+                    }
+                    TurnDirective::Continue
+                }
+                Err(error) => TurnDirective::Failed {
+                    error,
+                    partial: None,
+                },
+            }
+        }
+    }
+}
+
+/// Execute all closed tool calls in `complete_calls` across barrier-partitioned segments,
+/// filling unfinished slots with exact three-state results (`[TOOL_NOT_STARTED]` vs
+/// `[TOOL_OUTCOME_UNKNOWN]`) and applying the deterministic per-turn output byte budget.
+async fn execute_tool_phase(
+    env: &ToolPhaseContext<'_>,
+    turn: u32,
+    complete_calls: &[PendingCall],
+    state: &mut RunState,
+) -> ToolPhaseOutcome {
+    let mut results: Vec<Option<ToolResultMessage>> = vec![None; complete_calls.len()];
+    let mut started_at: Vec<Option<Instant>> = vec![None; complete_calls.len()];
+
+    // If steer arrived during LLM streaming, skip ALL unstarted tools cleanly at this boundary.
+    let mut interrupted = if env.coordinator.has_pending_steer(env.cfg.session_id) {
+        Some(ToolInterrupt::Steer)
+    } else {
+        let segments = partition_barrier_segments(complete_calls, env.catalog);
+        let mut interrupt: Option<ToolInterrupt> = None;
+        for seg in &segments {
+            interrupt = execute_barrier_segment(
+                env,
+                turn,
+                seg,
+                complete_calls,
+                &mut results,
+                &mut started_at,
+                state,
+            )
+            .await;
+            if interrupt.is_some() {
+                break;
+            }
+        }
+        interrupt
+    };
+
+    // Re-check abort in case cancel/wall-time fired during the final event flush.
+    if interrupted.is_none() {
+        if let Some(abort) = state.budget.check_abort() {
+            interrupted = Some(abort.into());
+        }
+    }
+
+    // Fill every unfinished slot with the exact three-state synthetic result.
+    let reason_label = match interrupted {
+        Some(ToolInterrupt::Steer) => "interrupted by user steer",
+        Some(ToolInterrupt::Cancelled) => "run cancelled",
+        Some(ToolInterrupt::WallTime) => "run wall time budget exceeded",
+        None => "skipped",
+    };
+    for call in complete_calls {
+        if results[call.index].is_none() {
+            let synthetic = if let Some(t0) = started_at[call.index] {
+                make_outcome_unknown_result(call, t0.elapsed(), reason_label, env.clock.as_ref())
+            } else {
+                make_not_started_result(call, reason_label, env.clock.as_ref())
+            };
+            state
+                .sink
+                .emit(
+                    AgentEvent::ToolCallFinished {
+                        turn,
+                        result: synthetic.clone(),
+                    },
+                    &state.budget,
+                )
+                .await;
+            results[call.index] = Some(synthetic);
+        }
+    }
+
+    let mut ordered_results: Vec<ToolResultMessage> = results.into_iter().flatten().collect();
+    enforce_turn_tool_output_budget(&mut ordered_results, env.cfg.max_turn_tool_output_bytes);
+    ToolPhaseOutcome {
+        ordered_results,
+        interrupted,
+    }
+}
+
+async fn execute_barrier_segment(
+    env: &ToolPhaseContext<'_>,
+    turn: u32,
+    seg: &BarrierSegment,
+    complete_calls: &[PendingCall],
+    results: &mut [Option<ToolResultMessage>],
+    started_at: &mut [Option<Instant>],
+    state: &mut RunState,
+) -> Option<ToolInterrupt> {
+    if let Some(reason) = check_interrupt(&state.budget, env.coordinator, env.cfg.session_id) {
+        return Some(reason);
+    }
+
+    let concurrency_limit = if seg.parallel {
+        env.cfg.max_parallel_tools.max(1)
+    } else {
+        1
+    };
+
+    let mut in_flight: FuturesUnordered<InFlightTool> = FuturesUnordered::new();
+    let mut next_idx = 0usize;
+    let mut interrupted: Option<ToolInterrupt> = None;
+
+    while next_idx < seg.calls.len() || !in_flight.is_empty() {
+        while interrupted.is_none()
+            && next_idx < seg.calls.len()
+            && in_flight.len() < concurrency_limit
+            && check_interrupt(&state.budget, env.coordinator, env.cfg.session_id).is_none()
+        {
+            let call = &seg.calls[next_idx];
+            let idx = call.index;
+
+            // Emit ToolCallStarted BEFORE marking `started_at` or spawning so if cancel or
+            // wall-time expires during event backpressure, the unstarted tool is settled as
+            // TOOL_NOT_STARTED rather than TOOL_OUTCOME_UNKNOWN.
+            state
+                .sink
+                .emit(
+                    AgentEvent::ToolCallStarted {
+                        turn,
+                        tool_call_id: call.id.clone(),
+                        name: call.name.clone(),
+                    },
+                    &state.budget,
+                )
+                .await;
+
+            if let Some(reason) =
+                check_interrupt(&state.budget, env.coordinator, env.cfg.session_id)
+            {
+                interrupted = Some(reason);
+                break;
+            }
+
+            next_idx += 1;
+            let consecutive = count_consecutive_identical_calls(
+                state.journal.messages(),
+                &call.id,
+                &call.name,
+                &call.arguments,
+            );
+            match spawn_tool_call(env, turn, call, consecutive, &state.budget) {
+                Ok(handle) => {
+                    started_at[idx] = Some(Instant::now());
+                    state.budget.record_tool_dispatched();
+                    in_flight.push(handle);
+                }
+                Err(_) => {
+                    interrupted = Some(ToolInterrupt::Cancelled);
+                    break;
+                }
+            }
+        }
+
+        if matches!(
+            interrupted,
+            Some(ToolInterrupt::Cancelled | ToolInterrupt::WallTime)
+        ) {
+            drain_in_flight_on_abort(&mut in_flight, env.cfg.cancel_grace).await;
+            return interrupted;
+        }
+
+        if in_flight.is_empty() {
+            if interrupted.is_none() {
+                interrupted = check_interrupt(&state.budget, env.coordinator, env.cfg.session_id);
+            }
+            break;
+        }
+
+        // Race in-flight tool completions against hard cancel and wall-time deadline.
+        // Steer intentionally lets already in-flight calls in the active barrier segment
+        // settle without tearing half-executed side effects.
+        let selected = tokio::select! {
+            biased;
+            _ = state.budget.cancelled() => Err(ToolInterrupt::Cancelled),
+            _ = state.budget.wait_wall_deadline() => Err(ToolInterrupt::WallTime),
+            item = in_flight.next() => Ok(item),
+        };
+        match selected {
+            Err(reason) => {
+                drain_in_flight_on_abort(&mut in_flight, env.cfg.cancel_grace).await;
+                return Some(reason);
+            }
+            Ok(Some((idx, Some(res)))) => {
+                state
+                    .sink
+                    .emit(
+                        AgentEvent::ToolCallFinished {
+                            turn,
+                            result: res.clone(),
+                        },
+                        &state.budget,
+                    )
+                    .await;
+                results[idx] = Some(res);
+            }
+            Ok(Some((idx, None))) => {
+                if let Some(abort) = state.budget.check_abort() {
+                    drain_in_flight_on_abort(&mut in_flight, env.cfg.cancel_grace).await;
+                    return Some(abort.into());
+                }
+                let call = &complete_calls[idx];
+                let fallback = ToolResultMessage {
+                    tool_call_id: call.id.clone(),
+                    tool_name: call.name.clone(),
+                    content: vec![UserContent::text(format!(
+                        "tool `{}` execution task terminated unexpectedly",
+                        call.name
+                    ))],
+                    is_error: true,
+                    timestamp: env.clock.now_ms(),
+                };
+                state
+                    .sink
+                    .emit(
+                        AgentEvent::ToolCallFinished {
+                            turn,
+                            result: fallback.clone(),
+                        },
+                        &state.budget,
+                    )
+                    .await;
+                results[idx] = Some(fallback);
+            }
+            Ok(None) => {}
+        }
+    }
+
+    interrupted
+}
+
+fn check_interrupt(
+    budget: &BudgetGuard,
+    coordinator: &SessionCoordinator,
+    session_id: &str,
+) -> Option<ToolInterrupt> {
+    if let Some(abort) = budget.check_abort() {
+        return Some(abort.into());
+    }
+    if coordinator.has_pending_steer(session_id) {
+        return Some(ToolInterrupt::Steer);
+    }
+    None
+}
+
+fn spawn_tool_call(
+    env: &ToolPhaseContext<'_>,
+    turn: u32,
+    call: &PendingCall,
+    consecutive_identical_calls: u32,
+    budget: &BudgetGuard,
+) -> std::result::Result<InFlightTool, SpawnScopedError> {
+    let idx = call.index;
+    let eff_timeout = budget.effective_tool_timeout(env.cfg.tool_timeout);
+    let cancel_grace = env.cfg.cancel_grace;
+    let call_owned = call.clone();
+    let meta = ToolInvocationMeta {
+        session_id: env.cfg.session_id.to_string(),
+        run_id: env.cfg.run_id.to_string(),
+        turn,
+        consecutive_identical_calls,
+    };
+    let corr = env.cfg.correlation_id.map(str::to_string);
+    let ctx = env.ctx.clone();
+    let catalog = env.catalog.clone();
+    let tool_policy = Arc::clone(&env.policies.tool);
+    let clock = Arc::clone(env.clock);
+    let max_bytes = env.cfg.max_tool_output_bytes;
+    let max_image_bytes = env.cfg.max_tool_image_bytes;
+    let tool_cancel = budget.child_cancel();
+    let task_tool_cancel = tool_cancel.clone();
+    let (res_tx, res_rx) = oneshot::channel();
+
+    // Spawn each tool call onto its own fiber-scoped task (`Ctx::spawn_scoped`) so slow
+    // event-channel consumers NEVER starve concurrent tools, and cancelled tools receive a
+    // bounded `cancel_grace` cleanup window before their future is dropped.
+    env.ctx.spawn_scoped(move |scoped_cancel| {
+        let linked_tool_cancel = CancelToken::link_all([&task_tool_cancel, &scoped_cancel]);
+        async move {
+            let fut = run_with_correlation(
+                corr.as_deref(),
+                execute_single_tool(
+                    &ctx,
+                    &call_owned,
+                    meta,
+                    &catalog,
+                    tool_policy.as_ref(),
+                    eff_timeout,
+                    max_bytes,
+                    max_image_bytes,
+                    &linked_tool_cancel,
+                    clock.as_ref(),
+                ),
+            );
+            tokio::pin!(fut);
+            tokio::select! {
+                biased;
+                res = &mut fut => {
+                    let _ = res_tx.send((idx, Some(res)));
+                }
+                _ = linked_tool_cancel.cancelled() => {
+                    if !cancel_grace.is_zero() {
+                        let _ = tokio::time::timeout(cancel_grace, &mut fut).await;
+                    }
+                    let _ = res_tx.send((idx, None));
+                }
+            }
+        }
+    })?;
+
+    Ok(InFlightTool {
+        idx,
+        cancel: tool_cancel,
+        rx: res_rx,
+        completed: false,
+    })
+}
+
+/// Propagate cancellation to every in-flight tool and wait up to `grace` for cooperative tool
+/// cleanup (e.g. subprocess SIGTERM/reap) before dropping handles and releasing `SessionRunGuard`.
+async fn drain_in_flight_on_abort(in_flight: &mut FuturesUnordered<InFlightTool>, grace: Duration) {
+    if in_flight.is_empty() {
+        return;
+    }
+    for tool in in_flight.iter() {
+        tool.cancel.cancel();
+    }
+    if !grace.is_zero() {
+        let _ =
+            tokio::time::timeout(grace, async { while in_flight.next().await.is_some() {} }).await;
+    }
+    in_flight.clear();
+}

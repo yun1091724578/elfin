@@ -3,19 +3,19 @@ use crate::config::{
     EnginePluginConfig,
 };
 use crate::error::{EngineError, EngineErrorExt, EngineErrorKind, EngineResult};
-use crate::loop_runner::{execute_run, FrozenRunPlan, LoopRuntime};
+use crate::policy::EnginePolicies;
+use crate::run::{execute_run, FrozenRunPlan, LoopRuntime};
 use crate::session::{
     AtomicRunIdGenerator, Clock, InMemorySessionStore, RunIdGenerator, SessionCoordinator,
     SessionStore, SystemClock,
 };
-use crate::tools::TOOLS_SERVICE_KEY;
 use cordis::core::{
-    current_correlation_id, BoxFuture, CancelToken, Config, Ctx, ExternService, Fiber, PushOutcome,
-    ResolveError, SpawnScopedError, StreamSink,
+    current_correlation_id, BoxFuture, CallContext, CancelToken, Config, Ctx, ErrorPayload,
+    ExternService, Fiber, PushOutcome, ResolveError, SpawnScopedError, StreamSink,
 };
 use cordis_agent_ir::{
-    AgentEvent, CancelOutcome, CancelRequest, RunRequest, RunResult, RunStatus, SessionRequest,
-    SessionSnapshot, SteerOutcome, SteerRequest, Usage,
+    AgentEvent, AgentEventEnvelope, CancelOutcome, CancelRequest, RunRequest, RunResult, RunStatus,
+    SessionRequest, SessionSnapshot, SteerOutcome, SteerRequest, Usage, AGENT_EVENT_SCHEMA_VERSION,
 };
 use serde_json::Value;
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
@@ -36,8 +36,8 @@ pub const ENGINE_SERVICE_KEY: &str = "engine@1";
 ///   settlement event.
 /// - [`EngineEventStream::result`] is idempotent and cancel-safe across `tokio::select!`.
 pub struct EngineEventStream {
-    events: mpsc::Receiver<AgentEvent>,
-    terminal_event_rx: Option<oneshot::Receiver<AgentEvent>>,
+    events: mpsc::Receiver<AgentEventEnvelope>,
+    terminal_event_rx: Option<oneshot::Receiver<AgentEventEnvelope>>,
     terminal_result_rx: Option<oneshot::Receiver<RunResult>>,
     final_result: Option<RunResult>,
     run_cancel: CancelToken,
@@ -45,9 +45,9 @@ pub struct EngineEventStream {
 }
 
 impl EngineEventStream {
-    /// Receive the next [`AgentEvent`], draining buffered non-terminal events before delivering
-    /// the single terminal `Run*` event. Cancel-safe across `tokio::select!`.
-    pub async fn next(&mut self) -> Option<AgentEvent> {
+    /// Receive the next [`AgentEventEnvelope`], draining buffered non-terminal events before
+    /// delivering the single terminal `Run*` envelope. Cancel-safe across `tokio::select!`.
+    pub async fn next(&mut self) -> Option<AgentEventEnvelope> {
         if let Some(ev) = self.events.recv().await {
             return Some(ev);
         }
@@ -122,6 +122,7 @@ pub struct EngineService {
     coordinator: Arc<SessionCoordinator>,
     clock: Arc<dyn Clock>,
     run_id_gen: Arc<dyn RunIdGenerator>,
+    policies: EnginePolicies,
 }
 
 impl EngineService {
@@ -147,12 +148,36 @@ impl EngineService {
     /// Create an [`EngineService`] with caller-supplied [`SessionStore`], [`Clock`], and
     /// [`RunIdGenerator`] (used both for cross-reload session retention and deterministic Tape
     /// replay tests).
+    ///
+    /// Note: Cordis seals fiber `inject` / `optional_inject` sets before `Plugin::apply()` runs;
+    /// custom wrapper plugins hosting `EngineService::with_ctx` on a non-root fiber must declare
+    /// `"provider@1"` in `Plugin::inject()` and `"tools@1"` in `Plugin::optional_inject()`.
     pub fn with_dependencies(
         ctx: &Ctx,
         config: EnginePluginConfig,
         store: Arc<dyn SessionStore>,
         clock: Arc<dyn Clock>,
         run_id_gen: Arc<dyn RunIdGenerator>,
+    ) -> EngineResult<Self> {
+        Self::with_dependencies_and_policies(
+            ctx,
+            config,
+            store,
+            clock,
+            run_id_gen,
+            EnginePolicies::default(),
+        )
+    }
+
+    /// Create an [`EngineService`] with custom dependencies and in-process [`EnginePolicies`]
+    /// (`ContextPolicy`, `ToolPolicy`, and read-only `RunObserver`s).
+    pub fn with_dependencies_and_policies(
+        ctx: &Ctx,
+        config: EnginePluginConfig,
+        store: Arc<dyn SessionStore>,
+        clock: Arc<dyn Clock>,
+        run_id_gen: Arc<dyn RunIdGenerator>,
+        policies: EnginePolicies,
     ) -> EngineResult<Self> {
         if let Err(issues) = validate_config(&config) {
             return Err(EngineError::config(format!(
@@ -161,14 +186,10 @@ impl EngineService {
             )));
         }
         let lifecycle_cancel = ctx.generation_cancel_token();
-        let owner_fiber = if let Some(fiber) = ctx.fiber_opt() {
-            // Ensure `"tools@1"` optional injection is registered consistently whether
-            // constructed via `EnginePlugin::apply` or directly via `EngineService::with_ctx`.
-            fiber.add_optional_inject(TOOLS_SERVICE_KEY);
-            Arc::downgrade(&fiber)
-        } else {
-            Weak::new()
-        };
+        let owner_fiber = ctx
+            .fiber_opt()
+            .map(|fiber| Arc::downgrade(&fiber))
+            .unwrap_or_default();
         Ok(Self {
             ctx: ctx.clone(),
             owner_fiber,
@@ -178,6 +199,7 @@ impl EngineService {
             coordinator: Arc::new(SessionCoordinator::new()),
             clock,
             run_id_gen,
+            policies,
         })
     }
 
@@ -191,6 +213,7 @@ impl EngineService {
             coordinator: Arc::clone(&self.coordinator),
             clock: Arc::clone(&self.clock),
             run_id_gen: Arc::clone(&self.run_id_gen),
+            policies: self.policies.clone(),
         }
     }
 
@@ -226,7 +249,7 @@ impl EngineService {
     }
 
     /// Start a streaming agent run for `req`, with an optional caller-supplied [`CancelToken`].
-    pub fn run_stream(
+    pub async fn run_stream(
         &self,
         req: RunRequest,
         external_cancel: Option<CancelToken>,
@@ -248,14 +271,19 @@ impl EngineService {
         let run_cancel = CancelToken::new();
 
         // Atomically acquire per-session run slot BEFORE spawning so concurrent calls on the
-        // same session fail closed synchronously with `SessionBusy`.
-        let guard = self.coordinator.try_acquire_run(
-            &req.session_id,
-            run_cancel.clone(),
-            cfg.max_steer_queue,
-            self.store.as_ref(),
-            cfg.max_sessions,
-        )?;
+        // same session fail closed upfront with `SessionBusy` (and capacity / LRU eviction run
+        // without holding any synchronous mutex across `.await`).
+        let guard = self
+            .coordinator
+            .try_acquire_run(
+                &req.session_id,
+                run_cancel.clone(),
+                cfg.max_steer_queue,
+                self.store.as_ref(),
+                cfg.max_sessions,
+                cfg.session_eviction,
+            )
+            .await?;
 
         // Two-level correlation ID precedence matching `provider@1`:
         // 1. Active Cordis host scope (`current_correlation_id()`)
@@ -275,6 +303,7 @@ impl EngineService {
             session_id: req.session_id,
             run_id: self.run_id_gen.next_run_id(),
             initial_input: req.input,
+            resume: req.resume,
             model_alias: effective_model,
             requested_system_prompt: req.system_prompt,
             default_system_prompt: cfg.default_system_prompt,
@@ -283,8 +312,11 @@ impl EngineService {
             correlation_id,
             budget: effective_budget,
             tool_timeout: effective_tool_timeout,
+            cancel_grace: Duration::from_millis(cfg.cancel_grace_ms),
             max_parallel_tools: cfg.max_parallel_tools,
             max_tool_output_bytes: cfg.max_tool_output_bytes,
+            max_turn_tool_output_bytes: cfg.max_turn_tool_output_bytes,
+            max_tool_image_bytes: cfg.max_tool_image_bytes,
         };
 
         let (event_tx, event_rx) = mpsc::channel(cfg.event_channel_capacity);
@@ -297,6 +329,7 @@ impl EngineService {
         let store = Arc::clone(&self.store);
         let coordinator = Arc::clone(&self.coordinator);
         let clock = Arc::clone(&self.clock);
+        let policies = self.policies.clone();
 
         owner_fiber
             .spawn_scoped(move |scoped_cancel| {
@@ -311,6 +344,7 @@ impl EngineService {
                     store,
                     coordinator,
                     clock,
+                    policies,
                     cancel: linked_cancel,
                     event_tx,
                     terminal_event_tx,
@@ -344,7 +378,7 @@ impl EngineService {
         req: RunRequest,
         external_cancel: Option<CancelToken>,
     ) -> EngineResult<RunResult> {
-        let mut stream = self.run_stream(req, external_cancel)?;
+        let mut stream = self.run_stream(req, external_cancel).await?;
         stream.result().await
     }
 
@@ -366,16 +400,19 @@ impl EngineService {
     }
 
     /// Inspect the authoritative stored state and active flag of `session_id`.
-    pub fn get_session(&self, session_id: &str) -> EngineResult<SessionSnapshot> {
+    pub async fn get_session(&self, session_id: &str) -> EngineResult<SessionSnapshot> {
         validate_session_id(session_id)?;
-        self.coordinator.snapshot(session_id, self.store.as_ref())
+        self.coordinator
+            .snapshot(session_id, self.store.as_ref())
+            .await
     }
 
     /// Clear stored history for an idle `session_id` (fails closed with `SessionBusy` if running).
-    pub fn reset_session(&self, session_id: &str) -> EngineResult<()> {
+    pub async fn reset_session(&self, session_id: &str) -> EngineResult<()> {
         validate_session_id(session_id)?;
         self.coordinator
             .reset_if_idle(session_id, self.store.as_ref())
+            .await
     }
 }
 
@@ -431,7 +468,7 @@ impl ExternService for EngineService {
 
     fn call(
         &self,
-        _caller_meta: Option<Config>,
+        call_ctx: CallContext,
         method: String,
         args: Config,
     ) -> BoxFuture<cordis::core::Result<Config>> {
@@ -440,7 +477,7 @@ impl ExternService for EngineService {
             "run" => match parse_wire::<RunRequest>(args, "run") {
                 Ok(req) => Box::pin(async move {
                     let result = svc
-                        .run(req, None)
+                        .run(req, Some(call_ctx.cancel().clone()))
                         .await
                         .map_err(|e| Box::new(e.to_abi_error_payload()) as cordis::core::Error)?;
                     serde_json::to_value(&result).map_err(|e| {
@@ -485,12 +522,12 @@ impl ExternService for EngineService {
                     })
                 })
             }
-            "get_session" => {
-                let res = parse_wire::<SessionRequest>(args, "get_session")
-                    .and_then(|r| svc.get_session(&r.session_id));
-                Box::pin(async move {
-                    let snap =
-                        res.map_err(|e| Box::new(e.to_abi_error_payload()) as cordis::core::Error)?;
+            "get_session" => match parse_wire::<SessionRequest>(args, "get_session") {
+                Ok(r) => Box::pin(async move {
+                    let snap = svc
+                        .get_session(&r.session_id)
+                        .await
+                        .map_err(|e| Box::new(e.to_abi_error_payload()) as cordis::core::Error)?;
                     serde_json::to_value(&snap).map_err(|e| {
                         Box::new(
                             EngineError::protocol(format!(
@@ -499,16 +536,22 @@ impl ExternService for EngineService {
                             .to_abi_error_payload(),
                         ) as cordis::core::Error
                     })
-                })
-            }
-            "reset_session" => {
-                let res = parse_wire::<SessionRequest>(args, "reset_session")
-                    .and_then(|r| svc.reset_session(&r.session_id));
-                Box::pin(async move {
-                    res.map_err(|e| Box::new(e.to_abi_error_payload()) as cordis::core::Error)?;
+                }),
+                Err(e) => Box::pin(async move {
+                    Err(Box::new(e.to_abi_error_payload()) as cordis::core::Error)
+                }),
+            },
+            "reset_session" => match parse_wire::<SessionRequest>(args, "reset_session") {
+                Ok(r) => Box::pin(async move {
+                    svc.reset_session(&r.session_id)
+                        .await
+                        .map_err(|e| Box::new(e.to_abi_error_payload()) as cordis::core::Error)?;
                     Ok(serde_json::json!({ "reset": true }))
-                })
-            }
+                }),
+                Err(e) => Box::pin(async move {
+                    Err(Box::new(e.to_abi_error_payload()) as cordis::core::Error)
+                }),
+            },
             other => {
                 let payload = EngineError::bad_request(format!("engine@1 has no method `{other}`"))
                     .to_abi_error_payload();
@@ -519,7 +562,7 @@ impl ExternService for EngineService {
 
     fn call_stream(
         &self,
-        caller_meta: Option<Config>,
+        call_ctx: CallContext,
         method: String,
         args: Config,
         sink: StreamSink,
@@ -531,14 +574,15 @@ impl ExternService for EngineService {
                     Ok(req) => {
                         let fallback_session_id = req.session_id.clone();
                         Box::pin(async move {
-                            let mut stream = match svc.run_stream(req, None) {
-                                Ok(s) => s,
-                                Err(e) => {
-                                    let payload = e.to_abi_error_payload();
-                                    sink.fail_error(payload.clone());
-                                    return Err(Box::new(payload) as cordis::core::Error);
-                                }
-                            };
+                            let mut stream =
+                                match svc.run_stream(req, Some(call_ctx.cancel().clone())).await {
+                                    Ok(s) => s,
+                                    Err(e) => {
+                                        let payload = e.to_abi_error_payload();
+                                        sink.fail_error(payload.clone());
+                                        return Err(Box::new(payload) as cordis::core::Error);
+                                    }
+                                };
                             let mut saw_terminal = false;
                             while let Some(ev) = stream.next().await {
                                 if ev.is_terminal() {
@@ -565,21 +609,30 @@ impl ExternService for EngineService {
                                 let err = EngineError::protocol(
                                     "engine run stream ended without a terminal event",
                                 );
-                                let fallback = AgentEvent::RunFailed {
-                                    error: err.clone(),
-                                    partial: None,
-                                    result: RunResult {
-                                        session_id: fallback_session_id,
-                                        run_id: String::new(),
-                                        status: RunStatus::Failed,
-                                        stop_reason: None,
-                                        budget_reason: None,
-                                        error: Some(err),
-                                        final_message: None,
-                                        turns: 0,
-                                        tool_calls: 0,
-                                        usage: Usage::default(),
-                                        unconsumed_steers: Vec::new(),
+                                let fallback = AgentEventEnvelope {
+                                    v: AGENT_EVENT_SCHEMA_VERSION,
+                                    seq: 1,
+                                    ts_ms: svc.clock.now_ms(),
+                                    session_id: fallback_session_id.clone(),
+                                    run_id: String::new(),
+                                    event: AgentEvent::RunFailed {
+                                        error: err.clone(),
+                                        partial: None,
+                                        result: RunResult {
+                                            session_id: fallback_session_id,
+                                            run_id: String::new(),
+                                            status: RunStatus::Failed,
+                                            stop_reason: None,
+                                            budget_reason: None,
+                                            error: Some(err),
+                                            final_message: None,
+                                            turns: 0,
+                                            tool_calls: 0,
+                                            usage: Usage::default(),
+                                            unconsumed_steers: Vec::new(),
+                                            event_seq_start: 1,
+                                            event_seq_end: 1,
+                                        },
                                     },
                                 };
                                 if let Ok(v) = serde_json::to_value(&fallback) {
@@ -598,7 +651,7 @@ impl ExternService for EngineService {
                 }
             }
             "steer" | "cancel" | "get_session" | "reset_session" => {
-                let fut = self.call(caller_meta, method, args);
+                let fut = self.call(call_ctx, method, args);
                 Box::pin(async move {
                     match fut.await {
                         Ok(val) => {
@@ -607,7 +660,7 @@ impl ExternService for EngineService {
                             Ok(())
                         }
                         Err(e) => {
-                            if let Some(payload) = e.downcast_ref::<cordis::abi::ErrorPayload>() {
+                            if let Some(payload) = e.downcast_ref::<ErrorPayload>() {
                                 sink.fail_error(payload.clone());
                                 Err(e)
                             } else {

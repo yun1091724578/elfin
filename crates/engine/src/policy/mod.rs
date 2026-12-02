@@ -1,0 +1,46 @@
+//! In-process decision policy plane & read-only Cordis observation plane (ADR 0002 D1 & Step C):
+//! - [`context`]: [`ContextPolicy`] (`DefaultContextPolicy` deterministic pruning + optional
+//!   [`ContextSummarizer`] / [`ProviderContextSummarizer`] + `ContextLengthExceeded` recovery);
+//! - [`tool`]: [`ToolPolicy`] + fail-closed [`ApprovalProvider`] + [`GovernedToolPolicy`]
+//!   (approval gating by `ToolSpec.read_only`, doom-loop detection, large-output spill-to-disk);
+//! - [`observer`]: [`RunObserver`] + [`CordisEventObserver`] (emits read-only `agent/*`
+//!   lifecycle events onto Cordis `Ctx::emit` without blocking hot token streams).
+
+pub mod context;
+pub mod observer;
+pub mod tool;
+
+pub use context::{
+    estimate_context_tokens, ContextPolicy, ContextPolicyConfig, ContextSummarizer, ContextView,
+    DefaultContextPolicy, ProviderContextSummarizer, SummarizeRequest,
+};
+pub use observer::{
+    CordisEventObserver, RunObserver, EVENT_AGENT_ANY, EVENT_AGENT_RUN_FINISHED,
+    EVENT_AGENT_RUN_STARTED, EVENT_AGENT_STEER_APPLIED, EVENT_AGENT_TOOL_FINISHED,
+    EVENT_AGENT_TOOL_STARTED, EVENT_AGENT_TURN_STARTED,
+};
+pub use tool::{
+    canonical_json_string, count_consecutive_identical_calls, AllowAllToolPolicy, ApprovalDecision,
+    ApprovalProvider, GovernedToolPolicy, ToolCallContext, ToolDecision, ToolPolicy,
+    TOOL_DENIED_PREFIX,
+};
+
+use std::sync::Arc;
+
+/// Bundled in-process policy & observer handles attached to an `EngineService` instance.
+#[derive(Clone)]
+pub struct EnginePolicies {
+    pub context: Arc<dyn ContextPolicy>,
+    pub tool: Arc<dyn ToolPolicy>,
+    pub observers: Vec<Arc<dyn RunObserver>>,
+}
+
+impl Default for EnginePolicies {
+    fn default() -> Self {
+        Self {
+            context: Arc::new(DefaultContextPolicy::default()),
+            tool: Arc::new(AllowAllToolPolicy),
+            observers: vec![Arc::new(CordisEventObserver::default())],
+        }
+    }
+}

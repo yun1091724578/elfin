@@ -2,19 +2,19 @@ pub use cordis_agent_ir::engine::{EngineError, EngineErrorKind, EngineResult};
 use cordis_agent_ir::ProviderErrorKind;
 
 /// Extension trait adapting pure Tier-0 [`EngineError`] into Cordis ADR 0004
-/// [`cordis::abi::ErrorPayload`].
+/// [`cordis::core::ErrorPayload`] (identical `TypeId` to `cordis::abi::ErrorPayload`).
 pub trait EngineErrorExt {
-    fn to_abi_error_payload(&self) -> cordis::abi::ErrorPayload;
+    fn to_abi_error_payload(&self) -> cordis::core::ErrorPayload;
 }
 
 impl EngineErrorExt for EngineError {
-    fn to_abi_error_payload(&self) -> cordis::abi::ErrorPayload {
+    fn to_abi_error_payload(&self) -> cordis::core::ErrorPayload {
         to_abi_error_payload(self)
     }
 }
 
-/// Convert an [`EngineError`] into a structured Cordis ADR 0004 [`cordis::abi::ErrorPayload`].
-pub fn to_abi_error_payload(err: &EngineError) -> cordis::abi::ErrorPayload {
+/// Convert an [`EngineError`] into a structured Cordis ADR 0004 [`cordis::core::ErrorPayload`].
+pub fn to_abi_error_payload(err: &EngineError) -> cordis::core::ErrorPayload {
     let code = match err.kind {
         EngineErrorKind::BadRequest => "engine.bad_request",
         EngineErrorKind::Config => "engine.config",
@@ -69,7 +69,7 @@ pub fn to_abi_error_payload(err: &EngineError) -> cordis::abi::ErrorPayload {
         "message": err.message,
         "provider_kind": err.provider_kind,
     });
-    cordis::abi::ErrorPayload::new(err.message.clone())
+    cordis::core::ErrorPayload::new(err.message.clone())
         .with_code(code)
         .with_category(category)
         .with_certainty(certainty)
@@ -78,50 +78,54 @@ pub fn to_abi_error_payload(err: &EngineError) -> cordis::abi::ErrorPayload {
 }
 
 /// Extract a best-effort [`ProviderErrorKind`] and human-readable message from an opaque
-/// Cordis service call error returned by `provider@1`.
+/// Cordis service call error returned by `provider@1`, walking the full `Error::source()` chain.
 pub(crate) fn classify_provider_call_error(
     err: &cordis::core::Error,
 ) -> (ProviderErrorKind, String) {
-    if let Some(payload) = err.downcast_ref::<cordis::abi::ErrorPayload>() {
-        if let Some(kind_val) = payload.detail.get("kind") {
-            if let Ok(parsed) = serde_json::from_value::<ProviderErrorKind>(kind_val.clone()) {
-                return (parsed, payload.error.clone());
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(err.as_ref());
+    while let Some(node) = current {
+        if let Some(payload) = node.downcast_ref::<cordis::core::ErrorPayload>() {
+            if let Some(kind_val) = payload.detail.get("kind") {
+                if let Ok(parsed) = serde_json::from_value::<ProviderErrorKind>(kind_val.clone()) {
+                    return (parsed, payload.error.clone());
+                }
             }
+            let kind = match payload.code.as_str() {
+                "provider.auth" => ProviderErrorKind::Auth,
+                "provider.rate_limited" => ProviderErrorKind::RateLimited,
+                "provider.context_length_exceeded" => ProviderErrorKind::ContextLengthExceeded,
+                "provider.bad_request" => ProviderErrorKind::BadRequest,
+                "provider.model_not_found" => ProviderErrorKind::ModelNotFound,
+                "provider.config" => ProviderErrorKind::Config,
+                "provider.cancelled" | "host_cancel" => ProviderErrorKind::Cancelled,
+                "provider.network" => ProviderErrorKind::Network,
+                "provider.timeout.first_chunk" => ProviderErrorKind::Timeout {
+                    phase: cordis_agent_ir::TimeoutPhase::FirstChunk,
+                },
+                "provider.timeout.idle" => ProviderErrorKind::Timeout {
+                    phase: cordis_agent_ir::TimeoutPhase::Idle,
+                },
+                "provider.timeout.total" | "HOST_TIMEOUT" => ProviderErrorKind::Timeout {
+                    phase: cordis_agent_ir::TimeoutPhase::Total,
+                },
+                "provider.empty_response.premature_eof" => ProviderErrorKind::EmptyResponse {
+                    reason: cordis_agent_ir::EmptyResponseReason::PrematureEof,
+                },
+                "provider.empty_response.no_content" => ProviderErrorKind::EmptyResponse {
+                    reason: cordis_agent_ir::EmptyResponseReason::NoContent,
+                },
+                _ => ProviderErrorKind::Protocol,
+            };
+            return (kind, payload.error.clone());
         }
-        let kind = match payload.code.as_str() {
-            "provider.auth" => ProviderErrorKind::Auth,
-            "provider.rate_limited" => ProviderErrorKind::RateLimited,
-            "provider.context_length_exceeded" => ProviderErrorKind::ContextLengthExceeded,
-            "provider.bad_request" => ProviderErrorKind::BadRequest,
-            "provider.model_not_found" => ProviderErrorKind::ModelNotFound,
-            "provider.config" => ProviderErrorKind::Config,
-            "provider.cancelled" => ProviderErrorKind::Cancelled,
-            "provider.network" => ProviderErrorKind::Network,
-            "provider.timeout.first_chunk" => ProviderErrorKind::Timeout {
-                phase: cordis_agent_ir::TimeoutPhase::FirstChunk,
-            },
-            "provider.timeout.idle" => ProviderErrorKind::Timeout {
-                phase: cordis_agent_ir::TimeoutPhase::Idle,
-            },
-            "provider.timeout.total" => ProviderErrorKind::Timeout {
-                phase: cordis_agent_ir::TimeoutPhase::Total,
-            },
-            "provider.empty_response.premature_eof" => ProviderErrorKind::EmptyResponse {
-                reason: cordis_agent_ir::EmptyResponseReason::PrematureEof,
-            },
-            "provider.empty_response.no_content" => ProviderErrorKind::EmptyResponse {
-                reason: cordis_agent_ir::EmptyResponseReason::NoContent,
-            },
-            _ => ProviderErrorKind::Protocol,
-        };
-        return (kind, payload.error.clone());
-    }
-    if let Some(stream_err) = err.downcast_ref::<cordis::core::StreamError>() {
-        let kind = match stream_err.kind {
-            cordis::core::StreamErrorKind::Cancelled => ProviderErrorKind::Cancelled,
-            _ => ProviderErrorKind::Protocol,
-        };
-        return (kind, stream_err.message.clone());
+        if let Some(stream_err) = node.downcast_ref::<cordis::core::StreamError>() {
+            let kind = match stream_err.kind {
+                cordis::core::StreamErrorKind::Cancelled => ProviderErrorKind::Cancelled,
+                _ => ProviderErrorKind::Protocol,
+            };
+            return (kind, stream_err.message.clone());
+        }
+        current = node.source();
     }
     (ProviderErrorKind::Protocol, err.to_string())
 }

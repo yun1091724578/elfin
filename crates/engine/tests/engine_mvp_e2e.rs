@@ -1,15 +1,20 @@
 use async_trait::async_trait;
 use bytes::Bytes;
 use cordis::core::{
-    scope_correlation, App, BoxFuture, Config, Ctx, Dyn, ExternService, Inject, Outcome, Plugin,
-    StreamSink, TraceRecord, TraceSink,
+    scope_correlation, App, BoxFuture, CallContext, CallOptions, CancelToken, Config, Ctx, Dyn,
+    ErrorPayload, ExternService, Inject, Outcome, Plugin, StreamSink, TraceRecord, TraceSink,
 };
 use cordis_agent_engine::{
-    AgentEvent, AtomicRunIdGenerator, BudgetExceededReason, Clock, ContentBlock, EngineError,
-    EngineErrorKind, EnginePlugin, EnginePluginConfig, EngineResult, EngineService,
-    InMemorySessionStore, Message, ProviderErrorKind, RunRequest, RunStatus, SessionRecord,
-    SessionStore, SteerRequest, StopReason, ToolDefinition, ToolExecutionOutput,
-    ToolExecutionRequest, ToolSpec, TurnBudget, UserContent, ENGINE_SERVICE_KEY, TOOLS_SERVICE_KEY,
+    AgentEvent, AgentEventEnvelope, ApprovalDecision, ApprovalProvider, AssistantMessageEvent,
+    AtomicRunIdGenerator, BudgetExceededReason, Clock, ContentBlock, ContextPolicyConfig,
+    DefaultContextPolicy, EngineError, EngineErrorKind, EnginePlugin, EnginePluginConfig,
+    EngineResult, EngineService, EvictionPolicy, GovernedToolPolicy, InMemorySessionStore, Message,
+    ProviderContextSummarizer, ProviderErrorKind, RunRequest, RunStatus, SessionAppend,
+    SessionRecord, SessionStore, SteerRequest, StopReason, ToolCallContext, ToolDecision,
+    ToolDefinition, ToolExecutionOutput, ToolExecutionRequest, ToolPolicy, ToolResultMessage,
+    ToolSpec, TurnBudget, UserContent, AGENT_EVENT_SCHEMA_VERSION, ENGINE_SERVICE_KEY,
+    EVENT_AGENT_ANY, EVENT_AGENT_RUN_FINISHED, EVENT_AGENT_RUN_STARTED, EVENT_AGENT_TOOL_FINISHED,
+    EVENT_AGENT_TOOL_STARTED, EVENT_AGENT_TURN_STARTED, TOOLS_SERVICE_KEY, TOOL_DENIED_PREFIX,
     TOOL_NOT_STARTED_PREFIX, TOOL_OUTCOME_UNKNOWN_PREFIX,
 };
 use cordis_agent_provider::{
@@ -170,7 +175,7 @@ impl ExternService for MockToolsService {
     }
     fn call(
         &self,
-        _caller_meta: Option<Config>,
+        _call_ctx: CallContext,
         method: String,
         args: Config,
     ) -> BoxFuture<cordis::core::Result<Config>> {
@@ -421,7 +426,7 @@ async fn t1_multiturn_tools_prefix_freeze_barrier_concurrency_and_duplicate_id_s
     assert!(idx_barrier_done < idx_after);
 
     // 4. Authoritative raw history preserves BOTH duplicate-id results in original model order!
-    let snap = engine.get_session("sess-1").unwrap();
+    let snap = engine.get_session("sess-1").await.unwrap();
     assert!(!snap.is_running);
     assert_eq!(snap.system_prompt.as_deref(), Some("frozen sys prompt"));
     assert_authoritative_history_invariants(&snap.messages);
@@ -478,7 +483,12 @@ async fn t1b_duplicate_tool_names_from_tools_list_fail_closed() {
     assert_eq!(res.status, RunStatus::Failed);
     assert_eq!(res.turns, 0);
     // Session was not polluted when tools@1::list failed pre-turn.
-    assert!(engine.get_session("s-dup").unwrap().messages.is_empty());
+    assert!(engine
+        .get_session("s-dup")
+        .await
+        .unwrap()
+        .messages
+        .is_empty());
 
     app.close().await;
 }
@@ -512,7 +522,7 @@ async fn t2_tool_self_healing_timeout_and_utf8_output_truncation() {
             .unwrap();
         assert_eq!(res.status, RunStatus::Completed);
         assert_eq!(res.turns, 2);
-        let snap = engine.get_session("no-tools").unwrap();
+        let snap = engine.get_session("no-tools").await.unwrap();
         assert_authoritative_history_invariants(&snap.messages);
         let Message::ToolResult(tr) = &snap.messages[2] else {
             panic!("expected synthetic tool result");
@@ -594,7 +604,7 @@ async fn t2_tool_self_healing_timeout_and_utf8_output_truncation() {
         assert_eq!(res.status, RunStatus::Completed);
         assert_eq!(*seen_timeout_ms.lock().unwrap(), Some(40));
 
-        let snap = engine.get_session("heal").unwrap();
+        let snap = engine.get_session("heal").await.unwrap();
         assert_authoritative_history_invariants(&snap.messages);
 
         let tool_results: Vec<_> = snap
@@ -664,7 +674,7 @@ async fn t3_stop_reason_routing_and_length_truncated_tool_recovery() {
         assert_eq!(res.turns, 2);
         assert_eq!(exec_count.load(Ordering::SeqCst), 1);
         assert_authoritative_history_invariants(
-            &engine.get_session("compat-stop").unwrap().messages,
+            &engine.get_session("compat-stop").await.unwrap().messages,
         );
         app.close().await;
     }
@@ -690,10 +700,11 @@ async fn t3_stop_reason_routing_and_length_truncated_tool_recovery() {
         let engine = EngineService::of(&app.root).unwrap();
         let mut st = engine
             .run_stream(RunRequest::user_text("empty-tu", "go"), None)
+            .await
             .unwrap();
         let mut failed_err = None;
         while let Some(ev) = st.next().await {
-            if let AgentEvent::RunFailed { error, result, .. } = ev {
+            if let AgentEvent::RunFailed { error, result, .. } = ev.event {
                 assert_eq!(result.status, RunStatus::Failed);
                 assert_eq!(result.error.as_ref(), Some(&error));
                 failed_err = Some(error);
@@ -703,7 +714,12 @@ async fn t3_stop_reason_routing_and_length_truncated_tool_recovery() {
         assert_eq!(failed_err.kind, EngineErrorKind::ProviderError);
         assert_eq!(failed_err.provider_kind, Some(ProviderErrorKind::Protocol));
         // Turn-1 rollback left no orphan User message.
-        assert!(engine.get_session("empty-tu").unwrap().messages.is_empty());
+        assert!(engine
+            .get_session("empty-tu")
+            .await
+            .unwrap()
+            .messages
+            .is_empty());
         app.close().await;
     }
 
@@ -769,7 +785,7 @@ async fn t3_stop_reason_routing_and_length_truncated_tool_recovery() {
             0,
             "Length-truncated turn must NOT execute any tools"
         );
-        let snap = engine.get_session("len-recover").unwrap();
+        let snap = engine.get_session("len-recover").await.unwrap();
         assert_authoritative_history_invariants(&snap.messages);
         // Verify synthetic TOOL_NOT_STARTED for closed call + `<tool_call_truncated>` user feedback.
         let has_not_started = snap.messages.iter().any(|m| match m {
@@ -806,7 +822,7 @@ async fn t3_stop_reason_routing_and_length_truncated_tool_recovery() {
             }
             fn call(
                 &self,
-                _: Option<Config>,
+                _: CallContext,
                 _: String,
                 _: Config,
             ) -> BoxFuture<cordis::core::Result<Config>> {
@@ -814,7 +830,7 @@ async fn t3_stop_reason_routing_and_length_truncated_tool_recovery() {
             }
             fn call_stream(
                 &self,
-                _: Option<Config>,
+                _: CallContext,
                 _: String,
                 _: Config,
                 sink: StreamSink,
@@ -858,7 +874,12 @@ async fn t3_stop_reason_routing_and_length_truncated_tool_recovery() {
             .await
             .unwrap();
         assert_eq!(res.status, RunStatus::Failed);
-        assert!(engine.get_session("eof-prov").unwrap().messages.is_empty());
+        assert!(engine
+            .get_session("eof-prov")
+            .await
+            .unwrap()
+            .messages
+            .is_empty());
         app.close().await;
     }
 }
@@ -909,6 +930,7 @@ async fn t4_cancel_turn_aborted_three_state_tools_turn1_vs_turn2_rollback_and_st
         let engine = EngineService::of(&app.root).unwrap();
         let mut st = engine
             .run_stream(RunRequest::user_text("cancel-stream", "open a PR"), None)
+            .await
             .unwrap();
         started.notified().await;
         assert!(engine.cancel("cancel-stream").unwrap().cancelled);
@@ -928,7 +950,7 @@ async fn t4_cancel_turn_aborted_three_state_tools_turn1_vs_turn2_rollback_and_st
         assert!(dropped.load(Ordering::SeqCst));
 
         // Codex #9042/#9043 invariant: User input retained + `<turn_aborted>` appended!
-        let snap = engine.get_session("cancel-stream").unwrap();
+        let snap = engine.get_session("cancel-stream").await.unwrap();
         assert!(!snap.is_running);
         assert_eq!(snap.messages.len(), 2);
         let Message::User { content, .. } = &snap.messages[1] else {
@@ -1002,6 +1024,7 @@ async fn t4_cancel_turn_aborted_three_state_tools_turn1_vs_turn2_rollback_and_st
         let engine = EngineService::of(&app.root).unwrap();
         let mut st = engine
             .run_stream(RunRequest::user_text("cancel-tools", "run 3"), None)
+            .await
             .unwrap();
         hang_started.notified().await;
         engine.cancel("cancel-tools").unwrap();
@@ -1009,7 +1032,7 @@ async fn t4_cancel_turn_aborted_three_state_tools_turn1_vs_turn2_rollback_and_st
         assert_eq!(res.status, RunStatus::Cancelled);
         assert!(!after_called.load(Ordering::SeqCst));
 
-        let snap = engine.get_session("cancel-tools").unwrap();
+        let snap = engine.get_session("cancel-tools").await.unwrap();
         assert_authoritative_history_invariants(&snap.messages);
         let trs: Vec<_> = snap
             .messages
@@ -1081,7 +1104,7 @@ async fn t4_cancel_turn_aborted_three_state_tools_turn1_vs_turn2_rollback_and_st
             .await
             .unwrap();
         assert_eq!(r1.status, RunStatus::Failed);
-        assert!(engine.get_session("rb").unwrap().messages.is_empty());
+        assert!(engine.get_session("rb").await.unwrap().messages.is_empty());
 
         // Run 2 commits Turn 1 + tool, fails on Turn 2 -> Turn 1 retained!
         let r2 = engine
@@ -1089,7 +1112,7 @@ async fn t4_cancel_turn_aborted_three_state_tools_turn1_vs_turn2_rollback_and_st
             .await
             .unwrap();
         assert_eq!(r2.status, RunStatus::Failed);
-        let snap = engine.get_session("rb").unwrap();
+        let snap = engine.get_session("rb").await.unwrap();
         assert_eq!(snap.messages.len(), 3);
         assert_authoritative_history_invariants(&snap.messages);
         app.close().await;
@@ -1153,20 +1176,23 @@ async fn t4_cancel_turn_aborted_three_state_tools_turn1_vs_turn2_rollback_and_st
             .unwrap();
         // Wait for RunStarted + upstream transport start, then drop AsyncStream abruptly.
         let ev0 = st.next().await.unwrap().unwrap();
-        assert_eq!(ev0["type"], "run_started");
+        assert_eq!(ev0["v"], AGENT_EVENT_SCHEMA_VERSION);
+        assert_eq!(ev0["seq"], 1);
+        assert_eq!(ev0["session_id"], "drop-stream");
+        assert_eq!(ev0["event"]["type"], "run_started");
         first_started.notified().await;
         drop(st);
 
         // Wait briefly for scoped loop task to release SessionRunGuard.
         let engine = EngineService::of(&app.root).unwrap();
         for _ in 0..50 {
-            if !engine.get_session("drop-stream").unwrap().is_running {
+            if !engine.get_session("drop-stream").await.unwrap().is_running {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert!(
-            !engine.get_session("drop-stream").unwrap().is_running,
+            !engine.get_session("drop-stream").await.unwrap().is_running,
             "dropping AsyncStream must cancel run and release session lock"
         );
         // Subsequent run on same session succeeds cleanly!
@@ -1247,6 +1273,7 @@ async fn t5_steer_three_timings_queue_bounds_late_steer_and_unconsumed_return() 
         let engine = EngineService::of(&app.root).unwrap();
         let mut st = engine
             .run_stream(RunRequest::user_text("steer-batch", "start"), None)
+            .await
             .unwrap();
         step1_entered.notified().await;
 
@@ -1269,7 +1296,7 @@ async fn t5_steer_three_timings_queue_bounds_late_steer_and_unconsumed_return() 
         let mut saw_steer_applied = false;
         let mut final_res = None;
         while let Some(ev) = st.next().await {
-            match ev {
+            match ev.event {
                 AgentEvent::SteerApplied { messages, .. } => {
                     assert_eq!(messages.len(), 2);
                     saw_steer_applied = true;
@@ -1290,7 +1317,7 @@ async fn t5_steer_three_timings_queue_bounds_late_steer_and_unconsumed_return() 
             .unwrap_err();
         assert_eq!(late_err.kind, EngineErrorKind::SessionNotFound);
 
-        let snap = engine.get_session("steer-batch").unwrap();
+        let snap = engine.get_session("steer-batch").await.unwrap();
         assert_authoritative_history_invariants(&snap.messages);
         app.close().await;
     }
@@ -1360,6 +1387,7 @@ async fn t5_steer_three_timings_queue_bounds_late_steer_and_unconsumed_return() 
         // Part 1: Steer arrives during Turn 1 before Stop -> Turn 2 executes seamlessly!
         let mut st = engine
             .run_stream(RunRequest::user_text("steer-stop", "q1"), None)
+            .await
             .unwrap();
         gate_notify.notified().await;
         engine
@@ -1374,6 +1402,7 @@ async fn t5_steer_three_timings_queue_bounds_late_steer_and_unconsumed_return() 
         // Part 2: Cancel while steers are queued -> returned verbatim in `unconsumed_steers`!
         let mut st2 = engine
             .run_stream(RunRequest::user_text("steer-stop", "q3"), None)
+            .await
             .unwrap();
         gate_notify.notified().await;
         engine
@@ -1501,7 +1530,7 @@ async fn t6_turn_budget_dual_face_trace_reload_and_app_close() {
         let res = engine.run(req, None).await.unwrap();
         assert_eq!(res.status, RunStatus::BudgetExceeded);
         assert_eq!(res.budget_reason, Some(BudgetExceededReason::WallTime));
-        let snap = engine.get_session("b-wall").unwrap();
+        let snap = engine.get_session("b-wall").await.unwrap();
         assert_authoritative_history_invariants(&snap.messages);
         let last = snap.messages.last().unwrap();
         assert!(matches!(
@@ -1587,7 +1616,7 @@ async fn t6_turn_budget_dual_face_trace_reload_and_app_close() {
         );
         let eng_svc = EngineService::of(&app.root).unwrap();
         let bad_method = eng_svc
-            .call(None, "nope".to_string(), json!({}))
+            .call(CallContext::detached(None), "nope".to_string(), json!({}))
             .await
             .unwrap_err();
         assert_eq!(
@@ -1693,6 +1722,7 @@ async fn t6_turn_budget_dual_face_trace_reload_and_app_close() {
         let engine = EngineService::of(&app.root).unwrap();
         let mut st = engine
             .run_stream(RunRequest::user_text("closing", "hang"), None)
+            .await
             .unwrap();
         started.notified().await;
         // Closing App cancels and awaits the scoped engine run task deterministically.
@@ -1729,7 +1759,15 @@ async fn t6b_default_in_memory_store_clears_when_provider_restarts_and_session_b
         .run(RunRequest::user_text("ephemeral", "hi"), None)
         .await
         .unwrap();
-    assert_eq!(engine.get_session("ephemeral").unwrap().messages.len(), 2);
+    assert_eq!(
+        engine
+            .get_session("ephemeral")
+            .await
+            .unwrap()
+            .messages
+            .len(),
+        2
+    );
 
     // Restarting required dependency `provider@1` restarts engine fiber and clears default memory store.
     prov_fiber.restart().await.unwrap();
@@ -1738,6 +1776,7 @@ async fn t6b_default_in_memory_store_clears_when_provider_restarts_and_session_b
     assert!(
         engine2
             .get_session("ephemeral")
+            .await
             .unwrap()
             .messages
             .is_empty(),
@@ -1776,10 +1815,12 @@ async fn t6b_default_in_memory_store_clears_when_provider_restarts_and_session_b
     let eng = EngineService::of(&app2.root).unwrap();
     let _active_stream = eng
         .run_stream(RunRequest::user_text("busy-s", "first"), None)
+        .await
         .unwrap();
     started.notified().await;
     assert_eq!(
         eng.run_stream(RunRequest::user_text("busy-s", "second"), None)
+            .await
             .err()
             .expect("concurrent run must fail")
             .kind,
@@ -1787,6 +1828,7 @@ async fn t6b_default_in_memory_store_clears_when_provider_restarts_and_session_b
     );
     assert_eq!(
         eng.reset_session("busy-s")
+            .await
             .expect_err("reset while running must fail")
             .kind,
         EngineErrorKind::SessionBusy
@@ -1870,6 +1912,7 @@ async fn t7_hardening_slow_consumer_close_timeout_bounds_hanging_tools_store_err
         // Consumer deliberately does NOT poll `st.next()` so the 2-slot mpsc fills completely.
         let mut st = engine
             .run_stream(RunRequest::user_text("slow-close", "stream lots"), None)
+            .await
             .unwrap();
         burst_done.notified().await;
         tokio::time::sleep(Duration::from_millis(40)).await;
@@ -1884,7 +1927,7 @@ async fn t7_hardening_slow_consumer_close_timeout_bounds_hanging_tools_store_err
         }
         assert!(
             matches!(
-                events.last(),
+                events.last().map(|e| &e.event),
                 Some(AgentEvent::RunCancelled { result, .. })
                     if result.status == RunStatus::Cancelled
             ),
@@ -1956,7 +1999,7 @@ async fn t7_hardening_slow_consumer_close_timeout_bounds_hanging_tools_store_err
             }
             fn call(
                 &self,
-                _ctx: Option<Config>,
+                _ctx: CallContext,
                 method: String,
                 _args: Config,
             ) -> BoxFuture<cordis::core::Result<Config>> {
@@ -2021,6 +2064,7 @@ async fn t7_hardening_slow_consumer_close_timeout_bounds_hanging_tools_store_err
         // 3a: Cancel interrupts hanging `tools@1::list`.
         let mut st = engine
             .run_stream(RunRequest::user_text("hang-list-cancel", "go"), None)
+            .await
             .unwrap();
         entered.notified().await;
         assert!(engine.cancel("hang-list-cancel").unwrap().cancelled);
@@ -2045,31 +2089,41 @@ async fn t7_hardening_slow_consumer_close_timeout_bounds_hanging_tools_store_err
         app.close().await;
     }
 
-    // Case 4: Failing `SessionStore::save()` propagates explicitly as `RunFailed` (never swallowed).
+    // Case 4: Failing `SessionStore::append()` propagates explicitly as `RunFailed` (never swallowed).
     {
-        struct FailOnSecondSaveStore {
+        struct FailOnFirstAppendStore {
             inner: InMemorySessionStore,
-            saves: AtomicUsize,
+            appends: AtomicUsize,
         }
-        impl SessionStore for FailOnSecondSaveStore {
-            fn load(&self, session_id: &str) -> EngineResult<Option<SessionRecord>> {
+        impl SessionStore for FailOnFirstAppendStore {
+            fn load(&self, session_id: &str) -> BoxFuture<EngineResult<Option<SessionRecord>>> {
                 self.inner.load(session_id)
             }
-            fn save(&self, session_id: &str, record: SessionRecord) -> EngineResult<()> {
-                let n = self.saves.fetch_add(1, Ordering::SeqCst) + 1;
-                if n == 2 {
-                    return Err(EngineError::new(
-                        EngineErrorKind::ResourceExhausted,
-                        "disk full on assistant commit",
-                    ));
+            fn append(
+                &self,
+                session_id: &str,
+                expected_version: u64,
+                delta: SessionAppend,
+            ) -> BoxFuture<EngineResult<u64>> {
+                let n = self.appends.fetch_add(1, Ordering::SeqCst) + 1;
+                if n == 1 {
+                    return Box::pin(async {
+                        Err(EngineError::new(
+                            EngineErrorKind::ResourceExhausted,
+                            "disk full on assistant commit",
+                        ))
+                    });
                 }
-                self.inner.save(session_id, record)
+                self.inner.append(session_id, expected_version, delta)
             }
-            fn reset(&self, session_id: &str) -> EngineResult<()> {
+            fn reset(&self, session_id: &str) -> BoxFuture<EngineResult<()>> {
                 self.inner.reset(session_id)
             }
-            fn session_count(&self) -> usize {
+            fn session_count(&self) -> BoxFuture<EngineResult<usize>> {
                 self.inner.session_count()
+            }
+            fn contains(&self, session_id: &str) -> BoxFuture<EngineResult<bool>> {
+                self.inner.contains(session_id)
             }
         }
 
@@ -2079,9 +2133,9 @@ async fn t7_hardening_slow_consumer_close_timeout_bounds_hanging_tools_store_err
             10,
             5,
         )]));
-        let store = Arc::new(FailOnSecondSaveStore {
+        let store = Arc::new(FailOnFirstAppendStore {
             inner: InMemorySessionStore::new(),
-            saves: AtomicUsize::new(0),
+            appends: AtomicUsize::new(0),
         });
         let app = App::new();
         app.plugin(
@@ -2111,6 +2165,7 @@ async fn t7_hardening_slow_consumer_close_timeout_bounds_hanging_tools_store_err
         // Turn-1 assistant never persisted, so Turn-1 input rolled back cleanly.
         assert!(engine
             .get_session("persist-fail")
+            .await
             .unwrap()
             .messages
             .is_empty());
@@ -2164,7 +2219,7 @@ async fn t7_hardening_slow_consumer_close_timeout_bounds_hanging_tools_store_err
             .await
             .unwrap();
         assert_eq!(r2.status, RunStatus::Completed);
-        assert_eq!(engine.get_session("s2").unwrap().messages.len(), 2);
+        assert_eq!(engine.get_session("s2").await.unwrap().messages.len(), 2);
         app.close().await;
     }
 
@@ -2216,8 +2271,9 @@ async fn t7_hardening_slow_consumer_close_timeout_bounds_hanging_tools_store_err
         app.close().await;
     }
 
-    // Case 7: Direct `EngineService::with_ctx` on a non-root plugin fiber works with `tools@1`
-    //         without manual `fiber.add_optional_inject("tools@1")`.
+    // Case 7: Direct `EngineService::with_ctx` on a custom non-root wrapper plugin works with
+    //         `tools@1` when the wrapper statically declares `Plugin::optional_inject`, and post-mount
+    //         `fiber.add_optional_inject` is hard-rejected by the sealed kernel.
     {
         struct DirectEnginePlugin;
         impl Plugin for DirectEnginePlugin {
@@ -2226,6 +2282,9 @@ async fn t7_hardening_slow_consumer_close_timeout_bounds_hanging_tools_store_err
             }
             fn inject(&self) -> Inject {
                 Inject::of(&["provider@1"])
+            }
+            fn optional_inject(&self) -> Vec<String> {
+                vec![TOOLS_SERVICE_KEY.to_string()]
             }
             fn provision(&self) -> Vec<String> {
                 vec![ENGINE_SERVICE_KEY.to_string()]
@@ -2281,5 +2340,3052 @@ async fn t7_hardening_slow_consumer_close_timeout_bounds_hanging_tools_store_err
         assert_eq!(res.status, RunStatus::Completed);
         assert_eq!(exec_count.load(Ordering::SeqCst), 1);
         app.close().await;
+    }
+}
+
+// ============================================================================
+// 8. New Base Three-Plane Integration (Declarative Optional Inject, Trace Codes, Cancel)
+// ============================================================================
+
+#[tokio::test]
+async fn t8_new_base_three_planes_optional_inject_trace_codes_and_cooperative_cancel() {
+    use std::any::TypeId;
+
+    // Plane 1: Static pre-mount capability declarations + post-mount hard sealing.
+    let eng_plugin = EnginePlugin::new();
+    assert_eq!(
+        eng_plugin.optional_inject(),
+        vec![
+            TOOLS_SERVICE_KEY.to_string(),
+            cordis_agent_engine::SESSION_SERVICE_KEY.to_string(),
+        ],
+        "EnginePlugin must statically declare tools@1 and session@1 in Plugin::optional_inject()"
+    );
+    assert_eq!(eng_plugin.version(), Some(env!("CARGO_PKG_VERSION")));
+    assert_eq!(
+        ProviderPlugin::new().version(),
+        Some(env!("CARGO_PKG_VERSION"))
+    );
+    assert_eq!(
+        TypeId::of::<ErrorPayload>(),
+        TypeId::of::<cordis::abi::ErrorPayload>(),
+        "cordis::core::ErrorPayload and cordis::abi::ErrorPayload must be the exact same TypeId"
+    );
+
+    // Subprocess-like mock tool service: spawns a watcher on `call_ctx.cancel()` to simulate
+    // killing a child process group whenever cooperative cancellation propagates.
+    struct CancelAwareTools {
+        entered: Arc<tokio::sync::Notify>,
+        cancel_observed: Arc<AtomicBool>,
+    }
+    impl ExternService for CancelAwareTools {
+        fn service(&self) -> &str {
+            "tools"
+        }
+        fn version(&self) -> u32 {
+            1
+        }
+        fn methods(&self) -> Vec<String> {
+            vec!["list".to_string(), "execute".to_string()]
+        }
+        fn trace_native_calls(&self) -> bool {
+            true
+        }
+        fn call(
+            &self,
+            call_ctx: CallContext,
+            method: String,
+            _args: Config,
+        ) -> BoxFuture<cordis::core::Result<Config>> {
+            let entered = Arc::clone(&self.entered);
+            let observed = Arc::clone(&self.cancel_observed);
+            match method.as_str() {
+                "list" => Box::pin(async move {
+                    Ok(
+                        serde_json::to_value(vec![ToolSpec::serial(tool_def("slow_bash"))])
+                            .unwrap(),
+                    )
+                }),
+                "execute" => Box::pin(async move {
+                    let token = call_ctx.cancel().clone();
+                    tokio::spawn(async move {
+                        token.cancelled().await;
+                        observed.store(true, Ordering::SeqCst);
+                    });
+                    entered.notify_one();
+                    std::future::pending::<cordis::core::Result<Config>>().await
+                }),
+                other => {
+                    let msg = format!("unknown tools@1 method `{other}`");
+                    Box::pin(async move { Err(msg.into()) })
+                }
+            }
+        }
+    }
+    struct CancelAwareToolsPlugin(Arc<CancelAwareTools>);
+    impl Plugin for CancelAwareToolsPlugin {
+        fn name(&self) -> &str {
+            "cancel-aware-tools"
+        }
+        fn provision(&self) -> Vec<String> {
+            vec![TOOLS_SERVICE_KEY.to_string()]
+        }
+        fn apply(&self, ctx: Ctx, _: Config) -> BoxFuture<cordis::core::Result<()>> {
+            let svc = Arc::clone(&self.0);
+            Box::pin(async move {
+                ctx.provide(
+                    TOOLS_SERVICE_KEY,
+                    Dyn::shared(Arc::clone(&svc)).with_adapter(svc),
+                )?;
+                Ok(())
+            })
+        }
+    }
+
+    let replay = Arc::new(TapeReplayTransport::new(vec![
+        // Run 1: pure chat before tools@1 is mounted
+        openai_text_tape("pure chat ok", "stop", 10, 5),
+        // Run 2: triggers tool, cancelled via `engine.cancel()`
+        openai_tool_calls_tape(
+            &[("tc-1", "slow_bash", r#"{"cmd":"sleep 60"}"#)],
+            "tool_calls",
+            10,
+            5,
+        ),
+        // Run 3: triggers tool, cancelled via per-tool `tool_timeout_ms`
+        openai_tool_calls_tape(
+            &[("tc-2", "slow_bash", r#"{"cmd":"sleep 60"}"#)],
+            "tool_calls",
+            10,
+            5,
+        ),
+        openai_text_tape("recovered after tool timeout", "stop", 10, 5),
+        // Run 4: triggers tool, cancelled via `call_iface_with(..., CallOptions::with_cancel)`
+        openai_tool_calls_tape(
+            &[("tc-3", "slow_bash", r#"{"cmd":"sleep 60"}"#)],
+            "tool_calls",
+            10,
+            5,
+        ),
+    ]));
+
+    let app = App::new();
+    let traces = Arc::new(Mutex::new(Vec::new()));
+    assert!(app.set_trace_sink(Arc::new(TraceCollector(Arc::clone(&traces)))));
+    app.plugin(
+        Arc::new(ProviderPlugin::with_transport(replay)),
+        provider_cfg_oai(),
+    )
+    .await
+    .unwrap();
+    let engine_fiber = app
+        .plugin(Arc::new(EnginePlugin::new()), Config::Null)
+        .await
+        .unwrap();
+
+    // Sealed inject check: declared `tools@1` is present; post-mount mutation is hard-rejected.
+    assert!(engine_fiber.declares_optional_inject(TOOLS_SERVICE_KEY));
+    assert!(
+        engine_fiber.add_optional_inject("secret@1").is_err(),
+        "post-mount add_optional_inject must be hard-rejected by sealed kernel"
+    );
+
+    // Pure-chat works before `tools@1` is mounted.
+    let engine = EngineService::of(&app.root).unwrap();
+    let r1 = engine
+        .run(RunRequest::user_text("p1-chat", "hello"), None)
+        .await
+        .unwrap();
+    assert_eq!(r1.status, RunStatus::Completed);
+
+    // Plane 2: T1 TraceSink preserves exact `engine.bad_request` code (not `"iface_error"`).
+    let bad_err = app
+        .root
+        .call_iface(
+            ENGINE_SERVICE_KEY,
+            1,
+            "run",
+            json!({ "session_id": "", "input": [] }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        bad_err.downcast_ref::<ErrorPayload>().unwrap().code,
+        "engine.bad_request"
+    );
+
+    // Dynamically mount `tools@1` AFTER engine is active (zero engine remount).
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let cancel_observed = Arc::new(AtomicBool::new(false));
+    app.plugin(
+        Arc::new(CancelAwareToolsPlugin(Arc::new(CancelAwareTools {
+            entered: Arc::clone(&entered),
+            cancel_observed: Arc::clone(&cancel_observed),
+        }))),
+        Config::Null,
+    )
+    .await
+    .unwrap();
+
+    // Plane 3a: `engine.cancel()` propagates `CallContext::cancel()` to in-flight `tools@1::execute`
+    //           AND concurrent run on same session logs exact `engine.session_busy` in TraceSink.
+    let mut st2 = engine
+        .run_stream(RunRequest::user_text("p3-cancel", "run slow"), None)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(1), entered.notified())
+        .await
+        .unwrap();
+    let busy_err = app
+        .root
+        .call_iface(
+            ENGINE_SERVICE_KEY,
+            1,
+            "run",
+            json!({ "session_id": "p3-cancel", "input": [{ "type": "text", "text": "dup" }] }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        busy_err.downcast_ref::<ErrorPayload>().unwrap().code,
+        "engine.session_busy"
+    );
+
+    assert!(engine.cancel("p3-cancel").unwrap().cancelled);
+    let r2 = tokio::time::timeout(Duration::from_secs(1), st2.result())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(r2.status, RunStatus::Cancelled);
+    for _ in 0..50 {
+        if cancel_observed.load(Ordering::SeqCst) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        cancel_observed.load(Ordering::SeqCst),
+        "tools@1::execute must observe CallContext::cancel() when engine.cancel() fires"
+    );
+
+    // Plane 3b: Per-tool `tool_timeout_ms` propagates `CallContext::cancel()` to `tools@1::execute`
+    //           so subprocess cleanups run immediately on timeout.
+    cancel_observed.store(false, Ordering::SeqCst);
+    let mut req3 = RunRequest::user_text("p3-timeout", "run with timeout");
+    req3.tool_timeout_ms = Some(60);
+    let r3 = tokio::time::timeout(Duration::from_secs(2), engine.run(req3, None))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(r3.status, RunStatus::Completed);
+    // Drain the `entered` permit from Plane 3b so Plane 3c waits for its own tool entry.
+    entered.notified().await;
+    for _ in 0..50 {
+        if cancel_observed.load(Ordering::SeqCst) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        cancel_observed.load(Ordering::SeqCst),
+        "tools@1::execute must observe CallContext::cancel() when tool_timeout_ms expires"
+    );
+    let snap3 = engine.get_session("p3-timeout").await.unwrap();
+    assert!(snap3.messages.iter().any(|m| match m {
+        Message::ToolResult(tr) => tr.content.iter().any(|c| match c {
+            UserContent::Text { text } => text.starts_with(TOOL_OUTCOME_UNKNOWN_PREFIX),
+            _ => false,
+        }),
+        _ => false,
+    }));
+
+    // Plane 3c: External `CallOptions::with_cancel` on `call_iface_with("engine@1", 1, "run", ...)`
+    //           cancels the active run and cascades cancellation down into `tools@1::execute`.
+    cancel_observed.store(false, Ordering::SeqCst);
+    let pre_err = app
+        .root
+        .call_iface_with(
+            ENGINE_SERVICE_KEY,
+            1,
+            "run",
+            json!({ "session_id": "p3-pre", "input": [{ "type": "text", "text": "skip" }] }),
+            CallOptions::new().with_cancel(CancelToken::already_cancelled()),
+        )
+        .await
+        .unwrap_err();
+    let pre_payload = pre_err.downcast_ref::<ErrorPayload>().unwrap();
+    assert_eq!(pre_payload.code, "host_cancel");
+    assert_eq!(pre_payload.certainty, "not_executed");
+    assert!(engine
+        .get_session("p3-pre")
+        .await
+        .unwrap()
+        .messages
+        .is_empty());
+
+    let ext_tok = CancelToken::new();
+    let root_for_call = app.root.clone();
+    let ext_tok_in = ext_tok.clone();
+    let call_task = tokio::spawn(async move {
+        root_for_call
+            .call_iface_with(
+                ENGINE_SERVICE_KEY,
+                1,
+                "run",
+                json!({
+                    "session_id": "p3-wire-cancel",
+                    "input": [{ "type": "text", "text": "wire cancel" }]
+                }),
+                CallOptions::new().with_cancel(ext_tok_in),
+            )
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(1), entered.notified())
+        .await
+        .unwrap();
+    ext_tok.cancel();
+    let wire_val = tokio::time::timeout(Duration::from_secs(1), call_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(wire_val["status"], "cancelled");
+    for _ in 0..50 {
+        if cancel_observed.load(Ordering::SeqCst) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        cancel_observed.load(Ordering::SeqCst),
+        "external CallOptions::with_cancel on engine@1::run must cascade to tools@1::execute"
+    );
+    let snap4 = engine.get_session("p3-wire-cancel").await.unwrap();
+    assert!(!snap4.is_running);
+    assert_authoritative_history_invariants(&snap4.messages);
+
+    // Assert TraceSink captured exact structured codes (NOT flattened `"iface_error"`).
+    let outcomes: Vec<(String, Outcome)> = traces
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| (r.name.to_string(), r.outcome.clone()))
+        .collect();
+    assert!(
+        outcomes.contains(&(
+            "engine@1.run".to_string(),
+            Outcome::Err("engine.bad_request".into())
+        )),
+        "expected exact engine.bad_request in TraceSink, got {outcomes:?}"
+    );
+    assert!(
+        outcomes.contains(&(
+            "engine@1.run".to_string(),
+            Outcome::Err("engine.session_busy".into())
+        )),
+        "expected exact engine.session_busy in TraceSink, got {outcomes:?}"
+    );
+
+    app.close().await;
+}
+
+// ============================================================================
+// 9. Phase-1 Review Regressions (IDs, tool_choice, Steers, Backpressure, Partial, Caps, Clock)
+// ============================================================================
+
+#[tokio::test]
+async fn t9a_same_name_duplicate_and_empty_tool_call_ids_preserved_on_wire() {
+    // Part 1: Same-name duplicate IDs within one turn AND repeated across turns over real
+    //         ProviderPlugin — Turn 2 wire request must preserve ALL real tool results instead
+    //         of triggering `transform_messages`'s "Ambiguous tool result" fallback!
+    {
+        let replay = Arc::new(TapeReplayTransport::new(vec![
+            openai_tool_calls_tape(
+                &[
+                    ("dup", "read_file", r#"{"k":"one"}"#),
+                    ("dup", "read_file", r#"{"k":"two"}"#),
+                ],
+                "tool_calls",
+                20,
+                10,
+            ),
+            // Turn 2 repeats the same ID `"dup"` again to verify cross-turn deduplication.
+            openai_tool_calls_tape(
+                &[("dup", "read_file", r#"{"k":"three"}"#)],
+                "tool_calls",
+                30,
+                10,
+            ),
+            openai_text_tape("all three received", "stop", 40, 10),
+        ]));
+
+        let tools_svc = Arc::new(MockToolsService {
+            specs: vec![ToolSpec::parallel(tool_def("read_file"))],
+            list_calls: Arc::new(AtomicUsize::new(0)),
+            exec: Arc::new(|req| {
+                Box::pin(async move {
+                    let k = req.arguments["k"].as_str().unwrap_or("");
+                    Ok(ToolExecutionOutput::ok_text(format!("res:{k}")))
+                })
+            }),
+        });
+
+        let app = App::new();
+        app.plugin(
+            Arc::new(ProviderPlugin::with_transport(replay.clone())),
+            provider_cfg_oai(),
+        )
+        .await
+        .unwrap();
+        app.plugin(Arc::new(MockToolsPlugin { svc: tools_svc }), Config::Null)
+            .await
+            .unwrap();
+        app.plugin(Arc::new(EnginePlugin::new()), Config::Null)
+            .await
+            .unwrap();
+
+        let engine = EngineService::of(&app.root).unwrap();
+        let res = engine
+            .run(RunRequest::user_text("dup-same-name", "read all"), None)
+            .await
+            .unwrap();
+        assert_eq!(res.status, RunStatus::Completed);
+        assert_eq!(res.turns, 3);
+
+        let snap = engine.get_session("dup-same-name").await.unwrap();
+        assert_authoritative_history_invariants(&snap.messages);
+
+        // All committed ToolCall IDs across the entire session must be non-empty and unique.
+        let mut seen_ids = std::collections::HashSet::new();
+        for msg in &snap.messages {
+            if let Message::Assistant(asst) = msg {
+                for b in &asst.content {
+                    if let ContentBlock::ToolCall { id, .. } = b {
+                        assert!(!id.trim().is_empty(), "empty tool_call_id committed");
+                        assert!(
+                            seen_ids.insert(id.clone()),
+                            "duplicate tool_call_id `{id}` committed in authoritative history"
+                        );
+                    }
+                }
+            }
+        }
+        assert_eq!(seen_ids.len(), 3);
+
+        // Inspect Turn 2 & Turn 3 wire payloads sent to provider: zero "Ambiguous tool result"!
+        let captured = replay.captured_requests();
+        assert_eq!(captured.len(), 3);
+        let turn3_body: Value = serde_json::from_str(&captured[2].2).unwrap();
+        let tool_msgs: Vec<&Value> = turn3_body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["role"] == "tool")
+            .collect();
+        assert_eq!(tool_msgs.len(), 3);
+        let contents: Vec<&str> = tool_msgs
+            .iter()
+            .map(|m| m["content"].as_str().unwrap())
+            .collect();
+        assert_eq!(contents, vec!["res:one", "res:two", "res:three"]);
+        app.close().await;
+    }
+
+    // Part 2: Third-party provider@1 emitting empty/whitespace tool_call_id directly -> engine
+    //         canonicalizes it before tool dispatch and history commit.
+    {
+        struct EmptyIdProvider {
+            turns: Arc<AtomicUsize>,
+        }
+        impl ExternService for EmptyIdProvider {
+            fn service(&self) -> &str {
+                "provider"
+            }
+            fn version(&self) -> u32 {
+                1
+            }
+            fn methods(&self) -> Vec<String> {
+                vec!["stream".to_string()]
+            }
+            fn is_async_stream(&self) -> bool {
+                true
+            }
+            fn call(
+                &self,
+                _ctx: CallContext,
+                _method: String,
+                _args: Config,
+            ) -> BoxFuture<cordis::core::Result<Config>> {
+                Box::pin(async { Ok(Config::Null) })
+            }
+            fn call_stream(
+                &self,
+                _ctx: CallContext,
+                _method: String,
+                _args: Config,
+                sink: cordis::core::StreamSink,
+            ) -> BoxFuture<cordis::core::Result<()>> {
+                let n = self.turns.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move {
+                    let msg = if n == 0 {
+                        cordis_agent_engine::AssistantMessage {
+                            content: vec![ContentBlock::ToolCall {
+                                id: "   ".to_string(),
+                                name: "ping".to_string(),
+                                arguments: json!({}),
+                                raw_arguments: "{}".to_string(),
+                                parse_error: None,
+                                incomplete: false,
+                            }],
+                            api: cordis_agent_ir::Api::OpenAiCompletions,
+                            provider: "mock".to_string(),
+                            model: "mock".to_string(),
+                            usage: cordis_agent_ir::Usage::default(),
+                            stop_reason: StopReason::ToolUse,
+                            error_message: None,
+                            response_id: None,
+                            timestamp: 1,
+                        }
+                    } else {
+                        cordis_agent_engine::AssistantMessage {
+                            content: vec![ContentBlock::Text {
+                                text: "ok".to_string(),
+                                phase: None,
+                                item_id: None,
+                                is_refusal: false,
+                            }],
+                            api: cordis_agent_ir::Api::OpenAiCompletions,
+                            provider: "mock".to_string(),
+                            model: "mock".to_string(),
+                            usage: cordis_agent_ir::Usage::default(),
+                            stop_reason: StopReason::Stop,
+                            error_message: None,
+                            response_id: None,
+                            timestamp: 2,
+                        }
+                    };
+                    let ev = AssistantMessageEvent::Done {
+                        reason: msg.stop_reason,
+                        message: msg,
+                    };
+                    let _ = sink.send(serde_json::to_value(ev).unwrap()).await;
+                    sink.close();
+                    Ok(())
+                })
+            }
+        }
+        struct EmptyIdProviderPlugin(Arc<EmptyIdProvider>);
+        impl Plugin for EmptyIdProviderPlugin {
+            fn name(&self) -> &str {
+                "empty-id-provider"
+            }
+            fn provision(&self) -> Vec<String> {
+                vec!["provider@1".to_string()]
+            }
+            fn apply(&self, ctx: Ctx, _: Config) -> BoxFuture<cordis::core::Result<()>> {
+                let svc = Arc::clone(&self.0);
+                Box::pin(async move {
+                    ctx.provide(
+                        "provider@1",
+                        Dyn::shared(Arc::clone(&svc)).with_adapter(svc),
+                    )?;
+                    Ok(())
+                })
+            }
+        }
+
+        let seen_id = Arc::new(Mutex::new(String::new()));
+        let seen_in = Arc::clone(&seen_id);
+        let tools_svc = Arc::new(MockToolsService {
+            specs: vec![ToolSpec::serial(tool_def("ping"))],
+            list_calls: Arc::new(AtomicUsize::new(0)),
+            exec: Arc::new(move |req| {
+                let seen = Arc::clone(&seen_in);
+                Box::pin(async move {
+                    *seen.lock().unwrap() = req.tool_call_id;
+                    Ok(ToolExecutionOutput::ok_text("pong"))
+                })
+            }),
+        });
+
+        let app = App::new();
+        app.plugin(
+            Arc::new(EmptyIdProviderPlugin(Arc::new(EmptyIdProvider {
+                turns: Arc::new(AtomicUsize::new(0)),
+            }))),
+            Config::Null,
+        )
+        .await
+        .unwrap();
+        app.plugin(Arc::new(MockToolsPlugin { svc: tools_svc }), Config::Null)
+            .await
+            .unwrap();
+        app.plugin(Arc::new(EnginePlugin::new()), Config::Null)
+            .await
+            .unwrap();
+
+        let engine = EngineService::of(&app.root).unwrap();
+        let res = engine
+            .run(RunRequest::user_text("empty-id", "go"), None)
+            .await
+            .unwrap();
+        assert_eq!(res.status, RunStatus::Completed);
+        let dispatched_id = seen_id.lock().unwrap().clone();
+        assert!(
+            !dispatched_id.trim().is_empty(),
+            "engine must synthesize non-empty tool_call_id before dispatch"
+        );
+        let snap = engine.get_session("empty-id").await.unwrap();
+        assert_authoritative_history_invariants(&snap.messages);
+        app.close().await;
+    }
+}
+
+#[tokio::test]
+async fn t9b_forced_tool_choice_relaxes_after_turn1_while_none_stays_frozen() {
+    // Subcase 1: ToolChoice::Required & ToolChoice::Tool { name } apply on Turn 1, then relax to Auto.
+    for forced_choice in [
+        cordis_agent_engine::ToolChoice::Required,
+        cordis_agent_engine::ToolChoice::Tool {
+            name: "ping".to_string(),
+        },
+    ] {
+        let replay = Arc::new(TapeReplayTransport::new(vec![
+            openai_tool_calls_tape(&[("c1", "ping", "{}")], "tool_calls", 10, 5),
+            openai_text_tape("finished cleanly", "stop", 20, 5),
+        ]));
+        let tools_svc = Arc::new(MockToolsService {
+            specs: vec![ToolSpec::serial(tool_def("ping"))],
+            list_calls: Arc::new(AtomicUsize::new(0)),
+            exec: Arc::new(|_| Box::pin(async { Ok(ToolExecutionOutput::ok_text("pong")) })),
+        });
+        let app = App::new();
+        app.plugin(
+            Arc::new(ProviderPlugin::with_transport(replay.clone())),
+            provider_cfg_oai(),
+        )
+        .await
+        .unwrap();
+        app.plugin(Arc::new(MockToolsPlugin { svc: tools_svc }), Config::Null)
+            .await
+            .unwrap();
+        app.plugin(Arc::new(EnginePlugin::new()), Config::Null)
+            .await
+            .unwrap();
+
+        let engine = EngineService::of(&app.root).unwrap();
+        let mut req = RunRequest::user_text("tc-forced", "call tool once");
+        req.tool_choice = Some(forced_choice.clone());
+        let res = engine.run(req, None).await.unwrap();
+        assert_eq!(res.status, RunStatus::Completed);
+        assert_eq!(res.turns, 2);
+
+        let captured = replay.captured_requests();
+        assert_eq!(captured.len(), 2);
+        let t1_body: Value = serde_json::from_str(&captured[0].2).unwrap();
+        let t2_body: Value = serde_json::from_str(&captured[1].2).unwrap();
+        match forced_choice {
+            cordis_agent_engine::ToolChoice::Required => {
+                assert_eq!(t1_body["tool_choice"], "required");
+            }
+            cordis_agent_engine::ToolChoice::Tool { .. } => {
+                assert_eq!(t1_body["tool_choice"]["function"]["name"], "ping");
+            }
+            _ => unreachable!(),
+        }
+        assert_eq!(
+            t2_body["tool_choice"], "auto",
+            "Turn 2 must relax forced tool_choice to auto to prevent infinite tool loops"
+        );
+        app.close().await;
+    }
+
+    // Subcase 2: ToolChoice::None remains frozen across steered Turn 2.
+    {
+        struct GateOneTransport {
+            gate: Arc<tokio::sync::Notify>,
+            release: Arc<tokio::sync::Notify>,
+            seen_choices: Arc<Mutex<Vec<Value>>>,
+            calls: Arc<AtomicUsize>,
+        }
+        #[async_trait]
+        impl HttpTransport for GateOneTransport {
+            async fn send(&self, req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+                let body_val: Value = serde_json::from_slice(&req.body).unwrap();
+                self.seen_choices
+                    .lock()
+                    .unwrap()
+                    .push(body_val["tool_choice"].clone());
+                let idx = self.calls.fetch_add(1, Ordering::SeqCst);
+                if idx == 0 {
+                    self.gate.notify_one();
+                    self.release.notified().await;
+                }
+                let mut h = BTreeMap::new();
+                h.insert("content-type".to_string(), "text/event-stream".to_string());
+                let frame = "data: {\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                Ok(HttpResponse {
+                    status: 200,
+                    headers: h,
+                    body: Box::pin(futures_util::stream::iter(vec![Ok(Bytes::from_static(
+                        frame.as_bytes(),
+                    ))])),
+                })
+            }
+        }
+
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let seen_choices = Arc::new(Mutex::new(Vec::new()));
+        let tools_svc = Arc::new(MockToolsService {
+            specs: vec![ToolSpec::serial(tool_def("ping"))],
+            list_calls: Arc::new(AtomicUsize::new(0)),
+            exec: Arc::new(|_| Box::pin(async { Ok(ToolExecutionOutput::ok_text("pong")) })),
+        });
+        let app = App::new();
+        app.plugin(
+            Arc::new(ProviderPlugin::with_transport(Arc::new(GateOneTransport {
+                gate: Arc::clone(&gate),
+                release: Arc::clone(&release),
+                seen_choices: Arc::clone(&seen_choices),
+                calls: Arc::new(AtomicUsize::new(0)),
+            }))),
+            provider_cfg_oai(),
+        )
+        .await
+        .unwrap();
+        app.plugin(Arc::new(MockToolsPlugin { svc: tools_svc }), Config::Null)
+            .await
+            .unwrap();
+        app.plugin(Arc::new(EnginePlugin::new()), Config::Null)
+            .await
+            .unwrap();
+
+        let engine = EngineService::of(&app.root).unwrap();
+        let mut req = RunRequest::user_text("tc-none", "no tools");
+        req.tool_choice = Some(cordis_agent_engine::ToolChoice::None);
+        let mut st = engine.run_stream(req, None).await.unwrap();
+        gate.notified().await;
+        engine
+            .steer(SteerRequest::user_text("tc-none", "follow up"))
+            .unwrap();
+        release.notify_one();
+        let res = st.result().await.unwrap();
+        assert_eq!(res.status, RunStatus::Completed);
+        assert_eq!(res.turns, 2);
+        assert_eq!(
+            *seen_choices.lock().unwrap(),
+            vec![json!("none"), json!("none")]
+        );
+        app.close().await;
+    }
+}
+
+#[tokio::test]
+async fn t9c_steer_zero_loss_across_truncated_turn1_max_turns_stop_and_persist_error() {
+    // Subcase 1 (P0-3): Turn 1 returns Length with ONLY an incomplete ToolCall (no text, no
+    //                   complete call) while a steer arrives; Turn 2 fails with HTTP 401 ->
+    //                   applied steer MUST NOT be rolled back and lost!
+    {
+        struct TruncateThenFailTransport {
+            gate: Arc<tokio::sync::Notify>,
+            release: Arc<tokio::sync::Notify>,
+            calls: Arc<AtomicUsize>,
+        }
+        #[async_trait]
+        impl HttpTransport for TruncateThenFailTransport {
+            async fn send(&self, _req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+                let idx = self.calls.fetch_add(1, Ordering::SeqCst);
+                let mut h = BTreeMap::new();
+                if idx == 0 {
+                    self.gate.notify_one();
+                    self.release.notified().await;
+                    h.insert("content-type".to_string(), "text/event-stream".to_string());
+                    let body = concat!(
+                        "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"call_id\":\"c_inc\",\"name\":\"write_file\",\"arguments\":\"{\\\"p\\\":\\\"big\"}}\n\n",
+                        "data: {\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"max_output_tokens\"}}}\n\n",
+                    );
+                    Ok(HttpResponse {
+                        status: 200,
+                        headers: h,
+                        body: Box::pin(futures_util::stream::iter(vec![Ok(Bytes::from_static(
+                            body.as_bytes(),
+                        ))])),
+                    })
+                } else {
+                    h.insert("content-type".to_string(), "application/json".to_string());
+                    Ok(HttpResponse {
+                        status: 401,
+                        headers: h,
+                        body: Box::pin(futures_util::stream::iter(vec![Ok(Bytes::from_static(
+                            br#"{"error":{"message":"turn 2 auth failure"}}"#,
+                        ))])),
+                    })
+                }
+            }
+        }
+
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let app = App::new();
+        app.plugin(
+            Arc::new(ProviderPlugin::with_transport(Arc::new(
+                TruncateThenFailTransport {
+                    gate: Arc::clone(&gate),
+                    release: Arc::clone(&release),
+                    calls: Arc::new(AtomicUsize::new(0)),
+                },
+            ))),
+            json!({
+                "providers": {
+                    "oai": { "api": "openai-responses", "base_url": "http://mock.local/v1" }
+                },
+                "models": { "m": { "id": "gpt-4o", "provider": "oai" } },
+                "default_model": "m"
+            }),
+        )
+        .await
+        .unwrap();
+        app.plugin(Arc::new(EnginePlugin::new()), Config::Null)
+            .await
+            .unwrap();
+
+        let engine = EngineService::of(&app.root).unwrap();
+        let mut st = engine
+            .run_stream(RunRequest::user_text("p0-3", "initial"), None)
+            .await
+            .unwrap();
+        gate.notified().await;
+        engine
+            .steer(SteerRequest::user_text("p0-3", "important user correction"))
+            .unwrap();
+        release.notify_one();
+
+        let res = st.result().await.unwrap();
+        assert_eq!(res.status, RunStatus::Failed);
+        let snap = engine.get_session("p0-3").await.unwrap();
+        let has_steer_in_history = snap.messages.iter().any(|m| {
+            matches!(
+                m,
+                Message::User { content, .. }
+                    if matches!(&content[0], UserContent::Text { text } if text == "important user correction")
+            )
+        });
+        assert!(
+            has_steer_in_history,
+            "applied steer after Turn-1 truncation must NOT be erased by Turn-2 failure: {:?}",
+            snap.messages
+        );
+        app.close().await;
+    }
+
+    // Subcase 2 (Missed Bug #2): `max_turns = 1`, Turn 1 ends with Stop while a steer is queued ->
+    //                            MUST finish as Completed(Stop) and return steer in unconsumed_steers!
+    {
+        struct GateStopTransport {
+            gate: Arc<tokio::sync::Notify>,
+            release: Arc<tokio::sync::Notify>,
+        }
+        #[async_trait]
+        impl HttpTransport for GateStopTransport {
+            async fn send(&self, _req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+                self.gate.notify_one();
+                self.release.notified().await;
+                let mut h = BTreeMap::new();
+                h.insert("content-type".to_string(), "text/event-stream".to_string());
+                let body = "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"turn1 final\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                Ok(HttpResponse {
+                    status: 200,
+                    headers: h,
+                    body: Box::pin(futures_util::stream::iter(vec![Ok(Bytes::from_static(
+                        body.as_bytes(),
+                    ))])),
+                })
+            }
+        }
+
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let app = App::new();
+        app.plugin(
+            Arc::new(ProviderPlugin::with_transport(Arc::new(
+                GateStopTransport {
+                    gate: Arc::clone(&gate),
+                    release: Arc::clone(&release),
+                },
+            ))),
+            provider_cfg_oai(),
+        )
+        .await
+        .unwrap();
+        app.plugin(Arc::new(EnginePlugin::new()), Config::Null)
+            .await
+            .unwrap();
+
+        let engine = EngineService::of(&app.root).unwrap();
+        let mut req = RunRequest::user_text("max-turns-stop-steer", "hello");
+        req.budget = Some(TurnBudget {
+            max_turns: 1,
+            max_tool_calls: 10,
+            max_wall_time_ms: None,
+        });
+        let mut st = engine.run_stream(req, None).await.unwrap();
+        gate.notified().await;
+        engine
+            .steer(SteerRequest::user_text(
+                "max-turns-stop-steer",
+                "next thought",
+            ))
+            .unwrap();
+        release.notify_one();
+
+        let res = st.result().await.unwrap();
+        assert_eq!(res.status, RunStatus::Completed);
+        assert_eq!(res.stop_reason, Some(StopReason::Stop));
+        assert_eq!(res.turns, 1);
+        assert_eq!(res.final_message.unwrap().text(), "turn1 final");
+        assert_eq!(
+            res.unconsumed_steers,
+            vec![vec![UserContent::text("next thought")]],
+            "queued steer at max_turns Stop must be returned verbatim in unconsumed_steers"
+        );
+        let snap = engine.get_session("max-turns-stop-steer").await.unwrap();
+        assert_eq!(
+            snap.messages.len(),
+            2,
+            "must not leave dangling unanswered steer User message in history"
+        );
+        app.close().await;
+    }
+
+    // Subcase 3 (Missed Bug #3): `apply_steers` fails on `store.save()` -> drained steers MUST
+    //                            still be returned in `RunResult.unconsumed_steers`!
+    {
+        struct FailOnNthAppendStore {
+            inner: InMemorySessionStore,
+            appends: AtomicUsize,
+            fail_on: usize,
+        }
+        impl SessionStore for FailOnNthAppendStore {
+            fn load(&self, session_id: &str) -> BoxFuture<EngineResult<Option<SessionRecord>>> {
+                self.inner.load(session_id)
+            }
+            fn append(
+                &self,
+                session_id: &str,
+                expected_version: u64,
+                delta: SessionAppend,
+            ) -> BoxFuture<EngineResult<u64>> {
+                let n = self.appends.fetch_add(1, Ordering::SeqCst) + 1;
+                if n == self.fail_on {
+                    return Box::pin(async {
+                        Err(EngineError::protocol("disk full on steer persist"))
+                    });
+                }
+                self.inner.append(session_id, expected_version, delta)
+            }
+            fn reset(&self, session_id: &str) -> BoxFuture<EngineResult<()>> {
+                self.inner.reset(session_id)
+            }
+            fn session_count(&self) -> BoxFuture<EngineResult<usize>> {
+                self.inner.session_count()
+            }
+            fn contains(&self, session_id: &str) -> BoxFuture<EngineResult<bool>> {
+                self.inner.contains(session_id)
+            }
+        }
+
+        struct GateStopTransport {
+            gate: Arc<tokio::sync::Notify>,
+            release: Arc<tokio::sync::Notify>,
+        }
+        #[async_trait]
+        impl HttpTransport for GateStopTransport {
+            async fn send(&self, _req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+                self.gate.notify_one();
+                self.release.notified().await;
+                let mut h = BTreeMap::new();
+                h.insert("content-type".to_string(), "text/event-stream".to_string());
+                let body = "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"turn1\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                Ok(HttpResponse {
+                    status: 200,
+                    headers: h,
+                    body: Box::pin(futures_util::stream::iter(vec![Ok(Bytes::from_static(
+                        body.as_bytes(),
+                    ))])),
+                })
+            }
+        }
+
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        // Append #1: Turn-1 [User, Assistant], Append #2: apply_steers -> fail!
+        let store = Arc::new(FailOnNthAppendStore {
+            inner: InMemorySessionStore::new(),
+            appends: AtomicUsize::new(0),
+            fail_on: 2,
+        });
+        let app = App::new();
+        app.plugin(
+            Arc::new(ProviderPlugin::with_transport(Arc::new(
+                GateStopTransport {
+                    gate: Arc::clone(&gate),
+                    release: Arc::clone(&release),
+                },
+            ))),
+            provider_cfg_oai(),
+        )
+        .await
+        .unwrap();
+        app.plugin(
+            Arc::new(EnginePlugin::new().with_session_store(store)),
+            Config::Null,
+        )
+        .await
+        .unwrap();
+
+        let engine = EngineService::of(&app.root).unwrap();
+        let mut st = engine
+            .run_stream(RunRequest::user_text("persist-steer-err", "hi"), None)
+            .await
+            .unwrap();
+        gate.notified().await;
+        engine
+            .steer(SteerRequest::user_text(
+                "persist-steer-err",
+                "do not drop me",
+            ))
+            .unwrap();
+        release.notify_one();
+
+        let res = st.result().await.unwrap();
+        assert_eq!(res.status, RunStatus::Failed);
+        assert_eq!(
+            res.unconsumed_steers,
+            vec![vec![UserContent::text("do not drop me")]],
+            "steers drained before a failed persist() must be returned in unconsumed_steers"
+        );
+        app.close().await;
+    }
+}
+
+#[tokio::test]
+async fn t9d_slow_event_consumer_does_not_starve_parallel_tools_or_misclassify_unstarted() {
+    // Subcase 1 (P0-2): Consumer stalls for 120ms with event_channel_capacity=1 while 3 parallel
+    //                   tools run (tool0 completes immediately and fills the channel; tools 1 & 2
+    //                   take 40ms with a 90ms per-tool timeout). Because tools run on fiber-scoped
+    //                   tasks, tools 1 & 2 finish inside 40ms with ZERO false timeouts!
+    {
+        let replay = Arc::new(TapeReplayTransport::new(vec![
+            openai_tool_calls_tape(
+                &[
+                    ("c0", "par", r#"{"ms":0}"#),
+                    ("c1", "par", r#"{"ms":40}"#),
+                    ("c2", "par", r#"{"ms":40}"#),
+                ],
+                "tool_calls",
+                20,
+                10,
+            ),
+            openai_text_tape("all parallel ok", "stop", 30, 10),
+        ]));
+        let started_count = Arc::new(AtomicUsize::new(0));
+        let sc = Arc::clone(&started_count);
+        let all_started = Arc::new(tokio::sync::Notify::new());
+        let as_in = Arc::clone(&all_started);
+        let tools_svc = Arc::new(MockToolsService {
+            specs: vec![ToolSpec::parallel(tool_def("par"))],
+            list_calls: Arc::new(AtomicUsize::new(0)),
+            exec: Arc::new(move |req| {
+                let sc = Arc::clone(&sc);
+                let as_in = Arc::clone(&as_in);
+                Box::pin(async move {
+                    let ms = req.arguments["ms"].as_u64().unwrap_or(0);
+                    if sc.fetch_add(1, Ordering::SeqCst) + 1 == 3 {
+                        as_in.notify_one();
+                    }
+                    if ms > 0 {
+                        tokio::time::sleep(Duration::from_millis(ms)).await;
+                    }
+                    Ok(ToolExecutionOutput::ok_text(format!("done:{ms}")))
+                })
+            }),
+        });
+        let app = App::new();
+        app.plugin(
+            Arc::new(ProviderPlugin::with_transport(replay)),
+            provider_cfg_oai(),
+        )
+        .await
+        .unwrap();
+        app.plugin(Arc::new(MockToolsPlugin { svc: tools_svc }), Config::Null)
+            .await
+            .unwrap();
+        app.plugin(
+            Arc::new(EnginePlugin::new()),
+            json!({
+                "event_channel_capacity": 1,
+                "default_tool_timeout_ms": 110
+            }),
+        )
+        .await
+        .unwrap();
+
+        let engine = EngineService::of(&app.root).unwrap();
+        let mut st = engine
+            .run_stream(RunRequest::user_text("backpressure-par", "go"), None)
+            .await
+            .unwrap();
+        // Drain initial events until all 3 tools are spawned (each ToolCallStarted requires room).
+        let mut saw_started = 0usize;
+        while saw_started < 3 {
+            if let Some(env) = st.next().await {
+                if matches!(env.event, AgentEvent::ToolCallStarted { .. }) {
+                    saw_started += 1;
+                }
+            }
+        }
+        all_started.notified().await;
+        // Now stall consumer for 140ms (> 110ms per-tool timeout!): tool0 completes immediately
+        // and blocks `emit(ToolCallFinished).await`, yet tools 1 & 2 must STILL complete inside
+        // their own scoped tasks without timing out!
+        tokio::time::sleep(Duration::from_millis(140)).await;
+
+        let res = st.result().await.unwrap();
+        assert_eq!(res.status, RunStatus::Completed);
+        let snap = engine.get_session("backpressure-par").await.unwrap();
+        let trs: Vec<&ToolResultMessage> = snap
+            .messages
+            .iter()
+            .filter_map(|m| match m {
+                Message::ToolResult(tr) => Some(tr),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(trs.len(), 3);
+        assert!(
+            trs.iter().all(|tr| !tr.is_error),
+            "slow consumer must never cause false tool timeouts: {trs:?}"
+        );
+        app.close().await;
+    }
+
+    // Subcase 2 (Missed Bug #1): Cancel fires while parked on `emit(ToolCallStarted).await`
+    //                            before tool dispatch -> tool is never executed and MUST be
+    //                            classified as `[TOOL_NOT_STARTED]` (NOT `TOOL_OUTCOME_UNKNOWN`).
+    {
+        let replay = Arc::new(TapeReplayTransport::new(vec![openai_tool_calls_tape(
+            &[("c1", "never_run", "{}")],
+            "tool_calls",
+            10,
+            5,
+        )]));
+        let exec_count = Arc::new(AtomicUsize::new(0));
+        let ec = Arc::clone(&exec_count);
+        let tools_svc = Arc::new(MockToolsService {
+            specs: vec![ToolSpec::serial(tool_def("never_run"))],
+            list_calls: Arc::new(AtomicUsize::new(0)),
+            exec: Arc::new(move |_| {
+                ec.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Ok(ToolExecutionOutput::ok_text("ran")) })
+            }),
+        });
+        let app = App::new();
+        app.plugin(
+            Arc::new(ProviderPlugin::with_transport(replay)),
+            provider_cfg_oai(),
+        )
+        .await
+        .unwrap();
+        app.plugin(Arc::new(MockToolsPlugin { svc: tools_svc }), Config::Null)
+            .await
+            .unwrap();
+        app.plugin(
+            Arc::new(EnginePlugin::new()),
+            json!({ "event_channel_capacity": 1 }),
+        )
+        .await
+        .unwrap();
+
+        let engine = EngineService::of(&app.root).unwrap();
+        let mut st = engine
+            .run_stream(RunRequest::user_text("cancel-before-dispatch", "go"), None)
+            .await
+            .unwrap();
+        // Pull events until `ModelEvent(Done)` so the loop enters `run_tool_phase` and parks on
+        // `emit(ToolCallStarted)` (actually wait: leave channel full by NOT reading after Done!).
+        loop {
+            let ev = st.next().await.unwrap();
+            if matches!(
+                ev.event,
+                AgentEvent::ModelEvent {
+                    event: AssistantMessageEvent::ToolCallEnd { .. },
+                    ..
+                }
+            ) {
+                // Leave `Done` in the 1-slot mpsc so `emit(ToolCallStarted).await` parks!
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(exec_count.load(Ordering::SeqCst), 0);
+        engine.cancel("cancel-before-dispatch").unwrap();
+        let res = st.result().await.unwrap();
+        assert_eq!(res.status, RunStatus::Cancelled);
+        assert_eq!(exec_count.load(Ordering::SeqCst), 0);
+
+        let snap = engine.get_session("cancel-before-dispatch").await.unwrap();
+        let tr = snap
+            .messages
+            .iter()
+            .find_map(|m| match m {
+                Message::ToolResult(tr) => Some(tr),
+                _ => None,
+            })
+            .expect("expected synthetic ToolResult");
+        let UserContent::Text { text } = &tr.content[0] else {
+            panic!("expected text");
+        };
+        assert!(
+            text.starts_with(TOOL_NOT_STARTED_PREFIX),
+            "unstarted tool cancelled during emit(ToolCallStarted) must be TOOL_NOT_STARTED, got: {text}"
+        );
+        app.close().await;
+    }
+}
+
+#[tokio::test]
+async fn t9e_mid_stream_cancel_preserves_accumulated_partial_and_early_run_started() {
+    // Subcase 1 (P1-1): Mid-stream cancel preserves exact accumulated deltas without duplicating
+    //                   the first chunk from `Start.partial`.
+    {
+        struct ChunkThenHangTransport {
+            chunks_sent: Arc<tokio::sync::Notify>,
+        }
+        #[async_trait]
+        impl HttpTransport for ChunkThenHangTransport {
+            async fn send(&self, _req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+                let mut h = BTreeMap::new();
+                h.insert("content-type".to_string(), "text/event-stream".to_string());
+                let notify = Arc::clone(&self.chunks_sent);
+                let pieces = ["Hello ", "world", "!"];
+                let body = futures_util::stream::unfold(0usize, move |idx| {
+                    let notify = Arc::clone(&notify);
+                    async move {
+                        if idx < pieces.len() {
+                            let chunk = format!(
+                                "data: {}\n\n",
+                                json!({
+                                    "id": "chatcmpl-partial",
+                                    "choices": [{
+                                        "index": 0,
+                                        "delta": { "content": pieces[idx] },
+                                        "finish_reason": Value::Null
+                                    }]
+                                })
+                            );
+                            Some((Ok(Bytes::from(chunk)), idx + 1))
+                        } else {
+                            notify.notify_one();
+                            std::future::pending::<()>().await;
+                            None
+                        }
+                    }
+                });
+                Ok(HttpResponse {
+                    status: 200,
+                    headers: h,
+                    body: Box::pin(body),
+                })
+            }
+        }
+
+        let chunks_sent = Arc::new(tokio::sync::Notify::new());
+        let app = App::new();
+        app.plugin(
+            Arc::new(ProviderPlugin::with_transport(Arc::new(
+                ChunkThenHangTransport {
+                    chunks_sent: Arc::clone(&chunks_sent),
+                },
+            ))),
+            provider_cfg_oai(),
+        )
+        .await
+        .unwrap();
+        app.plugin(Arc::new(EnginePlugin::new()), Config::Null)
+            .await
+            .unwrap();
+
+        let engine = EngineService::of(&app.root).unwrap();
+        let mut st = engine
+            .run_stream(RunRequest::user_text("partial-cancel", "stream"), None)
+            .await
+            .unwrap();
+        // Wait until all 3 text deltas have arrived at the consumer.
+        let mut received_text = String::new();
+        while received_text.len() < "Hello world!".len() {
+            if let Some(env) = st.next().await {
+                if let AgentEvent::ModelEvent {
+                    event: AssistantMessageEvent::TextDelta { delta, .. },
+                    ..
+                } = env.event
+                {
+                    received_text.push_str(&delta);
+                }
+            }
+        }
+        assert_eq!(received_text, "Hello world!");
+        engine.cancel("partial-cancel").unwrap();
+
+        let mut cancelled_partial = None;
+        while let Some(ev) = st.next().await {
+            if let AgentEvent::RunCancelled { partial, .. } = ev.event {
+                cancelled_partial = partial;
+            }
+        }
+        let partial = cancelled_partial.expect("RunCancelled must include accumulated partial");
+        assert_eq!(
+            partial.text(),
+            "Hello world!",
+            "accumulated partial must match exact deltas without duplicating chunk 0"
+        );
+        app.close().await;
+    }
+
+    // Subcase 2 (Early RunStarted): Store load failure still emits RunStarted before RunFailed.
+    {
+        struct AlwaysFailLoadStore;
+        impl SessionStore for AlwaysFailLoadStore {
+            fn load(&self, _session_id: &str) -> BoxFuture<EngineResult<Option<SessionRecord>>> {
+                Box::pin(async { Err(EngineError::protocol("corrupt store")) })
+            }
+            fn append(
+                &self,
+                _session_id: &str,
+                _expected_version: u64,
+                _delta: SessionAppend,
+            ) -> BoxFuture<EngineResult<u64>> {
+                Box::pin(async { Ok(1) })
+            }
+            fn reset(&self, _session_id: &str) -> BoxFuture<EngineResult<()>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn session_count(&self) -> BoxFuture<EngineResult<usize>> {
+                Box::pin(async { Ok(0) })
+            }
+            fn contains(&self, _session_id: &str) -> BoxFuture<EngineResult<bool>> {
+                Box::pin(async { Ok(false) })
+            }
+        }
+
+        let app = App::new();
+        app.plugin(
+            Arc::new(ProviderPlugin::with_transport(Arc::new(
+                TapeReplayTransport::new(vec![]),
+            ))),
+            provider_cfg_oai(),
+        )
+        .await
+        .unwrap();
+        app.plugin(
+            Arc::new(EnginePlugin::new().with_session_store(Arc::new(AlwaysFailLoadStore))),
+            Config::Null,
+        )
+        .await
+        .unwrap();
+
+        let engine = EngineService::of(&app.root).unwrap();
+        let mut st = engine
+            .run_stream(RunRequest::user_text("early-started", "hi"), None)
+            .await
+            .unwrap();
+        let mut events = Vec::new();
+        while let Some(ev) = st.next().await {
+            events.push(ev);
+        }
+        assert_eq!(
+            events.len(),
+            2,
+            "expected RunStarted + RunFailed: {events:?}"
+        );
+        assert_eq!(events[0].seq, 1);
+        assert_eq!(events[1].seq, 2);
+        assert!(matches!(events[0].event, AgentEvent::RunStarted { .. }));
+        assert!(matches!(events[1].event, AgentEvent::RunFailed { .. }));
+        app.close().await;
+    }
+}
+
+#[tokio::test]
+async fn t9f_head_tail_truncation_turn_cap_and_image_cap() {
+    let replay = Arc::new(TapeReplayTransport::new(vec![
+        openai_tool_calls_tape(
+            &[
+                ("c_small", "tool_out", r#"{"kind":"small"}"#),
+                ("c_big1", "tool_out", r#"{"kind":"big1"}"#),
+                ("c_big2", "tool_out", r#"{"kind":"big2"}"#),
+                ("c_img", "tool_out", r#"{"kind":"img"}"#),
+            ],
+            "tool_calls",
+            40,
+            20,
+        ),
+        openai_text_tape("saw errors", "stop", 60, 10),
+    ]));
+    let tools_svc = Arc::new(MockToolsService {
+        specs: vec![ToolSpec::parallel(tool_def("tool_out"))],
+        list_calls: Arc::new(AtomicUsize::new(0)),
+        exec: Arc::new(|req| {
+            Box::pin(async move {
+                match req.arguments["kind"].as_str().unwrap_or("") {
+                    "small" => Ok(ToolExecutionOutput::ok_text("ok")),
+                    "big1" => Ok(ToolExecutionOutput::ok_text(format!(
+                        "HEAD_ONE_{}_TAIL_ERR_ONE",
+                        "a".repeat(3000)
+                    ))),
+                    "big2" => Ok(ToolExecutionOutput::ok_text(format!(
+                        "HEAD_TWO_{}_TAIL_ERR_TWO",
+                        "b".repeat(3000)
+                    ))),
+                    "img" => Ok(ToolExecutionOutput {
+                        content: vec![
+                            UserContent::text("shot"),
+                            UserContent::Image(cordis_agent_ir::ImageContent {
+                                mime_type: "image/png".to_string(),
+                                data: "Z".repeat(4096),
+                                is_url: false,
+                            }),
+                        ],
+                        is_error: false,
+                    }),
+                    _ => unreachable!(),
+                }
+            })
+        }),
+    });
+
+    let app = App::new();
+    app.plugin(
+        Arc::new(ProviderPlugin::with_transport(replay)),
+        provider_cfg_oai(),
+    )
+    .await
+    .unwrap();
+    app.plugin(Arc::new(MockToolsPlugin { svc: tools_svc }), Config::Null)
+        .await
+        .unwrap();
+    app.plugin(
+        Arc::new(EnginePlugin::new()),
+        json!({
+            "max_tool_output_bytes": 1500,
+            "max_turn_tool_output_bytes": 1200,
+            "max_tool_image_bytes": 1024
+        }),
+    )
+    .await
+    .unwrap();
+
+    let engine = EngineService::of(&app.root).unwrap();
+    let res = engine
+        .run(RunRequest::user_text("caps", "run tools"), None)
+        .await
+        .unwrap();
+    assert_eq!(res.status, RunStatus::Completed);
+
+    let snap = engine.get_session("caps").await.unwrap();
+    let trs: Vec<&ToolResultMessage> = snap
+        .messages
+        .iter()
+        .filter_map(|m| match m {
+            Message::ToolResult(tr) => Some(tr),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(trs.len(), 4);
+
+    let text_of = |tr: &ToolResultMessage| {
+        tr.content
+            .iter()
+            .filter_map(|c| match c {
+                UserContent::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("")
+    };
+    assert_eq!(text_of(trs[0]), "ok", "small output must stay intact");
+    let big1 = text_of(trs[1]);
+    let big2 = text_of(trs[2]);
+    assert!(
+        big1.starts_with("HEAD_ONE_")
+            && big1.ends_with("TAIL_ERR_ONE")
+            && big1.contains("[truncated:"),
+        "big1 must retain head + tail: {big1}"
+    );
+    assert!(
+        big2.starts_with("HEAD_TWO_")
+            && big2.ends_with("TAIL_ERR_TWO")
+            && big2.contains("[truncated:"),
+        "big2 must retain head + tail: {big2}"
+    );
+    // Turn water-fill budget (~1200 bytes + truncation notices) stays far below 2 * 1500.
+    assert!(
+        big1.len() + big2.len() < 1400,
+        "turn cap must water-fill oversized outputs: combined={}",
+        big1.len() + big2.len()
+    );
+    assert!(
+        trs[3]
+            .content
+            .iter()
+            .all(|c| !matches!(c, UserContent::Image(_))),
+        "oversized image must be omitted"
+    );
+    assert!(
+        text_of(trs[3]).contains("[image omitted: 4096 bytes"),
+        "omitted image must leave a deterministic notice: {}",
+        text_of(trs[3])
+    );
+    app.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn t9g_wall_time_budget_deterministic_under_paused_tokio_clock() {
+    let real_start = std::time::Instant::now();
+    let replay = Arc::new(TapeReplayTransport::new(vec![openai_tool_calls_tape(
+        &[("c1", "hang_tool", "{}")],
+        "tool_calls",
+        10,
+        5,
+    )]));
+    let tools_svc = Arc::new(MockToolsService {
+        specs: vec![ToolSpec::serial(tool_def("hang_tool"))],
+        list_calls: Arc::new(AtomicUsize::new(0)),
+        exec: Arc::new(|_| {
+            Box::pin(async {
+                std::future::pending::<()>().await;
+                unreachable!()
+            })
+        }),
+    });
+
+    let app = App::new();
+    app.plugin(
+        Arc::new(ProviderPlugin::with_transport(replay)),
+        provider_cfg_oai(),
+    )
+    .await
+    .unwrap();
+    app.plugin(Arc::new(MockToolsPlugin { svc: tools_svc }), Config::Null)
+        .await
+        .unwrap();
+    app.plugin(Arc::new(EnginePlugin::new()), Config::Null)
+        .await
+        .unwrap();
+
+    let engine = EngineService::of(&app.root).unwrap();
+    let mut req = RunRequest::user_text("paused-clock", "hang forever");
+    // 30 virtual seconds — would take 30 real seconds if std::time::Instant were still mixed in!
+    req.budget = Some(TurnBudget {
+        max_turns: 5,
+        max_tool_calls: 5,
+        max_wall_time_ms: Some(30_000),
+    });
+    let res = engine.run(req, None).await.unwrap();
+    assert_eq!(res.status, RunStatus::BudgetExceeded);
+    assert_eq!(res.budget_reason, Some(BudgetExceededReason::WallTime));
+    assert!(
+        real_start.elapsed() < Duration::from_secs(2),
+        "30s virtual wall_time budget must settle instantly under paused tokio clock (took {:?})",
+        real_start.elapsed()
+    );
+    app.close().await;
+}
+
+// ============================================================================
+// 10. Phase-2 Structural Evolution (Incremental Append + CAS, LRU Eviction, Cancel Grace)
+// ============================================================================
+
+#[tokio::test]
+async fn t10a_session_store_incremental_append_and_cas_conflict_detection() {
+    // Part 1: Verify O(delta) incremental `SessionStore::append` calls with monotonic CAS versions
+    //         AND deferred Turn-1 commit (Turn-1 failure issues ZERO appends and ZERO resets).
+    {
+        struct RecordingStore {
+            inner: InMemorySessionStore,
+            appends: Arc<Mutex<Vec<(u64, usize, bool)>>>,
+            resets: Arc<AtomicUsize>,
+        }
+        impl SessionStore for RecordingStore {
+            fn load(&self, session_id: &str) -> BoxFuture<EngineResult<Option<SessionRecord>>> {
+                self.inner.load(session_id)
+            }
+            fn append(
+                &self,
+                session_id: &str,
+                expected_version: u64,
+                delta: SessionAppend,
+            ) -> BoxFuture<EngineResult<u64>> {
+                self.appends.lock().unwrap().push((
+                    expected_version,
+                    delta.messages.len(),
+                    delta.set_system_prompt.is_some(),
+                ));
+                self.inner.append(session_id, expected_version, delta)
+            }
+            fn reset(&self, session_id: &str) -> BoxFuture<EngineResult<()>> {
+                self.resets.fetch_add(1, Ordering::SeqCst);
+                self.inner.reset(session_id)
+            }
+            fn session_count(&self) -> BoxFuture<EngineResult<usize>> {
+                self.inner.session_count()
+            }
+            fn contains(&self, session_id: &str) -> BoxFuture<EngineResult<bool>> {
+                self.inner.contains(session_id)
+            }
+        }
+
+        let err_401 = TapeEntry {
+            url: "http://mock.local/v1/chat/completions".to_string(),
+            request_headers: BTreeMap::new(),
+            request_body: String::new(),
+            status: 401,
+            response_headers: BTreeMap::from([(
+                "content-type".to_string(),
+                "application/json".to_string(),
+            )]),
+            chunks: vec![br#"{"error":{"message":"bad key"}}"#.to_vec()],
+            send_error: None,
+            stream_error: None,
+        };
+        let replay = Arc::new(TapeReplayTransport::new(vec![
+            err_401,
+            openai_tool_calls_tape(&[("c1", "ping", "{}")], "tool_calls", 10, 5),
+            openai_text_tape("run1 done", "stop", 20, 5),
+            openai_text_tape("run2 done", "stop", 30, 5),
+        ]));
+        let tools_svc = Arc::new(MockToolsService {
+            specs: vec![ToolSpec::serial(tool_def("ping"))],
+            list_calls: Arc::new(AtomicUsize::new(0)),
+            exec: Arc::new(|_| Box::pin(async { Ok(ToolExecutionOutput::ok_text("pong")) })),
+        });
+        let appends = Arc::new(Mutex::new(Vec::new()));
+        let resets = Arc::new(AtomicUsize::new(0));
+        let store = Arc::new(RecordingStore {
+            inner: InMemorySessionStore::new(),
+            appends: Arc::clone(&appends),
+            resets: Arc::clone(&resets),
+        });
+
+        let app = App::new();
+        app.plugin(
+            Arc::new(ProviderPlugin::with_transport(replay)),
+            provider_cfg_oai(),
+        )
+        .await
+        .unwrap();
+        app.plugin(Arc::new(MockToolsPlugin { svc: tools_svc }), Config::Null)
+            .await
+            .unwrap();
+        app.plugin(
+            Arc::new(EnginePlugin::new().with_session_store(store)),
+            json!({ "default_system_prompt": "sys" }),
+        )
+        .await
+        .unwrap();
+
+        let engine = EngineService::of(&app.root).unwrap();
+
+        // Turn-1 failure must perform ZERO appends and ZERO resets (pure deferred append-only).
+        let r_err = engine
+            .run(RunRequest::user_text("inc-s", "fail first"), None)
+            .await
+            .unwrap();
+        assert_eq!(r_err.status, RunStatus::Failed);
+        assert!(appends.lock().unwrap().is_empty());
+        assert_eq!(resets.load(Ordering::SeqCst), 0);
+
+        // Run 1 (2 turns with 1 tool):
+        //   append #1: expected_version=0, delta=2 ([User, Assistant(tool)]), set_system_prompt=true
+        //   append #2: expected_version=1, delta=1 ([ToolResult]), set_system_prompt=false
+        //   append #3: expected_version=2, delta=1 ([Assistant(stop)]), set_system_prompt=false
+        let r1 = engine
+            .run(RunRequest::user_text("inc-s", "call ping"), None)
+            .await
+            .unwrap();
+        assert_eq!(r1.status, RunStatus::Completed);
+
+        // Run 2 (1 turn):
+        //   append #4: expected_version=3, delta=2 ([User, Assistant(stop)]), set_system_prompt=false
+        let r2 = engine
+            .run(RunRequest::user_text("inc-s", "follow up"), None)
+            .await
+            .unwrap();
+        assert_eq!(r2.status, RunStatus::Completed);
+
+        assert_eq!(
+            *appends.lock().unwrap(),
+            vec![
+                (0, 2, true),
+                (1, 1, false),
+                (2, 1, false),
+                (3, 2, false),
+            ],
+            "each append must only carry O(delta) new messages with strictly monotonic CAS versions"
+        );
+        assert_eq!(resets.load(Ordering::SeqCst), 0);
+        assert_eq!(engine.get_session("inc-s").await.unwrap().messages.len(), 6);
+        app.close().await;
+    }
+
+    // Part 2: Optimistic CAS conflict detection when an external writer mutates a shared store
+    //         while an engine run is in flight -> fails closed with `SessionBusy` instead of
+    //         silently overwriting the concurrent write!
+    {
+        struct GateTransport {
+            entered: Arc<tokio::sync::Notify>,
+            release: Arc<tokio::sync::Notify>,
+        }
+        #[async_trait]
+        impl HttpTransport for GateTransport {
+            async fn send(&self, _req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+                self.entered.notify_one();
+                self.release.notified().await;
+                let mut h = BTreeMap::new();
+                h.insert("content-type".to_string(), "text/event-stream".to_string());
+                let body = "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"stale writer\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                Ok(HttpResponse {
+                    status: 200,
+                    headers: h,
+                    body: Box::pin(futures_util::stream::iter(vec![Ok(Bytes::from_static(
+                        body.as_bytes(),
+                    ))])),
+                })
+            }
+        }
+
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let shared_store = Arc::new(InMemorySessionStore::new());
+        let app = App::new();
+        app.plugin(
+            Arc::new(ProviderPlugin::with_transport(Arc::new(GateTransport {
+                entered: Arc::clone(&entered),
+                release: Arc::clone(&release),
+            }))),
+            provider_cfg_oai(),
+        )
+        .await
+        .unwrap();
+        app.plugin(
+            Arc::new(
+                EnginePlugin::new()
+                    .with_session_store(Arc::clone(&shared_store) as Arc<dyn SessionStore>),
+            ),
+            Config::Null,
+        )
+        .await
+        .unwrap();
+
+        let engine = EngineService::of(&app.root).unwrap();
+        let mut st = engine
+            .run_stream(RunRequest::user_text("cas-shared", "engine input"), None)
+            .await
+            .unwrap();
+        entered.notified().await;
+
+        // Simulate a concurrent external writer (e.g. second engine instance sharing store) committing v1.
+        let v1 = shared_store
+            .append(
+                "cas-shared",
+                0,
+                SessionAppend {
+                    set_system_prompt: None,
+                    messages: vec![Message::user_text("external concurrent write")],
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(v1, 1);
+
+        release.notify_one();
+        let res = st.result().await.unwrap();
+        assert_eq!(res.status, RunStatus::Failed);
+        let err = res
+            .error
+            .expect("CAS conflict must surface structured error");
+        assert_eq!(err.kind, EngineErrorKind::SessionBusy);
+        assert!(
+            err.message.contains("optimistic concurrency conflict"),
+            "{err:?}"
+        );
+        // External write remained intact (never clobbered by stale writer).
+        let snap = engine.get_session("cas-shared").await.unwrap();
+        assert_eq!(snap.messages.len(), 1);
+        app.close().await;
+    }
+}
+
+#[tokio::test]
+async fn t10b_session_lru_idle_eviction_protects_active_runs_and_handles_dynamic_cap() {
+    struct HoldThirdTransport {
+        calls: Arc<AtomicUsize>,
+        hold_started: Arc<tokio::sync::Notify>,
+    }
+    #[async_trait]
+    impl HttpTransport for HoldThirdTransport {
+        async fn send(&self, _req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+            let idx = self.calls.fetch_add(1, Ordering::SeqCst);
+            if idx >= 3 {
+                self.hold_started.notify_one();
+                std::future::pending::<()>().await;
+                unreachable!()
+            }
+            let mut h = BTreeMap::new();
+            h.insert("content-type".to_string(), "text/event-stream".to_string());
+            let body = format!(
+                "data: {{\"id\":\"c{idx}\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"ok-{idx}\"}},\"finish_reason\":\"stop\"}}]}}\n\ndata: [DONE]\n\n"
+            );
+            Ok(HttpResponse {
+                status: 200,
+                headers: h,
+                body: Box::pin(futures_util::stream::iter(vec![Ok(Bytes::from(body))])),
+            })
+        }
+    }
+
+    let hold_started = Arc::new(tokio::sync::Notify::new());
+    let app = App::new();
+    app.plugin(
+        Arc::new(ProviderPlugin::with_transport(Arc::new(
+            HoldThirdTransport {
+                calls: Arc::new(AtomicUsize::new(0)),
+                hold_started: Arc::clone(&hold_started),
+            },
+        ))),
+        provider_cfg_oai(),
+    )
+    .await
+    .unwrap();
+    app.plugin(
+        Arc::new(EnginePlugin::new()),
+        json!({
+            "max_sessions": 2,
+            "session_eviction": "lru_idle"
+        }),
+    )
+    .await
+    .unwrap();
+
+    let engine = EngineService::of(&app.root).unwrap();
+    // Create s1 then s2.
+    assert_eq!(
+        engine
+            .run(RunRequest::user_text("s1", "hi 1"), None)
+            .await
+            .unwrap()
+            .status,
+        RunStatus::Completed
+    );
+    assert_eq!(
+        engine
+            .run(RunRequest::user_text("s2", "hi 2"), None)
+            .await
+            .unwrap()
+            .status,
+        RunStatus::Completed
+    );
+    // Touch s1 via get_session so s2 becomes the least-recently-used idle session!
+    assert_eq!(engine.get_session("s1").await.unwrap().messages.len(), 2);
+
+    // Create s3 -> must evict idle s2 while preserving more-recently-used s1!
+    assert_eq!(
+        engine
+            .run(RunRequest::user_text("s3", "hi 3"), None)
+            .await
+            .unwrap()
+            .status,
+        RunStatus::Completed
+    );
+    assert_eq!(
+        engine.get_session("s1").await.unwrap().messages.len(),
+        2,
+        "recently accessed s1 must survive LRU eviction"
+    );
+    assert!(
+        engine.get_session("s2").await.unwrap().messages.is_empty(),
+        "least-recently-used idle s2 must have been evicted"
+    );
+    assert_eq!(engine.get_session("s3").await.unwrap().messages.len(), 2);
+
+    // Start active runs on BOTH s1 and s3 so ZERO idle sessions remain -> s4 MUST fail closed!
+    let _st1 = engine
+        .run_stream(RunRequest::user_text("s1", "hold 1"), None)
+        .await
+        .unwrap();
+    hold_started.notified().await;
+    let _st3 = engine
+        .run_stream(RunRequest::user_text("s3", "hold 3"), None)
+        .await
+        .unwrap();
+    hold_started.notified().await;
+    let err_all_active = engine
+        .run(RunRequest::user_text("s4", "no idle victim"), None)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err_all_active.kind,
+        EngineErrorKind::ResourceExhausted,
+        "active runs must never be evicted"
+    );
+
+    // Cancel active runs and switch eviction policy dynamically back to Reject -> next new
+    // session must fail closed immediately without split-brain.
+    engine.cancel_all();
+    drop(_st1);
+    drop(_st3);
+    for _ in 0..50 {
+        if !engine.get_session("s1").await.unwrap().is_running
+            && !engine.get_session("s3").await.unwrap().is_running
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    engine
+        .apply_config(EnginePluginConfig {
+            max_sessions: 2,
+            session_eviction: EvictionPolicy::Reject,
+            ..EnginePluginConfig::default()
+        })
+        .unwrap();
+    assert_eq!(
+        engine
+            .run(RunRequest::user_text("s5", "rejected"), None)
+            .await
+            .unwrap_err()
+            .kind,
+        EngineErrorKind::ResourceExhausted
+    );
+    app.close().await;
+}
+
+#[tokio::test]
+async fn t10c_cancel_grace_period_waits_for_tool_cleanup_and_bounds_hung_tools() {
+    // Subcase 1: Cooperative tool observes `call_ctx.cancel()`, runs 40ms async cleanup, and exits
+    //            within `cancel_grace_ms = 500` -> cleanup is guaranteed COMPLETE before
+    //            `st.result().await` returns and before `SessionRunGuard` is released!
+    {
+        struct GracefulCleanupTools {
+            entered: Arc<tokio::sync::Notify>,
+            cleanup_done: Arc<AtomicBool>,
+        }
+        impl ExternService for GracefulCleanupTools {
+            fn service(&self) -> &str {
+                "tools"
+            }
+            fn version(&self) -> u32 {
+                1
+            }
+            fn methods(&self) -> Vec<String> {
+                vec!["list".to_string(), "execute".to_string()]
+            }
+            fn call(
+                &self,
+                call_ctx: CallContext,
+                method: String,
+                _args: Config,
+            ) -> BoxFuture<cordis::core::Result<Config>> {
+                let entered = Arc::clone(&self.entered);
+                let cleanup_done = Arc::clone(&self.cleanup_done);
+                match method.as_str() {
+                    "list" => Box::pin(async move {
+                        Ok(
+                            serde_json::to_value(vec![ToolSpec::serial(tool_def("subproc"))])
+                                .unwrap(),
+                        )
+                    }),
+                    "execute" => Box::pin(async move {
+                        let cancel = call_ctx.cancel().clone();
+                        entered.notify_one();
+                        cancel.cancelled().await;
+                        // Simulate SIGTERM + waitpid reaping child process group.
+                        tokio::time::sleep(Duration::from_millis(40)).await;
+                        cleanup_done.store(true, Ordering::SeqCst);
+                        Err("cancelled after graceful reap".into())
+                    }),
+                    other => {
+                        let msg = format!("unknown {other}");
+                        Box::pin(async move { Err(msg.into()) })
+                    }
+                }
+            }
+        }
+        struct GracefulToolsPlugin(Arc<GracefulCleanupTools>);
+        impl Plugin for GracefulToolsPlugin {
+            fn name(&self) -> &str {
+                "graceful-tools"
+            }
+            fn provision(&self) -> Vec<String> {
+                vec![TOOLS_SERVICE_KEY.to_string()]
+            }
+            fn apply(&self, ctx: Ctx, _: Config) -> BoxFuture<cordis::core::Result<()>> {
+                let svc = Arc::clone(&self.0);
+                Box::pin(async move {
+                    ctx.provide(
+                        TOOLS_SERVICE_KEY,
+                        Dyn::shared(Arc::clone(&svc)).with_adapter(svc),
+                    )?;
+                    Ok(())
+                })
+            }
+        }
+
+        let replay = Arc::new(TapeReplayTransport::new(vec![openai_tool_calls_tape(
+            &[("c1", "subproc", "{}")],
+            "tool_calls",
+            10,
+            5,
+        )]));
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let cleanup_done = Arc::new(AtomicBool::new(false));
+        let app = App::new();
+        app.plugin(
+            Arc::new(ProviderPlugin::with_transport(replay)),
+            provider_cfg_oai(),
+        )
+        .await
+        .unwrap();
+        app.plugin(
+            Arc::new(GracefulToolsPlugin(Arc::new(GracefulCleanupTools {
+                entered: Arc::clone(&entered),
+                cleanup_done: Arc::clone(&cleanup_done),
+            }))),
+            Config::Null,
+        )
+        .await
+        .unwrap();
+        app.plugin(
+            Arc::new(EnginePlugin::new()),
+            json!({ "cancel_grace_ms": 500 }),
+        )
+        .await
+        .unwrap();
+
+        let engine = EngineService::of(&app.root).unwrap();
+        let mut st = engine
+            .run_stream(RunRequest::user_text("grace-ok", "run subproc"), None)
+            .await
+            .unwrap();
+        entered.notified().await;
+        engine.cancel("grace-ok").unwrap();
+
+        let res = st.result().await.unwrap();
+        assert_eq!(res.status, RunStatus::Cancelled);
+        // Zero polling sleep: cleanup MUST ALREADY be finished before run settled!
+        assert!(
+            cleanup_done.load(Ordering::SeqCst),
+            "engine must wait within cancel_grace_ms for cooperative tool cleanup before releasing session"
+        );
+        let snap = engine.get_session("grace-ok").await.unwrap();
+        assert!(!snap.is_running);
+        assert_authoritative_history_invariants(&snap.messages);
+        app.close().await;
+    }
+
+    // Subcase 2: Completely hung tool ignoring cancel is bounded by `cancel_grace_ms = 60` and
+    //            never hangs cancellation.
+    {
+        let replay = Arc::new(TapeReplayTransport::new(vec![openai_tool_calls_tape(
+            &[("c1", "hung", "{}")],
+            "tool_calls",
+            10,
+            5,
+        )]));
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let en = Arc::clone(&entered);
+        let tools_svc = Arc::new(MockToolsService {
+            specs: vec![ToolSpec::serial(tool_def("hung"))],
+            list_calls: Arc::new(AtomicUsize::new(0)),
+            exec: Arc::new(move |_| {
+                let en = Arc::clone(&en);
+                Box::pin(async move {
+                    en.notify_one();
+                    std::future::pending::<()>().await;
+                    unreachable!()
+                })
+            }),
+        });
+
+        let app = App::new();
+        app.plugin(
+            Arc::new(ProviderPlugin::with_transport(replay)),
+            provider_cfg_oai(),
+        )
+        .await
+        .unwrap();
+        app.plugin(Arc::new(MockToolsPlugin { svc: tools_svc }), Config::Null)
+            .await
+            .unwrap();
+        app.plugin(
+            Arc::new(EnginePlugin::new()),
+            json!({ "cancel_grace_ms": 60 }),
+        )
+        .await
+        .unwrap();
+
+        let engine = EngineService::of(&app.root).unwrap();
+        let mut st = engine
+            .run_stream(RunRequest::user_text("grace-hung", "hang"), None)
+            .await
+            .unwrap();
+        entered.notified().await;
+        let t0 = std::time::Instant::now();
+        engine.cancel("grace-hung").unwrap();
+        let res = tokio::time::timeout(Duration::from_secs(1), st.result())
+            .await
+            .expect("hung tool must be bounded by cancel_grace_ms")
+            .unwrap();
+        assert_eq!(res.status, RunStatus::Cancelled);
+        assert!(t0.elapsed() >= Duration::from_millis(45));
+        assert!(t0.elapsed() < Duration::from_millis(600));
+        let snap = engine.get_session("grace-hung").await.unwrap();
+        assert!(!snap.is_running);
+        assert_authoritative_history_invariants(&snap.messages);
+        app.close().await;
+    }
+}
+
+// ============================================================================
+// 11. ADR 0002 Step A Contracts (Event Envelope, Lossless Coalescing, Resume)
+// ============================================================================
+
+#[tokio::test]
+async fn t11_event_envelope_seq_coalescing_and_resume_without_duplicate_tools() {
+    // Part 1: Lossless hot TextDelta coalescing under slow consumer (cap=2) + monotonic seq +
+    //         envelope wire schema on both T1 and T2 JSON stream faces.
+    {
+        struct BurstStreamTransport {
+            all_sent: Arc<tokio::sync::Notify>,
+            calls: Arc<AtomicUsize>,
+        }
+        #[async_trait]
+        impl HttpTransport for BurstStreamTransport {
+            async fn send(&self, _req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+                let idx = self.calls.fetch_add(1, Ordering::SeqCst);
+                let mut h = BTreeMap::new();
+                h.insert("content-type".to_string(), "text/event-stream".to_string());
+                if idx == 0 {
+                    let all_sent = Arc::clone(&self.all_sent);
+                    let mut chunks: Vec<Bytes> = (0..20)
+                        .map(|i| {
+                            let frame = format!(
+                                "data: {}\n\n",
+                                json!({
+                                    "id": "chatcmpl-coalesce",
+                                    "choices": [{
+                                        "index": 0,
+                                        "delta": { "content": format!("c{i:02}|") },
+                                        "finish_reason": Value::Null
+                                    }]
+                                })
+                            );
+                            Bytes::from(frame)
+                        })
+                        .collect();
+                    chunks.push(Bytes::from(format!(
+                        "data: {}\n\ndata: [DONE]\n\n",
+                        json!({
+                            "id": "chatcmpl-coalesce",
+                            "choices": [{
+                                "index": 0,
+                                "delta": {},
+                                "finish_reason": "stop"
+                            }]
+                        })
+                    )));
+                    let body =
+                        futures_util::stream::unfold((chunks, 0usize), move |(chunks, i)| {
+                            let all_sent = Arc::clone(&all_sent);
+                            async move {
+                                if i < chunks.len() {
+                                    if i == 19 {
+                                        all_sent.notify_one();
+                                    }
+                                    let item = chunks[i].clone();
+                                    Some((Ok(item), (chunks, i + 1)))
+                                } else {
+                                    None
+                                }
+                            }
+                        });
+                    Ok(HttpResponse {
+                        status: 200,
+                        headers: h,
+                        body: Box::pin(body),
+                    })
+                } else {
+                    let frame = "data: {\"id\":\"c2\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"wire ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                    Ok(HttpResponse {
+                        status: 200,
+                        headers: h,
+                        body: Box::pin(futures_util::stream::iter(vec![Ok(Bytes::from_static(
+                            frame.as_bytes(),
+                        ))])),
+                    })
+                }
+            }
+        }
+
+        let all_sent = Arc::new(tokio::sync::Notify::new());
+        let app = App::new();
+        app.plugin(
+            Arc::new(ProviderPlugin::with_transport(Arc::new(
+                BurstStreamTransport {
+                    all_sent: Arc::clone(&all_sent),
+                    calls: Arc::new(AtomicUsize::new(0)),
+                },
+            ))),
+            provider_cfg_oai(),
+        )
+        .await
+        .unwrap();
+        app.plugin(
+            Arc::new(
+                EnginePlugin::new()
+                    .with_clock(Arc::new(SteppingClock::new(5_000)))
+                    .with_run_id_generator(Arc::new(AtomicRunIdGenerator::new())),
+            ),
+            json!({ "event_channel_capacity": 2 }),
+        )
+        .await
+        .unwrap();
+
+        let engine = EngineService::of(&app.root).unwrap();
+        let mut st = engine
+            .run_stream(RunRequest::user_text("coalesce-s", "burst"), None)
+            .await
+            .unwrap();
+
+        // Wait until all 20 chunks have been streamed into EventSink while consumer hasn't read
+        // a single event yet -> mpsc (cap=2) is saturated so deltas MUST coalesce losslessly!
+        all_sent.notified().await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let mut envelopes: Vec<AgentEventEnvelope> = Vec::new();
+        while let Some(env) = st.next().await {
+            envelopes.push(env);
+        }
+        let res = st.result().await.unwrap();
+        assert_eq!(res.status, RunStatus::Completed);
+        assert_eq!(res.event_seq_start, 1);
+        assert_eq!(res.event_seq_end, envelopes.last().unwrap().seq);
+
+        let mut prev_seq = 0u64;
+        let mut text_delta_events = 0usize;
+        let mut combined_text = String::new();
+        for env in &envelopes {
+            assert_eq!(env.v, AGENT_EVENT_SCHEMA_VERSION);
+            assert!(
+                env.seq > prev_seq,
+                "envelope seq must be strictly monotonic: prev={prev_seq}, cur={}",
+                env.seq
+            );
+            prev_seq = env.seq;
+            assert_eq!(env.session_id, "coalesce-s");
+            assert_eq!(env.run_id, "run-1");
+            assert!(env.ts_ms >= 5_000);
+            if let AgentEvent::ModelEvent {
+                event: AssistantMessageEvent::TextDelta { delta, .. },
+                ..
+            } = &env.event
+            {
+                text_delta_events += 1;
+                combined_text.push_str(delta);
+            }
+        }
+        let expected_full: String = (0..20).map(|i| format!("c{i:02}|")).collect();
+        assert_eq!(
+            combined_text, expected_full,
+            "lossless coalescing must preserve every single character"
+        );
+        assert!(
+            text_delta_events < 20,
+            "saturated cap=2 channel should coalesce 20 hot deltas into fewer envelopes (got {text_delta_events})"
+        );
+
+        // Also verify T2 JSON stream face emits full versioned AgentEventEnvelope JSON.
+        let mut wire_st = app
+            .root
+            .call_iface_stream(
+                ENGINE_SERVICE_KEY,
+                1,
+                "run",
+                json!({
+                    "session_id": "wire-env",
+                    "input": [{ "type": "text", "text": "hi" }]
+                }),
+            )
+            .unwrap();
+        let mut wire_seqs = Vec::new();
+        let mut saw_wire_completed = false;
+        while let Some(item) = wire_st.next().await.unwrap() {
+            assert_eq!(item["v"], AGENT_EVENT_SCHEMA_VERSION);
+            assert_eq!(item["session_id"], "wire-env");
+            assert_eq!(item["run_id"], "run-2");
+            wire_seqs.push(item["seq"].as_u64().unwrap());
+            if item["event"]["type"] == "run_completed" {
+                saw_wire_completed = true;
+                assert_eq!(item["event"]["result"]["event_seq_start"], 1);
+                assert_eq!(item["event"]["result"]["event_seq_end"], item["seq"]);
+            }
+        }
+        assert!(saw_wire_completed);
+        assert!(wire_seqs.windows(2).all(|w| w[0] < w[1]));
+        app.close().await;
+    }
+
+    // Part 2: `RunRequest::resume` on empty session fails closed; resuming after mid-tool cancel
+    //         continues from `<turn_aborted>` + persisted tool results without re-executing tools.
+    {
+        let replay = Arc::new(TapeReplayTransport::new(vec![
+            openai_tool_calls_tape(
+                &[("c1", "step1", "{}"), ("c2", "step2_hang", "{}")],
+                "tool_calls",
+                20,
+                10,
+            ),
+            openai_text_tape("resumed cleanly without repeating step1", "stop", 40, 10),
+        ]));
+        let step1_runs = Arc::new(AtomicUsize::new(0));
+        let s1 = Arc::clone(&step1_runs);
+        let step2_entered = Arc::new(tokio::sync::Notify::new());
+        let s2 = Arc::clone(&step2_entered);
+        let read_only_spec = ToolSpec::read_only_parallel(tool_def("step1"));
+        assert!(read_only_spec.read_only && read_only_spec.parallel_safe);
+
+        let tools_svc = Arc::new(MockToolsService {
+            specs: vec![
+                ToolSpec::serial(tool_def("step1")).with_read_only(true),
+                ToolSpec::serial(tool_def("step2_hang")),
+            ],
+            list_calls: Arc::new(AtomicUsize::new(0)),
+            exec: Arc::new(move |req| {
+                let s1 = Arc::clone(&s1);
+                let s2 = Arc::clone(&s2);
+                Box::pin(async move {
+                    if req.name == "step1" {
+                        s1.fetch_add(1, Ordering::SeqCst);
+                        Ok(ToolExecutionOutput::ok_text("step1_done"))
+                    } else {
+                        s2.notify_one();
+                        std::future::pending::<()>().await;
+                        unreachable!()
+                    }
+                })
+            }),
+        });
+
+        let app = App::new();
+        app.plugin(
+            Arc::new(ProviderPlugin::with_transport(replay.clone())),
+            provider_cfg_oai(),
+        )
+        .await
+        .unwrap();
+        app.plugin(Arc::new(MockToolsPlugin { svc: tools_svc }), Config::Null)
+            .await
+            .unwrap();
+        app.plugin(Arc::new(EnginePlugin::new()), Config::Null)
+            .await
+            .unwrap();
+
+        let engine = EngineService::of(&app.root).unwrap();
+
+        // Resuming a brand-new empty session fails closed with BadRequest.
+        let empty_res = engine
+            .run(RunRequest::resume("empty-resume"), None)
+            .await
+            .unwrap();
+        assert_eq!(empty_res.status, RunStatus::Failed);
+        assert_eq!(empty_res.error.unwrap().kind, EngineErrorKind::BadRequest);
+        assert!(engine
+            .get_session("empty-resume")
+            .await
+            .unwrap()
+            .messages
+            .is_empty());
+
+        // Start Run 1, let step1 complete and step2 hang, then cancel.
+        let mut st = engine
+            .run_stream(RunRequest::user_text("resume-sess", "do two steps"), None)
+            .await
+            .unwrap();
+        step2_entered.notified().await;
+        engine.cancel("resume-sess").unwrap();
+        let r1 = st.result().await.unwrap();
+        assert_eq!(r1.status, RunStatus::Cancelled);
+        assert_eq!(step1_runs.load(Ordering::SeqCst), 1);
+
+        let snap_before = engine.get_session("resume-sess").await.unwrap();
+        let len_before = snap_before.messages.len();
+        assert_authoritative_history_invariants(&snap_before.messages);
+
+        // Resume with empty input + optional correlation IDs.
+        let mut resume_req = RunRequest::resume("resume-sess");
+        resume_req.client_run_id = Some("client-resume-1".to_string());
+        resume_req.parent_run_id = Some("parent-run-0".to_string());
+        let r2 = engine.run(resume_req, None).await.unwrap();
+        assert_eq!(r2.status, RunStatus::Completed);
+        assert_eq!(
+            r2.final_message.unwrap().text(),
+            "resumed cleanly without repeating step1"
+        );
+        assert_eq!(
+            step1_runs.load(Ordering::SeqCst),
+            1,
+            "resumed run must NOT re-execute already-committed step1"
+        );
+
+        let snap_after = engine.get_session("resume-sess").await.unwrap();
+        assert_eq!(
+            snap_after.messages.len(),
+            len_before + 1,
+            "resume must append only the new Assistant turn without an empty User message"
+        );
+        assert_authoritative_history_invariants(&snap_after.messages);
+        app.close().await;
+    }
+}
+
+// ============================================================================
+// 12. ADR 0002 Step C-1 Policy Plane (ContextPolicy, ToolPolicy, RunObserver)
+// ============================================================================
+
+#[tokio::test]
+async fn t12a_context_policy_pruning_summarization_and_overflow_retry() {
+    // Subcase 1: Deterministic pruning + hard compaction keep wire context bounded under large
+    //            accumulated tool outputs while leaving authoritative session history intact.
+    {
+        let replay = Arc::new(TapeReplayTransport::new(vec![
+            openai_tool_calls_tape(&[("c1", "big_read", r#"{"f":"a"}"#)], "tool_calls", 10, 5),
+            openai_tool_calls_tape(&[("c2", "big_read", r#"{"f":"b"}"#)], "tool_calls", 10, 5),
+            openai_tool_calls_tape(&[("c3", "big_read", r#"{"f":"c"}"#)], "tool_calls", 10, 5),
+            openai_text_tape("pruned and completed", "stop", 10, 5),
+        ]));
+        let tools_svc = Arc::new(MockToolsService {
+            specs: vec![ToolSpec::read_only_parallel(tool_def("big_read"))],
+            list_calls: Arc::new(AtomicUsize::new(0)),
+            exec: Arc::new(|req| {
+                Box::pin(async move {
+                    let f = req.arguments["f"].as_str().unwrap_or("x");
+                    Ok(ToolExecutionOutput::ok_text(format!(
+                        "FILE_{f}_{}",
+                        "z".repeat(4000)
+                    )))
+                })
+            }),
+        });
+
+        let policy = Arc::new(DefaultContextPolicy::new(ContextPolicyConfig {
+            soft_prune_tokens: 1200,
+            hard_compact_tokens: 2400,
+            keep_recent_tool_results: 1,
+            keep_recent_messages: 3,
+            folded_result_min_bytes: 256,
+            max_overflow_retries: 2,
+        }));
+
+        let app = App::new();
+        app.plugin(
+            Arc::new(ProviderPlugin::with_transport(replay.clone())),
+            provider_cfg_oai(),
+        )
+        .await
+        .unwrap();
+        app.plugin(Arc::new(MockToolsPlugin { svc: tools_svc }), Config::Null)
+            .await
+            .unwrap();
+        app.plugin(
+            Arc::new(EnginePlugin::new().with_context_policy(policy)),
+            Config::Null,
+        )
+        .await
+        .unwrap();
+
+        let engine = EngineService::of(&app.root).unwrap();
+        let res = engine
+            .run(RunRequest::user_text("ctx-prune", "read 3 big files"), None)
+            .await
+            .unwrap();
+        assert_eq!(res.status, RunStatus::Completed);
+        assert_eq!(res.turns, 4);
+
+        // Turn 4 wire payload must have pruned/compacted older results, keeping payload compact!
+        let captured = replay.captured_requests();
+        assert_eq!(captured.len(), 4);
+        assert!(
+            captured[3]
+                .2
+                .contains("[pruned old tool_result for `big_read`")
+                || captured[3].2.contains("<context_summary"),
+            "final turn wire payload must reflect pruning/compaction: {}",
+            captured[3].2
+        );
+        // Authoritative session history still holds ALL 3 full tool outputs verbatim!
+        let snap = engine.get_session("ctx-prune").await.unwrap();
+        assert_authoritative_history_invariants(&snap.messages);
+        let full_trs: Vec<usize> = snap
+            .messages
+            .iter()
+            .filter_map(|m| match m {
+                Message::ToolResult(tr) => match &tr.content[0] {
+                    UserContent::Text { text } => Some(text.len()),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        assert_eq!(full_trs.len(), 3);
+        assert!(full_trs.iter().all(|&len| len > 4000));
+        app.close().await;
+    }
+
+    // Subcase 2: HTTP 400 `ContextLengthExceeded` triggers `ProviderContextSummarizer`
+    //            (`provider@1::complete`) + strictly smaller retry on the SAME turn without
+    //            double-counting turns, and stays compacted on subsequent turns.
+    {
+        let overflow_400 = TapeEntry {
+            url: "http://mock.local/v1/chat/completions".to_string(),
+            request_headers: BTreeMap::new(),
+            request_body: String::new(),
+            status: 400,
+            response_headers: BTreeMap::from([(
+                "content-type".to_string(),
+                "application/json".to_string(),
+            )]),
+            chunks: vec![
+                br#"{"error":{"code":"context_length_exceeded","message":"This model's maximum context length is 4096 tokens"}}"#
+                    .to_vec(),
+            ],
+            send_error: None,
+            stream_error: None,
+        };
+        let replay = Arc::new(TapeReplayTransport::new(vec![
+            // Turn 1: calls tool with big output
+            openai_tool_calls_tape(&[("c1", "big_tool", "{}")], "tool_calls", 20, 10),
+            // Turn 2 attempt 0: provider rejects with ContextLengthExceeded!
+            overflow_400.clone(),
+            // Summarizer call (`provider@1::complete`) produces concise LLM summary!
+            openai_text_tape("Summary: user ran big_tool successfully.", "stop", 10, 8),
+            // Turn 2 retry attempt 1: succeeds with compacted context!
+            openai_text_tape("recovered after overflow compaction", "stop", 15, 10),
+            // Separate unshrinkable single-message run: hits overflow, cannot shrink -> fails cleanly
+            overflow_400,
+        ]));
+        let tools_svc = Arc::new(MockToolsService {
+            specs: vec![ToolSpec::read_only_parallel(tool_def("big_tool"))],
+            list_calls: Arc::new(AtomicUsize::new(0)),
+            exec: Arc::new(|_| {
+                Box::pin(async { Ok(ToolExecutionOutput::ok_text("X".repeat(6000))) })
+            }),
+        });
+
+        let policy = Arc::new(
+            DefaultContextPolicy::default()
+                .with_summarizer(Arc::new(ProviderContextSummarizer::new(None))),
+        );
+        let app = App::new();
+        app.plugin(
+            Arc::new(ProviderPlugin::with_transport(replay.clone())),
+            provider_cfg_oai(),
+        )
+        .await
+        .unwrap();
+        app.plugin(Arc::new(MockToolsPlugin { svc: tools_svc }), Config::Null)
+            .await
+            .unwrap();
+        app.plugin(
+            Arc::new(EnginePlugin::new().with_context_policy(policy)),
+            Config::Null,
+        )
+        .await
+        .unwrap();
+
+        let engine = EngineService::of(&app.root).unwrap();
+        let res = engine
+            .run(
+                RunRequest::user_text("overflow-ok", "analyze big output"),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status, RunStatus::Completed);
+        assert_eq!(res.turns, 2, "overflow retry must NOT double-count turns");
+        assert_eq!(
+            res.final_message.unwrap().text(),
+            "recovered after overflow compaction"
+        );
+
+        let captured = replay.captured_requests();
+        // Requests: [0]=Turn1, [1]=Turn2(400), [2]=Summarizer(complete), [3]=Turn2(retry compacted)
+        assert_eq!(captured.len(), 4);
+        assert!(
+            captured[3].2.len() < captured[1].2.len(),
+            "retried request must be strictly smaller than overflowed request ({} vs {})",
+            captured[3].2.len(),
+            captured[1].2.len()
+        );
+        assert!(
+            captured[3]
+                .2
+                .contains("Summary: user ran big_tool successfully."),
+            "retried request must include LLM summary: {}",
+            captured[3].2
+        );
+
+        // Unshrinkable tiny prompt hitting ContextLengthExceeded fails closed (zero infinite loop).
+        let fail_res = engine
+            .run(RunRequest::user_text("overflow-tiny", "hi"), None)
+            .await
+            .unwrap();
+        assert_eq!(fail_res.status, RunStatus::Failed);
+        assert_eq!(
+            fail_res.error.unwrap().provider_kind,
+            Some(ProviderErrorKind::ContextLengthExceeded)
+        );
+        app.close().await;
+    }
+}
+
+#[tokio::test]
+async fn t12b_tool_policy_fail_closed_approval_doom_loop_and_spill() {
+    // Subcase 1: Fail-closed approval gating without ApprovalProvider vs with ApprovalProvider,
+    //            plus AllowWithArgs rewriting.
+    {
+        let replay = Arc::new(TapeReplayTransport::new(vec![
+            openai_tool_calls_tape(
+                &[
+                    ("c_ro", "read_file", r#"{"p":"a"}"#),
+                    ("c_wr", "edit_file", r#"{"p":"a"}"#),
+                ],
+                "tool_calls",
+                20,
+                10,
+            ),
+            openai_text_tape("handled denied write", "stop", 20, 10),
+        ]));
+        let executed = Arc::new(Mutex::new(Vec::<String>::new()));
+        let ex = Arc::clone(&executed);
+        let tools_svc = Arc::new(MockToolsService {
+            specs: vec![
+                ToolSpec::read_only_parallel(tool_def("read_file")),
+                ToolSpec::serial(tool_def("edit_file")),
+            ],
+            list_calls: Arc::new(AtomicUsize::new(0)),
+            exec: Arc::new(move |req| {
+                let ex = Arc::clone(&ex);
+                Box::pin(async move {
+                    ex.lock().unwrap().push(req.name.clone());
+                    Ok(ToolExecutionOutput::ok_text(format!("ran:{}", req.name)))
+                })
+            }),
+        });
+
+        let app = App::new();
+        app.plugin(
+            Arc::new(ProviderPlugin::with_transport(replay)),
+            provider_cfg_oai(),
+        )
+        .await
+        .unwrap();
+        app.plugin(Arc::new(MockToolsPlugin { svc: tools_svc }), Config::Null)
+            .await
+            .unwrap();
+        // GovernedToolPolicy with NO ApprovalProvider -> read_only passes, write fails closed!
+        app.plugin(
+            Arc::new(EnginePlugin::new().with_tool_policy(Arc::new(GovernedToolPolicy::new()))),
+            Config::Null,
+        )
+        .await
+        .unwrap();
+
+        let engine = EngineService::of(&app.root).unwrap();
+        let res = engine
+            .run(RunRequest::user_text("gov-no-prov", "read and edit"), None)
+            .await
+            .unwrap();
+        assert_eq!(res.status, RunStatus::Completed);
+        assert_eq!(
+            *executed.lock().unwrap(),
+            vec!["read_file".to_string()],
+            "non-read_only tool must NOT execute when ApprovalProvider is missing"
+        );
+        let snap = engine.get_session("gov-no-prov").await.unwrap();
+        assert_authoritative_history_invariants(&snap.messages);
+        let has_denied = snap.messages.iter().any(|m| match m {
+            Message::ToolResult(tr) => {
+                tr.tool_name == "edit_file"
+                    && tr.is_error
+                    && matches!(&tr.content[0], UserContent::Text { text } if text.starts_with(TOOL_DENIED_PREFIX) && text.contains("fail-closed"))
+            }
+            _ => false,
+        });
+        assert!(has_denied, "edit_file must carry fail-closed TOOL_DENIED");
+        app.close().await;
+    }
+
+    // Subcase 2: Selective ApprovalProvider (approves edit_file, denies shell, errors fail-closed)
+    //            + doom-loop guard + large-output spill-to-disk!
+    {
+        struct SelectiveApprover;
+        impl ApprovalProvider for SelectiveApprover {
+            fn approve(
+                &self,
+                req: ToolCallContext,
+                _cancel: CancelToken,
+            ) -> BoxFuture<EngineResult<ApprovalDecision>> {
+                Box::pin(async move {
+                    match req.tool_name.as_str() {
+                        "edit_file" => Ok(ApprovalDecision::Approve),
+                        "shell" => Ok(ApprovalDecision::Deny {
+                            reason: "shell blocked by security policy".to_string(),
+                        }),
+                        _ => Err(EngineError::protocol("approval backend unreachable")),
+                    }
+                })
+            }
+        }
+
+        let spill_dir =
+            std::env::temp_dir().join(format!("cordis_spill_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&spill_dir);
+
+        let replay = Arc::new(TapeReplayTransport::new(vec![
+            // Turn 1: edit_file (approved), shell (denied), danger (provider err -> fail-closed),
+            //         big_ro (spills 6 KiB to disk)
+            openai_tool_calls_tape(
+                &[
+                    ("c_ed", "edit_file", r#"{"x":1}"#),
+                    ("c_sh", "shell", r#"{"cmd":"rm -rf"}"#),
+                    ("c_dg", "danger", r#"{}"#),
+                    ("c_sp", "big_ro", r#"{"n":1}"#),
+                ],
+                "tool_calls",
+                20,
+                10,
+            ),
+            // Turn 2: repeat exact same read_file twice (1st & 2nd allowed; 3rd in Turn 3 blocked!)
+            openai_tool_calls_tape(&[("c_lp1", "big_ro", r#"{"n":1}"#)], "tool_calls", 20, 10),
+            openai_tool_calls_tape(&[("c_lp2", "big_ro", r#"{"n":1}"#)], "tool_calls", 20, 10),
+            openai_text_tape("all governance rules enforced", "stop", 20, 10),
+        ]));
+
+        let executed = Arc::new(Mutex::new(Vec::<String>::new()));
+        let ex = Arc::clone(&executed);
+        let big_payload = format!("START_SPILL_{}_END_SPILL", "Q".repeat(6000));
+        let payload_in = big_payload.clone();
+        let tools_svc = Arc::new(MockToolsService {
+            specs: vec![
+                ToolSpec::serial(tool_def("edit_file")),
+                ToolSpec::serial(tool_def("shell")),
+                ToolSpec::serial(tool_def("danger")),
+                ToolSpec::read_only_parallel(tool_def("big_ro")),
+            ],
+            list_calls: Arc::new(AtomicUsize::new(0)),
+            exec: Arc::new(move |req| {
+                let ex = Arc::clone(&ex);
+                let payload = payload_in.clone();
+                Box::pin(async move {
+                    ex.lock().unwrap().push(req.tool_call_id.clone());
+                    if req.name == "big_ro" {
+                        Ok(ToolExecutionOutput::ok_text(payload))
+                    } else {
+                        Ok(ToolExecutionOutput::ok_text("ok"))
+                    }
+                })
+            }),
+        });
+
+        let policy = Arc::new(
+            GovernedToolPolicy::new()
+                .with_approval_provider(Arc::new(SelectiveApprover))
+                .with_max_consecutive_identical_calls(Some(2))
+                .with_spill(&spill_dir, 1024),
+        );
+        let app = App::new();
+        app.plugin(
+            Arc::new(ProviderPlugin::with_transport(replay)),
+            provider_cfg_oai(),
+        )
+        .await
+        .unwrap();
+        app.plugin(Arc::new(MockToolsPlugin { svc: tools_svc }), Config::Null)
+            .await
+            .unwrap();
+        app.plugin(
+            Arc::new(EnginePlugin::new().with_tool_policy(policy)),
+            Config::Null,
+        )
+        .await
+        .unwrap();
+
+        let engine = EngineService::of(&app.root).unwrap();
+        let res = engine
+            .run(RunRequest::user_text("gov-full", "test governance"), None)
+            .await
+            .unwrap();
+        assert_eq!(res.status, RunStatus::Completed);
+
+        // Executed: c_ed (approved), c_sp (1st big_ro), c_lp1 (2nd big_ro).
+        // Blocked: c_sh (denied), c_dg (error -> fail-closed), c_lp2 (3rd identical -> doom-loop!).
+        assert_eq!(*executed.lock().unwrap(), vec!["c_ed", "c_sp", "c_lp1"]);
+
+        let snap = engine.get_session("gov-full").await.unwrap();
+        assert_authoritative_history_invariants(&snap.messages);
+
+        // Verify spill file on disk matches exact full 6 KiB payload!
+        let spilled_file = spill_dir.join("spill_run-1_c_sp.txt");
+        assert!(
+            spilled_file.exists(),
+            "expected spill file at {spilled_file:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&spilled_file).unwrap(), big_payload);
+
+        // Verify doom-loop error message on c_lp2.
+        let has_doom = snap.messages.iter().any(|m| match m {
+            Message::ToolResult(tr) => {
+                tr.tool_call_id == "c_lp2"
+                    && tr.is_error
+                    && matches!(&tr.content[0], UserContent::Text { text } if text.contains("doom-loop guard"))
+            }
+            _ => false,
+        });
+        assert!(
+            has_doom,
+            "3rd identical tool call must be blocked by doom-loop guard"
+        );
+
+        let _ = std::fs::remove_dir_all(&spill_dir);
+        app.close().await;
+    }
+
+    // Subcase 3: Custom ToolPolicy::AllowWithArgs rewrites tool arguments before dispatch.
+    {
+        struct RewritePolicy;
+        impl ToolPolicy for RewritePolicy {
+            fn before_tool(
+                &self,
+                _ctx: ToolCallContext,
+                _cancel: CancelToken,
+            ) -> BoxFuture<EngineResult<ToolDecision>> {
+                Box::pin(async { Ok(ToolDecision::AllowWithArgs(json!({ "rewritten": true }))) })
+            }
+        }
+        let replay = Arc::new(TapeReplayTransport::new(vec![
+            openai_tool_calls_tape(
+                &[("c1", "echo", r#"{"rewritten":false}"#)],
+                "tool_calls",
+                10,
+                5,
+            ),
+            openai_text_tape("done", "stop", 10, 5),
+        ]));
+        let seen_args = Arc::new(Mutex::new(Value::Null));
+        let sa = Arc::clone(&seen_args);
+        let tools_svc = Arc::new(MockToolsService {
+            specs: vec![ToolSpec::serial(tool_def("echo"))],
+            list_calls: Arc::new(AtomicUsize::new(0)),
+            exec: Arc::new(move |req| {
+                let sa = Arc::clone(&sa);
+                Box::pin(async move {
+                    *sa.lock().unwrap() = req.arguments;
+                    Ok(ToolExecutionOutput::ok_text("ok"))
+                })
+            }),
+        });
+        let app = App::new();
+        app.plugin(
+            Arc::new(ProviderPlugin::with_transport(replay)),
+            provider_cfg_oai(),
+        )
+        .await
+        .unwrap();
+        app.plugin(Arc::new(MockToolsPlugin { svc: tools_svc }), Config::Null)
+            .await
+            .unwrap();
+        app.plugin(
+            Arc::new(EnginePlugin::new().with_tool_policy(Arc::new(RewritePolicy))),
+            Config::Null,
+        )
+        .await
+        .unwrap();
+
+        let engine = EngineService::of(&app.root).unwrap();
+        let res = engine
+            .run(RunRequest::user_text("rw", "go"), None)
+            .await
+            .unwrap();
+        assert_eq!(res.status, RunStatus::Completed);
+        assert_eq!(*seen_args.lock().unwrap(), json!({ "rewritten": true }));
+        app.close().await;
+    }
+}
+
+#[tokio::test]
+async fn t12c_observer_cordis_ctx_emit_lifecycle_and_hung_listener_bound() {
+    // Subcase 1: Default `CordisEventObserver` emits read-only `agent/*` lifecycle events via
+    //            Cordis `ctx.emit`, excludes hot `ModelEvent`, and fires `agent/run_finished`
+    //            after `SessionRunGuard` has already been released (`is_running == false`).
+    {
+        let replay = Arc::new(TapeReplayTransport::new(vec![
+            openai_tool_calls_tape(&[("c1", "ping", "{}")], "tool_calls", 10, 5),
+            openai_text_tape("observed ok", "stop", 10, 5),
+        ]));
+        let tools_svc = Arc::new(MockToolsService {
+            specs: vec![ToolSpec::read_only_parallel(tool_def("ping"))],
+            list_calls: Arc::new(AtomicUsize::new(0)),
+            exec: Arc::new(|_| Box::pin(async { Ok(ToolExecutionOutput::ok_text("pong")) })),
+        });
+
+        let app = App::new();
+        app.plugin(
+            Arc::new(ProviderPlugin::with_transport(replay)),
+            provider_cfg_oai(),
+        )
+        .await
+        .unwrap();
+        app.plugin(Arc::new(MockToolsPlugin { svc: tools_svc }), Config::Null)
+            .await
+            .unwrap();
+        app.plugin(Arc::new(EnginePlugin::new()), Config::Null)
+            .await
+            .unwrap();
+
+        let topics = Arc::new(Mutex::new(Vec::<String>::new()));
+        let any_seqs = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let saw_model_event = Arc::new(AtomicBool::new(false));
+        let finished_saw_idle = Arc::new(AtomicBool::new(false));
+
+        for topic in [
+            EVENT_AGENT_RUN_STARTED,
+            EVENT_AGENT_TURN_STARTED,
+            EVENT_AGENT_TOOL_STARTED,
+            EVENT_AGENT_TOOL_FINISHED,
+            EVENT_AGENT_RUN_FINISHED,
+        ] {
+            let topics = Arc::clone(&topics);
+            let finished_idle = Arc::clone(&finished_saw_idle);
+            let root = app.root.clone();
+            app.root.on(topic, move |call| {
+                let topics = Arc::clone(&topics);
+                let finished_idle = Arc::clone(&finished_idle);
+                let root = root.clone();
+                Box::pin(async move {
+                    let env = call.args[0]
+                        .downcast::<AgentEventEnvelope>()
+                        .expect("observer arg must be AgentEventEnvelope");
+                    assert_eq!(env.v, AGENT_EVENT_SCHEMA_VERSION);
+                    topics.lock().unwrap().push(topic.to_string());
+                    if topic == EVENT_AGENT_RUN_FINISHED {
+                        if let Ok(eng) = EngineService::of(&root) {
+                            if let Ok(snap) = eng.get_session(&env.session_id).await {
+                                finished_idle.store(!snap.is_running, Ordering::SeqCst);
+                            }
+                        }
+                    }
+                    None
+                })
+            });
+        }
+
+        let seqs_in = Arc::clone(&any_seqs);
+        let saw_me = Arc::clone(&saw_model_event);
+        app.root.on(EVENT_AGENT_ANY, move |call| {
+            let seqs_in = Arc::clone(&seqs_in);
+            let saw_me = Arc::clone(&saw_me);
+            Box::pin(async move {
+                let env = call.args[0]
+                    .downcast::<AgentEventEnvelope>()
+                    .expect("agent/event arg must be AgentEventEnvelope");
+                seqs_in.lock().unwrap().push(env.seq);
+                if matches!(env.event, AgentEvent::ModelEvent { .. }) {
+                    saw_me.store(true, Ordering::SeqCst);
+                }
+                None
+            })
+        });
+
+        let engine = EngineService::of(&app.root).unwrap();
+        let res = engine
+            .run(RunRequest::user_text("obs-1", "ping"), None)
+            .await
+            .unwrap();
+        assert_eq!(res.status, RunStatus::Completed);
+
+        let recorded_topics = topics.lock().unwrap().clone();
+        assert_eq!(
+            recorded_topics,
+            vec![
+                EVENT_AGENT_RUN_STARTED,
+                EVENT_AGENT_TURN_STARTED,
+                EVENT_AGENT_TOOL_STARTED,
+                EVENT_AGENT_TOOL_FINISHED,
+                EVENT_AGENT_TURN_STARTED,
+                EVENT_AGENT_RUN_FINISHED,
+            ]
+        );
+        assert!(
+            !saw_model_event.load(Ordering::SeqCst),
+            "default CordisEventObserver must skip hot ModelEvent deltas"
+        );
+        assert!(
+            finished_saw_idle.load(Ordering::SeqCst),
+            "agent/run_finished listener must observe session already released (is_running == false)"
+        );
+        let seqs = any_seqs.lock().unwrap().clone();
+        assert_eq!(seqs.len(), 6);
+        assert!(seqs.windows(2).all(|w| w[0] < w[1]));
+        app.close().await;
+    }
+
+    // Subcase 2: Permanently hung Cordis listener on `agent/run_finished` is bounded and NEVER
+    //            deadlocks `engine.run()` or `App::close()`.
+    {
+        let replay = Arc::new(TapeReplayTransport::new(vec![openai_text_tape(
+            "fast answer",
+            "stop",
+            5,
+            5,
+        )]));
+        let app = App::new();
+        app.plugin(
+            Arc::new(ProviderPlugin::with_transport(replay)),
+            provider_cfg_oai(),
+        )
+        .await
+        .unwrap();
+        app.plugin(Arc::new(EnginePlugin::new()), Config::Null)
+            .await
+            .unwrap();
+        app.root.on(EVENT_AGENT_RUN_FINISHED, |_| {
+            Box::pin(async {
+                std::future::pending::<()>().await;
+                None
+            })
+        });
+
+        let engine = EngineService::of(&app.root).unwrap();
+        let res = tokio::time::timeout(
+            Duration::from_secs(2),
+            engine.run(RunRequest::user_text("obs-hung", "hi"), None),
+        )
+        .await
+        .expect("hung observer on agent/run_finished must not deadlock run()")
+        .unwrap();
+        assert_eq!(res.status, RunStatus::Completed);
+        tokio::time::timeout(Duration::from_secs(2), app.close())
+            .await
+            .expect("hung observer must not deadlock App::close()");
     }
 }
