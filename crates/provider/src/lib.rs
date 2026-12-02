@@ -31,7 +31,6 @@ pub use error::{
     to_abi_error_payload, EmptyResponseReason, ProviderError, ProviderErrorExt, ProviderErrorKind,
     Result, TimeoutPhase,
 };
-pub use executor::StreamLimits;
 pub use plugin::ProviderPlugin;
 pub use secret::SecretString;
 pub use service::{ProviderService, PROVIDER_SERVICE_KEY};
@@ -41,6 +40,7 @@ pub use transport::{
     parse_retry_after, HttpRequest, HttpResponse, HttpTransport, RecordedError, ReqwestTransport,
     TapeEntry, TapeRecorder, TapeReplayTransport,
 };
+pub use types::StreamLimits;
 pub use types::{
     Api, AssistantMessage, AssistantMessageEvent, CacheRetention, ContentBlock, Context,
     ImageContent, MaxTokensField, Message, Model, ModelCost, ModelRef, OpenAiCompat, PayloadHook,

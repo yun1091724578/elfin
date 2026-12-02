@@ -3,8 +3,8 @@
 //! tool-output pruning (`microCompact`), head+tail summarization, and bounded
 //! `ContextLengthExceeded` overflow recovery.
 
+use crate::config::PROVIDER_SERVICE_KEY;
 use crate::error::{EngineError, EngineResult};
-use crate::run::PROVIDER_SERVICE_KEY;
 use cordis::core::{BoxFuture, CallOptions, CancelToken, Ctx};
 use cordis_agent_ir::{
     AssistantMessage, CompactionCheckpoint, ContentBlock, Context, Message, ModelRef,
@@ -901,7 +901,7 @@ fn shrink_extreme_messages(messages: &mut [Message], max_block_bytes: usize) {
 }
 
 fn utf8_prefix(s: &str, max_bytes: usize) -> &str {
-    &s[..crate::tools::floor_char_boundary(s, max_bytes)]
+    &s[..crate::config::floor_char_boundary(s, max_bytes)]
 }
 
 #[cfg(test)]

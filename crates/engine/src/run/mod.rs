@@ -1,14 +1,15 @@
 //! Core ReAct run state machine decomposed by single responsibility (ADR 0002 §3):
-//! `budget`, `route`, `turn`, `tool_phase`, `journal`, `settle`.
+//! `budget`, `route`, `journal`, `settle`, `state`, `tool_phase`, `turn`.
 
 pub(crate) mod budget;
 mod journal;
 pub(crate) mod route;
 mod settle;
+mod state;
 mod tool_phase;
 mod turn;
 
-pub use turn::PROVIDER_SERVICE_KEY;
+pub(crate) use state::{FrozenRunPlan, RunState};
 
 use crate::error::EngineError;
 use crate::event::{EventSink, TerminalEventBundle};
@@ -21,39 +22,10 @@ use crate::run::turn::{prepare_run_resources, run_one_turn};
 use crate::session::{Clock, SessionCoordinator, SessionRunGuard, SessionStore};
 use crate::tools::FrozenToolCatalog;
 use cordis::core::{CancelToken, Ctx};
-use cordis_agent_ir::{
-    AgentEvent, AgentEventEnvelope, BudgetExceededReason, RunResult, ToolChoice, TurnBudget, Usage,
-    UserContent, WireStreamOptions,
-};
+use cordis_agent_ir::{AgentEvent, AgentEventEnvelope, BudgetExceededReason, RunResult, Usage};
 use std::sync::Arc;
-use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
-
-/// Immutable, frozen execution plan for a single run (ADR 0001 §2 Decision 1).
-pub(crate) struct FrozenRunPlan {
-    pub(crate) session_id: String,
-    pub(crate) run_id: String,
-    pub(crate) client_run_id: Option<String>,
-    pub(crate) parent_run_id: Option<String>,
-    pub(crate) initial_input: Vec<UserContent>,
-    pub(crate) resume: bool,
-    pub(crate) read_only_mode: bool,
-    pub(crate) model_alias: Option<String>,
-    pub(crate) requested_system_prompt: Option<String>,
-    pub(crate) default_system_prompt: Option<String>,
-    pub(crate) tool_choice: Option<ToolChoice>,
-    pub(crate) provider_options: WireStreamOptions,
-    pub(crate) correlation_id: Option<String>,
-    pub(crate) budget: TurnBudget,
-    pub(crate) tool_timeout: Option<Duration>,
-    pub(crate) store_timeout: Duration,
-    pub(crate) cancel_grace: Duration,
-    pub(crate) max_parallel_tools: usize,
-    pub(crate) max_tool_output_bytes: usize,
-    pub(crate) max_turn_tool_output_bytes: usize,
-    pub(crate) max_tool_image_bytes: usize,
-}
 
 pub(crate) struct LoopRuntime {
     pub(crate) ctx: Ctx,
@@ -66,16 +38,6 @@ pub(crate) struct LoopRuntime {
     pub(crate) event_tx: mpsc::Sender<AgentEventEnvelope>,
     pub(crate) terminal_event_tx: oneshot::Sender<TerminalEventBundle>,
     pub(crate) terminal_result_tx: oneshot::Sender<RunResult>,
-}
-
-pub(crate) struct RunState {
-    pub(crate) budget: BudgetGuard,
-    pub(crate) journal: SessionJournal,
-    pub(crate) sink: EventSink,
-    pub(crate) cumulative_usage: Usage,
-    pub(crate) compaction_level: u32,
-    pub(crate) model_context_window: Option<u32>,
-    pub(crate) model_max_output_tokens: Option<u32>,
 }
 
 struct RunExecution {

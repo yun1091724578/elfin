@@ -1,9 +1,46 @@
 use crate::error::{ProviderError, ProviderErrorKind, Result, TimeoutPhase};
-use crate::executor::CancelGroup;
 use crate::types::{AssistantMessage, AssistantMessageEvent, StopReason};
 use cordis::core::CancelToken;
 use std::time::Instant;
 use tokio::sync::{mpsc, oneshot};
+
+/// Combines caller cancellation, stream-drop cancellation, batch cancellation, and Cordis
+/// fiber lifecycle cancellation into a single linked [`CancelToken`] with zero per-await
+/// allocations.
+#[derive(Clone)]
+pub struct CancelGroup {
+    token: CancelToken,
+}
+
+impl Default for CancelGroup {
+    fn default() -> Self {
+        Self {
+            token: CancelToken::new(),
+        }
+    }
+}
+
+impl CancelGroup {
+    pub fn new(tokens: impl IntoIterator<Item = CancelToken>) -> Self {
+        let collected: Vec<CancelToken> = tokens.into_iter().collect();
+        Self {
+            token: CancelToken::link_all(collected.iter()),
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.token.is_cancelled()
+    }
+
+    pub async fn cancelled(&self) {
+        self.token.cancelled().await;
+    }
+
+    /// Access the unified underlying [`CancelToken`].
+    pub fn token(&self) -> &CancelToken {
+        &self.token
+    }
+}
 
 /// Unified async event stream returned by `ProviderService::stream`.
 ///

@@ -1,8 +1,7 @@
 use crate::error::{ProviderError, ProviderErrorKind, Result};
-use crate::executor::StreamLimits;
 use crate::secret::SecretString;
 use crate::transport::{redact_headers, redact_url};
-use crate::types::{Api, Model, ModelCost, OpenAiCompat, RetryConfig, TimeoutConfig};
+use crate::types::{Api, Model, ModelCost, OpenAiCompat, RetryConfig, StreamLimits, TimeoutConfig};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;

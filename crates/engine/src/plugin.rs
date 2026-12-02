@@ -1,9 +1,10 @@
-use crate::config::{validate_config, ApprovalMode, EnginePluginConfig, SessionBackendMode};
+use crate::config::{
+    validate_config, ApprovalMode, EnginePluginConfig, SessionBackendMode, PROVIDER_SERVICE_KEY,
+};
 use crate::policy::{
     ContextPolicy, CordisApprovalProvider, EnginePolicies, GovernedToolPolicy, RunObserver,
     ToolPolicy,
 };
-use crate::run::PROVIDER_SERVICE_KEY;
 use crate::service::{EngineService, ENGINE_SERVICE_KEY};
 use crate::session::{
     AtomicRunIdGenerator, Clock, CordisSessionStore, InMemorySessionStore, RunIdGenerator,

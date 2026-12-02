@@ -4,7 +4,7 @@
 //! Ensures file reads, JSONL parsing, OS file-lock waits, `fsync`, and directory walks never
 //! stall Tokio async worker threads while remaining cooperatively cancellable via `CancelToken`.
 
-use crate::jsonl::{SessionStoreError, SessionStoreResult};
+use crate::error::{SessionStoreError, SessionStoreResult};
 use cordis::core::CancelToken;
 
 /// Execute a blocking session storage closure on Tokio's dedicated blocking thread pool,

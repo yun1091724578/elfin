@@ -4,7 +4,7 @@
 //! safely create, append, truncate, and unlink `.jsonl` files while holding the lock without
 //! hitting Win32 sharing violations.
 
-use crate::jsonl::{SessionStoreError, SessionStoreResult};
+use crate::error::{SessionStoreError, SessionStoreResult};
 use cordis::core::CancelToken;
 use std::fs::{File, OpenOptions};
 use std::path::Path;

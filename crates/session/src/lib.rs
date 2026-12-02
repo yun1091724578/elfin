@@ -9,16 +9,15 @@
 
 mod blocking;
 pub mod config;
+pub mod error;
 pub mod jsonl;
 mod lock;
 pub mod plugin;
 pub mod service;
 
 pub use config::{validate_config, SessionPluginConfig};
-pub use jsonl::{
-    encode_session_filename, JsonlSessionStore, SessionStoreError, SessionStoreResult,
-    JSONL_SCHEMA_VERSION,
-};
+pub use error::{SessionStoreError, SessionStoreResult};
+pub use jsonl::{encode_session_filename, JsonlSessionStore, JSONL_SCHEMA_VERSION};
 pub use plugin::SessionPlugin;
 pub use service::{
     SessionService, ERROR_CODE_BAD_REQUEST, ERROR_CODE_BUSY, ERROR_CODE_CANCELLED,

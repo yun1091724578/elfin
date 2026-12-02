@@ -16,6 +16,7 @@ pub mod tools;
 
 pub use config::{
     validate_config, ApprovalMode, EnginePluginConfig, EvictionPolicy, SessionBackendMode,
+    PROVIDER_SERVICE_KEY,
 };
 pub use error::{to_abi_error_payload, EngineError, EngineErrorExt, EngineErrorKind, EngineResult};
 pub use plugin::EnginePlugin;
@@ -28,7 +29,6 @@ pub use policy::{
     EVENT_AGENT_RUN_STARTED, EVENT_AGENT_STEER_APPLIED, EVENT_AGENT_TOOL_FINISHED,
     EVENT_AGENT_TOOL_STARTED, EVENT_AGENT_TURN_STARTED, TOOL_DENIED_PREFIX,
 };
-pub use run::PROVIDER_SERVICE_KEY;
 pub use service::{EngineEventStream, EngineService, ENGINE_SERVICE_KEY};
 pub use session::{
     AtomicRunIdGenerator, Clock, CordisSessionStore, InMemorySessionStore, RunIdGenerator,

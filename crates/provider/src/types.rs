@@ -1,12 +1,42 @@
 pub use cordis_agent_ir::types::*;
 
-use crate::executor::StreamLimits;
 use crate::secret::SecretString;
 use cordis::core::CancelToken;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
+
+pub const DEFAULT_MAX_CONTENT_BLOCKS: usize = 1024;
+
+/// Unified memory and framing limits enforced fail-closed (`ProviderErrorKind::Protocol`)
+/// across SSE parsing, pre-`Start` event buffering, and cumulative decoded message size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct StreamLimits {
+    pub max_sse_line_bytes: usize,
+    pub max_sse_event_bytes: usize,
+    pub max_sse_meta_bytes: usize,
+    pub max_pending_events: usize,
+    pub max_pending_bytes: usize,
+    pub max_total_message_bytes: usize,
+    pub max_content_blocks: usize,
+}
+
+impl Default for StreamLimits {
+    fn default() -> Self {
+        Self {
+            max_sse_line_bytes: crate::sse::MAX_SSE_LINE_BYTES,
+            max_sse_event_bytes: crate::sse::MAX_SSE_EVENT_BYTES,
+            max_sse_meta_bytes: crate::sse::MAX_SSE_META_BYTES,
+            max_pending_events: 64,
+            max_pending_bytes: 2 * 1024 * 1024,
+            max_total_message_bytes: 32 * 1024 * 1024,
+            max_content_blocks: DEFAULT_MAX_CONTENT_BLOCKS,
+        }
+    }
+}
 
 pub type PayloadHook = Arc<dyn Fn(&Model, &mut Value) + Send + Sync>;
 
@@ -39,7 +69,7 @@ impl fmt::Debug for StreamOptions {
             .field("max_tokens", &self.max_tokens)
             .field("reasoning_effort", &self.reasoning_effort)
             .field("cache_retention", &self.cache_retention)
-            .field("headers", &crate::transport::redact_headers(&self.headers))
+            .field("headers", &cordis_agent_ir::redact_headers(&self.headers))
             .field("extra_body", &self.extra_body)
             .field("timeouts", &self.timeouts)
             .field("retry", &self.retry)

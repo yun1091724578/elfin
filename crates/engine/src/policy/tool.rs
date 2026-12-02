@@ -533,11 +533,11 @@ fn sanitize_filename_token(raw: &str) -> String {
 }
 
 fn floor_prefix(s: &str, max_bytes: usize) -> &str {
-    &s[..crate::tools::floor_char_boundary(s, max_bytes)]
+    &s[..crate::config::floor_char_boundary(s, max_bytes)]
 }
 
 fn ceil_suffix_start(s: &str, max_tail_bytes: usize) -> usize {
-    crate::tools::ceil_char_boundary(s, s.len().saturating_sub(max_tail_bytes))
+    crate::config::ceil_char_boundary(s, s.len().saturating_sub(max_tail_bytes))
 }
 
 #[cfg(test)]

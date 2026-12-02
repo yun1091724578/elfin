@@ -3,12 +3,12 @@
 //! encoding, and fail-closed corruption detection.
 
 use crate::config::{validate_config, SessionPluginConfig};
+pub use crate::error::{SessionStoreError, SessionStoreResult};
 use crate::lock::acquire_exclusive_lock;
 use cordis::core::CancelToken;
 use cordis_agent_ir::{CompactionCheckpoint, Message, SessionAppend, SessionRecord};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::fmt;
 use std::fs::{File, Metadata, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
@@ -18,31 +18,6 @@ use std::time::SystemTime;
 pub const JSONL_SCHEMA_VERSION: u16 = 1;
 const MAX_SESSION_ID_BYTES: usize = 256;
 const MAX_SLUG_BYTES: usize = 48;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SessionStoreError {
-    BadRequest(String),
-    Busy(String),
-    Cancelled(String),
-    Corrupt(String),
-    Io(String),
-}
-
-impl fmt::Display for SessionStoreError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::BadRequest(m) => write!(f, "bad request: {m}"),
-            Self::Busy(m) => write!(f, "session busy: {m}"),
-            Self::Cancelled(m) => write!(f, "session operation cancelled: {m}"),
-            Self::Corrupt(m) => write!(f, "corrupt session file: {m}"),
-            Self::Io(m) => write!(f, "session storage I/O error: {m}"),
-        }
-    }
-}
-
-impl std::error::Error for SessionStoreError {}
-
-pub type SessionStoreResult<T> = std::result::Result<T, SessionStoreError>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FileFingerprint {

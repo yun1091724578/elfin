@@ -1,6 +1,7 @@
 //! Single-turn `provider@1::stream` invocation, streaming `PartialAccumulator`, correlation
 //! scoping, and post-turn `RouteAction` execution (ADR 0002 §3 `turn.rs`).
 
+use crate::config::PROVIDER_SERVICE_KEY;
 use crate::error::classify_provider_call_error;
 use crate::error::EngineError;
 use crate::policy::context::{context_byte_size, ContextView, PreparedContext};
@@ -10,20 +11,18 @@ use crate::run::route::{
     strip_all_tool_calls, RouteAction,
 };
 use crate::run::settle::TurnDirective;
+use crate::run::state::{run_with_correlation, FrozenRunPlan, RunState};
 use crate::run::tool_phase::{recover_truncated_tools, run_tool_phase, ToolPhaseContext};
-use crate::run::{FrozenRunPlan, RunState};
 use crate::session::{Clock, SessionRunGuard};
-use cordis::core::{scope_correlation, CallOptions, CancelToken, Ctx};
+use cordis::core::{CallOptions, CancelToken, Ctx};
 use cordis_agent_ir::{
     AgentEvent, Api, AssistantMessage, AssistantMessageEvent, BudgetExceededReason, ContentBlock,
     Context, ModelRef, ProviderCallRequest, ProviderErrorKind, StopReason, ToolChoice, Usage,
     WireStreamOptions,
 };
 use serde::Deserialize;
-use std::future::Future;
 use std::sync::Arc;
 
-pub const PROVIDER_SERVICE_KEY: &str = "provider@1";
 const MAX_ACCUMULATOR_BLOCKS: usize = 1024;
 
 #[derive(Deserialize)]
@@ -935,16 +934,6 @@ async fn persist_assistant_if_non_empty(
             .await
     } else {
         journal.flush_delta(cancel).await
-    }
-}
-
-pub(crate) async fn run_with_correlation<F, T>(correlation_id: Option<&str>, fut: F) -> T
-where
-    F: Future<Output = T>,
-{
-    match correlation_id {
-        Some(cid) => scope_correlation(cid, fut).await,
-        None => fut.await,
     }
 }
 

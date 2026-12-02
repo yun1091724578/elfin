@@ -2,7 +2,8 @@
 
 use crate::blocking::run_blocking_io;
 use crate::config::SessionPluginConfig;
-use crate::jsonl::{JsonlSessionStore, SessionStoreError, SessionStoreResult};
+use crate::error::{SessionStoreError, SessionStoreResult};
+use crate::jsonl::JsonlSessionStore;
 use cordis::core::{
     BoxFuture, CallContext, CancelToken, Config, Ctx, ErrorPayload, ExternService, ResolveError,
 };

@@ -1,3 +1,4 @@
+use crate::config::{ceil_char_boundary, floor_char_boundary};
 use crate::error::{EngineError, EngineResult};
 use crate::policy::{ToolCallContext, ToolDecision, ToolPolicy, TOOL_DENIED_PREFIX};
 use crate::session::Clock;
@@ -353,28 +354,6 @@ fn truncate_content_blocks(
         text: truncated_text,
     });
     content.extend(kept_images);
-}
-
-pub(crate) fn floor_char_boundary(s: &str, max_byte: usize) -> usize {
-    if max_byte >= s.len() {
-        return s.len();
-    }
-    let mut idx = max_byte;
-    while idx > 0 && !s.is_char_boundary(idx) {
-        idx -= 1;
-    }
-    idx
-}
-
-pub(crate) fn ceil_char_boundary(s: &str, min_byte: usize) -> usize {
-    if min_byte >= s.len() {
-        return s.len();
-    }
-    let mut idx = min_byte;
-    while idx < s.len() && !s.is_char_boundary(idx) {
-        idx += 1;
-    }
-    idx
 }
 
 pub(crate) struct ToolInvocationMeta {

@@ -185,7 +185,7 @@ impl fmt::Debug for BuiltRequest {
 }
 
 /// Default upper bound on content blocks per decoded assistant message.
-pub const DEFAULT_MAX_CONTENT_BLOCKS: usize = 1024;
+pub use crate::types::DEFAULT_MAX_CONTENT_BLOCKS;
 
 /// Sink passed to `SseDecoder` to collect emitted `AssistantMessageEvent`s.
 #[derive(Debug)]

@@ -2,16 +2,16 @@ use crate::adapters::{ApiAdapter, DecoderSink};
 use crate::error::{EmptyResponseReason, ProviderError, ProviderErrorKind, Result, TimeoutPhase};
 use crate::secret::SecretString;
 use crate::sse::{SseItem, SseParser};
+pub use crate::stream::CancelGroup;
 use crate::stream::EventStreamProducer;
 use crate::transform::canonicalize_json;
 use crate::transport::{HttpRequest, HttpTransport};
+pub use crate::types::StreamLimits;
 use crate::types::{
     AssistantMessage, AssistantMessageEvent, Context, Model, RetryConfig, StopReason,
     StreamOptions, TimeoutConfig,
 };
-use cordis::core::CancelToken;
 use futures_util::StreamExt;
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -48,20 +48,6 @@ pub(crate) fn validate_extra_body(extra_body: &BTreeMap<String, Value>) -> Resul
     Ok(())
 }
 
-/// Unified memory and framing limits enforced fail-closed (`ProviderErrorKind::Protocol`)
-/// across SSE parsing, pre-`Start` event buffering, and cumulative decoded message size.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct StreamLimits {
-    pub max_sse_line_bytes: usize,
-    pub max_sse_event_bytes: usize,
-    pub max_sse_meta_bytes: usize,
-    pub max_pending_events: usize,
-    pub max_pending_bytes: usize,
-    pub max_total_message_bytes: usize,
-    pub max_content_blocks: usize,
-}
-
 pub(crate) fn validate_limits(limits: StreamLimits) -> Result<()> {
     for (name, val) in [
         ("max_sse_line_bytes", limits.max_sse_line_bytes),
@@ -84,20 +70,6 @@ pub(crate) fn validate_limits(limits: StreamLimits) -> Result<()> {
 
 fn set_abort_reason(slot: &Mutex<Option<ProviderError>>, err: ProviderError) {
     *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(err);
-}
-
-impl Default for StreamLimits {
-    fn default() -> Self {
-        Self {
-            max_sse_line_bytes: crate::sse::MAX_SSE_LINE_BYTES,
-            max_sse_event_bytes: crate::sse::MAX_SSE_EVENT_BYTES,
-            max_sse_meta_bytes: crate::sse::MAX_SSE_META_BYTES,
-            max_pending_events: 64,
-            max_pending_bytes: 2 * 1024 * 1024,
-            max_total_message_bytes: 32 * 1024 * 1024,
-            max_content_blocks: crate::adapters::DEFAULT_MAX_CONTENT_BLOCKS,
-        }
-    }
 }
 
 fn event_approx_bytes(ev: &AssistantMessageEvent) -> usize {
@@ -168,44 +140,6 @@ fn check_decoder_limits(
         ));
     }
     Ok(())
-}
-
-/// Combines caller cancellation, stream-drop cancellation, batch cancellation, and Cordis
-/// fiber lifecycle cancellation into a single linked [`CancelToken`] with zero per-await
-/// allocations.
-#[derive(Clone)]
-pub struct CancelGroup {
-    token: CancelToken,
-}
-
-impl Default for CancelGroup {
-    fn default() -> Self {
-        Self {
-            token: CancelToken::new(),
-        }
-    }
-}
-
-impl CancelGroup {
-    pub fn new(tokens: impl IntoIterator<Item = CancelToken>) -> Self {
-        let collected: Vec<CancelToken> = tokens.into_iter().collect();
-        Self {
-            token: CancelToken::link_all(collected.iter()),
-        }
-    }
-
-    pub fn is_cancelled(&self) -> bool {
-        self.token.is_cancelled()
-    }
-
-    pub async fn cancelled(&self) {
-        self.token.cancelled().await;
-    }
-
-    /// Access the unified underlying [`CancelToken`].
-    pub fn token(&self) -> &CancelToken {
-        &self.token
-    }
 }
 
 #[allow(clippy::too_many_arguments)]

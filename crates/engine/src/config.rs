@@ -2,6 +2,7 @@ use crate::error::{EngineError, EngineResult};
 use cordis_agent_ir::{RunRequest, SteerRequest, TurnBudget, MAX_SAFE_TIMEOUT_MS};
 use serde::{Deserialize, Serialize};
 
+pub const PROVIDER_SERVICE_KEY: &str = "provider@1";
 pub const DEFAULT_MAX_PARALLEL_TOOLS: usize = 8;
 pub const DEFAULT_MAX_TOOL_OUTPUT_BYTES: usize = 32 * 1024;
 pub const DEFAULT_MAX_TURN_TOOL_OUTPUT_BYTES: usize = 128 * 1024;
@@ -220,6 +221,30 @@ pub fn validate_config(cfg: &EnginePluginConfig) -> std::result::Result<(), Vec<
     } else {
         Err(issues)
     }
+}
+
+/// Largest UTF-8 character boundary byte index `<= max_byte`.
+pub(crate) fn floor_char_boundary(s: &str, max_byte: usize) -> usize {
+    if max_byte >= s.len() {
+        return s.len();
+    }
+    let mut idx = max_byte;
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+/// Smallest UTF-8 character boundary byte index `>= min_byte`.
+pub(crate) fn ceil_char_boundary(s: &str, min_byte: usize) -> usize {
+    if min_byte >= s.len() {
+        return s.len();
+    }
+    let mut idx = min_byte;
+    while idx < s.len() && !s.is_char_boundary(idx) {
+        idx += 1;
+    }
+    idx
 }
 
 pub(crate) fn validate_session_id(session_id: &str) -> EngineResult<()> {
