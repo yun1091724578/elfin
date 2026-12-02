@@ -40,4 +40,13 @@ impl fmt::Display for ToolsError {
 
 impl std::error::Error for ToolsError {}
 
+impl From<crate::blocking::BlockingError> for ToolsError {
+    fn from(err: crate::blocking::BlockingError) -> Self {
+        match err {
+            crate::blocking::BlockingError::Cancelled(m) => Self::Cancelled(m),
+            crate::blocking::BlockingError::Failed(m) => Self::Io(m),
+        }
+    }
+}
+
 pub type ToolsResult<T> = std::result::Result<T, ToolsError>;

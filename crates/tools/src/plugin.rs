@@ -1,4 +1,7 @@
-use crate::config::{validate_config, ToolsPluginConfig};
+use crate::config::{
+    apply_volatile_tools_config, tools_config_schema_properties, validate_config,
+    ToolsPluginConfig, TOOLS_VOLATILE_PATHS,
+};
 use crate::service::{ToolsService, TOOLS_SERVICE_KEY};
 use cordis::core::{BoxFuture, Config, Ctx, Dyn, Plugin, ValidationError};
 use std::sync::Arc;
@@ -38,68 +41,24 @@ impl Plugin for ToolsPlugin {
                 "title": "ToolsPluginConfig",
                 "type": "object",
                 "additionalProperties": false,
-                "properties": {
-                    "workspace_root": { "type": ["string", "null"] },
-                    "enable_shell": { "type": "boolean" },
-                    "enable_write": { "type": "boolean" },
-                    "require_read_before_edit": { "type": "boolean" },
-                    "respect_gitignore": { "type": "boolean" },
-                    "shell_inherit_all_env": { "type": "boolean" },
-                    "shell_env_allowlist": { "type": "array", "items": { "type": "string" } },
-                    "max_file_bytes": { "type": "integer", "minimum": 1024 },
-                    "max_read_lines": { "type": "integer", "minimum": 1 },
-                    "max_search_results": { "type": "integer", "minimum": 1 },
-                    "default_shell_timeout_ms": { "type": "integer", "minimum": 1 },
-                    "max_shell_output_bytes": { "type": "integer", "minimum": 1024 },
-                    "ignore_dirs": { "type": "array", "items": { "type": "string" } }
-                }
+                "properties": tools_config_schema_properties()
             })
             .to_string(),
         )
     }
 
     fn volatile_paths(&self) -> Vec<String> {
-        vec![
-            "default_shell_timeout_ms".to_string(),
-            "max_read_lines".to_string(),
-            "max_search_results".to_string(),
-            "require_read_before_edit".to_string(),
-            "respect_gitignore".to_string(),
-        ]
+        TOOLS_VOLATILE_PATHS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect()
     }
 
     fn apply_volatile(&self, ctx: &Ctx, values: &[(String, Config)]) -> cordis::core::Result<()> {
         let svc =
             ToolsService::of(ctx).map_err(|e| -> cordis::core::Error { e.to_string().into() })?;
         let mut cfg = svc.config();
-        for (path, val) in values {
-            if val.is_null() {
-                continue;
-            }
-            match path.as_str() {
-                "default_shell_timeout_ms" => {
-                    cfg.default_shell_timeout_ms = serde_json::from_value(val.clone())
-                        .map_err(|e| format!("invalid volatile default_shell_timeout_ms: {e}"))?;
-                }
-                "max_read_lines" => {
-                    cfg.max_read_lines = serde_json::from_value(val.clone())
-                        .map_err(|e| format!("invalid volatile max_read_lines: {e}"))?;
-                }
-                "max_search_results" => {
-                    cfg.max_search_results = serde_json::from_value(val.clone())
-                        .map_err(|e| format!("invalid volatile max_search_results: {e}"))?;
-                }
-                "require_read_before_edit" => {
-                    cfg.require_read_before_edit = serde_json::from_value(val.clone())
-                        .map_err(|e| format!("invalid volatile require_read_before_edit: {e}"))?;
-                }
-                "respect_gitignore" => {
-                    cfg.respect_gitignore = serde_json::from_value(val.clone())
-                        .map_err(|e| format!("invalid volatile respect_gitignore: {e}"))?;
-                }
-                _ => {}
-            }
-        }
+        apply_volatile_tools_config(&mut cfg, values)?;
         svc.apply_config(cfg)
             .map_err(|e| -> cordis::core::Error { Box::new(e) })
     }

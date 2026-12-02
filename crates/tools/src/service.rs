@@ -120,7 +120,7 @@ impl ToolsService {
     }
 }
 
-fn bad_request_err(msg: impl Into<String>) -> cordis::core::Error {
+pub(crate) fn bad_request_err(msg: impl Into<String>) -> cordis::core::Error {
     Box::new(
         ErrorPayload::new(msg.into())
             .with_code("tools.bad_request")

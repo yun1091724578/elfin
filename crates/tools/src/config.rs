@@ -181,3 +181,72 @@ pub fn validate_config(cfg: &ToolsPluginConfig) -> Result<(), Vec<String>> {
         Err(issues)
     }
 }
+
+/// Canonical list of hot-reloadable (`volatile_paths`) fields shared by both in-process
+/// [`crate::ToolsPlugin`] and out-of-process [`crate::RemoteToolsPlugin`].
+pub(crate) const TOOLS_VOLATILE_PATHS: &[&str] = &[
+    "default_shell_timeout_ms",
+    "max_read_lines",
+    "max_search_results",
+    "require_read_before_edit",
+    "respect_gitignore",
+];
+
+/// Single source of truth for the JSON Schema `properties` map of [`ToolsPluginConfig`], reused by
+/// both `ToolsPlugin::config_schema()` and `RemoteToolsPlugin::config_schema()`.
+pub(crate) fn tools_config_schema_properties() -> serde_json::Map<String, serde_json::Value> {
+    serde_json::json!({
+        "workspace_root": { "type": ["string", "null"] },
+        "enable_shell": { "type": "boolean" },
+        "enable_write": { "type": "boolean" },
+        "require_read_before_edit": { "type": "boolean" },
+        "respect_gitignore": { "type": "boolean" },
+        "shell_inherit_all_env": { "type": "boolean" },
+        "shell_env_allowlist": { "type": "array", "items": { "type": "string" } },
+        "max_file_bytes": { "type": "integer", "minimum": 1024 },
+        "max_read_lines": { "type": "integer", "minimum": 1 },
+        "max_search_results": { "type": "integer", "minimum": 1 },
+        "default_shell_timeout_ms": { "type": "integer", "minimum": 1 },
+        "max_shell_output_bytes": { "type": "integer", "minimum": 1024 },
+        "ignore_dirs": { "type": "array", "items": { "type": "string" } }
+    })
+    .as_object()
+    .cloned()
+    .unwrap_or_default()
+}
+
+/// Apply Cordis `volatile_paths` updates onto a [`ToolsPluginConfig`] snapshot.
+pub(crate) fn apply_volatile_tools_config(
+    cfg: &mut ToolsPluginConfig,
+    values: &[(String, cordis::core::Config)],
+) -> cordis::core::Result<()> {
+    for (path, val) in values {
+        if val.is_null() {
+            continue;
+        }
+        match path.as_str() {
+            "default_shell_timeout_ms" => {
+                cfg.default_shell_timeout_ms = serde_json::from_value(val.clone())
+                    .map_err(|e| format!("invalid volatile default_shell_timeout_ms: {e}"))?;
+            }
+            "max_read_lines" => {
+                cfg.max_read_lines = serde_json::from_value(val.clone())
+                    .map_err(|e| format!("invalid volatile max_read_lines: {e}"))?;
+            }
+            "max_search_results" => {
+                cfg.max_search_results = serde_json::from_value(val.clone())
+                    .map_err(|e| format!("invalid volatile max_search_results: {e}"))?;
+            }
+            "require_read_before_edit" => {
+                cfg.require_read_before_edit = serde_json::from_value(val.clone())
+                    .map_err(|e| format!("invalid volatile require_read_before_edit: {e}"))?;
+            }
+            "respect_gitignore" => {
+                cfg.respect_gitignore = serde_json::from_value(val.clone())
+                    .map_err(|e| format!("invalid volatile respect_gitignore: {e}"))?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}

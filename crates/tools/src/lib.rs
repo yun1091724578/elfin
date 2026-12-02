@@ -11,6 +11,7 @@ pub mod config;
 pub mod error;
 mod fs_tools;
 mod gitignore;
+mod os_job;
 pub mod plugin;
 pub mod sandbox;
 pub mod service;
@@ -18,6 +19,7 @@ mod shell;
 
 pub use config::{default_shell_env_allowlist, validate_config, ToolsPluginConfig};
 pub use error::{ToolsError, ToolsResult};
+pub use os_job::JobLimits;
 pub use plugin::ToolsPlugin;
 pub use sandbox::WorkspaceSandbox;
 pub use service::{ToolsService, TOOLS_SERVICE_KEY};
