@@ -1,12 +1,15 @@
-//! In-process [`ContextPolicy`] for deterministic tool-output pruning (`microCompact`),
-//! optional LLM/custom summarization, and bounded `ContextLengthExceeded` overflow recovery.
+//! In-process [`ContextPolicy`] with KV-cache-friendly persistent [`CompactionCheckpoint`]s,
+//! model-window-aware token budgets, language/image-aware token estimation, deterministic
+//! tool-output pruning (`microCompact`), head+tail summarization, and bounded
+//! `ContextLengthExceeded` overflow recovery.
 
 use crate::error::{EngineError, EngineResult};
 use crate::run::PROVIDER_SERVICE_KEY;
 use cordis::core::{BoxFuture, CallOptions, CancelToken, Ctx};
 use cordis_agent_ir::{
-    AssistantMessage, ContentBlock, Context, Message, ModelRef, ProviderCallRequest, ToolChoice,
-    ToolDefinition, ToolResultMessage, UserContent, WireStreamOptions,
+    AssistantMessage, CompactionCheckpoint, ContentBlock, Context, Message, ModelRef,
+    ProviderCallRequest, ToolChoice, ToolDefinition, ToolResultMessage, UserContent,
+    WireStreamOptions,
 };
 use std::sync::Arc;
 
@@ -17,18 +20,41 @@ pub const DEFAULT_KEEP_RECENT_MESSAGES: usize = 8;
 pub const DEFAULT_FOLDED_RESULT_MIN_BYTES: usize = 512;
 pub const DEFAULT_MAX_OVERFLOW_RETRIES: u32 = 2;
 
+/// Fixed conservative token cost per attached image (instead of dividing raw base64 bytes by 4,
+/// which falsely turned a single 500 KiB screenshot into ~125k tokens).
+const IMAGE_TOKEN_ESTIMATE: usize = 1_600;
+/// Maximum input budget rendered for LLM summarization (head 20% + tail 80% preserving recent
+/// turns and errors rather than dropping the tail).
+const SUMMARY_RENDER_MAX_BYTES: usize = 24_000;
+const SOFT_WINDOW_PERCENT: usize = 55;
+const HARD_WINDOW_PERCENT: usize = 78;
+const DEFAULT_RESERVED_OUTPUT_TOKENS: usize = 8_192;
+
+/// Result of projecting authoritative session history into a wire [`Context`].
+#[derive(Debug, Clone)]
+pub struct PreparedContext {
+    pub context: Context,
+    /// Present when hard compaction advanced the frozen summary boundary; the engine stages and
+    /// persists this checkpoint so subsequent turns and resumed sessions preserve byte-identical
+    /// KV prompt-cache prefixes without re-summarizing on every turn.
+    pub new_checkpoint: Option<CompactionCheckpoint>,
+}
+
 /// Immutable input snapshot handed to [`ContextPolicy`] before each `provider@1` turn.
 pub struct ContextView<'a> {
     pub session_id: &'a str,
     pub run_id: &'a str,
     pub turn: u32,
     pub model_alias: Option<&'a str>,
+    pub model_context_window: Option<u32>,
+    pub model_max_output_tokens: Option<u32>,
     pub system_prompt: Option<&'a str>,
     pub messages: &'a [Message],
+    pub compaction_checkpoint: Option<&'a CompactionCheckpoint>,
     pub tools: &'a [ToolDefinition],
     pub tool_choice: Option<&'a ToolChoice>,
-    /// Cumulative compaction level for this run (`0` = normal; `>= 1` = escalated after
-    /// `ProviderErrorKind::ContextLengthExceeded`).
+    /// Cumulative compaction escalation level for this run (`0` = normal; `>= 1` = escalated after
+    /// `ProviderErrorKind::ContextLengthExceeded` when no new checkpoint could be advanced).
     pub compaction_level: u32,
     pub ctx: &'a Ctx,
     pub cancel: &'a CancelToken,
@@ -77,7 +103,7 @@ impl ContextSummarizer for ProviderContextSummarizer {
             .clone()
             .or_else(|| req.model_alias.map(str::to_string))
             .map(ModelRef::Alias);
-        let digest_input = render_messages_for_summary(req.messages, 24_000);
+        let digest_input = render_messages_for_summary(req.messages, SUMMARY_RENDER_MAX_BYTES);
         let max_tokens = self.max_summary_tokens;
 
         Box::pin(async move {
@@ -85,7 +111,7 @@ impl ContextSummarizer for ProviderContextSummarizer {
                 model,
                 context: Context {
                     system_prompt: Some(
-                        "Summarize the earlier agent conversation concisely for continuation. Preserve user goals, key file paths, decisions, completed tool effects, and unresolved errors. Do not invent facts."
+                        "Summarize the earlier agent conversation concisely for continuation. Preserve initial user goals, key file paths, decisions, completed tool effects, most recent context, and unresolved errors. Do not invent facts."
                             .to_string(),
                     ),
                     messages: vec![Message::user_text(digest_input)],
@@ -131,8 +157,8 @@ impl ContextSummarizer for ProviderContextSummarizer {
 /// Decision trait controlling how authoritative session history is projected into the per-turn
 /// [`Context`] sent to `provider@1` and how `ContextLengthExceeded` overflows are recovered.
 pub trait ContextPolicy: Send + Sync {
-    /// Build the [`Context`] for an upcoming provider turn.
-    fn prepare_context(&self, view: ContextView<'_>) -> BoxFuture<EngineResult<Context>>;
+    /// Build the [`PreparedContext`] for an upcoming provider turn.
+    fn prepare_context(&self, view: ContextView<'_>) -> BoxFuture<EngineResult<PreparedContext>>;
 
     /// Invoked when `provider@1` rejects an uncommitted turn with `ContextLengthExceeded`.
     /// Returns `Ok(Some(compacted))` to retry the turn with a strictly smaller context, or
@@ -141,7 +167,7 @@ pub trait ContextPolicy: Send + Sync {
         &self,
         view: ContextView<'_>,
         attempt: u32,
-    ) -> BoxFuture<EngineResult<Option<Context>>> {
+    ) -> BoxFuture<EngineResult<Option<PreparedContext>>> {
         let _ = (view, attempt);
         Box::pin(async { Ok(None) })
     }
@@ -151,10 +177,11 @@ pub trait ContextPolicy: Send + Sync {
 #[derive(Debug, Clone)]
 pub struct ContextPolicyConfig {
     /// Estimated token threshold above which deterministic pruning folds older tool results
-    /// while leaving recent tool results and all non-tool messages intact.
+    /// while leaving recent tool results and all non-tool messages intact. Automatically scaled
+    /// down when the active model reports a smaller `context_window`.
     pub soft_prune_tokens: usize,
     /// Estimated token threshold above which older atomic conversation exchanges are condensed
-    /// into a single `<context_summary>` message (via optional summarizer or deterministic digest).
+    /// into a persisted [`CompactionCheckpoint`] freezing the `<context_summary>` prefix.
     pub hard_compact_tokens: usize,
     /// Number of most-recent `Message::ToolResult` messages preserved verbatim during soft pruning.
     pub keep_recent_tool_results: usize,
@@ -179,13 +206,15 @@ impl Default for ContextPolicyConfig {
     }
 }
 
-/// Production-ready two-stage context policy (ADR 0002 Step C):
-/// 1. Below `soft_prune_tokens` (and `compaction_level == 0`): zero mutation (100% KV-cache hit);
-/// 2. Above `soft_prune_tokens`: deterministic `microCompact` folds old `ToolResult` payloads
-///    while preserving every `Assistant(ToolCall) -> ToolResult` 1:1 pairing;
-/// 3. Above `hard_compact_tokens` or on `ContextLengthExceeded`: cuts cleanly at atomic exchange
-///    boundaries and replaces older prefix with a `<context_summary>` (LLM summarizer if attached,
-///    otherwise deterministic structured digest).
+/// Production-ready two-stage KV-cache-friendly context policy:
+/// 1. Projects from any persisted [`CompactionCheckpoint`] (`<context_summary>` + tail messages);
+///    below `effective_soft` (and `compaction_level == 0`), performs ZERO mutation so prefixes stay
+///    byte-identical across consecutive turns and resumed sessions;
+/// 2. Above `effective_soft`: deterministic `microCompact` folds old `ToolResult` payloads while
+///    preserving 1:1 `Assistant(ToolCall) -> ToolResult` pairing;
+/// 3. Above `effective_hard` or on `ContextLengthExceeded`: advances a new persisted
+///    [`CompactionCheckpoint`] at a safe atomic exchange boundary using head+tail summary input
+///    (preserving initial goals and most recent context).
 #[derive(Clone, Default)]
 pub struct DefaultContextPolicy {
     config: ContextPolicyConfig,
@@ -208,31 +237,38 @@ impl DefaultContextPolicy {
     pub fn config(&self) -> &ContextPolicyConfig {
         &self.config
     }
-}
 
-impl ContextPolicy for DefaultContextPolicy {
-    fn prepare_context(&self, view: ContextView<'_>) -> BoxFuture<EngineResult<Context>> {
+    fn run_projection(
+        &self,
+        view: ContextView<'_>,
+        compaction_level: u32,
+    ) -> BoxFuture<EngineResult<PreparedContext>> {
         let cfg = self.config.clone();
         let summarizer = self.summarizer.clone();
         let system_prompt = view.system_prompt.map(str::to_string);
         let messages = view.messages.to_vec();
+        let checkpoint = view.compaction_checkpoint.cloned();
         let tools = view.tools.to_vec();
         let tool_choice = view.tool_choice.cloned();
-        let level = view.compaction_level;
         let session_id = view.session_id.to_string();
         let run_id = view.run_id.to_string();
         let model_alias = view.model_alias.map(str::to_string);
+        let model_context_window = view.model_context_window;
+        let model_max_output_tokens = view.model_max_output_tokens;
         let ctx = view.ctx.clone();
         let cancel = view.cancel.clone();
 
         Box::pin(async move {
-            let projected = project_messages(
+            let (projected, new_checkpoint) = project_messages(
                 &cfg,
                 summarizer.as_deref(),
                 system_prompt.as_deref(),
-                messages,
+                &messages,
+                checkpoint.as_ref(),
                 &tools,
-                level,
+                compaction_level,
+                model_context_window,
+                model_max_output_tokens,
                 &session_id,
                 &run_id,
                 model_alias.as_deref(),
@@ -240,59 +276,79 @@ impl ContextPolicy for DefaultContextPolicy {
                 &cancel,
             )
             .await;
-            Ok(Context {
-                system_prompt,
-                messages: projected,
-                tools,
-                tool_choice,
+            Ok(PreparedContext {
+                context: Context {
+                    system_prompt,
+                    messages: projected,
+                    tools,
+                    tool_choice,
+                },
+                new_checkpoint,
             })
         })
+    }
+}
+
+impl ContextPolicy for DefaultContextPolicy {
+    fn prepare_context(&self, view: ContextView<'_>) -> BoxFuture<EngineResult<PreparedContext>> {
+        let level = view.compaction_level;
+        self.run_projection(view, level)
     }
 
     fn on_context_overflow(
         &self,
         view: ContextView<'_>,
         attempt: u32,
-    ) -> BoxFuture<EngineResult<Option<Context>>> {
+    ) -> BoxFuture<EngineResult<Option<PreparedContext>>> {
         if attempt > self.config.max_overflow_retries {
             return Box::pin(async { Ok(None) });
         }
-        let cfg = self.config.clone();
-        let summarizer = self.summarizer.clone();
-        let system_prompt = view.system_prompt.map(str::to_string);
-        let original_messages = view.messages.to_vec();
-        let tools = view.tools.to_vec();
-        let tool_choice = view.tool_choice.cloned();
-        let escalated_level = view.compaction_level.saturating_add(attempt);
-        let session_id = view.session_id.to_string();
-        let run_id = view.run_id.to_string();
-        let model_alias = view.model_alias.map(str::to_string);
-        let ctx = view.ctx.clone();
-        let cancel = view.cancel.clone();
-
-        Box::pin(async move {
-            let projected = project_messages(
-                &cfg,
-                summarizer.as_deref(),
-                system_prompt.as_deref(),
-                original_messages,
-                &tools,
-                escalated_level,
-                &session_id,
-                &run_id,
-                model_alias.as_deref(),
-                &ctx,
-                &cancel,
-            )
-            .await;
-            Ok(Some(Context {
-                system_prompt,
-                messages: projected,
-                tools,
-                tool_choice,
-            }))
-        })
+        let escalated = view.compaction_level.saturating_add(attempt);
+        let fut = self.run_projection(view, escalated);
+        Box::pin(async move { fut.await.map(Some) })
     }
+}
+
+/// Resolve effective `(soft_prune_tokens, hard_compact_tokens)` taking the active model's
+/// `context_window` and `max_output_tokens` into account while respecting explicit smaller caller
+/// overrides.
+pub(crate) fn effective_token_thresholds(
+    cfg: &ContextPolicyConfig,
+    model_context_window: Option<u32>,
+    model_max_output_tokens: Option<u32>,
+) -> (usize, usize) {
+    let Some(win) = model_context_window.filter(|&w| w > 0) else {
+        return (cfg.soft_prune_tokens, cfg.hard_compact_tokens);
+    };
+    let win_usize = win as usize;
+    let reserved_out = model_max_output_tokens
+        .map_or(DEFAULT_RESERVED_OUTPUT_TOKENS, |m| m as usize)
+        .min(win_usize / 2);
+    let usable = win_usize.saturating_sub(reserved_out).max(1024);
+    let soft_from_window = (usable * SOFT_WINDOW_PERCENT) / 100;
+    let hard_from_window = ((usable * HARD_WINDOW_PERCENT) / 100).max(soft_from_window + 1);
+
+    let soft = if cfg.soft_prune_tokens == DEFAULT_SOFT_PRUNE_TOKENS {
+        soft_from_window
+    } else {
+        cfg.soft_prune_tokens.min(soft_from_window)
+    };
+    let hard = if cfg.hard_compact_tokens == DEFAULT_HARD_COMPACT_TOKENS {
+        hard_from_window
+    } else {
+        cfg.hard_compact_tokens.min(hard_from_window)
+    };
+    (soft, hard.max(soft))
+}
+
+fn format_checkpoint_message(cp: &CompactionCheckpoint) -> Message {
+    Message::synthetic_user_text(
+        format!(
+            "<context_summary compacted_messages=\"{}\">\n{}\n</context_summary>",
+            cp.covered_until, cp.summary
+        ),
+        cp.created_at_ms,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -300,33 +356,54 @@ async fn project_messages(
     cfg: &ContextPolicyConfig,
     summarizer: Option<&dyn ContextSummarizer>,
     system_prompt: Option<&str>,
-    mut messages: Vec<Message>,
+    authoritative_messages: &[Message],
+    checkpoint: Option<&CompactionCheckpoint>,
     tools: &[ToolDefinition],
     compaction_level: u32,
+    model_context_window: Option<u32>,
+    model_max_output_tokens: Option<u32>,
     session_id: &str,
     run_id: &str,
     model_alias: Option<&str>,
     ctx: &Ctx,
     cancel: &CancelToken,
-) -> Vec<Message> {
-    let orig_bytes = messages
+) -> (Vec<Message>, Option<CompactionCheckpoint>) {
+    // 0. Build the working view starting from any valid persisted checkpoint so earlier history
+    //    stays frozen byte-for-byte without recomputing summaries on every turn.
+    let valid_cp = checkpoint
+        .filter(|cp| cp.covered_until > 0 && cp.covered_until <= authoritative_messages.len());
+    let base_offset = valid_cp.map_or(0, |cp| cp.covered_until);
+    let has_cp_prefix = valid_cp.is_some();
+
+    let mut working: Vec<Message> = match valid_cp {
+        Some(cp) => {
+            let tail = &authoritative_messages[cp.covered_until..];
+            let mut v = Vec::with_capacity(1 + tail.len());
+            v.push(format_checkpoint_message(cp));
+            v.extend_from_slice(tail);
+            v
+        }
+        None => authoritative_messages.to_vec(),
+    };
+
+    let (soft_tokens, hard_tokens) =
+        effective_token_thresholds(cfg, model_context_window, model_max_output_tokens);
+    let orig_bytes = working
         .iter()
         .map(message_byte_len)
         .fold(0usize, usize::saturating_add);
-    let est = estimate_context_tokens(system_prompt, &messages, tools);
-    if compaction_level == 0 && est <= cfg.soft_prune_tokens {
-        return messages;
+    let est = estimate_context_tokens(system_prompt, &working, tools);
+    if compaction_level == 0 && est <= soft_tokens {
+        return (working, None);
     }
 
     // Stage 1: Deterministic pruning (`microCompact`) of older ToolResults, preserving 1:1 pairing.
-    let tr_count = messages
+    let tr_count = working
         .iter()
         .filter(|m| matches!(m, Message::ToolResult(_)))
         .count();
     let keep_recent_tr = match compaction_level {
         0 => cfg.keep_recent_tool_results,
-        // On first overflow, keep at most 1 recent result only when multiple results exist;
-        // if a single huge tool result triggered overflow, fold it too so retry strictly shrinks.
         1 => usize::from(tr_count > 1),
         _ => 0,
     };
@@ -336,21 +413,35 @@ async fn project_messages(
         cfg.folded_result_min_bytes
     };
     let preview_bytes = if compaction_level >= 2 { 64 } else { 160 };
-    prune_old_tool_results(&mut messages, keep_recent_tr, min_fold_bytes, preview_bytes);
+    prune_old_tool_results(&mut working, keep_recent_tr, min_fold_bytes, preview_bytes);
 
-    let est_after_prune = estimate_context_tokens(system_prompt, &messages, tools);
-    if compaction_level == 0 && est_after_prune <= cfg.hard_compact_tokens {
-        return messages;
+    let est_after_prune = estimate_context_tokens(system_prompt, &working, tools);
+    if compaction_level == 0 && est_after_prune <= hard_tokens {
+        return (working, None);
     }
 
-    // Stage 2: Hard compaction at safe atomic-exchange boundaries (never breaking ToolCall->ToolResult).
+    // If still over `hard_tokens` with only a few huge tool results (e.g. small-window model with
+    // 2-5 large tool results below `keep_recent_tool_results`), fold all older tool results down
+    // to keeping just the single most recent result before resorting to hard summarization.
+    if compaction_level == 0 && tr_count > 1 && keep_recent_tr > 1 {
+        prune_old_tool_results(&mut working, 1, min_fold_bytes, preview_bytes);
+        let est_after_tight_prune = estimate_context_tokens(system_prompt, &working, tools);
+        if est_after_tight_prune <= hard_tokens {
+            return (working, None);
+        }
+    }
+
+    // Stage 2: Hard compaction advancing the persisted checkpoint at a safe atomic exchange
+    // boundary (never splitting Assistant(ToolCall) from ToolResult).
     let keep_tail = match compaction_level {
         0 => cfg.keep_recent_messages.max(2),
         1 => (cfg.keep_recent_messages / 2).max(2),
         _ => 1,
     };
-    if let Some(cut_idx) = find_safe_compaction_cut(&messages, keep_tail, compaction_level >= 1) {
-        let prefix = &messages[..cut_idx];
+    let min_cut = if has_cp_prefix { 2 } else { 1 };
+    let allow_short_cut = compaction_level >= 1 || est_after_prune > hard_tokens;
+    if let Some(cut_idx) = find_safe_compaction_cut(&working, keep_tail, allow_short_cut, min_cut) {
+        let prefix = &working[..cut_idx];
         let summary_text = match summarizer {
             Some(s) if !cancel.is_cancelled() => {
                 match s
@@ -370,47 +461,115 @@ async fn project_messages(
             }
             _ => deterministic_prefix_digest(prefix),
         };
-        let summary_ts = messages.get(cut_idx).map(message_timestamp).unwrap_or(0);
-        let mut compacted = Vec::with_capacity(1 + messages.len() - cut_idx);
-        compacted.push(Message::User {
-            content: vec![UserContent::text(format!(
-                "<context_summary compacted_messages=\"{cut_idx}\">\n{summary_text}\n</context_summary>"
-            ))],
-            timestamp: summary_ts,
-        });
-        compacted.extend_from_slice(&messages[cut_idx..]);
-        return compacted;
+        let summary_ts = working.get(cut_idx).map(message_timestamp).unwrap_or(0);
+        let new_covered_until = if has_cp_prefix {
+            base_offset.saturating_add(cut_idx - 1)
+        } else {
+            cut_idx
+        };
+        let new_cp = CompactionCheckpoint {
+            covered_until: new_covered_until,
+            summary: summary_text,
+            created_at_ms: summary_ts,
+        };
+        let mut compacted = Vec::with_capacity(1 + working.len() - cut_idx);
+        compacted.push(format_checkpoint_message(&new_cp));
+        compacted.extend_from_slice(&working[cut_idx..]);
+        return (compacted, Some(new_cp));
     }
 
     // Stage 3 (extreme fallback on overflow when a single huge exchange didn't shrink):
     // aggressively trim oversized user/tool blocks so retries strictly shrink.
-    let cur_bytes = messages
+    let cur_bytes = working
         .iter()
         .map(message_byte_len)
         .fold(0usize, usize::saturating_add);
     if compaction_level >= 1 && cur_bytes >= orig_bytes {
-        shrink_extreme_messages(&mut messages, 1024);
+        shrink_extreme_messages(&mut working, 1024);
     }
-    messages
+    (working, None)
 }
 
-/// Conservative token estimator (~4 UTF-8 bytes per token) across system prompt, messages, and
-/// serialized tool schemas. Fast and zero-dependency.
+/// Language- and media-aware conservative token estimator:
+/// - ASCII text: ~4 bytes per token;
+/// - Non-ASCII text (CJK, emoji, multi-byte scripts): ~1.5 tokens per Unicode scalar so CJK is
+///   never under-estimated by raw UTF-8 byte division;
+/// - Images: fixed conservative cost (`IMAGE_TOKEN_ESTIMATE`) instead of raw base64 byte length.
 pub fn estimate_context_tokens(
     system_prompt: Option<&str>,
     messages: &[Message],
     tools: &[ToolDefinition],
 ) -> usize {
-    let mut bytes = system_prompt.map_or(0, str::len);
+    let mut tokens = system_prompt.map_or(0, estimate_text_tokens);
     for msg in messages {
-        bytes = bytes.saturating_add(message_byte_len(msg));
+        tokens = tokens.saturating_add(estimate_message_tokens(msg));
     }
     for tool in tools {
-        bytes = bytes.saturating_add(tool.name.len());
-        bytes = bytes.saturating_add(tool.description.len());
-        bytes = bytes.saturating_add(tool.parameters.to_string().len());
+        tokens = tokens.saturating_add(estimate_text_tokens(&tool.name));
+        tokens = tokens.saturating_add(estimate_text_tokens(&tool.description));
+        tokens = tokens.saturating_add(estimate_text_tokens(&tool.parameters.to_string()));
     }
-    bytes.div_ceil(4)
+    tokens
+}
+
+pub(crate) fn estimate_text_tokens(text: &str) -> usize {
+    let mut ascii_bytes = 0usize;
+    let mut non_ascii_chars = 0usize;
+    for ch in text.chars() {
+        if ch.is_ascii() {
+            ascii_bytes += 1;
+        } else {
+            non_ascii_chars += 1;
+        }
+    }
+    ascii_bytes
+        .div_ceil(4)
+        .saturating_add(non_ascii_chars.saturating_mul(3).div_ceil(2))
+}
+
+fn estimate_user_content_tokens(content: &[UserContent]) -> usize {
+    content
+        .iter()
+        .map(|c| match c {
+            UserContent::Text { text } => estimate_text_tokens(text),
+            UserContent::Image(_) => IMAGE_TOKEN_ESTIMATE,
+        })
+        .fold(0usize, usize::saturating_add)
+}
+
+fn estimate_message_tokens(msg: &Message) -> usize {
+    match msg {
+        Message::User { content, .. } => estimate_user_content_tokens(content),
+        Message::Assistant(asst) => asst
+            .content
+            .iter()
+            .map(|b| match b {
+                ContentBlock::Text { text, .. } => estimate_text_tokens(text),
+                ContentBlock::Thinking { thinking, .. } => estimate_text_tokens(thinking),
+                ContentBlock::RedactedThinking { data } => data.len().div_ceil(4),
+                ContentBlock::ToolCall {
+                    name,
+                    raw_arguments,
+                    arguments,
+                    ..
+                } => {
+                    let args_text = if !raw_arguments.is_empty() {
+                        raw_arguments.as_str()
+                    } else {
+                        ""
+                    };
+                    let args_tokens = if !args_text.is_empty() {
+                        estimate_text_tokens(args_text)
+                    } else {
+                        estimate_text_tokens(&arguments.to_string())
+                    };
+                    estimate_text_tokens(name).saturating_add(args_tokens)
+                }
+            })
+            .fold(0usize, usize::saturating_add),
+        Message::ToolResult(tr) => estimate_text_tokens(&tr.tool_name)
+            .saturating_add(estimate_user_content_tokens(&tr.content)),
+    }
 }
 
 pub(crate) fn context_byte_size(ctx: &Context) -> usize {
@@ -520,6 +679,7 @@ fn find_safe_compaction_cut(
     messages: &[Message],
     keep_recent_messages: usize,
     allow_short_cut: bool,
+    min_cut: usize,
 ) -> Option<usize> {
     if !allow_short_cut && messages.len() <= keep_recent_messages {
         return None;
@@ -545,19 +705,25 @@ fn find_safe_compaction_cut(
     }
 
     let target_start = messages.len().saturating_sub(keep_recent_messages);
-    // Pick the largest group start `<= target_start` that is strictly `> 0`; when overflowing a
-    // short history (`allow_short_cut`), fall back to the first safe group boundary (`group_starts[1]`).
     let candidate = group_starts
         .iter()
         .copied()
-        .filter(|&s| s > 0 && s <= target_start)
+        .filter(|&s| s >= min_cut && s <= target_start)
         .max()
-        .or_else(|| group_starts.get(1).copied());
-    candidate.filter(|&cut| cut > 0 && cut < messages.len())
+        .or_else(|| {
+            if allow_short_cut {
+                group_starts.iter().copied().find(|&s| s >= min_cut)
+            } else {
+                None
+            }
+        });
+    candidate.filter(|&cut| cut >= min_cut && cut < messages.len())
 }
 
+/// Deterministic structured digest prioritizing initial goals (head) + most recent exchanges (tail)
+/// so the most relevant recent context is preserved when no LLM summarizer is attached.
 fn deterministic_prefix_digest(prefix: &[Message]) -> String {
-    let mut lines = Vec::new();
+    let mut entries: Vec<String> = Vec::new();
     let mut tool_counts: std::collections::BTreeMap<&str, usize> =
         std::collections::BTreeMap::new();
     for msg in prefix {
@@ -572,15 +738,15 @@ fn deterministic_prefix_digest(prefix: &[Message]) -> String {
                     .collect::<Vec<_>>()
                     .join(" ");
                 let snippet = utf8_prefix(text.trim(), 160).replace('\n', " ");
-                if !snippet.is_empty() && lines.len() < 12 {
-                    lines.push(format!("- user: {snippet}"));
+                if !snippet.is_empty() {
+                    entries.push(format!("- user: {snippet}"));
                 }
             }
             Message::Assistant(asst) => {
                 let text = asst.text();
                 let snippet = utf8_prefix(text.trim(), 140).replace('\n', " ");
-                if !snippet.is_empty() && lines.len() < 12 {
-                    lines.push(format!("- assistant: {snippet}"));
+                if !snippet.is_empty() {
+                    entries.push(format!("- assistant: {snippet}"));
                 }
             }
             Message::ToolResult(tr) => {
@@ -588,6 +754,22 @@ fn deterministic_prefix_digest(prefix: &[Message]) -> String {
             }
         }
     }
+
+    const MAX_LINES: usize = 12;
+    let mut lines = if entries.len() <= MAX_LINES {
+        entries
+    } else {
+        // Keep earliest 2 entries (prior summary / initial goal) + most recent 10 entries!
+        let head_count = 2;
+        let tail_count = MAX_LINES - head_count;
+        let omitted = entries.len() - MAX_LINES;
+        let mut combined = Vec::with_capacity(MAX_LINES + 1);
+        combined.extend(entries[..head_count].iter().cloned());
+        combined.push(format!("- [... {omitted} earlier message(s) omitted ...]"));
+        combined.extend(entries[entries.len() - tail_count..].iter().cloned());
+        combined
+    };
+
     if !tool_counts.is_empty() {
         let summary: Vec<String> = tool_counts
             .into_iter()
@@ -602,50 +784,96 @@ fn deterministic_prefix_digest(prefix: &[Message]) -> String {
     }
 }
 
+fn render_single_message_for_summary(msg: &Message) -> Option<String> {
+    match msg {
+        Message::User { content, .. } => {
+            let text = content
+                .iter()
+                .filter_map(|c| match c {
+                    UserContent::Text { text } => Some(text.as_str()),
+                    UserContent::Image(_) => None,
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            Some(format!("USER: {}\n", utf8_prefix(&text, 600)))
+        }
+        Message::Assistant(asst) => {
+            let text = asst.text();
+            if text.is_empty() {
+                None
+            } else {
+                Some(format!("ASSISTANT: {}\n", utf8_prefix(&text, 600)))
+            }
+        }
+        Message::ToolResult(tr) => {
+            let text = tr
+                .content
+                .iter()
+                .filter_map(|c| match c {
+                    UserContent::Text { text } => Some(text.as_str()),
+                    UserContent::Image(_) => None,
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            Some(format!(
+                "TOOL({}): {}\n",
+                tr.tool_name,
+                utf8_prefix(&text, 300)
+            ))
+        }
+    }
+}
+
+/// Render messages for LLM summarization using a head (20%) + tail (80%) byte budget so BOTH
+/// initial user goals / prior summary AND the most recent conversation history are preserved.
 fn render_messages_for_summary(messages: &[Message], max_bytes: usize) -> String {
-    let mut out = String::new();
-    for msg in messages {
-        if out.len() >= max_bytes {
-            out.push_str("\n[... truncated ...]");
+    let rendered: Vec<String> = messages
+        .iter()
+        .filter_map(render_single_message_for_summary)
+        .collect();
+    let total_bytes: usize = rendered.iter().map(String::len).sum();
+    if total_bytes <= max_bytes {
+        return rendered.concat();
+    }
+
+    let head_budget = max_bytes / 5;
+    let tail_budget = max_bytes.saturating_sub(head_budget);
+
+    let mut head_parts = Vec::new();
+    let mut head_used = 0usize;
+    let mut head_end = 0usize;
+    for (idx, line) in rendered.iter().enumerate() {
+        if head_used + line.len() > head_budget && !head_parts.is_empty() {
             break;
         }
-        match msg {
-            Message::User { content, .. } => {
-                let text = content
-                    .iter()
-                    .filter_map(|c| match c {
-                        UserContent::Text { text } => Some(text.as_str()),
-                        UserContent::Image(_) => None,
-                    })
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                out.push_str("USER: ");
-                out.push_str(utf8_prefix(&text, 600));
-                out.push('\n');
-            }
-            Message::Assistant(asst) => {
-                let text = asst.text();
-                if !text.is_empty() {
-                    out.push_str("ASSISTANT: ");
-                    out.push_str(utf8_prefix(&text, 600));
-                    out.push('\n');
-                }
-            }
-            Message::ToolResult(tr) => {
-                let text = tr
-                    .content
-                    .iter()
-                    .filter_map(|c| match c {
-                        UserContent::Text { text } => Some(text.as_str()),
-                        UserContent::Image(_) => None,
-                    })
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                out.push_str(&format!("TOOL({}): ", tr.tool_name));
-                out.push_str(utf8_prefix(&text, 300));
-                out.push('\n');
-            }
+        head_used += line.len();
+        head_parts.push(line.as_str());
+        head_end = idx + 1;
+    }
+
+    let mut tail_parts = Vec::new();
+    let mut tail_used = 0usize;
+    for line in rendered[head_end..].iter().rev() {
+        if tail_used + line.len() > tail_budget && !tail_parts.is_empty() {
+            break;
         }
+        tail_used += line.len();
+        tail_parts.push(line.as_str());
+    }
+    tail_parts.reverse();
+
+    let omitted = rendered
+        .len()
+        .saturating_sub(head_parts.len() + tail_parts.len());
+    let mut out = String::with_capacity(max_bytes + 64);
+    for p in head_parts {
+        out.push_str(p);
+    }
+    if omitted > 0 {
+        out.push_str(&format!("[... {omitted} middle message(s) omitted ...]\n"));
+    }
+    for p in tail_parts {
+        out.push_str(p);
     }
     out
 }
@@ -673,20 +901,13 @@ fn shrink_extreme_messages(messages: &mut [Message], max_block_bytes: usize) {
 }
 
 fn utf8_prefix(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
-        return s;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    &s[..end]
+    &s[..crate::tools::floor_char_boundary(s, max_bytes)]
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cordis_agent_ir::{Api, StopReason, Usage};
+    use cordis_agent_ir::{Api, ImageContent, StopReason, Usage};
 
     fn make_tool_asst(call_id: &str, name: &str) -> Message {
         Message::Assistant(AssistantMessage {
@@ -729,9 +950,7 @@ mod tests {
             make_tr("c2", "read_file", "y".repeat(2000)),
             Message::user_text("u2"),
         ];
-        // Asking to keep last 2 messages: index 4 is ToolResult(c2) — MUST snap back to index 3
-        // (Assistant c2) so ToolResult(c2) is never orphaned!
-        let cut = find_safe_compaction_cut(&msgs, 2, false).unwrap();
+        let cut = find_safe_compaction_cut(&msgs, 2, false, 1).unwrap();
         assert_eq!(cut, 3);
         assert!(matches!(msgs[cut], Message::Assistant(_)));
     }
@@ -759,10 +978,61 @@ mod tests {
             panic!("expected text");
         };
         assert!(old_t.starts_with("[pruned old tool_result for `read_file`"));
-        assert_eq!(
-            new_t.len(),
-            4000,
-            "most recent tool result must stay intact"
+        assert_eq!(new_t.len(), 4000);
+    }
+
+    #[test]
+    fn token_estimator_uses_fixed_image_cost_and_cjk_weighting() {
+        // A single 500 KiB base64 image must NOT inflate to 125,000 tokens.
+        let img_msg = Message::User {
+            content: vec![UserContent::Image(ImageContent {
+                mime_type: "image/png".to_string(),
+                data: "A".repeat(500_000),
+                is_url: false,
+            })],
+            timestamp: 1,
+            synthetic: false,
+        };
+        let img_tokens = estimate_context_tokens(None, &[img_msg], &[]);
+        assert_eq!(img_tokens, IMAGE_TOKEN_ESTIMATE);
+
+        // 100 Chinese characters (~300 UTF-8 bytes): old `bytes / 4` gave 75 tokens (severe
+        // underestimate); weighted CJK estimation gives 150 tokens (~1.5 tokens/char).
+        let cjk = "中".repeat(100);
+        let cjk_tokens = estimate_text_tokens(&cjk);
+        assert_eq!(cjk_tokens, 150);
+
+        // Small model window scales default thresholds down proportionally.
+        let (soft, hard) =
+            effective_token_thresholds(&ContextPolicyConfig::default(), Some(8_192), Some(2_048));
+        assert!(
+            soft < 4_000 && hard < 5_000 && soft < hard,
+            "soft={soft} hard={hard}"
         );
+    }
+
+    #[test]
+    fn summary_render_and_digest_preserve_initial_goal_and_most_recent_tail() {
+        let mut msgs = Vec::new();
+        msgs.push(Message::user_text("INITIAL_GOAL_KEEP_ME"));
+        for i in 1..=60 {
+            msgs.push(Message::user_text(format!(
+                "MIDDLE_MSG_{i}_{}",
+                "x".repeat(450)
+            )));
+        }
+        msgs.push(Message::user_text("LATEST_CRITICAL_ERROR_KEEP_ME"));
+
+        let rendered = render_messages_for_summary(&msgs, 4_000);
+        assert!(rendered.contains("INITIAL_GOAL_KEEP_ME"), "{rendered}");
+        assert!(
+            rendered.contains("LATEST_CRITICAL_ERROR_KEEP_ME"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("middle message(s) omitted"), "{rendered}");
+
+        let digest = deterministic_prefix_digest(&msgs);
+        assert!(digest.contains("INITIAL_GOAL_KEEP_ME"), "{digest}");
+        assert!(digest.contains("LATEST_CRITICAL_ERROR_KEEP_ME"), "{digest}");
     }
 }

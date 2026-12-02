@@ -1,17 +1,27 @@
-//! In-process [`ToolPolicy`] & fail-closed [`ApprovalProvider`] for tool governance:
+//! In-process [`ToolPolicy`] & fail-closed [`ApprovalProvider`] (including [`CordisApprovalProvider`]
+//! over `"approval@1"`) for tool governance:
 //! - Approval gating based on `ToolSpec.read_only` (strict fail-closed when missing or errored);
-//! - Stateless doom-loop detection via canonical `(tool_name, arguments)` history comparison;
-//! - Large-output spill-to-disk before kernel truncation so full outputs remain retrievable.
+//! - O(1) trailing-window doom-loop detection (period-1 identical repeats and period-2 `A→B→A→B`
+//!   oscillation) via canonical `(tool_name, arguments)` comparison;
+//! - Large-output spill-to-disk with collision-free `{pid}_{seq}` filenames and bounded directory
+//!   retention before kernel truncation so full outputs remain retrievable.
 
-use crate::error::EngineResult;
-use cordis::core::{BoxFuture, CancelToken};
-use cordis_agent_ir::{ContentBlock, Message, ToolExecutionOutput, UserContent};
+use crate::error::{EngineError, EngineResult};
+use cordis::core::{BoxFuture, CallOptions, CancelToken, Ctx};
+use cordis_agent_ir::{
+    ApprovalRequest, ApprovalResponse, ContentBlock, Message, ToolExecutionOutput, UserContent,
+    APPROVAL_SERVICE_KEY,
+};
 use serde_json::Value;
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 pub const TOOL_DENIED_PREFIX: &str = "[TOOL_DENIED]";
+const DOOM_LOOP_WINDOW: usize = 24;
+const DEFAULT_MAX_SPILL_FILES: usize = 64;
+static SPILL_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Context describing an impending or finished tool execution for policy evaluation.
 #[derive(Debug, Clone)]
@@ -26,8 +36,7 @@ pub struct ToolCallContext {
     pub read_only: bool,
     /// `true` when `tools@1::list` declared `ToolSpec.parallel_safe == true`.
     pub parallel_safe: bool,
-    /// Number of consecutive immediately preceding identical `(tool_name, canonical_arguments)`
-    /// calls already present in authoritative session history.
+    /// Trailing identical or period-2 oscillating call streak immediately preceding this call.
     pub consecutive_identical_calls: u32,
 }
 
@@ -50,13 +59,87 @@ pub enum ApprovalDecision {
     Deny { reason: String },
 }
 
-/// In-process async approval callback for tools requiring explicit confirmation (e.g. write/shell).
+/// Async approval callback for tools requiring explicit confirmation (e.g. write/shell).
 pub trait ApprovalProvider: Send + Sync {
     fn approve(
         &self,
         req: ToolCallContext,
         cancel: CancelToken,
     ) -> BoxFuture<EngineResult<ApprovalDecision>>;
+}
+
+/// Cordis-service-backed [`ApprovalProvider`] calling `"approval@1"::decide` with cooperative
+/// cancellation propagation and strict fail-closed semantics (missing service, RPC error, or
+/// malformed response always deny execution).
+#[derive(Clone)]
+pub struct CordisApprovalProvider {
+    ctx: Ctx,
+}
+
+impl CordisApprovalProvider {
+    pub fn new(ctx: Ctx) -> Self {
+        Self { ctx }
+    }
+}
+
+impl ApprovalProvider for CordisApprovalProvider {
+    fn approve(
+        &self,
+        req: ToolCallContext,
+        cancel: CancelToken,
+    ) -> BoxFuture<EngineResult<ApprovalDecision>> {
+        let ctx = self.ctx.clone();
+        Box::pin(async move {
+            if cancel.is_cancelled() {
+                return Err(EngineError::cancelled("tool approval cancelled"));
+            }
+            if ctx.get(APPROVAL_SERVICE_KEY).is_none() {
+                return Ok(ApprovalDecision::Deny {
+                    reason: format!(
+                        "Cordis `{APPROVAL_SERVICE_KEY}` service is not mounted (fail-closed)"
+                    ),
+                });
+            }
+            let wire = ApprovalRequest {
+                session_id: req.session_id,
+                run_id: req.run_id,
+                turn: req.turn,
+                tool_call_id: req.tool_call_id,
+                tool_name: req.tool_name,
+                arguments: req.arguments,
+                read_only: req.read_only,
+                parallel_safe: req.parallel_safe,
+                consecutive_identical_calls: req.consecutive_identical_calls,
+            };
+            let wire_val = serde_json::to_value(&wire).map_err(|e| {
+                EngineError::protocol(format!("failed to serialize approval@1 request: {e}"))
+            })?;
+            let raw = ctx
+                .call_iface_with(
+                    APPROVAL_SERVICE_KEY,
+                    1,
+                    "decide",
+                    wire_val,
+                    CallOptions::new().with_cancel(cancel),
+                )
+                .await
+                .map_err(|e| EngineError::protocol(format!("approval@1::decide failed: {e}")))?;
+            let resp: ApprovalResponse = serde_json::from_value(raw).map_err(|e| {
+                EngineError::protocol(format!(
+                    "approval@1::decide returned invalid ApprovalResponse: {e}"
+                ))
+            })?;
+            if resp.approved {
+                Ok(ApprovalDecision::Approve)
+            } else {
+                Ok(ApprovalDecision::Deny {
+                    reason: resp
+                        .reason
+                        .unwrap_or_else(|| "denied by approval@1".to_string()),
+                })
+            }
+        })
+    }
 }
 
 /// Decision trait governing pre-dispatch validation/approval and post-dispatch output shaping.
@@ -78,7 +161,7 @@ pub trait ToolPolicy: Send + Sync {
     }
 }
 
-/// Default permissive policy (preserves direct execution without approval prompts).
+/// Permissive policy (direct execution without approval prompts or doom-loop blocking).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct AllowAllToolPolicy;
 
@@ -93,9 +176,11 @@ impl ToolPolicy for AllowAllToolPolicy {
 }
 
 /// Production tool governance policy combining:
-/// 1. Doom-loop protection (`max_consecutive_identical_calls`, default `Some(3)`);
+/// 1. Doom-loop protection (`max_consecutive_identical_calls`, default `Some(3)`, covering both
+///    identical repeats and period-2 `A→B→A→B` oscillation);
 /// 2. Fail-closed approval gating for side-effecting (`read_only == false`) tools;
-/// 3. Optional spill-to-disk for oversized tool outputs (`spill_dir` + `spill_threshold_bytes`).
+/// 3. Optional spill-to-disk for oversized tool outputs (`spill_dir` + `spill_threshold_bytes` +
+///    bounded file count retention).
 #[derive(Clone)]
 pub struct GovernedToolPolicy {
     require_approval_for_writes: bool,
@@ -103,6 +188,7 @@ pub struct GovernedToolPolicy {
     max_consecutive_identical_calls: Option<u32>,
     spill_dir: Option<PathBuf>,
     spill_threshold_bytes: usize,
+    max_spill_files: usize,
 }
 
 impl Default for GovernedToolPolicy {
@@ -115,7 +201,7 @@ impl GovernedToolPolicy {
     /// Construct a fail-closed governed policy:
     /// - Side-effecting tools (`read_only == false`) require approval (denied if no
     ///   [`ApprovalProvider`] is attached);
-    /// - Blocks more than 3 consecutive identical tool calls (`Some(3)`).
+    /// - Blocks more than 3 consecutive identical or oscillating tool calls (`Some(3)`).
     pub fn new() -> Self {
         Self {
             require_approval_for_writes: true,
@@ -123,6 +209,7 @@ impl GovernedToolPolicy {
             max_consecutive_identical_calls: Some(3),
             spill_dir: None,
             spill_threshold_bytes: 24 * 1024,
+            max_spill_files: DEFAULT_MAX_SPILL_FILES,
         }
     }
 
@@ -146,6 +233,11 @@ impl GovernedToolPolicy {
         self.spill_threshold_bytes = threshold_bytes.max(1024);
         self
     }
+
+    pub fn with_max_spill_files(mut self, max_files: usize) -> Self {
+        self.max_spill_files = max_files.max(1);
+        self
+    }
 }
 
 impl ToolPolicy for GovernedToolPolicy {
@@ -157,7 +249,7 @@ impl ToolPolicy for GovernedToolPolicy {
         if let Some(limit) = self.max_consecutive_identical_calls {
             if limit > 0 && ctx.consecutive_identical_calls >= limit {
                 let reason = format!(
-                    "doom-loop guard blocked `{}` after {} consecutive identical calls; vary arguments or strategy",
+                    "doom-loop guard blocked `{}` after {} consecutive repeating/oscillating calls; vary arguments or strategy",
                     ctx.tool_name, ctx.consecutive_identical_calls
                 );
                 return Box::pin(async move { Ok(ToolDecision::Deny { reason }) });
@@ -197,6 +289,7 @@ impl ToolPolicy for GovernedToolPolicy {
             return Box::pin(async move { Ok(output) });
         };
         let threshold = self.spill_threshold_bytes;
+        let max_spill_files = self.max_spill_files;
         Box::pin(async move {
             let total_text_bytes: usize = output
                 .content
@@ -219,8 +312,10 @@ impl ToolPolicy for GovernedToolPolicy {
                 }
             }
 
+            let pid = std::process::id();
+            let seq = SPILL_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
             let file_name = format!(
-                "spill_{}_{}.txt",
+                "spill_{pid}_{seq:06}_{}_{}.txt",
                 sanitize_filename_token(&ctx.run_id),
                 sanitize_filename_token(&ctx.tool_call_id)
             );
@@ -228,6 +323,7 @@ impl ToolPolicy for GovernedToolPolicy {
             let spill_note = if std::fs::create_dir_all(&spill_dir).is_ok()
                 && std::fs::write(&spill_path, full_text.as_bytes()).is_ok()
             {
+                prune_old_spill_files(&spill_dir, max_spill_files, &spill_path);
                 format!(
                     "[full output ({total_text_bytes} bytes) spilled to: {}]",
                     spill_path.display()
@@ -247,6 +343,45 @@ impl ToolPolicy for GovernedToolPolicy {
             output.content.extend(kept_images);
             Ok(output)
         })
+    }
+}
+
+fn prune_old_spill_files(dir: &Path, max_files: usize, keep_path: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut spill_files: Vec<(std::time::SystemTime, String, PathBuf)> = entries
+        .filter_map(|e| e.ok())
+        .filter_map(|entry| {
+            let path = entry.path();
+            let name = path.file_name()?.to_str()?.to_string();
+            if !name.starts_with("spill_") || !name.ends_with(".txt") {
+                return None;
+            }
+            let modified = entry
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            Some((modified, name, path))
+        })
+        .collect();
+    if spill_files.len() <= max_files {
+        return;
+    }
+    // Sort oldest first; tie-break by filename (includes monotonic seq).
+    spill_files.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let to_remove = spill_files.len().saturating_sub(max_files);
+    let mut removed = 0usize;
+    for (_, _, path) in spill_files {
+        if removed >= to_remove {
+            break;
+        }
+        if path == keep_path {
+            continue;
+        }
+        let _ = std::fs::remove_file(&path);
+        removed += 1;
     }
 }
 
@@ -271,58 +406,111 @@ pub fn canonical_json_string(value: &Value) -> String {
     canonicalize(value).to_string()
 }
 
-/// Count how many consecutive immediately preceding tool calls in `history` match
-/// `(tool_name, canonical_args)` strictly prior to `current_call_id` (stopping at any different
-/// tool call or user turn).
+/// O(1) trailing-window doom-loop detector counting consecutive immediately preceding identical
+/// calls (`A, A, A -> A`) OR period-2 oscillating cycles (`A, B, A, B, A, B -> A`) strictly prior
+/// to `current_call_id` (bounded to the last 24 tool calls since the most recent real non-synthetic
+/// user message).
 pub fn count_consecutive_identical_calls(
     history: &[Message],
     current_call_id: &str,
     tool_name: &str,
     arguments: &Value,
 ) -> u32 {
-    let target_args = canonical_json_string(arguments);
-    let mut prior_calls: Vec<(&str, String)> = Vec::new();
+    if history.is_empty() {
+        return 0;
+    }
+    let target = (tool_name.to_string(), canonical_json_string(arguments));
 
-    for msg in history {
+    let mut current_pos: Option<(usize, usize)> = None;
+    for (m_idx, msg) in history.iter().enumerate().rev() {
         match msg {
-            Message::User { .. } => {
-                // A fresh user input resets the consecutive identical-call streak.
-                prior_calls.clear();
-            }
+            Message::User {
+                synthetic: false, ..
+            } => break,
             Message::Assistant(asst) => {
-                for block in &asst.content {
+                for (b_idx, block) in asst.content.iter().enumerate().rev() {
                     if let ContentBlock::ToolCall {
                         id,
+                        incomplete: false,
+                        ..
+                    } = block
+                    {
+                        if id == current_call_id {
+                            current_pos = Some((m_idx, b_idx));
+                            break;
+                        }
+                    }
+                }
+                if current_pos.is_some() {
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut rev_prior: Vec<(String, String)> = Vec::with_capacity(DOOM_LOOP_WINDOW);
+    let start_msg = current_pos
+        .map(|(m, _)| m)
+        .unwrap_or_else(|| history.len().saturating_sub(1));
+    for m_idx in (0..=start_msg).rev() {
+        match &history[m_idx] {
+            Message::User {
+                synthetic: false, ..
+            } => break,
+            Message::Assistant(asst) => {
+                let max_block = match current_pos {
+                    Some((cm, cb)) if cm == m_idx => cb,
+                    _ => asst.content.len(),
+                };
+                for block in asst.content[..max_block].iter().rev() {
+                    if let ContentBlock::ToolCall {
                         name,
                         arguments: args,
                         incomplete: false,
                         ..
                     } = block
                     {
-                        if id == current_call_id {
-                            return count_trailing_matches(&prior_calls, tool_name, &target_args);
+                        rev_prior.push((name.clone(), canonical_json_string(args)));
+                        if rev_prior.len() >= DOOM_LOOP_WINDOW {
+                            break;
                         }
-                        prior_calls.push((name.as_str(), canonical_json_string(args)));
                     }
                 }
+                if rev_prior.len() >= DOOM_LOOP_WINDOW {
+                    break;
+                }
             }
-            Message::ToolResult(_) => {}
+            _ => {}
         }
     }
 
-    count_trailing_matches(&prior_calls, tool_name, &target_args)
-}
-
-fn count_trailing_matches(calls: &[(&str, String)], tool_name: &str, target_args: &str) -> u32 {
-    let mut streak = 0u32;
-    for (name, args) in calls.iter().rev() {
-        if *name == tool_name && args == target_args {
-            streak = streak.saturating_add(1);
+    // Period-1 consecutive identical calls: A, A, A -> A.
+    let mut streak_p1 = 0u32;
+    for call in &rev_prior {
+        if *call == target {
+            streak_p1 = streak_p1.saturating_add(1);
         } else {
             break;
         }
     }
-    streak
+
+    // Period-2 oscillation cycles: (A, B), (A, B), (A, B) -> A (where B != A).
+    let mut streak_p2 = 0u32;
+    if rev_prior.len() >= 2 && rev_prior[0] != target {
+        let other = &rev_prior[0];
+        let mut idx = 0;
+        while idx + 1 < rev_prior.len() {
+            if rev_prior[idx] == *other && rev_prior[idx + 1] == target {
+                streak_p2 = streak_p2.saturating_add(1);
+                idx += 2;
+            } else {
+                break;
+            }
+        }
+    }
+
+    streak_p1.max(streak_p2)
 }
 
 fn sanitize_filename_token(raw: &str) -> String {
@@ -345,22 +533,11 @@ fn sanitize_filename_token(raw: &str) -> String {
 }
 
 fn floor_prefix(s: &str, max_bytes: usize) -> &str {
-    if max_bytes >= s.len() {
-        return s;
-    }
-    let mut idx = max_bytes;
-    while idx > 0 && !s.is_char_boundary(idx) {
-        idx -= 1;
-    }
-    &s[..idx]
+    &s[..crate::tools::floor_char_boundary(s, max_bytes)]
 }
 
 fn ceil_suffix_start(s: &str, max_tail_bytes: usize) -> usize {
-    let mut idx = s.len().saturating_sub(max_tail_bytes);
-    while idx < s.len() && !s.is_char_boundary(idx) {
-        idx += 1;
-    }
-    idx
+    crate::tools::ceil_char_boundary(s, s.len().saturating_sub(max_tail_bytes))
 }
 
 #[cfg(test)]
@@ -418,6 +595,29 @@ mod tests {
                 &json!({ "a": 1, "b": 2 })
             ),
             1
+        );
+    }
+
+    #[test]
+    fn doom_loop_detects_period2_oscillation_and_ignores_synthetic_markers() {
+        let history = vec![
+            Message::user_text("go"),
+            tool_asst(&[("c1", "read_file", json!({ "p": "a" }))]),
+            tool_asst(&[("c2", "edit_file", json!({ "p": "b" }))]),
+            Message::synthetic_user_text("<tool_call_truncated>note</tool_call_truncated>", 2),
+            tool_asst(&[("c3", "read_file", json!({ "p": "a" }))]),
+            tool_asst(&[("c4", "edit_file", json!({ "p": "b" }))]),
+            tool_asst(&[("c5", "read_file", json!({ "p": "a" }))]),
+            tool_asst(&[("c6", "edit_file", json!({ "p": "b" }))]),
+            tool_asst(&[("c7", "read_file", json!({ "p": "a" }))]),
+        ];
+        assert_eq!(
+            count_consecutive_identical_calls(&history, "c7", "read_file", &json!({ "p": "a" })),
+            3
+        );
+        assert_eq!(
+            count_consecutive_identical_calls(&history, "c5", "read_file", &json!({ "p": "a" })),
+            2
         );
     }
 }

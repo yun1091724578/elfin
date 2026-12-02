@@ -123,6 +123,8 @@ impl Settlement {
 pub(crate) struct RunCounters {
     pub(crate) session_id: String,
     pub(crate) run_id: String,
+    pub(crate) client_run_id: Option<String>,
+    pub(crate) parent_run_id: Option<String>,
     pub(crate) turns: u32,
     pub(crate) tool_calls: u32,
     pub(crate) usage: Usage,
@@ -143,6 +145,8 @@ pub(crate) async fn settle_run(
     let result = RunResult {
         session_id: counters.session_id,
         run_id: counters.run_id,
+        client_run_id: counters.client_run_id,
+        parent_run_id: counters.parent_run_id,
         status: settlement.status,
         stop_reason: settlement.stop_reason,
         budget_reason: settlement.budget_reason,

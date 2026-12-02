@@ -7,28 +7,33 @@ use cordis_agent_ir::{
     UserContent,
 };
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 pub const TOOLS_SERVICE_KEY: &str = "tools@1";
 pub const TOOL_NOT_STARTED_PREFIX: &str = "[TOOL_NOT_STARTED]";
 pub const TOOL_OUTCOME_UNKNOWN_PREFIX: &str = "[TOOL_OUTCOME_UNKNOWN]";
+pub const TOOL_ARGS_REWRITTEN_NOTICE: &str = "[policy: tool arguments rewritten before execution]";
 
 /// Per-run immutable snapshot of registered tools sorted canonically by tool name
 /// to preserve KV-cache prefix stability across every turn of a run.
 #[derive(Debug, Clone)]
 pub(crate) struct FrozenToolCatalog {
     pub(crate) service_available: bool,
+    pub(crate) read_only_mode: bool,
     pub(crate) definitions: Vec<ToolDefinition>,
     by_name: BTreeMap<String, ToolSpec>,
+    filtered_write_tools: BTreeSet<String>,
 }
 
 impl FrozenToolCatalog {
     pub(crate) fn empty(service_available: bool) -> Self {
         Self {
             service_available,
+            read_only_mode: false,
             definitions: Vec::new(),
             by_name: BTreeMap::new(),
+            filtered_write_tools: BTreeSet::new(),
         }
     }
 
@@ -44,13 +49,17 @@ impl FrozenToolCatalog {
 }
 
 /// Snapshot `tools@1::list` once at the start of a run, sort deterministically by `name`,
-/// and fail closed if duplicate or empty tool names are returned.
+/// optionally hide all non-`read_only` tools when `read_only_mode` is enabled, and fail closed
+/// if duplicate or empty tool names are returned.
 pub(crate) async fn snapshot_tool_catalog(
     ctx: &Ctx,
     cancel: &CancelToken,
+    read_only_mode: bool,
 ) -> EngineResult<FrozenToolCatalog> {
     if ctx.get(TOOLS_SERVICE_KEY).is_none() {
-        return Ok(FrozenToolCatalog::empty(false));
+        let mut empty = FrozenToolCatalog::empty(false);
+        empty.read_only_mode = read_only_mode;
+        return Ok(empty);
     }
     let raw = ctx
         .call_iface_with(
@@ -67,7 +76,9 @@ pub(crate) async fn snapshot_tool_catalog(
             "tools@1::list returned invalid ToolSpec list: {err}"
         ))
     })?;
+    let mut seen_names = BTreeSet::new();
     let mut by_name = BTreeMap::new();
+    let mut filtered_write_tools = BTreeSet::new();
     for spec in specs {
         let name = spec.definition.name.clone();
         if name.trim().is_empty() {
@@ -75,18 +86,25 @@ pub(crate) async fn snapshot_tool_catalog(
                 "tools@1::list returned a tool with an empty name",
             ));
         }
-        if by_name.insert(name.clone(), spec).is_some() {
+        if !seen_names.insert(name.clone()) {
             return Err(EngineError::protocol(format!(
                 "tools@1::list returned duplicate tool name `{name}`"
             )));
         }
+        if read_only_mode && !spec.read_only {
+            filtered_write_tools.insert(name);
+            continue;
+        }
+        by_name.insert(name, spec);
     }
     // BTreeMap yields strictly sorted canonical key order for KV-cache prefix stability.
     let definitions: Vec<ToolDefinition> = by_name.values().map(|s| s.definition.clone()).collect();
     Ok(FrozenToolCatalog {
         service_available: true,
+        read_only_mode,
         definitions,
         by_name,
+        filtered_write_tools,
     })
 }
 
@@ -140,10 +158,10 @@ pub(crate) fn partition_barrier_segments(
     segments
 }
 
-/// Phase-3 async `before_tool` hook seam: validates call arguments, tool existence, and `tools@1`
-/// availability before dispatching (ready for async approval / permission checks). Returns
-/// `Some(synthetic_error_output)` to short-circuit execution without invoking `tools@1::execute`.
-pub(crate) async fn before_tool(
+/// Synchronous pre-dispatch validation seam: validates call arguments, tool existence,
+/// `read_only_mode` enforcement, and `tools@1` availability before invoking `ToolPolicy`.
+/// Returns `Some(synthetic_error_output)` to short-circuit execution without invoking `tools@1`.
+pub(crate) fn before_tool(
     call: &PendingCall,
     catalog: &FrozenToolCatalog,
 ) -> Option<ToolExecutionOutput> {
@@ -159,18 +177,30 @@ pub(crate) async fn before_tool(
             call.name
         )));
     }
-    if catalog.get(&call.name).is_none() {
+    if catalog.filtered_write_tools.contains(&call.name) {
+        return Some(ToolExecutionOutput::err_text(format!(
+            "{TOOL_DENIED_PREFIX} tool `{}` is disabled in read_only_mode",
+            call.name
+        )));
+    }
+    let Some(spec) = catalog.get(&call.name) else {
         return Some(ToolExecutionOutput::err_text(format!(
             "unknown tool `{}`",
+            call.name
+        )));
+    };
+    if catalog.read_only_mode && !spec.read_only {
+        return Some(ToolExecutionOutput::err_text(format!(
+            "{TOOL_DENIED_PREFIX} tool `{}` is not permitted in read_only_mode",
             call.name
         )));
     }
     None
 }
 
-/// Phase-3 async `after_tool` hook seam: enforces UTF-8 safe head+tail byte truncation and image
-/// payload bounds on tool outputs (ready for async large-output offload / redaction).
-pub(crate) async fn after_tool(
+/// Synchronous post-dispatch safety floor: enforces UTF-8 safe head+tail byte truncation and
+/// image payload bounds on tool outputs.
+pub(crate) fn after_tool(
     mut output: ToolExecutionOutput,
     max_output_bytes: usize,
     max_image_bytes: usize,
@@ -325,7 +355,7 @@ fn truncate_content_blocks(
     content.extend(kept_images);
 }
 
-fn floor_char_boundary(s: &str, max_byte: usize) -> usize {
+pub(crate) fn floor_char_boundary(s: &str, max_byte: usize) -> usize {
     if max_byte >= s.len() {
         return s.len();
     }
@@ -336,7 +366,7 @@ fn floor_char_boundary(s: &str, max_byte: usize) -> usize {
     idx
 }
 
-fn ceil_char_boundary(s: &str, min_byte: usize) -> usize {
+pub(crate) fn ceil_char_boundary(s: &str, min_byte: usize) -> usize {
     if min_byte >= s.len() {
         return s.len();
     }
@@ -371,15 +401,9 @@ pub(crate) async fn execute_single_tool(
     run_cancel: &CancelToken,
     clock: &dyn Clock,
 ) -> ToolResultMessage {
-    if let Some(rejected) = before_tool(call, catalog).await {
-        let output = after_tool(rejected, max_output_bytes, max_image_bytes).await;
-        return ToolResultMessage {
-            tool_call_id: call.id.clone(),
-            tool_name: call.name.clone(),
-            content: output.content,
-            is_error: output.is_error,
-            timestamp: clock.now_ms(),
-        };
+    if let Some(rejected) = before_tool(call, catalog) {
+        let output = after_tool(rejected, max_output_bytes, max_image_bytes);
+        return build_tool_result(call, output, clock);
     }
 
     let spec = catalog.get(&call.name);
@@ -398,58 +422,86 @@ pub(crate) async fn execute_single_tool(
     // Derive a child token from `run_cancel` so either run cancellation OR this tool's own
     // `effective_timeout` immediately signals approval hooks and T1/T2 tool execution.
     let tool_cancel = run_cancel.child();
+    let mut args_rewritten = false;
     match tool_policy
         .before_tool(tool_ctx.clone(), tool_cancel.clone())
         .await
     {
         Ok(ToolDecision::Allow) => {}
         Ok(ToolDecision::AllowWithArgs(new_args)) => {
+            if new_args != tool_ctx.arguments {
+                args_rewritten = true;
+            }
             tool_ctx.arguments = new_args;
         }
         Ok(ToolDecision::Deny { reason }) => {
             let denied = ToolExecutionOutput::err_text(format!("{TOOL_DENIED_PREFIX} {reason}"));
-            let output = after_tool(denied, max_output_bytes, max_image_bytes).await;
-            return ToolResultMessage {
-                tool_call_id: call.id.clone(),
-                tool_name: call.name.clone(),
-                content: output.content,
-                is_error: output.is_error,
-                timestamp: clock.now_ms(),
-            };
+            let output = after_tool(denied, max_output_bytes, max_image_bytes);
+            return build_tool_result(call, output, clock);
         }
         Err(err) => {
             let denied = ToolExecutionOutput::err_text(format!(
                 "{TOOL_DENIED_PREFIX} tool policy error (fail-closed): {err}"
             ));
-            let output = after_tool(denied, max_output_bytes, max_image_bytes).await;
-            return ToolResultMessage {
-                tool_call_id: call.id.clone(),
-                tool_name: call.name.clone(),
-                content: output.content,
-                is_error: output.is_error,
-                timestamp: clock.now_ms(),
-            };
+            let output = after_tool(denied, max_output_bytes, max_image_bytes);
+            return build_tool_result(call, output, clock);
         }
     }
 
+    let output = match invoke_tools_service(
+        ctx,
+        call,
+        tool_ctx.arguments.clone(),
+        effective_timeout,
+        &tool_cancel,
+        clock,
+    )
+    .await
+    {
+        Ok(out) => out,
+        Err(terminal_result) => return terminal_result,
+    };
+
+    let mut output = match tool_policy.after_tool(tool_ctx, output, tool_cancel).await {
+        Ok(shaped) => shaped,
+        Err(err) => {
+            ToolExecutionOutput::err_text(format!("tool post-policy error (fail-closed): {err}"))
+        }
+    };
+    if args_rewritten {
+        output.content.insert(
+            0,
+            UserContent::text(format!("{TOOL_ARGS_REWRITTEN_NOTICE}\n")),
+        );
+    }
+    // Kernel safety floor always runs AFTER policy shaping so byte/image limits are never bypassed.
+    let output = after_tool(output, max_output_bytes, max_image_bytes);
+    build_tool_result(call, output, clock)
+}
+
+async fn invoke_tools_service(
+    ctx: &Ctx,
+    call: &PendingCall,
+    arguments: Value,
+    effective_timeout: Option<Duration>,
+    tool_cancel: &CancelToken,
+    clock: &dyn Clock,
+) -> std::result::Result<ToolExecutionOutput, ToolResultMessage> {
     let timeout_ms =
         effective_timeout.map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX).max(1));
     let req = ToolExecutionRequest {
         tool_call_id: call.id.clone(),
         name: call.name.clone(),
-        arguments: tool_ctx.arguments.clone(),
+        arguments,
         timeout_ms,
     };
-    let args_val = match serde_json::to_value(&req) {
-        Ok(v) => v,
-        Err(err) => {
-            return make_error_result(
-                call,
-                format!("failed to serialize tool execution request: {err}"),
-                clock,
-            );
-        }
-    };
+    let args_val = serde_json::to_value(&req).map_err(|err| {
+        make_error_result(
+            call,
+            format!("failed to serialize tool execution request: {err}"),
+            clock,
+        )
+    })?;
 
     let started = tokio::time::Instant::now();
     let call_fut = ctx.call_iface_with(
@@ -465,20 +517,20 @@ pub(crate) async fn execute_single_tool(
             Err(_) => {
                 tool_cancel.cancel();
                 let elapsed_ms = started.elapsed().as_millis();
-                return make_error_result(
+                return Err(make_error_result(
                     call,
                     format!(
                         "{TOOL_OUTCOME_UNKNOWN_PREFIX} tool `{}` timed out after {elapsed_ms}ms; side effects may have partially occurred — verify current state before retrying",
                         call.name
                     ),
                     clock,
-                );
+                ));
             }
         },
         None => call_fut.await,
     };
 
-    let output = match raw_outcome {
+    Ok(match raw_outcome {
         Ok(val) => match serde_json::from_value::<ToolExecutionOutput>(val) {
             Ok(out) => out,
             Err(err) => ToolExecutionOutput::err_text(format!(
@@ -486,16 +538,14 @@ pub(crate) async fn execute_single_tool(
             )),
         },
         Err(err) => ToolExecutionOutput::err_text(format!("tool `{}` failed: {err}", call.name)),
-    };
+    })
+}
 
-    let output = match tool_policy.after_tool(tool_ctx, output, tool_cancel).await {
-        Ok(shaped) => shaped,
-        Err(err) => {
-            ToolExecutionOutput::err_text(format!("tool post-policy error (fail-closed): {err}"))
-        }
-    };
-    // Kernel safety floor always runs AFTER policy shaping so byte/image limits are never bypassed.
-    let output = after_tool(output, max_output_bytes, max_image_bytes).await;
+fn build_tool_result(
+    call: &PendingCall,
+    output: ToolExecutionOutput,
+    clock: &dyn Clock,
+) -> ToolResultMessage {
     ToolResultMessage {
         tool_call_id: call.id.clone(),
         tool_name: call.name.clone(),

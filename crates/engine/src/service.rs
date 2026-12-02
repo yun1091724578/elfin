@@ -3,11 +3,12 @@ use crate::config::{
     EnginePluginConfig,
 };
 use crate::error::{EngineError, EngineErrorExt, EngineErrorKind, EngineResult};
+use crate::event::TerminalEventBundle;
 use crate::policy::EnginePolicies;
 use crate::run::{execute_run, FrozenRunPlan, LoopRuntime};
 use crate::session::{
     AtomicRunIdGenerator, Clock, InMemorySessionStore, RunIdGenerator, SessionCoordinator,
-    SessionStore, SystemClock,
+    SessionStore, StoreCallCtx, SystemClock,
 };
 use cordis::core::{
     current_correlation_id, BoxFuture, CallContext, CancelToken, Config, Ctx, ErrorPayload,
@@ -37,7 +38,8 @@ pub const ENGINE_SERVICE_KEY: &str = "engine@1";
 /// - [`EngineEventStream::result`] is idempotent and cancel-safe across `tokio::select!`.
 pub struct EngineEventStream {
     events: mpsc::Receiver<AgentEventEnvelope>,
-    terminal_event_rx: Option<oneshot::Receiver<AgentEventEnvelope>>,
+    terminal_event_rx: Option<oneshot::Receiver<TerminalEventBundle>>,
+    deferred_terminal: Option<AgentEventEnvelope>,
     terminal_result_rx: Option<oneshot::Receiver<RunResult>>,
     final_result: Option<RunResult>,
     run_cancel: CancelToken,
@@ -45,17 +47,28 @@ pub struct EngineEventStream {
 }
 
 impl EngineEventStream {
-    /// Receive the next [`AgentEventEnvelope`], draining buffered non-terminal events before
-    /// delivering the single terminal `Run*` envelope. Cancel-safe across `tokio::select!`.
+    /// Receive the next [`AgentEventEnvelope`], draining buffered non-terminal events (plus any
+    /// lossless overflow coalesced delta) before delivering the single terminal `Run*` envelope.
+    /// Cancel-safe across `tokio::select!`.
     pub async fn next(&mut self) -> Option<AgentEventEnvelope> {
         if let Some(ev) = self.events.recv().await {
             return Some(ev);
         }
-        if let Some(rx) = self.terminal_event_rx.as_mut() {
-            let res = rx.await.ok();
-            self.terminal_event_rx = None;
+        if let Some(term) = self.deferred_terminal.take() {
             self.finished = true;
-            return res;
+            return Some(term);
+        }
+        if let Some(rx) = self.terminal_event_rx.as_mut() {
+            let bundle = rx.await.ok();
+            self.terminal_event_rx = None;
+            if let Some(bundle) = bundle {
+                if let Some(delta) = bundle.flushed_delta {
+                    self.deferred_terminal = Some(bundle.terminal);
+                    return Some(delta);
+                }
+                self.finished = true;
+                return Some(bundle.terminal);
+            }
         }
         self.finished = true;
         None
@@ -235,6 +248,26 @@ impl EngineService {
         self.lifecycle_cancel.clone()
     }
 
+    /// Returns `true` when this engine is backed by a persistent [`SessionStore`] (e.g. Cordis
+    /// `"session@1"`).
+    pub fn is_persistent_session_store(&self) -> bool {
+        self.store.is_persistent()
+    }
+
+    fn store_call_ctx(&self, external_cancel: Option<&CancelToken>) -> StoreCallCtx {
+        let timeout = Some(Duration::from_millis(self.read_cfg().store_timeout_ms));
+        let cancel = match external_cancel {
+            Some(ext) => CancelToken::link_all([&self.lifecycle_cancel, ext]),
+            None => self.lifecycle_cancel.clone(),
+        };
+        StoreCallCtx::new(cancel, timeout)
+    }
+
+    /// Returns a cloned snapshot of the current runtime configuration.
+    pub fn config(&self) -> EnginePluginConfig {
+        self.read_cfg().clone()
+    }
+
     /// Atomically validate and update runtime configuration (including `max_sessions`,
     /// enforced centrally by `SessionCoordinator` without store-side split-brain).
     pub fn apply_config(&self, config: EnginePluginConfig) -> EngineResult<()> {
@@ -269,10 +302,12 @@ impl EngineService {
         })?;
 
         let run_cancel = CancelToken::new();
+        let store_timeout = Duration::from_millis(cfg.store_timeout_ms);
+        let acquire_ctx = self.store_call_ctx(external_cancel.as_ref());
 
         // Atomically acquire per-session run slot BEFORE spawning so concurrent calls on the
-        // same session fail closed upfront with `SessionBusy` (and capacity / LRU eviction run
-        // without holding any synchronous mutex across `.await`).
+        // same session fail closed upfront with `SessionBusy`. Persistent stores enforce
+        // `max_concurrent_runs` in O(1) without holding a global lock across storage RPCs.
         let guard = self
             .coordinator
             .try_acquire_run(
@@ -281,7 +316,9 @@ impl EngineService {
                 cfg.max_steer_queue,
                 self.store.as_ref(),
                 cfg.max_sessions,
+                cfg.max_concurrent_runs,
                 cfg.session_eviction,
+                &acquire_ctx,
             )
             .await?;
 
@@ -302,8 +339,11 @@ impl EngineService {
         let plan = FrozenRunPlan {
             session_id: req.session_id,
             run_id: self.run_id_gen.next_run_id(),
+            client_run_id: req.client_run_id,
+            parent_run_id: req.parent_run_id,
             initial_input: req.input,
             resume: req.resume,
+            read_only_mode: req.read_only_mode || cfg.read_only_mode,
             model_alias: effective_model,
             requested_system_prompt: req.system_prompt,
             default_system_prompt: cfg.default_system_prompt,
@@ -312,6 +352,7 @@ impl EngineService {
             correlation_id,
             budget: effective_budget,
             tool_timeout: effective_tool_timeout,
+            store_timeout,
             cancel_grace: Duration::from_millis(cfg.cancel_grace_ms),
             max_parallel_tools: cfg.max_parallel_tools,
             max_tool_output_bytes: cfg.max_tool_output_bytes,
@@ -339,6 +380,8 @@ impl EngineService {
                     parents.push(ext);
                 }
                 let linked_cancel = CancelToken::link_all(parents);
+                let terminal_flush_cancel =
+                    CancelToken::link_all([&lifecycle_cancel, &scoped_cancel]);
                 let runtime = LoopRuntime {
                     ctx,
                     store,
@@ -346,6 +389,7 @@ impl EngineService {
                     clock,
                     policies,
                     cancel: linked_cancel,
+                    lifecycle_cancel: terminal_flush_cancel,
                     event_tx,
                     terminal_event_tx,
                     terminal_result_tx,
@@ -365,6 +409,7 @@ impl EngineService {
         Ok(EngineEventStream {
             events: event_rx,
             terminal_event_rx: Some(terminal_event_rx),
+            deferred_terminal: None,
             terminal_result_rx: Some(terminal_result_rx),
             final_result: None,
             run_cancel,
@@ -401,30 +446,41 @@ impl EngineService {
 
     /// Inspect the authoritative stored state and active flag of `session_id`.
     pub async fn get_session(&self, session_id: &str) -> EngineResult<SessionSnapshot> {
+        self.get_session_with_cancel(session_id, None).await
+    }
+
+    pub async fn get_session_with_cancel(
+        &self,
+        session_id: &str,
+        external_cancel: Option<&CancelToken>,
+    ) -> EngineResult<SessionSnapshot> {
         validate_session_id(session_id)?;
+        let store_ctx = self.store_call_ctx(external_cancel);
         self.coordinator
-            .snapshot(session_id, self.store.as_ref())
+            .snapshot(session_id, self.store.as_ref(), &store_ctx)
             .await
     }
 
     /// Clear stored history for an idle `session_id` (fails closed with `SessionBusy` if running).
     pub async fn reset_session(&self, session_id: &str) -> EngineResult<()> {
+        self.reset_session_with_cancel(session_id, None).await
+    }
+
+    pub async fn reset_session_with_cancel(
+        &self,
+        session_id: &str,
+        external_cancel: Option<&CancelToken>,
+    ) -> EngineResult<()> {
         validate_session_id(session_id)?;
+        let store_ctx = self.store_call_ctx(external_cancel);
         self.coordinator
-            .reset_if_idle(session_id, self.store.as_ref())
+            .reset_if_idle(session_id, self.store.as_ref(), &store_ctx)
             .await
     }
 }
 
-fn unwrap_wire_args(args: Value) -> Value {
-    match args {
-        Value::Array(mut arr) if arr.len() == 1 => arr.remove(0),
-        other => other,
-    }
-}
-
 fn parse_wire<T: serde::de::DeserializeOwned>(args: Value, label: &str) -> EngineResult<T> {
-    serde_json::from_value(unwrap_wire_args(args))
+    serde_json::from_value(cordis_agent_ir::unwrap_wire_args(args))
         .map_err(|e| EngineError::bad_request(format!("invalid engine {label} request: {e}")))
 }
 
@@ -525,7 +581,7 @@ impl ExternService for EngineService {
             "get_session" => match parse_wire::<SessionRequest>(args, "get_session") {
                 Ok(r) => Box::pin(async move {
                     let snap = svc
-                        .get_session(&r.session_id)
+                        .get_session_with_cancel(&r.session_id, Some(call_ctx.cancel()))
                         .await
                         .map_err(|e| Box::new(e.to_abi_error_payload()) as cordis::core::Error)?;
                     serde_json::to_value(&snap).map_err(|e| {
@@ -543,7 +599,7 @@ impl ExternService for EngineService {
             },
             "reset_session" => match parse_wire::<SessionRequest>(args, "reset_session") {
                 Ok(r) => Box::pin(async move {
-                    svc.reset_session(&r.session_id)
+                    svc.reset_session_with_cancel(&r.session_id, Some(call_ctx.cancel()))
                         .await
                         .map_err(|e| Box::new(e.to_abi_error_payload()) as cordis::core::Error)?;
                     Ok(serde_json::json!({ "reset": true }))
@@ -573,6 +629,8 @@ impl ExternService for EngineService {
                 match parse_wire::<RunRequest>(args, "run") {
                     Ok(req) => {
                         let fallback_session_id = req.session_id.clone();
+                        let fallback_client_run_id = req.client_run_id.clone();
+                        let fallback_parent_run_id = req.parent_run_id.clone();
                         Box::pin(async move {
                             let mut stream =
                                 match svc.run_stream(req, Some(call_ctx.cancel().clone())).await {
@@ -621,6 +679,8 @@ impl ExternService for EngineService {
                                         result: RunResult {
                                             session_id: fallback_session_id,
                                             run_id: String::new(),
+                                            client_run_id: fallback_client_run_id,
+                                            parent_run_id: fallback_parent_run_id,
                                             status: RunStatus::Failed,
                                             stop_reason: None,
                                             budget_reason: None,

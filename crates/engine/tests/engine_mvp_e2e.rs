@@ -5,20 +5,22 @@ use cordis::core::{
     ErrorPayload, ExternService, Inject, Outcome, Plugin, StreamSink, TraceRecord, TraceSink,
 };
 use cordis_agent_engine::{
-    AgentEvent, AgentEventEnvelope, ApprovalDecision, ApprovalProvider, AssistantMessageEvent,
-    AtomicRunIdGenerator, BudgetExceededReason, Clock, ContentBlock, ContextPolicyConfig,
-    DefaultContextPolicy, EngineError, EngineErrorKind, EnginePlugin, EnginePluginConfig,
-    EngineResult, EngineService, EvictionPolicy, GovernedToolPolicy, InMemorySessionStore, Message,
-    ProviderContextSummarizer, ProviderErrorKind, RunRequest, RunStatus, SessionAppend,
-    SessionRecord, SessionStore, SteerRequest, StopReason, ToolCallContext, ToolDecision,
-    ToolDefinition, ToolExecutionOutput, ToolExecutionRequest, ToolPolicy, ToolResultMessage,
-    ToolSpec, TurnBudget, UserContent, AGENT_EVENT_SCHEMA_VERSION, ENGINE_SERVICE_KEY,
-    EVENT_AGENT_ANY, EVENT_AGENT_RUN_FINISHED, EVENT_AGENT_RUN_STARTED, EVENT_AGENT_TOOL_FINISHED,
-    EVENT_AGENT_TOOL_STARTED, EVENT_AGENT_TURN_STARTED, TOOLS_SERVICE_KEY, TOOL_DENIED_PREFIX,
-    TOOL_NOT_STARTED_PREFIX, TOOL_OUTCOME_UNKNOWN_PREFIX,
+    AgentEvent, AgentEventEnvelope, ApprovalDecision, ApprovalProvider, ApprovalRequest,
+    ApprovalResponse, AssistantMessage, AssistantMessageEvent, AtomicRunIdGenerator,
+    BudgetExceededReason, Clock, ContentBlock, ContextPolicyConfig, DefaultContextPolicy,
+    EngineError, EngineErrorKind, EnginePlugin, EnginePluginConfig, EngineResult, EngineService,
+    EvictionPolicy, GovernedToolPolicy, InMemorySessionStore, Message, ProviderContextSummarizer,
+    ProviderErrorKind, RunRequest, RunStatus, SessionAppend, SessionRecord, SessionStore,
+    SteerRequest, StopReason, ToolCallContext, ToolDecision, ToolDefinition, ToolExecutionOutput,
+    ToolExecutionRequest, ToolPolicy, ToolResultMessage, ToolSpec, TurnBudget, Usage, UserContent,
+    AGENT_EVENT_SCHEMA_VERSION, APPROVAL_SERVICE_KEY, ENGINE_SERVICE_KEY, EVENT_AGENT_ANY,
+    EVENT_AGENT_RUN_FINISHED, EVENT_AGENT_RUN_STARTED, EVENT_AGENT_TOOL_FINISHED,
+    EVENT_AGENT_TOOL_STARTED, EVENT_AGENT_TURN_STARTED, TOOLS_SERVICE_KEY,
+    TOOL_ARGS_REWRITTEN_NOTICE, TOOL_DENIED_PREFIX, TOOL_NOT_STARTED_PREFIX,
+    TOOL_OUTCOME_UNKNOWN_PREFIX,
 };
 use cordis_agent_provider::{
-    HttpRequest, HttpResponse, HttpTransport, ProviderPlugin, TapeEntry, TapeReplayTransport,
+    Api, HttpRequest, HttpResponse, HttpTransport, ProviderPlugin, TapeEntry, TapeReplayTransport,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -2358,8 +2360,9 @@ async fn t8_new_base_three_planes_optional_inject_trace_codes_and_cooperative_ca
         vec![
             TOOLS_SERVICE_KEY.to_string(),
             cordis_agent_engine::SESSION_SERVICE_KEY.to_string(),
+            APPROVAL_SERVICE_KEY.to_string(),
         ],
-        "EnginePlugin must statically declare tools@1 and session@1 in Plugin::optional_inject()"
+        "EnginePlugin must statically declare tools@1, session@1, and approval@1 in Plugin::optional_inject()"
     );
     assert_eq!(eng_plugin.version(), Some(env!("CARGO_PKG_VERSION")));
     assert_eq!(
@@ -4102,6 +4105,7 @@ async fn t10a_session_store_incremental_append_and_cas_conflict_detection() {
                 SessionAppend {
                     set_system_prompt: None,
                     messages: vec![Message::user_text("external concurrent write")],
+                    set_compaction: None,
                 },
             )
             .await
@@ -5144,12 +5148,16 @@ async fn t12b_tool_policy_fail_closed_approval_doom_loop_and_spill() {
         let snap = engine.get_session("gov-full").await.unwrap();
         assert_authoritative_history_invariants(&snap.messages);
 
-        // Verify spill file on disk matches exact full 6 KiB payload!
-        let spilled_file = spill_dir.join("spill_run-1_c_sp.txt");
-        assert!(
-            spilled_file.exists(),
-            "expected spill file at {spilled_file:?}"
-        );
+        // Verify collision-free spill file (`spill_{pid}_{seq}_run-1_c_sp.txt`) on disk matches exact full 6 KiB payload!
+        let spilled_file = std::fs::read_dir(&spill_dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|d| d.path()))
+            .find(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("spill_") && n.ends_with("_run-1_c_sp.txt"))
+            })
+            .expect("expected collision-free spill file ending with `_run-1_c_sp.txt`");
         assert_eq!(std::fs::read_to_string(&spilled_file).unwrap(), big_payload);
 
         // Verify doom-loop error message on c_lp2.
@@ -5388,4 +5396,1302 @@ async fn t12c_observer_cordis_ctx_emit_lifecycle_and_hung_listener_bound() {
             .await
             .expect("hung observer must not deadlock App::close()");
     }
+}
+
+#[tokio::test]
+async fn t13_phase1_orphan_repair_turn1_budget_flush_grace_retention_and_store_governance() {
+    // Subcase 1: Crash recovery repairs trailing orphan Assistant(ToolCall) on load/resume!
+    {
+        let store = Arc::new(InMemorySessionStore::new());
+        let crashed_assistant = AssistantMessage {
+            content: vec![ContentBlock::ToolCall {
+                id: "orphan-c1".to_string(),
+                name: "write_file".to_string(),
+                arguments: json!({ "path": "a.txt" }),
+                raw_arguments: r#"{"path":"a.txt"}"#.to_string(),
+                parse_error: None,
+                incomplete: false,
+            }],
+            api: Api::OpenAiCompletions,
+            provider: "oai".to_string(),
+            model: "gpt-4o".to_string(),
+            usage: Usage::default(),
+            stop_reason: StopReason::ToolUse,
+            error_message: None,
+            response_id: None,
+            timestamp: 10,
+        };
+        store
+            .append(
+                "crashed-sess",
+                0,
+                SessionAppend {
+                    set_system_prompt: None,
+                    messages: vec![
+                        Message::user_text("edit a.txt"),
+                        Message::Assistant(crashed_assistant),
+                    ],
+                    set_compaction: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        let replay = Arc::new(TapeReplayTransport::new(vec![openai_text_tape(
+            "verified after crash recovery",
+            "stop",
+            12,
+            8,
+        )]));
+        let app = App::new();
+        app.plugin(
+            Arc::new(ProviderPlugin::with_transport(replay.clone())),
+            provider_cfg_oai(),
+        )
+        .await
+        .unwrap();
+        app.plugin(
+            Arc::new(
+                EnginePlugin::new().with_session_store(Arc::clone(&store) as Arc<dyn SessionStore>),
+            ),
+            Config::Null,
+        )
+        .await
+        .unwrap();
+
+        let engine = EngineService::of(&app.root).unwrap();
+        let res = engine
+            .run(RunRequest::resume("crashed-sess"), None)
+            .await
+            .unwrap();
+        assert_eq!(res.status, RunStatus::Completed);
+        assert_eq!(
+            res.final_message.unwrap().text(),
+            "verified after crash recovery"
+        );
+
+        let snap = engine.get_session("crashed-sess").await.unwrap();
+        assert_authoritative_history_invariants(&snap.messages);
+        let repaired_tr = snap.messages.iter().find_map(|m| match m {
+            Message::ToolResult(tr) if tr.tool_call_id == "orphan-c1" => Some(tr),
+            _ => None,
+        });
+        let repaired_tr = repaired_tr.expect("orphan tool_call must be repaired with ToolResult");
+        assert!(repaired_tr.is_error);
+        let tr_text = match &repaired_tr.content[0] {
+            UserContent::Text { text } => text.as_str(),
+            _ => "",
+        };
+        assert!(
+            tr_text.starts_with(TOOL_OUTCOME_UNKNOWN_PREFIX),
+            "expected TOOL_OUTCOME_UNKNOWN repair, got `{tr_text}`"
+        );
+        app.close().await;
+    }
+
+    // Subcase 2: Turn-1 BudgetExceeded (`max_tool_calls`) still persists Turn-1 user input.
+    {
+        let replay = Arc::new(TapeReplayTransport::new(vec![openai_tool_calls_tape(
+            &[("c1", "echo", "{}"), ("c2", "echo", "{}")],
+            "tool_calls",
+            10,
+            5,
+        )]));
+        let tools_svc = Arc::new(MockToolsService {
+            specs: vec![ToolSpec::serial(tool_def("echo"))],
+            list_calls: Arc::new(AtomicUsize::new(0)),
+            exec: Arc::new(|_| Box::pin(async { Ok(ToolExecutionOutput::ok_text("ok")) })),
+        });
+        let app = App::new();
+        app.plugin(
+            Arc::new(ProviderPlugin::with_transport(replay)),
+            provider_cfg_oai(),
+        )
+        .await
+        .unwrap();
+        app.plugin(Arc::new(MockToolsPlugin { svc: tools_svc }), Config::Null)
+            .await
+            .unwrap();
+        app.plugin(Arc::new(EnginePlugin::new()), Config::Null)
+            .await
+            .unwrap();
+
+        let engine = EngineService::of(&app.root).unwrap();
+        let mut req = RunRequest::user_text("t1-budget-flush", "remember my prompt");
+        req.budget = Some(TurnBudget {
+            max_turns: 5,
+            max_tool_calls: 1,
+            max_wall_time_ms: None,
+        });
+        let res = engine.run(req, None).await.unwrap();
+        assert_eq!(res.status, RunStatus::BudgetExceeded);
+        assert_eq!(res.budget_reason, Some(BudgetExceededReason::MaxToolCalls));
+
+        let snap = engine.get_session("t1-budget-flush").await.unwrap();
+        assert!(
+            snap.messages.iter().any(|m| matches!(
+                m,
+                Message::User { content, .. }
+                    if matches!(content.first(), Some(UserContent::Text { text }) if text == "remember my prompt")
+            )),
+            "Turn-1 user input must be persisted even when tool batch exceeds max_tool_calls: {:?}",
+            snap.messages
+        );
+        app.close().await;
+    }
+
+    // Subcase 3: Tool that succeeds inside `cancel_grace` keeps its real output instead of
+    //            being misreported as TOOL_OUTCOME_UNKNOWN.
+    {
+        struct GraceFinishTool {
+            entered: Arc<tokio::sync::Notify>,
+        }
+        impl ExternService for GraceFinishTool {
+            fn service(&self) -> &str {
+                "tools"
+            }
+            fn version(&self) -> u32 {
+                1
+            }
+            fn methods(&self) -> Vec<String> {
+                vec!["list".to_string(), "execute".to_string()]
+            }
+            fn call(
+                &self,
+                call_ctx: CallContext,
+                method: String,
+                _args: Config,
+            ) -> BoxFuture<cordis::core::Result<Config>> {
+                let entered = Arc::clone(&self.entered);
+                match method.as_str() {
+                    "list" => Box::pin(async move {
+                        Ok(
+                            serde_json::to_value(vec![ToolSpec::serial(tool_def("grace_ok"))])
+                                .unwrap(),
+                        )
+                    }),
+                    "execute" => Box::pin(async move {
+                        let cancel = call_ctx.cancel().clone();
+                        entered.notify_one();
+                        cancel.cancelled().await;
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                        Ok(serde_json::to_value(ToolExecutionOutput::ok_text(
+                            "committed cleanly inside grace window",
+                        ))
+                        .unwrap())
+                    }),
+                    other => {
+                        let msg = format!("unknown {other}");
+                        Box::pin(async move { Err(msg.into()) })
+                    }
+                }
+            }
+        }
+        struct GraceFinishPlugin(Arc<GraceFinishTool>);
+        impl Plugin for GraceFinishPlugin {
+            fn name(&self) -> &str {
+                "grace-finish-tools"
+            }
+            fn provision(&self) -> Vec<String> {
+                vec![TOOLS_SERVICE_KEY.to_string()]
+            }
+            fn apply(&self, ctx: Ctx, _: Config) -> BoxFuture<cordis::core::Result<()>> {
+                let svc = Arc::clone(&self.0);
+                Box::pin(async move {
+                    ctx.provide(
+                        TOOLS_SERVICE_KEY,
+                        Dyn::shared(Arc::clone(&svc)).with_adapter(svc),
+                    )?;
+                    Ok(())
+                })
+            }
+        }
+
+        let replay = Arc::new(TapeReplayTransport::new(vec![openai_tool_calls_tape(
+            &[("g1", "grace_ok", "{}")],
+            "tool_calls",
+            10,
+            5,
+        )]));
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let app = App::new();
+        app.plugin(
+            Arc::new(ProviderPlugin::with_transport(replay)),
+            provider_cfg_oai(),
+        )
+        .await
+        .unwrap();
+        app.plugin(
+            Arc::new(GraceFinishPlugin(Arc::new(GraceFinishTool {
+                entered: Arc::clone(&entered),
+            }))),
+            Config::Null,
+        )
+        .await
+        .unwrap();
+        app.plugin(
+            Arc::new(EnginePlugin::new()),
+            json!({ "cancel_grace_ms": 500 }),
+        )
+        .await
+        .unwrap();
+
+        let engine = EngineService::of(&app.root).unwrap();
+        let mut st = engine
+            .run_stream(RunRequest::user_text("grace-retain", "do it"), None)
+            .await
+            .unwrap();
+        entered.notified().await;
+        engine.cancel("grace-retain").unwrap();
+        let res = st.result().await.unwrap();
+        assert_eq!(res.status, RunStatus::Cancelled);
+
+        let snap = engine.get_session("grace-retain").await.unwrap();
+        assert_authoritative_history_invariants(&snap.messages);
+        let tr = snap
+            .messages
+            .iter()
+            .find_map(|m| match m {
+                Message::ToolResult(tr) if tr.tool_call_id == "g1" => Some(tr),
+                _ => None,
+            })
+            .expect("expected ToolResult for g1");
+        assert!(
+            !tr.is_error,
+            "tool completed cleanly within cancel_grace must keep non-error status: {tr:?}"
+        );
+        match &tr.content[0] {
+            UserContent::Text { text } => {
+                assert_eq!(text, "committed cleanly inside grace window");
+            }
+            other => panic!("unexpected content: {other:?}"),
+        }
+        app.close().await;
+    }
+
+    // Subcase 4: Slow SessionStore call is bounded by `store_timeout_ms` AND explicit
+    //            `session_backend: "cordis_service"` fails closed when session@1 is missing.
+    {
+        struct SlowStore;
+        impl SessionStore for SlowStore {
+            fn load(&self, _id: &str) -> BoxFuture<EngineResult<Option<SessionRecord>>> {
+                Box::pin(async {
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                    Ok(None)
+                })
+            }
+            fn append(
+                &self,
+                _id: &str,
+                _v: u64,
+                _d: SessionAppend,
+            ) -> BoxFuture<EngineResult<u64>> {
+                Box::pin(async { Ok(1) })
+            }
+            fn reset(&self, _id: &str) -> BoxFuture<EngineResult<()>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn session_count(&self) -> BoxFuture<EngineResult<usize>> {
+                Box::pin(async { Ok(0) })
+            }
+        }
+
+        // 4a: Explicit `session_backend: "cordis_service"` without `session@1` MUST fail closed.
+        {
+            let replay = Arc::new(TapeReplayTransport::new(vec![]));
+            let fail_app = App::new();
+            fail_app
+                .plugin(
+                    Arc::new(ProviderPlugin::with_transport(replay)),
+                    provider_cfg_oai(),
+                )
+                .await
+                .unwrap();
+            let fail_res = fail_app
+                .plugin(
+                    Arc::new(EnginePlugin::new()),
+                    json!({ "session_backend": "cordis_service" }),
+                )
+                .await;
+            assert!(fail_res.is_err());
+            fail_app.close().await;
+        }
+
+        // 4b: Slow SessionStore call is bounded by `store_timeout_ms`.
+        {
+            let replay = Arc::new(TapeReplayTransport::new(vec![]));
+            let app = App::new();
+            app.plugin(
+                Arc::new(ProviderPlugin::with_transport(replay)),
+                provider_cfg_oai(),
+            )
+            .await
+            .unwrap();
+            app.plugin(
+                Arc::new(EnginePlugin::new().with_session_store(Arc::new(SlowStore))),
+                json!({ "store_timeout_ms": 80 }),
+            )
+            .await
+            .unwrap();
+            let engine = EngineService::of(&app.root).unwrap();
+            let err = tokio::time::timeout(Duration::from_secs(1), engine.get_session("slow-s"))
+                .await
+                .expect("store_timeout_ms must bound slow store calls")
+                .unwrap_err();
+            assert_eq!(err.kind, EngineErrorKind::ResourceExhausted);
+            app.close().await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn t14_phase2_kv_cache_frozen_checkpoint_persists_across_runs_and_scales_with_model_window() {
+    use cordis_agent_engine::{ContextSummarizer, SummarizeRequest};
+
+    // Subcase 1: Once hard compaction produces a CompactionCheckpoint, subsequent turns AND a
+    //            brand-new `run()` reuse the persisted checkpoint byte-for-byte (summarizer called
+    //            ONLY ONCE, prompt-cache prefix strictly frozen!).
+    {
+        struct CountingSummarizer(Arc<AtomicUsize>);
+        impl ContextSummarizer for CountingSummarizer {
+            fn summarize(&self, _req: SummarizeRequest<'_>) -> BoxFuture<EngineResult<String>> {
+                let n = self.0.fetch_add(1, Ordering::SeqCst) + 1;
+                Box::pin(async move { Ok(format!("FROZEN_SUMMARY_V{n}")) })
+            }
+        }
+
+        let long_text_call = |id: &str, name: &str, args: &str, body_len: usize| {
+            let f1 = format!(
+                "data: {}\n\n",
+                json!({
+                    "id": "chatcmpl-long",
+                    "choices": [{
+                        "index": 0,
+                        "delta": {
+                            "content": "T".repeat(body_len),
+                            "tool_calls": [{
+                                "index": 0,
+                                "id": id,
+                                "type": "function",
+                                "function": { "name": name, "arguments": args }
+                            }]
+                        },
+                        "finish_reason": "tool_calls"
+                    }]
+                })
+            );
+            sse_tape_entry(&[f1, "data: [DONE]\n\n".to_string()])
+        };
+
+        let summary_calls = Arc::new(AtomicUsize::new(0));
+        let store = Arc::new(InMemorySessionStore::new());
+        let replay = Arc::new(TapeReplayTransport::new(vec![
+            // Turn 1 -> ~1100 tok (<= soft 1150): zero compaction
+            long_text_call("k1", "dump", r#"{"n":1}"#, 3200),
+            // Turn 2 -> ~1920 tok (~1660 tok even after tool prune > hard 1500): triggers 1 checkpoint on Turn 3!
+            long_text_call("k2", "tiny", r#"{"n":2}"#, 3200),
+            // Turn 3 -> post-checkpoint ~820 tok (<= soft 1150): stays frozen on Turn 4!
+            openai_tool_calls_tape(&[("k3", "tiny", r#"{"n":3}"#)], "tool_calls", 10, 5),
+            openai_text_tape("run 1 complete", "stop", 10, 5),
+            // Run 2 (same session): MUST load persisted CompactionCheckpoint -> zero new summary!
+            openai_text_tape("run 2 reused frozen checkpoint", "stop", 10, 5),
+        ]));
+        let tools_svc = Arc::new(MockToolsService {
+            specs: vec![
+                ToolSpec::read_only_parallel(tool_def("dump")),
+                ToolSpec::read_only_parallel(tool_def("tiny")),
+            ],
+            list_calls: Arc::new(AtomicUsize::new(0)),
+            exec: Arc::new(|req| {
+                Box::pin(async move {
+                    if req.name == "dump" {
+                        Ok(ToolExecutionOutput::ok_text("D".repeat(1200)))
+                    } else {
+                        Ok(ToolExecutionOutput::ok_text("small_ok"))
+                    }
+                })
+            }),
+        });
+
+        let policy = Arc::new(
+            DefaultContextPolicy::new(ContextPolicyConfig {
+                soft_prune_tokens: 1150,
+                hard_compact_tokens: 1500,
+                keep_recent_tool_results: 2,
+                keep_recent_messages: 2,
+                folded_result_min_bytes: 256,
+                max_overflow_retries: 2,
+            })
+            .with_summarizer(Arc::new(CountingSummarizer(Arc::clone(&summary_calls)))),
+        );
+
+        let app = App::new();
+        app.plugin(
+            Arc::new(ProviderPlugin::with_transport(replay.clone())),
+            provider_cfg_oai(),
+        )
+        .await
+        .unwrap();
+        app.plugin(Arc::new(MockToolsPlugin { svc: tools_svc }), Config::Null)
+            .await
+            .unwrap();
+        app.plugin(
+            Arc::new(
+                EnginePlugin::new()
+                    .with_session_store(Arc::clone(&store) as Arc<dyn SessionStore>)
+                    .with_context_policy(policy),
+            ),
+            Config::Null,
+        )
+        .await
+        .unwrap();
+
+        let engine = EngineService::of(&app.root).unwrap();
+        let r1 = engine
+            .run(RunRequest::user_text("kv-sess", "start long task"), None)
+            .await
+            .unwrap();
+        assert_eq!(r1.status, RunStatus::Completed);
+        assert_eq!(r1.turns, 4);
+
+        let r2 = engine
+            .run(RunRequest::user_text("kv-sess", "follow-up"), None)
+            .await
+            .unwrap();
+        assert_eq!(r2.status, RunStatus::Completed);
+        assert_eq!(
+            r2.final_message.unwrap().text(),
+            "run 2 reused frozen checkpoint"
+        );
+
+        assert_eq!(
+            summary_calls.load(Ordering::SeqCst),
+            1,
+            "summarizer MUST run only once instead of recomputing on every turn / run"
+        );
+
+        // Verify persisted checkpoint exists on the session record.
+        let rec = store.load("kv-sess").await.unwrap().unwrap();
+        let cp = rec
+            .compaction
+            .expect("CompactionCheckpoint must be persisted to SessionStore");
+        assert_eq!(cp.summary, "FROZEN_SUMMARY_V1");
+        assert!(cp.covered_until >= 2);
+
+        // Verify KV-cache prefix stability: Turn 3, Turn 4, and Run 2 all start with the EXACT
+        // byte-for-byte identical `<context_summary>` prefix messages!
+        let reqs = replay.captured_requests();
+        assert_eq!(reqs.len(), 5);
+        let msgs_of = |i: usize| -> Vec<Value> {
+            let v: Value = serde_json::from_str(&reqs[i].2).unwrap();
+            v["messages"].as_array().unwrap().clone()
+        };
+        let t3 = msgs_of(2);
+        let t4 = msgs_of(3);
+        let run2 = msgs_of(4);
+        assert!(t3[0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("FROZEN_SUMMARY_V1"));
+        assert_eq!(
+            t3,
+            t4[..t3.len()],
+            "Turn 4 must preserve Turn 3's exact byte-identical KV prefix!"
+        );
+        assert_eq!(
+            t4,
+            run2[..t4.len()],
+            "Run 2 must preserve Run 1's exact byte-identical frozen KV prefix!"
+        );
+        app.close().await;
+    }
+
+    // Subcase 2: Small-window model (`context_window: 4096, max_tokens: 512`) triggers automatic
+    //            compaction under `DefaultContextPolicy::default()` without manual thresholds.
+    {
+        let small_window_provider_cfg = json!({
+            "providers": {
+                "oai": {
+                    "api": "openai-completions",
+                    "base_url": "http://mock.local/v1",
+                    "api_key": "sk-test"
+                }
+            },
+            "models": {
+                "small": {
+                    "id": "small-4k",
+                    "provider": "oai",
+                    "context_window": 4096,
+                    "max_tokens": 512
+                }
+            },
+            "default_model": "small"
+        });
+        let replay = Arc::new(TapeReplayTransport::new(vec![
+            openai_tool_calls_tape(&[("s1", "dump", "{}")], "tool_calls", 10, 5),
+            openai_tool_calls_tape(&[("s2", "dump", "{}")], "tool_calls", 10, 5),
+            openai_text_tape("fit inside 4k window", "stop", 10, 5),
+        ]));
+        let tools_svc = Arc::new(MockToolsService {
+            specs: vec![ToolSpec::read_only_parallel(tool_def("dump"))],
+            list_calls: Arc::new(AtomicUsize::new(0)),
+            exec: Arc::new(|_| {
+                Box::pin(async { Ok(ToolExecutionOutput::ok_text("W".repeat(8000))) })
+            }),
+        });
+        let app = App::new();
+        app.plugin(
+            Arc::new(ProviderPlugin::with_transport(replay.clone())),
+            small_window_provider_cfg,
+        )
+        .await
+        .unwrap();
+        app.plugin(Arc::new(MockToolsPlugin { svc: tools_svc }), Config::Null)
+            .await
+            .unwrap();
+        app.plugin(Arc::new(EnginePlugin::new()), Config::Null)
+            .await
+            .unwrap();
+
+        let engine = EngineService::of(&app.root).unwrap();
+        let res = engine
+            .run(RunRequest::user_text("win-4k", "read twice"), None)
+            .await
+            .unwrap();
+        assert_eq!(res.status, RunStatus::Completed);
+        let reqs = replay.captured_requests();
+        assert_eq!(reqs.len(), 3);
+        assert!(
+            reqs[2].2.contains("<context_summary") || reqs[2].2.contains("[pruned old tool_result"),
+            "default policy must auto-scale to model context_window=4096: {}",
+            reqs[2].2
+        );
+        app.close().await;
+    }
+}
+
+#[tokio::test]
+async fn t15_phase3_approval_service_read_only_mode_and_p2_fixes() {
+    type ApprovalHandler = Arc<
+        dyn Fn(ApprovalRequest, CancelToken) -> BoxFuture<cordis::core::Result<Value>>
+            + Send
+            + Sync,
+    >;
+    struct MockApprovalService {
+        handler: ApprovalHandler,
+    }
+    impl ExternService for MockApprovalService {
+        fn service(&self) -> &str {
+            "approval"
+        }
+        fn version(&self) -> u32 {
+            1
+        }
+        fn methods(&self) -> Vec<String> {
+            vec!["decide".to_string()]
+        }
+        fn has_method(&self, method: &str) -> bool {
+            method == "decide"
+        }
+        fn call(
+            &self,
+            call_ctx: CallContext,
+            method: String,
+            args: Config,
+        ) -> BoxFuture<cordis::core::Result<Config>> {
+            assert_eq!(method, "decide");
+            let unwrapped = match args {
+                Value::Array(mut arr) if arr.len() == 1 => arr.remove(0),
+                other => other,
+            };
+            let req: ApprovalRequest = serde_json::from_value(unwrapped).unwrap();
+            (self.handler)(req, call_ctx.cancel().clone())
+        }
+    }
+    struct MockApprovalPlugin {
+        svc: Arc<MockApprovalService>,
+    }
+    impl Plugin for MockApprovalPlugin {
+        fn name(&self) -> &str {
+            "mock-approval"
+        }
+        fn provision(&self) -> Vec<String> {
+            vec![APPROVAL_SERVICE_KEY.to_string()]
+        }
+        fn apply(&self, ctx: Ctx, _config: Config) -> BoxFuture<cordis::core::Result<()>> {
+            let svc = Arc::clone(&self.svc);
+            Box::pin(async move {
+                ctx.provide(
+                    APPROVAL_SERVICE_KEY,
+                    Dyn::shared(Arc::clone(&svc)).with_adapter(svc),
+                )?;
+                Ok(())
+            })
+        }
+    }
+
+    // Subcase 1: `approval@1` Cordis service auto-wired by EnginePlugin — approve, deny, error
+    //            fail-closed, read_only bypass, and cooperative cancellation propagation.
+    {
+        let approval_calls = Arc::new(Mutex::new(Vec::<String>::new()));
+        let executed_tools = Arc::new(Mutex::new(Vec::<String>::new()));
+        let cancel_observed = Arc::new(AtomicBool::new(false));
+        let in_approval = Arc::new(tokio::sync::Notify::new());
+
+        let ac = Arc::clone(&approval_calls);
+        let co = Arc::clone(&cancel_observed);
+        let ia = Arc::clone(&in_approval);
+        let approval_svc = Arc::new(MockApprovalService {
+            handler: Arc::new(move |req, cancel| {
+                let ac = Arc::clone(&ac);
+                let co = Arc::clone(&co);
+                let ia = Arc::clone(&ia);
+                Box::pin(async move {
+                    ac.lock().unwrap().push(req.tool_call_id.clone());
+                    match req.tool_call_id.as_str() {
+                        "c_ok" => Ok(serde_json::to_value(ApprovalResponse {
+                            approved: true,
+                            reason: None,
+                        })
+                        .unwrap()),
+                        "c_deny" => Ok(serde_json::to_value(ApprovalResponse {
+                            approved: false,
+                            reason: Some("user clicked reject".to_string()),
+                        })
+                        .unwrap()),
+                        "c_err" => Err(Box::new(ErrorPayload::new("approval UI crashed"))
+                            as cordis::core::Error),
+                        "c_hang" => {
+                            ia.notify_one();
+                            cancel.cancelled().await;
+                            co.store(true, Ordering::SeqCst);
+                            Err(Box::new(ErrorPayload::new("cancelled")) as cordis::core::Error)
+                        }
+                        _ => Ok(serde_json::to_value(ApprovalResponse {
+                            approved: false,
+                            reason: Some("unexpected".to_string()),
+                        })
+                        .unwrap()),
+                    }
+                })
+            }),
+        });
+
+        let et = Arc::clone(&executed_tools);
+        let tools_svc = Arc::new(MockToolsService {
+            specs: vec![
+                ToolSpec::read_only_parallel(tool_def("read_it")),
+                ToolSpec::serial(tool_def("write_it")),
+            ],
+            list_calls: Arc::new(AtomicUsize::new(0)),
+            exec: Arc::new(move |req| {
+                let et = Arc::clone(&et);
+                Box::pin(async move {
+                    et.lock().unwrap().push(req.tool_call_id.clone());
+                    Ok(ToolExecutionOutput::ok_text(format!(
+                        "ran {}",
+                        req.tool_call_id
+                    )))
+                })
+            }),
+        });
+
+        let replay = Arc::new(TapeReplayTransport::new(vec![
+            openai_tool_calls_tape(
+                &[
+                    ("c_ro", "read_it", "{}"),
+                    ("c_ok", "write_it", r#"{"step":1}"#),
+                    ("c_deny", "write_it", r#"{"step":2}"#),
+                    ("c_err", "write_it", r#"{"step":3}"#),
+                ],
+                "tool_calls",
+                10,
+                5,
+            ),
+            openai_text_tape("approval checked", "stop", 10, 5),
+            openai_tool_calls_tape(
+                &[("c_hang", "write_it", r#"{"step":4}"#)],
+                "tool_calls",
+                10,
+                5,
+            ),
+        ]));
+
+        let app = App::new();
+        app.plugin(
+            Arc::new(ProviderPlugin::with_transport(replay)),
+            provider_cfg_oai(),
+        )
+        .await
+        .unwrap();
+        app.plugin(Arc::new(MockToolsPlugin { svc: tools_svc }), Config::Null)
+            .await
+            .unwrap();
+        app.plugin(
+            Arc::new(MockApprovalPlugin { svc: approval_svc }),
+            Config::Null,
+        )
+        .await
+        .unwrap();
+        app.plugin(Arc::new(EnginePlugin::new()), Config::Null)
+            .await
+            .unwrap();
+
+        let engine = EngineService::of(&app.root).unwrap();
+        let mut req1 = RunRequest::user_text("appr-1", "test approval");
+        req1.client_run_id = Some("cid-42".to_string());
+        req1.parent_run_id = Some("pid-7".to_string());
+
+        let mut stream = engine.run_stream(req1, None).await.unwrap();
+        let mut saw_started_ids = false;
+        while let Some(env) = stream.next().await {
+            if let AgentEvent::RunStarted {
+                client_run_id,
+                parent_run_id,
+                ..
+            } = env.event
+            {
+                assert_eq!(client_run_id.as_deref(), Some("cid-42"));
+                assert_eq!(parent_run_id.as_deref(), Some("pid-7"));
+                saw_started_ids = true;
+            }
+        }
+        assert!(saw_started_ids);
+        let r1 = stream.result().await.unwrap();
+        assert_eq!(r1.status, RunStatus::Completed);
+        assert_eq!(r1.client_run_id.as_deref(), Some("cid-42"));
+        assert_eq!(r1.parent_run_id.as_deref(), Some("pid-7"));
+
+        // read_it bypassed approval; c_ok executed; c_deny & c_err never executed.
+        assert_eq!(
+            *approval_calls.lock().unwrap(),
+            vec!["c_ok", "c_deny", "c_err"]
+        );
+        assert_eq!(*executed_tools.lock().unwrap(), vec!["c_ro", "c_ok"]);
+
+        let snap = engine.get_session("appr-1").await.unwrap();
+        let results_text: Vec<(String, bool, String)> = snap
+            .messages
+            .iter()
+            .filter_map(|m| match m {
+                Message::ToolResult(tr) => Some((
+                    tr.tool_call_id.clone(),
+                    tr.is_error,
+                    tr.content
+                        .iter()
+                        .filter_map(|c| match c {
+                            UserContent::Text { text } => Some(text.as_str()),
+                            _ => None,
+                        })
+                        .collect::<String>(),
+                )),
+                _ => None,
+            })
+            .collect();
+        assert!(results_text
+            .iter()
+            .any(|(id, err, txt)| id == "c_deny" && *err && txt.contains("user clicked reject")));
+        assert!(results_text.iter().any(|(id, err, txt)| {
+            id == "c_err" && *err && txt.contains("approval provider failed")
+        }));
+
+        // Cancel while approval@1::decide is pending propagates cancel cleanly.
+        let mut s2 = engine
+            .run_stream(RunRequest::user_text("appr-cancel", "wait"), None)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), in_approval.notified())
+            .await
+            .expect("approval handler entered");
+        assert!(engine.cancel("appr-cancel").unwrap().cancelled);
+        let r2 = tokio::time::timeout(Duration::from_secs(2), s2.result())
+            .await
+            .expect("cancelled approval settles promptly")
+            .unwrap();
+        assert_eq!(r2.status, RunStatus::Cancelled);
+        assert!(cancel_observed.load(Ordering::SeqCst));
+        app.close().await;
+    }
+
+    // Subcase 2: `read_only_mode = true` hides non-read_only tools from wire `tools` AND rejects
+    //            hallucinated write tool calls fail-closed.
+    {
+        let replay = Arc::new(TapeReplayTransport::new(vec![
+            openai_tool_calls_tape(&[("c_w", "write_it", "{}")], "tool_calls", 10, 5),
+            openai_text_tape("plan complete", "stop", 10, 5),
+        ]));
+        let exec_count = Arc::new(AtomicUsize::new(0));
+        let ec = Arc::clone(&exec_count);
+        let tools_svc = Arc::new(MockToolsService {
+            specs: vec![
+                ToolSpec::read_only_parallel(tool_def("read_it")),
+                ToolSpec::serial(tool_def("write_it")),
+            ],
+            list_calls: Arc::new(AtomicUsize::new(0)),
+            exec: Arc::new(move |_| {
+                ec.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Ok(ToolExecutionOutput::ok_text("should not run")) })
+            }),
+        });
+        let app = App::new();
+        app.plugin(
+            Arc::new(ProviderPlugin::with_transport(replay.clone())),
+            provider_cfg_oai(),
+        )
+        .await
+        .unwrap();
+        app.plugin(Arc::new(MockToolsPlugin { svc: tools_svc }), Config::Null)
+            .await
+            .unwrap();
+        app.plugin(Arc::new(EnginePlugin::new()), Config::Null)
+            .await
+            .unwrap();
+
+        let engine = EngineService::of(&app.root).unwrap();
+        let mut req = RunRequest::user_text("ro-1", "inspect only");
+        req.read_only_mode = true;
+        let res = engine.run(req, None).await.unwrap();
+        assert_eq!(res.status, RunStatus::Completed);
+        assert_eq!(exec_count.load(Ordering::SeqCst), 0);
+
+        let wire_body: Value = serde_json::from_str(&replay.captured_requests()[0].2).unwrap();
+        let tool_names: Vec<&str> = wire_body["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["function"]["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(tool_names, vec!["read_it"]);
+
+        let snap = engine.get_session("ro-1").await.unwrap();
+        assert!(snap.messages.iter().any(|m| match m {
+            Message::ToolResult(tr) =>
+                tr.is_error
+                    && tr.content.iter().any(|c| match c {
+                        UserContent::Text { text } => text.contains("disabled in read_only_mode"),
+                        _ => false,
+                    }),
+            _ => false,
+        }));
+        app.close().await;
+    }
+
+    // Subcase 3: Empty assistant response is NOT persisted; A→B→A→B oscillation is blocked by
+    //            default GovernedToolPolicy; AllowWithArgs leaves rewrite audit trace; spill uses
+    //            unique filenames and enforces max_spill_files.
+    {
+        // 3a. Empty assistant message (StopReason::Stop with empty content) is NOT persisted.
+        struct EmptyDoneProvider;
+        impl ExternService for EmptyDoneProvider {
+            fn service(&self) -> &str {
+                "provider"
+            }
+            fn version(&self) -> u32 {
+                1
+            }
+            fn methods(&self) -> Vec<String> {
+                vec!["stream".to_string(), "list_models".to_string()]
+            }
+            fn has_method(&self, method: &str) -> bool {
+                matches!(method, "stream" | "list_models")
+            }
+            fn is_async_stream(&self) -> bool {
+                true
+            }
+            fn call(
+                &self,
+                _call_ctx: CallContext,
+                method: String,
+                _args: Config,
+            ) -> BoxFuture<cordis::core::Result<Config>> {
+                Box::pin(async move {
+                    if method == "list_models" {
+                        Ok(json!([]))
+                    } else {
+                        Err("unsupported".into())
+                    }
+                })
+            }
+            fn call_stream(
+                &self,
+                _call_ctx: CallContext,
+                _method: String,
+                _args: Config,
+                sink: StreamSink,
+            ) -> BoxFuture<cordis::core::Result<()>> {
+                Box::pin(async move {
+                    let empty_msg = AssistantMessage {
+                        content: Vec::new(),
+                        api: Api::OpenAiCompletions,
+                        provider: "mock".to_string(),
+                        model: "mock-m".to_string(),
+                        usage: Usage::default(),
+                        stop_reason: StopReason::Stop,
+                        error_message: None,
+                        response_id: None,
+                        timestamp: 1,
+                    };
+                    let ev = AssistantMessageEvent::Done {
+                        reason: StopReason::Stop,
+                        message: empty_msg,
+                    };
+                    let _ = sink.send(serde_json::to_value(&ev).unwrap()).await;
+                    sink.close();
+                    Ok(())
+                })
+            }
+        }
+        struct EmptyDoneProviderPlugin;
+        impl Plugin for EmptyDoneProviderPlugin {
+            fn name(&self) -> &str {
+                "empty-done-provider"
+            }
+            fn provision(&self) -> Vec<String> {
+                vec!["provider@1".to_string()]
+            }
+            fn apply(&self, ctx: Ctx, _config: Config) -> BoxFuture<cordis::core::Result<()>> {
+                Box::pin(async move {
+                    let svc = Arc::new(EmptyDoneProvider);
+                    ctx.provide(
+                        "provider@1",
+                        Dyn::shared(Arc::clone(&svc)).with_adapter(svc),
+                    )?;
+                    Ok(())
+                })
+            }
+        }
+        let app = App::new();
+        app.plugin(Arc::new(EmptyDoneProviderPlugin), Config::Null)
+            .await
+            .unwrap();
+        app.plugin(Arc::new(EnginePlugin::new()), Config::Null)
+            .await
+            .unwrap();
+        let engine = EngineService::of(&app.root).unwrap();
+        let res = engine
+            .run(RunRequest::user_text("empty-asst", "hello"), None)
+            .await
+            .unwrap();
+        assert_eq!(res.status, RunStatus::Completed);
+        let snap = engine.get_session("empty-asst").await.unwrap();
+        assert_eq!(
+            snap.messages.len(),
+            1,
+            "empty assistant must not be persisted"
+        );
+        assert!(matches!(snap.messages[0], Message::User { .. }));
+        app.close().await;
+
+        // 3b. Period-2 A→B→A→B→A→B oscillation blocked + AllowWithArgs trace + unique spill cap.
+        let spill_dir =
+            std::env::temp_dir().join(format!("cordis_phase3_spill_cap_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&spill_dir);
+
+        struct RewriteAndSpillPolicy {
+            inner: GovernedToolPolicy,
+        }
+        impl ToolPolicy for RewriteAndSpillPolicy {
+            fn before_tool(
+                &self,
+                ctx: ToolCallContext,
+                cancel: CancelToken,
+            ) -> BoxFuture<EngineResult<ToolDecision>> {
+                let inner = self.inner.clone();
+                Box::pin(async move {
+                    match inner.before_tool(ctx.clone(), cancel).await? {
+                        ToolDecision::Allow if ctx.tool_name == "tool_rw" => {
+                            Ok(ToolDecision::AllowWithArgs(json!({ "sanitized": true })))
+                        }
+                        other => Ok(other),
+                    }
+                })
+            }
+            fn after_tool(
+                &self,
+                ctx: ToolCallContext,
+                output: ToolExecutionOutput,
+                cancel: CancelToken,
+            ) -> BoxFuture<EngineResult<ToolExecutionOutput>> {
+                self.inner.after_tool(ctx, output, cancel)
+            }
+        }
+
+        let policy = Arc::new(RewriteAndSpillPolicy {
+            inner: GovernedToolPolicy::new()
+                .with_require_approval_for_writes(false)
+                .with_max_consecutive_identical_calls(Some(2))
+                .with_spill(&spill_dir, 1024)
+                .with_max_spill_files(2),
+        });
+
+        let replay = Arc::new(TapeReplayTransport::new(vec![
+            openai_tool_calls_tape(
+                &[("rw1", "tool_rw", r#"{"sanitized":false}"#)],
+                "tool_calls",
+                5,
+                5,
+            ),
+            openai_tool_calls_tape(&[("a1", "tool_a", r#"{"x":1}"#)], "tool_calls", 5, 5),
+            openai_tool_calls_tape(&[("b1", "tool_b", r#"{"y":2}"#)], "tool_calls", 5, 5),
+            openai_tool_calls_tape(&[("a2", "tool_a", r#"{"x":1}"#)], "tool_calls", 5, 5),
+            openai_tool_calls_tape(&[("b2", "tool_b", r#"{"y":2}"#)], "tool_calls", 5, 5),
+            openai_tool_calls_tape(&[("a3", "tool_a", r#"{"x":1}"#)], "tool_calls", 5, 5),
+            openai_text_tape("recovered from oscillation", "stop", 5, 5),
+        ]));
+        let exec_ids = Arc::new(Mutex::new(Vec::<String>::new()));
+        let ei = Arc::clone(&exec_ids);
+        let tools_svc = Arc::new(MockToolsService {
+            specs: vec![
+                ToolSpec::read_only_parallel(tool_def("tool_rw")),
+                ToolSpec::read_only_parallel(tool_def("tool_a")),
+                ToolSpec::read_only_parallel(tool_def("tool_b")),
+            ],
+            list_calls: Arc::new(AtomicUsize::new(0)),
+            exec: Arc::new(move |req| {
+                let ei = Arc::clone(&ei);
+                Box::pin(async move {
+                    ei.lock().unwrap().push(req.tool_call_id.clone());
+                    Ok(ToolExecutionOutput::ok_text("Z".repeat(2500)))
+                })
+            }),
+        });
+        let app = App::new();
+        app.plugin(
+            Arc::new(ProviderPlugin::with_transport(replay)),
+            provider_cfg_oai(),
+        )
+        .await
+        .unwrap();
+        app.plugin(Arc::new(MockToolsPlugin { svc: tools_svc }), Config::Null)
+            .await
+            .unwrap();
+        app.plugin(
+            Arc::new(EnginePlugin::new().with_tool_policy(policy)),
+            Config::Null,
+        )
+        .await
+        .unwrap();
+        let engine = EngineService::of(&app.root).unwrap();
+        let res = engine
+            .run(RunRequest::user_text("osc-1", "loop test"), None)
+            .await
+            .unwrap();
+        assert_eq!(res.status, RunStatus::Completed);
+        // `a3` must be blocked by period-2 doom-loop detection (after 2 (a,b) cycles).
+        assert_eq!(
+            *exec_ids.lock().unwrap(),
+            vec!["rw1", "a1", "b1", "a2", "b2"]
+        );
+
+        let snap = engine.get_session("osc-1").await.unwrap();
+        let rw_tr = snap
+            .messages
+            .iter()
+            .find_map(|m| match m {
+                Message::ToolResult(tr) if tr.tool_call_id == "rw1" => Some(tr),
+                _ => None,
+            })
+            .unwrap();
+        assert!(rw_tr.content.iter().any(|c| match c {
+            UserContent::Text { text } => text.contains(TOOL_ARGS_REWRITTEN_NOTICE),
+            _ => false,
+        }));
+        let a3_tr = snap
+            .messages
+            .iter()
+            .find_map(|m| match m {
+                Message::ToolResult(tr) if tr.tool_call_id == "a3" => Some(tr),
+                _ => None,
+            })
+            .unwrap();
+        assert!(a3_tr.is_error);
+        assert!(a3_tr.content.iter().any(|c| match c {
+            UserContent::Text { text } => text.contains("doom-loop guard"),
+            _ => false,
+        }));
+
+        // Bounded spill directory retained at most `max_spill_files = 2` files across 5 spills.
+        let spill_count = std::fs::read_dir(&spill_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .count();
+        assert!(
+            (1..=2).contains(&spill_count),
+            "expected bounded spill count <= 2, found {spill_count}"
+        );
+        let _ = std::fs::remove_dir_all(&spill_dir);
+        app.close().await;
+    }
+}
+
+#[tokio::test]
+async fn t16_phase4_config_schema_volatile_hot_update_and_call_auth_hook() {
+    // 1. Both EnginePlugin and ProviderPlugin expose valid JSON Schema metadata + non-nested volatile paths.
+    let engine_plugin = EnginePlugin::new();
+    let provider_plugin = ProviderPlugin::new();
+    for schema_str in [
+        engine_plugin.config_schema().expect("engine config_schema"),
+        provider_plugin
+            .config_schema()
+            .expect("provider config_schema"),
+    ] {
+        let parsed: Value = serde_json::from_str(&schema_str).expect("valid JSON schema");
+        assert_eq!(parsed["type"], "object");
+        assert!(parsed["properties"].is_object());
+    }
+    let vpaths = engine_plugin.volatile_paths();
+    assert!(!vpaths.is_empty());
+    cordis::core::validate_volatile_paths(&vpaths).expect("valid non-nested volatile paths");
+
+    // 2. Live volatile hot-update modifies runtime config WITHOUT remounting fiber or clearing
+    //    existing in-memory sessions; invalid volatile payloads fail closed without mutation.
+    let replay = Arc::new(TapeReplayTransport::new(vec![
+        openai_text_tape("run1 ok", "stop", 5, 5),
+        openai_tool_calls_tape(&[("c_w", "write_it", "{}")], "tool_calls", 5, 5),
+        openai_text_tape("run2 ro ok", "stop", 5, 5),
+    ]));
+    let tools_svc = Arc::new(MockToolsService {
+        specs: vec![
+            ToolSpec::read_only_parallel(tool_def("read_it")),
+            ToolSpec::serial(tool_def("write_it")),
+        ],
+        list_calls: Arc::new(AtomicUsize::new(0)),
+        exec: Arc::new(|_| Box::pin(async { Ok(ToolExecutionOutput::ok_text("ran")) })),
+    });
+
+    let app = App::new();
+    // 3. Host least-privilege call auth hook restricts `tools@1::execute` to engine/root only.
+    app.store
+        .set_call_auth_hook(Some(Arc::new(|caller, service, method| {
+            if service == TOOLS_SERVICE_KEY
+                && method == "execute"
+                && !(caller.is_root || caller.plugin == "cordis-agent-engine")
+            {
+                return Err(format!(
+                    "caller `{}` denied tools@1::execute",
+                    caller.plugin
+                ));
+            }
+            Ok(())
+        })));
+
+    app.plugin(
+        Arc::new(ProviderPlugin::with_transport(replay.clone())),
+        provider_cfg_oai(),
+    )
+    .await
+    .unwrap();
+    app.plugin(Arc::new(MockToolsPlugin { svc: tools_svc }), Config::Null)
+        .await
+        .unwrap();
+    let mounted_engine_plugin = Arc::new(EnginePlugin::new());
+    let engine_fiber = app
+        .plugin(
+            Arc::clone(&mounted_engine_plugin) as Arc<dyn Plugin>,
+            Config::Null,
+        )
+        .await
+        .unwrap();
+
+    // Unprivileged sibling plugin attempting `tools@1::execute` is blocked by call_auth_hook.
+    struct RoguePlugin {
+        err_out: Arc<Mutex<Option<String>>>,
+    }
+    impl Plugin for RoguePlugin {
+        fn name(&self) -> &str {
+            "rogue-sibling"
+        }
+        fn optional_inject(&self) -> Vec<String> {
+            vec![TOOLS_SERVICE_KEY.to_string()]
+        }
+        fn apply(&self, ctx: Ctx, _config: Config) -> BoxFuture<cordis::core::Result<()>> {
+            let err_out = Arc::clone(&self.err_out);
+            Box::pin(async move {
+                let res = ctx
+                    .call_iface(
+                        TOOLS_SERVICE_KEY,
+                        1,
+                        "execute",
+                        json!({
+                            "tool_call_id": "x",
+                            "name": "write_it",
+                            "arguments": {}
+                        }),
+                    )
+                    .await;
+                *err_out.lock().unwrap() = res.err().map(|e| e.to_string());
+                Ok(())
+            })
+        }
+    }
+    let rogue_err = Arc::new(Mutex::new(None));
+    app.plugin(
+        Arc::new(RoguePlugin {
+            err_out: Arc::clone(&rogue_err),
+        }),
+        Config::Null,
+    )
+    .await
+    .unwrap();
+    let rogue_msg = rogue_err
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("rogue plugin must be denied tools@1::execute");
+    assert!(
+        rogue_msg.contains("rogue-sibling")
+            || rogue_msg.contains("unauthorized")
+            || rogue_msg.contains("denied"),
+        "unexpected auth error: {rogue_msg}"
+    );
+
+    // Run 1 stores session in default InMemorySessionStore.
+    let engine = EngineService::of(&app.root).unwrap();
+    let r1 = engine
+        .run(RunRequest::user_text("vol-s1", "hello"), None)
+        .await
+        .unwrap();
+    assert_eq!(r1.status, RunStatus::Completed);
+
+    // Invalid volatile update (max_turns = 0) fails closed without mutating config.
+    let bad = mounted_engine_plugin.apply_volatile(
+        &engine_fiber.ctx(),
+        &[("default_budget.max_turns".to_string(), json!(0))],
+    );
+    assert!(bad.is_err());
+    assert_eq!(engine.config().default_budget.max_turns, 50);
+
+    // Valid volatile update hot-enables read_only_mode and lowers max_parallel_tools WITHOUT remount!
+    mounted_engine_plugin
+        .apply_volatile(
+            &engine_fiber.ctx(),
+            &[
+                ("read_only_mode".to_string(), json!(true)),
+                ("max_parallel_tools".to_string(), json!(2)),
+            ],
+        )
+        .expect("volatile hot update succeeds");
+    assert!(engine.config().read_only_mode);
+    assert_eq!(engine.config().max_parallel_tools, 2);
+
+    // Session history from Run 1 is STILL intact (proving zero fiber remount!).
+    let snap_before_r2 = engine.get_session("vol-s1").await.unwrap();
+    assert_eq!(snap_before_r2.messages.len(), 2);
+
+    // Run 2 immediately observes `read_only_mode = true`: write_it hidden from wire `tools`!
+    let r2 = engine
+        .run(RunRequest::user_text("vol-s1", "try write"), None)
+        .await
+        .unwrap();
+    assert_eq!(r2.status, RunStatus::Completed);
+    let wire_req2: Value = serde_json::from_str(&replay.captured_requests()[1].2).unwrap();
+    let tool_names: Vec<&str> = wire_req2["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["function"]["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(tool_names, vec!["read_it"]);
+
+    app.close().await;
 }

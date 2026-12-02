@@ -8,6 +8,7 @@ use cordis_agent_ir::{AgentEvent, AgentEventEnvelope};
 pub const EVENT_AGENT_ANY: &str = "agent/event";
 pub const EVENT_AGENT_RUN_STARTED: &str = "agent/run_started";
 pub const EVENT_AGENT_TURN_STARTED: &str = "agent/turn_started";
+pub const EVENT_AGENT_MODEL_EVENT: &str = "agent/model_event";
 pub const EVENT_AGENT_TOOL_STARTED: &str = "agent/tool_started";
 pub const EVENT_AGENT_TOOL_FINISHED: &str = "agent/tool_finished";
 pub const EVENT_AGENT_STEER_APPLIED: &str = "agent/steer_applied";
@@ -76,7 +77,9 @@ impl RunObserver for CordisEventObserver {
             | AgentEvent::RunBudgetExceeded { .. }
             | AgentEvent::RunCancelled { .. }
             | AgentEvent::RunFailed { .. } => Some(EVENT_AGENT_RUN_FINISHED),
-            AgentEvent::ModelEvent { .. } if self.include_model_events => Some("agent/model_event"),
+            AgentEvent::ModelEvent { .. } if self.include_model_events => {
+                Some(EVENT_AGENT_MODEL_EVENT)
+            }
             _ => None,
         };
 

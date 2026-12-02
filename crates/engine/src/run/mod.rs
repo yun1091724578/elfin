@@ -1,10 +1,5 @@
 //! Core ReAct run state machine decomposed by single responsibility (ADR 0002 §3):
-//! - [`budget`]: single source of truth for cancel, wall deadline, turn/tool budgets;
-//! - [`route`]: pure 8 × 3 `StopReason × ToolCallShape` routing & `tool_call_id` canonicalization;
-//! - [`turn`]: single-turn context assembly, `provider@1::stream` execution & routing;
-//! - [`tool_phase`]: barrier-partitioned, fiber-scoped tool dispatch & three-state settlement;
-//! - [`journal`]: single history write outlet with O(delta) CAS persistence;
-//! - [`settle`]: single non-blocking terminal settlement exit.
+//! `budget`, `route`, `turn`, `tool_phase`, `journal`, `settle`.
 
 pub(crate) mod budget;
 mod journal;
@@ -16,15 +11,15 @@ mod turn;
 pub use turn::PROVIDER_SERVICE_KEY;
 
 use crate::error::EngineError;
-use crate::event::EventSink;
+use crate::event::{EventSink, TerminalEventBundle};
 use crate::policy::EnginePolicies;
 use crate::run::budget::BudgetGuard;
 use crate::run::journal::SessionJournal;
 use crate::run::settle::{settle_run, RunCounters, Settlement};
 use crate::run::tool_phase::{ToolPhaseConfig, ToolPhaseContext};
-use crate::run::turn::{run_one_turn, run_with_correlation};
+use crate::run::turn::{prepare_run_resources, run_one_turn};
 use crate::session::{Clock, SessionCoordinator, SessionRunGuard, SessionStore};
-use crate::tools::{snapshot_tool_catalog, FrozenToolCatalog};
+use crate::tools::FrozenToolCatalog;
 use cordis::core::{CancelToken, Ctx};
 use cordis_agent_ir::{
     AgentEvent, AgentEventEnvelope, BudgetExceededReason, RunResult, ToolChoice, TurnBudget, Usage,
@@ -39,8 +34,11 @@ use tokio::time::Instant;
 pub(crate) struct FrozenRunPlan {
     pub(crate) session_id: String,
     pub(crate) run_id: String,
+    pub(crate) client_run_id: Option<String>,
+    pub(crate) parent_run_id: Option<String>,
     pub(crate) initial_input: Vec<UserContent>,
     pub(crate) resume: bool,
+    pub(crate) read_only_mode: bool,
     pub(crate) model_alias: Option<String>,
     pub(crate) requested_system_prompt: Option<String>,
     pub(crate) default_system_prompt: Option<String>,
@@ -49,6 +47,7 @@ pub(crate) struct FrozenRunPlan {
     pub(crate) correlation_id: Option<String>,
     pub(crate) budget: TurnBudget,
     pub(crate) tool_timeout: Option<Duration>,
+    pub(crate) store_timeout: Duration,
     pub(crate) cancel_grace: Duration,
     pub(crate) max_parallel_tools: usize,
     pub(crate) max_tool_output_bytes: usize,
@@ -63,8 +62,9 @@ pub(crate) struct LoopRuntime {
     pub(crate) clock: Arc<dyn Clock>,
     pub(crate) policies: EnginePolicies,
     pub(crate) cancel: CancelToken,
+    pub(crate) lifecycle_cancel: CancelToken,
     pub(crate) event_tx: mpsc::Sender<AgentEventEnvelope>,
-    pub(crate) terminal_event_tx: oneshot::Sender<AgentEventEnvelope>,
+    pub(crate) terminal_event_tx: oneshot::Sender<TerminalEventBundle>,
     pub(crate) terminal_result_tx: oneshot::Sender<RunResult>,
 }
 
@@ -74,6 +74,8 @@ pub(crate) struct RunState {
     pub(crate) sink: EventSink,
     pub(crate) cumulative_usage: Usage,
     pub(crate) compaction_level: u32,
+    pub(crate) model_context_window: Option<u32>,
+    pub(crate) model_max_output_tokens: Option<u32>,
 }
 
 struct RunExecution {
@@ -116,10 +118,14 @@ impl RunExecution {
                 plan.session_id.clone(),
                 rt.store,
                 Arc::clone(&rt.coordinator),
+                rt.lifecycle_cancel,
+                plan.store_timeout,
             ),
             sink,
             cumulative_usage: Usage::default(),
             compaction_level: 0,
+            model_context_window: None,
+            model_max_output_tokens: None,
         };
         Self {
             plan,
@@ -140,6 +146,8 @@ impl RunExecution {
                 AgentEvent::RunStarted {
                     session_id: self.plan.session_id.clone(),
                     run_id: self.plan.run_id.clone(),
+                    client_run_id: self.plan.client_run_id.clone(),
+                    parent_run_id: self.plan.parent_run_id.clone(),
                 },
                 &self.state.budget,
             )
@@ -151,6 +159,8 @@ impl RunExecution {
             .load(
                 self.plan.requested_system_prompt.as_ref(),
                 self.plan.default_system_prompt.as_ref(),
+                self.state.budget.cancel_token(),
+                self.clock.as_ref(),
             )
             .await
         {
@@ -165,24 +175,9 @@ impl RunExecution {
             return self.fail(err).await;
         }
 
-        let catalog_res = tokio::select! {
-            biased;
-            _ = self.state.budget.cancelled() => {
-                return self.finish(Settlement::cancelled(None, None)).await;
-            }
-            _ = self.state.budget.wait_wall_deadline() => {
-                return self
-                    .finish(Settlement::budget_exceeded(BudgetExceededReason::WallTime, None))
-                    .await;
-            }
-            res = run_with_correlation(
-                self.plan.correlation_id.as_deref(),
-                snapshot_tool_catalog(&self.ctx, self.state.budget.cancel_token()),
-            ) => res,
-        };
-        match catalog_res {
+        match prepare_run_resources(&self.ctx, &self.plan, &mut self.state).await {
             Ok(cat) => self.catalog = cat,
-            Err(err) => return self.fail(err).await,
+            Err(settlement) => return self.finish(*settlement).await,
         }
 
         if !self.plan.initial_input.is_empty() {
@@ -238,6 +233,8 @@ impl RunExecution {
         let counters = RunCounters {
             session_id: self.plan.session_id,
             run_id: self.plan.run_id,
+            client_run_id: self.plan.client_run_id,
+            parent_run_id: self.plan.parent_run_id,
             turns: self.state.budget.turns(),
             tool_calls: self.state.budget.tool_calls_executed(),
             usage: self.state.cumulative_usage,

@@ -9,8 +9,76 @@ use cordis_agent_ir::{
 };
 pub use cordis_agent_ir::{SessionAppend, SessionRecord, SESSION_SERVICE_KEY};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::time::Duration;
+
+/// Bounded timeout for terminal `<turn_aborted>` / budget-exhaustion persistence flushes so a slow
+/// or wedged store never stalls `App::close()` or run settlement while still persisting after run
+/// cancellation (keyed to `lifecycle_cancel`, not `run_cancel`).
+pub(crate) const TERMINAL_STORE_FLUSH_TIMEOUT: Duration = Duration::from_millis(1000);
+
+/// Cooperative cancellation and deadline context propagated to [`SessionStore`] operations.
+#[derive(Clone, Debug)]
+pub struct StoreCallCtx {
+    pub cancel: CancelToken,
+    pub timeout: Option<Duration>,
+}
+
+impl Default for StoreCallCtx {
+    fn default() -> Self {
+        Self {
+            cancel: CancelToken::new(),
+            timeout: None,
+        }
+    }
+}
+
+impl StoreCallCtx {
+    pub fn new(cancel: CancelToken, timeout: Option<Duration>) -> Self {
+        Self { cancel, timeout }
+    }
+
+    pub(crate) fn terminal(lifecycle_cancel: &CancelToken) -> Self {
+        Self {
+            cancel: lifecycle_cancel.clone(),
+            timeout: Some(TERMINAL_STORE_FLUSH_TIMEOUT),
+        }
+    }
+}
+
+async fn run_store_op<T, F>(
+    op_name: &'static str,
+    call_ctx: &StoreCallCtx,
+    fut: F,
+) -> EngineResult<T>
+where
+    F: Future<Output = EngineResult<T>>,
+{
+    if call_ctx.cancel.is_cancelled() {
+        return Err(EngineError::cancelled(format!(
+            "session store `{op_name}` cancelled"
+        )));
+    }
+    let sleep_deadline = async {
+        match call_ctx.timeout {
+            Some(dur) => tokio::time::sleep(dur).await,
+            None => std::future::pending::<()>().await,
+        }
+    };
+    tokio::select! {
+        biased;
+        _ = call_ctx.cancel.cancelled() => Err(EngineError::cancelled(format!(
+            "session store `{op_name}` cancelled"
+        ))),
+        _ = sleep_deadline => Err(EngineError::resource_exhausted(format!(
+            "session store `{op_name}` timed out after {}ms",
+            call_ctx.timeout.map_or(0, |d| d.as_millis())
+        ))),
+        res = fut => res,
+    }
+}
 
 // ============================================================================
 // Deterministic Clock & Run ID Injectables (ADR 0001 §2 Decision 7)
@@ -102,12 +170,80 @@ pub trait SessionStore: Send + Sync + 'static {
     fn evict_idle(&self, _protected_ids: &HashSet<String>) -> BoxFuture<EngineResult<bool>> {
         Box::pin(async { Ok(false) })
     }
+
+    /// Returns `true` when this store persists sessions durably (e.g. disk/DB via `"session@1"`).
+    ///
+    /// Persistent stores are bounded by active concurrency (`max_concurrent_runs`) rather than
+    /// total stored history count (`max_sessions`), preventing historical user sessions from
+    /// blocking new conversations or being silently deleted by in-memory LRU eviction.
+    fn is_persistent(&self) -> bool {
+        false
+    }
+
+    fn load_with_ctx(
+        &self,
+        session_id: &str,
+        call_ctx: &StoreCallCtx,
+    ) -> BoxFuture<EngineResult<Option<SessionRecord>>> {
+        let fut = self.load(session_id);
+        let ctx = call_ctx.clone();
+        Box::pin(async move { run_store_op("load", &ctx, fut).await })
+    }
+
+    fn append_with_ctx(
+        &self,
+        session_id: &str,
+        expected_version: u64,
+        delta: SessionAppend,
+        call_ctx: &StoreCallCtx,
+    ) -> BoxFuture<EngineResult<u64>> {
+        let fut = self.append(session_id, expected_version, delta);
+        let ctx = call_ctx.clone();
+        Box::pin(async move { run_store_op("append", &ctx, fut).await })
+    }
+
+    fn reset_with_ctx(
+        &self,
+        session_id: &str,
+        call_ctx: &StoreCallCtx,
+    ) -> BoxFuture<EngineResult<()>> {
+        let fut = self.reset(session_id);
+        let ctx = call_ctx.clone();
+        Box::pin(async move { run_store_op("reset", &ctx, fut).await })
+    }
+
+    fn session_count_with_ctx(&self, call_ctx: &StoreCallCtx) -> BoxFuture<EngineResult<usize>> {
+        let fut = self.session_count();
+        let ctx = call_ctx.clone();
+        Box::pin(async move { run_store_op("session_count", &ctx, fut).await })
+    }
+
+    fn contains_with_ctx(
+        &self,
+        session_id: &str,
+        call_ctx: &StoreCallCtx,
+    ) -> BoxFuture<EngineResult<bool>> {
+        let fut = self.contains(session_id);
+        let ctx = call_ctx.clone();
+        Box::pin(async move { run_store_op("contains", &ctx, fut).await })
+    }
+
+    fn evict_idle_with_ctx(
+        &self,
+        protected_ids: &HashSet<String>,
+        call_ctx: &StoreCallCtx,
+    ) -> BoxFuture<EngineResult<bool>> {
+        let fut = self.evict_idle(protected_ids);
+        let ctx = call_ctx.clone();
+        Box::pin(async move { run_store_op("evict_idle", &ctx, fut).await })
+    }
 }
 
 struct StoredSession {
     version: u64,
     system_prompt: Option<String>,
     messages: Vec<Message>,
+    compaction: Option<cordis_agent_ir::CompactionCheckpoint>,
     last_access_seq: AtomicU64,
 }
 
@@ -149,6 +285,7 @@ impl SessionStore for InMemorySessionStore {
                 version: entry.version,
                 system_prompt: entry.system_prompt.clone(),
                 messages: entry.messages.clone(),
+                compaction: entry.compaction.clone(),
             }
         });
         Box::pin(async move { Ok(rec) })
@@ -176,6 +313,9 @@ impl SessionStore for InMemorySessionStore {
                     if let Some(prompt) = delta.set_system_prompt {
                         entry.system_prompt = prompt;
                     }
+                    if let Some(compaction) = delta.set_compaction {
+                        entry.compaction = compaction;
+                    }
                     entry.messages.extend(delta.messages);
                     entry.version = entry.version.saturating_add(1);
                     entry.last_access_seq.store(seq, Ordering::Relaxed);
@@ -192,12 +332,14 @@ impl SessionStore for InMemorySessionStore {
                     ))
                 } else {
                     let system_prompt = delta.set_system_prompt.flatten();
+                    let compaction = delta.set_compaction.flatten();
                     map.insert(
                         session_id.to_string(),
                         StoredSession {
                             version: 1,
                             system_prompt,
                             messages: delta.messages,
+                            compaction,
                             last_access_seq: AtomicU64::new(seq),
                         },
                     );
@@ -250,20 +392,25 @@ impl CordisSessionStore {
         Self { ctx }
     }
 
-    async fn call_session(
+    async fn call_session_with_ctx(
         &self,
         method: &'static str,
         payload: serde_json::Value,
+        call_ctx: &StoreCallCtx,
     ) -> EngineResult<serde_json::Value> {
         if self.ctx.get(SESSION_SERVICE_KEY).is_none() {
             return Err(EngineError::lifecycle_unavailable(format!(
                 "session@1 service is not available for `{method}` (fail-closed)"
             )));
         }
-        self.ctx
-            .call_iface_with(SESSION_SERVICE_KEY, 1, method, payload, CallOptions::new())
-            .await
-            .map_err(|err| classify_session_call_error(method, &err))
+        let call_opts = CallOptions::new().with_cancel(call_ctx.cancel.clone());
+        let call_fut = async {
+            self.ctx
+                .call_iface_with(SESSION_SERVICE_KEY, 1, method, payload, call_opts)
+                .await
+                .map_err(|err| classify_session_call_error(method, &err))
+        };
+        run_store_op(method, call_ctx, call_fut).await
     }
 }
 
@@ -274,6 +421,7 @@ fn classify_session_call_error(method: &str, err: &cordis::core::Error) -> Engin
             let kind = match payload.code.as_str() {
                 "session.busy" => EngineErrorKind::SessionBusy,
                 "session.bad_request" => EngineErrorKind::BadRequest,
+                "session.cancelled" | "host_cancel" => EngineErrorKind::Cancelled,
                 "session.corrupt" | "session.protocol" => EngineErrorKind::Protocol,
                 "session.io" => EngineErrorKind::ResourceExhausted,
                 _ => EngineErrorKind::LifecycleUnavailable,
@@ -286,15 +434,28 @@ fn classify_session_call_error(method: &str, err: &cordis::core::Error) -> Engin
 }
 
 impl SessionStore for CordisSessionStore {
+    fn is_persistent(&self) -> bool {
+        true
+    }
+
     fn load(&self, session_id: &str) -> BoxFuture<EngineResult<Option<SessionRecord>>> {
+        self.load_with_ctx(session_id, &StoreCallCtx::default())
+    }
+
+    fn load_with_ctx(
+        &self,
+        session_id: &str,
+        call_ctx: &StoreCallCtx,
+    ) -> BoxFuture<EngineResult<Option<SessionRecord>>> {
         let this = self.clone();
+        let ctx = call_ctx.clone();
         let req = SessionLoadRequest {
             session_id: session_id.to_string(),
         };
         Box::pin(async move {
             let payload = serde_json::to_value(req)
                 .map_err(|e| EngineError::protocol(format!("serialize session load: {e}")))?;
-            let raw = this.call_session("load", payload).await?;
+            let raw = this.call_session_with_ctx("load", payload, &ctx).await?;
             serde_json::from_value(raw)
                 .map_err(|e| EngineError::protocol(format!("invalid session@1::load reply: {e}")))
         })
@@ -306,7 +467,23 @@ impl SessionStore for CordisSessionStore {
         expected_version: u64,
         delta: SessionAppend,
     ) -> BoxFuture<EngineResult<u64>> {
+        self.append_with_ctx(
+            session_id,
+            expected_version,
+            delta,
+            &StoreCallCtx::default(),
+        )
+    }
+
+    fn append_with_ctx(
+        &self,
+        session_id: &str,
+        expected_version: u64,
+        delta: SessionAppend,
+        call_ctx: &StoreCallCtx,
+    ) -> BoxFuture<EngineResult<u64>> {
         let this = self.clone();
+        let ctx = call_ctx.clone();
         let req = SessionAppendRequest {
             session_id: session_id.to_string(),
             expected_version,
@@ -315,7 +492,7 @@ impl SessionStore for CordisSessionStore {
         Box::pin(async move {
             let payload = serde_json::to_value(req)
                 .map_err(|e| EngineError::protocol(format!("serialize session append: {e}")))?;
-            let raw = this.call_session("append", payload).await?;
+            let raw = this.call_session_with_ctx("append", payload, &ctx).await?;
             let resp: SessionAppendResponse = serde_json::from_value(raw).map_err(|e| {
                 EngineError::protocol(format!("invalid session@1::append reply: {e}"))
             })?;
@@ -324,22 +501,38 @@ impl SessionStore for CordisSessionStore {
     }
 
     fn reset(&self, session_id: &str) -> BoxFuture<EngineResult<()>> {
+        self.reset_with_ctx(session_id, &StoreCallCtx::default())
+    }
+
+    fn reset_with_ctx(
+        &self,
+        session_id: &str,
+        call_ctx: &StoreCallCtx,
+    ) -> BoxFuture<EngineResult<()>> {
         let this = self.clone();
+        let ctx = call_ctx.clone();
         let req = SessionResetRequest {
             session_id: session_id.to_string(),
         };
         Box::pin(async move {
             let payload = serde_json::to_value(req)
                 .map_err(|e| EngineError::protocol(format!("serialize session reset: {e}")))?;
-            let _ = this.call_session("reset", payload).await?;
+            let _ = this.call_session_with_ctx("reset", payload, &ctx).await?;
             Ok(())
         })
     }
 
     fn session_count(&self) -> BoxFuture<EngineResult<usize>> {
+        self.session_count_with_ctx(&StoreCallCtx::default())
+    }
+
+    fn session_count_with_ctx(&self, call_ctx: &StoreCallCtx) -> BoxFuture<EngineResult<usize>> {
         let this = self.clone();
+        let ctx = call_ctx.clone();
         Box::pin(async move {
-            let raw = this.call_session("count", serde_json::json!({})).await?;
+            let raw = this
+                .call_session_with_ctx("count", serde_json::json!({}), &ctx)
+                .await?;
             let resp: SessionCountResponse = serde_json::from_value(raw).map_err(|e| {
                 EngineError::protocol(format!("invalid session@1::count reply: {e}"))
             })?;
@@ -348,14 +541,25 @@ impl SessionStore for CordisSessionStore {
     }
 
     fn contains(&self, session_id: &str) -> BoxFuture<EngineResult<bool>> {
+        self.contains_with_ctx(session_id, &StoreCallCtx::default())
+    }
+
+    fn contains_with_ctx(
+        &self,
+        session_id: &str,
+        call_ctx: &StoreCallCtx,
+    ) -> BoxFuture<EngineResult<bool>> {
         let this = self.clone();
+        let ctx = call_ctx.clone();
         let req = SessionContainsRequest {
             session_id: session_id.to_string(),
         };
         Box::pin(async move {
             let payload = serde_json::to_value(req)
                 .map_err(|e| EngineError::protocol(format!("serialize session contains: {e}")))?;
-            let raw = this.call_session("contains", payload).await?;
+            let raw = this
+                .call_session_with_ctx("contains", payload, &ctx)
+                .await?;
             let resp: SessionContainsResponse = serde_json::from_value(raw).map_err(|e| {
                 EngineError::protocol(format!("invalid session@1::contains reply: {e}"))
             })?;
@@ -364,14 +568,25 @@ impl SessionStore for CordisSessionStore {
     }
 
     fn evict_idle(&self, protected_ids: &HashSet<String>) -> BoxFuture<EngineResult<bool>> {
+        self.evict_idle_with_ctx(protected_ids, &StoreCallCtx::default())
+    }
+
+    fn evict_idle_with_ctx(
+        &self,
+        protected_ids: &HashSet<String>,
+        call_ctx: &StoreCallCtx,
+    ) -> BoxFuture<EngineResult<bool>> {
         let this = self.clone();
+        let ctx = call_ctx.clone();
         let req = SessionEvictIdleRequest {
             protected_ids: protected_ids.iter().cloned().collect(),
         };
         Box::pin(async move {
             let payload = serde_json::to_value(req)
                 .map_err(|e| EngineError::protocol(format!("serialize session evict_idle: {e}")))?;
-            let raw = this.call_session("evict_idle", payload).await?;
+            let raw = this
+                .call_session_with_ctx("evict_idle", payload, &ctx)
+                .await?;
             let resp: SessionEvictIdleResponse = serde_json::from_value(raw).map_err(|e| {
                 EngineError::protocol(format!("invalid session@1::evict_idle reply: {e}"))
             })?;
@@ -413,9 +628,12 @@ impl SessionCoordinator {
         self.active.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Atomically acquire the active run slot for `session_id`, enforcing single-run-per-session
-    /// serialization, `max_sessions` capacity across stored and unpersisted in-flight sessions,
-    /// and optional `EvictionPolicy::LruIdle` without holding a synchronous mutex across `.await`.
+    /// Atomically acquire the active run slot for `session_id`:
+    /// - For persistent stores (`store.is_persistent() == true`): O(1) synchronous admission under
+    ///   `active` mutex enforcing single-run-per-session serialization and `max_concurrent_runs`
+    ///   with ZERO global RPC locks and ZERO eviction of historical disk sessions.
+    /// - For ephemeral in-memory stores: additionally enforces `max_sessions` capacity + optional
+    ///   `EvictionPolicy::LruIdle`, with every store call bounded by `store_ctx`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn try_acquire_run(
         self: &Arc<Self>,
@@ -424,20 +642,67 @@ impl SessionCoordinator {
         max_steer_queue: usize,
         store: &dyn SessionStore,
         max_sessions: usize,
+        max_concurrent_runs: usize,
         eviction: EvictionPolicy,
+        store_ctx: &StoreCallCtx,
     ) -> EngineResult<SessionRunGuard> {
-        if self.lock_active().contains_key(session_id) {
-            return Err(EngineError::session_busy(session_id));
+        if store.is_persistent() {
+            let mut active = self.lock_active();
+            if active.contains_key(session_id) {
+                return Err(EngineError::session_busy(session_id));
+            }
+            if active.len() >= max_concurrent_runs {
+                return Err(EngineError::resource_exhausted(format!(
+                    "concurrent run capacity reached (max_concurrent_runs={max_concurrent_runs})"
+                )));
+            }
+            active.insert(
+                session_id.to_string(),
+                ActiveRunState {
+                    run_cancel,
+                    steer_queue: VecDeque::new(),
+                    max_steer_queue: max_steer_queue.max(1),
+                    unpersisted: false,
+                },
+            );
+            return Ok(SessionRunGuard {
+                coordinator: Arc::clone(self),
+                session_id: session_id.to_string(),
+                released: false,
+            });
         }
 
-        let _gate = self.admission_gate.lock().await;
-        if self.lock_active().contains_key(session_id) {
-            return Err(EngineError::session_busy(session_id));
+        {
+            let active = self.lock_active();
+            if active.contains_key(session_id) {
+                return Err(EngineError::session_busy(session_id));
+            }
+            if active.len() >= max_concurrent_runs {
+                return Err(EngineError::resource_exhausted(format!(
+                    "concurrent run capacity reached (max_concurrent_runs={max_concurrent_runs})"
+                )));
+            }
         }
 
-        let exists_in_store = store.contains(session_id).await?;
+        let _gate = run_store_op("admission_gate", store_ctx, async {
+            Ok(self.admission_gate.lock().await)
+        })
+        .await?;
+        {
+            let active = self.lock_active();
+            if active.contains_key(session_id) {
+                return Err(EngineError::session_busy(session_id));
+            }
+            if active.len() >= max_concurrent_runs {
+                return Err(EngineError::resource_exhausted(format!(
+                    "concurrent run capacity reached (max_concurrent_runs={max_concurrent_runs})"
+                )));
+            }
+        }
+
+        let exists_in_store = store.contains_with_ctx(session_id, store_ctx).await?;
         if !exists_in_store {
-            let mut stored_count = store.session_count().await?;
+            let mut stored_count = store.session_count_with_ctx(store_ctx).await?;
             let active_unpersisted = self
                 .lock_active()
                 .values()
@@ -451,12 +716,12 @@ impl SessionCoordinator {
                 }
                 let protected: HashSet<String> = self.lock_active().keys().cloned().collect();
                 while stored_count.saturating_add(active_unpersisted) >= max_sessions {
-                    if !store.evict_idle(&protected).await? {
+                    if !store.evict_idle_with_ctx(&protected, store_ctx).await? {
                         return Err(EngineError::resource_exhausted(format!(
                             "session capacity reached (max_sessions={max_sessions})"
                         )));
                     }
-                    stored_count = store.session_count().await?;
+                    stored_count = store.session_count_with_ctx(store_ctx).await?;
                 }
             }
         }
@@ -589,9 +854,13 @@ impl SessionCoordinator {
         &self,
         session_id: &str,
         store: &dyn SessionStore,
+        store_ctx: &StoreCallCtx,
     ) -> EngineResult<SessionSnapshot> {
         let is_running = self.is_running(session_id);
-        let rec = store.load(session_id).await?.unwrap_or_default();
+        let rec = store
+            .load_with_ctx(session_id, store_ctx)
+            .await?
+            .unwrap_or_default();
         Ok(SessionSnapshot {
             session_id: session_id.to_string(),
             system_prompt: rec.system_prompt,
@@ -601,15 +870,45 @@ impl SessionCoordinator {
     }
 
     pub(crate) async fn reset_if_idle(
-        &self,
+        self: &Arc<Self>,
         session_id: &str,
         store: &dyn SessionStore,
+        store_ctx: &StoreCallCtx,
     ) -> EngineResult<()> {
-        let _gate = self.admission_gate.lock().await;
+        if store.is_persistent() {
+            // Reserve a per-session slot without touching the global admission gate so slow resets
+            // on one session never block runs on unrelated sessions.
+            let _guard = {
+                let mut active = self.lock_active();
+                if active.contains_key(session_id) {
+                    return Err(EngineError::session_busy(session_id));
+                }
+                active.insert(
+                    session_id.to_string(),
+                    ActiveRunState {
+                        run_cancel: CancelToken::new(),
+                        steer_queue: VecDeque::new(),
+                        max_steer_queue: 1,
+                        unpersisted: false,
+                    },
+                );
+                SessionRunGuard {
+                    coordinator: Arc::clone(self),
+                    session_id: session_id.to_string(),
+                    released: false,
+                }
+            };
+            return store.reset_with_ctx(session_id, store_ctx).await;
+        }
+
+        let _gate = run_store_op("admission_gate", store_ctx, async {
+            Ok(self.admission_gate.lock().await)
+        })
+        .await?;
         if self.lock_active().contains_key(session_id) {
             return Err(EngineError::session_busy(session_id));
         }
-        store.reset(session_id).await
+        store.reset_with_ctx(session_id, store_ctx).await
     }
 }
 

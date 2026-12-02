@@ -1,5 +1,8 @@
-use crate::config::{validate_config, EnginePluginConfig};
-use crate::policy::{ContextPolicy, EnginePolicies, RunObserver, ToolPolicy};
+use crate::config::{validate_config, ApprovalMode, EnginePluginConfig, SessionBackendMode};
+use crate::policy::{
+    ContextPolicy, CordisApprovalProvider, EnginePolicies, GovernedToolPolicy, RunObserver,
+    ToolPolicy,
+};
 use crate::run::PROVIDER_SERVICE_KEY;
 use crate::service::{EngineService, ENGINE_SERVICE_KEY};
 use crate::session::{
@@ -8,6 +11,7 @@ use crate::session::{
 };
 use crate::tools::TOOLS_SERVICE_KEY;
 use cordis::core::{BoxFuture, Config, Ctx, Dyn, Inject, Plugin, ValidationError};
+use cordis_agent_ir::APPROVAL_SERVICE_KEY;
 use std::sync::Arc;
 
 /// Cordis T2 plugin mounting [`EngineService`] on service key `"engine@1"`.
@@ -25,6 +29,7 @@ pub struct EnginePlugin {
     clock: Arc<dyn Clock>,
     run_id_gen: Arc<dyn RunIdGenerator>,
     policies: EnginePolicies,
+    custom_tool_policy: bool,
 }
 
 impl Default for EnginePlugin {
@@ -40,6 +45,7 @@ impl EnginePlugin {
             clock: Arc::new(SystemClock),
             run_id_gen: Arc::new(AtomicRunIdGenerator::new()),
             policies: EnginePolicies::default(),
+            custom_tool_policy: false,
         }
     }
 
@@ -71,6 +77,7 @@ impl EnginePlugin {
     /// Replace the in-process [`ToolPolicy`] (approval gating, doom-loop guard, output spill).
     pub fn with_tool_policy(mut self, policy: Arc<dyn ToolPolicy>) -> Self {
         self.policies.tool = policy;
+        self.custom_tool_policy = true;
         self
     }
 
@@ -105,11 +112,103 @@ impl Plugin for EnginePlugin {
         vec![
             TOOLS_SERVICE_KEY.to_string(),
             SESSION_SERVICE_KEY.to_string(),
+            APPROVAL_SERVICE_KEY.to_string(),
         ]
     }
 
     fn provision(&self) -> Vec<String> {
         vec![ENGINE_SERVICE_KEY.to_string()]
+    }
+
+    fn config_schema(&self) -> Option<String> {
+        Some(
+            serde_json::json!({
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "title": "EnginePluginConfig",
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "default_model": { "type": ["string", "null"] },
+                    "default_system_prompt": { "type": ["string", "null"] },
+                    "default_budget": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                            "max_turns": { "type": "integer", "minimum": 1 },
+                            "max_tool_calls": { "type": "integer", "minimum": 1 },
+                            "max_wall_time_ms": { "type": ["integer", "null"], "minimum": 1 }
+                        }
+                    },
+                    "max_parallel_tools": { "type": "integer", "minimum": 1 },
+                    "max_tool_output_bytes": { "type": "integer", "minimum": 1024 },
+                    "max_turn_tool_output_bytes": { "type": "integer", "minimum": 1024 },
+                    "max_tool_image_bytes": { "type": "integer", "minimum": 1024 },
+                    "default_tool_timeout_ms": { "type": ["integer", "null"], "minimum": 1 },
+                    "cancel_grace_ms": { "type": "integer", "minimum": 0 },
+                    "max_steer_queue": { "type": "integer", "minimum": 1 },
+                    "max_sessions": { "type": "integer", "minimum": 1 },
+                    "max_concurrent_runs": { "type": "integer", "minimum": 1 },
+                    "store_timeout_ms": { "type": "integer", "minimum": 1 },
+                    "session_eviction": { "type": "string", "enum": ["reject", "lru_idle"] },
+                    "session_backend": { "type": "string", "enum": ["auto", "memory", "cordis_service"] },
+                    "event_channel_capacity": { "type": "integer", "minimum": 1 },
+                    "require_session_service": { "type": "boolean" },
+                    "read_only_mode": { "type": "boolean" },
+                    "approval_mode": { "type": "string", "enum": ["auto", "allow_all", "fail_closed_writes"] }
+                }
+            })
+            .to_string(),
+        )
+    }
+
+    fn volatile_paths(&self) -> Vec<String> {
+        vec![
+            "default_budget.max_turns".to_string(),
+            "default_budget.max_tool_calls".to_string(),
+            "default_tool_timeout_ms".to_string(),
+            "max_parallel_tools".to_string(),
+            "read_only_mode".to_string(),
+            "store_timeout_ms".to_string(),
+        ]
+    }
+
+    fn apply_volatile(&self, ctx: &Ctx, values: &[(String, Config)]) -> cordis::core::Result<()> {
+        let svc =
+            EngineService::of(ctx).map_err(|e| -> cordis::core::Error { e.to_string().into() })?;
+        let mut cfg = svc.config();
+        for (path, val) in values {
+            match path.as_str() {
+                "default_budget.max_turns" if !val.is_null() => {
+                    cfg.default_budget.max_turns = serde_json::from_value(val.clone())
+                        .map_err(|e| format!("invalid volatile default_budget.max_turns: {e}"))?;
+                }
+                "default_budget.max_tool_calls" if !val.is_null() => {
+                    cfg.default_budget.max_tool_calls = serde_json::from_value(val.clone())
+                        .map_err(|e| {
+                            format!("invalid volatile default_budget.max_tool_calls: {e}")
+                        })?;
+                }
+                "default_tool_timeout_ms" => {
+                    cfg.default_tool_timeout_ms = serde_json::from_value(val.clone())
+                        .map_err(|e| format!("invalid volatile default_tool_timeout_ms: {e}"))?;
+                }
+                "max_parallel_tools" if !val.is_null() => {
+                    cfg.max_parallel_tools = serde_json::from_value(val.clone())
+                        .map_err(|e| format!("invalid volatile max_parallel_tools: {e}"))?;
+                }
+                "read_only_mode" if !val.is_null() => {
+                    cfg.read_only_mode = serde_json::from_value(val.clone())
+                        .map_err(|e| format!("invalid volatile read_only_mode: {e}"))?;
+                }
+                "store_timeout_ms" if !val.is_null() => {
+                    cfg.store_timeout_ms = serde_json::from_value(val.clone())
+                        .map_err(|e| format!("invalid volatile store_timeout_ms: {e}"))?;
+                }
+                _ => {}
+            }
+        }
+        svc.apply_config(cfg)
+            .map_err(|e| -> cordis::core::Error { e.to_string().into() })
     }
 
     fn validate(&self, raw: Config) -> std::result::Result<Config, ValidationError> {
@@ -128,7 +227,8 @@ impl Plugin for EnginePlugin {
         let external_store = self.session_store.clone();
         let clock = Arc::clone(&self.clock);
         let run_id_gen = Arc::clone(&self.run_id_gen);
-        let policies = self.policies.clone();
+        let mut policies = self.policies.clone();
+        let custom_tool_policy = self.custom_tool_policy;
         Box::pin(async move {
             let parsed: EnginePluginConfig = if config.is_null() {
                 EnginePluginConfig::default()
@@ -142,17 +242,64 @@ impl Plugin for EnginePlugin {
                     format!("invalid cordis-agent-engine config: {}", issues.join("; ")).into(),
                 );
             }
+            if !custom_tool_policy {
+                let has_approval_svc = ctx.get(APPROVAL_SERVICE_KEY).is_some();
+                let governed = match parsed.approval_mode {
+                    ApprovalMode::AllowAll => {
+                        GovernedToolPolicy::new().with_require_approval_for_writes(false)
+                    }
+                    ApprovalMode::FailClosedWrites => {
+                        let base = GovernedToolPolicy::new().with_require_approval_for_writes(true);
+                        if has_approval_svc {
+                            base.with_approval_provider(Arc::new(CordisApprovalProvider::new(
+                                ctx.clone(),
+                            )))
+                        } else {
+                            base
+                        }
+                    }
+                    ApprovalMode::Auto => {
+                        if has_approval_svc {
+                            GovernedToolPolicy::new()
+                                .with_require_approval_for_writes(true)
+                                .with_approval_provider(Arc::new(CordisApprovalProvider::new(
+                                    ctx.clone(),
+                                )))
+                        } else {
+                            GovernedToolPolicy::new().with_require_approval_for_writes(false)
+                        }
+                    }
+                };
+                policies.tool = Arc::new(governed);
+            }
             let store: Arc<dyn SessionStore> = if let Some(ext) = external_store {
                 ext
-            } else if ctx.get(SESSION_SERVICE_KEY).is_some() {
-                Arc::new(CordisSessionStore::new(ctx.clone()))
-            } else if parsed.require_session_service {
-                return Err(
-                    "require_session_service is true, but Cordis `session@1` service is not mounted (fail-closed)"
-                        .into(),
-                );
             } else {
-                Arc::new(InMemorySessionStore::new())
+                let effective_mode = if parsed.require_session_service {
+                    SessionBackendMode::CordisService
+                } else {
+                    parsed.session_backend
+                };
+                match effective_mode {
+                    SessionBackendMode::Memory => Arc::new(InMemorySessionStore::new()),
+                    SessionBackendMode::CordisService => {
+                        if ctx.get(SESSION_SERVICE_KEY).is_some() {
+                            Arc::new(CordisSessionStore::new(ctx.clone()))
+                        } else {
+                            return Err(
+                                "session_backend=cordis_service (or require_session_service=true), but Cordis `session@1` service is not mounted (fail-closed)"
+                                    .into(),
+                            );
+                        }
+                    }
+                    SessionBackendMode::Auto => {
+                        if ctx.get(SESSION_SERVICE_KEY).is_some() {
+                            Arc::new(CordisSessionStore::new(ctx.clone()))
+                        } else {
+                            Arc::new(InMemorySessionStore::new())
+                        }
+                    }
+                }
             };
             let service = Arc::new(
                 EngineService::with_dependencies_and_policies(

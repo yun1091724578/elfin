@@ -1,11 +1,13 @@
 //! Single event-emission outlet (`EventSink`) implementing ADR 0002 D5/D6:
 //! - Wraps every event in [`AgentEventEnvelope`] (`v = 1`, strictly monotonic per-run `seq`,
 //!   `ts_ms`, `session_id`, `run_id`);
-//! - Separates Reliable lifecycle events from Hot text/thinking deltas via **lossless coalescing**
-//!   when the bounded `mpsc` channel is saturated (zero dropped characters, bounded memory, zero
-//!   extra background tasks);
-//! - Delivers the unique terminal event and [`RunResult`] over dedicated non-blocking `oneshot`
-//!   channels after closing `mpsc`, guaranteeing zero `App::close()` deadlock under slow consumers.
+//! - Separates Reliable lifecycle events from Hot `TextDelta` / `ThinkingDelta` / `ToolCallDelta`
+//!   streams via **lossless coalescing** when the bounded `mpsc` channel is saturated, flushing
+//!   immediately on the first available channel permit (zero stuck buffering, zero dropped
+//!   characters, bounded memory, zero extra background tasks);
+//! - Delivers any final unsent coalesced delta + the unique terminal event and [`RunResult`] over
+//!   dedicated non-blocking `oneshot` channels after closing `mpsc`, guaranteeing BOTH zero
+//!   dropped characters AND zero `App::close()` deadlock under slow consumers.
 
 use crate::policy::RunObserver;
 use crate::run::budget::BudgetGuard;
@@ -14,20 +16,32 @@ use cordis::core::Ctx;
 use cordis_agent_ir::{
     AgentEvent, AgentEventEnvelope, AssistantMessageEvent, RunResult, AGENT_EVENT_SCHEMA_VERSION,
 };
+use serde_json::Value;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 
 /// Upper bound on a single coalesced hot delta buffer (1 MiB) before applying backpressure.
 const MAX_COALESCED_DELTA_BYTES: usize = 1024 * 1024;
+/// Bounded per-event timeout for notifying non-terminal read-only observers so a slow Cordis
+/// listener never backpressures the upstream provider stream.
+const NON_TERMINAL_OBSERVER_TIMEOUT: Duration = Duration::from_millis(100);
 /// Bounded timeout for notifying read-only observers on terminal run settlement so a slow/hung
 /// Cordis listener can never deadlock `App::close()` or `engine.cancel()`.
 const TERMINAL_OBSERVER_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// Non-blocking terminal delivery bundle carrying an optional final coalesced hot delta (when
+/// `mpsc` remained full at run end) followed by the unique terminal `Run*` envelope.
+pub(crate) struct TerminalEventBundle {
+    pub(crate) flushed_delta: Option<AgentEventEnvelope>,
+    pub(crate) terminal: AgentEventEnvelope,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DeltaKind {
     Text,
     Thinking,
+    ToolCall,
 }
 
 struct PendingDelta {
@@ -35,6 +49,7 @@ struct PendingDelta {
     content_index: usize,
     kind: DeltaKind,
     buffer: String,
+    partial_arguments: Option<Value>,
 }
 
 impl PendingDelta {
@@ -48,6 +63,11 @@ impl PendingDelta {
                 content_index: self.content_index,
                 delta: self.buffer,
             },
+            DeltaKind::ToolCall => AssistantMessageEvent::ToolCallDelta {
+                content_index: self.content_index,
+                delta: self.buffer,
+                partial_arguments: self.partial_arguments,
+            },
         };
         AgentEvent::ModelEvent {
             turn: self.turn,
@@ -57,7 +77,7 @@ impl PendingDelta {
 }
 
 /// Owned per-run event sink tracking sequence numbers, hot-delta coalescing, read-only
-/// observation fan-out, and guaranteed non-blocking terminal delivery.
+/// observation fan-out, and guaranteed non-blocking, lossless terminal delivery.
 pub(crate) struct EventSink {
     session_id: String,
     run_id: String,
@@ -65,7 +85,7 @@ pub(crate) struct EventSink {
     ctx: Option<Ctx>,
     observers: Vec<Arc<dyn RunObserver>>,
     event_tx: Option<mpsc::Sender<AgentEventEnvelope>>,
-    terminal_event_tx: Option<oneshot::Sender<AgentEventEnvelope>>,
+    terminal_event_tx: Option<oneshot::Sender<TerminalEventBundle>>,
     terminal_result_tx: Option<oneshot::Sender<RunResult>>,
     next_seq: u64,
     first_seq: u64,
@@ -78,7 +98,7 @@ impl EventSink {
         run_id: String,
         clock: Arc<dyn Clock>,
         event_tx: mpsc::Sender<AgentEventEnvelope>,
-        terminal_event_tx: oneshot::Sender<AgentEventEnvelope>,
+        terminal_event_tx: oneshot::Sender<TerminalEventBundle>,
         terminal_result_tx: oneshot::Sender<RunResult>,
     ) -> Self {
         Self {
@@ -104,15 +124,16 @@ impl EventSink {
 
     /// Emit a non-terminal [`AgentEvent`].
     ///
-    /// - Hot `TextDelta` / `ThinkingDelta` events try non-blocking delivery first; when the
-    ///   channel is full, consecutive deltas for the same `(turn, content_index, kind)` are
-    ///   **losslessly coalesced** in memory up to [`MAX_COALESCED_DELTA_BYTES`] so a slow UI
-    ///   consumer neither stalls the upstream stream nor loses a single character.
+    /// - Hot `TextDelta` / `ThinkingDelta` / `ToolCallDelta` events coalesce losslessly while
+    ///   `mpsc` is full and flush immediately as soon as any permit becomes available.
     /// - Reliable lifecycle events flush any buffered delta first, wait on the bounded channel
-    ///   raced against `budget` (cancel + wall deadline), and notify read-only observers.
+    ///   raced against `budget` (cancel + wall deadline), and notify read-only observers within a
+    ///   bounded timeout.
     pub(crate) async fn emit(&mut self, event: AgentEvent, budget: &BudgetGuard) {
-        if let Some((turn, content_index, kind, delta)) = extract_hot_delta(&event) {
-            self.emit_hot_delta(turn, content_index, kind, delta, budget)
+        if let Some((turn, content_index, kind, delta, partial_arguments)) =
+            extract_hot_delta(&event)
+        {
+            self.emit_hot_delta(turn, content_index, kind, delta, partial_arguments, budget)
                 .await;
             return;
         }
@@ -123,16 +144,15 @@ impl EventSink {
     }
 
     /// Reserve the terminal event sequence range `(event_seq_start, event_seq_end)`, notify
-    /// read-only observers within a bounded timeout, and deliver the final `AgentEventEnvelope`
-    /// and `RunResult` on dedicated non-blocking `oneshot` channels after closing `mpsc`.
+    /// read-only observers within a bounded timeout, and deliver any remaining coalesced hot
+    /// delta + final `AgentEventEnvelope` and `RunResult` on dedicated non-blocking `oneshot`
+    /// channels after closing `mpsc`.
     pub(crate) async fn finish(
         mut self,
         mut result: RunResult,
         build_terminal_event: impl FnOnce(RunResult) -> AgentEvent,
     ) {
-        // Best-effort flush any pending coalesced delta into the mpsc before closing it.
-        // Use `try_reserve_owned()` so we never burn a `seq` number if the channel is already
-        // saturated or closed on abort.
+        let mut overflow_flushed_delta: Option<AgentEventEnvelope> = None;
         if let Some(pending) = self.pending_delta.take() {
             let permit = self
                 .event_tx
@@ -141,6 +161,11 @@ impl EventSink {
             if let Some(permit) = permit {
                 let env = self.wrap(pending.into_event());
                 permit.send(env);
+            } else if self.event_tx.as_ref().is_some_and(|tx| !tx.is_closed()) {
+                // Channel is full (slow consumer), NOT closed: carry the coalesced delta
+                // losslessly via the non-blocking terminal `oneshot` bundle right before the
+                // terminal event so zero characters are ever dropped and `finish()` never blocks.
+                overflow_flushed_delta = Some(self.wrap(pending.into_event()));
             }
         }
 
@@ -165,9 +190,9 @@ impl EventSink {
         // Close non-terminal event stream BEFORE terminal delivery.
         drop(self.event_tx.take());
 
-        // Notify read-only observers (e.g. Cordis `ctx.emit("agent/run_finished", ...)`) within a
-        // bounded timeout so fast listeners observe deterministically before `run()` returns,
-        // while hung listeners can never deadlock `App::close()` or cancellation.
+        // Notify read-only observers within a bounded timeout so fast listeners observe
+        // deterministically before `run()` returns, while hung listeners can never deadlock
+        // `App::close()` or cancellation.
         if let Some(ctx) = self.ctx.as_ref() {
             if !self.observers.is_empty() {
                 let obs_fut = async {
@@ -180,7 +205,10 @@ impl EventSink {
         }
 
         if let Some(tx) = self.terminal_event_tx.take() {
-            let _ = tx.send(terminal_envelope);
+            let _ = tx.send(TerminalEventBundle {
+                flushed_delta: overflow_flushed_delta,
+                terminal: terminal_envelope,
+            });
         }
         if let Some(tx) = self.terminal_result_tx.take() {
             let _ = tx.send(result);
@@ -193,6 +221,7 @@ impl EventSink {
         content_index: usize,
         kind: DeltaKind,
         delta: String,
+        partial_arguments: Option<Value>,
         budget: &BudgetGuard,
     ) {
         if self.event_tx.as_ref().is_none_or(|tx| tx.is_closed()) {
@@ -209,32 +238,13 @@ impl EventSink {
             }
         }
 
-        // Fast path: no pending buffer and channel has immediate capacity -> zero buffering latency!
-        if self.pending_delta.is_none() {
-            let permit = self
-                .event_tx
-                .as_ref()
-                .and_then(|tx| tx.clone().try_reserve_owned().ok());
-            if let Some(permit) = permit {
-                let env = self.wrap(
-                    PendingDelta {
-                        turn,
-                        content_index,
-                        kind,
-                        buffer: delta,
-                    }
-                    .into_event(),
-                );
-                self.notify_observers(&env, budget).await;
-                permit.send(env);
-                return;
-            }
-        }
-
-        // Coalescing path: channel is full -> append losslessly into pending buffer.
+        // Merge into pending buffer first (preserving exact order even when draining after backpressure).
         let hit_cap = match self.pending_delta.as_mut() {
             Some(pending) => {
                 pending.buffer.push_str(&delta);
+                if partial_arguments.is_some() {
+                    pending.partial_arguments = partial_arguments;
+                }
                 pending.buffer.len() >= MAX_COALESCED_DELTA_BYTES
             }
             None => {
@@ -244,10 +254,26 @@ impl EventSink {
                     content_index,
                     kind,
                     buffer: delta,
+                    partial_arguments,
                 });
                 len >= MAX_COALESCED_DELTA_BYTES
             }
         };
+
+        // Always try non-blocking send immediately: as soon as the consumer drains even 1 slot,
+        // the entire coalesced delta flushes right away instead of staying stuck until block end!
+        let permit = self
+            .event_tx
+            .as_ref()
+            .and_then(|tx| tx.clone().try_reserve_owned().ok());
+        if let Some(permit) = permit {
+            if let Some(pending) = self.pending_delta.take() {
+                let env = self.wrap(pending.into_event());
+                self.notify_observers(&env, budget).await;
+                permit.send(env);
+            }
+            return;
+        }
 
         if hit_cap {
             self.flush_pending_delta(budget).await;
@@ -282,7 +308,7 @@ impl EventSink {
             biased;
             _ = budget.cancelled() => {}
             _ = budget.wait_wall_deadline() => {}
-            _ = fut => {}
+            _ = tokio::time::timeout(NON_TERMINAL_OBSERVER_TIMEOUT, fut) => {}
         }
     }
 
@@ -332,7 +358,7 @@ impl EventSink {
     }
 }
 
-fn extract_hot_delta(event: &AgentEvent) -> Option<(u32, usize, DeltaKind, String)> {
+fn extract_hot_delta(event: &AgentEvent) -> Option<(u32, usize, DeltaKind, String, Option<Value>)> {
     match event {
         AgentEvent::ModelEvent {
             turn,
@@ -341,7 +367,7 @@ fn extract_hot_delta(event: &AgentEvent) -> Option<(u32, usize, DeltaKind, Strin
                     content_index,
                     delta,
                 },
-        } => Some((*turn, *content_index, DeltaKind::Text, delta.clone())),
+        } => Some((*turn, *content_index, DeltaKind::Text, delta.clone(), None)),
         AgentEvent::ModelEvent {
             turn,
             event:
@@ -349,7 +375,28 @@ fn extract_hot_delta(event: &AgentEvent) -> Option<(u32, usize, DeltaKind, Strin
                     content_index,
                     delta,
                 },
-        } => Some((*turn, *content_index, DeltaKind::Thinking, delta.clone())),
+        } => Some((
+            *turn,
+            *content_index,
+            DeltaKind::Thinking,
+            delta.clone(),
+            None,
+        )),
+        AgentEvent::ModelEvent {
+            turn,
+            event:
+                AssistantMessageEvent::ToolCallDelta {
+                    content_index,
+                    delta,
+                    partial_arguments,
+                },
+        } => Some((
+            *turn,
+            *content_index,
+            DeltaKind::ToolCall,
+            delta.clone(),
+            partial_arguments.clone(),
+        )),
         _ => None,
     }
 }
@@ -369,6 +416,26 @@ mod tests {
         }
     }
 
+    fn sample_result(session_id: &str, run_id: &str) -> RunResult {
+        RunResult {
+            session_id: session_id.to_string(),
+            run_id: run_id.to_string(),
+            client_run_id: None,
+            parent_run_id: None,
+            status: RunStatus::Completed,
+            stop_reason: Some(StopReason::Stop),
+            budget_reason: None,
+            error: None,
+            final_message: None,
+            turns: 1,
+            tool_calls: 0,
+            usage: Usage::default(),
+            unconsumed_steers: Vec::new(),
+            event_seq_start: 0,
+            event_seq_end: 0,
+        }
+    }
+
     #[tokio::test]
     async fn event_sink_coalesces_hot_deltas_losslessly_with_monotonic_seq() {
         let (tx, mut rx) = mpsc::channel(2);
@@ -384,11 +451,12 @@ mod tests {
             term_res_tx,
         );
 
-        // Fill the 2-slot mpsc with RunStarted + TurnStarted.
         sink.emit(
             AgentEvent::RunStarted {
                 session_id: "sess-1".to_string(),
                 run_id: "run-1".to_string(),
+                client_run_id: None,
+                parent_run_id: None,
             },
             &budget,
         )
@@ -396,8 +464,6 @@ mod tests {
         sink.emit(AgentEvent::TurnStarted { turn: 1 }, &budget)
             .await;
 
-        // Channel is now completely full (cap=2); emitting 50 TextDeltas MUST NOT block and
-        // MUST coalesce losslessly into ONE envelope!
         for i in 0..50 {
             sink.emit(
                 AgentEvent::ModelEvent {
@@ -412,33 +478,21 @@ mod tests {
             .await;
         }
 
-        // Drain the first 2 slots so flushing on terminal/reliable succeeds cleanly.
         let e1 = rx.recv().await.unwrap();
         let e2 = rx.recv().await.unwrap();
         assert_eq!((e1.v, e1.seq), (1, 1));
         assert_eq!((e2.v, e2.seq), (1, 2));
 
-        let result = RunResult {
-            session_id: "sess-1".to_string(),
-            run_id: "run-1".to_string(),
-            status: RunStatus::Completed,
-            stop_reason: Some(StopReason::Stop),
-            budget_reason: None,
-            error: None,
-            final_message: None,
-            turns: 1,
-            tool_calls: 0,
-            usage: Usage::default(),
-            unconsumed_steers: Vec::new(),
-            event_seq_start: 0,
-            event_seq_end: 0,
-        };
-        sink.finish(result, |r| AgentEvent::RunCompleted { result: r })
-            .await;
+        sink.finish(sample_result("sess-1", "run-1"), |r| {
+            AgentEvent::RunCompleted { result: r }
+        })
+        .await;
 
         let e3 = rx.recv().await.unwrap();
         assert!(rx.recv().await.is_none());
-        let term = term_ev_rx.await.unwrap();
+        let bundle = term_ev_rx.await.unwrap();
+        assert!(bundle.flushed_delta.is_none());
+        let term = bundle.terminal;
         let final_res = term_res_rx.await.unwrap();
 
         assert_eq!(e3.seq, 3);
@@ -458,6 +512,187 @@ mod tests {
                     },
             } => assert_eq!(delta, expected, "all 50 deltas must coalesce losslessly"),
             other => panic!("expected coalesced TextDelta, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn event_sink_unblocks_coalesced_delta_immediately_after_channel_drains() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let (term_ev_tx, _term_ev_rx) = oneshot::channel();
+        let (term_res_tx, _term_res_rx) = oneshot::channel();
+        let budget = BudgetGuard::new(TurnBudget::default(), CancelToken::new(), None);
+        let mut sink = EventSink::new(
+            "s-drain".to_string(),
+            "r-drain".to_string(),
+            Arc::new(SeqClock(AtomicU64::new(1))),
+            tx,
+            term_ev_tx,
+            term_res_tx,
+        );
+
+        sink.emit(AgentEvent::TurnStarted { turn: 1 }, &budget)
+            .await;
+        sink.emit(
+            AgentEvent::ModelEvent {
+                turn: 1,
+                event: AssistantMessageEvent::TextDelta {
+                    content_index: 0,
+                    delta: "hel".to_string(),
+                },
+            },
+            &budget,
+        )
+        .await;
+
+        let first = rx.recv().await.unwrap();
+        assert_eq!(first.seq, 1);
+
+        sink.emit(
+            AgentEvent::ModelEvent {
+                turn: 1,
+                event: AssistantMessageEvent::TextDelta {
+                    content_index: 0,
+                    delta: "lo".to_string(),
+                },
+            },
+            &budget,
+        )
+        .await;
+
+        let flushed = rx
+            .try_recv()
+            .expect("pending_delta must flush immediately once channel has capacity");
+        match flushed.event {
+            AgentEvent::ModelEvent {
+                event: AssistantMessageEvent::TextDelta { delta, .. },
+                ..
+            } => assert_eq!(delta, "hello"),
+            other => panic!("expected flushed TextDelta, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn event_sink_finish_preserves_pending_delta_losslessly_even_when_channel_is_full() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let (term_ev_tx, term_ev_rx) = oneshot::channel();
+        let (term_res_tx, term_res_rx) = oneshot::channel();
+        let budget = BudgetGuard::new(TurnBudget::default(), CancelToken::new(), None);
+        let mut sink = EventSink::new(
+            "s-full".to_string(),
+            "r-full".to_string(),
+            Arc::new(SeqClock(AtomicU64::new(1))),
+            tx,
+            term_ev_tx,
+            term_res_tx,
+        );
+
+        sink.emit(AgentEvent::TurnStarted { turn: 1 }, &budget)
+            .await;
+        sink.emit(
+            AgentEvent::ModelEvent {
+                turn: 1,
+                event: AssistantMessageEvent::TextDelta {
+                    content_index: 0,
+                    delta: "never-drop-me".to_string(),
+                },
+            },
+            &budget,
+        )
+        .await;
+
+        // Deliberately DO NOT drain `rx`: channel stays full during `finish()`!
+        sink.finish(sample_result("s-full", "r-full"), |r| {
+            AgentEvent::RunCompleted { result: r }
+        })
+        .await;
+
+        let e1 = rx.recv().await.unwrap();
+        assert_eq!(e1.seq, 1);
+        assert!(rx.recv().await.is_none());
+
+        let bundle = term_ev_rx.await.unwrap();
+        let flushed = bundle
+            .flushed_delta
+            .expect("full-channel finish must preserve pending delta in terminal bundle");
+        assert_eq!(flushed.seq, 2);
+        match flushed.event {
+            AgentEvent::ModelEvent {
+                event: AssistantMessageEvent::TextDelta { delta, .. },
+                ..
+            } => assert_eq!(delta, "never-drop-me"),
+            other => panic!("expected preserved TextDelta, got {other:?}"),
+        }
+        assert_eq!(bundle.terminal.seq, 3);
+        let res = term_res_rx.await.unwrap();
+        assert_eq!((res.event_seq_start, res.event_seq_end), (1, 3));
+    }
+
+    #[tokio::test]
+    async fn event_sink_coalesces_tool_call_deltas_without_blocking() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let (term_ev_tx, _term_ev_rx) = oneshot::channel();
+        let (term_res_tx, _term_res_rx) = oneshot::channel();
+        let budget = BudgetGuard::new(TurnBudget::default(), CancelToken::new(), None);
+        let mut sink = EventSink::new(
+            "s-tc".to_string(),
+            "r-tc".to_string(),
+            Arc::new(SeqClock(AtomicU64::new(1))),
+            tx,
+            term_ev_tx,
+            term_res_tx,
+        );
+        sink.emit(AgentEvent::TurnStarted { turn: 1 }, &budget)
+            .await;
+
+        tokio::time::timeout(Duration::from_millis(200), async {
+            for i in 0..30 {
+                sink.emit(
+                    AgentEvent::ModelEvent {
+                        turn: 1,
+                        event: AssistantMessageEvent::ToolCallDelta {
+                            content_index: 0,
+                            delta: format!("{i}"),
+                            partial_arguments: Some(serde_json::json!({ "step": i })),
+                        },
+                    },
+                    &budget,
+                )
+                .await;
+            }
+        })
+        .await
+        .expect("ToolCallDelta must coalesce on hot path without blocking full channel");
+
+        let _ = rx.recv().await.unwrap();
+        sink.emit(
+            AgentEvent::ModelEvent {
+                turn: 1,
+                event: AssistantMessageEvent::ToolCallDelta {
+                    content_index: 0,
+                    delta: "!".to_string(),
+                    partial_arguments: Some(serde_json::json!({ "step": 30 })),
+                },
+            },
+            &budget,
+        )
+        .await;
+        let coalesced = rx.try_recv().expect("coalesced ToolCallDelta must flush");
+        match coalesced.event {
+            AgentEvent::ModelEvent {
+                event:
+                    AssistantMessageEvent::ToolCallDelta {
+                        delta,
+                        partial_arguments,
+                        ..
+                    },
+                ..
+            } => {
+                let mut expected: String = (0..30).map(|i| i.to_string()).collect();
+                expected.push('!');
+                assert_eq!(delta, expected);
+                assert_eq!(partial_arguments, Some(serde_json::json!({ "step": 30 })));
+            }
+            other => panic!("expected coalesced ToolCallDelta, got {other:?}"),
         }
     }
 }

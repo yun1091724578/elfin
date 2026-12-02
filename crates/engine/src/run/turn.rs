@@ -3,7 +3,8 @@
 
 use crate::error::classify_provider_call_error;
 use crate::error::EngineError;
-use crate::policy::context::{context_byte_size, ContextView};
+use crate::policy::context::{context_byte_size, ContextView, PreparedContext};
+use crate::run::budget::AbortReason;
 use crate::run::route::{
     canonicalize_and_extract_tool_calls, classify_tool_call_shape, route_done_message,
     strip_all_tool_calls, RouteAction,
@@ -12,17 +13,103 @@ use crate::run::settle::TurnDirective;
 use crate::run::tool_phase::{recover_truncated_tools, run_tool_phase, ToolPhaseContext};
 use crate::run::{FrozenRunPlan, RunState};
 use crate::session::{Clock, SessionRunGuard};
-use cordis::core::{scope_correlation, CallOptions, Ctx};
+use cordis::core::{scope_correlation, CallOptions, CancelToken, Ctx};
 use cordis_agent_ir::{
     AgentEvent, Api, AssistantMessage, AssistantMessageEvent, BudgetExceededReason, ContentBlock,
     Context, ModelRef, ProviderCallRequest, ProviderErrorKind, StopReason, ToolChoice, Usage,
     WireStreamOptions,
 };
+use serde::Deserialize;
 use std::future::Future;
 use std::sync::Arc;
 
 pub const PROVIDER_SERVICE_KEY: &str = "provider@1";
 const MAX_ACCUMULATOR_BLOCKS: usize = 1024;
+
+#[derive(Deserialize)]
+struct ListedModelMeta {
+    alias: String,
+    #[serde(default)]
+    context_window: u32,
+    #[serde(default)]
+    max_tokens: u32,
+}
+
+/// Best-effort query of `provider@1::list_models` to resolve the active model's
+/// `(context_window, max_output_tokens)` so context compaction scales with the model's real window.
+pub(crate) async fn prepare_run_resources(
+    ctx: &Ctx,
+    plan: &FrozenRunPlan,
+    state: &mut RunState,
+) -> std::result::Result<crate::tools::FrozenToolCatalog, Box<crate::run::settle::Settlement>> {
+    let catalog_res = tokio::select! {
+        biased;
+        _ = state.budget.cancelled() => {
+            return Err(Box::new(crate::run::settle::Settlement::cancelled(None, None)));
+        }
+        _ = state.budget.wait_wall_deadline() => {
+            return Err(Box::new(crate::run::settle::Settlement::budget_exceeded(
+                BudgetExceededReason::WallTime,
+                None,
+            )));
+        }
+        res = run_with_correlation(
+            plan.correlation_id.as_deref(),
+            crate::tools::snapshot_tool_catalog(
+                ctx,
+                state.budget.cancel_token(),
+                plan.read_only_mode,
+            ),
+        ) => res,
+    };
+    let catalog = catalog_res
+        .map_err(|err| Box::new(crate::run::settle::Settlement::failed(err, None, None)))?;
+    let (ctx_win, max_out) = resolve_model_context_limits(
+        ctx,
+        plan.model_alias.as_deref(),
+        state.budget.cancel_token(),
+    )
+    .await;
+    state.model_context_window = ctx_win;
+    state.model_max_output_tokens = max_out;
+    Ok(catalog)
+}
+
+async fn resolve_model_context_limits(
+    ctx: &Ctx,
+    model_alias: Option<&str>,
+    cancel: &CancelToken,
+) -> (Option<u32>, Option<u32>) {
+    let raw = match ctx
+        .call_iface_with(
+            PROVIDER_SERVICE_KEY,
+            1,
+            "list_models",
+            serde_json::json!({}),
+            CallOptions::new().with_cancel(cancel.clone()),
+        )
+        .await
+    {
+        Ok(v) => v,
+        Err(_) => return (None, None),
+    };
+    let models: Vec<ListedModelMeta> = match serde_json::from_value(raw) {
+        Ok(m) => m,
+        Err(_) => return (None, None),
+    };
+    let matched = match model_alias {
+        Some(alias) => models.iter().find(|m| m.alias == alias),
+        None if models.len() == 1 => models.first(),
+        None => None,
+    };
+    match matched {
+        Some(m) if m.context_window > 0 => (
+            Some(m.context_window),
+            (m.max_tokens > 0).then_some(m.max_tokens),
+        ),
+        _ => (None, None),
+    }
+}
 
 pub(crate) enum ProviderStreamOutcome {
     Done(AssistantMessage),
@@ -65,134 +152,49 @@ impl PartialAccumulator {
                 self.saw_block_events = false;
             }
             AssistantMessageEvent::TextStart { content_index } => {
-                self.saw_block_events = true;
-                if let Some(slot) = self.slot_mut(*content_index) {
-                    if slot.is_none() {
-                        *slot = Some(ContentBlock::Text {
-                            text: String::new(),
-                            phase: None,
-                            item_id: None,
-                            is_refusal: false,
-                        });
-                    }
-                }
+                self.on_text_start(*content_index);
             }
             AssistantMessageEvent::TextDelta {
                 content_index,
                 delta,
             } => {
-                self.saw_block_events = true;
-                if let Some(slot) = self.slot_mut(*content_index) {
-                    match slot {
-                        Some(ContentBlock::Text { text, .. }) => text.push_str(delta),
-                        _ => {
-                            *slot = Some(ContentBlock::Text {
-                                text: delta.clone(),
-                                phase: None,
-                                item_id: None,
-                                is_refusal: false,
-                            });
-                        }
-                    }
-                }
+                self.on_text_delta(*content_index, delta);
             }
             AssistantMessageEvent::TextEnd {
                 content_index,
                 content,
             } => {
-                self.saw_block_events = true;
-                if let Some(slot) = self.slot_mut(*content_index) {
-                    match slot {
-                        Some(ContentBlock::Text { text, .. }) => *text = content.clone(),
-                        _ => {
-                            *slot = Some(ContentBlock::Text {
-                                text: content.clone(),
-                                phase: None,
-                                item_id: None,
-                                is_refusal: false,
-                            });
-                        }
-                    }
-                }
+                self.on_text_end(*content_index, content);
             }
             AssistantMessageEvent::ThinkingStart { content_index } => {
-                self.saw_block_events = true;
-                if let Some(slot) = self.slot_mut(*content_index) {
-                    if slot.is_none() {
-                        *slot = Some(ContentBlock::Thinking {
-                            thinking: String::new(),
-                            signature: None,
-                            item_id: None,
-                        });
-                    }
-                }
+                self.on_thinking_start(*content_index);
             }
             AssistantMessageEvent::ThinkingDelta {
                 content_index,
                 delta,
             } => {
-                self.saw_block_events = true;
-                if let Some(slot) = self.slot_mut(*content_index) {
-                    match slot {
-                        Some(ContentBlock::Thinking { thinking, .. }) => thinking.push_str(delta),
-                        _ => {
-                            *slot = Some(ContentBlock::Thinking {
-                                thinking: delta.clone(),
-                                signature: None,
-                                item_id: None,
-                            });
-                        }
-                    }
-                }
+                self.on_thinking_delta(*content_index, delta);
             }
             AssistantMessageEvent::ThinkingEnd {
                 content_index,
                 content,
                 signature,
             } => {
-                self.saw_block_events = true;
-                if let Some(slot) = self.slot_mut(*content_index) {
-                    *slot = Some(ContentBlock::Thinking {
-                        thinking: content.clone(),
-                        signature: signature.clone(),
-                        item_id: None,
-                    });
-                }
+                self.on_thinking_end(*content_index, content, signature.as_ref());
             }
             AssistantMessageEvent::ToolCallStart {
                 content_index,
                 id,
                 name,
             } => {
-                self.saw_block_events = true;
-                if let Some(slot) = self.slot_mut(*content_index) {
-                    *slot = Some(ContentBlock::ToolCall {
-                        id: id.clone(),
-                        name: name.clone(),
-                        arguments: serde_json::Value::Null,
-                        raw_arguments: String::new(),
-                        parse_error: None,
-                        incomplete: true,
-                    });
-                }
+                self.on_tool_call_start(*content_index, id, name);
             }
             AssistantMessageEvent::ToolCallDelta {
                 content_index,
                 delta,
                 partial_arguments,
             } => {
-                self.saw_block_events = true;
-                if let Some(Some(ContentBlock::ToolCall {
-                    arguments,
-                    raw_arguments,
-                    ..
-                })) = self.slot_mut(*content_index)
-                {
-                    raw_arguments.push_str(delta);
-                    if let Some(pa) = partial_arguments {
-                        *arguments = pa.clone();
-                    }
-                }
+                self.on_tool_call_delta(*content_index, delta, partial_arguments.as_ref());
             }
             AssistantMessageEvent::ToolCallEnd {
                 content_index,
@@ -202,19 +204,160 @@ impl PartialAccumulator {
                 raw_arguments,
                 parse_error,
             } => {
-                self.saw_block_events = true;
-                if let Some(slot) = self.slot_mut(*content_index) {
-                    *slot = Some(ContentBlock::ToolCall {
-                        id: id.clone(),
-                        name: name.clone(),
-                        arguments: arguments.clone(),
-                        raw_arguments: raw_arguments.clone(),
-                        parse_error: parse_error.clone(),
-                        incomplete: false,
+                self.on_tool_call_end(
+                    *content_index,
+                    id,
+                    name,
+                    arguments,
+                    raw_arguments,
+                    parse_error.as_ref(),
+                );
+            }
+            AssistantMessageEvent::Done { .. } => {}
+        }
+    }
+
+    fn on_text_start(&mut self, idx: usize) {
+        self.saw_block_events = true;
+        if let Some(slot) = self.slot_mut(idx) {
+            if slot.is_none() {
+                *slot = Some(ContentBlock::Text {
+                    text: String::new(),
+                    phase: None,
+                    item_id: None,
+                    is_refusal: false,
+                });
+            }
+        }
+    }
+
+    fn on_text_delta(&mut self, idx: usize, delta: &str) {
+        self.saw_block_events = true;
+        if let Some(slot) = self.slot_mut(idx) {
+            match slot {
+                Some(ContentBlock::Text { text, .. }) => text.push_str(delta),
+                _ => {
+                    *slot = Some(ContentBlock::Text {
+                        text: delta.to_string(),
+                        phase: None,
+                        item_id: None,
+                        is_refusal: false,
                     });
                 }
             }
-            AssistantMessageEvent::Done { .. } => {}
+        }
+    }
+
+    fn on_text_end(&mut self, idx: usize, content: &str) {
+        self.saw_block_events = true;
+        if let Some(slot) = self.slot_mut(idx) {
+            match slot {
+                Some(ContentBlock::Text { text, .. }) => *text = content.to_string(),
+                _ => {
+                    *slot = Some(ContentBlock::Text {
+                        text: content.to_string(),
+                        phase: None,
+                        item_id: None,
+                        is_refusal: false,
+                    });
+                }
+            }
+        }
+    }
+
+    fn on_thinking_start(&mut self, idx: usize) {
+        self.saw_block_events = true;
+        if let Some(slot) = self.slot_mut(idx) {
+            if slot.is_none() {
+                *slot = Some(ContentBlock::Thinking {
+                    thinking: String::new(),
+                    signature: None,
+                    item_id: None,
+                });
+            }
+        }
+    }
+
+    fn on_thinking_delta(&mut self, idx: usize, delta: &str) {
+        self.saw_block_events = true;
+        if let Some(slot) = self.slot_mut(idx) {
+            match slot {
+                Some(ContentBlock::Thinking { thinking, .. }) => thinking.push_str(delta),
+                _ => {
+                    *slot = Some(ContentBlock::Thinking {
+                        thinking: delta.to_string(),
+                        signature: None,
+                        item_id: None,
+                    });
+                }
+            }
+        }
+    }
+
+    fn on_thinking_end(&mut self, idx: usize, content: &str, signature: Option<&String>) {
+        self.saw_block_events = true;
+        if let Some(slot) = self.slot_mut(idx) {
+            *slot = Some(ContentBlock::Thinking {
+                thinking: content.to_string(),
+                signature: signature.cloned(),
+                item_id: None,
+            });
+        }
+    }
+
+    fn on_tool_call_start(&mut self, idx: usize, id: &str, name: &str) {
+        self.saw_block_events = true;
+        if let Some(slot) = self.slot_mut(idx) {
+            *slot = Some(ContentBlock::ToolCall {
+                id: id.to_string(),
+                name: name.to_string(),
+                arguments: serde_json::Value::Null,
+                raw_arguments: String::new(),
+                parse_error: None,
+                incomplete: true,
+            });
+        }
+    }
+
+    fn on_tool_call_delta(
+        &mut self,
+        idx: usize,
+        delta: &str,
+        partial_arguments: Option<&serde_json::Value>,
+    ) {
+        self.saw_block_events = true;
+        if let Some(Some(ContentBlock::ToolCall {
+            arguments,
+            raw_arguments,
+            ..
+        })) = self.slot_mut(idx)
+        {
+            raw_arguments.push_str(delta);
+            if let Some(pa) = partial_arguments {
+                *arguments = pa.clone();
+            }
+        }
+    }
+
+    fn on_tool_call_end(
+        &mut self,
+        idx: usize,
+        id: &str,
+        name: &str,
+        arguments: &serde_json::Value,
+        raw_arguments: &str,
+        parse_error: Option<&String>,
+    ) {
+        self.saw_block_events = true;
+        if let Some(slot) = self.slot_mut(idx) {
+            *slot = Some(ContentBlock::ToolCall {
+                id: id.to_string(),
+                name: name.to_string(),
+                arguments: arguments.clone(),
+                raw_arguments: raw_arguments.to_string(),
+                parse_error: parse_error.cloned(),
+                incomplete: false,
+            });
         }
     }
 
@@ -255,28 +398,24 @@ impl PartialAccumulator {
     }
 }
 
-pub(crate) async fn call_provider_turn(
+fn open_provider_stream(
     ctx: &Ctx,
-    params: TurnCallParams<'_>,
+    params: &TurnCallParams<'_>,
     context: Context,
-    clock: &dyn Clock,
-    state: &mut RunState,
-) -> ProviderStreamOutcome {
+    state: &RunState,
+) -> std::result::Result<cordis::core::AsyncStream, Box<ProviderStreamOutcome>> {
     let call_req = ProviderCallRequest {
         model: params.model_alias.map(|s| ModelRef::Alias(s.to_string())),
         context,
         options: params.provider_options.clone(),
     };
-    let req_val = match serde_json::to_value(&call_req) {
-        Ok(v) => v,
-        Err(err) => {
-            return ProviderStreamOutcome::ProviderError {
-                kind: ProviderErrorKind::Protocol,
-                message: format!("failed to serialize provider@1 request: {err}"),
-                partial: None,
-            };
-        }
-    };
+    let req_val = serde_json::to_value(&call_req).map_err(|err| {
+        Box::new(ProviderStreamOutcome::ProviderError {
+            kind: ProviderErrorKind::Protocol,
+            message: format!("failed to serialize provider@1 request: {err}"),
+            partial: None,
+        })
+    })?;
 
     let call_opts = CallOptions::new().with_cancel(state.budget.cancel_token().clone());
     let open_res = match params.correlation_id {
@@ -286,19 +425,29 @@ pub(crate) async fn call_provider_turn(
         }
         None => ctx.call_iface_stream_with(PROVIDER_SERVICE_KEY, 1, "stream", req_val, call_opts),
     };
-    let mut provider_stream = match open_res {
-        Ok(stream) => stream,
-        Err(err) => {
-            if state.budget.is_cancelled() {
-                return ProviderStreamOutcome::Cancelled { partial: None };
-            }
-            let (kind, msg) = classify_provider_call_error(&err);
-            return ProviderStreamOutcome::ProviderError {
-                kind,
-                message: msg,
-                partial: None,
-            };
+    open_res.map_err(|err| {
+        if state.budget.is_cancelled() {
+            return Box::new(ProviderStreamOutcome::Cancelled { partial: None });
         }
+        let (kind, msg) = classify_provider_call_error(&err);
+        Box::new(ProviderStreamOutcome::ProviderError {
+            kind,
+            message: msg,
+            partial: None,
+        })
+    })
+}
+
+pub(crate) async fn call_provider_turn(
+    ctx: &Ctx,
+    params: TurnCallParams<'_>,
+    context: Context,
+    clock: &dyn Clock,
+    state: &mut RunState,
+) -> ProviderStreamOutcome {
+    let mut provider_stream = match open_provider_stream(ctx, &params, context, state) {
+        Ok(stream) => stream,
+        Err(outcome) => return *outcome,
     };
 
     let mut acc = PartialAccumulator::default();
@@ -321,84 +470,98 @@ pub(crate) async fn call_provider_turn(
             item = provider_stream.next() => item,
         };
 
-        match next_item {
-            Ok(Some(val)) => {
-                let ev: AssistantMessageEvent = match serde_json::from_value(val) {
-                    Ok(e) => e,
-                    Err(err) => {
-                        drop(provider_stream);
-                        let partial = acc.snapshot(StopReason::Error, clock);
-                        add_partial_usage(&mut state.cumulative_usage, &partial);
-                        return ProviderStreamOutcome::ProviderError {
-                            kind: ProviderErrorKind::Protocol,
-                            message: format!(
-                                "provider@1::stream emitted invalid AssistantMessageEvent: {err}"
-                            ),
-                            partial,
-                        };
-                    }
-                };
-                acc.on_event(&ev);
-                state
-                    .sink
-                    .emit(
-                        AgentEvent::ModelEvent {
-                            turn: params.turn,
-                            event: ev.clone(),
-                        },
-                        &state.budget,
-                    )
-                    .await;
+        if let Some(outcome) =
+            handle_provider_stream_item(next_item, params.turn, &mut acc, clock, state).await
+        {
+            drop(provider_stream);
+            return outcome;
+        }
+    }
+}
 
-                match ev {
-                    AssistantMessageEvent::Done { message, .. } => {
-                        state.cumulative_usage.saturating_add_assign(&message.usage);
-                        return ProviderStreamOutcome::Done(message);
-                    }
-                    AssistantMessageEvent::Error {
-                        error,
-                        message,
+async fn handle_provider_stream_item(
+    item: cordis::core::Result<Option<serde_json::Value>>,
+    turn: u32,
+    acc: &mut PartialAccumulator,
+    clock: &dyn Clock,
+    state: &mut RunState,
+) -> Option<ProviderStreamOutcome> {
+    match item {
+        Ok(Some(val)) => {
+            let ev: AssistantMessageEvent = match serde_json::from_value(val) {
+                Ok(e) => e,
+                Err(err) => {
+                    let partial = acc.snapshot(StopReason::Error, clock);
+                    add_partial_usage(&mut state.cumulative_usage, &partial);
+                    return Some(ProviderStreamOutcome::ProviderError {
+                        kind: ProviderErrorKind::Protocol,
+                        message: format!(
+                            "provider@1::stream emitted invalid AssistantMessageEvent: {err}"
+                        ),
                         partial,
-                        ..
-                    } => {
-                        state.cumulative_usage.saturating_add_assign(&partial.usage);
-                        return ProviderStreamOutcome::ProviderError {
-                            kind: error,
-                            message,
-                            partial: Some(partial),
-                        };
-                    }
-                    _ => {}
+                    });
                 }
-            }
-            Ok(None) => {
-                let partial = acc.snapshot(StopReason::Error, clock);
-                add_partial_usage(&mut state.cumulative_usage, &partial);
-                return ProviderStreamOutcome::ProviderError {
-                    kind: ProviderErrorKind::Protocol,
-                    message: "provider@1 stream ended (EOF) without terminal Done/Error event"
-                        .to_string(),
-                    partial,
-                };
-            }
-            Err(err) => {
-                let stop_reason = if state.budget.is_cancelled() {
-                    StopReason::Aborted
-                } else {
-                    StopReason::Error
-                };
-                let partial = acc.snapshot(stop_reason, clock);
-                add_partial_usage(&mut state.cumulative_usage, &partial);
-                if state.budget.is_cancelled() {
-                    return ProviderStreamOutcome::Cancelled { partial };
+            };
+            acc.on_event(&ev);
+            state
+                .sink
+                .emit(
+                    AgentEvent::ModelEvent {
+                        turn,
+                        event: ev.clone(),
+                    },
+                    &state.budget,
+                )
+                .await;
+
+            match ev {
+                AssistantMessageEvent::Done { message, .. } => {
+                    state.cumulative_usage.saturating_add_assign(&message.usage);
+                    Some(ProviderStreamOutcome::Done(message))
                 }
-                let (kind, msg) = classify_provider_call_error(&err);
-                return ProviderStreamOutcome::ProviderError {
-                    kind,
-                    message: msg,
+                AssistantMessageEvent::Error {
+                    error,
+                    message,
                     partial,
-                };
+                    ..
+                } => {
+                    state.cumulative_usage.saturating_add_assign(&partial.usage);
+                    Some(ProviderStreamOutcome::ProviderError {
+                        kind: error,
+                        message,
+                        partial: Some(partial),
+                    })
+                }
+                _ => None,
             }
+        }
+        Ok(None) => {
+            let partial = acc.snapshot(StopReason::Error, clock);
+            add_partial_usage(&mut state.cumulative_usage, &partial);
+            Some(ProviderStreamOutcome::ProviderError {
+                kind: ProviderErrorKind::Protocol,
+                message: "provider@1 stream ended (EOF) without terminal Done/Error event"
+                    .to_string(),
+                partial,
+            })
+        }
+        Err(err) => {
+            let stop_reason = if state.budget.is_cancelled() {
+                StopReason::Aborted
+            } else {
+                StopReason::Error
+            };
+            let partial = acc.snapshot(stop_reason, clock);
+            add_partial_usage(&mut state.cumulative_usage, &partial);
+            if state.budget.is_cancelled() {
+                return Some(ProviderStreamOutcome::Cancelled { partial });
+            }
+            let (kind, msg) = classify_provider_call_error(&err);
+            Some(ProviderStreamOutcome::ProviderError {
+                kind,
+                message: msg,
+                partial,
+            })
         }
     }
 }
@@ -419,9 +582,12 @@ pub(crate) async fn run_one_turn(
         .await;
 
     let (mut context, mut sent_bytes) = match assemble_context(plan, env, turn, state).await {
-        ContextStep::Ready(ctx) => {
-            let sz = context_byte_size(&ctx);
-            (ctx, sz)
+        ContextStep::Ready(prepared) => {
+            if let Some(cp) = prepared.new_checkpoint {
+                state.journal.stage_compaction_checkpoint(cp);
+            }
+            let sz = context_byte_size(&prepared.context);
+            (prepared.context, sz)
         }
         ContextStep::Stop(directive) => return *directive,
     };
@@ -448,7 +614,10 @@ pub(crate) async fn run_one_turn(
             ProviderStreamOutcome::Cancelled { partial } => {
                 state
                     .journal
-                    .append_turn_aborted_best_effort("cancelled", env.clock.as_ref())
+                    .append_turn_aborted_best_effort(
+                        AbortReason::Cancelled.turn_aborted_label(),
+                        env.clock.as_ref(),
+                    )
                     .await;
                 return TurnDirective::Cancelled { partial };
             }
@@ -456,7 +625,7 @@ pub(crate) async fn run_one_turn(
                 state
                     .journal
                     .append_turn_aborted_best_effort(
-                        "wall_time_budget_exceeded",
+                        AbortReason::WallTime.turn_aborted_label(),
                         env.clock.as_ref(),
                     )
                     .await;
@@ -481,10 +650,18 @@ pub(crate) async fn run_one_turn(
                 )
                 .await
                 {
-                    ContextStep::Ready(Some((compacted, new_bytes))) => {
-                        state.compaction_level =
-                            base_compaction_level.saturating_add(overflow_attempt);
-                        context = compacted;
+                    ContextStep::Ready(Some((prepared, new_bytes))) => {
+                        if let Some(cp) = prepared.new_checkpoint {
+                            // Persisting a new checkpoint permanently shrinks future turns while
+                            // keeping `compaction_level = 0` so subsequent turns freeze the new
+                            // KV-cache prefix instead of re-summarizing on every turn!
+                            state.journal.stage_compaction_checkpoint(cp);
+                            state.compaction_level = 0;
+                        } else {
+                            state.compaction_level =
+                                base_compaction_level.saturating_add(overflow_attempt);
+                        }
+                        context = prepared.context;
                         sent_bytes = new_bytes;
                         continue;
                     }
@@ -532,42 +709,64 @@ enum ContextStep<T> {
     Stop(Box<TurnDirective>),
 }
 
-/// Project authoritative history through [`ContextPolicy::prepare_context`], raced against
-/// run cancellation and wall-clock deadline so custom async summarizers never hang abort.
-async fn assemble_context(
+/// Project authoritative history through [`ContextPolicy`] (normal or overflow retry), raced
+/// against run cancellation and wall-clock deadline so custom async summarizers never hang abort.
+async fn project_context_step(
     plan: &FrozenRunPlan,
     env: &ToolPhaseContext<'_>,
     turn: u32,
+    compaction_level: u32,
+    overflow_attempt: Option<u32>,
     state: &mut RunState,
-) -> ContextStep<Context> {
+) -> ContextStep<Option<PreparedContext>> {
     let tool_choice = effective_tool_choice(plan, state.budget.turns());
     let sys = state.journal.effective_system_prompt();
     let cancel = state.budget.child_cancel();
-    let fut = env.policies.context.prepare_context(ContextView {
+    let view = ContextView {
         session_id: &plan.session_id,
         run_id: &plan.run_id,
         turn,
         model_alias: plan.model_alias.as_deref(),
+        model_context_window: state.model_context_window,
+        model_max_output_tokens: state.model_max_output_tokens,
         system_prompt: sys.as_deref(),
         messages: state.journal.messages(),
+        compaction_checkpoint: state.journal.compaction(),
         tools: &env.catalog.definitions,
         tool_choice: tool_choice.as_ref(),
-        compaction_level: state.compaction_level,
+        compaction_level,
         ctx: env.ctx,
         cancel: &cancel,
-    });
+    };
+    let fut: cordis::core::BoxFuture<crate::error::EngineResult<Option<PreparedContext>>> =
+        match overflow_attempt {
+            None => {
+                let inner = env.policies.context.prepare_context(view);
+                Box::pin(async move { inner.await.map(Some) })
+            }
+            Some(attempt) => env.policies.context.on_context_overflow(view, attempt),
+        };
     let res = tokio::select! {
         biased;
         _ = state.budget.cancelled() => {
             cancel.cancel();
-            state.journal.append_turn_aborted_best_effort("cancelled", env.clock.as_ref()).await;
+            state
+                .journal
+                .append_turn_aborted_best_effort(
+                    AbortReason::Cancelled.turn_aborted_label(),
+                    env.clock.as_ref(),
+                )
+                .await;
             return ContextStep::Stop(Box::new(TurnDirective::Cancelled { partial: None }));
         }
         _ = state.budget.wait_wall_deadline() => {
             cancel.cancel();
             state
                 .journal
-                .append_turn_aborted_best_effort("wall_time_budget_exceeded", env.clock.as_ref())
+                .append_turn_aborted_best_effort(
+                    AbortReason::WallTime.turn_aborted_label(),
+                    env.clock.as_ref(),
+                )
                 .await;
             return ContextStep::Stop(Box::new(TurnDirective::BudgetExceeded(
                 BudgetExceededReason::WallTime,
@@ -575,12 +774,32 @@ async fn assemble_context(
         }
         out = fut => out,
     };
-    match res {
-        Ok(ctx) => ContextStep::Ready(ctx),
-        Err(error) => ContextStep::Stop(Box::new(TurnDirective::Failed {
+    match (overflow_attempt, res) {
+        (None, Ok(Some(prepared))) => ContextStep::Ready(Some(prepared)),
+        (None, Ok(None)) => ContextStep::Ready(None),
+        (None, Err(error)) => ContextStep::Stop(Box::new(TurnDirective::Failed {
             error,
             partial: None,
         })),
+        (Some(_), Ok(opt)) => ContextStep::Ready(opt),
+        (Some(_), Err(_)) => ContextStep::Ready(None),
+    }
+}
+
+async fn assemble_context(
+    plan: &FrozenRunPlan,
+    env: &ToolPhaseContext<'_>,
+    turn: u32,
+    state: &mut RunState,
+) -> ContextStep<PreparedContext> {
+    let level = state.compaction_level;
+    match project_context_step(plan, env, turn, level, None, state).await {
+        ContextStep::Ready(Some(prepared)) => ContextStep::Ready(prepared),
+        ContextStep::Ready(None) => ContextStep::Stop(Box::new(TurnDirective::Failed {
+            error: EngineError::protocol("context policy returned empty context"),
+            partial: None,
+        })),
+        ContextStep::Stop(d) => ContextStep::Stop(d),
     }
 }
 
@@ -593,55 +812,18 @@ async fn retry_context_after_overflow(
     attempt: u32,
     prev_bytes: usize,
     state: &mut RunState,
-) -> ContextStep<Option<(Context, usize)>> {
-    let tool_choice = effective_tool_choice(plan, state.budget.turns());
-    let sys = state.journal.effective_system_prompt();
-    let cancel = state.budget.child_cancel();
-    let fut = env.policies.context.on_context_overflow(
-        ContextView {
-            session_id: &plan.session_id,
-            run_id: &plan.run_id,
-            turn,
-            model_alias: plan.model_alias.as_deref(),
-            system_prompt: sys.as_deref(),
-            messages: state.journal.messages(),
-            tools: &env.catalog.definitions,
-            tool_choice: tool_choice.as_ref(),
-            compaction_level: base_compaction_level,
-            ctx: env.ctx,
-            cancel: &cancel,
-        },
-        attempt,
-    );
-    let res = tokio::select! {
-        biased;
-        _ = state.budget.cancelled() => {
-            cancel.cancel();
-            state.journal.append_turn_aborted_best_effort("cancelled", env.clock.as_ref()).await;
-            return ContextStep::Stop(Box::new(TurnDirective::Cancelled { partial: None }));
-        }
-        _ = state.budget.wait_wall_deadline() => {
-            cancel.cancel();
-            state
-                .journal
-                .append_turn_aborted_best_effort("wall_time_budget_exceeded", env.clock.as_ref())
-                .await;
-            return ContextStep::Stop(Box::new(TurnDirective::BudgetExceeded(
-                BudgetExceededReason::WallTime,
-            )));
-        }
-        out = fut => out,
-    };
-    match res {
-        Ok(Some(compacted)) => {
-            let new_bytes = context_byte_size(&compacted);
+) -> ContextStep<Option<(PreparedContext, usize)>> {
+    match project_context_step(plan, env, turn, base_compaction_level, Some(attempt), state).await {
+        ContextStep::Ready(Some(prepared)) => {
+            let new_bytes = context_byte_size(&prepared.context);
             if new_bytes < prev_bytes {
-                ContextStep::Ready(Some((compacted, new_bytes)))
+                ContextStep::Ready(Some((prepared, new_bytes)))
             } else {
                 ContextStep::Ready(None)
             }
         }
-        Ok(None) | Err(_) => ContextStep::Ready(None),
+        ContextStep::Ready(None) => ContextStep::Ready(None),
+        ContextStep::Stop(d) => ContextStep::Stop(d),
     }
 }
 
@@ -665,15 +847,8 @@ async fn complete_turn(
         },
         RouteAction::CompleteStrippingAllTools => {
             strip_all_tool_calls(&mut msg);
-            let save = if !msg.content.is_empty() {
-                state
-                    .journal
-                    .commit_and_persist_assistant(msg.clone())
-                    .await
-            } else {
-                state.journal.flush_delta().await
-            };
-            match save {
+            let cancel = state.budget.cancel_token().clone();
+            match persist_assistant_if_non_empty(&mut state.journal, &msg, &cancel).await {
                 Ok(()) => TurnDirective::Complete {
                     stop_reason: msg.stop_reason,
                     final_message: msg,
@@ -685,11 +860,8 @@ async fn complete_turn(
             }
         }
         RouteAction::CompleteDirect => {
-            match state
-                .journal
-                .commit_and_persist_assistant(msg.clone())
-                .await
-            {
+            let cancel = state.budget.cancel_token().clone();
+            match persist_assistant_if_non_empty(&mut state.journal, &msg, &cancel).await {
                 Ok(()) => TurnDirective::Complete {
                     stop_reason: msg.stop_reason,
                     final_message: msg,
@@ -701,10 +873,9 @@ async fn complete_turn(
             }
         }
         RouteAction::CompleteWithSteerCheckpoint => {
-            if let Err(error) = state
-                .journal
-                .commit_and_persist_assistant(msg.clone())
-                .await
+            let cancel = state.budget.cancel_token().clone();
+            if let Err(error) =
+                persist_assistant_if_non_empty(&mut state.journal, &msg, &cancel).await
             {
                 return TurnDirective::Failed {
                     error,
@@ -713,7 +884,12 @@ async fn complete_turn(
             }
             if state.budget.has_remaining_turn_budget() {
                 if let Some(steers) = env.coordinator.try_finish_or_drain_steers(guard) {
-                    return match state.journal.apply_steers(steers, env.clock.as_ref()).await {
+                    let cancel = state.budget.cancel_token().clone();
+                    return match state
+                        .journal
+                        .apply_steers(steers, env.clock.as_ref(), &cancel)
+                        .await
+                    {
                         Ok(appended) => {
                             if !appended.is_empty() {
                                 state
@@ -745,6 +921,20 @@ async fn complete_turn(
             recover_truncated_tools(env, turn, msg, &complete_calls, &incomplete_names, state).await
         }
         RouteAction::ExecuteTools => run_tool_phase(env, turn, msg, complete_calls, state).await,
+    }
+}
+
+async fn persist_assistant_if_non_empty(
+    journal: &mut crate::run::journal::SessionJournal,
+    msg: &AssistantMessage,
+    cancel: &CancelToken,
+) -> crate::error::EngineResult<()> {
+    if !msg.content.is_empty() {
+        journal
+            .commit_and_persist_assistant(msg.clone(), cancel)
+            .await
+    } else {
+        journal.flush_delta(cancel).await
     }
 }
 

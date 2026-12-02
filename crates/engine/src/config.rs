@@ -12,10 +12,14 @@ pub const DEFAULT_TOOL_TIMEOUT_MS: u64 = 60_000;
 pub const DEFAULT_CANCEL_GRACE_MS: u64 = 200;
 pub const DEFAULT_MAX_STEER_QUEUE: usize = 16;
 pub const DEFAULT_MAX_SESSIONS: usize = 1024;
+pub const DEFAULT_MAX_CONCURRENT_RUNS: usize = 64;
+pub const DEFAULT_STORE_TIMEOUT_MS: u64 = 10_000;
 pub const DEFAULT_EVENT_CHANNEL_CAPACITY: usize = 64;
 pub const MAX_SESSION_ID_BYTES: usize = 256;
 
-/// Policy applied when admitting a new session at `max_sessions` capacity.
+/// Policy applied when admitting a new session at `max_sessions` capacity (ephemeral in-memory
+/// stores only; persistent stores bound concurrency via `max_concurrent_runs` instead of rejecting
+/// or deleting user history on disk).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EvictionPolicy {
@@ -24,6 +28,38 @@ pub enum EvictionPolicy {
     Reject,
     /// Evict least-recently-used idle sessions (never active runs) to make room for new sessions.
     LruIdle,
+}
+
+/// Explicit selection of the session storage backend resolved during `EnginePlugin::apply()`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionBackendMode {
+    /// Use Cordis `"session@1"` if mounted at `apply()` time, otherwise fall back to
+    /// [`crate::InMemorySessionStore`] (unless `require_session_service` is `true`).
+    #[default]
+    Auto,
+    /// Explicitly stay on [`crate::InMemorySessionStore`] even if `"session@1"` is mounted.
+    Memory,
+    /// Require Cordis `"session@1"` (or an explicitly injected external `SessionStore`), failing
+    /// closed at `apply()` if unavailable.
+    CordisService,
+}
+
+/// Default write-tool approval governance mode assembled by [`crate::EnginePlugin`] when no
+/// custom [`crate::ToolPolicy`] was injected via `EnginePlugin::with_tool_policy`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalMode {
+    /// Require approval for non-`read_only` tools whenever Cordis `"approval@1"` is mounted;
+    /// allow direct execution when no approval service is mounted (while still keeping doom-loop
+    /// protection enabled).
+    #[default]
+    Auto,
+    /// Never require approval for tool calls (even if `"approval@1"` is mounted).
+    AllowAll,
+    /// Strictly require approval for all non-`read_only` tools; fails closed if `"approval@1"`
+    /// is absent, errors, or denies.
+    FailClosedWrites,
 }
 
 /// Configuration schema for [`crate::EnginePlugin`].
@@ -58,16 +94,29 @@ pub struct EnginePluginConfig {
     pub cancel_grace_ms: u64,
     /// Maximum number of queued steer messages per active session run.
     pub max_steer_queue: usize,
-    /// Maximum number of concurrent/stored sessions admitted by this engine instance.
+    /// Maximum number of stored sessions admitted by an ephemeral in-memory store.
     pub max_sessions: usize,
-    /// Admission policy when `max_sessions` is reached (`reject` by default; `lru_idle` evicts
-    /// least-recently-used idle sessions).
+    /// Maximum number of simultaneously active agent runs admitted across all sessions.
+    pub max_concurrent_runs: usize,
+    /// Per-operation timeout in milliseconds for `SessionStore` / `session@1` calls (default: 10s).
+    pub store_timeout_ms: u64,
+    /// Admission policy when `max_sessions` is reached on ephemeral in-memory stores (`reject` by
+    /// default; `lru_idle` evicts least-recently-used idle sessions).
     pub session_eviction: EvictionPolicy,
+    /// Explicit session backend selection (`auto` by default; `cordis_service` fails closed if
+    /// `"session@1"` is absent at `apply()`; `memory` forces in-memory storage).
+    pub session_backend: SessionBackendMode,
     /// Bounded non-terminal event channel capacity between the scoped loop task and consumers.
     pub event_channel_capacity: usize,
     /// When `true`, `EnginePlugin::apply()` fails closed unless either an external `SessionStore`
     /// was injected or Cordis `"session@1"` is mounted (never silently falling back to memory).
     pub require_session_service: bool,
+    /// When `true`, hides all non-`read_only` tools from the model catalog and enforces read-only
+    /// execution for every run on this engine (can also be enabled per-run via `RunRequest`).
+    pub read_only_mode: bool,
+    /// Write-tool approval mode used by the default [`crate::GovernedToolPolicy`] (`auto` by
+    /// default: activates fail-closed `"approval@1"` gating whenever `"approval@1"` is mounted).
+    pub approval_mode: ApprovalMode,
 }
 
 impl Default for EnginePluginConfig {
@@ -84,9 +133,14 @@ impl Default for EnginePluginConfig {
             cancel_grace_ms: DEFAULT_CANCEL_GRACE_MS,
             max_steer_queue: DEFAULT_MAX_STEER_QUEUE,
             max_sessions: DEFAULT_MAX_SESSIONS,
+            max_concurrent_runs: DEFAULT_MAX_CONCURRENT_RUNS,
+            store_timeout_ms: DEFAULT_STORE_TIMEOUT_MS,
             session_eviction: EvictionPolicy::Reject,
+            session_backend: SessionBackendMode::Auto,
             event_channel_capacity: DEFAULT_EVENT_CHANNEL_CAPACITY,
             require_session_service: false,
+            read_only_mode: false,
+            approval_mode: ApprovalMode::Auto,
         }
     }
 }
@@ -148,6 +202,15 @@ pub fn validate_config(cfg: &EnginePluginConfig) -> std::result::Result<(), Vec<
     }
     if cfg.max_sessions == 0 {
         issues.push("max_sessions must be >= 1".to_string());
+    }
+    if cfg.max_concurrent_runs == 0 {
+        issues.push("max_concurrent_runs must be >= 1".to_string());
+    }
+    if let Err(err) = validate_timeout_ms("store_timeout_ms", cfg.store_timeout_ms) {
+        issues.push(err);
+    }
+    if cfg.session_backend == SessionBackendMode::Memory && cfg.require_session_service {
+        issues.push("session_backend=memory contradicts require_session_service=true".to_string());
     }
     if cfg.event_channel_capacity == 0 {
         issues.push("event_channel_capacity must be >= 1".to_string());

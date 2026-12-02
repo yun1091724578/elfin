@@ -1,28 +1,40 @@
 //! Single authoritative history write outlet (`SessionJournal`) for an active run.
 //!
 //! Encapsulates:
-//! - Loading the authoritative [`SessionRecord`] and freezing the run's `system_prompt`;
-//! - O(delta) optimistic-CAS appends via [`SessionStore::append`] (pure append-only, zero
-//!   store-side rollbacks);
+//! - Loading the authoritative [`SessionRecord`], freezing the run's `system_prompt`, and
+//!   automatically repairing trailing orphan `ToolCall`s left behind by an abrupt process crash or
+//!   failed abort flush (`[TOOL_OUTCOME_UNKNOWN]` + `<turn_aborted reason="recovered_crash">`);
+//! - O(delta) optimistic-CAS appends via [`SessionStore::append_with_ctx`] bounded by cooperative
+//!   cancellation and `store_timeout` (pure append-only, zero store-side rollbacks);
 //! - Atomic commit + in-memory rollback on failed store appends (including restoring drained
 //!   steers to `failed_steers` so user text is never silently dropped).
 
 use crate::error::{EngineError, EngineResult};
 use crate::run::route::strip_incomplete_tool_calls;
-use crate::session::{Clock, SessionAppend, SessionCoordinator, SessionRecord, SessionStore};
-use crate::tools::{make_not_started_result, PendingCall};
-use cordis_agent_ir::{AssistantMessage, Message, ToolResultMessage, UserContent};
+use crate::session::{
+    Clock, SessionAppend, SessionCoordinator, SessionRecord, SessionStore, StoreCallCtx,
+};
+use crate::tools::{make_not_started_result, PendingCall, TOOL_OUTCOME_UNKNOWN_PREFIX};
+use cordis::core::CancelToken;
+use cordis_agent_ir::{
+    AssistantMessage, CompactionCheckpoint, ContentBlock, Message, ToolResultMessage, UserContent,
+};
+use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::Duration;
 
 pub(crate) struct SessionJournal {
     session_id: String,
     store: Arc<dyn SessionStore>,
     coordinator: Arc<SessionCoordinator>,
+    lifecycle_cancel: CancelToken,
+    store_timeout: Duration,
     record: SessionRecord,
     effective_system_prompt: Option<String>,
     persisted_version: u64,
     persisted_len: usize,
     system_prompt_dirty: bool,
+    compaction_dirty: bool,
     last_committed_assistant: Option<AssistantMessage>,
     failed_steers: Vec<Vec<UserContent>>,
 }
@@ -32,28 +44,41 @@ impl SessionJournal {
         session_id: String,
         store: Arc<dyn SessionStore>,
         coordinator: Arc<SessionCoordinator>,
+        lifecycle_cancel: CancelToken,
+        store_timeout: Duration,
     ) -> Self {
         Self {
             session_id,
             store,
             coordinator,
+            lifecycle_cancel,
+            store_timeout,
             record: SessionRecord::default(),
             effective_system_prompt: None,
             persisted_version: 0,
             persisted_len: 0,
             system_prompt_dirty: false,
+            compaction_dirty: false,
             last_committed_assistant: None,
             failed_steers: Vec::new(),
         }
     }
 
-    /// Load persisted session state and freeze the effective `system_prompt` for this run.
+    fn call_ctx(&self, cancel: &CancelToken) -> StoreCallCtx {
+        StoreCallCtx::new(cancel.clone(), Some(self.store_timeout))
+    }
+
+    /// Load persisted session state, freeze the effective `system_prompt` for this run, and repair
+    /// any trailing orphan `ToolCall` left unclosed by a prior process crash or failed abort flush.
     pub(crate) async fn load(
         &mut self,
         requested_system_prompt: Option<&String>,
         default_system_prompt: Option<&String>,
+        cancel: &CancelToken,
+        clock: &dyn Clock,
     ) -> EngineResult<()> {
-        let loaded = match self.store.load(&self.session_id).await {
+        let store_ctx = self.call_ctx(cancel);
+        let loaded = match self.store.load_with_ctx(&self.session_id, &store_ctx).await {
             Ok(Some(rec)) => rec,
             Ok(None) => SessionRecord::default(),
             Err(err) => {
@@ -72,11 +97,80 @@ impl SessionJournal {
         self.system_prompt_dirty = self.effective_system_prompt != loaded.system_prompt;
         self.record = loaded;
         self.record.system_prompt = self.effective_system_prompt.clone();
+        self.repair_trailing_orphan_tool_calls(clock);
         Ok(())
+    }
+
+    /// If a prior run crashed after persisting an `Assistant(ToolCall)` message but before its
+    /// `ToolResult` batch was persisted, append synthetic `[TOOL_OUTCOME_UNKNOWN]` results plus a
+    /// `<turn_aborted reason="recovered_crash">` marker so history satisfies strict 1:1 pairing.
+    fn repair_trailing_orphan_tool_calls(&mut self, clock: &dyn Clock) {
+        let msgs = &self.record.messages;
+        if msgs.is_empty() {
+            return;
+        }
+        let mut tail_start = msgs.len();
+        let mut answered: HashSet<String> = HashSet::new();
+        while tail_start > 0 {
+            if let Message::ToolResult(tr) = &msgs[tail_start - 1] {
+                answered.insert(tr.tool_call_id.clone());
+                tail_start -= 1;
+            } else {
+                break;
+            }
+        }
+        if tail_start == 0 {
+            return;
+        }
+        let missing: Vec<(String, String)> = match &msgs[tail_start - 1] {
+            Message::Assistant(asst) => asst
+                .content
+                .iter()
+                .filter_map(|block| match block {
+                    ContentBlock::ToolCall {
+                        id,
+                        name,
+                        incomplete: false,
+                        ..
+                    } if !answered.contains(id) => Some((id.clone(), name.clone())),
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        if missing.is_empty() {
+            return;
+        }
+        for (id, name) in missing {
+            self.record.messages.push(Message::ToolResult(ToolResultMessage {
+                tool_call_id: id,
+                tool_name: name,
+                content: vec![UserContent::text(format!(
+                    "{TOOL_OUTCOME_UNKNOWN_PREFIX} recovered after unexpected process interruption before tool result was persisted; verify current state before retrying"
+                ))],
+                is_error: true,
+                timestamp: clock.now_ms(),
+            }));
+        }
+        self.record.messages.push(Message::synthetic_user_text(
+            "<turn_aborted reason=\"recovered_crash\">Previous turn ended unexpectedly before all tool results were persisted. Any tool marked TOOL_OUTCOME_UNKNOWN may have partially executed; verify current state before continuing.</turn_aborted>",
+            clock.now_ms(),
+        ));
     }
 
     pub(crate) fn messages(&self) -> &[Message] {
         &self.record.messages
+    }
+
+    pub(crate) fn compaction(&self) -> Option<&CompactionCheckpoint> {
+        self.record.compaction.as_ref()
+    }
+
+    /// Stage a newly generated compaction checkpoint in memory so subsequent turns immediately
+    /// project from the frozen prefix and the next CAS `flush_delta` persists it atomically.
+    pub(crate) fn stage_compaction_checkpoint(&mut self, checkpoint: CompactionCheckpoint) {
+        self.record.compaction = Some(checkpoint);
+        self.compaction_dirty = true;
     }
 
     pub(crate) fn effective_system_prompt(&self) -> Option<String> {
@@ -92,22 +186,23 @@ impl SessionJournal {
     }
 
     /// Stage the initial user turn in memory without touching `SessionStore` yet so Turn-1
-    /// failures remain pure append-only with zero rollback mutations.
+    /// pre-commit provider errors remain pure append-only with zero rollback mutations.
     pub(crate) fn stage_user_input(&mut self, content: Vec<UserContent>, timestamp: u64) {
         self.record
             .messages
-            .push(Message::User { content, timestamp });
+            .push(Message::user_content(content, timestamp));
     }
 
     /// Commit an assistant message into history and flush all staged deltas to `SessionStore`.
     pub(crate) async fn commit_and_persist_assistant(
         &mut self,
         msg: AssistantMessage,
+        cancel: &CancelToken,
     ) -> EngineResult<()> {
         let prev_len = self.record.messages.len();
         let prev_last = self.last_committed_assistant.clone();
         self.commit_assistant_in_memory(msg);
-        if let Err(err) = self.flush_delta().await {
+        if let Err(err) = self.flush_delta(cancel).await {
             self.record.messages.truncate(prev_len);
             self.last_committed_assistant = prev_last;
             return Err(err);
@@ -125,6 +220,7 @@ impl SessionJournal {
         incomplete_names: &[String],
         steers: Vec<Vec<UserContent>>,
         clock: &dyn Clock,
+        cancel: &CancelToken,
     ) -> EngineResult<(Vec<ToolResultMessage>, Vec<Message>)> {
         let prev_len = self.record.messages.len();
         let prev_last = self.last_committed_assistant.clone();
@@ -147,25 +243,22 @@ impl SessionJournal {
 
         if !incomplete_names.is_empty() {
             let names_joined = incomplete_names.join(", ");
-            self.record.messages.push(Message::User {
-                content: vec![UserContent::text(format!(
+            self.record.messages.push(Message::synthetic_user_text(
+                format!(
                     "<tool_call_truncated>Your previous output hit max_tokens and truncated tool call(s): {names_joined}. No truncated tools were executed. Please split or shorten your arguments and retry.</tool_call_truncated>"
-                ))],
-                timestamp: clock.now_ms(),
-            });
+                ),
+                clock.now_ms(),
+            ));
         }
 
         let mut appended_steers = Vec::with_capacity(steers.len());
         for content in &steers {
-            let msg = Message::User {
-                content: content.clone(),
-                timestamp: clock.now_ms(),
-            };
+            let msg = Message::user_content(content.clone(), clock.now_ms());
             self.record.messages.push(msg.clone());
             appended_steers.push(msg);
         }
 
-        if let Err(err) = self.flush_delta().await {
+        if let Err(err) = self.flush_delta(cancel).await {
             self.record.messages.truncate(prev_len);
             self.last_committed_assistant = prev_last;
             self.failed_steers.extend(steers);
@@ -182,29 +275,26 @@ impl SessionJournal {
         }
     }
 
-    /// Append drained steers and persist all staged deltas. On persistence failure, rolls back
-    /// only the steers (preserving already-staged tool results if any? Wait: rolls back to
-    /// `prev_len` before steers were pushed and preserves steers in `failed_steers`).
+    /// Append drained steers and persist all staged deltas. On persistence failure, rolls back the
+    /// steers pushed in this call and preserves them in `failed_steers`.
     pub(crate) async fn apply_steers(
         &mut self,
         steers: Vec<Vec<UserContent>>,
         clock: &dyn Clock,
+        cancel: &CancelToken,
     ) -> EngineResult<Vec<Message>> {
         if steers.is_empty() {
-            self.flush_delta().await?;
+            self.flush_delta(cancel).await?;
             return Ok(Vec::new());
         }
         let prev_len = self.record.messages.len();
         let mut appended = Vec::with_capacity(steers.len());
         for content in &steers {
-            let msg = Message::User {
-                content: content.clone(),
-                timestamp: clock.now_ms(),
-            };
+            let msg = Message::user_content(content.clone(), clock.now_ms());
             self.record.messages.push(msg.clone());
             appended.push(msg);
         }
-        if let Err(err) = self.flush_delta().await {
+        if let Err(err) = self.flush_delta(cancel).await {
             self.record.messages.truncate(prev_len);
             self.failed_steers.extend(steers);
             return Err(err);
@@ -213,39 +303,58 @@ impl SessionJournal {
     }
 
     /// Best-effort append `<turn_aborted>` marker and flush pending deltas before settling an
-    /// aborted run.
+    /// aborted run. Uses `lifecycle_cancel` + bounded terminal timeout rather than the already
+    /// cancelled `run_cancel` so abort markers persist reliably without deadlocking `App::close()`.
     pub(crate) async fn append_turn_aborted_best_effort(
         &mut self,
         reason: &str,
         clock: &dyn Clock,
     ) {
-        self.record.messages.push(Message::User {
-            content: vec![UserContent::text(format!(
+        self.record.messages.push(Message::synthetic_user_text(
+            format!(
                 "<turn_aborted reason=\"{reason}\">Previous turn was interrupted before completion. Any tool marked TOOL_OUTCOME_UNKNOWN may have partially executed; verify current state before continuing.</turn_aborted>"
-            ))],
-            timestamp: clock.now_ms(),
-        });
-        let _ = self.flush_delta().await;
+            ),
+            clock.now_ms(),
+        ));
+        self.flush_delta_terminal_best_effort().await;
     }
 
-    /// Flush uncommitted delta `[persisted_len..]` + optional `system_prompt` update via CAS.
-    pub(crate) async fn flush_delta(&mut self) -> EngineResult<()> {
+    /// Best-effort terminal flush for staged deltas (e.g. persisting Turn-1 user input when a
+    /// budget circuit breaker trips after the model already completed a turn).
+    pub(crate) async fn flush_delta_terminal_best_effort(&mut self) {
+        let store_ctx = StoreCallCtx::terminal(&self.lifecycle_cancel);
+        let _ = self.flush_delta_with_ctx(&store_ctx).await;
+    }
+
+    /// Flush uncommitted delta `[persisted_len..]` + optional `system_prompt`/`compaction` via CAS.
+    pub(crate) async fn flush_delta(&mut self, cancel: &CancelToken) -> EngineResult<()> {
+        let store_ctx = self.call_ctx(cancel);
+        self.flush_delta_with_ctx(&store_ctx).await
+    }
+
+    async fn flush_delta_with_ctx(&mut self, store_ctx: &StoreCallCtx) -> EngineResult<()> {
         let new_msgs = self.record.messages[self.persisted_len..].to_vec();
         let set_system_prompt = if self.system_prompt_dirty {
             Some(self.effective_system_prompt.clone())
         } else {
             None
         };
-        if new_msgs.is_empty() && set_system_prompt.is_none() {
+        let set_compaction = if self.compaction_dirty {
+            Some(self.record.compaction.clone())
+        } else {
+            None
+        };
+        if new_msgs.is_empty() && set_system_prompt.is_none() && set_compaction.is_none() {
             return Ok(());
         }
         let delta = SessionAppend {
             set_system_prompt,
             messages: new_msgs,
+            set_compaction,
         };
         let new_version = self
             .store
-            .append(&self.session_id, self.persisted_version, delta)
+            .append_with_ctx(&self.session_id, self.persisted_version, delta, store_ctx)
             .await
             .map_err(|err| {
                 EngineError::new(
@@ -256,6 +365,7 @@ impl SessionJournal {
         self.persisted_version = new_version;
         self.persisted_len = self.record.messages.len();
         self.system_prompt_dirty = false;
+        self.compaction_dirty = false;
         self.coordinator.mark_session_persisted(&self.session_id);
         Ok(())
     }
