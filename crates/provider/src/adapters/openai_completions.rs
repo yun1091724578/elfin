@@ -50,13 +50,21 @@ impl ApiAdapter for OpenAiCompletionsAdapter {
             }
         }
 
-        for msg in &transformed {
+        // DeepSeek-style `reasoning_content` is only replayed for assistant turns inside the
+        // current user turn (after the final `Message::User` boundary); prior user turns drop
+        // historical reasoning traces to avoid bloat and legacy endpoint rejections.
+        let last_user_idx = transformed
+            .iter()
+            .rposition(|m| matches!(m, Message::User { .. }));
+
+        for (idx, msg) in transformed.iter().enumerate() {
             match msg {
                 Message::User { content, .. } => {
                     wire_messages.push(encode_user_message(content));
                 }
                 Message::Assistant(asst) => {
-                    if let Some(v) = encode_assistant_message(asst, &compat) {
+                    let include_reasoning = last_user_idx.is_none_or(|u| idx > u);
+                    if let Some(v) = encode_assistant_message(asst, &compat, include_reasoning) {
                         wire_messages.push(v);
                     }
                 }
@@ -179,7 +187,11 @@ fn encode_user_message(content: &[UserContent]) -> Value {
     json!({ "role": "user", "content": parts })
 }
 
-fn encode_assistant_message(asst: &AssistantMessage, compat: &OpenAiCompat) -> Option<Value> {
+fn encode_assistant_message(
+    asst: &AssistantMessage,
+    compat: &OpenAiCompat,
+    include_reasoning: bool,
+) -> Option<Value> {
     let mut text_buf = String::new();
     let mut refusal_buf = String::new();
     let mut thinking_buf = String::new();
@@ -230,7 +242,8 @@ fn encode_assistant_message(asst: &AssistantMessage, compat: &OpenAiCompat) -> O
         }
     }
 
-    let emit_thinking = !thinking_buf.is_empty()
+    let emit_thinking = include_reasoning
+        && !thinking_buf.is_empty()
         && matches!(
             compat.thinking_format,
             crate::types::ThinkingFormat::ReasoningContent

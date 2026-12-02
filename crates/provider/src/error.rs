@@ -1,23 +1,23 @@
 pub use cordis_agent_ir::error::*;
 
 /// Extension trait adapting pure Tier-0 [`ProviderError`] into Cordis ADR 0004
-/// [`cordis::abi::ErrorPayload`].
+/// [`cordis::core::ErrorPayload`] (identical `TypeId` to `cordis::abi::ErrorPayload`).
 pub trait ProviderErrorExt {
-    /// Convert this error into a Cordis ADR 0004 [`cordis::abi::ErrorPayload`] so both
-    /// `call_iface` and `call_iface_stream` (via `StreamSink::fail_error`) propagate structured
-    /// `code`, `category`, `certainty`, `retry`, and `detail` fields with plain human-readable
-    /// text in `ErrorPayload.error`.
-    fn to_abi_error_payload(&self) -> cordis::abi::ErrorPayload;
+    /// Convert this error into a Cordis ADR 0004 [`cordis::core::ErrorPayload`] so
+    /// `call_iface`, `call_iface_stream` (via `StreamSink::fail_error`), and T1 `TraceSink`
+    /// propagate structured `code`, `category`, `certainty`, `retry`, and `detail` fields with
+    /// plain human-readable text in `ErrorPayload.error`.
+    fn to_abi_error_payload(&self) -> cordis::core::ErrorPayload;
 }
 
 impl ProviderErrorExt for ProviderError {
-    fn to_abi_error_payload(&self) -> cordis::abi::ErrorPayload {
+    fn to_abi_error_payload(&self) -> cordis::core::ErrorPayload {
         to_abi_error_payload(self)
     }
 }
 
-/// Convert a [`ProviderError`] into a Cordis ADR 0004 [`cordis::abi::ErrorPayload`].
-pub fn to_abi_error_payload(err: &ProviderError) -> cordis::abi::ErrorPayload {
+/// Convert a [`ProviderError`] into a Cordis ADR 0004 [`cordis::core::ErrorPayload`].
+pub fn to_abi_error_payload(err: &ProviderError) -> cordis::core::ErrorPayload {
     let code = match err.kind {
         ProviderErrorKind::Auth => "provider.auth",
         ProviderErrorKind::RateLimited => "provider.rate_limited",
@@ -100,7 +100,7 @@ pub fn to_abi_error_payload(err: &ProviderError) -> cordis::abi::ErrorPayload {
             .retry_after
             .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
     });
-    cordis::abi::ErrorPayload::new(err.message.clone())
+    cordis::core::ErrorPayload::new(err.message.clone())
         .with_code(code)
         .with_category(category)
         .with_certainty(certainty)

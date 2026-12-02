@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use bytes::Bytes;
-use cordis::core::{App, CancelToken, ExternService};
+use cordis::core::{App, CallContext, CancelToken, ExternService};
 use cordis_agent_provider::config::expand_env_vars;
 use cordis_agent_provider::{
     Api, AssistantMessageEvent, Context, HttpRequest, HttpResponse, HttpTransport, Message, Model,
@@ -565,7 +565,7 @@ async fn batch1_correlation_id_host_scope_precedence_and_isolation() {
     let _ = cordis::core::scope_correlation(
         Arc::<str>::from("host-cid-direct"),
         svc.call(
-            Some(json!({ "correlation_id": "meta-should-lose" })),
+            CallContext::detached(Some(json!({ "correlation_id": "meta-should-lose" }))),
             "complete".into(),
             json!({
                 "model": "m",
@@ -581,7 +581,7 @@ async fn batch1_correlation_id_host_scope_precedence_and_isolation() {
     //    is ignored (never falls back to caller_meta).
     let _ = svc
         .call(
-            Some(json!({ "correlation_id": "meta-must-be-ignored" })),
+            CallContext::detached(Some(json!({ "correlation_id": "meta-must-be-ignored" }))),
             "complete".into(),
             json!({
                 "model": "m",
@@ -593,7 +593,7 @@ async fn batch1_correlation_id_host_scope_precedence_and_isolation() {
         .unwrap();
     let _ = svc
         .call(
-            Some(json!({ "correlation_id": "meta-must-be-ignored" })),
+            CallContext::detached(Some(json!({ "correlation_id": "meta-must-be-ignored" }))),
             "complete".into(),
             json!({
                 "model": "m",
@@ -1134,7 +1134,11 @@ async fn url_validation_and_list_models_redaction_agree_on_non_canonical_urls() 
         Model::openai_completions("gpt-4o", "http:user:pw123@example.com/v1"),
     );
     let listed = svc
-        .call(None, "list_models".to_string(), json!(null))
+        .call(
+            CallContext::detached(None),
+            "list_models".to_string(),
+            json!(null),
+        )
         .await
         .unwrap();
     let json_text = listed.to_string();
@@ -1273,7 +1277,11 @@ async fn url_validation_and_redaction_agree_on_ascii_and_unicode_whitespace_and_
         );
     }
     let listed = svc
-        .call(None, "list_models".to_string(), json!(null))
+        .call(
+            CallContext::detached(None),
+            "list_models".to_string(),
+            json!(null),
+        )
         .await
         .unwrap();
     let json_text = listed.to_string();

@@ -1,6 +1,9 @@
 use async_trait::async_trait;
 use bytes::Bytes;
-use cordis::core::{scope_correlation, App, CancelToken, Outcome, TraceRecord, TraceSink};
+use cordis::core::{
+    scope_correlation, App, CallContext, CallOptions, CancelToken, ErrorPayload, Outcome,
+    TraceRecord, TraceSink,
+};
 use cordis_agent_provider::config::official_env_var_for_base_url;
 use cordis_agent_provider::executor::CancelGroup;
 use cordis_agent_provider::sse::SseEvent;
@@ -492,24 +495,33 @@ async fn a1_s8_wire_schema_reserved_extra_body_headers_auth_precedence_and_unkno
     //    returns structured ADR 0004 `ErrorPayload` (S8).
     use cordis::core::ExternService;
     let err_m1 = svc
-        .call(None, "does_not_exist".to_string(), json!({}))
+        .call(
+            CallContext::detached(None),
+            "does_not_exist".to_string(),
+            json!({}),
+        )
         .await
         .unwrap_err();
     assert_eq!(
         err_m1
-            .downcast_ref::<cordis::abi::ErrorPayload>()
+            .downcast_ref::<ErrorPayload>()
             .expect("unknown method call must carry ErrorPayload")
             .code,
         "provider.bad_request"
     );
     let (sink, mut stream_rx) = cordis::core::StreamSink::new(4);
     let err_m2 = svc
-        .call_stream(None, "does_not_exist".to_string(), json!({}), sink)
+        .call_stream(
+            CallContext::detached(None),
+            "does_not_exist".to_string(),
+            json!({}),
+            sink,
+        )
         .await
         .unwrap_err();
     assert_eq!(
         err_m2
-            .downcast_ref::<cordis::abi::ErrorPayload>()
+            .downcast_ref::<ErrorPayload>()
             .expect("unknown method stream must carry ErrorPayload")
             .code,
         "provider.bad_request"
@@ -517,7 +529,7 @@ async fn a1_s8_wire_schema_reserved_extra_body_headers_auth_precedence_and_unkno
     let rx_err = stream_rx.next().await.unwrap_err();
     assert_eq!(
         rx_err
-            .downcast_ref::<cordis::abi::ErrorPayload>()
+            .downcast_ref::<ErrorPayload>()
             .expect("stream sink must propagate structured ErrorPayload")
             .code,
         "provider.bad_request"
@@ -1227,4 +1239,265 @@ fn s1_openai_responses_decoder_edge_cases() {
         ContentBlock::ToolCall { id, name, arguments, parse_error: None, .. }
             if id == "call_init" && name == "search" && arguments == &json!({"q": "rust"})
     ));
+}
+
+#[tokio::test]
+async fn new_base_trace_preserves_provider_error_codes_and_call_options_cancels_upstream_http() {
+    use cordis::core::Plugin;
+    use cordis_agent_provider::{TapeEntry, TapeReplayTransport};
+    use std::any::TypeId;
+
+    assert_eq!(
+        TypeId::of::<ErrorPayload>(),
+        TypeId::of::<cordis::abi::ErrorPayload>(),
+        "cordis::core::ErrorPayload and cordis::abi::ErrorPayload must share identical TypeId"
+    );
+    assert_eq!(
+        ProviderPlugin::new().version(),
+        Some(env!("CARGO_PKG_VERSION"))
+    );
+
+    // 1. T1 TraceSink preserves exact `ErrorPayload.code` across both `call_iface` and `call_iface_stream`.
+    let rate_limit_entry = TapeEntry {
+        url: "http://mock.local/v1/chat/completions".to_string(),
+        request_headers: BTreeMap::new(),
+        request_body: String::new(),
+        status: 429,
+        response_headers: BTreeMap::from([(
+            "content-type".to_string(),
+            "application/json".to_string(),
+        )]),
+        chunks: vec![br#"{"error":{"message":"slow down"}}"#.to_vec()],
+        send_error: None,
+        stream_error: None,
+    };
+    let replay = Arc::new(TapeReplayTransport::new(vec![
+        rate_limit_entry.clone(),
+        rate_limit_entry,
+    ]));
+    let app = App::new();
+    let traces = Arc::new(Mutex::new(Vec::new()));
+    assert!(app.set_trace_sink(Arc::new(TraceCollector(Arc::clone(&traces)))));
+    app.plugin(
+        Arc::new(ProviderPlugin::with_transport(replay)),
+        json!({
+            "providers": {
+                "oai": { "api": "openai-completions", "base_url": "http://mock.local/v1" }
+            },
+            "models": {
+                "m": { "id": "gpt-4o", "provider": "oai" }
+            },
+            "default_retry": { "max_retries": 0 }
+        }),
+    )
+    .await
+    .unwrap();
+
+    let rl_req = json!({
+        "model": "m",
+        "context": { "messages": [{ "role": "user", "content": [{ "type": "text", "text": "hi" }] }] }
+    });
+    let err_val = app
+        .root
+        .call_iface("provider@1", 1, "complete", rl_req.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err_val.downcast_ref::<ErrorPayload>().unwrap().code,
+        "provider.rate_limited"
+    );
+
+    let mut st_complete = app
+        .root
+        .call_iface_stream("provider@1", 1, "complete", rl_req)
+        .unwrap();
+    let err_stream = st_complete.next().await.unwrap_err();
+    assert_eq!(
+        err_stream.downcast_ref::<ErrorPayload>().unwrap().code,
+        "provider.rate_limited"
+    );
+
+    let err_missing = app
+        .root
+        .call_iface_stream(
+            "provider@1",
+            1,
+            "stream",
+            json!({
+                "model": "does-not-exist",
+                "context": { "messages": [{ "role": "user", "content": [{ "type": "text", "text": "hi" }] }] }
+            }),
+        )
+        .err()
+        .expect("missing model alias must fail synchronously on call_iface_stream");
+    assert_eq!(
+        err_missing.downcast_ref::<ErrorPayload>().unwrap().code,
+        "provider.model_not_found"
+    );
+
+    for _ in 0..50 {
+        if traces.lock().unwrap().len() >= 3 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let outcomes: Vec<(String, Outcome)> = traces
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| (r.name.to_string(), r.outcome.clone()))
+        .collect();
+    assert!(
+        outcomes.contains(&(
+            "provider@1.complete".to_string(),
+            Outcome::Err("provider.rate_limited".into())
+        )),
+        "expected provider.rate_limited in TraceSink, got {outcomes:?}"
+    );
+    assert!(
+        outcomes.contains(&(
+            "provider@1.stream".to_string(),
+            Outcome::Err("provider.model_not_found".into())
+        )),
+        "expected provider.model_not_found in TraceSink, got {outcomes:?}"
+    );
+    app.close().await;
+
+    // 2. Cooperative cancellation via `CallOptions::with_cancel` on both `call_iface_with`
+    //    (`complete`) and `call_iface_stream_with` (`stream`) immediately aborts upstream HTTP.
+    struct HangingHttpTransport {
+        calls: Arc<AtomicUsize>,
+        entered: Arc<tokio::sync::Notify>,
+        dropped: Arc<AtomicBool>,
+    }
+    #[async_trait]
+    impl HttpTransport for HangingHttpTransport {
+        async fn send(&self, _req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+            struct DropMark(Arc<AtomicBool>);
+            impl Drop for DropMark {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::SeqCst);
+                }
+            }
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let _mark = DropMark(Arc::clone(&self.dropped));
+            self.entered.notify_one();
+            std::future::pending::<()>().await;
+            unreachable!()
+        }
+    }
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let dropped = Arc::new(AtomicBool::new(false));
+    let app2 = App::new();
+    app2.plugin(
+        Arc::new(ProviderPlugin::with_transport(Arc::new(
+            HangingHttpTransport {
+                calls: Arc::clone(&calls),
+                entered: Arc::clone(&entered),
+                dropped: Arc::clone(&dropped),
+            },
+        ))),
+        json!({
+            "providers": {
+                "oai": { "api": "openai-completions", "base_url": "http://mock.local/v1" }
+            },
+            "models": {
+                "m": { "id": "gpt-4o", "provider": "oai" }
+            }
+        }),
+    )
+    .await
+    .unwrap();
+
+    let req = json!({
+        "model": "m",
+        "context": { "messages": [{ "role": "user", "content": [{ "type": "text", "text": "hang" }] }] }
+    });
+
+    // 2a. Pre-cancelled token short-circuits with `host_cancel` + `not_executed` (0 HTTP calls).
+    let pre_err = app2
+        .root
+        .call_iface_with(
+            "provider@1",
+            1,
+            "complete",
+            req.clone(),
+            CallOptions::new().with_cancel(CancelToken::already_cancelled()),
+        )
+        .await
+        .unwrap_err();
+    let pre_payload = pre_err.downcast_ref::<ErrorPayload>().unwrap();
+    assert_eq!(pre_payload.code, "host_cancel");
+    assert_eq!(pre_payload.certainty, "not_executed");
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    // 2b. Mid-flight `call_iface_with("complete")` cancellation aborts upstream HTTP immediately.
+    let tok_val = CancelToken::new();
+    let root2 = app2.root.clone();
+    let req_clone = req.clone();
+    let tok_val_in = tok_val.clone();
+    let val_task = tokio::spawn(async move {
+        root2
+            .call_iface_with(
+                "provider@1",
+                1,
+                "complete",
+                req_clone,
+                CallOptions::new().with_cancel(tok_val_in),
+            )
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(1), entered.notified())
+        .await
+        .unwrap();
+    tok_val.cancel();
+    let val_err = tokio::time::timeout(Duration::from_secs(1), val_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(
+        val_err.downcast_ref::<ErrorPayload>().unwrap().code,
+        "provider.cancelled"
+    );
+    assert!(
+        dropped.load(Ordering::SeqCst),
+        "upstream HTTP future must be dropped on CallOptions cancel"
+    );
+
+    // 2c. Mid-flight `call_iface_stream_with("stream")` cancellation aborts upstream HTTP BEFORE
+    //     any SSE byte arrives and without even dropping `AsyncStream`.
+    dropped.store(false, Ordering::SeqCst);
+    let tok_stream = CancelToken::new();
+    let mut st = app2
+        .root
+        .call_iface_stream_with(
+            "provider@1",
+            1,
+            "stream",
+            req,
+            CallOptions::new().with_cancel(tok_stream.clone()),
+        )
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(1), entered.notified())
+        .await
+        .unwrap();
+    tok_stream.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(1), st.next())
+        .await
+        .unwrap()
+        .unwrap_err();
+    for _ in 0..50 {
+        if dropped.load(Ordering::SeqCst) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        dropped.load(Ordering::SeqCst),
+        "upstream streaming HTTP future must abort on CallOptions cancel"
+    );
+    app2.close().await;
 }

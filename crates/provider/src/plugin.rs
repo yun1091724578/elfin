@@ -42,6 +42,10 @@ impl Plugin for ProviderPlugin {
         "cordis-agent-provider"
     }
 
+    fn version(&self) -> Option<&str> {
+        Some(env!("CARGO_PKG_VERSION"))
+    }
+
     fn provision(&self) -> Vec<String> {
         vec![PROVIDER_SERVICE_KEY.to_string()]
     }

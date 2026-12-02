@@ -5,7 +5,8 @@ use cordis_agent_provider::{
     canonicalize_json, normalize_tool_call_id, transform_messages, AnthropicAdapter, Api,
     ApiAdapter, AssistantMessage, CacheRetention, ContentBlock, Context, MaxTokensField, Message,
     Model, OpenAiCompat, OpenAiCompletionsAdapter, OpenAiResponsesAdapter, ReasoningEffort,
-    SecretString, StopReason, StreamOptions, ThinkingFormat, ToolChoice, ToolDefinition, Usage,
+    SecretString, StopReason, StreamOptions, ThinkingFormat, ToolChoice, ToolDefinition,
+    ToolResultMessage, Usage, UserContent,
 };
 use serde_json::{json, Value};
 
@@ -1317,4 +1318,142 @@ fn r5_p2_completions_length_monotonic_and_responses_omitted_item_type_routes_ope
             );
         assert_eq!(err.kind, cordis_agent_provider::ProviderErrorKind::Protocol);
     }
+}
+
+#[test]
+fn a8_deepseek_reasoning_content_scoped_to_current_user_turn() {
+    let mut model = Model::openai_completions("deepseek-reasoner", "https://api.deepseek.com/v1");
+    model.provider = "deepseek".to_string();
+    model.reasoning = true;
+    model.compat = Some(OpenAiCompat {
+        supports_store: false,
+        supports_developer_role: false,
+        supports_reasoning_effort: false,
+        supports_usage_in_streaming: true,
+        max_tokens_field: MaxTokensField::MaxTokens,
+        thinking_format: ThinkingFormat::ReasoningContent,
+        supports_strict_tools: false,
+    });
+
+    let make_asst = |content: Vec<ContentBlock>| {
+        Message::Assistant(AssistantMessage {
+            content,
+            api: Api::OpenAiCompletions,
+            provider: "deepseek".to_string(),
+            model: "deepseek-reasoner".to_string(),
+            usage: Usage::default(),
+            stop_reason: StopReason::Stop,
+            error_message: None,
+            response_id: None,
+            timestamp: 1,
+        })
+    };
+
+    let ctx = Context {
+        system_prompt: Some("sys".to_string()),
+        messages: vec![
+            // Prior user turn (user -> assistant+tool -> tool result -> assistant text)
+            Message::user_text("turn 1 question"),
+            make_asst(vec![
+                ContentBlock::Thinking {
+                    thinking: "old tool thought".to_string(),
+                    signature: None,
+                    item_id: None,
+                },
+                ContentBlock::ToolCall {
+                    id: "c0".to_string(),
+                    name: "read".to_string(),
+                    arguments: json!({"p": "a"}),
+                    raw_arguments: r#"{"p":"a"}"#.to_string(),
+                    parse_error: None,
+                    incomplete: false,
+                },
+            ]),
+            Message::ToolResult(ToolResultMessage {
+                tool_call_id: "c0".to_string(),
+                tool_name: "read".to_string(),
+                content: vec![UserContent::text("file a")],
+                is_error: false,
+                timestamp: 2,
+            }),
+            make_asst(vec![
+                ContentBlock::Thinking {
+                    thinking: "old final thought".to_string(),
+                    signature: None,
+                    item_id: None,
+                },
+                ContentBlock::Text {
+                    text: "turn 1 answer".to_string(),
+                    phase: None,
+                    item_id: None,
+                    is_refusal: false,
+                },
+            ]),
+            // Thinking-only prior assistant turn must be cleanly omitted once reasoning_content is dropped.
+            make_asst(vec![ContentBlock::Thinking {
+                thinking: "orphan old thought".to_string(),
+                signature: None,
+                item_id: None,
+            }]),
+            // Current user turn with in-flight tool chain: reasoning_content MUST be preserved!
+            Message::user_text("turn 2 question"),
+            make_asst(vec![
+                ContentBlock::Thinking {
+                    thinking: "active turn thought".to_string(),
+                    signature: None,
+                    item_id: None,
+                },
+                ContentBlock::ToolCall {
+                    id: "c1".to_string(),
+                    name: "read".to_string(),
+                    arguments: json!({"p": "b"}),
+                    raw_arguments: r#"{"p":"b"}"#.to_string(),
+                    parse_error: None,
+                    incomplete: false,
+                },
+            ]),
+            Message::ToolResult(ToolResultMessage {
+                tool_call_id: "c1".to_string(),
+                tool_name: "read".to_string(),
+                content: vec![UserContent::text("file b")],
+                is_error: false,
+                timestamp: 3,
+            }),
+        ],
+        tools: vec![ToolDefinition {
+            name: "read".to_string(),
+            description: "read file".to_string(),
+            parameters: json!({"type": "object"}),
+            strict: None,
+        }],
+        tool_choice: None,
+    };
+
+    let built = OpenAiCompletionsAdapter
+        .build_request(
+            &model,
+            &ctx,
+            &StreamOptions::default(),
+            Some(&SecretString::new("sk-test")),
+        )
+        .unwrap();
+    let msgs = built.payload["messages"].as_array().unwrap();
+    // Expect: system, user1, asst1(tool), tool0, asst2(text), user2, asst3(tool+reasoning), tool1.
+    assert_eq!(msgs.len(), 8, "unexpected wire messages: {msgs:?}");
+    assert!(
+        msgs[2].get("reasoning_content").is_none(),
+        "prior turn tool assistant must drop reasoning_content: {:?}",
+        msgs[2]
+    );
+    assert!(
+        msgs[4].get("reasoning_content").is_none(),
+        "prior turn text assistant must drop reasoning_content: {:?}",
+        msgs[4]
+    );
+    assert_eq!(msgs[4]["content"], "turn 1 answer");
+    assert_eq!(
+        msgs[6]["reasoning_content"], "active turn thought",
+        "current user turn assistant must preserve reasoning_content: {:?}",
+        msgs[6]
+    );
 }

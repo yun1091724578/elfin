@@ -13,8 +13,8 @@ use crate::types::{
     TimeoutConfig,
 };
 use cordis::core::{
-    App as CordisApp, BoxFuture, CancelToken, Config, Ctx, ExternService, Fiber, PushOutcome,
-    ResolveError, SpawnScopedError, StreamSink,
+    App as CordisApp, BoxFuture, CallContext, CancelToken, Config, Ctx, ErrorPayload,
+    ExternService, Fiber, PushOutcome, ResolveError, SpawnScopedError, StreamSink,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -86,11 +86,18 @@ struct RegistryState {
 ///     are returned directly from the invocation entry point.
 ///   - `call_iface`: delegates to `complete` and returns the final `AssistantMessage`.
 ///
-/// ## Wire Error Contract (ADR 0004)
-/// On failure, `ExternService` returns [`cordis::abi::ErrorPayload`] on both `call_iface` and
-/// `call_iface_stream` (via [`StreamSink::fail_error`]), carrying plain human-readable text in
-/// `ErrorPayload.error` and structured `code`, `category`, `certainty`, `retry`, and `detail`
-/// fields (recognized end-to-end by Cordis host `payload_of` and `AsyncStream::next`).
+/// ## Wire Error Contract (ADR 0004 / ADR 0013)
+/// On failure, `ExternService` returns [`cordis::core::ErrorPayload`] (identical `TypeId` to
+/// `cordis::abi::ErrorPayload`) on both `call_iface` and `call_iface_stream` (via
+/// [`StreamSink::fail_error`]), carrying plain human-readable text in `ErrorPayload.error` and
+/// structured `code`, `category`, `certainty`, `retry`, and `detail` fields (recognized end-to-end
+/// by Cordis host `payload_of`, `AsyncStream::next`, and T1 `TraceSink`).
+///
+/// ## Cooperative Cancellation (ADR 0013)
+/// Both `ExternService::call` (`complete`/`stream`) and `ExternService::call_stream` (`stream`)
+/// bind [`CallContext::cancel`] into `StreamOptions.cancel`, propagating explicit
+/// `CallOptions::with_cancel`, Drop-to-Cancel, and cross-ABI `OP_CANCEL` directly to upstream
+/// HTTP requests.
 ///
 /// ## Correlation ID Precedence
 /// 1. Active Cordis host scope (`cordis::core::current_correlation_id()`)
@@ -822,7 +829,7 @@ impl ExternService for ProviderService {
 
     fn call(
         &self,
-        _caller_meta: Option<Config>,
+        call_ctx: CallContext,
         method: String,
         args: Config,
     ) -> BoxFuture<cordis::core::Result<Config>> {
@@ -849,7 +856,10 @@ impl ExternService for ProviderService {
                 let parsed = parse_wire_request(args, self);
                 let svc = self.clone_handle();
                 match parsed {
-                    Ok((model_ref, context, options)) => Box::pin(async move {
+                    Ok((model_ref, context, mut options)) => Box::pin(async move {
+                        // Propagate caller cooperative cancellation (explicit `CallOptions::with_cancel`,
+                        // Drop-to-Cancel, or T2 `OP_CANCEL`) directly into the upstream stream.
+                        options.cancel = Some(call_ctx.cancel().clone());
                         // Start stream inside the polled future so Cordis ScopedCaller's
                         // thread-local correlation_id is active and captured!
                         let mut stream = svc.stream(model_ref, context, options).map_err(
@@ -886,7 +896,7 @@ impl ExternService for ProviderService {
 
     fn call_stream(
         &self,
-        caller_meta: Option<Config>,
+        call_ctx: CallContext,
         method: String,
         args: Config,
         sink: StreamSink,
@@ -896,8 +906,9 @@ impl ExternService for ProviderService {
                 let parsed = parse_wire_request(args, self);
                 let svc = self.clone_handle();
                 match parsed {
-                    Ok((model_ref, context, options)) => {
+                    Ok((model_ref, context, mut options)) => {
                         Box::pin(async move {
+                            options.cancel = Some(call_ctx.cancel().clone());
                             let fallback_model = match &model_ref {
                                 ModelRef::Alias(alias) => {
                                     read_state(&svc.state).models.get(alias).cloned()
@@ -1003,7 +1014,7 @@ impl ExternService for ProviderService {
             "complete" | "list_models" => {
                 // Restore Cordis SDK default 1-element stream wrapping for value methods,
                 // preserving structured ADR 0004 `ErrorPayload` on failure via `fail_error`.
-                let fut = self.call(caller_meta, method, args);
+                let fut = self.call(call_ctx, method, args);
                 Box::pin(async move {
                     match fut.await {
                         Ok(val) => {
@@ -1012,7 +1023,7 @@ impl ExternService for ProviderService {
                             Ok(())
                         }
                         Err(e) => {
-                            if let Some(payload) = e.downcast_ref::<cordis::abi::ErrorPayload>() {
+                            if let Some(payload) = e.downcast_ref::<ErrorPayload>() {
                                 sink.fail_error(payload.clone());
                                 Err(e)
                             } else {
