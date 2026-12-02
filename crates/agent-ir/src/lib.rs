@@ -15,10 +15,14 @@ pub mod secret;
 pub mod types;
 
 pub use engine::{
-    AgentEvent, BudgetExceededReason, CancelOutcome, CancelRequest, EngineError, EngineErrorKind,
-    EngineResult, ProviderCallRequest, RunRequest, RunResult, RunStatus, SessionRequest,
-    SessionSnapshot, SteerOutcome, SteerRequest, ToolExecutionOutput, ToolExecutionRequest,
-    ToolSpec, TurnBudget, MAX_SAFE_TIMEOUT_MS,
+    AgentEvent, AgentEventEnvelope, BudgetExceededReason, CancelOutcome, CancelRequest,
+    EngineError, EngineErrorKind, EngineResult, ProviderCallRequest, RunRequest, RunResult,
+    RunStatus, SessionAppend, SessionAppendRequest, SessionAppendResponse, SessionContainsRequest,
+    SessionContainsResponse, SessionCountResponse, SessionEvictIdleRequest,
+    SessionEvictIdleResponse, SessionListResponse, SessionLoadRequest, SessionRecord,
+    SessionRequest, SessionResetRequest, SessionResetResponse, SessionSnapshot, SteerOutcome,
+    SteerRequest, ToolExecutionOutput, ToolExecutionRequest, ToolSpec, TurnBudget,
+    AGENT_EVENT_SCHEMA_VERSION, MAX_SAFE_TIMEOUT_MS, SESSION_SERVICE_KEY,
 };
 pub use error::{EmptyResponseReason, ProviderError, ProviderErrorKind, Result, TimeoutPhase};
 pub use redact::{redact_headers, redact_url};
@@ -94,5 +98,27 @@ mod tests {
             ProviderError::from_http_status(429, r#"{"error":{"message":"slow down"}}"#, None);
         assert_eq!(err.kind, ProviderErrorKind::RateLimited);
         assert!(err.is_retryable_before_first_chunk(false));
+    }
+
+    #[test]
+    fn session_append_tri_state_system_prompt_roundtrips_losslessly() {
+        for case in [
+            SessionAppend {
+                set_system_prompt: None,
+                messages: Vec::new(),
+            },
+            SessionAppend {
+                set_system_prompt: Some(None),
+                messages: Vec::new(),
+            },
+            SessionAppend {
+                set_system_prompt: Some(Some("sys".to_string())),
+                messages: vec![Message::user_text("hi")],
+            },
+        ] {
+            let json = serde_json::to_string(&case).unwrap();
+            let decoded: SessionAppend = serde_json::from_str(&json).unwrap();
+            assert_eq!(decoded, case, "tri-state mismatch for json={json}");
+        }
     }
 }

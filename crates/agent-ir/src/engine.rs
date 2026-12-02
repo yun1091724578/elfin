@@ -35,6 +35,10 @@ pub struct ToolSpec {
     /// tools inside the same barrier segment. Defaults to `false` (conservative serial barrier).
     #[serde(default)]
     pub parallel_safe: bool,
+    /// Whether this tool has no external/workspace write side effects (e.g. file read/search).
+    /// Defaults to `false` (conservative side-effecting tool for future approval/policy gating).
+    #[serde(default)]
+    pub read_only: bool,
 }
 
 impl ToolSpec {
@@ -42,6 +46,7 @@ impl ToolSpec {
         Self {
             definition,
             parallel_safe: false,
+            read_only: false,
         }
     }
 
@@ -49,7 +54,21 @@ impl ToolSpec {
         Self {
             definition,
             parallel_safe: true,
+            read_only: false,
         }
+    }
+
+    pub fn read_only_parallel(definition: ToolDefinition) -> Self {
+        Self {
+            definition,
+            parallel_safe: true,
+            read_only: true,
+        }
+    }
+
+    pub fn with_read_only(mut self, read_only: bool) -> Self {
+        self.read_only = read_only;
+        self
     }
 }
 
@@ -249,6 +268,114 @@ impl EngineError {
 pub type EngineResult<T> = std::result::Result<T, EngineError>;
 
 // ============================================================================
+// Session Store Service Contract (`session@1`)
+// ============================================================================
+
+/// Canonical Cordis service key for persistent/replaceable session storage (`session@1`).
+pub const SESSION_SERVICE_KEY: &str = "session@1";
+
+/// Persisted state of a single agent session, versioned for optimistic concurrency control (CAS).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SessionRecord {
+    /// Monotonic revision bumped on every committed mutation (`0` for a brand-new/empty session).
+    #[serde(default)]
+    pub version: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_prompt: Option<String>,
+    #[serde(default)]
+    pub messages: Vec<Message>,
+}
+
+fn deserialize_explicit_option<'de, D, T>(
+    deserializer: D,
+) -> std::result::Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
+/// Incremental append delta written to `SessionStore::append` / `session@1::append` (O(delta)).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SessionAppend {
+    /// When `Some(prompt)`, updates the stored session `system_prompt` (`Some(None)` explicitly
+    /// clears it, `Some(Some(s))` sets it); `None` (field omitted on wire) leaves it unchanged.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_explicit_option"
+    )]
+    pub set_system_prompt: Option<Option<String>>,
+    /// New messages appended strictly in order.
+    #[serde(default)]
+    pub messages: Vec<Message>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionLoadRequest {
+    pub session_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionAppendRequest {
+    pub session_id: String,
+    pub expected_version: u64,
+    pub delta: SessionAppend,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionAppendResponse {
+    pub version: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionResetRequest {
+    pub session_id: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionResetResponse {
+    pub reset: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionContainsRequest {
+    pub session_id: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionContainsResponse {
+    pub exists: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionCountResponse {
+    pub count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionListResponse {
+    pub session_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionEvictIdleRequest {
+    #[serde(default)]
+    pub protected_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionEvictIdleResponse {
+    pub evicted: bool,
+}
+
+// ============================================================================
 // Engine Service Contract (`engine@1`)
 // ============================================================================
 
@@ -257,7 +384,19 @@ pub type EngineResult<T> = std::result::Result<T, EngineError>;
 #[serde(deny_unknown_fields)]
 pub struct RunRequest {
     pub session_id: String,
+    /// User input for this run. Must be non-empty unless `resume == true` (which continues an
+    /// existing non-empty session without appending a new user turn).
+    #[serde(default)]
     pub input: Vec<UserContent>,
+    /// Explicitly continue/resume an existing non-empty session when `input` is empty.
+    #[serde(default)]
+    pub resume: bool,
+    /// Optional caller-supplied run identifier for request deduplication / correlation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_run_id: Option<String>,
+    /// Optional parent run identifier linking sub-agent runs to their spawning parent run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_run_id: Option<String>,
     /// Registered model alias (inline models with arbitrary `base_url` are intentionally
     /// unsupported over `engine@1` to preserve `provider@1` credential-isolation guarantees).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -279,6 +418,25 @@ impl RunRequest {
         Self {
             session_id: session_id.into(),
             input: vec![UserContent::text(text)],
+            resume: false,
+            client_run_id: None,
+            parent_run_id: None,
+            model: None,
+            system_prompt: None,
+            tool_choice: None,
+            provider_options: WireStreamOptions::default(),
+            budget: None,
+            tool_timeout_ms: None,
+        }
+    }
+
+    pub fn resume(session_id: impl Into<String>) -> Self {
+        Self {
+            session_id: session_id.into(),
+            input: Vec::new(),
+            resume: true,
+            client_run_id: None,
+            parent_run_id: None,
             model: None,
             system_prompt: None,
             tool_choice: None,
@@ -369,13 +527,48 @@ pub struct RunResult {
     /// them to the user input box without losing user text.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unconsumed_steers: Vec<Vec<UserContent>>,
+    /// First event envelope sequence number emitted for this run (`1` when started, `0` if none).
+    #[serde(default)]
+    pub event_seq_start: u64,
+    /// Last (terminal) event envelope sequence number emitted for this run.
+    #[serde(default)]
+    pub event_seq_end: u64,
 }
 
-/// Minimal streaming lifecycle events emitted by `engine@1::run`.
+/// Wire schema version for [`AgentEventEnvelope`].
+pub const AGENT_EVENT_SCHEMA_VERSION: u16 = 1;
+
+/// Versioned, strictly ordered event envelope emitted by `engine@1::run` streaming surfaces.
+///
+/// Every streamed event (non-terminal and terminal alike) carries a stable schema version `v`,
+/// strictly monotonic per-run `seq` (`1..=result.event_seq_end`), timestamp `ts_ms`,
+/// `session_id`, and `run_id` without repeating routing metadata inside every enum variant.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AgentEventEnvelope {
+    pub v: u16,
+    pub seq: u64,
+    pub ts_ms: u64,
+    pub session_id: String,
+    pub run_id: String,
+    pub event: AgentEvent,
+}
+
+impl AgentEventEnvelope {
+    pub fn is_terminal(&self) -> bool {
+        self.event.is_terminal()
+    }
+
+    pub fn terminal_result(&self) -> Option<&RunResult> {
+        self.event.terminal_result()
+    }
+}
+
+/// Minimal streaming lifecycle events emitted by `engine@1::run` inside [`AgentEventEnvelope`].
 ///
 /// Note: `ModelEvent` forwards raw `provider@1` events (including provider-level `Done`/`Error`),
 /// which are **not** terminal engine events. Callers determine run settlement exclusively from
 /// the single terminal `RunCompleted` / `RunBudgetExceeded` / `RunCancelled` / `RunFailed` event.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AgentEvent {
