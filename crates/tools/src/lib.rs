@@ -5,6 +5,11 @@
 //! - `search_files` (`read_only = true`, `parallel_safe = true`, honors `.gitignore`)
 //! - `edit_file` (`read_only = false`, `parallel_safe = false`, read-before-edit + atomic write + CRLF/BOM preservation)
 //! - `shell` (`read_only = false`, `parallel_safe = false`, env allowlisting + process-tree termination)
+//!
+//! Available in two interchangeable carriers implementing the exact same `"tools@1"` contract:
+//! - In-process Tier-1 [`ToolsPlugin`] / [`ToolsService`] (default)
+//! - Out-of-process Tier-3 [`RemoteToolsPlugin`] / [`RemoteToolsService`] (ADR 0003: fault-domain,
+//!   resource-limit, and credential isolation via a supervised `cordis-agent-tools-worker` subprocess)
 
 mod blocking;
 pub mod config;
@@ -13,6 +18,7 @@ mod fs_tools;
 mod gitignore;
 mod os_job;
 pub mod plugin;
+pub mod remote;
 pub mod sandbox;
 pub mod service;
 mod shell;
@@ -21,6 +27,15 @@ pub use config::{default_shell_env_allowlist, validate_config, ToolsPluginConfig
 pub use error::{ToolsError, ToolsResult};
 pub use os_job::JobLimits;
 pub use plugin::ToolsPlugin;
+pub use remote::supervisor::{WorkerSpec, WorkerSupervisor};
+pub use remote::wire::{
+    WireErrorCodes, DEFAULT_MAX_FRAME_BYTES, DEFAULT_WIRE_PROTOCOL_VERSION, MAX_ALLOWED_FRAME_BYTES,
+};
+pub use remote::{
+    resolve_worker_binary, tools_wire_error_codes, validate_remote_config, RemoteToolsConfig,
+    RemoteToolsPlugin, RemoteToolsService, ENV_WORKER_BIN, ERROR_CODE_DISCONNECTED,
+    ERROR_CODE_PROTOCOL, ERROR_CODE_UNAVAILABLE, WIRE_PROTOCOL_VERSION, WORKER_BINARY_NAME,
+};
 pub use sandbox::WorkspaceSandbox;
 pub use service::{ToolsService, TOOLS_SERVICE_KEY};
 

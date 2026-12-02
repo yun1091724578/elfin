@@ -9,6 +9,7 @@
 //!   --model <deepseek-chat|deepseek-reasoner>  (default: deepseek-chat)
 //!   --system "<system prompt>"
 //!   --workspace <dir>      (mount real `tools@1` confined at `<dir>` for read/edit/search/shell)
+//!   --isolate-tools        (run `tools@1` out-of-process via T3 RemoteToolsPlugin / worker subprocess)
 //!   --no-shell             (disable the `shell` tool when `--workspace` is enabled)
 //!   --read-only            (hide write/shell tools and run engine in read-only inspection mode)
 //!   --approve-writes       (prompt on stdin before executing non-read_only tools)
@@ -24,7 +25,7 @@ use cordis_agent_engine::{
 };
 use cordis_agent_provider::ProviderPlugin;
 use cordis_agent_session::SessionPlugin;
-use cordis_agent_tools::ToolsPlugin;
+use cordis_agent_tools::{RemoteToolsPlugin, ToolsPlugin};
 use serde_json::json;
 use std::io::{self, Write};
 use std::sync::Arc;
@@ -67,6 +68,7 @@ struct CliArgs {
     model: String,
     system_prompt: String,
     workspace: Option<String>,
+    isolate_tools: bool,
     enable_shell: bool,
     read_only: bool,
     approve_writes: bool,
@@ -81,6 +83,7 @@ fn parse_args() -> CliArgs {
     let mut system_prompt =
         "You are a concise, helpful AI assistant running on cordis-agent.".to_string();
     let mut workspace = None;
+    let mut isolate_tools = false;
     let mut enable_shell = true;
     let mut read_only = false;
     let mut approve_writes = false;
@@ -105,6 +108,9 @@ fn parse_args() -> CliArgs {
                 if let Some(w) = it.next() {
                     workspace = Some(w);
                 }
+            }
+            "--isolate-tools" => {
+                isolate_tools = true;
             }
             "--no-shell" => {
                 enable_shell = false;
@@ -142,6 +148,7 @@ fn parse_args() -> CliArgs {
         model,
         system_prompt,
         workspace,
+        isolate_tools,
         enable_shell,
         read_only,
         approve_writes,
@@ -282,6 +289,10 @@ async fn main() {
     }
 
     let args = parse_args();
+    if args.isolate_tools && args.workspace.is_none() {
+        eprintln!("--isolate-tools requires --workspace <dir>.");
+        std::process::exit(2);
+    }
     let app = App::new();
 
     // Host-level least-privilege authorization hook: only `cordis-agent-engine` (or host root)
@@ -375,15 +386,19 @@ async fn main() {
         .expect("mount provider@1");
 
     if let Some(ws) = args.workspace.as_deref() {
-        app.plugin(
-            Arc::new(ToolsPlugin::new()),
-            json!({
-                "workspace_root": ws,
-                "enable_shell": args.enable_shell
-            }),
-        )
-        .await
-        .expect("mount tools@1");
+        let tools_cfg = json!({
+            "workspace_root": ws,
+            "enable_shell": args.enable_shell
+        });
+        if args.isolate_tools {
+            app.plugin(Arc::new(RemoteToolsPlugin::new()), tools_cfg)
+                .await
+                .expect("mount remote tools@1 (process-isolated)");
+        } else {
+            app.plugin(Arc::new(ToolsPlugin::new()), tools_cfg)
+                .await
+                .expect("mount tools@1");
+        }
     }
 
     if let Some(sdir) = args.session_dir.as_deref() {

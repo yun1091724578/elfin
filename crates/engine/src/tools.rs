@@ -537,7 +537,29 @@ async fn invoke_tools_service(
                 "tools@1::execute returned invalid ToolExecutionOutput: {err}"
             )),
         },
-        Err(err) => ToolExecutionOutput::err_text(format!("tool `{}` failed: {err}", call.name)),
+        Err(err) => {
+            if let Some(payload) = err.downcast_ref::<cordis::core::ErrorPayload>() {
+                let is_infra_cat = matches!(
+                    payload.category.as_str(),
+                    "transport" | "protocol" | "lifecycle" | "cancel"
+                );
+                if is_infra_cat && payload.certainty == "unknown" {
+                    ToolExecutionOutput::err_text(format!(
+                        "{TOOL_OUTCOME_UNKNOWN_PREFIX} tool `{}` interrupted or outcome unknown ({err}); side effects may have partially occurred — verify current state before retrying",
+                        call.name
+                    ))
+                } else if is_infra_cat && payload.certainty == "not_executed" {
+                    ToolExecutionOutput::err_text(format!(
+                        "{TOOL_NOT_STARTED_PREFIX} tool `{}` did not execute ({err})",
+                        call.name
+                    ))
+                } else {
+                    ToolExecutionOutput::err_text(format!("tool `{}` failed: {err}", call.name))
+                }
+            } else {
+                ToolExecutionOutput::err_text(format!("tool `{}` failed: {err}", call.name))
+            }
+        }
     })
 }
 
