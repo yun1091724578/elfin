@@ -23,6 +23,15 @@ pub struct ProviderCallRequest {
     pub options: WireStreamOptions,
 }
 
+/// Unwrap Cordis `call_iface` positional 1-element JSON array arguments `[payload]` into `payload`,
+/// leaving direct JSON objects and other values untouched.
+pub fn unwrap_wire_args(args: Value) -> Value {
+    match args {
+        Value::Array(mut arr) if arr.len() == 1 => arr.remove(0),
+        other => other,
+    }
+}
+
 // ============================================================================
 // Tool Service Contract (`tools@1`)
 // ============================================================================
@@ -107,6 +116,39 @@ impl ToolExecutionOutput {
             is_error: true,
         }
     }
+}
+
+// ============================================================================
+// Approval Service Contract (`approval@1`)
+// ============================================================================
+
+/// Canonical Cordis service key for external/UI tool approval services (`approval@1`).
+pub const APPROVAL_SERVICE_KEY: &str = "approval@1";
+
+/// Wire request sent to `approval@1::decide` before executing a governed tool call.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApprovalRequest {
+    pub session_id: String,
+    pub run_id: String,
+    pub turn: u32,
+    pub tool_call_id: String,
+    pub tool_name: String,
+    pub arguments: Value,
+    #[serde(default)]
+    pub read_only: bool,
+    #[serde(default)]
+    pub parallel_safe: bool,
+    #[serde(default)]
+    pub consecutive_identical_calls: u32,
+}
+
+/// Wire response returned by `approval@1::decide` (engine treats missing/invalid/errored replies
+/// strictly fail-closed as denied).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalResponse {
+    pub approved: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 // ============================================================================
@@ -274,6 +316,18 @@ pub type EngineResult<T> = std::result::Result<T, EngineError>;
 /// Canonical Cordis service key for persistent/replaceable session storage (`session@1`).
 pub const SESSION_SERVICE_KEY: &str = "session@1";
 
+/// Persisted hard-compaction checkpoint freezing a summarized prefix of historical messages so
+/// consecutive turns and resumed sessions preserve byte-identical KV prompt-cache prefixes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompactionCheckpoint {
+    /// Exclusive index into authoritative `SessionRecord.messages` covered by `summary`.
+    pub covered_until: usize,
+    /// Summarized prefix text rendered as a synthetic `<context_summary>` message.
+    pub summary: String,
+    #[serde(default)]
+    pub created_at_ms: u64,
+}
+
 /// Persisted state of a single agent session, versioned for optimistic concurrency control (CAS).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SessionRecord {
@@ -284,6 +338,9 @@ pub struct SessionRecord {
     pub system_prompt: Option<String>,
     #[serde(default)]
     pub messages: Vec<Message>,
+    /// Optional persisted compaction checkpoint freezing the summarized prefix across turns & runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction: Option<CompactionCheckpoint>,
 }
 
 fn deserialize_explicit_option<'de, D, T>(
@@ -310,6 +367,14 @@ pub struct SessionAppend {
     /// New messages appended strictly in order.
     #[serde(default)]
     pub messages: Vec<Message>,
+    /// When `Some(cp)`, updates the stored compaction checkpoint (`Some(None)` clears it,
+    /// `Some(Some(cp))` persists/advances it); `None` leaves the existing checkpoint untouched.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_explicit_option"
+    )]
+    pub set_compaction: Option<Option<CompactionCheckpoint>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -411,6 +476,10 @@ pub struct RunRequest {
     pub budget: Option<TurnBudget>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_timeout_ms: Option<u64>,
+    /// When `true`, filters out all non-`read_only` tools from the model's tool catalog and
+    /// enforces fail-closed read-only execution for this run (Plan / inspection mode).
+    #[serde(default)]
+    pub read_only_mode: bool,
 }
 
 impl RunRequest {
@@ -427,6 +496,7 @@ impl RunRequest {
             provider_options: WireStreamOptions::default(),
             budget: None,
             tool_timeout_ms: None,
+            read_only_mode: false,
         }
     }
 
@@ -443,6 +513,7 @@ impl RunRequest {
             provider_options: WireStreamOptions::default(),
             budget: None,
             tool_timeout_ms: None,
+            read_only_mode: false,
         }
     }
 }
@@ -508,6 +579,10 @@ pub enum RunStatus {
 pub struct RunResult {
     pub session_id: String,
     pub run_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_run_id: Option<String>,
     pub status: RunStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_reason: Option<StopReason>,
@@ -575,6 +650,10 @@ pub enum AgentEvent {
     RunStarted {
         session_id: String,
         run_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client_run_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_run_id: Option<String>,
     },
     TurnStarted {
         turn: u32,
@@ -614,6 +693,9 @@ pub enum AgentEvent {
         partial: Option<AssistantMessage>,
         result: RunResult,
     },
+    /// Forward-compatibility fallback for event variants added by newer `engine@1` producers.
+    #[serde(other)]
+    Unknown,
 }
 
 impl AgentEvent {

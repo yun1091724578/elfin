@@ -487,6 +487,12 @@ pub enum Message {
         content: Vec<UserContent>,
         #[serde(default = "now_ms")]
         timestamp: u64,
+        /// `true` when this user-role message was injected synthetically by the engine
+        /// (e.g. `<context_summary>`, `<tool_call_truncated>`, `<turn_aborted>`), allowing
+        /// adapters such as DeepSeek `reasoning_content` to distinguish control markers from real
+        /// human turns without breaking backward JSON wire compatibility.
+        #[serde(default, skip_serializing_if = "is_false")]
+        synthetic: bool,
     },
     Assistant(AssistantMessage),
     ToolResult(ToolResultMessage),
@@ -497,6 +503,23 @@ impl Message {
         Self::User {
             content: vec![UserContent::text(text)],
             timestamp: now_ms(),
+            synthetic: false,
+        }
+    }
+
+    pub fn user_content(content: Vec<UserContent>, timestamp: u64) -> Self {
+        Self::User {
+            content,
+            timestamp,
+            synthetic: false,
+        }
+    }
+
+    pub fn synthetic_user_text(text: impl Into<String>, timestamp: u64) -> Self {
+        Self::User {
+            content: vec![UserContent::text(text)],
+            timestamp,
+            synthetic: true,
         }
     }
 

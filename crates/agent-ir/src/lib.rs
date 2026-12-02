@@ -15,14 +15,15 @@ pub mod secret;
 pub mod types;
 
 pub use engine::{
-    AgentEvent, AgentEventEnvelope, BudgetExceededReason, CancelOutcome, CancelRequest,
-    EngineError, EngineErrorKind, EngineResult, ProviderCallRequest, RunRequest, RunResult,
-    RunStatus, SessionAppend, SessionAppendRequest, SessionAppendResponse, SessionContainsRequest,
+    unwrap_wire_args, AgentEvent, AgentEventEnvelope, ApprovalRequest, ApprovalResponse,
+    BudgetExceededReason, CancelOutcome, CancelRequest, CompactionCheckpoint, EngineError,
+    EngineErrorKind, EngineResult, ProviderCallRequest, RunRequest, RunResult, RunStatus,
+    SessionAppend, SessionAppendRequest, SessionAppendResponse, SessionContainsRequest,
     SessionContainsResponse, SessionCountResponse, SessionEvictIdleRequest,
     SessionEvictIdleResponse, SessionListResponse, SessionLoadRequest, SessionRecord,
     SessionRequest, SessionResetRequest, SessionResetResponse, SessionSnapshot, SteerOutcome,
     SteerRequest, ToolExecutionOutput, ToolExecutionRequest, ToolSpec, TurnBudget,
-    AGENT_EVENT_SCHEMA_VERSION, MAX_SAFE_TIMEOUT_MS, SESSION_SERVICE_KEY,
+    AGENT_EVENT_SCHEMA_VERSION, APPROVAL_SERVICE_KEY, MAX_SAFE_TIMEOUT_MS, SESSION_SERVICE_KEY,
 };
 pub use error::{EmptyResponseReason, ProviderError, ProviderErrorKind, Result, TimeoutPhase};
 pub use redact::{redact_headers, redact_url};
@@ -106,19 +107,35 @@ mod tests {
             SessionAppend {
                 set_system_prompt: None,
                 messages: Vec::new(),
+                set_compaction: None,
             },
             SessionAppend {
                 set_system_prompt: Some(None),
                 messages: Vec::new(),
+                set_compaction: Some(None),
             },
             SessionAppend {
                 set_system_prompt: Some(Some("sys".to_string())),
                 messages: vec![Message::user_text("hi")],
+                set_compaction: Some(Some(CompactionCheckpoint {
+                    covered_until: 4,
+                    summary: "compact summary".to_string(),
+                    created_at_ms: 123,
+                })),
             },
         ] {
             let json = serde_json::to_string(&case).unwrap();
             let decoded: SessionAppend = serde_json::from_str(&json).unwrap();
             assert_eq!(decoded, case, "tri-state mismatch for json={json}");
         }
+    }
+
+    #[test]
+    fn agent_event_unknown_variant_deserializes_forward_compatibly() {
+        let raw = r#"{"type":"future_event_v2","turn":9,"payload":{"ok":true}}"#;
+        let ev: AgentEvent = serde_json::from_str(raw).unwrap();
+        assert_eq!(ev, AgentEvent::Unknown);
+        assert!(!ev.is_terminal());
+        assert!(ev.terminal_result().is_none());
     }
 }
