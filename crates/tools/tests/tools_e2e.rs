@@ -1,0 +1,564 @@
+use cordis::core::{App, CancelToken, Plugin};
+use cordis_agent_engine::{
+    AgentEvent, EnginePlugin, EngineService, Message, RunRequest, RunStatus, UserContent,
+    TOOL_OUTCOME_UNKNOWN_PREFIX,
+};
+use cordis_agent_provider::{ProviderPlugin, TapeEntry, TapeReplayTransport};
+use cordis_agent_tools::{
+    ToolExecutionRequest, ToolsPlugin, ToolsPluginConfig, ToolsService, TOOLS_SERVICE_KEY,
+};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+static WS_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct TempWorkspace {
+    path: PathBuf,
+}
+
+impl TempWorkspace {
+    fn new(tag: &str) -> Self {
+        let id = WS_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "cordis_tools_e2e_{tag}_{}_{id}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).expect("create temp workspace");
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn path_str(&self) -> String {
+        self.path.to_string_lossy().into_owned()
+    }
+}
+
+impl Drop for TempWorkspace {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+fn text_of(out: &cordis_agent_tools::ToolExecutionOutput) -> String {
+    out.content
+        .iter()
+        .filter_map(|c| match c {
+            UserContent::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("")
+}
+
+fn exec_req(name: &str, arguments: Value) -> ToolExecutionRequest {
+    ToolExecutionRequest {
+        tool_call_id: format!("call_{name}"),
+        name: name.to_string(),
+        arguments,
+        timeout_ms: None,
+    }
+}
+
+fn sse_tape_entry(frames: &[String]) -> TapeEntry {
+    let mut headers = BTreeMap::new();
+    headers.insert("content-type".to_string(), "text/event-stream".to_string());
+    TapeEntry {
+        url: "http://mock.local/v1/chat/completions".to_string(),
+        request_headers: BTreeMap::new(),
+        request_body: String::new(),
+        status: 200,
+        response_headers: headers,
+        chunks: frames.iter().map(|s| s.as_bytes().to_vec()).collect(),
+        send_error: None,
+        stream_error: None,
+    }
+}
+
+fn openai_text_tape(text: &str) -> TapeEntry {
+    let f1 = format!(
+        "data: {}\n\n",
+        json!({
+            "id": "chatcmpl-1",
+            "choices": [{
+                "index": 0,
+                "delta": { "content": text },
+                "finish_reason": "stop"
+            }]
+        })
+    );
+    sse_tape_entry(&[f1, "data: [DONE]\n\n".to_string()])
+}
+
+fn openai_tool_calls_tape(calls: &[(&str, &str, String)]) -> TapeEntry {
+    let tc_json: Vec<Value> = calls
+        .iter()
+        .enumerate()
+        .map(|(idx, (id, name, args))| {
+            json!({
+                "index": idx,
+                "id": id,
+                "type": "function",
+                "function": { "name": name, "arguments": args }
+            })
+        })
+        .collect();
+    let f1 = format!(
+        "data: {}\n\n",
+        json!({
+            "id": "chatcmpl-tools",
+            "choices": [{
+                "index": 0,
+                "delta": { "tool_calls": tc_json },
+                "finish_reason": "tool_calls"
+            }]
+        })
+    );
+    sse_tape_entry(&[f1, "data: [DONE]\n\n".to_string()])
+}
+
+fn slow_sleep_cmd() -> &'static str {
+    if cfg!(windows) {
+        // `ping -n 30 127.0.0.1` sleeps ~29s reliably in cmd.exe without TTY stdin.
+        "ping -n 30 127.0.0.1 >nul"
+    } else {
+        "sleep 30"
+    }
+}
+
+#[tokio::test]
+async fn t1_tool_catalog_read_only_flags_and_config_toggles() {
+    let ws = TempWorkspace::new("catalog");
+    let plugin = ToolsPlugin::new();
+    assert!(plugin
+        .validate(json!({ "workspace_root": "/nonexistent/cordis_missing_dir_xyz" }))
+        .is_err());
+    assert!(plugin.validate(json!({ "max_read_lines": 0 })).is_err());
+
+    let svc = ToolsService::new(ToolsPluginConfig::default().with_workspace_root(ws.path_str()))
+        .expect("create tools service");
+    let specs = svc.list();
+    let names: Vec<&str> = specs.iter().map(|s| s.definition.name.as_str()).collect();
+    assert_eq!(
+        names,
+        vec!["edit_file", "read_file", "search_files", "shell"]
+    );
+
+    for spec in &specs {
+        match spec.definition.name.as_str() {
+            "read_file" | "search_files" => {
+                assert!(spec.read_only && spec.parallel_safe, "{spec:?}");
+            }
+            "edit_file" | "shell" => {
+                assert!(!spec.read_only && !spec.parallel_safe, "{spec:?}");
+            }
+            other => panic!("unexpected tool `{other}`"),
+        }
+    }
+
+    // Read-only mode: disable shell & write.
+    let mut ro_cfg = ToolsPluginConfig::default().with_workspace_root(ws.path_str());
+    ro_cfg.enable_shell = false;
+    ro_cfg.enable_write = false;
+    let ro_svc = ToolsService::new(ro_cfg).unwrap();
+    let ro_names: Vec<String> = ro_svc
+        .list()
+        .into_iter()
+        .map(|s| s.definition.name)
+        .collect();
+    assert_eq!(ro_names, vec!["read_file", "search_files"]);
+
+    let denied_edit = ro_svc
+        .execute(
+            exec_req(
+                "edit_file",
+                json!({ "path": "a.txt", "new_text": "x", "create_if_missing": true }),
+            ),
+            CancelToken::new(),
+        )
+        .await;
+    assert!(denied_edit.is_error);
+    let denied_shell = ro_svc
+        .execute(
+            exec_req("shell", json!({ "command": "echo hi" })),
+            CancelToken::new(),
+        )
+        .await;
+    assert!(denied_shell.is_error);
+}
+
+#[tokio::test]
+async fn t2_read_edit_search_and_sandbox_escape_rejection() {
+    let ws = TempWorkspace::new("fs");
+    std::fs::create_dir_all(ws.path().join("src")).unwrap();
+    std::fs::create_dir_all(ws.path().join(".git")).unwrap();
+    std::fs::write(
+        ws.path().join("src/main.rs"),
+        "fn main() {\n    let msg = \"hello\";\n    println!(\"{msg}\");\n}\n",
+    )
+    .unwrap();
+    std::fs::write(ws.path().join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    std::fs::write(ws.path().join("bin.dat"), b"\x00\x01\x02binary").unwrap();
+
+    let svc =
+        ToolsService::new(ToolsPluginConfig::default().with_workspace_root(ws.path_str())).unwrap();
+
+    // 1. read_file with offset/limit + binary/directory/escape errors.
+    let r1 = svc
+        .execute(
+            exec_req(
+                "read_file",
+                json!({ "path": "src/main.rs", "offset": 2, "limit": 2 }),
+            ),
+            CancelToken::new(),
+        )
+        .await;
+    assert!(!r1.is_error, "{}", text_of(&r1));
+    let t1 = text_of(&r1);
+    assert!(t1.contains("2:     let msg = \"hello\";"), "{t1}");
+    assert!(t1.contains("3:     println!(\"{msg}\");"), "{t1}");
+    assert!(t1.contains("offset=4"), "{t1}");
+
+    let r_bin = svc
+        .execute(
+            exec_req("read_file", json!({ "path": "bin.dat" })),
+            CancelToken::new(),
+        )
+        .await;
+    assert!(r_bin.is_error && text_of(&r_bin).contains("binary"));
+
+    let r_esc = svc
+        .execute(
+            exec_req("read_file", json!({ "path": "../../etc/passwd" })),
+            CancelToken::new(),
+        )
+        .await;
+    assert!(r_esc.is_error);
+
+    // 2. edit_file: create new nested file, reject ambiguous replacement, then replace uniquely & all.
+    let c1 = svc
+        .execute(
+            exec_req(
+                "edit_file",
+                json!({
+                    "path": "notes/todo.txt",
+                    "new_text": "alpha\nbeta\nalpha\n",
+                    "create_if_missing": true
+                }),
+            ),
+            CancelToken::new(),
+        )
+        .await;
+    assert!(!c1.is_error, "{}", text_of(&c1));
+
+    let ambig = svc
+        .execute(
+            exec_req(
+                "edit_file",
+                json!({ "path": "notes/todo.txt", "old_text": "alpha", "new_text": "gamma" }),
+            ),
+            CancelToken::new(),
+        )
+        .await;
+    assert!(ambig.is_error && text_of(&ambig).contains("matched 2 locations"));
+
+    let rep_all = svc
+        .execute(
+            exec_req(
+                "edit_file",
+                json!({
+                    "path": "notes/todo.txt",
+                    "old_text": "alpha",
+                    "new_text": "gamma",
+                    "replace_all": true
+                }),
+            ),
+            CancelToken::new(),
+        )
+        .await;
+    assert!(!rep_all.is_error, "{}", text_of(&rep_all));
+    assert_eq!(
+        std::fs::read_to_string(ws.path().join("notes/todo.txt")).unwrap(),
+        "gamma\nbeta\ngamma\n"
+    );
+
+    let esc_write = svc
+        .execute(
+            exec_req(
+                "edit_file",
+                json!({
+                    "path": "../../outside_evil.txt",
+                    "new_text": "bad",
+                    "create_if_missing": true
+                }),
+            ),
+            CancelToken::new(),
+        )
+        .await;
+    assert!(esc_write.is_error && text_of(&esc_write).contains("escapes workspace sandbox"));
+
+    // 3. search_files: skips .git, respects glob & case-insensitivity.
+    let list_rs = svc
+        .execute(
+            exec_req("search_files", json!({ "glob": "*.rs" })),
+            CancelToken::new(),
+        )
+        .await;
+    assert!(!list_rs.is_error);
+    assert_eq!(text_of(&list_rs).trim(), "src/main.rs");
+
+    let grep_ci = svc
+        .execute(
+            exec_req(
+                "search_files",
+                json!({ "query": "HELLO", "case_sensitive": false }),
+            ),
+            CancelToken::new(),
+        )
+        .await;
+    assert!(!grep_ci.is_error);
+    assert!(
+        text_of(&grep_ci).contains("src/main.rs:2:"),
+        "{}",
+        text_of(&grep_ci)
+    );
+    assert!(!text_of(&grep_ci).contains(".git"));
+}
+
+#[tokio::test]
+async fn t3_shell_execution_timeout_large_output_and_cancel_process_tree() {
+    let ws = TempWorkspace::new("shell");
+    let mut cfg = ToolsPluginConfig::default().with_workspace_root(ws.path_str());
+    cfg.max_shell_output_bytes = 2048;
+    let svc = ToolsService::new(cfg).unwrap();
+
+    // 1. Basic success + non-zero exit code.
+    let ok = svc
+        .execute(
+            exec_req("shell", json!({ "command": "echo hello_cordis_tools" })),
+            CancelToken::new(),
+        )
+        .await;
+    assert!(!ok.is_error, "{}", text_of(&ok));
+    assert!(text_of(&ok).contains("exit_code: 0"));
+    assert!(text_of(&ok).contains("hello_cordis_tools"));
+
+    let fail = svc
+        .execute(
+            exec_req("shell", json!({ "command": "exit 7" })),
+            CancelToken::new(),
+        )
+        .await;
+    assert!(fail.is_error);
+    assert!(
+        text_of(&fail).contains("exit_code: 7"),
+        "{}",
+        text_of(&fail)
+    );
+
+    // 2. Large output exceeding OS pipe buffer / max_shell_output_bytes (zero pipe deadlock!).
+    let big_cmd = if cfg!(windows) {
+        "for /L %i in (1,1,400) do @echo LINE_%i_0123456789abcdefghijklmnopqrstuvwxyz"
+    } else {
+        "i=1; while [ $i -le 400 ]; do echo LINE_${i}_0123456789abcdefghijklmnopqrstuvwxyz; i=$((i+1)); done"
+    };
+    let big = svc
+        .execute(
+            exec_req("shell", json!({ "command": big_cmd })),
+            CancelToken::new(),
+        )
+        .await;
+    assert!(!big.is_error, "{}", text_of(&big));
+    let big_txt = text_of(&big);
+    assert!(big_txt.contains("LINE_1_"), "{big_txt}");
+    assert!(big_txt.contains("bytes omitted"), "{big_txt}");
+    assert!(big_txt.contains("LINE_400_"), "{big_txt}");
+
+    // 3. Timeout kills sleeping process promptly.
+    let t0 = Instant::now();
+    let timed_out = svc
+        .execute(
+            exec_req(
+                "shell",
+                json!({ "command": slow_sleep_cmd(), "timeout_ms": 150 }),
+            ),
+            CancelToken::new(),
+        )
+        .await;
+    assert!(timed_out.is_error);
+    assert!(
+        text_of(&timed_out).contains("timed out"),
+        "{}",
+        text_of(&timed_out)
+    );
+    assert!(
+        t0.elapsed() < Duration::from_secs(5),
+        "timeout must kill process promptly (took {:?})",
+        t0.elapsed()
+    );
+
+    // 4. Cooperative CancelToken kills sleeping process promptly.
+    let cancel = CancelToken::new();
+    let cancel_bg = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        cancel_bg.cancel();
+    });
+    let t1 = Instant::now();
+    let cancelled = svc
+        .execute(
+            exec_req("shell", json!({ "command": slow_sleep_cmd() })),
+            cancel,
+        )
+        .await;
+    assert!(cancelled.is_error);
+    assert!(
+        text_of(&cancelled).contains("cancelled"),
+        "{}",
+        text_of(&cancelled)
+    );
+    assert!(
+        t1.elapsed() < Duration::from_secs(5),
+        "cancel must kill process promptly (took {:?})",
+        t1.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn t4_full_cordis_app_provider_tools_engine_end_to_end_and_cancel() {
+    let ws = TempWorkspace::new("full_app");
+    std::fs::write(
+        ws.path().join("README.md"),
+        "# Cordis Agent\nStatus: draft\n",
+    )
+    .unwrap();
+
+    let replay = Arc::new(TapeReplayTransport::new(vec![
+        // Run 1 Turn 1: parallel read + search, then serial edit + shell!
+        openai_tool_calls_tape(&[
+            (
+                "c_read",
+                "read_file",
+                json!({ "path": "README.md" }).to_string(),
+            ),
+            (
+                "c_search",
+                "search_files",
+                json!({ "query": "draft" }).to_string(),
+            ),
+            (
+                "c_edit",
+                "edit_file",
+                json!({
+                    "path": "README.md",
+                    "old_text": "Status: draft",
+                    "new_text": "Status: ready"
+                })
+                .to_string(),
+            ),
+            (
+                "c_sh",
+                "shell",
+                json!({ "command": "echo e2e_shell_ok" }).to_string(),
+            ),
+        ]),
+        // Run 1 Turn 2: final answer.
+        openai_text_tape("updated README.md and verified shell"),
+        // Run 2 Turn 1: long-running shell command that gets cancelled via engine.cancel().
+        openai_tool_calls_tape(&[(
+            "c_hang",
+            "shell",
+            json!({ "command": slow_sleep_cmd() }).to_string(),
+        )]),
+    ]));
+
+    let app = App::new();
+    app.plugin(
+        Arc::new(ProviderPlugin::with_transport(replay)),
+        json!({
+            "providers": {
+                "oai": { "api": "openai-completions", "base_url": "http://mock.local/v1" }
+            },
+            "models": { "m": { "id": "gpt-4o", "provider": "oai" } },
+            "default_model": "m"
+        }),
+    )
+    .await
+    .unwrap();
+    app.plugin(
+        Arc::new(ToolsPlugin::new()),
+        json!({ "workspace_root": ws.path_str() }),
+    )
+    .await
+    .unwrap();
+    app.plugin(
+        Arc::new(EnginePlugin::new()),
+        json!({ "cancel_grace_ms": 1000 }),
+    )
+    .await
+    .unwrap();
+
+    // Verify `ToolsService::of` resolves cleanly on root.
+    assert!(ToolsService::of(&app.root).is_ok());
+    assert_eq!(TOOLS_SERVICE_KEY, "tools@1");
+
+    let engine = EngineService::of(&app.root).unwrap();
+
+    // Run 1: full multi-tool ReAct loop with real filesystem & shell side effects.
+    let r1 = engine
+        .run(RunRequest::user_text("coding-1", "update status"), None)
+        .await
+        .unwrap();
+    assert_eq!(r1.status, RunStatus::Completed);
+    assert_eq!(r1.turns, 2);
+    assert_eq!(r1.tool_calls, 4);
+    assert_eq!(
+        std::fs::read_to_string(ws.path().join("README.md")).unwrap(),
+        "# Cordis Agent\nStatus: ready\n"
+    );
+
+    // Run 2: engine.cancel() propagates down to real OS shell subprocess and kills it cleanly!
+    let mut st = engine
+        .run_stream(RunRequest::user_text("coding-cancel", "run long cmd"), None)
+        .await
+        .unwrap();
+    while let Some(env) = st.next().await {
+        if matches!(
+            env.event,
+            AgentEvent::ToolCallStarted { ref name, .. } if name == "shell"
+        ) {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            assert!(engine.cancel("coding-cancel").unwrap().cancelled);
+            break;
+        }
+    }
+    let t_cancel = Instant::now();
+    let r2 = tokio::time::timeout(Duration::from_secs(5), st.result())
+        .await
+        .expect("cancelling real shell tool via engine.cancel must settle promptly")
+        .unwrap();
+    assert_eq!(r2.status, RunStatus::Cancelled);
+    assert!(t_cancel.elapsed() < Duration::from_secs(4));
+
+    let snap = engine.get_session("coding-cancel").await.unwrap();
+    let has_unknown = snap.messages.iter().any(|m| match m {
+        Message::ToolResult(tr) => tr.content.iter().any(|c| match c {
+            UserContent::Text { text } => text.starts_with(TOOL_OUTCOME_UNKNOWN_PREFIX),
+            _ => false,
+        }),
+        _ => false,
+    });
+    assert!(
+        has_unknown,
+        "cancelled in-flight shell must be marked TOOL_OUTCOME_UNKNOWN"
+    );
+
+    app.close().await;
+}

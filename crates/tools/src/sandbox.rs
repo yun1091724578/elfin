@@ -1,0 +1,184 @@
+//! Canonical workspace path sandbox confining every file read, write, search, and shell `cwd`
+//! strictly inside `workspace_root` (blocking `..` traversal, symlink escapes, and NUL/device
+//! path tricks).
+
+use std::path::{Component, Path, PathBuf};
+
+#[derive(Debug, Clone)]
+pub struct WorkspaceSandbox {
+    canonical_root: PathBuf,
+}
+
+impl WorkspaceSandbox {
+    pub fn new(workspace_root: impl AsRef<Path>) -> Result<Self, String> {
+        let raw = workspace_root.as_ref();
+        let canonical = std::fs::canonicalize(raw).map_err(|e| {
+            format!(
+                "failed to canonicalize workspace root `{}`: {e}",
+                raw.display()
+            )
+        })?;
+        if !canonical.is_dir() {
+            return Err(format!(
+                "workspace root `{}` is not a directory",
+                raw.display()
+            ));
+        }
+        Ok(Self {
+            canonical_root: canonical,
+        })
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.canonical_root
+    }
+
+    /// Resolve an existing file or directory path, following symlinks and verifying that the final
+    /// canonical path stays inside `workspace_root`.
+    pub fn resolve_existing(&self, raw: &str) -> Result<PathBuf, String> {
+        let candidate = self.prepare_candidate(raw)?;
+        let canonical =
+            std::fs::canonicalize(&candidate).map_err(|e| format!("cannot access `{raw}`: {e}"))?;
+        if !canonical.starts_with(&self.canonical_root) {
+            return Err(format!(
+                "path `{raw}` escapes workspace sandbox `{}`",
+                self.canonical_root.display()
+            ));
+        }
+        Ok(canonical)
+    }
+
+    /// Resolve a path intended for writing/creating a file:
+    /// - If the target already exists (including as a symlink), verifies its canonical target
+    ///   stays inside `workspace_root`;
+    /// - If the target does not exist yet, canonicalizes the nearest existing ancestor directory,
+    ///   verifies it stays inside `workspace_root`, and requires all remaining segments to be
+    ///   plain `Component::Normal` segments (rejecting `..` and symlink-parent escapes).
+    pub fn resolve_for_write(&self, raw: &str) -> Result<PathBuf, String> {
+        let candidate = self.prepare_candidate(raw)?;
+        if candidate.exists() || candidate.symlink_metadata().is_ok() {
+            return self.resolve_existing(raw);
+        }
+
+        let mut pending: Vec<std::ffi::OsString> = Vec::new();
+        let mut cur = candidate.as_path();
+        loop {
+            if cur.exists() {
+                let ancestor_canon = std::fs::canonicalize(cur)
+                    .map_err(|e| format!("cannot access ancestor of `{raw}`: {e}"))?;
+                if !ancestor_canon.starts_with(&self.canonical_root) {
+                    return Err(format!(
+                        "path `{raw}` escapes workspace sandbox `{}`",
+                        self.canonical_root.display()
+                    ));
+                }
+                if !ancestor_canon.is_dir() {
+                    return Err(format!("parent of `{raw}` is not a directory"));
+                }
+                let mut resolved = ancestor_canon;
+                for seg in pending.into_iter().rev() {
+                    resolved.push(seg);
+                }
+                return Ok(resolved);
+            }
+            let name = cur.file_name().ok_or_else(|| {
+                format!(
+                    "path `{raw}` escapes workspace sandbox `{}`",
+                    self.canonical_root.display()
+                )
+            })?;
+            pending.push(name.to_os_string());
+            cur = cur.parent().ok_or_else(|| {
+                format!(
+                    "path `{raw}` escapes workspace sandbox `{}`",
+                    self.canonical_root.display()
+                )
+            })?;
+        }
+    }
+
+    /// Format a canonical in-sandbox path as a clean `/` relative path for model consumption.
+    pub fn display_rel(&self, canonical_path: &Path) -> String {
+        match canonical_path.strip_prefix(&self.canonical_root) {
+            Ok(rel) if rel.as_os_str().is_empty() => ".".to_string(),
+            Ok(rel) => rel
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("/"),
+            Err(_) => canonical_path.to_string_lossy().replace('\\', "/"),
+        }
+    }
+
+    fn prepare_candidate(&self, raw: &str) -> Result<PathBuf, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("path must be non-empty".to_string());
+        }
+        if trimmed.contains('\0') {
+            return Err("path must not contain NUL bytes".to_string());
+        }
+        if trimmed.starts_with(r"\\.\") || trimmed.starts_with(r"\\?\") {
+            return Err(format!("device or verbatim path `{raw}` is not allowed"));
+        }
+        let p = Path::new(trimmed);
+        if !p.is_absolute()
+            && p.components()
+                .any(|c| matches!(c, Component::Prefix(_) | Component::RootDir))
+        {
+            return Err(format!(
+                "ambiguous drive-relative path `{raw}` is not allowed"
+            ));
+        }
+        let joined = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            self.canonical_root.join(p)
+        };
+        Ok(normalize_lexical(&joined))
+    }
+}
+
+/// Lexically collapse `.` and `..` without touching the filesystem so nonexistent create paths
+/// like `sub/../a.txt` resolve cleanly while `../../outside.txt` escapes before canonical check.
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sandbox_blocks_parent_traversal_and_resolves_nested_create() {
+        let base = std::env::temp_dir().join(format!("cordis_sandbox_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("sub")).unwrap();
+        std::fs::write(base.join("sub").join("hello.txt"), "hi").unwrap();
+
+        let sb = WorkspaceSandbox::new(&base).unwrap();
+        let ok = sb.resolve_existing("sub/hello.txt").unwrap();
+        assert_eq!(sb.display_rel(&ok), "sub/hello.txt");
+
+        let new_file = sb.resolve_for_write("sub/deep/new.txt").unwrap();
+        assert_eq!(sb.display_rel(&new_file), "sub/deep/new.txt");
+
+        assert!(sb.resolve_existing("../outside.txt").is_err());
+        assert!(sb.resolve_for_write("../../escape.txt").is_err());
+        assert!(sb.resolve_existing("a\0b").is_err());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
