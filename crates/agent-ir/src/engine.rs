@@ -1,0 +1,446 @@
+//! Pure Tier-0 engine, tool-dispatch, budget, and session contract DTOs.
+//!
+//! Shared across `cordis-agent-provider`, `cordis-agent-engine`, and any T1/T2 `tools@1`
+//! provider without introducing runtime or crate-level coupling.
+
+use crate::error::ProviderErrorKind;
+use crate::types::{
+    AssistantMessage, AssistantMessageEvent, Context, Message, ModelRef, StopReason, ToolChoice,
+    ToolDefinition, ToolResultMessage, Usage, UserContent, WireStreamOptions,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::fmt;
+
+/// Shared wire envelope accepted by `provider@1::complete` and `provider@1::stream`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderCallRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<ModelRef>,
+    pub context: Context,
+    #[serde(default)]
+    pub options: WireStreamOptions,
+}
+
+// ============================================================================
+// Tool Service Contract (`tools@1`)
+// ============================================================================
+
+/// Tool descriptor returned by `tools@1::list`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolSpec {
+    pub definition: ToolDefinition,
+    /// Whether consecutive calls to this tool may run concurrently with other `parallel_safe`
+    /// tools inside the same barrier segment. Defaults to `false` (conservative serial barrier).
+    #[serde(default)]
+    pub parallel_safe: bool,
+}
+
+impl ToolSpec {
+    pub fn serial(definition: ToolDefinition) -> Self {
+        Self {
+            definition,
+            parallel_safe: false,
+        }
+    }
+
+    pub fn parallel(definition: ToolDefinition) -> Self {
+        Self {
+            definition,
+            parallel_safe: true,
+        }
+    }
+}
+
+/// Request payload sent to `tools@1::execute`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ToolExecutionRequest {
+    pub tool_call_id: String,
+    pub name: String,
+    pub arguments: Value,
+    /// Effective deadline hint for this invocation (minimum of per-tool timeout and remaining
+    /// run wall-time budget), enabling T1/T2 tool providers to bound subprocesses cleanly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+}
+
+/// Response payload returned by `tools@1::execute`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolExecutionOutput {
+    pub content: Vec<UserContent>,
+    #[serde(default)]
+    pub is_error: bool,
+}
+
+impl ToolExecutionOutput {
+    pub fn ok_text(text: impl Into<String>) -> Self {
+        Self {
+            content: vec![UserContent::text(text)],
+            is_error: false,
+        }
+    }
+
+    pub fn err_text(text: impl Into<String>) -> Self {
+        Self {
+            content: vec![UserContent::text(text)],
+            is_error: true,
+        }
+    }
+}
+
+// ============================================================================
+// Turn Budget & Error Taxonomy
+// ============================================================================
+
+/// Maximum safe timeout duration (365 days in milliseconds) matching `provider` timeout bounds
+/// so `Instant::now().checked_add(Duration::from_millis(ms))` never overflows on any platform.
+pub const MAX_SAFE_TIMEOUT_MS: u64 = 365 * 24 * 3600 * 1000;
+
+/// Execution circuit-breaker limits for a single agent run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TurnBudget {
+    /// Maximum LLM turns executed in a single run (must be `>= 1`).
+    pub max_turns: u32,
+    /// Maximum tool executions allowed across a single run (must be `>= 1`).
+    pub max_tool_calls: u32,
+    /// Optional wall-clock hard deadline for the entire run in milliseconds (`Some(0)` and
+    /// values above [`MAX_SAFE_TIMEOUT_MS`] rejected).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_wall_time_ms: Option<u64>,
+}
+
+impl Default for TurnBudget {
+    fn default() -> Self {
+        Self {
+            max_turns: 50,
+            max_tool_calls: 200,
+            max_wall_time_ms: None,
+        }
+    }
+}
+
+impl TurnBudget {
+    pub fn validate(&self) -> std::result::Result<(), String> {
+        if self.max_turns == 0 {
+            return Err("budget.max_turns must be >= 1".to_string());
+        }
+        if self.max_tool_calls == 0 {
+            return Err("budget.max_tool_calls must be >= 1".to_string());
+        }
+        if let Some(ms) = self.max_wall_time_ms {
+            if ms == 0 {
+                return Err("budget.max_wall_time_ms must be >= 1 when set".to_string());
+            }
+            if ms > MAX_SAFE_TIMEOUT_MS {
+                return Err(format!(
+                    "budget.max_wall_time_ms exceeds maximum supported duration ({MAX_SAFE_TIMEOUT_MS}ms)"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BudgetExceededReason {
+    MaxTurns,
+    MaxToolCalls,
+    WallTime,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EngineErrorKind {
+    BadRequest,
+    Config,
+    SessionBusy,
+    SessionNotFound,
+    QueueFull,
+    ResourceExhausted,
+    Cancelled,
+    ProviderError,
+    Protocol,
+    LifecycleUnavailable,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EngineError {
+    pub kind: EngineErrorKind,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_kind: Option<ProviderErrorKind>,
+}
+
+impl fmt::Display for EngineError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "[{:?}] {}", self.kind, self.message)
+    }
+}
+
+impl std::error::Error for EngineError {}
+
+impl EngineError {
+    pub fn new(kind: EngineErrorKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+            provider_kind: None,
+        }
+    }
+
+    pub fn bad_request(message: impl Into<String>) -> Self {
+        Self::new(EngineErrorKind::BadRequest, message)
+    }
+
+    pub fn config(message: impl Into<String>) -> Self {
+        Self::new(EngineErrorKind::Config, message)
+    }
+
+    pub fn session_busy(session_id: &str) -> Self {
+        Self::new(
+            EngineErrorKind::SessionBusy,
+            format!("session `{session_id}` already has an active run"),
+        )
+    }
+
+    pub fn session_not_found(session_id: &str) -> Self {
+        Self::new(
+            EngineErrorKind::SessionNotFound,
+            format!("session `{session_id}` has no active run"),
+        )
+    }
+
+    pub fn queue_full(session_id: &str, cap: usize) -> Self {
+        Self::new(
+            EngineErrorKind::QueueFull,
+            format!("session `{session_id}` steer queue is full (capacity {cap})"),
+        )
+    }
+
+    pub fn resource_exhausted(message: impl Into<String>) -> Self {
+        Self::new(EngineErrorKind::ResourceExhausted, message)
+    }
+
+    pub fn cancelled(message: impl Into<String>) -> Self {
+        Self::new(EngineErrorKind::Cancelled, message)
+    }
+
+    pub fn protocol(message: impl Into<String>) -> Self {
+        Self::new(EngineErrorKind::Protocol, message)
+    }
+
+    pub fn lifecycle_unavailable(message: impl Into<String>) -> Self {
+        Self::new(EngineErrorKind::LifecycleUnavailable, message)
+    }
+
+    pub fn from_provider(kind: ProviderErrorKind, message: impl Into<String>) -> Self {
+        Self {
+            kind: EngineErrorKind::ProviderError,
+            message: message.into(),
+            provider_kind: Some(kind),
+        }
+    }
+}
+
+pub type EngineResult<T> = std::result::Result<T, EngineError>;
+
+// ============================================================================
+// Engine Service Contract (`engine@1`)
+// ============================================================================
+
+/// Request payload for `engine@1::run`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunRequest {
+    pub session_id: String,
+    pub input: Vec<UserContent>,
+    /// Registered model alias (inline models with arbitrary `base_url` are intentionally
+    /// unsupported over `engine@1` to preserve `provider@1` credential-isolation guarantees).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_choice: Option<ToolChoice>,
+    #[serde(default)]
+    pub provider_options: WireStreamOptions,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget: Option<TurnBudget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_timeout_ms: Option<u64>,
+}
+
+impl RunRequest {
+    pub fn user_text(session_id: impl Into<String>, text: impl Into<String>) -> Self {
+        Self {
+            session_id: session_id.into(),
+            input: vec![UserContent::text(text)],
+            model: None,
+            system_prompt: None,
+            tool_choice: None,
+            provider_options: WireStreamOptions::default(),
+            budget: None,
+            tool_timeout_ms: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SteerRequest {
+    pub session_id: String,
+    pub content: Vec<UserContent>,
+}
+
+impl SteerRequest {
+    pub fn user_text(session_id: impl Into<String>, text: impl Into<String>) -> Self {
+        Self {
+            session_id: session_id.into(),
+            content: vec![UserContent::text(text)],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SteerOutcome {
+    pub accepted: bool,
+    pub queued: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CancelRequest {
+    pub session_id: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CancelOutcome {
+    pub cancelled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionRequest {
+    pub session_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionSnapshot {
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_prompt: Option<String>,
+    pub messages: Vec<Message>,
+    pub is_running: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunStatus {
+    Completed,
+    BudgetExceeded,
+    Cancelled,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RunResult {
+    pub session_id: String,
+    pub run_id: String,
+    pub status: RunStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_reason: Option<StopReason>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_reason: Option<BudgetExceededReason>,
+    /// Populated when `status == RunStatus::Failed`, carrying the exact engine/provider failure
+    /// classification and human-readable message for both value-face and stream-face callers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<EngineError>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_message: Option<AssistantMessage>,
+    pub turns: u32,
+    pub tool_calls: u32,
+    pub usage: Usage,
+    /// Queued steer inputs that were not consumed before the run terminated (e.g. on
+    /// cancellation, failure, or budget exhaustion), returned verbatim so callers can restore
+    /// them to the user input box without losing user text.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unconsumed_steers: Vec<Vec<UserContent>>,
+}
+
+/// Minimal streaming lifecycle events emitted by `engine@1::run`.
+///
+/// Note: `ModelEvent` forwards raw `provider@1` events (including provider-level `Done`/`Error`),
+/// which are **not** terminal engine events. Callers determine run settlement exclusively from
+/// the single terminal `RunCompleted` / `RunBudgetExceeded` / `RunCancelled` / `RunFailed` event.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AgentEvent {
+    RunStarted {
+        session_id: String,
+        run_id: String,
+    },
+    TurnStarted {
+        turn: u32,
+    },
+    ModelEvent {
+        turn: u32,
+        event: AssistantMessageEvent,
+    },
+    ToolCallStarted {
+        turn: u32,
+        tool_call_id: String,
+        name: String,
+    },
+    ToolCallFinished {
+        turn: u32,
+        result: ToolResultMessage,
+    },
+    SteerApplied {
+        turn: u32,
+        messages: Vec<Message>,
+    },
+    RunCompleted {
+        result: RunResult,
+    },
+    RunBudgetExceeded {
+        reason: BudgetExceededReason,
+        result: RunResult,
+    },
+    RunCancelled {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        partial: Option<AssistantMessage>,
+        result: RunResult,
+    },
+    RunFailed {
+        error: EngineError,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        partial: Option<AssistantMessage>,
+        result: RunResult,
+    },
+}
+
+impl AgentEvent {
+    pub fn is_terminal(&self) -> bool {
+        matches!(
+            self,
+            Self::RunCompleted { .. }
+                | Self::RunBudgetExceeded { .. }
+                | Self::RunCancelled { .. }
+                | Self::RunFailed { .. }
+        )
+    }
+
+    pub fn terminal_result(&self) -> Option<&RunResult> {
+        match self {
+            Self::RunCompleted { result }
+            | Self::RunBudgetExceeded { result, .. }
+            | Self::RunCancelled { result, .. }
+            | Self::RunFailed { result, .. } => Some(result),
+            _ => None,
+        }
+    }
+}

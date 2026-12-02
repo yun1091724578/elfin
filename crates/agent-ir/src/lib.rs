@@ -8,11 +8,18 @@
 //! Strictly zero async runtime (`tokio`), zero HTTP (`reqwest`), and zero `rust-cordis-*`
 //! dependencies — enforced by `cargo xtask arch`.
 
+pub mod engine;
 pub mod error;
 pub mod redact;
 pub mod secret;
 pub mod types;
 
+pub use engine::{
+    AgentEvent, BudgetExceededReason, CancelOutcome, CancelRequest, EngineError, EngineErrorKind,
+    EngineResult, ProviderCallRequest, RunRequest, RunResult, RunStatus, SessionRequest,
+    SessionSnapshot, SteerOutcome, SteerRequest, ToolExecutionOutput, ToolExecutionRequest,
+    ToolSpec, TurnBudget, MAX_SAFE_TIMEOUT_MS,
+};
 pub use error::{EmptyResponseReason, ProviderError, ProviderErrorKind, Result, TimeoutPhase};
 pub use redact::{redact_headers, redact_url};
 pub use secret::{serialize_wire_opt, SecretString};

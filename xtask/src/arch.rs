@@ -84,6 +84,20 @@ const CRATE_RULES: &[CrateRule] = &[
         ],
         forbidden_tokio_features: &["full"],
     },
+    CrateRule {
+        name: "cordis-agent-engine",
+        tier: 2,
+        allowed_deps_only: None,
+        forbidden_deps: &[
+            "rust-cordis-host",
+            "cordis-agent-provider",
+            "cordis-agent-tools",
+            "cordis-agent-session",
+            "cordis-agent-cli",
+            "cordis-agent-tui",
+        ],
+        forbidden_tokio_features: &["full"],
+    },
 ];
 
 pub fn check_repo(repo_root: &Path) -> Vec<String> {
@@ -114,6 +128,7 @@ pub fn check_repo(repo_root: &Path) -> Vec<String> {
 
     violations.extend(check_workspace_crate_dag(repo_root));
     violations.extend(check_adapter_boundaries(repo_root));
+    violations.extend(check_engine_boundaries(repo_root));
     violations.extend(check_production_spawns(repo_root, &spawn_allow));
     violations.extend(check_lockfile(&repo_root.join("Cargo.lock")));
     violations.extend(check_workflow_action_pins(&workflows_dir));
@@ -490,6 +505,7 @@ fn parse_path_segment_ident(input: syn::parse::ParseStream<'_>) -> Option<String
 }
 
 struct AdapterBoundaryVisitor<'a> {
+    layer_label: &'a str,
     file_label: &'a str,
     module_parts: Vec<String>,
     crate_root_aliases: BTreeSet<String>,
@@ -507,8 +523,9 @@ impl<'a> AdapterBoundaryVisitor<'a> {
         };
         if resolved.is_empty() && is_glob {
             self.violations.push(format!(
-                "{}: adapter 层禁止对 crate 根使用通配导入（`{}::*` 会引入受限重导出）",
+                "{}: {} 禁止对 crate 根使用通配导入（`{}::*` 会引入受限重导出）",
                 self.file_label,
+                self.layer_label,
                 segments.join("::")
             ));
             return;
@@ -516,15 +533,17 @@ impl<'a> AdapterBoundaryVisitor<'a> {
         if let Some(root) = resolved.first() {
             if self.forbidden_roots.contains(&root.as_str()) {
                 self.violations.push(format!(
-                    "{}: adapter 层禁止引用 `crate::{}`（命中路径 `{}`）",
+                    "{}: {} 禁止引用 `crate::{}`（命中路径 `{}`）",
                     self.file_label,
+                    self.layer_label,
                     resolved.join("::"),
                     segments.join("::")
                 ));
             } else if self.forbidden_root_reexports.contains(root.as_str()) {
                 self.violations.push(format!(
-                    "{}: adapter 层禁止通过 crate 根重导出引用受限符号 `crate::{}`（命中路径 `{}`）",
+                    "{}: {} 禁止通过 crate 根重导出引用受限符号 `crate::{}`（命中路径 `{}`）",
                     self.file_label,
+                    self.layer_label,
                     resolved.join("::"),
                     segments.join("::")
                 ));
@@ -662,10 +681,13 @@ impl<'ast> Visit<'ast> for AdapterBoundaryVisitor<'_> {
     }
 }
 
-fn check_adapter_source(
+fn check_module_boundary_source(
     source: &str,
+    layer_label: &str,
     file_label: &str,
     module_parts: Vec<String>,
+    crate_ident: &'static str,
+    forbidden_roots: &[&str],
     forbidden_root_reexports: &BTreeSet<String>,
 ) -> Vec<String> {
     let ast = match syn::parse_file(source) {
@@ -673,21 +695,39 @@ fn check_adapter_source(
         Err(err) => return vec![format!("{file_label}: syn AST 解析失败: {err}")],
     };
     let mut alias_collector = ExternCrateAliasCollector {
-        crate_ident: "cordis_agent_provider",
-        aliases: BTreeSet::from(["cordis_agent_provider".to_string()]),
+        crate_ident,
+        aliases: BTreeSet::from([crate_ident.to_string()]),
     };
     alias_collector.visit_file(&ast);
 
     let mut visitor = AdapterBoundaryVisitor {
+        layer_label,
         file_label,
         module_parts,
         crate_root_aliases: alias_collector.aliases,
-        forbidden_roots: &["service", "plugin"],
+        forbidden_roots,
         forbidden_root_reexports,
         violations: Vec::new(),
     };
     visitor.visit_file(&ast);
     visitor.violations
+}
+
+fn check_adapter_source(
+    source: &str,
+    file_label: &str,
+    module_parts: Vec<String>,
+    forbidden_root_reexports: &BTreeSet<String>,
+) -> Vec<String> {
+    check_module_boundary_source(
+        source,
+        "adapter 层",
+        file_label,
+        module_parts,
+        "cordis_agent_provider",
+        &["service", "plugin"],
+        forbidden_root_reexports,
+    )
 }
 
 fn module_parts_for_src_file(src_root: &Path, file: &Path) -> Vec<String> {
@@ -752,6 +792,101 @@ fn check_adapter_boundaries(repo_root: &Path) -> Vec<String> {
             parts,
             &forbidden_root_reexports,
         ));
+    }
+    violations
+}
+
+/// Enforces the internal 3-layer DAG inside `crates/engine`:
+/// `plugin -> service -> core ({config, error, session, tools, loop_runner, ...})`.
+///
+/// - Core modules (every `.rs` under `crates/engine/src` except `lib.rs`, `service.rs`,
+///   `plugin.rs`) MUST NOT reference `service`, `plugin`, or any crate-root re-exports from them.
+/// - `service.rs` MUST NOT reference `plugin` or any crate-root re-exports from `plugin`.
+fn check_engine_boundaries(repo_root: &Path) -> Vec<String> {
+    let src_root = repo_root.join("crates").join("engine").join("src");
+    let lib_rs_path = src_root.join("lib.rs");
+    let lib_source = match std::fs::read_to_string(&lib_rs_path) {
+        Ok(s) => s,
+        Err(err) => {
+            return vec![format!(
+                "无法读取 {} 以扫描 engine 受限根重导出: {err}",
+                lib_rs_path.display()
+            )];
+        }
+    };
+    let forbidden_for_core =
+        match collect_restricted_root_reexports(&lib_source, &["service", "plugin"]) {
+            Ok(set) => set,
+            Err(err) => return vec![err],
+        };
+    let forbidden_for_service = match collect_restricted_root_reexports(&lib_source, &["plugin"]) {
+        Ok(set) => set,
+        Err(err) => return vec![err],
+    };
+
+    let mut files = Vec::new();
+    collect_rs_files(&src_root, &mut files);
+    if files.is_empty() {
+        return vec![format!(
+            "未在 {} 下发现 engine 源文件（fail closed）",
+            src_root.display()
+        )];
+    }
+
+    let mut violations = Vec::new();
+    let mut seen_rel: BTreeSet<String> = BTreeSet::new();
+    for file in files {
+        let rel_from_src = rel_posix(&file, &src_root);
+        seen_rel.insert(rel_from_src.clone());
+        if rel_from_src == "lib.rs" || rel_from_src == "plugin.rs" {
+            continue;
+        }
+        let label = rel_posix(&file, repo_root);
+        let source = match std::fs::read_to_string(&file) {
+            Ok(s) => s,
+            Err(err) => {
+                violations.push(format!("{label}: 读取失败: {err}"));
+                continue;
+            }
+        };
+        let parts = module_parts_for_src_file(&src_root, &file);
+        if rel_from_src == "service.rs" {
+            violations.extend(check_module_boundary_source(
+                &source,
+                "engine service 层",
+                &label,
+                parts,
+                "cordis_agent_engine",
+                &["plugin"],
+                &forbidden_for_service,
+            ));
+        } else {
+            violations.extend(check_module_boundary_source(
+                &source,
+                "engine core 层",
+                &label,
+                parts,
+                "cordis_agent_engine",
+                &["service", "plugin"],
+                &forbidden_for_core,
+            ));
+        }
+    }
+
+    for required in [
+        "config.rs",
+        "error.rs",
+        "session.rs",
+        "tools.rs",
+        "loop_runner.rs",
+        "service.rs",
+        "plugin.rs",
+    ] {
+        if !seen_rel.contains(required) {
+            violations.push(format!(
+                "crates/engine/src/{required} 缺失，engine 内部 DAG 守卫 fail closed"
+            ));
+        }
     }
     violations
 }
@@ -2358,6 +2493,13 @@ mod tests {
                         "stealth": ["tokio/full"],
                         "stealth_opt": ["tk?/full"]
                     }
+                },
+                {
+                    "name": "cordis-agent-engine",
+                    "manifest_path": "/repo/crates/engine/Cargo.toml",
+                    "dependencies": [
+                        { "name": "cordis-agent-ir", "kind": null, "features": [] }
+                    ]
                 }
             ]
         });
@@ -2373,6 +2515,91 @@ mod tests {
                 .iter()
                 .any(|v| v.contains("stealth_opt") && v.contains("tk?/full")),
             "{violations:?}"
+        );
+    }
+
+    #[test]
+    fn crate_dag_guard_enforces_engine_tier2_service_decoupling() {
+        let root = PathBuf::from("/repo");
+        // Normal dependency on `cordis-agent-provider` / `tools` / `session` / `host` must fail,
+        // while a `dev` dependency on `cordis-agent-provider` (for Tape replay E2E tests) passes.
+        let bad_metadata = json!({
+            "packages": [
+                {
+                    "name": "cordis-agent-ir",
+                    "manifest_path": "/repo/crates/agent-ir/Cargo.toml",
+                    "dependencies": [
+                        { "name": "serde", "kind": null, "features": [] }
+                    ]
+                },
+                {
+                    "name": "cordis-agent-provider",
+                    "manifest_path": "/repo/crates/provider/Cargo.toml",
+                    "dependencies": [
+                        { "name": "cordis-agent-ir", "kind": null, "features": [] }
+                    ]
+                },
+                {
+                    "name": "cordis-agent-engine",
+                    "manifest_path": "/repo/crates/engine/Cargo.toml",
+                    "dependencies": [
+                        { "name": "cordis-agent-ir", "kind": null, "features": [] },
+                        { "name": "cordis-agent-provider", "kind": null, "features": [] },
+                        { "name": "cordis-agent-tools", "kind": null, "features": [] },
+                        { "name": "cordis-agent-session", "kind": null, "features": [] },
+                        { "name": "rust-cordis-host", "kind": null, "features": [] },
+                        { "name": "tokio", "kind": null, "features": ["full"] }
+                    ]
+                }
+            ]
+        });
+        let violations = check_metadata_dag(&bad_metadata, &root, CRATE_RULES);
+        for forbidden in [
+            "cordis-agent-provider",
+            "cordis-agent-tools",
+            "cordis-agent-session",
+            "rust-cordis-host",
+            "full",
+        ] {
+            assert!(
+                violations
+                    .iter()
+                    .any(|v| v.contains("cordis-agent-engine") && v.contains(forbidden)),
+                "expected violation for {forbidden}, got {violations:?}"
+            );
+        }
+
+        let good_metadata = json!({
+            "packages": [
+                {
+                    "name": "cordis-agent-ir",
+                    "manifest_path": "/repo/crates/agent-ir/Cargo.toml",
+                    "dependencies": [
+                        { "name": "serde", "kind": null, "features": [] }
+                    ]
+                },
+                {
+                    "name": "cordis-agent-provider",
+                    "manifest_path": "/repo/crates/provider/Cargo.toml",
+                    "dependencies": [
+                        { "name": "cordis-agent-ir", "kind": null, "features": [] }
+                    ]
+                },
+                {
+                    "name": "cordis-agent-engine",
+                    "manifest_path": "/repo/crates/engine/Cargo.toml",
+                    "dependencies": [
+                        { "name": "cordis-agent-ir", "kind": null, "features": [] },
+                        { "name": "rust-cordis-sdk", "kind": null, "features": [] },
+                        { "name": "cordis-agent-provider", "kind": "dev", "features": [] }
+                    ]
+                }
+            ]
+        });
+        let good_violations = check_metadata_dag(&good_metadata, &root, CRATE_RULES);
+        assert!(
+            good_violations.is_empty(),
+            "dev-dep on provider must be permitted: {good_violations:?}"
         );
     }
 
@@ -2854,6 +3081,81 @@ version = "0.59.0"
             assert!(
                 !spawns.is_empty(),
                 "生产 spawn 绕过写法 `{bad_spawn}` 必须被检出，实际漏过"
+            );
+        }
+    }
+
+    #[test]
+    fn engine_internal_module_boundary_ast_guard_enforces_three_layer_dag() {
+        let lib_src = r#"
+            pub use plugin::EnginePlugin;
+            pub use service::{EngineEventStream, EngineService, ENGINE_SERVICE_KEY};
+        "#;
+        let forbidden_core =
+            collect_restricted_root_reexports(lib_src, &["service", "plugin"]).unwrap();
+        let forbidden_service = collect_restricted_root_reexports(lib_src, &["plugin"]).unwrap();
+
+        for bad_core in [
+            "use crate::service::EngineService;",
+            "use crate::EngineService;",
+            "use crate::ENGINE_SERVICE_KEY;",
+            "use crate::plugin::EnginePlugin;",
+            "use crate::EnginePlugin;",
+            "use super::service::EngineEventStream;",
+            "use cordis_agent_engine::service::EngineService;",
+            "fn f() { let _ = crate::service::ENGINE_SERVICE_KEY; }",
+            "fn f() { my_macro!(crate::plugin::EnginePlugin); }",
+        ] {
+            let v = check_module_boundary_source(
+                bad_core,
+                "engine core 层",
+                "crates/engine/src/loop_runner.rs",
+                vec!["loop_runner".to_string()],
+                "cordis_agent_engine",
+                &["service", "plugin"],
+                &forbidden_core,
+            );
+            assert!(
+                !v.is_empty(),
+                "engine core 逆向依赖 `{bad_core}` 必须被 AST 守卫拦截"
+            );
+        }
+
+        let good_core = r#"
+            use crate::config::EnginePluginConfig;
+            use crate::error::EngineError;
+            use crate::session::SessionStore;
+            use crate::tools::TOOLS_SERVICE_KEY;
+        "#;
+        let ok_core = check_module_boundary_source(
+            good_core,
+            "engine core 层",
+            "crates/engine/src/loop_runner.rs",
+            vec!["loop_runner".to_string()],
+            "cordis_agent_engine",
+            &["service", "plugin"],
+            &forbidden_core,
+        );
+        assert!(ok_core.is_empty(), "合法 core 引用被误报: {ok_core:?}");
+
+        for bad_service in [
+            "use crate::plugin::EnginePlugin;",
+            "use crate::EnginePlugin;",
+            "use super::plugin::EnginePlugin;",
+            "use cordis_agent_engine::plugin::EnginePlugin;",
+        ] {
+            let v = check_module_boundary_source(
+                bad_service,
+                "engine service 层",
+                "crates/engine/src/service.rs",
+                vec!["service".to_string()],
+                "cordis_agent_engine",
+                &["plugin"],
+                &forbidden_service,
+            );
+            assert!(
+                !v.is_empty(),
+                "engine service 逆向依赖 `{bad_service}` 必须被 AST 守卫拦截"
             );
         }
     }

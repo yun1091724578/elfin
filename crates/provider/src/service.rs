@@ -10,13 +10,13 @@ use crate::stream::AssistantMessageEventStream;
 use crate::transport::{HttpTransport, ReqwestTransport};
 use crate::types::{
     Api, AssistantMessage, Context, Model, ModelRef, OpenAiCompat, RetryConfig, StreamOptions,
-    TimeoutConfig, WireStreamOptions,
+    TimeoutConfig,
 };
 use cordis::core::{
     App as CordisApp, BoxFuture, CancelToken, Config, Ctx, ExternService, Fiber, PushOutcome,
     ResolveError, SpawnScopedError, StreamSink,
 };
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
@@ -751,14 +751,7 @@ impl ProviderService {
     }
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct WireCallRequest {
-    model: Option<ModelRef>,
-    context: Context,
-    #[serde(default)]
-    options: WireStreamOptions,
-}
+use cordis_agent_ir::ProviderCallRequest;
 
 #[derive(Debug, Serialize)]
 struct WireModelSummary {
@@ -1057,7 +1050,7 @@ fn parse_wire_request(
         Value::Array(mut arr) if arr.len() == 1 => arr.remove(0),
         other => other,
     };
-    let req: WireCallRequest = serde_json::from_value(raw).map_err(|e| {
+    let req: ProviderCallRequest = serde_json::from_value(raw).map_err(|e| {
         ProviderError::new(
             ProviderErrorKind::BadRequest,
             format!("invalid provider wire request: {e}"),

@@ -374,6 +374,41 @@ impl Usage {
             total,
         });
     }
+
+    /// Accumulate another turn's `Usage` into `self` with saturating integer arithmetic
+    /// and finite-only cost aggregation.
+    pub fn saturating_add_assign(&mut self, other: &Usage) {
+        self.input = self.input.saturating_add(other.input);
+        self.output = self.output.saturating_add(other.output);
+        self.cache_read = self.cache_read.saturating_add(other.cache_read);
+        self.cache_write = self.cache_write.saturating_add(other.cache_write);
+        self.total_tokens = self.total_tokens.saturating_add(other.total_tokens);
+        if let Some(oc) = other.cost {
+            if oc.input.is_finite()
+                && oc.output.is_finite()
+                && oc.cache_read.is_finite()
+                && oc.cache_write.is_finite()
+                && oc.total.is_finite()
+            {
+                let base = self.cost.unwrap_or_default();
+                let next = UsageCost {
+                    input: base.input + oc.input,
+                    output: base.output + oc.output,
+                    cache_read: base.cache_read + oc.cache_read,
+                    cache_write: base.cache_write + oc.cache_write,
+                    total: base.total + oc.total,
+                };
+                if next.input.is_finite()
+                    && next.output.is_finite()
+                    && next.cache_read.is_finite()
+                    && next.cache_write.is_finite()
+                    && next.total.is_finite()
+                {
+                    self.cost = Some(next);
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
