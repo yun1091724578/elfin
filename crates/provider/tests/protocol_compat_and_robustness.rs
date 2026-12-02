@@ -143,6 +143,7 @@ fn batch2_anthropic_filters_empty_text_and_rejects_empty_user_turn() {
                 UserContent::text("   "),
             ],
             timestamp: 1,
+            synthetic: false,
         }],
         ..Default::default()
     };

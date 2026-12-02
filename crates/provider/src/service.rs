@@ -906,104 +906,10 @@ impl ExternService for ProviderService {
                 let parsed = parse_wire_request(args, self);
                 let svc = self.clone_handle();
                 match parsed {
-                    Ok((model_ref, context, mut options)) => {
-                        Box::pin(async move {
-                            options.cancel = Some(call_ctx.cancel().clone());
-                            let fallback_model = match &model_ref {
-                                ModelRef::Alias(alias) => {
-                                    read_state(&svc.state).models.get(alias).cloned()
-                                }
-                                ModelRef::Inline(m) => Some((**m).clone()),
-                            };
-                            let mut stream = match svc.stream(model_ref, context, options) {
-                                Ok(s) => s,
-                                Err(e) => {
-                                    let payload = e.to_abi_error_payload();
-                                    sink.fail_error(payload.clone());
-                                    return Err(Box::new(payload) as cordis::core::Error);
-                                }
-                            };
-                            let mut saw_terminal = false;
-                            while let Some(ev) = stream.next().await {
-                                if matches!(
-                                    ev,
-                                    crate::types::AssistantMessageEvent::Done { .. }
-                                        | crate::types::AssistantMessageEvent::Error { .. }
-                                ) {
-                                    saw_terminal = true;
-                                }
-                                let val = match serde_json::to_value(&ev) {
-                                    Ok(v) => v,
-                                    Err(err) => {
-                                        let pe = ProviderError::new(
-                                            ProviderErrorKind::Protocol,
-                                            format!("failed to serialize stream event: {err}"),
-                                        );
-                                        let payload = pe.to_abi_error_payload();
-                                        sink.fail_after_drain(payload.clone());
-                                        return Err(Box::new(payload) as cordis::core::Error);
-                                    }
-                                };
-                                if sink.send(val).await != PushOutcome::Sent {
-                                    // Consumer dropped the stream; `stream` drops immediately and cancels upstream.
-                                    return Ok(());
-                                }
-                            }
-                            if !saw_terminal {
-                                // Defensive settlement: if producer vanished abnormally without a Done
-                                // or Error event, emit a Protocol Error event so consumers never
-                                // mistake an abnormal termination for a clean completion.
-                                let mut partial = match &fallback_model {
-                                    Some(m) => crate::types::AssistantMessage::empty_for(m),
-                                    None => crate::types::AssistantMessage {
-                                        content: Vec::new(),
-                                        api: crate::types::Api::OpenAiCompletions,
-                                        provider: String::new(),
-                                        model: String::new(),
-                                        usage: crate::types::Usage::default(),
-                                        stop_reason: crate::types::StopReason::Error,
-                                        error_message: None,
-                                        response_id: None,
-                                        timestamp: crate::types::now_ms(),
-                                    },
-                                };
-                                partial.stop_reason = crate::types::StopReason::Error;
-                                partial.error_message = Some(
-                                    "provider stream ended without a terminal Done/Error event"
-                                        .to_string(),
-                                );
-                                let fallback = crate::types::AssistantMessageEvent::Error {
-                                    reason: crate::types::StopReason::Error,
-                                    error: ProviderErrorKind::Protocol,
-                                    message:
-                                        "provider stream ended without a terminal Done/Error event"
-                                            .to_string(),
-                                    status: None,
-                                    provider_code: None,
-                                    retry_after_ms: None,
-                                    partial,
-                                };
-                                match serde_json::to_value(&fallback) {
-                                    Ok(v) => {
-                                        let _ = sink.send(v).await;
-                                    }
-                                    Err(err) => {
-                                        let pe = ProviderError::new(
-                                            ProviderErrorKind::Protocol,
-                                            format!(
-                                                "failed to serialize terminal fallback event: {err}"
-                                            ),
-                                        );
-                                        let payload = pe.to_abi_error_payload();
-                                        sink.fail_after_drain(payload.clone());
-                                        return Err(Box::new(payload) as cordis::core::Error);
-                                    }
-                                }
-                            }
-                            sink.close();
-                            Ok(())
-                        })
-                    }
+                    Ok((model_ref, context, mut options)) => Box::pin(async move {
+                        options.cancel = Some(call_ctx.cancel().clone());
+                        drive_provider_stream(&svc, model_ref, context, options, sink).await
+                    }),
                     Err(e) => Box::pin(async move {
                         let payload = e.to_abi_error_payload();
                         sink.fail_error(payload.clone());
@@ -1052,15 +958,111 @@ impl ExternService for ProviderService {
     }
 }
 
+async fn drive_provider_stream(
+    svc: &ProviderService,
+    model_ref: ModelRef,
+    context: Context,
+    options: StreamOptions,
+    sink: StreamSink,
+) -> cordis::core::Result<()> {
+    let fallback_model = match &model_ref {
+        ModelRef::Alias(alias) => read_state(&svc.state).models.get(alias).cloned(),
+        ModelRef::Inline(m) => Some((**m).clone()),
+    };
+    let mut stream = match svc.stream(model_ref, context, options) {
+        Ok(s) => s,
+        Err(e) => {
+            let payload = e.to_abi_error_payload();
+            sink.fail_error(payload.clone());
+            return Err(Box::new(payload) as cordis::core::Error);
+        }
+    };
+    let mut saw_terminal = false;
+    while let Some(ev) = stream.next().await {
+        if matches!(
+            ev,
+            crate::types::AssistantMessageEvent::Done { .. }
+                | crate::types::AssistantMessageEvent::Error { .. }
+        ) {
+            saw_terminal = true;
+        }
+        let val = match serde_json::to_value(&ev) {
+            Ok(v) => v,
+            Err(err) => {
+                let payload = ProviderError::new(
+                    ProviderErrorKind::Protocol,
+                    format!("failed to serialize stream event: {err}"),
+                )
+                .to_abi_error_payload();
+                sink.fail_after_drain(payload.clone());
+                return Err(Box::new(payload) as cordis::core::Error);
+            }
+        };
+        if sink.send(val).await != PushOutcome::Sent {
+            // Consumer dropped the stream; `stream` drops immediately and cancels upstream.
+            return Ok(());
+        }
+    }
+    if !saw_terminal {
+        emit_missing_terminal_fallback(fallback_model.as_ref(), &sink).await?;
+    }
+    sink.close();
+    Ok(())
+}
+
+async fn emit_missing_terminal_fallback(
+    fallback_model: Option<&Model>,
+    sink: &StreamSink,
+) -> cordis::core::Result<()> {
+    let mut partial = match fallback_model {
+        Some(m) => crate::types::AssistantMessage::empty_for(m),
+        None => crate::types::AssistantMessage {
+            content: Vec::new(),
+            api: crate::types::Api::OpenAiCompletions,
+            provider: String::new(),
+            model: String::new(),
+            usage: crate::types::Usage::default(),
+            stop_reason: crate::types::StopReason::Error,
+            error_message: None,
+            response_id: None,
+            timestamp: crate::types::now_ms(),
+        },
+    };
+    partial.stop_reason = crate::types::StopReason::Error;
+    partial.error_message =
+        Some("provider stream ended without a terminal Done/Error event".to_string());
+    let fallback = crate::types::AssistantMessageEvent::Error {
+        reason: crate::types::StopReason::Error,
+        error: ProviderErrorKind::Protocol,
+        message: "provider stream ended without a terminal Done/Error event".to_string(),
+        status: None,
+        provider_code: None,
+        retry_after_ms: None,
+        partial,
+    };
+    match serde_json::to_value(&fallback) {
+        Ok(v) => {
+            let _ = sink.send(v).await;
+            Ok(())
+        }
+        Err(err) => {
+            let payload = ProviderError::new(
+                ProviderErrorKind::Protocol,
+                format!("failed to serialize terminal fallback event: {err}"),
+            )
+            .to_abi_error_payload();
+            sink.fail_after_drain(payload.clone());
+            Err(Box::new(payload) as cordis::core::Error)
+        }
+    }
+}
+
 fn parse_wire_request(
     args: Value,
     svc: &ProviderService,
 ) -> Result<(ModelRef, Context, StreamOptions)> {
     // Support both single object `{ model, context, options }` and 1-element JSON array `[req]`.
-    let raw = match args {
-        Value::Array(mut arr) if arr.len() == 1 => arr.remove(0),
-        other => other,
-    };
+    let raw = cordis_agent_ir::unwrap_wire_args(args);
     let req: ProviderCallRequest = serde_json::from_value(raw).map_err(|e| {
         ProviderError::new(
             ProviderErrorKind::BadRequest,

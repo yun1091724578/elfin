@@ -51,11 +51,18 @@ impl ApiAdapter for OpenAiCompletionsAdapter {
         }
 
         // DeepSeek-style `reasoning_content` is only replayed for assistant turns inside the
-        // current user turn (after the final `Message::User` boundary); prior user turns drop
-        // historical reasoning traces to avoid bloat and legacy endpoint rejections.
-        let last_user_idx = transformed
-            .iter()
-            .rposition(|m| matches!(m, Message::User { .. }));
+        // current real user turn (after the final non-synthetic `Message::User` boundary);
+        // engine-injected synthetic control markers (`<tool_call_truncated>`, `<turn_aborted>`,
+        // `<context_summary>`) do NOT discard same-turn reasoning traces.
+        let last_user_idx = transformed.iter().rposition(|m| {
+            matches!(
+                m,
+                Message::User {
+                    synthetic: false,
+                    ..
+                }
+            )
+        });
 
         for (idx, msg) in transformed.iter().enumerate() {
             match msg {

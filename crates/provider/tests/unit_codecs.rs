@@ -1457,3 +1457,94 @@ fn a8_deepseek_reasoning_content_scoped_to_current_user_turn() {
         msgs[6]
     );
 }
+
+#[test]
+fn a8b_deepseek_synthetic_user_marker_preserves_same_turn_reasoning_content() {
+    let mut model = Model::openai_completions("deepseek-reasoner", "https://api.deepseek.com/v1");
+    model.provider = "deepseek".to_string();
+    model.reasoning = true;
+    model.compat = Some(OpenAiCompat {
+        supports_store: false,
+        supports_developer_role: false,
+        supports_reasoning_effort: false,
+        supports_usage_in_streaming: true,
+        max_tokens_field: MaxTokensField::MaxTokens,
+        thinking_format: ThinkingFormat::ReasoningContent,
+        supports_strict_tools: false,
+    });
+
+    let make_asst = |thought: &str, call_id: &str| {
+        Message::Assistant(AssistantMessage {
+            content: vec![
+                ContentBlock::Thinking {
+                    thinking: thought.to_string(),
+                    signature: None,
+                    item_id: None,
+                },
+                ContentBlock::ToolCall {
+                    id: call_id.to_string(),
+                    name: "edit".to_string(),
+                    arguments: json!({"p": "a"}),
+                    raw_arguments: r#"{"p":"a"}"#.to_string(),
+                    parse_error: None,
+                    incomplete: false,
+                },
+            ],
+            api: Api::OpenAiCompletions,
+            provider: "deepseek".to_string(),
+            model: "deepseek-reasoner".to_string(),
+            usage: Usage::default(),
+            stop_reason: StopReason::ToolUse,
+            error_message: None,
+            response_id: None,
+            timestamp: 1,
+        })
+    };
+
+    let ctx = Context {
+        system_prompt: None,
+        messages: vec![
+            Message::user_text("fix the bug"),
+            make_asst("step 1 thought", "c1"),
+            Message::ToolResult(ToolResultMessage {
+                tool_call_id: "c1".to_string(),
+                tool_name: "edit".to_string(),
+                content: vec![UserContent::text("[TOOL_NOT_STARTED]")],
+                is_error: true,
+                timestamp: 2,
+            }),
+            // Engine-injected synthetic recovery marker MUST NOT strip step 1's reasoning_content!
+            Message::synthetic_user_text(
+                "<tool_call_truncated>retry smaller</tool_call_truncated>",
+                3,
+            ),
+            make_asst("step 2 thought", "c2"),
+            Message::ToolResult(ToolResultMessage {
+                tool_call_id: "c2".to_string(),
+                tool_name: "edit".to_string(),
+                content: vec![UserContent::text("ok")],
+                is_error: false,
+                timestamp: 4,
+            }),
+        ],
+        tools: vec![ToolDefinition {
+            name: "edit".to_string(),
+            description: "edit".to_string(),
+            parameters: json!({"type": "object"}),
+            strict: None,
+        }],
+        tool_choice: None,
+    };
+
+    let built = OpenAiCompletionsAdapter
+        .build_request(
+            &model,
+            &ctx,
+            &StreamOptions::default(),
+            Some(&SecretString::new("sk-test")),
+        )
+        .unwrap();
+    let msgs = built.payload["messages"].as_array().unwrap();
+    assert_eq!(msgs[1]["reasoning_content"], "step 1 thought");
+    assert_eq!(msgs[4]["reasoning_content"], "step 2 thought");
+}

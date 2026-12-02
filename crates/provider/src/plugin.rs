@@ -50,6 +50,26 @@ impl Plugin for ProviderPlugin {
         vec![PROVIDER_SERVICE_KEY.to_string()]
     }
 
+    fn config_schema(&self) -> Option<String> {
+        Some(
+            serde_json::json!({
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "title": "ProviderPluginConfig",
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "providers": { "type": "object" },
+                    "models": { "type": "object" },
+                    "default_model": { "type": ["string", "null"] },
+                    "timeouts": { "type": "object" },
+                    "retry": { "type": "object" },
+                    "limits": { "type": "object" }
+                }
+            })
+            .to_string(),
+        )
+    }
+
     fn validate(&self, raw: Config) -> std::result::Result<Config, ValidationError> {
         if raw.is_null() {
             return Ok(raw);
