@@ -1,0 +1,31 @@
+//! Tier-1 persistent JSONL Cordis session plugin (`session@1`) for `cordis-agent`.
+//!
+//! Features:
+//! - Append-only O(delta) JSONL files (`sess_<slug>_<sha256_prefix>.jsonl`) with schema version
+//!   header and strictly sequential `version` lines;
+//! - Disk-backed optimistic CAS (`expected_version`) preventing silent overwrites across
+//!   concurrent writers and service instances;
+//! - Fail-closed backend initialization and corruption detection (zero silent fallback to memory).
+
+pub mod config;
+pub mod jsonl;
+pub mod plugin;
+pub mod service;
+
+pub use config::{validate_config, SessionPluginConfig};
+pub use jsonl::{
+    encode_session_filename, JsonlSessionStore, SessionStoreError, SessionStoreResult,
+    JSONL_SCHEMA_VERSION,
+};
+pub use plugin::SessionPlugin;
+pub use service::{
+    SessionService, ERROR_CODE_BAD_REQUEST, ERROR_CODE_BUSY, ERROR_CODE_CORRUPT, ERROR_CODE_IO,
+    ERROR_CODE_PROTOCOL,
+};
+
+pub use cordis_agent_ir::{
+    SessionAppend, SessionAppendRequest, SessionAppendResponse, SessionContainsRequest,
+    SessionContainsResponse, SessionCountResponse, SessionEvictIdleRequest,
+    SessionEvictIdleResponse, SessionListResponse, SessionLoadRequest, SessionRecord,
+    SessionResetRequest, SessionResetResponse, SESSION_SERVICE_KEY,
+};

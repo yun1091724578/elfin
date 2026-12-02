@@ -1,0 +1,689 @@
+//! Append-only JSONL session storage engine with O(delta) writes, optimistic CAS (`expected_version`),
+//! SHA-256 safe filename encoding, and fail-closed corruption detection.
+
+use crate::config::{validate_config, SessionPluginConfig};
+use cordis_agent_ir::{Message, SessionAppend, SessionRecord};
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::fmt;
+use std::fs::{File, OpenOptions};
+use std::io::{ErrorKind, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::SystemTime;
+
+pub const JSONL_SCHEMA_VERSION: u16 = 1;
+const MAX_SESSION_ID_BYTES: usize = 256;
+const MAX_SLUG_BYTES: usize = 48;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionStoreError {
+    BadRequest(String),
+    Busy(String),
+    Corrupt(String),
+    Io(String),
+}
+
+impl fmt::Display for SessionStoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BadRequest(m) => write!(f, "bad request: {m}"),
+            Self::Busy(m) => write!(f, "session busy: {m}"),
+            Self::Corrupt(m) => write!(f, "corrupt session file: {m}"),
+            Self::Io(m) => write!(f, "session storage I/O error: {m}"),
+        }
+    }
+}
+
+impl std::error::Error for SessionStoreError {}
+
+pub type SessionStoreResult<T> = std::result::Result<T, SessionStoreError>;
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum JournalLine {
+    Header {
+        v: u16,
+        session_id: String,
+    },
+    Append {
+        v: u16,
+        version: u64,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "deserialize_explicit_option"
+        )]
+        set_system_prompt: Option<Option<String>>,
+        #[serde(default)]
+        messages: Vec<Message>,
+    },
+}
+
+fn deserialize_explicit_option<'de, D, T>(
+    deserializer: D,
+) -> std::result::Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
+struct ParsedJournal {
+    record: SessionRecord,
+    valid_prefix_bytes: usize,
+    had_salvaged_tail: bool,
+}
+
+/// Persistent per-session JSONL store using disk as the single source of truth so concurrent
+/// writers and process restarts share exact optimistic CAS (`expected_version`) consistency.
+pub struct JsonlSessionStore {
+    data_dir: PathBuf,
+    fsync: bool,
+    salvage_truncated_tail: bool,
+    max_file_bytes: usize,
+    io_lock: Mutex<()>,
+}
+
+impl JsonlSessionStore {
+    pub fn open(config: &SessionPluginConfig) -> SessionStoreResult<Self> {
+        if let Err(issues) = validate_config(config) {
+            return Err(SessionStoreError::BadRequest(issues.join("; ")));
+        }
+        let raw_dir = PathBuf::from(&config.data_dir);
+        if !raw_dir.exists() {
+            if config.create_dir_if_missing {
+                std::fs::create_dir_all(&raw_dir).map_err(|e| {
+                    SessionStoreError::Io(format!(
+                        "failed to create session data_dir `{}`: {e}",
+                        raw_dir.display()
+                    ))
+                })?;
+            } else {
+                return Err(SessionStoreError::Io(format!(
+                    "session data_dir `{}` does not exist",
+                    raw_dir.display()
+                )));
+            }
+        }
+        let canonical_dir = std::fs::canonicalize(&raw_dir).map_err(|e| {
+            SessionStoreError::Io(format!(
+                "failed to canonicalize session data_dir `{}`: {e}",
+                raw_dir.display()
+            ))
+        })?;
+        if !canonical_dir.is_dir() {
+            return Err(SessionStoreError::Io(format!(
+                "session data_dir `{}` is not a directory",
+                canonical_dir.display()
+            )));
+        }
+        Ok(Self {
+            data_dir: canonical_dir,
+            fsync: config.fsync,
+            salvage_truncated_tail: config.salvage_truncated_tail,
+            max_file_bytes: config.max_session_file_bytes,
+            io_lock: Mutex::new(()),
+        })
+    }
+
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    pub fn load(&self, session_id: &str) -> SessionStoreResult<Option<SessionRecord>> {
+        validate_session_id(session_id)?;
+        let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let path = self.session_path(session_id);
+        match self.read_journal_locked(&path, session_id)? {
+            Some(parsed) => Ok(Some(parsed.record)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn append(
+        &self,
+        session_id: &str,
+        expected_version: u64,
+        delta: SessionAppend,
+    ) -> SessionStoreResult<u64> {
+        validate_session_id(session_id)?;
+        let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let path = self.session_path(session_id);
+        let existing = self.read_journal_locked(&path, session_id)?;
+        let current_version = existing.as_ref().map_or(0, |p| p.record.version);
+
+        if current_version != expected_version {
+            return Err(SessionStoreError::Busy(format!(
+                "optimistic concurrency conflict on session `{session_id}`: expected version {expected_version}, found {current_version}"
+            )));
+        }
+
+        let new_version = expected_version.saturating_add(1);
+        let append_line = JournalLine::Append {
+            v: JSONL_SCHEMA_VERSION,
+            version: new_version,
+            set_system_prompt: delta.set_system_prompt,
+            messages: delta.messages,
+        };
+        let mut append_json = serde_json::to_string(&append_line).map_err(|e| {
+            SessionStoreError::Corrupt(format!("failed to serialize session append: {e}"))
+        })?;
+        append_json.push('\n');
+
+        if let Some(parsed) = existing {
+            if parsed.valid_prefix_bytes.saturating_add(append_json.len()) > self.max_file_bytes {
+                return Err(SessionStoreError::Io(format!(
+                    "session `{session_id}` would exceed max_session_file_bytes ({})",
+                    self.max_file_bytes
+                )));
+            }
+            if parsed.had_salvaged_tail {
+                let file = OpenOptions::new()
+                    .write(true)
+                    .open(&path)
+                    .map_err(|e| map_io_err("open for tail truncate", &path, e))?;
+                file.set_len(parsed.valid_prefix_bytes as u64)
+                    .map_err(|e| map_io_err("truncate salvaged tail", &path, e))?;
+            }
+            let mut file = OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .map_err(|e| map_io_err("open for append", &path, e))?;
+            file.write_all(append_json.as_bytes())
+                .map_err(|e| map_io_err("append journal line", &path, e))?;
+            file.flush()
+                .map_err(|e| map_io_err("flush journal line", &path, e))?;
+            if self.fsync {
+                file.sync_data()
+                    .map_err(|e| map_io_err("fsync journal line", &path, e))?;
+            }
+        } else {
+            let header = JournalLine::Header {
+                v: JSONL_SCHEMA_VERSION,
+                session_id: session_id.to_string(),
+            };
+            let mut header_json = serde_json::to_string(&header).map_err(|e| {
+                SessionStoreError::Corrupt(format!("failed to serialize session header: {e}"))
+            })?;
+            header_json.push('\n');
+            let total = header_json.len().saturating_add(append_json.len());
+            if total > self.max_file_bytes {
+                return Err(SessionStoreError::Io(format!(
+                    "initial write for session `{session_id}` exceeds max_session_file_bytes ({})",
+                    self.max_file_bytes
+                )));
+            }
+            // `create_new(true)` prevents cross-process version-0 creation races.
+            let mut file = match OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(f) => f,
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                    return Err(SessionStoreError::Busy(format!(
+                        "optimistic concurrency conflict creating session `{session_id}`: file created concurrently"
+                    )));
+                }
+                Err(e) => return Err(map_io_err("create session file", &path, e)),
+            };
+            let mut buf = Vec::with_capacity(total);
+            buf.extend_from_slice(header_json.as_bytes());
+            buf.extend_from_slice(append_json.as_bytes());
+            if let Err(e) = file.write_all(&buf).and_then(|_| file.flush()) {
+                let _ = std::fs::remove_file(&path);
+                return Err(map_io_err("write initial session file", &path, e));
+            }
+            if self.fsync {
+                if let Err(e) = file.sync_data() {
+                    return Err(map_io_err("fsync initial session file", &path, e));
+                }
+            }
+        }
+
+        Ok(new_version)
+    }
+
+    pub fn reset(&self, session_id: &str) -> SessionStoreResult<bool> {
+        validate_session_id(session_id)?;
+        let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let path = self.session_path(session_id);
+        match std::fs::remove_file(&path) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(map_io_err("remove session file", &path, e)),
+        }
+    }
+
+    pub fn contains(&self, session_id: &str) -> SessionStoreResult<bool> {
+        validate_session_id(session_id)?;
+        let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let path = self.session_path(session_id);
+        match std::fs::metadata(&path) {
+            Ok(meta) if meta.is_file() => Ok(true),
+            Ok(_) => Err(SessionStoreError::Corrupt(format!(
+                "session path `{}` is not a regular file",
+                path.display()
+            ))),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(map_io_err("stat session file", &path, e)),
+        }
+    }
+
+    pub fn list_sessions(&self) -> SessionStoreResult<Vec<String>> {
+        let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let entries = self.scan_session_entries_locked()?;
+        let mut ids: Vec<String> = entries.into_iter().map(|(id, _, _)| id).collect();
+        ids.sort();
+        Ok(ids)
+    }
+
+    pub fn session_count(&self) -> SessionStoreResult<usize> {
+        let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(self.scan_session_entries_locked()?.len())
+    }
+
+    pub fn evict_idle(&self, protected_ids: &HashSet<String>) -> SessionStoreResult<bool> {
+        let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut candidates: Vec<(SystemTime, String, PathBuf)> = self
+            .scan_session_entries_locked()?
+            .into_iter()
+            .filter(|(id, _, _)| !protected_ids.contains(id))
+            .map(|(id, path, mtime)| (mtime, id, path))
+            .collect();
+        if candidates.is_empty() {
+            return Ok(false);
+        }
+        candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let victim_path = &candidates[0].2;
+        match std::fs::remove_file(victim_path) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(map_io_err("evict idle session file", victim_path, e)),
+        }
+    }
+
+    pub fn session_path(&self, session_id: &str) -> PathBuf {
+        self.data_dir.join(encode_session_filename(session_id))
+    }
+
+    fn scan_session_entries_locked(
+        &self,
+    ) -> SessionStoreResult<Vec<(String, PathBuf, SystemTime)>> {
+        let read_dir = std::fs::read_dir(&self.data_dir)
+            .map_err(|e| map_io_err("read session data_dir", &self.data_dir, e))?;
+        let mut out = Vec::new();
+        for entry in read_dir {
+            let entry =
+                entry.map_err(|e| map_io_err("iterate session data_dir", &self.data_dir, e))?;
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !name.starts_with("sess_") || !name.ends_with(".jsonl") {
+                continue;
+            }
+            let meta = entry
+                .metadata()
+                .map_err(|e| map_io_err("stat session file", &path, e))?;
+            if !meta.is_file() {
+                continue;
+            }
+            let sid = read_header_session_id(&path)?;
+            let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+            out.push((sid, path, mtime));
+        }
+        Ok(out)
+    }
+
+    fn read_journal_locked(
+        &self,
+        path: &Path,
+        expected_session_id: &str,
+    ) -> SessionStoreResult<Option<ParsedJournal>> {
+        let meta = match std::fs::metadata(path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(map_io_err("stat session file", path, e)),
+        };
+        if !meta.is_file() {
+            return Err(SessionStoreError::Corrupt(format!(
+                "session path `{}` is not a regular file",
+                path.display()
+            )));
+        }
+        if meta.len() as usize > self.max_file_bytes {
+            return Err(SessionStoreError::Corrupt(format!(
+                "session file `{}` is {} bytes, exceeding max_session_file_bytes ({})",
+                path.display(),
+                meta.len(),
+                self.max_file_bytes
+            )));
+        }
+        let raw = std::fs::read_to_string(path).map_err(|e| {
+            SessionStoreError::Corrupt(format!(
+                "failed to read UTF-8 session file `{}`: {e}",
+                path.display()
+            ))
+        })?;
+        if raw.is_empty() {
+            return Err(SessionStoreError::Corrupt(format!(
+                "session file `{}` is empty (missing header)",
+                path.display()
+            )));
+        }
+
+        let mut record = SessionRecord::default();
+        let mut saw_header = false;
+        let mut expected_next_ver = 1u64;
+        let mut valid_prefix_bytes = 0usize;
+        let mut had_salvaged_tail = false;
+
+        let mut offset = 0usize;
+        let total_len = raw.len();
+        let mut line_no = 0usize;
+        while offset < total_len {
+            line_no += 1;
+            let remaining = &raw[offset..];
+            let (line_body, line_total_bytes, has_newline) = match remaining.find('\n') {
+                Some(nl) => (&remaining[..nl], nl + 1, true),
+                None => (remaining, remaining.len(), false),
+            };
+            let trimmed = line_body.trim_end_matches('\r');
+            let is_last_line = offset + line_total_bytes == total_len;
+
+            if trimmed.is_empty() {
+                if is_last_line {
+                    break;
+                }
+                return Err(SessionStoreError::Corrupt(format!(
+                    "session file `{}` has unexpected blank line at line {line_no}",
+                    path.display()
+                )));
+            }
+
+            let parsed: JournalLine = match serde_json::from_str(trimmed) {
+                Ok(v) => v,
+                Err(e) => {
+                    if is_last_line && saw_header && self.salvage_truncated_tail {
+                        had_salvaged_tail = true;
+                        break;
+                    }
+                    return Err(SessionStoreError::Corrupt(format!(
+                        "session file `{}` line {line_no} is corrupt JSON: {e}",
+                        path.display()
+                    )));
+                }
+            };
+
+            if !has_newline && is_last_line && saw_header && self.salvage_truncated_tail {
+                // Even if JSON happened to parse, missing trailing newline signals an interrupted write.
+                had_salvaged_tail = true;
+                break;
+            }
+
+            match parsed {
+                JournalLine::Header { v, session_id } => {
+                    if saw_header || line_no != 1 {
+                        return Err(SessionStoreError::Corrupt(format!(
+                            "session file `{}` has duplicate header at line {line_no}",
+                            path.display()
+                        )));
+                    }
+                    if v != JSONL_SCHEMA_VERSION {
+                        return Err(SessionStoreError::Corrupt(format!(
+                            "session file `{}` has unsupported schema version {v}",
+                            path.display()
+                        )));
+                    }
+                    if session_id != expected_session_id {
+                        return Err(SessionStoreError::Corrupt(format!(
+                            "session file `{}` header session_id `{session_id}` does not match requested `{expected_session_id}`",
+                            path.display()
+                        )));
+                    }
+                    saw_header = true;
+                }
+                JournalLine::Append {
+                    v,
+                    version,
+                    set_system_prompt,
+                    messages,
+                } => {
+                    if !saw_header {
+                        return Err(SessionStoreError::Corrupt(format!(
+                            "session file `{}` missing header before append at line {line_no}",
+                            path.display()
+                        )));
+                    }
+                    if v != JSONL_SCHEMA_VERSION {
+                        return Err(SessionStoreError::Corrupt(format!(
+                            "session file `{}` line {line_no} has unsupported schema version {v}",
+                            path.display()
+                        )));
+                    }
+                    if version != expected_next_ver {
+                        return Err(SessionStoreError::Corrupt(format!(
+                            "session file `{}` line {line_no} expected version {expected_next_ver}, found {version}",
+                            path.display()
+                        )));
+                    }
+                    expected_next_ver = expected_next_ver.saturating_add(1);
+                    record.version = version;
+                    if let Some(prompt) = set_system_prompt {
+                        record.system_prompt = prompt;
+                    }
+                    record.messages.extend(messages);
+                }
+            }
+
+            offset += line_total_bytes;
+            valid_prefix_bytes = offset;
+        }
+
+        if !saw_header {
+            return Err(SessionStoreError::Corrupt(format!(
+                "session file `{}` missing valid header",
+                path.display()
+            )));
+        }
+
+        Ok(Some(ParsedJournal {
+            record,
+            valid_prefix_bytes,
+            had_salvaged_tail,
+        }))
+    }
+}
+
+fn read_header_session_id(path: &Path) -> SessionStoreResult<String> {
+    use std::io::{BufRead, BufReader};
+    let file = File::open(path).map_err(|e| map_io_err("open session header", path, e))?;
+    let mut reader = BufReader::new(file);
+    let mut first_line = String::new();
+    let n = reader
+        .read_line(&mut first_line)
+        .map_err(|e| map_io_err("read session header", path, e))?;
+    if n == 0 {
+        return Err(SessionStoreError::Corrupt(format!(
+            "session file `{}` is empty",
+            path.display()
+        )));
+    }
+    let trimmed = first_line.trim_end_matches(['\r', '\n']);
+    match serde_json::from_str::<JournalLine>(trimmed) {
+        Ok(JournalLine::Header {
+            v: JSONL_SCHEMA_VERSION,
+            session_id,
+        }) => Ok(session_id),
+        Ok(_) => Err(SessionStoreError::Corrupt(format!(
+            "session file `{}` first line is not a v{JSONL_SCHEMA_VERSION} header",
+            path.display()
+        ))),
+        Err(e) => Err(SessionStoreError::Corrupt(format!(
+            "session file `{}` header is corrupt JSON: {e}",
+            path.display()
+        ))),
+    }
+}
+
+fn map_io_err(op: &str, path: &Path, err: std::io::Error) -> SessionStoreError {
+    SessionStoreError::Io(format!("{op} `{}` failed: {err}", path.display()))
+}
+
+pub(crate) fn validate_session_id(session_id: &str) -> SessionStoreResult<()> {
+    if session_id.trim().is_empty() {
+        return Err(SessionStoreError::BadRequest(
+            "session_id must not be empty".to_string(),
+        ));
+    }
+    if session_id.len() > MAX_SESSION_ID_BYTES {
+        return Err(SessionStoreError::BadRequest(format!(
+            "session_id exceeds maximum length of {MAX_SESSION_ID_BYTES} bytes"
+        )));
+    }
+    if session_id.contains('\0') {
+        return Err(SessionStoreError::BadRequest(
+            "session_id must not contain NUL bytes".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Encode any valid `session_id` into a safe, fixed-prefix, ASCII-only filename <= 87 bytes:
+/// `sess_<ascii_slug_up_to_48>_<sha256_prefix_32hex>.jsonl`.
+/// Immune to path traversal, Windows reserved device names, and case-insensitive FS collisions.
+pub fn encode_session_filename(session_id: &str) -> String {
+    let slug: String = session_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c.to_ascii_lowercase()
+            } else {
+                '_'
+            }
+        })
+        .take(MAX_SLUG_BYTES)
+        .collect();
+    let digest = sha256(session_id.as_bytes());
+    let mut hex = String::with_capacity(32);
+    for b in &digest[..16] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    format!("sess_{slug}_{hex}.jsonl")
+}
+
+/// Minimal, zero-dependency FIPS 180-4 SHA-256 implementation for collision-resistant filenames.
+fn sha256(data: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = Vec::with_capacity((data.len() + 9).div_ceil(64) * 64);
+    msg.extend_from_slice(data);
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+
+    let (chunks, _) = msg.as_chunks::<64>();
+    for chunk in chunks {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[4 * i],
+                chunk[4 * i + 1],
+                chunk[4 * i + 2],
+                chunk[4 * i + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        for (slot, delta) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *slot = slot.wrapping_add(delta);
+        }
+    }
+
+    let mut out = [0u8; 32];
+    for (i, word) in h.iter().enumerate() {
+        out[4 * i..4 * i + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sha256_matches_nist_abc_vector() {
+        let digest = sha256(b"abc");
+        let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(
+            hex,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn filename_encoding_is_safe_case_distinct_and_bounded() {
+        let f_upper = encode_session_filename("CaseSess");
+        let f_lower = encode_session_filename("casesess");
+        assert_ne!(f_upper, f_lower, "Windows/macOS case collision prevented");
+
+        let traversal = encode_session_filename("../../CON/evil\tname");
+        assert!(traversal.starts_with("sess_"));
+        assert!(traversal.ends_with(".jsonl"));
+        assert!(!traversal.contains('/') && !traversal.contains('\\') && !traversal.contains(".."));
+
+        let long_id = "x".repeat(256);
+        let long_name = encode_session_filename(&long_id);
+        assert!(
+            long_name.len() <= 96,
+            "filename too long: {}",
+            long_name.len()
+        );
+    }
+}

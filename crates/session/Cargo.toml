@@ -1,0 +1,19 @@
+[package]
+name = "cordis-agent-session"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Tier-1 persistent JSONL session@1 plugin with O(delta) append, optimistic CAS, and fail-closed corruption guards"
+
+[dependencies]
+cordis-agent-ir.workspace = true
+cordis.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+cordis-agent-engine = { path = "../engine" }
+cordis-agent-provider = { path = "../provider" }
+cordis-agent-tools = { path = "../tools" }
+tokio = { workspace = true }
