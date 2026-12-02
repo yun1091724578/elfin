@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::process::{Command, ExitCode};
 
 mod arch;
+mod arch_hygiene;
 
 const USAGE: &str = "\
 cargo run -p xtask -- <command>

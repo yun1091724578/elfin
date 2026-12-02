@@ -21,7 +21,7 @@ use syn::visit::{self, Visit};
 
 /// Normalize a `syn::Ident` by stripping any `r#` raw-identifier prefix so `r#service` and
 /// `r#spawn` cannot bypass AST boundary or spawn inventory guards.
-fn ident_name(ident: &syn::Ident) -> String {
+pub(crate) fn ident_name(ident: &syn::Ident) -> String {
     ident.unraw().to_string()
 }
 
@@ -58,6 +58,34 @@ const PRODUCTION_SPAWN_ALLOWLIST: &[SpawnAllowEntry] = &[
         call_kind: "tokio::task::spawn_blocking()",
         count: 1,
         boundary: "single audited blocking-I/O offload for tools@1 filesystem and subprocess kill/read operations with CancelToken cancellation",
+    },
+    SpawnAllowEntry {
+        file: "crates/tools/src/remote/supervisor.rs",
+        enclosing_fn: "spawn_worker_process",
+        call_kind: ".spawn()",
+        count: 1,
+        boundary: "std::process::Command::spawn for T3 out-of-process tools@1 worker; owned by WorkerSupervisor + Job Object / process-group cleanup on dispose/drop",
+    },
+    SpawnAllowEntry {
+        file: "crates/tools/src/remote/transport.rs",
+        enclosing_fn: "spawn_io_thread",
+        call_kind: ".spawn()",
+        count: 1,
+        boundary: "dedicated bounded stdin writer and stdout/stderr pipe reader threads for T3 worker IPC; exit deterministically on worker EOF, close, or OS kill",
+    },
+    SpawnAllowEntry {
+        file: "crates/tools/src/bin/cordis-agent-tools-worker.rs",
+        enclosing_fn: "spawn_worker_io_thread",
+        call_kind: ".spawn()",
+        count: 1,
+        boundary: "dedicated bounded stdin reader and priority stdout writer threads inside standalone T3 worker process; exit cleanly on host EOF or Shutdown",
+    },
+    SpawnAllowEntry {
+        file: "crates/tools/src/bin/cordis-agent-tools-worker.rs",
+        enclosing_fn: "spawn_worker_request",
+        call_kind: "tokio::spawn()",
+        count: 1,
+        boundary: "per-request async task inside standalone T3 worker process; tracked in in_flight CancelToken map and cancelled on Cancel/Shutdown/EOF",
     },
     SpawnAllowEntry {
         file: "crates/session/src/blocking.rs",
@@ -183,6 +211,31 @@ pub fn check_repo(repo_root: &Path) -> Vec<String> {
     violations.extend(check_workspace_crate_dag(repo_root));
     violations.extend(check_adapter_boundaries(repo_root));
     violations.extend(check_engine_boundaries(repo_root));
+    violations.extend(check_remote_carrier_boundaries(repo_root));
+
+    // Single-pass `syn` parse shared across intra-crate module DAG, direction rules, and
+    // async blocking-I/O guards (iCode-style single-parse sweep).
+    let (parsed_src, parse_errors) = crate::arch_hygiene::parse_workspace_src_once(repo_root);
+    violations.extend(parse_errors);
+    violations.extend(crate::arch_hygiene::check_intra_crate_module_dags(
+        &parsed_src,
+    ));
+    violations.extend(crate::arch_hygiene::check_async_blocking_io(
+        &parsed_src,
+        crate::arch_hygiene::ASYNC_BLOCKING_IO_ALLOWLIST,
+    ));
+    violations.extend(crate::arch_hygiene::check_test_file_size_cap(repo_root));
+
+    let spawn_meta: Vec<(&str, &str, &str, &str)> = PRODUCTION_SPAWN_ALLOWLIST
+        .iter()
+        .map(|e| (e.file, e.enclosing_fn, e.call_kind, e.boundary))
+        .collect();
+    violations.extend(crate::arch_hygiene::check_allowlist_hygiene(
+        &spawn_meta,
+        crate::arch_hygiene::ASYNC_BLOCKING_IO_ALLOWLIST,
+        crate::arch_hygiene::OVERSIZED_TEST_EXEMPTIONS,
+    ));
+
     violations.extend(check_production_spawns(repo_root, &spawn_allow));
     violations.extend(check_lockfile(&repo_root.join("Cargo.lock")));
     violations.extend(check_workflow_action_pins(&workflows_dir));
@@ -379,7 +432,7 @@ fn detect_cycle(
 // 2. Module Boundary AST Guard (`syn`)
 // ============================================================================
 
-fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
+pub(crate) fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -394,7 +447,7 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-fn rel_posix(path: &Path, root: &Path) -> String {
+pub(crate) fn rel_posix(path: &Path, root: &Path) -> String {
     path.strip_prefix(root)
         .unwrap_or(path)
         .to_string_lossy()
@@ -784,7 +837,7 @@ fn check_adapter_source(
     )
 }
 
-fn module_parts_for_src_file(src_root: &Path, file: &Path) -> Vec<String> {
+pub(crate) fn module_parts_for_src_file(src_root: &Path, file: &Path) -> Vec<String> {
     let rel = file.strip_prefix(src_root).unwrap_or(file);
     let mut parts: Vec<String> = rel
         .components()
@@ -962,6 +1015,119 @@ fn check_engine_boundaries(repo_root: &Path) -> Vec<String> {
     violations
 }
 
+const REMOTE_CARRIER_FORBIDDEN_ROOTS: &[&str] = &[
+    "config",
+    "error",
+    "fs_tools",
+    "gitignore",
+    "plugin",
+    "sandbox",
+    "service",
+    "shell",
+];
+
+fn check_no_ir_reference(source: &str, file_label: &str) -> Vec<String> {
+    let ast = match syn::parse_file(source) {
+        Ok(f) => f,
+        Err(err) => return vec![format!("{file_label}: syn AST 解析失败: {err}")],
+    };
+    struct IrVisitor<'a> {
+        file_label: &'a str,
+        violations: Vec<String>,
+    }
+    impl<'ast> Visit<'ast> for IrVisitor<'_> {
+        fn visit_item_use(&mut self, node: &'ast syn::ItemUse) {
+            let mut paths = Vec::new();
+            let mut prefix = Vec::new();
+            flatten_use_tree_with_glob(&mut prefix, &node.tree, &mut paths);
+            for (segs, _) in paths {
+                if segs.first().map(String::as_str) == Some("cordis_agent_ir") {
+                    self.violations.push(format!(
+                        "{}: 通用 T3 载体层禁止依赖 `cordis_agent_ir`（命中 `{}`）",
+                        self.file_label,
+                        segs.join("::")
+                    ));
+                }
+            }
+            visit::visit_item_use(self, node);
+        }
+
+        fn visit_path(&mut self, node: &'ast syn::Path) {
+            let segs: Vec<String> = node.segments.iter().map(|s| ident_name(&s.ident)).collect();
+            if segs.first().map(String::as_str) == Some("cordis_agent_ir") {
+                self.violations.push(format!(
+                    "{}: 通用 T3 载体层禁止依赖 `cordis_agent_ir`（命中 `{}`）",
+                    self.file_label,
+                    segs.join("::")
+                ));
+            }
+            visit::visit_path(self, node);
+        }
+    }
+    let mut visitor = IrVisitor {
+        file_label,
+        violations: Vec::new(),
+    };
+    visitor.visit_file(&ast);
+    visitor.violations
+}
+
+/// Enforces ADR 0003 D11: generic T3 carrier modules (`os_job.rs`, `blocking.rs`, and
+/// `remote/{wire,transport,supervisor}.rs`) MUST remain decoupled from all `tools@1`-specific
+/// modules and `cordis_agent_ir` so they can be extracted verbatim into `rust-cordis-process`.
+fn check_remote_carrier_boundaries(repo_root: &Path) -> Vec<String> {
+    let src_root = repo_root.join("crates").join("tools").join("src");
+    let lib_rs_path = src_root.join("lib.rs");
+    let lib_source = match std::fs::read_to_string(&lib_rs_path) {
+        Ok(s) => s,
+        Err(err) => {
+            return vec![format!(
+                "无法读取 {} 以扫描 tools 受限根重导出: {err}",
+                lib_rs_path.display()
+            )];
+        }
+    };
+    let forbidden_root_reexports =
+        match collect_restricted_root_reexports(&lib_source, REMOTE_CARRIER_FORBIDDEN_ROOTS) {
+            Ok(set) => set,
+            Err(err) => return vec![err],
+        };
+
+    let carrier_files = [
+        "os_job.rs",
+        "blocking.rs",
+        "remote/wire.rs",
+        "remote/transport.rs",
+        "remote/supervisor.rs",
+    ];
+    let mut violations = Vec::new();
+    for rel in carrier_files {
+        let file = src_root.join(rel);
+        let label = rel_posix(&file, repo_root);
+        let source = match std::fs::read_to_string(&file) {
+            Ok(s) => s,
+            Err(err) => {
+                violations.push(format!(
+                    "{label}: 通用 T3 载体文件缺失或读取失败（fail closed）: {err}"
+                ));
+                continue;
+            }
+        };
+        let parts = module_parts_for_src_file(&src_root, &file);
+        violations.extend(check_module_boundary_source(
+            &source,
+            "通用 T3 载体层",
+            &label,
+            parts,
+            "cordis_agent_tools",
+            REMOTE_CARRIER_FORBIDDEN_ROOTS,
+            &forbidden_root_reexports,
+        ));
+        violations.extend(check_no_ir_reference(&source, &label));
+    }
+    violations
+}
+
 fn collect_declared_submodules(lib_source: &str) -> Result<Vec<String>, String> {
     let ast = syn::parse_file(lib_source).map_err(|e| e.to_string())?;
     let mut mods = Vec::new();
@@ -982,7 +1148,7 @@ fn collect_declared_submodules(lib_source: &str) -> Result<Vec<String>, String> 
 /// Returns `true` iff `attrs` contains a `#[cfg(...)]` predicate that is ONLY active under
 /// `cfg(test)` (e.g. `#[cfg(test)]` or `#[cfg(all(test, unix))]`). Notably returns `false`
 /// for `#[cfg(not(test))]` and `#[cfg(any(test, feature = "x"))]` so production code is never skipped.
-fn has_cfg_test(attrs: &[syn::Attribute]) -> bool {
+pub(crate) fn has_cfg_test(attrs: &[syn::Attribute]) -> bool {
     attrs.iter().any(|attr| {
         if !attr.path().is_ident("cfg") {
             return false;
@@ -3280,5 +3446,68 @@ version = "0.59.0"
                 "engine 嵌套 core 模块逆向依赖 `{bad_nested}` 必须被 AST 守卫拦截"
             );
         }
+    }
+
+    #[test]
+    fn remote_carrier_boundary_guard_blocks_tools_domain_leaks() {
+        let lib_rs = r#"
+            pub mod config;
+            pub mod error;
+            pub mod plugin;
+            pub mod service;
+            mod shell;
+            pub use config::ToolsPluginConfig;
+            pub use error::ToolsError;
+            pub use service::ToolsService;
+        "#;
+        let forbidden =
+            collect_restricted_root_reexports(lib_rs, REMOTE_CARRIER_FORBIDDEN_ROOTS).unwrap();
+
+        for bad in [
+            "use crate::shell::apply_filtered_env;",
+            "use crate::service::ToolsService;",
+            "use crate::error::ToolsError;",
+            "use crate::ToolsError;",
+            "use super::super::config::ToolsPluginConfig;",
+            "use cordis_agent_tools::plugin::ToolsPlugin;",
+        ] {
+            let v = check_module_boundary_source(
+                bad,
+                "通用 T3 载体层",
+                "crates/tools/src/remote/supervisor.rs",
+                vec!["remote".to_string(), "supervisor".to_string()],
+                "cordis_agent_tools",
+                REMOTE_CARRIER_FORBIDDEN_ROOTS,
+                &forbidden,
+            );
+            assert!(
+                !v.is_empty(),
+                "通用 T3 载体违规引用 `{bad}` 必须被 AST 守卫拦截"
+            );
+        }
+
+        let ir_leak = "use cordis_agent_ir::ToolExecutionRequest;";
+        let v_ir = check_no_ir_reference(ir_leak, "crates/tools/src/remote/wire.rs");
+        assert!(
+            !v_ir.is_empty(),
+            "通用 T3 载体依赖 `cordis_agent_ir` 必须被拦截"
+        );
+
+        let clean = r#"
+            use crate::blocking::{run_blocking_io, BlockingError};
+            use crate::os_job::{apply_filtered_env, ManagedChild};
+            use crate::remote::wire::HostToWorker;
+        "#;
+        let ok = check_module_boundary_source(
+            clean,
+            "通用 T3 载体层",
+            "crates/tools/src/remote/supervisor.rs",
+            vec!["remote".to_string(), "supervisor".to_string()],
+            "cordis_agent_tools",
+            REMOTE_CARRIER_FORBIDDEN_ROOTS,
+            &forbidden,
+        );
+        assert!(ok.is_empty(), "合法载体引用被误报: {ok:?}");
+        assert!(check_no_ir_reference(clean, "crates/tools/src/remote/supervisor.rs").is_empty());
     }
 }
