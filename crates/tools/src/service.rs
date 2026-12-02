@@ -1,33 +1,40 @@
-//! Cordis Tier-1 `"tools@1"` service exposing workspace-sandboxed filesystem & shell tools.
+//! Cordis Tier-1 `"tools@1"` service exposing workspace-confined filesystem & shell tools.
 
+use crate::blocking::run_blocking_io;
 use crate::config::{validate_config, ToolsPluginConfig};
+use crate::error::{ToolsError, ToolsResult};
 use crate::fs_tools::{
     edit_file_spec, exec_edit_file, exec_read_file, exec_search_files, read_file_spec,
-    search_files_spec,
+    search_files_spec, ReadLedger,
 };
 use crate::sandbox::WorkspaceSandbox;
 use crate::shell::{exec_shell, shell_spec};
 use cordis::core::{
     BoxFuture, CallContext, CancelToken, Config, Ctx, ErrorPayload, ExternService, ResolveError,
 };
-use cordis_agent_ir::{ToolExecutionOutput, ToolExecutionRequest, ToolSpec};
-use serde_json::Value;
-use std::sync::Arc;
+use cordis_agent_ir::{unwrap_wire_args, ToolExecutionOutput, ToolExecutionRequest, ToolSpec};
+use std::sync::{Arc, RwLock};
 
 pub const TOOLS_SERVICE_KEY: &str = "tools@1";
 
-/// Concrete Tier-1 `tools@1` service backed by a canonical [`WorkspaceSandbox`].
+/// Concrete Tier-1 `tools@1` service backed by a canonical [`WorkspaceSandbox`] and a shared
+/// [`ReadLedger`] for read-before-edit and external-modification conflict checks.
 pub struct ToolsService {
-    config: ToolsPluginConfig,
-    sandbox: WorkspaceSandbox,
+    config: Arc<RwLock<ToolsPluginConfig>>,
+    sandbox: Arc<WorkspaceSandbox>,
+    read_ledger: Arc<ReadLedger>,
 }
 
 impl ToolsService {
-    pub fn new(config: ToolsPluginConfig) -> Result<Self, String> {
-        validate_config(&config).map_err(|issues| issues.join("; "))?;
+    pub fn new(config: ToolsPluginConfig) -> ToolsResult<Self> {
+        validate_config(&config).map_err(|issues| ToolsError::Config(issues.join("; ")))?;
         let root = config.resolve_workspace_root()?;
         let sandbox = WorkspaceSandbox::new(root)?;
-        Ok(Self { config, sandbox })
+        Ok(Self {
+            config: Arc::new(RwLock::new(config)),
+            sandbox: Arc::new(sandbox),
+            read_ledger: Arc::new(ReadLedger::default()),
+        })
     }
 
     pub fn of(ctx: &Ctx) -> std::result::Result<Arc<Self>, ResolveError> {
@@ -38,54 +45,78 @@ impl ToolsService {
         &self.sandbox
     }
 
-    pub fn config(&self) -> &ToolsPluginConfig {
-        &self.config
+    pub fn config(&self) -> ToolsPluginConfig {
+        self.config
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Hot-update runtime configuration (used by Cordis `volatile_paths` / `apply_volatile`).
+    pub fn apply_config(&self, next: ToolsPluginConfig) -> ToolsResult<()> {
+        validate_config(&next).map_err(|issues| ToolsError::Config(issues.join("; ")))?;
+        *self.config.write().unwrap_or_else(|e| e.into_inner()) = next;
+        Ok(())
     }
 
     /// Return the deterministic, canonically ordered tool catalog for `tools@1::list`.
     pub fn list(&self) -> Vec<ToolSpec> {
+        let cfg = self.config();
         let mut specs = vec![read_file_spec(), search_files_spec()];
-        if self.config.enable_write {
+        if cfg.enable_write {
             specs.push(edit_file_spec());
         }
-        if self.config.enable_shell {
+        if cfg.enable_shell {
             specs.push(shell_spec());
         }
         specs.sort_by(|a, b| a.definition.name.cmp(&b.definition.name));
         specs
     }
 
-    /// Execute a single tool invocation with cooperative cancellation.
+    /// Execute a single tool invocation with cooperative cancellation, offloading blocking
+    /// filesystem and subprocess I/O off the Tokio runtime workers.
     pub async fn execute(
         &self,
         req: ToolExecutionRequest,
         cancel: CancelToken,
     ) -> ToolExecutionOutput {
+        let cfg = self.config();
+        let sandbox = Arc::clone(&self.sandbox);
+        let ledger = Arc::clone(&self.read_ledger);
         match req.name.as_str() {
-            "read_file" => exec_read_file(&self.sandbox, &self.config, req.arguments),
-            "edit_file" => exec_edit_file(&self.sandbox, &self.config, req.arguments),
-            "search_files" => {
-                exec_search_files(&self.sandbox, &self.config, req.arguments, &cancel)
-            }
-            "shell" => {
-                exec_shell(
-                    &self.sandbox,
-                    &self.config,
-                    req.arguments,
-                    req.timeout_ms,
-                    &cancel,
-                )
+            "read_file" => {
+                match run_blocking_io(cancel, move |_| {
+                    exec_read_file(&sandbox, &cfg, &ledger, req.arguments)
+                })
                 .await
+                {
+                    Ok(out) => out,
+                    Err(e) => ToolExecutionOutput::err_text(e.to_string()),
+                }
             }
+            "edit_file" => {
+                match run_blocking_io(cancel, move |_| {
+                    exec_edit_file(&sandbox, &cfg, &ledger, req.arguments)
+                })
+                .await
+                {
+                    Ok(out) => out,
+                    Err(e) => ToolExecutionOutput::err_text(e.to_string()),
+                }
+            }
+            "search_files" => {
+                match run_blocking_io(cancel, move |task_cancel| {
+                    exec_search_files(&sandbox, &cfg, req.arguments, task_cancel)
+                })
+                .await
+                {
+                    Ok(out) => out,
+                    Err(e) => ToolExecutionOutput::err_text(e.to_string()),
+                }
+            }
+            "shell" => exec_shell(&sandbox, &cfg, req.arguments, req.timeout_ms, &cancel).await,
             other => ToolExecutionOutput::err_text(format!("unknown tool `{other}`")),
         }
-    }
-}
-
-fn unwrap_wire_args(args: Value) -> Value {
-    match args {
-        Value::Array(mut arr) if arr.len() == 1 => arr.remove(0),
-        other => other,
     }
 }
 
@@ -155,13 +186,12 @@ impl ExternService for ToolsService {
                     }
                 };
                 let cancel = call_ctx.cancel().clone();
-                let sandbox = self.sandbox.clone();
-                let cfg = self.config.clone();
+                let svc = ToolsService {
+                    config: Arc::clone(&self.config),
+                    sandbox: Arc::clone(&self.sandbox),
+                    read_ledger: Arc::clone(&self.read_ledger),
+                };
                 Box::pin(async move {
-                    let svc = ToolsService {
-                        config: cfg,
-                        sandbox,
-                    };
                     let out = svc.execute(req, cancel).await;
                     serde_json::to_value(&out).map_err(|e| {
                         protocol_err(format!("failed to serialize tools@1::execute output: {e}"))

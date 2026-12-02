@@ -44,13 +44,29 @@ struct SpawnAllowEntry {
 /// Background async tasks still run exclusively via fiber-scoped `Ctx::spawn_scoped`; the single
 /// pinned entry below is `std::process::Command::spawn()` for OS subprocess execution inside
 /// `cordis-agent-tools` (reaped via RAII `ChildGuard` + process-tree termination on cancel/timeout).
-const PRODUCTION_SPAWN_ALLOWLIST: &[SpawnAllowEntry] = &[SpawnAllowEntry {
-    file: "crates/tools/src/shell.rs",
-    enclosing_fn: "spawn_shell_child",
-    call_kind: ".spawn()",
-    count: 1,
-    boundary: "std::process::Command::spawn for workspace shell tool; reaped by RAII ChildGuard + process-tree kill on cancel/timeout",
-}];
+const PRODUCTION_SPAWN_ALLOWLIST: &[SpawnAllowEntry] = &[
+    SpawnAllowEntry {
+        file: "crates/tools/src/shell.rs",
+        enclosing_fn: "spawn_shell_child",
+        call_kind: ".spawn()",
+        count: 1,
+        boundary: "std::process::Command::spawn for workspace shell tool; reaped by RAII ChildGuard + Job Object / process-tree kill on cancel/timeout",
+    },
+    SpawnAllowEntry {
+        file: "crates/tools/src/blocking.rs",
+        enclosing_fn: "run_blocking_io",
+        call_kind: "tokio::task::spawn_blocking()",
+        count: 1,
+        boundary: "single audited blocking-I/O offload for tools@1 filesystem and subprocess kill/read operations with CancelToken cancellation",
+    },
+    SpawnAllowEntry {
+        file: "crates/session/src/blocking.rs",
+        enclosing_fn: "run_blocking_io",
+        call_kind: "tokio::task::spawn_blocking()",
+        count: 1,
+        boundary: "single audited blocking-I/O offload for session@1 JSONL/lock/fsync operations with CancelToken cancellation",
+    },
+];
 
 #[derive(Debug, Clone, Copy)]
 struct CrateRule {

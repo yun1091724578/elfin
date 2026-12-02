@@ -1,7 +1,17 @@
-//! Canonical workspace path sandbox confining every file read, write, search, and shell `cwd`
-//! strictly inside `workspace_root` (blocking `..` traversal, symlink escapes, and NUL/device
-//! path tricks).
+//! Canonical workspace path confinement for `tools@1`.
+//!
+//! Confines every `read_file`, `edit_file`, `search_files`, and `shell` working-directory (`cwd`)
+//! path strictly inside `workspace_root` (blocking `..` traversal, symlink escapes, and
+//! NUL/device path tricks).
+//!
+//! **Security scope note**: this module provides path and working-directory confinement only —
+//! it is **not** an OS kernel sandbox (such as macOS Seatbelt, Linux Landlock/seccomp, or
+//! Windows AppContainer). Subprocesses spawned by `shell` are mitigated via workspace `cwd`,
+//! environment-variable allowlisting, and OS process-tree termination (Windows Job Objects /
+//! Unix process groups), and should be further governed via `approval@1` or out-of-process T3
+//! isolation for untrusted workloads.
 
+use crate::error::{ToolsError, ToolsResult};
 use std::path::{Component, Path, PathBuf};
 
 #[derive(Debug, Clone)]
@@ -10,19 +20,19 @@ pub struct WorkspaceSandbox {
 }
 
 impl WorkspaceSandbox {
-    pub fn new(workspace_root: impl AsRef<Path>) -> Result<Self, String> {
+    pub fn new(workspace_root: impl AsRef<Path>) -> ToolsResult<Self> {
         let raw = workspace_root.as_ref();
         let canonical = std::fs::canonicalize(raw).map_err(|e| {
-            format!(
+            ToolsError::Config(format!(
                 "failed to canonicalize workspace root `{}`: {e}",
                 raw.display()
-            )
+            ))
         })?;
         if !canonical.is_dir() {
-            return Err(format!(
+            return Err(ToolsError::Config(format!(
                 "workspace root `{}` is not a directory",
                 raw.display()
-            ));
+            )));
         }
         Ok(Self {
             canonical_root: canonical,
@@ -35,15 +45,15 @@ impl WorkspaceSandbox {
 
     /// Resolve an existing file or directory path, following symlinks and verifying that the final
     /// canonical path stays inside `workspace_root`.
-    pub fn resolve_existing(&self, raw: &str) -> Result<PathBuf, String> {
+    pub fn resolve_existing(&self, raw: &str) -> ToolsResult<PathBuf> {
         let candidate = self.prepare_candidate(raw)?;
-        let canonical =
-            std::fs::canonicalize(&candidate).map_err(|e| format!("cannot access `{raw}`: {e}"))?;
+        let canonical = std::fs::canonicalize(&candidate)
+            .map_err(|e| ToolsError::Io(format!("cannot access `{raw}`: {e}")))?;
         if !canonical.starts_with(&self.canonical_root) {
-            return Err(format!(
+            return Err(ToolsError::SandboxViolation(format!(
                 "path `{raw}` escapes workspace sandbox `{}`",
                 self.canonical_root.display()
-            ));
+            )));
         }
         Ok(canonical)
     }
@@ -54,7 +64,7 @@ impl WorkspaceSandbox {
     /// - If the target does not exist yet, canonicalizes the nearest existing ancestor directory,
     ///   verifies it stays inside `workspace_root`, and requires all remaining segments to be
     ///   plain `Component::Normal` segments (rejecting `..` and symlink-parent escapes).
-    pub fn resolve_for_write(&self, raw: &str) -> Result<PathBuf, String> {
+    pub fn resolve_for_write(&self, raw: &str) -> ToolsResult<PathBuf> {
         let candidate = self.prepare_candidate(raw)?;
         if candidate.exists() || candidate.symlink_metadata().is_ok() {
             return self.resolve_existing(raw);
@@ -64,16 +74,19 @@ impl WorkspaceSandbox {
         let mut cur = candidate.as_path();
         loop {
             if cur.exists() {
-                let ancestor_canon = std::fs::canonicalize(cur)
-                    .map_err(|e| format!("cannot access ancestor of `{raw}`: {e}"))?;
+                let ancestor_canon = std::fs::canonicalize(cur).map_err(|e| {
+                    ToolsError::Io(format!("cannot access ancestor of `{raw}`: {e}"))
+                })?;
                 if !ancestor_canon.starts_with(&self.canonical_root) {
-                    return Err(format!(
+                    return Err(ToolsError::SandboxViolation(format!(
                         "path `{raw}` escapes workspace sandbox `{}`",
                         self.canonical_root.display()
-                    ));
+                    )));
                 }
                 if !ancestor_canon.is_dir() {
-                    return Err(format!("parent of `{raw}` is not a directory"));
+                    return Err(ToolsError::BadRequest(format!(
+                        "parent of `{raw}` is not a directory"
+                    )));
                 }
                 let mut resolved = ancestor_canon;
                 for seg in pending.into_iter().rev() {
@@ -82,17 +95,17 @@ impl WorkspaceSandbox {
                 return Ok(resolved);
             }
             let name = cur.file_name().ok_or_else(|| {
-                format!(
+                ToolsError::SandboxViolation(format!(
                     "path `{raw}` escapes workspace sandbox `{}`",
                     self.canonical_root.display()
-                )
+                ))
             })?;
             pending.push(name.to_os_string());
             cur = cur.parent().ok_or_else(|| {
-                format!(
+                ToolsError::SandboxViolation(format!(
                     "path `{raw}` escapes workspace sandbox `{}`",
                     self.canonical_root.display()
-                )
+                ))
             })?;
         }
     }
@@ -110,25 +123,29 @@ impl WorkspaceSandbox {
         }
     }
 
-    fn prepare_candidate(&self, raw: &str) -> Result<PathBuf, String> {
+    fn prepare_candidate(&self, raw: &str) -> ToolsResult<PathBuf> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
-            return Err("path must be non-empty".to_string());
+            return Err(ToolsError::BadRequest("path must be non-empty".to_string()));
         }
         if trimmed.contains('\0') {
-            return Err("path must not contain NUL bytes".to_string());
+            return Err(ToolsError::BadRequest(
+                "path must not contain NUL bytes".to_string(),
+            ));
         }
         if trimmed.starts_with(r"\\.\") || trimmed.starts_with(r"\\?\") {
-            return Err(format!("device or verbatim path `{raw}` is not allowed"));
+            return Err(ToolsError::SandboxViolation(format!(
+                "device or verbatim path `{raw}` is not allowed"
+            )));
         }
         let p = Path::new(trimmed);
         if !p.is_absolute()
             && p.components()
                 .any(|c| matches!(c, Component::Prefix(_) | Component::RootDir))
         {
-            return Err(format!(
+            return Err(ToolsError::SandboxViolation(format!(
                 "ambiguous drive-relative path `{raw}` is not allowed"
-            ));
+            )));
         }
         let joined = if p.is_absolute() {
             p.to_path_buf()

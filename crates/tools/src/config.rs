@@ -1,3 +1,4 @@
+use crate::error::{ToolsError, ToolsResult};
 use cordis_agent_ir::MAX_SAFE_TIMEOUT_MS;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -8,16 +9,72 @@ pub const DEFAULT_MAX_SEARCH_RESULTS: usize = 100;
 pub const DEFAULT_SHELL_TIMEOUT_MS: u64 = 30_000;
 pub const DEFAULT_MAX_SHELL_OUTPUT_BYTES: usize = 64 * 1024;
 
+fn default_true() -> bool {
+    true
+}
+
+pub fn default_shell_env_allowlist() -> Vec<String> {
+    [
+        "PATH",
+        "PATHEXT",
+        "SystemRoot",
+        "WINDIR",
+        "COMSPEC",
+        "TEMP",
+        "TMP",
+        "TMPDIR",
+        "HOME",
+        "USERPROFILE",
+        "HOMEDRIVE",
+        "HOMEPATH",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "TERM",
+        "TZ",
+        "USER",
+        "USERNAME",
+        "SHELL",
+        "OS",
+        "PROCESSOR_ARCHITECTURE",
+        "NUMBER_OF_PROCESSORS",
+        "COLORTERM",
+        "NO_COLOR",
+        "RUST_BACKTRACE",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ToolsPluginConfig {
-    /// Root directory of the workspace sandbox. Defaults to `std::env::current_dir()`.
+    /// Root directory of workspace path confinement. Defaults to `std::env::current_dir()`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_root: Option<String>,
     /// Whether the `shell` tool is registered and callable (default: `true`).
     pub enable_shell: bool,
     /// Whether write tools (`edit_file`) are registered and callable (default: `true`).
     pub enable_write: bool,
+    /// Require an existing file to be read via `read_file` before `edit_file` can modify it,
+    /// and reject edits if the file was modified externally since it was last read (default: `true`).
+    #[serde(default = "default_true")]
+    pub require_read_before_edit: bool,
+    /// Respect `.gitignore` rules during recursive `search_files` walks (default: `true`).
+    #[serde(default = "default_true")]
+    pub respect_gitignore: bool,
+    /// Inherit the entire parent process environment in `shell` (unsafe; default: `false`).
+    /// When `false`, `shell` clears the environment and only forwards safe allowlisted variables.
+    #[serde(default)]
+    pub shell_inherit_all_env: bool,
+    /// Environment variable names forwarded to `shell` when `shell_inherit_all_env` is `false`.
+    /// Sensitive names containing `KEY`, `TOKEN`, `SECRET`, `PASSWORD`, etc. are always stripped
+    /// in allowlist mode.
+    #[serde(default = "default_shell_env_allowlist")]
+    pub shell_env_allowlist: Vec<String>,
     /// Maximum file size in bytes readable by `read_file` and `search_files` (default: 2 MiB).
     pub max_file_bytes: usize,
     /// Maximum lines returned by a single `read_file` call (default: 500).
@@ -38,6 +95,10 @@ impl Default for ToolsPluginConfig {
             workspace_root: None,
             enable_shell: true,
             enable_write: true,
+            require_read_before_edit: true,
+            respect_gitignore: true,
+            shell_inherit_all_env: false,
+            shell_env_allowlist: default_shell_env_allowlist(),
             max_file_bytes: DEFAULT_MAX_FILE_BYTES,
             max_read_lines: DEFAULT_MAX_READ_LINES,
             max_search_results: DEFAULT_MAX_SEARCH_RESULTS,
@@ -58,23 +119,24 @@ impl ToolsPluginConfig {
         self
     }
 
-    pub(crate) fn resolve_workspace_root(&self) -> Result<PathBuf, String> {
+    pub(crate) fn resolve_workspace_root(&self) -> ToolsResult<PathBuf> {
         let raw = match self.workspace_root.as_deref() {
             Some(p) => PathBuf::from(p),
-            None => std::env::current_dir()
-                .map_err(|e| format!("failed to resolve current working directory: {e}"))?,
+            None => std::env::current_dir().map_err(|e| {
+                ToolsError::Config(format!("failed to resolve current working directory: {e}"))
+            })?,
         };
         let canonical = std::fs::canonicalize(&raw).map_err(|e| {
-            format!(
+            ToolsError::Config(format!(
                 "workspace_root `{}` is not an accessible directory: {e}",
                 raw.display()
-            )
+            ))
         })?;
         if !canonical.is_dir() {
-            return Err(format!(
+            return Err(ToolsError::Config(format!(
                 "workspace_root `{}` is not a directory",
                 raw.display()
-            ));
+            )));
         }
         Ok(canonical)
     }

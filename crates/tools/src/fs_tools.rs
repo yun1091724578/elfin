@@ -1,15 +1,77 @@
-//! Workspace-sandboxed filesystem tools: `read_file`, `edit_file`, and `search_files`.
+//! Workspace-confined filesystem tools: `read_file`, `edit_file`, and `search_files`.
+//!
+//! Hardening invariants:
+//! - `read_file` strips leading UTF-8 BOM for display and records a `(len, mtime, content_hash)`
+//!   fingerprint in [`ReadLedger`];
+//! - `edit_file` enforces read-before-edit & external-modification conflict checks (for existing
+//!   files when `require_read_before_edit` is enabled), preserves original UTF-8 BOM and CRLF/LF
+//!   line endings across edits, and commits atomically via unique sibling temp file + `sync_data`
+//!   + atomic replace (`MoveFileExW` on Windows, `rename` on Unix);
+//! - `search_files` honors workspace `.gitignore` rules (including negation `!` and `**` globs)
+//!   when `respect_gitignore` is enabled.
 
 use crate::config::ToolsPluginConfig;
+use crate::gitignore::{glob_segment_match, GitIgnoreStack};
 use crate::sandbox::WorkspaceSandbox;
 use cordis::core::CancelToken;
 use cordis_agent_ir::{ToolDefinition, ToolExecutionOutput, ToolSpec};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::time::SystemTime;
 
 const BINARY_PROBE_BYTES: usize = 8192;
+static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FileReadStamp {
+    pub len: u64,
+    pub modified: Option<SystemTime>,
+    pub content_hash: u64,
+}
+
+/// Tracks files read or created within a [`crate::ToolsService`] instance so `edit_file` can
+/// enforce read-before-edit and detect concurrent external modifications.
+#[derive(Debug, Default)]
+pub(crate) struct ReadLedger {
+    entries: Mutex<HashMap<PathBuf, FileReadStamp>>,
+}
+
+impl ReadLedger {
+    pub(crate) fn record(&self, canonical_path: PathBuf, meta: &std::fs::Metadata, bytes: &[u8]) {
+        let stamp = FileReadStamp {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            content_hash: fnv1a64(bytes),
+        };
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(canonical_path, stamp);
+    }
+
+    pub(crate) fn get(&self, canonical_path: &Path) -> Option<FileReadStamp> {
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(canonical_path)
+            .cloned()
+    }
+}
+
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
 
 pub(crate) fn read_file_spec() -> ToolSpec {
     ToolSpec::read_only_parallel(ToolDefinition {
@@ -43,7 +105,7 @@ pub(crate) fn read_file_spec() -> ToolSpec {
 pub(crate) fn edit_file_spec() -> ToolSpec {
     ToolSpec::serial(ToolDefinition {
         name: "edit_file".to_string(),
-        description: "Deterministically replace exact text in an existing workspace file, or create a new file when create_if_missing is true.".to_string(),
+        description: "Deterministically replace exact text in an existing workspace file (preserving BOM and CRLF/LF line endings), or create a new file when create_if_missing is true.".to_string(),
         parameters: json!({
             "type": "object",
             "properties": {
@@ -78,7 +140,7 @@ pub(crate) fn edit_file_spec() -> ToolSpec {
 pub(crate) fn search_files_spec() -> ToolSpec {
     ToolSpec::read_only_parallel(ToolDefinition {
         name: "search_files".to_string(),
-        description: "Recursively list files or search UTF-8 text inside the workspace (skipping .git, target, node_modules).".to_string(),
+        description: "Recursively list files or search UTF-8 text inside the workspace (skipping .git, target, node_modules, and .gitignore rules).".to_string(),
         parameters: json!({
             "type": "object",
             "properties": {
@@ -155,6 +217,7 @@ fn default_true() -> bool {
 pub(crate) fn exec_read_file(
     sandbox: &WorkspaceSandbox,
     cfg: &ToolsPluginConfig,
+    read_ledger: &ReadLedger,
     args: Value,
 ) -> ToolExecutionOutput {
     let parsed: ReadFileArgs = match serde_json::from_value(args) {
@@ -165,7 +228,7 @@ pub(crate) fn exec_read_file(
     };
     let path = match sandbox.resolve_existing(&parsed.path) {
         Ok(p) => p,
-        Err(e) => return ToolExecutionOutput::err_text(e),
+        Err(e) => return ToolExecutionOutput::err_text(e.to_string()),
     };
     if path.is_dir() {
         return ToolExecutionOutput::err_text(format!(
@@ -205,10 +268,19 @@ pub(crate) fn exec_read_file(
         }
     };
 
+    read_ledger.record(path.clone(), &meta, text.as_bytes());
+
+    let (has_bom, body) = match text.strip_prefix('\u{feff}') {
+        Some(stripped) => (true, stripped),
+        None => (false, text.as_str()),
+    };
+    let has_crlf = body.contains("\r\n");
+
     let rel = sandbox.display_rel(&path);
-    let lines: Vec<&str> = text.lines().collect();
+    let lines: Vec<&str> = body.lines().collect();
     if lines.is_empty() {
-        return ToolExecutionOutput::ok_text(format!("[file: {rel} | empty (0 lines)]"));
+        let bom_tag = if has_bom { " | BOM" } else { "" };
+        return ToolExecutionOutput::ok_text(format!("[file: {rel} | empty (0 lines){bom_tag}]"));
     }
 
     let offset = parsed.offset.unwrap_or(1).max(1);
@@ -225,9 +297,16 @@ pub(crate) fn exec_read_file(
 
     let start_idx = offset - 1;
     let end_idx = (start_idx + limit).min(total);
+    let mut tags = String::new();
+    if has_crlf {
+        tags.push_str(" | CRLF");
+    }
+    if has_bom {
+        tags.push_str(" | BOM");
+    }
     let mut out = String::new();
     out.push_str(&format!(
-        "[file: {rel} | lines {offset}-{end_idx} of {total}]\n"
+        "[file: {rel} | lines {offset}-{end_idx} of {total}{tags}]\n"
     ));
     for (idx, line) in lines[start_idx..end_idx].iter().enumerate() {
         out.push_str(&format!("{}: {line}\n", offset + idx));
@@ -245,6 +324,7 @@ pub(crate) fn exec_read_file(
 pub(crate) fn exec_edit_file(
     sandbox: &WorkspaceSandbox,
     cfg: &ToolsPluginConfig,
+    read_ledger: &ReadLedger,
     args: Value,
 ) -> ToolExecutionOutput {
     if !cfg.enable_write {
@@ -258,7 +338,7 @@ pub(crate) fn exec_edit_file(
     };
     let target = match sandbox.resolve_for_write(&parsed.path) {
         Ok(p) => p,
-        Err(e) => return ToolExecutionOutput::err_text(e),
+        Err(e) => return ToolExecutionOutput::err_text(e.to_string()),
     };
     let rel = sandbox.display_rel(&target);
 
@@ -280,8 +360,12 @@ pub(crate) fn exec_edit_file(
                 ));
             }
         }
-        if let Err(e) = std::fs::write(&target, parsed.new_text.as_bytes()) {
+        if let Err(e) = atomic_write_file(&target, parsed.new_text.as_bytes()) {
             return ToolExecutionOutput::err_text(format!("failed to create `{rel}`: {e}"));
+        }
+        if let Ok(meta) = std::fs::metadata(&target) {
+            let canon = std::fs::canonicalize(&target).unwrap_or_else(|_| target.clone());
+            read_ledger.record(canon, &meta, parsed.new_text.as_bytes());
         }
         let line_count = parsed.new_text.lines().count();
         return ToolExecutionOutput::ok_text(format!(
@@ -312,12 +396,57 @@ pub(crate) fn exec_edit_file(
             cfg.max_file_bytes
         ));
     }
-    let existing = match std::fs::read_to_string(&target) {
-        Ok(s) => s,
-        Err(e) => return ToolExecutionOutput::err_text(format!("failed to read `{rel}`: {e}")),
+
+    let prior_stamp = if cfg.require_read_before_edit {
+        let Some(stamp) = read_ledger.get(&target) else {
+            return ToolExecutionOutput::err_text(format!(
+                "file `{rel}` has not been read yet; call read_file on `{rel}` before editing"
+            ));
+        };
+        if stamp.len != meta.len() || stamp.modified != meta.modified().ok() {
+            return ToolExecutionOutput::err_text(format!(
+                "file `{rel}` was modified externally since it was last read (mtime/size conflict); call read_file again before editing"
+            ));
+        }
+        Some(stamp)
+    } else {
+        None
     };
 
-    let matches = existing.matches(old_text).count();
+    let raw_bytes = match std::fs::read(&target) {
+        Ok(b) => b,
+        Err(e) => return ToolExecutionOutput::err_text(format!("failed to read `{rel}`: {e}")),
+    };
+    if let Some(stamp) = prior_stamp {
+        if stamp.content_hash != fnv1a64(&raw_bytes) {
+            return ToolExecutionOutput::err_text(format!(
+                "file `{rel}` was modified externally since it was last read (content conflict); call read_file again before editing"
+            ));
+        }
+    }
+    if is_binary_bytes(&raw_bytes) {
+        return ToolExecutionOutput::err_text(format!(
+            "file `{rel}` appears to be binary and cannot be edited as UTF-8 text"
+        ));
+    }
+    let existing_raw = match String::from_utf8(raw_bytes) {
+        Ok(s) => s,
+        Err(_) => {
+            return ToolExecutionOutput::err_text(format!("file `{rel}` is not valid UTF-8 text"));
+        }
+    };
+
+    let (has_bom, body) = match existing_raw.strip_prefix('\u{feff}') {
+        Some(stripped) => (true, stripped),
+        None => (false, existing_raw.as_str()),
+    };
+    let use_crlf = body.contains("\r\n");
+
+    let norm_body = normalize_lf(body);
+    let norm_old = normalize_lf(old_text);
+    let norm_new = normalize_lf(&parsed.new_text);
+
+    let matches = norm_body.matches(&norm_old).count();
     if matches == 0 {
         return ToolExecutionOutput::err_text(format!(
             "old_text not found in `{rel}`; call read_file to verify exact whitespace and indentation"
@@ -329,20 +458,149 @@ pub(crate) fn exec_edit_file(
         ));
     }
 
-    let updated = if parsed.replace_all {
-        existing.replace(old_text, &parsed.new_text)
+    let norm_updated = if parsed.replace_all {
+        norm_body.replace(&norm_old, &norm_new)
     } else {
-        existing.replacen(old_text, &parsed.new_text, 1)
+        norm_body.replacen(&norm_old, &norm_new, 1)
     };
-    let old_lines = existing.lines().count();
-    let new_lines = updated.lines().count();
-    if let Err(e) = std::fs::write(&target, updated.as_bytes()) {
+    let old_lines = norm_body.lines().count();
+    let new_lines = norm_updated.lines().count();
+
+    let mut final_text = if use_crlf {
+        norm_updated.replace('\n', "\r\n")
+    } else {
+        norm_updated
+    };
+    if has_bom {
+        final_text.insert(0, '\u{feff}');
+    }
+
+    if let Err(e) = atomic_write_file(&target, final_text.as_bytes()) {
         return ToolExecutionOutput::err_text(format!("failed to write `{rel}`: {e}"));
+    }
+    if let Ok(new_meta) = std::fs::metadata(&target) {
+        read_ledger.record(target, &new_meta, final_text.as_bytes());
     }
 
     ToolExecutionOutput::ok_text(format!(
         "[edited: {rel} | replaced {matches} occurrence(s), {old_lines} -> {new_lines} lines]"
     ))
+}
+
+fn normalize_lf(s: &str) -> String {
+    if s.contains("\r\n") {
+        s.replace("\r\n", "\n")
+    } else {
+        s.to_string()
+    }
+}
+
+/// Write `data` to `target` atomically via a unique sibling temporary file + `sync_data` +
+/// platform atomic replace.
+fn atomic_write_file(target: &Path, data: &[u8]) -> std::io::Result<()> {
+    let parent = target.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "target path has no parent directory",
+        )
+    })?;
+    let file_name = target
+        .file_name()
+        .map(|s| s.to_string_lossy())
+        .unwrap_or_else(|| std::borrow::Cow::Borrowed("file"));
+    let pid = std::process::id();
+
+    let mut tmp_path = None;
+    let mut tmp_file = None;
+    for _ in 0..32 {
+        let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".{file_name}.cordis_tmp.{pid}.{seq}"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(f) => {
+                tmp_path = Some(candidate);
+                tmp_file = Some(f);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    let tmp_path = tmp_path.ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "failed to allocate unique atomic temp file",
+        )
+    })?;
+    let mut tmp_file = tmp_file.expect("file present when path allocated");
+
+    let write_res = (|| -> std::io::Result<()> {
+        tmp_file.write_all(data)?;
+        tmp_file.flush()?;
+        tmp_file.sync_data()?;
+        Ok(())
+    })();
+    drop(tmp_file);
+
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+
+    if let Err(e) = replace_file_atomically(&tmp_path, target) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn replace_file_atomically(src: &Path, dst: &Path) -> std::io::Result<()> {
+    std::fs::rename(src, dst)
+}
+
+#[cfg(windows)]
+fn replace_file_atomically(src: &Path, dst: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn MoveFileExW(
+            lp_existing_file_name: *const u16,
+            lp_new_file_name: *const u16,
+            dw_flags: u32,
+        ) -> i32;
+    }
+
+    let src_w: Vec<u16> = src
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let dst_w: Vec<u16> = dst
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: Both pointers are NUL-terminated UTF-16 paths valid for the duration of the call.
+    let ok = unsafe {
+        MoveFileExW(
+            src_w.as_ptr(),
+            dst_w.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
 }
 
 pub(crate) fn exec_search_files(
@@ -360,7 +618,7 @@ pub(crate) fn exec_search_files(
     let start_raw = parsed.path.as_deref().unwrap_or(".");
     let start_path = match sandbox.resolve_existing(start_raw) {
         Ok(p) => p,
-        Err(e) => return ToolExecutionOutput::err_text(e),
+        Err(e) => return ToolExecutionOutput::err_text(e.to_string()),
     };
     let max_results = parsed
         .max_results
@@ -384,10 +642,17 @@ pub(crate) fn exec_search_files(
     if start_path.is_file() {
         files.push(start_path);
     } else {
+        let initial_gitignore = if cfg.respect_gitignore {
+            preload_ancestor_gitignore(sandbox, &start_path)
+        } else {
+            GitIgnoreStack::default()
+        };
         walk_workspace_files(
             sandbox,
             &start_path,
             &ignore_set,
+            cfg.respect_gitignore,
+            &initial_gitignore,
             &mut visited_dirs,
             &mut files,
             cancel,
@@ -411,7 +676,7 @@ pub(crate) fn exec_search_files(
                 .file_name()
                 .map(|s| s.to_string_lossy())
                 .unwrap_or_default();
-            if !wildcard_match(pat, &rel) && !wildcard_match(pat, &file_name) {
+            if !glob_segment_match(pat, &rel) && !glob_segment_match(pat, &file_name) {
                 continue;
             }
         }
@@ -440,7 +705,8 @@ pub(crate) fn exec_search_files(
         let Ok(text) = String::from_utf8(bytes) else {
             continue;
         };
-        for (idx, line) in text.lines().enumerate() {
+        let body = text.strip_prefix('\u{feff}').unwrap_or(&text);
+        for (idx, line) in body.lines().enumerate() {
             let matched = if parsed.case_sensitive {
                 line.contains(q)
             } else {
@@ -471,10 +737,42 @@ pub(crate) fn exec_search_files(
     ToolExecutionOutput::ok_text(out)
 }
 
+/// Load `.gitignore` files from `sandbox.root()` strictly down to `start_dir.parent()` so searches
+/// scoped to a subdirectory still respect root and parent `.gitignore` rules.
+fn preload_ancestor_gitignore(sandbox: &WorkspaceSandbox, start_dir: &Path) -> GitIgnoreStack {
+    let mut stack = GitIgnoreStack::default();
+    let Ok(rel) = start_dir.strip_prefix(sandbox.root()) else {
+        return stack;
+    };
+    let mut ancestors: Vec<PathBuf> = Vec::new();
+    let mut cur = sandbox.root().to_path_buf();
+    let components: Vec<_> = rel.components().collect();
+    if components.is_empty() {
+        return stack;
+    }
+    ancestors.push(cur.clone());
+    for comp in &components[..components.len().saturating_sub(1)] {
+        cur.push(comp.as_os_str());
+        ancestors.push(cur.clone());
+    }
+    for dir in ancestors {
+        let base_rel = if dir == sandbox.root() {
+            String::new()
+        } else {
+            sandbox.display_rel(&dir)
+        };
+        stack = stack.extend_from_dir(&dir, &base_rel);
+    }
+    stack
+}
+
+#[allow(clippy::too_many_arguments)]
 fn walk_workspace_files(
     sandbox: &WorkspaceSandbox,
     dir: &Path,
     ignore_dirs: &HashSet<&str>,
+    respect_gitignore: bool,
+    parent_gitignore: &GitIgnoreStack,
     visited_dirs: &mut HashSet<PathBuf>,
     out_files: &mut Vec<PathBuf>,
     cancel: &CancelToken,
@@ -488,6 +786,17 @@ fn walk_workspace_files(
     if !canon_dir.starts_with(sandbox.root()) || !visited_dirs.insert(canon_dir.clone()) {
         return;
     }
+    let dir_gitignore = if respect_gitignore {
+        let base_rel = if canon_dir == sandbox.root() {
+            String::new()
+        } else {
+            sandbox.display_rel(&canon_dir)
+        };
+        parent_gitignore.extend_from_dir(&canon_dir, &base_rel)
+    } else {
+        parent_gitignore.clone()
+    };
+
     let Ok(entries) = std::fs::read_dir(&canon_dir) else {
         return;
     };
@@ -506,19 +815,27 @@ fn walk_workspace_files(
         if !canon_child.starts_with(sandbox.root()) {
             continue;
         }
+        let child_rel = sandbox.display_rel(&canon_child);
         if canon_child.is_dir() {
-            if ignore_dirs.contains(name) {
+            if ignore_dirs.contains(name)
+                || (respect_gitignore && dir_gitignore.is_ignored(&child_rel, true))
+            {
                 continue;
             }
             walk_workspace_files(
                 sandbox,
                 &canon_child,
                 ignore_dirs,
+                respect_gitignore,
+                &dir_gitignore,
                 visited_dirs,
                 out_files,
                 cancel,
             );
         } else if canon_child.is_file() {
+            if respect_gitignore && dir_gitignore.is_ignored(&child_rel, false) {
+                continue;
+            }
             out_files.push(canon_child);
         }
     }
@@ -540,48 +857,19 @@ fn truncate_line(line: &str, max_bytes: usize) -> &str {
     &line[..end]
 }
 
-/// Simple deterministic wildcard matcher supporting `*` and `?` (O(N*M) two-pointer algorithm,
-/// zero regex dependency, immune to ReDoS).
-fn wildcard_match(pattern: &str, text: &str) -> bool {
-    let p: Vec<char> = pattern.chars().collect();
-    let t: Vec<char> = text.chars().collect();
-    let (mut pi, mut ti) = (0usize, 0usize);
-    let (mut star_pi, mut star_ti) = (None::<usize>, 0usize);
-    while ti < t.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
-            pi += 1;
-            ti += 1;
-        } else if pi < p.len() && p[pi] == '*' {
-            star_pi = Some(pi);
-            star_ti = ti;
-            pi += 1;
-        } else if let Some(sp) = star_pi {
-            pi = sp + 1;
-            star_ti += 1;
-            ti = star_ti;
-        } else {
-            return false;
-        }
-    }
-    while pi < p.len() && p[pi] == '*' {
-        pi += 1;
-    }
-    pi == p.len()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn wildcard_matcher_handles_stars_and_questions() {
-        assert!(wildcard_match("*.rs", "main.rs"));
-        assert!(wildcard_match(
+        assert!(glob_segment_match("*.rs", "main.rs"));
+        assert!(glob_segment_match(
             "crates/*/src/*.rs",
             "crates/tools/src/lib.rs"
         ));
-        assert!(wildcard_match("a?c.txt", "abc.txt"));
-        assert!(!wildcard_match("*.rs", "README.md"));
-        assert!(!wildcard_match("a?c.txt", "ac.txt"));
+        assert!(glob_segment_match("a?c.txt", "abc.txt"));
+        assert!(!glob_segment_match("*.rs", "README.md"));
+        assert!(!glob_segment_match("a?c.txt", "ac.txt"));
     }
 }

@@ -562,3 +562,272 @@ async fn t4_full_cordis_app_provider_tools_engine_end_to_end_and_cancel() {
 
     app.close().await;
 }
+
+#[tokio::test]
+async fn t5_phase3_shell_env_isolation_quoting_and_job_object_grandchild_kill() {
+    let ws = TempWorkspace::new("shell_hardening");
+    let svc =
+        ToolsService::new(ToolsPluginConfig::default().with_workspace_root(ws.path_str())).unwrap();
+
+    // 1. Secret env vars in the parent process must NEVER leak into `shell` under default allowlist.
+    // SAFETY: test-local unique env var name set before spawning subprocess.
+    std::env::set_var("CORDIS_TEST_DEEPSEEK_API_KEY", "sk-super-secret-value-999");
+    let env_cmd = if cfg!(windows) {
+        "echo KEY=[%CORDIS_TEST_DEEPSEEK_API_KEY%]"
+    } else {
+        "echo \"KEY=[$CORDIS_TEST_DEEPSEEK_API_KEY]\""
+    };
+    let env_out = svc
+        .execute(
+            exec_req("shell", json!({ "command": env_cmd })),
+            CancelToken::new(),
+        )
+        .await;
+    assert!(!env_out.is_error, "{}", text_of(&env_out));
+    let env_txt = text_of(&env_out);
+    assert!(
+        !env_txt.contains("sk-super-secret-value-999"),
+        "parent API key leaked into shell child: {env_txt}"
+    );
+    std::env::remove_var("CORDIS_TEST_DEEPSEEK_API_KEY");
+
+    // 2. Quoted compound shell command with metacharacters executes cleanly (no MSVCRT quote bug).
+    let quoted_cmd = r#"echo "alpha & beta" && echo "gamma | delta""#;
+    let quoted = svc
+        .execute(
+            exec_req("shell", json!({ "command": quoted_cmd })),
+            CancelToken::new(),
+        )
+        .await;
+    assert!(!quoted.is_error, "{}", text_of(&quoted));
+    let q_txt = text_of(&quoted);
+    assert!(q_txt.contains("alpha & beta"), "{q_txt}");
+    assert!(q_txt.contains("gamma | delta"), "{q_txt}");
+
+    // 3. Detached background grandchild process is terminated by Job Object / process group on timeout.
+    let marker = ws.path().join("grandchild_survived.txt");
+    let detached_cmd = if cfg!(windows) {
+        r#"start /b cmd /c "ping -n 2 127.0.0.1 >nul && echo ALIVE > grandchild_survived.txt" && ping -n 30 127.0.0.1 >nul"#
+    } else {
+        r#"(sleep 1 && echo ALIVE > grandchild_survived.txt) & sleep 30"#
+    };
+    let timed = svc
+        .execute(
+            exec_req(
+                "shell",
+                json!({ "command": detached_cmd, "timeout_ms": 250 }),
+            ),
+            CancelToken::new(),
+        )
+        .await;
+    assert!(timed.is_error && text_of(&timed).contains("timed out"));
+    tokio::time::sleep(Duration::from_millis(1400)).await;
+    assert!(
+        !marker.exists(),
+        "detached grandchild process survived timeout and wrote {}",
+        marker.display()
+    );
+}
+
+#[tokio::test]
+async fn t6_phase3_fs_crlf_bom_read_before_edit_conflict_and_gitignore() {
+    let ws = TempWorkspace::new("fs_hardening");
+    let crlf_bom_path = ws.path().join("win_doc.txt");
+    std::fs::write(
+        &crlf_bom_path,
+        "\u{feff}first line\r\nsecond line\r\nthird line\r\n",
+    )
+    .unwrap();
+
+    let svc =
+        ToolsService::new(ToolsPluginConfig::default().with_workspace_root(ws.path_str())).unwrap();
+
+    // 1. Editing an unread pre-existing file is rejected when require_read_before_edit is true.
+    let unread = svc
+        .execute(
+            exec_req(
+                "edit_file",
+                json!({
+                    "path": "win_doc.txt",
+                    "old_text": "first line\nsecond line",
+                    "new_text": "FIRST\nSECOND"
+                }),
+            ),
+            CancelToken::new(),
+        )
+        .await;
+    assert!(
+        unread.is_error && text_of(&unread).contains("has not been read yet"),
+        "{}",
+        text_of(&unread)
+    );
+
+    // 2. read_file strips BOM for display, reports CRLF | BOM, and records ReadLedger stamp.
+    let read_out = svc
+        .execute(
+            exec_req("read_file", json!({ "path": "win_doc.txt" })),
+            CancelToken::new(),
+        )
+        .await;
+    assert!(!read_out.is_error, "{}", text_of(&read_out));
+    let rt = text_of(&read_out);
+    assert!(rt.contains("CRLF") && rt.contains("BOM"), "{rt}");
+    assert!(rt.contains("1: first line"), "{rt}");
+
+    // 3. Multi-line edit with LF old_text/new_text succeeds and preserves both UTF-8 BOM & CRLF.
+    let edited = svc
+        .execute(
+            exec_req(
+                "edit_file",
+                json!({
+                    "path": "win_doc.txt",
+                    "old_text": "first line\nsecond line",
+                    "new_text": "FIRST LINE\nSECOND LINE"
+                }),
+            ),
+            CancelToken::new(),
+        )
+        .await;
+    assert!(!edited.is_error, "{}", text_of(&edited));
+    let on_disk = std::fs::read_to_string(&crlf_bom_path).unwrap();
+    assert_eq!(
+        on_disk,
+        "\u{feff}FIRST LINE\r\nSECOND LINE\r\nthird line\r\n"
+    );
+
+    // 4. External modification (even identical byte length) triggers conflict rejection until re-read.
+    std::fs::write(
+        &crlf_bom_path,
+        "\u{feff}EXACT_SAME\r\nSECOND LINE\r\nthird line\r\n",
+    )
+    .unwrap();
+    let stale = svc
+        .execute(
+            exec_req(
+                "edit_file",
+                json!({
+                    "path": "win_doc.txt",
+                    "old_text": "third line",
+                    "new_text": "THIRD LINE"
+                }),
+            ),
+            CancelToken::new(),
+        )
+        .await;
+    assert!(
+        stale.is_error && text_of(&stale).contains("modified externally"),
+        "{}",
+        text_of(&stale)
+    );
+
+    // Re-reading refreshes the ledger and allows the subsequent edit.
+    let reread = svc
+        .execute(
+            exec_req("read_file", json!({ "path": "win_doc.txt" })),
+            CancelToken::new(),
+        )
+        .await;
+    assert!(!reread.is_error);
+    let edit_after_reread = svc
+        .execute(
+            exec_req(
+                "edit_file",
+                json!({
+                    "path": "win_doc.txt",
+                    "old_text": "third line",
+                    "new_text": "THIRD LINE"
+                }),
+            ),
+            CancelToken::new(),
+        )
+        .await;
+    assert!(
+        !edit_after_reread.is_error,
+        "{}",
+        text_of(&edit_after_reread)
+    );
+
+    // 5. search_files honors nested .gitignore rules including directory rules and `!` negation.
+    std::fs::create_dir_all(ws.path().join("ignored_dir")).unwrap();
+    std::fs::create_dir_all(ws.path().join("sub")).unwrap();
+    std::fs::write(
+        ws.path().join(".gitignore"),
+        "*.log\n!keep.log\nignored_dir/\n",
+    )
+    .unwrap();
+    std::fs::write(ws.path().join("sub/.gitignore"), "secret.txt\n").unwrap();
+    std::fs::write(ws.path().join("debug.log"), "needle\n").unwrap();
+    std::fs::write(ws.path().join("keep.log"), "needle\n").unwrap();
+    std::fs::write(ws.path().join("ignored_dir/hidden.txt"), "needle\n").unwrap();
+    std::fs::write(ws.path().join("sub/secret.txt"), "needle\n").unwrap();
+    std::fs::write(ws.path().join("sub/public.txt"), "needle\n").unwrap();
+
+    let found = svc
+        .execute(
+            exec_req("search_files", json!({ "query": "needle" })),
+            CancelToken::new(),
+        )
+        .await;
+    assert!(!found.is_error, "{}", text_of(&found));
+    let ft = text_of(&found);
+    assert!(ft.contains("keep.log:1:"), "{ft}");
+    assert!(ft.contains("sub/public.txt:1:"), "{ft}");
+    assert!(!ft.contains("debug.log"), "{ft}");
+    assert!(!ft.contains("ignored_dir"), "{ft}");
+    assert!(!ft.contains("secret.txt"), "{ft}");
+}
+
+#[tokio::test]
+async fn t7_phase4_config_schema_and_volatile_hot_update() {
+    let ws = TempWorkspace::new("volatile");
+    std::fs::write(ws.path().join("lines.txt"), "l1\nl2\nl3\nl4\nl5\n").unwrap();
+
+    let plugin = Arc::new(ToolsPlugin::new());
+    let schema: Value =
+        serde_json::from_str(&plugin.config_schema().expect("tools config_schema")).unwrap();
+    assert_eq!(schema["type"], "object");
+    cordis::core::validate_volatile_paths(&plugin.volatile_paths())
+        .expect("tools volatile paths must be valid and non-nested");
+
+    let app = App::new();
+    let fiber = app
+        .plugin(
+            Arc::clone(&plugin) as Arc<dyn Plugin>,
+            json!({ "workspace_root": ws.path_str() }),
+        )
+        .await
+        .unwrap();
+    let svc = ToolsService::of(&app.root).unwrap();
+    assert_eq!(svc.config().max_read_lines, 500);
+
+    // Invalid volatile value rejected atomically.
+    assert!(plugin
+        .apply_volatile(&fiber.ctx(), &[("max_read_lines".to_string(), json!(0))])
+        .is_err());
+    assert_eq!(svc.config().max_read_lines, 500);
+
+    // Valid volatile update takes effect live without remounting.
+    plugin
+        .apply_volatile(
+            &fiber.ctx(),
+            &[
+                ("max_read_lines".to_string(), json!(2)),
+                ("require_read_before_edit".to_string(), json!(false)),
+            ],
+        )
+        .unwrap();
+    assert_eq!(svc.config().max_read_lines, 2);
+    assert!(!svc.config().require_read_before_edit);
+
+    let out = svc
+        .execute(
+            exec_req("read_file", json!({ "path": "lines.txt", "limit": 10 })),
+            CancelToken::new(),
+        )
+        .await;
+    assert!(!out.is_error);
+    let txt = text_of(&out);
+    assert!(txt.contains("lines 1-2 of 5"), "{txt}");
+
+    app.close().await;
+}

@@ -9,11 +9,10 @@ description = "Tier-1 workspace-sandboxed tools@1 plugin (read_file, edit_file, 
 [dependencies]
 cordis-agent-ir.workspace = true
 cordis.workspace = true
-tokio = { version = "1", default-features = false, features = ["sync", "time"] }
+tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
 cordis-agent-engine = { path = "../engine" }
 cordis-agent-provider = { path = "../provider" }
-tokio = { workspace = true }
