@@ -7,8 +7,10 @@
 //!   concurrent writers and service instances;
 //! - Fail-closed backend initialization and corruption detection (zero silent fallback to memory).
 
+mod blocking;
 pub mod config;
 pub mod jsonl;
+mod lock;
 pub mod plugin;
 pub mod service;
 
@@ -19,8 +21,8 @@ pub use jsonl::{
 };
 pub use plugin::SessionPlugin;
 pub use service::{
-    SessionService, ERROR_CODE_BAD_REQUEST, ERROR_CODE_BUSY, ERROR_CODE_CORRUPT, ERROR_CODE_IO,
-    ERROR_CODE_PROTOCOL,
+    SessionService, ERROR_CODE_BAD_REQUEST, ERROR_CODE_BUSY, ERROR_CODE_CANCELLED,
+    ERROR_CODE_CORRUPT, ERROR_CODE_IO, ERROR_CODE_PROTOCOL,
 };
 
 pub use cordis_agent_ir::{

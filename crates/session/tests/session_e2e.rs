@@ -130,12 +130,18 @@ async fn t1_jsonl_incremental_append_cas_conflict_tri_state_prompt_and_listing()
             SessionAppend {
                 set_system_prompt: Some(Some("initial sys".to_string())),
                 messages: vec![Message::user_text("msg 1")],
+                set_compaction: None,
             },
         )
         .unwrap();
     assert_eq!(v1, 1);
 
-    // v1 -> v2: omit set_system_prompt (`None`) -> keeps "initial sys"
+    // v1 -> v2: omit set_system_prompt (`None`) -> keeps "initial sys"; persist CompactionCheckpoint!
+    let cp = cordis_agent_engine::CompactionCheckpoint {
+        covered_until: 1,
+        summary: "earlier summary".to_string(),
+        created_at_ms: 42,
+    };
     let v2 = svc1
         .append(
             "sess/Alpha",
@@ -143,6 +149,7 @@ async fn t1_jsonl_incremental_append_cas_conflict_tri_state_prompt_and_listing()
             SessionAppend {
                 set_system_prompt: None,
                 messages: vec![Message::user_text("msg 2")],
+                set_compaction: Some(Some(cp.clone())),
             },
         )
         .unwrap();
@@ -150,9 +157,10 @@ async fn t1_jsonl_incremental_append_cas_conflict_tri_state_prompt_and_listing()
     let rec2 = svc1.load("sess/Alpha").unwrap().unwrap();
     assert_eq!(rec2.version, 2);
     assert_eq!(rec2.system_prompt.as_deref(), Some("initial sys"));
+    assert_eq!(rec2.compaction, Some(cp));
     assert_eq!(rec2.messages.len(), 2);
 
-    // v2 -> v3: explicitly clear system prompt (`Some(None)`)
+    // v2 -> v3: explicitly clear system prompt (`Some(None)`) & compaction (`Some(None)`)
     let v3 = svc1
         .append(
             "sess/Alpha",
@@ -160,6 +168,7 @@ async fn t1_jsonl_incremental_append_cas_conflict_tri_state_prompt_and_listing()
             SessionAppend {
                 set_system_prompt: Some(None),
                 messages: vec![Message::user_text("msg 3")],
+                set_compaction: Some(None),
             },
         )
         .unwrap();
@@ -167,6 +176,7 @@ async fn t1_jsonl_incremental_append_cas_conflict_tri_state_prompt_and_listing()
     let rec3 = svc2.load("sess/Alpha").unwrap().unwrap();
     assert_eq!(rec3.version, 3);
     assert_eq!(rec3.system_prompt, None);
+    assert_eq!(rec3.compaction, None);
     assert_eq!(rec3.messages.len(), 3);
 
     // Verify JSONL file has exactly 1 header + 3 append lines (true O(delta) append-only!).
@@ -181,6 +191,7 @@ async fn t1_jsonl_incremental_append_cas_conflict_tri_state_prompt_and_listing()
             SessionAppend {
                 set_system_prompt: None,
                 messages: vec![Message::user_text("stale write")],
+                set_compaction: None,
             },
         )
         .unwrap_err();
@@ -193,6 +204,7 @@ async fn t1_jsonl_incremental_append_cas_conflict_tri_state_prompt_and_listing()
         SessionAppend {
             set_system_prompt: None,
             messages: vec![Message::user_text("lowercase")],
+            set_compaction: None,
         },
     )
     .unwrap();
@@ -202,6 +214,7 @@ async fn t1_jsonl_incremental_append_cas_conflict_tri_state_prompt_and_listing()
         SessionAppend {
             set_system_prompt: None,
             messages: vec![Message::user_text("safe")],
+            set_compaction: None,
         },
     )
     .unwrap();
@@ -248,6 +261,7 @@ async fn t2_fail_closed_config_corrupt_jsonl_and_opt_in_tail_salvage() {
             SessionAppend {
                 set_system_prompt: Some(Some("sys".to_string())),
                 messages: vec![Message::user_text("valid turn 1")],
+                set_compaction: None,
             },
         )
         .unwrap();
@@ -311,6 +325,7 @@ async fn t2_fail_closed_config_corrupt_jsonl_and_opt_in_tail_salvage() {
             SessionAppend {
                 set_system_prompt: None,
                 messages: vec![Message::user_text("recovered turn 2")],
+                set_compaction: None,
             },
         )
         .unwrap();
@@ -494,7 +509,9 @@ async fn t3_four_plugin_cordis_app_cross_restart_persistence_resume_and_fail_clo
             6
         );
 
-        // Create s2 (count=2 == max_sessions), then s3 -> evicts idle session on disk via session@1!
+        // Persistent `session@1` does NOT enforce ephemeral in-memory `max_sessions = 2` or delete
+        // historical user sessions on disk: all 3 sessions persist intact!
+        assert!(engine.is_persistent_session_store());
         assert_eq!(
             engine
                 .run(RunRequest::user_text("persist-2", "hi 2"), None)
@@ -512,7 +529,9 @@ async fn t3_four_plugin_cordis_app_cross_restart_persistence_resume_and_fail_clo
             RunStatus::Completed
         );
         let sess_svc = SessionService::of(&app2.root).unwrap();
-        assert_eq!(sess_svc.session_count().unwrap(), 2);
+        assert_eq!(sess_svc.session_count().unwrap(), 3);
+        assert!(sess_svc.contains("persist-1").unwrap());
+        assert!(sess_svc.contains("persist-2").unwrap());
         assert!(sess_svc.contains("persist-3").unwrap());
 
         // Unloading session@1 causes CordisSessionStore to fail closed (ZERO memory fallback!).
@@ -522,4 +541,218 @@ async fn t3_four_plugin_cordis_app_cross_restart_persistence_resume_and_fail_clo
 
         app2.close().await;
     }
+}
+
+#[tokio::test]
+async fn t4_concurrent_multi_instance_cas_never_corrupts_and_call_cancel_propagates() {
+    use cordis::core::{CallOptions, CancelToken};
+
+    let dir = TempDir::new("concurrent_cas");
+    let cfg = SessionPluginConfig::new(dir.path_str()).with_fsync(false);
+    let svc1 = Arc::new(SessionService::open(&cfg).unwrap());
+    let svc2 = Arc::new(SessionService::open(&cfg).unwrap());
+
+    // Seed version 1 so both independent SessionService instances contend on version >= 1
+    // (where `create_new` no longer protects against cross-process/cross-instance append races).
+    let v1 = svc1
+        .append(
+            "contended",
+            0,
+            SessionAppend {
+                set_system_prompt: Some(Some("seed".to_string())),
+                messages: vec![Message::user_text("init")],
+                set_compaction: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(v1, 1);
+
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let mut handles = Vec::new();
+    for (worker_id, svc) in [(1usize, Arc::clone(&svc1)), (2usize, Arc::clone(&svc2))] {
+        let b = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            b.wait();
+            for step in 0..30usize {
+                loop {
+                    let cur = svc.load("contended").expect("load must never see Corrupt");
+                    let ver = cur.as_ref().map_or(0, |r| r.version);
+                    match svc.append(
+                        "contended",
+                        ver,
+                        SessionAppend {
+                            set_system_prompt: None,
+                            messages: vec![Message::user_text(format!("w{worker_id}-s{step}"))],
+                            set_compaction: None,
+                        },
+                    ) {
+                        Ok(_) => break,
+                        Err(SessionStoreError::Busy(_)) => continue,
+                        Err(other) => {
+                            panic!("unexpected non-Busy error under concurrent CAS: {other:?}")
+                        }
+                    }
+                }
+            }
+        }));
+    }
+    for h in handles {
+        h.join().expect("worker thread panicked");
+    }
+
+    let final_rec = svc1.load("contended").unwrap().unwrap();
+    assert_eq!(final_rec.version, 1 + 60);
+    assert_eq!(final_rec.messages.len(), 1 + 60);
+
+    // Wire `CallOptions::with_cancel`:
+    // (a) Pre-cancelled token short-circuits with `host_cancel` / `session.cancelled`;
+    // (b) Mid-flight cancel while `session@1::load` waits on an externally held OS lock aborts
+    //     cleanly via `CallContext::cancel()` without stalling Tokio worker threads!
+    let app = App::new();
+    app.plugin(
+        Arc::new(SessionPlugin::new()),
+        json!({ "data_dir": dir.path_str() }),
+    )
+    .await
+    .unwrap();
+    let pre_cancel = CancelToken::new();
+    pre_cancel.cancel();
+    let pre_err = app
+        .root
+        .call_iface_with(
+            SESSION_SERVICE_KEY,
+            1,
+            "load",
+            json!({ "session_id": "contended" }),
+            CallOptions::new().with_cancel(pre_cancel),
+        )
+        .await
+        .unwrap_err();
+    let pre_code = pre_err
+        .downcast_ref::<ErrorPayload>()
+        .map(|p| p.code.as_str())
+        .unwrap_or("");
+    assert!(
+        matches!(pre_code, "host_cancel" | "session.cancelled"),
+        "expected host_cancel/session.cancelled for pre-cancelled call, got code={pre_code:?} err={pre_err}"
+    );
+
+    // Mid-flight cancel: hold the session's OS lock externally via a second `SessionService`
+    // call or lock file, then cancel after 30ms.
+    let mid_cancel = CancelToken::new();
+    let mid_trigger = mid_cancel.clone();
+    let lock_path = svc1.session_path("contended").with_extension("lock");
+    let lock_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .unwrap();
+    let _external_lock = hold_os_lock(&lock_file);
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(35)).await;
+        mid_trigger.cancel();
+    });
+    let mid_err = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        app.root.call_iface_with(
+            SESSION_SERVICE_KEY,
+            1,
+            "load",
+            json!({ "session_id": "contended" }),
+            CallOptions::new().with_cancel(mid_cancel),
+        ),
+    )
+    .await
+    .expect("mid-flight cancelled session@1::load must not hang")
+    .unwrap_err();
+    drop(_external_lock);
+    let mid_code = mid_err
+        .downcast_ref::<ErrorPayload>()
+        .map(|p| p.code.as_str())
+        .unwrap_or("");
+    assert!(
+        matches!(mid_code, "session.cancelled" | "host_cancel"),
+        "expected session.cancelled/host_cancel for mid-flight cancel, got code={mid_code:?} err={mid_err}"
+    );
+    app.close().await;
+}
+
+#[cfg(windows)]
+fn hold_os_lock(file: &std::fs::File) -> impl Drop + '_ {
+    use std::os::windows::io::AsRawHandle;
+    #[repr(C)]
+    struct Ov {
+        a: usize,
+        b: usize,
+        c: u32,
+        d: u32,
+        e: *mut core::ffi::c_void,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LockFileEx(
+            h: *mut core::ffi::c_void,
+            flags: u32,
+            r: u32,
+            lo: u32,
+            hi: u32,
+            ov: *mut Ov,
+        ) -> i32;
+        fn UnlockFileEx(h: *mut core::ffi::c_void, r: u32, lo: u32, hi: u32, ov: *mut Ov) -> i32;
+    }
+    struct Guard<'a>(&'a std::fs::File);
+    impl Drop for Guard<'_> {
+        fn drop(&mut self) {
+            let mut ov = Ov {
+                a: 0,
+                b: 0,
+                c: 0,
+                d: 0,
+                e: core::ptr::null_mut(),
+            };
+            unsafe {
+                let _ = UnlockFileEx(self.0.as_raw_handle(), 0, 1, 0, &mut ov);
+            }
+        }
+    }
+    let mut ov = Ov {
+        a: 0,
+        b: 0,
+        c: 0,
+        d: 0,
+        e: core::ptr::null_mut(),
+    };
+    let ok = unsafe { LockFileEx(file.as_raw_handle(), 0x2 | 0x1, 0, 1, 0, &mut ov) };
+    assert_ne!(ok, 0, "failed to acquire external test OS lock");
+    Guard(file)
+}
+
+#[cfg(unix)]
+fn hold_os_lock(file: &std::fs::File) -> impl Drop + '_ {
+    use std::os::unix::io::AsRawFd;
+    extern "C" {
+        fn flock(fd: i32, op: i32) -> i32;
+    }
+    struct Guard<'a>(&'a std::fs::File);
+    impl Drop for Guard<'_> {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = flock(self.0.as_raw_fd(), 8);
+            }
+        }
+    }
+    let rc = unsafe { flock(file.as_raw_fd(), 2 | 4) };
+    assert_eq!(rc, 0, "failed to acquire external test OS lock");
+    Guard(file)
+}
+
+#[test]
+fn t5_phase4_session_plugin_exposes_valid_config_schema() {
+    let plugin = SessionPlugin::new();
+    let raw = plugin.config_schema().expect("session config_schema");
+    let schema: serde_json::Value = serde_json::from_str(&raw).expect("valid JSON schema");
+    assert_eq!(schema["type"], "object");
+    assert_eq!(schema["required"], json!(["data_dir"]));
 }

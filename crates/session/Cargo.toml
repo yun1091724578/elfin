@@ -11,9 +11,9 @@ cordis-agent-ir.workspace = true
 cordis.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tokio.workspace = true
 
 [dev-dependencies]
 cordis-agent-engine = { path = "../engine" }
 cordis-agent-provider = { path = "../provider" }
 cordis-agent-tools = { path = "../tools" }
-tokio = { workspace = true }

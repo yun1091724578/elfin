@@ -35,6 +35,25 @@ impl Plugin for SessionPlugin {
         vec![SESSION_SERVICE_KEY.to_string()]
     }
 
+    fn config_schema(&self) -> Option<String> {
+        Some(
+            serde_json::json!({
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "title": "SessionPluginConfig",
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["data_dir"],
+                "properties": {
+                    "data_dir": { "type": "string", "minLength": 1 },
+                    "max_session_file_bytes": { "type": "integer", "minimum": 1024 },
+                    "truncate_corrupt_tail": { "type": "boolean" },
+                    "fsync_on_append": { "type": "boolean" }
+                }
+            })
+            .to_string(),
+        )
+    }
+
     fn validate(&self, raw: Config) -> std::result::Result<Config, ValidationError> {
         let parsed: SessionPluginConfig =
             serde_json::from_value(raw.clone()).map_err(|e| ValidationError {
