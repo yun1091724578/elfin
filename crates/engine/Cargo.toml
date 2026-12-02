@@ -16,6 +16,8 @@ futures-util.workspace = true
 
 [dev-dependencies]
 cordis-agent-provider = { path = "../provider" }
-tokio.workspace = true
+cordis-agent-tools = { path = "../tools" }
+cordis-agent-session = { path = "../session" }
+tokio = { workspace = true, features = ["test-util"] }
 async-trait.workspace = true
 bytes.workspace = true

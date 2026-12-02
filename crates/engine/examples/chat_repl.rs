@@ -1,0 +1,457 @@
+//! Interactive / scripted multi-turn DeepSeek chat REPL powered by `cordis-agent-engine`
+//! (`engine@1`) + `cordis-agent-provider` (`provider@1`) on `rust-cordis 0.1.9`.
+//!
+//! Usage (Windows GNU):
+//!   $env:DEEPSEEK_API_KEY = "sk-..."
+//!   .\cargo.cmd run --locked -p cordis-agent-engine --example chat_repl
+//!
+//! Optional flags:
+//!   --model <deepseek-chat|deepseek-reasoner>  (default: deepseek-chat)
+//!   --system "<system prompt>"
+//!   --workspace <dir>      (mount real `tools@1` sandboxed at `<dir>` for read/edit/search/shell)
+//!   --no-shell             (disable the `shell` tool when `--workspace` is enabled)
+//!   --approve-writes       (prompt on stdin before executing non-read_only tools)
+//!   --session-dir <dir>    (mount persistent JSONL `session@1` storing history under `<dir>`)
+//!   --session-id <id>      (session ID to use/resume; default: cli-chat)
+//!   --resume               (resume the existing persisted session without sending a new user turn)
+//!   --prompt "<message>"   (repeatable; runs scripted multi-turn chat and exits)
+
+use cordis::core::{App, BoxFuture, CancelToken};
+use cordis_agent_engine::{
+    AgentEvent, ApprovalDecision, ApprovalProvider, AssistantMessageEvent, EnginePlugin,
+    EngineResult, EngineService, GovernedToolPolicy, RunRequest, RunStatus, ToolCallContext,
+};
+use cordis_agent_provider::ProviderPlugin;
+use cordis_agent_session::SessionPlugin;
+use cordis_agent_tools::ToolsPlugin;
+use serde_json::json;
+use std::io::{self, Write};
+use std::sync::Arc;
+
+const DEFAULT_SESSION_ID: &str = "cli-chat";
+
+struct StdinApprovalProvider;
+
+impl ApprovalProvider for StdinApprovalProvider {
+    fn approve(
+        &self,
+        req: ToolCallContext,
+        _cancel: CancelToken,
+    ) -> BoxFuture<EngineResult<ApprovalDecision>> {
+        Box::pin(async move {
+            print!(
+                "\n  [approve?] tool=`{}` args={} [y/N]: ",
+                req.tool_name, req.arguments
+            );
+            let _ = io::stdout().flush();
+            let mut answer = String::new();
+            if io::stdin().read_line(&mut answer).is_err() {
+                return Ok(ApprovalDecision::Deny {
+                    reason: "stdin read failed (fail-closed)".to_string(),
+                });
+            }
+            let norm = answer.trim().to_ascii_lowercase();
+            if norm == "y" || norm == "yes" {
+                Ok(ApprovalDecision::Approve)
+            } else {
+                Ok(ApprovalDecision::Deny {
+                    reason: "denied by user in CLI prompt".to_string(),
+                })
+            }
+        })
+    }
+}
+
+struct CliArgs {
+    model: String,
+    system_prompt: String,
+    workspace: Option<String>,
+    enable_shell: bool,
+    approve_writes: bool,
+    session_dir: Option<String>,
+    session_id: String,
+    resume: bool,
+    prompts: Vec<String>,
+}
+
+fn parse_args() -> CliArgs {
+    let mut model = "deepseek-chat".to_string();
+    let mut system_prompt =
+        "You are a concise, helpful AI assistant running on cordis-agent.".to_string();
+    let mut workspace = None;
+    let mut enable_shell = true;
+    let mut approve_writes = false;
+    let mut session_dir = None;
+    let mut session_id = DEFAULT_SESSION_ID.to_string();
+    let mut resume = false;
+    let mut prompts = Vec::new();
+    let mut it = std::env::args().skip(1);
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--model" => {
+                if let Some(m) = it.next() {
+                    model = m;
+                }
+            }
+            "--system" => {
+                if let Some(s) = it.next() {
+                    system_prompt = s;
+                }
+            }
+            "--workspace" => {
+                if let Some(w) = it.next() {
+                    workspace = Some(w);
+                }
+            }
+            "--no-shell" => {
+                enable_shell = false;
+            }
+            "--approve-writes" => {
+                approve_writes = true;
+            }
+            "--session-dir" => {
+                if let Some(d) = it.next() {
+                    session_dir = Some(d);
+                }
+            }
+            "--session-id" => {
+                if let Some(sid) = it.next() {
+                    session_id = sid;
+                }
+            }
+            "--resume" => {
+                resume = true;
+            }
+            "--prompt" => {
+                if let Some(p) = it.next() {
+                    prompts.push(p);
+                }
+            }
+            other => {
+                prompts.push(other.to_string());
+            }
+        }
+    }
+    CliArgs {
+        model,
+        system_prompt,
+        workspace,
+        enable_shell,
+        approve_writes,
+        session_dir,
+        session_id,
+        resume,
+        prompts,
+    }
+}
+
+async fn run_request(engine: &EngineService, model: &str, mut req: RunRequest) {
+    req.model = Some(model.to_string());
+
+    let mut stream = match engine.run_stream(req, None).await {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("[engine error] {:?}: {}", err.kind, err.message);
+            return;
+        }
+    };
+
+    let started = std::time::Instant::now();
+    let mut ttft: Option<std::time::Duration> = None;
+    let mut text_deltas = 0usize;
+    let mut thinking_deltas = 0usize;
+    let mut in_thinking = false;
+    let mut printed_text = false;
+    while let Some(envelope) = stream.next().await {
+        match envelope.event {
+            AgentEvent::ModelEvent {
+                event: AssistantMessageEvent::ThinkingDelta { delta, .. },
+                ..
+            } => {
+                if ttft.is_none() {
+                    ttft = Some(started.elapsed());
+                }
+                thinking_deltas += 1;
+                if !in_thinking {
+                    print!("\n[thinking] ");
+                    in_thinking = true;
+                }
+                print!("{delta}");
+                let _ = io::stdout().flush();
+            }
+            AgentEvent::ModelEvent {
+                event: AssistantMessageEvent::TextDelta { delta, .. },
+                ..
+            } => {
+                if ttft.is_none() {
+                    ttft = Some(started.elapsed());
+                }
+                text_deltas += 1;
+                if in_thinking {
+                    println!();
+                    in_thinking = false;
+                }
+                if !printed_text {
+                    print!("assistant> ");
+                    printed_text = true;
+                }
+                print!("{delta}");
+                let _ = io::stdout().flush();
+            }
+            AgentEvent::ToolCallStarted {
+                name, tool_call_id, ..
+            } => {
+                if printed_text || in_thinking {
+                    println!();
+                    in_thinking = false;
+                    printed_text = false;
+                }
+                println!("  [tool start] {name} ({tool_call_id})");
+            }
+            AgentEvent::ToolCallFinished { result, .. } => {
+                let status = if result.is_error { "err" } else { "ok" };
+                println!(
+                    "  [tool {status}] {} ({})",
+                    result.tool_name, result.tool_call_id
+                );
+            }
+            AgentEvent::RunCompleted { result } => {
+                if printed_text || in_thinking {
+                    println!();
+                }
+                let total = started.elapsed();
+                let ttft_ms = ttft.map(|d| d.as_millis()).unwrap_or(0);
+                let total_ms = total.as_millis();
+                let tps = if total.as_secs_f64() > 0.0 {
+                    result.usage.output as f64 / total.as_secs_f64()
+                } else {
+                    0.0
+                };
+                println!(
+                    "  [ok | ttft={}ms total={}ms tps={:.1} tok/s | deltas(text={}, think={}) | turns={} | in={} out={} cache_read={}]",
+                    ttft_ms,
+                    total_ms,
+                    tps,
+                    text_deltas,
+                    thinking_deltas,
+                    result.turns,
+                    result.usage.input,
+                    result.usage.output,
+                    result.usage.cache_read
+                );
+            }
+            AgentEvent::RunFailed { error, .. } => {
+                if printed_text || in_thinking {
+                    println!();
+                }
+                eprintln!("  [failed | {:?}: {}]", error.kind, error.message);
+            }
+            AgentEvent::RunCancelled { .. } => {
+                println!("\n  [cancelled]");
+            }
+            AgentEvent::RunBudgetExceeded { reason, .. } => {
+                println!("\n  [budget exceeded: {reason:?}]");
+            }
+            _ => {}
+        }
+    }
+
+    if let Ok(res) = stream.result().await {
+        if res.status != RunStatus::Completed && !printed_text {
+            eprintln!("  [status={:?}]", res.status);
+        }
+    }
+}
+
+#[tokio::main]
+async fn main() {
+    if std::env::var("DEEPSEEK_API_KEY")
+        .map(|v| v.trim().is_empty())
+        .unwrap_or(true)
+    {
+        eprintln!("Missing DEEPSEEK_API_KEY environment variable.");
+        eprintln!("Example (PowerShell): $env:DEEPSEEK_API_KEY = \"sk-...\"");
+        std::process::exit(2);
+    }
+
+    let args = parse_args();
+    let app = App::new();
+
+    // Mount provider@1 configured for DeepSeek OpenAI-compatible endpoint.
+    // `api_key` is intentionally omitted so ProviderService resolves `DEEPSEEK_API_KEY` from env.
+    let mut models = serde_json::Map::new();
+    models.insert(
+        "deepseek-flash".to_string(),
+        json!({
+            "id": "deepseek-flash",
+            "provider": "deepseek",
+            "reasoning": true,
+            "context_window": 1048576,
+            "max_tokens": 4096
+        }),
+    );
+    models.insert(
+        "deepseek-v4-pro".to_string(),
+        json!({
+            "id": "deepseek-v4-pro",
+            "provider": "deepseek",
+            "reasoning": true,
+            "context_window": 1048576,
+            "max_tokens": 4096
+        }),
+    );
+    models.insert(
+        "deepseek-chat".to_string(),
+        json!({
+            "id": "deepseek-chat",
+            "provider": "deepseek",
+            "max_tokens": 4096
+        }),
+    );
+    models.insert(
+        "deepseek-reasoner".to_string(),
+        json!({
+            "id": "deepseek-reasoner",
+            "provider": "deepseek",
+            "reasoning": true,
+            "max_tokens": 4096
+        }),
+    );
+    if !models.contains_key(&args.model) {
+        models.insert(
+            args.model.clone(),
+            json!({
+                "id": args.model,
+                "provider": "deepseek",
+                "max_tokens": 4096
+            }),
+        );
+    }
+
+    let provider_cfg = json!({
+        "providers": {
+            "deepseek": {
+                "api": "openai-completions",
+                "base_url": "https://api.deepseek.com/v1",
+                "compat": {
+                    "supports_store": false,
+                    "supports_developer_role": false,
+                    "supports_reasoning_effort": false,
+                    "supports_usage_in_streaming": true,
+                    "max_tokens_field": "max_tokens",
+                    "thinking_format": "reasoning_content",
+                    "supports_strict_tools": false
+                }
+            }
+        },
+        "models": models,
+        "default_model": args.model
+    });
+    app.plugin(Arc::new(ProviderPlugin::new()), provider_cfg)
+        .await
+        .expect("mount provider@1");
+
+    if let Some(ws) = args.workspace.as_deref() {
+        app.plugin(
+            Arc::new(ToolsPlugin::new()),
+            json!({
+                "workspace_root": ws,
+                "enable_shell": args.enable_shell
+            }),
+        )
+        .await
+        .expect("mount tools@1");
+    }
+
+    if let Some(sdir) = args.session_dir.as_deref() {
+        app.plugin(Arc::new(SessionPlugin::new()), json!({ "data_dir": sdir }))
+            .await
+            .expect("mount session@1");
+    }
+
+    // Mount engine@1 (tools@1 and session@1 are statically declared optional).
+    let engine_cfg = json!({
+        "default_model": args.model,
+        "default_system_prompt": args.system_prompt,
+        "require_session_service": args.session_dir.is_some()
+    });
+    let mut engine_plugin = EnginePlugin::new();
+    if args.approve_writes {
+        engine_plugin = engine_plugin.with_tool_policy(Arc::new(
+            GovernedToolPolicy::new().with_approval_provider(Arc::new(StdinApprovalProvider)),
+        ));
+    }
+    app.plugin(Arc::new(engine_plugin), engine_cfg)
+        .await
+        .expect("mount engine@1");
+
+    let engine = EngineService::of(&app.root).expect("resolve engine@1");
+    let session_id = args.session_id;
+
+    if args.resume {
+        println!("[resuming session `{session_id}`]");
+        run_request(&engine, &args.model, RunRequest::resume(&session_id)).await;
+        if args.prompts.is_empty() {
+            app.close().await;
+            return;
+        }
+    }
+
+    if !args.prompts.is_empty() {
+        for prompt in &args.prompts {
+            println!("user> {prompt}");
+            run_request(
+                &engine,
+                &args.model,
+                RunRequest::user_text(&session_id, prompt),
+            )
+            .await;
+        }
+        app.close().await;
+        return;
+    }
+
+    let mut current_model = args.model;
+    println!("cordis-agent DeepSeek REPL (model={current_model}, session={session_id})");
+    println!("Commands: /model <deepseek-chat|deepseek-reasoner> | /reset | /exit\n");
+
+    loop {
+        print!("you> ");
+        let _ = io::stdout().flush();
+        let mut line = String::new();
+        match io::stdin().read_line(&mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed == "/exit" || trimmed == "/quit" {
+            break;
+        }
+        if trimmed == "/reset" {
+            match engine.reset_session(&session_id).await {
+                Ok(()) => println!("  [session reset]"),
+                Err(err) => eprintln!("  [reset error] {:?}: {}", err.kind, err.message),
+            }
+            continue;
+        }
+        if let Some(next_model) = trimmed.strip_prefix("/model ") {
+            let next_model = next_model.trim();
+            if !next_model.is_empty() {
+                current_model = next_model.to_string();
+                println!("  [switched model to {current_model}]");
+            }
+            continue;
+        }
+        run_request(
+            &engine,
+            &current_model,
+            RunRequest::user_text(&session_id, trimmed),
+        )
+        .await;
+    }
+
+    app.close().await;
+}

@@ -37,12 +37,20 @@ struct SpawnAllowEntry {
     boundary: &'static str,
 }
 
-/// Liveness-pinned call-site inventory of production task/thread spawns under `crates/*/src/`.
+/// Liveness-pinned call-site inventory of production task/thread/process spawns under `crates/*/src/`.
 ///
 /// Keyed by `(file, enclosing_symbol, call_kind)` rather than file totals, so replacing an
 /// allowlisted spawn with an unregistered one elsewhere in the same file always fails CI.
-/// Empty since Stage 2: all production background tasks run via fiber-scoped `Ctx::spawn_scoped`.
-const PRODUCTION_SPAWN_ALLOWLIST: &[SpawnAllowEntry] = &[];
+/// Background async tasks still run exclusively via fiber-scoped `Ctx::spawn_scoped`; the single
+/// pinned entry below is `std::process::Command::spawn()` for OS subprocess execution inside
+/// `cordis-agent-tools` (reaped via RAII `ChildGuard` + process-tree termination on cancel/timeout).
+const PRODUCTION_SPAWN_ALLOWLIST: &[SpawnAllowEntry] = &[SpawnAllowEntry {
+    file: "crates/tools/src/shell.rs",
+    enclosing_fn: "spawn_shell_child",
+    call_kind: ".spawn()",
+    count: 1,
+    boundary: "std::process::Command::spawn for workspace shell tool; reaped by RAII ChildGuard + process-tree kill on cancel/timeout",
+}];
 
 #[derive(Debug, Clone, Copy)]
 struct CrateRule {
@@ -79,6 +87,36 @@ const CRATE_RULES: &[CrateRule] = &[
             "cordis-agent-engine",
             "cordis-agent-tools",
             "cordis-agent-session",
+            "cordis-agent-cli",
+            "cordis-agent-tui",
+        ],
+        forbidden_tokio_features: &["full"],
+    },
+    CrateRule {
+        name: "cordis-agent-tools",
+        tier: 1,
+        allowed_deps_only: None,
+        forbidden_deps: &[
+            "rust-cordis-host",
+            "cordis-agent-invoker",
+            "cordis-agent-provider",
+            "cordis-agent-engine",
+            "cordis-agent-session",
+            "cordis-agent-cli",
+            "cordis-agent-tui",
+        ],
+        forbidden_tokio_features: &["full"],
+    },
+    CrateRule {
+        name: "cordis-agent-session",
+        tier: 1,
+        allowed_deps_only: None,
+        forbidden_deps: &[
+            "rust-cordis-host",
+            "cordis-agent-invoker",
+            "cordis-agent-provider",
+            "cordis-agent-tools",
+            "cordis-agent-engine",
             "cordis-agent-cli",
             "cordis-agent-tui",
         ],
@@ -835,6 +873,7 @@ fn check_engine_boundaries(repo_root: &Path) -> Vec<String> {
 
     let mut violations = Vec::new();
     let mut seen_rel: BTreeSet<String> = BTreeSet::new();
+    let mut core_file_count = 0usize;
     for file in files {
         let rel_from_src = rel_posix(&file, &src_root);
         seen_rel.insert(rel_from_src.clone());
@@ -861,6 +900,7 @@ fn check_engine_boundaries(repo_root: &Path) -> Vec<String> {
                 &forbidden_for_service,
             ));
         } else {
+            core_file_count += 1;
             violations.extend(check_module_boundary_source(
                 &source,
                 "engine core 层",
@@ -873,22 +913,50 @@ fn check_engine_boundaries(repo_root: &Path) -> Vec<String> {
         }
     }
 
-    for required in [
-        "config.rs",
-        "error.rs",
-        "session.rs",
-        "tools.rs",
-        "loop_runner.rs",
-        "service.rs",
-        "plugin.rs",
-    ] {
+    // Fail closed on the three structural entry layers (`lib.rs`, `service.rs`, `plugin.rs`)
+    // plus every top-level `mod` declared in `lib.rs`, instead of hardcoding internal filenames
+    // so core modules (e.g. `run/*`, `event.rs`) can be refactored cleanly without churn.
+    for required in ["lib.rs", "service.rs", "plugin.rs"] {
         if !seen_rel.contains(required) {
             violations.push(format!(
                 "crates/engine/src/{required} 缺失，engine 内部 DAG 守卫 fail closed"
             ));
         }
     }
+    if core_file_count == 0 {
+        violations.push(
+            "crates/engine/src 下未发现任何 core 模块文件，engine 内部 DAG 守卫 fail closed"
+                .to_string(),
+        );
+    }
+    match collect_declared_submodules(&lib_source) {
+        Ok(mods) => {
+            for mod_name in mods {
+                let file_mod = format!("{mod_name}.rs");
+                let dir_mod = format!("{mod_name}/mod.rs");
+                if !seen_rel.contains(&file_mod) && !seen_rel.contains(&dir_mod) {
+                    violations.push(format!(
+                        "crates/engine/src/lib.rs 声明了模块 `{mod_name}`，但既无 `{file_mod}` 也无 `{dir_mod}`"
+                    ));
+                }
+            }
+        }
+        Err(err) => violations.push(format!("解析 crates/engine/src/lib.rs 模块声明失败: {err}")),
+    }
     violations
+}
+
+fn collect_declared_submodules(lib_source: &str) -> Result<Vec<String>, String> {
+    let ast = syn::parse_file(lib_source).map_err(|e| e.to_string())?;
+    let mut mods = Vec::new();
+    for item in ast.items {
+        if let syn::Item::Mod(m) = item {
+            if m.content.is_none() && !has_cfg_test(&m.attrs) {
+                mods.push(ident_name(&m.ident));
+            }
+        }
+    }
+    Ok(mods)
 }
 
 // ============================================================================
@@ -2586,12 +2654,28 @@ mod tests {
                     ]
                 },
                 {
+                    "name": "cordis-agent-tools",
+                    "manifest_path": "/repo/crates/tools/Cargo.toml",
+                    "dependencies": [
+                        { "name": "cordis-agent-ir", "kind": null, "features": [] }
+                    ]
+                },
+                {
+                    "name": "cordis-agent-session",
+                    "manifest_path": "/repo/crates/session/Cargo.toml",
+                    "dependencies": [
+                        { "name": "cordis-agent-ir", "kind": null, "features": [] }
+                    ]
+                },
+                {
                     "name": "cordis-agent-engine",
                     "manifest_path": "/repo/crates/engine/Cargo.toml",
                     "dependencies": [
                         { "name": "cordis-agent-ir", "kind": null, "features": [] },
                         { "name": "rust-cordis-sdk", "kind": null, "features": [] },
-                        { "name": "cordis-agent-provider", "kind": "dev", "features": [] }
+                        { "name": "cordis-agent-provider", "kind": "dev", "features": [] },
+                        { "name": "cordis-agent-tools", "kind": "dev", "features": [] },
+                        { "name": "cordis-agent-session", "kind": "dev", "features": [] }
                     ]
                 }
             ]
@@ -3156,6 +3240,28 @@ version = "0.59.0"
             assert!(
                 !v.is_empty(),
                 "engine service 逆向依赖 `{bad_service}` 必须被 AST 守卫拦截"
+            );
+        }
+
+        // Nested core module (`crates/engine/src/run/tool_phase.rs`) must also be blocked from
+        // referencing `service` or `plugin` via `super::super::*` or `crate::*`.
+        for bad_nested in [
+            "use super::super::service::EngineService;",
+            "use super::super::plugin::EnginePlugin;",
+            "use crate::service::ENGINE_SERVICE_KEY;",
+        ] {
+            let v = check_module_boundary_source(
+                bad_nested,
+                "engine core 层",
+                "crates/engine/src/run/tool_phase.rs",
+                vec!["run".to_string(), "tool_phase".to_string()],
+                "cordis_agent_engine",
+                &["service", "plugin"],
+                &forbidden_core,
+            );
+            assert!(
+                !v.is_empty(),
+                "engine 嵌套 core 模块逆向依赖 `{bad_nested}` 必须被 AST 守卫拦截"
             );
         }
     }
