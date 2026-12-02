@@ -8,8 +8,9 @@
 //! Optional flags:
 //!   --model <deepseek-chat|deepseek-reasoner>  (default: deepseek-chat)
 //!   --system "<system prompt>"
-//!   --workspace <dir>      (mount real `tools@1` sandboxed at `<dir>` for read/edit/search/shell)
+//!   --workspace <dir>      (mount real `tools@1` confined at `<dir>` for read/edit/search/shell)
 //!   --no-shell             (disable the `shell` tool when `--workspace` is enabled)
+//!   --read-only            (hide write/shell tools and run engine in read-only inspection mode)
 //!   --approve-writes       (prompt on stdin before executing non-read_only tools)
 //!   --session-dir <dir>    (mount persistent JSONL `session@1` storing history under `<dir>`)
 //!   --session-id <id>      (session ID to use/resume; default: cli-chat)
@@ -67,6 +68,7 @@ struct CliArgs {
     system_prompt: String,
     workspace: Option<String>,
     enable_shell: bool,
+    read_only: bool,
     approve_writes: bool,
     session_dir: Option<String>,
     session_id: String,
@@ -80,6 +82,7 @@ fn parse_args() -> CliArgs {
         "You are a concise, helpful AI assistant running on cordis-agent.".to_string();
     let mut workspace = None;
     let mut enable_shell = true;
+    let mut read_only = false;
     let mut approve_writes = false;
     let mut session_dir = None;
     let mut session_id = DEFAULT_SESSION_ID.to_string();
@@ -105,6 +108,9 @@ fn parse_args() -> CliArgs {
             }
             "--no-shell" => {
                 enable_shell = false;
+            }
+            "--read-only" => {
+                read_only = true;
             }
             "--approve-writes" => {
                 approve_writes = true;
@@ -137,6 +143,7 @@ fn parse_args() -> CliArgs {
         system_prompt,
         workspace,
         enable_shell,
+        read_only,
         approve_writes,
         session_dir,
         session_id,
@@ -277,6 +284,22 @@ async fn main() {
     let args = parse_args();
     let app = App::new();
 
+    // Host-level least-privilege authorization hook: only `cordis-agent-engine` (or host root)
+    // may invoke `tools@1::execute`, preventing arbitrary sibling plugins from calling shell/fs.
+    app.store
+        .set_call_auth_hook(Some(Arc::new(|caller, service, method| {
+            if service == "tools@1"
+                && method == "execute"
+                && !(caller.is_root || caller.plugin == "cordis-agent-engine")
+            {
+                return Err(format!(
+                    "caller `{}` is not authorized to invoke tools@1::execute",
+                    caller.plugin
+                ));
+            }
+            Ok(())
+        })));
+
     // Mount provider@1 configured for DeepSeek OpenAI-compatible endpoint.
     // `api_key` is intentionally omitted so ProviderService resolves `DEEPSEEK_API_KEY` from env.
     let mut models = serde_json::Map::new();
@@ -369,11 +392,12 @@ async fn main() {
             .expect("mount session@1");
     }
 
-    // Mount engine@1 (tools@1 and session@1 are statically declared optional).
+    // Mount engine@1 (tools@1, session@1, and approval@1 are statically declared optional).
     let engine_cfg = json!({
         "default_model": args.model,
         "default_system_prompt": args.system_prompt,
-        "require_session_service": args.session_dir.is_some()
+        "require_session_service": args.session_dir.is_some(),
+        "read_only_mode": args.read_only
     });
     let mut engine_plugin = EnginePlugin::new();
     if args.approve_writes {

@@ -65,7 +65,7 @@
   4. **单工具超时与取消边界**：
      - 每次工具调用的有效超时为 `min(effective_tool_timeout_ms, 剩余 max_wall_time_ms)`，并写入 `ToolExecutionRequest.timeout_ms` 透传给工具提供方。
      - **取消契约边界**：`tools@1::list` 与 `tools@1::execute` 均通过 `Ctx::call_iface_with(..., CallOptions::new().with_cancel(tool_cancel))` 传递派生自 `run_cancel` 的子取消令牌（单工具超时到期同样立即触发 `tool_cancel.cancel()` 与 Drop-to-Cancel），将协作取消统一传播至 T1 `CallContext::cancel()` 与 T2 `OP_CANCEL`（`sdk::Ctx::on_cancel`），同时继续透传 `ToolExecutionRequest.timeout_ms`（流式 stdout 进度输出留至 Phase 2）。
-  5. **单工具输出字节上限**：单条 `ToolExecutionOutput` 文本总字节数超过 `max_tool_output_bytes`（默认 `128 KiB`）时，在 UTF-8 字符边界安全截断并附加 `[truncated: N bytes omitted]`，防止无压缩的 MVP 被单条巨型日志打爆上下文或 OOM。
+  5. **分级输出与图片字节上限**：单条 `ToolExecutionOutput` 文本总字节数超过 `max_tool_output_bytes`（默认 `32 KiB`，最小 `1 KiB`）时在 UTF-8 字符边界做头尾（40%/60%）安全截断；单轮所有工具输出总字节数超过 `max_turn_tool_output_bytes`（默认 `128 KiB`）时按模型调用序确定性水填裁剪；单条工具图片载荷受 `max_tool_image_bytes`（默认 `4 MiB`）约束，防止单条或多条巨型日志/截图打爆上下文或 OOM。
 
 ### 决策 4：工具触发条件、完整 `StopReason` 路由表、取消可见标记与权威层历史不变式
 
@@ -140,8 +140,8 @@
   - `RunRequest { session_id: String, input: Vec<UserContent>, model: Option<String>, system_prompt: Option<String>, tool_choice: Option<ToolChoice>, provider_options: WireStreamOptions, budget: Option<TurnBudget>, tool_timeout_ms: Option<u64> }`（`session_id` 与 `input` 必须非空；`model` 仅允许模型别名，缺省回退 `EnginePluginConfig::default_model` 再回退 `provider@1` 默认模型；`budget` 与 `tool_timeout_ms` 均可在单次 `run` 覆盖默认配置并接受非零校验）
   - `SteerRequest { session_id: String, content: Vec<UserContent> }`（均非空）
   - `CancelRequest { session_id: String }` / `SessionRequest { session_id: String }`
-- **`EnginePluginConfig`**（`Plugin::validate()` 静态校验）：
-  - `default_model: Option<String>`、`default_system_prompt: Option<String>`、`default_budget: TurnBudget`、`max_parallel_tools: usize`（默认 `8`，`>= 1`）、`max_tool_output_bytes: usize`（默认 `131_072`，`>= 1024`）、`default_tool_timeout_ms: Option<u64>`（默认 `Some(60_000)`，拒绝 `Some(0)`）、`max_steer_queue: usize`（默认 `16`，`>= 1`）、`max_sessions: usize`（默认 `1024`，`>= 1`）、`event_channel_capacity: usize`（默认 `64`，`>= 1`）。
+- **`EnginePluginConfig`**（`Plugin::validate()` 静态校验 + `Plugin::config_schema()` JSON Schema + `Plugin::volatile_paths()` 原地热更新）：
+  - `default_model: Option<String>`、`default_system_prompt: Option<String>`、`default_budget: TurnBudget`、`max_parallel_tools: usize`（默认 `8`，`>= 1`）、`max_tool_output_bytes: usize`（默认 `32_768`，`>= 1024`）、`max_turn_tool_output_bytes: usize`（默认 `131_072`，`>= 1024`）、`max_tool_image_bytes: usize`（默认 `4_194_304`，`>= 1024`）、`default_tool_timeout_ms: Option<u64>`（默认 `Some(60_000)`，拒绝 `Some(0)`）、`cancel_grace_ms: u64`（默认 `200`）、`max_steer_queue: usize`（默认 `16`，`>= 1`）、`max_sessions: usize`（默认 `1024`，`>= 1`）、`max_concurrent_runs: usize`（默认 `64`，`>= 1`）、`store_timeout_ms: u64`（默认 `10_000`，`>= 1`）、`event_channel_capacity: usize`（默认 `64`，`>= 1`）、`read_only_mode: bool`（默认 `false`）、`approval_mode: ApprovalMode`（默认 `auto`）。
 - **方法矩阵**：
 
   | 方法 | `call_iface`（值面） | `call_iface_stream`（流面） |

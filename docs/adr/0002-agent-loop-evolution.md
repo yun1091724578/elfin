@@ -70,11 +70,21 @@ crates/engine/src/
 - 验收：`run/mod.rs ≤ 260 行`；`fmt` / `clippy -D warnings` / `xtask arch` / `xtask test` 全绿。
 
 ### Step B：落地首批真实 `tools@1` 插件（Tier 1，`cordis-agent-tools`）
-- 实现工作区路径沙箱与 `read_file`、`edit_file`、`search_files`、`shell`（跨平台进程树取消 + 临时文件有界捕获，零管线死锁），接入 `chat_repl` 跑通真实端到端编码任务。
+- 实现工作区路径约束（非 OS 内核沙箱）与 `read_file`、`edit_file`、`search_files`、`shell`，已完成生产级加固：
+  - `shell` 默认环境变量白名单隔离（`env_clear()` 防止 API Key/Token 泄漏）、Windows Job Object 进程树/孙进程杀灭、`cmd /D /S /C` `raw_arg` 原生引号保留、Windows 控制台/ANSI 代码页无损解码、受控阻塞 IO 卸载（`blocking::run_blocking_io` 登记于 `xtask arch` 白名单）；
+  - `fs_tools` 支持 UTF-8 BOM + CRLF/LF 无损编辑、唯一临时文件 + `sync_data` + `MoveFileExW`/`rename` 原子写、先读后改与外部修改 `(len, mtime, hash)` 冲突校验、递归 `.gitignore` 规则遵守。
 
-### Step C：以真实负载校准策略平面与持久化 `session@1`
-- 基于真实工具运行数据落地进程内策略 trait：`ContextPolicy`（确定性剪枝 + LLM 摘要 + `ContextLengthExceeded` 压缩重试）、`ToolPolicy` + `ApprovalProvider`（fail-closed 审批 + 大输出 spill）、`Observer`（经 `ctx.emit` 发只读 `agent/*` 观测事件）、重复工具调用防死循环。
-- 最后抽出独立 Tier 1 `cordis-agent-session`（`session@1`，JSONL/SQLite，CAS 乐观锁 + 显式后端 fail-closed，不静默回退内存）。
+### Step C：以真实负载校准策略平面、持久化 `session@1` 与 Cordis 深度集成（已全部落地）
+- **KV-Cache 友好上下文策略（`ContextPolicy`）**：`CompactionCheckpoint` 持久化至 `SessionRecord` / `SessionAppend` 与 JSONL；大步长切点冻结前缀（跨轮与跨重启逐字节一致，不重复调用 Summarizer）；模型窗口元数据感知（`provider@1::list_models` 按比例缩放 soft/hard 阈值）；分语种（CJK）+ 固定图片 token 估算；摘要头尾保尾；`Message::User { synthetic: true }` 标记保护 DeepSeek `reasoning_content` 边界。
+- **工具治理与外部审批（`ToolPolicy` + `approval@1` + `read_only_mode`）**：
+  - `EnginePlugin::optional_inject()` 静态声明 `["tools@1", "session@1", "approval@1"]`；新增 `CordisApprovalProvider` 调用 `approval@1::decide`（严格 fail-closed + 协作取消传播），支持外部 UI 插件接入审批；
+  - 引擎级与请求级 `read_only_mode` 在 `snapshot_tool_catalog` 阶段直接隐藏非只读工具并在 `before_tool` 二次兜底；
+  - O(1) 尾部窗口 doom-loop 防护（支持周期 1 与周期 2 `A→B→A→B` 震荡检测）、碰撞安全的 `{pid}_{seq}` 有界 spill 目录、`AllowWithArgs` 改写审计留痕。
+- **持久化 `session@1`（Tier 1，`cordis-agent-session`）**：
+  - JSONL 增量追加 + 跨进程 OS 排他文件锁（Windows `LockFileEx` / Unix `flock`，支持取消轮询）+ 锁校验 O(1) 元数据缓存 + 受控阻塞 IO 卸载；
+  - 引擎侧 `SessionJournal::load` 自动修复崩溃遗留孤儿 `ToolCall`（补 `[TOOL_OUTCOME_UNKNOWN]` + `<turn_aborted reason="recovered_crash">`），`EventSink` 修复慢消费者合并卡滞并支持 `ToolCallDelta` 无损合并与终态不丢字。
+- **Cordis 高级能力与向前兼容**：
+  - 四个核心插件实现 `Plugin::config_schema()`；`EnginePlugin` 与 `ToolsPlugin` 实现 `volatile_paths()` + `apply_volatile()` 原地热更新；`chat_repl` 示范 `Store::set_call_auth_hook` 最小权限调用校验；`AgentEvent` 增加 `#[serde(other)] Unknown` 向前兼容变体。
 
 ---
 
