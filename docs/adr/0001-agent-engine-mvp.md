@@ -3,7 +3,7 @@
 - **状态**：Accepted（Rev 2）
 - **日期**：2026-12-02
 - **适用范围**：`cordis-agent-ir`（Tier 0）、`cordis-agent-provider`（复用共享请求信封）、`cordis-agent-engine`（Tier 2）、`xtask/src/arch.rs`
-- **基线依赖**：`rust-cordis-sdk 0.1.8`（`default-features = false`）
+- **基线依赖**：`rust-cordis-sdk 0.1.9`（`default-features = false`，含 `rust-cordis` ADR 0013 三平面能力：`Plugin::optional_inject`、统一 `cordis::core::ErrorPayload` + T1 `TraceSink` 精确错误码、`CallContext` / `CallOptions::with_cancel` / `OP_CANCEL`）
 
 ---
 
@@ -28,8 +28,8 @@
   - `rust-cordis-host`、`cordis-agent-cli`、`cordis-agent-tui`
   - （集成测试仅允许通过 `[dev-dependencies]` 引入 `cordis-agent-provider` 的 `TapeReplayTransport` 与 `ProviderPlugin`）
 - 主循环全部通过 Cordis 服务接口协作：
-  - 必需依赖：`Inject::required(["provider@1"])`，经 `Ctx::call_iface_stream("provider@1", 1, "stream", ...)` 调用，利用 `rust-cordis 0.1.8` 的 `AsyncStream::drop` 同步取消上游流任务，并自动继承 `correlation_id`、结构化 ADR 0004 `ErrorPayload` 与 T1 `TraceSink` 追踪。
-  - 可选依赖：`Inject::optional(["tools@1"])`（未挂载时退化为纯对话模式，模型工具列表为空）。
+  - 必需依赖：`Plugin::inject()` 声明 `Inject::of(&["provider@1"])`，经 `Ctx::call_iface_stream_with("provider@1", 1, "stream", ..., CallOptions::new().with_cancel(run_cancel))` 调用，将显式运行取消与 `AsyncStream::drop`（Drop-to-Cancel）统一传播至 T1 `CallContext::cancel()` 与 T2 `OP_CANCEL`，并自动继承 `correlation_id`、结构化 ADR 0004 `ErrorPayload` 与 T1 `TraceSink` 精确错误码追踪。
+  - 可选依赖：`Plugin::optional_inject()` 静态声明 `["tools@1"]`（挂载前即可被 `Capabilities` / `inspect` / `loader.report` / `MethodAllowList` 审阅，挂载后由内核硬封闭；未挂载时退化为纯对话模式，模型工具列表为空）。
 - 将 `provider@1` 请求信封（`ProviderCallRequest`）上移至 `cordis-agent-ir`，由 `provider` 与 `engine` 共同复用，消除手拼 JSON 漂移。
 - 延续 `xtask arch` **零裸 `spawn` 守卫**：所有后台任务一律通过 `Ctx::spawn_scoped` / `Fiber::spawn_scoped` 绑定到宿主 fiber 生命周期。
 - **单次 `run` 前缀与配置冻结不变式**：
@@ -64,7 +64,7 @@
      - **执行中被中止（`TOOL_OUTCOME_UNKNOWN`）**：**已经发起执行**但在飞期间被 `cancel`、单工具超时或 `max_wall_time_ms` 中止的工具，补齐合成 `ToolResultMessage { is_error: true }`，明确前缀 `[TOOL_OUTCOME_UNKNOWN]` 及耗时（如 `aborted after {elapsed}ms; side effects may have partially occurred — verify current state before retrying`），防止模型盲目重跑重复副作用。
   4. **单工具超时与取消边界**：
      - 每次工具调用的有效超时为 `min(effective_tool_timeout_ms, 剩余 max_wall_time_ms)`，并写入 `ToolExecutionRequest.timeout_ms` 透传给工具提供方。
-     - **取消契约边界**：T1 Rust 工具在取消/超时时直接 drop future 并由工具内部清理资源/子进程；T2 跨 ABI `call_iface` 值调用受限于同步值协议无法由宿主强杀，依赖工具侧尊重 `timeout_ms` 并自行回收子进程组（跨 ABI 可取消流式工具留至 Phase 2）。
+     - **取消契约边界**：`tools@1::list` 与 `tools@1::execute` 均通过 `Ctx::call_iface_with(..., CallOptions::new().with_cancel(tool_cancel))` 传递派生自 `run_cancel` 的子取消令牌（单工具超时到期同样立即触发 `tool_cancel.cancel()` 与 Drop-to-Cancel），将协作取消统一传播至 T1 `CallContext::cancel()` 与 T2 `OP_CANCEL`（`sdk::Ctx::on_cancel`），同时继续透传 `ToolExecutionRequest.timeout_ms`（流式 stdout 进度输出留至 Phase 2）。
   5. **单工具输出字节上限**：单条 `ToolExecutionOutput` 文本总字节数超过 `max_tool_output_bytes`（默认 `128 KiB`）时，在 UTF-8 字符边界安全截断并附加 `[truncated: N bytes omitted]`，防止无压缩的 MVP 被单条巨型日志打爆上下文或 OOM。
 
 ### 决策 4：工具触发条件、完整 `StopReason` 路由表、取消可见标记与权威层历史不变式
@@ -134,7 +134,7 @@
 
 ### 决策 7：`engine@1` 双面契约、完整 Schema、事件流与测试确定性
 
-`EnginePlugin` 在 Cordis 注册 `"engine@1"`，同时提供 T1 强类型 `EngineService::of(&ctx)` 与 `ExternService` JSON/流面（`trace_native_calls() == true`、`is_async_stream() == true`、`stream_window() == 64`、ADR 0004 `ErrorPayload`、两级 `correlation_id` 优先级：`current_correlation_id()` → `request.provider_options.correlation_id`）：
+`EnginePlugin` 在 Cordis 注册 `"engine@1"`（静态声明 `optional_inject = ["tools@1"]` 与 `version`），同时提供 T1 强类型 `EngineService::of(&ctx)` 与 `ExternService` JSON/流面（`trace_native_calls() == true`、`is_async_stream() == true`、`stream_window() == 64`、统一 `cordis::core::ErrorPayload` 且 T1 `TraceSink` 保留精确错误码、`CallContext::cancel()` 接入 `run` 值/流面取消、两级 `correlation_id` 优先级：`current_correlation_id()` → `request.provider_options.correlation_id`）：
 
 - **入参 Schema（全部 `#[serde(deny_unknown_fields)]`）**：
   - `RunRequest { session_id: String, input: Vec<UserContent>, model: Option<String>, system_prompt: Option<String>, tool_choice: Option<ToolChoice>, provider_options: WireStreamOptions, budget: Option<TurnBudget>, tool_timeout_ms: Option<u64> }`（`session_id` 与 `input` 必须非空；`model` 仅允许模型别名，缺省回退 `EnginePluginConfig::default_model` 再回退 `provider@1` 默认模型；`budget` 与 `tool_timeout_ms` 均可在单次 `run` 覆盖默认配置并接受非零校验）
