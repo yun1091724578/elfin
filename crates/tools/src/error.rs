@@ -1,6 +1,16 @@
 //! Typed error hierarchy for `cordis-agent-tools` (`tools@1`).
 
+use cordis_agent_ir::ToolExecutionOutput;
 use std::fmt;
+
+#[derive(Debug, Clone)]
+pub(crate) enum ToolExecOutcome {
+    Completed(ToolExecutionOutput),
+    Cancelled {
+        certainty: &'static str,
+        message: String,
+    },
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToolsError {
@@ -43,7 +53,8 @@ impl std::error::Error for ToolsError {}
 impl From<crate::blocking::BlockingError> for ToolsError {
     fn from(err: crate::blocking::BlockingError) -> Self {
         match err {
-            crate::blocking::BlockingError::Cancelled(m) => Self::Cancelled(m),
+            crate::blocking::BlockingError::CancelledBeforeStart(m)
+            | crate::blocking::BlockingError::CancelledInFlight(m) => Self::Cancelled(m),
             crate::blocking::BlockingError::Failed(m) => Self::Io(m),
         }
     }

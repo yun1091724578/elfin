@@ -329,9 +329,12 @@ fn truncate_content_blocks(
         }
     }
 
+    // Reserve budget for the truncation notice so total output stays within `max_text_bytes`.
+    let max_notice_bytes = format!("[truncated: {text_bytes} bytes omitted]").len();
+    let content_budget = max_text_bytes.saturating_sub(max_notice_bytes.saturating_add(2));
     // Head+Tail split (40% head / 60% tail) keeps command preamble AND trailing errors/stack traces.
-    let head_budget = (max_text_bytes / 5).saturating_mul(2);
-    let tail_budget = max_text_bytes.saturating_sub(head_budget);
+    let head_budget = (content_budget / 5).saturating_mul(2);
+    let tail_budget = content_budget.saturating_sub(head_budget);
     let head_end = floor_char_boundary(&all_text, head_budget);
     let raw_tail_start = all_text.len().saturating_sub(tail_budget).max(head_end);
     let tail_start = ceil_char_boundary(&all_text, raw_tail_start);
@@ -339,7 +342,7 @@ fn truncate_content_blocks(
     let omitted = text_bytes.saturating_sub(kept_bytes);
     let notice = format!("[truncated: {omitted} bytes omitted]");
 
-    let truncated_text = match (head_end > 0, tail_start < all_text.len()) {
+    let mut truncated_text = match (head_end > 0, tail_start < all_text.len()) {
         (true, true) => format!(
             "{}\n{notice}\n{}",
             &all_text[..head_end],
@@ -349,6 +352,10 @@ fn truncate_content_blocks(
         (false, true) => format!("{notice}\n{}", &all_text[tail_start..]),
         (false, false) => notice,
     };
+    if truncated_text.len() > max_text_bytes {
+        let cut = floor_char_boundary(&truncated_text, max_text_bytes);
+        truncated_text.truncate(cut);
+    }
 
     content.push(UserContent::Text {
         text: truncated_text,
@@ -401,11 +408,37 @@ pub(crate) async fn execute_single_tool(
     // Derive a child token from `run_cancel` so either run cancellation OR this tool's own
     // `effective_timeout` immediately signals approval hooks and T1/T2 tool execution.
     let tool_cancel = run_cancel.child();
+    let deadline = effective_timeout.map(|dur| tokio::time::Instant::now() + dur);
     let mut args_rewritten = false;
-    match tool_policy
-        .before_tool(tool_ctx.clone(), tool_cancel.clone())
-        .await
-    {
+    let before_res = match deadline {
+        Some(dl) => {
+            match tokio::time::timeout_at(
+                dl,
+                tool_policy.before_tool(tool_ctx.clone(), tool_cancel.clone()),
+            )
+            .await
+            {
+                Ok(res) => res,
+                Err(_) => {
+                    tool_cancel.cancel();
+                    return make_not_started_result(
+                        call,
+                        &format!(
+                            "tool `{}` approval/policy timed out before execution",
+                            call.name
+                        ),
+                        clock,
+                    );
+                }
+            }
+        }
+        None => {
+            tool_policy
+                .before_tool(tool_ctx.clone(), tool_cancel.clone())
+                .await
+        }
+    };
+    match before_res {
         Ok(ToolDecision::Allow) => {}
         Ok(ToolDecision::AllowWithArgs(new_args)) => {
             if new_args != tool_ctx.arguments {
@@ -431,7 +464,7 @@ pub(crate) async fn execute_single_tool(
         ctx,
         call,
         tool_ctx.arguments.clone(),
-        effective_timeout,
+        deadline,
         &tool_cancel,
         clock,
     )
@@ -441,7 +474,26 @@ pub(crate) async fn execute_single_tool(
         Err(terminal_result) => return terminal_result,
     };
 
-    let mut output = match tool_policy.after_tool(tool_ctx, output, tool_cancel).await {
+    let after_res = match deadline {
+        Some(dl) => {
+            match tokio::time::timeout_at(
+                dl,
+                tool_policy.after_tool(tool_ctx, output, tool_cancel.clone()),
+            )
+            .await
+            {
+                Ok(res) => res,
+                Err(_) => {
+                    tool_cancel.cancel();
+                    Ok(ToolExecutionOutput::err_text(
+                        "tool post-policy timed out (fail-closed)",
+                    ))
+                }
+            }
+        }
+        None => tool_policy.after_tool(tool_ctx, output, tool_cancel).await,
+    };
+    let mut output = match after_res {
         Ok(shaped) => shaped,
         Err(err) => {
             ToolExecutionOutput::err_text(format!("tool post-policy error (fail-closed): {err}"))
@@ -458,16 +510,41 @@ pub(crate) async fn execute_single_tool(
     build_tool_result(call, output, clock)
 }
 
+fn find_error_payload<'a>(
+    err: &'a (dyn std::error::Error + 'static),
+) -> Option<&'a cordis::core::ErrorPayload> {
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(e) = cur {
+        if let Some(payload) = e.downcast_ref::<cordis::core::ErrorPayload>() {
+            return Some(payload);
+        }
+        cur = e.source();
+    }
+    None
+}
+
 async fn invoke_tools_service(
     ctx: &Ctx,
     call: &PendingCall,
     arguments: Value,
-    effective_timeout: Option<Duration>,
+    deadline: Option<tokio::time::Instant>,
     tool_cancel: &CancelToken,
     clock: &dyn Clock,
 ) -> std::result::Result<ToolExecutionOutput, ToolResultMessage> {
-    let timeout_ms =
-        effective_timeout.map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX).max(1));
+    let remaining = deadline.map(|dl| dl.saturating_duration_since(tokio::time::Instant::now()));
+    if remaining.is_some_and(|d| d.is_zero()) {
+        tool_cancel.cancel();
+        return Err(make_not_started_result(
+            call,
+            &format!("tool `{}` deadline expired before dispatch", call.name),
+            clock,
+        ));
+    }
+    let timeout_ms = remaining.map(|d| {
+        u64::try_from(d.as_nanos().div_ceil(1_000_000))
+            .unwrap_or(u64::MAX)
+            .max(1)
+    });
     let req = ToolExecutionRequest {
         tool_call_id: call.id.clone(),
         name: call.name.clone(),
@@ -490,8 +567,8 @@ async fn invoke_tools_service(
         args_val,
         CallOptions::new().with_cancel(tool_cancel.clone()),
     );
-    let raw_outcome = match effective_timeout {
-        Some(dur) => match tokio::time::timeout(dur, call_fut).await {
+    let raw_outcome = match deadline {
+        Some(dl) => match tokio::time::timeout_at(dl, call_fut).await {
             Ok(res) => res,
             Err(_) => {
                 tool_cancel.cancel();
@@ -509,37 +586,42 @@ async fn invoke_tools_service(
         None => call_fut.await,
     };
 
-    Ok(match raw_outcome {
-        Ok(val) => match serde_json::from_value::<ToolExecutionOutput>(val) {
+    match raw_outcome {
+        Ok(val) => Ok(match serde_json::from_value::<ToolExecutionOutput>(val) {
             Ok(out) => out,
             Err(err) => ToolExecutionOutput::err_text(format!(
                 "tools@1::execute returned invalid ToolExecutionOutput: {err}"
             )),
-        },
+        }),
         Err(err) => {
-            if let Some(payload) = err.downcast_ref::<cordis::core::ErrorPayload>() {
+            if let Some(payload) = find_error_payload(err.as_ref()) {
                 let is_infra_cat = matches!(
                     payload.category.as_str(),
                     "transport" | "protocol" | "lifecycle" | "cancel"
                 );
                 if is_infra_cat && payload.certainty == "unknown" {
-                    ToolExecutionOutput::err_text(format!(
-                        "{TOOL_OUTCOME_UNKNOWN_PREFIX} tool `{}` interrupted or outcome unknown ({err}); side effects may have partially occurred — verify current state before retrying",
-                        call.name
-                    ))
+                    return Err(make_error_result(
+                        call,
+                        format!(
+                            "{TOOL_OUTCOME_UNKNOWN_PREFIX} tool `{}` interrupted or outcome unknown ({err}); side effects may have partially occurred — verify current state before retrying",
+                            call.name
+                        ),
+                        clock,
+                    ));
                 } else if is_infra_cat && payload.certainty == "not_executed" {
-                    ToolExecutionOutput::err_text(format!(
-                        "{TOOL_NOT_STARTED_PREFIX} tool `{}` did not execute ({err})",
-                        call.name
-                    ))
-                } else {
-                    ToolExecutionOutput::err_text(format!("tool `{}` failed: {err}", call.name))
+                    return Err(make_not_started_result(
+                        call,
+                        &format!("tool `{}` did not execute ({err})", call.name),
+                        clock,
+                    ));
                 }
-            } else {
-                ToolExecutionOutput::err_text(format!("tool `{}` failed: {err}", call.name))
             }
+            Ok(ToolExecutionOutput::err_text(format!(
+                "tool `{}` failed: {err}",
+                call.name
+            )))
         }
-    })
+    }
 }
 
 fn build_tool_result(
@@ -601,17 +683,31 @@ mod tests {
 
     #[test]
     fn truncate_tool_output_head_tail_respects_utf8_char_boundaries() {
-        let mut out = ToolExecutionOutput::ok_text("你好世界abcde");
-        // 17 bytes total; max_bytes = 10 -> head_budget=4 -> "你" (3B), tail_budget=6 -> "abcde" (5B).
-        truncate_tool_output(&mut out, 10);
+        let mut out =
+            ToolExecutionOutput::ok_text(format!("{}0123456789abcde", "你好世界".repeat(4)));
+        truncate_tool_output(&mut out, 48);
         let UserContent::Text { text } = &out.content[0] else {
             panic!("expected text");
         };
         assert!(
-            text.starts_with("你\n[truncated: 9 bytes omitted]\n"),
-            "{text}"
+            text.len() <= 48,
+            "exceeded max_bytes=48: {} ({text})",
+            text.len()
         );
+        assert!(text.contains("[truncated: "), "{text}");
+        assert!(text.starts_with("你"), "{text}");
         assert!(text.ends_with("abcde"), "{text}");
+
+        let mut tiny = ToolExecutionOutput::ok_text("你好世界abcde");
+        truncate_tool_output(&mut tiny, 10);
+        let UserContent::Text { text: tiny_text } = &tiny.content[0] else {
+            panic!("expected text");
+        };
+        assert!(
+            tiny_text.len() <= 10,
+            "exceeded max_bytes=10: {}",
+            tiny_text.len()
+        );
     }
 
     #[test]

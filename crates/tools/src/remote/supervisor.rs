@@ -92,9 +92,20 @@ impl WorkerSpec {
 /// Live OS child process + OS process-tree guard + NDJSON transport for a single worker generation.
 struct LiveWorker {
     pid: u32,
+    error_codes: WireErrorCodes,
     writer: Arc<FrameWriter>,
     pending: Arc<PendingTable>,
     proc_handle: Mutex<ManagedChild>,
+}
+
+impl Drop for LiveWorker {
+    fn drop(&mut self) {
+        self.pending.fail_all(WireErrorPayload::disconnected(
+            &self.error_codes,
+            "worker dropped before completing in-flight requests",
+        ));
+        self.writer.close_immediate();
+    }
 }
 
 impl LiveWorker {
@@ -280,9 +291,17 @@ impl WorkerSupervisor {
             }
         }
 
+        let eff_cancel = CancelToken::link_all([cancel, &self.shutdown_cancel]);
+
         let _gate = tokio::select! {
             biased;
-            _ = cancel.cancelled() => {
+            _ = eff_cancel.cancelled() => {
+                if self.shutdown_cancel.is_cancelled() && !cancel.is_cancelled() {
+                    return Err(WireErrorPayload::host_lifecycle(
+                        "not_executed",
+                        "worker supervisor shut down while waiting for startup",
+                    ));
+                }
                 return Err(WireErrorPayload::host_cancel(
                     "not_executed",
                     "cancelled while waiting for worker startup",
@@ -363,6 +382,7 @@ impl WorkerSupervisor {
                         // Cooldown elapsed: reset failure window cleanly so post-recovery traffic
                         // is not immediately re-tripped by pre-cooldown timestamps.
                         guard.recent_failures.clear();
+                        guard.consecutive_failures = 0;
                         guard.phase = SupervisorPhase::Idle;
                         StartPlan::Proceed {
                             backoff_wait: None,
@@ -417,7 +437,13 @@ impl WorkerSupervisor {
         if let Some(wait) = backoff_wait {
             tokio::select! {
                 biased;
-                _ = cancel.cancelled() => {
+                _ = eff_cancel.cancelled() => {
+                    if self.shutdown_cancel.is_cancelled() && !cancel.is_cancelled() {
+                        return Err(WireErrorPayload::host_lifecycle(
+                            "not_executed",
+                            "worker supervisor shut down during restart backoff",
+                        ));
+                    }
                     return Err(WireErrorPayload::host_cancel(
                         "not_executed",
                         "cancelled during worker restart backoff",
@@ -425,9 +451,21 @@ impl WorkerSupervisor {
                 }
                 _ = tokio::time::sleep(wait) => {}
             }
+            if matches!(
+                self.state.lock().unwrap_or_else(|e| e.into_inner()).phase,
+                SupervisorPhase::Draining
+            ) {
+                return Err(WireErrorPayload::host_lifecycle(
+                    "not_executed",
+                    "worker supervisor is shutting down",
+                ));
+            }
         }
 
-        let worker = match self.launch_and_handshake(config_snapshot, cancel).await {
+        let worker = match self
+            .launch_and_handshake(config_snapshot, &eff_cancel)
+            .await
+        {
             Ok(w) => w,
             Err(err) => {
                 // Do not penalize circuit breaker on caller-initiated cancellation.
@@ -485,7 +523,7 @@ impl WorkerSupervisor {
                 }
                 PublishStep::NeedsConfigure(next_gen, next_cfg) => {
                     if let Err(err) = self
-                        .send_configure_and_await(&worker, next_cfg, cancel)
+                        .send_configure_and_await(&worker, next_cfg, &eff_cancel)
                         .await
                     {
                         self.reap_worker_async(worker, err.clone()).await;
@@ -518,7 +556,12 @@ impl WorkerSupervisor {
         }
         let worker = self.ensure_live(cancel).await?;
         let id = worker.pending.alloc_req_id();
-        let rx = worker.pending.register_request(id)?;
+        let rx = worker.pending.register_request(id).map_err(|_| {
+            WireErrorPayload::unavailable(
+                &self.spec.error_codes,
+                "worker transport closed before request dispatch",
+            )
+        })?;
 
         let req_frame = HostToWorker::Req {
             id,
@@ -538,21 +581,6 @@ impl WorkerSupervisor {
 
         tokio::select! {
             biased;
-            _ = cancel.cancelled() => {
-                // ADR 0001 §4: enqueue one-way cancel frame (non-blocking) and settle locally
-                // IMMEDIATELY without waiting for worker acknowledgment.
-                worker.pending.remove_request(id);
-                let reason = if caller_cancel.is_cancelled() {
-                    "host_cancel"
-                } else {
-                    "host_lifecycle"
-                };
-                let _ = worker.writer.send_frame(&HostToWorker::Cancel {
-                    id,
-                    reason: reason.to_string(),
-                });
-                Err(cancel_payload(caller_cancel, "unknown"))
-            }
             reply = rx => match reply {
                 Ok(Ok(val)) => {
                     self.record_success();
@@ -569,6 +597,21 @@ impl WorkerSupervisor {
                     "worker disconnected before completing request",
                 )),
             },
+            _ = cancel.cancelled() => {
+                // ADR 0001 §4: enqueue one-way cancel frame (non-blocking) and settle locally
+                // IMMEDIATELY without waiting for worker acknowledgment.
+                worker.pending.remove_request(id);
+                let reason = if caller_cancel.is_cancelled() {
+                    "host_cancel"
+                } else {
+                    "host_lifecycle"
+                };
+                let _ = worker.writer.send_frame(&HostToWorker::Cancel {
+                    id,
+                    reason: reason.to_string(),
+                });
+                Err(cancel_payload(caller_cancel, "unknown"))
+            }
         }
     }
 
@@ -614,6 +657,8 @@ impl WorkerSupervisor {
     }
 
     /// Gracefully shut down the active worker (or kill its OS process tree after `shutdown_grace`).
+    /// Also waits for any in-flight `ensure_live()` startup attempt holding `start_gate` to abort
+    /// and clean up before returning.
     pub async fn shutdown(&self) {
         self.shutdown_cancel.cancel();
         let active = {
@@ -621,6 +666,14 @@ impl WorkerSupervisor {
             std::mem::replace(&mut guard.phase, SupervisorPhase::Draining).into_worker()
         };
         if let Some(worker) = active {
+            self.shutdown_worker_async(worker).await;
+        }
+        let _gate = self.start_gate.lock().await;
+        let leftover = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::replace(&mut guard.phase, SupervisorPhase::Draining).into_worker()
+        };
+        if let Some(worker) = leftover {
             self.shutdown_worker_async(worker).await;
         }
     }
@@ -845,6 +898,7 @@ impl WorkerSupervisor {
 
             let live = Arc::new(LiveWorker {
                 pid,
+                error_codes: spec.error_codes.clone(),
                 writer,
                 pending,
                 proc_handle: Mutex::new(managed),
@@ -869,7 +923,9 @@ impl WorkerSupervisor {
         let worker = match spawned {
             Ok(Ok(w)) => w,
             Ok(Err(err)) => return Err(err),
-            Err(BlockingError::Cancelled(msg)) => {
+            Err(
+                BlockingError::CancelledBeforeStart(msg) | BlockingError::CancelledInFlight(msg),
+            ) => {
                 return Err(WireErrorPayload::host_cancel("not_executed", msg));
             }
             Err(BlockingError::Failed(msg)) => {
@@ -892,7 +948,7 @@ impl WorkerSupervisor {
                     return Err(err);
                 }
                 Ok(Err(_)) => {
-                    let err = WireErrorPayload::disconnected(
+                    let err = WireErrorPayload::unavailable(
                         &self.spec.error_codes,
                         "worker closed before hello handshake",
                     );

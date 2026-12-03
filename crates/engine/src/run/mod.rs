@@ -121,11 +121,14 @@ impl RunExecution {
             .load(
                 self.plan.requested_system_prompt.as_ref(),
                 self.plan.default_system_prompt.as_ref(),
-                self.state.budget.cancel_token(),
+                &self.state.budget,
                 self.clock.as_ref(),
             )
             .await
         {
+            if let Some(abort) = self.state.budget.check_abort() {
+                return self.finish(Settlement::from_abort(abort, None)).await;
+            }
             return self.fail(err).await;
         }
 

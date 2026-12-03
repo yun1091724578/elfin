@@ -94,6 +94,13 @@ const PRODUCTION_SPAWN_ALLOWLIST: &[SpawnAllowEntry] = &[
         count: 1,
         boundary: "single audited blocking-I/O offload for session@1 JSONL/lock/fsync operations with CancelToken cancellation",
     },
+    SpawnAllowEntry {
+        file: "crates/engine/src/policy/tool.rs",
+        enclosing_fn: "run_blocking_io",
+        call_kind: "tokio::task::spawn_blocking()",
+        count: 1,
+        boundary: "single audited blocking-I/O offload for opt-in tool output spill write/prune with CancelToken cancellation",
+    },
 ];
 
 #[derive(Debug, Clone, Copy)]

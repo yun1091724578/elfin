@@ -4,6 +4,7 @@
 
 use cordis::core::{BoxFuture, Ctx, Dyn};
 use cordis_agent_ir::{AgentEvent, AgentEventEnvelope};
+use std::sync::Arc;
 
 pub const EVENT_AGENT_ANY: &str = "agent/event";
 pub const EVENT_AGENT_RUN_STARTED: &str = "agent/run_started";
@@ -88,11 +89,12 @@ impl RunObserver for CordisEventObserver {
         };
         let emit_wildcard = self.emit_wildcard_topic;
         let ctx = ctx.clone();
-        let payload = envelope.clone();
+        let shared = Arc::new(envelope.clone());
         Box::pin(async move {
-            ctx.emit(topic, vec![Dyn::new(payload.clone())]).await;
+            ctx.emit(topic, vec![Dyn::shared(Arc::clone(&shared))])
+                .await;
             if emit_wildcard {
-                ctx.emit(EVENT_AGENT_ANY, vec![Dyn::new(payload)]).await;
+                ctx.emit(EVENT_AGENT_ANY, vec![Dyn::shared(shared)]).await;
             }
         })
     }

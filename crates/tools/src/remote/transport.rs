@@ -191,8 +191,9 @@ impl StderrTail {
 
 struct WriterQueue {
     closed: bool,
+    queued_bytes: usize,
     control: VecDeque<Vec<u8>>,
-    data: VecDeque<Vec<u8>>,
+    data: VecDeque<(Option<u64>, Vec<u8>)>,
 }
 
 /// Non-blocking, priority-queued NDJSON frame writer backed by a dedicated OS pipe writer thread.
@@ -214,6 +215,7 @@ impl FrameWriter {
             error_codes,
             queue: Mutex::new(WriterQueue {
                 closed: false,
+                queued_bytes: 0,
                 control: VecDeque::new(),
                 data: VecDeque::new(),
             }),
@@ -247,13 +249,41 @@ impl FrameWriter {
             frame,
             HostToWorker::Ping { .. } | HostToWorker::Cancel { .. } | HostToWorker::Shutdown { .. }
         );
+        let cancel_target_id = match frame {
+            HostToWorker::Cancel { id, .. } => Some(*id),
+            _ => None,
+        };
+        let req_id = match frame {
+            HostToWorker::Req { id, .. } => Some(*id),
+            _ => None,
+        };
 
         let mut guard = self.queue.lock().unwrap_or_else(|e| e.into_inner());
         if guard.closed {
-            return Err(WireErrorPayload::disconnected(
-                &self.error_codes,
-                "worker stdin pipe is closed",
-            ));
+            let err = if is_control {
+                WireErrorPayload::disconnected(&self.error_codes, "worker stdin pipe is closed")
+            } else {
+                WireErrorPayload::unavailable(
+                    &self.error_codes,
+                    "worker stdin pipe is closed before request dispatch",
+                )
+            };
+            return Err(err);
+        }
+        if let Some(target_id) = cancel_target_id {
+            // Causal ordering invariant: if `Req(target_id)` is still queued in `guard.data` and
+            // has NOT been written to the pipe yet, excise it in-place so `Cancel` can never
+            // overtake `Req` and the worker never executes a cancelled request.
+            if let Some(pos) = guard
+                .data
+                .iter()
+                .position(|(queued_id, _)| *queued_id == Some(target_id))
+            {
+                if let Some((_, removed)) = guard.data.remove(pos) {
+                    guard.queued_bytes = guard.queued_bytes.saturating_sub(removed.len());
+                }
+                return Ok(());
+            }
         }
         if is_control {
             if guard.control.len() >= WRITER_CONTROL_QUEUE_CAP {
@@ -262,15 +292,20 @@ impl FrameWriter {
                     "worker stdin control queue full (worker unresponsive)",
                 ));
             }
+            guard.queued_bytes = guard.queued_bytes.saturating_add(encoded.len());
             guard.control.push_back(encoded);
         } else {
-            if guard.data.len() >= WRITER_DATA_QUEUE_CAP {
-                return Err(WireErrorPayload::disconnected(
+            let max_queued_bytes = self.max_frame_bytes.saturating_mul(4).max(4 * 1024 * 1024);
+            if guard.data.len() >= WRITER_DATA_QUEUE_CAP
+                || guard.queued_bytes.saturating_add(encoded.len()) > max_queued_bytes
+            {
+                return Err(WireErrorPayload::unavailable(
                     &self.error_codes,
-                    "worker stdin write queue full (worker unresponsive)",
+                    "worker stdin write queue full before request dispatch",
                 ));
             }
-            guard.data.push_back(encoded);
+            guard.queued_bytes = guard.queued_bytes.saturating_add(encoded.len());
+            guard.data.push_back((req_id, encoded));
         }
         self.ready.notify_one();
         Ok(())
@@ -281,7 +316,8 @@ impl FrameWriter {
     pub(crate) fn close_after_control(&self) {
         let mut guard = self.queue.lock().unwrap_or_else(|e| e.into_inner());
         guard.closed = true;
-        guard.data.clear();
+        let dropped: usize = guard.data.drain(..).map(|(_, d)| d.len()).sum();
+        guard.queued_bytes = guard.queued_bytes.saturating_sub(dropped);
         self.ready.notify_all();
     }
 
@@ -295,12 +331,14 @@ impl FrameWriter {
         let mut guard = self.queue.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if let Some(ctrl) = guard.control.pop_front() {
+                guard.queued_bytes = guard.queued_bytes.saturating_sub(ctrl.len());
                 return Some(ctrl);
             }
             if guard.closed {
                 return None;
             }
-            if let Some(data) = guard.data.pop_front() {
+            if let Some((_, data)) = guard.data.pop_front() {
+                guard.queued_bytes = guard.queued_bytes.saturating_sub(data.len());
                 return Some(data);
             }
             guard = self.ready.wait(guard).unwrap_or_else(|e| e.into_inner());
@@ -310,6 +348,7 @@ impl FrameWriter {
     fn mark_broken(&self) {
         let mut guard = self.queue.lock().unwrap_or_else(|e| e.into_inner());
         guard.closed = true;
+        guard.queued_bytes = 0;
         guard.control.clear();
         guard.data.clear();
         self.ready.notify_all();
@@ -388,14 +427,18 @@ pub(crate) fn start_pipe_io(
         let mut saw_hello = false;
         let disconnect_err = loop {
             match read_bounded_line(&mut reader, max_frame_bytes) {
-                Ok(BoundedLine::Eof) => {
+                Ok(BoundedLine::Eof) | Ok(BoundedLine::TruncatedEof(_)) => {
                     let diag = stderr_tail.snapshot_lossy();
                     let msg = if diag.is_empty() {
                         "worker process disconnected (stdout EOF)".to_string()
                     } else {
                         format!("worker process disconnected (stdout EOF); stderr: {diag}")
                     };
-                    break WireErrorPayload::disconnected(&error_codes, msg);
+                    break if saw_hello {
+                        WireErrorPayload::disconnected(&error_codes, msg)
+                    } else {
+                        WireErrorPayload::unavailable(&error_codes, msg)
+                    };
                 }
                 Ok(BoundedLine::TooLong(sz)) => {
                     break if saw_hello {
@@ -415,10 +458,12 @@ pub(crate) fn start_pipe_io(
                     };
                 }
                 Err(e) => {
-                    break WireErrorPayload::disconnected(
-                        &error_codes,
-                        format!("failed reading worker stdout: {e}"),
-                    );
+                    let msg = format!("failed reading worker stdout: {e}");
+                    break if saw_hello {
+                        WireErrorPayload::disconnected(&error_codes, msg)
+                    } else {
+                        WireErrorPayload::unavailable(&error_codes, msg)
+                    };
                 }
                 Ok(BoundedLine::Line(raw)) => {
                     if raw.is_empty() {
@@ -495,4 +540,37 @@ pub(crate) fn start_pipe_io(
     }
 
     Ok(writer)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::FrameWriter;
+    use crate::remote::wire::{HostToWorker, WireErrorCodes, DEFAULT_MAX_FRAME_BYTES};
+    use serde_json::json;
+
+    #[test]
+    fn frame_writer_cancel_excises_unsent_req_causally() {
+        let writer = FrameWriter::new(DEFAULT_MAX_FRAME_BYTES, WireErrorCodes::default());
+        writer
+            .send_frame(&HostToWorker::Req {
+                id: 7,
+                method: "execute".to_string(),
+                args: json!({}),
+                deadline_ms: None,
+                correlation_id: None,
+                caller: None,
+            })
+            .unwrap();
+        writer
+            .send_frame(&HostToWorker::Cancel {
+                id: 7,
+                reason: "host_cancel".to_string(),
+            })
+            .unwrap();
+        writer.close_after_control();
+        assert!(
+            writer.next_batch().is_none(),
+            "unsent Req(7) and Cancel(7) must both be excised cleanly"
+        );
+    }
 }

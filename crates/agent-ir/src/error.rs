@@ -126,7 +126,9 @@ impl ProviderError {
     /// Classify an HTTP error status and body from OpenAI/Anthropic/compatible APIs.
     pub fn from_http_status(status: u16, body: &str, retry_after: Option<Duration>) -> Self {
         let parsed = serde_json::from_str::<serde_json::Value>(body).ok();
-        let (provider_code, extracted_msg, embedded_status) = extract_error_fields(parsed.as_ref());
+        let (code, err_type, extracted_msg, embedded_status) =
+            extract_error_fields(parsed.as_ref());
+        let provider_code = code.clone().or_else(|| err_type.clone());
         let effective_status = if (200..300).contains(&status) {
             embedded_status.unwrap_or(status)
         } else {
@@ -145,7 +147,12 @@ impl ProviderError {
         });
 
         let lower = msg.to_ascii_lowercase();
-        let code_lower = provider_code.as_deref().unwrap_or("").to_ascii_lowercase();
+        let code_lower = format!(
+            "{} {}",
+            code.as_deref().unwrap_or(""),
+            err_type.as_deref().unwrap_or("")
+        )
+        .to_ascii_lowercase();
 
         let kind = if effective_status == 401
             || effective_status == 403
@@ -182,10 +189,16 @@ impl ProviderError {
     /// or Responses `response.failed`) using the same error-code taxonomy as HTTP errors.
     /// Does not fabricate an HTTP `status` unless the error object explicitly carries one.
     pub fn from_sse_error_object(err_obj: &serde_json::Value, fallback_msg: &str) -> Self {
-        let (provider_code, extracted_msg, embedded_status) = extract_error_fields(Some(err_obj));
+        let (code, err_type, extracted_msg, embedded_status) = extract_error_fields(Some(err_obj));
+        let provider_code = code.clone().or_else(|| err_type.clone());
         let msg = extracted_msg.unwrap_or_else(|| fallback_msg.to_string());
         let lower = msg.to_ascii_lowercase();
-        let code_lower = provider_code.as_deref().unwrap_or("").to_ascii_lowercase();
+        let code_lower = format!(
+            "{} {}",
+            code.as_deref().unwrap_or(""),
+            err_type.as_deref().unwrap_or("")
+        )
+        .to_ascii_lowercase();
 
         let kind = if matches!(embedded_status, Some(401 | 403))
             || code_lower.contains("auth")
@@ -228,20 +241,21 @@ impl ProviderError {
 
 fn extract_error_fields(
     value: Option<&serde_json::Value>,
-) -> (Option<String>, Option<String>, Option<u16>) {
+) -> (Option<String>, Option<String>, Option<String>, Option<u16>) {
     let Some(v) = value else {
-        return (None, None, None);
+        return (None, None, None, None);
     };
     let err = v.get("error").unwrap_or(v);
-    let code = [err.get("code"), err.get("type")]
-        .into_iter()
-        .flatten()
-        .find_map(|c| {
+    let extract_str_or_u64 = |field: Option<&serde_json::Value>| -> Option<String> {
+        field.and_then(|c| {
             c.as_str()
                 .filter(|s| !s.is_empty())
                 .map(str::to_string)
                 .or_else(|| c.as_u64().map(|n| n.to_string()))
-        });
+        })
+    };
+    let code = extract_str_or_u64(err.get("code"));
+    let err_type = extract_str_or_u64(err.get("type"));
     let embedded_status = [
         err.get("status"),
         err.get("status_code"),
@@ -259,8 +273,8 @@ fn extract_error_fields(
     let message = err
         .get("message")
         .and_then(|m| m.as_str())
-        .map(str::to_string);
-    (code, message, embedded_status)
+        .map(|m| truncate_for_error(m, 1024).to_string());
+    (code, err_type, message, embedded_status)
 }
 
 fn is_context_length_error(msg_lower: &str, code_lower: &str) -> bool {

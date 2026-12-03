@@ -172,17 +172,20 @@ mod sys {
     }
 
     pub(super) fn try_lock_exclusive(file: &File) -> std::io::Result<bool> {
-        // SAFETY: `file` owns a live POSIX fd for the duration of `flock`.
-        let rc = unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) };
-        if rc == 0 {
-            Ok(true)
-        } else {
-            let err = std::io::Error::last_os_error();
-            if err.kind() == std::io::ErrorKind::WouldBlock {
-                Ok(false)
-            } else {
-                Err(err)
+        loop {
+            // SAFETY: `file` owns a live POSIX fd for the duration of `flock`.
+            let rc = unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) };
+            if rc == 0 {
+                return Ok(true);
             }
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            if err.kind() == std::io::ErrorKind::WouldBlock {
+                return Ok(false);
+            }
+            return Err(err);
         }
     }
 

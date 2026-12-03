@@ -1,10 +1,15 @@
 @echo off
 rem Local convenience wrapper for Windows GNU + non-ASCII workspace paths.
 setlocal
-if not defined CARGO_HOME set "CARGO_HOME=E:\cordis-cache\cargo-home"
+if exist "E:\" (
+  set "CORDIS_CACHE_BASE=E:\cordis-cache"
+) else (
+  set "CORDIS_CACHE_BASE=%LOCALAPPDATA%\cordis-cache"
+)
+if not defined CARGO_HOME set "CARGO_HOME=%CORDIS_CACHE_BASE%\cargo-home"
 if not exist "%CARGO_HOME%" mkdir "%CARGO_HOME%"
-if not defined CARGO_TARGET_DIR set "CARGO_TARGET_DIR=E:\cordis-cache\cordis-agent-target"
-if not defined CORDIS_TMP_DIR set "CORDIS_TMP_DIR=E:\cordis-cache\tmp"
+if not defined CARGO_TARGET_DIR set "CARGO_TARGET_DIR=%CORDIS_CACHE_BASE%\cordis-agent-target"
+if not defined CORDIS_TMP_DIR set "CORDIS_TMP_DIR=%CORDIS_CACHE_BASE%\tmp"
 if not exist "%CORDIS_TMP_DIR%" mkdir "%CORDIS_TMP_DIR%"
 set "TEMP=%CORDIS_TMP_DIR%"
 set "TMP=%CORDIS_TMP_DIR%"
@@ -31,11 +36,14 @@ if not defined CORDIS_TOOLCHAIN if not defined RUSTUP_TOOLCHAIN (
         if "%%v"=="!CH!" set "RESOLVED_TC=stable-x86_64-pc-windows-gnu"
       )
     )
-    for /f "delims=" %%t in ("!RESOLVED_TC!") do (
+    if defined RESOLVED_TC (
+      for /f "delims=" %%t in ("!RESOLVED_TC!") do (
+        endlocal
+        set "RUSTUP_TOOLCHAIN=%%t"
+      )
+    ) else (
       endlocal
-      set "RUSTUP_TOOLCHAIN=%%t"
     )
-    if errorlevel 1 endlocal
   )
 )
 if defined CORDIS_TOOLCHAIN (

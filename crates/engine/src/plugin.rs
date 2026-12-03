@@ -1,10 +1,7 @@
 use crate::config::{
-    validate_config, ApprovalMode, EnginePluginConfig, SessionBackendMode, PROVIDER_SERVICE_KEY,
+    validate_config, EnginePluginConfig, SessionBackendMode, PROVIDER_SERVICE_KEY,
 };
-use crate::policy::{
-    ContextPolicy, CordisApprovalProvider, EnginePolicies, GovernedToolPolicy, RunObserver,
-    ToolPolicy,
-};
+use crate::policy::{ContextPolicy, EnginePolicies, RunObserver, ToolPolicy};
 use crate::service::{EngineService, ENGINE_SERVICE_KEY};
 use crate::session::{
     AtomicRunIdGenerator, Clock, CordisSessionStore, InMemorySessionStore, RunIdGenerator,
@@ -12,10 +9,10 @@ use crate::session::{
 };
 use crate::tools::TOOLS_SERVICE_KEY;
 use cordis::core::{BoxFuture, Config, Ctx, Dyn, Inject, Plugin, ValidationError};
-use cordis_agent_ir::APPROVAL_SERVICE_KEY;
+use cordis_agent_ir::{APPROVAL_SERVICE_KEY, MAX_SAFE_TIMEOUT_MS};
 use std::sync::Arc;
 
-/// Cordis T2 plugin mounting [`EngineService`] on service key `"engine@1"`.
+/// Cordis T1 plugin mounting [`EngineService`] on service key `"engine@1"`.
 ///
 /// - Statically declares `"provider@1"` as a required dependency (`Plugin::inject`) and `"tools@1"`
 ///   as an optional dependency (`Plugin::optional_inject`) so pre-mount capability reviews
@@ -30,6 +27,7 @@ pub struct EnginePlugin {
     clock: Arc<dyn Clock>,
     run_id_gen: Arc<dyn RunIdGenerator>,
     policies: EnginePolicies,
+    custom_context_policy: bool,
     custom_tool_policy: bool,
 }
 
@@ -46,6 +44,7 @@ impl EnginePlugin {
             clock: Arc::new(SystemClock),
             run_id_gen: Arc::new(AtomicRunIdGenerator::new()),
             policies: EnginePolicies::default(),
+            custom_context_policy: false,
             custom_tool_policy: false,
         }
     }
@@ -72,6 +71,7 @@ impl EnginePlugin {
     /// Replace the in-process [`ContextPolicy`] (pruning, summarization, overflow recovery).
     pub fn with_context_policy(mut self, policy: Arc<dyn ContextPolicy>) -> Self {
         self.policies.context = policy;
+        self.custom_context_policy = true;
         self
     }
 
@@ -137,25 +137,26 @@ impl Plugin for EnginePlugin {
                         "properties": {
                             "max_turns": { "type": "integer", "minimum": 1 },
                             "max_tool_calls": { "type": "integer", "minimum": 1 },
-                            "max_wall_time_ms": { "type": ["integer", "null"], "minimum": 1 }
+                            "max_wall_time_ms": { "type": ["integer", "null"], "minimum": 1, "maximum": MAX_SAFE_TIMEOUT_MS }
                         }
                     },
                     "max_parallel_tools": { "type": "integer", "minimum": 1 },
                     "max_tool_output_bytes": { "type": "integer", "minimum": 1024 },
                     "max_turn_tool_output_bytes": { "type": "integer", "minimum": 1024 },
                     "max_tool_image_bytes": { "type": "integer", "minimum": 1024 },
-                    "default_tool_timeout_ms": { "type": ["integer", "null"], "minimum": 1 },
-                    "cancel_grace_ms": { "type": "integer", "minimum": 0 },
+                    "default_tool_timeout_ms": { "type": ["integer", "null"], "minimum": 1, "maximum": MAX_SAFE_TIMEOUT_MS },
+                    "cancel_grace_ms": { "type": "integer", "minimum": 0, "maximum": MAX_SAFE_TIMEOUT_MS },
                     "max_steer_queue": { "type": "integer", "minimum": 1 },
                     "max_sessions": { "type": "integer", "minimum": 1 },
                     "max_concurrent_runs": { "type": "integer", "minimum": 1 },
-                    "store_timeout_ms": { "type": "integer", "minimum": 1 },
+                    "store_timeout_ms": { "type": "integer", "minimum": 1, "maximum": MAX_SAFE_TIMEOUT_MS },
                     "session_eviction": { "type": "string", "enum": ["reject", "lru_idle"] },
                     "session_backend": { "type": "string", "enum": ["auto", "memory", "cordis_service"] },
                     "event_channel_capacity": { "type": "integer", "minimum": 1 },
                     "require_session_service": { "type": "boolean" },
                     "read_only_mode": { "type": "boolean" },
-                    "approval_mode": { "type": "string", "enum": ["auto", "allow_all", "fail_closed_writes"] }
+                    "approval_mode": { "type": "string", "enum": ["auto", "allow_all", "fail_closed_writes"] },
+                    "auto_summarize": { "type": "boolean" }
                 }
             })
             .to_string(),
@@ -176,40 +177,66 @@ impl Plugin for EnginePlugin {
     fn apply_volatile(&self, ctx: &Ctx, values: &[(String, Config)]) -> cordis::core::Result<()> {
         let svc =
             EngineService::of(ctx).map_err(|e| -> cordis::core::Error { e.to_string().into() })?;
-        let mut cfg = svc.config();
-        for (path, val) in values {
-            match path.as_str() {
-                "default_budget.max_turns" if !val.is_null() => {
-                    cfg.default_budget.max_turns = serde_json::from_value(val.clone())
-                        .map_err(|e| format!("invalid volatile default_budget.max_turns: {e}"))?;
-                }
-                "default_budget.max_tool_calls" if !val.is_null() => {
-                    cfg.default_budget.max_tool_calls = serde_json::from_value(val.clone())
-                        .map_err(|e| {
-                            format!("invalid volatile default_budget.max_tool_calls: {e}")
+        svc.update_config(|cfg| {
+            for (path, val) in values {
+                match path.as_str() {
+                    "default_budget.max_turns" => {
+                        cfg.default_budget.max_turns = serde_json::from_value(val.clone())
+                            .map_err(|e| {
+                                crate::error::EngineError::config(format!(
+                                    "invalid volatile default_budget.max_turns: {e}"
+                                ))
+                            })?;
+                    }
+                    "default_budget.max_tool_calls" => {
+                        cfg.default_budget.max_tool_calls = serde_json::from_value(val.clone())
+                            .map_err(|e| {
+                                crate::error::EngineError::config(format!(
+                                    "invalid volatile default_budget.max_tool_calls: {e}"
+                                ))
+                            })?;
+                    }
+                    "default_tool_timeout_ms" => {
+                        cfg.default_tool_timeout_ms =
+                            serde_json::from_value(val.clone()).map_err(|e| {
+                                crate::error::EngineError::config(format!(
+                                    "invalid volatile default_tool_timeout_ms: {e}"
+                                ))
+                            })?;
+                    }
+                    "max_parallel_tools" => {
+                        cfg.max_parallel_tools =
+                            serde_json::from_value(val.clone()).map_err(|e| {
+                                crate::error::EngineError::config(format!(
+                                    "invalid volatile max_parallel_tools: {e}"
+                                ))
+                            })?;
+                    }
+                    "read_only_mode" => {
+                        cfg.read_only_mode = serde_json::from_value(val.clone()).map_err(|e| {
+                            crate::error::EngineError::config(format!(
+                                "invalid volatile read_only_mode: {e}"
+                            ))
                         })?;
+                    }
+                    "store_timeout_ms" => {
+                        cfg.store_timeout_ms =
+                            serde_json::from_value(val.clone()).map_err(|e| {
+                                crate::error::EngineError::config(format!(
+                                    "invalid volatile store_timeout_ms: {e}"
+                                ))
+                            })?;
+                    }
+                    other => {
+                        return Err(crate::error::EngineError::config(format!(
+                            "unknown volatile config path `{other}`"
+                        )));
+                    }
                 }
-                "default_tool_timeout_ms" => {
-                    cfg.default_tool_timeout_ms = serde_json::from_value(val.clone())
-                        .map_err(|e| format!("invalid volatile default_tool_timeout_ms: {e}"))?;
-                }
-                "max_parallel_tools" if !val.is_null() => {
-                    cfg.max_parallel_tools = serde_json::from_value(val.clone())
-                        .map_err(|e| format!("invalid volatile max_parallel_tools: {e}"))?;
-                }
-                "read_only_mode" if !val.is_null() => {
-                    cfg.read_only_mode = serde_json::from_value(val.clone())
-                        .map_err(|e| format!("invalid volatile read_only_mode: {e}"))?;
-                }
-                "store_timeout_ms" if !val.is_null() => {
-                    cfg.store_timeout_ms = serde_json::from_value(val.clone())
-                        .map_err(|e| format!("invalid volatile store_timeout_ms: {e}"))?;
-                }
-                _ => {}
             }
-        }
-        svc.apply_config(cfg)
-            .map_err(|e| -> cordis::core::Error { e.to_string().into() })
+            Ok(())
+        })
+        .map_err(|e| -> cordis::core::Error { e.to_string().into() })
     }
 
     fn validate(&self, raw: Config) -> std::result::Result<Config, ValidationError> {
@@ -229,6 +256,7 @@ impl Plugin for EnginePlugin {
         let clock = Arc::clone(&self.clock);
         let run_id_gen = Arc::clone(&self.run_id_gen);
         let mut policies = self.policies.clone();
+        let custom_context_policy = self.custom_context_policy;
         let custom_tool_policy = self.custom_tool_policy;
         Box::pin(async move {
             let parsed: EnginePluginConfig = if config.is_null() {
@@ -243,35 +271,16 @@ impl Plugin for EnginePlugin {
                     format!("invalid cordis-agent-engine config: {}", issues.join("; ")).into(),
                 );
             }
+            if !custom_context_policy && parsed.auto_summarize {
+                policies.context = Arc::new(
+                    crate::policy::DefaultContextPolicy::default().with_summarizer(Arc::new(
+                        crate::policy::ProviderContextSummarizer::default(),
+                    )),
+                );
+            }
             if !custom_tool_policy {
-                let has_approval_svc = ctx.get(APPROVAL_SERVICE_KEY).is_some();
-                let governed = match parsed.approval_mode {
-                    ApprovalMode::AllowAll => {
-                        GovernedToolPolicy::new().with_require_approval_for_writes(false)
-                    }
-                    ApprovalMode::FailClosedWrites => {
-                        let base = GovernedToolPolicy::new().with_require_approval_for_writes(true);
-                        if has_approval_svc {
-                            base.with_approval_provider(Arc::new(CordisApprovalProvider::new(
-                                ctx.clone(),
-                            )))
-                        } else {
-                            base
-                        }
-                    }
-                    ApprovalMode::Auto => {
-                        if has_approval_svc {
-                            GovernedToolPolicy::new()
-                                .with_require_approval_for_writes(true)
-                                .with_approval_provider(Arc::new(CordisApprovalProvider::new(
-                                    ctx.clone(),
-                                )))
-                        } else {
-                            GovernedToolPolicy::new().with_require_approval_for_writes(false)
-                        }
-                    }
-                };
-                policies.tool = Arc::new(governed);
+                policies.tool =
+                    crate::policy::build_default_tool_policy(&ctx, parsed.approval_mode);
             }
             let store: Arc<dyn SessionStore> = if let Some(ext) = external_store {
                 ext

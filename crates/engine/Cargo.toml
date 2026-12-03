@@ -9,7 +9,7 @@ description = "Tier-2 replaceable Cordis agent main-loop plugin (engine@1) decou
 [dependencies]
 cordis-agent-ir.workspace = true
 cordis.workspace = true
-tokio = { version = "1", default-features = false, features = ["sync", "time"] }
+tokio = { version = "1", default-features = false, features = ["rt", "sync", "time"] }
 serde.workspace = true
 serde_json.workspace = true
 futures-util.workspace = true

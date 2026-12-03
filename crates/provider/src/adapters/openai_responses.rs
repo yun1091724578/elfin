@@ -86,8 +86,8 @@ impl ApiAdapter for OpenAiResponsesAdapter {
                                     "type".to_string(),
                                     Value::String("reasoning".to_string()),
                                 );
-                                if let Some(id) = item_id {
-                                    r_obj.insert("id".to_string(), Value::String(id.clone()));
+                                if let Some(id) = item_id.as_deref().filter(|s| !s.is_empty()) {
+                                    r_obj.insert("id".to_string(), Value::String(id.to_string()));
                                 }
                                 let summary = if thinking.is_empty() {
                                     Vec::new()
@@ -129,15 +129,17 @@ impl ApiAdapter for OpenAiResponsesAdapter {
                                         })
                                     };
 
+                                    let clean_item_id =
+                                        item_id.as_deref().filter(|s| !s.is_empty());
                                     let mut merged_into_prev = false;
-                                    if let Some(id) = item_id {
+                                    if let Some(id) = clean_item_id {
                                         if let Some(Value::Object(prev)) = input_items.last_mut() {
                                             let same_msg = prev.get("type").and_then(Value::as_str)
                                                 == Some("message")
                                                 && prev.get("role").and_then(Value::as_str)
                                                     == Some("assistant")
                                                 && prev.get("id").and_then(Value::as_str)
-                                                    == Some(id.as_str())
+                                                    == Some(id)
                                                 && prev.get("phase").and_then(Value::as_str)
                                                     == phase.as_deref();
                                             if same_msg {
@@ -167,10 +169,10 @@ impl ApiAdapter for OpenAiResponsesAdapter {
                                                 Value::String(p.clone()),
                                             );
                                         }
-                                        if let Some(id) = item_id {
+                                        if let Some(id) = clean_item_id {
                                             msg_obj.insert(
                                                 "id".to_string(),
-                                                Value::String(id.clone()),
+                                                Value::String(id.to_string()),
                                             );
                                             msg_obj.insert(
                                                 "status".to_string(),
@@ -382,6 +384,8 @@ struct OpenAiResponsesDecoder {
     /// Tool-call content indices explicitly marked `status: "incomplete"` on `output_item.done`.
     /// Must never be closed or emit `ToolCallEnd` on a subsequent `response.completed` or EOF.
     incomplete_tool_slots: std::collections::BTreeSet<usize>,
+    reasoning_summary_indices: BTreeMap<usize, usize>,
+    last_omitted_tool_output_index: Option<usize>,
     saw_terminal: bool,
     response_incomplete: bool,
 }
@@ -398,9 +402,76 @@ impl OpenAiResponsesDecoder {
             started_slots: BTreeMap::new(),
             closed_slots: BTreeMap::new(),
             incomplete_tool_slots: std::collections::BTreeSet::new(),
+            reasoning_summary_indices: BTreeMap::new(),
+            last_omitted_tool_output_index: None,
             saw_terminal: false,
             response_incomplete: false,
         }
+    }
+
+    fn check_block_capacity(&self, sink: &DecoderSink) -> Result<()> {
+        if self.message.content.len() >= sink.max_content_blocks() {
+            return Err(ProviderError::new(
+                ProviderErrorKind::Protocol,
+                format!(
+                    "stream content blocks exceeded maximum allowed limit of {}",
+                    sink.max_content_blocks()
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    fn is_output_index_in_use(&self, output_index: usize) -> bool {
+        self.output_slots.contains_key(&output_index)
+            || self.message_meta.contains_key(&output_index)
+            || self
+                .message_content_slots
+                .range((output_index, 0)..=(output_index, usize::MAX))
+                .next()
+                .is_some()
+    }
+
+    fn allocate_omitted_output_index(&self) -> usize {
+        if !self.is_output_index_in_use(0) {
+            return 0;
+        }
+        let max_out = self
+            .output_slots
+            .keys()
+            .copied()
+            .chain(self.message_meta.keys().copied())
+            .chain(self.message_content_slots.keys().map(|(oi, _)| *oi))
+            .max()
+            .unwrap_or(0);
+        max_out.saturating_add(1)
+    }
+
+    fn resolve_omitted_tool_output_index(&self) -> usize {
+        if let Some(oi) = self.last_omitted_tool_output_index {
+            if let Some(&idx) = self.output_slots.get(&oi) {
+                if !self.is_slot_closed(idx)
+                    && matches!(
+                        self.message.content.get(idx),
+                        Some(ContentBlock::ToolCall { .. })
+                    )
+                {
+                    return oi;
+                }
+            }
+        }
+        self.output_slots
+            .iter()
+            .rev()
+            .find(|(_, &idx)| {
+                !self.is_slot_closed(idx)
+                    && matches!(
+                        self.message.content.get(idx),
+                        Some(ContentBlock::ToolCall { .. })
+                    )
+            })
+            .map(|(&oi, _)| oi)
+            .unwrap_or(0)
     }
 
     fn is_slot_closed(&self, content_idx: usize) -> bool {
@@ -458,6 +529,7 @@ impl OpenAiResponsesDecoder {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn ensure_message_part_slot(
         &mut self,
         output_index: usize,
@@ -466,7 +538,7 @@ impl OpenAiResponsesDecoder {
         want_refusal: bool,
         emit_start: bool,
         sink: &mut DecoderSink,
-    ) -> usize {
+    ) -> Result<usize> {
         let (meta_phase, meta_id) = self
             .message_meta
             .get(&output_index)
@@ -525,6 +597,7 @@ impl OpenAiResponsesDecoder {
                                 })
                                 .unwrap_or(usize::MAX)
                         });
+                    self.check_block_capacity(sink)?;
                     let idx = self.message.content.len();
                     self.message.content.push(ContentBlock::Text {
                         text: String::new(),
@@ -538,26 +611,31 @@ impl OpenAiResponsesDecoder {
                     idx
                 }
             } else {
-                if let Some(ContentBlock::Text {
-                    phase,
-                    item_id,
-                    is_refusal,
-                    ..
-                }) = self.message.content.get_mut(existing_idx)
-                {
-                    if phase.is_none() {
-                        *phase = meta_phase;
-                    }
-                    if item_id.is_none() {
-                        *item_id = meta_id;
-                    }
-                    if want_refusal {
-                        *is_refusal = true;
+                if !self.is_slot_closed(existing_idx) {
+                    if let Some(ContentBlock::Text {
+                        text,
+                        phase,
+                        item_id,
+                        is_refusal,
+                    }) = self.message.content.get_mut(existing_idx)
+                    {
+                        if phase.is_none() {
+                            *phase = meta_phase;
+                        }
+                        if item_id.is_none() {
+                            *item_id = meta_id;
+                        }
+                        if text.is_empty() {
+                            *is_refusal = want_refusal;
+                        } else if want_refusal {
+                            *is_refusal = true;
+                        }
                     }
                 }
                 existing_idx
             }
         } else {
+            self.check_block_capacity(sink)?;
             let idx = self.message.content.len();
             self.message.content.push(ContentBlock::Text {
                 text: String::new(),
@@ -569,11 +647,14 @@ impl OpenAiResponsesDecoder {
             idx
         };
 
-        if emit_start && !self.started_slots.get(&idx).copied().unwrap_or(false) {
+        if emit_start
+            && !self.is_slot_closed(idx)
+            && !self.started_slots.get(&idx).copied().unwrap_or(false)
+        {
             self.started_slots.insert(idx, true);
             sink.push(AssistantMessageEvent::TextStart { content_index: idx });
         }
-        idx
+        Ok(idx)
     }
 
     fn ensure_thinking_slot(
@@ -582,16 +663,17 @@ impl OpenAiResponsesDecoder {
         item_id: Option<String>,
         emit_start: bool,
         sink: &mut DecoderSink,
-    ) -> Option<usize> {
+    ) -> Result<Option<usize>> {
         let idx = if let Some(&idx) = self.output_slots.get(&output_index) {
             if !matches!(
                 self.message.content.get(idx),
                 Some(ContentBlock::Thinking { .. })
             ) {
-                return None;
+                return Ok(None);
             }
             idx
         } else {
+            self.check_block_capacity(sink)?;
             let idx = self.message.content.len();
             self.message.content.push(ContentBlock::Thinking {
                 thinking: String::new(),
@@ -601,11 +683,14 @@ impl OpenAiResponsesDecoder {
             self.output_slots.insert(output_index, idx);
             idx
         };
-        if emit_start && !self.started_slots.get(&idx).copied().unwrap_or(false) {
+        if emit_start
+            && !self.is_slot_closed(idx)
+            && !self.started_slots.get(&idx).copied().unwrap_or(false)
+        {
             self.started_slots.insert(idx, true);
             sink.push(AssistantMessageEvent::ThinkingStart { content_index: idx });
         }
-        Some(idx)
+        Ok(Some(idx))
     }
 
     fn close_slot(&mut self, content_idx: usize, sink: &mut DecoderSink) {
@@ -736,10 +821,11 @@ impl SseDecoder for OpenAiResponsesDecoder {
                 }
             }
             "response.output_item.added" => {
-                let output_index = payload
-                    .get("output_index")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0) as usize;
+                let raw_output_index = payload.get("output_index").and_then(|v| v.as_u64());
+                let output_index_omitted = raw_output_index.is_none();
+                let output_index = raw_output_index
+                    .map(|v| v as usize)
+                    .unwrap_or_else(|| self.allocate_omitted_output_index());
                 let Some(item) = payload.get("item") else {
                     return Ok(());
                 };
@@ -749,7 +835,11 @@ impl SseDecoder for OpenAiResponsesDecoder {
                             .get("phase")
                             .and_then(|v| v.as_str())
                             .map(str::to_string);
-                        let item_id = item.get("id").and_then(|v| v.as_str()).map(str::to_string);
+                        let item_id = item
+                            .get("id")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
                         // Record item metadata; individual content part slots are created per
                         // `(output_index, content_index)` on `content_part.added` or deltas so
                         // mixed `output_text` + `refusal` parts never collide and zero-content
@@ -757,10 +847,16 @@ impl SseDecoder for OpenAiResponsesDecoder {
                         self.message_meta.insert(output_index, (phase, item_id));
                     }
                     Some("reasoning") => {
-                        let item_id = item.get("id").and_then(|v| v.as_str()).map(str::to_string);
-                        self.ensure_thinking_slot(output_index, item_id, false, sink);
+                        let item_id = item
+                            .get("id")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                        self.ensure_thinking_slot(output_index, item_id, false, sink)?;
                     }
                     Some("function_call") => {
+                        self.check_block_capacity(sink)?;
+                        let idx = self.message.content.len();
                         let call_id = item
                             .get("call_id")
                             .and_then(|v| v.as_str())
@@ -770,8 +866,19 @@ impl SseDecoder for OpenAiResponsesDecoder {
                                     .and_then(|v| v.as_str())
                                     .filter(|s| !s.is_empty())
                             })
-                            .unwrap_or("call_0")
-                            .to_string();
+                            .map(str::to_string)
+                            .unwrap_or_else(|| {
+                                let preferred =
+                                    format!("call_{}", raw_output_index.unwrap_or(0));
+                                let used = self.message.content.iter().any(|b| {
+                                    matches!(b, ContentBlock::ToolCall { id, .. } if id == &preferred)
+                                });
+                                if !used {
+                                    preferred
+                                } else {
+                                    format!("call_{idx}")
+                                }
+                            });
                         let name = item
                             .get("name")
                             .and_then(|v| v.as_str())
@@ -783,7 +890,6 @@ impl SseDecoder for OpenAiResponsesDecoder {
                             .filter(|s| !s.is_empty())
                             .unwrap_or("")
                             .to_string();
-                        let idx = self.message.content.len();
                         self.message.content.push(ContentBlock::ToolCall {
                             id: call_id.clone(),
                             name: name.clone(),
@@ -793,6 +899,9 @@ impl SseDecoder for OpenAiResponsesDecoder {
                             incomplete: true,
                         });
                         self.output_slots.insert(output_index, idx);
+                        if output_index_omitted {
+                            self.last_omitted_tool_output_index = Some(output_index);
+                        }
                         self.started_slots.insert(idx, true);
                         sink.push(AssistantMessageEvent::ToolCallStart {
                             content_index: idx,
@@ -840,7 +949,7 @@ impl SseDecoder for OpenAiResponsesDecoder {
                                 false,
                                 false,
                                 sink,
-                            );
+                            )?;
                         } else {
                             let idx = self.ensure_message_part_slot(
                                 output_index,
@@ -849,16 +958,18 @@ impl SseDecoder for OpenAiResponsesDecoder {
                                 false,
                                 true,
                                 sink,
-                            );
-                            if let Some(ContentBlock::Text { text, .. }) =
-                                self.message.content.get_mut(idx)
-                            {
-                                text.push_str(initial);
+                            )?;
+                            if !self.is_slot_closed(idx) {
+                                if let Some(ContentBlock::Text { text, .. }) =
+                                    self.message.content.get_mut(idx)
+                                {
+                                    text.push_str(initial);
+                                }
+                                sink.push(AssistantMessageEvent::TextDelta {
+                                    content_index: idx,
+                                    delta: initial.to_string(),
+                                });
                             }
-                            sink.push(AssistantMessageEvent::TextDelta {
-                                content_index: idx,
-                                delta: initial.to_string(),
-                            });
                         }
                     }
                     "refusal" => {
@@ -878,7 +989,7 @@ impl SseDecoder for OpenAiResponsesDecoder {
                                 true,
                                 false,
                                 sink,
-                            );
+                            )?;
                         } else {
                             let idx = self.ensure_message_part_slot(
                                 output_index,
@@ -887,19 +998,21 @@ impl SseDecoder for OpenAiResponsesDecoder {
                                 true,
                                 true,
                                 sink,
-                            );
-                            if let Some(ContentBlock::Text {
-                                text, is_refusal, ..
-                            }) = self.message.content.get_mut(idx)
-                            {
-                                text.push_str(initial);
-                                *is_refusal = true;
+                            )?;
+                            if !self.is_slot_closed(idx) {
+                                if let Some(ContentBlock::Text {
+                                    text, is_refusal, ..
+                                }) = self.message.content.get_mut(idx)
+                                {
+                                    text.push_str(initial);
+                                    *is_refusal = true;
+                                }
+                                self.message.stop_reason = StopReason::Refusal;
+                                sink.push(AssistantMessageEvent::TextDelta {
+                                    content_index: idx,
+                                    delta: initial.to_string(),
+                                });
                             }
-                            self.message.stop_reason = StopReason::Refusal;
-                            sink.push(AssistantMessageEvent::TextDelta {
-                                content_index: idx,
-                                delta: initial.to_string(),
-                            });
                         }
                     }
                     _ => {}
@@ -932,11 +1045,12 @@ impl SseDecoder for OpenAiResponsesDecoder {
                             true,
                             true,
                             sink,
-                        );
-                        let is_empty = matches!(
-                            self.message.content.get(idx),
-                            Some(ContentBlock::Text { text, .. }) if text.is_empty()
-                        );
+                        )?;
+                        let is_empty = !self.is_slot_closed(idx)
+                            && matches!(
+                                self.message.content.get(idx),
+                                Some(ContentBlock::Text { text, .. }) if text.is_empty()
+                            );
                         if is_empty {
                             if let Some(ContentBlock::Text {
                                 text, is_refusal, ..
@@ -965,11 +1079,12 @@ impl SseDecoder for OpenAiResponsesDecoder {
                             false,
                             true,
                             sink,
-                        );
-                        let is_empty = matches!(
-                            self.message.content.get(idx),
-                            Some(ContentBlock::Text { text, .. }) if text.is_empty()
-                        );
+                        )?;
+                        let is_empty = !self.is_slot_closed(idx)
+                            && matches!(
+                                self.message.content.get(idx),
+                                Some(ContentBlock::Text { text, .. }) if text.is_empty()
+                            );
                         if is_empty {
                             if let Some(ContentBlock::Text { text, .. }) =
                                 self.message.content.get_mut(idx)
@@ -1025,16 +1140,18 @@ impl SseDecoder for OpenAiResponsesDecoder {
                             false,
                             true,
                             sink,
-                        );
-                        if let Some(ContentBlock::Text { text, .. }) =
-                            self.message.content.get_mut(idx)
-                        {
-                            text.push_str(delta);
+                        )?;
+                        if !self.is_slot_closed(idx) {
+                            if let Some(ContentBlock::Text { text, .. }) =
+                                self.message.content.get_mut(idx)
+                            {
+                                text.push_str(delta);
+                            }
+                            sink.push(AssistantMessageEvent::TextDelta {
+                                content_index: idx,
+                                delta: delta.to_string(),
+                            });
                         }
-                        sink.push(AssistantMessageEvent::TextDelta {
-                            content_index: idx,
-                            delta: delta.to_string(),
-                        });
                     }
                 }
             }
@@ -1058,11 +1175,12 @@ impl SseDecoder for OpenAiResponsesDecoder {
                         false,
                         true,
                         sink,
-                    );
-                    let is_empty = matches!(
-                        self.message.content.get(idx),
-                        Some(ContentBlock::Text { text, .. }) if text.is_empty()
-                    );
+                    )?;
+                    let is_empty = !self.is_slot_closed(idx)
+                        && matches!(
+                            self.message.content.get(idx),
+                            Some(ContentBlock::Text { text, .. }) if text.is_empty()
+                        );
                     if is_empty {
                         if let Some(ContentBlock::Text { text, .. }) =
                             self.message.content.get_mut(idx)
@@ -1094,18 +1212,20 @@ impl SseDecoder for OpenAiResponsesDecoder {
                             true,
                             true,
                             sink,
-                        );
-                        if let Some(ContentBlock::Text {
-                            text, is_refusal, ..
-                        }) = self.message.content.get_mut(idx)
-                        {
-                            text.push_str(delta);
-                            *is_refusal = true;
+                        )?;
+                        if !self.is_slot_closed(idx) {
+                            if let Some(ContentBlock::Text {
+                                text, is_refusal, ..
+                            }) = self.message.content.get_mut(idx)
+                            {
+                                text.push_str(delta);
+                                *is_refusal = true;
+                            }
+                            sink.push(AssistantMessageEvent::TextDelta {
+                                content_index: idx,
+                                delta: delta.to_string(),
+                            });
                         }
-                        sink.push(AssistantMessageEvent::TextDelta {
-                            content_index: idx,
-                            delta: delta.to_string(),
-                        });
                     }
                 }
             }
@@ -1129,11 +1249,12 @@ impl SseDecoder for OpenAiResponsesDecoder {
                         true,
                         true,
                         sink,
-                    );
-                    let is_empty = matches!(
-                        self.message.content.get(idx),
-                        Some(ContentBlock::Text { text, .. }) if text.is_empty()
-                    );
+                    )?;
+                    let is_empty = !self.is_slot_closed(idx)
+                        && matches!(
+                            self.message.content.get(idx),
+                            Some(ContentBlock::Text { text, .. }) if text.is_empty()
+                        );
                     if is_empty {
                         if let Some(ContentBlock::Text {
                             text, is_refusal, ..
@@ -1155,18 +1276,39 @@ impl SseDecoder for OpenAiResponsesDecoder {
                     .get("output_index")
                     .and_then(|v| v.as_u64())
                     .unwrap_or(0) as usize;
+                let summary_index = payload
+                    .get("summary_index")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0) as usize;
                 if let Some(delta) = payload.get("delta").and_then(|v| v.as_str()) {
                     if !delta.is_empty() {
-                        if let Some(idx) = self.ensure_thinking_slot(output_index, None, true, sink)
+                        if let Some(idx) =
+                            self.ensure_thinking_slot(output_index, None, true, sink)?
                         {
-                            if let Some(ContentBlock::Thinking { thinking, .. }) =
-                                self.message.content.get_mut(idx)
-                            {
-                                thinking.push_str(delta);
-                                sink.push(AssistantMessageEvent::ThinkingDelta {
-                                    content_index: idx,
-                                    delta: delta.to_string(),
-                                });
+                            if !self.is_slot_closed(idx) {
+                                let switched_summary = self
+                                    .reasoning_summary_indices
+                                    .get(&output_index)
+                                    .copied()
+                                    .is_some_and(|prev| prev != summary_index);
+                                if let Some(ContentBlock::Thinking { thinking, .. }) =
+                                    self.message.content.get_mut(idx)
+                                {
+                                    let emit_delta = if switched_summary && !thinking.is_empty() {
+                                        thinking.push_str("\n\n");
+                                        thinking.push_str(delta);
+                                        format!("\n\n{delta}")
+                                    } else {
+                                        thinking.push_str(delta);
+                                        delta.to_string()
+                                    };
+                                    self.reasoning_summary_indices
+                                        .insert(output_index, summary_index);
+                                    sink.push(AssistantMessageEvent::ThinkingDelta {
+                                        content_index: idx,
+                                        delta: emit_delta,
+                                    });
+                                }
                             }
                         }
                     }
@@ -1177,26 +1319,45 @@ impl SseDecoder for OpenAiResponsesDecoder {
                     .get("output_index")
                     .and_then(|v| v.as_u64())
                     .unwrap_or(0) as usize;
+                let summary_index = payload
+                    .get("summary_index")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0) as usize;
                 if let Some(full_summary) = payload
                     .get("text")
                     .and_then(|v| v.as_str())
                     .filter(|s| !s.is_empty())
                 {
-                    if let Some(idx) = self.ensure_thinking_slot(output_index, None, true, sink) {
-                        let is_empty = matches!(
-                            self.message.content.get(idx),
-                            Some(ContentBlock::Thinking { thinking, .. }) if thinking.is_empty()
-                        );
-                        if is_empty {
-                            if let Some(ContentBlock::Thinking { thinking, .. }) =
-                                self.message.content.get_mut(idx)
-                            {
-                                thinking.push_str(full_summary);
+                    if let Some(idx) = self.ensure_thinking_slot(output_index, None, true, sink)? {
+                        if !self.is_slot_closed(idx) {
+                            let seen_same_summary =
+                                self.reasoning_summary_indices.get(&output_index).copied()
+                                    == Some(summary_index);
+                            let should_apply = !seen_same_summary
+                                || matches!(
+                                    self.message.content.get(idx),
+                                    Some(ContentBlock::Thinking { thinking, .. }) if thinking.is_empty()
+                                );
+                            if should_apply {
+                                if let Some(ContentBlock::Thinking { thinking, .. }) =
+                                    self.message.content.get_mut(idx)
+                                {
+                                    let emit_delta = if !thinking.is_empty() {
+                                        thinking.push_str("\n\n");
+                                        thinking.push_str(full_summary);
+                                        format!("\n\n{full_summary}")
+                                    } else {
+                                        thinking.push_str(full_summary);
+                                        full_summary.to_string()
+                                    };
+                                    self.reasoning_summary_indices
+                                        .insert(output_index, summary_index);
+                                    sink.push(AssistantMessageEvent::ThinkingDelta {
+                                        content_index: idx,
+                                        delta: emit_delta,
+                                    });
+                                }
                             }
-                            sink.push(AssistantMessageEvent::ThinkingDelta {
-                                content_index: idx,
-                                delta: full_summary.to_string(),
-                            });
                         }
                     }
                 }
@@ -1205,23 +1366,26 @@ impl SseDecoder for OpenAiResponsesDecoder {
                 let output_index = payload
                     .get("output_index")
                     .and_then(|v| v.as_u64())
-                    .unwrap_or(0) as usize;
+                    .map(|v| v as usize)
+                    .unwrap_or_else(|| self.resolve_omitted_tool_output_index());
                 if let Some(delta) = payload
                     .get("delta")
                     .and_then(|v| v.as_str())
                     .filter(|s| !s.is_empty())
                 {
                     if let Some(&idx) = self.output_slots.get(&output_index) {
-                        if let Some(ContentBlock::ToolCall { raw_arguments, .. }) =
-                            self.message.content.get_mut(idx)
-                        {
-                            raw_arguments.push_str(delta);
-                            let partial = maybe_parse_partial_json(raw_arguments, delta);
-                            sink.push(AssistantMessageEvent::ToolCallDelta {
-                                content_index: idx,
-                                delta: delta.to_string(),
-                                partial_arguments: partial,
-                            });
+                        if !self.is_slot_closed(idx) {
+                            if let Some(ContentBlock::ToolCall { raw_arguments, .. }) =
+                                self.message.content.get_mut(idx)
+                            {
+                                raw_arguments.push_str(delta);
+                                let partial = maybe_parse_partial_json(raw_arguments, delta);
+                                sink.push(AssistantMessageEvent::ToolCallDelta {
+                                    content_index: idx,
+                                    delta: delta.to_string(),
+                                    partial_arguments: partial,
+                                });
+                            }
                         }
                     }
                 }
@@ -1230,35 +1394,63 @@ impl SseDecoder for OpenAiResponsesDecoder {
                 let output_index = payload
                     .get("output_index")
                     .and_then(|v| v.as_u64())
-                    .unwrap_or(0) as usize;
+                    .map(|v| v as usize)
+                    .unwrap_or_else(|| self.resolve_omitted_tool_output_index());
                 if let Some(full_args) = payload
                     .get("arguments")
                     .and_then(|v| v.as_str())
                     .filter(|s| !s.is_empty())
                 {
                     if let Some(&idx) = self.output_slots.get(&output_index) {
-                        if let Some(ContentBlock::ToolCall { raw_arguments, .. }) =
-                            self.message.content.get_mut(idx)
-                        {
-                            if raw_arguments.is_empty() {
-                                *raw_arguments = full_args.to_string();
-                                let partial = maybe_parse_partial_json(raw_arguments, full_args);
-                                sink.push(AssistantMessageEvent::ToolCallDelta {
-                                    content_index: idx,
-                                    delta: full_args.to_string(),
-                                    partial_arguments: partial,
-                                });
+                        if !self.is_slot_closed(idx) {
+                            if let Some(ContentBlock::ToolCall { raw_arguments, .. }) =
+                                self.message.content.get_mut(idx)
+                            {
+                                if raw_arguments.is_empty() {
+                                    *raw_arguments = full_args.to_string();
+                                    let partial =
+                                        maybe_parse_partial_json(raw_arguments, full_args);
+                                    sink.push(AssistantMessageEvent::ToolCallDelta {
+                                        content_index: idx,
+                                        delta: full_args.to_string(),
+                                        partial_arguments: partial,
+                                    });
+                                }
                             }
                         }
                     }
                 }
             }
             "response.output_item.done" => {
+                let explicit_item_type = payload.pointer("/item/type").and_then(|v| v.as_str());
                 let output_index = payload
                     .get("output_index")
                     .and_then(|v| v.as_u64())
-                    .unwrap_or(0) as usize;
-                let explicit_item_type = payload.pointer("/item/type").and_then(|v| v.as_str());
+                    .map(|v| v as usize)
+                    .unwrap_or_else(|| match explicit_item_type {
+                        Some("function_call") => self.resolve_omitted_tool_output_index(),
+                        Some("reasoning") => self
+                            .output_slots
+                            .iter()
+                            .rev()
+                            .find(|(_, &idx)| {
+                                !self.is_slot_closed(idx)
+                                    && matches!(
+                                        self.message.content.get(idx),
+                                        Some(ContentBlock::Thinking { .. })
+                                    )
+                            })
+                            .map(|(&oi, _)| oi)
+                            .unwrap_or(0),
+                        None if self
+                            .last_omitted_tool_output_index
+                            .and_then(|oi| self.output_slots.get(&oi).copied())
+                            .is_some_and(|idx| !self.is_slot_closed(idx)) =>
+                        {
+                            self.resolve_omitted_tool_output_index()
+                        }
+                        _ => 0,
+                    });
                 let mut msg_part_indices: Vec<usize> = self
                     .message_content_slots
                     .range((output_index, 0)..=(output_index, usize::MAX))
@@ -1295,6 +1487,7 @@ impl SseDecoder for OpenAiResponsesDecoder {
                     let done_id = payload
                         .pointer("/item/id")
                         .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
                         .map(str::to_string);
                     let entry = self
                         .message_meta
@@ -1328,7 +1521,7 @@ impl SseDecoder for OpenAiResponsesDecoder {
                                                 false,
                                                 true,
                                                 sink,
-                                            );
+                                            )?;
                                             if let Some(ContentBlock::Text { text, .. }) =
                                                 self.message.content.get_mut(idx)
                                             {
@@ -1354,7 +1547,7 @@ impl SseDecoder for OpenAiResponsesDecoder {
                                                 true,
                                                 true,
                                                 sink,
-                                            );
+                                            )?;
                                             if let Some(ContentBlock::Text {
                                                 text,
                                                 is_refusal,
@@ -1397,11 +1590,16 @@ impl SseDecoder for OpenAiResponsesDecoder {
                         if let Some(item) = payload.get("item") {
                             match explicit_item_type {
                                 Some("reasoning") => {
-                                    let item_id =
-                                        item.get("id").and_then(|v| v.as_str()).map(str::to_string);
-                                    self.ensure_thinking_slot(output_index, item_id, false, sink);
+                                    let item_id = item
+                                        .get("id")
+                                        .and_then(|v| v.as_str())
+                                        .filter(|s| !s.is_empty())
+                                        .map(str::to_string);
+                                    self.ensure_thinking_slot(output_index, item_id, false, sink)?;
                                 }
                                 Some("function_call") => {
+                                    self.check_block_capacity(sink)?;
+                                    let idx = self.message.content.len();
                                     let call_id = item
                                         .get("call_id")
                                         .and_then(|v| v.as_str())
@@ -1411,14 +1609,23 @@ impl SseDecoder for OpenAiResponsesDecoder {
                                                 .and_then(|v| v.as_str())
                                                 .filter(|s| !s.is_empty())
                                         })
-                                        .unwrap_or("call_0")
-                                        .to_string();
+                                        .map(str::to_string)
+                                        .unwrap_or_else(|| {
+                                            let preferred = format!("call_{output_index}");
+                                            let used = self.message.content.iter().any(|b| {
+                                                matches!(b, ContentBlock::ToolCall { id, .. } if id == &preferred)
+                                            });
+                                            if !used {
+                                                preferred
+                                            } else {
+                                                format!("call_{idx}")
+                                            }
+                                        });
                                     let name = item
                                         .get("name")
                                         .and_then(|v| v.as_str())
                                         .unwrap_or("")
                                         .to_string();
-                                    let idx = self.message.content.len();
                                     self.message.content.push(ContentBlock::ToolCall {
                                         id: call_id.clone(),
                                         name: name.clone(),
@@ -1453,7 +1660,11 @@ impl SseDecoder for OpenAiResponsesDecoder {
                                 {
                                     *signature = Some(enc.to_string());
                                 }
-                                if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
+                                if let Some(id) = item
+                                    .get("id")
+                                    .and_then(|v| v.as_str())
+                                    .filter(|s| !s.is_empty())
+                                {
                                     *item_id = Some(id.to_string());
                                 }
                                 if thinking.is_empty() {
@@ -1608,9 +1819,13 @@ impl SseDecoder for OpenAiResponsesDecoder {
                 ));
             }
             "response.failed" | "error" => {
+                if let Some(resp) = payload.get("response") {
+                    self.apply_usage(resp);
+                }
                 let err_obj = payload
                     .pointer("/response/error")
-                    .or_else(|| payload.get("error"))
+                    .filter(|v| !v.is_null())
+                    .or_else(|| payload.get("error").filter(|v| !v.is_null()))
                     .unwrap_or(&payload);
                 return Err(ProviderError::from_sse_error_object(
                     err_obj,

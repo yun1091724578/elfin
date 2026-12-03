@@ -14,7 +14,7 @@ use crate::run::settle::TurnDirective;
 use crate::run::state::{run_with_correlation, FrozenRunPlan, RunState};
 use crate::run::tool_phase::{recover_truncated_tools, run_tool_phase, ToolPhaseContext};
 use crate::session::{Clock, SessionRunGuard};
-use cordis::core::{CallOptions, CancelToken, Ctx};
+use cordis::core::{CallOptions, Ctx};
 use cordis_agent_ir::{
     AgentEvent, Api, AssistantMessage, AssistantMessageEvent, BudgetExceededReason, ContentBlock,
     Context, ModelRef, ProviderCallRequest, ProviderErrorKind, StopReason, ToolChoice, Usage,
@@ -66,7 +66,8 @@ pub(crate) async fn prepare_run_resources(
     let (ctx_win, max_out) = resolve_model_context_limits(
         ctx,
         plan.model_alias.as_deref(),
-        state.budget.cancel_token(),
+        plan.correlation_id.as_deref(),
+        &state.budget,
     )
     .await;
     state.model_context_window = ctx_win;
@@ -77,20 +78,40 @@ pub(crate) async fn prepare_run_resources(
 async fn resolve_model_context_limits(
     ctx: &Ctx,
     model_alias: Option<&str>,
-    cancel: &CancelToken,
+    correlation_id: Option<&str>,
+    budget: &crate::run::budget::BudgetGuard,
 ) -> (Option<u32>, Option<u32>) {
-    let raw = match ctx
-        .call_iface_with(
+    if budget.is_aborted() {
+        return (None, None);
+    }
+    let call_opts = CallOptions::new().with_cancel(budget.cancel_token().clone());
+    let call_fut = match correlation_id {
+        Some(cid) => {
+            let _guard = cordis::core::enter_correlation(Some(Arc::from(cid)));
+            ctx.call_iface_with(
+                PROVIDER_SERVICE_KEY,
+                1,
+                "list_models",
+                serde_json::json!({}),
+                call_opts,
+            )
+        }
+        None => ctx.call_iface_with(
             PROVIDER_SERVICE_KEY,
             1,
             "list_models",
             serde_json::json!({}),
-            CallOptions::new().with_cancel(cancel.clone()),
-        )
-        .await
-    {
-        Ok(v) => v,
-        Err(_) => return (None, None),
+            call_opts,
+        ),
+    };
+    let raw = tokio::select! {
+        biased;
+        _ = budget.cancelled() => return (None, None),
+        _ = budget.wait_wall_deadline() => return (None, None),
+        res = call_fut => match res {
+            Ok(v) => v,
+            Err(_) => return (None, None),
+        },
     };
     let models: Vec<ListedModelMeta> = match serde_json::from_value(raw) {
         Ok(m) => m,
@@ -403,6 +424,12 @@ fn open_provider_stream(
     context: Context,
     state: &RunState,
 ) -> std::result::Result<cordis::core::AsyncStream, Box<ProviderStreamOutcome>> {
+    if state.budget.is_cancelled() {
+        return Err(Box::new(ProviderStreamOutcome::Cancelled { partial: None }));
+    }
+    if state.budget.is_wall_time_expired() {
+        return Err(Box::new(ProviderStreamOutcome::WallTimeExceeded));
+    }
     let call_req = ProviderCallRequest {
         model: params.model_alias.map(|s| ModelRef::Alias(s.to_string())),
         context,
@@ -427,6 +454,9 @@ fn open_provider_stream(
     open_res.map_err(|err| {
         if state.budget.is_cancelled() {
             return Box::new(ProviderStreamOutcome::Cancelled { partial: None });
+        }
+        if state.budget.is_wall_time_expired() {
+            return Box::new(ProviderStreamOutcome::WallTimeExceeded);
         }
         let (kind, msg) = classify_provider_call_error(&err);
         Box::new(ProviderStreamOutcome::ProviderError {
@@ -591,6 +621,8 @@ pub(crate) async fn run_one_turn(
         ContextStep::Stop(directive) => return *directive,
     };
 
+    const MAX_OVERFLOW_RETRIES_HARD_CAP: u32 = 8;
+
     let base_compaction_level = state.compaction_level;
     let mut overflow_attempt = 0u32;
 
@@ -634,7 +666,8 @@ pub(crate) async fn run_one_turn(
                 kind: ProviderErrorKind::ContextLengthExceeded,
                 message,
                 partial,
-            } if partial.as_ref().is_none_or(|p| p.content.is_empty())
+            } if overflow_attempt < MAX_OVERFLOW_RETRIES_HARD_CAP
+                && partial.as_ref().is_none_or(|p| p.content.is_empty())
                 && !state.budget.is_aborted() =>
             {
                 overflow_attempt = overflow_attempt.saturating_add(1);
@@ -846,47 +879,44 @@ async fn complete_turn(
         },
         RouteAction::CompleteStrippingAllTools => {
             strip_all_tool_calls(&mut msg);
-            let cancel = state.budget.cancel_token().clone();
-            match persist_assistant_if_non_empty(&mut state.journal, &msg, &cancel).await {
+            match persist_assistant_if_non_empty(&mut state.journal, &msg, &state.budget).await {
                 Ok(()) => TurnDirective::Complete {
                     stop_reason: msg.stop_reason,
                     final_message: msg,
                 },
-                Err(error) => TurnDirective::Failed {
-                    error,
-                    partial: Some(msg),
-                },
+                Err(error) => {
+                    state
+                        .settle_journal_error(error, Some(msg), env.clock.as_ref())
+                        .await
+                }
             }
         }
         RouteAction::CompleteDirect => {
-            let cancel = state.budget.cancel_token().clone();
-            match persist_assistant_if_non_empty(&mut state.journal, &msg, &cancel).await {
+            match persist_assistant_if_non_empty(&mut state.journal, &msg, &state.budget).await {
                 Ok(()) => TurnDirective::Complete {
                     stop_reason: msg.stop_reason,
                     final_message: msg,
                 },
-                Err(error) => TurnDirective::Failed {
-                    error,
-                    partial: Some(msg),
-                },
+                Err(error) => {
+                    state
+                        .settle_journal_error(error, Some(msg), env.clock.as_ref())
+                        .await
+                }
             }
         }
         RouteAction::CompleteWithSteerCheckpoint => {
-            let cancel = state.budget.cancel_token().clone();
             if let Err(error) =
-                persist_assistant_if_non_empty(&mut state.journal, &msg, &cancel).await
+                persist_assistant_if_non_empty(&mut state.journal, &msg, &state.budget).await
             {
-                return TurnDirective::Failed {
-                    error,
-                    partial: Some(msg),
-                };
+                return state
+                    .settle_journal_error(error, Some(msg), env.clock.as_ref())
+                    .await;
             }
             if state.budget.has_remaining_turn_budget() {
-                if let Some(steers) = env.coordinator.try_finish_or_drain_steers(guard) {
-                    let cancel = state.budget.cancel_token().clone();
+                if let Some(steers) = env.coordinator.try_begin_closing_or_drain_steers(guard) {
                     return match state
                         .journal
-                        .apply_steers(steers, env.clock.as_ref(), &cancel)
+                        .apply_steers(steers, env.clock.as_ref(), &state.budget)
                         .await
                     {
                         Ok(appended) => {
@@ -904,10 +934,11 @@ async fn complete_turn(
                             }
                             TurnDirective::Continue
                         }
-                        Err(error) => TurnDirective::Failed {
-                            error,
-                            partial: None,
-                        },
+                        Err(error) => {
+                            state
+                                .settle_journal_error(error, None, env.clock.as_ref())
+                                .await
+                        }
                     };
                 }
             }
@@ -926,14 +957,14 @@ async fn complete_turn(
 async fn persist_assistant_if_non_empty(
     journal: &mut crate::run::journal::SessionJournal,
     msg: &AssistantMessage,
-    cancel: &CancelToken,
+    budget: &crate::run::budget::BudgetGuard,
 ) -> crate::error::EngineResult<()> {
     if !msg.content.is_empty() {
         journal
-            .commit_and_persist_assistant(msg.clone(), cancel)
+            .commit_and_persist_assistant(msg.clone(), budget)
             .await
     } else {
-        journal.flush_delta(cancel).await
+        journal.flush_delta(budget).await
     }
 }
 

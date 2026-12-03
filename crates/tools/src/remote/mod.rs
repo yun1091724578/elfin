@@ -204,6 +204,33 @@ pub fn validate_remote_config(cfg: &RemoteToolsConfig) -> Result<(), Vec<String>
     if cfg.job_memory_limit_bytes == Some(0) {
         issues.push("job_memory_limit_bytes must be >= 1 when set".to_string());
     }
+    let mut expect_frame_val = false;
+    for arg in &cfg.worker_args {
+        if arg.contains('\0') {
+            issues.push("worker_args must not contain NUL bytes".to_string());
+        }
+        if expect_frame_val {
+            expect_frame_val = false;
+            if arg.parse::<usize>().ok() != Some(cfg.max_frame_bytes) {
+                issues.push(format!(
+                    "worker_args --max-frame-bytes `{arg}` conflicts with max_frame_bytes ({})",
+                    cfg.max_frame_bytes
+                ));
+            }
+        } else if arg == "--max-frame-bytes" {
+            expect_frame_val = true;
+        } else if let Some(val) = arg.strip_prefix("--max-frame-bytes=") {
+            if val.parse::<usize>().ok() != Some(cfg.max_frame_bytes) {
+                issues.push(format!(
+                    "worker_args --max-frame-bytes `{val}` conflicts with max_frame_bytes ({})",
+                    cfg.max_frame_bytes
+                ));
+            }
+        }
+    }
+    if expect_frame_val {
+        issues.push("worker_args --max-frame-bytes requires a value".to_string());
+    }
     if issues.is_empty() {
         Ok(())
     } else {
@@ -445,6 +472,7 @@ impl Plugin for RemoteToolsPlugin {
                 "title": "RemoteToolsConfig",
                 "type": "object",
                 "additionalProperties": false,
+                "required": ["workspace_root"],
                 "properties": props
             })
             .to_string(),
@@ -468,9 +496,6 @@ impl Plugin for RemoteToolsPlugin {
     }
 
     fn validate(&self, raw: Config) -> std::result::Result<Config, ValidationError> {
-        if raw.is_null() {
-            return Ok(raw);
-        }
         let parsed: RemoteToolsConfig =
             serde_json::from_value(raw.clone()).map_err(|e| ValidationError {
                 issues: vec![format!("config schema error: {e}")],

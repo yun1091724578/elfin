@@ -579,6 +579,18 @@ impl SseDecoder for AnthropicDecoder {
                 let Some(cb) = payload.get("content_block") else {
                     return Ok(());
                 };
+                if let Some(&prev_idx) = self.block_slots.get(&wire_index) {
+                    self.close_slot(prev_idx, sink);
+                }
+                if self.message.content.len() >= sink.max_content_blocks() {
+                    return Err(ProviderError::new(
+                        ProviderErrorKind::Protocol,
+                        format!(
+                            "stream content blocks exceeded maximum allowed limit of {}",
+                            sink.max_content_blocks()
+                        ),
+                    ));
+                }
                 match cb.get("type").and_then(|v| v.as_str()) {
                     Some("text") => {
                         let initial = cb
@@ -641,12 +653,13 @@ impl SseDecoder for AnthropicDecoder {
                         self.block_slots.insert(wire_index, idx);
                     }
                     Some("tool_use") => {
+                        let idx = self.message.content.len();
                         let id = cb
                             .get("id")
                             .and_then(|v| v.as_str())
                             .filter(|s| !s.is_empty())
-                            .unwrap_or("toolu_0")
-                            .to_string();
+                            .map(str::to_string)
+                            .unwrap_or_else(|| format!("toolu_{idx}"));
                         let name = cb
                             .get("name")
                             .and_then(|v| v.as_str())
@@ -663,7 +676,6 @@ impl SseDecoder for AnthropicDecoder {
                                 serde_json::to_string(&canonicalize_json(cb.get("input")?)).ok()
                             })
                             .unwrap_or_default();
-                        let idx = self.message.content.len();
                         self.message.content.push(ContentBlock::ToolCall {
                             id: id.clone(),
                             name: name.clone(),
@@ -696,6 +708,9 @@ impl SseDecoder for AnthropicDecoder {
                 let Some(&idx) = self.block_slots.get(&wire_index) else {
                     return Ok(());
                 };
+                if self.closed_slots.get(&idx).copied().unwrap_or(false) {
+                    return Ok(());
+                }
                 let Some(delta) = payload.get("delta") else {
                     return Ok(());
                 };

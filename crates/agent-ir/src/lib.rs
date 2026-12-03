@@ -21,9 +21,10 @@ pub use engine::{
     SessionAppend, SessionAppendRequest, SessionAppendResponse, SessionContainsRequest,
     SessionContainsResponse, SessionCountResponse, SessionEvictIdleRequest,
     SessionEvictIdleResponse, SessionListResponse, SessionLoadRequest, SessionRecord,
-    SessionRequest, SessionResetRequest, SessionResetResponse, SessionSnapshot, SteerOutcome,
-    SteerRequest, ToolExecutionOutput, ToolExecutionRequest, ToolSpec, TurnBudget,
-    AGENT_EVENT_SCHEMA_VERSION, APPROVAL_SERVICE_KEY, MAX_SAFE_TIMEOUT_MS, SESSION_SERVICE_KEY,
+    SessionRepairRequest, SessionRepairResponse, SessionRequest, SessionResetRequest,
+    SessionResetResponse, SessionSnapshot, SteerOutcome, SteerRequest, ToolExecutionOutput,
+    ToolExecutionRequest, ToolSpec, TurnBudget, AGENT_EVENT_SCHEMA_VERSION, APPROVAL_SERVICE_KEY,
+    MAX_SAFE_TIMEOUT_MS, SESSION_SERVICE_KEY,
 };
 pub use error::{EmptyResponseReason, ProviderError, ProviderErrorKind, Result, TimeoutPhase};
 pub use redact::{redact_headers, redact_url};

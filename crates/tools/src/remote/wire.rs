@@ -226,6 +226,7 @@ pub enum WorkerToHost {
 #[derive(Debug)]
 pub enum BoundedLine {
     Line(Vec<u8>),
+    TruncatedEof(Vec<u8>),
     Eof,
     TooLong(usize),
 }
@@ -243,7 +244,7 @@ pub fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Re
             return if buf.is_empty() {
                 Ok(BoundedLine::Eof)
             } else {
-                Ok(BoundedLine::Line(buf))
+                Ok(BoundedLine::TruncatedEof(buf))
             };
         }
         if let Some(nl_pos) = available.iter().position(|&b| b == b'\n') {

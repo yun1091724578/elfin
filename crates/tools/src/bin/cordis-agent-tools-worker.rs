@@ -30,6 +30,7 @@ const INBOUND_CHANNEL_CAP: usize = 256;
 const MAX_CONCURRENT_REQUESTS: usize = 64;
 const STDOUT_PONG_QUEUE_CAP: usize = 64;
 const STDOUT_FRAME_QUEUE_CAP: usize = 256;
+const RECENTLY_CANCELLED_CAP: usize = 256;
 
 struct StdoutQueue {
     closed: bool,
@@ -37,29 +38,42 @@ struct StdoutQueue {
     frames: VecDeque<Vec<u8>>,
 }
 
-/// Non-blocking, priority-queued stdout writer backed by a dedicated OS thread.
-/// `Pong` heartbeats always drain ahead of `Res` frames and Tokio worker threads never block on
-/// synchronous pipe `write_all`.
+/// Priority-queued stdout writer backed by a dedicated OS thread.
+/// `Pong` heartbeats drain ahead of `Res` frames via `send_pong` (non-blocking), while
+/// `Res` frames use async `Semaphore` backpressure (`send_frame`) and enforce `max_frame_bytes`
+/// so one oversized reply returns a compact error frame rather than killing the worker.
 struct StdoutWriter {
+    max_frame_bytes: usize,
+    error_codes: WireErrorCodes,
     queue: Mutex<StdoutQueue>,
     ready: Condvar,
+    frame_slots: Semaphore,
 }
 
 impl StdoutWriter {
-    fn start() -> io::Result<(Arc<Self>, JoinHandle<()>)> {
+    fn start(
+        max_frame_bytes: usize,
+        error_codes: WireErrorCodes,
+    ) -> io::Result<(Arc<Self>, JoinHandle<()>)> {
         let writer = Arc::new(Self {
+            max_frame_bytes,
+            error_codes,
             queue: Mutex::new(StdoutQueue {
                 closed: false,
                 pongs: VecDeque::new(),
                 frames: VecDeque::new(),
             }),
             ready: Condvar::new(),
+            frame_slots: Semaphore::new(STDOUT_FRAME_QUEUE_CAP),
         });
         let w = Arc::clone(&writer);
         let handle = spawn_worker_io_thread("cordis-worker-stdout", move || {
             let stdout = io::stdout();
             let mut out = stdout.lock();
-            while let Some(bytes) = w.next_batch() {
+            while let Some((bytes, is_frame)) = w.next_batch() {
+                if is_frame {
+                    w.frame_slots.add_permits(1);
+                }
                 if out.write_all(&bytes).and_then(|_| out.flush()).is_err() {
                     w.close();
                     break;
@@ -69,12 +83,10 @@ impl StdoutWriter {
         Ok((writer, handle))
     }
 
-    fn send(&self, frame: &WorkerToHost) -> io::Result<()> {
-        let mut bytes =
-            serde_json::to_vec(frame).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    fn send_pong(&self, seq: u64) -> io::Result<()> {
+        let mut bytes = serde_json::to_vec(&WorkerToHost::Pong { seq })
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         bytes.push(b'\n');
-
-        let is_pong = matches!(frame, WorkerToHost::Pong { .. });
         let mut guard = self.queue.lock().unwrap_or_else(|e| e.into_inner());
         if guard.closed {
             return Err(io::Error::new(
@@ -82,43 +94,129 @@ impl StdoutWriter {
                 "worker stdout writer is closed",
             ));
         }
-        if is_pong {
-            if guard.pongs.len() >= STDOUT_PONG_QUEUE_CAP {
-                guard.pongs.pop_front();
-            }
-            guard.pongs.push_back(bytes);
-        } else {
-            if guard.frames.len() >= STDOUT_FRAME_QUEUE_CAP {
-                return Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    "worker stdout response queue full",
-                ));
-            }
-            guard.frames.push_back(bytes);
+        if guard.pongs.len() >= STDOUT_PONG_QUEUE_CAP {
+            guard.pongs.pop_front();
         }
+        guard.pongs.push_back(bytes);
         self.ready.notify_one();
         Ok(())
+    }
+
+    async fn send_frame(&self, frame: &WorkerToHost) -> io::Result<()> {
+        let mut bytes = self.encode_bounded_frame(frame)?;
+        bytes.push(b'\n');
+
+        let permit = self.frame_slots.acquire().await.map_err(|_| {
+            io::Error::new(io::ErrorKind::BrokenPipe, "worker stdout writer is closed")
+        })?;
+
+        let mut guard = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.closed {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "worker stdout writer is closed",
+            ));
+        }
+        permit.forget();
+        guard.frames.push_back(bytes);
+        self.ready.notify_one();
+        Ok(())
+    }
+
+    fn encode_bounded_frame(&self, frame: &WorkerToHost) -> io::Result<Vec<u8>> {
+        let bytes =
+            serde_json::to_vec(frame).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        if bytes.len() <= self.max_frame_bytes {
+            return Ok(bytes);
+        }
+        if let WorkerToHost::Res { id, .. } = frame {
+            let msg = format!(
+                "tool output frame ({} bytes) exceeded worker max_frame_bytes ({})",
+                bytes.len(),
+                self.max_frame_bytes
+            );
+            let compact = WorkerToHost::Res {
+                id: *id,
+                ok: None,
+                err: Some(WireErrorPayload::new(
+                    &self.error_codes.protocol,
+                    "business",
+                    "reported",
+                    "never",
+                    msg,
+                )),
+            };
+            let compact_bytes = serde_json::to_vec(&compact)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            if compact_bytes.len() <= self.max_frame_bytes {
+                return Ok(compact_bytes);
+            }
+            let minimal = WorkerToHost::Res {
+                id: *id,
+                ok: None,
+                err: Some(WireErrorPayload::new(
+                    &self.error_codes.protocol,
+                    "business",
+                    "reported",
+                    "never",
+                    "tool output exceeded max_frame_bytes",
+                )),
+            };
+            let minimal_bytes = serde_json::to_vec(&minimal)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            if minimal_bytes.len() <= self.max_frame_bytes {
+                return Ok(minimal_bytes);
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "outbound worker frame ({} bytes) exceeds max_frame_bytes ({})",
+                bytes.len(),
+                self.max_frame_bytes
+            ),
+        ))
     }
 
     fn close(&self) {
         let mut guard = self.queue.lock().unwrap_or_else(|e| e.into_inner());
         guard.closed = true;
+        self.frame_slots.close();
         self.ready.notify_all();
     }
 
-    fn next_batch(&self) -> Option<Vec<u8>> {
+    fn next_batch(&self) -> Option<(Vec<u8>, bool)> {
         let mut guard = self.queue.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if let Some(pong) = guard.pongs.pop_front() {
-                return Some(pong);
+                return Some((pong, false));
             }
             if let Some(frame) = guard.frames.pop_front() {
-                return Some(frame);
+                return Some((frame, true));
             }
             if guard.closed {
                 return None;
             }
             guard = self.ready.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+struct InFlightGuard {
+    id: u64,
+    map: Arc<Mutex<HashMap<u64, CancelToken>>>,
+    notify: Arc<Notify>,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        let became_empty = {
+            let mut guard = self.map.lock().unwrap_or_else(|e| e.into_inner());
+            guard.remove(&self.id);
+            guard.is_empty()
+        };
+        if became_empty {
+            self.notify.notify_waiters();
         }
     }
 }
@@ -149,17 +247,40 @@ fn parse_max_frame_bytes() -> usize {
             if let Some(val) = it.next().and_then(|s| s.parse::<usize>().ok()) {
                 return val.clamp(1024, MAX_ALLOWED_FRAME_BYTES);
             }
+        } else if let Some(val) = arg.strip_prefix("--max-frame-bytes=") {
+            if let Ok(n) = val.parse::<usize>() {
+                return n.clamp(1024, MAX_ALLOWED_FRAME_BYTES);
+            }
         }
     }
     DEFAULT_MAX_FRAME_BYTES
 }
 
-#[tokio::main(flavor = "multi_thread", worker_threads = 2)]
-async fn main() {
+fn main() {
+    let Ok(rt) = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+    else {
+        return;
+    };
+    rt.block_on(worker_main());
+    rt.shutdown_timeout(Duration::from_millis(250));
+}
+
+async fn worker_main() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        default_hook(info);
+        eprintln!("[cordis-tools-worker] fatal panic in worker process; aborting fault domain");
+        std::process::abort();
+    }));
+
     let max_frame_bytes = parse_max_frame_bytes();
     let error_codes = tools_wire_error_codes();
 
-    let Ok((stdout, stdout_thread)) = StdoutWriter::start() else {
+    let Ok((stdout, stdout_thread)) = StdoutWriter::start(max_frame_bytes, error_codes.clone())
+    else {
         return;
     };
     let hello = WorkerToHost::Hello {
@@ -168,7 +289,7 @@ async fn main() {
         pid: std::process::id(),
         capabilities: vec![format!("max_frame_bytes={max_frame_bytes}")],
     };
-    if stdout.send(&hello).is_err() {
+    if stdout.send_frame(&hello).await.is_err() {
         stdout.close();
         let _ = stdout_thread.join();
         return;
@@ -181,7 +302,7 @@ async fn main() {
         let mut reader = BufReader::new(stdin.lock());
         loop {
             match read_bounded_line(&mut reader, max_frame_bytes) {
-                Ok(BoundedLine::Eof) => break,
+                Ok(BoundedLine::Eof) | Ok(BoundedLine::TruncatedEof(_)) => break,
                 Ok(BoundedLine::TooLong(sz)) => {
                     eprintln!(
                         "[cordis-tools-worker] inbound host frame too large ({sz} > {max_frame_bytes}); closing fail-closed"
@@ -208,7 +329,7 @@ async fn main() {
                     match frame {
                         HostToWorker::Ping { seq } => {
                             // Enqueue on the high-priority pong lane immediately.
-                            if stdout_for_stdin.send(&WorkerToHost::Pong { seq }).is_err() {
+                            if stdout_for_stdin.send_pong(seq).is_err() {
                                 break;
                             }
                         }
@@ -232,6 +353,7 @@ async fn main() {
 
     let mut service: Option<Arc<ToolsService>> = None;
     let in_flight: Arc<Mutex<HashMap<u64, CancelToken>>> = Arc::new(Mutex::new(HashMap::new()));
+    let mut recently_cancelled: VecDeque<u64> = VecDeque::new();
     let idle_notify = Arc::new(Notify::new());
     let concurrency = Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS));
     let mut shutdown_deadline_ms: u64 = 100;
@@ -246,7 +368,7 @@ async fn main() {
                         err.message
                     );
                 }
-                let _ = stdout.send(&match reply {
+                let res_frame = match reply {
                     Ok(()) => WorkerToHost::Res {
                         id,
                         ok: Some(Value::Null),
@@ -257,7 +379,10 @@ async fn main() {
                         ok: None,
                         err: Some(err),
                     },
-                });
+                };
+                if stdout.send_frame(&res_frame).await.is_err() {
+                    break;
+                }
             }
             HostToWorker::Req {
                 id,
@@ -267,15 +392,33 @@ async fn main() {
                 correlation_id,
                 caller,
             } => {
+                if let Some(pos) = recently_cancelled.iter().position(|&cid| cid == id) {
+                    recently_cancelled.remove(pos);
+                    let res_frame = WorkerToHost::Res {
+                        id,
+                        ok: None,
+                        err: Some(WireErrorPayload::host_cancel(
+                            "not_executed",
+                            "worker request already cancelled",
+                        )),
+                    };
+                    if stdout.send_frame(&res_frame).await.is_err() {
+                        break;
+                    }
+                    continue;
+                }
                 let Some(svc) = service.as_ref().map(Arc::clone) else {
-                    let _ = stdout.send(&WorkerToHost::Res {
+                    let res_frame = WorkerToHost::Res {
                         id,
                         ok: None,
                         err: Some(WireErrorPayload::protocol_not_executed(
                             &error_codes,
                             "worker received request before configure handshake",
                         )),
-                    });
+                    };
+                    if stdout.send_frame(&res_frame).await.is_err() {
+                        break;
+                    }
                     continue;
                 };
                 let cancel = CancelToken::new();
@@ -289,6 +432,7 @@ async fn main() {
                 let sem = Arc::clone(&concurrency);
                 let codes = error_codes.clone();
                 spawn_worker_request(async move {
+                    let _guard = InFlightGuard { id, map, notify };
                     let permit = tokio::select! {
                         biased;
                         _ = cancel.cancelled() => None,
@@ -325,16 +469,10 @@ async fn main() {
                             err: Some(err),
                         },
                     };
-                    // Enqueue the final response frame BEFORE marking `in_flight` idle so a
-                    // concurrent `Shutdown` drain cannot close stdout ahead of our reply.
-                    let _ = out.send(&frame);
-                    let became_empty = {
-                        let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
-                        guard.remove(&id);
-                        guard.is_empty()
-                    };
-                    if became_empty {
-                        notify.notify_waiters();
+                    // Enqueue the final response frame BEFORE `_guard` drops and marks `in_flight`
+                    // idle so a concurrent `Shutdown` drain cannot close stdout ahead of our reply.
+                    if out.send_frame(&frame).await.is_err() {
+                        out.close();
                     }
                 });
             }
@@ -346,10 +484,17 @@ async fn main() {
                     .cloned()
                 {
                     tok.cancel();
+                } else {
+                    if recently_cancelled.len() >= RECENTLY_CANCELLED_CAP {
+                        recently_cancelled.pop_front();
+                    }
+                    recently_cancelled.push_back(id);
                 }
             }
             HostToWorker::Ping { seq } => {
-                let _ = stdout.send(&WorkerToHost::Pong { seq });
+                if stdout.send_pong(seq).is_err() {
+                    break;
+                }
             }
             HostToWorker::Shutdown { deadline_ms } => {
                 shutdown_deadline_ms = deadline_ms;
@@ -362,7 +507,7 @@ async fn main() {
     wait_for_drain(
         &in_flight,
         &idle_notify,
-        Duration::from_millis(shutdown_deadline_ms.min(500)),
+        Duration::from_millis(shutdown_deadline_ms.min(5_000)),
     )
     .await;
     stdout.close();

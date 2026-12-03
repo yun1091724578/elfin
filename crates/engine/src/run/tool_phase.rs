@@ -1,7 +1,7 @@
 //! Barrier-partitioned, fiber-scoped tool execution phase (ADR 0001 §2 Decisions 5–6 +
 //! ADR 0002 §3 `tool_phase.rs`).
 
-use crate::policy::{count_consecutive_identical_calls, EnginePolicies};
+use crate::policy::{count_consecutive_identical_calls, EnginePolicies, TOOL_DENIED_PREFIX};
 use crate::run::budget::{AbortReason, BudgetGuard};
 use crate::run::route::strip_incomplete_tool_calls;
 use crate::run::settle::TurnDirective;
@@ -10,13 +10,14 @@ use crate::session::{Clock, SessionCoordinator};
 use crate::tools::{
     enforce_turn_tool_output_budget, execute_single_tool, make_not_started_result,
     make_outcome_unknown_result, partition_barrier_segments, BarrierSegment, FrozenToolCatalog,
-    PendingCall, ToolInvocationMeta,
+    PendingCall, ToolInvocationMeta, TOOL_NOT_STARTED_PREFIX,
 };
 use cordis::core::{CancelToken, Ctx, SpawnScopedError};
 use cordis_agent_ir::{
     AgentEvent, AssistantMessage, BudgetExceededReason, ToolResultMessage, UserContent,
 };
 use futures_util::stream::{FuturesUnordered, StreamExt};
+use futures_util::FutureExt;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -134,7 +135,6 @@ pub(crate) async fn recover_truncated_tools(
         return TurnDirective::BudgetExceeded(BudgetExceededReason::MaxTurns);
     }
     let steers = env.coordinator.drain_steers(env.cfg.session_id);
-    let cancel = state.budget.cancel_token().clone();
     let (synthetic_results, appended_steers) = match state
         .journal
         .commit_truncated_recovery(
@@ -143,16 +143,15 @@ pub(crate) async fn recover_truncated_tools(
             incomplete_names,
             steers,
             env.clock.as_ref(),
-            &cancel,
+            &state.budget,
         )
         .await
     {
         Ok(out) => out,
         Err(error) => {
-            return TurnDirective::Failed {
-                error,
-                partial: None,
-            };
+            return state
+                .settle_journal_error(error, None, env.clock.as_ref())
+                .await;
         }
     };
     for result in synthetic_results {
@@ -190,16 +189,14 @@ pub(crate) async fn run_tool_phase(
         return TurnDirective::BudgetExceeded(reason);
     }
     strip_incomplete_tool_calls(&mut assistant_msg);
-    let cancel = state.budget.cancel_token().clone();
     if let Err(error) = state
         .journal
-        .commit_and_persist_assistant(assistant_msg, &cancel)
+        .commit_and_persist_assistant(assistant_msg, &state.budget)
         .await
     {
-        return TurnDirective::Failed {
-            error,
-            partial: None,
-        };
+        return state
+            .settle_journal_error(error, None, env.clock.as_ref())
+            .await;
     }
 
     let outcome = execute_tool_phase(env, turn, &complete_calls, state).await;
@@ -227,11 +224,17 @@ pub(crate) async fn run_tool_phase(
             TurnDirective::BudgetExceeded(BudgetExceededReason::WallTime)
         }
         Some(ToolInterrupt::Steer) | None => {
+            if let Some(abort) = state.budget.check_abort() {
+                state
+                    .journal
+                    .append_turn_aborted_best_effort(abort.turn_aborted_label(), env.clock.as_ref())
+                    .await;
+                return TurnDirective::from_abort(abort, None);
+            }
             let steers = env.coordinator.drain_steers(env.cfg.session_id);
-            let cancel = state.budget.cancel_token().clone();
             match state
                 .journal
-                .apply_steers(steers, env.clock.as_ref(), &cancel)
+                .apply_steers(steers, env.clock.as_ref(), &state.budget)
                 .await
             {
                 Ok(appended) => {
@@ -249,10 +252,11 @@ pub(crate) async fn run_tool_phase(
                     }
                     TurnDirective::Continue
                 }
-                Err(error) => TurnDirective::Failed {
-                    error,
-                    partial: None,
-                },
+                Err(error) => {
+                    state
+                        .settle_journal_error(error, None, env.clock.as_ref())
+                        .await
+                }
             }
         }
     }
@@ -270,32 +274,35 @@ async fn execute_tool_phase(
     let mut results: Vec<Option<ToolResultMessage>> = vec![None; complete_calls.len()];
     let mut started_at: Vec<Option<Instant>> = vec![None; complete_calls.len()];
 
-    // If steer arrived during LLM streaming, skip ALL unstarted tools cleanly at this boundary.
-    let mut interrupted = if env.coordinator.has_pending_steer(env.cfg.session_id) {
-        Some(ToolInterrupt::Steer)
-    } else {
-        let segments = partition_barrier_segments(complete_calls, env.catalog);
-        let mut interrupt: Option<ToolInterrupt> = None;
-        for seg in &segments {
-            interrupt = execute_barrier_segment(
-                env,
-                turn,
-                seg,
-                complete_calls,
-                &mut results,
-                &mut started_at,
-                state,
-            )
-            .await;
-            if interrupt.is_some() {
-                break;
+    // Check interrupt in strict priority (`Cancelled > WallTime > Steer`); if steer arrived during
+    // LLM streaming (without hard abort), skip ALL unstarted tools cleanly at this boundary.
+    let mut interrupted =
+        if let Some(int) = check_interrupt(&state.budget, env.coordinator, env.cfg.session_id) {
+            Some(int)
+        } else {
+            let segments = partition_barrier_segments(complete_calls, env.catalog);
+            let mut interrupt: Option<ToolInterrupt> = None;
+            for seg in &segments {
+                interrupt = execute_barrier_segment(
+                    env,
+                    turn,
+                    seg,
+                    complete_calls,
+                    &mut results,
+                    &mut started_at,
+                    state,
+                )
+                .await;
+                if interrupt.is_some() {
+                    break;
+                }
             }
-        }
-        interrupt
-    };
+            interrupt
+        };
 
-    // Re-check abort in case cancel/wall-time fired during the final event flush.
-    if interrupted.is_none() {
+    // Re-check hard abort in case cancel/wall-time fired during the final event flush or
+    // concurrently with a steer (hard abort ALWAYS overrides Steer).
+    if matches!(interrupted, None | Some(ToolInterrupt::Steer)) {
         if let Some(abort) = state.budget.check_abort() {
             interrupted = Some(abort.into());
         }
@@ -540,6 +547,17 @@ async fn handle_segment_selection(
     }
 }
 
+fn retain_grace_result(res: &ToolResultMessage) -> bool {
+    if !res.is_error {
+        return true;
+    }
+    matches!(
+        res.content.first(),
+        Some(UserContent::Text { text })
+            if text.starts_with(TOOL_NOT_STARTED_PREFIX) || text.starts_with(TOOL_DENIED_PREFIX)
+    )
+}
+
 fn check_interrupt(
     budget: &BudgetGuard,
     coordinator: &SessionCoordinator,
@@ -614,7 +632,7 @@ fn spawn_tool_call(
                     // so finished side effects are never misreported as TOOL_OUTCOME_UNKNOWN.
                     let grace_res = if !cancel_grace.is_zero() {
                         match tokio::time::timeout(cancel_grace, &mut fut).await {
-                            Ok(res) if !res.is_error => Some(res),
+                            Ok(res) if retain_grace_result(&res) => Some(res),
                             _ => None,
                         }
                     } else {
@@ -650,21 +668,31 @@ async fn drain_in_flight_on_abort(
     for tool in in_flight.iter() {
         tool.cancel.cancel();
     }
-    if !grace.is_zero() {
+    if grace.is_zero() {
+        while let Some(Some((idx, maybe_res))) = in_flight.next().now_or_never() {
+            if let Some(res) = maybe_res.filter(retain_grace_result) {
+                results[idx] = Some(res.clone());
+                state
+                    .sink
+                    .emit(
+                        AgentEvent::ToolCallFinished { turn, result: res },
+                        &state.budget,
+                    )
+                    .await;
+            }
+        }
+    } else {
         let _ = tokio::time::timeout(grace, async {
             while let Some((idx, maybe_res)) = in_flight.next().await {
-                if let Some(res) = maybe_res.filter(|r| !r.is_error) {
+                if let Some(res) = maybe_res.filter(retain_grace_result) {
+                    results[idx] = Some(res.clone());
                     state
                         .sink
                         .emit(
-                            AgentEvent::ToolCallFinished {
-                                turn,
-                                result: res.clone(),
-                            },
+                            AgentEvent::ToolCallFinished { turn, result: res },
                             &state.budget,
                         )
                         .await;
-                    results[idx] = Some(res);
                 }
             }
         })

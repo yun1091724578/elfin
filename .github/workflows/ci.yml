@@ -42,6 +42,9 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1
+        with:
+          components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo run --locked -p xtask -- verify-toolchain 1.98.1
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo run --locked -p xtask -- test

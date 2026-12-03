@@ -423,14 +423,7 @@ pub(crate) struct AsyncBlockingAllowEntry {
 /// Liveness-pinned allowlist for synchronous blocking I/O calls directly inside `async fn` or
 /// `async { ... }` blocks under `crates/*/src/`. Every entry must carry a non-empty reason and
 /// match the exact live count; stale entries fail CI immediately.
-pub(crate) const ASYNC_BLOCKING_IO_ALLOWLIST: &[AsyncBlockingAllowEntry] = &[
-    AsyncBlockingAllowEntry {
-        file: "crates/engine/src/policy/tool.rs",
-        enclosing_fn: "after_tool",
-        count: 2,
-        reason: "crates/engine intentionally omits tokio/rt (spawn_blocking); opt-in spill_dir writes a bounded preview artifact on overflow",
-    },
-];
+pub(crate) const ASYNC_BLOCKING_IO_ALLOWLIST: &[AsyncBlockingAllowEntry] = &[];
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct OversizedTestExemption {

@@ -17,15 +17,16 @@
 //! **Security scope note**: this tool enforces workspace `cwd`, environment allowlisting, and
 //! process-tree cleanup; it is **not** an OS kernel sandbox (Seatbelt/Landlock/AppContainer).
 
-use crate::blocking::run_blocking_io;
+use crate::blocking::{run_blocking_io, BlockingError};
 use crate::config::ToolsPluginConfig;
+use crate::error::ToolExecOutcome;
 use crate::os_job::{apply_filtered_env, strip_windows_verbatim_prefix, JobLimits, ManagedChild};
 use crate::sandbox::WorkspaceSandbox;
 use cordis::core::CancelToken;
 use cordis_agent_ir::{ToolDefinition, ToolExecutionOutput, ToolSpec, MAX_SAFE_TIMEOUT_MS};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -81,28 +82,53 @@ struct TempOutputFiles {
 
 impl TempOutputFiles {
     fn create() -> std::io::Result<(Self, File, File)> {
-        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
         let dir = std::env::temp_dir();
-        let stdout_path = dir.join(format!("cordis_shell_{pid}_{seq}_out.tmp"));
-        let stderr_path = dir.join(format!("cordis_shell_{pid}_{seq}_err.tmp"));
-        let out_file = File::create(&stdout_path)?;
-        let err_file = match File::create(&stderr_path) {
-            Ok(f) => f,
-            Err(e) => {
-                let _ = std::fs::remove_file(&stdout_path);
-                return Err(e);
-            }
-        };
-        Ok((
-            Self {
-                stdout_path,
-                stderr_path,
-            },
-            out_file,
-            err_file,
+        for _ in 0..32 {
+            let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let stdout_path = dir.join(format!("cordis_shell_{pid}_{seq}_out.tmp"));
+            let stderr_path = dir.join(format!("cordis_shell_{pid}_{seq}_err.tmp"));
+            let out_file = match open_temp_output_file(&stdout_path) {
+                Ok(f) => f,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            };
+            let err_file = match open_temp_output_file(&stderr_path) {
+                Ok(f) => f,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let _ = std::fs::remove_file(&stdout_path);
+                    continue;
+                }
+                Err(e) => {
+                    let _ = std::fs::remove_file(&stdout_path);
+                    return Err(e);
+                }
+            };
+            return Ok((
+                Self {
+                    stdout_path,
+                    stderr_path,
+                },
+                out_file,
+                err_file,
+            ));
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "failed to allocate unique shell temp output files",
         ))
     }
+}
+
+fn open_temp_output_file(path: &Path) -> std::io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)
 }
 
 impl Drop for TempOutputFiles {
@@ -203,44 +229,48 @@ pub(crate) async fn exec_shell(
     args: Value,
     request_timeout_ms: Option<u64>,
     cancel: &CancelToken,
-) -> ToolExecutionOutput {
+) -> ToolExecOutcome {
     if !cfg.enable_shell {
-        return ToolExecutionOutput::err_text("shell tool is disabled by workspace configuration");
+        return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(
+            "shell tool is disabled by workspace configuration",
+        ));
     }
     let parsed: ShellArgs = match serde_json::from_value(args) {
         Ok(a) => a,
-        Err(e) => return ToolExecutionOutput::err_text(format!("invalid shell arguments: {e}")),
+        Err(e) => {
+            return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(format!(
+                "invalid shell arguments: {e}"
+            )));
+        }
     };
     let command_text = parsed.command.trim_matches(['\r', '\n']);
     if command_text.trim().is_empty() {
-        return ToolExecutionOutput::err_text("shell command must be non-empty");
+        return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(
+            "shell command must be non-empty",
+        ));
     }
     if command_text.contains('\0') {
-        return ToolExecutionOutput::err_text("shell command must not contain NUL bytes");
+        return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(
+            "shell command must not contain NUL bytes",
+        ));
     }
     #[cfg(windows)]
     if command_text.contains('\r') || command_text.contains('\n') {
-        return ToolExecutionOutput::err_text(
+        return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(
             "Windows cmd.exe shell commands must be single-line; chain multiple commands with `&&`",
-        );
+        ));
+    }
+    if parsed.timeout_ms == Some(0) {
+        return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(
+            "shell timeout_ms must be >= 1",
+        ));
     }
 
-    let cwd = match parsed.cwd.as_deref() {
-        Some(dir) => match sandbox.resolve_existing(dir) {
-            Ok(p) if p.is_dir() => p,
-            Ok(p) => {
-                return ToolExecutionOutput::err_text(format!(
-                    "cwd `{}` is not a directory",
-                    sandbox.display_rel(&p)
-                ));
-            }
-            Err(e) => return ToolExecutionOutput::err_text(e.to_string()),
-        },
-        None => sandbox.root().to_path_buf(),
-    };
-
     if cancel.is_cancelled() {
-        return ToolExecutionOutput::err_text("shell command cancelled before start");
+        return ToolExecOutcome::Cancelled {
+            certainty: "not_executed",
+            message: "shell command cancelled before start".to_string(),
+        };
     }
 
     let effective_timeout_ms = compute_effective_timeout_ms(
@@ -253,23 +283,85 @@ pub(crate) async fn exec_shell(
 
     let cmd_owned = command_text.to_string();
     let cfg_owned = cfg.clone();
+    let sandbox_owned = sandbox.clone();
+    let cwd_arg = parsed.cwd;
+    enum SpawnOutcome {
+        Spawned(ManagedChild, TempOutputFiles),
+        Cancelled {
+            certainty: &'static str,
+            message: String,
+        },
+        Failed(String),
+    }
     let spawned = run_blocking_io(cancel.clone(), move |task_cancel| {
         if task_cancel.is_cancelled() {
-            return Err("shell command cancelled before start".to_string());
+            return SpawnOutcome::Cancelled {
+                certainty: "not_executed",
+                message: "shell command cancelled before start".to_string(),
+            };
         }
-        let (temp_files, stdout_file, stderr_file) = TempOutputFiles::create()
-            .map_err(|e| format!("failed to create shell output temp files: {e}"))?;
+        let cwd = match cwd_arg.as_deref() {
+            Some(dir) => match sandbox_owned.resolve_existing(dir) {
+                Ok(p) if p.is_dir() => p,
+                Ok(p) => {
+                    return SpawnOutcome::Failed(format!(
+                        "cwd `{}` is not a directory",
+                        sandbox_owned.display_rel(&p)
+                    ));
+                }
+                Err(e) => return SpawnOutcome::Failed(e.to_string()),
+            },
+            None => sandbox_owned.root().to_path_buf(),
+        };
+        let (temp_files, stdout_file, stderr_file) = match TempOutputFiles::create() {
+            Ok(v) => v,
+            Err(e) => {
+                return SpawnOutcome::Failed(format!(
+                    "failed to create shell output temp files: {e}"
+                ));
+            }
+        };
         let mut cmd = build_shell_command(&cmd_owned, &cwd, &cfg_owned, stdout_file, stderr_file);
-        let guard = launch_managed_shell(&mut cmd)
-            .map_err(|e| format!("failed to spawn shell command: {e}"))?;
-        Ok::<(TempOutputFiles, ManagedChild), String>((temp_files, guard))
+        let mut guard = match launch_managed_shell(&mut cmd) {
+            Ok(g) => g,
+            Err(e) => return SpawnOutcome::Failed(format!("failed to spawn shell command: {e}")),
+        };
+        if task_cancel.is_cancelled() {
+            guard.terminate_and_reap();
+            drop(temp_files);
+            return SpawnOutcome::Cancelled {
+                certainty: "unknown",
+                message: "shell command cancelled immediately after spawn".to_string(),
+            };
+        }
+        // Return `guard` before `temp_files` so any future drop terminates the child before unlinking.
+        SpawnOutcome::Spawned(guard, temp_files)
     })
     .await;
 
-    let (temp_files, mut guard) = match spawned {
-        Ok(Ok(pair)) => pair,
-        Ok(Err(msg)) => return ToolExecutionOutput::err_text(msg),
-        Err(err) => return ToolExecutionOutput::err_text(err.to_string()),
+    let (mut guard, temp_files) = match spawned {
+        Ok(SpawnOutcome::Spawned(guard, temp_files)) => (guard, temp_files),
+        Ok(SpawnOutcome::Cancelled { certainty, message }) => {
+            return ToolExecOutcome::Cancelled { certainty, message };
+        }
+        Ok(SpawnOutcome::Failed(msg)) => {
+            return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(msg));
+        }
+        Err(BlockingError::CancelledBeforeStart(msg)) => {
+            return ToolExecOutcome::Cancelled {
+                certainty: "not_executed",
+                message: msg,
+            };
+        }
+        Err(BlockingError::CancelledInFlight(msg)) => {
+            return ToolExecOutcome::Cancelled {
+                certainty: "unknown",
+                message: msg,
+            };
+        }
+        Err(BlockingError::Failed(msg)) => {
+            return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(msg));
+        }
     };
 
     loop {
@@ -279,38 +371,55 @@ pub(crate) async fn exec_shell(
                     collect_outputs_offloaded(None, temp_files, max_output_bytes).await;
                 let code = status.code().unwrap_or(-1);
                 let formatted = format_shell_output(code, &stdout, &stderr);
-                return if status.success() {
+                let out = if status.success() {
                     ToolExecutionOutput::ok_text(formatted)
                 } else {
                     ToolExecutionOutput::err_text(formatted)
                 };
+                return ToolExecOutcome::Completed(out);
             }
             Ok(None) => {}
             Err(e) => {
                 let _ = collect_outputs_offloaded(Some(guard), temp_files, max_output_bytes).await;
-                return ToolExecutionOutput::err_text(format!(
+                return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(format!(
                     "failed polling shell process status: {e}"
-                ));
+                )));
             }
         }
 
         tokio::select! {
             biased;
             _ = cancel.cancelled() => {
+                // If the child process already exited before termination, preserve its real outcome.
+                if let Ok(Some(status)) = guard.try_wait() {
+                    let (stdout, stderr) =
+                        collect_outputs_offloaded(None, temp_files, max_output_bytes).await;
+                    let code = status.code().unwrap_or(-1);
+                    let formatted = format_shell_output(code, &stdout, &stderr);
+                    let out = if status.success() {
+                        ToolExecutionOutput::ok_text(formatted)
+                    } else {
+                        ToolExecutionOutput::err_text(formatted)
+                    };
+                    return ToolExecOutcome::Completed(out);
+                }
                 let (stdout, stderr) =
                     collect_outputs_offloaded(Some(guard), temp_files, max_output_bytes).await;
-                return ToolExecutionOutput::err_text(format!(
-                    "[shell cancelled]\n{}",
-                    format_partial_streams(&stdout, &stderr)
-                ));
+                return ToolExecOutcome::Cancelled {
+                    certainty: "unknown",
+                    message: format!(
+                        "[shell cancelled]\n{}",
+                        format_partial_streams(&stdout, &stderr)
+                    ),
+                };
             }
             _ = tokio::time::sleep_until(deadline) => {
                 let (stdout, stderr) =
                     collect_outputs_offloaded(Some(guard), temp_files, max_output_bytes).await;
-                return ToolExecutionOutput::err_text(format!(
+                return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(format!(
                     "[shell timed out after {effective_timeout_ms}ms]\n{}",
                     format_partial_streams(&stdout, &stderr)
-                ));
+                )));
             }
             _ = tokio::time::sleep(POLL_INTERVAL) => {}
         }
@@ -341,7 +450,10 @@ fn compute_effective_timeout_ms(
     arg_ms: Option<u64>,
     request_ms: Option<u64>,
 ) -> u64 {
-    let mut ms = arg_ms.unwrap_or(default_ms);
+    let mut ms = match arg_ms {
+        Some(arg) => arg.min(default_ms.max(1)),
+        None => default_ms,
+    };
     if let Some(req) = request_ms {
         ms = ms.min(req);
     }
@@ -361,7 +473,9 @@ fn build_shell_command(
     stderr: File,
 ) -> Command {
     use std::os::windows::process::CommandExt;
-    let comspec = std::env::var_os("COMSPEC").unwrap_or_else(|| std::ffi::OsString::from("cmd"));
+    let comspec = std::env::var_os("COMSPEC")
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| std::ffi::OsString::from("cmd"));
     let mut cmd = Command::new(comspec);
     // Strip Windows extended-length prefix `\\?\` when passing cwd to `cmd.exe`, which rejects
     // `\\?\` paths as current directories in some shells/subcommands.
@@ -409,33 +523,67 @@ fn decode_shell_bytes(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
+fn read_up_to(file: &mut File, max_bytes: usize) -> Vec<u8> {
+    if max_bytes == 0 {
+        return Vec::new();
+    }
+    let mut buf = Vec::with_capacity(max_bytes.min(64 * 1024));
+    let _ = file.by_ref().take(max_bytes as u64).read_to_end(&mut buf);
+    buf
+}
+
+fn trim_incomplete_utf8_tail(bytes: &[u8]) -> &[u8] {
+    match std::str::from_utf8(bytes) {
+        Ok(_) => bytes,
+        Err(e) if e.error_len().is_none() && e.valid_up_to() > 0 => &bytes[..e.valid_up_to()],
+        Err(_) => bytes,
+    }
+}
+
+fn trim_leading_utf8_continuations(bytes: &[u8]) -> &[u8] {
+    let mut skip = 0;
+    while skip < 3 && skip < bytes.len() && (bytes[skip] & 0xC0) == 0x80 {
+        skip += 1;
+    }
+    if skip > 0 && std::str::from_utf8(&bytes[skip..]).is_ok() {
+        &bytes[skip..]
+    } else {
+        bytes
+    }
+}
+
 /// Read up to `max_bytes` from a temporary output file, keeping head + tail when oversized.
 fn read_bounded_file(path: &Path, max_bytes: usize) -> String {
     let Ok(mut file) = File::open(path) else {
         return String::new();
     };
-    let len = file.metadata().map(|m| m.len() as usize).unwrap_or(0);
-    if len == 0 {
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    if len == 0 || max_bytes == 0 {
         return String::new();
     }
-    if len <= max_bytes {
-        let mut buf = Vec::with_capacity(len);
-        let _ = file.read_to_end(&mut buf);
+    if len <= max_bytes as u64 {
+        let buf = read_up_to(&mut file, max_bytes);
         return decode_shell_bytes(&buf);
     }
-    let head_len = (max_bytes * 2) / 5;
+    let head_len = (max_bytes / 5).saturating_mul(2);
     let tail_len = max_bytes.saturating_sub(head_len);
-    let mut head = vec![0u8; head_len];
-    let _ = file.read_exact(&mut head);
-    let mut tail = vec![0u8; tail_len];
-    if file.seek(SeekFrom::Start((len - tail_len) as u64)).is_ok() {
-        let _ = file.read_exact(&mut tail);
-    }
-    let omitted = len.saturating_sub(head_len + tail_len);
+    let head = read_up_to(&mut file, head_len);
+    let tail = if tail_len > 0
+        && file
+            .seek(SeekFrom::Start(len.saturating_sub(tail_len as u64)))
+            .is_ok()
+    {
+        read_up_to(&mut file, tail_len)
+    } else {
+        Vec::new()
+    };
+    let head_trimmed = trim_incomplete_utf8_tail(&head);
+    let tail_trimmed = trim_leading_utf8_continuations(&tail);
+    let omitted = len.saturating_sub((head_trimmed.len() + tail_trimmed.len()) as u64);
     format!(
         "{}\n[... {omitted} bytes omitted (total {len} bytes) ...]\n{}",
-        decode_shell_bytes(&head),
-        decode_shell_bytes(&tail)
+        decode_shell_bytes(head_trimmed),
+        decode_shell_bytes(tail_trimmed)
     )
 }
 

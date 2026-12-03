@@ -26,6 +26,15 @@ pub(crate) enum TurnDirective {
     },
 }
 
+impl TurnDirective {
+    pub(crate) fn from_abort(abort: AbortReason, partial: Option<AssistantMessage>) -> Self {
+        match abort {
+            AbortReason::Cancelled => Self::Cancelled { partial },
+            AbortReason::WallTime => Self::BudgetExceeded(BudgetExceededReason::WallTime),
+        }
+    }
+}
+
 pub(crate) struct Settlement {
     pub(crate) status: RunStatus,
     pub(crate) stop_reason: Option<StopReason>,
@@ -130,9 +139,9 @@ pub(crate) struct RunCounters {
     pub(crate) usage: Usage,
 }
 
-/// Atomically release `SessionRunGuard`, collect all unconsumed steers, populate [`RunResult`],
-/// and hand off to [`EventSink::finish`] so observers are notified (bounded) and the terminal
-/// envelope and result always settle without blocking on slow `mpsc` consumers.
+/// Atomically transition the session slot to `Closing` (blocking new `steer`s and new runs),
+/// collect unconsumed steers, notify observers within a bounded timeout, release `SessionRunGuard`,
+/// and finally deliver the terminal event and result on non-blocking `oneshot` channels.
 pub(crate) async fn settle_run(
     counters: RunCounters,
     mut failed_steers: Vec<Vec<UserContent>>,
@@ -141,7 +150,7 @@ pub(crate) async fn settle_run(
     sink: EventSink,
     settlement: Settlement,
 ) {
-    failed_steers.extend(coordinator.finish_and_take_unconsumed(guard));
+    failed_steers.extend(coordinator.begin_closing_and_take_unconsumed(guard));
     let result = RunResult {
         session_id: counters.session_id,
         run_id: counters.run_id,
@@ -164,10 +173,13 @@ pub(crate) async fn settle_run(
     let error = settlement.error;
     let partial = settlement.partial;
 
-    sink.finish(result, move |final_result| {
-        build_terminal_event(status, budget_reason, error, partial, final_result)
-    })
-    .await;
+    let delivery = sink
+        .prepare_terminal_and_notify_observers(result, move |final_result| {
+            build_terminal_event(status, budget_reason, error, partial, final_result)
+        })
+        .await;
+    coordinator.release_guard(guard);
+    delivery.deliver();
 }
 
 pub(crate) fn build_terminal_event(

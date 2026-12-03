@@ -53,14 +53,25 @@ impl HttpResponse {
 
     pub fn is_sse(&self) -> bool {
         self.header("content-type")
-            .map(|ct| ct.to_ascii_lowercase().contains("text/event-stream"))
+            .and_then(|ct| ct.split(';').next())
+            .map(|media| media.trim().eq_ignore_ascii_case("text/event-stream"))
             .unwrap_or(false)
     }
 
     pub async fn read_all_text(mut self) -> Result<String> {
+        const MAX_READ_ALL_TEXT_BYTES: usize = 16 * 1024 * 1024;
         let mut buf = Vec::new();
         while let Some(chunk) = self.body.next().await {
-            buf.extend_from_slice(&chunk?);
+            let chunk = chunk?;
+            if buf.len().saturating_add(chunk.len()) > MAX_READ_ALL_TEXT_BYTES {
+                return Err(ProviderError::new(
+                    ProviderErrorKind::Protocol,
+                    format!(
+                        "response body exceeded maximum allowed size ({MAX_READ_ALL_TEXT_BYTES} bytes)"
+                    ),
+                ));
+            }
+            buf.extend_from_slice(&chunk);
         }
         Ok(String::from_utf8_lossy(&buf).into_owned())
     }
@@ -76,7 +87,7 @@ pub fn parse_retry_after(raw: &str, now: SystemTime) -> Option<Duration> {
         return Duration::try_from_secs_f64(secs_f).ok();
     }
     let target = parse_http_date(trimmed)?;
-    Some(target.duration_since(now).unwrap_or(Duration::ZERO))
+    target.duration_since(now).ok()
 }
 
 /// Parse IMF-fixdate (`Sun, 06 Nov 1994 08:49:37 GMT`, RFC 9110 §5.6.7) into `SystemTime`.

@@ -42,6 +42,18 @@ fn redact_authority_userinfo(base: &str) -> String {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'));
     if !is_valid_scheme {
+        if let Some(after_slashes) = base.strip_prefix("//") {
+            let authority_end = after_slashes
+                .find(['/', '\\'])
+                .unwrap_or(after_slashes.len());
+            let authority = &after_slashes[..authority_end];
+            if let Some(at_pos) = authority.rfind('@') {
+                if authority[..at_pos].contains(':') {
+                    return format!("//[REDACTED]@{}", &after_slashes[at_pos + 1..]);
+                }
+            }
+            return base.to_string();
+        }
         // Handle schemeless `user:pass@host/path` strings safely without redacting paths
         // like `models@latest`: require `:` strictly before `@` within the initial segment.
         let authority_end = base.find(['/', '\\']).unwrap_or(base.len());

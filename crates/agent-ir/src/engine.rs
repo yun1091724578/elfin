@@ -440,6 +440,20 @@ pub struct SessionEvictIdleResponse {
     pub evicted: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionRepairRequest {
+    pub session_id: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionRepairResponse {
+    pub existed: bool,
+    pub repaired: bool,
+    pub recovered_version: u64,
+    pub truncated_bytes: u64,
+}
+
 // ============================================================================
 // Engine Service Contract (`engine@1`)
 // ============================================================================

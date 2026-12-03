@@ -11,7 +11,7 @@ use cordis_agent_ir::{
     unwrap_wire_args, SessionAppend, SessionAppendRequest, SessionAppendResponse,
     SessionContainsRequest, SessionContainsResponse, SessionCountResponse, SessionEvictIdleRequest,
     SessionEvictIdleResponse, SessionListResponse, SessionLoadRequest, SessionRecord,
-    SessionResetRequest, SessionResetResponse, SESSION_SERVICE_KEY,
+    SessionRepairRequest, SessionResetRequest, SessionResetResponse, SESSION_SERVICE_KEY,
 };
 use std::collections::HashSet;
 use std::path::Path;
@@ -103,13 +103,22 @@ impl SessionService {
     }
 }
 
-fn to_abi_error(err: SessionStoreError) -> cordis::core::Error {
+fn to_abi_error_with_cancel_certainty(
+    err: SessionStoreError,
+    mutating_in_flight: bool,
+) -> cordis::core::Error {
     let (code, category, certainty, retry, msg) = match err {
         SessionStoreError::BadRequest(m) => {
             (ERROR_CODE_BAD_REQUEST, "business", "reported", "never", m)
         }
         SessionStoreError::Busy(m) => (ERROR_CODE_BUSY, "business", "reported", "safe", m),
-        SessionStoreError::Cancelled(m) => (ERROR_CODE_CANCELLED, "cancel", "reported", "safe", m),
+        SessionStoreError::Cancelled(m) => {
+            if mutating_in_flight {
+                (ERROR_CODE_CANCELLED, "cancel", "unknown", "unknown", m)
+            } else {
+                (ERROR_CODE_CANCELLED, "cancel", "not_executed", "safe", m)
+            }
+        }
         SessionStoreError::Corrupt(m) => (ERROR_CODE_CORRUPT, "protocol", "unknown", "never", m),
         SessionStoreError::Io(m) => (ERROR_CODE_IO, "business", "unknown", "unknown", m),
     };
@@ -120,6 +129,14 @@ fn to_abi_error(err: SessionStoreError) -> cordis::core::Error {
             .with_certainty(certainty)
             .with_retry(retry),
     )
+}
+
+fn to_abi_error(err: SessionStoreError) -> cordis::core::Error {
+    to_abi_error_with_cancel_certainty(err, false)
+}
+
+fn to_abi_mutating_error(err: SessionStoreError, pre_cancelled: bool) -> cordis::core::Error {
+    to_abi_error_with_cancel_certainty(err, !pre_cancelled)
 }
 
 fn bad_request_err(msg: impl Into<String>) -> cordis::core::Error {
@@ -154,13 +171,14 @@ impl ExternService for SessionService {
             "count".to_string(),
             "list".to_string(),
             "evict_idle".to_string(),
+            "repair".to_string(),
         ]
     }
 
     fn has_method(&self, method: &str) -> bool {
         matches!(
             method,
-            "load" | "append" | "reset" | "contains" | "count" | "list" | "evict_idle"
+            "load" | "append" | "reset" | "contains" | "count" | "list" | "evict_idle" | "repair"
         )
     }
 
@@ -195,6 +213,7 @@ impl ExternService for SessionService {
             },
             "append" => match serde_json::from_value::<SessionAppendRequest>(wire) {
                 Ok(req) => Box::pin(async move {
+                    let pre_cancelled = cancel.is_cancelled();
                     let version = run_blocking_io(cancel, move |c| {
                         store.append_with_cancel(
                             &req.session_id,
@@ -204,7 +223,7 @@ impl ExternService for SessionService {
                         )
                     })
                     .await
-                    .map_err(to_abi_error)?;
+                    .map_err(|e| to_abi_mutating_error(e, pre_cancelled))?;
                     serde_json::to_value(SessionAppendResponse { version }).map_err(|e| {
                         protocol_err(format!("serialize session@1::append failed: {e}"))
                     })
@@ -216,11 +235,12 @@ impl ExternService for SessionService {
             },
             "reset" => match serde_json::from_value::<SessionResetRequest>(wire) {
                 Ok(req) => Box::pin(async move {
+                    let pre_cancelled = cancel.is_cancelled();
                     let reset = run_blocking_io(cancel, move |c| {
                         store.reset_with_cancel(&req.session_id, c)
                     })
                     .await
-                    .map_err(to_abi_error)?;
+                    .map_err(|e| to_abi_mutating_error(e, pre_cancelled))?;
                     serde_json::to_value(SessionResetResponse { reset }).map_err(|e| {
                         protocol_err(format!("serialize session@1::reset failed: {e}"))
                     })
@@ -263,18 +283,36 @@ impl ExternService for SessionService {
             }),
             "evict_idle" => match serde_json::from_value::<SessionEvictIdleRequest>(wire) {
                 Ok(req) => Box::pin(async move {
+                    let pre_cancelled = cancel.is_cancelled();
                     let protected: HashSet<String> = req.protected_ids.into_iter().collect();
                     let evicted = run_blocking_io(cancel, move |c| {
                         store.evict_idle_with_cancel(&protected, c)
                     })
                     .await
-                    .map_err(to_abi_error)?;
+                    .map_err(|e| to_abi_mutating_error(e, pre_cancelled))?;
                     serde_json::to_value(SessionEvictIdleResponse { evicted }).map_err(|e| {
                         protocol_err(format!("serialize session@1::evict_idle failed: {e}"))
                     })
                 }),
                 Err(e) => {
                     let msg = format!("invalid session@1::evict_idle request: {e}");
+                    Box::pin(async move { Err(bad_request_err(msg)) })
+                }
+            },
+            "repair" => match serde_json::from_value::<SessionRepairRequest>(wire) {
+                Ok(req) => Box::pin(async move {
+                    let pre_cancelled = cancel.is_cancelled();
+                    let resp = run_blocking_io(cancel, move |c| {
+                        store.repair_with_cancel(&req.session_id, c)
+                    })
+                    .await
+                    .map_err(|e| to_abi_mutating_error(e, pre_cancelled))?;
+                    serde_json::to_value(resp).map_err(|e| {
+                        protocol_err(format!("serialize session@1::repair failed: {e}"))
+                    })
+                }),
+                Err(e) => {
+                    let msg = format!("invalid session@1::repair request: {e}");
                     Box::pin(async move { Err(bad_request_err(msg)) })
                 }
             },

@@ -37,6 +37,24 @@ pub(crate) struct TerminalEventBundle {
     pub(crate) terminal: AgentEventEnvelope,
 }
 
+pub(crate) struct TerminalDelivery {
+    terminal_event_tx: Option<oneshot::Sender<TerminalEventBundle>>,
+    bundle: TerminalEventBundle,
+    terminal_result_tx: Option<oneshot::Sender<RunResult>>,
+    result: RunResult,
+}
+
+impl TerminalDelivery {
+    pub(crate) fn deliver(self) {
+        if let Some(tx) = self.terminal_event_tx {
+            let _ = tx.send(self.bundle);
+        }
+        if let Some(tx) = self.terminal_result_tx {
+            let _ = tx.send(self.result);
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DeltaKind {
     Text,
@@ -138,20 +156,22 @@ impl EventSink {
             return;
         }
         self.flush_pending_delta(budget).await;
+        if self.event_tx.as_ref().is_none_or(|tx| tx.is_closed()) && self.observers.is_empty() {
+            return;
+        }
         let env = self.wrap(event);
         self.notify_observers(&env, budget).await;
         self.send_reliable(env, budget).await;
     }
 
-    /// Reserve the terminal event sequence range `(event_seq_start, event_seq_end)`, notify
-    /// read-only observers within a bounded timeout, and deliver any remaining coalesced hot
-    /// delta + final `AgentEventEnvelope` and `RunResult` on dedicated non-blocking `oneshot`
-    /// channels after closing `mpsc`.
-    pub(crate) async fn finish(
+    /// Flush any remaining coalesced hot delta, close `mpsc`, and notify read-only observers
+    /// within a bounded timeout, returning a [`TerminalDelivery`] so the caller can release
+    /// `SessionRunGuard` BEFORE waking downstream consumers via `deliver()`.
+    pub(crate) async fn prepare_terminal_and_notify_observers(
         mut self,
         mut result: RunResult,
         build_terminal_event: impl FnOnce(RunResult) -> AgentEvent,
-    ) {
+    ) -> TerminalDelivery {
         let mut overflow_flushed_delta: Option<AgentEventEnvelope> = None;
         if let Some(pending) = self.pending_delta.take() {
             let permit = self
@@ -194,25 +214,35 @@ impl EventSink {
         // deterministically before `run()` returns, while hung listeners can never deadlock
         // `App::close()` or cancellation.
         if let Some(ctx) = self.ctx.as_ref() {
-            if !self.observers.is_empty() {
-                let obs_fut = async {
-                    for obs in &self.observers {
-                        obs.on_event(ctx, &terminal_envelope).await;
-                    }
-                };
-                let _ = tokio::time::timeout(TERMINAL_OBSERVER_TIMEOUT, obs_fut).await;
+            for obs in &self.observers {
+                let _ = tokio::time::timeout(
+                    TERMINAL_OBSERVER_TIMEOUT,
+                    obs.on_event(ctx, &terminal_envelope),
+                )
+                .await;
             }
         }
 
-        if let Some(tx) = self.terminal_event_tx.take() {
-            let _ = tx.send(TerminalEventBundle {
+        TerminalDelivery {
+            terminal_event_tx: self.terminal_event_tx.take(),
+            bundle: TerminalEventBundle {
                 flushed_delta: overflow_flushed_delta,
                 terminal: terminal_envelope,
-            });
+            },
+            terminal_result_tx: self.terminal_result_tx.take(),
+            result,
         }
-        if let Some(tx) = self.terminal_result_tx.take() {
-            let _ = tx.send(result);
-        }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn finish(
+        self,
+        result: RunResult,
+        build_terminal_event: impl FnOnce(RunResult) -> AgentEvent,
+    ) {
+        self.prepare_terminal_and_notify_observers(result, build_terminal_event)
+            .await
+            .deliver();
     }
 
     async fn emit_hot_delta(
@@ -292,23 +322,29 @@ impl EventSink {
         let Some(ctx) = self.ctx.as_ref() else {
             return;
         };
-        if self.observers.is_empty() || budget.is_aborted() {
+        if self.observers.is_empty() {
+            return;
+        }
+        let is_tool_finished = matches!(env.event, AgentEvent::ToolCallFinished { .. });
+        if budget.is_aborted() && !is_tool_finished {
             return;
         }
         let is_model_event = matches!(env.event, AgentEvent::ModelEvent { .. });
-        let fut = async {
-            for obs in &self.observers {
-                if is_model_event && !obs.wants_model_events() {
-                    continue;
-                }
-                obs.on_event(ctx, env).await;
+        for obs in &self.observers {
+            if is_model_event && !obs.wants_model_events() {
+                continue;
             }
-        };
-        tokio::select! {
-            biased;
-            _ = budget.cancelled() => {}
-            _ = budget.wait_wall_deadline() => {}
-            _ = tokio::time::timeout(NON_TERMINAL_OBSERVER_TIMEOUT, fut) => {}
+            if is_tool_finished {
+                let _ = tokio::time::timeout(NON_TERMINAL_OBSERVER_TIMEOUT, obs.on_event(ctx, env))
+                    .await;
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = budget.cancelled() => return,
+                    _ = budget.wait_wall_deadline() => return,
+                    _ = tokio::time::timeout(NON_TERMINAL_OBSERVER_TIMEOUT, obs.on_event(ctx, env)) => {}
+                }
+            }
         }
     }
 

@@ -6,7 +6,8 @@
 //! - Large-output spill-to-disk with collision-free `{pid}_{seq}` filenames and bounded directory
 //!   retention before kernel truncation so full outputs remain retrievable.
 
-use crate::error::{EngineError, EngineResult};
+use crate::config::ApprovalMode;
+use crate::error::{EngineError, EngineErrorKind, EngineResult};
 use cordis::core::{BoxFuture, CallOptions, CancelToken, Ctx};
 use cordis_agent_ir::{
     ApprovalRequest, ApprovalResponse, ContentBlock, Message, ToolExecutionOutput, UserContent,
@@ -14,14 +15,16 @@ use cordis_agent_ir::{
 };
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 pub const TOOL_DENIED_PREFIX: &str = "[TOOL_DENIED]";
 const DOOM_LOOP_WINDOW: usize = 24;
 const DEFAULT_MAX_SPILL_FILES: usize = 64;
 static SPILL_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
+static SPILL_PRUNE_LOCK: Mutex<()> = Mutex::new(());
 
 /// Context describing an impending or finished tool execution for policy evaluation.
 #[derive(Debug, Clone)]
@@ -74,12 +77,38 @@ pub trait ApprovalProvider: Send + Sync {
 #[derive(Clone)]
 pub struct CordisApprovalProvider {
     ctx: Ctx,
+    require_service: bool,
 }
 
 impl CordisApprovalProvider {
     pub fn new(ctx: Ctx) -> Self {
-        Self { ctx }
+        Self {
+            ctx,
+            require_service: true,
+        }
     }
+
+    pub fn with_auto_allow_when_unmounted(ctx: Ctx) -> Self {
+        Self {
+            ctx,
+            require_service: false,
+        }
+    }
+}
+
+pub fn build_default_tool_policy(ctx: &Ctx, mode: ApprovalMode) -> Arc<dyn ToolPolicy> {
+    let governed = match mode {
+        ApprovalMode::AllowAll => GovernedToolPolicy::new().with_require_approval_for_writes(false),
+        ApprovalMode::FailClosedWrites => GovernedToolPolicy::new()
+            .with_require_approval_for_writes(true)
+            .with_approval_provider(Arc::new(CordisApprovalProvider::new(ctx.clone()))),
+        ApprovalMode::Auto => GovernedToolPolicy::new()
+            .with_require_approval_for_writes(true)
+            .with_approval_provider(Arc::new(
+                CordisApprovalProvider::with_auto_allow_when_unmounted(ctx.clone()),
+            )),
+    };
+    Arc::new(governed)
 }
 
 impl ApprovalProvider for CordisApprovalProvider {
@@ -89,11 +118,15 @@ impl ApprovalProvider for CordisApprovalProvider {
         cancel: CancelToken,
     ) -> BoxFuture<EngineResult<ApprovalDecision>> {
         let ctx = self.ctx.clone();
+        let require_service = self.require_service;
         Box::pin(async move {
             if cancel.is_cancelled() {
                 return Err(EngineError::cancelled("tool approval cancelled"));
             }
             if ctx.get(APPROVAL_SERVICE_KEY).is_none() {
+                if !require_service {
+                    return Ok(ApprovalDecision::Approve);
+                }
                 return Ok(ApprovalDecision::Deny {
                     reason: format!(
                         "Cordis `{APPROVAL_SERVICE_KEY}` service is not mounted (fail-closed)"
@@ -120,10 +153,16 @@ impl ApprovalProvider for CordisApprovalProvider {
                     1,
                     "decide",
                     wire_val,
-                    CallOptions::new().with_cancel(cancel),
+                    CallOptions::new().with_cancel(cancel.clone()),
                 )
                 .await
-                .map_err(|e| EngineError::protocol(format!("approval@1::decide failed: {e}")))?;
+                .map_err(|e| {
+                    if cancel.is_cancelled() {
+                        EngineError::cancelled("tool approval cancelled")
+                    } else {
+                        EngineError::protocol(format!("approval@1::decide failed: {e}"))
+                    }
+                })?;
             let resp: ApprovalResponse = serde_json::from_value(raw).map_err(|e| {
                 EngineError::protocol(format!(
                     "approval@1::decide returned invalid ApprovalResponse: {e}"
@@ -272,6 +311,7 @@ impl ToolPolicy for GovernedToolPolicy {
             match provider.approve(ctx, cancel).await {
                 Ok(ApprovalDecision::Approve) => Ok(ToolDecision::Allow),
                 Ok(ApprovalDecision::Deny { reason }) => Ok(ToolDecision::Deny { reason }),
+                Err(err) if err.kind == EngineErrorKind::Cancelled => Err(err),
                 Err(err) => Ok(ToolDecision::Deny {
                     reason: format!("approval provider failed (fail-closed): {err}"),
                 }),
@@ -283,7 +323,7 @@ impl ToolPolicy for GovernedToolPolicy {
         &self,
         ctx: ToolCallContext,
         mut output: ToolExecutionOutput,
-        _cancel: CancelToken,
+        cancel: CancelToken,
     ) -> BoxFuture<EngineResult<ToolExecutionOutput>> {
         let Some(spill_dir) = self.spill_dir.clone() else {
             return Box::pin(async move { Ok(output) });
@@ -312,6 +352,12 @@ impl ToolPolicy for GovernedToolPolicy {
                 }
             }
 
+            let head_budget = (threshold / 5).min(2048);
+            let tail_budget = (threshold / 5).min(2048);
+            let head = floor_prefix(&full_text, head_budget).to_string();
+            let tail_start = ceil_suffix_start(&full_text, tail_budget).max(head.len());
+            let tail = full_text[tail_start..].to_string();
+
             let pid = std::process::id();
             let seq = SPILL_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
             let file_name = format!(
@@ -320,10 +366,22 @@ impl ToolPolicy for GovernedToolPolicy {
                 sanitize_filename_token(&ctx.tool_call_id)
             );
             let spill_path = spill_dir.join(file_name);
-            let spill_note = if std::fs::create_dir_all(&spill_dir).is_ok()
-                && std::fs::write(&spill_path, full_text.as_bytes()).is_ok()
-            {
-                prune_old_spill_files(&spill_dir, max_spill_files, &spill_path);
+            let spill_path_for_task = spill_path.clone();
+            let write_ok = run_blocking_io(cancel, move || {
+                let ok = std::fs::create_dir_all(&spill_dir).is_ok()
+                    && std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&spill_path_for_task)
+                        .and_then(|mut f| f.write_all(full_text.as_bytes()))
+                        .is_ok();
+                if ok {
+                    prune_old_spill_files(&spill_dir, max_spill_files, &spill_path_for_task);
+                }
+                ok
+            })
+            .await;
+            let spill_note = if write_ok {
                 format!(
                     "[full output ({total_text_bytes} bytes) spilled to: {}]",
                     spill_path.display()
@@ -332,11 +390,6 @@ impl ToolPolicy for GovernedToolPolicy {
                 format!("[output spill failed for {total_text_bytes} bytes; showing preview]")
             };
 
-            let head_budget = (threshold / 5).min(2048);
-            let tail_budget = (threshold / 5).min(2048);
-            let head = floor_prefix(&full_text, head_budget);
-            let tail_start = ceil_suffix_start(&full_text, tail_budget).max(head.len());
-            let tail = &full_text[tail_start..];
             let preview = format!("{head}\n{spill_note}\n{tail}");
 
             output.content.push(UserContent::text(preview));
@@ -346,7 +399,23 @@ impl ToolPolicy for GovernedToolPolicy {
     }
 }
 
+async fn run_blocking_io<F>(cancel: CancelToken, op: F) -> bool
+where
+    F: FnOnce() -> bool + Send + 'static,
+{
+    if cancel.is_cancelled() {
+        return false;
+    }
+    let mut handle = tokio::task::spawn_blocking(op);
+    tokio::select! {
+        biased;
+        joined = &mut handle => joined.unwrap_or(false),
+        _ = cancel.cancelled() => false,
+    }
+}
+
 fn prune_old_spill_files(dir: &Path, max_files: usize, keep_path: &Path) {
+    let _guard = SPILL_PRUNE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };

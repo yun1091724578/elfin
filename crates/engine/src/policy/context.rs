@@ -370,8 +370,14 @@ async fn project_messages(
 ) -> (Vec<Message>, Option<CompactionCheckpoint>) {
     // 0. Build the working view starting from any valid persisted checkpoint so earlier history
     //    stays frozen byte-for-byte without recomputing summaries on every turn.
-    let valid_cp = checkpoint
-        .filter(|cp| cp.covered_until > 0 && cp.covered_until <= authoritative_messages.len());
+    let valid_cp = checkpoint.filter(|cp| {
+        cp.covered_until > 0
+            && cp.covered_until <= authoritative_messages.len()
+            && !matches!(
+                authoritative_messages.get(cp.covered_until),
+                Some(Message::ToolResult(_))
+            )
+    });
     let base_offset = valid_cp.map_or(0, |cp| cp.covered_until);
     let has_cp_prefix = valid_cp.is_some();
 
@@ -472,20 +478,35 @@ async fn project_messages(
             summary: summary_text,
             created_at_ms: summary_ts,
         };
-        let mut compacted = Vec::with_capacity(1 + working.len() - cut_idx);
+        let auth_tail = &authoritative_messages[new_covered_until..];
+        let mut compacted = Vec::with_capacity(1 + auth_tail.len());
         compacted.push(format_checkpoint_message(&new_cp));
-        compacted.extend_from_slice(&working[cut_idx..]);
+        compacted.extend_from_slice(auth_tail);
+        let compacted_bytes = compacted
+            .iter()
+            .map(message_byte_len)
+            .fold(0usize, usize::saturating_add);
+        if compaction_level >= 1 && compacted_bytes >= orig_bytes {
+            compacted.truncate(1);
+            compacted.extend_from_slice(&working[cut_idx..]);
+        }
         return (compacted, Some(new_cp));
     }
 
     // Stage 3 (extreme fallback on overflow when a single huge exchange didn't shrink):
-    // aggressively trim oversized user/tool blocks so retries strictly shrink.
+    // aggressively trim oversized blocks with progressive step-down so retries strictly shrink.
     let cur_bytes = working
         .iter()
         .map(message_byte_len)
         .fold(0usize, usize::saturating_add);
     if compaction_level >= 1 && cur_bytes >= orig_bytes {
-        shrink_extreme_messages(&mut working, 1024);
+        let step_budget = match compaction_level {
+            1 => 1024,
+            2 => 512,
+            3 => 256,
+            _ => 128,
+        };
+        shrink_extreme_messages(&mut working, step_budget);
     }
     (working, None)
 }
@@ -595,7 +616,14 @@ fn message_byte_len(msg: &Message) -> usize {
                     raw_arguments,
                     arguments,
                     ..
-                } => name.len() + raw_arguments.len().max(arguments.to_string().len()),
+                } => {
+                    let args_len = if !raw_arguments.is_empty() {
+                        raw_arguments.len()
+                    } else {
+                        arguments.to_string().len()
+                    };
+                    name.len() + args_len
+                }
             })
             .fold(0usize, usize::saturating_add),
         Message::ToolResult(tr) => tr.tool_name.len() + user_content_bytes(&tr.content),
@@ -799,10 +827,38 @@ fn render_single_message_for_summary(msg: &Message) -> Option<String> {
         }
         Message::Assistant(asst) => {
             let text = asst.text();
-            if text.is_empty() {
-                None
-            } else {
-                Some(format!("ASSISTANT: {}\n", utf8_prefix(&text, 600)))
+            let tool_calls: Vec<String> = asst
+                .content
+                .iter()
+                .filter_map(|b| match b {
+                    ContentBlock::ToolCall {
+                        name,
+                        raw_arguments,
+                        arguments,
+                        ..
+                    } => {
+                        let args_str = if !raw_arguments.is_empty() {
+                            raw_arguments.as_str().to_string()
+                        } else {
+                            arguments.to_string()
+                        };
+                        Some(format!("{name}({})", utf8_prefix(&args_str, 80)))
+                    }
+                    _ => None,
+                })
+                .collect();
+            match (text.is_empty(), tool_calls.is_empty()) {
+                (true, true) => None,
+                (false, true) => Some(format!("ASSISTANT: {}\n", utf8_prefix(&text, 600))),
+                (true, false) => Some(format!(
+                    "ASSISTANT [calls: {}]\n",
+                    utf8_prefix(&tool_calls.join(", "), 400)
+                )),
+                (false, false) => Some(format!(
+                    "ASSISTANT: {} [calls: {}]\n",
+                    utf8_prefix(&text, 450),
+                    utf8_prefix(&tool_calls.join(", "), 200)
+                )),
             }
         }
         Message::ToolResult(tr) => {
@@ -879,23 +935,56 @@ fn render_messages_for_summary(messages: &[Message], max_bytes: usize) -> String
 }
 
 fn shrink_extreme_messages(messages: &mut [Message], max_block_bytes: usize) {
+    let drop_images = max_block_bytes <= 512;
     for msg in messages {
         match msg {
             Message::User { content, .. } => {
                 for item in content {
-                    if let UserContent::Text { text } = item {
-                        if text.len() > max_block_bytes {
-                            let prefix = utf8_prefix(text, max_block_bytes).to_string();
-                            *text =
-                                format!("{prefix}\n[... compacted due to context overflow ...]");
+                    match item {
+                        UserContent::Text { text } => {
+                            if text.len() > max_block_bytes {
+                                let prefix = utf8_prefix(text, max_block_bytes).to_string();
+                                *text = format!(
+                                    "{prefix}\n[... compacted due to context overflow ...]"
+                                );
+                            }
                         }
+                        UserContent::Image(_) if drop_images => {
+                            *item = UserContent::text("[image omitted due to context overflow]");
+                        }
+                        UserContent::Image(_) => {}
                     }
                 }
             }
             Message::ToolResult(tr) => {
-                fold_tool_result(tr, max_block_bytes / 4, 128);
+                fold_tool_result(tr, (max_block_bytes / 4).max(32), 128);
+                if drop_images {
+                    for item in &mut tr.content {
+                        if matches!(item, UserContent::Image(_)) {
+                            *item = UserContent::text("[image omitted due to context overflow]");
+                        }
+                    }
+                }
             }
-            Message::Assistant(_) => {}
+            Message::Assistant(asst) => {
+                for block in &mut asst.content {
+                    match block {
+                        ContentBlock::Text { text, .. } if text.len() > max_block_bytes => {
+                            let prefix = utf8_prefix(text, max_block_bytes).to_string();
+                            *text =
+                                format!("{prefix}\n[... compacted due to context overflow ...]");
+                        }
+                        ContentBlock::Thinking { thinking, .. }
+                            if thinking.len() > max_block_bytes =>
+                        {
+                            let prefix = utf8_prefix(thinking, max_block_bytes).to_string();
+                            *thinking =
+                                format!("{prefix}\n[... compacted due to context overflow ...]");
+                        }
+                        _ => {}
+                    }
+                }
+            }
         }
     }
 }

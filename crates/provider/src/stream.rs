@@ -161,7 +161,18 @@ impl EventStreamProducer {
         let Some(tx) = self.events.as_ref() else {
             return Err(ProviderError::cancelled("stream producer already closed"));
         };
-        let rem = total_deadline.saturating_duration_since(Instant::now());
+        let now = Instant::now();
+        if now >= total_deadline {
+            return Err(ProviderError::timeout(
+                TimeoutPhase::Total,
+                "total stream timeout exceeded during event backpressure",
+            ));
+        }
+        if let Ok(permit) = tx.try_reserve() {
+            permit.send(event);
+            return Ok(());
+        }
+        let rem = total_deadline.saturating_duration_since(now);
         tokio::select! {
             biased;
             _ = cancel.cancelled() => Err(ProviderError::cancelled("request cancelled during event backpressure")),
@@ -217,6 +228,40 @@ impl EventStreamProducer {
                     .retry_after
                     .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
                 partial,
+            });
+        }
+        self.events.take();
+    }
+}
+
+impl Drop for EventStreamProducer {
+    fn drop(&mut self) {
+        let msg = "stream producer dropped before completing".to_string();
+        if let Some(tx) = self.result_tx.take() {
+            let _ = tx.send(Err(ProviderError::new(
+                ProviderErrorKind::Protocol,
+                msg.clone(),
+            )));
+        }
+        if let Some(tx) = self.terminal_tx.take() {
+            let _ = tx.send(AssistantMessageEvent::Error {
+                reason: StopReason::Error,
+                error: ProviderErrorKind::Protocol,
+                message: msg.clone(),
+                status: None,
+                provider_code: None,
+                retry_after_ms: None,
+                partial: AssistantMessage {
+                    content: Vec::new(),
+                    api: crate::types::Api::OpenAiCompletions,
+                    provider: String::new(),
+                    model: String::new(),
+                    usage: Default::default(),
+                    stop_reason: StopReason::Error,
+                    error_message: Some(msg),
+                    response_id: None,
+                    timestamp: 0,
+                },
             });
         }
         self.events.take();

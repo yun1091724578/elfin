@@ -1,11 +1,16 @@
 //! Shared run-scoped execution plan, mutable run state, and correlation scoping helper
 //! (kept below `turn.rs`, `tool_phase.rs`, and `run/mod.rs` to preserve a strict intra-crate DAG).
 
+use crate::error::EngineError;
 use crate::event::EventSink;
 use crate::run::budget::BudgetGuard;
 use crate::run::journal::SessionJournal;
+use crate::run::settle::TurnDirective;
+use crate::session::Clock;
 use cordis::core::scope_correlation;
-use cordis_agent_ir::{ToolChoice, TurnBudget, Usage, UserContent, WireStreamOptions};
+use cordis_agent_ir::{
+    AssistantMessage, ToolChoice, TurnBudget, Usage, UserContent, WireStreamOptions,
+};
 use std::future::Future;
 use std::time::Duration;
 
@@ -42,6 +47,28 @@ pub(crate) struct RunState {
     pub(crate) compaction_level: u32,
     pub(crate) model_context_window: Option<u32>,
     pub(crate) model_max_output_tokens: Option<u32>,
+}
+
+impl RunState {
+    /// Classify a `SessionJournal` persistence failure uniformly: if the run was aborted
+    /// (`Cancelled` or `WallTime`), append `<turn_aborted>` and flush any staged deltas
+    /// (including completed `ToolResult`s) via `lifecycle_cancel` so no dangling `ToolCall`
+    /// can ever remain, then return the corresponding abort `TurnDirective`. Otherwise return
+    /// `TurnDirective::Failed`.
+    pub(crate) async fn settle_journal_error(
+        &mut self,
+        error: EngineError,
+        partial: Option<AssistantMessage>,
+        clock: &dyn Clock,
+    ) -> TurnDirective {
+        if let Some(abort) = self.budget.check_abort() {
+            self.journal
+                .append_turn_aborted_best_effort(abort.turn_aborted_label(), clock)
+                .await;
+            return TurnDirective::from_abort(abort, partial);
+        }
+        TurnDirective::Failed { error, partial }
+    }
 }
 
 pub(crate) async fn run_with_correlation<F, T>(correlation_id: Option<&str>, fut: F) -> T

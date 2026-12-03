@@ -10,6 +10,7 @@
 //!   steers to `failed_steers` so user text is never silently dropped).
 
 use crate::error::{EngineError, EngineResult};
+use crate::run::budget::BudgetGuard;
 use crate::run::route::strip_incomplete_tool_calls;
 use crate::session::{
     Clock, SessionAppend, SessionCoordinator, SessionRecord, SessionStore, StoreCallCtx,
@@ -64,8 +65,16 @@ impl SessionJournal {
         }
     }
 
-    fn call_ctx(&self, cancel: &CancelToken) -> StoreCallCtx {
-        StoreCallCtx::new(cancel.clone(), Some(self.store_timeout))
+    fn call_ctx_for_budget(&self, budget: &BudgetGuard) -> EngineResult<StoreCallCtx> {
+        if budget.check_abort().is_some() {
+            return Err(EngineError::cancelled(
+                "session store operation aborted by run cancellation or wall-time budget",
+            ));
+        }
+        Ok(StoreCallCtx::new(
+            budget.cancel_token().clone(),
+            Some(budget.effective_store_timeout(self.store_timeout)),
+        ))
     }
 
     /// Load persisted session state, freeze the effective `system_prompt` for this run, and repair
@@ -74,10 +83,10 @@ impl SessionJournal {
         &mut self,
         requested_system_prompt: Option<&String>,
         default_system_prompt: Option<&String>,
-        cancel: &CancelToken,
+        budget: &BudgetGuard,
         clock: &dyn Clock,
     ) -> EngineResult<()> {
-        let store_ctx = self.call_ctx(cancel);
+        let store_ctx = self.call_ctx_for_budget(budget)?;
         let loaded = match self.store.load_with_ctx(&self.session_id, &store_ctx).await {
             Ok(Some(rec)) => rec,
             Ok(None) => SessionRecord::default(),
@@ -197,12 +206,12 @@ impl SessionJournal {
     pub(crate) async fn commit_and_persist_assistant(
         &mut self,
         msg: AssistantMessage,
-        cancel: &CancelToken,
+        budget: &BudgetGuard,
     ) -> EngineResult<()> {
         let prev_len = self.record.messages.len();
         let prev_last = self.last_committed_assistant.clone();
         self.commit_assistant_in_memory(msg);
-        if let Err(err) = self.flush_delta(cancel).await {
+        if let Err(err) = self.flush_delta(budget).await {
             self.record.messages.truncate(prev_len);
             self.last_committed_assistant = prev_last;
             return Err(err);
@@ -220,7 +229,7 @@ impl SessionJournal {
         incomplete_names: &[String],
         steers: Vec<Vec<UserContent>>,
         clock: &dyn Clock,
-        cancel: &CancelToken,
+        budget: &BudgetGuard,
     ) -> EngineResult<(Vec<ToolResultMessage>, Vec<Message>)> {
         let prev_len = self.record.messages.len();
         let prev_last = self.last_committed_assistant.clone();
@@ -258,7 +267,7 @@ impl SessionJournal {
             appended_steers.push(msg);
         }
 
-        if let Err(err) = self.flush_delta(cancel).await {
+        if let Err(err) = self.flush_delta(budget).await {
             self.record.messages.truncate(prev_len);
             self.last_committed_assistant = prev_last;
             self.failed_steers.extend(steers);
@@ -281,10 +290,10 @@ impl SessionJournal {
         &mut self,
         steers: Vec<Vec<UserContent>>,
         clock: &dyn Clock,
-        cancel: &CancelToken,
+        budget: &BudgetGuard,
     ) -> EngineResult<Vec<Message>> {
         if steers.is_empty() {
-            self.flush_delta(cancel).await?;
+            self.flush_delta(budget).await?;
             return Ok(Vec::new());
         }
         let prev_len = self.record.messages.len();
@@ -294,7 +303,7 @@ impl SessionJournal {
             self.record.messages.push(msg.clone());
             appended.push(msg);
         }
-        if let Err(err) = self.flush_delta(cancel).await {
+        if let Err(err) = self.flush_delta(budget).await {
             self.record.messages.truncate(prev_len);
             self.failed_steers.extend(steers);
             return Err(err);
@@ -327,8 +336,8 @@ impl SessionJournal {
     }
 
     /// Flush uncommitted delta `[persisted_len..]` + optional `system_prompt`/`compaction` via CAS.
-    pub(crate) async fn flush_delta(&mut self, cancel: &CancelToken) -> EngineResult<()> {
-        let store_ctx = self.call_ctx(cancel);
+    pub(crate) async fn flush_delta(&mut self, budget: &BudgetGuard) -> EngineResult<()> {
+        let store_ctx = self.call_ctx_for_budget(budget)?;
         self.flush_delta_with_ctx(&store_ctx).await
     }
 

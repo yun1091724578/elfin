@@ -52,10 +52,10 @@ pub fn default_shell_env_allowlist() -> Vec<String> {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ToolsPluginConfig {
-    /// Root directory of workspace path confinement. Defaults to `std::env::current_dir()`.
+    /// Root directory of workspace path confinement (explicitly required; fails closed if unset).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_root: Option<String>,
-    /// Whether the `shell` tool is registered and callable (default: `true`).
+    /// Whether the `shell` tool is registered and callable (default: `false`; explicit opt-in).
     pub enable_shell: bool,
     /// Whether write tools (`edit_file`) are registered and callable (default: `true`).
     pub enable_write: bool,
@@ -93,7 +93,7 @@ impl Default for ToolsPluginConfig {
     fn default() -> Self {
         Self {
             workspace_root: None,
-            enable_shell: true,
+            enable_shell: false,
             enable_write: true,
             require_read_before_edit: true,
             respect_gitignore: true,
@@ -119,12 +119,25 @@ impl ToolsPluginConfig {
         self
     }
 
+    pub fn with_shell(mut self, enabled: bool) -> Self {
+        self.enable_shell = enabled;
+        self
+    }
+
+    pub fn with_write(mut self, enabled: bool) -> Self {
+        self.enable_write = enabled;
+        self
+    }
+
     pub(crate) fn resolve_workspace_root(&self) -> ToolsResult<PathBuf> {
         let raw = match self.workspace_root.as_deref() {
             Some(p) => PathBuf::from(p),
-            None => std::env::current_dir().map_err(|e| {
-                ToolsError::Config(format!("failed to resolve current working directory: {e}"))
-            })?,
+            None => {
+                return Err(ToolsError::Config(
+                    "workspace_root must be explicitly specified (no implicit current_dir fallback)"
+                        .to_string(),
+                ));
+            }
         };
         let canonical = std::fs::canonicalize(&raw).map_err(|e| {
             ToolsError::Config(format!(
@@ -144,17 +157,25 @@ impl ToolsPluginConfig {
 
 pub fn validate_config(cfg: &ToolsPluginConfig) -> Result<(), Vec<String>> {
     let mut issues = Vec::new();
-    if let Some(root) = cfg.workspace_root.as_deref() {
-        if root.trim().is_empty() {
-            issues.push("workspace_root must be non-empty when set".to_string());
-        } else if root.contains('\0') {
-            issues.push("workspace_root must not contain NUL bytes".to_string());
-        } else {
-            let path = PathBuf::from(root);
-            if !path.is_dir() {
-                issues.push(format!(
-                    "workspace_root `{root}` does not exist or is not a directory"
-                ));
+    match cfg.workspace_root.as_deref() {
+        None => {
+            issues.push(
+                "workspace_root must be explicitly specified (no implicit current_dir fallback)"
+                    .to_string(),
+            );
+        }
+        Some(root) => {
+            if root.trim().is_empty() {
+                issues.push("workspace_root must be non-empty when set".to_string());
+            } else if root.contains('\0') {
+                issues.push("workspace_root must not contain NUL bytes".to_string());
+            } else {
+                let path = PathBuf::from(root);
+                if !path.is_dir() {
+                    issues.push(format!(
+                        "workspace_root `{root}` does not exist or is not a directory"
+                    ));
+                }
             }
         }
     }
@@ -196,7 +217,7 @@ pub(crate) const TOOLS_VOLATILE_PATHS: &[&str] = &[
 /// both `ToolsPlugin::config_schema()` and `RemoteToolsPlugin::config_schema()`.
 pub(crate) fn tools_config_schema_properties() -> serde_json::Map<String, serde_json::Value> {
     serde_json::json!({
-        "workspace_root": { "type": ["string", "null"] },
+        "workspace_root": { "type": "string", "minLength": 1 },
         "enable_shell": { "type": "boolean" },
         "enable_write": { "type": "boolean" },
         "require_read_before_edit": { "type": "boolean" },
@@ -206,7 +227,7 @@ pub(crate) fn tools_config_schema_properties() -> serde_json::Map<String, serde_
         "max_file_bytes": { "type": "integer", "minimum": 1024 },
         "max_read_lines": { "type": "integer", "minimum": 1 },
         "max_search_results": { "type": "integer", "minimum": 1 },
-        "default_shell_timeout_ms": { "type": "integer", "minimum": 1 },
+        "default_shell_timeout_ms": { "type": "integer", "minimum": 1, "maximum": MAX_SAFE_TIMEOUT_MS },
         "max_shell_output_bytes": { "type": "integer", "minimum": 1024 },
         "ignore_dirs": { "type": "array", "items": { "type": "string" } }
     })
@@ -221,9 +242,6 @@ pub(crate) fn apply_volatile_tools_config(
     values: &[(String, cordis::core::Config)],
 ) -> cordis::core::Result<()> {
     for (path, val) in values {
-        if val.is_null() {
-            continue;
-        }
         match path.as_str() {
             "default_shell_timeout_ms" => {
                 cfg.default_shell_timeout_ms = serde_json::from_value(val.clone())
@@ -245,7 +263,9 @@ pub(crate) fn apply_volatile_tools_config(
                 cfg.respect_gitignore = serde_json::from_value(val.clone())
                     .map_err(|e| format!("invalid volatile respect_gitignore: {e}"))?;
             }
-            _ => {}
+            other => {
+                return Err(format!("unknown volatile config path `{other}`").into());
+            }
         }
     }
     Ok(())

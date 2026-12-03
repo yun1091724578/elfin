@@ -73,7 +73,7 @@ impl WorkspaceSandbox {
         let mut pending: Vec<std::ffi::OsString> = Vec::new();
         let mut cur = candidate.as_path();
         loop {
-            if cur.exists() {
+            if cur.exists() || cur.symlink_metadata().is_ok() {
                 let ancestor_canon = std::fs::canonicalize(cur).map_err(|e| {
                     ToolsError::Io(format!("cannot access ancestor of `{raw}`: {e}"))
                 })?;
@@ -133,7 +133,11 @@ impl WorkspaceSandbox {
                 "path must not contain NUL bytes".to_string(),
             ));
         }
-        if trimmed.starts_with(r"\\.\") || trimmed.starts_with(r"\\?\") {
+        let slash_norm = trimmed.replace('/', "\\");
+        if slash_norm.starts_with(r"\\.\")
+            || slash_norm.starts_with(r"\\?\")
+            || slash_norm.starts_with(r"\??\")
+        {
             return Err(ToolsError::SandboxViolation(format!(
                 "device or verbatim path `{raw}` is not allowed"
             )));
@@ -147,6 +151,14 @@ impl WorkspaceSandbox {
                 "ambiguous drive-relative path `{raw}` is not allowed"
             )));
         }
+        if p.components().any(|c| match c {
+            Component::Normal(seg) => is_windows_reserved_device_name(&seg.to_string_lossy()),
+            _ => false,
+        }) {
+            return Err(ToolsError::SandboxViolation(format!(
+                "reserved device name in path `{raw}` is not allowed"
+            )));
+        }
         let joined = if p.is_absolute() {
             p.to_path_buf()
         } else {
@@ -154,6 +166,40 @@ impl WorkspaceSandbox {
         };
         Ok(normalize_lexical(&joined))
     }
+}
+
+fn is_windows_reserved_device_name(component: &str) -> bool {
+    let stem = component
+        .trim_end_matches([' ', '.'])
+        .split('.')
+        .next()
+        .unwrap_or("");
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
 }
 
 /// Lexically collapse `.` and `..` without touching the filesystem so nonexistent create paths

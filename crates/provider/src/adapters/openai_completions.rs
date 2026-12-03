@@ -469,7 +469,11 @@ impl SseDecoder for OpenAiCompletionsDecoder {
 
         // Usage chunk (often arrives on the final chunk with empty `choices`).
         // Saturating arithmetic prevents overflow panics on malformed/adversarial upstream counts.
-        if let Some(usage) = chunk.get("usage").filter(|u| u.is_object()) {
+        if let Some(usage) = chunk
+            .get("usage")
+            .and_then(|u| u.as_object())
+            .filter(|m| !m.is_empty())
+        {
             let prompt_tokens = usage
                 .get("prompt_tokens")
                 .and_then(|v| v.as_u64())
@@ -479,8 +483,14 @@ impl SseDecoder for OpenAiCompletionsDecoder {
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0);
             let cached = usage
-                .pointer("/prompt_tokens_details/cached_tokens")
+                .get("prompt_tokens_details")
+                .and_then(|d| d.get("cached_tokens"))
                 .and_then(|v| v.as_u64())
+                .or_else(|| {
+                    usage
+                        .get("prompt_cache_hit_tokens")
+                        .and_then(|v| v.as_u64())
+                })
                 .unwrap_or(0);
             self.message.usage.input = prompt_tokens.saturating_sub(cached);
             self.message.usage.cache_read = cached;
@@ -532,15 +542,29 @@ impl SseDecoder for OpenAiCompletionsDecoder {
             // 1. Reasoning / thinking delta (`reasoning_content` or `reasoning`).
             let reasoning_delta = delta
                 .get("reasoning_content")
-                .or_else(|| delta.get("reasoning"))
                 .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty());
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    delta
+                        .get("reasoning")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                });
 
             if let Some(r_text) = reasoning_delta {
                 let idx = match self.active_text {
                     Some(ActiveTextBlock::Thinking(i)) => i,
                     _ => {
                         self.close_text_active(sink);
+                        if self.message.content.len() >= sink.max_content_blocks() {
+                            return Err(ProviderError::new(
+                                ProviderErrorKind::Protocol,
+                                format!(
+                                    "stream content blocks exceeded maximum allowed limit of {}",
+                                    sink.max_content_blocks()
+                                ),
+                            ));
+                        }
                         let i = self.message.content.len();
                         self.message.content.push(ContentBlock::Thinking {
                             thinking: String::new(),
@@ -573,6 +597,15 @@ impl SseDecoder for OpenAiCompletionsDecoder {
                     Some(ActiveTextBlock::Text(i)) => i,
                     _ => {
                         self.close_text_active(sink);
+                        if self.message.content.len() >= sink.max_content_blocks() {
+                            return Err(ProviderError::new(
+                                ProviderErrorKind::Protocol,
+                                format!(
+                                    "stream content blocks exceeded maximum allowed limit of {}",
+                                    sink.max_content_blocks()
+                                ),
+                            ));
+                        }
                         let i = self.message.content.len();
                         self.message.content.push(ContentBlock::Text {
                             text: String::new(),
@@ -605,6 +638,15 @@ impl SseDecoder for OpenAiCompletionsDecoder {
                     Some(ActiveTextBlock::Refusal(i)) => i,
                     _ => {
                         self.close_text_active(sink);
+                        if self.message.content.len() >= sink.max_content_blocks() {
+                            return Err(ProviderError::new(
+                                ProviderErrorKind::Protocol,
+                                format!(
+                                    "stream content blocks exceeded maximum allowed limit of {}",
+                                    sink.max_content_blocks()
+                                ),
+                            ));
+                        }
                         let i = self.message.content.len();
                         self.message.content.push(ContentBlock::Text {
                             text: String::new(),
@@ -638,31 +680,57 @@ impl SseDecoder for OpenAiCompletionsDecoder {
                         tc.get("index").and_then(|v| v.as_u64()).map(|v| v as usize);
                     let id_part = tc.get("id").and_then(|v| v.as_str());
                     let non_empty_id = id_part.filter(|s| !s.is_empty());
+                    let alloc_next_wire_index = || -> Result<usize> {
+                        if self.tool_call_slots.is_empty() {
+                            Ok(0)
+                        } else {
+                            match self
+                                .tool_call_slots
+                                .keys()
+                                .next_back()
+                                .and_then(|&k| k.checked_add(1))
+                            {
+                                Some(next) => Ok(next),
+                                None => (0usize..)
+                                    .find(|cand| !self.tool_call_slots.contains_key(cand))
+                                    .ok_or_else(|| {
+                                        ProviderError::new(
+                                            ProviderErrorKind::Protocol,
+                                            "tool call index space exhausted",
+                                        )
+                                    }),
+                            }
+                        }
+                    };
                     let wire_index = match explicit_index {
-                        Some(idx) => idx,
+                        Some(idx) => {
+                            let collides_with_distinct_id = non_empty_id.is_some_and(|new_id| {
+                                self.tool_call_slots.get(&idx).is_some_and(|&content_idx| {
+                                    matches!(
+                                        self.message.content.get(content_idx),
+                                        Some(ContentBlock::ToolCall { id, .. })
+                                            if !id.is_empty() && id != new_id
+                                    )
+                                })
+                            });
+                            if collides_with_distinct_id {
+                                if let Some(&mapped) =
+                                    non_empty_id.and_then(|id| self.tool_call_ids.get(id))
+                                {
+                                    mapped
+                                } else {
+                                    alloc_next_wire_index()?
+                                }
+                            } else {
+                                idx
+                            }
+                        }
                         None => {
                             if let Some(new_id) = non_empty_id {
                                 if let Some(&idx) = self.tool_call_ids.get(new_id) {
                                     idx
-                                } else if self.tool_call_slots.is_empty() {
-                                    0
                                 } else {
-                                    match self
-                                        .tool_call_slots
-                                        .keys()
-                                        .next_back()
-                                        .and_then(|&k| k.checked_add(1))
-                                    {
-                                        Some(next) => next,
-                                        None => (0usize..)
-                                            .find(|cand| !self.tool_call_slots.contains_key(cand))
-                                            .ok_or_else(|| {
-                                                ProviderError::new(
-                                                    ProviderErrorKind::Protocol,
-                                                    "tool call index space exhausted",
-                                                )
-                                            })?,
-                                    }
+                                    alloc_next_wire_index()?
                                 }
                             } else {
                                 self.tool_call_slots
@@ -676,44 +744,55 @@ impl SseDecoder for OpenAiCompletionsDecoder {
                     let name_part = tc.pointer("/function/name").and_then(|v| v.as_str());
                     let args_part = tc.pointer("/function/arguments").and_then(|v| v.as_str());
 
-                    let (content_idx, newly_created) =
-                        if let Some(&existing) = self.tool_call_slots.get(&wire_index) {
-                            (existing, false)
-                        } else {
-                            if self.message.content.len() >= sink.max_content_blocks() {
-                                return Err(ProviderError::new(
-                                    ProviderErrorKind::Protocol,
-                                    format!(
+                    let (content_idx, newly_created) = if let Some(&existing) =
+                        self.tool_call_slots.get(&wire_index)
+                    {
+                        (existing, false)
+                    } else {
+                        if self.message.content.len() >= sink.max_content_blocks() {
+                            return Err(ProviderError::new(
+                                ProviderErrorKind::Protocol,
+                                format!(
                                     "stream content blocks exceeded maximum allowed limit of {}",
                                     sink.max_content_blocks()
                                 ),
-                                ));
-                            }
-                            let i = self.message.content.len();
-                            let call_id = id_part
+                            ));
+                        }
+                        let i = self.message.content.len();
+                        let call_id = id_part
                                 .filter(|s| !s.is_empty())
                                 .map(str::to_string)
-                                .unwrap_or_else(|| format!("call_{wire_index}"));
-                            let call_name = name_part.unwrap_or("").to_string();
-                            self.message.content.push(ContentBlock::ToolCall {
-                                id: call_id.clone(),
-                                name: call_name.clone(),
-                                arguments: Value::Null,
-                                raw_arguments: String::new(),
-                                parse_error: None,
-                                incomplete: true,
-                            });
-                            self.tool_call_slots.insert(wire_index, i);
-                            if let Some(id_str) = non_empty_id {
-                                self.tool_call_ids.insert(id_str.to_string(), wire_index);
-                            }
-                            sink.push(AssistantMessageEvent::ToolCallStart {
-                                content_index: i,
-                                id: call_id,
-                                name: call_name,
-                            });
-                            (i, true)
-                        };
+                                .unwrap_or_else(|| {
+                                    let preferred = format!("call_{wire_index}");
+                                    let used = self.message.content.iter().any(|b| {
+                                        matches!(b, ContentBlock::ToolCall { id, .. } if id == &preferred)
+                                    });
+                                    if !used {
+                                        preferred
+                                    } else {
+                                        format!("call_{i}")
+                                    }
+                                });
+                        let call_name = name_part.unwrap_or("").to_string();
+                        self.message.content.push(ContentBlock::ToolCall {
+                            id: call_id.clone(),
+                            name: call_name.clone(),
+                            arguments: Value::Null,
+                            raw_arguments: String::new(),
+                            parse_error: None,
+                            incomplete: true,
+                        });
+                        self.tool_call_slots.insert(wire_index, i);
+                        if let Some(id_str) = non_empty_id {
+                            self.tool_call_ids.insert(id_str.to_string(), wire_index);
+                        }
+                        sink.push(AssistantMessageEvent::ToolCallStart {
+                            content_index: i,
+                            id: call_id,
+                            name: call_name,
+                        });
+                        (i, true)
+                    };
 
                     if let Some(ContentBlock::ToolCall {
                         id,

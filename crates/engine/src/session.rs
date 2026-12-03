@@ -4,14 +4,14 @@ use cordis::core::{BoxFuture, CallOptions, CancelToken, Ctx, ErrorPayload};
 use cordis_agent_ir::{
     now_ms, CancelOutcome, Message, SessionAppendRequest, SessionAppendResponse,
     SessionContainsRequest, SessionContainsResponse, SessionCountResponse, SessionEvictIdleRequest,
-    SessionEvictIdleResponse, SessionLoadRequest, SessionResetRequest, SessionSnapshot,
-    SteerOutcome, UserContent,
+    SessionEvictIdleResponse, SessionLoadRequest, SessionRepairRequest, SessionRepairResponse,
+    SessionResetRequest, SessionSnapshot, SteerOutcome, UserContent,
 };
 pub use cordis_agent_ir::{SessionAppend, SessionRecord, SESSION_SERVICE_KEY};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::Duration;
 
 /// Bounded timeout for terminal `<turn_aborted>` / budget-exhaustion persistence flushes so a slow
@@ -105,9 +105,15 @@ pub trait RunIdGenerator: Send + Sync + 'static {
 }
 
 /// Default monotonic atomic `run-{n}` ID generator.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct AtomicRunIdGenerator {
     seq: AtomicU64,
+}
+
+impl Default for AtomicRunIdGenerator {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl AtomicRunIdGenerator {
@@ -185,6 +191,13 @@ pub trait SessionStore: Send + Sync + 'static {
         session_id: &str,
         call_ctx: &StoreCallCtx,
     ) -> BoxFuture<EngineResult<Option<SessionRecord>>> {
+        if call_ctx.cancel.is_cancelled() {
+            return Box::pin(async {
+                Err(EngineError::cancelled(
+                    "session store operation `load` cancelled",
+                ))
+            });
+        }
         let fut = self.load(session_id);
         let ctx = call_ctx.clone();
         Box::pin(async move { run_store_op("load", &ctx, fut).await })
@@ -197,6 +210,13 @@ pub trait SessionStore: Send + Sync + 'static {
         delta: SessionAppend,
         call_ctx: &StoreCallCtx,
     ) -> BoxFuture<EngineResult<u64>> {
+        if call_ctx.cancel.is_cancelled() {
+            return Box::pin(async {
+                Err(EngineError::cancelled(
+                    "session store operation `append` cancelled",
+                ))
+            });
+        }
         let fut = self.append(session_id, expected_version, delta);
         let ctx = call_ctx.clone();
         Box::pin(async move { run_store_op("append", &ctx, fut).await })
@@ -207,12 +227,26 @@ pub trait SessionStore: Send + Sync + 'static {
         session_id: &str,
         call_ctx: &StoreCallCtx,
     ) -> BoxFuture<EngineResult<()>> {
+        if call_ctx.cancel.is_cancelled() {
+            return Box::pin(async {
+                Err(EngineError::cancelled(
+                    "session store operation `reset` cancelled",
+                ))
+            });
+        }
         let fut = self.reset(session_id);
         let ctx = call_ctx.clone();
         Box::pin(async move { run_store_op("reset", &ctx, fut).await })
     }
 
     fn session_count_with_ctx(&self, call_ctx: &StoreCallCtx) -> BoxFuture<EngineResult<usize>> {
+        if call_ctx.cancel.is_cancelled() {
+            return Box::pin(async {
+                Err(EngineError::cancelled(
+                    "session store operation `session_count` cancelled",
+                ))
+            });
+        }
         let fut = self.session_count();
         let ctx = call_ctx.clone();
         Box::pin(async move { run_store_op("session_count", &ctx, fut).await })
@@ -223,6 +257,13 @@ pub trait SessionStore: Send + Sync + 'static {
         session_id: &str,
         call_ctx: &StoreCallCtx,
     ) -> BoxFuture<EngineResult<bool>> {
+        if call_ctx.cancel.is_cancelled() {
+            return Box::pin(async {
+                Err(EngineError::cancelled(
+                    "session store operation `contains` cancelled",
+                ))
+            });
+        }
         let fut = self.contains(session_id);
         let ctx = call_ctx.clone();
         Box::pin(async move { run_store_op("contains", &ctx, fut).await })
@@ -233,9 +274,33 @@ pub trait SessionStore: Send + Sync + 'static {
         protected_ids: &HashSet<String>,
         call_ctx: &StoreCallCtx,
     ) -> BoxFuture<EngineResult<bool>> {
+        if call_ctx.cancel.is_cancelled() {
+            return Box::pin(async {
+                Err(EngineError::cancelled(
+                    "session store operation `evict_idle` cancelled",
+                ))
+            });
+        }
         let fut = self.evict_idle(protected_ids);
         let ctx = call_ctx.clone();
         Box::pin(async move { run_store_op("evict_idle", &ctx, fut).await })
+    }
+
+    fn repair(
+        &self,
+        session_id: &str,
+        call_ctx: &StoreCallCtx,
+    ) -> BoxFuture<EngineResult<SessionRepairResponse>> {
+        let fut = self.load_with_ctx(session_id, call_ctx);
+        Box::pin(async move {
+            let rec = fut.await?;
+            Ok(SessionRepairResponse {
+                existed: rec.is_some(),
+                repaired: false,
+                recovered_version: rec.map_or(0, |r| r.version),
+                truncated_bytes: 0,
+            })
+        })
     }
 }
 
@@ -251,8 +316,8 @@ struct StoredSession {
 /// and read-lock-friendly LRU recency tracking for optional idle eviction.
 #[derive(Default)]
 pub struct InMemorySessionStore {
-    sessions: RwLock<BTreeMap<String, StoredSession>>,
-    access_seq: AtomicU64,
+    sessions: Arc<RwLock<BTreeMap<String, StoredSession>>>,
+    access_seq: Arc<AtomicU64>,
 }
 
 impl InMemorySessionStore {
@@ -260,35 +325,31 @@ impl InMemorySessionStore {
         Self::default()
     }
 
-    fn next_access_seq(&self) -> u64 {
-        self.access_seq
-            .fetch_add(1, Ordering::Relaxed)
-            .saturating_add(1)
-    }
-
-    fn read_map(&self) -> RwLockReadGuard<'_, BTreeMap<String, StoredSession>> {
-        self.sessions.read().unwrap_or_else(|e| e.into_inner())
-    }
-
-    fn write_map(&self) -> RwLockWriteGuard<'_, BTreeMap<String, StoredSession>> {
-        self.sessions.write().unwrap_or_else(|e| e.into_inner())
+    fn next_access_seq(seq: &AtomicU64) -> u64 {
+        seq.fetch_add(1, Ordering::Relaxed).saturating_add(1)
     }
 }
 
 impl SessionStore for InMemorySessionStore {
     fn load(&self, session_id: &str) -> BoxFuture<EngineResult<Option<SessionRecord>>> {
-        let rec = self.read_map().get(session_id).map(|entry| {
-            entry
-                .last_access_seq
-                .store(self.next_access_seq(), Ordering::Relaxed);
-            SessionRecord {
-                version: entry.version,
-                system_prompt: entry.system_prompt.clone(),
-                messages: entry.messages.clone(),
-                compaction: entry.compaction.clone(),
-            }
-        });
-        Box::pin(async move { Ok(rec) })
+        let sessions = Arc::clone(&self.sessions);
+        let access_seq = Arc::clone(&self.access_seq);
+        let session_id = session_id.to_string();
+        Box::pin(async move {
+            let map = sessions.read().unwrap_or_else(|e| e.into_inner());
+            let rec = map.get(&session_id).map(|entry| {
+                entry
+                    .last_access_seq
+                    .store(Self::next_access_seq(&access_seq), Ordering::Relaxed);
+                SessionRecord {
+                    version: entry.version,
+                    system_prompt: entry.system_prompt.clone(),
+                    messages: entry.messages.clone(),
+                    compaction: entry.compaction.clone(),
+                }
+            });
+            Ok(rec)
+        })
     }
 
     fn append(
@@ -297,86 +358,107 @@ impl SessionStore for InMemorySessionStore {
         expected_version: u64,
         delta: SessionAppend,
     ) -> BoxFuture<EngineResult<u64>> {
-        let mut map = self.write_map();
-        let seq = self.next_access_seq();
-        let res = match map.get_mut(session_id) {
-            Some(entry) => {
-                if entry.version != expected_version {
-                    Err(EngineError::new(
-                        EngineErrorKind::SessionBusy,
-                        format!(
-                            "optimistic concurrency conflict on session `{session_id}`: expected version {expected_version}, actual {}",
-                            entry.version
-                        ),
-                    ))
-                } else {
-                    if let Some(prompt) = delta.set_system_prompt {
-                        entry.system_prompt = prompt;
+        let sessions = Arc::clone(&self.sessions);
+        let access_seq = Arc::clone(&self.access_seq);
+        let session_id = session_id.to_string();
+        Box::pin(async move {
+            let mut map = sessions.write().unwrap_or_else(|e| e.into_inner());
+            let seq = Self::next_access_seq(&access_seq);
+            match map.get_mut(&session_id) {
+                Some(entry) => {
+                    if entry.version != expected_version {
+                        Err(EngineError::new(
+                            EngineErrorKind::SessionBusy,
+                            format!(
+                                "optimistic concurrency conflict on session `{session_id}`: expected version {expected_version}, actual {}",
+                                entry.version
+                            ),
+                        ))
+                    } else {
+                        if let Some(prompt) = delta.set_system_prompt {
+                            entry.system_prompt = prompt;
+                        }
+                        if let Some(compaction) = delta.set_compaction {
+                            entry.compaction = compaction;
+                        }
+                        entry.messages.extend(delta.messages);
+                        entry.version = entry.version.saturating_add(1);
+                        entry.last_access_seq.store(seq, Ordering::Relaxed);
+                        Ok(entry.version)
                     }
-                    if let Some(compaction) = delta.set_compaction {
-                        entry.compaction = compaction;
+                }
+                None => {
+                    if expected_version != 0 {
+                        Err(EngineError::new(
+                            EngineErrorKind::SessionBusy,
+                            format!(
+                                "optimistic concurrency conflict on session `{session_id}`: expected version {expected_version}, actual 0"
+                            ),
+                        ))
+                    } else {
+                        let system_prompt = delta.set_system_prompt.flatten();
+                        let compaction = delta.set_compaction.flatten();
+                        map.insert(
+                            session_id,
+                            StoredSession {
+                                version: 1,
+                                system_prompt,
+                                messages: delta.messages,
+                                compaction,
+                                last_access_seq: AtomicU64::new(seq),
+                            },
+                        );
+                        Ok(1)
                     }
-                    entry.messages.extend(delta.messages);
-                    entry.version = entry.version.saturating_add(1);
-                    entry.last_access_seq.store(seq, Ordering::Relaxed);
-                    Ok(entry.version)
                 }
             }
-            None => {
-                if expected_version != 0 {
-                    Err(EngineError::new(
-                        EngineErrorKind::SessionBusy,
-                        format!(
-                            "optimistic concurrency conflict on session `{session_id}`: expected version {expected_version}, actual 0"
-                        ),
-                    ))
-                } else {
-                    let system_prompt = delta.set_system_prompt.flatten();
-                    let compaction = delta.set_compaction.flatten();
-                    map.insert(
-                        session_id.to_string(),
-                        StoredSession {
-                            version: 1,
-                            system_prompt,
-                            messages: delta.messages,
-                            compaction,
-                            last_access_seq: AtomicU64::new(seq),
-                        },
-                    );
-                    Ok(1)
-                }
-            }
-        };
-        Box::pin(async move { res })
+        })
     }
 
     fn reset(&self, session_id: &str) -> BoxFuture<EngineResult<()>> {
-        self.write_map().remove(session_id);
-        Box::pin(async { Ok(()) })
+        let sessions = Arc::clone(&self.sessions);
+        let session_id = session_id.to_string();
+        Box::pin(async move {
+            sessions
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&session_id);
+            Ok(())
+        })
     }
 
     fn session_count(&self) -> BoxFuture<EngineResult<usize>> {
-        let len = self.read_map().len();
-        Box::pin(async move { Ok(len) })
+        let sessions = Arc::clone(&self.sessions);
+        Box::pin(async move { Ok(sessions.read().unwrap_or_else(|e| e.into_inner()).len()) })
     }
 
     fn contains(&self, session_id: &str) -> BoxFuture<EngineResult<bool>> {
-        let exists = self.read_map().contains_key(session_id);
-        Box::pin(async move { Ok(exists) })
+        let sessions = Arc::clone(&self.sessions);
+        let session_id = session_id.to_string();
+        Box::pin(async move {
+            Ok(sessions
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&session_id))
+        })
     }
 
     fn evict_idle(&self, protected_ids: &HashSet<String>) -> BoxFuture<EngineResult<bool>> {
-        let mut map = self.write_map();
-        let victim = map
-            .iter()
-            .filter(|(id, _)| !protected_ids.contains(*id))
-            .min_by_key(|(_, entry)| entry.last_access_seq.load(Ordering::Relaxed))
-            .map(|(id, _)| id.clone());
-        let evicted = match victim {
-            Some(id) => map.remove(&id).is_some(),
-            None => false,
-        };
-        Box::pin(async move { Ok(evicted) })
+        let sessions = Arc::clone(&self.sessions);
+        let protected = protected_ids.clone();
+        Box::pin(async move {
+            let mut map = sessions.write().unwrap_or_else(|e| e.into_inner());
+            let victim = map
+                .iter()
+                .filter(|(id, _)| !protected.contains(*id))
+                .min_by_key(|(_, entry)| entry.last_access_seq.load(Ordering::Relaxed))
+                .map(|(id, _)| id.clone());
+            let evicted = match victim {
+                Some(id) => map.remove(&id).is_some(),
+                None => false,
+            };
+            Ok(evicted)
+        })
     }
 }
 
@@ -593,6 +675,25 @@ impl SessionStore for CordisSessionStore {
             Ok(resp.evicted)
         })
     }
+
+    fn repair(
+        &self,
+        session_id: &str,
+        call_ctx: &StoreCallCtx,
+    ) -> BoxFuture<EngineResult<SessionRepairResponse>> {
+        let this = self.clone();
+        let ctx = call_ctx.clone();
+        let req = SessionRepairRequest {
+            session_id: session_id.to_string(),
+        };
+        Box::pin(async move {
+            let payload = serde_json::to_value(req)
+                .map_err(|e| EngineError::protocol(format!("serialize session repair: {e}")))?;
+            let raw = this.call_session_with_ctx("repair", payload, &ctx).await?;
+            serde_json::from_value(raw)
+                .map_err(|e| EngineError::protocol(format!("invalid session@1::repair reply: {e}")))
+        })
+    }
 }
 
 // ============================================================================
@@ -608,11 +709,19 @@ struct ActiveRunState {
     unpersisted: bool,
 }
 
+enum SessionSlot {
+    Running(ActiveRunState),
+    /// Run has reached a terminal decision and is notifying observers before releasing the slot.
+    Closing,
+    /// Persistent session reset is in flight.
+    Resetting,
+}
+
 /// Coordinates active per-session runs, bounded steer queues, atomic exit checkpoints,
 /// single-source `max_sessions` admission + optional LRU eviction, and RAII slot cleanup so a
 /// `session_id` can never become permanently stuck as busy.
 pub(crate) struct SessionCoordinator {
-    active: Mutex<HashMap<String, ActiveRunState>>,
+    active: Mutex<HashMap<String, SessionSlot>>,
     admission_gate: tokio::sync::Mutex<()>,
 }
 
@@ -624,8 +733,15 @@ impl SessionCoordinator {
         }
     }
 
-    fn lock_active(&self) -> MutexGuard<'_, HashMap<String, ActiveRunState>> {
+    fn lock_active(&self) -> MutexGuard<'_, HashMap<String, SessionSlot>> {
         self.active.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn active_run_count(active: &HashMap<String, SessionSlot>) -> usize {
+        active
+            .values()
+            .filter(|slot| matches!(slot, SessionSlot::Running(_) | SessionSlot::Closing))
+            .count()
     }
 
     /// Atomically acquire the active run slot for `session_id`:
@@ -651,19 +767,19 @@ impl SessionCoordinator {
             if active.contains_key(session_id) {
                 return Err(EngineError::session_busy(session_id));
             }
-            if active.len() >= max_concurrent_runs {
+            if Self::active_run_count(&active) >= max_concurrent_runs {
                 return Err(EngineError::resource_exhausted(format!(
                     "concurrent run capacity reached (max_concurrent_runs={max_concurrent_runs})"
                 )));
             }
             active.insert(
                 session_id.to_string(),
-                ActiveRunState {
+                SessionSlot::Running(ActiveRunState {
                     run_cancel,
                     steer_queue: VecDeque::new(),
                     max_steer_queue: max_steer_queue.max(1),
                     unpersisted: false,
-                },
+                }),
             );
             return Ok(SessionRunGuard {
                 coordinator: Arc::clone(self),
@@ -677,7 +793,7 @@ impl SessionCoordinator {
             if active.contains_key(session_id) {
                 return Err(EngineError::session_busy(session_id));
             }
-            if active.len() >= max_concurrent_runs {
+            if Self::active_run_count(&active) >= max_concurrent_runs {
                 return Err(EngineError::resource_exhausted(format!(
                     "concurrent run capacity reached (max_concurrent_runs={max_concurrent_runs})"
                 )));
@@ -693,7 +809,7 @@ impl SessionCoordinator {
             if active.contains_key(session_id) {
                 return Err(EngineError::session_busy(session_id));
             }
-            if active.len() >= max_concurrent_runs {
+            if Self::active_run_count(&active) >= max_concurrent_runs {
                 return Err(EngineError::resource_exhausted(format!(
                     "concurrent run capacity reached (max_concurrent_runs={max_concurrent_runs})"
                 )));
@@ -702,38 +818,41 @@ impl SessionCoordinator {
 
         let exists_in_store = store.contains_with_ctx(session_id, store_ctx).await?;
         if !exists_in_store {
+            let count_active_unpersisted = || -> usize {
+                self.lock_active()
+                    .values()
+                    .filter(|slot| matches!(slot, SessionSlot::Running(s) if s.unpersisted))
+                    .count()
+            };
             let mut stored_count = store.session_count_with_ctx(store_ctx).await?;
-            let active_unpersisted = self
-                .lock_active()
-                .values()
-                .filter(|s| s.unpersisted)
-                .count();
+            let mut active_unpersisted = count_active_unpersisted();
             if stored_count.saturating_add(active_unpersisted) >= max_sessions {
                 if eviction != EvictionPolicy::LruIdle {
                     return Err(EngineError::resource_exhausted(format!(
                         "session capacity reached (max_sessions={max_sessions})"
                     )));
                 }
-                let protected: HashSet<String> = self.lock_active().keys().cloned().collect();
                 while stored_count.saturating_add(active_unpersisted) >= max_sessions {
+                    let protected: HashSet<String> = self.lock_active().keys().cloned().collect();
                     if !store.evict_idle_with_ctx(&protected, store_ctx).await? {
                         return Err(EngineError::resource_exhausted(format!(
                             "session capacity reached (max_sessions={max_sessions})"
                         )));
                     }
                     stored_count = store.session_count_with_ctx(store_ctx).await?;
+                    active_unpersisted = count_active_unpersisted();
                 }
             }
         }
 
         self.lock_active().insert(
             session_id.to_string(),
-            ActiveRunState {
+            SessionSlot::Running(ActiveRunState {
                 run_cancel,
                 steer_queue: VecDeque::new(),
                 max_steer_queue: max_steer_queue.max(1),
                 unpersisted: !exists_in_store,
-            },
+            }),
         );
         Ok(SessionRunGuard {
             coordinator: Arc::clone(self),
@@ -744,13 +863,16 @@ impl SessionCoordinator {
 
     /// Clear the `unpersisted` flag once the session's first delta has been written to the store.
     pub(crate) fn mark_session_persisted(&self, session_id: &str) {
-        if let Some(state) = self.lock_active().get_mut(session_id) {
+        if let Some(SessionSlot::Running(state)) = self.lock_active().get_mut(session_id) {
             state.unpersisted = false;
         }
     }
 
     pub(crate) fn is_running(&self, session_id: &str) -> bool {
-        self.lock_active().contains_key(session_id)
+        matches!(
+            self.lock_active().get(session_id),
+            Some(SessionSlot::Running(_))
+        )
     }
 
     pub(crate) fn enqueue_steer(
@@ -759,7 +881,7 @@ impl SessionCoordinator {
         content: Vec<UserContent>,
     ) -> EngineResult<SteerOutcome> {
         let mut active = self.lock_active();
-        let Some(state) = active.get_mut(session_id) else {
+        let Some(SessionSlot::Running(state)) = active.get_mut(session_id) else {
             return Err(EngineError::session_not_found(session_id));
         };
         if state.steer_queue.len() >= state.max_steer_queue {
@@ -773,24 +895,26 @@ impl SessionCoordinator {
     }
 
     pub(crate) fn has_pending_steer(&self, session_id: &str) -> bool {
-        self.lock_active()
-            .get(session_id)
-            .is_some_and(|s| !s.steer_queue.is_empty())
+        matches!(
+            self.lock_active().get(session_id),
+            Some(SessionSlot::Running(s)) if !s.steer_queue.is_empty()
+        )
     }
 
     pub(crate) fn drain_steers(&self, session_id: &str) -> Vec<Vec<UserContent>> {
         let mut active = self.lock_active();
         match active.get_mut(session_id) {
-            Some(state) => state.steer_queue.drain(..).collect(),
-            None => Vec::new(),
+            Some(SessionSlot::Running(state)) => state.steer_queue.drain(..).collect(),
+            _ => Vec::new(),
         }
     }
 
     /// **Atomic exit checkpoint** (ADR 0001 §2 Decision 5):
     /// Under the same mutex, either drains all pending steer messages (keeping the active slot
-    /// held so the loop continues immediately) or releases the active slot so subsequent
-    /// `steer()` calls cleanly observe `SessionNotFound` without any dropped-message window.
-    pub(crate) fn try_finish_or_drain_steers(
+    /// in `Running` so the loop continues immediately) or transitions the slot to `Closing`
+    /// (blocking new `steer()` calls AND blocking concurrent `run()`/`reset()` until terminal
+    /// observers finish and `release_guard` runs).
+    pub(crate) fn try_begin_closing_or_drain_steers(
         &self,
         guard: &mut SessionRunGuard,
     ) -> Option<Vec<Vec<UserContent>>> {
@@ -798,19 +922,19 @@ impl SessionCoordinator {
             return None;
         }
         let mut active = self.lock_active();
-        if let Some(state) = active.get_mut(&guard.session_id) {
+        if let Some(SessionSlot::Running(state)) = active.get_mut(&guard.session_id) {
             if !state.steer_queue.is_empty() {
                 return Some(state.steer_queue.drain(..).collect());
             }
         }
-        active.remove(&guard.session_id);
-        guard.released = true;
+        active.insert(guard.session_id.clone(), SessionSlot::Closing);
         None
     }
 
-    /// Atomically release the active run slot and return any unconsumed steer messages
-    /// verbatim so the caller can restore them to the user input box.
-    pub(crate) fn finish_and_take_unconsumed(
+    /// Transition the slot to `Closing` and return any unconsumed steer messages verbatim so the
+    /// caller can restore them to the user input box. The slot remains occupied until
+    /// [`Self::release_guard`] is called after terminal observers complete.
+    pub(crate) fn begin_closing_and_take_unconsumed(
         &self,
         guard: &mut SessionRunGuard,
     ) -> Vec<Vec<UserContent>> {
@@ -818,18 +942,27 @@ impl SessionCoordinator {
             return Vec::new();
         }
         let mut active = self.lock_active();
+        match active.insert(guard.session_id.clone(), SessionSlot::Closing) {
+            Some(SessionSlot::Running(state)) => state.steer_queue.into_iter().collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Release the session slot after terminal observers have finished.
+    pub(crate) fn release_guard(&self, guard: &mut SessionRunGuard) {
+        if guard.released {
+            return;
+        }
+        let mut active = self.lock_active();
+        active.remove(&guard.session_id);
         guard.released = true;
-        active
-            .remove(&guard.session_id)
-            .map(|state| state.steer_queue.into_iter().collect())
-            .unwrap_or_default()
     }
 
     pub(crate) fn cancel_session(&self, session_id: &str) -> CancelOutcome {
-        let token = self
-            .lock_active()
-            .get(session_id)
-            .map(|s| s.run_cancel.clone());
+        let token = match self.lock_active().get(session_id) {
+            Some(SessionSlot::Running(s)) => Some(s.run_cancel.clone()),
+            _ => None,
+        };
         match token {
             Some(tok) => {
                 tok.cancel();
@@ -843,7 +976,10 @@ impl SessionCoordinator {
         let tokens: Vec<CancelToken> = self
             .lock_active()
             .values()
-            .map(|s| s.run_cancel.clone())
+            .filter_map(|slot| match slot {
+                SessionSlot::Running(s) => Some(s.run_cancel.clone()),
+                SessionSlot::Closing | SessionSlot::Resetting => None,
+            })
             .collect();
         for tok in tokens {
             tok.cancel();
@@ -876,22 +1012,15 @@ impl SessionCoordinator {
         store_ctx: &StoreCallCtx,
     ) -> EngineResult<()> {
         if store.is_persistent() {
-            // Reserve a per-session slot without touching the global admission gate so slow resets
-            // on one session never block runs on unrelated sessions.
+            // Reserve a per-session `Resetting` slot without touching the global admission gate
+            // so slow resets never block runs on unrelated sessions, while concurrent `steer`,
+            // `cancel`, `is_running`, and `max_concurrent_runs` treat it strictly as non-running.
             let _guard = {
                 let mut active = self.lock_active();
                 if active.contains_key(session_id) {
                     return Err(EngineError::session_busy(session_id));
                 }
-                active.insert(
-                    session_id.to_string(),
-                    ActiveRunState {
-                        run_cancel: CancelToken::new(),
-                        steer_queue: VecDeque::new(),
-                        max_steer_queue: 1,
-                        unpersisted: false,
-                    },
-                );
+                active.insert(session_id.to_string(), SessionSlot::Resetting);
                 SessionRunGuard {
                     coordinator: Arc::clone(self),
                     session_id: session_id.to_string(),

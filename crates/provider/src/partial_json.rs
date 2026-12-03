@@ -85,6 +85,33 @@ pub fn parse_partial_json(input: &str) -> Option<Value> {
         if escaped {
             candidate.pop();
         }
+        // Strip incomplete `\u`, `\uX`, `\uXX`, `\uXXX` escape at the end of an open string.
+        // Inspect raw bytes so multi-byte UTF-8 characters near the end never panic on slicing.
+        let bytes = candidate.as_bytes();
+        let mut strip_start = None;
+        for back in 2..=5 {
+            if bytes.len() >= back {
+                let start = bytes.len() - back;
+                let tail = &bytes[start..];
+                if let Some(hex) = tail.strip_prefix(b"\\u") {
+                    if hex.iter().all(u8::is_ascii_hexdigit) {
+                        // Ensure the `\` itself isn't escaped (`\\u...`).
+                        let slashes = bytes[..start]
+                            .iter()
+                            .rev()
+                            .take_while(|&&b| b == b'\\')
+                            .count();
+                        if slashes % 2 == 0 {
+                            strip_start = Some(start);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(start) = strip_start {
+            candidate.truncate(start);
+        }
         candidate.push('"');
     }
 

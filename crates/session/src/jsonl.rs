@@ -6,7 +6,9 @@ use crate::config::{validate_config, SessionPluginConfig};
 pub use crate::error::{SessionStoreError, SessionStoreResult};
 use crate::lock::acquire_exclusive_lock;
 use cordis::core::CancelToken;
-use cordis_agent_ir::{CompactionCheckpoint, Message, SessionAppend, SessionRecord};
+use cordis_agent_ir::{
+    CompactionCheckpoint, Message, SessionAppend, SessionRecord, SessionRepairResponse,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, Metadata, OpenOptions};
@@ -18,6 +20,7 @@ use std::time::SystemTime;
 pub const JSONL_SCHEMA_VERSION: u16 = 1;
 const MAX_SESSION_ID_BYTES: usize = 256;
 const MAX_SLUG_BYTES: usize = 48;
+const MAX_HEADER_LINE_BYTES: usize = 4096;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FileFingerprint {
@@ -162,7 +165,7 @@ impl JsonlSessionStore {
         validate_session_id(session_id)?;
         let _lock = acquire_exclusive_lock(&self.session_lock_path(session_id), cancel)?;
         let path = self.session_path(session_id);
-        match self.read_journal_locked(&path, session_id, cancel)? {
+        match self.read_journal_locked(&path, session_id, self.salvage_truncated_tail, cancel)? {
             Some((parsed, fp)) => {
                 if !parsed.had_salvaged_tail {
                     self.put_cache(
@@ -181,6 +184,86 @@ impl JsonlSessionStore {
             None => {
                 self.drop_cache(session_id);
                 Ok(None)
+            }
+        }
+    }
+
+    pub fn repair(&self, session_id: &str) -> SessionStoreResult<SessionRepairResponse> {
+        self.repair_with_cancel(session_id, &CancelToken::new())
+    }
+
+    /// Explicitly salvage and truncate a torn trailing JSONL line after a valid header while
+    /// preserving fail-closed `Corrupt` errors on missing/corrupt headers or mid-file corruption.
+    pub fn repair_with_cancel(
+        &self,
+        session_id: &str,
+        cancel: &CancelToken,
+    ) -> SessionStoreResult<SessionRepairResponse> {
+        validate_session_id(session_id)?;
+        let _lock = acquire_exclusive_lock(&self.session_lock_path(session_id), cancel)?;
+        let path = self.session_path(session_id);
+        match self.read_journal_locked(&path, session_id, true, cancel)? {
+            None => {
+                self.drop_cache(session_id);
+                Ok(SessionRepairResponse {
+                    existed: false,
+                    repaired: false,
+                    recovered_version: 0,
+                    truncated_bytes: 0,
+                })
+            }
+            Some((parsed, fp)) => {
+                if !parsed.had_salvaged_tail {
+                    self.put_cache(
+                        session_id,
+                        CachedSessionMeta {
+                            version: parsed.record.version,
+                            valid_prefix_bytes: parsed.valid_prefix_bytes,
+                            fingerprint: fp,
+                        },
+                    );
+                    return Ok(SessionRepairResponse {
+                        existed: true,
+                        repaired: false,
+                        recovered_version: parsed.record.version,
+                        truncated_bytes: 0,
+                    });
+                }
+
+                let truncated_bytes = fp.len.saturating_sub(parsed.valid_prefix_bytes as u64);
+                let mut file = OpenOptions::new()
+                    .write(true)
+                    .open(&path)
+                    .map_err(|e| map_io_err("open session file for repair", &path, e))?;
+                file.set_len(parsed.valid_prefix_bytes as u64)
+                    .map_err(|e| map_io_err("truncate torn session tail", &path, e))?;
+                file.flush()
+                    .map_err(|e| map_io_err("flush repaired session file", &path, e))?;
+                if self.fsync {
+                    file.sync_data()
+                        .map_err(|e| map_io_err("fsync repaired session file", &path, e))?;
+                }
+                drop(file);
+
+                if let Ok(post_meta) = std::fs::metadata(&path) {
+                    self.put_cache(
+                        session_id,
+                        CachedSessionMeta {
+                            version: parsed.record.version,
+                            valid_prefix_bytes: parsed.valid_prefix_bytes,
+                            fingerprint: FileFingerprint::from_meta(&post_meta),
+                        },
+                    );
+                } else {
+                    self.drop_cache(session_id);
+                }
+
+                Ok(SessionRepairResponse {
+                    existed: true,
+                    repaired: true,
+                    recovered_version: parsed.record.version,
+                    truncated_bytes,
+                })
             }
         }
     }
@@ -229,7 +312,12 @@ impl JsonlSessionStore {
                 if let Some(cached) = self.get_matching_cache(session_id, &fp) {
                     Some((cached.version, cached.valid_prefix_bytes, false))
                 } else {
-                    match self.read_journal_locked(&path, session_id, cancel)? {
+                    match self.read_journal_locked(
+                        &path,
+                        session_id,
+                        self.salvage_truncated_tail,
+                        cancel,
+                    )? {
                         Some((parsed, read_fp)) => {
                             if !parsed.had_salvaged_tail {
                                 self.put_cache(
@@ -298,13 +386,18 @@ impl JsonlSessionStore {
                 .append(true)
                 .open(&path)
                 .map_err(|e| map_io_err("open for append", &path, e))?;
-            file.write_all(append_json.as_bytes())
-                .map_err(|e| map_io_err("append journal line", &path, e))?;
-            file.flush()
-                .map_err(|e| map_io_err("flush journal line", &path, e))?;
-            if self.fsync {
-                file.sync_data()
-                    .map_err(|e| map_io_err("fsync journal line", &path, e))?;
+            let write_res = (|| -> std::io::Result<()> {
+                file.write_all(append_json.as_bytes())?;
+                file.flush()?;
+                if self.fsync {
+                    file.sync_data()?;
+                }
+                Ok(())
+            })();
+            if let Err(e) = write_res {
+                let _ = file.set_len(valid_prefix_bytes as u64);
+                self.drop_cache(session_id);
+                return Err(map_io_err("append journal line", &path, e));
             }
             next_bytes
         } else {
@@ -342,6 +435,8 @@ impl JsonlSessionStore {
             }
             if self.fsync {
                 if let Err(e) = file.sync_data() {
+                    drop(file);
+                    let _ = std::fs::remove_file(&path);
                     return Err(map_io_err("fsync initial session file", &path, e));
                 }
             }
@@ -487,7 +582,13 @@ impl JsonlSessionStore {
     }
 
     fn put_cache(&self, session_id: &str, entry: CachedSessionMeta) {
+        const MAX_META_CACHE_ENTRIES: usize = 4096;
         let mut guard = self.meta_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= MAX_META_CACHE_ENTRIES && !guard.contains_key(session_id) {
+            if let Some(victim) = guard.keys().next().cloned() {
+                guard.remove(&victim);
+            }
+        }
         guard.insert(session_id.to_string(), entry);
     }
 
@@ -523,7 +624,12 @@ impl JsonlSessionStore {
             if !name.starts_with("sess_") || !name.ends_with(".jsonl") {
                 continue;
             }
-            let meta = match entry.metadata() {
+            let Some(stem) = name.strip_suffix(".jsonl") else {
+                continue;
+            };
+            let lock_path = self.data_dir.join(format!("{stem}.lock"));
+            let _lock = acquire_exclusive_lock(&lock_path, cancel)?;
+            let meta = match std::fs::metadata(&path) {
                 Ok(m) => m,
                 Err(e) if e.kind() == ErrorKind::NotFound => continue,
                 Err(e) => return Err(map_io_err("stat session file", &path, e)),
@@ -536,6 +642,13 @@ impl JsonlSessionStore {
                 Ok(None) => continue,
                 Err(err) => return Err(err),
             };
+            if encode_session_filename(&sid) != name {
+                return Err(SessionStoreError::Corrupt(format!(
+                    "session file `{}` header session_id `{sid}` does not match canonical filename `{}`",
+                    path.display(),
+                    encode_session_filename(&sid)
+                )));
+            }
             let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
             out.push((sid, path, mtime));
         }
@@ -546,6 +659,7 @@ impl JsonlSessionStore {
         &self,
         path: &Path,
         expected_session_id: &str,
+        salvage_tail: bool,
         cancel: &CancelToken,
     ) -> SessionStoreResult<Option<(ParsedJournal, FileFingerprint)>> {
         if cancel.is_cancelled() {
@@ -564,7 +678,7 @@ impl JsonlSessionStore {
                 path.display()
             )));
         }
-        if meta.len() as usize > self.max_file_bytes {
+        if meta.len() > self.max_file_bytes as u64 {
             return Err(SessionStoreError::Corrupt(format!(
                 "session file `{}` is {} bytes, exceeding max_session_file_bytes ({})",
                 path.display(),
@@ -573,13 +687,9 @@ impl JsonlSessionStore {
             )));
         }
         let fp = FileFingerprint::from_meta(&meta);
-        let raw = std::fs::read_to_string(path).map_err(|e| {
-            SessionStoreError::Corrupt(format!(
-                "failed to read UTF-8 session file `{}`: {e}",
-                path.display()
-            ))
-        })?;
-        if raw.is_empty() {
+        let raw_bytes =
+            std::fs::read(path).map_err(|e| map_io_err("read session file", path, e))?;
+        if raw_bytes.is_empty() {
             return Err(SessionStoreError::Corrupt(format!(
                 "session file `{}` is empty (missing header)",
                 path.display()
@@ -593,7 +703,7 @@ impl JsonlSessionStore {
         let mut had_salvaged_tail = false;
 
         let mut offset = 0usize;
-        let total_len = raw.len();
+        let total_len = raw_bytes.len();
         let mut line_no = 0usize;
         while offset < total_len {
             if cancel.is_cancelled() {
@@ -602,16 +712,18 @@ impl JsonlSessionStore {
                 ));
             }
             line_no += 1;
-            let remaining = &raw[offset..];
-            let (line_body, line_total_bytes, has_newline) = match remaining.find('\n') {
-                Some(nl) => (&remaining[..nl], nl + 1, true),
-                None => (remaining, remaining.len(), false),
-            };
-            let trimmed = line_body.trim_end_matches('\r');
+            let remaining = &raw_bytes[offset..];
+            let (line_bytes, line_total_bytes, has_newline) =
+                match remaining.iter().position(|&b| b == b'\n') {
+                    Some(nl) => (&remaining[..nl], nl + 1, true),
+                    None => (remaining, remaining.len(), false),
+                };
+            let trimmed_bytes = line_bytes.strip_suffix(b"\r").unwrap_or(line_bytes);
             let is_last_line = offset + line_total_bytes == total_len;
 
-            if trimmed.is_empty() {
-                if is_last_line {
+            if trimmed_bytes.is_empty() {
+                if is_last_line && saw_header && salvage_tail {
+                    had_salvaged_tail = true;
                     break;
                 }
                 return Err(SessionStoreError::Corrupt(format!(
@@ -620,10 +732,35 @@ impl JsonlSessionStore {
                 )));
             }
 
+            if !has_newline {
+                if is_last_line && saw_header && salvage_tail {
+                    had_salvaged_tail = true;
+                    break;
+                }
+                return Err(SessionStoreError::Corrupt(format!(
+                    "session file `{}` line {line_no} is missing trailing newline",
+                    path.display()
+                )));
+            }
+
+            let trimmed = match std::str::from_utf8(trimmed_bytes) {
+                Ok(s) => s,
+                Err(e) => {
+                    if is_last_line && saw_header && salvage_tail {
+                        had_salvaged_tail = true;
+                        break;
+                    }
+                    return Err(SessionStoreError::Corrupt(format!(
+                        "session file `{}` line {line_no} is not valid UTF-8: {e}",
+                        path.display()
+                    )));
+                }
+            };
+
             let parsed: JournalLine = match serde_json::from_str(trimmed) {
                 Ok(v) => v,
                 Err(e) => {
-                    if is_last_line && saw_header && self.salvage_truncated_tail {
+                    if is_last_line && saw_header && salvage_tail {
                         had_salvaged_tail = true;
                         break;
                     }
@@ -633,12 +770,6 @@ impl JsonlSessionStore {
                     )));
                 }
             };
-
-            if !has_newline && is_last_line && saw_header && self.salvage_truncated_tail {
-                // Even if JSON happened to parse, missing trailing newline signals an interrupted write.
-                had_salvaged_tail = true;
-                break;
-            }
 
             match parsed {
                 JournalLine::Header { v, session_id } => {
@@ -722,20 +853,33 @@ impl JsonlSessionStore {
 }
 
 fn read_header_session_id(path: &Path) -> SessionStoreResult<Option<String>> {
-    use std::io::{BufRead, BufReader};
+    use std::io::{BufRead, BufReader, Read};
     let file = match File::open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(map_io_err("open session header", path, e)),
     };
-    let mut reader = BufReader::new(file);
+    let mut reader = BufReader::new(file.take(MAX_HEADER_LINE_BYTES as u64 + 1));
     let mut first_line = String::new();
-    let n = reader
-        .read_line(&mut first_line)
-        .map_err(|e| map_io_err("read session header", path, e))?;
+    let n = reader.read_line(&mut first_line).map_err(|e| {
+        if e.kind() == ErrorKind::InvalidData {
+            SessionStoreError::Corrupt(format!(
+                "session file `{}` header is not valid UTF-8: {e}",
+                path.display()
+            ))
+        } else {
+            map_io_err("read session header", path, e)
+        }
+    })?;
     if n == 0 {
         return Err(SessionStoreError::Corrupt(format!(
             "session file `{}` is empty",
+            path.display()
+        )));
+    }
+    if n > MAX_HEADER_LINE_BYTES || !first_line.ends_with('\n') {
+        return Err(SessionStoreError::Corrupt(format!(
+            "session file `{}` header is truncated or exceeds {MAX_HEADER_LINE_BYTES} bytes",
             path.display()
         )));
     }

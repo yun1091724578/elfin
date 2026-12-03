@@ -61,9 +61,9 @@ impl Plugin for ProviderPlugin {
                     "providers": { "type": "object" },
                     "models": { "type": "object" },
                     "default_model": { "type": ["string", "null"] },
-                    "timeouts": { "type": "object" },
-                    "retry": { "type": "object" },
-                    "limits": { "type": "object" }
+                    "default_timeouts": { "type": "object" },
+                    "default_retry": { "type": "object" },
+                    "default_limits": { "type": "object" }
                 }
             })
             .to_string(),

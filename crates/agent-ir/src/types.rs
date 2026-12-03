@@ -341,6 +341,10 @@ impl Usage {
             || !pricing.output.is_finite()
             || !pricing.cache_read.is_finite()
             || !pricing.cache_write.is_finite()
+            || pricing.input < 0.0
+            || pricing.output < 0.0
+            || pricing.cache_read < 0.0
+            || pricing.cache_write < 0.0
         {
             self.cost = None;
             return;

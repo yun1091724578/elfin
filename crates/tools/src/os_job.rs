@@ -232,6 +232,8 @@ impl ManagedChild {
         match self.child.as_mut() {
             Some(child) => match child.try_wait()? {
                 Some(status) => {
+                    #[cfg(unix)]
+                    signal_process_group(child.id(), 9);
                     self.child = None;
                     // Drop the Windows Job Object right away so any lingering background descendant
                     // holding redirected stdout/stderr handles is terminated immediately.
@@ -310,7 +312,15 @@ fn signal_process_group(pid: u32, sig: i32) {
 #[cfg(windows)]
 pub(crate) fn kill_process_tree(child: &mut Child) {
     let pid = child.id().to_string();
-    let _ = Command::new("taskkill")
+    let taskkill = std::env::var_os("SystemRoot")
+        .filter(|s| !s.is_empty())
+        .map(|root| {
+            std::path::PathBuf::from(root)
+                .join("System32")
+                .join("taskkill.exe")
+        })
+        .unwrap_or_else(|| std::path::PathBuf::from("taskkill"));
+    let _ = Command::new(taskkill)
         .args(["/PID", &pid, "/T", "/F"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -325,6 +335,7 @@ pub(crate) fn kill_process_tree(child: &mut Child) {
     signal_process_group(child.id(), 15);
     for _ in 0..10 {
         if let Ok(Some(_)) = child.try_wait() {
+            signal_process_group(child.id(), 9);
             return;
         }
         std::thread::sleep(Duration::from_millis(10));

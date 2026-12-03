@@ -7,7 +7,10 @@
 //! - Leading `/` or internal `/` anchoring patterns relative to the `.gitignore` directory;
 //! - Wildcards `*`, `?`, and `**` path globs (O(N*M) bounded matching, immune to ReDoS).
 
+use std::io::Read;
 use std::path::Path;
+
+const MAX_GITIGNORE_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Clone)]
 struct GitIgnoreRule {
@@ -28,18 +31,42 @@ impl GitIgnoreStack {
     /// Parse a `.gitignore` file located at directory `dir_path` (with workspace-relative POSIX
     /// path `base_rel`, empty string `""` for workspace root) and return a new stack extending
     /// `self` with any valid rules found.
-    pub(crate) fn extend_from_dir(&self, dir_path: &Path, base_rel: &str) -> Self {
+    pub(crate) fn extend_from_dir<'a>(
+        &'a self,
+        dir_path: &Path,
+        base_rel: &str,
+    ) -> std::borrow::Cow<'a, Self> {
         let ignore_file = dir_path.join(".gitignore");
-        let Ok(raw) = std::fs::read_to_string(&ignore_file) else {
-            return self.clone();
+        let Ok(mut file) = std::fs::File::open(&ignore_file) else {
+            return std::borrow::Cow::Borrowed(self);
+        };
+        let Ok(meta) = file.metadata() else {
+            return std::borrow::Cow::Borrowed(self);
+        };
+        if !meta.is_file() || meta.len() > MAX_GITIGNORE_BYTES as u64 {
+            return std::borrow::Cow::Borrowed(self);
+        }
+        let mut buf = Vec::with_capacity((meta.len() as usize).min(64 * 1024));
+        if file
+            .by_ref()
+            .take((MAX_GITIGNORE_BYTES as u64).saturating_add(1))
+            .read_to_end(&mut buf)
+            .is_err()
+            || buf.len() > MAX_GITIGNORE_BYTES
+        {
+            return std::borrow::Cow::Borrowed(self);
+        }
+        let Ok(raw) = String::from_utf8(buf) else {
+            return std::borrow::Cow::Borrowed(self);
         };
         let mut next = self.clone();
         next.parse_rules(&raw, base_rel);
-        next
+        std::borrow::Cow::Owned(next)
     }
 
     pub(crate) fn parse_rules(&mut self, content: &str, base_rel: &str) {
         let normalized_base = base_rel.trim_matches('/').to_string();
+        let content = content.strip_prefix('\u{feff}').unwrap_or(content);
         for raw_line in content.lines() {
             let line = raw_line.trim_end_matches('\r');
             let trimmed = line.trim_end_matches([' ', '\t']);
@@ -48,10 +75,8 @@ impl GitIgnoreStack {
             }
             let (negated, rest) = if let Some(s) = trimmed.strip_prefix('!') {
                 (true, s)
-            } else if let Some(s) = trimmed.strip_prefix("\\#") {
-                (false, s)
-            } else if let Some(s) = trimmed.strip_prefix("\\!") {
-                (false, s)
+            } else if trimmed.starts_with("\\#") || trimmed.starts_with("\\!") {
+                (false, &trimmed[1..])
             } else {
                 (false, trimmed)
             };
@@ -136,9 +161,14 @@ fn match_segments(p: &[&str], t: &[&str]) -> bool {
         }
     }
     for i in 1..=p.len() {
+        let is_trailing_globstar = i == p.len() && p.len() > 1 && p[i - 1] == "**";
         for j in 1..=t.len() {
             if p[i - 1] == "**" {
-                dp[i][j] = dp[i - 1][j] || dp[i][j - 1];
+                dp[i][j] = if is_trailing_globstar {
+                    dp[i - 1][j - 1] || dp[i][j - 1]
+                } else {
+                    dp[i - 1][j] || dp[i][j - 1]
+                };
             } else if dp[i - 1][j - 1] && glob_segment_match(p[i - 1], t[j - 1]) {
                 dp[i][j] = true;
             }

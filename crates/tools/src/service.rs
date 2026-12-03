@@ -1,8 +1,8 @@
 //! Cordis Tier-1 `"tools@1"` service exposing workspace-confined filesystem & shell tools.
 
-use crate::blocking::run_blocking_io;
+use crate::blocking::{run_blocking_io, BlockingError};
 use crate::config::{validate_config, ToolsPluginConfig};
-use crate::error::{ToolsError, ToolsResult};
+use crate::error::{ToolExecOutcome, ToolsError, ToolsResult};
 use crate::fs_tools::{
     edit_file_spec, exec_edit_file, exec_read_file, exec_search_files, read_file_spec,
     search_files_spec, ReadLedger,
@@ -54,8 +54,29 @@ impl ToolsService {
 
     /// Hot-update runtime configuration (used by Cordis `volatile_paths` / `apply_volatile`).
     pub fn apply_config(&self, next: ToolsPluginConfig) -> ToolsResult<()> {
-        validate_config(&next).map_err(|issues| ToolsError::Config(issues.join("; ")))?;
-        *self.config.write().unwrap_or_else(|e| e.into_inner()) = next;
+        self.update_config(|cfg| {
+            *cfg = next;
+            Ok(())
+        })
+        .map_err(|e| ToolsError::Config(e.to_string()))
+    }
+
+    pub(crate) fn update_config<F>(&self, update: F) -> cordis::core::Result<()>
+    where
+        F: FnOnce(&mut ToolsPluginConfig) -> cordis::core::Result<()>,
+    {
+        let mut guard = self.config.write().unwrap_or_else(|e| e.into_inner());
+        let mut next = guard.clone();
+        update(&mut next)?;
+        if next.workspace_root != guard.workspace_root {
+            return Err(Box::new(ToolsError::Config(
+                "workspace_root is immutable at runtime".to_string(),
+            )));
+        }
+        validate_config(&next).map_err(|issues| -> cordis::core::Error {
+            Box::new(ToolsError::Config(issues.join("; ")))
+        })?;
+        *guard = next;
         Ok(())
     }
 
@@ -80,6 +101,17 @@ impl ToolsService {
         req: ToolExecutionRequest,
         cancel: CancelToken,
     ) -> ToolExecutionOutput {
+        match self.execute_checked(req, cancel).await {
+            ToolExecOutcome::Completed(out) => out,
+            ToolExecOutcome::Cancelled { message, .. } => ToolExecutionOutput::err_text(message),
+        }
+    }
+
+    pub(crate) async fn execute_checked(
+        &self,
+        req: ToolExecutionRequest,
+        cancel: CancelToken,
+    ) -> ToolExecOutcome {
         let cfg = self.config();
         let sandbox = Arc::clone(&self.sandbox);
         let ledger = Arc::clone(&self.read_ledger);
@@ -90,18 +122,37 @@ impl ToolsService {
                 })
                 .await
                 {
-                    Ok(out) => out,
-                    Err(e) => ToolExecutionOutput::err_text(e.to_string()),
+                    Ok(out) => ToolExecOutcome::Completed(out),
+                    Err(
+                        BlockingError::CancelledBeforeStart(m)
+                        | BlockingError::CancelledInFlight(m),
+                    ) => ToolExecOutcome::Cancelled {
+                        certainty: "not_executed",
+                        message: m,
+                    },
+                    Err(BlockingError::Failed(m)) => {
+                        ToolExecOutcome::Completed(ToolExecutionOutput::err_text(m))
+                    }
                 }
             }
             "edit_file" => {
-                match run_blocking_io(cancel, move |_| {
-                    exec_edit_file(&sandbox, &cfg, &ledger, req.arguments)
+                match run_blocking_io(cancel, move |task_cancel| {
+                    exec_edit_file(&sandbox, &cfg, &ledger, req.arguments, task_cancel)
                 })
                 .await
                 {
-                    Ok(out) => out,
-                    Err(e) => ToolExecutionOutput::err_text(e.to_string()),
+                    Ok(outcome) => outcome,
+                    Err(BlockingError::CancelledBeforeStart(m)) => ToolExecOutcome::Cancelled {
+                        certainty: "not_executed",
+                        message: m,
+                    },
+                    Err(BlockingError::CancelledInFlight(m)) => ToolExecOutcome::Cancelled {
+                        certainty: "unknown",
+                        message: m,
+                    },
+                    Err(BlockingError::Failed(m)) => {
+                        ToolExecOutcome::Completed(ToolExecutionOutput::err_text(m))
+                    }
                 }
             }
             "search_files" => {
@@ -110,12 +161,23 @@ impl ToolsService {
                 })
                 .await
                 {
-                    Ok(out) => out,
-                    Err(e) => ToolExecutionOutput::err_text(e.to_string()),
+                    Ok(outcome) => outcome,
+                    Err(
+                        BlockingError::CancelledBeforeStart(m)
+                        | BlockingError::CancelledInFlight(m),
+                    ) => ToolExecOutcome::Cancelled {
+                        certainty: "not_executed",
+                        message: m,
+                    },
+                    Err(BlockingError::Failed(m)) => {
+                        ToolExecOutcome::Completed(ToolExecutionOutput::err_text(m))
+                    }
                 }
             }
             "shell" => exec_shell(&sandbox, &cfg, req.arguments, req.timeout_ms, &cancel).await,
-            other => ToolExecutionOutput::err_text(format!("unknown tool `{other}`")),
+            other => ToolExecOutcome::Completed(ToolExecutionOutput::err_text(format!(
+                "unknown tool `{other}`"
+            ))),
         }
     }
 }
@@ -192,10 +254,23 @@ impl ExternService for ToolsService {
                     read_ledger: Arc::clone(&self.read_ledger),
                 };
                 Box::pin(async move {
-                    let out = svc.execute(req, cancel).await;
-                    serde_json::to_value(&out).map_err(|e| {
-                        protocol_err(format!("failed to serialize tools@1::execute output: {e}"))
-                    })
+                    match svc.execute_checked(req, cancel).await {
+                        ToolExecOutcome::Completed(out) => {
+                            serde_json::to_value(&out).map_err(|e| {
+                                protocol_err(format!(
+                                    "failed to serialize tools@1::execute output: {e}"
+                                ))
+                            })
+                        }
+                        ToolExecOutcome::Cancelled { certainty, message } => Err(Box::new(
+                            ErrorPayload::new(message)
+                                .with_code("host_cancel")
+                                .with_category("cancel")
+                                .with_certainty(certainty)
+                                .with_retry("unknown"),
+                        )
+                            as cordis::core::Error),
+                    }
                 })
             }
             other => {

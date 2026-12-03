@@ -41,6 +41,7 @@ impl Plugin for ToolsPlugin {
                 "title": "ToolsPluginConfig",
                 "type": "object",
                 "additionalProperties": false,
+                "required": ["workspace_root"],
                 "properties": tools_config_schema_properties()
             })
             .to_string(),
@@ -57,16 +58,10 @@ impl Plugin for ToolsPlugin {
     fn apply_volatile(&self, ctx: &Ctx, values: &[(String, Config)]) -> cordis::core::Result<()> {
         let svc =
             ToolsService::of(ctx).map_err(|e| -> cordis::core::Error { e.to_string().into() })?;
-        let mut cfg = svc.config();
-        apply_volatile_tools_config(&mut cfg, values)?;
-        svc.apply_config(cfg)
-            .map_err(|e| -> cordis::core::Error { Box::new(e) })
+        svc.update_config(|cfg| apply_volatile_tools_config(cfg, values))
     }
 
     fn validate(&self, raw: Config) -> std::result::Result<Config, ValidationError> {
-        if raw.is_null() {
-            return Ok(raw);
-        }
         let parsed: ToolsPluginConfig =
             serde_json::from_value(raw.clone()).map_err(|e| ValidationError {
                 issues: vec![format!("config schema error: {e}")],

@@ -172,14 +172,11 @@ impl EngineService {
         clock: Arc<dyn Clock>,
         run_id_gen: Arc<dyn RunIdGenerator>,
     ) -> EngineResult<Self> {
-        Self::with_dependencies_and_policies(
-            ctx,
-            config,
-            store,
-            clock,
-            run_id_gen,
-            EnginePolicies::default(),
-        )
+        let policies = EnginePolicies {
+            tool: crate::policy::build_default_tool_policy(ctx, config.approval_mode),
+            ..EnginePolicies::default()
+        };
+        Self::with_dependencies_and_policies(ctx, config, store, clock, run_id_gen, policies)
     }
 
     /// Create an [`EngineService`] with custom dependencies and in-process [`EnginePolicies`]
@@ -271,13 +268,35 @@ impl EngineService {
     /// Atomically validate and update runtime configuration (including `max_sessions`,
     /// enforced centrally by `SessionCoordinator` without store-side split-brain).
     pub fn apply_config(&self, config: EnginePluginConfig) -> EngineResult<()> {
-        if let Err(issues) = validate_config(&config) {
+        self.update_config(|cfg| {
+            *cfg = config;
+            Ok(())
+        })
+    }
+
+    pub(crate) fn update_config<F>(&self, update: F) -> EngineResult<()>
+    where
+        F: FnOnce(&mut EnginePluginConfig) -> EngineResult<()>,
+    {
+        let mut guard = self.write_cfg();
+        let mut next = guard.clone();
+        update(&mut next)?;
+        if next.session_backend != guard.session_backend
+            || next.require_session_service != guard.require_session_service
+            || next.event_channel_capacity != guard.event_channel_capacity
+            || next.approval_mode != guard.approval_mode
+        {
+            return Err(EngineError::config(
+                "session_backend, require_session_service, event_channel_capacity, and approval_mode are immutable at runtime",
+            ));
+        }
+        if let Err(issues) = validate_config(&next) {
             return Err(EngineError::config(format!(
                 "invalid engine config: {}",
                 issues.join("; ")
             )));
         }
-        *self.write_cfg() = config;
+        *guard = next;
         Ok(())
     }
 
@@ -292,6 +311,12 @@ impl EngineService {
             return Err(EngineError::cancelled(
                 "engine service lifecycle is closed or unloading",
             ));
+        }
+        if external_cancel
+            .as_ref()
+            .is_some_and(CancelToken::is_cancelled)
+        {
+            return Err(EngineError::cancelled("run cancelled before start"));
         }
 
         let cfg = self.read_cfg().clone();

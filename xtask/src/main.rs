@@ -54,7 +54,21 @@ fn main() -> ExitCode {
             2
         }
     };
-    ExitCode::from(code.clamp(0, 255) as u8)
+    exit_code_from_i32(code)
+}
+
+fn normalize_exit_code_byte(code: i32) -> u8 {
+    if code == 0 {
+        0
+    } else if (1..=255).contains(&code) {
+        code as u8
+    } else {
+        1
+    }
+}
+
+fn exit_code_from_i32(code: i32) -> ExitCode {
+    ExitCode::from(normalize_exit_code_byte(code))
 }
 
 fn ci() -> i32 {
@@ -181,4 +195,22 @@ pub(crate) fn workspace_root() -> PathBuf {
         .parent()
         .expect("xtask must sit directly under workspace root")
         .to_path_buf()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_exit_code_byte;
+
+    #[test]
+    fn exit_code_normalization_never_clamps_negative_ntstatus_to_zero() {
+        assert_eq!(normalize_exit_code_byte(0), 0);
+        assert_eq!(normalize_exit_code_byte(1), 1);
+        assert_eq!(normalize_exit_code_byte(2), 2);
+        assert_eq!(normalize_exit_code_byte(255), 255);
+        assert_eq!(normalize_exit_code_byte(256), 1);
+        assert_eq!(normalize_exit_code_byte(-1), 1);
+        assert_eq!(normalize_exit_code_byte(0xC000_0005_u32 as i32), 1);
+        assert_eq!(normalize_exit_code_byte(0xC000_00FD_u32 as i32), 1);
+        assert_eq!(normalize_exit_code_byte(i32::MIN), 1);
+    }
 }

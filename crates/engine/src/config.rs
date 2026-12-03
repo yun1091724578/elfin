@@ -52,14 +52,13 @@ pub enum SessionBackendMode {
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalMode {
     /// Require approval for non-`read_only` tools whenever Cordis `"approval@1"` is mounted;
-    /// allow direct execution when no approval service is mounted (while still keeping doom-loop
-    /// protection enabled).
-    #[default]
+    /// allow direct execution when no approval service is mounted (explicit opt-in).
     Auto,
-    /// Never require approval for tool calls (even if `"approval@1"` is mounted).
+    /// Never require approval for tool calls (even if `"approval@1"` is mounted; explicit dev opt-in).
     AllowAll,
     /// Strictly require approval for all non-`read_only` tools; fails closed if `"approval@1"`
-    /// is absent, errors, or denies.
+    /// is absent, errors, or denies (default).
+    #[default]
     FailClosedWrites,
 }
 
@@ -115,9 +114,14 @@ pub struct EnginePluginConfig {
     /// When `true`, hides all non-`read_only` tools from the model catalog and enforces read-only
     /// execution for every run on this engine (can also be enabled per-run via `RunRequest`).
     pub read_only_mode: bool,
-    /// Write-tool approval mode used by the default [`crate::GovernedToolPolicy`] (`auto` by
-    /// default: activates fail-closed `"approval@1"` gating whenever `"approval@1"` is mounted).
+    /// Write-tool approval mode used by the default [`crate::GovernedToolPolicy`]
+    /// (`fail_closed_writes` by default: denies non-`read_only` tools unless `"approval@1"`
+    /// explicitly approves; `auto` and `allow_all` are explicit opt-ins).
     pub approval_mode: ApprovalMode,
+    /// When `true` (default), [`crate::EnginePlugin`] attaches [`crate::ProviderContextSummarizer`]
+    /// to the default [`crate::DefaultContextPolicy`] unless a custom [`crate::ContextPolicy`] was
+    /// injected via `EnginePlugin::with_context_policy`.
+    pub auto_summarize: bool,
 }
 
 impl Default for EnginePluginConfig {
@@ -141,7 +145,8 @@ impl Default for EnginePluginConfig {
             event_channel_capacity: DEFAULT_EVENT_CHANNEL_CAPACITY,
             require_session_service: false,
             read_only_mode: false,
-            approval_mode: ApprovalMode::Auto,
+            approval_mode: ApprovalMode::FailClosedWrites,
+            auto_summarize: true,
         }
     }
 }

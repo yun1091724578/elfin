@@ -1,4 +1,5 @@
-use crate::config::{validate_config, SessionPluginConfig};
+use crate::blocking::run_blocking_io;
+use crate::config::{validate_config, SessionPluginConfig, MIN_MAX_SESSION_FILE_BYTES};
 use crate::service::SessionService;
 use cordis::core::{BoxFuture, Config, Ctx, Dyn, Plugin, ValidationError};
 use cordis_agent_ir::SESSION_SERVICE_KEY;
@@ -45,9 +46,10 @@ impl Plugin for SessionPlugin {
                 "required": ["data_dir"],
                 "properties": {
                     "data_dir": { "type": "string", "minLength": 1 },
-                    "max_session_file_bytes": { "type": "integer", "minimum": 1024 },
-                    "truncate_corrupt_tail": { "type": "boolean" },
-                    "fsync_on_append": { "type": "boolean" }
+                    "create_dir_if_missing": { "type": "boolean" },
+                    "fsync": { "type": "boolean" },
+                    "salvage_truncated_tail": { "type": "boolean" },
+                    "max_session_file_bytes": { "type": "integer", "minimum": MIN_MAX_SESSION_FILE_BYTES }
                 }
             })
             .to_string(),
@@ -70,8 +72,11 @@ impl Plugin for SessionPlugin {
                     format!("invalid cordis-agent-session config: {e}").into()
                 })?;
             let service = Arc::new(
-                SessionService::open(&parsed)
-                    .map_err(|e| -> cordis::core::Error { e.to_string().into() })?,
+                run_blocking_io(ctx.generation_cancel_token(), move |_| {
+                    SessionService::open(&parsed)
+                })
+                .await
+                .map_err(|e| -> cordis::core::Error { e.to_string().into() })?,
             );
             let dyn_service = Dyn::shared(Arc::clone(&service)).with_adapter(service);
             ctx.provide(SESSION_SERVICE_KEY, dyn_service)?;

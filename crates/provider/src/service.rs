@@ -54,12 +54,16 @@ struct RegistryState {
     model_own_compat: BTreeMap<String, Option<OpenAiCompat>>,
     /// Model-specific `api` override declared directly on each model alias (`None` = inherit provider).
     model_own_api: BTreeMap<String, Option<Api>>,
+    /// Model-specific `base_url` override declared directly on each model alias (`None` = inherit provider).
+    model_own_base_url: BTreeMap<String, Option<String>>,
     /// Lowercased, env-expanded headers currently configured on each provider.
     provider_headers: BTreeMap<String, BTreeMap<String, String>>,
     /// Compatibility flags currently configured on each provider.
     provider_compat: BTreeMap<String, Option<OpenAiCompat>>,
     /// Wire API currently configured on each provider.
     provider_api: BTreeMap<String, Api>,
+    /// Raw `base_url` (preserving query parameters) currently configured on each provider.
+    provider_base_urls: BTreeMap<String, String>,
     /// Canonical endpoint (`scheme://host:port/path`) currently configured on each provider,
     /// used to ensure incremental model updates only inherit provider headers for matching endpoints.
     provider_endpoints: BTreeMap<String, String>,
@@ -238,6 +242,7 @@ impl ProviderService {
         let mut staged_provider_headers = BTreeMap::new();
         let mut staged_provider_compat = BTreeMap::new();
         let mut staged_provider_api = BTreeMap::new();
+        let mut staged_provider_base_urls = BTreeMap::new();
         for (prov_name, prov) in &cfg.providers {
             let endpoint = crate::config::canonical_endpoint(&prov.base_url).ok_or_else(|| {
                 ProviderError::new(
@@ -248,6 +253,7 @@ impl ProviderService {
             staged_provider_endpoints.insert(prov_name.clone(), endpoint.clone());
             staged_provider_compat.insert(prov_name.clone(), prov.compat.clone());
             staged_provider_api.insert(prov_name.clone(), prov.api.clone());
+            staged_provider_base_urls.insert(prov_name.clone(), prov.base_url.clone());
             let mut expanded_headers = BTreeMap::new();
             for (k, v) in &prov.headers {
                 let expanded = expand_env_vars(v)?;
@@ -284,6 +290,7 @@ impl ProviderService {
         let mut staged_model_own_headers = BTreeMap::new();
         let mut staged_model_own_compat = BTreeMap::new();
         let mut staged_model_own_api = BTreeMap::new();
+        let mut staged_model_own_base_url = BTreeMap::new();
         for (alias, m) in &cfg.models {
             let prov = cfg.providers.get(&m.provider);
             let api = m
@@ -332,6 +339,7 @@ impl ProviderService {
             staged_model_own_headers.insert(alias.clone(), own_headers);
             staged_model_own_compat.insert(alias.clone(), m.compat.clone());
             staged_model_own_api.insert(alias.clone(), m.api.clone());
+            staged_model_own_base_url.insert(alias.clone(), m.base_url.clone());
 
             let compat = m
                 .compat
@@ -466,6 +474,9 @@ impl ProviderService {
             .extend(staged_provider_headers.clone());
         guard.provider_compat.extend(staged_provider_compat.clone());
         guard.provider_api.extend(staged_provider_api.clone());
+        guard
+            .provider_base_urls
+            .extend(staged_provider_base_urls.clone());
         // Inherit previously configured provider-level headers and compat for staged models that
         // reference an existing provider omitted from this incremental `apply_config`, provided endpoints match.
         for (alias, staged) in &mut staged_models {
@@ -497,6 +508,7 @@ impl ProviderService {
         let own_headers_snapshot = guard.model_own_headers.clone();
         let own_compat_snapshot = guard.model_own_compat.clone();
         let own_api_snapshot = guard.model_own_api.clone();
+        let own_base_url_snapshot = guard.model_own_base_url.clone();
         for (alias, existing) in &mut guard.models {
             if staged_models.contains_key(alias) {
                 continue;
@@ -516,10 +528,15 @@ impl ProviderService {
                 let own_api = own_api_snapshot.get(alias).and_then(|a| a.clone());
                 existing.api = own_api.unwrap_or_else(|| new_prov_api.clone());
             }
+            if let Some(new_prov_url) = staged_provider_base_urls.get(&existing.provider) {
+                let own_url = own_base_url_snapshot.get(alias).and_then(|u| u.clone());
+                existing.base_url = own_url.unwrap_or_else(|| new_prov_url.clone());
+            }
         }
         guard.model_own_headers.extend(staged_model_own_headers);
         guard.model_own_compat.extend(staged_model_own_compat);
         guard.model_own_api.extend(staged_model_own_api);
+        guard.model_own_base_url.extend(staged_model_own_base_url);
         guard.models.extend(staged_models);
 
         Ok(())
@@ -650,9 +667,9 @@ impl ProviderService {
         let timeouts = options.timeouts.unwrap_or(default_timeouts);
         crate::executor::validate_timeouts(timeouts)?;
         let retry = options.retry.unwrap_or(default_retry);
-        crate::executor::validate_retry(retry)?;
+        crate::executor::validate_retry_for_request(retry)?;
         let limits = options.limits.unwrap_or(default_limits);
-        crate::executor::validate_limits(limits)?;
+        crate::executor::validate_limits_for_request(limits)?;
         crate::executor::validate_extra_body(&options.extra_body)?;
         for (k, v) in &options.headers {
             crate::adapters::validate_custom_header(k, v)?;

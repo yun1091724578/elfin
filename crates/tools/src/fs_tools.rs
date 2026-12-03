@@ -26,6 +26,7 @@ use std::sync::Mutex;
 use std::time::SystemTime;
 
 const BINARY_PROBE_BYTES: usize = 8192;
+const MAX_READ_LEDGER_ENTRIES: usize = 4096;
 static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,11 +36,17 @@ pub(crate) struct FileReadStamp {
     pub content_hash: u64,
 }
 
+#[derive(Debug, Clone)]
+struct ReadLedgerEntry {
+    stamp: FileReadStamp,
+    seq: u64,
+}
+
 /// Tracks files read or created within a [`crate::ToolsService`] instance so `edit_file` can
 /// enforce read-before-edit and detect concurrent external modifications.
 #[derive(Debug, Default)]
 pub(crate) struct ReadLedger {
-    entries: Mutex<HashMap<PathBuf, FileReadStamp>>,
+    state: Mutex<(u64, HashMap<PathBuf, ReadLedgerEntry>)>,
 }
 
 impl ReadLedger {
@@ -49,19 +56,76 @@ impl ReadLedger {
             modified: meta.modified().ok(),
             content_hash: fnv1a64(bytes),
         };
-        self.entries
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(canonical_path, stamp);
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let (next_seq, entries) = &mut *guard;
+        *next_seq = next_seq.wrapping_add(1);
+        let seq = *next_seq;
+        if entries.len() >= MAX_READ_LEDGER_ENTRIES && !entries.contains_key(&canonical_path) {
+            if let Some(oldest_key) = entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.seq)
+                .map(|(path, _)| path.clone())
+            {
+                entries.remove(&oldest_key);
+            }
+        }
+        entries.insert(canonical_path, ReadLedgerEntry { stamp, seq });
     }
 
     pub(crate) fn get(&self, canonical_path: &Path) -> Option<FileReadStamp> {
-        self.entries
+        self.state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .1
             .get(canonical_path)
-            .cloned()
+            .map(|entry| entry.stamp.clone())
     }
+
+    pub(crate) fn remove(&self, canonical_path: &Path) {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .1
+            .remove(canonical_path);
+    }
+}
+
+enum ReadBoundedError {
+    NotRegularFile,
+    TooLarge { len: u64, limit: usize },
+    Io(std::io::Error),
+}
+
+fn read_regular_file_bounded(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<(std::fs::Metadata, Vec<u8>), ReadBoundedError> {
+    use std::io::Read;
+
+    let mut file = std::fs::File::open(path).map_err(ReadBoundedError::Io)?;
+    let meta = file.metadata().map_err(ReadBoundedError::Io)?;
+    if !meta.is_file() {
+        return Err(ReadBoundedError::NotRegularFile);
+    }
+    if meta.len() > max_bytes as u64 {
+        return Err(ReadBoundedError::TooLarge {
+            len: meta.len(),
+            limit: max_bytes,
+        });
+    }
+    let cap = (meta.len() as usize).min(max_bytes).min(64 * 1024);
+    let mut buf = Vec::with_capacity(cap);
+    std::io::Read::by_ref(&mut file)
+        .take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(ReadBoundedError::Io)?;
+    if buf.len() > max_bytes {
+        return Err(ReadBoundedError::TooLarge {
+            len: buf.len() as u64,
+            limit: max_bytes,
+        });
+    }
+    Ok((meta, buf))
 }
 
 fn fnv1a64(bytes: &[u8]) -> u64 {
@@ -236,21 +300,23 @@ pub(crate) fn exec_read_file(
             sandbox.display_rel(&path)
         ));
     }
-    let meta = match std::fs::metadata(&path) {
-        Ok(m) => m,
-        Err(e) => return ToolExecutionOutput::err_text(format!("cannot stat file: {e}")),
-    };
-    if meta.len() as usize > cfg.max_file_bytes {
-        return ToolExecutionOutput::err_text(format!(
-            "file `{}` is {} bytes, exceeding max_file_bytes ({})",
-            sandbox.display_rel(&path),
-            meta.len(),
-            cfg.max_file_bytes
-        ));
-    }
-    let bytes = match std::fs::read(&path) {
-        Ok(b) => b,
-        Err(e) => return ToolExecutionOutput::err_text(format!("failed to read file: {e}")),
+    let (meta, bytes) = match read_regular_file_bounded(&path, cfg.max_file_bytes) {
+        Ok(res) => res,
+        Err(ReadBoundedError::NotRegularFile) => {
+            return ToolExecutionOutput::err_text(format!(
+                "`{}` is not a regular file",
+                sandbox.display_rel(&path)
+            ));
+        }
+        Err(ReadBoundedError::TooLarge { len, limit }) => {
+            return ToolExecutionOutput::err_text(format!(
+                "file `{}` is {len} bytes, exceeding max_file_bytes ({limit})",
+                sandbox.display_rel(&path)
+            ));
+        }
+        Err(ReadBoundedError::Io(e)) => {
+            return ToolExecutionOutput::err_text(format!("failed to read file: {e}"));
+        }
     };
     if is_binary_bytes(&bytes) {
         return ToolExecutionOutput::err_text(format!(
@@ -296,7 +362,7 @@ pub(crate) fn exec_read_file(
     }
 
     let start_idx = offset - 1;
-    let end_idx = (start_idx + limit).min(total);
+    let end_idx = start_idx.saturating_add(limit).min(total);
     let mut tags = String::new();
     if has_crlf {
         tags.push_str(" | CRLF");
@@ -326,113 +392,152 @@ pub(crate) fn exec_edit_file(
     cfg: &ToolsPluginConfig,
     read_ledger: &ReadLedger,
     args: Value,
-) -> ToolExecutionOutput {
+    cancel: &CancelToken,
+) -> crate::error::ToolExecOutcome {
+    match exec_edit_file_inner(sandbox, cfg, read_ledger, args, cancel) {
+        Ok(out) => crate::error::ToolExecOutcome::Completed(out),
+        Err(message) => crate::error::ToolExecOutcome::Cancelled {
+            certainty: "not_executed",
+            message,
+        },
+    }
+}
+
+fn exec_edit_file_inner(
+    sandbox: &WorkspaceSandbox,
+    cfg: &ToolsPluginConfig,
+    read_ledger: &ReadLedger,
+    args: Value,
+    cancel: &CancelToken,
+) -> Result<ToolExecutionOutput, String> {
     if !cfg.enable_write {
-        return ToolExecutionOutput::err_text("edit_file is disabled by workspace configuration");
+        return Ok(ToolExecutionOutput::err_text(
+            "edit_file is disabled by workspace configuration",
+        ));
+    }
+    if cancel.is_cancelled() {
+        return Err("edit_file cancelled".to_string());
     }
     let parsed: EditFileArgs = match serde_json::from_value(args) {
         Ok(a) => a,
         Err(e) => {
-            return ToolExecutionOutput::err_text(format!("invalid edit_file arguments: {e}"))
+            return Ok(ToolExecutionOutput::err_text(format!(
+                "invalid edit_file arguments: {e}"
+            )));
         }
     };
     let target = match sandbox.resolve_for_write(&parsed.path) {
         Ok(p) => p,
-        Err(e) => return ToolExecutionOutput::err_text(e.to_string()),
+        Err(e) => return Ok(ToolExecutionOutput::err_text(e.to_string())),
     };
     let rel = sandbox.display_rel(&target);
 
     if !target.exists() {
+        read_ledger.remove(&target);
         if !parsed.create_if_missing {
-            return ToolExecutionOutput::err_text(format!(
+            return Ok(ToolExecutionOutput::err_text(format!(
                 "file `{rel}` does not exist (pass create_if_missing: true to create a new file)"
-            ));
+            )));
         }
         if parsed.old_text.as_deref().is_some_and(|s| !s.is_empty()) {
-            return ToolExecutionOutput::err_text(
+            return Ok(ToolExecutionOutput::err_text(
                 "cannot specify non-empty old_text when creating a new file",
-            );
+            ));
+        }
+        if parsed.new_text.len() > cfg.max_file_bytes {
+            return Ok(ToolExecutionOutput::err_text(format!(
+                "new file `{rel}` content is {} bytes, exceeding max_file_bytes ({})",
+                parsed.new_text.len(),
+                cfg.max_file_bytes
+            )));
+        }
+        if cancel.is_cancelled() {
+            return Err("edit_file cancelled".to_string());
         }
         if let Some(parent) = target.parent() {
             if let Err(e) = std::fs::create_dir_all(parent) {
-                return ToolExecutionOutput::err_text(format!(
+                return Ok(ToolExecutionOutput::err_text(format!(
                     "failed to create parent directory for `{rel}`: {e}"
-                ));
+                )));
             }
         }
         if let Err(e) = atomic_write_file(&target, parsed.new_text.as_bytes()) {
-            return ToolExecutionOutput::err_text(format!("failed to create `{rel}`: {e}"));
+            return Ok(ToolExecutionOutput::err_text(format!(
+                "failed to create `{rel}`: {e}"
+            )));
         }
         if let Ok(meta) = std::fs::metadata(&target) {
             let canon = std::fs::canonicalize(&target).unwrap_or_else(|_| target.clone());
             read_ledger.record(canon, &meta, parsed.new_text.as_bytes());
         }
         let line_count = parsed.new_text.lines().count();
-        return ToolExecutionOutput::ok_text(format!(
+        return Ok(ToolExecutionOutput::ok_text(format!(
             "[created: {rel} ({} bytes, {line_count} lines)]",
             parsed.new_text.len()
-        ));
+        )));
     }
 
     if target.is_dir() {
-        return ToolExecutionOutput::err_text(format!("cannot edit directory `{rel}`"));
+        return Ok(ToolExecutionOutput::err_text(format!(
+            "cannot edit directory `{rel}`"
+        )));
     }
     let old_text = match parsed.old_text.as_deref() {
         Some(s) if !s.is_empty() => s,
         _ => {
-            return ToolExecutionOutput::err_text(
+            return Ok(ToolExecutionOutput::err_text(
                 "old_text must be non-empty when editing an existing file",
-            );
+            ));
         }
     };
-    let meta = match std::fs::metadata(&target) {
-        Ok(m) => m,
-        Err(e) => return ToolExecutionOutput::err_text(format!("cannot stat `{rel}`: {e}")),
-    };
-    if meta.len() as usize > cfg.max_file_bytes {
-        return ToolExecutionOutput::err_text(format!(
-            "file `{rel}` is {} bytes, exceeding max_file_bytes ({})",
-            meta.len(),
-            cfg.max_file_bytes
-        ));
-    }
 
-    let prior_stamp = if cfg.require_read_before_edit {
+    let (meta, raw_bytes) = match read_regular_file_bounded(&target, cfg.max_file_bytes) {
+        Ok(res) => res,
+        Err(ReadBoundedError::NotRegularFile) => {
+            return Ok(ToolExecutionOutput::err_text(format!(
+                "`{rel}` is not a regular file"
+            )));
+        }
+        Err(ReadBoundedError::TooLarge { len, limit }) => {
+            return Ok(ToolExecutionOutput::err_text(format!(
+                "file `{rel}` is {len} bytes, exceeding max_file_bytes ({limit})"
+            )));
+        }
+        Err(ReadBoundedError::Io(e)) => {
+            return Ok(ToolExecutionOutput::err_text(format!(
+                "failed to read `{rel}`: {e}"
+            )));
+        }
+    };
+
+    if cfg.require_read_before_edit {
         let Some(stamp) = read_ledger.get(&target) else {
-            return ToolExecutionOutput::err_text(format!(
+            return Ok(ToolExecutionOutput::err_text(format!(
                 "file `{rel}` has not been read yet; call read_file on `{rel}` before editing"
-            ));
+            )));
         };
         if stamp.len != meta.len() || stamp.modified != meta.modified().ok() {
-            return ToolExecutionOutput::err_text(format!(
+            return Ok(ToolExecutionOutput::err_text(format!(
                 "file `{rel}` was modified externally since it was last read (mtime/size conflict); call read_file again before editing"
-            ));
+            )));
         }
-        Some(stamp)
-    } else {
-        None
-    };
-
-    let raw_bytes = match std::fs::read(&target) {
-        Ok(b) => b,
-        Err(e) => return ToolExecutionOutput::err_text(format!("failed to read `{rel}`: {e}")),
-    };
-    if let Some(stamp) = prior_stamp {
         if stamp.content_hash != fnv1a64(&raw_bytes) {
-            return ToolExecutionOutput::err_text(format!(
+            return Ok(ToolExecutionOutput::err_text(format!(
                 "file `{rel}` was modified externally since it was last read (content conflict); call read_file again before editing"
-            ));
+            )));
         }
     }
     if is_binary_bytes(&raw_bytes) {
-        return ToolExecutionOutput::err_text(format!(
+        return Ok(ToolExecutionOutput::err_text(format!(
             "file `{rel}` appears to be binary and cannot be edited as UTF-8 text"
-        ));
+        )));
     }
     let existing_raw = match String::from_utf8(raw_bytes) {
         Ok(s) => s,
         Err(_) => {
-            return ToolExecutionOutput::err_text(format!("file `{rel}` is not valid UTF-8 text"));
+            return Ok(ToolExecutionOutput::err_text(format!(
+                "file `{rel}` is not valid UTF-8 text"
+            )));
         }
     };
 
@@ -448,14 +553,32 @@ pub(crate) fn exec_edit_file(
 
     let matches = norm_body.matches(&norm_old).count();
     if matches == 0 {
-        return ToolExecutionOutput::err_text(format!(
+        return Ok(ToolExecutionOutput::err_text(format!(
             "old_text not found in `{rel}`; call read_file to verify exact whitespace and indentation"
-        ));
+        )));
     }
     if matches > 1 && !parsed.replace_all {
-        return ToolExecutionOutput::err_text(format!(
+        return Ok(ToolExecutionOutput::err_text(format!(
             "old_text matched {matches} locations in `{rel}`; provide more surrounding context or set replace_all: true"
-        ));
+        )));
+    }
+
+    let replaced_count = if parsed.replace_all { matches } else { 1 };
+    let estimated_norm_len = norm_old
+        .len()
+        .checked_mul(replaced_count)
+        .and_then(|removed| norm_body.len().checked_sub(removed))
+        .and_then(|rem| {
+            norm_new
+                .len()
+                .checked_mul(replaced_count)
+                .and_then(|added| rem.checked_add(added))
+        });
+    if estimated_norm_len.is_none_or(|len| len > cfg.max_file_bytes) {
+        return Ok(ToolExecutionOutput::err_text(format!(
+            "edited content for `{rel}` would exceed max_file_bytes ({})",
+            cfg.max_file_bytes
+        )));
     }
 
     let norm_updated = if parsed.replace_all {
@@ -467,24 +590,49 @@ pub(crate) fn exec_edit_file(
     let new_lines = norm_updated.lines().count();
 
     let mut final_text = if use_crlf {
+        let lf_count = norm_updated.bytes().filter(|&b| b == b'\n').count();
+        if norm_updated.len().saturating_add(lf_count) > cfg.max_file_bytes {
+            return Ok(ToolExecutionOutput::err_text(format!(
+                "edited content for `{rel}` would exceed max_file_bytes ({})",
+                cfg.max_file_bytes
+            )));
+        }
         norm_updated.replace('\n', "\r\n")
     } else {
         norm_updated
     };
     if has_bom {
+        if final_text.len().saturating_add(3) > cfg.max_file_bytes {
+            return Ok(ToolExecutionOutput::err_text(format!(
+                "edited content for `{rel}` would exceed max_file_bytes ({})",
+                cfg.max_file_bytes
+            )));
+        }
         final_text.insert(0, '\u{feff}');
+    }
+    if final_text.len() > cfg.max_file_bytes {
+        return Ok(ToolExecutionOutput::err_text(format!(
+            "edited content for `{rel}` is {} bytes, exceeding max_file_bytes ({})",
+            final_text.len(),
+            cfg.max_file_bytes
+        )));
+    }
+    if cancel.is_cancelled() {
+        return Err("edit_file cancelled".to_string());
     }
 
     if let Err(e) = atomic_write_file(&target, final_text.as_bytes()) {
-        return ToolExecutionOutput::err_text(format!("failed to write `{rel}`: {e}"));
+        return Ok(ToolExecutionOutput::err_text(format!(
+            "failed to write `{rel}`: {e}"
+        )));
     }
     if let Ok(new_meta) = std::fs::metadata(&target) {
         read_ledger.record(target, &new_meta, final_text.as_bytes());
     }
 
-    ToolExecutionOutput::ok_text(format!(
+    Ok(ToolExecutionOutput::ok_text(format!(
         "[edited: {rel} | replaced {matches} occurrence(s), {old_lines} -> {new_lines} lines]"
-    ))
+    )))
 }
 
 fn normalize_lf(s: &str) -> String {
@@ -504,17 +652,13 @@ fn atomic_write_file(target: &Path, data: &[u8]) -> std::io::Result<()> {
             "target path has no parent directory",
         )
     })?;
-    let file_name = target
-        .file_name()
-        .map(|s| s.to_string_lossy())
-        .unwrap_or_else(|| std::borrow::Cow::Borrowed("file"));
     let pid = std::process::id();
 
     let mut tmp_path = None;
     let mut tmp_file = None;
     for _ in 0..32 {
         let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let candidate = parent.join(format!(".{file_name}.cordis_tmp.{pid}.{seq}"));
+        let candidate = parent.join(format!(".cordis_tmp.{pid}.{seq}"));
         match OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -548,6 +692,10 @@ fn atomic_write_file(target: &Path, data: &[u8]) -> std::io::Result<()> {
     if let Err(e) = write_res {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(e);
+    }
+
+    if let Ok(existing_meta) = std::fs::metadata(target) {
+        let _ = std::fs::set_permissions(&tmp_path, existing_meta.permissions());
     }
 
     if let Err(e) = replace_file_atomically(&tmp_path, target) {
@@ -608,17 +756,34 @@ pub(crate) fn exec_search_files(
     cfg: &ToolsPluginConfig,
     args: Value,
     cancel: &CancelToken,
-) -> ToolExecutionOutput {
+) -> crate::error::ToolExecOutcome {
+    match exec_search_files_inner(sandbox, cfg, args, cancel) {
+        Ok(out) => crate::error::ToolExecOutcome::Completed(out),
+        Err(message) => crate::error::ToolExecOutcome::Cancelled {
+            certainty: "not_executed",
+            message,
+        },
+    }
+}
+
+fn exec_search_files_inner(
+    sandbox: &WorkspaceSandbox,
+    cfg: &ToolsPluginConfig,
+    args: Value,
+    cancel: &CancelToken,
+) -> Result<ToolExecutionOutput, String> {
     let parsed: SearchFilesArgs = match serde_json::from_value(args) {
         Ok(a) => a,
         Err(e) => {
-            return ToolExecutionOutput::err_text(format!("invalid search_files arguments: {e}"));
+            return Ok(ToolExecutionOutput::err_text(format!(
+                "invalid search_files arguments: {e}"
+            )));
         }
     };
     let start_raw = parsed.path.as_deref().unwrap_or(".");
     let start_path = match sandbox.resolve_existing(start_raw) {
         Ok(p) => p,
-        Err(e) => return ToolExecutionOutput::err_text(e.to_string()),
+        Err(e) => return Ok(ToolExecutionOutput::err_text(e.to_string())),
     };
     let max_results = parsed
         .max_results
@@ -639,6 +804,7 @@ pub(crate) fn exec_search_files(
 
     let mut files: Vec<PathBuf> = Vec::new();
     let mut visited_dirs: HashSet<PathBuf> = HashSet::new();
+    let mut visited_files: HashSet<PathBuf> = HashSet::new();
     if start_path.is_file() {
         files.push(start_path);
     } else {
@@ -647,6 +813,11 @@ pub(crate) fn exec_search_files(
         } else {
             GitIgnoreStack::default()
         };
+        let early_stop = if query.is_none() && glob.is_none() {
+            Some(max_results.saturating_add(1))
+        } else {
+            None
+        };
         walk_workspace_files(
             sandbox,
             &start_path,
@@ -654,13 +825,16 @@ pub(crate) fn exec_search_files(
             cfg.respect_gitignore,
             &initial_gitignore,
             &mut visited_dirs,
+            &mut visited_files,
             &mut files,
+            0,
+            early_stop,
             cancel,
         );
     }
 
     if cancel.is_cancelled() {
-        return ToolExecutionOutput::err_text("search_files cancelled");
+        return Err("search_files cancelled".to_string());
     }
 
     let mut hits: Vec<String> = Vec::new();
@@ -668,7 +842,7 @@ pub(crate) fn exec_search_files(
 
     for file in files {
         if cancel.is_cancelled() {
-            return ToolExecutionOutput::err_text("search_files cancelled");
+            return Err("search_files cancelled".to_string());
         }
         let rel = sandbox.display_rel(&file);
         if let Some(pat) = glob {
@@ -690,13 +864,7 @@ pub(crate) fn exec_search_files(
             continue;
         };
 
-        let Ok(meta) = std::fs::metadata(&file) else {
-            continue;
-        };
-        if meta.len() as usize > cfg.max_file_bytes {
-            continue;
-        }
-        let Ok(bytes) = std::fs::read(&file) else {
+        let Ok((_, bytes)) = read_regular_file_bounded(&file, cfg.max_file_bytes) else {
             continue;
         };
         if is_binary_bytes(&bytes) {
@@ -728,13 +896,15 @@ pub(crate) fn exec_search_files(
     }
 
     if hits.is_empty() {
-        return ToolExecutionOutput::ok_text("[search_files: 0 matches]".to_string());
+        return Ok(ToolExecutionOutput::ok_text(
+            "[search_files: 0 matches]".to_string(),
+        ));
     }
     let mut out = hits.join("\n");
     if truncated {
         out.push_str(&format!("\n[truncated at max_results={max_results}]"));
     }
-    ToolExecutionOutput::ok_text(out)
+    Ok(ToolExecutionOutput::ok_text(out))
 }
 
 /// Load `.gitignore` files from `sandbox.root()` strictly down to `start_dir.parent()` so searches
@@ -761,7 +931,7 @@ fn preload_ancestor_gitignore(sandbox: &WorkspaceSandbox, start_dir: &Path) -> G
         } else {
             sandbox.display_rel(&dir)
         };
-        stack = stack.extend_from_dir(&dir, &base_rel);
+        stack = stack.extend_from_dir(&dir, &base_rel).into_owned();
     }
     stack
 }
@@ -774,10 +944,17 @@ fn walk_workspace_files(
     respect_gitignore: bool,
     parent_gitignore: &GitIgnoreStack,
     visited_dirs: &mut HashSet<PathBuf>,
+    visited_files: &mut HashSet<PathBuf>,
     out_files: &mut Vec<PathBuf>,
+    depth: usize,
+    early_stop: Option<usize>,
     cancel: &CancelToken,
 ) {
-    if cancel.is_cancelled() {
+    const MAX_SEARCH_DEPTH: usize = 64;
+    if cancel.is_cancelled()
+        || depth > MAX_SEARCH_DEPTH
+        || early_stop.is_some_and(|cap| out_files.len() >= cap)
+    {
         return;
     }
     let Ok(canon_dir) = std::fs::canonicalize(dir) else {
@@ -786,7 +963,7 @@ fn walk_workspace_files(
     if !canon_dir.starts_with(sandbox.root()) || !visited_dirs.insert(canon_dir.clone()) {
         return;
     }
-    let dir_gitignore = if respect_gitignore {
+    let dir_gitignore: std::borrow::Cow<'_, GitIgnoreStack> = if respect_gitignore {
         let base_rel = if canon_dir == sandbox.root() {
             String::new()
         } else {
@@ -794,7 +971,7 @@ fn walk_workspace_files(
         };
         parent_gitignore.extend_from_dir(&canon_dir, &base_rel)
     } else {
-        parent_gitignore.clone()
+        std::borrow::Cow::Borrowed(parent_gitignore)
     };
 
     let Ok(entries) = std::fs::read_dir(&canon_dir) else {
@@ -803,7 +980,7 @@ fn walk_workspace_files(
     let mut children: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|d| d.path())).collect();
     children.sort();
     for child in children {
-        if cancel.is_cancelled() {
+        if cancel.is_cancelled() || early_stop.is_some_and(|cap| out_files.len() >= cap) {
             return;
         }
         let Some(name) = child.file_name().and_then(|n| n.to_str()) else {
@@ -827,16 +1004,21 @@ fn walk_workspace_files(
                 &canon_child,
                 ignore_dirs,
                 respect_gitignore,
-                &dir_gitignore,
+                dir_gitignore.as_ref(),
                 visited_dirs,
+                visited_files,
                 out_files,
+                depth + 1,
+                early_stop,
                 cancel,
             );
         } else if canon_child.is_file() {
             if respect_gitignore && dir_gitignore.is_ignored(&child_rel, false) {
                 continue;
             }
-            out_files.push(canon_child);
+            if visited_files.insert(canon_child.clone()) {
+                out_files.push(canon_child);
+            }
         }
     }
 }

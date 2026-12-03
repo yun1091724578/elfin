@@ -131,8 +131,9 @@ impl BudgetGuard {
         if !self.has_remaining_turn_budget() {
             return Some(BudgetExceededReason::MaxTurns);
         }
-        let batch_u32 = u32::try_from(batch_len).unwrap_or(u32::MAX);
-        if self.tool_calls_executed.saturating_add(batch_u32) > self.limits.max_tool_calls {
+        let executed = u64::from(self.tool_calls_executed);
+        let batch = u64::try_from(batch_len).unwrap_or(u64::MAX);
+        if executed.saturating_add(batch) > u64::from(self.limits.max_tool_calls) {
             return Some(BudgetExceededReason::MaxToolCalls);
         }
         None
@@ -151,6 +152,14 @@ impl BudgetGuard {
             (Some(t), None) => Some(t),
             (None, Some(w)) => Some(w),
             (None, None) => None,
+        }
+    }
+
+    /// Effective session store timeout bounded by remaining run wall-time budget.
+    pub(crate) fn effective_store_timeout(&self, store_timeout: Duration) -> Duration {
+        match self.wall_deadline {
+            Some(d) => store_timeout.min(d.saturating_duration_since(Instant::now())),
+            None => store_timeout,
         }
     }
 }

@@ -360,7 +360,11 @@ fn allocate_unique_id(base: &str, max_len: usize, used: &mut HashSet<String>) ->
     loop {
         let suffix = format!("_{counter}");
         let prefix_len = max_len.saturating_sub(suffix.len());
-        let mut candidate: String = base.chars().take(prefix_len).collect();
+        let mut end = prefix_len.min(base.len());
+        while end > 0 && !base.is_char_boundary(end) {
+            end -= 1;
+        }
+        let mut candidate = base[..end].to_string();
         candidate.push_str(&suffix);
         if used.insert(candidate.clone()) {
             return candidate;

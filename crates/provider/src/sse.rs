@@ -226,8 +226,13 @@ impl SseParser {
         while let Some(ch) = chars.next() {
             match ch {
                 '\n' => {
-                    let line = std::mem::take(&mut self.line_buf);
-                    if let Some(item) = self.process_line_inner(&line, enforce_limits)? {
+                    let mut line = std::mem::take(&mut self.line_buf);
+                    let res = self.process_line_inner(&line, enforce_limits);
+                    line.clear();
+                    if self.line_buf.capacity() < line.capacity() {
+                        self.line_buf = line;
+                    }
+                    if let Some(item) = res? {
                         if !on_item(item)? {
                             return Ok(false);
                         }
@@ -239,8 +244,13 @@ impl SseParser {
                     } else if chars.peek().is_none() {
                         self.pending_lf = true;
                     }
-                    let line = std::mem::take(&mut self.line_buf);
-                    if let Some(item) = self.process_line_inner(&line, enforce_limits)? {
+                    let mut line = std::mem::take(&mut self.line_buf);
+                    let res = self.process_line_inner(&line, enforce_limits);
+                    line.clear();
+                    if self.line_buf.capacity() < line.capacity() {
+                        self.line_buf = line;
+                    }
+                    if let Some(item) = res? {
                         if !on_item(item)? {
                             return Ok(false);
                         }

@@ -49,6 +49,14 @@ pub(crate) fn validate_extra_body(extra_body: &BTreeMap<String, Value>) -> Resul
 }
 
 pub(crate) fn validate_limits(limits: StreamLimits) -> Result<()> {
+    validate_limits_with_kind(limits, ProviderErrorKind::Config)
+}
+
+pub(crate) fn validate_limits_for_request(limits: StreamLimits) -> Result<()> {
+    validate_limits_with_kind(limits, ProviderErrorKind::BadRequest)
+}
+
+fn validate_limits_with_kind(limits: StreamLimits, kind: ProviderErrorKind) -> Result<()> {
     for (name, val) in [
         ("max_sse_line_bytes", limits.max_sse_line_bytes),
         ("max_sse_event_bytes", limits.max_sse_event_bytes),
@@ -60,7 +68,7 @@ pub(crate) fn validate_limits(limits: StreamLimits) -> Result<()> {
     ] {
         if val == 0 {
             return Err(ProviderError::new(
-                ProviderErrorKind::Config,
+                kind.clone(),
                 format!("stream limit `{name}` must be > 0"),
             ));
         }
@@ -312,6 +320,14 @@ pub(crate) fn validate_timeouts(timeouts: TimeoutConfig) -> Result<()> {
 }
 
 pub(crate) fn validate_retry(retry: RetryConfig) -> Result<()> {
+    validate_retry_with_kind(retry, ProviderErrorKind::Config)
+}
+
+pub(crate) fn validate_retry_for_request(retry: RetryConfig) -> Result<()> {
+    validate_retry_with_kind(retry, ProviderErrorKind::BadRequest)
+}
+
+fn validate_retry_with_kind(retry: RetryConfig, kind: ProviderErrorKind) -> Result<()> {
     let now = Instant::now();
     for (name, dur) in [
         ("initial_backoff", retry.initial_backoff),
@@ -319,14 +335,14 @@ pub(crate) fn validate_retry(retry: RetryConfig) -> Result<()> {
     ] {
         if dur > MAX_SAFE_TIMEOUT || now.checked_add(dur).is_none() {
             return Err(ProviderError::new(
-                ProviderErrorKind::Config,
+                kind.clone(),
                 format!("{name}: exceeds maximum supported duration"),
             ));
         }
     }
     if retry.initial_backoff > retry.max_backoff {
         return Err(ProviderError::new(
-            ProviderErrorKind::Config,
+            kind,
             "initial_backoff: must be less than or equal to max_backoff",
         ));
     }
@@ -483,7 +499,12 @@ async fn run_single_attempt(
             };
 
             if let Ok(v) = serde_json::from_str::<Value>(&body_text) {
-                if v.get("error").filter(|e| !e.is_null()).is_some() {
+                let has_error = v.get("error").is_some_and(|e| {
+                    !e.is_null()
+                        && !matches!(e, Value::Bool(false))
+                        && !matches!(e, Value::String(s) if s.trim().is_empty())
+                });
+                if has_error {
                     let fallback_msg = format!(
                         "HTTP {} error payload: {}",
                         resp.status,

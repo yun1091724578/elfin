@@ -127,8 +127,9 @@ pub fn validate_config_static(cfg: &ProviderPluginConfig) -> std::result::Result
         if let Some(raw_key) = &prov.api_key {
             if let Err(msg) = validate_env_placeholder_syntax(raw_key) {
                 issues.push(format!("providers.{prov_name}.api_key: {msg}"));
-            } else if !raw_key.contains("${")
-                && reqwest::header::HeaderValue::from_str(raw_key).is_err()
+            } else if has_control_chars_outside_placeholders(raw_key)
+                || (!raw_key.contains("${")
+                    && reqwest::header::HeaderValue::from_str(raw_key).is_err())
             {
                 issues.push(format!(
                     "providers.{prov_name}.api_key: contains invalid HTTP header characters"
@@ -260,12 +261,30 @@ fn validate_config_headers(
         }
         if let Err(msg) = validate_env_placeholder_syntax(v) {
             issues.push(format!("{prefix}.{k}: {msg}"));
-        } else if !v.contains("${") && reqwest::header::HeaderValue::from_str(v).is_err() {
+        } else if has_control_chars_outside_placeholders(v)
+            || (!v.contains("${") && reqwest::header::HeaderValue::from_str(v).is_err())
+        {
             issues.push(format!(
                 "{prefix}.{k}: contains invalid HTTP header value characters"
             ));
         }
     }
+}
+
+fn has_control_chars_outside_placeholders(input: &str) -> bool {
+    let mut rest = input;
+    while let Some(start) = rest.find("${") {
+        let prefix = &rest[..start];
+        if prefix.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+            return true;
+        }
+        let after = &rest[start + 2..];
+        let Some(end) = after.find('}') else {
+            return true;
+        };
+        rest = &after[end + 1..];
+    }
+    rest.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
 }
 
 /// Validate `${VAR}` interpolation syntax without reading environment variables or echoing values.

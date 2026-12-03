@@ -21,9 +21,9 @@ pub use config::{
 pub use error::{to_abi_error_payload, EngineError, EngineErrorExt, EngineErrorKind, EngineResult};
 pub use plugin::EnginePlugin;
 pub use policy::{
-    AllowAllToolPolicy, ApprovalDecision, ApprovalProvider, ContextPolicy, ContextPolicyConfig,
-    ContextSummarizer, ContextView, CordisApprovalProvider, CordisEventObserver,
-    DefaultContextPolicy, EnginePolicies, GovernedToolPolicy, PreparedContext,
+    build_default_tool_policy, AllowAllToolPolicy, ApprovalDecision, ApprovalProvider,
+    ContextPolicy, ContextPolicyConfig, ContextSummarizer, ContextView, CordisApprovalProvider,
+    CordisEventObserver, DefaultContextPolicy, EnginePolicies, GovernedToolPolicy, PreparedContext,
     ProviderContextSummarizer, RunObserver, SummarizeRequest, ToolCallContext, ToolDecision,
     ToolPolicy, EVENT_AGENT_ANY, EVENT_AGENT_MODEL_EVENT, EVENT_AGENT_RUN_FINISHED,
     EVENT_AGENT_RUN_STARTED, EVENT_AGENT_STEER_APPLIED, EVENT_AGENT_TOOL_FINISHED,
@@ -43,8 +43,8 @@ pub use cordis_agent_ir::{
     AgentEvent, AgentEventEnvelope, ApprovalRequest, ApprovalResponse, AssistantMessage,
     AssistantMessageEvent, BudgetExceededReason, CancelOutcome, CancelRequest,
     CompactionCheckpoint, ContentBlock, Context, Message, ProviderCallRequest, ProviderErrorKind,
-    RunRequest, RunResult, RunStatus, SessionRequest, SessionSnapshot, SteerOutcome, SteerRequest,
-    StopReason, ToolChoice, ToolDefinition, ToolExecutionOutput, ToolExecutionRequest,
-    ToolResultMessage, ToolSpec, TurnBudget, Usage, UserContent, WireStreamOptions,
-    AGENT_EVENT_SCHEMA_VERSION, APPROVAL_SERVICE_KEY, MAX_SAFE_TIMEOUT_MS,
+    RunRequest, RunResult, RunStatus, SessionRepairResponse, SessionRequest, SessionSnapshot,
+    SteerOutcome, SteerRequest, StopReason, ToolChoice, ToolDefinition, ToolExecutionOutput,
+    ToolExecutionRequest, ToolResultMessage, ToolSpec, TurnBudget, Usage, UserContent,
+    WireStreamOptions, AGENT_EVENT_SCHEMA_VERSION, APPROVAL_SERVICE_KEY, MAX_SAFE_TIMEOUT_MS,
 };

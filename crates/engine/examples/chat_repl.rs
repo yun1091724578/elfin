@@ -10,18 +10,22 @@
 //!   --system "<system prompt>"
 //!   --workspace <dir>      (mount real `tools@1` confined at `<dir>` for read/edit/search/shell)
 //!   --isolate-tools        (run `tools@1` out-of-process via T3 RemoteToolsPlugin / worker subprocess)
-//!   --no-shell             (disable the `shell` tool when `--workspace` is enabled)
+//!   --enable-shell         (opt in to the `shell` tool when `--workspace` is enabled; off by default)
+//!   --no-shell             (keep `shell` disabled; default)
 //!   --read-only            (hide write/shell tools and run engine in read-only inspection mode)
-//!   --approve-writes       (prompt on stdin before executing non-read_only tools)
+//!   --approve-writes       (prompt on stdin before executing non-read_only tools; default)
+//!   --dangerously-allow-all (dev opt-in: skip write/shell approval prompts)
 //!   --session-dir <dir>    (mount persistent JSONL `session@1` storing history under `<dir>`)
 //!   --session-id <id>      (session ID to use/resume; default: cli-chat)
+//!   --repair-session       (explicitly repair a torn trailing JSONL line before running)
 //!   --resume               (resume the existing persisted session without sending a new user turn)
 //!   --prompt "<message>"   (repeatable; runs scripted multi-turn chat and exits)
 
 use cordis::core::{App, BoxFuture, CancelToken};
 use cordis_agent_engine::{
     AgentEvent, ApprovalDecision, ApprovalProvider, AssistantMessageEvent, EnginePlugin,
-    EngineResult, EngineService, GovernedToolPolicy, RunRequest, RunStatus, ToolCallContext,
+    EngineResult, EngineService, GovernedToolPolicy, RunRequest, RunStatus, SessionRepairResponse,
+    ToolCallContext,
 };
 use cordis_agent_provider::ProviderPlugin;
 use cordis_agent_session::SessionPlugin;
@@ -38,27 +42,43 @@ impl ApprovalProvider for StdinApprovalProvider {
     fn approve(
         &self,
         req: ToolCallContext,
-        _cancel: CancelToken,
+        cancel: CancelToken,
     ) -> BoxFuture<EngineResult<ApprovalDecision>> {
         Box::pin(async move {
+            if cancel.is_cancelled() {
+                return Err(cordis_agent_engine::EngineError::cancelled(
+                    "approval prompt cancelled",
+                ));
+            }
             print!(
                 "\n  [approve?] tool=`{}` args={} [y/N]: ",
                 req.tool_name, req.arguments
             );
             let _ = io::stdout().flush();
-            let mut answer = String::new();
-            if io::stdin().read_line(&mut answer).is_err() {
-                return Ok(ApprovalDecision::Deny {
-                    reason: "stdin read failed (fail-closed)".to_string(),
-                });
-            }
-            let norm = answer.trim().to_ascii_lowercase();
-            if norm == "y" || norm == "yes" {
-                Ok(ApprovalDecision::Approve)
-            } else {
-                Ok(ApprovalDecision::Deny {
-                    reason: "denied by user in CLI prompt".to_string(),
-                })
+            let read_handle = tokio::task::spawn_blocking(move || {
+                let mut answer = String::new();
+                io::stdin().read_line(&mut answer).map(|_| answer)
+            });
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => Err(cordis_agent_engine::EngineError::cancelled(
+                    "approval prompt cancelled",
+                )),
+                joined = read_handle => match joined {
+                    Ok(Ok(answer)) => {
+                        let norm = answer.trim().to_ascii_lowercase();
+                        if norm == "y" || norm == "yes" {
+                            Ok(ApprovalDecision::Approve)
+                        } else {
+                            Ok(ApprovalDecision::Deny {
+                                reason: "denied by user in CLI prompt".to_string(),
+                            })
+                        }
+                    }
+                    _ => Ok(ApprovalDecision::Deny {
+                        reason: "stdin read failed (fail-closed)".to_string(),
+                    }),
+                }
             }
         })
     }
@@ -74,6 +94,7 @@ struct CliArgs {
     approve_writes: bool,
     session_dir: Option<String>,
     session_id: String,
+    repair_session: bool,
     resume: bool,
     prompts: Vec<String>,
 }
@@ -84,11 +105,12 @@ fn parse_args() -> CliArgs {
         "You are a concise, helpful AI assistant running on cordis-agent.".to_string();
     let mut workspace = None;
     let mut isolate_tools = false;
-    let mut enable_shell = true;
+    let mut enable_shell = false;
     let mut read_only = false;
-    let mut approve_writes = false;
+    let mut approve_writes = true;
     let mut session_dir = None;
     let mut session_id = DEFAULT_SESSION_ID.to_string();
+    let mut repair_session = false;
     let mut resume = false;
     let mut prompts = Vec::new();
     let mut it = std::env::args().skip(1);
@@ -112,6 +134,9 @@ fn parse_args() -> CliArgs {
             "--isolate-tools" => {
                 isolate_tools = true;
             }
+            "--enable-shell" => {
+                enable_shell = true;
+            }
             "--no-shell" => {
                 enable_shell = false;
             }
@@ -120,6 +145,9 @@ fn parse_args() -> CliArgs {
             }
             "--approve-writes" => {
                 approve_writes = true;
+            }
+            "--dangerously-allow-all" => {
+                approve_writes = false;
             }
             "--session-dir" => {
                 if let Some(d) = it.next() {
@@ -131,6 +159,9 @@ fn parse_args() -> CliArgs {
                     session_id = sid;
                 }
             }
+            "--repair-session" => {
+                repair_session = true;
+            }
             "--resume" => {
                 resume = true;
             }
@@ -140,6 +171,10 @@ fn parse_args() -> CliArgs {
                 }
             }
             other => {
+                if other.starts_with('-') {
+                    eprintln!("error: unknown option `{other}`");
+                    std::process::exit(2);
+                }
                 prompts.push(other.to_string());
             }
         }
@@ -154,6 +189,7 @@ fn parse_args() -> CliArgs {
         approve_writes,
         session_dir,
         session_id,
+        repair_session,
         resume,
         prompts,
     }
@@ -293,6 +329,10 @@ async fn main() {
         eprintln!("--isolate-tools requires --workspace <dir>.");
         std::process::exit(2);
     }
+    if args.repair_session && args.session_dir.is_none() {
+        eprintln!("--repair-session requires --session-dir <dir>.");
+        std::process::exit(2);
+    }
     let app = App::new();
 
     // Host-level least-privilege authorization hook: only `cordis-agent-engine` (or host root)
@@ -405,6 +445,24 @@ async fn main() {
         app.plugin(Arc::new(SessionPlugin::new()), json!({ "data_dir": sdir }))
             .await
             .expect("mount session@1");
+        if args.repair_session {
+            let raw = app
+                .root
+                .call_iface(
+                    "session@1",
+                    1,
+                    "repair",
+                    json!({ "session_id": args.session_id }),
+                )
+                .await
+                .expect("repair session@1");
+            let report: SessionRepairResponse =
+                serde_json::from_value(raw).expect("decode session@1::repair response");
+            println!(
+                "[session repair] existed={} repaired={} version={} truncated_bytes={}",
+                report.existed, report.repaired, report.recovered_version, report.truncated_bytes
+            );
+        }
     }
 
     // Mount engine@1 (tools@1, session@1, and approval@1 are statically declared optional).
@@ -412,7 +470,8 @@ async fn main() {
         "default_model": args.model,
         "default_system_prompt": args.system_prompt,
         "require_session_service": args.session_dir.is_some(),
-        "read_only_mode": args.read_only
+        "read_only_mode": args.read_only,
+        "approval_mode": if args.approve_writes { "fail_closed_writes" } else { "allow_all" }
     });
     let mut engine_plugin = EnginePlugin::new();
     if args.approve_writes {
