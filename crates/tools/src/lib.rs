@@ -11,12 +11,10 @@
 //! - Out-of-process Tier-3 [`RemoteToolsPlugin`] / [`RemoteToolsService`] (ADR 0003: fault-domain,
 //!   resource-limit, and credential isolation via a supervised `cordis-agent-tools-worker` subprocess)
 
-mod blocking;
 pub mod config;
 pub mod error;
 mod fs_tools;
 mod gitignore;
-mod os_job;
 pub mod plugin;
 pub mod remote;
 pub mod sandbox;
@@ -24,8 +22,8 @@ pub mod service;
 mod shell;
 
 pub use config::{default_shell_env_allowlist, validate_config, ToolsPluginConfig};
+pub use cordis_process::JobLimits;
 pub use error::{ToolsError, ToolsResult};
-pub use os_job::JobLimits;
 pub use plugin::ToolsPlugin;
 pub use remote::supervisor::{WorkerSpec, WorkerSupervisor};
 pub use remote::wire::{

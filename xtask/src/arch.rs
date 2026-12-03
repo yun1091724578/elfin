@@ -53,27 +53,6 @@ const PRODUCTION_SPAWN_ALLOWLIST: &[SpawnAllowEntry] = &[
         boundary: "std::process::Command::spawn for workspace shell tool; reaped by RAII ChildGuard + Job Object / process-tree kill on cancel/timeout",
     },
     SpawnAllowEntry {
-        file: "crates/tools/src/blocking.rs",
-        enclosing_fn: "run_blocking_io",
-        call_kind: "tokio::task::spawn_blocking()",
-        count: 1,
-        boundary: "single audited blocking-I/O offload for tools@1 filesystem and subprocess kill/read operations with CancelToken cancellation",
-    },
-    SpawnAllowEntry {
-        file: "crates/tools/src/remote/supervisor.rs",
-        enclosing_fn: "spawn_worker_process",
-        call_kind: ".spawn()",
-        count: 1,
-        boundary: "std::process::Command::spawn for T3 out-of-process tools@1 worker; owned by WorkerSupervisor + Job Object / process-group cleanup on dispose/drop",
-    },
-    SpawnAllowEntry {
-        file: "crates/tools/src/remote/transport.rs",
-        enclosing_fn: "spawn_io_thread",
-        call_kind: ".spawn()",
-        count: 1,
-        boundary: "dedicated bounded stdin writer and stdout/stderr pipe reader threads for T3 worker IPC; exit deterministically on worker EOF, close, or OS kill",
-    },
-    SpawnAllowEntry {
         file: "crates/tools/src/bin/cordis-agent-tools-worker.rs",
         enclosing_fn: "spawn_worker_io_thread",
         call_kind: ".spawn()",
@@ -1022,6 +1001,7 @@ fn check_engine_boundaries(repo_root: &Path) -> Vec<String> {
     violations
 }
 
+#[cfg(test)]
 const REMOTE_CARRIER_FORBIDDEN_ROOTS: &[&str] = &[
     "config",
     "error",
@@ -1033,6 +1013,7 @@ const REMOTE_CARRIER_FORBIDDEN_ROOTS: &[&str] = &[
     "shell",
 ];
 
+#[cfg(test)]
 fn check_no_ir_reference(source: &str, file_label: &str) -> Vec<String> {
     let ast = match syn::parse_file(source) {
         Ok(f) => f,
@@ -1080,27 +1061,11 @@ fn check_no_ir_reference(source: &str, file_label: &str) -> Vec<String> {
 }
 
 /// Enforces ADR 0003 D11: generic T3 carrier modules (`os_job.rs`, `blocking.rs`, and
-/// `remote/{wire,transport,supervisor}.rs`) MUST remain decoupled from all `tools@1`-specific
-/// modules and `cordis_agent_ir` so they can be extracted verbatim into `rust-cordis-process`.
+/// `remote/{wire,transport,supervisor}.rs`) have been extracted upstream to `rust-cordis-process`
+/// and MUST NOT be re-duplicated locally inside `crates/tools/src/`.
 fn check_remote_carrier_boundaries(repo_root: &Path) -> Vec<String> {
     let src_root = repo_root.join("crates").join("tools").join("src");
-    let lib_rs_path = src_root.join("lib.rs");
-    let lib_source = match std::fs::read_to_string(&lib_rs_path) {
-        Ok(s) => s,
-        Err(err) => {
-            return vec![format!(
-                "无法读取 {} 以扫描 tools 受限根重导出: {err}",
-                lib_rs_path.display()
-            )];
-        }
-    };
-    let forbidden_root_reexports =
-        match collect_restricted_root_reexports(&lib_source, REMOTE_CARRIER_FORBIDDEN_ROOTS) {
-            Ok(set) => set,
-            Err(err) => return vec![err],
-        };
-
-    let carrier_files = [
+    let extracted_files = [
         "os_job.rs",
         "blocking.rs",
         "remote/wire.rs",
@@ -1108,29 +1073,14 @@ fn check_remote_carrier_boundaries(repo_root: &Path) -> Vec<String> {
         "remote/supervisor.rs",
     ];
     let mut violations = Vec::new();
-    for rel in carrier_files {
+    for rel in extracted_files {
         let file = src_root.join(rel);
-        let label = rel_posix(&file, repo_root);
-        let source = match std::fs::read_to_string(&file) {
-            Ok(s) => s,
-            Err(err) => {
-                violations.push(format!(
-                    "{label}: 通用 T3 载体文件缺失或读取失败（fail closed）: {err}"
-                ));
-                continue;
-            }
-        };
-        let parts = module_parts_for_src_file(&src_root, &file);
-        violations.extend(check_module_boundary_source(
-            &source,
-            "通用 T3 载体层",
-            &label,
-            parts,
-            "cordis_agent_tools",
-            REMOTE_CARRIER_FORBIDDEN_ROOTS,
-            &forbidden_root_reexports,
-        ));
-        violations.extend(check_no_ir_reference(&source, &label));
+        if file.exists() {
+            violations.push(format!(
+                "{}: 通用 T3 载体层已上提至 `rust-cordis-process`，禁止在 `crates/tools/src/` 重复拷贝",
+                rel_posix(&file, repo_root)
+            ));
+        }
     }
     violations
 }

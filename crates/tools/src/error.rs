@@ -50,12 +50,12 @@ impl fmt::Display for ToolsError {
 
 impl std::error::Error for ToolsError {}
 
-impl From<crate::blocking::BlockingError> for ToolsError {
-    fn from(err: crate::blocking::BlockingError) -> Self {
+impl From<cordis_process::BlockingError> for ToolsError {
+    fn from(err: cordis_process::BlockingError) -> Self {
         match err {
-            crate::blocking::BlockingError::CancelledBeforeStart(m)
-            | crate::blocking::BlockingError::CancelledInFlight(m) => Self::Cancelled(m),
-            crate::blocking::BlockingError::Failed(m) => Self::Io(m),
+            cordis_process::BlockingError::CancelledBeforeStart(m)
+            | cordis_process::BlockingError::CancelledInFlight(m) => Self::Cancelled(m),
+            cordis_process::BlockingError::Failed(m) => Self::Io(m),
         }
     }
 }

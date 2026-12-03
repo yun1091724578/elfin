@@ -200,18 +200,6 @@ const INTRA_CRATE_MODULE_TIERS: &[ModuleTierSpec] = &[
     },
     ModuleTierSpec {
         crate_dir: "tools",
-        module_prefix: "os_job",
-        subtree: false,
-        tier: 0,
-    },
-    ModuleTierSpec {
-        crate_dir: "tools",
-        module_prefix: "blocking",
-        subtree: false,
-        tier: 0,
-    },
-    ModuleTierSpec {
-        crate_dir: "tools",
         module_prefix: "config",
         subtree: false,
         tier: 1,
@@ -219,12 +207,6 @@ const INTRA_CRATE_MODULE_TIERS: &[ModuleTierSpec] = &[
     ModuleTierSpec {
         crate_dir: "tools",
         module_prefix: "sandbox",
-        subtree: false,
-        tier: 1,
-    },
-    ModuleTierSpec {
-        crate_dir: "tools",
-        module_prefix: "remote::wire",
         subtree: false,
         tier: 1,
     },
@@ -239,18 +221,6 @@ const INTRA_CRATE_MODULE_TIERS: &[ModuleTierSpec] = &[
         module_prefix: "shell",
         subtree: false,
         tier: 2,
-    },
-    ModuleTierSpec {
-        crate_dir: "tools",
-        module_prefix: "remote::transport",
-        subtree: false,
-        tier: 2,
-    },
-    ModuleTierSpec {
-        crate_dir: "tools",
-        module_prefix: "remote::supervisor",
-        subtree: false,
-        tier: 3,
     },
     ModuleTierSpec {
         crate_dir: "tools",

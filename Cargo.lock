@@ -152,6 +152,7 @@ dependencies = [
  "cordis-agent-engine",
  "cordis-agent-ir",
  "cordis-agent-provider",
+ "rust-cordis-process",
  "rust-cordis-sdk",
  "serde",
  "serde_json",
@@ -872,18 +873,18 @@ dependencies = [
 
 [[package]]
 name = "rust-cordis-abi"
-version = "0.1.9"
+version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "13b8d480eab3b19606e32d2c0c757d8847a4fa7840c360a36b08f16fd58e3a34"
+checksum = "101992c51c32b31d791ea41110627002d2f23a1931705d12e1d6697b19150179"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "rust-cordis-core"
-version = "0.1.9"
+version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b380a618b3630bac2e726bce61cb2d0223bff38037b25fe3836393465d1b4958"
+checksum = "6385a3e71a2c05217692700ebd8707517552969db78d597b2fe49a7c14c56708"
 dependencies = [
  "rust-cordis-abi",
  "serde_json",
@@ -891,10 +892,22 @@ dependencies = [
 ]
 
 [[package]]
-name = "rust-cordis-sdk"
-version = "0.1.9"
+name = "rust-cordis-process"
+version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "db694b9d452d146465430450cfbe26d8eb8604cff1ee999a9e19759413c4ba36"
+checksum = "54e5d8f14f6f2acb2b45e37910fb1dc056073522243db507cea751ad0055398e"
+dependencies = [
+ "rust-cordis-core",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "rust-cordis-sdk"
+version = "0.1.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5fc8642b51594f50b851cefc2d8cd5d6c18037c045fbece6850c04fc7b593969"
 dependencies = [
  "rust-cordis-abi",
  "rust-cordis-core",

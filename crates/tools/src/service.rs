@@ -1,6 +1,5 @@
 //! Cordis Tier-1 `"tools@1"` service exposing workspace-confined filesystem & shell tools.
 
-use crate::blocking::{run_blocking_io, BlockingError};
 use crate::config::{validate_config, ToolsPluginConfig};
 use crate::error::{ToolExecOutcome, ToolsError, ToolsResult};
 use crate::fs_tools::{
@@ -13,6 +12,7 @@ use cordis::core::{
     BoxFuture, CallContext, CancelToken, Config, Ctx, ErrorPayload, ExternService, ResolveError,
 };
 use cordis_agent_ir::{unwrap_wire_args, ToolExecutionOutput, ToolExecutionRequest, ToolSpec};
+use cordis_process::{run_blocking_io, BlockingError};
 use std::sync::{Arc, RwLock};
 
 pub const TOOLS_SERVICE_KEY: &str = "tools@1";

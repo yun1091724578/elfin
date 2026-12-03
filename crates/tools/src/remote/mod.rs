@@ -1,31 +1,29 @@
 //! Out-of-process T3 `tools@1` adapter (`RemoteToolsPlugin` / `RemoteToolsService`) built atop
 //! the generic `wire` / `transport` / `supervisor` carrier layer (ADR 0003).
 
-pub mod supervisor;
-pub mod transport;
-pub mod wire;
+pub use cordis_process::{supervisor, wire};
 
 use crate::config::{
     apply_volatile_tools_config, tools_config_schema_properties, validate_config,
     ToolsPluginConfig, TOOLS_VOLATILE_PATHS,
 };
 use crate::error::{ToolsError, ToolsResult};
-use crate::os_job::{strip_windows_verbatim_prefix, JobLimits};
-use crate::remote::supervisor::{
-    WorkerSpec, WorkerSupervisor, DEFAULT_BACKOFF_BASE_MS, DEFAULT_BACKOFF_MAX_MS,
-    DEFAULT_CIRCUIT_COOLDOWN_MS, DEFAULT_HANDSHAKE_TIMEOUT_MS, DEFAULT_HEARTBEAT_INTERVAL_MS,
-    DEFAULT_HEARTBEAT_TIMEOUT_MS, DEFAULT_MAX_RESTARTS_IN_WINDOW, DEFAULT_RESTART_WINDOW_MS,
-    DEFAULT_SHUTDOWN_GRACE_MS,
-};
-use crate::remote::wire::{
-    WireCallerIdentity, WireErrorCodes, WireErrorPayload, DEFAULT_MAX_FRAME_BYTES,
-    MAX_ALLOWED_FRAME_BYTES,
-};
 use crate::service::{bad_request_err, TOOLS_SERVICE_KEY};
 use cordis::core::{
     BoxFuture, CallContext, Config, Ctx, Dyn, ExternService, Plugin, ResolveError, ValidationError,
 };
 use cordis_agent_ir::{unwrap_wire_args, ToolExecutionRequest, MAX_SAFE_TIMEOUT_MS};
+use cordis_process::supervisor::{
+    WorkerSpec, WorkerSupervisor, DEFAULT_BACKOFF_BASE_MS, DEFAULT_BACKOFF_MAX_MS,
+    DEFAULT_CIRCUIT_COOLDOWN_MS, DEFAULT_HANDSHAKE_TIMEOUT_MS, DEFAULT_HEARTBEAT_INTERVAL_MS,
+    DEFAULT_HEARTBEAT_TIMEOUT_MS, DEFAULT_MAX_RESTARTS_IN_WINDOW, DEFAULT_RESTART_WINDOW_MS,
+    DEFAULT_SHUTDOWN_GRACE_MS,
+};
+use cordis_process::wire::{
+    WireCallerIdentity, WireErrorCodes, WireErrorPayload, DEFAULT_MAX_FRAME_BYTES,
+    MAX_ALLOWED_FRAME_BYTES,
+};
+use cordis_process::{strip_windows_verbatim_prefix, JobLimits};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
