@@ -526,9 +526,23 @@ fn read_delta_chunk(path: &Path, offset: u64, max_bytes: usize) -> (u64, Vec<u8>
         return (offset, Vec::new());
     }
     let buf = read_up_to(&mut file, max_bytes);
-    let trimmed = trim_incomplete_utf8_tail(&buf);
-    let len = trimmed.len();
-    (offset.saturating_add(len as u64), trimmed.to_vec())
+    let usable = split_streamable_chunk(&buf);
+    (offset.saturating_add(usable as u64), buf[..usable].to_vec())
+}
+
+fn split_streamable_chunk(buf: &[u8]) -> usize {
+    match std::str::from_utf8(buf) {
+        Ok(_) => buf.len(),
+        Err(e) if e.error_len().is_none() => {
+            let valid = e.valid_up_to();
+            if valid > 0 || buf.len() < 4 {
+                valid
+            } else {
+                buf.len()
+            }
+        }
+        Err(_) => buf.len(),
+    }
 }
 
 async fn collect_outputs_offloaded(
@@ -744,6 +758,16 @@ mod tests {
             &allow
         ));
         assert!(!is_allowed_env_name(OsStr::new("DB_PASSWORD"), &allow));
+    }
+
+    #[test]
+    fn split_streamable_chunk_handles_utf8_split_and_gbk_without_stalling() {
+        // UTF-8 3-byte char '中' (E4 B8 AD) split after 2 bytes holds back trailing partial bytes.
+        let split_utf8 = b"ok\xE4\xB8";
+        assert_eq!(split_streamable_chunk(split_utf8), 2);
+        // Non-UTF-8 GBK bytes ("你好" = C4 E3 BA C3) advance immediately instead of stalling offset.
+        let gbk = b"\xC4\xE3\xBA\xC3";
+        assert_eq!(split_streamable_chunk(gbk), 4);
     }
 
     #[cfg(windows)]

@@ -366,7 +366,7 @@ async fn execute_barrier_segment(
 
     let mut in_flight: FuturesUnordered<InFlightTool> = FuturesUnordered::new();
     let (delta_tx, mut delta_rx) =
-        tokio::sync::mpsc::unbounded_channel::<(String, String, ToolOutputStreamKind, String)>();
+        tokio::sync::mpsc::channel::<(String, String, ToolOutputStreamKind, String)>(128);
     let mut next_idx = 0usize;
     let mut interrupted: Option<ToolInterrupt> = None;
 

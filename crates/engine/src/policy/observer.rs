@@ -39,6 +39,7 @@ pub trait RunObserver: Send + Sync {
 #[derive(Debug, Clone)]
 pub struct CordisEventObserver {
     pub include_model_events: bool,
+    pub include_tool_deltas: bool,
     pub emit_wildcard_topic: bool,
 }
 
@@ -46,6 +47,7 @@ impl Default for CordisEventObserver {
     fn default() -> Self {
         Self {
             include_model_events: false,
+            include_tool_deltas: false,
             emit_wildcard_topic: true,
         }
     }
@@ -57,6 +59,11 @@ impl CordisEventObserver {
         self
     }
 
+    pub fn with_tool_deltas(mut self, include: bool) -> Self {
+        self.include_tool_deltas = include;
+        self
+    }
+
     pub fn with_wildcard_topic(mut self, emit_wildcard: bool) -> Self {
         self.emit_wildcard_topic = emit_wildcard;
         self
@@ -65,7 +72,7 @@ impl CordisEventObserver {
 
 impl RunObserver for CordisEventObserver {
     fn wants_model_events(&self) -> bool {
-        self.include_model_events
+        self.include_model_events || self.include_tool_deltas
     }
 
     fn on_event<'a>(&'a self, ctx: &'a Ctx, envelope: &'a AgentEventEnvelope) -> BoxFuture<()> {
@@ -73,7 +80,11 @@ impl RunObserver for CordisEventObserver {
             AgentEvent::RunStarted { .. } => Some(EVENT_AGENT_RUN_STARTED),
             AgentEvent::TurnStarted { .. } => Some(EVENT_AGENT_TURN_STARTED),
             AgentEvent::ToolCallStarted { .. } => Some(EVENT_AGENT_TOOL_STARTED),
-            AgentEvent::ToolCallOutputDelta { .. } => Some(EVENT_AGENT_TOOL_DELTA),
+            AgentEvent::ToolCallOutputDelta { .. }
+                if self.include_model_events || self.include_tool_deltas =>
+            {
+                Some(EVENT_AGENT_TOOL_DELTA)
+            }
             AgentEvent::ToolCallFinished { .. } => Some(EVENT_AGENT_TOOL_FINISHED),
             AgentEvent::SteerApplied { .. } => Some(EVENT_AGENT_STEER_APPLIED),
             AgentEvent::RunCompleted { .. }

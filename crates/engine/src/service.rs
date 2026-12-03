@@ -11,12 +11,14 @@ use crate::session::{
     SessionStore, StoreCallCtx, SystemClock,
 };
 use cordis::core::{
-    current_correlation_id, BoxFuture, CallContext, CancelToken, Config, Ctx, ErrorPayload,
-    ExternService, Fiber, PushOutcome, ResolveError, SpawnScopedError, StreamSink,
+    current_correlation_id, BoxFuture, CallContext, CallOptions, CancelToken, Config, Ctx,
+    ErrorPayload, ExternService, Fiber, PushOutcome, ResolveError, SpawnScopedError, StreamSink,
 };
 use cordis_agent_ir::{
     AgentEvent, AgentEventEnvelope, CancelOutcome, CancelRequest, RunRequest, RunResult, RunStatus,
+    SessionDeleteRequest, SessionDeleteResponse, SessionForkRequest, SessionListResponse,
     SessionRequest, SessionSnapshot, SteerOutcome, SteerRequest, Usage, AGENT_EVENT_SCHEMA_VERSION,
+    APPROVAL_SERVICE_KEY,
 };
 use serde_json::Value;
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
@@ -486,6 +488,21 @@ impl EngineService {
             .await
     }
 
+    async fn clear_session_approval_rules_best_effort(&self, session_id: &str) {
+        if self.ctx.get(APPROVAL_SERVICE_KEY).is_some() {
+            let _ = self
+                .ctx
+                .call_iface_with(
+                    APPROVAL_SERVICE_KEY,
+                    1,
+                    "clear_session_rules",
+                    serde_json::json!([session_id]),
+                    CallOptions::new(),
+                )
+                .await;
+        }
+    }
+
     /// Clear stored history for an idle `session_id` (fails closed with `SessionBusy` if running).
     pub async fn reset_session(&self, session_id: &str) -> EngineResult<()> {
         self.reset_session_with_cancel(session_id, None).await
@@ -500,24 +517,42 @@ impl EngineService {
         let store_ctx = self.store_call_ctx(external_cancel);
         self.coordinator
             .reset_if_idle(session_id, self.store.as_ref(), &store_ctx)
-            .await
+            .await?;
+        self.clear_session_approval_rules_best_effort(session_id)
+            .await;
+        Ok(())
     }
 
     pub async fn list_sessions(&self) -> EngineResult<Vec<String>> {
-        let store_ctx = self.store_call_ctx(None);
+        self.list_sessions_with_cancel(None).await
+    }
+
+    pub async fn list_sessions_with_cancel(
+        &self,
+        external_cancel: Option<&CancelToken>,
+    ) -> EngineResult<Vec<String>> {
+        let store_ctx = self.store_call_ctx(external_cancel);
         self.store.list_sessions_with_ctx(&store_ctx).await
     }
 
     pub async fn delete_session(&self, session_id: &str) -> EngineResult<bool> {
+        self.delete_session_with_cancel(session_id, None).await
+    }
+
+    pub async fn delete_session_with_cancel(
+        &self,
+        session_id: &str,
+        external_cancel: Option<&CancelToken>,
+    ) -> EngineResult<bool> {
         validate_session_id(session_id)?;
-        if self.coordinator.is_running(session_id) {
-            return Err(EngineError::new(
-                crate::error::EngineErrorKind::SessionBusy,
-                format!("cannot delete session `{session_id}` while a run is active"),
-            ));
-        }
-        let store_ctx = self.store_call_ctx(None);
-        self.store.delete_with_ctx(session_id, &store_ctx).await
+        let store_ctx = self.store_call_ctx(external_cancel);
+        let deleted = self
+            .coordinator
+            .delete_if_idle(session_id, self.store.as_ref(), &store_ctx)
+            .await?;
+        self.clear_session_approval_rules_best_effort(session_id)
+            .await;
+        Ok(deleted)
     }
 
     pub async fn fork_session(
@@ -526,14 +561,37 @@ impl EngineService {
         target_session_id: &str,
         up_to_message_count: Option<usize>,
     ) -> EngineResult<cordis_agent_ir::SessionForkResponse> {
+        self.fork_session_with_cancel(
+            source_session_id,
+            target_session_id,
+            up_to_message_count,
+            None,
+        )
+        .await
+    }
+
+    pub async fn fork_session_with_cancel(
+        &self,
+        source_session_id: &str,
+        target_session_id: &str,
+        up_to_message_count: Option<usize>,
+        external_cancel: Option<&CancelToken>,
+    ) -> EngineResult<cordis_agent_ir::SessionForkResponse> {
         validate_session_id(source_session_id)?;
         validate_session_id(target_session_id)?;
-        let store_ctx = self.store_call_ctx(None);
-        self.store
-            .fork_with_ctx(
+        let (max_sessions, eviction) = {
+            let cfg = self.read_cfg();
+            (cfg.max_sessions, cfg.session_eviction)
+        };
+        let store_ctx = self.store_call_ctx(external_cancel);
+        self.coordinator
+            .fork_if_idle(
                 source_session_id,
                 target_session_id,
                 up_to_message_count,
+                self.store.as_ref(),
+                max_sessions,
+                eviction,
                 &store_ctx,
             )
             .await
@@ -561,13 +619,23 @@ impl ExternService for EngineService {
             "cancel".to_string(),
             "get_session".to_string(),
             "reset_session".to_string(),
+            "list_sessions".to_string(),
+            "delete_session".to_string(),
+            "fork_session".to_string(),
         ]
     }
 
     fn has_method(&self, method: &str) -> bool {
         matches!(
             method,
-            "run" | "steer" | "cancel" | "get_session" | "reset_session"
+            "run"
+                | "steer"
+                | "cancel"
+                | "get_session"
+                | "reset_session"
+                | "list_sessions"
+                | "delete_session"
+                | "fork_session"
         )
     }
 
@@ -664,6 +732,61 @@ impl ExternService for EngineService {
                         .await
                         .map_err(|e| Box::new(e.to_abi_error_payload()) as cordis::core::Error)?;
                     Ok(serde_json::json!({ "reset": true }))
+                }),
+                Err(e) => Box::pin(async move {
+                    Err(Box::new(e.to_abi_error_payload()) as cordis::core::Error)
+                }),
+            },
+            "list_sessions" => Box::pin(async move {
+                let session_ids = svc
+                    .list_sessions_with_cancel(Some(call_ctx.cancel()))
+                    .await
+                    .map_err(|e| Box::new(e.to_abi_error_payload()) as cordis::core::Error)?;
+                serde_json::to_value(SessionListResponse { session_ids }).map_err(|e| {
+                    Box::new(
+                        EngineError::protocol(format!("failed to serialize session list: {e}"))
+                            .to_abi_error_payload(),
+                    ) as cordis::core::Error
+                })
+            }),
+            "delete_session" => match parse_wire::<SessionDeleteRequest>(args, "delete_session") {
+                Ok(r) => Box::pin(async move {
+                    let deleted = svc
+                        .delete_session_with_cancel(&r.session_id, Some(call_ctx.cancel()))
+                        .await
+                        .map_err(|e| Box::new(e.to_abi_error_payload()) as cordis::core::Error)?;
+                    serde_json::to_value(SessionDeleteResponse { deleted }).map_err(|e| {
+                        Box::new(
+                            EngineError::protocol(format!(
+                                "failed to serialize session delete response: {e}"
+                            ))
+                            .to_abi_error_payload(),
+                        ) as cordis::core::Error
+                    })
+                }),
+                Err(e) => Box::pin(async move {
+                    Err(Box::new(e.to_abi_error_payload()) as cordis::core::Error)
+                }),
+            },
+            "fork_session" => match parse_wire::<SessionForkRequest>(args, "fork_session") {
+                Ok(r) => Box::pin(async move {
+                    let resp = svc
+                        .fork_session_with_cancel(
+                            &r.source_session_id,
+                            &r.target_session_id,
+                            r.up_to_message_count,
+                            Some(call_ctx.cancel()),
+                        )
+                        .await
+                        .map_err(|e| Box::new(e.to_abi_error_payload()) as cordis::core::Error)?;
+                    serde_json::to_value(resp).map_err(|e| {
+                        Box::new(
+                            EngineError::protocol(format!(
+                                "failed to serialize session fork response: {e}"
+                            ))
+                            .to_abi_error_payload(),
+                        ) as cordis::core::Error
+                    })
                 }),
                 Err(e) => Box::pin(async move {
                     Err(Box::new(e.to_abi_error_payload()) as cordis::core::Error)

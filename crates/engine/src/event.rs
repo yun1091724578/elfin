@@ -159,6 +159,14 @@ impl EventSink {
         if self.event_tx.as_ref().is_none_or(|tx| tx.is_closed()) && self.observers.is_empty() {
             return;
         }
+        if matches!(event, AgentEvent::ToolCallOutputDelta { .. }) {
+            let env = self.wrap(event);
+            self.notify_observers(&env, budget).await;
+            if let Some(tx) = self.event_tx.as_ref() {
+                let _ = tx.try_send(env);
+            }
+            return;
+        }
         let env = self.wrap(event);
         self.notify_observers(&env, budget).await;
         self.send_reliable(env, budget).await;
@@ -329,9 +337,12 @@ impl EventSink {
         if budget.is_aborted() && !is_tool_finished {
             return;
         }
-        let is_model_event = matches!(env.event, AgentEvent::ModelEvent { .. });
+        let is_hot_delta = matches!(
+            env.event,
+            AgentEvent::ModelEvent { .. } | AgentEvent::ToolCallOutputDelta { .. }
+        );
         for obs in &self.observers {
-            if is_model_event && !obs.wants_model_events() {
+            if is_hot_delta && !obs.wants_model_events() {
                 continue;
             }
             if is_tool_finished {

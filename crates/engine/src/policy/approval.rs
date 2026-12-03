@@ -29,6 +29,8 @@ pub trait ApprovalContract {
     ) -> std::result::Result<bool, ErrorPayload>;
 }
 
+const DEFAULT_MAX_APPROVAL_SESSIONS: usize = 4096;
+
 /// Fail-closed `"approval@1"` implementation with per-session tool allowlists (`"*"` = all tools
 /// in that session) and an optional interactive fallback [`ApprovalProvider`].
 #[derive(Default)]
@@ -51,6 +53,11 @@ impl SessionApprovalService {
 
     pub fn allow_session_tool_sync(&self, session_id: &str, tool_name: &str) -> bool {
         let mut guard = self.rules.write().unwrap_or_else(|e| e.into_inner());
+        if !guard.contains_key(session_id) && guard.len() >= DEFAULT_MAX_APPROVAL_SESSIONS {
+            if let Some(evict_key) = guard.keys().next().cloned() {
+                guard.remove(&evict_key);
+            }
+        }
         guard
             .entry(session_id.to_string())
             .or_default()

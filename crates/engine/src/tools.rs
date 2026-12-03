@@ -375,7 +375,7 @@ pub(crate) struct ToolInvocationMeta {
 /// per-tool timeout via `CallOptions::with_cancel` and Drop-to-Cancel) to T1 `CallContext::cancel()`
 /// and T2 `OP_CANCEL`, and enforcing kernel output/image truncation safety floors.
 pub(crate) type ToolDeltaTx =
-    tokio::sync::mpsc::UnboundedSender<(String, String, ToolOutputStreamKind, String)>;
+    tokio::sync::mpsc::Sender<(String, String, ToolOutputStreamKind, String)>;
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn execute_single_tool_with_deltas(
@@ -627,7 +627,8 @@ async fn invoke_tools_service(
                 match frame {
                     ToolStreamFrame::Delta { stream, delta } => {
                         if let Some(tx) = delta_tx.as_ref() {
-                            let _ = tx.send((call.id.clone(), call.name.clone(), stream, delta));
+                            let _ =
+                                tx.try_send((call.id.clone(), call.name.clone(), stream, delta));
                         }
                     }
                     ToolStreamFrame::Final { output } => {

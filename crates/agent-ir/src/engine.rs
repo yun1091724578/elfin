@@ -5,8 +5,8 @@
 
 use crate::error::ProviderErrorKind;
 use crate::types::{
-    AssistantMessage, AssistantMessageEvent, Context, Message, ModelRef, StopReason, ToolChoice,
-    ToolDefinition, ToolResultMessage, Usage, UserContent, WireStreamOptions,
+    AssistantMessage, AssistantMessageEvent, ContentBlock, Context, Message, ModelRef, StopReason,
+    ToolChoice, ToolDefinition, ToolResultMessage, Usage, UserContent, WireStreamOptions,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -784,4 +784,50 @@ impl AgentEvent {
             _ => None,
         }
     }
+}
+
+/// Validate that a session message prefix never splits a `ToolCall` from its matching
+/// `ToolResult`(s), preserving the invariant required by all LLM adapters across `fork`.
+pub fn validate_safe_session_prefix(messages: &[Message]) -> std::result::Result<(), String> {
+    let mut pending_ids: Vec<String> = Vec::new();
+    for msg in messages {
+        match msg {
+            Message::ToolResult(tr) => {
+                let Some(pos) = pending_ids.iter().position(|id| id == &tr.tool_call_id) else {
+                    return Err(format!(
+                        "unsafe prefix cut: orphan tool_result `{}` without preceding tool_call",
+                        tr.tool_call_id
+                    ));
+                };
+                pending_ids.remove(pos);
+            }
+            other => {
+                if !pending_ids.is_empty() {
+                    return Err(format!(
+                        "unsafe prefix cut leaves {} dangling tool_call(s) without matching tool_result(s)",
+                        pending_ids.len()
+                    ));
+                }
+                if let Message::Assistant(assistant) = other {
+                    for block in &assistant.content {
+                        if let ContentBlock::ToolCall {
+                            id,
+                            incomplete: false,
+                            ..
+                        } = block
+                        {
+                            pending_ids.push(id.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !pending_ids.is_empty() {
+        return Err(format!(
+            "unsafe prefix cut leaves {} dangling tool_call(s) without matching tool_result(s)",
+            pending_ids.len()
+        ));
+    }
+    Ok(())
 }

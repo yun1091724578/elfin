@@ -607,11 +607,7 @@ async fn main() {
             continue;
         }
         if let Some(rest) = trimmed.strip_prefix("/image ") {
-            let rest = rest.trim();
-            let (img_path, prompt) = match rest.split_once(char::is_whitespace) {
-                Some((p, q)) => (p.trim(), q.trim()),
-                None => (rest, "Describe this image."),
-            };
+            let (img_path, prompt) = parse_image_cmd_args(rest);
             if !img_path.is_empty() {
                 match cordis_agent_tools::load_image_from_path(
                     std::path::Path::new(img_path),
@@ -644,4 +640,36 @@ async fn main() {
     }
 
     app.close().await;
+}
+
+fn parse_image_cmd_args(rest: &str) -> (&str, &str) {
+    let trimmed = rest.trim();
+    if let Some(after_open) = trimmed.strip_prefix('"') {
+        if let Some(end_quote) = after_open.find('"') {
+            let path = &after_open[..end_quote];
+            let prompt = after_open[end_quote + 1..].trim();
+            return (
+                path,
+                if prompt.is_empty() {
+                    "Describe this image."
+                } else {
+                    prompt
+                },
+            );
+        }
+    }
+    match trimmed.split_once(char::is_whitespace) {
+        Some((p, q)) => {
+            let q = q.trim();
+            (
+                p.trim(),
+                if q.is_empty() {
+                    "Describe this image."
+                } else {
+                    q
+                },
+            )
+        }
+        None => (trimmed, "Describe this image."),
+    }
 }

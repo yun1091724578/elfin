@@ -532,6 +532,8 @@ impl JsonlSessionStore {
         let mut messages = source.messages;
         if let Some(limit) = up_to_message_count {
             messages.truncate(limit);
+            cordis_agent_ir::validate_safe_session_prefix(&messages)
+                .map_err(SessionStoreError::BadRequest)?;
         }
         let message_count = messages.len();
         let kept_compaction = source

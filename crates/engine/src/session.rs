@@ -602,6 +602,8 @@ impl SessionStore for InMemorySessionStore {
             };
             if let Some(limit) = up_to_message_count {
                 messages.truncate(limit);
+                cordis_agent_ir::validate_safe_session_prefix(&messages)
+                    .map_err(EngineError::bad_request)?;
             }
             let message_count = messages.len();
             let compaction = src_compaction
@@ -1042,31 +1044,8 @@ impl SessionCoordinator {
 
         let exists_in_store = store.contains_with_ctx(session_id, store_ctx).await?;
         if !exists_in_store {
-            let count_active_unpersisted = || -> usize {
-                self.lock_active()
-                    .values()
-                    .filter(|slot| matches!(slot, SessionSlot::Running(s) if s.unpersisted))
-                    .count()
-            };
-            let mut stored_count = store.session_count_with_ctx(store_ctx).await?;
-            let mut active_unpersisted = count_active_unpersisted();
-            if stored_count.saturating_add(active_unpersisted) >= max_sessions {
-                if eviction != EvictionPolicy::LruIdle {
-                    return Err(EngineError::resource_exhausted(format!(
-                        "session capacity reached (max_sessions={max_sessions})"
-                    )));
-                }
-                while stored_count.saturating_add(active_unpersisted) >= max_sessions {
-                    let protected: HashSet<String> = self.lock_active().keys().cloned().collect();
-                    if !store.evict_idle_with_ctx(&protected, store_ctx).await? {
-                        return Err(EngineError::resource_exhausted(format!(
-                            "session capacity reached (max_sessions={max_sessions})"
-                        )));
-                    }
-                    stored_count = store.session_count_with_ctx(store_ctx).await?;
-                    active_unpersisted = count_active_unpersisted();
-                }
-            }
+            self.ensure_ephemeral_capacity(store, max_sessions, eviction, &[], store_ctx)
+                .await?;
         }
 
         self.lock_active().insert(
@@ -1262,6 +1241,159 @@ impl SessionCoordinator {
             return Err(EngineError::session_busy(session_id));
         }
         store.reset_with_ctx(session_id, store_ctx).await
+    }
+
+    async fn ensure_ephemeral_capacity(
+        &self,
+        store: &dyn SessionStore,
+        max_sessions: usize,
+        eviction: EvictionPolicy,
+        extra_protected: &[&str],
+        store_ctx: &StoreCallCtx,
+    ) -> EngineResult<()> {
+        let count_active_unpersisted = || -> usize {
+            self.lock_active()
+                .values()
+                .filter(|slot| matches!(slot, SessionSlot::Running(s) if s.unpersisted))
+                .count()
+        };
+        let mut stored_count = store.session_count_with_ctx(store_ctx).await?;
+        let mut active_unpersisted = count_active_unpersisted();
+        if stored_count.saturating_add(active_unpersisted) < max_sessions {
+            return Ok(());
+        }
+        if eviction != EvictionPolicy::LruIdle {
+            return Err(EngineError::resource_exhausted(format!(
+                "session capacity reached (max_sessions={max_sessions})"
+            )));
+        }
+        while stored_count.saturating_add(active_unpersisted) >= max_sessions {
+            let mut protected: HashSet<String> = self.lock_active().keys().cloned().collect();
+            for id in extra_protected {
+                protected.insert((*id).to_string());
+            }
+            if !store.evict_idle_with_ctx(&protected, store_ctx).await? {
+                return Err(EngineError::resource_exhausted(format!(
+                    "session capacity reached (max_sessions={max_sessions})"
+                )));
+            }
+            stored_count = store.session_count_with_ctx(store_ctx).await?;
+            active_unpersisted = count_active_unpersisted();
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn delete_if_idle(
+        self: &Arc<Self>,
+        session_id: &str,
+        store: &dyn SessionStore,
+        store_ctx: &StoreCallCtx,
+    ) -> EngineResult<bool> {
+        if store.is_persistent() {
+            let _guard = {
+                let mut active = self.lock_active();
+                if active.contains_key(session_id) {
+                    return Err(EngineError::session_busy(session_id));
+                }
+                active.insert(session_id.to_string(), SessionSlot::Resetting);
+                SessionRunGuard {
+                    coordinator: Arc::clone(self),
+                    session_id: session_id.to_string(),
+                    released: false,
+                }
+            };
+            return store.delete_with_ctx(session_id, store_ctx).await;
+        }
+
+        let _gate = run_store_op("admission_gate", store_ctx, async {
+            Ok(self.admission_gate.lock().await)
+        })
+        .await?;
+        if self.lock_active().contains_key(session_id) {
+            return Err(EngineError::session_busy(session_id));
+        }
+        store.delete_with_ctx(session_id, store_ctx).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn fork_if_idle(
+        self: &Arc<Self>,
+        source_session_id: &str,
+        target_session_id: &str,
+        up_to_message_count: Option<usize>,
+        store: &dyn SessionStore,
+        max_sessions: usize,
+        eviction: EvictionPolicy,
+        store_ctx: &StoreCallCtx,
+    ) -> EngineResult<SessionForkResponse> {
+        if source_session_id == target_session_id {
+            return Err(EngineError::bad_request(
+                "source_session_id and target_session_id must differ",
+            ));
+        }
+        if store.is_persistent() {
+            let (_src_guard, _dst_guard) = {
+                let mut active = self.lock_active();
+                if active.contains_key(source_session_id) {
+                    return Err(EngineError::session_busy(source_session_id));
+                }
+                if active.contains_key(target_session_id) {
+                    return Err(EngineError::session_busy(target_session_id));
+                }
+                active.insert(source_session_id.to_string(), SessionSlot::Resetting);
+                active.insert(target_session_id.to_string(), SessionSlot::Resetting);
+                (
+                    SessionRunGuard {
+                        coordinator: Arc::clone(self),
+                        session_id: source_session_id.to_string(),
+                        released: false,
+                    },
+                    SessionRunGuard {
+                        coordinator: Arc::clone(self),
+                        session_id: target_session_id.to_string(),
+                        released: false,
+                    },
+                )
+            };
+            return store
+                .fork_with_ctx(
+                    source_session_id,
+                    target_session_id,
+                    up_to_message_count,
+                    store_ctx,
+                )
+                .await;
+        }
+
+        let _gate = run_store_op("admission_gate", store_ctx, async {
+            Ok(self.admission_gate.lock().await)
+        })
+        .await?;
+        {
+            let active = self.lock_active();
+            if active.contains_key(source_session_id) {
+                return Err(EngineError::session_busy(source_session_id));
+            }
+            if active.contains_key(target_session_id) {
+                return Err(EngineError::session_busy(target_session_id));
+            }
+        }
+        self.ensure_ephemeral_capacity(
+            store,
+            max_sessions,
+            eviction,
+            &[source_session_id, target_session_id],
+            store_ctx,
+        )
+        .await?;
+        store
+            .fork_with_ctx(
+                source_session_id,
+                target_session_id,
+                up_to_message_count,
+                store_ctx,
+            )
+            .await
     }
 }
 

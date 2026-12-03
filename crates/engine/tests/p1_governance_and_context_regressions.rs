@@ -874,15 +874,64 @@ async fn phase2_session_approval_macro_service_fork_delete_and_streaming_tool_de
         );
     }
 
-    // 5. EngineService list_sessions / fork_session / delete_session
-    let forked = engine
-        .fork_session("s-a", "s-fork", Some(2))
+    // 5. EngineService list_sessions / fork_session / delete_session + unsafe prefix cut & RPC parity
+    let bad_fork = engine
+        .fork_session("s-a", "s-fork-bad", Some(2))
         .await
-        .expect("fork_session");
-    assert_eq!(forked.message_count, 2);
+        .expect_err("mid-tool-call prefix cut must fail closed");
+    assert_eq!(bad_fork.kind, EngineErrorKind::BadRequest);
+
+    let forked = engine
+        .fork_session("s-a", "s-fork", Some(3))
+        .await
+        .expect("fork_session at safe tool_result boundary");
+    assert_eq!(forked.message_count, 3);
     let listed = engine.list_sessions().await.expect("list_sessions");
     assert!(listed.contains(&"s-a".to_string()));
     assert!(listed.contains(&"s-fork".to_string()));
+
+    // Cordis ExternService RPC parity (`engine@1::list_sessions`, `fork_session`, `delete_session`)
+    let rpc_list = app
+        .root
+        .call_iface_with(
+            cordis_agent_engine::ENGINE_SERVICE_KEY,
+            1,
+            "list_sessions",
+            json!({}),
+            cordis::core::CallOptions::new(),
+        )
+        .await
+        .expect("rpc list_sessions");
+    assert!(rpc_list["session_ids"]
+        .as_array()
+        .is_some_and(|arr| arr.iter().any(|v| v == "s-fork")));
+
+    let rpc_fork = app
+        .root
+        .call_iface_with(
+            cordis_agent_engine::ENGINE_SERVICE_KEY,
+            1,
+            "fork_session",
+            json!({ "source_session_id": "s-fork", "target_session_id": "s-rpc-fork" }),
+            cordis::core::CallOptions::new(),
+        )
+        .await
+        .expect("rpc fork_session");
+    assert_eq!(rpc_fork["message_count"], 3);
+
+    let rpc_del = app
+        .root
+        .call_iface_with(
+            cordis_agent_engine::ENGINE_SERVICE_KEY,
+            1,
+            "delete_session",
+            json!({ "session_id": "s-rpc-fork" }),
+            cordis::core::CallOptions::new(),
+        )
+        .await
+        .expect("rpc delete_session");
+    assert_eq!(rpc_del["deleted"], true);
+
     assert!(engine
         .delete_session("s-fork")
         .await
@@ -891,6 +940,11 @@ async fn phase2_session_approval_macro_service_fork_delete_and_streaming_tool_de
         .delete_session("s-fork")
         .await
         .expect("delete missing"));
+
+    // Deleting `s-a` also clears its session-scoped approval rules.
+    assert!(approval_svc.is_allowed_for_session("s-a", "shell"));
+    assert!(engine.delete_session("s-a").await.expect("delete s-a"));
+    assert!(!approval_svc.is_allowed_for_session("s-a", "shell"));
 
     app.close().await;
     let _ = std::fs::remove_dir_all(&ws);

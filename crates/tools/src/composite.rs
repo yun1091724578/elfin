@@ -12,6 +12,7 @@ use cordis_agent_ir::{
 };
 use serde_json::json;
 use std::collections::{BTreeSet, HashMap};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
 fn composite_protocol_err(msg: impl Into<String>) -> cordis::core::Error {
@@ -29,6 +30,7 @@ fn composite_protocol_err(msg: impl Into<String>) -> cordis::core::Error {
 pub struct CompositeToolsService {
     delegates: Vec<Arc<dyn ExternService>>,
     routes: Arc<RwLock<HashMap<String, usize>>>,
+    populated: Arc<AtomicBool>,
 }
 
 impl CompositeToolsService {
@@ -36,6 +38,7 @@ impl CompositeToolsService {
         Self {
             delegates,
             routes: Arc::new(RwLock::new(HashMap::new())),
+            populated: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -68,6 +71,7 @@ impl CompositeToolsService {
         }
         merged.sort_by(|a, b| a.definition.name.cmp(&b.definition.name));
         *self.routes.write().unwrap_or_else(|e| e.into_inner()) = new_routes;
+        self.populated.store(true, Ordering::Release);
         Ok(merged)
     }
 
@@ -84,7 +88,9 @@ impl CompositeToolsService {
         {
             return Ok(self.delegates.get(idx).cloned());
         }
-        let _ = self.collect_specs(call_ctx).await?;
+        if !self.populated.load(Ordering::Acquire) {
+            let _ = self.collect_specs(call_ctx).await?;
+        }
         Ok(self
             .routes
             .read()
@@ -132,6 +138,7 @@ impl ExternService for CompositeToolsService {
         let this = CompositeToolsService {
             delegates: self.delegates.clone(),
             routes: Arc::clone(&self.routes),
+            populated: Arc::clone(&self.populated),
         };
         match method.as_str() {
             "list" => Box::pin(async move {
@@ -202,6 +209,7 @@ impl ExternService for CompositeToolsService {
         let this = CompositeToolsService {
             delegates: self.delegates.clone(),
             routes: Arc::clone(&self.routes),
+            populated: Arc::clone(&self.populated),
         };
         Box::pin(async move {
             let Some(delegate) = this.resolve_delegate(&call_ctx, &req.name).await? else {

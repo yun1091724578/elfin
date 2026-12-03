@@ -13,7 +13,10 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 const ONE_BY_ONE_PNG: &[u8] = &[
     0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
@@ -40,7 +43,8 @@ struct TempDirGuard(PathBuf);
 
 impl TempDirGuard {
     fn new(prefix: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("{prefix}_{}", std::process::id()));
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("{prefix}_{}_{seq}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create temp dir");
         Self(dir)
@@ -529,4 +533,147 @@ async fn read_image_and_composite_mcp_e2e_with_approval_streaming_and_cancel() {
     }
 
     app.close().await;
+}
+
+#[tokio::test]
+async fn mcp_handshake_timeout_close_no_respawn_cursor_loop_and_composite_no_restorm() {
+    let Some(python_bin) = find_python() else {
+        eprintln!("skipping mcp_handshake_timeout_close_no_respawn_cursor_loop_and_composite_no_restorm: python not found");
+        return;
+    };
+
+    // 1. validate_mcp_server_config rejects `__` in server name
+    let bad_cfg = McpServerConfig {
+        name: "bad__name".to_string(),
+        command: python_bin.clone(),
+        ..McpServerConfig::default()
+    };
+    assert!(cordis_agent_tools::validate_mcp_server_config(&bad_cfg).is_err());
+
+    let tmp = TempDirGuard::new("cordis_mcp_hardening");
+    let hang_script = tmp.0.join("hang_init.py");
+    std::fs::write(&hang_script, "import time\ntime.sleep(30)\n").expect("write hang_init.py");
+
+    // 2. Hanging during `initialize` handshake is bounded by startup_timeout_ms & reaps cleanly,
+    //    and `close()` prevents any future respawn.
+    let hang_client = cordis_agent_tools::McpClient::new(McpServerConfig {
+        name: "hang".to_string(),
+        command: python_bin.clone(),
+        args: vec![hang_script.to_string_lossy().to_string()],
+        startup_timeout_ms: 150,
+        request_timeout_ms: 150,
+        ..McpServerConfig::default()
+    })
+    .expect("hang client");
+    let started = std::time::Instant::now();
+    let list_err = hang_client.list_tools(&CancelToken::new()).await;
+    assert!(list_err.is_err(), "expected handshake timeout error");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(3),
+        "handshake timeout took too long: {:?}",
+        started.elapsed()
+    );
+    hang_client.close();
+    let post_close_err = hang_client.list_tools(&CancelToken::new()).await;
+    assert!(post_close_err.is_err(), "closed McpClient must not respawn");
+
+    // 3. Cyclic `nextCursor` in `tools/list` is rejected fail-closed
+    let loop_script = tmp.0.join("loop_cursor.py");
+    std::fs::write(
+        &loop_script,
+        r#"import json, sys
+page = 0
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":"2024-11-05","capabilities":{},"serverInfo":{"name":"loop","version":"1"}}}) + "\n")
+        sys.stdout.flush()
+    elif m == "tools/list":
+        page += 1
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"tools":[{"name":f"t_{page}","description":"d","inputSchema":{"type":"object"}}],"nextCursor":"same-cursor"}}) + "\n")
+        sys.stdout.flush()
+"#,
+    )
+    .expect("write loop_cursor.py");
+    let loop_client = cordis_agent_tools::McpClient::new(McpServerConfig {
+        name: "loop".to_string(),
+        command: python_bin,
+        args: vec![loop_script.to_string_lossy().to_string()],
+        ..McpServerConfig::default()
+    })
+    .expect("loop client");
+    let cursor_err = loop_client
+        .list_tools(&CancelToken::new())
+        .await
+        .expect_err("expected cyclic cursor to fail");
+    assert!(
+        cursor_err
+            .to_string()
+            .contains("duplicate pagination cursor"),
+        "{cursor_err}"
+    );
+    loop_client.close();
+
+    // 4. CompositeToolsService does NOT re-call delegate `list` on repeated unknown tool names
+    struct CountingToolsService(Arc<AtomicUsize>);
+    impl ExternService for CountingToolsService {
+        fn service(&self) -> &str {
+            "tools"
+        }
+        fn version(&self) -> u32 {
+            1
+        }
+        fn methods(&self) -> Vec<String> {
+            vec!["list".into(), "execute".into()]
+        }
+        fn has_method(&self, method: &str) -> bool {
+            matches!(method, "list" | "execute")
+        }
+        fn call(
+            &self,
+            _ctx: cordis::core::CallContext,
+            method: String,
+            _args: Value,
+        ) -> cordis::core::BoxFuture<cordis::core::Result<Value>> {
+            let cnt = Arc::clone(&self.0);
+            Box::pin(async move {
+                if method == "list" {
+                    cnt.fetch_add(1, Ordering::Relaxed);
+                    return Ok(json!([]));
+                }
+                Ok(json!({ "content": [{ "type": "text", "text": "ok" }], "is_error": false }))
+            })
+        }
+    }
+    let list_calls = Arc::new(AtomicUsize::new(0));
+    let comp_app = App::new();
+    comp_app
+        .plugin(
+            Arc::new(CompositeToolsPlugin::new(vec![Arc::new(
+                CountingToolsService(Arc::clone(&list_calls)),
+            )])),
+            json!({}),
+        )
+        .await
+        .expect("mount counting composite");
+    for _ in 0..3 {
+        let _ = comp_app
+            .root
+            .call_iface_with(
+                "tools@1",
+                1,
+                "execute",
+                json!({ "tool_call_id": "u1", "name": "missing_tool", "arguments": {} }),
+                cordis::core::CallOptions::new(),
+            )
+            .await
+            .expect("unknown tool returns ToolExecutionOutput");
+    }
+    assert_eq!(list_calls.load(Ordering::Relaxed), 1);
+    comp_app.close().await;
 }
