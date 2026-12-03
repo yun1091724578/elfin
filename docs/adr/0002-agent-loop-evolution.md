@@ -2,7 +2,7 @@
 
 - **状态**：Accepted（Rev 1 — 评审收敛版）
 - **日期**：2026-12-02
-- **关联**：ADR 0001（`engine@1` MVP 契约）、`rust-cordis` ADR 0009/0010/0011/0013、README「契约锚点」
+- **关联**：`engine@1` 契约、`rust-cordis` ADR 0009/0013、README「契约锚点」
 - **影响范围**：`crates/agent-ir`（`engine.rs` 事件信封与请求 DTO）、`crates/engine`（模块化内核与 `EventSink`）、`xtask/src/arch.rs`（engine 内部 DAG 守卫）
 - **一句话**：先趁零外部消费者窗口钉死事件/请求契约并把 `loop_runner.rs` 拆解为清晰子模块，随即落地真实 `tools@1` 插件，用真实负载校准后续策略平面与 `session@1` 持久化。
 
@@ -10,7 +10,7 @@
 
 ## 1. 背景与现状（核实版）
 
-ADR 0001 与随后的 Phase 1/2 演进已将主循环正确性与基础存储能力基本稳固：
+早期 Phase 1/2 演进已将主循环正确性与基础存储能力基本稳固：
 - 20 组离线 Tape 端到端测试覆盖了多轮工具、规范化 `tool_call_id`、`tool_choice` 首轮作用域、截断自愈、取消三态与 `cancel_grace_ms` 宽限排空、`steer` 零丢失闭环、确定性虚拟墙钟、工具头尾与单轮水填预算；
 - `SessionStore` 已升级为基于 `BoxFuture` 的**异步增量 `append` + `expected_version` 乐观锁 CAS**，Turn-1 初始 `User` 延迟至首次提交或 `<turn_aborted>` 落盘（纯追加、零回滚），并支持可选空闲 LRU 淘汰；
 - 终态事件（`RunCompleted`/`RunFailed`/`RunCancelled`/`RunBudgetExceeded`）已通过独立非阻塞 `oneshot` 交付，与有界 `mpsc` 解耦。
@@ -33,7 +33,7 @@ ADR 0001 与随后的 Phase 1/2 演进已将主循环正确性与基础存储能
 | D1 | **决策类扩展用进程内 trait，观察类走 Cordis 事件** | 核实 `rust-cordis/crates/core/src/event.rs`：`dispatch` 返回 `Option<Dyn>`，无错误通道、无背压，`Mode::Emit` 丢弃返回值；审批/压缩等必须 fail-closed 的介入不能建在广播上 | 全部走 `ctx.emit`（会导致静默失守的审批） |
 | D2 | **保持单 async 任务 + `Ctx::spawn_scoped` 并发工具** | 延续 fiber 托管取消与 `cancel_grace_ms` 清理边界，零裸 `spawn` | 引入 actor / 任务图框架 |
 | D3 | **轻量拆模块，不造 5 套内部 `Port` trait 样板** | `route.rs`、`settle.rs`、`budget.rs` 本身即纯函数/纯状态，零 mock 即可穷举表驱动单测；带 Cordis `App` + Tape 的 20 组全链路测试仅需 0.5 秒，无需为了绕过 `App` 造 5 层 `Port` 适配层 | 强制抽象 5 套内部 `Port` trait 导致代码膨胀 |
-| D4 | **预算与三态安全留在内核，不重复做传输重试** | `TurnBudget` + 三态工具结算 + 取消留痕是 `cordis-agent` 相对 DSH 的核心契约优势；传输层 429/网络重试继续由 `provider@1` 承担，`engine` 只做语义级恢复（截断自愈、后续 `ContextLengthExceeded` 压缩重试） | 预算外置或 engine/provider 双重传输重试 |
+| D4 | **预算与三态安全留在内核，不重复做传输重试** | `TurnBudget` + 三态工具结算 + 取消留痕是 `engine@1` 内核的核心契约保障；传输层 429/网络重试继续由 `provider@1` 承担，`engine` 只做语义级恢复（截断自愈、后续 `ContextLengthExceeded` 压缩重试） | 预算外置或 engine/provider 双重传输重试 |
 | D5 | **趁零外部消费者窗口一次钉死线契约，键名保持 `engine@1`** | 引入显式信封 `AgentEventEnvelope { v, seq, ts_ms, session_id, run_id, event }` + `#[non_exhaustive]`，避免 `serde(flatten)` 与内部标签冲突；`RunRequest` 预留 `client_run_id`、`parent_run_id`、`resume`；`ToolSpec` 增 `read_only` | 错过窗口后续开 `engine@2` 双份维护 |
 | D6 | **Hot 增量优先无损合并，绝不静默丢字** | `EventSink` 在消费端慢导致通道满时，对同块相邻 `TextDelta`/`ThinkingDelta` 做有界**无损合并（coalesce）**，在发送非增量事件或终态前刷出，兼顾不反压流与 UI 不缺字 | 允许任意丢弃 `TextDelta` 导致实时画面缺字 |
 | D7 | **先跑通真实 `tools@1`，再以真实负载校准策略平面与 `session@1`** | 避免在没有真实文件/Shell 工具负载前闭门设计 `ContextPolicy` / `ApprovalProvider` / `spill` 导致二次返工 | 先花 10–15 周纯重构引擎不落任何真实工具 |
@@ -70,14 +70,14 @@ crates/engine/src/
 - 验收：`run/mod.rs ≤ 260 行`；`fmt` / `clippy -D warnings` / `xtask arch` / `xtask test` 全绿。
 
 ### Step B：落地首批真实 `tools@1` 插件（Tier 1，`cordis-agent-tools`）
-- 实现工作区路径约束（非 OS 内核沙箱）与 `read_file`、`edit_file`、`search_files`、`shell`，已完成生产级加固：
+- 实现工作区路径约束（非 OS 内核沙箱）与 `read_file`、`edit_file`、`search_files`、`shell`（默认 `enable_shell: false` 显式开启），已完成生产级加固：
   - `shell` 默认环境变量白名单隔离（`env_clear()` 防止 API Key/Token 泄漏）、Windows Job Object 进程树/孙进程杀灭、`cmd /D /S /C` `raw_arg` 原生引号保留、Windows 控制台/ANSI 代码页无损解码、受控阻塞 IO 卸载（`blocking::run_blocking_io` 登记于 `xtask arch` 白名单）；
   - `fs_tools` 支持 UTF-8 BOM + CRLF/LF 无损编辑、唯一临时文件 + `sync_data` + `MoveFileExW`/`rename` 原子写、先读后改与外部修改 `(len, mtime, hash)` 冲突校验、递归 `.gitignore` 规则遵守。
 
 ### Step C：以真实负载校准策略平面、持久化 `session@1` 与 Cordis 深度集成（已全部落地）
 - **KV-Cache 友好上下文策略（`ContextPolicy`）**：`CompactionCheckpoint` 持久化至 `SessionRecord` / `SessionAppend` 与 JSONL；大步长切点冻结前缀（跨轮与跨重启逐字节一致，不重复调用 Summarizer）；模型窗口元数据感知（`provider@1::list_models` 按比例缩放 soft/hard 阈值）；分语种（CJK）+ 固定图片 token 估算；摘要头尾保尾；`Message::User { synthetic: true }` 标记保护 DeepSeek `reasoning_content` 边界。
 - **工具治理与外部审批（`ToolPolicy` + `approval@1` + `read_only_mode`）**：
-  - `EnginePlugin::optional_inject()` 静态声明 `["tools@1", "session@1", "approval@1"]`；新增 `CordisApprovalProvider` 调用 `approval@1::decide`（严格 fail-closed + 协作取消传播），支持外部 UI 插件接入审批；
+  - `EnginePlugin::optional_inject()` 静态声明 `["tools@1", "session@1", "approval@1"]`；新增 `CordisApprovalProvider` 调用 `approval@1::decide`（`EnginePluginConfig` 默认 `ApprovalMode::FailClosedWrites` + 协作取消传播），支持外部 UI 插件接入审批；
   - 引擎级与请求级 `read_only_mode` 在 `snapshot_tool_catalog` 阶段直接隐藏非只读工具并在 `before_tool` 二次兜底；
   - O(1) 尾部窗口 doom-loop 防护（支持周期 1 与周期 2 `A→B→A→B` 震荡检测）、碰撞安全的 `{pid}_{seq}` 有界 spill 目录、`AllowWithArgs` 改写审计留痕。
 - **持久化 `session@1`（Tier 1，`cordis-agent-session`）**：

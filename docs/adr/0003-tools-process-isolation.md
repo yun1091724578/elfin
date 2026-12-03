@@ -2,7 +2,7 @@
 
 - **状态**：Accepted（Rev 1）
 - **日期**：2026-12-02
-- **关联**：本仓 ADR 0001（`engine@1` 契约）/ ADR 0002（演进路线）；`rust-cordis` ADR 0001（第二载体契约）、0003（错误契约）、0005（信任模型 §6/§9 Q4 要求「另立 T3 ADR」）、0009（子进程优先于 Wasm）、0013（调用取消）
+- **关联**：`engine@1` 契约 / ADR 0002（演进路线）；`rust-cordis` ADR 0001（第二载体契约）、0003（错误契约）、0005（信任模型）、0009（RSI 部署与观测地板）、0013（调用取消）
 - **影响范围**：`crates/tools`（新增共享 `os_job` + 通用 T3 载体 `remote/{wire,transport,supervisor}` + `RemoteToolsPlugin` + worker 二进制）、`crates/engine`（按 `ErrorPayload` `(category, certainty)` 结构化映射，极小改动）、`xtask/src/arch.rs`（spawn 白名单 + D11 AST 边界守卫）、`chat_repl`（`--isolate-tools`）
 - **一句话**：把执行 shell / 写文件的 `tools@1` 从宿主进程挪到一个**受监管的子进程**里，`engine@1` 一行协议都不改；先拿到「故障域 + 资源上限 + 凭据物理隔离」，OS 级沙箱另立 ADR 0004 在此边界上叠加。
 
@@ -12,7 +12,7 @@
 
 ### 1.1 为什么要做
 
-`tools@1` 是全系统风险最高的插件：它在宿主进程内以宿主全部权限执行任意 shell 命令。当前（Phase 3 之后）的防护是：路径/工作目录约束、shell 环境变量白名单、Job Object 进程树清理、可选 `approval@1` 审批。但仍有三个结构性缺口：
+`tools@1` 是全系统风险最高的插件：它在宿主进程内以宿主权限执行文件/Shell 操作。当前默认安全姿势为 `ToolsPluginConfig::enable_shell = false`、`EnginePluginConfig::approval_mode = ApprovalMode::FailClosedWrites`，并具备路径/工作目录约束、shell 环境变量白名单、Job Object 进程树清理与 `approval@1` 审批。但仍有三个结构性缺口：
 
 | 缺口 | 后果 |
 |---|---|
@@ -29,7 +29,7 @@
 
 | 事实 | 证据（`rust-cordis/`） |
 |---|---|
-| T3 标注「不实现」「不提供沙箱」 | `SDK指南.md:84-99`；`docs/support-contract.md:22-23`；ADR 0001 L3 |
+| T3 标注「暂未实现」「不提供沙箱」 | `docs/support-contract.md`；`rust-cordis` ADR 0001 |
 | 没有任何 IPC 传输、子进程监管、Job Object 代码 | 生产代码无 `std::process::Command`；`crates/core` 的 tokio 不含 `process` feature |
 | 但**接缝已就绪**：换载体不动内核 | `ExternService`（`crates/core/src/dyn_value.rs:136-215`）注释：「换载体（WASM/进程外）不动内核」 |
 | 第二载体验收标准：core 与 abi **零行改动**，只新增一个 `impl Plugin` + 远程 fake 测试集 | ADR 0001 §6 L154-159 |
@@ -57,7 +57,7 @@
 | D8 | **凭据物理隔离：worker 以清空后的环境启动，只接收白名单变量** | provider API Key 根本不进入 worker 进程，比 Phase 3 的「shell 子进程白名单」更进一步 | 继承宿主环境 |
 | D9 | **明确不宣称沙箱**：本 ADR 只提供故障域、资源上限、凭据隔离；文件/网络/权限收窄另立 ADR 0004 | 与 rust-cordis ADR 0005 口径一致，避免安全夸大 | 一次性把 OS 沙箱也做进来（范围失控） |
 | D10 | **默认仍为进程内模式**；进程外通过 `RemoteToolsPlugin`（或 `chat_repl --isolate-tools`）显式开启，待 P1 稳定后再评估切默认 | 渐进上线、可回退 | 一步切默认 |
-| D11 | **先下游、后上游；通用载体层与 `tools@1` 业务适配层严格解耦** | `wire` / `transport` / `supervisor` 不引用任何 `tools` 领域类型，只认通用 `(method, args, ErrorPayload)`；用真实 shell 负载跑稳后整块上提到 `rust-cordis` 作为只依赖 `rust-cordis-core` 的独立 crate（如 `rust-cordis-process`），**绝不改 `core`/`abi`，也不塞进 `rust-cordis-host`**（未来仅在需要 YAML 装载时由 `host` 做薄 `PluginSource` 胶水） | 直接先改上游（发布与 `--offline --locked` 迭代慢，且缺少真实负载校准） |
+| D11 | **先下游、后上游；通用载体层与 `tools@1` 业务适配层严格解耦** | `wire` / `transport` / `supervisor` 不引用任何 `tools` 领域类型，只认通用 `(method, args, ErrorPayload)`；用真实负载跑稳后整块上提到 `rust-cordis` 作为只依赖 `rust-cordis-core` 的独立 crate（`rust-cordis-process`），**绝不改 `core`/`abi`，也不塞进 `rust-cordis-host`**；该 T3 载体同时作为后续 RSI 双版本并行金丝雀的主边界 | 直接先改上游（发布与 `--offline --locked` 迭代慢，且缺少真实负载校准） |
 
 ---
 
