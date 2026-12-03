@@ -218,12 +218,12 @@ fn spawn_mcp_child(cfg: &McpServerConfig) -> std::io::Result<Child> {
 fn connect_mcp_session_sync(
     cfg: &McpServerConfig,
     next_id: &AtomicU64,
-    active_child_slot: &StdMutex<Option<Arc<StdMutex<ManagedChild>>>>,
-    closed: &AtomicBool,
+    slot: &StdMutex<ChildSlotState>,
+    task_cancel: &CancelToken,
 ) -> ToolsResult<McpSession> {
-    if closed.load(Ordering::Acquire) {
+    if task_cancel.is_cancelled() || slot.lock().unwrap_or_else(|e| e.into_inner()).closed {
         return Err(ToolsError::Io(format!(
-            "MCP server `{}` client is closed",
+            "MCP server `{}` client is closed or cancelled",
             cfg.name
         )));
     }
@@ -251,18 +251,20 @@ fn connect_mcp_session_sync(
             cfg.name
         ))
     })?;
-    if closed.load(Ordering::Acquire) {
-        managed.terminate_and_reap();
-        return Err(ToolsError::Io(format!(
-            "MCP server `{}` client closed during spawn",
-            cfg.name
-        )));
-    }
-    let child_arc = Arc::new(StdMutex::new(managed));
-    {
-        let mut slot = active_child_slot.lock().unwrap_or_else(|e| e.into_inner());
-        *slot = Some(Arc::clone(&child_arc));
-    }
+    let child_arc = {
+        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.closed || task_cancel.is_cancelled() {
+            drop(guard);
+            managed.terminate_and_reap();
+            return Err(ToolsError::Io(format!(
+                "MCP server `{}` client closed or cancelled during spawn",
+                cfg.name
+            )));
+        }
+        let arc = Arc::new(StdMutex::new(managed));
+        guard.active = Some(Arc::clone(&arc));
+        arc
+    };
 
     let mut session = McpSession {
         child: Arc::clone(&child_arc),
@@ -297,7 +299,7 @@ fn connect_mcp_session_sync(
         Ok(())
     })();
     if let Err(err) = handshake_res {
-        *active_child_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        slot.lock().unwrap_or_else(|e| e.into_inner()).active = None;
         if let Ok(mut child_guard) = child_arc.lock() {
             child_guard.terminate_and_reap();
         }
@@ -389,14 +391,18 @@ fn read_jsonrpc_response(
     }
 }
 
+struct ChildSlotState {
+    closed: bool,
+    active: Option<Arc<StdMutex<ManagedChild>>>,
+}
+
 /// Supervised stdio MCP client with lazy handshake, bounded NDJSON reads, and cooperative
 /// cancellation/timeout cleanup.
 pub struct McpClient {
     config: McpServerConfig,
     session: Arc<AsyncMutex<Option<McpSession>>>,
-    active_child: Arc<StdMutex<Option<Arc<StdMutex<ManagedChild>>>>>,
+    slot: Arc<StdMutex<ChildSlotState>>,
     next_id: Arc<AtomicU64>,
-    closed: Arc<AtomicBool>,
 }
 
 impl McpClient {
@@ -406,9 +412,11 @@ impl McpClient {
         Ok(Self {
             config,
             session: Arc::new(AsyncMutex::new(None)),
-            active_child: Arc::new(StdMutex::new(None)),
+            slot: Arc::new(StdMutex::new(ChildSlotState {
+                closed: false,
+                active: None,
+            })),
             next_id: Arc::new(AtomicU64::new(1)),
-            closed: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -418,9 +426,10 @@ impl McpClient {
 
     fn terminate_active_child_fast(&self) {
         let child = self
-            .active_child
+            .slot
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .active
             .take();
         if let Some(child_arc) = child {
             if let Ok(mut guard) = child_arc.lock() {
@@ -431,8 +440,16 @@ impl McpClient {
 
     /// Terminate the active MCP server subprocess tree cleanly and prevent future respawns.
     pub fn close(&self) {
-        self.closed.store(true, Ordering::Release);
-        self.terminate_active_child_fast();
+        let active = {
+            let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+            guard.closed = true;
+            guard.active.take()
+        };
+        if let Some(child_arc) = active {
+            if let Ok(mut guard) = child_arc.lock() {
+                guard.terminate_fast();
+            }
+        }
         if let Ok(mut guard) = self.session.try_lock() {
             if let Some(sess) = guard.take() {
                 if let Ok(mut child) = sess.child.lock() {
@@ -449,7 +466,7 @@ impl McpClient {
         cancel: &CancelToken,
         timeout_override_ms: Option<u64>,
     ) -> std::result::Result<Value, (bool, ToolsError)> {
-        if self.closed.load(Ordering::Acquire) {
+        if self.slot.lock().unwrap_or_else(|e| e.into_inner()).closed {
             return Err((
                 false,
                 ToolsError::Io(format!(
@@ -465,7 +482,7 @@ impl McpClient {
             }
             g = self.session.lock() => g,
         };
-        if self.closed.load(Ordering::Acquire) {
+        if self.slot.lock().unwrap_or_else(|e| e.into_inner()).closed {
             if let Some(sess) = guard.take() {
                 if let Ok(mut child) = sess.child.lock() {
                     child.terminate_and_reap();
@@ -483,8 +500,7 @@ impl McpClient {
         let existing = guard.take();
         let cfg = self.config.clone();
         let next_id = Arc::clone(&self.next_id);
-        let active_child_slot = Arc::clone(&self.active_child);
-        let closed_flag = Arc::clone(&self.closed);
+        let slot = Arc::clone(&self.slot);
         let method_owned = method.to_string();
         let base_timeout_ms = if existing.is_none() {
             cfg.startup_timeout_ms.max(cfg.request_timeout_ms)
@@ -495,20 +511,31 @@ impl McpClient {
             Some(ms) => base_timeout_ms.min(ms.max(1)),
             None => base_timeout_ms,
         };
-        let had_session = existing.is_some();
+        let request_sent = Arc::new(AtomicBool::new(false));
+        let request_sent_blocking = Arc::clone(&request_sent);
 
         let rpc_cancel = cancel.child();
         let rpc_cancel_for_blocking = rpc_cancel.clone();
         let io_fut = run_blocking_io(rpc_cancel_for_blocking, move |task_cancel| {
             let mut session = match existing {
                 Some(s) => {
-                    let mut slot = active_child_slot.lock().unwrap_or_else(|e| e.into_inner());
-                    *slot = Some(Arc::clone(&s.child));
+                    let mut st = slot.lock().unwrap_or_else(|e| e.into_inner());
+                    if st.closed || task_cancel.is_cancelled() {
+                        drop(st);
+                        if let Ok(mut child) = s.child.lock() {
+                            child.terminate_and_reap();
+                        }
+                        return Err(ToolsError::Io(
+                            "MCP call cancelled before write".to_string(),
+                        ));
+                    }
+                    st.active = Some(Arc::clone(&s.child));
                     s
                 }
-                None => connect_mcp_session_sync(&cfg, &next_id, &active_child_slot, &closed_flag)?,
+                None => connect_mcp_session_sync(&cfg, &next_id, &slot, task_cancel)?,
             };
-            if task_cancel.is_cancelled() || closed_flag.load(Ordering::Acquire) {
+            if task_cancel.is_cancelled() || slot.lock().unwrap_or_else(|e| e.into_inner()).closed {
+                slot.lock().unwrap_or_else(|e| e.into_inner()).active = None;
                 if let Ok(mut child) = session.child.lock() {
                     child.terminate_and_reap();
                 }
@@ -523,7 +550,9 @@ impl McpClient {
                 "method": method_owned,
                 "params": params,
             });
+            request_sent_blocking.store(true, Ordering::Release);
             if let Err(err) = send_jsonrpc_line(&mut session.stdin, &req, &cfg.name) {
+                slot.lock().unwrap_or_else(|e| e.into_inner()).active = None;
                 if let Ok(mut child) = session.child.lock() {
                     child.terminate_and_reap();
                 }
@@ -533,6 +562,7 @@ impl McpClient {
             {
                 Ok(res) => Ok((session, res)),
                 Err(err) => {
+                    slot.lock().unwrap_or_else(|e| e.into_inner()).active = None;
                     if let Ok(mut child) = session.child.lock() {
                         child.terminate_and_reap();
                     }
@@ -549,22 +579,22 @@ impl McpClient {
                 rpc_cancel.cancel();
                 self.terminate_active_child_fast();
                 let _ = io_fut.await;
-                return Err((had_session, ToolsError::Io(format!("MCP server `{}` call cancelled", self.config.name))));
+                return Err((request_sent.load(Ordering::Acquire), ToolsError::Io(format!("MCP server `{}` call cancelled", self.config.name))));
             }
             _ = tokio::time::sleep(timeout_dur) => {
                 rpc_cancel.cancel();
                 self.terminate_active_child_fast();
                 let _ = io_fut.await;
-                return Err((true, ToolsError::Io(format!("MCP server `{}` call `{method}` timed out after {timeout_ms}ms", self.config.name))));
+                return Err((request_sent.load(Ordering::Acquire), ToolsError::Io(format!("MCP server `{}` call `{method}` timed out after {timeout_ms}ms", self.config.name))));
             }
             res = &mut io_fut => res,
         };
 
-        *self.active_child.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.slot.lock().unwrap_or_else(|e| e.into_inner()).active = None;
 
         match outcome {
             Ok(Ok((sess, val))) => {
-                if self.closed.load(Ordering::Acquire) {
+                if self.slot.lock().unwrap_or_else(|e| e.into_inner()).closed {
                     if let Ok(mut child) = sess.child.lock() {
                         child.terminate_and_reap();
                     }
@@ -579,10 +609,10 @@ impl McpClient {
                 *guard = Some(sess);
                 Ok(val)
             }
-            Ok(Err(err)) => Err((true, err)),
+            Ok(Err(err)) => Err((request_sent.load(Ordering::Acquire), err)),
             Err(BlockingError::CancelledBeforeStart(m)) => Err((false, ToolsError::Io(m))),
             Err(BlockingError::CancelledInFlight(m) | BlockingError::Failed(m)) => {
-                Err((true, ToolsError::Io(m)))
+                Err((request_sent.load(Ordering::Acquire), ToolsError::Io(m)))
             }
         }
     }

@@ -949,3 +949,101 @@ async fn phase2_session_approval_macro_service_fork_delete_and_streaming_tool_de
     app.close().await;
     let _ = std::fs::remove_dir_all(&ws);
 }
+
+#[tokio::test]
+async fn fork_session_validates_preconditions_before_lru_eviction() {
+    use cordis_agent_engine::{EnginePlugin, EngineService, RunRequest};
+    use cordis_agent_provider::ProviderPlugin;
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+
+    #[derive(Clone)]
+    struct OkSseTransport(Arc<Mutex<VecDeque<String>>>);
+    #[async_trait::async_trait]
+    impl HttpTransport for OkSseTransport {
+        async fn send(&self, _req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+            let sse = self.0.lock().unwrap().pop_front().expect("sse");
+            let bytes = Bytes::from(sse);
+            Ok(HttpResponse {
+                status: 200,
+                headers: BTreeMap::from([("content-type".into(), "text/event-stream".into())]),
+                body: Box::pin(stream::once(async move { Ok(bytes) })),
+            })
+        }
+    }
+
+    let ok_sse = || {
+        concat!(
+            "data: {\"id\":\"1\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"id\":\"1\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":2}}\n\n",
+            "data: [DONE]\n\n"
+        )
+        .to_string()
+    };
+
+    let app = App::new();
+    app.plugin(
+        Arc::new(ProviderPlugin::with_transport(Arc::new(OkSseTransport(
+            Arc::new(Mutex::new(VecDeque::from([ok_sse(), ok_sse()]))),
+        )))),
+        json!({
+            "providers": {
+                "p": { "api": "openai-completions", "base_url": "https://example.invalid/v1", "api_key": "k" }
+            },
+            "models": {
+                "m": { "id": "m", "provider": "p", "context_window": 128000 }
+            },
+            "default_model": "m"
+        }),
+    )
+    .await
+    .expect("provider");
+    app.plugin(
+        Arc::new(EnginePlugin::new()),
+        json!({
+            "default_model": "m",
+            "max_sessions": 2,
+            "session_eviction": "lru_idle"
+        }),
+    )
+    .await
+    .expect("engine");
+
+    let engine = EngineService::of(&app.root).expect("engine@1");
+    engine
+        .run(RunRequest::user_text("s1", "hello 1"), None)
+        .await
+        .expect("s1");
+    engine
+        .run(RunRequest::user_text("s2", "hello 2"), None)
+        .await
+        .expect("s2");
+
+    // Failing forks must NOT evict `s1` or `s2`.
+    assert!(engine.fork_session("missing", "s3", None).await.is_err());
+    assert_eq!(
+        engine
+            .fork_session("s1", "s2", None)
+            .await
+            .unwrap_err()
+            .kind,
+        EngineErrorKind::SessionBusy
+    );
+    let listed_before = engine.list_sessions().await.expect("list before");
+    assert_eq!(listed_before.len(), 2);
+    assert!(listed_before.contains(&"s1".to_string()));
+    assert!(listed_before.contains(&"s2".to_string()));
+
+    // Valid fork of `s2` -> `s3` evicts idle `s1` while protecting `s2`.
+    let forked = engine
+        .fork_session("s2", "s3", None)
+        .await
+        .expect("valid fork");
+    assert_eq!(forked.message_count, 2);
+    let listed_after = engine.list_sessions().await.expect("list after");
+    assert!(!listed_after.contains(&"s1".to_string()));
+    assert!(listed_after.contains(&"s2".to_string()));
+    assert!(listed_after.contains(&"s3".to_string()));
+
+    app.close().await;
+}

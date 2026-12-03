@@ -1378,6 +1378,27 @@ impl SessionCoordinator {
                 return Err(EngineError::session_busy(target_session_id));
             }
         }
+        // Validate all read-only preconditions BEFORE touching ephemeral capacity / LRU eviction
+        // so failing forks never evict innocent idle sessions.
+        if store
+            .contains_with_ctx(target_session_id, store_ctx)
+            .await?
+        {
+            return Err(EngineError::new(
+                EngineErrorKind::SessionBusy,
+                format!("target session `{target_session_id}` already exists"),
+            ));
+        }
+        let Some(mut src) = store.load_with_ctx(source_session_id, store_ctx).await? else {
+            return Err(EngineError::bad_request(format!(
+                "source session `{source_session_id}` does not exist"
+            )));
+        };
+        if let Some(limit) = up_to_message_count {
+            src.messages.truncate(limit);
+            cordis_agent_ir::validate_safe_session_prefix(&src.messages)
+                .map_err(EngineError::bad_request)?;
+        }
         self.ensure_ephemeral_capacity(
             store,
             max_sessions,

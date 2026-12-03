@@ -27,6 +27,12 @@ pub trait RunObserver: Send + Sync {
         false
     }
 
+    /// Whether this observer wants to receive live `AgentEvent::ToolCallOutputDelta` envelopes.
+    /// Defaults to `false` so incremental tool output incurs zero observer overhead unless opted in.
+    fn wants_tool_deltas(&self) -> bool {
+        false
+    }
+
     fn on_event<'a>(&'a self, ctx: &'a Ctx, envelope: &'a AgentEventEnvelope) -> BoxFuture<()>;
 }
 
@@ -72,7 +78,11 @@ impl CordisEventObserver {
 
 impl RunObserver for CordisEventObserver {
     fn wants_model_events(&self) -> bool {
-        self.include_model_events || self.include_tool_deltas
+        self.include_model_events
+    }
+
+    fn wants_tool_deltas(&self) -> bool {
+        self.include_tool_deltas
     }
 
     fn on_event<'a>(&'a self, ctx: &'a Ctx, envelope: &'a AgentEventEnvelope) -> BoxFuture<()> {
@@ -80,9 +90,7 @@ impl RunObserver for CordisEventObserver {
             AgentEvent::RunStarted { .. } => Some(EVENT_AGENT_RUN_STARTED),
             AgentEvent::TurnStarted { .. } => Some(EVENT_AGENT_TURN_STARTED),
             AgentEvent::ToolCallStarted { .. } => Some(EVENT_AGENT_TOOL_STARTED),
-            AgentEvent::ToolCallOutputDelta { .. }
-                if self.include_model_events || self.include_tool_deltas =>
-            {
+            AgentEvent::ToolCallOutputDelta { .. } if self.include_tool_deltas => {
                 Some(EVENT_AGENT_TOOL_DELTA)
             }
             AgentEvent::ToolCallFinished { .. } => Some(EVENT_AGENT_TOOL_FINISHED),

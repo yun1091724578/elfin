@@ -155,6 +155,9 @@ for raw in sys.stdin:
             has_key = "OPENAI_API_KEY" in os.environ
             result = {"content": [{"type": "text", "text": f"has_openai_key={has_key}"}], "isError": False}
         elif name == "slow":
+            flag_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "slow_started.flag")
+            with open(flag_path, "w") as f:
+                f.write("1")
             time.sleep(10.0)
             result = {"content": [{"type": "text", "text": "finished"}], "isError": False}
         elif name == "pixel":
@@ -298,10 +301,16 @@ async fn read_image_and_composite_mcp_e2e_with_approval_streaming_and_cancel() {
             .await
             .expect("mount mcp plugin");
 
+        let slow_flag = tmp.0.join("slow_started.flag");
         let slow_cancel = CancelToken::new();
         let cancel_trigger = slow_cancel.clone();
         tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+            for _ in 0..200 {
+                if slow_flag.exists() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            }
             cancel_trigger.cancel();
         });
         let cancel_err = cancel_app
@@ -317,8 +326,15 @@ async fn read_image_and_composite_mcp_e2e_with_approval_streaming_and_cancel() {
                 }),
                 cordis::core::CallOptions::new().with_cancel(slow_cancel),
             )
-            .await;
-        assert!(cancel_err.is_err(), "expected slow MCP call to cancel");
+            .await
+            .expect_err("expected slow MCP call to cancel");
+        let payload = cancel_err
+            .downcast_ref::<cordis::core::ErrorPayload>()
+            .expect("expected ErrorPayload on cold-start in-flight MCP cancel");
+        assert_eq!(
+            payload.certainty, "unknown",
+            "cold-start in-flight cancel after tools/call write must report certainty=unknown: {payload:?}"
+        );
 
         let pixel_raw = cancel_app
             .root

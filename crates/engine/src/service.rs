@@ -488,19 +488,28 @@ impl EngineService {
             .await
     }
 
-    async fn clear_session_approval_rules_best_effort(&self, session_id: &str) {
-        if self.ctx.get(APPROVAL_SERVICE_KEY).is_some() {
-            let _ = self
-                .ctx
-                .call_iface_with(
-                    APPROVAL_SERVICE_KEY,
-                    1,
-                    "clear_session_rules",
-                    serde_json::json!([session_id]),
-                    CallOptions::new(),
-                )
-                .await;
+    async fn clear_session_approval_rules_best_effort(
+        &self,
+        session_id: &str,
+        store_ctx: &StoreCallCtx,
+    ) {
+        let supports_clear = self
+            .ctx
+            .get(APPROVAL_SERVICE_KEY)
+            .and_then(|d| d.adapter())
+            .is_some_and(|iface| iface.has_method("clear_session_rules"));
+        if !supports_clear {
+            return;
         }
+        let call_fut = self.ctx.call_iface_with(
+            APPROVAL_SERVICE_KEY,
+            1,
+            "clear_session_rules",
+            serde_json::json!([session_id]),
+            CallOptions::new().with_cancel(store_ctx.cancel.clone()),
+        );
+        let timeout_dur = store_ctx.timeout.unwrap_or(Duration::from_secs(5));
+        let _ = tokio::time::timeout(timeout_dur, call_fut).await;
     }
 
     /// Clear stored history for an idle `session_id` (fails closed with `SessionBusy` if running).
@@ -518,7 +527,7 @@ impl EngineService {
         self.coordinator
             .reset_if_idle(session_id, self.store.as_ref(), &store_ctx)
             .await?;
-        self.clear_session_approval_rules_best_effort(session_id)
+        self.clear_session_approval_rules_best_effort(session_id, &store_ctx)
             .await;
         Ok(())
     }
@@ -550,7 +559,7 @@ impl EngineService {
             .coordinator
             .delete_if_idle(session_id, self.store.as_ref(), &store_ctx)
             .await?;
-        self.clear_session_approval_rules_best_effort(session_id)
+        self.clear_session_approval_rules_best_effort(session_id, &store_ctx)
             .await;
         Ok(deleted)
     }

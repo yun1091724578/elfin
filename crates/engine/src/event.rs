@@ -160,10 +160,20 @@ impl EventSink {
             return;
         }
         if matches!(event, AgentEvent::ToolCallOutputDelta { .. }) {
+            let has_delta_observer = self.observers.iter().any(|o| o.wants_tool_deltas());
+            let permit = self
+                .event_tx
+                .as_ref()
+                .and_then(|tx| tx.clone().try_reserve_owned().ok());
+            if permit.is_none() && !has_delta_observer {
+                return;
+            }
             let env = self.wrap(event);
-            self.notify_observers(&env, budget).await;
-            if let Some(tx) = self.event_tx.as_ref() {
-                let _ = tx.try_send(env);
+            if has_delta_observer {
+                self.notify_observers(&env, budget).await;
+            }
+            if let Some(p) = permit {
+                p.send(env);
             }
             return;
         }
@@ -337,12 +347,12 @@ impl EventSink {
         if budget.is_aborted() && !is_tool_finished {
             return;
         }
-        let is_hot_delta = matches!(
-            env.event,
-            AgentEvent::ModelEvent { .. } | AgentEvent::ToolCallOutputDelta { .. }
-        );
+        let is_model_event = matches!(env.event, AgentEvent::ModelEvent { .. });
+        let is_tool_delta = matches!(env.event, AgentEvent::ToolCallOutputDelta { .. });
         for obs in &self.observers {
-            if is_hot_delta && !obs.wants_model_events() {
+            if (is_model_event && !obs.wants_model_events())
+                || (is_tool_delta && !obs.wants_tool_deltas())
+            {
                 continue;
             }
             if is_tool_finished {
