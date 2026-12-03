@@ -53,6 +53,13 @@ const PRODUCTION_SPAWN_ALLOWLIST: &[SpawnAllowEntry] = &[
         boundary: "std::process::Command::spawn for workspace shell tool; reaped by RAII ChildGuard + Job Object / process-tree kill on cancel/timeout",
     },
     SpawnAllowEntry {
+        file: "crates/tools/src/mcp.rs",
+        enclosing_fn: "spawn_mcp_child",
+        call_kind: ".spawn()",
+        count: 1,
+        boundary: "std::process::Command::spawn for stdio MCP server subprocess; reaped by ManagedChild Job Object / process-tree kill on cancel, timeout, or App::close",
+    },
+    SpawnAllowEntry {
         file: "crates/tools/src/bin/cordis-agent-tools-worker.rs",
         enclosing_fn: "spawn_worker_io_thread",
         call_kind: ".spawn()",

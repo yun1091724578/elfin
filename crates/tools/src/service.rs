@@ -3,8 +3,8 @@
 use crate::config::{validate_config, ToolsPluginConfig};
 use crate::error::{ToolExecOutcome, ToolsError, ToolsResult};
 use crate::fs_tools::{
-    edit_file_spec, exec_edit_file, exec_read_file, exec_search_files, read_file_spec,
-    search_files_spec, ReadLedger,
+    edit_file_spec, exec_edit_file, exec_read_file, exec_read_image, exec_search_files,
+    read_file_spec, read_image_spec, search_files_spec, ReadLedger,
 };
 use crate::sandbox::WorkspaceSandbox;
 use crate::shell::{exec_shell_with_sink, shell_spec};
@@ -86,7 +86,7 @@ impl ToolsService {
     /// Return the deterministic, canonically ordered tool catalog for `tools@1::list`.
     pub fn list(&self) -> Vec<ToolSpec> {
         let cfg = self.config();
-        let mut specs = vec![read_file_spec(), search_files_spec()];
+        let mut specs = vec![read_file_spec(), read_image_spec(), search_files_spec()];
         if cfg.enable_write {
             specs.push(edit_file_spec());
         }
@@ -131,6 +131,25 @@ impl ToolsService {
             "read_file" => {
                 match run_blocking_io(cancel, move |_| {
                     exec_read_file(&sandbox, &cfg, &ledger, req.arguments)
+                })
+                .await
+                {
+                    Ok(out) => ToolExecOutcome::Completed(out),
+                    Err(
+                        BlockingError::CancelledBeforeStart(m)
+                        | BlockingError::CancelledInFlight(m),
+                    ) => ToolExecOutcome::Cancelled {
+                        certainty: "not_executed",
+                        message: m,
+                    },
+                    Err(BlockingError::Failed(m)) => {
+                        ToolExecOutcome::Completed(ToolExecutionOutput::err_text(m))
+                    }
+                }
+            }
+            "read_image" => {
+                match run_blocking_io(cancel, move |_| {
+                    exec_read_image(&sandbox, &cfg, req.arguments)
                 })
                 .await
                 {

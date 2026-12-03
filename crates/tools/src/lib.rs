@@ -2,6 +2,7 @@
 //!
 //! Provides four foundational coding-agent tools over the `tools@1` Cordis service contract:
 //! - `read_file` (`read_only = true`, `parallel_safe = true`)
+//! - `read_image` (`read_only = true`, `parallel_safe = true`)
 //! - `search_files` (`read_only = true`, `parallel_safe = true`, honors `.gitignore`)
 //! - `edit_file` (`read_only = false`, `parallel_safe = false`, read-before-edit + atomic write + CRLF/BOM preservation)
 //! - `shell` (`read_only = false`, `parallel_safe = false`, env allowlisting + process-tree termination)
@@ -10,20 +11,29 @@
 //! - In-process Tier-1 [`ToolsPlugin`] / [`ToolsService`] (default)
 //! - Out-of-process Tier-3 [`RemoteToolsPlugin`] / [`RemoteToolsService`] (ADR 0003: fault-domain,
 //!   resource-limit, and credential isolation via a supervised `cordis-agent-tools-worker` subprocess)
+//! - Stdio MCP client [`McpToolsPlugin`] / [`McpToolsService`] + [`CompositeToolsPlugin`]
 
+pub mod composite;
 pub mod config;
 pub mod error;
 mod fs_tools;
 mod gitignore;
+pub mod mcp;
 pub mod plugin;
 pub mod remote;
 pub mod sandbox;
 pub mod service;
 mod shell;
 
+pub use composite::{CompositeToolsPlugin, CompositeToolsService};
 pub use config::{default_shell_env_allowlist, validate_config, ToolsPluginConfig};
 pub use cordis_process::JobLimits;
 pub use error::{ToolsError, ToolsResult};
+pub use fs_tools::load_image_from_path;
+pub use mcp::{
+    validate_mcp_plugin_config, validate_mcp_server_config, McpClient, McpServerConfig,
+    McpToolsPlugin, McpToolsPluginConfig, McpToolsService,
+};
 pub use plugin::ToolsPlugin;
 pub use remote::supervisor::{WorkerSpec, WorkerSupervisor};
 pub use remote::wire::{

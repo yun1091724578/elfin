@@ -1,0 +1,894 @@
+//! Minimal stdio JSON-RPC 2.0 MCP client and `"tools@1"` service/plugin (`McpToolsPlugin`).
+//!
+//! Built atop `rust-cordis-process` (`ManagedChild`, `JobLimits`, `apply_filtered_env`,
+//! `read_bounded_line`, `run_blocking_io`) so MCP subprocesses inherit:
+//! - Filtered environment isolation (secrets stripped by default);
+//! - Windows Job Object / Unix process-group tree kill on cancel, timeout, or `App::close()`;
+//! - Bounded NDJSON frame reads preventing unbounded memory growth;
+//! - Conservative `read_only = false` / `parallel_safe = false` defaults unless explicitly opted in.
+
+use crate::error::{ToolsError, ToolsResult};
+use cordis::core::{
+    BoxFuture, CallContext, CancelToken, Config, Ctx, Disposable, Dyn, ErrorPayload, ExternService,
+    Plugin, ResolveError, ValidationError,
+};
+use cordis_agent_ir::{
+    unwrap_wire_args, ImageContent, ToolDefinition, ToolExecutionOutput, ToolExecutionRequest,
+    ToolSpec, UserContent, MAX_SAFE_TIMEOUT_MS,
+};
+use cordis_process::{
+    apply_filtered_env, default_safe_env_allowlist, read_bounded_line, run_blocking_io,
+    BlockingError, BoundedLine, JobLimits, ManagedChild, DEFAULT_MAX_FRAME_BYTES,
+    MAX_ALLOWED_FRAME_BYTES,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{BufReader, BufWriter, Write};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
+use tokio::sync::Mutex as AsyncMutex;
+
+pub const DEFAULT_MCP_STARTUP_TIMEOUT_MS: u64 = 10_000;
+pub const DEFAULT_MCP_REQUEST_TIMEOUT_MS: u64 = 30_000;
+pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
+
+fn default_startup_timeout_ms() -> u64 {
+    DEFAULT_MCP_STARTUP_TIMEOUT_MS
+}
+
+fn default_request_timeout_ms() -> u64 {
+    DEFAULT_MCP_REQUEST_TIMEOUT_MS
+}
+
+fn default_max_frame_bytes() -> usize {
+    DEFAULT_MAX_FRAME_BYTES
+}
+
+/// Configuration for a single stdio MCP server subprocess.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct McpServerConfig {
+    /// Logical server name used as `<name>__<tool>` namespace prefix (`[A-Za-z0-9_-]+`).
+    pub name: String,
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub inherit_all_env: bool,
+    #[serde(default = "default_safe_env_allowlist")]
+    pub env_allowlist: Vec<String>,
+    #[serde(default = "default_startup_timeout_ms")]
+    pub startup_timeout_ms: u64,
+    #[serde(default = "default_request_timeout_ms")]
+    pub request_timeout_ms: u64,
+    #[serde(default = "default_max_frame_bytes")]
+    pub max_frame_bytes: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_memory_limit_bytes: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_process_limit: Option<u32>,
+    /// When `false` (default), every MCP tool is conservatively marked `read_only = false`
+    /// even if the server sets `annotations.readOnlyHint = true`.
+    #[serde(default)]
+    pub trust_read_only_annotations: bool,
+}
+
+impl Default for McpServerConfig {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            command: String::new(),
+            args: Vec::new(),
+            cwd: None,
+            env: BTreeMap::new(),
+            inherit_all_env: false,
+            env_allowlist: default_safe_env_allowlist(),
+            startup_timeout_ms: DEFAULT_MCP_STARTUP_TIMEOUT_MS,
+            request_timeout_ms: DEFAULT_MCP_REQUEST_TIMEOUT_MS,
+            max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
+            job_memory_limit_bytes: None,
+            active_process_limit: None,
+            trust_read_only_annotations: false,
+        }
+    }
+}
+
+pub fn validate_mcp_server_config(cfg: &McpServerConfig) -> std::result::Result<(), Vec<String>> {
+    let mut issues = Vec::new();
+    if cfg.name.trim().is_empty() {
+        issues.push("mcp server `name` must be non-empty".to_string());
+    } else if !cfg
+        .name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        issues.push(format!(
+            "mcp server `name` (`{}`) may only contain ASCII letters, digits, `-`, and `_`",
+            cfg.name
+        ));
+    }
+    if cfg.command.trim().is_empty() {
+        issues.push(format!(
+            "mcp server `{}` `command` must be non-empty",
+            cfg.name
+        ));
+    }
+    if cfg.startup_timeout_ms == 0 || cfg.startup_timeout_ms > MAX_SAFE_TIMEOUT_MS {
+        issues.push(format!(
+            "mcp server `{}` startup_timeout_ms must be in 1..={MAX_SAFE_TIMEOUT_MS}",
+            cfg.name
+        ));
+    }
+    if cfg.request_timeout_ms == 0 || cfg.request_timeout_ms > MAX_SAFE_TIMEOUT_MS {
+        issues.push(format!(
+            "mcp server `{}` request_timeout_ms must be in 1..={MAX_SAFE_TIMEOUT_MS}",
+            cfg.name
+        ));
+    }
+    if cfg.max_frame_bytes < 1024 || cfg.max_frame_bytes > MAX_ALLOWED_FRAME_BYTES {
+        issues.push(format!(
+            "mcp server `{}` max_frame_bytes must be in 1024..={MAX_ALLOWED_FRAME_BYTES}",
+            cfg.name
+        ));
+    }
+    if issues.is_empty() {
+        Ok(())
+    } else {
+        Err(issues)
+    }
+}
+
+fn mcp_bad_request_err(msg: impl Into<String>) -> cordis::core::Error {
+    Box::new(
+        ErrorPayload::new(msg.into())
+            .with_code("tools.bad_request")
+            .with_category("business")
+            .with_certainty("reported")
+            .with_retry("never"),
+    )
+}
+
+fn mcp_protocol_err(msg: impl Into<String>, certainty: &str) -> cordis::core::Error {
+    Box::new(
+        ErrorPayload::new(msg.into())
+            .with_code("tools.protocol")
+            .with_category("protocol")
+            .with_certainty(certainty)
+            .with_retry("unknown"),
+    )
+}
+
+fn mcp_cancel_err(msg: impl Into<String>, certainty: &str) -> cordis::core::Error {
+    Box::new(
+        ErrorPayload::new(msg.into())
+            .with_code("host_cancel")
+            .with_category("cancel")
+            .with_certainty(certainty)
+            .with_retry("unknown"),
+    )
+}
+
+struct McpSession {
+    child: Arc<StdMutex<ManagedChild>>,
+    stdin: BufWriter<ChildStdin>,
+    stdout: BufReader<ChildStdout>,
+}
+
+/// Single audited `std::process::Command::spawn()` site for stdio MCP servers.
+fn spawn_mcp_child(cfg: &McpServerConfig) -> std::io::Result<Child> {
+    let mut cmd = Command::new(&cfg.command);
+    cmd.args(&cfg.args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    if let Some(cwd) = cfg.cwd.as_deref() {
+        cmd.current_dir(cwd);
+    }
+    apply_filtered_env(&mut cmd, cfg.inherit_all_env, &cfg.env_allowlist);
+    for (k, v) in &cfg.env {
+        cmd.env(k, v);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd.spawn()
+}
+
+fn connect_mcp_session_sync(cfg: &McpServerConfig, next_id: &AtomicU64) -> ToolsResult<McpSession> {
+    let mut child = spawn_mcp_child(cfg).map_err(|e| {
+        ToolsError::Io(format!(
+            "failed to spawn MCP server `{}` (`{}`): {e}",
+            cfg.name, cfg.command
+        ))
+    })?;
+    let stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| ToolsError::Io(format!("MCP server `{}` stdin pipe missing", cfg.name)))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| ToolsError::Io(format!("MCP server `{}` stdout pipe missing", cfg.name)))?;
+    let limits = JobLimits {
+        job_memory_limit_bytes: cfg.job_memory_limit_bytes,
+        active_process_limit: cfg.active_process_limit,
+    };
+    let managed = ManagedChild::attach(child, limits).map_err(|e| {
+        ToolsError::Io(format!(
+            "failed to attach MCP server `{}` to job limits: {e}",
+            cfg.name
+        ))
+    })?;
+    let mut session = McpSession {
+        child: Arc::new(StdMutex::new(managed)),
+        stdin: BufWriter::new(stdin),
+        stdout: BufReader::new(stdout),
+    };
+
+    let init_id = next_id.fetch_add(1, Ordering::Relaxed);
+    let init_req = json!({
+        "jsonrpc": "2.0",
+        "id": init_id,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": MCP_PROTOCOL_VERSION,
+            "capabilities": {},
+            "clientInfo": {
+                "name": "cordis-agent",
+                "version": env!("CARGO_PKG_VERSION")
+            }
+        }
+    });
+    send_jsonrpc_line(&mut session.stdin, &init_req, &cfg.name)?;
+    let _init_res =
+        read_jsonrpc_response(&mut session.stdout, init_id, cfg.max_frame_bytes, &cfg.name)?;
+
+    let initialized_note = json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/initialized",
+        "params": {}
+    });
+    send_jsonrpc_line(&mut session.stdin, &initialized_note, &cfg.name)?;
+    Ok(session)
+}
+
+fn send_jsonrpc_line(
+    stdin: &mut BufWriter<ChildStdin>,
+    msg: &Value,
+    server_name: &str,
+) -> ToolsResult<()> {
+    let encoded = serde_json::to_string(msg).map_err(|e| {
+        ToolsError::Protocol(format!(
+            "failed to encode JSON-RPC message for MCP `{server_name}`: {e}"
+        ))
+    })?;
+    stdin
+        .write_all(encoded.as_bytes())
+        .and_then(|_| stdin.write_all(b"\n"))
+        .and_then(|_| stdin.flush())
+        .map_err(|e| {
+            ToolsError::Io(format!(
+                "failed to write to MCP server `{server_name}` stdin: {e}"
+            ))
+        })
+}
+
+fn read_jsonrpc_response(
+    stdout: &mut BufReader<ChildStdout>,
+    expected_id: u64,
+    max_frame_bytes: usize,
+    server_name: &str,
+) -> ToolsResult<Value> {
+    loop {
+        let line_bytes = match read_bounded_line(stdout, max_frame_bytes).map_err(|e| {
+            ToolsError::Io(format!(
+                "failed reading from MCP server `{server_name}` stdout: {e}"
+            ))
+        })? {
+            BoundedLine::Line(bytes) => bytes,
+            BoundedLine::TruncatedEof(_) | BoundedLine::Eof => {
+                return Err(ToolsError::Io(format!(
+                    "MCP server `{server_name}` closed stdout before responding to id={expected_id}"
+                )));
+            }
+            BoundedLine::TooLong(limit) => {
+                return Err(ToolsError::Protocol(format!(
+                    "MCP server `{server_name}` exceeded max_frame_bytes ({limit})"
+                )));
+            }
+        };
+        let text = String::from_utf8(line_bytes).map_err(|e| {
+            ToolsError::Protocol(format!(
+                "MCP server `{server_name}` emitted non-UTF-8 JSON-RPC frame: {e}"
+            ))
+        })?;
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let val: Value = serde_json::from_str(trimmed).map_err(|e| {
+            ToolsError::Protocol(format!(
+                "MCP server `{server_name}` emitted invalid JSON-RPC frame: {e}"
+            ))
+        })?;
+        let Some(resp_id) = val.get("id").and_then(Value::as_u64) else {
+            // Skip JSON-RPC notifications / logs without an `id`.
+            continue;
+        };
+        if resp_id != expected_id {
+            continue;
+        }
+        if let Some(err_obj) = val.get("error") {
+            let msg = err_obj
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown MCP JSON-RPC error");
+            let code = err_obj
+                .get("code")
+                .and_then(Value::as_i64)
+                .unwrap_or(-32000);
+            return Err(ToolsError::Protocol(format!(
+                "MCP server `{server_name}` error ({code}): {msg}"
+            )));
+        }
+        return Ok(val.get("result").cloned().unwrap_or(Value::Null));
+    }
+}
+
+/// Supervised stdio MCP client with lazy handshake, bounded NDJSON reads, and cooperative
+/// cancellation/timeout cleanup.
+pub struct McpClient {
+    config: McpServerConfig,
+    session: Arc<AsyncMutex<Option<McpSession>>>,
+    active_child: Arc<StdMutex<Option<Arc<StdMutex<ManagedChild>>>>>,
+    next_id: Arc<AtomicU64>,
+}
+
+impl McpClient {
+    pub fn new(config: McpServerConfig) -> ToolsResult<Self> {
+        validate_mcp_server_config(&config)
+            .map_err(|issues| ToolsError::Config(issues.join("; ")))?;
+        Ok(Self {
+            config,
+            session: Arc::new(AsyncMutex::new(None)),
+            active_child: Arc::new(StdMutex::new(None)),
+            next_id: Arc::new(AtomicU64::new(1)),
+        })
+    }
+
+    pub fn name(&self) -> &str {
+        &self.config.name
+    }
+
+    fn terminate_active_child_fast(&self) {
+        let child = self
+            .active_child
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(child_arc) = child {
+            if let Ok(mut guard) = child_arc.lock() {
+                guard.terminate_fast();
+            }
+        }
+    }
+
+    /// Terminate the active MCP server subprocess tree cleanly.
+    pub fn close(&self) {
+        self.terminate_active_child_fast();
+        if let Ok(mut guard) = self.session.try_lock() {
+            if let Some(sess) = guard.take() {
+                if let Ok(mut child) = sess.child.lock() {
+                    child.terminate_and_reap();
+                }
+            }
+        }
+    }
+
+    async fn call_jsonrpc(
+        &self,
+        method: &str,
+        params: Value,
+        cancel: &CancelToken,
+    ) -> std::result::Result<Value, (bool, ToolsError)> {
+        let mut guard = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                return Err((false, ToolsError::Io("MCP call cancelled before acquiring session".to_string())));
+            }
+            g = self.session.lock() => g,
+        };
+
+        let existing = guard.take();
+        let cfg = self.config.clone();
+        let next_id = Arc::clone(&self.next_id);
+        let active_child_slot = Arc::clone(&self.active_child);
+        let method_owned = method.to_string();
+        let timeout_ms = if existing.is_none() {
+            cfg.startup_timeout_ms.max(cfg.request_timeout_ms)
+        } else {
+            cfg.request_timeout_ms
+        };
+        let had_session = existing.is_some();
+
+        let rpc_cancel = cancel.child();
+        let rpc_cancel_for_blocking = rpc_cancel.clone();
+        let io_fut = run_blocking_io(rpc_cancel_for_blocking, move |task_cancel| {
+            let mut session = match existing {
+                Some(s) => s,
+                None => connect_mcp_session_sync(&cfg, &next_id)?,
+            };
+            {
+                let mut slot = active_child_slot.lock().unwrap_or_else(|e| e.into_inner());
+                *slot = Some(Arc::clone(&session.child));
+            }
+            if task_cancel.is_cancelled() {
+                return Err(ToolsError::Io(
+                    "MCP call cancelled before write".to_string(),
+                ));
+            }
+            let req_id = next_id.fetch_add(1, Ordering::Relaxed);
+            let req = json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": method_owned,
+                "params": params,
+            });
+            if let Err(err) = send_jsonrpc_line(&mut session.stdin, &req, &cfg.name) {
+                if let Ok(mut child) = session.child.lock() {
+                    child.terminate_and_reap();
+                }
+                return Err(err);
+            }
+            match read_jsonrpc_response(&mut session.stdout, req_id, cfg.max_frame_bytes, &cfg.name)
+            {
+                Ok(res) => Ok((session, res)),
+                Err(err) => {
+                    if let Ok(mut child) = session.child.lock() {
+                        child.terminate_and_reap();
+                    }
+                    Err(err)
+                }
+            }
+        });
+
+        tokio::pin!(io_fut);
+        let timeout_dur = Duration::from_millis(timeout_ms);
+        let outcome = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                rpc_cancel.cancel();
+                self.terminate_active_child_fast();
+                let _ = io_fut.await;
+                return Err((had_session, ToolsError::Io(format!("MCP server `{}` call cancelled", self.config.name))));
+            }
+            _ = tokio::time::sleep(timeout_dur) => {
+                rpc_cancel.cancel();
+                self.terminate_active_child_fast();
+                let _ = io_fut.await;
+                return Err((true, ToolsError::Io(format!("MCP server `{}` call `{method}` timed out after {timeout_ms}ms", self.config.name))));
+            }
+            res = &mut io_fut => res,
+        };
+
+        *self.active_child.lock().unwrap_or_else(|e| e.into_inner()) = None;
+
+        match outcome {
+            Ok(Ok((sess, val))) => {
+                *guard = Some(sess);
+                Ok(val)
+            }
+            Ok(Err(err)) => Err((true, err)),
+            Err(BlockingError::CancelledBeforeStart(m)) => Err((false, ToolsError::Io(m))),
+            Err(BlockingError::CancelledInFlight(m) | BlockingError::Failed(m)) => {
+                Err((true, ToolsError::Io(m)))
+            }
+        }
+    }
+
+    /// List tools exposed by this MCP server, prefixed as `<server>__<tool>`.
+    pub async fn list_tools(&self, cancel: &CancelToken) -> ToolsResult<Vec<ToolSpec>> {
+        let mut cursor: Option<String> = None;
+        let mut specs = Vec::new();
+        let mut seen = BTreeSet::new();
+        loop {
+            let params = match cursor.as_deref() {
+                Some(c) => json!({ "cursor": c }),
+                None => json!({}),
+            };
+            let result = self
+                .call_jsonrpc("tools/list", params, cancel)
+                .await
+                .map_err(|(_, e)| e)?;
+            let tools = result
+                .get("tools")
+                .and_then(Value::as_array)
+                .ok_or_else(|| {
+                    ToolsError::Protocol(format!(
+                        "MCP server `{}` tools/list missing `tools` array",
+                        self.config.name
+                    ))
+                })?;
+            for item in tools {
+                let raw_name = item.get("name").and_then(Value::as_str).ok_or_else(|| {
+                    ToolsError::Protocol(format!(
+                        "MCP server `{}` tool entry missing `name`",
+                        self.config.name
+                    ))
+                })?;
+                if raw_name.trim().is_empty() {
+                    return Err(ToolsError::Protocol(format!(
+                        "MCP server `{}` returned tool with empty name",
+                        self.config.name
+                    )));
+                }
+                let namespaced = format!("{}__{}", self.config.name, raw_name);
+                if !seen.insert(namespaced.clone()) {
+                    return Err(ToolsError::Protocol(format!(
+                        "MCP server `{}` returned duplicate tool `{namespaced}`",
+                        self.config.name
+                    )));
+                }
+                let description = item
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let parameters = item
+                    .get("inputSchema")
+                    .cloned()
+                    .filter(|v| v.is_object())
+                    .unwrap_or_else(|| json!({ "type": "object" }));
+                let read_only = self.config.trust_read_only_annotations
+                    && item
+                        .pointer("/annotations/readOnlyHint")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                specs.push(ToolSpec {
+                    definition: ToolDefinition {
+                        name: namespaced,
+                        description,
+                        parameters,
+                        strict: None,
+                    },
+                    parallel_safe: false,
+                    read_only,
+                });
+            }
+            match result
+                .get("nextCursor")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                Some(next) => cursor = Some(next.to_string()),
+                None => break,
+            }
+        }
+        Ok(specs)
+    }
+
+    /// Invoke `tools/call` on the MCP server for `raw_tool` (without `<server>__` prefix).
+    pub async fn call_tool(
+        &self,
+        raw_tool: &str,
+        arguments: Value,
+        cancel: &CancelToken,
+    ) -> std::result::Result<ToolExecutionOutput, (bool, ToolsError)> {
+        let params = json!({
+            "name": raw_tool,
+            "arguments": if arguments.is_null() { json!({}) } else { arguments },
+        });
+        let result = self.call_jsonrpc("tools/call", params, cancel).await?;
+        let is_error = result
+            .get("isError")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let mut content = Vec::new();
+        if let Some(items) = result.get("content").and_then(Value::as_array) {
+            for item in items {
+                let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
+                match kind {
+                    "text" => {
+                        if let Some(txt) = item.get("text").and_then(Value::as_str) {
+                            content.push(UserContent::text(txt));
+                        }
+                    }
+                    "image" => {
+                        if let (Some(data), Some(mime)) = (
+                            item.get("data").and_then(Value::as_str),
+                            item.get("mimeType").and_then(Value::as_str),
+                        ) {
+                            content.push(UserContent::Image(ImageContent {
+                                data: data.to_string(),
+                                mime_type: mime.to_string(),
+                                is_url: false,
+                            }));
+                        }
+                    }
+                    _ => {
+                        content.push(UserContent::text(item.to_string()));
+                    }
+                }
+            }
+        }
+        if content.is_empty() {
+            content.push(UserContent::text(if is_error {
+                "MCP tool returned error with empty content".to_string()
+            } else {
+                result.to_string()
+            }));
+        }
+        Ok(ToolExecutionOutput { content, is_error })
+    }
+}
+
+impl Drop for McpClient {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+/// Configuration for [`McpToolsPlugin`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct McpToolsPluginConfig {
+    pub servers: Vec<McpServerConfig>,
+}
+
+pub fn validate_mcp_plugin_config(
+    cfg: &McpToolsPluginConfig,
+) -> std::result::Result<(), Vec<String>> {
+    let mut issues = Vec::new();
+    let mut names = BTreeSet::new();
+    for srv in &cfg.servers {
+        if let Err(sub) = validate_mcp_server_config(srv) {
+            issues.extend(sub);
+        }
+        if !srv.name.trim().is_empty() && !names.insert(srv.name.clone()) {
+            issues.push(format!("duplicate MCP server name `{}`", srv.name));
+        }
+    }
+    if issues.is_empty() {
+        Ok(())
+    } else {
+        Err(issues)
+    }
+}
+
+/// Cordis `tools@1` service aggregating one or more stdio [`McpClient`] servers.
+pub struct McpToolsService {
+    clients: BTreeMap<String, Arc<McpClient>>,
+}
+
+impl McpToolsService {
+    pub fn new(servers: Vec<McpServerConfig>) -> ToolsResult<Self> {
+        let cfg = McpToolsPluginConfig { servers };
+        validate_mcp_plugin_config(&cfg).map_err(|issues| ToolsError::Config(issues.join("; ")))?;
+        let mut clients = BTreeMap::new();
+        for srv in cfg.servers {
+            let name = srv.name.clone();
+            clients.insert(name, Arc::new(McpClient::new(srv)?));
+        }
+        Ok(Self { clients })
+    }
+
+    pub fn of(ctx: &Ctx, service_key: &str) -> std::result::Result<Arc<Self>, ResolveError> {
+        ctx.require_as::<Self>(service_key)
+    }
+
+    pub async fn list_all(&self, cancel: &CancelToken) -> ToolsResult<Vec<ToolSpec>> {
+        let mut all = Vec::new();
+        for client in self.clients.values() {
+            all.extend(client.list_tools(cancel).await?);
+        }
+        all.sort_by(|a, b| a.definition.name.cmp(&b.definition.name));
+        Ok(all)
+    }
+
+    pub fn close_all(&self) {
+        for client in self.clients.values() {
+            client.close();
+        }
+    }
+
+    fn resolve_tool<'a>(&'a self, namespaced: &'a str) -> Option<(&'a Arc<McpClient>, &'a str)> {
+        let (server, raw_tool) = namespaced.split_once("__")?;
+        if raw_tool.is_empty() {
+            return None;
+        }
+        let client = self.clients.get(server)?;
+        Some((client, raw_tool))
+    }
+}
+
+impl ExternService for McpToolsService {
+    fn service(&self) -> &str {
+        "tools"
+    }
+
+    fn version(&self) -> u32 {
+        1
+    }
+
+    fn methods(&self) -> Vec<String> {
+        vec!["list".to_string(), "execute".to_string()]
+    }
+
+    fn has_method(&self, method: &str) -> bool {
+        matches!(method, "list" | "execute")
+    }
+
+    fn trace_native_calls(&self) -> bool {
+        true
+    }
+
+    fn call(
+        &self,
+        call_ctx: CallContext,
+        method: String,
+        args: Config,
+    ) -> BoxFuture<cordis::core::Result<Config>> {
+        let cancel = call_ctx.cancel().clone();
+        let clients = self.clients.clone();
+        match method.as_str() {
+            "list" => Box::pin(async move {
+                let svc = McpToolsService { clients };
+                let specs = svc
+                    .list_all(&cancel)
+                    .await
+                    .map_err(|e| mcp_protocol_err(e.to_string(), "not_executed"))?;
+                serde_json::to_value(&specs).map_err(|e| {
+                    mcp_protocol_err(
+                        format!("failed to serialize MCP tools@1::list response: {e}"),
+                        "not_executed",
+                    )
+                })
+            }),
+            "execute" => {
+                let req: ToolExecutionRequest = match serde_json::from_value(unwrap_wire_args(args))
+                {
+                    Ok(r) => r,
+                    Err(e) => {
+                        let msg = format!("invalid tools@1::execute request: {e}");
+                        return Box::pin(async move { Err(mcp_bad_request_err(msg)) });
+                    }
+                };
+                Box::pin(async move {
+                    let svc = McpToolsService { clients };
+                    let Some((client, raw_tool)) = svc.resolve_tool(&req.name) else {
+                        let out = ToolExecutionOutput::err_text(format!(
+                            "unknown MCP tool `{}`",
+                            req.name
+                        ));
+                        return serde_json::to_value(&out).map_err(|e| {
+                            mcp_protocol_err(
+                                format!("failed to serialize tools@1::execute output: {e}"),
+                                "unknown",
+                            )
+                        });
+                    };
+                    match client.call_tool(raw_tool, req.arguments, &cancel).await {
+                        Ok(out) => serde_json::to_value(&out).map_err(|e| {
+                            mcp_protocol_err(
+                                format!("failed to serialize MCP tools@1::execute output: {e}"),
+                                "unknown",
+                            )
+                        }),
+                        Err((in_flight, err)) => {
+                            let certainty = if in_flight { "unknown" } else { "not_executed" };
+                            if cancel.is_cancelled() {
+                                Err(mcp_cancel_err(err.to_string(), certainty))
+                            } else {
+                                Err(mcp_protocol_err(err.to_string(), certainty))
+                            }
+                        }
+                    }
+                })
+            }
+            other => {
+                let msg = format!("tools@1 has no method `{other}`");
+                Box::pin(async move { Err(mcp_bad_request_err(msg)) })
+            }
+        }
+    }
+}
+
+/// Cordis plugin mounting [`McpToolsService`] on `"tools@1"` (or a custom key).
+pub struct McpToolsPlugin {
+    service_key: String,
+    inline_servers: Option<Vec<McpServerConfig>>,
+}
+
+impl Default for McpToolsPlugin {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl McpToolsPlugin {
+    pub fn new() -> Self {
+        Self {
+            service_key: "tools@1".to_string(),
+            inline_servers: None,
+        }
+    }
+
+    pub fn with_servers(servers: Vec<McpServerConfig>) -> Self {
+        Self {
+            service_key: "tools@1".to_string(),
+            inline_servers: Some(servers),
+        }
+    }
+
+    pub fn with_service_key(mut self, key: impl Into<String>) -> Self {
+        self.service_key = key.into();
+        self
+    }
+}
+
+impl Plugin for McpToolsPlugin {
+    fn name(&self) -> &str {
+        "cordis-agent-mcp-tools"
+    }
+
+    fn version(&self) -> Option<&str> {
+        Some(env!("CARGO_PKG_VERSION"))
+    }
+
+    fn provision(&self) -> Vec<String> {
+        vec![self.service_key.clone()]
+    }
+
+    fn validate(&self, raw: Config) -> std::result::Result<Config, ValidationError> {
+        if raw.is_null() {
+            return Ok(raw);
+        }
+        let parsed: McpToolsPluginConfig =
+            serde_json::from_value(raw.clone()).map_err(|e| ValidationError {
+                issues: vec![format!("MCP config schema error: {e}")],
+            })?;
+        validate_mcp_plugin_config(&parsed).map_err(|issues| ValidationError { issues })?;
+        Ok(raw)
+    }
+
+    fn apply(&self, ctx: Ctx, config: Config) -> BoxFuture<cordis::core::Result<()>> {
+        let service_key = self.service_key.clone();
+        let inline_servers = self.inline_servers.clone();
+        Box::pin(async move {
+            let servers = if let Some(srvs) = inline_servers {
+                srvs
+            } else if config.is_null() {
+                Vec::new()
+            } else {
+                let parsed: McpToolsPluginConfig =
+                    serde_json::from_value(config).map_err(|e| -> cordis::core::Error {
+                        format!("invalid cordis-agent-mcp-tools config: {e}").into()
+                    })?;
+                parsed.servers
+            };
+            let svc = Arc::new(
+                McpToolsService::new(servers)
+                    .map_err(|e| -> cordis::core::Error { Box::new(e) })?,
+            );
+            let close_svc = Arc::clone(&svc);
+            ctx.effect(move |_| {
+                Disposable::sync(move || {
+                    close_svc.close_all();
+                })
+            });
+            let dyn_service = Dyn::shared(Arc::clone(&svc)).with_adapter(svc);
+            ctx.provide(&service_key, dyn_service)?;
+            Ok(())
+        })
+    }
+}

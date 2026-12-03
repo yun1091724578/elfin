@@ -224,9 +224,21 @@ const INTRA_CRATE_MODULE_TIERS: &[ModuleTierSpec] = &[
     },
     ModuleTierSpec {
         crate_dir: "tools",
+        module_prefix: "mcp",
+        subtree: false,
+        tier: 3,
+    },
+    ModuleTierSpec {
+        crate_dir: "tools",
         module_prefix: "service",
         subtree: false,
         tier: 4,
+    },
+    ModuleTierSpec {
+        crate_dir: "tools",
+        module_prefix: "composite",
+        subtree: false,
+        tier: 5,
     },
     ModuleTierSpec {
         crate_dir: "tools",

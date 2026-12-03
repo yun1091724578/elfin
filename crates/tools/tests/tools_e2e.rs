@@ -152,12 +152,18 @@ async fn t1_tool_catalog_read_only_flags_and_config_toggles() {
     let names: Vec<&str> = specs.iter().map(|s| s.definition.name.as_str()).collect();
     assert_eq!(
         names,
-        vec!["edit_file", "read_file", "search_files", "shell"]
+        vec![
+            "edit_file",
+            "read_file",
+            "read_image",
+            "search_files",
+            "shell"
+        ]
     );
 
     for spec in &specs {
         match spec.definition.name.as_str() {
-            "read_file" | "search_files" => {
+            "read_file" | "read_image" | "search_files" => {
                 assert!(spec.read_only && spec.parallel_safe, "{spec:?}");
             }
             "edit_file" | "shell" => {
@@ -177,7 +183,7 @@ async fn t1_tool_catalog_read_only_flags_and_config_toggles() {
         .into_iter()
         .map(|s| s.definition.name)
         .collect();
-    assert_eq!(ro_names, vec!["read_file", "search_files"]);
+    assert_eq!(ro_names, vec!["read_file", "read_image", "search_files"]);
 
     let denied_edit = ro_svc
         .execute(

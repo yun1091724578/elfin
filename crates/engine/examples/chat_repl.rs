@@ -548,7 +548,7 @@ async fn main() {
     let mut current_model = args.model;
     println!("cordis-agent DeepSeek REPL (model={current_model}, session={session_id})");
     println!(
-        "Commands: /model <id> | /sessions | /fork <new_id> | /delete <id> | /reset | /exit\n"
+        "Commands: /model <id> | /image <path> [prompt] | /sessions | /fork <new_id> | /delete <id> | /reset | /exit\n"
     );
 
     loop {
@@ -602,6 +602,27 @@ async fn main() {
                 match engine.delete_session(del_id).await {
                     Ok(deleted) => println!("  [delete `{del_id}`: deleted={deleted}]"),
                     Err(err) => eprintln!("  [delete error] {:?}: {}", err.kind, err.message),
+                }
+            }
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("/image ") {
+            let rest = rest.trim();
+            let (img_path, prompt) = match rest.split_once(char::is_whitespace) {
+                Some((p, q)) => (p.trim(), q.trim()),
+                None => (rest, "Describe this image."),
+            };
+            if !img_path.is_empty() {
+                match cordis_agent_tools::load_image_from_path(
+                    std::path::Path::new(img_path),
+                    2 * 1024 * 1024,
+                ) {
+                    Ok(img) => {
+                        let mut req = RunRequest::user_text(&session_id, prompt);
+                        req.input.push(cordis_agent_engine::UserContent::Image(img));
+                        run_request(&engine, &current_model, req).await;
+                    }
+                    Err(err) => eprintln!("  [image error] {err}"),
                 }
             }
             continue;

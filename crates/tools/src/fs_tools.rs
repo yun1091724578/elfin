@@ -14,7 +14,7 @@ use crate::config::ToolsPluginConfig;
 use crate::gitignore::{glob_segment_match, GitIgnoreStack};
 use crate::sandbox::WorkspaceSandbox;
 use cordis::core::CancelToken;
-use cordis_agent_ir::{ToolDefinition, ToolExecutionOutput, ToolSpec};
+use cordis_agent_ir::{ImageContent, ToolDefinition, ToolExecutionOutput, ToolSpec, UserContent};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -195,6 +195,25 @@ pub(crate) fn edit_file_spec() -> ToolSpec {
                 }
             },
             "required": ["path", "new_text"],
+            "additionalProperties": false
+        }),
+        strict: None,
+    })
+}
+
+pub(crate) fn read_image_spec() -> ToolSpec {
+    ToolSpec::read_only_parallel(ToolDefinition {
+        name: "read_image".to_string(),
+        description: "Load a workspace image file (PNG, JPEG, GIF, or WebP) as a base64 multimodal content block.".to_string(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Relative or absolute path inside the workspace."
+                }
+            },
+            "required": ["path"],
             "additionalProperties": false
         }),
         strict: None,
@@ -1037,6 +1056,123 @@ fn truncate_line(line: &str, max_bytes: usize) -> &str {
         end -= 1;
     }
     &line[..end]
+}
+
+const BASE64_TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+pub(crate) fn encode_base64(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as usize;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as usize;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as usize;
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(BASE64_TABLE[(triple >> 18) & 0x3F] as char);
+        out.push(BASE64_TABLE[(triple >> 12) & 0x3F] as char);
+        if chunk.len() > 1 {
+            out.push(BASE64_TABLE[(triple >> 6) & 0x3F] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(BASE64_TABLE[triple & 0x3F] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+pub(crate) fn detect_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
+/// Load a bounded regular image file (PNG, JPEG, GIF, or WebP) into an [`ImageContent`] block.
+pub fn load_image_from_path(path: &Path, max_bytes: usize) -> Result<ImageContent, String> {
+    let (_meta, bytes) = read_regular_file_bounded(path, max_bytes).map_err(|err| match err {
+        ReadBoundedError::NotRegularFile => {
+            format!("`{}` is not a regular file", path.display())
+        }
+        ReadBoundedError::TooLarge { len, limit } => format!(
+            "image `{}` is {len} bytes, exceeding max_bytes ({limit})",
+            path.display()
+        ),
+        ReadBoundedError::Io(e) => format!("failed to read `{}`: {e}", path.display()),
+    })?;
+    let mime = detect_image_mime(&bytes).ok_or_else(|| {
+        format!(
+            "`{}` is not a supported image (expected PNG, JPEG, GIF, or WebP)",
+            path.display()
+        )
+    })?;
+    Ok(ImageContent {
+        data: encode_base64(&bytes),
+        mime_type: mime.to_string(),
+        is_url: false,
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReadImageArgs {
+    path: String,
+}
+
+pub(crate) fn exec_read_image(
+    sandbox: &WorkspaceSandbox,
+    cfg: &ToolsPluginConfig,
+    args: Value,
+) -> ToolExecutionOutput {
+    let parsed: ReadImageArgs = match serde_json::from_value(args) {
+        Ok(a) => a,
+        Err(e) => return ToolExecutionOutput::err_text(format!("invalid read_image args: {e}")),
+    };
+    let canonical = match sandbox.resolve_existing(&parsed.path) {
+        Ok(p) => p,
+        Err(e) => return ToolExecutionOutput::err_text(e.to_string()),
+    };
+    let display = sandbox.display_rel(&canonical);
+    let (_meta, bytes) = match read_regular_file_bounded(&canonical, cfg.max_file_bytes) {
+        Ok(v) => v,
+        Err(ReadBoundedError::NotRegularFile) => {
+            return ToolExecutionOutput::err_text(format!("`{display}` is not a regular file"));
+        }
+        Err(ReadBoundedError::TooLarge { len, limit }) => {
+            return ToolExecutionOutput::err_text(format!(
+                "image `{display}` is {len} bytes, exceeding max_file_bytes ({limit})"
+            ));
+        }
+        Err(ReadBoundedError::Io(e)) => {
+            return ToolExecutionOutput::err_text(format!("failed to read `{display}`: {e}"));
+        }
+    };
+    let Some(mime) = detect_image_mime(&bytes) else {
+        return ToolExecutionOutput::err_text(format!(
+            "`{display}` is not a supported image (expected PNG, JPEG, GIF, or WebP)"
+        ));
+    };
+    let byte_len = bytes.len();
+    ToolExecutionOutput {
+        content: vec![
+            UserContent::text(format!("Loaded image {display} ({mime}, {byte_len} bytes)")),
+            UserContent::Image(ImageContent {
+                data: encode_base64(&bytes),
+                mime_type: mime.to_string(),
+                is_url: false,
+            }),
+        ],
+        is_error: false,
+    }
 }
 
 #[cfg(test)]
