@@ -32,6 +32,16 @@ use std::time::Duration;
 // Test Helpers: Deterministic Clock, Tape Builders, Mock `tools@1` Plugin
 // ============================================================================
 
+async fn mount_allow_all_engine(app: &App) {
+    app.plugin(Arc::new(EnginePlugin::new()), allow_all_cfg())
+        .await
+        .unwrap();
+}
+
+fn allow_all_cfg() -> Config {
+    json!({ "approval_mode": "allow_all" })
+}
+
 struct SteppingClock(AtomicU64);
 impl SteppingClock {
     fn new(start: u64) -> Self {
@@ -377,7 +387,7 @@ async fn t1_multiturn_tools_prefix_freeze_barrier_concurrency_and_duplicate_id_s
                 .with_clock(Arc::new(SteppingClock::new(1_000)))
                 .with_run_id_generator(Arc::new(AtomicRunIdGenerator::new())),
         ),
-        json!({ "default_system_prompt": "frozen sys prompt" }),
+        json!({ "default_system_prompt": "frozen sys prompt", "approval_mode": "allow_all" }),
     )
     .await
     .unwrap();
@@ -473,9 +483,7 @@ async fn t1b_duplicate_tool_names_from_tools_list_fail_closed() {
     app.plugin(Arc::new(MockToolsPlugin { svc: tools_svc }), Config::Null)
         .await
         .unwrap();
-    app.plugin(Arc::new(EnginePlugin::new()), Config::Null)
-        .await
-        .unwrap();
+    mount_allow_all_engine(&app).await;
 
     let engine = EngineService::of(&app.root).unwrap();
     let res = engine
@@ -514,9 +522,7 @@ async fn t2_tool_self_healing_timeout_and_utf8_output_truncation() {
         )
         .await
         .unwrap();
-        app.plugin(Arc::new(EnginePlugin::new()), Config::Null)
-            .await
-            .unwrap();
+        mount_allow_all_engine(&app).await;
         let engine = EngineService::of(&app.root).unwrap();
         let res = engine
             .run(RunRequest::user_text("no-tools", "hello"), None)
@@ -592,7 +598,8 @@ async fn t2_tool_self_healing_timeout_and_utf8_output_truncation() {
             Arc::new(EnginePlugin::new()),
             json!({
                 "max_tool_output_bytes": 1024,
-                "default_tool_timeout_ms": 40
+                "default_tool_timeout_ms": 40,
+                "approval_mode": "allow_all"
             }),
         )
         .await
@@ -664,9 +671,7 @@ async fn t3_stop_reason_routing_and_length_truncated_tool_recovery() {
         app.plugin(Arc::new(MockToolsPlugin { svc: tools_svc }), Config::Null)
             .await
             .unwrap();
-        app.plugin(Arc::new(EnginePlugin::new()), Config::Null)
-            .await
-            .unwrap();
+        mount_allow_all_engine(&app).await;
         let engine = EngineService::of(&app.root).unwrap();
         let res = engine
             .run(RunRequest::user_text("compat-stop", "run"), None)
@@ -696,9 +701,7 @@ async fn t3_stop_reason_routing_and_length_truncated_tool_recovery() {
         )
         .await
         .unwrap();
-        app.plugin(Arc::new(EnginePlugin::new()), Config::Null)
-            .await
-            .unwrap();
+        mount_allow_all_engine(&app).await;
         let engine = EngineService::of(&app.root).unwrap();
         let mut st = engine
             .run_stream(RunRequest::user_text("empty-tu", "go"), None)
@@ -771,9 +774,7 @@ async fn t3_stop_reason_routing_and_length_truncated_tool_recovery() {
         app.plugin(Arc::new(MockToolsPlugin { svc: tools_svc }), Config::Null)
             .await
             .unwrap();
-        app.plugin(Arc::new(EnginePlugin::new()), Config::Null)
-            .await
-            .unwrap();
+        mount_allow_all_engine(&app).await;
 
         let engine = EngineService::of(&app.root).unwrap();
         let res = engine
@@ -867,9 +868,7 @@ async fn t3_stop_reason_routing_and_length_truncated_tool_recovery() {
         app.plugin(Arc::new(PrematureProviderPlugin), Config::Null)
             .await
             .unwrap();
-        app.plugin(Arc::new(EnginePlugin::new()), Config::Null)
-            .await
-            .unwrap();
+        mount_allow_all_engine(&app).await;
         let engine = EngineService::of(&app.root).unwrap();
         let res = engine
             .run(RunRequest::user_text("eof-prov", "hi"), None)
@@ -925,9 +924,7 @@ async fn t4_cancel_turn_aborted_three_state_tools_turn1_vs_turn2_rollback_and_st
         )
         .await
         .unwrap();
-        app.plugin(Arc::new(EnginePlugin::new()), Config::Null)
-            .await
-            .unwrap();
+        mount_allow_all_engine(&app).await;
 
         let engine = EngineService::of(&app.root).unwrap();
         let mut st = engine
@@ -1020,9 +1017,7 @@ async fn t4_cancel_turn_aborted_three_state_tools_turn1_vs_turn2_rollback_and_st
         app.plugin(Arc::new(MockToolsPlugin { svc: tools_svc }), Config::Null)
             .await
             .unwrap();
-        app.plugin(Arc::new(EnginePlugin::new()), Config::Null)
-            .await
-            .unwrap();
+        mount_allow_all_engine(&app).await;
         let engine = EngineService::of(&app.root).unwrap();
         let mut st = engine
             .run_stream(RunRequest::user_text("cancel-tools", "run 3"), None)
@@ -1095,9 +1090,7 @@ async fn t4_cancel_turn_aborted_three_state_tools_turn1_vs_turn2_rollback_and_st
         app.plugin(Arc::new(MockToolsPlugin { svc: tools_svc }), Config::Null)
             .await
             .unwrap();
-        app.plugin(Arc::new(EnginePlugin::new()), Config::Null)
-            .await
-            .unwrap();
+        mount_allow_all_engine(&app).await;
 
         let engine = EngineService::of(&app.root).unwrap();
         // Run 1 fails on Turn 1 -> rolled back cleanly.
@@ -1160,9 +1153,7 @@ async fn t4_cancel_turn_aborted_three_state_tools_turn1_vs_turn2_rollback_and_st
         )
         .await
         .unwrap();
-        app.plugin(Arc::new(EnginePlugin::new()), Config::Null)
-            .await
-            .unwrap();
+        mount_allow_all_engine(&app).await;
 
         let mut st = app
             .root
@@ -1267,7 +1258,7 @@ async fn t5_steer_three_timings_queue_bounds_late_steer_and_unconsumed_return() 
             .unwrap();
         app.plugin(
             Arc::new(EnginePlugin::new()),
-            json!({ "max_steer_queue": 2 }),
+            json!({ "max_steer_queue": 2, "approval_mode": "allow_all" }),
         )
         .await
         .unwrap();
@@ -1381,9 +1372,7 @@ async fn t5_steer_three_timings_queue_bounds_late_steer_and_unconsumed_return() 
         )
         .await
         .unwrap();
-        app.plugin(Arc::new(EnginePlugin::new()), Config::Null)
-            .await
-            .unwrap();
+        mount_allow_all_engine(&app).await;
 
         let engine = EngineService::of(&app.root).unwrap();
         // Part 1: Steer arrives during Turn 1 before Stop -> Turn 2 executes seamlessly!
@@ -1458,9 +1447,7 @@ async fn t6_turn_budget_dual_face_trace_reload_and_app_close() {
         app.plugin(Arc::new(MockToolsPlugin { svc: tools_svc }), Config::Null)
             .await
             .unwrap();
-        app.plugin(Arc::new(EnginePlugin::new()), Config::Null)
-            .await
-            .unwrap();
+        mount_allow_all_engine(&app).await;
 
         let engine = EngineService::of(&app.root).unwrap();
         let mut req1 = RunRequest::user_text("b-turns", "go");
@@ -1518,9 +1505,7 @@ async fn t6_turn_budget_dual_face_trace_reload_and_app_close() {
         app.plugin(Arc::new(MockToolsPlugin { svc: tools_svc }), Config::Null)
             .await
             .unwrap();
-        app.plugin(Arc::new(EnginePlugin::new()), Config::Null)
-            .await
-            .unwrap();
+        mount_allow_all_engine(&app).await;
 
         let engine = EngineService::of(&app.root).unwrap();
         let mut req = RunRequest::user_text("b-wall", "go");
@@ -1570,7 +1555,7 @@ async fn t6_turn_budget_dual_face_trace_reload_and_app_close() {
         let engine_fiber = app
             .plugin(
                 Arc::new(EnginePlugin::new().with_session_store(shared_store)),
-                Config::Null,
+                allow_all_cfg(),
             )
             .await
             .unwrap();
@@ -1717,9 +1702,7 @@ async fn t6_turn_budget_dual_face_trace_reload_and_app_close() {
         )
         .await
         .unwrap();
-        app.plugin(Arc::new(EnginePlugin::new()), Config::Null)
-            .await
-            .unwrap();
+        mount_allow_all_engine(&app).await;
 
         let engine = EngineService::of(&app.root).unwrap();
         let mut st = engine
@@ -1752,7 +1735,7 @@ async fn t6b_default_in_memory_store_clears_when_provider_restarts_and_session_b
         .await
         .unwrap();
     let engine_fiber = app
-        .plugin(Arc::new(EnginePlugin::new()), Config::Null)
+        .plugin(Arc::new(EnginePlugin::new()), allow_all_cfg())
         .await
         .unwrap();
 
@@ -1811,7 +1794,7 @@ async fn t6b_default_in_memory_store_clears_when_provider_restarts_and_session_b
     )
     .await
     .unwrap();
-    app2.plugin(Arc::new(EnginePlugin::new()), Config::Null)
+    app2.plugin(Arc::new(EnginePlugin::new()), allow_all_cfg())
         .await
         .unwrap();
     let eng = EngineService::of(&app2.root).unwrap();
@@ -1905,7 +1888,7 @@ async fn t7_hardening_slow_consumer_close_timeout_bounds_hanging_tools_store_err
         .unwrap();
         app.plugin(
             Arc::new(EnginePlugin::new()),
-            json!({ "event_channel_capacity": 2 }),
+            json!({ "event_channel_capacity": 2, "approval_mode": "allow_all" }),
         )
         .await
         .unwrap();
@@ -1960,9 +1943,7 @@ async fn t7_hardening_slow_consumer_close_timeout_bounds_hanging_tools_store_err
         )
         .await
         .unwrap();
-        app.plugin(Arc::new(EnginePlugin::new()), Config::Null)
-            .await
-            .unwrap();
+        mount_allow_all_engine(&app).await;
         let engine = EngineService::of(&app.root).unwrap();
 
         let mut req_wall = RunRequest::user_text("overflow-wall", "hi");
@@ -2057,9 +2038,7 @@ async fn t7_hardening_slow_consumer_close_timeout_bounds_hanging_tools_store_err
         )
         .await
         .unwrap();
-        app.plugin(Arc::new(EnginePlugin::new()), Config::Null)
-            .await
-            .unwrap();
+        mount_allow_all_engine(&app).await;
 
         let engine = EngineService::of(&app.root).unwrap();
 
@@ -2148,7 +2127,7 @@ async fn t7_hardening_slow_consumer_close_timeout_bounds_hanging_tools_store_err
         .unwrap();
         app.plugin(
             Arc::new(EnginePlugin::new().with_session_store(store)),
-            Config::Null,
+            allow_all_cfg(),
         )
         .await
         .unwrap();
@@ -2187,9 +2166,12 @@ async fn t7_hardening_slow_consumer_close_timeout_bounds_hanging_tools_store_err
         )
         .await
         .unwrap();
-        app.plugin(Arc::new(EnginePlugin::new()), json!({ "max_sessions": 1 }))
-            .await
-            .unwrap();
+        app.plugin(
+            Arc::new(EnginePlugin::new()),
+            json!({ "max_sessions": 1, "approval_mode": "allow_all" }),
+        )
+        .await
+        .unwrap();
 
         let engine = EngineService::of(&app.root).unwrap();
         assert_eq!(
@@ -2209,12 +2191,9 @@ async fn t7_hardening_slow_consumer_close_timeout_bounds_hanging_tools_store_err
             EngineErrorKind::ResourceExhausted
         );
 
-        engine
-            .apply_config(EnginePluginConfig {
-                max_sessions: 2,
-                ..EnginePluginConfig::default()
-            })
-            .unwrap();
+        let mut next_cfg = engine.config();
+        next_cfg.max_sessions = 2;
+        engine.apply_config(next_cfg).unwrap();
 
         let r2 = engine
             .run(RunRequest::user_text("s2", "hi 2"), None)
@@ -2249,9 +2228,7 @@ async fn t7_hardening_slow_consumer_close_timeout_bounds_hanging_tools_store_err
         )
         .await
         .unwrap();
-        app.plugin(Arc::new(EnginePlugin::new()), Config::Null)
-            .await
-            .unwrap();
+        mount_allow_all_engine(&app).await;
 
         let val = app
             .root
@@ -2294,8 +2271,14 @@ async fn t7_hardening_slow_consumer_close_timeout_bounds_hanging_tools_store_err
             fn apply(&self, ctx: Ctx, _cfg: Config) -> BoxFuture<cordis::core::Result<()>> {
                 Box::pin(async move {
                     let svc = Arc::new(
-                        EngineService::with_ctx(&ctx, EnginePluginConfig::default())
-                            .map_err(|e| -> cordis::core::Error { Box::new(e) })?,
+                        EngineService::with_ctx(
+                            &ctx,
+                            EnginePluginConfig {
+                                approval_mode: cordis_agent_engine::ApprovalMode::AllowAll,
+                                ..EnginePluginConfig::default()
+                            },
+                        )
+                        .map_err(|e| -> cordis::core::Error { Box::new(e) })?,
                     );
                     ctx.provide(
                         ENGINE_SERVICE_KEY,
@@ -2482,7 +2465,7 @@ async fn t8_new_base_three_planes_optional_inject_trace_codes_and_cooperative_ca
     .await
     .unwrap();
     let engine_fiber = app
-        .plugin(Arc::new(EnginePlugin::new()), Config::Null)
+        .plugin(Arc::new(EnginePlugin::new()), allow_all_cfg())
         .await
         .unwrap();
 
@@ -2743,9 +2726,7 @@ async fn t9a_same_name_duplicate_and_empty_tool_call_ids_preserved_on_wire() {
         app.plugin(Arc::new(MockToolsPlugin { svc: tools_svc }), Config::Null)
             .await
             .unwrap();
-        app.plugin(Arc::new(EnginePlugin::new()), Config::Null)
-            .await
-            .unwrap();
+        mount_allow_all_engine(&app).await;
 
         let engine = EngineService::of(&app.root).unwrap();
         let res = engine
@@ -2923,9 +2904,7 @@ async fn t9a_same_name_duplicate_and_empty_tool_call_ids_preserved_on_wire() {
         app.plugin(Arc::new(MockToolsPlugin { svc: tools_svc }), Config::Null)
             .await
             .unwrap();
-        app.plugin(Arc::new(EnginePlugin::new()), Config::Null)
-            .await
-            .unwrap();
+        mount_allow_all_engine(&app).await;
 
         let engine = EngineService::of(&app.root).unwrap();
         let res = engine
@@ -2972,9 +2951,7 @@ async fn t9b_forced_tool_choice_relaxes_after_turn1_while_none_stays_frozen() {
         app.plugin(Arc::new(MockToolsPlugin { svc: tools_svc }), Config::Null)
             .await
             .unwrap();
-        app.plugin(Arc::new(EnginePlugin::new()), Config::Null)
-            .await
-            .unwrap();
+        mount_allow_all_engine(&app).await;
 
         let engine = EngineService::of(&app.root).unwrap();
         let mut req = RunRequest::user_text("tc-forced", "call tool once");
@@ -3060,9 +3037,7 @@ async fn t9b_forced_tool_choice_relaxes_after_turn1_while_none_stays_frozen() {
         app.plugin(Arc::new(MockToolsPlugin { svc: tools_svc }), Config::Null)
             .await
             .unwrap();
-        app.plugin(Arc::new(EnginePlugin::new()), Config::Null)
-            .await
-            .unwrap();
+        mount_allow_all_engine(&app).await;
 
         let engine = EngineService::of(&app.root).unwrap();
         let mut req = RunRequest::user_text("tc-none", "no tools");
@@ -3149,9 +3124,7 @@ async fn t9c_steer_zero_loss_across_truncated_turn1_max_turns_stop_and_persist_e
         )
         .await
         .unwrap();
-        app.plugin(Arc::new(EnginePlugin::new()), Config::Null)
-            .await
-            .unwrap();
+        mount_allow_all_engine(&app).await;
 
         let engine = EngineService::of(&app.root).unwrap();
         let mut st = engine
@@ -3221,9 +3194,7 @@ async fn t9c_steer_zero_loss_across_truncated_turn1_max_turns_stop_and_persist_e
         )
         .await
         .unwrap();
-        app.plugin(Arc::new(EnginePlugin::new()), Config::Null)
-            .await
-            .unwrap();
+        mount_allow_all_engine(&app).await;
 
         let engine = EngineService::of(&app.root).unwrap();
         let mut req = RunRequest::user_text("max-turns-stop-steer", "hello");
@@ -3342,7 +3313,7 @@ async fn t9c_steer_zero_loss_across_truncated_turn1_max_turns_stop_and_persist_e
         .unwrap();
         app.plugin(
             Arc::new(EnginePlugin::new().with_session_store(store)),
-            Config::Null,
+            allow_all_cfg(),
         )
         .await
         .unwrap();
@@ -3428,7 +3399,8 @@ async fn t9d_slow_event_consumer_does_not_starve_parallel_tools_or_misclassify_u
             Arc::new(EnginePlugin::new()),
             json!({
                 "event_channel_capacity": 1,
-                "default_tool_timeout_ms": 110
+                "default_tool_timeout_ms": 110,
+                "approval_mode": "allow_all"
             }),
         )
         .await
@@ -3505,7 +3477,10 @@ async fn t9d_slow_event_consumer_does_not_starve_parallel_tools_or_misclassify_u
             .unwrap();
         app.plugin(
             Arc::new(EnginePlugin::new()),
-            json!({ "event_channel_capacity": 1 }),
+            json!({
+                "event_channel_capacity": 1,
+                "approval_mode": "allow_all"
+            }),
         )
         .await
         .unwrap();
@@ -3615,9 +3590,7 @@ async fn t9e_mid_stream_cancel_preserves_accumulated_partial_and_early_run_start
         )
         .await
         .unwrap();
-        app.plugin(Arc::new(EnginePlugin::new()), Config::Null)
-            .await
-            .unwrap();
+        mount_allow_all_engine(&app).await;
 
         let engine = EngineService::of(&app.root).unwrap();
         let mut st = engine
@@ -3692,7 +3665,7 @@ async fn t9e_mid_stream_cancel_preserves_accumulated_partial_and_early_run_start
         .unwrap();
         app.plugin(
             Arc::new(EnginePlugin::new().with_session_store(Arc::new(AlwaysFailLoadStore))),
-            Config::Null,
+            allow_all_cfg(),
         )
         .await
         .unwrap();
@@ -3782,7 +3755,8 @@ async fn t9f_head_tail_truncation_turn_cap_and_image_cap() {
         json!({
             "max_tool_output_bytes": 1500,
             "max_turn_tool_output_bytes": 1200,
-            "max_tool_image_bytes": 1024
+            "max_tool_image_bytes": 1024,
+            "approval_mode": "allow_all"
         }),
     )
     .await
@@ -3882,9 +3856,7 @@ async fn t9g_wall_time_budget_deterministic_under_paused_tokio_clock() {
     app.plugin(Arc::new(MockToolsPlugin { svc: tools_svc }), Config::Null)
         .await
         .unwrap();
-    app.plugin(Arc::new(EnginePlugin::new()), Config::Null)
-        .await
-        .unwrap();
+    mount_allow_all_engine(&app).await;
 
     let engine = EngineService::of(&app.root).unwrap();
     let mut req = RunRequest::user_text("paused-clock", "hang forever");
@@ -4085,7 +4057,7 @@ async fn t10a_session_store_incremental_append_and_cas_conflict_detection() {
                 EnginePlugin::new()
                     .with_session_store(Arc::clone(&shared_store) as Arc<dyn SessionStore>),
             ),
-            Config::Null,
+            allow_all_cfg(),
         )
         .await
         .unwrap();
@@ -4371,7 +4343,7 @@ async fn t10c_cancel_grace_period_waits_for_tool_cleanup_and_bounds_hung_tools()
         .unwrap();
         app.plugin(
             Arc::new(EnginePlugin::new()),
-            json!({ "cancel_grace_ms": 500 }),
+            json!({ "cancel_grace_ms": 500, "approval_mode": "allow_all" }),
         )
         .await
         .unwrap();
@@ -4433,7 +4405,7 @@ async fn t10c_cancel_grace_period_waits_for_tool_cleanup_and_bounds_hung_tools()
             .unwrap();
         app.plugin(
             Arc::new(EnginePlugin::new()),
-            json!({ "cancel_grace_ms": 60 }),
+            json!({ "cancel_grace_ms": 60, "approval_mode": "allow_all" }),
         )
         .await
         .unwrap();
@@ -4560,7 +4532,7 @@ async fn t11_event_envelope_seq_coalescing_and_resume_without_duplicate_tools() 
                     .with_clock(Arc::new(SteppingClock::new(5_000)))
                     .with_run_id_generator(Arc::new(AtomicRunIdGenerator::new())),
             ),
-            json!({ "event_channel_capacity": 2 }),
+            json!({ "event_channel_capacity": 2, "approval_mode": "allow_all" }),
         )
         .await
         .unwrap();
@@ -4700,9 +4672,7 @@ async fn t11_event_envelope_seq_coalescing_and_resume_without_duplicate_tools() 
         app.plugin(Arc::new(MockToolsPlugin { svc: tools_svc }), Config::Null)
             .await
             .unwrap();
-        app.plugin(Arc::new(EnginePlugin::new()), Config::Null)
-            .await
-            .unwrap();
+        mount_allow_all_engine(&app).await;
 
         let engine = EngineService::of(&app.root).unwrap();
 
@@ -4812,7 +4782,7 @@ async fn t12a_context_policy_pruning_summarization_and_overflow_retry() {
             .unwrap();
         app.plugin(
             Arc::new(EnginePlugin::new().with_context_policy(policy)),
-            Config::Null,
+            allow_all_cfg(),
         )
         .await
         .unwrap();
@@ -4911,7 +4881,7 @@ async fn t12a_context_policy_pruning_summarization_and_overflow_retry() {
             .unwrap();
         app.plugin(
             Arc::new(EnginePlugin::new().with_context_policy(policy)),
-            Config::Null,
+            allow_all_cfg(),
         )
         .await
         .unwrap();
@@ -5009,7 +4979,7 @@ async fn t12b_tool_policy_fail_closed_approval_doom_loop_and_spill() {
         // GovernedToolPolicy with NO ApprovalProvider -> read_only passes, write fails closed!
         app.plugin(
             Arc::new(EnginePlugin::new().with_tool_policy(Arc::new(GovernedToolPolicy::new()))),
-            Config::Null,
+            allow_all_cfg(),
         )
         .await
         .unwrap();
@@ -5129,7 +5099,7 @@ async fn t12b_tool_policy_fail_closed_approval_doom_loop_and_spill() {
             .unwrap();
         app.plugin(
             Arc::new(EnginePlugin::new().with_tool_policy(policy)),
-            Config::Null,
+            allow_all_cfg(),
         )
         .await
         .unwrap();
@@ -5224,7 +5194,7 @@ async fn t12b_tool_policy_fail_closed_approval_doom_loop_and_spill() {
             .unwrap();
         app.plugin(
             Arc::new(EnginePlugin::new().with_tool_policy(Arc::new(RewritePolicy))),
-            Config::Null,
+            allow_all_cfg(),
         )
         .await
         .unwrap();
@@ -5266,9 +5236,7 @@ async fn t12c_observer_cordis_ctx_emit_lifecycle_and_hung_listener_bound() {
         app.plugin(Arc::new(MockToolsPlugin { svc: tools_svc }), Config::Null)
             .await
             .unwrap();
-        app.plugin(Arc::new(EnginePlugin::new()), Config::Null)
-            .await
-            .unwrap();
+        mount_allow_all_engine(&app).await;
 
         let topics = Arc::new(Mutex::new(Vec::<String>::new()));
         let any_seqs = Arc::new(Mutex::new(Vec::<u64>::new()));
@@ -5373,9 +5341,7 @@ async fn t12c_observer_cordis_ctx_emit_lifecycle_and_hung_listener_bound() {
         )
         .await
         .unwrap();
-        app.plugin(Arc::new(EnginePlugin::new()), Config::Null)
-            .await
-            .unwrap();
+        mount_allow_all_engine(&app).await;
         app.root.on(EVENT_AGENT_RUN_FINISHED, |_| {
             Box::pin(async {
                 std::future::pending::<()>().await;
@@ -5454,7 +5420,7 @@ async fn t13_phase1_orphan_repair_turn1_budget_flush_grace_retention_and_store_g
             Arc::new(
                 EnginePlugin::new().with_session_store(Arc::clone(&store) as Arc<dyn SessionStore>),
             ),
-            Config::Null,
+            allow_all_cfg(),
         )
         .await
         .unwrap();
@@ -5512,9 +5478,7 @@ async fn t13_phase1_orphan_repair_turn1_budget_flush_grace_retention_and_store_g
         app.plugin(Arc::new(MockToolsPlugin { svc: tools_svc }), Config::Null)
             .await
             .unwrap();
-        app.plugin(Arc::new(EnginePlugin::new()), Config::Null)
-            .await
-            .unwrap();
+        mount_allow_all_engine(&app).await;
 
         let engine = EngineService::of(&app.root).unwrap();
         let mut req = RunRequest::user_text("t1-budget-flush", "remember my prompt");
@@ -5631,7 +5595,7 @@ async fn t13_phase1_orphan_repair_turn1_budget_flush_grace_retention_and_store_g
         .unwrap();
         app.plugin(
             Arc::new(EnginePlugin::new()),
-            json!({ "cancel_grace_ms": 500 }),
+            json!({ "cancel_grace_ms": 500, "approval_mode": "allow_all" }),
         )
         .await
         .unwrap();
@@ -5841,7 +5805,7 @@ async fn t14_phase2_kv_cache_frozen_checkpoint_persists_across_runs_and_scales_w
                     .with_session_store(Arc::clone(&store) as Arc<dyn SessionStore>)
                     .with_context_policy(policy),
             ),
-            Config::Null,
+            allow_all_cfg(),
         )
         .await
         .unwrap();
@@ -5949,9 +5913,7 @@ async fn t14_phase2_kv_cache_frozen_checkpoint_persists_across_runs_and_scales_w
         app.plugin(Arc::new(MockToolsPlugin { svc: tools_svc }), Config::Null)
             .await
             .unwrap();
-        app.plugin(Arc::new(EnginePlugin::new()), Config::Null)
-            .await
-            .unwrap();
+        mount_allow_all_engine(&app).await;
 
         let engine = EngineService::of(&app.root).unwrap();
         let res = engine
@@ -6243,9 +6205,7 @@ async fn t15_phase3_approval_service_read_only_mode_and_p2_fixes() {
         app.plugin(Arc::new(MockToolsPlugin { svc: tools_svc }), Config::Null)
             .await
             .unwrap();
-        app.plugin(Arc::new(EnginePlugin::new()), Config::Null)
-            .await
-            .unwrap();
+        mount_allow_all_engine(&app).await;
 
         let engine = EngineService::of(&app.root).unwrap();
         let mut req = RunRequest::user_text("ro-1", "inspect only");
@@ -6364,9 +6324,7 @@ async fn t15_phase3_approval_service_read_only_mode_and_p2_fixes() {
         app.plugin(Arc::new(EmptyDoneProviderPlugin), Config::Null)
             .await
             .unwrap();
-        app.plugin(Arc::new(EnginePlugin::new()), Config::Null)
-            .await
-            .unwrap();
+        mount_allow_all_engine(&app).await;
         let engine = EngineService::of(&app.root).unwrap();
         let res = engine
             .run(RunRequest::user_text("empty-asst", "hello"), None)
@@ -6467,7 +6425,7 @@ async fn t15_phase3_approval_service_read_only_mode_and_p2_fixes() {
             .unwrap();
         app.plugin(
             Arc::new(EnginePlugin::new().with_tool_policy(policy)),
-            Config::Null,
+            allow_all_cfg(),
         )
         .await
         .unwrap();

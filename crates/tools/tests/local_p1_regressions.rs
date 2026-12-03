@@ -1,0 +1,335 @@
+use cordis::core::{App, CallOptions, CancelToken, Plugin};
+use cordis_agent_tools::{
+    ToolExecutionRequest, ToolsPlugin, ToolsPluginConfig, ToolsService, TOOLS_SERVICE_KEY,
+};
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+static P1_WS_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct TempWorkspace {
+    path: PathBuf,
+}
+
+impl TempWorkspace {
+    fn new(tag: &str) -> Self {
+        let id = P1_WS_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("cordis_tools_p1_{tag}_{}_{id}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).expect("create temp workspace");
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempWorkspace {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+fn text_of(out: &cordis_agent_ir::ToolExecutionOutput) -> String {
+    out.content
+        .iter()
+        .filter_map(|c| match c {
+            cordis_agent_ir::UserContent::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[tokio::test]
+async fn p1_edit_file_rejects_oversized_new_file_and_replace_all_expansion() {
+    let ws = TempWorkspace::new("edit_bounds");
+    let target = ws.path().join("expand.txt");
+    std::fs::write(&target, "x\n".repeat(20)).expect("seed file");
+
+    let svc = ToolsService::new(ToolsPluginConfig {
+        workspace_root: Some(ws.path().to_string_lossy().into_owned()),
+        max_file_bytes: 1024,
+        require_read_before_edit: false,
+        ..ToolsPluginConfig::default()
+    })
+    .expect("open tools");
+
+    let create_out = svc
+        .execute(
+            ToolExecutionRequest {
+                tool_call_id: "c1".into(),
+                name: "edit_file".into(),
+                arguments: json!({
+                    "path": "too_big.txt",
+                    "create_if_missing": true,
+                    "new_text": "a".repeat(2000),
+                }),
+                timeout_ms: None,
+            },
+            CancelToken::new(),
+        )
+        .await;
+    assert!(create_out.is_error);
+    assert!(text_of(&create_out).contains("max_file_bytes"));
+    assert!(!ws.path().join("too_big.txt").exists());
+
+    let expand_out = svc
+        .execute(
+            ToolExecutionRequest {
+                tool_call_id: "c2".into(),
+                name: "edit_file".into(),
+                arguments: json!({
+                    "path": "expand.txt",
+                    "old_text": "x",
+                    "new_text": "y".repeat(200),
+                    "replace_all": true,
+                }),
+                timeout_ms: None,
+            },
+            CancelToken::new(),
+        )
+        .await;
+    assert!(expand_out.is_error);
+    assert!(text_of(&expand_out).contains("max_file_bytes"));
+    assert_eq!(
+        std::fs::read_to_string(&target).expect("read original"),
+        "x\n".repeat(20)
+    );
+}
+
+#[tokio::test]
+async fn p1_sandbox_rejects_reserved_device_names_and_slash_device_paths() {
+    let ws = TempWorkspace::new("sandbox_dev");
+    let svc = ToolsService::new(ToolsPluginConfig {
+        workspace_root: Some(ws.path().to_string_lossy().into_owned()),
+        ..ToolsPluginConfig::default()
+    })
+    .expect("open tools");
+
+    for bad in [
+        "CON",
+        "NUL.txt",
+        "sub/AUX.log",
+        "//./pipe/foo",
+        r"\??\C:\Windows",
+    ] {
+        let out = svc
+            .execute(
+                ToolExecutionRequest {
+                    tool_call_id: "dev".into(),
+                    name: "read_file".into(),
+                    arguments: json!({ "path": bad }),
+                    timeout_ms: None,
+                },
+                CancelToken::new(),
+            )
+            .await;
+        assert!(out.is_error, "expected sandbox rejection for `{bad}`");
+    }
+}
+
+#[tokio::test]
+async fn p1_search_files_respects_gitignore_bom_escapes_and_globstar() {
+    let ws = TempWorkspace::new("gitignore");
+    std::fs::write(
+        ws.path().join(".gitignore"),
+        "\u{feff}\\#literal.txt\n\\!bang.txt\nsub/**\n!sub/keep.txt\n",
+    )
+    .expect("write gitignore");
+    std::fs::write(ws.path().join("#literal.txt"), "hash\n").expect("write #literal");
+    std::fs::write(ws.path().join("!bang.txt"), "bang\n").expect("write !bang");
+    std::fs::write(ws.path().join("normal.txt"), "ok\n").expect("write normal");
+    std::fs::create_dir_all(ws.path().join("sub")).expect("mkdir sub");
+    std::fs::write(ws.path().join("sub/drop.txt"), "drop\n").expect("write drop");
+    std::fs::write(ws.path().join("sub/keep.txt"), "keep\n").expect("write keep");
+
+    let svc = ToolsService::new(ToolsPluginConfig {
+        workspace_root: Some(ws.path().to_string_lossy().into_owned()),
+        respect_gitignore: true,
+        ..ToolsPluginConfig::default()
+    })
+    .expect("open tools");
+
+    let out = svc
+        .execute(
+            ToolExecutionRequest {
+                tool_call_id: "s1".into(),
+                name: "search_files".into(),
+                arguments: json!({}),
+                timeout_ms: None,
+            },
+            CancelToken::new(),
+        )
+        .await;
+    assert!(!out.is_error);
+    let txt = text_of(&out);
+    assert!(txt.contains("normal.txt"), "expected normal.txt in:\n{txt}");
+    assert!(
+        txt.contains("sub/keep.txt"),
+        "expected sub/keep.txt in:\n{txt}"
+    );
+    assert!(
+        !txt.contains("#literal.txt"),
+        "unexpected #literal.txt in:\n{txt}"
+    );
+    assert!(
+        !txt.contains("!bang.txt"),
+        "unexpected !bang.txt in:\n{txt}"
+    );
+    assert!(
+        !txt.contains("sub/drop.txt"),
+        "unexpected sub/drop.txt in:\n{txt}"
+    );
+}
+
+#[tokio::test]
+async fn p1_shell_rejects_zero_timeout_and_bounds_arg_timeout_and_preserves_utf8() {
+    let ws = TempWorkspace::new("shell");
+    let svc = ToolsService::new(ToolsPluginConfig {
+        workspace_root: Some(ws.path().to_string_lossy().into_owned()),
+        enable_shell: true,
+        default_shell_timeout_ms: 150,
+        max_shell_output_bytes: 1024,
+        ..ToolsPluginConfig::default()
+    })
+    .expect("open tools");
+
+    let zero_out = svc
+        .execute(
+            ToolExecutionRequest {
+                tool_call_id: "sh0".into(),
+                name: "shell".into(),
+                arguments: json!({ "command": "echo hi", "timeout_ms": 0 }),
+                timeout_ms: None,
+            },
+            CancelToken::new(),
+        )
+        .await;
+    assert!(zero_out.is_error);
+    assert!(text_of(&zero_out).contains("timeout_ms must be >= 1"));
+
+    #[cfg(windows)]
+    let sleep_cmd = "ping -n 4 127.0.0.1 >nul";
+    #[cfg(unix)]
+    let sleep_cmd = "sleep 3";
+
+    let started = std::time::Instant::now();
+    let bounded_out = svc
+        .execute(
+            ToolExecutionRequest {
+                tool_call_id: "sh1".into(),
+                name: "shell".into(),
+                arguments: json!({ "command": sleep_cmd, "timeout_ms": 10_000 }),
+                timeout_ms: None,
+            },
+            CancelToken::new(),
+        )
+        .await;
+    assert!(bounded_out.is_error);
+    assert!(text_of(&bounded_out).contains("timed out after 150ms"));
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+
+    // Verify UTF-8 boundary-safe truncation on oversized multi-byte output.
+    let svc_utf8 = ToolsService::new(ToolsPluginConfig {
+        workspace_root: Some(ws.path().to_string_lossy().into_owned()),
+        enable_shell: true,
+        default_shell_timeout_ms: 5_000,
+        max_shell_output_bytes: 1024,
+        ..ToolsPluginConfig::default()
+    })
+    .expect("open tools utf8");
+    let mut big_utf8 = String::new();
+    for _ in 0..700 {
+        big_utf8.push('中');
+    }
+    std::fs::write(ws.path().join("utf8.txt"), &big_utf8).expect("write utf8.txt");
+    #[cfg(windows)]
+    let print_cmd = "cmd /c chcp 65001 >nul && type utf8.txt";
+    #[cfg(unix)]
+    let print_cmd = "cat utf8.txt";
+
+    let utf8_out = svc_utf8
+        .execute(
+            ToolExecutionRequest {
+                tool_call_id: "sh2".into(),
+                name: "shell".into(),
+                arguments: json!({ "command": print_cmd, "timeout_ms": 5_000 }),
+                timeout_ms: None,
+            },
+            CancelToken::new(),
+        )
+        .await;
+    let txt = text_of(&utf8_out);
+    assert!(
+        txt.contains("bytes omitted"),
+        "expected omission notice:\n{txt}"
+    );
+    assert!(!txt.contains('\u{FFFD}'), "unexpected U+FFFD in:\n{txt}");
+}
+
+#[tokio::test]
+async fn p1_tools_service_immutable_root_strict_volatile_and_cancel_parity() {
+    let ws = TempWorkspace::new("svc");
+    let other_ws = TempWorkspace::new("svc_other");
+    let app = App::new();
+    app.plugin(
+        Arc::new(ToolsPlugin::new()),
+        json!({
+            "workspace_root": ws.path().to_string_lossy(),
+            "enable_shell": true,
+        }),
+    )
+    .await
+    .expect("mount tools plugin");
+    let ctx = &app.root;
+    let svc: Arc<ToolsService> = ToolsService::of(ctx).expect("resolve tools");
+
+    let mut bad_cfg = svc.config();
+    bad_cfg.workspace_root = Some(other_ws.path().to_string_lossy().into_owned());
+    assert!(svc.apply_config(bad_cfg).is_err());
+
+    let plugin = ToolsPlugin::new();
+    assert!(plugin
+        .apply_volatile(ctx, &[("max_read_lines".into(), Value::Null)])
+        .is_err());
+    assert!(plugin
+        .apply_volatile(ctx, &[("unknown_volatile".into(), json!(1))])
+        .is_err());
+
+    #[cfg(windows)]
+    let sleep_cmd = "ping -n 4 127.0.0.1 >nul";
+    #[cfg(unix)]
+    let sleep_cmd = "sleep 3";
+
+    let cancel = CancelToken::new();
+    let cancel_trigger = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        cancel_trigger.cancel();
+    });
+    let err = ctx
+        .call_iface_with(
+            TOOLS_SERVICE_KEY,
+            1,
+            "execute",
+            json!({
+                "tool_call_id": "x1",
+                "name": "shell",
+                "arguments": { "command": sleep_cmd }
+            }),
+            CallOptions::new().with_cancel(cancel),
+        )
+        .await
+        .expect_err("cancelled call must return ErrorPayload");
+    let payload = err
+        .downcast_ref::<cordis::core::ErrorPayload>()
+        .expect("ErrorPayload");
+    assert_eq!(payload.code, "host_cancel");
+    assert_eq!(payload.category, "cancel");
+    assert_eq!(payload.certainty, "unknown");
+}

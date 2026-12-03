@@ -1,4 +1,4 @@
-use cordis::core::{App, CallOptions, CancelToken, Config, ErrorPayload, Plugin};
+use cordis::core::{App, CallOptions, CancelToken, ErrorPayload, Plugin};
 use cordis_agent_engine::{
     AgentEvent, EnginePlugin, EngineService, Message, RunRequest, RunStatus, UserContent,
     TOOL_NOT_STARTED_PREFIX, TOOL_OUTCOME_UNKNOWN_PREFIX,
@@ -253,6 +253,7 @@ async fn r1_p0_remote_parity_full_engine_e2e_cancel_env_isolation_and_volatile()
             json!({
                 "workspace_root": ws.path_str(),
                 "worker_path": WORKER_BIN,
+                "enable_shell": true,
                 "eager_start": true,
                 "active_process_limit": 16
             }),
@@ -261,7 +262,7 @@ async fn r1_p0_remote_parity_full_engine_e2e_cancel_env_isolation_and_volatile()
         .unwrap();
     app.plugin(
         Arc::new(EnginePlugin::new()),
-        json!({ "cancel_grace_ms": 500 }),
+        json!({ "cancel_grace_ms": 500, "approval_mode": "allow_all" }),
     )
     .await
     .unwrap();
@@ -403,6 +404,7 @@ async fn r2_p1_worker_killed_mid_call_yields_tool_outcome_unknown_and_lazy_resta
         json!({
             "workspace_root": ws.path_str(),
             "worker_path": WORKER_BIN,
+            "enable_shell": true,
             "eager_start": true,
             "backoff_base_ms": 10,
             "backoff_max_ms": 50
@@ -410,9 +412,12 @@ async fn r2_p1_worker_killed_mid_call_yields_tool_outcome_unknown_and_lazy_resta
     )
     .await
     .unwrap();
-    app.plugin(Arc::new(EnginePlugin::new()), Config::Null)
-        .await
-        .unwrap();
+    app.plugin(
+        Arc::new(EnginePlugin::new()),
+        json!({ "approval_mode": "allow_all" }),
+    )
+    .await
+    .unwrap();
 
     let remote_svc = RemoteToolsService::of(&app.root).unwrap();
     let pid_before = remote_svc.worker_pid().expect("initial worker pid");
@@ -674,6 +679,7 @@ async fn r4_p1_fake_worker_fault_matrix_protocol_oversized_heartbeat_circuit_and
                 "workspace_root": ws.path_str(),
                 "worker_path": bin,
                 "worker_args": args,
+                "enable_shell": true,
                 "eager_start": true,
                 "handshake_timeout_ms": 2000,
                 "heartbeat_interval_ms": 80,
@@ -777,6 +783,7 @@ async fn r4_p1_fake_worker_fault_matrix_protocol_oversized_heartbeat_circuit_and
                     "workspace_root": ws.path_str(),
                     "worker_path": WORKER_BIN,
                     "worker_sha256": real_hash,
+                    "enable_shell": true,
                     "eager_start": true
                 }),
             )
@@ -837,6 +844,7 @@ async fn r5_p0_wedged_worker_with_large_payload_never_deadlocks_heartbeat_or_can
                 "workspace_root": ws.path_str(),
                 "worker_path": bin,
                 "worker_args": args,
+                "enable_shell": true,
                 "eager_start": true,
                 "handshake_timeout_ms": 2000,
                 "heartbeat_interval_ms": 5000,
@@ -894,6 +902,7 @@ async fn r5_p0_wedged_worker_with_large_payload_never_deadlocks_heartbeat_or_can
                 "workspace_root": ws.path_str(),
                 "worker_path": bin,
                 "worker_args": args,
+                "enable_shell": true,
                 "eager_start": true,
                 "handshake_timeout_ms": 2000,
                 "heartbeat_interval_ms": 80,
@@ -977,6 +986,7 @@ async fn r6_multiplexing_cancel_isolation_reconfigure_race_certainty_and_config_
                 json!({
                     "workspace_root": ws.path_str(),
                     "worker_path": WORKER_BIN,
+                    "enable_shell": true,
                     "eager_start": false
                 }),
             )
@@ -1114,6 +1124,7 @@ async fn r6_multiplexing_cancel_isolation_reconfigure_race_certainty_and_config_
                 "workspace_root": ws.path_str(),
                 "worker_path": bin,
                 "worker_args": args,
+                "enable_shell": true,
                 "eager_start": false,
                 "handshake_timeout_ms": 2000
             }),
@@ -1182,7 +1193,10 @@ async fn r6_multiplexing_cancel_isolation_reconfigure_race_certainty_and_config_
             .await
             .unwrap();
         app_not_started
-            .plugin(Arc::new(EnginePlugin::new()), Config::Null)
+            .plugin(
+                Arc::new(EnginePlugin::new()),
+                json!({ "approval_mode": "allow_all" }),
+            )
             .await
             .unwrap();
         let eng = EngineService::of(&app_not_started.root).unwrap();

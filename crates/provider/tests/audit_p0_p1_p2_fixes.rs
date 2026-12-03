@@ -65,7 +65,7 @@ async fn p0_stream_validates_per_request_retry_config() {
         )
         .err()
         .expect("Duration::MAX retry backoff must fail synchronously");
-    assert_eq!(err_max.kind, ProviderErrorKind::Config);
+    assert_eq!(err_max.kind, ProviderErrorKind::BadRequest);
 
     // Case B: initial_backoff > max_backoff
     let err_order = svc
@@ -84,7 +84,7 @@ async fn p0_stream_validates_per_request_retry_config() {
         )
         .err()
         .expect("initial_backoff > max_backoff must fail synchronously");
-    assert_eq!(err_order.kind, ProviderErrorKind::Config);
+    assert_eq!(err_order.kind, ProviderErrorKind::BadRequest);
 }
 
 /// [P1] Anthropic SSE `"error"` events classify `invalid_request_error`, `not_found_error`,
@@ -586,7 +586,7 @@ fn p2_openai_decoders_fallback_on_empty_string_tool_call_id() {
     }
 
     // OpenAI Responses: empty `call_id: ""` with non-empty `id` -> falls back to `id`;
-    // empty `call_id: ""` and empty `id: ""` -> falls back to `"call_0"`.
+    // empty `call_id: ""` and empty `id: ""` -> falls back to unique `"call_1"`.
     let resp_model = Model::openai_responses("gpt-5.4", "https://api.openai.com/v1");
     let mut resp_dec = OpenAiResponsesAdapter.new_decoder(&resp_model);
     let mut resp_sink = DecoderSink::default();
@@ -636,7 +636,7 @@ fn p2_openai_decoders_fallback_on_empty_string_tool_call_id() {
         other => panic!("expected ToolCall, got {other:?}"),
     }
     match &resp_msg.content[1] {
-        ContentBlock::ToolCall { id, .. } => assert_eq!(id, "call_0"),
+        ContentBlock::ToolCall { id, .. } => assert_eq!(id, "call_1"),
         other => panic!("expected ToolCall, got {other:?}"),
     }
 }

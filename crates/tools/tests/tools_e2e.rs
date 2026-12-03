@@ -142,8 +142,12 @@ async fn t1_tool_catalog_read_only_flags_and_config_toggles() {
         .is_err());
     assert!(plugin.validate(json!({ "max_read_lines": 0 })).is_err());
 
-    let svc = ToolsService::new(ToolsPluginConfig::default().with_workspace_root(ws.path_str()))
-        .expect("create tools service");
+    let svc = ToolsService::new(
+        ToolsPluginConfig::default()
+            .with_workspace_root(ws.path_str())
+            .with_shell(true),
+    )
+    .expect("create tools service");
     let specs = svc.list();
     let names: Vec<&str> = specs.iter().map(|s| s.definition.name.as_str()).collect();
     assert_eq!(
@@ -207,8 +211,12 @@ async fn t2_read_edit_search_and_sandbox_escape_rejection() {
     std::fs::write(ws.path().join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
     std::fs::write(ws.path().join("bin.dat"), b"\x00\x01\x02binary").unwrap();
 
-    let svc =
-        ToolsService::new(ToolsPluginConfig::default().with_workspace_root(ws.path_str())).unwrap();
+    let svc = ToolsService::new(
+        ToolsPluginConfig::default()
+            .with_workspace_root(ws.path_str())
+            .with_shell(true),
+    )
+    .unwrap();
 
     // 1. read_file with offset/limit + binary/directory/escape errors.
     let r1 = svc
@@ -335,7 +343,9 @@ async fn t2_read_edit_search_and_sandbox_escape_rejection() {
 #[tokio::test]
 async fn t3_shell_execution_timeout_large_output_and_cancel_process_tree() {
     let ws = TempWorkspace::new("shell");
-    let mut cfg = ToolsPluginConfig::default().with_workspace_root(ws.path_str());
+    let mut cfg = ToolsPluginConfig::default()
+        .with_workspace_root(ws.path_str())
+        .with_shell(true);
     cfg.max_shell_output_bytes = 2048;
     let svc = ToolsService::new(cfg).unwrap();
 
@@ -494,13 +504,13 @@ async fn t4_full_cordis_app_provider_tools_engine_end_to_end_and_cancel() {
     .unwrap();
     app.plugin(
         Arc::new(ToolsPlugin::new()),
-        json!({ "workspace_root": ws.path_str() }),
+        json!({ "workspace_root": ws.path_str(), "enable_shell": true }),
     )
     .await
     .unwrap();
     app.plugin(
         Arc::new(EnginePlugin::new()),
-        json!({ "cancel_grace_ms": 1000 }),
+        json!({ "cancel_grace_ms": 1000, "approval_mode": "allow_all" }),
     )
     .await
     .unwrap();
@@ -566,8 +576,12 @@ async fn t4_full_cordis_app_provider_tools_engine_end_to_end_and_cancel() {
 #[tokio::test]
 async fn t5_phase3_shell_env_isolation_quoting_and_job_object_grandchild_kill() {
     let ws = TempWorkspace::new("shell_hardening");
-    let svc =
-        ToolsService::new(ToolsPluginConfig::default().with_workspace_root(ws.path_str())).unwrap();
+    let svc = ToolsService::new(
+        ToolsPluginConfig::default()
+            .with_workspace_root(ws.path_str())
+            .with_shell(true),
+    )
+    .unwrap();
 
     // 1. Secret env vars in the parent process must NEVER leak into `shell` under default allowlist.
     // SAFETY: test-local unique env var name set before spawning subprocess.
@@ -639,8 +653,12 @@ async fn t6_phase3_fs_crlf_bom_read_before_edit_conflict_and_gitignore() {
     )
     .unwrap();
 
-    let svc =
-        ToolsService::new(ToolsPluginConfig::default().with_workspace_root(ws.path_str())).unwrap();
+    let svc = ToolsService::new(
+        ToolsPluginConfig::default()
+            .with_workspace_root(ws.path_str())
+            .with_shell(true),
+    )
+    .unwrap();
 
     // 1. Editing an unread pre-existing file is rejected when require_read_before_edit is true.
     let unread = svc

@@ -534,3 +534,47 @@ async fn atomic_config_structured_t2_error_and_header_dedup() {
     );
     assert!(!built.headers.contains_key("X-Api-Key"));
 }
+
+#[test]
+fn provider_config_schema_matches_config_struct_fields_and_roundtrips() {
+    use cordis::core::Plugin;
+    use cordis_agent_provider::{
+        ProviderPlugin, ProviderPluginConfig, RetryConfig, StreamLimits, TimeoutConfig,
+    };
+    use std::collections::BTreeSet;
+
+    let plugin = ProviderPlugin::new();
+    let raw_schema = plugin.config_schema().expect("provider config_schema");
+    let schema: Value = serde_json::from_str(&raw_schema).expect("valid JSON schema");
+    assert_eq!(schema["type"], "object");
+    assert_eq!(schema["additionalProperties"], false);
+
+    let full_cfg = ProviderPluginConfig {
+        providers: BTreeMap::new(),
+        models: BTreeMap::new(),
+        default_model: None,
+        default_timeouts: Some(TimeoutConfig::default()),
+        default_retry: Some(RetryConfig::default()),
+        default_limits: Some(StreamLimits::default()),
+    };
+    let serialized = serde_json::to_value(&full_cfg).expect("serialize ProviderPluginConfig");
+    let struct_keys: BTreeSet<String> = serialized
+        .as_object()
+        .expect("object")
+        .keys()
+        .cloned()
+        .collect();
+    let schema_keys: BTreeSet<String> = schema["properties"]
+        .as_object()
+        .expect("properties object")
+        .keys()
+        .cloned()
+        .collect();
+    assert_eq!(
+        struct_keys, schema_keys,
+        "ProviderPlugin::config_schema() properties must match ProviderPluginConfig fields"
+    );
+    plugin
+        .validate(serialized)
+        .expect("serialized ProviderPluginConfig must pass ProviderPlugin::validate");
+}

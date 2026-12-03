@@ -482,10 +482,17 @@ fn r2_p2_parse_partial_json_ignores_commas_and_braces_inside_strings() {
         Some(json!({})),
         "must find structural opening brace outside string"
     );
-    // Truncated unicode escape in value containing comma must fall back to previous complete field,
-    // NOT slice inside the value string.
+    // Truncated unicode escape in value containing comma strips the incomplete escape
+    // cleanly while preserving the partial value.
     assert_eq!(
         parse_partial_json(r#"{"a":"ok","b":"val,ue\u12"#),
+        Some(json!({"a": "ok", "b": "val,ue"})),
+        "must strip incomplete unicode escape without losing field"
+    );
+    // Invalid escape in value containing comma must fall back to previous complete field,
+    // NOT slice inside the value string.
+    assert_eq!(
+        parse_partial_json(r#"{"a":"ok","b":"val,ue\q"#),
         Some(json!({"a": "ok"})),
         "must not slice comma inside value string"
     );

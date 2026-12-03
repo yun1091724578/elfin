@@ -1,0 +1,396 @@
+use cordis::core::{App, CallOptions, CancelToken, ErrorPayload, Plugin};
+use cordis_agent_ir::MAX_SAFE_TIMEOUT_MS;
+use cordis_agent_tools::remote::supervisor::{WorkerSpec, WorkerSupervisor};
+use cordis_agent_tools::remote::wire::WireErrorCodes;
+use cordis_agent_tools::{
+    RemoteToolsConfig, RemoteToolsPlugin, ToolsPlugin, ToolsPluginConfig, ERROR_CODE_DISCONNECTED,
+    ERROR_CODE_UNAVAILABLE, TOOLS_SERVICE_KEY,
+};
+use serde_json::{json, Value};
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+static P0_WS_SEQ: AtomicU64 = AtomicU64::new(1);
+const WORKER_BIN: &str = env!("CARGO_BIN_EXE_cordis-agent-tools-worker");
+
+struct TempWorkspace {
+    path: PathBuf,
+}
+
+impl TempWorkspace {
+    fn new(tag: &str) -> Self {
+        let id = P0_WS_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "cordis_remote_p0_{tag}_{}_{id}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).expect("create temp workspace");
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn path_str(&self) -> String {
+        self.path.to_string_lossy().into_owned()
+    }
+}
+
+impl Drop for TempWorkspace {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+fn fake_shell_worker(script: &str) -> (String, Vec<String>) {
+    if cfg!(windows) {
+        let comspec =
+            std::env::var("COMSPEC").unwrap_or_else(|_| r"C:\Windows\System32\cmd.exe".to_string());
+        (
+            comspec,
+            vec!["/D".to_string(), "/C".to_string(), script.to_string()],
+        )
+    } else {
+        (
+            "/bin/sh".to_string(),
+            vec!["-c".to_string(), script.to_string()],
+        )
+    }
+}
+
+fn fake_staged_worker(
+    ws: &TempWorkspace,
+    prefix: &str,
+    stages: &[Vec<Value>],
+    exit_after: bool,
+) -> (String, Vec<String>) {
+    let mut parts = Vec::new();
+    for (idx, lines) in stages.iter().enumerate() {
+        let name = format!("{prefix}_{idx}.jsonl");
+        let mut body = lines
+            .iter()
+            .map(|v| v.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        body.push('\n');
+        std::fs::write(ws.path().join(&name), body).unwrap();
+        if idx > 0 {
+            if cfg!(windows) {
+                parts.push("set /p _in=".to_string());
+            } else {
+                parts.push("read _in".to_string());
+            }
+        }
+        if cfg!(windows) {
+            parts.push(format!("type {name}"));
+        } else {
+            parts.push(format!("cat {name}"));
+        }
+    }
+    if exit_after {
+        if cfg!(windows) {
+            parts.push("set /p _in=".to_string());
+            parts.push("exit 1".to_string());
+        } else {
+            parts.push("read _in".to_string());
+            parts.push("exit 1".to_string());
+        }
+    }
+    let sep = if cfg!(windows) { " && " } else { "; " };
+    fake_shell_worker(&parts.join(sep))
+}
+
+#[tokio::test]
+async fn p0_pre_handshake_eof_reports_unavailable_not_executed() {
+    let ws = TempWorkspace::new("pre_hello_eof");
+    let (bin, args) = fake_shell_worker("exit 0");
+
+    let app = App::new();
+    app.plugin(
+        Arc::new(RemoteToolsPlugin::new()),
+        json!({
+            "workspace_root": ws.path_str(),
+            "worker_path": bin,
+            "worker_args": args,
+            "shell_env_allowlist": ["PATH", "SystemRoot", "WINDIR", "PATHEXT"],
+            "eager_start": false,
+            "handshake_timeout_ms": 2000
+        }),
+    )
+    .await
+    .unwrap();
+
+    let err = app
+        .root
+        .call_iface(TOOLS_SERVICE_KEY, 1, "list", json!({}))
+        .await
+        .unwrap_err();
+    let payload = err
+        .downcast_ref::<ErrorPayload>()
+        .expect("structured ErrorPayload");
+    assert_eq!(payload.code, ERROR_CODE_UNAVAILABLE);
+    assert_eq!(payload.certainty, "not_executed");
+    app.close().await;
+}
+
+#[tokio::test]
+async fn p0_dropped_call_future_during_handshake_does_not_leak_or_hang_shutdown() {
+    let ws = TempWorkspace::new("drop_handshake");
+    let (bin, args) = if cfg!(windows) {
+        fake_shell_worker("ping -n 31 127.0.0.1 >nul")
+    } else {
+        fake_shell_worker("sleep 30")
+    };
+
+    let mut spec = WorkerSpec::new(
+        PathBuf::from(&bin),
+        ws.path().to_path_buf(),
+        vec![
+            "PATH".into(),
+            "SystemRoot".into(),
+            "WINDIR".into(),
+            "PATHEXT".into(),
+        ],
+    );
+    spec.args = args;
+    spec.handshake_timeout = Duration::from_secs(10);
+    spec.error_codes = WireErrorCodes {
+        unavailable: ERROR_CODE_UNAVAILABLE.into(),
+        disconnected: ERROR_CODE_DISCONNECTED.into(),
+        protocol: "tools.protocol".into(),
+    };
+    let sup = WorkerSupervisor::new(
+        spec,
+        serde_json::to_value(ToolsPluginConfig {
+            workspace_root: Some(ws.path_str()),
+            ..Default::default()
+        })
+        .unwrap(),
+    );
+    let cancel = CancelToken::new();
+    let call_fut = sup.call("list", json!({}), None, None, None, &cancel, &cancel);
+    let timed = tokio::time::timeout(Duration::from_millis(80), call_fut).await;
+    assert!(timed.is_err());
+
+    tokio::time::timeout(Duration::from_secs(3), sup.shutdown())
+        .await
+        .expect("supervisor shutdown must not hang after dropped handshake future");
+}
+
+#[tokio::test]
+async fn p0_worker_panic_aborts_fault_domain_and_recovers_on_next_call() {
+    let ws = TempWorkspace::new("panic_recover");
+    let (bin, args) = fake_staged_worker(
+        &ws,
+        "crash_exec",
+        &[
+            vec![json!({
+                "type": "hello",
+                "proto": "tools-wire/1",
+                "worker_version": "0.1.0",
+                "pid": 1,
+                "capabilities": []
+            })],
+            vec![json!({
+                "type": "res",
+                "id": 1,
+                "ok": null
+            })],
+        ],
+        true,
+    );
+
+    let app = App::new();
+    app.plugin(
+        Arc::new(RemoteToolsPlugin::new()),
+        json!({
+            "workspace_root": ws.path_str(),
+            "worker_path": bin,
+            "worker_args": args,
+            "shell_env_allowlist": ["PATH", "SystemRoot", "WINDIR", "PATHEXT"],
+            "eager_start": true,
+            "handshake_timeout_ms": 2000
+        }),
+    )
+    .await
+    .unwrap();
+
+    let err = tokio::time::timeout(
+        Duration::from_secs(3),
+        app.root.call_iface(
+            TOOLS_SERVICE_KEY,
+            1,
+            "execute",
+            json!({ "tool_call_id": "c1", "name": "shell", "arguments": { "command": "echo hi" } }),
+        ),
+    )
+    .await
+    .expect("must not hang on worker crash")
+    .unwrap_err();
+    let payload = err.downcast_ref::<ErrorPayload>().expect("ErrorPayload");
+    assert_eq!(payload.code, ERROR_CODE_DISCONNECTED);
+    assert_eq!(payload.certainty, "unknown");
+    app.close().await;
+}
+
+#[tokio::test]
+async fn p0_worker_oversized_outbound_frame_returns_compact_error_without_killing_sibling() {
+    let ws = TempWorkspace::new("oversized_reply");
+    let big_content = "A".repeat(8192);
+    std::fs::write(ws.path().join("big.txt"), &big_content).unwrap();
+    std::fs::write(ws.path().join("small.txt"), "ok").unwrap();
+
+    let app = App::new();
+    app.plugin(
+        Arc::new(RemoteToolsPlugin::new()),
+        json!({
+            "workspace_root": ws.path_str(),
+            "worker_path": WORKER_BIN,
+            "worker_args": ["--max-frame-bytes", "2048"],
+            "max_frame_bytes": 2048,
+            "eager_start": true,
+            "handshake_timeout_ms": 3000
+        }),
+    )
+    .await
+    .unwrap();
+
+    let err = app
+        .root
+        .call_iface(
+            TOOLS_SERVICE_KEY,
+            1,
+            "execute",
+            json!({
+                "tool_call_id": "c_big",
+                "name": "read_file",
+                "arguments": { "path": "big.txt" }
+            }),
+        )
+        .await
+        .unwrap_err();
+    let payload = err.downcast_ref::<ErrorPayload>().expect("ErrorPayload");
+    assert_eq!(payload.category, "business");
+    assert_eq!(payload.certainty, "reported");
+
+    // Worker stays alive and healthy for subsequent calls!
+    let small_val = app
+        .root
+        .call_iface(
+            TOOLS_SERVICE_KEY,
+            1,
+            "execute",
+            json!({
+                "tool_call_id": "c_small",
+                "name": "read_file",
+                "arguments": { "path": "small.txt" }
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(small_val["is_error"], json!(false));
+    app.close().await;
+}
+
+#[tokio::test]
+async fn p0_cancel_excises_queued_req_before_worker_execution() {
+    let ws = TempWorkspace::new("cancel_excise");
+    let marker = ws.path().join("should_not_exist.txt");
+    let app = App::new();
+    app.plugin(
+        Arc::new(RemoteToolsPlugin::new()),
+        json!({
+            "workspace_root": ws.path_str(),
+            "worker_path": WORKER_BIN,
+            "eager_start": true,
+            "handshake_timeout_ms": 3000
+        }),
+    )
+    .await
+    .unwrap();
+
+    let cancel = CancelToken::new();
+    cancel.cancel();
+    let err = app
+        .root
+        .call_iface_with(
+            TOOLS_SERVICE_KEY,
+            1,
+            "execute",
+            json!({
+                "tool_call_id": "c_cancelled",
+                "name": "edit_file",
+                "arguments": {
+                    "path": "should_not_exist.txt",
+                    "old_text": "",
+                    "new_text": "nope",
+                    "create_if_missing": true
+                }
+            }),
+            CallOptions::new().with_cancel(cancel),
+        )
+        .await
+        .unwrap_err();
+    let payload = err.downcast_ref::<ErrorPayload>().expect("ErrorPayload");
+    assert_eq!(payload.category, "cancel");
+    assert!(!marker.exists());
+    app.close().await;
+}
+
+#[test]
+fn p0_tools_and_remote_tools_config_schema_match_structs_and_bounds() {
+    let ws = TempWorkspace::new("schema_align");
+    let tools_plugin = ToolsPlugin::new();
+    let tools_schema: Value =
+        serde_json::from_str(&tools_plugin.config_schema().unwrap()).expect("tools schema");
+    let tools_cfg = ToolsPluginConfig {
+        workspace_root: Some(ws.path_str()),
+        ..Default::default()
+    };
+    let tools_json = serde_json::to_value(&tools_cfg).unwrap();
+    let tools_keys: BTreeSet<String> = tools_json.as_object().unwrap().keys().cloned().collect();
+    let tools_schema_keys: BTreeSet<String> = tools_schema["properties"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect();
+    assert_eq!(tools_keys, tools_schema_keys);
+    assert_eq!(
+        tools_schema["properties"]["default_shell_timeout_ms"]["maximum"],
+        json!(MAX_SAFE_TIMEOUT_MS)
+    );
+    tools_plugin.validate(tools_json).unwrap();
+
+    let remote_plugin = RemoteToolsPlugin::new();
+    let remote_schema: Value =
+        serde_json::from_str(&remote_plugin.config_schema().unwrap()).expect("remote schema");
+    let remote_cfg = RemoteToolsConfig {
+        tools: ToolsPluginConfig {
+            workspace_root: Some(ws.path_str()),
+            ..Default::default()
+        },
+        worker_path: Some(WORKER_BIN.to_string()),
+        worker_args: vec!["--max-frame-bytes".into(), "4096".into()],
+        max_frame_bytes: 4096,
+        worker_sha256: Some("0".repeat(64)),
+        job_memory_limit_bytes: Some(64 * 1024 * 1024),
+        active_process_limit: Some(16),
+        ..Default::default()
+    };
+    let remote_json = serde_json::to_value(&remote_cfg).unwrap();
+    let remote_keys: BTreeSet<String> = remote_json.as_object().unwrap().keys().cloned().collect();
+    let remote_schema_keys: BTreeSet<String> = remote_schema["properties"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect();
+    assert_eq!(remote_keys, remote_schema_keys);
+    remote_plugin.validate(remote_json).unwrap();
+}

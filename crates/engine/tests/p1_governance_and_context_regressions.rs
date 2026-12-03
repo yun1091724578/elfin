@@ -1,0 +1,715 @@
+use bytes::Bytes;
+use cordis::core::{
+    App, BoxFuture, CallContext, CancelToken, Config, Ctx, Dyn, ErrorPayload, ExternService, Plugin,
+};
+use cordis_agent_engine::{
+    build_default_tool_policy, ApprovalMode, AssistantMessage, AtomicRunIdGenerator,
+    CompactionCheckpoint, ContentBlock, ContextPolicy, ContextPolicyConfig, ContextView,
+    CordisApprovalProvider, DefaultContextPolicy, EngineErrorKind, EnginePlugin,
+    EnginePluginConfig, EngineService, GovernedToolPolicy, InMemorySessionStore, Message,
+    RunRequest, RunStatus, StopReason, SystemClock, ToolCallContext, ToolDecision,
+    ToolExecutionOutput, ToolPolicy, ToolResultMessage, ToolSpec, Usage, UserContent,
+    APPROVAL_SERVICE_KEY, TOOL_NOT_STARTED_PREFIX, TOOL_OUTCOME_UNKNOWN_PREFIX,
+};
+use cordis_agent_provider::{
+    HttpRequest, HttpResponse, HttpTransport, ProviderPlugin, TapeEntry, TapeReplayTransport,
+};
+use futures_util::stream;
+use serde_json::json;
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+#[derive(Debug)]
+struct WrappedSourceError(ErrorPayload);
+
+impl std::fmt::Display for WrappedSourceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "wrapped: {}", self.0)
+    }
+}
+
+impl std::error::Error for WrappedSourceError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
+struct MockToolsService {
+    fail_with_wrapped_unknown: bool,
+}
+
+impl ExternService for MockToolsService {
+    fn service(&self) -> &str {
+        "tools"
+    }
+    fn version(&self) -> u32 {
+        1
+    }
+    fn methods(&self) -> Vec<String> {
+        vec!["list".into(), "execute".into()]
+    }
+    fn has_method(&self, method: &str) -> bool {
+        matches!(method, "list" | "execute")
+    }
+    fn call(
+        &self,
+        _ctx: CallContext,
+        method: String,
+        _args: Config,
+    ) -> BoxFuture<cordis::core::Result<Config>> {
+        let fail_unknown = self.fail_with_wrapped_unknown;
+        Box::pin(async move {
+            match method.as_str() {
+                "list" => {
+                    let specs = vec![ToolSpec::serial(cordis_agent_engine::ToolDefinition {
+                        name: "write_demo".into(),
+                        description: "write".into(),
+                        parameters: json!({"type": "object"}),
+                        strict: None,
+                    })];
+                    Ok(serde_json::to_value(specs).expect("serialize specs"))
+                }
+                "execute" => {
+                    if fail_unknown {
+                        let payload = ErrorPayload::new("io drop")
+                            .with_code("transport_drop")
+                            .with_category("transport")
+                            .with_certainty("unknown");
+                        Err(Box::new(WrappedSourceError(payload)) as cordis::core::Error)
+                    } else {
+                        Ok(serde_json::to_value(ToolExecutionOutput::ok_text("ok"))
+                            .expect("serialize ok"))
+                    }
+                }
+                _ => Err("unknown method".into()),
+            }
+        })
+    }
+}
+
+struct MockToolsPlugin {
+    fail_with_wrapped_unknown: bool,
+}
+
+impl Plugin for MockToolsPlugin {
+    fn name(&self) -> &str {
+        "mock-tools"
+    }
+    fn provision(&self) -> Vec<String> {
+        vec!["tools@1".into()]
+    }
+    fn apply(&self, ctx: Ctx, _config: Config) -> BoxFuture<cordis::core::Result<()>> {
+        let fail_unknown = self.fail_with_wrapped_unknown;
+        Box::pin(async move {
+            let svc = Arc::new(MockToolsService {
+                fail_with_wrapped_unknown: fail_unknown,
+            });
+            ctx.provide("tools@1", Dyn::shared(Arc::clone(&svc)).with_adapter(svc))
+                .map_err(|e| -> cordis::core::Error { e.to_string().into() })?;
+            Ok(())
+        })
+    }
+}
+
+fn tool_result_text(tr: &ToolResultMessage) -> String {
+    tr.content
+        .iter()
+        .filter_map(|c| match c {
+            UserContent::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn provider_cfg() -> serde_json::Value {
+    json!({
+        "providers": {
+            "openai": { "api": "openai-completions", "base_url": "http://mock.local/v1" }
+        },
+        "models": { "gpt-4o": { "id": "gpt-4o", "provider": "openai" } },
+        "default_model": "gpt-4o"
+    })
+}
+
+fn sse_entry(frames: Vec<Vec<u8>>) -> TapeEntry {
+    TapeEntry {
+        url: "http://mock.local/v1/chat/completions".into(),
+        request_headers: BTreeMap::new(),
+        request_body: String::new(),
+        status: 200,
+        response_headers: BTreeMap::from([("content-type".into(), "text/event-stream".into())]),
+        chunks: frames,
+        send_error: None,
+        stream_error: None,
+    }
+}
+
+fn single_tool_tape(tool_name: &str) -> TapeReplayTransport {
+    let chunk1 = format!(
+        "data: {}\n\ndata: {}\n\n",
+        json!({
+            "choices": [{
+                "delta": {
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": "call_1",
+                        "function": { "name": tool_name, "arguments": "{}" }
+                    }]
+                },
+                "finish_reason": "tool_calls"
+            }]
+        }),
+        json!({ "choices": [], "usage": { "prompt_tokens": 5, "completion_tokens": 5 } })
+    );
+    let chunk2 = format!(
+        "data: {}\n\n",
+        json!({
+            "choices": [{ "delta": { "content": "done" }, "finish_reason": "stop" }]
+        })
+    );
+    TapeReplayTransport::new(vec![
+        sse_entry(vec![chunk1.into_bytes(), b"data: [DONE]\n\n".to_vec()]),
+        sse_entry(vec![chunk2.into_bytes(), b"data: [DONE]\n\n".to_vec()]),
+    ])
+}
+
+#[tokio::test]
+async fn p1_dynamic_approval_probing_and_with_dependencies_approval_mode() {
+    let app = App::new();
+    app.plugin(
+        Arc::new(ProviderPlugin::with_transport(Arc::new(single_tool_tape(
+            "write_demo",
+        )))),
+        provider_cfg(),
+    )
+    .await
+    .expect("provider");
+    app.plugin(
+        Arc::new(MockToolsPlugin {
+            fail_with_wrapped_unknown: false,
+        }),
+        json!({}),
+    )
+    .await
+    .expect("tools");
+    let ctx = &app.root;
+
+    // Auto mode allows when approval@1 is unmounted.
+    let auto_policy = build_default_tool_policy(ctx, ApprovalMode::Auto);
+    let tc = ToolCallContext {
+        session_id: "s1".into(),
+        run_id: "r1".into(),
+        turn: 1,
+        tool_call_id: "c1".into(),
+        tool_name: "write_demo".into(),
+        arguments: json!({}),
+        read_only: false,
+        parallel_safe: false,
+        consecutive_identical_calls: 0,
+    };
+    assert_eq!(
+        auto_policy
+            .before_tool(tc.clone(), CancelToken::new())
+            .await
+            .expect("before_tool"),
+        ToolDecision::Allow
+    );
+
+    // EngineService::with_dependencies respects FailClosedWrites from config.
+    let svc = EngineService::with_dependencies(
+        ctx,
+        EnginePluginConfig {
+            approval_mode: ApprovalMode::FailClosedWrites,
+            default_model: Some("gpt-4o".into()),
+            ..EnginePluginConfig::default()
+        },
+        Arc::new(InMemorySessionStore::new()),
+        Arc::new(SystemClock),
+        Arc::new(AtomicRunIdGenerator::new()),
+    )
+    .expect("with_dependencies");
+
+    let res = svc
+        .run(RunRequest::user_text("s1", "run tool"), None)
+        .await
+        .expect("run completes");
+    assert_eq!(res.status, RunStatus::Completed);
+    let snap = svc.get_session("s1").await.expect("get_session");
+    let has_denied = snap.messages.iter().any(|m| match m {
+        Message::ToolResult(tr) => {
+            tr.is_error && tool_result_text(tr).contains(APPROVAL_SERVICE_KEY)
+        }
+        _ => false,
+    });
+    assert!(has_denied, "expected fail-closed denial without approval@1");
+
+    // Cancel propagation through CordisApprovalProvider & GovernedToolPolicy.
+    let provider = CordisApprovalProvider::new(ctx.clone());
+    let governed = GovernedToolPolicy::new().with_approval_provider(Arc::new(provider));
+    let cancel = CancelToken::new();
+    cancel.cancel();
+    let cancel_err = governed
+        .before_tool(tc, cancel)
+        .await
+        .expect_err("cancelled before_tool must return Err");
+    assert_eq!(cancel_err.kind, EngineErrorKind::Cancelled);
+}
+
+struct SlowBeforeToolPolicy;
+impl ToolPolicy for SlowBeforeToolPolicy {
+    fn before_tool(
+        &self,
+        _ctx: ToolCallContext,
+        _cancel: CancelToken,
+    ) -> BoxFuture<cordis_agent_engine::EngineResult<ToolDecision>> {
+        Box::pin(async move {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            Ok(ToolDecision::Allow)
+        })
+    }
+}
+
+#[tokio::test]
+async fn p1_unified_deadline_before_tool_and_wrapped_error_source_and_spill_fallback() {
+    let app = App::new();
+    app.plugin(
+        Arc::new(ProviderPlugin::with_transport(Arc::new(single_tool_tape(
+            "write_demo",
+        )))),
+        provider_cfg(),
+    )
+    .await
+    .expect("provider");
+    app.plugin(
+        Arc::new(MockToolsPlugin {
+            fail_with_wrapped_unknown: false,
+        }),
+        json!({}),
+    )
+    .await
+    .expect("tools");
+    let ctx = &app.root;
+
+    let policies = cordis_agent_engine::EnginePolicies {
+        tool: Arc::new(SlowBeforeToolPolicy),
+        ..Default::default()
+    };
+    let svc = EngineService::with_dependencies_and_policies(
+        ctx,
+        EnginePluginConfig {
+            default_model: Some("gpt-4o".into()),
+            default_tool_timeout_ms: Some(80),
+            ..EnginePluginConfig::default()
+        },
+        Arc::new(InMemorySessionStore::new()),
+        Arc::new(SystemClock),
+        Arc::new(AtomicRunIdGenerator::new()),
+        policies,
+    )
+    .expect("engine");
+
+    let started = Instant::now();
+    let _res = svc
+        .run(RunRequest::user_text("s-timeout", "go"), None)
+        .await
+        .expect("run");
+    assert!(started.elapsed() < Duration::from_secs(1));
+    let snap_t = svc.get_session("s-timeout").await.expect("get_session");
+    assert!(snap_t.messages.iter().any(|m| match m {
+        Message::ToolResult(tr) => {
+            tr.is_error && tool_result_text(tr).contains(TOOL_NOT_STARTED_PREFIX)
+        }
+        _ => false,
+    }));
+
+    // Wrapped ErrorPayload via Error::source() returns TOOL_OUTCOME_UNKNOWN_PREFIX.
+    let app2 = App::new();
+    app2.plugin(
+        Arc::new(ProviderPlugin::with_transport(Arc::new(single_tool_tape(
+            "write_demo",
+        )))),
+        provider_cfg(),
+    )
+    .await
+    .expect("provider2");
+    app2.plugin(
+        Arc::new(MockToolsPlugin {
+            fail_with_wrapped_unknown: true,
+        }),
+        json!({}),
+    )
+    .await
+    .expect("tools2");
+    let svc2 = EngineService::with_dependencies(
+        &app2.root,
+        EnginePluginConfig {
+            default_model: Some("gpt-4o".into()),
+            approval_mode: ApprovalMode::AllowAll,
+            ..EnginePluginConfig::default()
+        },
+        Arc::new(InMemorySessionStore::new()),
+        Arc::new(SystemClock),
+        Arc::new(AtomicRunIdGenerator::new()),
+    )
+    .expect("engine2");
+    let _res2 = svc2
+        .run(RunRequest::user_text("s-src", "go"), None)
+        .await
+        .expect("run2");
+    let snap2 = svc2.get_session("s-src").await.expect("get_session");
+    assert!(snap2.messages.iter().any(|m| match m {
+        Message::ToolResult(tr) => {
+            tr.is_error && tool_result_text(tr).contains(TOOL_OUTCOME_UNKNOWN_PREFIX)
+        }
+        _ => false,
+    }));
+
+    // Spill failure fallback when spill_dir is a regular file.
+    let blocker = std::env::temp_dir().join(format!("cordis_spill_blocker_{}", std::process::id()));
+    std::fs::write(&blocker, b"not a dir").expect("write blocker");
+    let spill_policy = GovernedToolPolicy::new()
+        .with_require_approval_for_writes(false)
+        .with_spill(&blocker, 1024);
+    let shaped = spill_policy
+        .after_tool(
+            ToolCallContext {
+                session_id: "s".into(),
+                run_id: "r".into(),
+                turn: 1,
+                tool_call_id: "c1".into(),
+                tool_name: "read_file".into(),
+                arguments: json!({}),
+                read_only: true,
+                parallel_safe: true,
+                consecutive_identical_calls: 0,
+            },
+            ToolExecutionOutput::ok_text("z".repeat(4000)),
+            CancelToken::new(),
+        )
+        .await
+        .expect("spill fallback");
+    let _ = std::fs::remove_file(&blocker);
+    let txt = match &shaped.content[0] {
+        UserContent::Text { text } => text.as_str(),
+        _ => "",
+    };
+    assert!(txt.contains("output spill failed"));
+}
+
+#[tokio::test]
+async fn p1_engine_apply_config_immutable_and_strict_volatile() {
+    let app = App::new();
+    app.plugin(
+        Arc::new(ProviderPlugin::with_transport(Arc::new(
+            TapeReplayTransport::new(vec![]),
+        ))),
+        provider_cfg(),
+    )
+    .await
+    .expect("provider");
+    app.plugin(Arc::new(EnginePlugin::new()), json!({}))
+        .await
+        .expect("engine");
+    let svc = EngineService::of(&app.root).expect("resolve engine");
+
+    let mut cfg = svc.config();
+    cfg.approval_mode = ApprovalMode::AllowAll;
+    assert_eq!(
+        svc.apply_config(cfg)
+            .expect_err("immutable approval_mode")
+            .kind,
+        EngineErrorKind::Config
+    );
+
+    let plugin = EnginePlugin::new();
+    assert!(plugin
+        .apply_volatile(&app.root, &[("max_parallel_tools".into(), json!(null))])
+        .is_err());
+    assert!(plugin
+        .apply_volatile(&app.root, &[("unknown_key".into(), json!(1))])
+        .is_err());
+}
+
+#[tokio::test]
+async fn p1_context_policy_rejects_tool_result_checkpoint() {
+    let app = App::new();
+    app.plugin(
+        Arc::new(ProviderPlugin::with_transport(Arc::new(
+            TapeReplayTransport::new(vec![]),
+        ))),
+        provider_cfg(),
+    )
+    .await
+    .expect("provider");
+
+    let policy = DefaultContextPolicy::new(ContextPolicyConfig {
+        keep_recent_messages: 2,
+        keep_recent_tool_results: 1,
+        ..ContextPolicyConfig::default()
+    });
+    let msgs = vec![
+        Message::user_text("u1"),
+        Message::Assistant(AssistantMessage {
+            content: vec![ContentBlock::ToolCall {
+                id: "c1".into(),
+                name: "t1".into(),
+                arguments: json!({}),
+                raw_arguments: "{}".into(),
+                parse_error: None,
+                incomplete: false,
+            }],
+            api: cordis_agent_provider::Api::OpenAiCompletions,
+            provider: "p".into(),
+            model: "m".into(),
+            usage: Usage::default(),
+            stop_reason: StopReason::ToolUse,
+            error_message: None,
+            response_id: None,
+            timestamp: 1,
+        }),
+        Message::ToolResult(ToolResultMessage {
+            tool_call_id: "c1".into(),
+            tool_name: "t1".into(),
+            content: vec![UserContent::text("r1")],
+            is_error: false,
+            timestamp: 2,
+        }),
+        Message::user_text("u2"),
+    ];
+
+    // Checkpoint pointing directly onto Message::ToolResult at index 2 must be ignored.
+    let bad_cp = CompactionCheckpoint {
+        covered_until: 2,
+        summary: "bad".into(),
+        created_at_ms: 1,
+    };
+    let prepared = policy
+        .prepare_context(ContextView {
+            session_id: "s",
+            run_id: "r",
+            turn: 1,
+            system_prompt: None,
+            messages: &msgs,
+            compaction_checkpoint: Some(&bad_cp),
+            tools: &[],
+            tool_choice: None,
+            compaction_level: 0,
+            model_alias: None,
+            model_context_window: Some(128_000),
+            model_max_output_tokens: Some(4_096),
+            ctx: &app.root,
+            cancel: &CancelToken::new(),
+        })
+        .await
+        .expect("prepare");
+    assert_eq!(prepared.context.messages.len(), msgs.len());
+}
+
+struct AlwaysContextOverflowTransport(AtomicUsize);
+
+#[async_trait::async_trait]
+impl HttpTransport for AlwaysContextOverflowTransport {
+    async fn send(&self, _req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        let body = Bytes::from(
+            json!({
+                "error": {
+                    "code": "context_length_exceeded",
+                    "message": "maximum context length exceeded"
+                }
+            })
+            .to_string(),
+        );
+        Ok(HttpResponse {
+            status: 400,
+            headers: BTreeMap::from([("content-type".into(), "application/json".into())]),
+            body: Box::pin(stream::once(async move { Ok(body) })),
+        })
+    }
+}
+
+#[tokio::test]
+async fn p1_overflow_retries_capped_at_hard_limit_of_8() {
+    let transport = Arc::new(AlwaysContextOverflowTransport(AtomicUsize::new(0)));
+    let app = App::new();
+    app.plugin(
+        Arc::new(ProviderPlugin::with_transport(transport.clone())),
+        provider_cfg(),
+    )
+    .await
+    .expect("provider");
+    app.plugin(
+        Arc::new(EnginePlugin::new()),
+        json!({ "default_model": "gpt-4o" }),
+    )
+    .await
+    .expect("engine");
+    let svc = EngineService::of(&app.root).expect("resolve engine");
+
+    let res = svc
+        .run(
+            RunRequest::user_text("s-overflow", "x".repeat(32_000)),
+            None,
+        )
+        .await
+        .expect("run returns RunResult::Failed");
+    assert_eq!(res.status, RunStatus::Failed);
+    assert_eq!(
+        res.error.as_ref().map(|e| e.kind),
+        Some(EngineErrorKind::ProviderError)
+    );
+    // Initial attempt (1) + at most 8 retries = at most 9 transport calls.
+    assert!(
+        transport.0.load(Ordering::Relaxed) <= 9,
+        "exceeded hard cap: {} calls",
+        transport.0.load(Ordering::Relaxed)
+    );
+}
+
+#[tokio::test]
+async fn p1_default_engine_wires_provider_summarizer_when_auto_summarize_true() {
+    use cordis_agent_engine::SessionStore;
+    assert!(EnginePluginConfig::default().auto_summarize);
+
+    #[derive(Clone)]
+    struct SummarizerTrackingTransport(Arc<AtomicUsize>);
+    #[async_trait::async_trait]
+    impl cordis_agent_provider::HttpTransport for SummarizerTrackingTransport {
+        async fn send(&self, req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+            let body_str = String::from_utf8_lossy(&req.body);
+            if body_str.contains("Summarize the earlier agent conversation") {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                let resp = json!({
+                    "id": "sum-1",
+                    "choices": [{
+                        "index": 0,
+                        "message": { "role": "assistant", "content": "LLM summary: preserved goal." },
+                        "finish_reason": "stop"
+                    }],
+                    "usage": { "prompt_tokens": 5, "completion_tokens": 5 }
+                })
+                .to_string();
+                let bytes = Bytes::from(resp);
+                return Ok(HttpResponse {
+                    status: 200,
+                    headers: BTreeMap::from([("content-type".into(), "application/json".into())]),
+                    body: Box::pin(stream::once(async move { Ok(bytes) })),
+                });
+            }
+            let sse = concat!(
+                "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"ok\"}}]}\n\n",
+                "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":2}}\n\n",
+                "data: [DONE]\n\n"
+            );
+            let bytes = Bytes::from_static(sse.as_bytes());
+            Ok(HttpResponse {
+                status: 200,
+                headers: BTreeMap::from([("content-type".into(), "text/event-stream".into())]),
+                body: Box::pin(stream::once(async move { Ok(bytes) })),
+            })
+        }
+    }
+
+    let seed_messages: Vec<cordis_agent_engine::Message> = (0..16)
+        .map(|i| cordis_agent_engine::Message::user_text(format!("msg {i}: {}", "a".repeat(600))))
+        .collect();
+    let store = Arc::new(cordis_agent_engine::InMemorySessionStore::new());
+    store
+        .append(
+            "s-sum",
+            0,
+            cordis_agent_engine::SessionAppend {
+                messages: seed_messages,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("seed");
+
+    let sum_calls = Arc::new(AtomicUsize::new(0));
+    let app = App::new();
+    app.plugin(
+        Arc::new(ProviderPlugin::with_transport(Arc::new(
+            SummarizerTrackingTransport(sum_calls.clone()),
+        ))),
+        json!({
+            "providers": {
+                "mock": {
+                    "api": "openai-completions",
+                    "base_url": "http://mock.local/v1",
+                    "api_key": "k"
+                }
+            },
+            "models": {
+                "small-win": { "id": "small-win", "provider": "mock", "context_window": 2000, "max_tokens": 200 }
+            },
+            "default_model": "small-win"
+        }),
+    )
+    .await
+    .expect("provider");
+    app.plugin(
+        Arc::new(EnginePlugin::new().with_session_store(store.clone())),
+        json!({ "default_model": "small-win" }),
+    )
+    .await
+    .expect("engine");
+
+    let svc = EngineService::of(&app.root).expect("engine svc");
+    let res = svc
+        .run(RunRequest::user_text("s-sum", "continue"), None)
+        .await
+        .expect("run");
+    assert_eq!(res.status, RunStatus::Completed);
+    assert!(
+        sum_calls.load(Ordering::Relaxed) >= 1,
+        "expected default EnginePlugin to invoke ProviderContextSummarizer"
+    );
+    app.close().await;
+}
+
+#[tokio::test]
+async fn p1_async_spill_offload_writes_and_respects_cancel() {
+    let spill_dir = std::env::temp_dir().join(format!("cordis_spill_p1_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&spill_dir);
+    let policy = GovernedToolPolicy::new().with_spill(spill_dir.clone(), 128);
+
+    let ctx = ToolCallContext {
+        session_id: "s1".into(),
+        run_id: "r1".into(),
+        turn: 1,
+        tool_call_id: "tc1".into(),
+        tool_name: "shell".into(),
+        arguments: json!({}),
+        read_only: true,
+        parallel_safe: true,
+        consecutive_identical_calls: 0,
+    };
+    let big = ToolExecutionOutput {
+        content: vec![cordis_agent_engine::UserContent::text("x".repeat(4096))],
+        is_error: false,
+    };
+
+    // 1. Pre-cancelled token skips blocking spill write gracefully
+    let cancelled = CancelToken::new();
+    cancelled.cancel();
+    let out_cancelled = policy
+        .after_tool(ctx.clone(), big.clone(), cancelled)
+        .await
+        .expect("after_tool cancelled");
+    let txt_c = format!("{:?}", out_cancelled.content);
+    assert!(txt_c.contains("output spill failed"), "{txt_c}");
+
+    // 2. Active token offloads spill write and pruning cleanly
+    let out_ok = policy
+        .after_tool(ctx, big, CancelToken::new())
+        .await
+        .expect("after_tool ok");
+    let txt_ok = format!("{:?}", out_ok.content);
+    assert!(txt_ok.contains("spilled to:"), "{txt_ok}");
+
+    let _ = std::fs::remove_dir_all(&spill_dir);
+}

@@ -416,7 +416,8 @@ async fn t3_four_plugin_cordis_app_cross_restart_persistence_resume_and_fail_clo
                 Arc::new(EnginePlugin::new()),
                 json!({
                     "default_system_prompt": "persisted sys",
-                    "require_session_service": true
+                    "require_session_service": true,
+                    "approval_mode": "allow_all"
                 }),
             )
             .await
@@ -750,9 +751,195 @@ fn hold_os_lock(file: &std::fs::File) -> impl Drop + '_ {
 
 #[test]
 fn t5_phase4_session_plugin_exposes_valid_config_schema() {
+    use std::collections::BTreeSet;
+
     let plugin = SessionPlugin::new();
     let raw = plugin.config_schema().expect("session config_schema");
     let schema: serde_json::Value = serde_json::from_str(&raw).expect("valid JSON schema");
     assert_eq!(schema["type"], "object");
+    assert_eq!(schema["additionalProperties"], false);
     assert_eq!(schema["required"], json!(["data_dir"]));
+
+    let full_cfg = SessionPluginConfig::new("/tmp/cordis-session-schema-test");
+    let serialized = serde_json::to_value(&full_cfg).expect("serialize SessionPluginConfig");
+    let struct_keys: BTreeSet<String> = serialized
+        .as_object()
+        .expect("object")
+        .keys()
+        .cloned()
+        .collect();
+    let schema_keys: BTreeSet<String> = schema["properties"]
+        .as_object()
+        .expect("properties object")
+        .keys()
+        .cloned()
+        .collect();
+    assert_eq!(
+        struct_keys, schema_keys,
+        "SessionPlugin::config_schema() properties must match SessionPluginConfig fields"
+    );
+    assert_eq!(
+        schema["properties"]["max_session_file_bytes"]["minimum"],
+        json!(cordis_agent_session::config::MIN_MAX_SESSION_FILE_BYTES)
+    );
+    let dir = TempDir::new("schema_roundtrip");
+    let valid_cfg = serde_json::to_value(SessionPluginConfig::new(dir.path().to_string_lossy()))
+        .expect("serialize");
+    plugin
+        .validate(valid_cfg)
+        .expect("serialized SessionPluginConfig must pass SessionPlugin::validate");
+}
+
+#[tokio::test]
+async fn t6_p0_jsonl_framing_concurrent_scan_and_oversized_header() {
+    use cordis_agent_ir::{Message, SessionAppend};
+
+    let dir = TempDir::new("p0_framing");
+    let strict_cfg = SessionPluginConfig::new(dir.path().to_string_lossy()).with_fsync(false);
+    let salvage_cfg = SessionPluginConfig::new(dir.path().to_string_lossy())
+        .with_fsync(false)
+        .with_salvage_truncated_tail(true);
+    let strict_svc = SessionService::open(&strict_cfg).unwrap();
+    let salvage_svc = SessionService::open(&salvage_cfg).unwrap();
+
+    // 1. Missing trailing newline on last line fails closed in strict mode (prevents `{...}{...}`).
+    let v1 = strict_svc
+        .append(
+            "s-no-nl",
+            0,
+            SessionAppend {
+                set_system_prompt: None,
+                messages: vec![Message::user_text("hello")],
+                set_compaction: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(v1, 1);
+    let no_nl_path = strict_svc.session_path("s-no-nl");
+    let mut bytes = std::fs::read(&no_nl_path).unwrap();
+    assert_eq!(bytes.pop(), Some(b'\n'));
+    std::fs::write(&no_nl_path, &bytes).unwrap();
+
+    let err = strict_svc.load("s-no-nl").unwrap_err();
+    assert!(matches!(err, SessionStoreError::Corrupt(_)), "{err:?}");
+
+    // Salvage mode truncates the unterminated line (or drops back to valid prefix) on next append.
+    // Since line 2 was the only append and lacked `\n`, salvage recovers v0 (header only).
+    let salvaged = salvage_svc.load("s-no-nl").unwrap().unwrap();
+    assert_eq!(salvaged.version, 0);
+    let v_next = salvage_svc
+        .append(
+            "s-no-nl",
+            0,
+            SessionAppend {
+                set_system_prompt: None,
+                messages: vec![Message::user_text("recovered")],
+                set_compaction: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(v_next, 1);
+    let strict_ok = strict_svc.load("s-no-nl").unwrap().unwrap();
+    assert_eq!(strict_ok.version, 1);
+    assert_eq!(strict_ok.messages.len(), 1);
+
+    // 2. Trailing blank line fails closed in strict mode and self-heals in salvage mode.
+    strict_svc
+        .append(
+            "s-blank-tail",
+            0,
+            SessionAppend {
+                set_system_prompt: None,
+                messages: vec![Message::user_text("one")],
+                set_compaction: None,
+            },
+        )
+        .unwrap();
+    let blank_path = strict_svc.session_path("s-blank-tail");
+    {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&blank_path)
+            .unwrap();
+        f.write_all(b"\n").unwrap();
+    }
+    let err = strict_svc.load("s-blank-tail").unwrap_err();
+    assert!(matches!(err, SessionStoreError::Corrupt(_)), "{err:?}");
+
+    let sal = salvage_svc.load("s-blank-tail").unwrap().unwrap();
+    assert_eq!(sal.version, 1);
+    let v2 = salvage_svc
+        .append(
+            "s-blank-tail",
+            1,
+            SessionAppend {
+                set_system_prompt: None,
+                messages: vec![Message::user_text("two")],
+                set_compaction: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(v2, 2);
+    let strict_after = strict_svc.load("s-blank-tail").unwrap().unwrap();
+    assert_eq!(strict_after.version, 2);
+    assert_eq!(strict_after.messages.len(), 2);
+
+    // 3. Line 1 Header without trailing newline fails even in salvage mode.
+    let hdr_only_path = strict_svc.session_path("s-hdr-no-nl");
+    std::fs::write(
+        &hdr_only_path,
+        br#"{"type":"header","v":1,"session_id":"s-hdr-no-nl"}"#,
+    )
+    .unwrap();
+    assert!(matches!(
+        salvage_svc.load("s-hdr-no-nl").unwrap_err(),
+        SessionStoreError::Corrupt(_)
+    ));
+
+    // 4. Oversized header without newline fails cleanly with Corrupt in list_sessions.
+    let big_hdr_path = strict_svc.session_path("s-big-hdr");
+    std::fs::write(&big_hdr_path, vec![b'x'; 8192]).unwrap();
+    assert!(matches!(
+        strict_svc.list_sessions().unwrap_err(),
+        SessionStoreError::Corrupt(_)
+    ));
+    let _ = std::fs::remove_file(&big_hdr_path);
+
+    // 5. Concurrent session creation + list_sessions never observes spurious Corrupt.
+    let conc_dir = TempDir::new("p0_conc_scan");
+    let conc_cfg = SessionPluginConfig::new(conc_dir.path().to_string_lossy()).with_fsync(false);
+    let s1 = Arc::new(SessionService::open(&conc_cfg).unwrap());
+    let s2 = Arc::new(SessionService::open(&conc_cfg).unwrap());
+    let w1 = tokio::spawn({
+        let s = Arc::clone(&s1);
+        async move {
+            for i in 0..25 {
+                s.append(
+                    &format!("conc-{i}"),
+                    0,
+                    SessionAppend {
+                        set_system_prompt: None,
+                        messages: vec![Message::user_text("x")],
+                        set_compaction: None,
+                    },
+                )
+                .unwrap();
+            }
+        }
+    });
+    let w2 = tokio::spawn({
+        let s = Arc::clone(&s2);
+        async move {
+            for _ in 0..40 {
+                let ids = s
+                    .list_sessions()
+                    .expect("concurrent list must not see Corrupt");
+                assert!(ids.len() <= 25);
+                tokio::task::yield_now().await;
+            }
+        }
+    });
+    w1.await.unwrap();
+    w2.await.unwrap();
 }
