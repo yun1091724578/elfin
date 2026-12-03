@@ -24,8 +24,8 @@
 use cordis::core::{App, BoxFuture, CancelToken};
 use cordis_agent_engine::{
     AgentEvent, ApprovalDecision, ApprovalProvider, AssistantMessageEvent, EnginePlugin,
-    EngineResult, EngineService, GovernedToolPolicy, RunRequest, RunStatus, SessionRepairResponse,
-    ToolCallContext,
+    EngineResult, EngineService, RunRequest, RunStatus, SessionApprovalPlugin,
+    SessionApprovalService, SessionRepairResponse, ToolCallContext,
 };
 use cordis_agent_provider::ProviderPlugin;
 use cordis_agent_session::SessionPlugin;
@@ -36,7 +36,9 @@ use std::sync::Arc;
 
 const DEFAULT_SESSION_ID: &str = "cli-chat";
 
-struct StdinApprovalProvider;
+struct StdinApprovalProvider {
+    approval_svc: Arc<SessionApprovalService>,
+}
 
 impl ApprovalProvider for StdinApprovalProvider {
     fn approve(
@@ -44,6 +46,7 @@ impl ApprovalProvider for StdinApprovalProvider {
         req: ToolCallContext,
         cancel: CancelToken,
     ) -> BoxFuture<EngineResult<ApprovalDecision>> {
+        let approval_svc = Arc::clone(&self.approval_svc);
         Box::pin(async move {
             if cancel.is_cancelled() {
                 return Err(cordis_agent_engine::EngineError::cancelled(
@@ -51,7 +54,7 @@ impl ApprovalProvider for StdinApprovalProvider {
                 ));
             }
             print!(
-                "\n  [approve?] tool=`{}` args={} [y/N]: ",
+                "\n  [approve?] tool=`{}` args={} [y=once / a=allow in session / N=deny]: ",
                 req.tool_name, req.arguments
             );
             let _ = io::stdout().flush();
@@ -67,7 +70,10 @@ impl ApprovalProvider for StdinApprovalProvider {
                 joined = read_handle => match joined {
                     Ok(Ok(answer)) => {
                         let norm = answer.trim().to_ascii_lowercase();
-                        if norm == "y" || norm == "yes" {
+                        if norm == "a" || norm == "always" {
+                            approval_svc.allow_session_tool_sync(&req.session_id, &req.tool_name);
+                            Ok(ApprovalDecision::Approve)
+                        } else if norm == "y" || norm == "yes" {
                             Ok(ApprovalDecision::Approve)
                         } else {
                             Ok(ApprovalDecision::Deny {
@@ -257,6 +263,10 @@ async fn run_request(engine: &EngineService, model: &str, mut req: RunRequest) {
                     printed_text = false;
                 }
                 println!("  [tool start] {name} ({tool_call_id})");
+            }
+            AgentEvent::ToolCallOutputDelta { name, delta, .. } => {
+                print!("  [{name}] {delta}");
+                let _ = io::stdout().flush();
             }
             AgentEvent::ToolCallFinished { result, .. } => {
                 let status = if result.is_error { "err" } else { "ok" };
@@ -465,6 +475,37 @@ async fn main() {
         }
     }
 
+    if args.approve_writes {
+        let approval_svc = Arc::new_cyclic(|weak: &std::sync::Weak<SessionApprovalService>| {
+            let weak_clone = weak.clone();
+            struct DeferredStdinApproval(std::sync::Weak<SessionApprovalService>);
+            impl ApprovalProvider for DeferredStdinApproval {
+                fn approve(
+                    &self,
+                    req: ToolCallContext,
+                    cancel: CancelToken,
+                ) -> BoxFuture<EngineResult<ApprovalDecision>> {
+                    if let Some(svc) = self.0.upgrade() {
+                        StdinApprovalProvider { approval_svc: svc }.approve(req, cancel)
+                    } else {
+                        Box::pin(async {
+                            Ok(ApprovalDecision::Deny {
+                                reason: "approval service dropped".to_string(),
+                            })
+                        })
+                    }
+                }
+            }
+            SessionApprovalService::with_fallback(Arc::new(DeferredStdinApproval(weak_clone)))
+        });
+        app.plugin(
+            Arc::new(SessionApprovalPlugin::new(approval_svc)),
+            json!({}),
+        )
+        .await
+        .expect("mount approval@1");
+    }
+
     // Mount engine@1 (tools@1, session@1, and approval@1 are statically declared optional).
     let engine_cfg = json!({
         "default_model": args.model,
@@ -473,18 +514,13 @@ async fn main() {
         "read_only_mode": args.read_only,
         "approval_mode": if args.approve_writes { "fail_closed_writes" } else { "allow_all" }
     });
-    let mut engine_plugin = EnginePlugin::new();
-    if args.approve_writes {
-        engine_plugin = engine_plugin.with_tool_policy(Arc::new(
-            GovernedToolPolicy::new().with_approval_provider(Arc::new(StdinApprovalProvider)),
-        ));
-    }
+    let engine_plugin = EnginePlugin::new();
     app.plugin(Arc::new(engine_plugin), engine_cfg)
         .await
         .expect("mount engine@1");
 
     let engine = EngineService::of(&app.root).expect("resolve engine@1");
-    let session_id = args.session_id;
+    let mut session_id = args.session_id;
 
     if args.resume {
         println!("[resuming session `{session_id}`]");
@@ -511,7 +547,9 @@ async fn main() {
 
     let mut current_model = args.model;
     println!("cordis-agent DeepSeek REPL (model={current_model}, session={session_id})");
-    println!("Commands: /model <deepseek-chat|deepseek-reasoner> | /reset | /exit\n");
+    println!(
+        "Commands: /model <id> | /sessions | /fork <new_id> | /delete <id> | /reset | /exit\n"
+    );
 
     loop {
         print!("you> ");
@@ -532,6 +570,39 @@ async fn main() {
             match engine.reset_session(&session_id).await {
                 Ok(()) => println!("  [session reset]"),
                 Err(err) => eprintln!("  [reset error] {:?}: {}", err.kind, err.message),
+            }
+            continue;
+        }
+        if trimmed == "/sessions" {
+            match engine.list_sessions().await {
+                Ok(ids) => println!("  [sessions] {ids:?}"),
+                Err(err) => eprintln!("  [list error] {:?}: {}", err.kind, err.message),
+            }
+            continue;
+        }
+        if let Some(target_id) = trimmed.strip_prefix("/fork ") {
+            let target_id = target_id.trim();
+            if !target_id.is_empty() {
+                match engine.fork_session(&session_id, target_id, None).await {
+                    Ok(rep) => {
+                        println!(
+                            "  [forked `{session_id}` -> `{target_id}`: version={}, messages={}]",
+                            rep.version, rep.message_count
+                        );
+                        session_id = target_id.to_string();
+                    }
+                    Err(err) => eprintln!("  [fork error] {:?}: {}", err.kind, err.message),
+                }
+            }
+            continue;
+        }
+        if let Some(del_id) = trimmed.strip_prefix("/delete ") {
+            let del_id = del_id.trim();
+            if !del_id.is_empty() {
+                match engine.delete_session(del_id).await {
+                    Ok(deleted) => println!("  [delete `{del_id}`: deleted={deleted}]"),
+                    Err(err) => eprintln!("  [delete error] {:?}: {}", err.kind, err.message),
+                }
             }
             continue;
         }

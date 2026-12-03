@@ -502,6 +502,42 @@ impl EngineService {
             .reset_if_idle(session_id, self.store.as_ref(), &store_ctx)
             .await
     }
+
+    pub async fn list_sessions(&self) -> EngineResult<Vec<String>> {
+        let store_ctx = self.store_call_ctx(None);
+        self.store.list_sessions_with_ctx(&store_ctx).await
+    }
+
+    pub async fn delete_session(&self, session_id: &str) -> EngineResult<bool> {
+        validate_session_id(session_id)?;
+        if self.coordinator.is_running(session_id) {
+            return Err(EngineError::new(
+                crate::error::EngineErrorKind::SessionBusy,
+                format!("cannot delete session `{session_id}` while a run is active"),
+            ));
+        }
+        let store_ctx = self.store_call_ctx(None);
+        self.store.delete_with_ctx(session_id, &store_ctx).await
+    }
+
+    pub async fn fork_session(
+        &self,
+        source_session_id: &str,
+        target_session_id: &str,
+        up_to_message_count: Option<usize>,
+    ) -> EngineResult<cordis_agent_ir::SessionForkResponse> {
+        validate_session_id(source_session_id)?;
+        validate_session_id(target_session_id)?;
+        let store_ctx = self.store_call_ctx(None);
+        self.store
+            .fork_with_ctx(
+                source_session_id,
+                target_session_id,
+                up_to_message_count,
+                &store_ctx,
+            )
+            .await
+    }
 }
 
 fn parse_wire<T: serde::de::DeserializeOwned>(args: Value, label: &str) -> EngineResult<T> {

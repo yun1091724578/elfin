@@ -11,6 +11,7 @@ pub const EVENT_AGENT_RUN_STARTED: &str = "agent/run_started";
 pub const EVENT_AGENT_TURN_STARTED: &str = "agent/turn_started";
 pub const EVENT_AGENT_MODEL_EVENT: &str = "agent/model_event";
 pub const EVENT_AGENT_TOOL_STARTED: &str = "agent/tool_started";
+pub const EVENT_AGENT_TOOL_DELTA: &str = "agent/tool_delta";
 pub const EVENT_AGENT_TOOL_FINISHED: &str = "agent/tool_finished";
 pub const EVENT_AGENT_STEER_APPLIED: &str = "agent/steer_applied";
 pub const EVENT_AGENT_RUN_FINISHED: &str = "agent/run_finished";
@@ -72,6 +73,7 @@ impl RunObserver for CordisEventObserver {
             AgentEvent::RunStarted { .. } => Some(EVENT_AGENT_RUN_STARTED),
             AgentEvent::TurnStarted { .. } => Some(EVENT_AGENT_TURN_STARTED),
             AgentEvent::ToolCallStarted { .. } => Some(EVENT_AGENT_TOOL_STARTED),
+            AgentEvent::ToolCallOutputDelta { .. } => Some(EVENT_AGENT_TOOL_DELTA),
             AgentEvent::ToolCallFinished { .. } => Some(EVENT_AGENT_TOOL_FINISHED),
             AgentEvent::SteerApplied { .. } => Some(EVENT_AGENT_STEER_APPLIED),
             AgentEvent::RunCompleted { .. }

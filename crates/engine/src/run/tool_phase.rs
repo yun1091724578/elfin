@@ -8,13 +8,14 @@ use crate::run::settle::TurnDirective;
 use crate::run::state::{run_with_correlation, FrozenRunPlan, RunState};
 use crate::session::{Clock, SessionCoordinator};
 use crate::tools::{
-    enforce_turn_tool_output_budget, execute_single_tool, make_not_started_result,
+    enforce_turn_tool_output_budget, execute_single_tool_with_deltas, make_not_started_result,
     make_outcome_unknown_result, partition_barrier_segments, BarrierSegment, FrozenToolCatalog,
-    PendingCall, ToolInvocationMeta, TOOL_NOT_STARTED_PREFIX,
+    PendingCall, ToolDeltaTx, ToolInvocationMeta, TOOL_NOT_STARTED_PREFIX,
 };
 use cordis::core::{CancelToken, Ctx, SpawnScopedError};
 use cordis_agent_ir::{
-    AgentEvent, AssistantMessage, BudgetExceededReason, ToolResultMessage, UserContent,
+    AgentEvent, AssistantMessage, BudgetExceededReason, ToolOutputStreamKind, ToolResultMessage,
+    UserContent,
 };
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use futures_util::FutureExt;
@@ -364,6 +365,8 @@ async fn execute_barrier_segment(
     };
 
     let mut in_flight: FuturesUnordered<InFlightTool> = FuturesUnordered::new();
+    let (delta_tx, mut delta_rx) =
+        tokio::sync::mpsc::unbounded_channel::<(String, String, ToolOutputStreamKind, String)>();
     let mut next_idx = 0usize;
     let mut interrupted: Option<ToolInterrupt> = None;
 
@@ -378,6 +381,7 @@ async fn execute_barrier_segment(
             started_at,
             &mut interrupted,
             state,
+            Some(&delta_tx),
         )
         .await;
 
@@ -391,25 +395,84 @@ async fn execute_barrier_segment(
         }
 
         if in_flight.is_empty() {
+            while let Ok((tool_call_id, name, stream, delta)) = delta_rx.try_recv() {
+                state
+                    .sink
+                    .emit(
+                        AgentEvent::ToolCallOutputDelta {
+                            turn,
+                            tool_call_id,
+                            name,
+                            stream,
+                            delta,
+                        },
+                        &state.budget,
+                    )
+                    .await;
+            }
             if interrupted.is_none() {
                 interrupted = check_interrupt(&state.budget, env.coordinator, env.cfg.session_id);
             }
             break;
         }
 
-        // Race in-flight tool completions against hard cancel and wall-time deadline.
+        // Race in-flight tool completions against live tool output deltas, hard cancel, and wall-time deadline.
         // Steer intentionally lets already in-flight calls in the active barrier segment
         // settle without tearing half-executed side effects.
+        enum SegmentSelect {
+            Abort(ToolInterrupt),
+            Delta(Option<(String, String, ToolOutputStreamKind, String)>),
+            Done(Option<(usize, Option<ToolResultMessage>)>),
+        }
         let selected = tokio::select! {
             biased;
-            _ = state.budget.cancelled() => Err(ToolInterrupt::Cancelled),
-            _ = state.budget.wait_wall_deadline() => Err(ToolInterrupt::WallTime),
-            item = in_flight.next() => Ok(item),
+            _ = state.budget.cancelled() => SegmentSelect::Abort(ToolInterrupt::Cancelled),
+            _ = state.budget.wait_wall_deadline() => SegmentSelect::Abort(ToolInterrupt::WallTime),
+            maybe_delta = delta_rx.recv() => SegmentSelect::Delta(maybe_delta),
+            item = in_flight.next() => SegmentSelect::Done(item),
+        };
+        let mapped = match selected {
+            SegmentSelect::Delta(Some((tool_call_id, name, stream, delta))) => {
+                state
+                    .sink
+                    .emit(
+                        AgentEvent::ToolCallOutputDelta {
+                            turn,
+                            tool_call_id,
+                            name,
+                            stream,
+                            delta,
+                        },
+                        &state.budget,
+                    )
+                    .await;
+                continue;
+            }
+            SegmentSelect::Delta(None) => continue,
+            SegmentSelect::Abort(r) => Err(r),
+            SegmentSelect::Done(item) => {
+                while let Ok((tool_call_id, name, stream, delta)) = delta_rx.try_recv() {
+                    state
+                        .sink
+                        .emit(
+                            AgentEvent::ToolCallOutputDelta {
+                                turn,
+                                tool_call_id,
+                                name,
+                                stream,
+                                delta,
+                            },
+                            &state.budget,
+                        )
+                        .await;
+                }
+                Ok(item)
+            }
         };
         if let Some(abort_interrupt) = handle_segment_selection(
             env,
             turn,
-            selected,
+            mapped,
             complete_calls,
             &mut in_flight,
             results,
@@ -435,6 +498,7 @@ async fn fill_dispatch_window(
     started_at: &mut [Option<Instant>],
     interrupted: &mut Option<ToolInterrupt>,
     state: &mut RunState,
+    delta_tx: Option<&ToolDeltaTx>,
 ) {
     while interrupted.is_none()
         && *next_idx < seg.calls.len()
@@ -471,7 +535,14 @@ async fn fill_dispatch_window(
             &call.name,
             &call.arguments,
         );
-        match spawn_tool_call(env, turn, call, consecutive, &state.budget) {
+        match spawn_tool_call(
+            env,
+            turn,
+            call,
+            consecutive,
+            &state.budget,
+            delta_tx.cloned(),
+        ) {
             Ok(handle) => {
                 started_at[idx] = Some(Instant::now());
                 state.budget.record_tool_dispatched();
@@ -578,6 +649,7 @@ fn spawn_tool_call(
     call: &PendingCall,
     consecutive_identical_calls: u32,
     budget: &BudgetGuard,
+    delta_tx: Option<ToolDeltaTx>,
 ) -> std::result::Result<InFlightTool, SpawnScopedError> {
     let idx = call.index;
     let eff_timeout = budget.effective_tool_timeout(env.cfg.tool_timeout);
@@ -608,7 +680,7 @@ fn spawn_tool_call(
         async move {
             let fut = run_with_correlation(
                 corr.as_deref(),
-                execute_single_tool(
+                execute_single_tool_with_deltas(
                     &ctx,
                     &call_owned,
                     meta,
@@ -619,6 +691,7 @@ fn spawn_tool_call(
                     max_image_bytes,
                     &linked_tool_cancel,
                     clock.as_ref(),
+                    delta_tx,
                 ),
             );
             tokio::pin!(fut);

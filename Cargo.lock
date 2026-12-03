@@ -892,6 +892,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "rust-cordis-macros"
+version = "0.1.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6b314f3e789aba5e5ee3216f0c4d9af4f04db2c9726c91853fc42748ecfb6aec"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "serde_json",
+ "syn 3.0.10",
+]
+
+[[package]]
 name = "rust-cordis-process"
 version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -911,6 +923,7 @@ checksum = "5fc8642b51594f50b851cefc2d8cd5d6c18037c045fbece6850c04fc7b593969"
 dependencies = [
  "rust-cordis-abi",
  "rust-cordis-core",
+ "rust-cordis-macros",
  "serde",
  "serde_json",
 ]

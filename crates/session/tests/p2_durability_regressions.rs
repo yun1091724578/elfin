@@ -250,3 +250,52 @@ fn repair_salvages_torn_multibyte_utf8_tail_and_rejects_mid_file_invalid_utf8() 
         "{mid_repair_err:?}"
     );
 }
+
+#[test]
+fn fork_and_delete_preserve_history_enforce_target_uniqueness_and_support_prefix_cut() {
+    let dir = TempDir::new("session_fork_delete");
+    let cfg = SessionPluginConfig::new(dir.path().to_string_lossy().into_owned()).with_fsync(false);
+    let store = JsonlSessionStore::open(&cfg).expect("open store");
+
+    let src = "fork-src";
+    store
+        .append(
+            src,
+            0,
+            SessionAppend {
+                set_system_prompt: Some(Some("sys-prompt".to_string())),
+                messages: vec![
+                    cordis_agent_ir::Message::user_text("m1"),
+                    cordis_agent_ir::Message::user_text("m2"),
+                ],
+                ..SessionAppend::default()
+            },
+        )
+        .expect("append src");
+
+    let forked = store
+        .fork(src, "fork-full", None)
+        .expect("full fork succeeds");
+    assert_eq!(forked.version, 1);
+    assert_eq!(forked.message_count, 2);
+
+    let cut = store
+        .fork(src, "fork-cut", Some(1))
+        .expect("prefix fork succeeds");
+    assert_eq!(cut.version, 1);
+    assert_eq!(cut.message_count, 1);
+    let cut_rec = store.load("fork-cut").expect("load").expect("exists");
+    assert_eq!(cut_rec.system_prompt.as_deref(), Some("sys-prompt"));
+    assert_eq!(cut_rec.messages.len(), 1);
+
+    // Forking onto an existing target fails closed with Busy.
+    let dup = store
+        .fork(src, "fork-full", None)
+        .expect_err("duplicate target must fail");
+    assert!(matches!(dup, SessionStoreError::Busy(_)), "{dup:?}");
+
+    // Delete removes target and returns false on second call.
+    assert!(store.delete("fork-cut").expect("delete existing"));
+    assert!(!store.delete("fork-cut").expect("delete missing"));
+    assert!(store.load("fork-cut").expect("load deleted").is_none());
+}

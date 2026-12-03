@@ -7,11 +7,14 @@ use crate::fs_tools::{
     search_files_spec, ReadLedger,
 };
 use crate::sandbox::WorkspaceSandbox;
-use crate::shell::{exec_shell, shell_spec};
+use crate::shell::{exec_shell_with_sink, shell_spec};
 use cordis::core::{
-    BoxFuture, CallContext, CancelToken, Config, Ctx, ErrorPayload, ExternService, ResolveError,
+    BoxFuture, CallContext, CancelToken, Config, Ctx, ErrorPayload, ExternService, PushOutcome,
+    ResolveError, StreamSink,
 };
-use cordis_agent_ir::{unwrap_wire_args, ToolExecutionOutput, ToolExecutionRequest, ToolSpec};
+use cordis_agent_ir::{
+    unwrap_wire_args, ToolExecutionOutput, ToolExecutionRequest, ToolSpec, ToolStreamFrame,
+};
 use cordis_process::{run_blocking_io, BlockingError};
 use std::sync::{Arc, RwLock};
 
@@ -112,6 +115,15 @@ impl ToolsService {
         req: ToolExecutionRequest,
         cancel: CancelToken,
     ) -> ToolExecOutcome {
+        self.execute_checked_with_sink(req, cancel, None).await
+    }
+
+    pub(crate) async fn execute_checked_with_sink(
+        &self,
+        req: ToolExecutionRequest,
+        cancel: CancelToken,
+        sink: Option<&StreamSink>,
+    ) -> ToolExecOutcome {
         let cfg = self.config();
         let sandbox = Arc::clone(&self.sandbox);
         let ledger = Arc::clone(&self.read_ledger);
@@ -174,7 +186,10 @@ impl ToolsService {
                     }
                 }
             }
-            "shell" => exec_shell(&sandbox, &cfg, req.arguments, req.timeout_ms, &cancel).await,
+            "shell" => {
+                exec_shell_with_sink(&sandbox, &cfg, req.arguments, req.timeout_ms, &cancel, sink)
+                    .await
+            }
             other => ToolExecOutcome::Completed(ToolExecutionOutput::err_text(format!(
                 "unknown tool `{other}`"
             ))),
@@ -220,6 +235,14 @@ impl ExternService for ToolsService {
     }
 
     fn trace_native_calls(&self) -> bool {
+        true
+    }
+
+    fn stream_window(&self) -> usize {
+        32
+    }
+
+    fn is_async_stream(&self) -> bool {
         true
     }
 
@@ -278,5 +301,64 @@ impl ExternService for ToolsService {
                 Box::pin(async move { Err(bad_request_err(msg)) })
             }
         }
+    }
+
+    fn call_stream(
+        &self,
+        call_ctx: CallContext,
+        method: String,
+        args: Config,
+        sink: StreamSink,
+    ) -> BoxFuture<cordis::core::Result<()>> {
+        if method != "execute" {
+            let fut = self.call(call_ctx, method, args);
+            return Box::pin(async move {
+                let val = fut.await?;
+                match sink.send(val).await {
+                    PushOutcome::Sent => {
+                        sink.close();
+                        Ok(())
+                    }
+                    _ => Ok(()),
+                }
+            });
+        }
+        let req: ToolExecutionRequest = match serde_json::from_value(unwrap_wire_args(args)) {
+            Ok(r) => r,
+            Err(e) => {
+                let msg = format!("invalid tools@1::execute request: {e}");
+                return Box::pin(async move { Err(bad_request_err(msg)) });
+            }
+        };
+        let cancel = call_ctx.cancel().clone();
+        let svc = ToolsService {
+            config: Arc::clone(&self.config),
+            sandbox: Arc::clone(&self.sandbox),
+            read_ledger: Arc::clone(&self.read_ledger),
+        };
+        Box::pin(async move {
+            match svc
+                .execute_checked_with_sink(req, cancel, Some(&sink))
+                .await
+            {
+                ToolExecOutcome::Completed(out) => {
+                    let frame = serde_json::to_value(ToolStreamFrame::Final { output: out })
+                        .map_err(|e| {
+                            protocol_err(format!("failed to serialize tools@1::execute frame: {e}"))
+                        })?;
+                    let _ = sink.send(frame).await;
+                    sink.close();
+                    Ok(())
+                }
+                ToolExecOutcome::Cancelled { certainty, message } => Err(Box::new(
+                    ErrorPayload::new(message)
+                        .with_code("host_cancel")
+                        .with_category("cancel")
+                        .with_certainty(certainty)
+                        .with_retry("unknown"),
+                )
+                    as cordis::core::Error),
+            }
+        })
     }
 }

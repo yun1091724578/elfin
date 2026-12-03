@@ -4,8 +4,8 @@ use crate::policy::{ToolCallContext, ToolDecision, ToolPolicy, TOOL_DENIED_PREFI
 use crate::session::Clock;
 use cordis::core::{CallOptions, CancelToken, Ctx};
 use cordis_agent_ir::{
-    ToolDefinition, ToolExecutionOutput, ToolExecutionRequest, ToolResultMessage, ToolSpec,
-    UserContent,
+    ToolDefinition, ToolExecutionOutput, ToolExecutionRequest, ToolOutputStreamKind,
+    ToolResultMessage, ToolSpec, ToolStreamFrame, UserContent,
 };
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -374,8 +374,11 @@ pub(crate) struct ToolInvocationMeta {
 /// and `tools@1::execute`, propagating cooperative cancellation (both run-level cancellation and
 /// per-tool timeout via `CallOptions::with_cancel` and Drop-to-Cancel) to T1 `CallContext::cancel()`
 /// and T2 `OP_CANCEL`, and enforcing kernel output/image truncation safety floors.
+pub(crate) type ToolDeltaTx =
+    tokio::sync::mpsc::UnboundedSender<(String, String, ToolOutputStreamKind, String)>;
+
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn execute_single_tool(
+pub(crate) async fn execute_single_tool_with_deltas(
     ctx: &Ctx,
     call: &PendingCall,
     meta: ToolInvocationMeta,
@@ -386,6 +389,7 @@ pub(crate) async fn execute_single_tool(
     max_image_bytes: usize,
     run_cancel: &CancelToken,
     clock: &dyn Clock,
+    delta_tx: Option<ToolDeltaTx>,
 ) -> ToolResultMessage {
     if let Some(rejected) = before_tool(call, catalog) {
         let output = after_tool(rejected, max_output_bytes, max_image_bytes);
@@ -467,6 +471,7 @@ pub(crate) async fn execute_single_tool(
         deadline,
         &tool_cancel,
         clock,
+        delta_tx,
     )
     .await
     {
@@ -530,6 +535,7 @@ async fn invoke_tools_service(
     deadline: Option<tokio::time::Instant>,
     tool_cancel: &CancelToken,
     clock: &dyn Clock,
+    delta_tx: Option<ToolDeltaTx>,
 ) -> std::result::Result<ToolExecutionOutput, ToolResultMessage> {
     let remaining = deadline.map(|dl| dl.saturating_duration_since(tokio::time::Instant::now()));
     if remaining.is_some_and(|d| d.is_zero()) {
@@ -560,15 +566,87 @@ async fn invoke_tools_service(
     })?;
 
     let started = tokio::time::Instant::now();
-    let call_fut = ctx.call_iface_with(
+    let is_streaming_tools = ctx
+        .get(TOOLS_SERVICE_KEY)
+        .and_then(|d| d.adapter())
+        .is_some_and(|iface| iface.is_async_stream());
+    if !is_streaming_tools {
+        let call_fut = ctx.call_iface_with(
+            TOOLS_SERVICE_KEY,
+            1,
+            "execute",
+            args_val,
+            CallOptions::new().with_cancel(tool_cancel.clone()),
+        );
+        let raw_outcome = match deadline {
+            Some(dl) => match tokio::time::timeout_at(dl, call_fut).await {
+                Ok(res) => res,
+                Err(_) => {
+                    tool_cancel.cancel();
+                    let elapsed_ms = started.elapsed().as_millis();
+                    return Err(make_error_result(
+                        call,
+                        format!(
+                            "{TOOL_OUTCOME_UNKNOWN_PREFIX} tool `{}` timed out after {elapsed_ms}ms; side effects may have partially occurred — verify current state before retrying",
+                            call.name
+                        ),
+                        clock,
+                    ));
+                }
+            },
+            None => call_fut.await,
+        };
+        return match raw_outcome {
+            Ok(raw) => match serde_json::from_value::<ToolExecutionOutput>(raw) {
+                Ok(out) => Ok(out),
+                Err(err) => Ok(ToolExecutionOutput::err_text(format!(
+                    "tools@1::execute returned invalid ToolExecutionOutput: {err}"
+                ))),
+            },
+            Err(err) => map_tools_rpc_error(call, err, clock),
+        };
+    }
+
+    let mut stream = match ctx.call_iface_stream_with(
         TOOLS_SERVICE_KEY,
         1,
         "execute",
         args_val,
         CallOptions::new().with_cancel(tool_cancel.clone()),
-    );
+    ) {
+        Ok(s) => s,
+        Err(err) => {
+            return map_tools_rpc_error(call, err, clock);
+        }
+    };
+
+    let mut final_output: Option<ToolExecutionOutput> = None;
+    let stream_fut = async {
+        while let Some(item) = stream.next().await? {
+            if let Ok(frame) = serde_json::from_value::<ToolStreamFrame>(item.clone()) {
+                match frame {
+                    ToolStreamFrame::Delta { stream, delta } => {
+                        if let Some(tx) = delta_tx.as_ref() {
+                            let _ = tx.send((call.id.clone(), call.name.clone(), stream, delta));
+                        }
+                    }
+                    ToolStreamFrame::Final { output } => {
+                        final_output = Some(output);
+                    }
+                }
+            } else if let Ok(out) = serde_json::from_value::<ToolExecutionOutput>(item) {
+                final_output = Some(out);
+            } else {
+                return Ok::<_, cordis::core::Error>(Some(ToolExecutionOutput::err_text(
+                    "tools@1::execute returned invalid stream item",
+                )));
+            }
+        }
+        Ok(final_output)
+    };
+
     let raw_outcome = match deadline {
-        Some(dl) => match tokio::time::timeout_at(dl, call_fut).await {
+        Some(dl) => match tokio::time::timeout_at(dl, stream_fut).await {
             Ok(res) => res,
             Err(_) => {
                 tool_cancel.cancel();
@@ -583,45 +661,49 @@ async fn invoke_tools_service(
                 ));
             }
         },
-        None => call_fut.await,
+        None => stream_fut.await,
     };
 
     match raw_outcome {
-        Ok(val) => Ok(match serde_json::from_value::<ToolExecutionOutput>(val) {
-            Ok(out) => out,
-            Err(err) => ToolExecutionOutput::err_text(format!(
-                "tools@1::execute returned invalid ToolExecutionOutput: {err}"
-            )),
-        }),
-        Err(err) => {
-            if let Some(payload) = find_error_payload(err.as_ref()) {
-                let is_infra_cat = matches!(
-                    payload.category.as_str(),
-                    "transport" | "protocol" | "lifecycle" | "cancel"
-                );
-                if is_infra_cat && payload.certainty == "unknown" {
-                    return Err(make_error_result(
-                        call,
-                        format!(
-                            "{TOOL_OUTCOME_UNKNOWN_PREFIX} tool `{}` interrupted or outcome unknown ({err}); side effects may have partially occurred — verify current state before retrying",
-                            call.name
-                        ),
-                        clock,
-                    ));
-                } else if is_infra_cat && payload.certainty == "not_executed" {
-                    return Err(make_not_started_result(
-                        call,
-                        &format!("tool `{}` did not execute ({err})", call.name),
-                        clock,
-                    ));
-                }
-            }
-            Ok(ToolExecutionOutput::err_text(format!(
-                "tool `{}` failed: {err}",
-                call.name
-            )))
+        Ok(Some(out)) => Ok(out),
+        Ok(None) => Ok(ToolExecutionOutput::err_text(
+            "tools@1::execute stream ended without a final output",
+        )),
+        Err(err) => map_tools_rpc_error(call, err, clock),
+    }
+}
+
+fn map_tools_rpc_error(
+    call: &PendingCall,
+    err: cordis::core::Error,
+    clock: &dyn Clock,
+) -> std::result::Result<ToolExecutionOutput, ToolResultMessage> {
+    if let Some(payload) = find_error_payload(err.as_ref()) {
+        let is_infra_cat = matches!(
+            payload.category.as_str(),
+            "transport" | "protocol" | "lifecycle" | "cancel"
+        );
+        if is_infra_cat && payload.certainty == "unknown" {
+            return Err(make_error_result(
+                call,
+                format!(
+                    "{TOOL_OUTCOME_UNKNOWN_PREFIX} tool `{}` interrupted or outcome unknown ({err}); side effects may have partially occurred — verify current state before retrying",
+                    call.name
+                ),
+                clock,
+            ));
+        } else if is_infra_cat && payload.certainty == "not_executed" {
+            return Err(make_not_started_result(
+                call,
+                &format!("tool `{}` did not execute ({err})", call.name),
+                clock,
+            ));
         }
     }
+    Ok(ToolExecutionOutput::err_text(format!(
+        "tool `{}` failed: {err}",
+        call.name
+    )))
 }
 
 fn build_tool_result(

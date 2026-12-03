@@ -102,6 +102,25 @@ pub struct ToolExecutionOutput {
     pub is_error: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolOutputStreamKind {
+    Stdout,
+    Stderr,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ToolStreamFrame {
+    Delta {
+        stream: ToolOutputStreamKind,
+        delta: String,
+    },
+    Final {
+        output: ToolExecutionOutput,
+    },
+}
+
 impl ToolExecutionOutput {
     pub fn ok_text(text: impl Into<String>) -> Self {
         Self {
@@ -454,6 +473,32 @@ pub struct SessionRepairResponse {
     pub truncated_bytes: u64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionDeleteRequest {
+    pub session_id: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionDeleteResponse {
+    pub deleted: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionForkRequest {
+    pub source_session_id: String,
+    pub target_session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub up_to_message_count: Option<usize>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionForkResponse {
+    pub version: u64,
+    pub message_count: usize,
+}
+
 // ============================================================================
 // Engine Service Contract (`engine@1`)
 // ============================================================================
@@ -680,6 +725,13 @@ pub enum AgentEvent {
         turn: u32,
         tool_call_id: String,
         name: String,
+    },
+    ToolCallOutputDelta {
+        turn: u32,
+        tool_call_id: String,
+        name: String,
+        stream: ToolOutputStreamKind,
+        delta: String,
     },
     ToolCallFinished {
         turn: u32,

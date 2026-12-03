@@ -9,9 +9,10 @@ use cordis::core::{
 };
 use cordis_agent_ir::{
     unwrap_wire_args, SessionAppend, SessionAppendRequest, SessionAppendResponse,
-    SessionContainsRequest, SessionContainsResponse, SessionCountResponse, SessionEvictIdleRequest,
-    SessionEvictIdleResponse, SessionListResponse, SessionLoadRequest, SessionRecord,
-    SessionRepairRequest, SessionResetRequest, SessionResetResponse, SESSION_SERVICE_KEY,
+    SessionContainsRequest, SessionContainsResponse, SessionCountResponse, SessionDeleteRequest,
+    SessionDeleteResponse, SessionEvictIdleRequest, SessionEvictIdleResponse, SessionForkRequest,
+    SessionListResponse, SessionLoadRequest, SessionRecord, SessionRepairRequest,
+    SessionResetRequest, SessionResetResponse, SESSION_SERVICE_KEY,
 };
 use std::collections::HashSet;
 use std::path::Path;
@@ -101,6 +102,20 @@ impl SessionService {
     pub fn evict_idle(&self, protected_ids: &HashSet<String>) -> SessionStoreResult<bool> {
         self.store.evict_idle(protected_ids)
     }
+
+    pub fn delete(&self, session_id: &str) -> SessionStoreResult<bool> {
+        self.store.delete(session_id)
+    }
+
+    pub fn fork(
+        &self,
+        source_session_id: &str,
+        target_session_id: &str,
+        up_to_message_count: Option<usize>,
+    ) -> SessionStoreResult<cordis_agent_ir::SessionForkResponse> {
+        self.store
+            .fork(source_session_id, target_session_id, up_to_message_count)
+    }
 }
 
 fn to_abi_error_with_cancel_certainty(
@@ -172,13 +187,24 @@ impl ExternService for SessionService {
             "list".to_string(),
             "evict_idle".to_string(),
             "repair".to_string(),
+            "delete".to_string(),
+            "fork".to_string(),
         ]
     }
 
     fn has_method(&self, method: &str) -> bool {
         matches!(
             method,
-            "load" | "append" | "reset" | "contains" | "count" | "list" | "evict_idle" | "repair"
+            "load"
+                | "append"
+                | "reset"
+                | "contains"
+                | "count"
+                | "list"
+                | "evict_idle"
+                | "repair"
+                | "delete"
+                | "fork"
         )
     }
 
@@ -313,6 +339,44 @@ impl ExternService for SessionService {
                 }),
                 Err(e) => {
                     let msg = format!("invalid session@1::repair request: {e}");
+                    Box::pin(async move { Err(bad_request_err(msg)) })
+                }
+            },
+            "delete" => match serde_json::from_value::<SessionDeleteRequest>(wire) {
+                Ok(req) => Box::pin(async move {
+                    let pre_cancelled = cancel.is_cancelled();
+                    let deleted = run_blocking_io(cancel, move |c| {
+                        store.delete_with_cancel(&req.session_id, c)
+                    })
+                    .await
+                    .map_err(|e| to_abi_mutating_error(e, pre_cancelled))?;
+                    serde_json::to_value(SessionDeleteResponse { deleted }).map_err(|e| {
+                        protocol_err(format!("serialize session@1::delete failed: {e}"))
+                    })
+                }),
+                Err(e) => {
+                    let msg = format!("invalid session@1::delete request: {e}");
+                    Box::pin(async move { Err(bad_request_err(msg)) })
+                }
+            },
+            "fork" => match serde_json::from_value::<SessionForkRequest>(wire) {
+                Ok(req) => Box::pin(async move {
+                    let pre_cancelled = cancel.is_cancelled();
+                    let resp = run_blocking_io(cancel, move |c| {
+                        store.fork_with_cancel(
+                            &req.source_session_id,
+                            &req.target_session_id,
+                            req.up_to_message_count,
+                            c,
+                        )
+                    })
+                    .await
+                    .map_err(|e| to_abi_mutating_error(e, pre_cancelled))?;
+                    serde_json::to_value(resp)
+                        .map_err(|e| protocol_err(format!("serialize session@1::fork failed: {e}")))
+                }),
+                Err(e) => {
+                    let msg = format!("invalid session@1::fork request: {e}");
                     Box::pin(async move { Err(bad_request_err(msg)) })
                 }
             },

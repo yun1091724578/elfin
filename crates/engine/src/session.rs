@@ -3,9 +3,10 @@ use crate::error::{EngineError, EngineErrorKind, EngineResult};
 use cordis::core::{BoxFuture, CallOptions, CancelToken, Ctx, ErrorPayload};
 use cordis_agent_ir::{
     now_ms, CancelOutcome, Message, SessionAppendRequest, SessionAppendResponse,
-    SessionContainsRequest, SessionContainsResponse, SessionCountResponse, SessionEvictIdleRequest,
-    SessionEvictIdleResponse, SessionLoadRequest, SessionRepairRequest, SessionRepairResponse,
-    SessionResetRequest, SessionSnapshot, SteerOutcome, UserContent,
+    SessionContainsRequest, SessionContainsResponse, SessionCountResponse, SessionDeleteRequest,
+    SessionDeleteResponse, SessionEvictIdleRequest, SessionEvictIdleResponse, SessionForkRequest,
+    SessionForkResponse, SessionListResponse, SessionLoadRequest, SessionRepairRequest,
+    SessionRepairResponse, SessionResetRequest, SessionSnapshot, SteerOutcome, UserContent,
 };
 pub use cordis_agent_ir::{SessionAppend, SessionRecord, SESSION_SERVICE_KEY};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -302,6 +303,79 @@ pub trait SessionStore: Send + Sync + 'static {
             })
         })
     }
+
+    fn list_sessions_with_ctx(
+        &self,
+        call_ctx: &StoreCallCtx,
+    ) -> BoxFuture<EngineResult<Vec<String>>> {
+        if call_ctx.cancel.is_cancelled() {
+            return Box::pin(async {
+                Err(EngineError::cancelled(
+                    "session store operation `list` cancelled",
+                ))
+            });
+        }
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn delete_with_ctx(
+        &self,
+        session_id: &str,
+        call_ctx: &StoreCallCtx,
+    ) -> BoxFuture<EngineResult<bool>> {
+        if call_ctx.cancel.is_cancelled() {
+            return Box::pin(async {
+                Err(EngineError::cancelled(
+                    "session store operation `delete` cancelled",
+                ))
+            });
+        }
+        let exists_fut = self.contains_with_ctx(session_id, call_ctx);
+        let reset_fut = self.reset_with_ctx(session_id, call_ctx);
+        Box::pin(async move {
+            let existed = exists_fut.await?;
+            if existed {
+                reset_fut.await?;
+            }
+            Ok(existed)
+        })
+    }
+
+    fn fork_with_ctx(
+        &self,
+        source_session_id: &str,
+        target_session_id: &str,
+        up_to_message_count: Option<usize>,
+        call_ctx: &StoreCallCtx,
+    ) -> BoxFuture<EngineResult<SessionForkResponse>> {
+        if call_ctx.cancel.is_cancelled() {
+            return Box::pin(async {
+                Err(EngineError::cancelled(
+                    "session store operation `fork` cancelled",
+                ))
+            });
+        }
+        if source_session_id == target_session_id {
+            return Box::pin(async {
+                Err(EngineError::bad_request(
+                    "source_session_id and target_session_id must differ",
+                ))
+            });
+        }
+        let load_fut = self.load_with_ctx(source_session_id, call_ctx);
+        let src_id = source_session_id.to_string();
+        let target_id = target_session_id.to_string();
+        let ctx = call_ctx.clone();
+        let append_fn = |delta: SessionAppend| self.append_with_ctx(&target_id, 0, delta, &ctx);
+        // Note: construct delta before calling append_fn via async block below.
+        let _ = append_fn;
+        Box::pin(async move {
+            let _ = (load_fut, src_id, up_to_message_count);
+            Err(EngineError::lifecycle_unavailable(
+                "session store does not implement `fork_with_ctx`",
+            ))
+        })
+    }
 }
 
 struct StoredSession {
@@ -458,6 +532,95 @@ impl SessionStore for InMemorySessionStore {
                 None => false,
             };
             Ok(evicted)
+        })
+    }
+
+    fn list_sessions_with_ctx(
+        &self,
+        call_ctx: &StoreCallCtx,
+    ) -> BoxFuture<EngineResult<Vec<String>>> {
+        if call_ctx.cancel.is_cancelled() {
+            return Box::pin(async {
+                Err(EngineError::cancelled(
+                    "session store operation `list` cancelled",
+                ))
+            });
+        }
+        let sessions = Arc::clone(&self.sessions);
+        Box::pin(async move {
+            Ok(sessions
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .keys()
+                .cloned()
+                .collect())
+        })
+    }
+
+    fn fork_with_ctx(
+        &self,
+        source_session_id: &str,
+        target_session_id: &str,
+        up_to_message_count: Option<usize>,
+        call_ctx: &StoreCallCtx,
+    ) -> BoxFuture<EngineResult<SessionForkResponse>> {
+        if call_ctx.cancel.is_cancelled() {
+            return Box::pin(async {
+                Err(EngineError::cancelled(
+                    "session store operation `fork` cancelled",
+                ))
+            });
+        }
+        if source_session_id == target_session_id {
+            return Box::pin(async {
+                Err(EngineError::bad_request(
+                    "source_session_id and target_session_id must differ",
+                ))
+            });
+        }
+        let sessions = Arc::clone(&self.sessions);
+        let access_seq = Arc::clone(&self.access_seq);
+        let src_id = source_session_id.to_string();
+        let target_id = target_session_id.to_string();
+        Box::pin(async move {
+            let mut map = sessions.write().unwrap_or_else(|e| e.into_inner());
+            if map.contains_key(&target_id) {
+                return Err(EngineError::new(
+                    EngineErrorKind::SessionBusy,
+                    format!("target session `{target_id}` already exists"),
+                ));
+            }
+            let (system_prompt, mut messages, src_compaction) = {
+                let src = map.get(&src_id).ok_or_else(|| {
+                    EngineError::bad_request(format!("source session `{src_id}` does not exist"))
+                })?;
+                (
+                    src.system_prompt.clone(),
+                    src.messages.clone(),
+                    src.compaction.clone(),
+                )
+            };
+            if let Some(limit) = up_to_message_count {
+                messages.truncate(limit);
+            }
+            let message_count = messages.len();
+            let compaction = src_compaction
+                .filter(|cp| cp.covered_until > 0 && cp.covered_until <= message_count);
+            let seq = Self::next_access_seq(&access_seq);
+            map.insert(
+                target_id,
+                StoredSession {
+                    version: 1,
+                    system_prompt,
+                    messages,
+                    compaction,
+                    last_access_seq: AtomicU64::new(seq),
+                },
+            );
+            Ok(SessionForkResponse {
+                version: 1,
+                message_count,
+            })
         })
     }
 }
@@ -692,6 +855,67 @@ impl SessionStore for CordisSessionStore {
             let raw = this.call_session_with_ctx("repair", payload, &ctx).await?;
             serde_json::from_value(raw)
                 .map_err(|e| EngineError::protocol(format!("invalid session@1::repair reply: {e}")))
+        })
+    }
+
+    fn list_sessions_with_ctx(
+        &self,
+        call_ctx: &StoreCallCtx,
+    ) -> BoxFuture<EngineResult<Vec<String>>> {
+        let this = self.clone();
+        let ctx = call_ctx.clone();
+        Box::pin(async move {
+            let raw = this
+                .call_session_with_ctx("list", serde_json::json!({}), &ctx)
+                .await?;
+            let resp: SessionListResponse = serde_json::from_value(raw).map_err(|e| {
+                EngineError::protocol(format!("invalid session@1::list reply: {e}"))
+            })?;
+            Ok(resp.session_ids)
+        })
+    }
+
+    fn delete_with_ctx(
+        &self,
+        session_id: &str,
+        call_ctx: &StoreCallCtx,
+    ) -> BoxFuture<EngineResult<bool>> {
+        let this = self.clone();
+        let ctx = call_ctx.clone();
+        let req = SessionDeleteRequest {
+            session_id: session_id.to_string(),
+        };
+        Box::pin(async move {
+            let payload = serde_json::to_value(req)
+                .map_err(|e| EngineError::protocol(format!("serialize session delete: {e}")))?;
+            let raw = this.call_session_with_ctx("delete", payload, &ctx).await?;
+            let resp: SessionDeleteResponse = serde_json::from_value(raw).map_err(|e| {
+                EngineError::protocol(format!("invalid session@1::delete reply: {e}"))
+            })?;
+            Ok(resp.deleted)
+        })
+    }
+
+    fn fork_with_ctx(
+        &self,
+        source_session_id: &str,
+        target_session_id: &str,
+        up_to_message_count: Option<usize>,
+        call_ctx: &StoreCallCtx,
+    ) -> BoxFuture<EngineResult<SessionForkResponse>> {
+        let this = self.clone();
+        let ctx = call_ctx.clone();
+        let req = SessionForkRequest {
+            source_session_id: source_session_id.to_string(),
+            target_session_id: target_session_id.to_string(),
+            up_to_message_count,
+        };
+        Box::pin(async move {
+            let payload = serde_json::to_value(req)
+                .map_err(|e| EngineError::protocol(format!("serialize session fork: {e}")))?;
+            let raw = this.call_session_with_ctx("fork", payload, &ctx).await?;
+            serde_json::from_value(raw)
+                .map_err(|e| EngineError::protocol(format!("invalid session@1::fork reply: {e}")))
         })
     }
 }

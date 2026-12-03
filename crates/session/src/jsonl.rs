@@ -7,7 +7,8 @@ pub use crate::error::{SessionStoreError, SessionStoreResult};
 use crate::lock::acquire_exclusive_lock;
 use cordis::core::CancelToken;
 use cordis_agent_ir::{
-    CompactionCheckpoint, Message, SessionAppend, SessionRecord, SessionRepairResponse,
+    CompactionCheckpoint, Message, SessionAppend, SessionForkResponse, SessionRecord,
+    SessionRepairResponse,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -477,6 +478,75 @@ impl JsonlSessionStore {
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
             Err(e) => Err(map_io_err("remove session file", &path, e)),
         }
+    }
+
+    pub fn delete(&self, session_id: &str) -> SessionStoreResult<bool> {
+        self.delete_with_cancel(session_id, &CancelToken::new())
+    }
+
+    pub fn delete_with_cancel(
+        &self,
+        session_id: &str,
+        cancel: &CancelToken,
+    ) -> SessionStoreResult<bool> {
+        self.reset_with_cancel(session_id, cancel)
+    }
+
+    pub fn fork(
+        &self,
+        source_session_id: &str,
+        target_session_id: &str,
+        up_to_message_count: Option<usize>,
+    ) -> SessionStoreResult<SessionForkResponse> {
+        self.fork_with_cancel(
+            source_session_id,
+            target_session_id,
+            up_to_message_count,
+            &CancelToken::new(),
+        )
+    }
+
+    /// Fork an existing session into a brand-new `target_session_id` (optionally truncating to
+    /// `up_to_message_count`), failing with `Busy` if the target already exists.
+    pub fn fork_with_cancel(
+        &self,
+        source_session_id: &str,
+        target_session_id: &str,
+        up_to_message_count: Option<usize>,
+        cancel: &CancelToken,
+    ) -> SessionStoreResult<SessionForkResponse> {
+        validate_session_id(source_session_id)?;
+        validate_session_id(target_session_id)?;
+        if source_session_id == target_session_id {
+            return Err(SessionStoreError::BadRequest(
+                "source_session_id and target_session_id must differ".to_string(),
+            ));
+        }
+        let source = self
+            .load_with_cancel(source_session_id, cancel)?
+            .ok_or_else(|| {
+                SessionStoreError::BadRequest(format!(
+                    "source session `{source_session_id}` does not exist"
+                ))
+            })?;
+        let mut messages = source.messages;
+        if let Some(limit) = up_to_message_count {
+            messages.truncate(limit);
+        }
+        let message_count = messages.len();
+        let kept_compaction = source
+            .compaction
+            .filter(|cp| cp.covered_until > 0 && cp.covered_until <= message_count);
+        let delta = SessionAppend {
+            set_system_prompt: source.system_prompt.map(Some),
+            messages,
+            set_compaction: kept_compaction.map(Some),
+        };
+        let version = self.append_with_cancel(target_session_id, 0, delta, cancel)?;
+        Ok(SessionForkResponse {
+            version,
+            message_count,
+        })
     }
 
     pub fn contains(&self, session_id: &str) -> SessionStoreResult<bool> {

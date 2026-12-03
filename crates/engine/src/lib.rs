@@ -21,13 +21,15 @@ pub use config::{
 pub use error::{to_abi_error_payload, EngineError, EngineErrorExt, EngineErrorKind, EngineResult};
 pub use plugin::EnginePlugin;
 pub use policy::{
-    build_default_tool_policy, AllowAllToolPolicy, ApprovalDecision, ApprovalProvider,
-    ContextPolicy, ContextPolicyConfig, ContextSummarizer, ContextView, CordisApprovalProvider,
-    CordisEventObserver, DefaultContextPolicy, EnginePolicies, GovernedToolPolicy, PreparedContext,
-    ProviderContextSummarizer, RunObserver, SummarizeRequest, ToolCallContext, ToolDecision,
+    build_default_tool_policy, AllowAllToolPolicy, ApprovalContract, ApprovalContractService,
+    ApprovalDecision, ApprovalProvider, ContextPolicy, ContextPolicyConfig, ContextSummarizer,
+    ContextView, CordisApprovalProvider, CordisEventObserver, DefaultContextPolicy, EnginePolicies,
+    GovernedToolPolicy, PreparedContext, ProviderContextSummarizer, RunObserver,
+    SessionApprovalPlugin, SessionApprovalService, SummarizeRequest, ToolCallContext, ToolDecision,
     ToolPolicy, EVENT_AGENT_ANY, EVENT_AGENT_MODEL_EVENT, EVENT_AGENT_RUN_FINISHED,
-    EVENT_AGENT_RUN_STARTED, EVENT_AGENT_STEER_APPLIED, EVENT_AGENT_TOOL_FINISHED,
-    EVENT_AGENT_TOOL_STARTED, EVENT_AGENT_TURN_STARTED, TOOL_DENIED_PREFIX,
+    EVENT_AGENT_RUN_STARTED, EVENT_AGENT_STEER_APPLIED, EVENT_AGENT_TOOL_DELTA,
+    EVENT_AGENT_TOOL_FINISHED, EVENT_AGENT_TOOL_STARTED, EVENT_AGENT_TURN_STARTED,
+    TOOL_DENIED_PREFIX,
 };
 pub use service::{EngineEventStream, EngineService, ENGINE_SERVICE_KEY};
 pub use session::{
@@ -43,8 +45,10 @@ pub use cordis_agent_ir::{
     AgentEvent, AgentEventEnvelope, ApprovalRequest, ApprovalResponse, AssistantMessage,
     AssistantMessageEvent, BudgetExceededReason, CancelOutcome, CancelRequest,
     CompactionCheckpoint, ContentBlock, Context, Message, ProviderCallRequest, ProviderErrorKind,
-    RunRequest, RunResult, RunStatus, SessionRepairResponse, SessionRequest, SessionSnapshot,
-    SteerOutcome, SteerRequest, StopReason, ToolChoice, ToolDefinition, ToolExecutionOutput,
-    ToolExecutionRequest, ToolResultMessage, ToolSpec, TurnBudget, Usage, UserContent,
-    WireStreamOptions, AGENT_EVENT_SCHEMA_VERSION, APPROVAL_SERVICE_KEY, MAX_SAFE_TIMEOUT_MS,
+    RunRequest, RunResult, RunStatus, SessionDeleteRequest, SessionDeleteResponse,
+    SessionForkRequest, SessionForkResponse, SessionRepairResponse, SessionRequest,
+    SessionSnapshot, SteerOutcome, SteerRequest, StopReason, ToolChoice, ToolDefinition,
+    ToolExecutionOutput, ToolExecutionRequest, ToolOutputStreamKind, ToolResultMessage, ToolSpec,
+    ToolStreamFrame, TurnBudget, Usage, UserContent, WireStreamOptions, AGENT_EVENT_SCHEMA_VERSION,
+    APPROVAL_SERVICE_KEY, MAX_SAFE_TIMEOUT_MS,
 };

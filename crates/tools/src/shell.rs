@@ -20,8 +20,11 @@
 use crate::config::ToolsPluginConfig;
 use crate::error::ToolExecOutcome;
 use crate::sandbox::WorkspaceSandbox;
-use cordis::core::CancelToken;
-use cordis_agent_ir::{ToolDefinition, ToolExecutionOutput, ToolSpec, MAX_SAFE_TIMEOUT_MS};
+use cordis::core::{CancelToken, StreamSink};
+use cordis_agent_ir::{
+    ToolDefinition, ToolExecutionOutput, ToolOutputStreamKind, ToolSpec, ToolStreamFrame,
+    MAX_SAFE_TIMEOUT_MS,
+};
 use cordis_process::{
     apply_filtered_env, run_blocking_io, strip_windows_verbatim_prefix, BlockingError, JobLimits,
     ManagedChild,
@@ -225,12 +228,13 @@ fn launch_managed_shell(cmd: &mut Command) -> std::io::Result<ManagedChild> {
     ManagedChild::attach(child, JobLimits::default())
 }
 
-pub(crate) async fn exec_shell(
+pub(crate) async fn exec_shell_with_sink(
     sandbox: &WorkspaceSandbox,
     cfg: &ToolsPluginConfig,
     args: Value,
     request_timeout_ms: Option<u64>,
     cancel: &CancelToken,
+    sink: Option<&StreamSink>,
 ) -> ToolExecOutcome {
     if !cfg.enable_shell {
         return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(
@@ -366,9 +370,35 @@ pub(crate) async fn exec_shell(
         }
     };
 
+    let mut stdout_offset = 0u64;
+    let mut stderr_offset = 0u64;
+    let mut streamed_bytes = 0usize;
+
     loop {
+        if let Some(stream_sink) = sink {
+            stream_new_shell_deltas(
+                &temp_files,
+                &mut stdout_offset,
+                &mut stderr_offset,
+                &mut streamed_bytes,
+                max_output_bytes,
+                stream_sink,
+            )
+            .await;
+        }
         match guard.try_wait() {
             Ok(Some(status)) => {
+                if let Some(stream_sink) = sink {
+                    stream_new_shell_deltas(
+                        &temp_files,
+                        &mut stdout_offset,
+                        &mut stderr_offset,
+                        &mut streamed_bytes,
+                        max_output_bytes,
+                        stream_sink,
+                    )
+                    .await;
+                }
                 let (stdout, stderr) =
                     collect_outputs_offloaded(None, temp_files, max_output_bytes).await;
                 let code = status.code().unwrap_or(-1);
@@ -426,6 +456,79 @@ pub(crate) async fn exec_shell(
             _ = tokio::time::sleep(POLL_INTERVAL) => {}
         }
     }
+}
+
+async fn stream_new_shell_deltas(
+    temp_files: &TempOutputFiles,
+    stdout_offset: &mut u64,
+    stderr_offset: &mut u64,
+    streamed_bytes: &mut usize,
+    max_output_bytes: usize,
+    sink: &StreamSink,
+) {
+    if *streamed_bytes >= max_output_bytes {
+        return;
+    }
+    let out_path = temp_files.stdout_path.clone();
+    let err_path = temp_files.stderr_path.clone();
+    let out_off = *stdout_offset;
+    let err_off = *stderr_offset;
+    let budget = max_output_bytes.saturating_sub(*streamed_bytes).min(8192);
+    let Ok((new_out_off, out_bytes, new_err_off, err_bytes)) =
+        run_blocking_io(CancelToken::new(), move |_| {
+            let (o_off, o_bytes) = read_delta_chunk(&out_path, out_off, budget);
+            let rem = budget.saturating_sub(o_bytes.len());
+            let (e_off, e_bytes) = read_delta_chunk(&err_path, err_off, rem);
+            (o_off, o_bytes, e_off, e_bytes)
+        })
+        .await
+    else {
+        return;
+    };
+    *stdout_offset = new_out_off;
+    *stderr_offset = new_err_off;
+    if !out_bytes.is_empty() {
+        *streamed_bytes = streamed_bytes.saturating_add(out_bytes.len());
+        let text = decode_shell_bytes(&out_bytes);
+        if let Ok(val) = serde_json::to_value(ToolStreamFrame::Delta {
+            stream: ToolOutputStreamKind::Stdout,
+            delta: text,
+        }) {
+            let _ = sink.push(val);
+        }
+    }
+    if !err_bytes.is_empty() {
+        *streamed_bytes = streamed_bytes.saturating_add(err_bytes.len());
+        let text = decode_shell_bytes(&err_bytes);
+        if let Ok(val) = serde_json::to_value(ToolStreamFrame::Delta {
+            stream: ToolOutputStreamKind::Stderr,
+            delta: text,
+        }) {
+            let _ = sink.push(val);
+        }
+    }
+}
+
+fn read_delta_chunk(path: &Path, offset: u64, max_bytes: usize) -> (u64, Vec<u8>) {
+    if max_bytes == 0 {
+        return (offset, Vec::new());
+    }
+    let Ok(mut file) = File::open(path) else {
+        return (offset, Vec::new());
+    };
+    let Ok(meta) = file.metadata() else {
+        return (offset, Vec::new());
+    };
+    if meta.len() <= offset {
+        return (offset, Vec::new());
+    }
+    if file.seek(SeekFrom::Start(offset)).is_err() {
+        return (offset, Vec::new());
+    }
+    let buf = read_up_to(&mut file, max_bytes);
+    let trimmed = trim_incomplete_utf8_tail(&buf);
+    let len = trimmed.len();
+    (offset.saturating_add(len as u64), trimmed.to_vec())
 }
 
 async fn collect_outputs_offloaded(

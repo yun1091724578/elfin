@@ -152,7 +152,7 @@ impl ApprovalProvider for CordisApprovalProvider {
                     APPROVAL_SERVICE_KEY,
                     1,
                     "decide",
-                    wire_val,
+                    Value::Array(vec![wire_val]),
                     CallOptions::new().with_cancel(cancel.clone()),
                 )
                 .await

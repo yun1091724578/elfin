@@ -19,12 +19,13 @@ pub use engine::{
     BudgetExceededReason, CancelOutcome, CancelRequest, CompactionCheckpoint, EngineError,
     EngineErrorKind, EngineResult, ProviderCallRequest, RunRequest, RunResult, RunStatus,
     SessionAppend, SessionAppendRequest, SessionAppendResponse, SessionContainsRequest,
-    SessionContainsResponse, SessionCountResponse, SessionEvictIdleRequest,
-    SessionEvictIdleResponse, SessionListResponse, SessionLoadRequest, SessionRecord,
-    SessionRepairRequest, SessionRepairResponse, SessionRequest, SessionResetRequest,
-    SessionResetResponse, SessionSnapshot, SteerOutcome, SteerRequest, ToolExecutionOutput,
-    ToolExecutionRequest, ToolSpec, TurnBudget, AGENT_EVENT_SCHEMA_VERSION, APPROVAL_SERVICE_KEY,
-    MAX_SAFE_TIMEOUT_MS, SESSION_SERVICE_KEY,
+    SessionContainsResponse, SessionCountResponse, SessionDeleteRequest, SessionDeleteResponse,
+    SessionEvictIdleRequest, SessionEvictIdleResponse, SessionForkRequest, SessionForkResponse,
+    SessionListResponse, SessionLoadRequest, SessionRecord, SessionRepairRequest,
+    SessionRepairResponse, SessionRequest, SessionResetRequest, SessionResetResponse,
+    SessionSnapshot, SteerOutcome, SteerRequest, ToolExecutionOutput, ToolExecutionRequest,
+    ToolOutputStreamKind, ToolSpec, ToolStreamFrame, TurnBudget, AGENT_EVENT_SCHEMA_VERSION,
+    APPROVAL_SERVICE_KEY, MAX_SAFE_TIMEOUT_MS, SESSION_SERVICE_KEY,
 };
 pub use error::{EmptyResponseReason, ProviderError, ProviderErrorKind, Result, TimeoutPhase};
 pub use redact::{redact_headers, redact_url};

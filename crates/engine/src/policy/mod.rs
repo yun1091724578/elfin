@@ -6,9 +6,14 @@
 //! - [`observer`]: [`RunObserver`] + [`CordisEventObserver`] (emits read-only `agent/*`
 //!   lifecycle events onto Cordis `Ctx::emit` without blocking hot token streams).
 
+pub mod approval;
 pub mod context;
 pub mod observer;
 pub mod tool;
+
+pub use approval::{
+    ApprovalContract, ApprovalContractService, SessionApprovalPlugin, SessionApprovalService,
+};
 
 pub use context::{
     estimate_context_tokens, ContextPolicy, ContextPolicyConfig, ContextSummarizer, ContextView,
@@ -17,7 +22,8 @@ pub use context::{
 pub use observer::{
     CordisEventObserver, RunObserver, EVENT_AGENT_ANY, EVENT_AGENT_MODEL_EVENT,
     EVENT_AGENT_RUN_FINISHED, EVENT_AGENT_RUN_STARTED, EVENT_AGENT_STEER_APPLIED,
-    EVENT_AGENT_TOOL_FINISHED, EVENT_AGENT_TOOL_STARTED, EVENT_AGENT_TURN_STARTED,
+    EVENT_AGENT_TOOL_DELTA, EVENT_AGENT_TOOL_FINISHED, EVENT_AGENT_TOOL_STARTED,
+    EVENT_AGENT_TURN_STARTED,
 };
 pub use tool::{
     build_default_tool_policy, canonical_json_string, count_consecutive_identical_calls,

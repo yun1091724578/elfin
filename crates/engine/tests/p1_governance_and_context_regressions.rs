@@ -713,3 +713,185 @@ async fn p1_async_spill_offload_writes_and_respects_cancel() {
 
     let _ = std::fs::remove_dir_all(&spill_dir);
 }
+
+#[tokio::test]
+async fn phase2_session_approval_macro_service_fork_delete_and_streaming_tool_deltas() {
+    use cordis::core::{App, Outcome, TraceRecord, TraceSink};
+    use cordis_agent_engine::{
+        AgentEvent, EnginePlugin, EngineService, SessionApprovalPlugin, SessionApprovalService,
+    };
+    use cordis_agent_tools::ToolsPlugin;
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+
+    struct TraceCollector(Arc<Mutex<Vec<TraceRecord>>>);
+    impl TraceSink for TraceCollector {
+        fn record(&self, record: TraceRecord) {
+            self.0.lock().unwrap().push(record);
+        }
+    }
+
+    #[derive(Clone)]
+    struct ScriptedSseTransport(Arc<Mutex<VecDeque<String>>>);
+    #[async_trait::async_trait]
+    impl HttpTransport for ScriptedSseTransport {
+        async fn send(&self, _req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+            let sse = self
+                .0
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("scripted SSE response");
+            let bytes = Bytes::from(sse);
+            Ok(HttpResponse {
+                status: 200,
+                headers: BTreeMap::from([("content-type".into(), "text/event-stream".into())]),
+                body: Box::pin(stream::once(async move { Ok(bytes) })),
+            })
+        }
+    }
+
+    let ws = std::env::temp_dir().join(format!("cordis_phase2_e2e_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&ws);
+    std::fs::create_dir_all(&ws).expect("create ws");
+
+    // 1. Mount SessionApprovalPlugin (`#[cordis::service] approval@1`), ToolsPlugin (`shell` enabled),
+    //    ProviderPlugin with scripted shell calls, and EnginePlugin.
+    let approval_svc = Arc::new(SessionApprovalService::new());
+    let app = App::new();
+    let traces = Arc::new(Mutex::new(Vec::new()));
+    assert!(app.set_trace_sink(Arc::new(TraceCollector(Arc::clone(&traces)))));
+
+    let transport = Arc::new(ScriptedSseTransport(Arc::new(Mutex::new(VecDeque::from([
+        // Run 1: shell call (will be denied because session "s-a" has no allow rule yet)
+        concat!(
+            "data: {\"id\":\"1\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"tc-1\",\"type\":\"function\",\"function\":{\"name\":\"shell\",\"arguments\":\"{\\\"command\\\":\\\"echo hello_stream\\\"}\"}}]},\"finish_reason\":null}]}\n\n",
+            "data: {\"id\":\"1\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\n",
+            "data: [DONE]\n\n"
+        )
+        .to_string(),
+        concat!(
+            "data: {\"id\":\"2\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"denied\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"id\":\"2\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":3}}\n\n",
+            "data: [DONE]\n\n"
+        )
+        .to_string(),
+        // Run 2: shell call after `allow_session_tool_sync("s-a", "shell")` -> executes & streams delta!
+        concat!(
+            "data: {\"id\":\"3\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"tc-2\",\"type\":\"function\",\"function\":{\"name\":\"shell\",\"arguments\":\"{\\\"command\\\":\\\"echo stream_ok\\\"}\"}}]},\"finish_reason\":null}]}\n\n",
+            "data: {\"id\":\"3\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\n",
+            "data: [DONE]\n\n"
+        )
+        .to_string(),
+        concat!(
+            "data: {\"id\":\"4\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"done\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"id\":\"4\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":3}}\n\n",
+            "data: [DONE]\n\n"
+        )
+        .to_string(),
+    ])))));
+
+    let provider_plugin = ProviderPlugin::with_transport(transport);
+    app.plugin(
+        Arc::new(provider_plugin),
+        json!({
+            "providers": {
+                "test-prov": {
+                    "api": "openai-completions",
+                    "base_url": "https://example.invalid/v1",
+                    "api_key": "sk-test"
+                }
+            },
+            "models": {
+                "gpt-4o": { "id": "gpt-4o", "provider": "test-prov", "context_window": 128000 }
+            },
+            "default_model": "gpt-4o"
+        }),
+    )
+    .await
+    .expect("provider");
+    app.plugin(
+        Arc::new(ToolsPlugin::new()),
+        json!({
+            "workspace_root": ws.to_string_lossy(),
+            "enable_shell": true
+        }),
+    )
+    .await
+    .expect("tools");
+    app.plugin(
+        Arc::new(SessionApprovalPlugin::new(Arc::clone(&approval_svc))),
+        json!({}),
+    )
+    .await
+    .expect("approval");
+    app.plugin(
+        Arc::new(EnginePlugin::new()),
+        json!({ "default_model": "gpt-4o" }),
+    )
+    .await
+    .expect("engine");
+
+    let engine = EngineService::of(&app.root).expect("engine@1");
+
+    // 2. First run: denied fail-closed by SessionApprovalService
+    let _r1 = engine
+        .run(RunRequest::user_text("s-a", "run1"), None)
+        .await
+        .expect("run1");
+    let snap1 = engine.get_session("s-a").await.expect("snap1");
+    assert!(snap1.messages.iter().any(|m| match m {
+        Message::ToolResult(tr) => tr.is_error && tool_result_text(tr).contains("fail-closed"),
+        _ => false,
+    }));
+
+    // 3. Grant session-level allow rule for "s-a" -> run_stream executes shell & emits ToolCallOutputDelta!
+    approval_svc.allow_session_tool_sync("s-a", "shell");
+    let mut stream = engine
+        .run_stream(RunRequest::user_text("s-a", "run2"), None)
+        .await
+        .expect("run2 stream");
+    let mut saw_delta = false;
+    while let Some(env) = stream.next().await {
+        if let AgentEvent::ToolCallOutputDelta { name, delta, .. } = env.event {
+            if name == "shell" && delta.contains("stream_ok") {
+                saw_delta = true;
+            }
+        }
+    }
+    assert!(
+        saw_delta,
+        "expected ToolCallOutputDelta with `stream_ok` over tools@1::call_stream"
+    );
+
+    // 4. TraceSink recorded `approval@1.decide` from #[cordis::service(trace_native_calls = true)]
+    {
+        let rec = traces.lock().unwrap();
+        assert!(
+            rec.iter()
+                .any(|t| t.name.as_ref() == "approval@1.decide" && matches!(t.outcome, Outcome::Ok)),
+            "{rec:?}"
+        );
+    }
+
+    // 5. EngineService list_sessions / fork_session / delete_session
+    let forked = engine
+        .fork_session("s-a", "s-fork", Some(2))
+        .await
+        .expect("fork_session");
+    assert_eq!(forked.message_count, 2);
+    let listed = engine.list_sessions().await.expect("list_sessions");
+    assert!(listed.contains(&"s-a".to_string()));
+    assert!(listed.contains(&"s-fork".to_string()));
+    assert!(engine
+        .delete_session("s-fork")
+        .await
+        .expect("delete_session"));
+    assert!(!engine
+        .delete_session("s-fork")
+        .await
+        .expect("delete missing"));
+
+    app.close().await;
+    let _ = std::fs::remove_dir_all(&ws);
+}
