@@ -1786,9 +1786,9 @@ fn commit_winning_worktree_sync(wt: &Path, summary: &str) -> Result<(String, Str
         .current_dir(wt)
         .args([
             "-c",
-            "user.name=cordis-meta-rsi",
+            "user.name=elfin-meta-rsi",
             "-c",
-            "user.email=meta-rsi@cordis.local",
+            "user.email=meta-rsi@elfin.local",
             "commit",
             "-m",
             &msg,

@@ -77,6 +77,20 @@ async fn main() -> ExitCode {
                         .collect();
                 }
             }
+            "--swe-max-turns" => {
+                if let Some(v) = args.next() {
+                    if let Ok(n) = v.parse::<u32>() {
+                        swe_cfg.max_turns = n.max(1);
+                    }
+                }
+            }
+            "--swe-max-tool-calls" => {
+                if let Some(v) = args.next() {
+                    if let Ok(n) = v.parse::<u32>() {
+                        swe_cfg.max_tool_calls = n.max(1);
+                    }
+                }
+            }
             "--soak" => soak = true,
             "--soak-requests" => {
                 if let Some(v) = args.next() {
@@ -191,10 +205,12 @@ async fn main() -> ExitCode {
                     );
                     for t in &rep.tasks {
                         println!(
-                            "  [{}] {} ({}) | f2p={}/{} ({:.1}%) p2p={}/{} | turns={} calls={} patch={}B | {:?}",
+                            "  [{}] {} ({}) | status={} cat={} | f2p={}/{} ({:.1}%) p2p={}/{} | turns={} calls={} pytest={} edit_errs={} patch={}B | {:?}",
                             if t.resolved { "PASS" } else { "FAIL" },
                             t.task_id,
                             t.split,
+                            t.run_status,
+                            t.failure_category,
                             t.f2p_passed,
                             t.f2p_total,
                             t.f2p_pass_rate * 100.0,
@@ -202,6 +218,8 @@ async fn main() -> ExitCode {
                             t.p2p_total,
                             t.agent_turns,
                             t.agent_tool_calls,
+                            t.shell_pytest_runs,
+                            t.edit_failures,
                             t.patch_bytes,
                             t.top_failures
                         );

@@ -39,7 +39,8 @@ pub const WORKER_BINARY_NAME: &str = if cfg!(windows) {
 } else {
     "elfin-tools-worker"
 };
-pub const ENV_WORKER_BIN: &str = "CORDIS_TOOLS_WORKER_BIN";
+pub const ENV_WORKER_BIN: &str = "ELFIN_TOOLS_WORKER_BIN";
+pub const LEGACY_ENV_WORKER_BIN: &str = "CORDIS_TOOLS_WORKER_BIN";
 
 pub fn tools_wire_error_codes() -> WireErrorCodes {
     WireErrorCodes {
@@ -88,7 +89,7 @@ pub struct RemoteToolsConfig {
     #[serde(flatten)]
     pub tools: ToolsPluginConfig,
     /// Explicit path to the `elfin-tools-worker` executable (optional; defaults to
-    /// `CORDIS_TOOLS_WORKER_BIN` or sibling of current executable).
+    /// `ELFIN_TOOLS_WORKER_BIN`, legacy `CORDIS_TOOLS_WORKER_BIN`, or sibling of current executable).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_path: Option<String>,
     /// Optional extra CLI arguments forwarded to the worker executable (primarily for testing).
@@ -251,7 +252,7 @@ fn absolutize_binary_path(path: PathBuf) -> PathBuf {
 
 /// Resolve and absolutize the worker executable path (safe across arbitrary `workspace_root` CWDs):
 /// 1. Explicit `configured` path;
-/// 2. `CORDIS_TOOLS_WORKER_BIN` environment variable;
+/// 2. `ELFIN_TOOLS_WORKER_BIN` environment variable (falling back to legacy `CORDIS_TOOLS_WORKER_BIN`);
 /// 3. Sibling of current executable (or its parent directory for `target/debug/examples/`).
 pub fn resolve_worker_binary(configured: Option<&str>) -> ToolsResult<PathBuf> {
     if let Some(raw) = configured {
@@ -263,16 +264,18 @@ pub fn resolve_worker_binary(configured: Option<&str>) -> ToolsResult<PathBuf> {
             "configured worker_path `{raw}` does not exist or is not a file"
         )));
     }
-    if let Ok(env_path) = std::env::var(ENV_WORKER_BIN) {
-        let trimmed = env_path.trim();
-        if !trimmed.is_empty() {
-            let p = PathBuf::from(trimmed);
-            if p.is_file() {
-                return Ok(absolutize_binary_path(p));
+    for env_key in [ENV_WORKER_BIN, LEGACY_ENV_WORKER_BIN] {
+        if let Ok(env_path) = std::env::var(env_key) {
+            let trimmed = env_path.trim();
+            if !trimmed.is_empty() {
+                let p = PathBuf::from(trimmed);
+                if p.is_file() {
+                    return Ok(absolutize_binary_path(p));
+                }
+                return Err(ToolsError::Config(format!(
+                    "{env_key}=`{trimmed}` does not exist or is not a file"
+                )));
             }
-            return Err(ToolsError::Config(format!(
-                "{ENV_WORKER_BIN}=`{trimmed}` does not exist or is not a file"
-            )));
         }
     }
     if let Ok(exe) = std::env::current_exe() {
@@ -590,5 +593,16 @@ impl Plugin for RemoteToolsPlugin {
             ctx.provide(TOOLS_SERVICE_KEY, dyn_service)?;
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn worker_env_constants_expose_elfin_and_legacy_fallback() {
+        assert_eq!(ENV_WORKER_BIN, "ELFIN_TOOLS_WORKER_BIN");
+        assert_eq!(LEGACY_ENV_WORKER_BIN, "CORDIS_TOOLS_WORKER_BIN");
     }
 }

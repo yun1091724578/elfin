@@ -4,7 +4,7 @@
 
 # Elfin
 
-基于 [`rust-cordis-sdk`](https://crates.io/crates/rust-cordis-sdk) `0.1.9` 的模块化 AI Agent 运行时，也是 `rust-cordis`「Agent + 模块化服务宿主 + 自演进（RSI）」演进主线的第一真实消费者。
+基于 [`rust-cordis-sdk`](https://crates.io/crates/rust-cordis-sdk) `0.2.0` 与 `rust-cordis-process` `0.2.0` 的模块化 AI Agent 运行时，也是 `rust-cordis`「Agent + 模块化服务宿主 + 自演进（RSI）」演进主线的第一真实消费者。
 
 ## Quickstart（3 分钟跑通）
 
@@ -23,12 +23,20 @@ $env:DEEPSEEK_API_KEY = "sk-..."
 
 > 如需启用 `shell` 工具、持久化会话或只读巡检，可加 `--session-dir <dir>`、`--read-only` 或查看 [`crates/engine/examples/chat_repl.rs`](crates/engine/examples/chat_repl.rs) 顶部参数说明。
 
-## 演进大方向
+## 已落地能力
 
-- **默认可用性与反证测试**：补齐默认 `ProviderContextSummarizer` 装配、显式 `session` 修复入口、异步 spill 写盘，以及 ABI/SSE/JSONL 边界的 fuzz/proptest。
-- **T3 载体上提与生态打通**：将 `crates/tools/src/remote` 上提为独立 `rust-cordis-process`；通过 MCP Client 接入外部工具生态；补齐工具流式输出与会话 `list`/`fork`。
-- **Eval 驱动基线**：建立离线 Tape + 真实仓库多步任务评测集，以通过率、轮次、token 成本与错误分布校准演进。
-- **RSI 最小闭环**：以 `Elfin` 自身 T3 策略/工具 worker 为首个被演化对象，跑通双版本并行金丝雀 + IO Schema 校验 + Trace 归因回滚。
+- **`provider@1`**：支持 OpenAI Completions / Responses、Anthropic Messages、SSE 流式与工具调用、结构化重试、凭据脱敏与离线 Tape 回放。
+- **`tools@1`**：工作区路径约束与核心工具（`read_file`、`read_image`、`search_files`、`edit_file`、`shell`）；基于 `rust-cordis-process` 的 T3 子进程隔离（`RemoteToolsPlugin` + `elfin-tools-worker`）；Stdio MCP Client 与 `CompositeToolsPlugin`；工具流式输出。
+- **`session@1`**：JSONL 增量追加 + OS 排他文件锁 + 乐观锁 CAS + `list`/`fork`/`delete`/`repair` 与崩溃孤儿工具调用自动修复。
+- **`engine@1`**：模块化主循环、KV-Cache 友好压缩检查点（`ContextPolicy`）、`approval@1` 审批接入与同块增量无损合并事件信封。
+- **`elfin-eval`**：黄金评测集、T3 高并发压测与 soak、一阶 RSI 闭环、二阶性能/KV 优化与零 Docker DeepSWE Meta-RSI 闭环。
+
+## 下一步演进主线
+
+1. **DeepSWE 真实任务破零**：强化多处原子编辑、上下文搜索与失败轨迹归因，扩充评测样本以突破 `Resolved 0%`。
+2. **独立 `elfin` CLI/TUI 产品化**：将交互能力从 `chat_repl` 示例升级为正式二进制与脚本化无头入口。
+3. **Subagent 委托与 OS 级沙箱**：基于 `parent_run_id` 与 `Ctx::spawn_scoped` 落地只读调研子 Agent，并在 T3 worker 上叠加 ADR 0004 OS 沙箱。
+4. **Meta-RSI 持续演化流水线**：扩展可演化策略面并产出可复现基准报告。
 
 详细设计决策见 [`docs/adr/0002-agent-loop-evolution.md`](docs/adr/0002-agent-loop-evolution.md) 与 [`docs/adr/0003-tools-process-isolation.md`](docs/adr/0003-tools-process-isolation.md)。
 
@@ -51,4 +59,16 @@ Windows GNU 工具链请统一通过 `.\cargo.cmd` 执行（避免中文路径�
 .\cargo.cmd run --locked --offline -p xtask -- arch
 .\cargo.cmd run --locked --offline -p xtask -- test
 .\cargo.cmd clippy --workspace --all-targets --locked --offline -- -D warnings
+```
+
+常用离线与在线评测命令（`elfin-eval`）：
+
+```powershell
+# 离线黄金评测 + 调度基准 + KV-Cache 长程基准
+.\cargo.cmd run --locked --offline -p elfin-eval -- --bench-iters 5
+.\cargo.cmd run --locked --offline -p elfin-eval -- --head-bench
+
+# 在线 DeepSWE 评测与二阶 Meta-RSI（需 DEEPSEEK_API_KEY 或 OPENAI_API_KEY）
+.\cargo.cmd run --locked --offline -p elfin-eval -- --swe-eval --swe-split dev
+.\cargo.cmd run --locked --offline -p elfin-eval -- --swe-meta-rsi
 ```

@@ -74,10 +74,8 @@ fn prepare_eval_dirs_sync(
             }
         })
         .collect();
-    let root = std::env::temp_dir().join(format!(
-        "cordis_eval_{safe_id}_{}_{seq}",
-        std::process::id()
-    ));
+    let root =
+        std::env::temp_dir().join(format!("elfin_eval_{safe_id}_{}_{seq}", std::process::id()));
     let ws = root.join("workspace");
     std::fs::create_dir_all(&ws)?;
     for (rel, bytes) in files {

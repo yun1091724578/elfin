@@ -855,3 +855,147 @@ async fn t7_phase4_config_schema_and_volatile_hot_update() {
 
     app.close().await;
 }
+
+#[tokio::test]
+async fn t8_edit_file_atomic_multi_hunk_and_overwrite() {
+    let ws = TempWorkspace::new("multi_hunk");
+    let file_path = ws.path().join("sample.txt");
+    let initial = "\u{feff}alpha = 1\r\nbeta = 2\r\ngamma = 3\r\n";
+    std::fs::write(&file_path, initial).unwrap();
+
+    let svc = ToolsService::new(ToolsPluginConfig::default().with_workspace_root(ws.path_str()))
+        .expect("create tools service");
+
+    // Must read before editing or overwriting.
+    let read_out = svc
+        .execute(
+            exec_req("read_file", json!({ "path": "sample.txt" })),
+            CancelToken::new(),
+        )
+        .await;
+    assert!(!read_out.is_error);
+
+    // Atomic multi-hunk rollback when hunk 2 fails: file must remain byte-for-byte unchanged.
+    let rollback_out = svc
+        .execute(
+            exec_req(
+                "edit_file",
+                json!({
+                    "path": "sample.txt",
+                    "edits": [
+                        { "old_text": "alpha = 1", "new_text": "alpha = 10" },
+                        { "old_text": "nonexistent = 99", "new_text": "nope = 0" }
+                    ]
+                }),
+            ),
+            CancelToken::new(),
+        )
+        .await;
+    assert!(rollback_out.is_error);
+    assert!(text_of(&rollback_out).contains("[hunk 2/2 failed; no changes written"));
+    assert_eq!(std::fs::read_to_string(&file_path).unwrap(), initial);
+
+    // Atomic 3-hunk edit preserves BOM + CRLF and updates ReadLedger so subsequent edit succeeds.
+    let ok_multi = svc
+        .execute(
+            exec_req(
+                "edit_file",
+                json!({
+                    "path": "sample.txt",
+                    "edits": [
+                        { "old_text": "alpha = 1", "new_text": "alpha = 10" },
+                        { "old_text": "beta = 2", "new_text": "beta = 20" },
+                        { "old_text": "gamma = 3", "new_text": "gamma = 30" }
+                    ]
+                }),
+            ),
+            CancelToken::new(),
+        )
+        .await;
+    assert!(!ok_multi.is_error, "{}", text_of(&ok_multi));
+    assert!(text_of(&ok_multi).contains("applied 3 hunk(s)"));
+    assert_eq!(
+        std::fs::read_to_string(&file_path).unwrap(),
+        "\u{feff}alpha = 10\r\nbeta = 20\r\ngamma = 30\r\n"
+    );
+
+    // Overwrite mode replaces entire body while preserving BOM + CRLF.
+    let ok_overwrite = svc
+        .execute(
+            exec_req(
+                "edit_file",
+                json!({
+                    "path": "sample.txt",
+                    "overwrite": true,
+                    "new_text": "fresh = 1\nsecond = 2\n"
+                }),
+            ),
+            CancelToken::new(),
+        )
+        .await;
+    assert!(!ok_overwrite.is_error, "{}", text_of(&ok_overwrite));
+    assert!(text_of(&ok_overwrite).contains("[overwrote: sample.txt"));
+    assert_eq!(
+        std::fs::read_to_string(&file_path).unwrap(),
+        "\u{feff}fresh = 1\r\nsecond = 2\r\n"
+    );
+
+    // Overwrite alone on missing file is rejected unless create_if_missing: true.
+    let missing_overwrite = svc
+        .execute(
+            exec_req(
+                "edit_file",
+                json!({
+                    "path": "missing.txt",
+                    "overwrite": true,
+                    "new_text": "hello\n"
+                }),
+            ),
+            CancelToken::new(),
+        )
+        .await;
+    assert!(missing_overwrite.is_error);
+}
+
+#[tokio::test]
+async fn t9_search_files_context_lines_and_sorted_listing() {
+    let ws = TempWorkspace::new("search_ctx");
+    std::fs::write(ws.path().join("z.txt"), "one\n").unwrap();
+    std::fs::write(ws.path().join("a.txt"), "two\n").unwrap();
+    std::fs::write(
+        ws.path().join("code.rs"),
+        "fn a() {}\n// hit 1\nlet x = 1;\n// hit 2\nlet y = 2;\nfn mid1() {}\nfn mid2() {}\nfn mid3() {}\n// hit 3\nfn b() {}\n",
+    )
+    .unwrap();
+
+    let svc = ToolsService::new(ToolsPluginConfig::default().with_workspace_root(ws.path_str()))
+        .expect("create tools service");
+
+    // Deterministic sorted listing when query is omitted.
+    let list_out = svc
+        .execute(exec_req("search_files", json!({})), CancelToken::new())
+        .await;
+    assert!(!list_out.is_error);
+    let list_text = text_of(&list_out);
+    let listed: Vec<&str> = list_text.lines().collect();
+    assert_eq!(listed, vec!["a.txt", "code.rs", "z.txt"]);
+
+    // Context lines merge adjacent hits (lines 2 and 4 with ctx=1) and separate disjoint hit (line 9) with `--`.
+    let ctx_out = svc
+        .execute(
+            exec_req(
+                "search_files",
+                json!({ "query": "hit", "glob": "*.rs", "context_lines": 1 }),
+            ),
+            CancelToken::new(),
+        )
+        .await;
+    assert!(!ctx_out.is_error);
+    let txt = text_of(&ctx_out);
+    assert!(txt.contains("code.rs:1- fn a() {}"), "{txt}");
+    assert!(txt.contains("code.rs:2: // hit 1"), "{txt}");
+    assert!(txt.contains("code.rs:3- let x = 1;"), "{txt}");
+    assert!(txt.contains("code.rs:4: // hit 2"), "{txt}");
+    assert!(txt.contains("\n--\n"), "{txt}");
+    assert!(txt.contains("code.rs:9: // hit 3"), "{txt}");
+}

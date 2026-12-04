@@ -10,13 +10,15 @@
 use cordis::core::{App, CancelToken};
 use cordis_process::run_blocking_io;
 use elfin_engine::{
-    EnginePlugin, EngineService, RunRequest, SessionApprovalPlugin, SessionApprovalService,
-    TurnBudget,
+    AgentEvent, AssistantMessage, AssistantMessageEvent, BudgetExceededReason, ContentBlock,
+    EnginePlugin, EngineService, RunRequest, RunResult, RunStatus, SessionApprovalPlugin,
+    SessionApprovalService, TurnBudget, UserContent,
 };
 use elfin_provider::ProviderPlugin;
 use elfin_tools::ToolsPlugin;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -138,9 +140,9 @@ impl Default for SweEvalConfig {
             task_filter: Vec::new(),
             base_url: "https://api.deepseek.com/v1".to_string(),
             model: "deepseek-chat".to_string(),
-            max_turns: 28,
-            max_tool_calls: 42,
-            max_wall_time_ms: 210_000,
+            max_turns: 52,
+            max_tool_calls: 84,
+            max_wall_time_ms: 300_000,
         }
     }
 }
@@ -167,6 +169,26 @@ pub struct SweTaskResult {
     pub elapsed_ms: u64,
     #[serde(default)]
     pub top_failures: Vec<String>,
+    #[serde(default)]
+    pub run_status: String,
+    #[serde(default)]
+    pub failure_category: String,
+    #[serde(default)]
+    pub tool_calls_by_name: BTreeMap<String, u32>,
+    #[serde(default)]
+    pub tool_errors_by_name: BTreeMap<String, u32>,
+    #[serde(default)]
+    pub shell_pytest_runs: u32,
+    #[serde(default)]
+    pub edit_failures: u32,
+    #[serde(default)]
+    pub edit_multi_hunk_calls: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shell_error_samples: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub edit_error_samples: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_assistant_excerpt: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -240,16 +262,21 @@ struct JunitSummary {
 }
 
 fn swe_cache_base_dir() -> PathBuf {
-    if cfg!(windows) {
-        if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
-            if !local_app.trim().is_empty() {
-                return PathBuf::from(local_app)
-                    .join("Temp")
-                    .join("cordis_swe_cache");
-            }
-        }
+    let base = if cfg!(windows) {
+        std::env::var("LOCALAPPDATA")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| PathBuf::from(s).join("Temp"))
+            .unwrap_or_else(std::env::temp_dir)
+    } else {
+        std::env::temp_dir()
+    };
+    let elfin_dir = base.join("elfin_swe_cache");
+    let legacy_dir = base.join("cordis_swe_cache");
+    if !elfin_dir.exists() && legacy_dir.exists() {
+        return legacy_dir;
     }
-    std::env::temp_dir().join("cordis_swe_cache")
+    elfin_dir
 }
 
 fn swe_run_root_dir() -> PathBuf {
@@ -263,7 +290,7 @@ fn swe_run_root_dir() -> PathBuf {
     } else {
         std::env::temp_dir()
     };
-    base.join(format!("cordis_swe_run_{}_{seq}", std::process::id()))
+    base.join(format!("elfin_swe_run_{}_{seq}", std::process::id()))
 }
 
 fn venv_python_path(venv_dir: &Path) -> PathBuf {
@@ -271,14 +298,6 @@ fn venv_python_path(venv_dir: &Path) -> PathBuf {
         venv_dir.join("Scripts").join("python.exe")
     } else {
         venv_dir.join("bin").join("python")
-    }
-}
-
-fn venv_scripts_dir(venv_dir: &Path) -> PathBuf {
-    if cfg!(windows) {
-        venv_dir.join("Scripts")
-    } else {
-        venv_dir.join("bin")
     }
 }
 
@@ -435,6 +454,7 @@ fn extract_agent_patch_sync(agent_ws: &Path, base_commit: &str) -> Result<String
             ".",
             ":(exclude)*.egg-info",
             ":(exclude)__pycache__",
+            ":(exclude)*.pyc",
             ":(exclude).pytest_cache",
             ":(exclude)htmlcov",
             ":(exclude)coverage.xml",
@@ -478,13 +498,13 @@ for tc in root.iter("testcase"):
         failed += 1
         node = f if f is not None else e
         msg = (node.attrib.get("message") or node.text or "").strip().splitlines()
-        head = msg[0][:140] if msg else "failed"
+        head = msg[0][:200] if msg else "failed"
         failures.append(f"{tc.attrib.get('classname','')}.{tc.attrib.get('name','')}: {head}")
     elif s is not None:
         failed += 1
     else:
         passed += 1
-print(json.dumps({"total": total, "passed": passed, "failed": failed, "failures": failures[:5]}))
+print(json.dumps({"total": total, "passed": passed, "failed": failed, "failures": failures[:15]}))
 "#;
     let out = Command::new(py_exe)
         .args(["-c", script])
@@ -505,6 +525,25 @@ fn parse_junit_summary_json(raw: &str) -> Result<JunitSummary, String> {
         .map_err(|e| format!("invalid JunitSummary JSON `{raw}`: {e}"))
 }
 
+fn extract_patch_target_paths(patch: &str) -> Vec<String> {
+    let mut paths = BTreeSet::new();
+    for raw_line in patch.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        let rest = if let Some(p) = line.strip_prefix("--- a/") {
+            Some(p)
+        } else {
+            line.strip_prefix("+++ b/")
+        };
+        if let Some(p) = rest {
+            let clean = p.split('\t').next().unwrap_or(p).trim();
+            if !clean.is_empty() && clean != "/dev/null" && clean != "test.sh" {
+                paths.insert(clean.to_string());
+            }
+        }
+    }
+    paths.into_iter().collect()
+}
+
 fn verify_patch_in_pristine_ws_sync(
     spec: &SweTaskSpec,
     tasks_root: &Path,
@@ -515,7 +554,7 @@ fn verify_patch_in_pristine_ws_sync(
 ) -> Result<(JunitSummary, JunitSummary), String> {
     prepare_isolated_ws_sync(cached_repo, venv_dir, verify_ws)?;
     if !patch_text.trim().is_empty() {
-        let patch_file = verify_ws.join(".cordis_model.patch");
+        let patch_file = verify_ws.join(".elfin_model.patch");
         std::fs::write(&patch_file, patch_text).map_err(|e| format!("write model patch: {e}"))?;
         let apply_out = Command::new("git")
             .current_dir(verify_ws)
@@ -536,6 +575,30 @@ fn verify_patch_in_pristine_ws_sync(
         .join(spec.task_id)
         .join("tests")
         .join("test.patch");
+    let heldout_patch_raw = std::fs::read_to_string(&heldout_patch)
+        .map_err(|e| format!("read {}: {e}", heldout_patch.display()))?;
+
+    let mut reset_paths = BTreeSet::new();
+    for p in extract_patch_target_paths(&heldout_patch_raw) {
+        reset_paths.insert(p);
+    }
+    for &p in spec.new_test_paths {
+        reset_paths.insert(p.to_string());
+    }
+    for &p in spec.base_test_paths {
+        reset_paths.insert(p.to_string());
+    }
+    for rel in reset_paths {
+        let checkout = Command::new("git")
+            .current_dir(verify_ws)
+            .args(["checkout", spec.base_commit, "--", &rel])
+            .output()
+            .map_err(|e| format!("git checkout {rel}: {e}"))?;
+        if !checkout.status.success() {
+            let _ = std::fs::remove_file(verify_ws.join(&rel));
+        }
+    }
+
     let test_apply = Command::new("git")
         .current_dir(verify_ws)
         .args(["apply", "--exclude=test.sh", "--whitespace=nowarn"])
@@ -550,8 +613,8 @@ fn verify_patch_in_pristine_ws_sync(
     }
 
     let py = venv_python_path(venv_dir);
-    let new_xml = verify_ws.join(".cordis_new_junit.xml");
-    let base_xml = verify_ws.join(".cordis_base_junit.xml");
+    let new_xml = verify_ws.join(".elfin_new_junit.xml");
+    let base_xml = verify_ws.join(".elfin_base_junit.xml");
 
     let mut new_cmd = Command::new(&py);
     new_cmd
@@ -665,6 +728,16 @@ async fn run_single_swe_task_inner(
         patch_bytes: 0,
         elapsed_ms: started.elapsed().as_millis() as u64,
         top_failures: Vec::new(),
+        run_status: "error".to_string(),
+        failure_category: "runtime_error".to_string(),
+        tool_calls_by_name: BTreeMap::new(),
+        tool_errors_by_name: BTreeMap::new(),
+        shell_pytest_runs: 0,
+        edit_failures: 0,
+        edit_multi_hunk_calls: 0,
+        shell_error_samples: Vec::new(),
+        edit_error_samples: Vec::new(),
+        final_assistant_excerpt: None,
         error: Some(msg),
     };
 
@@ -706,7 +779,7 @@ async fn run_single_swe_task_inner(
             Arc::new(ProviderPlugin::new()),
             json!({
                 "providers": { "live": { "api": "openai-completions", "base_url": cfg.base_url, "api_key": api_key_ref } },
-                "models": { "coder": { "id": cfg.model, "provider": "live", "context_window": 128000, "max_tokens": 4096 } },
+                "models": { "coder": { "id": cfg.model, "provider": "live", "context_window": 128000, "max_tokens": 8192 } },
                 "default_model": "coder"
             }),
         )
@@ -715,11 +788,6 @@ async fn run_single_swe_task_inner(
         return make_err(format!("mount swe provider: {e}"));
     }
 
-    let path_env = format!(
-        "{};{}",
-        venv_scripts_dir(&venv_dir).display(),
-        std::env::var("PATH").unwrap_or_default()
-    );
     if let Err(e) = app
         .plugin(
             Arc::new(ToolsPlugin::new()),
@@ -749,12 +817,20 @@ async fn run_single_swe_task_inner(
         return make_err(format!("mount swe approval: {e}"));
     }
 
-    let sys = "You are an autonomous software engineer solving a real repository issue in a clean workspace.\n\
+    let shell_platform = if cfg!(windows) {
+        "Windows (cmd.exe)"
+    } else {
+        "Unix (sh)"
+    };
+    let sys = format!(
+        "You are an autonomous software engineer solving a real repository issue in a clean workspace on {shell_platform}.\n\
         Rules:\n\
-        1. Inspect the codebase using `search_files` and `read_file` before editing.\n\
-        2. Implement a complete, clean, idiomatic fix/feature directly in the repository source files.\n\
-        3. Use `shell` to run existing tests and verify your implementation thoroughly before finishing.\n\
-        4. Do not modify git history or unrelated files.";
+        1. Use `search_files` (with `context_lines` when searching text) and targeted `read_file` (`offset`/`limit`) — batch independent read-only calls in parallel and avoid re-reading unchanged files.\n\
+        2. On Windows `cmd.exe`, NEVER run Unix utilities (`ls`, `grep`, `cat`, `head`, `sed`, `find`) or bash syntax; use `search_files`/`read_file`/`edit_file` for file operations and `shell` primarily for running Python/pytest commands. For multi-line Python debugging, write a temporary `.py` script (and remove it before finishing) instead of passing `\\n` in `python -c`.\n\
+        3. Start implementing promptly (do not spend >10 turns on exploration alone); use `edit_file` with `edits` array to apply multiple hunks to a file in one call.\n\
+        4. Always run the provided `pytest` command AND focused verification checks (e.g. via `python -c` or targeted tests) before finishing; do not leave untracked scratch files or unrelated large diffs in the workspace.\n\
+        5. Do not modify git history or unrelated files."
+    );
 
     if let Err(e) = app
         .plugin(
@@ -775,12 +851,14 @@ async fn run_single_swe_task_inner(
     };
 
     let py_exe = venv_python_path(&venv_dir);
-    let _ = path_env;
     let prompt = format!(
-        "Task `{}` ({}):\n\n{}\n\nEnvironment:\n- Python interpreter with project dependencies installed: `{}`\n- Run existing tests via `shell` with: `\"{}\" -m pytest -q -o addopts=\"\" {}`\nImplement the requested changes and verify existing tests pass.",
+        "Task `{}` ({}):\n\n{}\n\nEnvironment & Budget:\n- OS shell: {}\n- Budget: max_turns={}, max_tool_calls={}\n- Python interpreter with project dependencies installed: `{}`\n- Run existing tests via `shell` with: `\"{}\" -m pytest -q -o addopts=\"\" {}`\nImplement the requested changes, keep the git diff clean (source + requested tests only, no stray cache/temp files), and verify existing tests and new behavior pass.",
         spec.task_id,
         spec.language,
         instruction,
+        shell_platform,
+        cfg.max_turns,
+        cfg.max_tool_calls,
         py_exe.display(),
         py_exe.display(),
         spec.base_test_paths.join(" ")
@@ -792,20 +870,133 @@ async fn run_single_swe_task_inner(
         max_tool_calls: cfg.max_tool_calls,
         max_wall_time_ms: Some(cfg.max_wall_time_ms),
     });
-    let run_res = engine.run(req, None).await;
+    let mut tool_calls_by_name: BTreeMap<String, u32> = BTreeMap::new();
+    let mut tool_errors_by_name: BTreeMap<String, u32> = BTreeMap::new();
+    let mut shell_pytest_runs: u32 = 0;
+    let mut edit_failures: u32 = 0;
+    let mut edit_multi_hunk_calls: u32 = 0;
+    let mut call_args_by_id: HashMap<String, String> = HashMap::new();
+    let mut shell_error_samples: Vec<String> = Vec::new();
+    let mut edit_error_samples: Vec<String> = Vec::new();
+
+    let run_res = match engine.run_stream(req, None).await {
+        Ok(mut stream) => {
+            while let Some(env) = stream.next().await {
+                match env.event {
+                    AgentEvent::ToolCallFinished { turn, result } => {
+                        *tool_calls_by_name
+                            .entry(result.tool_name.clone())
+                            .or_insert(0) += 1;
+                        if result.is_error {
+                            *tool_errors_by_name
+                                .entry(result.tool_name.clone())
+                                .or_insert(0) += 1;
+                            let arg = call_args_by_id
+                                .get(&result.tool_call_id)
+                                .map(String::as_str)
+                                .unwrap_or("?");
+                            let excerpt = extract_tool_result_excerpt(&result.content, 220);
+                            if result.tool_name == "shell" && shell_error_samples.len() < 10 {
+                                shell_error_samples
+                                    .push(format!("[t{turn}] cmd=`{arg}` -> {excerpt}"));
+                            } else if result.tool_name == "edit_file" {
+                                edit_failures += 1;
+                                if edit_error_samples.len() < 8 {
+                                    edit_error_samples
+                                        .push(format!("[t{turn}] {arg} -> {excerpt}"));
+                                }
+                            }
+                        }
+                    }
+                    AgentEvent::ModelEvent {
+                        event: AssistantMessageEvent::Done { message, .. },
+                        ..
+                    } => {
+                        for block in &message.content {
+                            if let ContentBlock::ToolCall {
+                                id,
+                                name,
+                                arguments,
+                                ..
+                            } = block
+                            {
+                                if name == "shell" {
+                                    if let Some(cmd) =
+                                        arguments.get("command").and_then(|v| v.as_str())
+                                    {
+                                        if cmd.to_ascii_lowercase().contains("pytest") {
+                                            shell_pytest_runs += 1;
+                                        }
+                                        call_args_by_id
+                                            .insert(id.clone(), compact_excerpt(cmd, 140));
+                                    }
+                                } else if name == "edit_file" {
+                                    let path = arguments
+                                        .get("path")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("?");
+                                    let mode = if let Some(hunks) =
+                                        arguments.get("edits").and_then(|v| v.as_array())
+                                    {
+                                        edit_multi_hunk_calls += 1;
+                                        format!("edits({})", hunks.len())
+                                    } else if arguments
+                                        .get("overwrite")
+                                        .and_then(|v| v.as_bool())
+                                        .unwrap_or(false)
+                                    {
+                                        "overwrite".to_string()
+                                    } else if arguments
+                                        .get("create_if_missing")
+                                        .and_then(|v| v.as_bool())
+                                        .unwrap_or(false)
+                                    {
+                                        "create".to_string()
+                                    } else {
+                                        "single".to_string()
+                                    };
+                                    call_args_by_id.insert(id.clone(), format!("{path} [{mode}]"));
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            stream.result().await
+        }
+        Err(e) => Err(e),
+    };
     app.close().await;
 
-    let (turns, tool_calls, in_tok, out_tok, cache_tok, run_err) = match run_res {
-        Ok(r) => (
-            r.turns,
-            r.tool_calls,
-            r.usage.input,
-            r.usage.output,
-            r.usage.cache_read,
-            None,
-        ),
-        Err(e) => (0, 0, 0, 0, 0, Some(e.to_string())),
-    };
+    let (turns, tool_calls, in_tok, out_tok, cache_tok, run_status, final_excerpt, run_err) =
+        match run_res {
+            Ok(r) => {
+                let status_str = format_run_status(&r);
+                let excerpt = extract_final_excerpt(r.final_message.as_ref(), 240);
+                let err_str = r.error.as_ref().map(|e| e.to_string());
+                (
+                    r.turns,
+                    r.tool_calls,
+                    r.usage.input,
+                    r.usage.output,
+                    r.usage.cache_read,
+                    status_str,
+                    excerpt,
+                    err_str,
+                )
+            }
+            Err(e) => (
+                0,
+                0,
+                0,
+                0,
+                0,
+                "error".to_string(),
+                None,
+                Some(e.to_string()),
+            ),
+        };
     let llm_hit = if in_tok + cache_tok == 0 {
         0.0
     } else {
@@ -848,6 +1039,15 @@ async fn run_single_swe_task_inner(
             if p2p_regressed {
                 failures.extend(p2p.failures);
             }
+            let failure_category = classify_swe_failure(
+                resolved,
+                &run_status,
+                patch_bytes,
+                f2p.passed,
+                p2p_regressed,
+                run_err.is_some(),
+            )
+            .to_string();
             SweTaskResult {
                 task_id: spec.task_id.to_string(),
                 split: spec.split.to_string(),
@@ -868,32 +1068,151 @@ async fn run_single_swe_task_inner(
                 patch_bytes,
                 elapsed_ms: started.elapsed().as_millis() as u64,
                 top_failures: failures,
+                run_status,
+                failure_category,
+                tool_calls_by_name,
+                tool_errors_by_name,
+                shell_pytest_runs,
+                edit_failures,
+                edit_multi_hunk_calls,
+                shell_error_samples,
+                edit_error_samples,
+                final_assistant_excerpt: final_excerpt,
                 error: run_err,
             }
         }
-        Ok(Err(e)) => SweTaskResult {
-            task_id: spec.task_id.to_string(),
-            split: spec.split.to_string(),
-            language: spec.language.to_string(),
-            resolved: false,
-            f2p_passed: 0,
-            f2p_total: 0,
-            f2p_pass_rate: 0.0,
-            p2p_passed: 0,
-            p2p_total: 0,
-            p2p_regressed: true,
-            agent_turns: turns,
-            agent_tool_calls: tool_calls,
-            input_tokens: in_tok,
-            output_tokens: out_tok,
-            cache_read_tokens: cache_tok,
-            llm_cache_hit_rate: llm_hit,
-            patch_bytes,
-            elapsed_ms: started.elapsed().as_millis() as u64,
-            top_failures: vec![e.clone()],
-            error: run_err.or(Some(e)),
-        },
+        Ok(Err(e)) => {
+            let failure_category =
+                classify_swe_failure(false, &run_status, patch_bytes, 0, true, true).to_string();
+            SweTaskResult {
+                task_id: spec.task_id.to_string(),
+                split: spec.split.to_string(),
+                language: spec.language.to_string(),
+                resolved: false,
+                f2p_passed: 0,
+                f2p_total: 0,
+                f2p_pass_rate: 0.0,
+                p2p_passed: 0,
+                p2p_total: 0,
+                p2p_regressed: true,
+                agent_turns: turns,
+                agent_tool_calls: tool_calls,
+                input_tokens: in_tok,
+                output_tokens: out_tok,
+                cache_read_tokens: cache_tok,
+                llm_cache_hit_rate: llm_hit,
+                patch_bytes,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                top_failures: vec![e.clone()],
+                run_status,
+                failure_category,
+                tool_calls_by_name,
+                tool_errors_by_name,
+                shell_pytest_runs,
+                edit_failures,
+                edit_multi_hunk_calls,
+                shell_error_samples,
+                edit_error_samples,
+                final_assistant_excerpt: final_excerpt,
+                error: run_err.or(Some(e)),
+            }
+        }
         Err(e) => make_err(format!("verify blocking error: {e}")),
+    }
+}
+
+fn format_run_status(res: &RunResult) -> String {
+    match res.status {
+        RunStatus::Completed => "completed".to_string(),
+        RunStatus::Cancelled => "cancelled".to_string(),
+        RunStatus::Failed => "failed".to_string(),
+        RunStatus::BudgetExceeded => match res.budget_reason {
+            Some(BudgetExceededReason::MaxTurns) => "budget_exceeded:max_turns".to_string(),
+            Some(BudgetExceededReason::MaxToolCalls) => {
+                "budget_exceeded:max_tool_calls".to_string()
+            }
+            Some(BudgetExceededReason::WallTime) => "budget_exceeded:wall_time".to_string(),
+            None => "budget_exceeded".to_string(),
+        },
+    }
+}
+
+fn compact_excerpt(raw: &str, max_chars: usize) -> String {
+    let compact: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let count = compact.chars().count();
+    if count <= max_chars {
+        compact
+    } else {
+        let mut out: String = compact.chars().take(max_chars.saturating_sub(3)).collect();
+        out.push_str("...");
+        out
+    }
+}
+
+fn extract_tool_result_excerpt(content: &[UserContent], max_chars: usize) -> String {
+    let mut combined = String::new();
+    for part in content {
+        if let UserContent::Text { text } = part {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                if !combined.is_empty() {
+                    combined.push(' ');
+                }
+                combined.push_str(trimmed);
+            }
+        }
+    }
+    compact_excerpt(&combined, max_chars)
+}
+
+fn extract_final_excerpt(msg: Option<&AssistantMessage>, max_chars: usize) -> Option<String> {
+    let msg = msg?;
+    let mut combined = String::new();
+    for block in &msg.content {
+        if let ContentBlock::Text { text, .. } = block {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                if !combined.is_empty() {
+                    combined.push(' ');
+                }
+                combined.push_str(trimmed);
+            }
+        }
+    }
+    let compact = compact_excerpt(&combined, max_chars);
+    if compact.is_empty() {
+        None
+    } else {
+        Some(compact)
+    }
+}
+
+fn classify_swe_failure(
+    resolved: bool,
+    run_status: &str,
+    patch_bytes: usize,
+    f2p_passed: usize,
+    p2p_regressed: bool,
+    has_error: bool,
+) -> &'static str {
+    if resolved {
+        "resolved"
+    } else if has_error && patch_bytes == 0 {
+        "runtime_error"
+    } else if run_status == "budget_exceeded:max_turns" {
+        "budget_exhausted_turns"
+    } else if run_status == "budget_exceeded:max_tool_calls" {
+        "budget_exhausted_tool_calls"
+    } else if run_status == "budget_exceeded:wall_time" {
+        "budget_exhausted_wall_time"
+    } else if patch_bytes == 0 {
+        "empty_patch"
+    } else if p2p_regressed {
+        "p2p_regression"
+    } else if f2p_passed > 0 {
+        "partial_f2p"
+    } else {
+        "zero_f2p"
     }
 }
 
@@ -1004,7 +1323,7 @@ fn git_head_sha_sync(repo_root: &Path) -> Result<String, String> {
 fn create_swe_worktree_sync(repo_root: &Path) -> Result<(PathBuf, String), String> {
     let seq = SWE_SEQ.fetch_add(1, Ordering::Relaxed);
     let branch = format!("meta-rsi/swe-opt-{}-{seq}", std::process::id());
-    let wt = std::env::temp_dir().join(format!("cordis_swe_wt_{}_{seq}", std::process::id()));
+    let wt = std::env::temp_dir().join(format!("elfin_swe_wt_{}_{seq}", std::process::id()));
     let _ = std::fs::remove_dir_all(&wt);
     let out = Command::new("git")
         .current_dir(repo_root)
@@ -1190,9 +1509,9 @@ fn commit_swe_winner_sync(wt: &Path, summary: &str) -> Result<(String, String), 
         .current_dir(wt)
         .args([
             "-c",
-            "user.name=cordis-meta-rsi",
+            "user.name=elfin-meta-rsi",
             "-c",
-            "user.email=meta-rsi@cordis.local",
+            "user.email=meta-rsi@elfin.local",
             "commit",
             "-m",
             &msg,
@@ -1637,16 +1956,37 @@ async fn run_swe_meta_rsi_in_wt(
         .tasks
         .iter()
         .map(|t| {
+            let sh_errs: Vec<&str> = t
+                .shell_error_samples
+                .iter()
+                .take(3)
+                .map(String::as_str)
+                .collect();
+            let ed_errs: Vec<&str> = t
+                .edit_error_samples
+                .iter()
+                .take(3)
+                .map(String::as_str)
+                .collect();
             format!(
-                "- {} (resolved={}, f2p={}/{}, p2p={}/{}, turns={}, calls={}, patch={}B, failures={:?})",
+                "- {} (resolved={}, status={}, cat={}, f2p={}/{}, p2p={}/{}, turns={}, calls={}, pytest_runs={}, edit_errs={}, multi_hunk={}, tools={:?}, tool_errs={:?}, sh_err_samples={:?}, ed_err_samples={:?}, patch={}B, failures={:?})",
                 t.task_id,
                 t.resolved,
+                t.run_status,
+                t.failure_category,
                 t.f2p_passed,
                 t.f2p_total,
                 t.p2p_passed,
                 t.p2p_total,
                 t.agent_turns,
                 t.agent_tool_calls,
+                t.shell_pytest_runs,
+                t.edit_failures,
+                t.edit_multi_hunk_calls,
+                t.tool_calls_by_name,
+                t.tool_errors_by_name,
+                sh_errs,
+                ed_errs,
                 t.patch_bytes,
                 t.top_failures
             )
@@ -1863,5 +2203,131 @@ mod tests {
         let bad_h = mock_report(0.5, 0.50, true);
         assert!(check_swe_heldout_no_regression(&base_h, &ok_h).is_ok());
         assert!(check_swe_heldout_no_regression(&base_h, &bad_h).is_err());
+    }
+
+    #[test]
+    fn swe_diagnostics_classify_and_excerpt_safely() {
+        assert_eq!(
+            classify_swe_failure(true, "completed", 120, 3, false, false),
+            "resolved"
+        );
+        assert_eq!(
+            classify_swe_failure(false, "error", 0, 0, false, true),
+            "runtime_error"
+        );
+        assert_eq!(
+            classify_swe_failure(false, "budget_exceeded:max_turns", 42, 0, false, false),
+            "budget_exhausted_turns"
+        );
+        assert_eq!(
+            classify_swe_failure(false, "budget_exceeded:max_tool_calls", 42, 0, false, false),
+            "budget_exhausted_tool_calls"
+        );
+        assert_eq!(
+            classify_swe_failure(false, "budget_exceeded:wall_time", 42, 0, false, false),
+            "budget_exhausted_wall_time"
+        );
+        assert_eq!(
+            classify_swe_failure(false, "completed", 0, 0, false, false),
+            "empty_patch"
+        );
+        assert_eq!(
+            classify_swe_failure(false, "completed", 50, 1, true, false),
+            "p2p_regression"
+        );
+        assert_eq!(
+            classify_swe_failure(false, "completed", 50, 2, false, false),
+            "partial_f2p"
+        );
+        assert_eq!(
+            classify_swe_failure(false, "completed", 50, 0, false, false),
+            "zero_f2p"
+        );
+
+        let mut rr = RunResult {
+            session_id: "s".into(),
+            run_id: "r".into(),
+            client_run_id: None,
+            parent_run_id: None,
+            status: RunStatus::BudgetExceeded,
+            stop_reason: None,
+            budget_reason: Some(BudgetExceededReason::MaxTurns),
+            error: None,
+            final_message: None,
+            turns: 10,
+            tool_calls: 20,
+            usage: Default::default(),
+            unconsumed_steers: Vec::new(),
+            event_seq_start: 1,
+            event_seq_end: 2,
+        };
+        assert_eq!(format_run_status(&rr), "budget_exceeded:max_turns");
+        rr.status = RunStatus::Completed;
+        rr.budget_reason = None;
+        assert_eq!(format_run_status(&rr), "completed");
+
+        let msg = AssistantMessage {
+            content: vec![ContentBlock::Text {
+                text: "你好世界\n   测试截断安全边界".to_string(),
+                phase: None,
+                item_id: None,
+                is_refusal: false,
+            }],
+            api: elfin_ir::Api::Custom(String::new()),
+            provider: "p".into(),
+            model: "m".into(),
+            usage: Default::default(),
+            stop_reason: elfin_engine::StopReason::Stop,
+            error_message: None,
+            response_id: None,
+            timestamp: 0,
+        };
+        let excerpt = extract_final_excerpt(Some(&msg), 8).expect("excerpt");
+        assert!(excerpt.ends_with("..."));
+        assert!(excerpt.chars().count() <= 8);
+    }
+
+    #[test]
+    fn extract_patch_target_paths_handles_new_modified_and_test_sh() {
+        let sample = "\
+diff --git a/test.sh b/test.sh
+--- a/test.sh
++++ b/test.sh
+@@ -1 +1 @@
+-a
++b
+diff --git a/tests/test_cache.py b/tests/test_cache.py
+new file mode 100644
+--- /dev/null
++++ b/tests/test_cache.py
+@@ -0,0 +1 @@
++def test_ok(): pass
+diff --git a/tests/test_config.py b/tests/test_config.py
+--- a/tests/test_config.py\t2026-01-01
++++ b/tests/test_config.py\t2026-01-02
+@@ -1 +1 @@
+-x
++y
+";
+        assert_eq!(
+            extract_patch_target_paths(sample),
+            vec![
+                "tests/test_cache.py".to_string(),
+                "tests/test_config.py".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn extract_tool_result_excerpt_compacts_and_truncates_utf8_safely() {
+        let content = vec![
+            UserContent::text("  exit_code:   1\n--- stderr ---\n"),
+            UserContent::text("命令语法不正确   测试截断"),
+        ];
+        let full = extract_tool_result_excerpt(&content, 100);
+        assert_eq!(full, "exit_code: 1 --- stderr --- 命令语法不正确 测试截断");
+        let short = extract_tool_result_excerpt(&content, 20);
+        assert!(short.ends_with("..."));
+        assert!(short.chars().count() <= 20);
     }
 }

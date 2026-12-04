@@ -26,6 +26,8 @@
 
 > [!IMPORTANT]
 > **rust-cordis 0.1.9 没有实现 T3。** 之前对比报告中「rust-cordis 支持 T1/T2/T3」的说法不准确，应更正为：**已实现 T1（进程内原生）与 T2（进程内 cdylib），T3 只有接缝与书面契约。**
+>
+> *[现状更新：通用 T3 载体现已按本 ADR 演进并上提至 `rust-cordis-process 0.2.0`。]*
 
 | 事实 | 证据（`rust-cordis/`） |
 |---|---|
@@ -184,7 +186,7 @@ engine 侧唯一改动：`invoke_tools_service` 按 ADR 0004 `ErrorPayload` 的 
 
 1. **零新增依赖（已锁定）**：worker 管道读写不启用 `tokio/process` feature（避免引入 `signal-hook-registry` 或额外 `windows-sys` feature 触碰 Windows-GNU lockfile 守卫）。采用 `std::process` 管道 + 专用有界阻塞读线程（统一收口至 `xtask arch` `PRODUCTION_SPAWN_ALLOWLIST` 审计白名单），通过 `tokio::sync` 通道将帧送回异步侧。
 2. **单实例多路复用 worker（已锁定）**：v1 每个 `RemoteToolsPlugin` 实例起一个 worker 子进程，通过单调 `id` 多路复用并发请求；按会话隔离的独立 worker 留待后续按需演进。
-3. **worker 二进制定位**：默认按 `worker_path` 配置 → 环境变量 `CORDIS_TOOLS_WORKER_BIN` → 当前可执行文件同目录 `elfin-tools-worker(.exe)` 依次定位；`cargo test` 下优先支持 `CARGO_BIN_EXE_elfin-tools-worker`。
+3. **worker 二进制定位**：默认按 `worker_path` 配置 → 环境变量 `ELFIN_TOOLS_WORKER_BIN`（兼容旧名 `CORDIS_TOOLS_WORKER_BIN`） → 当前可执行文件同目录 `elfin-tools-worker(.exe)` 依次定位；`cargo test` 下优先支持 `CARGO_BIN_EXE_elfin-tools-worker`。
 4. **同步元信息声明与上提准备**：`Plugin::provision` / `inject` / `config_schema` / `volatile_paths` 在 `apply()` 前同步调用；`RemoteToolsPlugin` 当前静态声明，未来上提为通用 `rust-cordis-process` 时通过外部 manifest / Builder 显式规格或启动前 `--describe` 探针提供声明。
 5. **心跳参数**：默认空闲 5s `ping`、15s 无 `pong` 判死；worker 端 `ping` 由独立读线程即时回复 `pong`，与长耗时工具执行解耦。
 

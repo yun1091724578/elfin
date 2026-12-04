@@ -43,9 +43,14 @@ static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 const POLL_INTERVAL: Duration = Duration::from_millis(15);
 
 pub(crate) fn shell_spec() -> ToolSpec {
+    let description = if cfg!(windows) {
+        "Run a single-line Windows cmd.exe command in workspace (use search_files/read_file/edit_file instead of Unix grep/ls/cat/sed/head)."
+    } else {
+        "Run a sh -c command in workspace with timeout and cancellation."
+    };
     ToolSpec::serial(ToolDefinition {
         name: "shell".to_string(),
-        description: "Run a shell command inside the workspace with timeout and cooperative cancellation. Captures stdout, stderr, and exit code.".to_string(),
+        description: description.to_string(),
         parameters: json!({
             "type": "object",
             "properties": {
@@ -91,8 +96,8 @@ impl TempOutputFiles {
         let dir = std::env::temp_dir();
         for _ in 0..32 {
             let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-            let stdout_path = dir.join(format!("cordis_shell_{pid}_{seq}_out.tmp"));
-            let stderr_path = dir.join(format!("cordis_shell_{pid}_{seq}_err.tmp"));
+            let stdout_path = dir.join(format!("elfin_shell_{pid}_{seq}_out.tmp"));
+            let stderr_path = dir.join(format!("elfin_shell_{pid}_{seq}_err.tmp"));
             let out_file = match open_temp_output_file(&stdout_path) {
                 Ok(f) => f,
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -263,7 +268,7 @@ pub(crate) async fn exec_shell_with_sink(
     #[cfg(windows)]
     if command_text.contains('\r') || command_text.contains('\n') {
         return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(
-            "Windows cmd.exe shell commands must be single-line; chain multiple commands with `&&`",
+            "Windows cmd.exe shell commands must be single-line; chain commands with `&&`. For multi-line Python snippets, write a short temporary `.py` script with `edit_file(create_if_missing: true)`, run it via python, and delete it afterwards.",
         ));
     }
     if parsed.timeout_ms == Some(0) {
@@ -734,15 +739,25 @@ fn shell_exit_hint(exit_code: i32, stdout: &str, stderr: &str) -> String {
                 package name refers to the installed distribution name, not the import name]"
             .to_string();
     }
-    if combined_lower.contains("command not found")
+    if exit_code == 9009
+        || combined_lower.contains("command not found")
         || combined_lower.contains("is not recognized as an internal or external command")
+        || stderr.contains("不是内部或外部命令")
+        || stdout.contains("不是内部或外部命令")
     {
-        return "\n[hint: executable not found on PATH — prefer an absolute interpreter path such as \
-                `\"<venv>/Scripts/python.exe\" -m <module>`]"
+        return "\n[hint: command not found — on Windows cmd.exe, use search_files/read_file/edit_file instead of Unix ls/grep/cat/sed/head, and quote full executable paths like \"<venv>\\Scripts\\python.exe\" -m pytest]"
             .to_string();
     }
-    if exit_code == 9009 {
-        return "\n[hint: exit code 9009 means the command name was not found by cmd.exe]"
+    if combined_lower.contains("syntaxerror") && combined_lower.contains("file \"<string>\"") {
+        return "\n[hint: inline `python -c` syntax error — avoid stuffing multi-line Python or `\\n` into a single-line cmd.exe command; write a temporary `.py` file with `edit_file(create_if_missing: true)` and run it instead]"
+            .to_string();
+    }
+    if combined_lower.contains("the syntax of the command is incorrect")
+        || combined_lower.contains("was unexpected at this time")
+        || stderr.contains("命令语法不正确")
+        || stderr.contains("此时不应有")
+    {
+        return "\n[hint: Windows cmd.exe syntax error — use double quotes (not single quotes), chain commands with &&, and avoid bash/heredoc syntax]"
             .to_string();
     }
     if exit_code == 2 && combined_lower.contains("usage") {
@@ -814,5 +829,38 @@ mod tests {
         if let Some(decoded) = win_os::decode_codepage(gbk_bytes, 936, true) {
             assert_eq!(decoded, "你好世界");
         }
+    }
+
+    #[test]
+    fn shell_exit_hint_covers_windows_cmd_not_found_and_syntax_errors() {
+        let en = shell_exit_hint(
+            1,
+            "",
+            "'grep' is not recognized as an internal or external command",
+        );
+        assert!(en.contains("command not found"), "{en}");
+        assert!(en.contains("search_files"), "{en}");
+
+        let zh = shell_exit_hint(1, "", "'ls' 不是内部或外部命令，也不是可运行的程序");
+        assert!(zh.contains("command not found"), "{zh}");
+
+        let code_9009 = shell_exit_hint(9009, "", "");
+        assert!(code_9009.contains("command not found"), "{code_9009}");
+
+        let syn_en = shell_exit_hint(1, "", "The syntax of the command is incorrect.");
+        assert!(syn_en.contains("Windows cmd.exe syntax error"), "{syn_en}");
+
+        let syn_zh = shell_exit_hint(1, "", "命令语法不正确。");
+        assert!(syn_zh.contains("Windows cmd.exe syntax error"), "{syn_zh}");
+
+        let py_inline = shell_exit_hint(
+            1,
+            "",
+            "File \"<string>\", line 1\n    @define\\nclass A:\nSyntaxError: invalid syntax",
+        );
+        assert!(
+            py_inline.contains("inline `python -c` syntax error"),
+            "{py_inline}"
+        );
     }
 }

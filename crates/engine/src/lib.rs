@@ -1,4 +1,4 @@
-//! Tier-2 replaceable Cordis agent main-loop plugin (`engine@1`) for `rust-cordis` (`0.1.9`).
+//! Tier-2 replaceable Cordis agent main-loop plugin (`engine@1`) for `rust-cordis` (`0.2.0`).
 //!
 //! Strictly decoupled from concrete provider, tool, and persistence crates:
 //! collaborates exclusively via Cordis `"provider@1"` (required) and `"tools@1"` (optional)

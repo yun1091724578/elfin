@@ -1,4 +1,4 @@
-//! Unified multi-provider LLM plugin for `rust-cordis` (`0.1.9`).
+//! Unified multi-provider LLM plugin for `rust-cordis` (`0.2.0`).
 //!
 //! Supports:
 //! - OpenAI Chat Completions (`openai-completions`) + OpenAI-compatible third-party endpoints

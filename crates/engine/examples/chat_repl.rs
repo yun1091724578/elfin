@@ -1,5 +1,5 @@
 //! Interactive / scripted multi-turn DeepSeek chat REPL powered by `elfin-engine`
-//! (`engine@1`) + `elfin-provider` (`provider@1`) on `rust-cordis 0.1.9`.
+//! (`engine@1`) + `elfin-provider` (`provider@1`) on `rust-cordis 0.2.0`.
 //!
 //! Usage (Windows GNU):
 //!   $env:DEEPSEEK_API_KEY = "sk-..."
