@@ -21,7 +21,7 @@ use cordis_agent_tools::ToolsPlugin;
 use cordis_process::run_blocking_io;
 use futures_util::stream;
 use serde_json::json;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -138,6 +138,7 @@ impl EvalRunner {
                     output_tokens: 0,
                     cache_read_tokens: 0,
                     trace_spans: 0,
+                    variant_sha256s: Vec::new(),
                     failure_reasons: vec![format!("workspace setup failed: {e}")],
                 };
             }
@@ -153,6 +154,7 @@ impl EvalRunner {
                     output_tokens: 0,
                     cache_read_tokens: 0,
                     trace_spans: 0,
+                    variant_sha256s: Vec::new(),
                     failure_reasons: vec![format!("workspace setup blocking error: {e}")],
                 };
             }
@@ -247,6 +249,7 @@ impl EvalRunner {
         let mut output_tokens = 0u64;
         let mut cache_read_tokens = 0u64;
         let mut final_output = String::new();
+        let mut observed_variant_shas: BTreeSet<String> = BTreeSet::new();
 
         if failure_reasons.is_empty() {
             match EngineService::of(&app.root) {
@@ -289,6 +292,13 @@ impl EvalRunner {
 
                     let snap = engine.get_session("eval-session").await;
                     let trace_snapshot = traces.lock().unwrap().clone();
+                    for tr in &trace_snapshot {
+                        if let Some(sha) = tr.variant_sha256.as_deref() {
+                            if !sha.is_empty() {
+                                observed_variant_shas.insert(sha.to_string());
+                            }
+                        }
+                    }
 
                     for assertion in &case.assertions {
                         match assertion {
@@ -393,6 +403,14 @@ impl EvalRunner {
                                     }
                                 }
                             }
+                            EvalAssertion::VariantSha256Recorded => {
+                                if observed_variant_shas.is_empty() {
+                                    failure_reasons.push(
+                                        "expected at least one trace span with variant_sha256"
+                                            .to_string(),
+                                    );
+                                }
+                            }
                         }
                     }
                 }
@@ -415,6 +433,7 @@ impl EvalRunner {
             output_tokens,
             cache_read_tokens,
             trace_spans,
+            variant_sha256s: observed_variant_shas.into_iter().collect(),
             failure_reasons,
         }
     }

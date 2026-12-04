@@ -360,6 +360,10 @@ impl ExternService for RemoteToolsService {
         true
     }
 
+    fn variant_sha256(&self) -> Option<Arc<str>> {
+        self.supervisor.verified_binary_sha256()
+    }
+
     fn call(
         &self,
         call_ctx: CallContext,
@@ -391,8 +395,8 @@ impl ExternService for RemoteToolsService {
         let supervisor = Arc::clone(&self.supervisor);
 
         Box::pin(async move {
-            supervisor
-                .call(
+            let (res, variant_sha) = supervisor
+                .call_with_attribution(
                     &method,
                     unwrapped,
                     deadline_ms,
@@ -401,8 +405,11 @@ impl ExternService for RemoteToolsService {
                     &cancel,
                     &caller_cancel,
                 )
-                .await
-                .map_err(|err: WireErrorPayload| err.to_cordis_error())
+                .await;
+            if let Some(sha) = variant_sha {
+                call_ctx.record_variant_sha256(sha);
+            }
+            res.map_err(|err: WireErrorPayload| err.to_cordis_error())
         })
     }
 }

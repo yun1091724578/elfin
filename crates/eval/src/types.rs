@@ -15,6 +15,7 @@ pub enum EvalAssertion {
     SessionMessageContainsImage,
     MaxTurnsAtMost(u32),
     SessionForkSafe,
+    VariantSha256Recorded,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -45,6 +46,8 @@ pub struct EvalCaseResult {
     pub output_tokens: u64,
     pub cache_read_tokens: u64,
     pub trace_spans: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub variant_sha256s: Vec<String>,
     pub failure_reasons: Vec<String>,
 }
 

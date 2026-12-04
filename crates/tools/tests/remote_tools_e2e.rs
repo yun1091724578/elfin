@@ -1,4 +1,4 @@
-use cordis::core::{App, CallOptions, CancelToken, ErrorPayload, Plugin};
+use cordis::core::{App, CallOptions, CancelToken, ErrorPayload, Plugin, TraceRecord, TraceSink};
 use cordis_agent_engine::{
     AgentEvent, EnginePlugin, EngineService, Message, RunRequest, RunStatus, UserContent,
     TOOL_NOT_STARTED_PREFIX, TOOL_OUTCOME_UNKNOWN_PREFIX,
@@ -1282,4 +1282,52 @@ async fn r6_multiplexing_cancel_isolation_reconfigure_race_certainty_and_config_
         assert!(svc.is_tripped());
         app_cb.close().await;
     }
+}
+
+#[tokio::test]
+async fn remote_tools_records_per_call_variant_sha256_in_trace() {
+    struct TestTraceSink(std::sync::Arc<std::sync::Mutex<Vec<TraceRecord>>>);
+    impl TraceSink for TestTraceSink {
+        fn record(&self, record: TraceRecord) {
+            self.0.lock().unwrap().push(record);
+        }
+    }
+
+    let ws = TempWorkspace::new("variant_sha_trace");
+    let expected_sha = sha256_file_hex(Path::new(WORKER_BIN)).expect("hash worker binary");
+    let traces = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let app = App::new();
+    app.set_trace_sink(std::sync::Arc::new(TestTraceSink(std::sync::Arc::clone(
+        &traces,
+    ))));
+    app.plugin(
+        Arc::new(RemoteToolsPlugin::new()),
+        json!({
+            "workspace_root": ws.path_str(),
+            "worker_path": WORKER_BIN,
+            "worker_sha256": expected_sha,
+            "eager_start": true,
+        }),
+    )
+    .await
+    .expect("mount remote tools");
+
+    let out = app
+        .root
+        .call_iface(TOOLS_SERVICE_KEY, 1, "list", json!({}))
+        .await
+        .expect("tools@1::list");
+    assert!(out.is_array(), "list should return tool specs");
+
+    let records = traces.lock().unwrap().clone();
+    let list_span = records
+        .iter()
+        .find(|r| r.name.as_ref() == "tools@1.list")
+        .expect("trace span for tools@1.list");
+    assert_eq!(
+        list_span.variant_sha256.as_deref(),
+        Some(expected_sha.as_str()),
+        "TraceRecord must record per-call verified worker sha256"
+    );
+    app.close().await;
 }
