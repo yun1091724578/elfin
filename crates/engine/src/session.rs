@@ -606,8 +606,11 @@ impl SessionStore for InMemorySessionStore {
                     .map_err(EngineError::bad_request)?;
             }
             let message_count = messages.len();
-            let compaction = src_compaction
-                .filter(|cp| cp.covered_until > 0 && cp.covered_until <= message_count);
+            let compaction = src_compaction.filter(|cp| {
+                (cp.covered_until > 0 || cp.pruned_until > 0)
+                    && cp.covered_until <= message_count
+                    && cp.pruned_until <= message_count
+            });
             let seq = Self::next_access_seq(&access_seq);
             map.insert(
                 target_id,

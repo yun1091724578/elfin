@@ -1296,6 +1296,7 @@ pub struct LiveRsiRoundSummary {
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub cache_read_tokens: u64,
+    pub cache_hit_rate: f64,
     pub agent_elapsed_ms: u64,
     pub candidate_sha256: Option<String>,
     pub staging_passed: bool,
@@ -1325,6 +1326,7 @@ pub struct LiveRsiTrialReport {
     pub total_input_tokens: u64,
     pub total_output_tokens: u64,
     pub total_cache_read_tokens: u64,
+    pub cache_hit_rate: f64,
     pub total_agent_tool_calls: u32,
     pub elapsed_ms: u64,
     pub rounds: Vec<LiveRsiRoundSummary>,
@@ -1342,6 +1344,7 @@ pub struct LiveRsiSuiteReport {
     pub total_input_tokens: u64,
     pub total_output_tokens: u64,
     pub total_cache_read_tokens: u64,
+    pub cache_hit_rate: f64,
     pub avg_elapsed_ms: u64,
     pub trials: Vec<LiveRsiTrialReport>,
 }
@@ -1385,16 +1388,20 @@ struct LiveAgentOutcome {
     agent_error: Option<String>,
 }
 
-async fn run_live_proposer_round(
+fn compute_cache_hit_rate(input: u64, cache_read: u64) -> f64 {
+    let total = input.saturating_add(cache_read);
+    if total == 0 {
+        0.0
+    } else {
+        cache_read as f64 / total as f64
+    }
+}
+
+async fn mount_live_proposer_app(
     cfg: &LiveRsiConfig,
     api_key_ref: &str,
     ws: &Path,
-    trial: u32,
-    round: u32,
-    prompt: String,
-    output_bin_name: &str,
-) -> Result<LiveAgentOutcome, String> {
-    let t0 = Instant::now();
+) -> Result<App, String> {
     let app = App::new();
     app.plugin(
         Arc::new(ProviderPlugin::new()),
@@ -1442,7 +1449,7 @@ async fn run_live_proposer_round(
 
     let system_prompt = "You are an autonomous Rust systems engineer improving a `cordis-process/1` stdio worker in `worker.rs`.\n\
         Rules:\n\
-        1. Always read `worker.rs` first using `read_file`.\n\
+        1. Read `worker.rs` first using `read_file` if you have not already read it in this session.\n\
         2. Use `edit_file` (or `write_file`) to fix ALL failing `handle_transform` operations without breaking `upper`, `reverse`, or the `cordis-process/1` NDJSON wire protocol (`{\"type\":\"res\",\"id\":...,\"ok\":{\"result\":\"...\"}}`).\n\
         3. Compile the exact requested output binary in the workspace using `shell` and verify exit code 0 before replying.\n\
         4. Keep pure Rust `std` only (no external crates).";
@@ -1458,8 +1465,18 @@ async fn run_live_proposer_round(
     .await
     .map_err(|e| format!("mount engine failed: {e}"))?;
 
-    let engine = EngineService::of(&app.root).map_err(|e| format!("resolve engine@1: {e}"))?;
-    let mut req = RunRequest::user_text(format!("rsi-live-t{trial}-r{round}"), prompt);
+    Ok(app)
+}
+
+async fn run_live_proposer_round(
+    engine: &EngineService,
+    session_id: &str,
+    ws: &Path,
+    prompt: String,
+    output_bin_name: &str,
+) -> Result<LiveAgentOutcome, String> {
+    let t0 = Instant::now();
+    let mut req = RunRequest::user_text(session_id, prompt);
     req.budget = Some(TurnBudget {
         max_turns: 12,
         max_tool_calls: 16,
@@ -1467,8 +1484,6 @@ async fn run_live_proposer_round(
     });
 
     let run_res = engine.run(req, None).await;
-    app.close().await;
-
     let elapsed_ms = t0.elapsed().as_millis() as u64;
     match run_res {
         Ok(res) => {
@@ -1574,6 +1589,19 @@ async fn run_live_trial_in_workspace(
         .filter(|c| c.baseline_passing)
         .collect();
 
+    let agent_app = mount_live_proposer_app(cfg, api_key_ref, ws).await?;
+    let engine = match EngineService::of(&agent_app.root) {
+        Ok(e) => e,
+        Err(e) => {
+            agent_app.close().await;
+            if let Some(b) = baseline.take() {
+                b.app.close().await;
+            }
+            return Err(format!("resolve engine@1: {e}"));
+        }
+    };
+    let session_id = format!("rsi-live-t{trial}");
+
     let mut rounds = Vec::new();
     let mut total_input_tokens = 0u64;
     let mut total_output_tokens = 0u64;
@@ -1588,22 +1616,28 @@ async fn run_live_trial_in_workspace(
     for round in 1..=cfg.max_rounds.max(1) {
         let cand_name = format!("worker_cand_r{round}{exe_suffix}");
         let compile_cmd = rustc_shell_command(&cand_name);
-        let prompt = format!(
-            "Trial {trial}, Round {round}: `worker.rs` (baseline variant_sha256={}) scored {}/{} on `text@1::transform`.\n\
-             Observed failures:\n  - {}\n\n\
-             Task:\n\
-             1. Read `worker.rs`.\n\
-             2. Fix `handle_transform` (and keep `upper`, `reverse`, and the JSON wire response `{{\"result\":\"...\"}}` intact).\n\
-             3. Compile with `{}` via `shell` and verify exit code 0.",
-            v1_sha,
-            base_eval.passed,
-            LIVE_WORKLOAD.len(),
-            last_feedback,
-            compile_cmd
-        );
+        let prompt = if round == 1 {
+            format!(
+                "Task:\n\
+                 1. Read `worker.rs`.\n\
+                 2. Fix `handle_transform` so all operations pass without breaking `upper`, `reverse`, or the JSON wire response `{{\"result\":\"...\"}}`.\n\
+                 3. Compile with `{compile_cmd}` via `shell` and verify exit code 0.\n\n\
+                 Baseline details:\n\
+                 - variant_sha256: {v1_sha}\n\
+                 - score: {}/{}\n\
+                 - observed failures:\n  - {last_feedback}",
+                base_eval.passed,
+                LIVE_WORKLOAD.len(),
+            )
+        } else {
+            format!(
+                "Staging/Canary feedback for the previous candidate (round {round}):\n  - {last_feedback}\n\n\
+                 Update `worker.rs` to fix the remaining issue(s), compile with `{compile_cmd}` via `shell`, and verify exit code 0."
+            )
+        };
 
-        let agent =
-            run_live_proposer_round(cfg, api_key_ref, ws, trial, round, prompt, &cand_name).await?;
+        let agent = run_live_proposer_round(&engine, &session_id, ws, prompt, &cand_name).await?;
+        let round_hit_rate = compute_cache_hit_rate(agent.input_tokens, agent.cache_read_tokens);
         total_input_tokens = total_input_tokens.saturating_add(agent.input_tokens);
         total_output_tokens = total_output_tokens.saturating_add(agent.output_tokens);
         total_cache_read_tokens = total_cache_read_tokens.saturating_add(agent.cache_read_tokens);
@@ -1621,6 +1655,7 @@ async fn run_live_trial_in_workspace(
                 input_tokens: agent.input_tokens,
                 output_tokens: agent.output_tokens,
                 cache_read_tokens: agent.cache_read_tokens,
+                cache_hit_rate: round_hit_rate,
                 agent_elapsed_ms: agent.elapsed_ms,
                 candidate_sha256: None,
                 staging_passed: false,
@@ -1656,6 +1691,7 @@ async fn run_live_trial_in_workspace(
                     input_tokens: agent.input_tokens,
                     output_tokens: agent.output_tokens,
                     cache_read_tokens: agent.cache_read_tokens,
+                    cache_hit_rate: round_hit_rate,
                     agent_elapsed_ms: agent.elapsed_ms,
                     candidate_sha256: Some(cand_sha),
                     staging_passed: false,
@@ -1698,6 +1734,7 @@ async fn run_live_trial_in_workspace(
                 input_tokens: agent.input_tokens,
                 output_tokens: agent.output_tokens,
                 cache_read_tokens: agent.cache_read_tokens,
+                cache_hit_rate: round_hit_rate,
                 agent_elapsed_ms: agent.elapsed_ms,
                 candidate_sha256: Some(cand_sha),
                 staging_passed: false,
@@ -1744,6 +1781,7 @@ async fn run_live_trial_in_workspace(
                 input_tokens: agent.input_tokens,
                 output_tokens: agent.output_tokens,
                 cache_read_tokens: agent.cache_read_tokens,
+                cache_hit_rate: round_hit_rate,
                 agent_elapsed_ms: agent.elapsed_ms,
                 candidate_sha256: Some(cand_sha),
                 staging_passed: true,
@@ -1779,6 +1817,7 @@ async fn run_live_trial_in_workspace(
             input_tokens: agent.input_tokens,
             output_tokens: agent.output_tokens,
             cache_read_tokens: agent.cache_read_tokens,
+            cache_hit_rate: round_hit_rate,
             agent_elapsed_ms: agent.elapsed_ms,
             candidate_sha256: Some(cand_sha),
             staging_passed: true,
@@ -1800,6 +1839,7 @@ async fn run_live_trial_in_workspace(
         break;
     }
 
+    agent_app.close().await;
     if let Some(b) = baseline.take() {
         b.app.close().await;
     }
@@ -1818,6 +1858,7 @@ async fn run_live_trial_in_workspace(
         total_input_tokens,
         total_output_tokens,
         total_cache_read_tokens,
+        cache_hit_rate: compute_cache_hit_rate(total_input_tokens, total_cache_read_tokens),
         total_agent_tool_calls,
         elapsed_ms: started.elapsed().as_millis() as u64,
         rounds,
@@ -1865,6 +1906,7 @@ pub async fn run_live_rsi_closed_loop(cfg: LiveRsiConfig) -> Result<LiveRsiSuite
         total_input_tokens,
         total_output_tokens,
         total_cache_read_tokens,
+        cache_hit_rate: compute_cache_hit_rate(total_input_tokens, total_cache_read_tokens),
         avg_elapsed_ms,
         trials,
     })

@@ -368,9 +368,9 @@ async fn project_messages(
     ctx: &Ctx,
     cancel: &CancelToken,
 ) -> (Vec<Message>, Option<CompactionCheckpoint>) {
-    // 0. Build the working view starting from any valid persisted checkpoint so earlier history
-    //    stays frozen byte-for-byte without recomputing summaries on every turn.
-    let valid_cp = checkpoint.filter(|cp| {
+    // 0. Build the working view starting from any valid persisted summary checkpoint so earlier
+    //    history stays frozen byte-for-byte without recomputing summaries on every turn.
+    let valid_summary_cp = checkpoint.filter(|cp| {
         cp.covered_until > 0
             && cp.covered_until <= authoritative_messages.len()
             && !matches!(
@@ -378,10 +378,14 @@ async fn project_messages(
                 Some(Message::ToolResult(_))
             )
     });
-    let base_offset = valid_cp.map_or(0, |cp| cp.covered_until);
-    let has_cp_prefix = valid_cp.is_some();
+    let base_offset = valid_summary_cp.map_or(0, |cp| cp.covered_until);
+    let has_cp_prefix = valid_summary_cp.is_some();
+    let existing_pruned_until = checkpoint
+        .filter(|cp| cp.pruned_until <= authoritative_messages.len())
+        .map_or(0, |cp| cp.pruned_until)
+        .max(base_offset);
 
-    let mut working: Vec<Message> = match valid_cp {
+    let mut working: Vec<Message> = match valid_summary_cp {
         Some(cp) => {
             let tail = &authoritative_messages[cp.covered_until..];
             let mut v = Vec::with_capacity(1 + tail.len());
@@ -391,6 +395,19 @@ async fn project_messages(
         }
         None => authoritative_messages.to_vec(),
     };
+
+    // Apply any already-pinned microCompact watermark deterministically so previously folded
+    // prefixes remain identical without advancing a per-turn sliding window.
+    if existing_pruned_until > base_offset {
+        let end_working =
+            (existing_pruned_until - base_offset + usize::from(has_cp_prefix)).min(working.len());
+        let start_working = usize::from(has_cp_prefix);
+        for msg in &mut working[start_working..end_working] {
+            if let Message::ToolResult(tr) = msg {
+                fold_tool_result(tr, cfg.folded_result_min_bytes, 160);
+            }
+        }
+    }
 
     let (soft_tokens, hard_tokens) =
         effective_token_thresholds(cfg, model_context_window, model_max_output_tokens);
@@ -419,21 +436,48 @@ async fn project_messages(
         cfg.folded_result_min_bytes
     };
     let preview_bytes = if compaction_level >= 2 { 64 } else { 160 };
-    prune_old_tool_results(&mut working, keep_recent_tr, min_fold_bytes, preview_bytes);
+    let mut new_pruned_until = existing_pruned_until;
+    if let Some(last_folded_working_idx) =
+        prune_old_tool_results(&mut working, keep_recent_tr, min_fold_bytes, preview_bytes)
+    {
+        let candidate_until =
+            base_offset + last_folded_working_idx + 1 - usize::from(has_cp_prefix);
+        new_pruned_until = new_pruned_until.max(candidate_until.min(authoritative_messages.len()));
+    }
+
+    let maybe_build_prune_cp = |target_pruned_until: usize| -> Option<CompactionCheckpoint> {
+        if compaction_level == 0 && target_pruned_until > existing_pruned_until {
+            Some(CompactionCheckpoint {
+                covered_until: base_offset,
+                pruned_until: target_pruned_until,
+                summary: valid_summary_cp.map_or_else(String::new, |cp| cp.summary.clone()),
+                created_at_ms: valid_summary_cp.map_or(0, |cp| cp.created_at_ms),
+            })
+        } else {
+            None
+        }
+    };
 
     let est_after_prune = estimate_context_tokens(system_prompt, &working, tools);
     if compaction_level == 0 && est_after_prune <= hard_tokens {
-        return (working, None);
+        return (working, maybe_build_prune_cp(new_pruned_until));
     }
 
     // If still over `hard_tokens` with only a few huge tool results (e.g. small-window model with
     // 2-5 large tool results below `keep_recent_tool_results`), fold all older tool results down
     // to keeping just the single most recent result before resorting to hard summarization.
     if compaction_level == 0 && tr_count > 1 && keep_recent_tr > 1 {
-        prune_old_tool_results(&mut working, 1, min_fold_bytes, preview_bytes);
+        if let Some(last_folded_working_idx) =
+            prune_old_tool_results(&mut working, 1, min_fold_bytes, preview_bytes)
+        {
+            let candidate_until =
+                base_offset + last_folded_working_idx + 1 - usize::from(has_cp_prefix);
+            new_pruned_until =
+                new_pruned_until.max(candidate_until.min(authoritative_messages.len()));
+        }
         let est_after_tight_prune = estimate_context_tokens(system_prompt, &working, tools);
         if est_after_tight_prune <= hard_tokens {
-            return (working, None);
+            return (working, maybe_build_prune_cp(new_pruned_until));
         }
     }
 
@@ -475,6 +519,7 @@ async fn project_messages(
         };
         let new_cp = CompactionCheckpoint {
             covered_until: new_covered_until,
+            pruned_until: new_covered_until,
             summary: summary_text,
             created_at_ms: summary_ts,
         };
@@ -653,21 +698,24 @@ fn prune_old_tool_results(
     keep_recent: usize,
     min_fold_bytes: usize,
     preview_bytes: usize,
-) {
+) -> Option<usize> {
     let tr_indices: Vec<usize> = messages
         .iter()
         .enumerate()
         .filter_map(|(i, m)| matches!(m, Message::ToolResult(_)).then_some(i))
         .collect();
     if tr_indices.len() <= keep_recent {
-        return;
+        return None;
     }
     let fold_count = tr_indices.len() - keep_recent;
+    let mut last_folded = None;
     for &idx in &tr_indices[..fold_count] {
         if let Message::ToolResult(tr) = &mut messages[idx] {
             fold_tool_result(tr, min_fold_bytes, preview_bytes);
+            last_folded = Some(idx);
         }
     }
+    last_folded
 }
 
 fn fold_tool_result(tr: &mut ToolResultMessage, min_fold_bytes: usize, preview_bytes: usize) {
@@ -1123,5 +1171,133 @@ mod tests {
         let digest = deterministic_prefix_digest(&msgs);
         assert!(digest.contains("INITIAL_GOAL_KEEP_ME"), "{digest}");
         assert!(digest.contains("LATEST_CRITICAL_ERROR_KEEP_ME"), "{digest}");
+    }
+
+    #[tokio::test]
+    async fn pinned_pruned_until_watermark_prevents_sliding_window_prefix_churn() {
+        let policy = DefaultContextPolicy::new(ContextPolicyConfig {
+            soft_prune_tokens: 1_200,
+            hard_compact_tokens: 2_800,
+            keep_recent_tool_results: 2,
+            keep_recent_messages: 4,
+            folded_result_min_bytes: 256,
+            ..ContextPolicyConfig::default()
+        });
+        let app = cordis::core::App::new();
+        let cancel = CancelToken::new();
+
+        let mut msgs = vec![Message::user_text("start")];
+        for i in 0..4 {
+            msgs.push(Message::Assistant(AssistantMessage {
+                content: vec![ContentBlock::ToolCall {
+                    id: format!("tc_{i}"),
+                    name: "read_file".into(),
+                    arguments: serde_json::json!({"path": "a.rs"}),
+                    raw_arguments: String::new(),
+                    parse_error: None,
+                    incomplete: false,
+                }],
+                api: cordis_agent_ir::Api::OpenAiCompletions,
+                stop_reason: cordis_agent_ir::StopReason::ToolUse,
+                usage: Default::default(),
+                model: "m".into(),
+                provider: "p".into(),
+                response_id: None,
+                error_message: None,
+                timestamp: i as u64,
+            }));
+            msgs.push(Message::ToolResult(ToolResultMessage {
+                tool_call_id: format!("tc_{i}"),
+                tool_name: "read_file".into(),
+                content: vec![UserContent::text("A".repeat(1_400))],
+                is_error: false,
+                timestamp: i as u64,
+            }));
+        }
+
+        let p1 = policy
+            .prepare_context(ContextView {
+                session_id: "s",
+                run_id: "r",
+                turn: 1,
+                model_alias: None,
+                model_context_window: None,
+                model_max_output_tokens: None,
+                system_prompt: Some("sys"),
+                messages: &msgs,
+                compaction_checkpoint: None,
+                tools: &[],
+                tool_choice: None,
+                compaction_level: 0,
+                ctx: &app.root,
+                cancel: &cancel,
+            })
+            .await
+            .expect("p1");
+        let cp = p1.new_checkpoint.expect("soft prune must pin pruned_until");
+        assert_eq!(cp.covered_until, 0);
+        assert!(cp.pruned_until > 0);
+        let mut prev_projected = p1.context.messages;
+
+        // Append 3 small exchanges staying under soft_prune_tokens once `pruned_until` is applied.
+        // The prefix MUST remain byte-for-byte identical (no sliding-window mutation).
+        for step in 4..7 {
+            msgs.push(Message::Assistant(AssistantMessage {
+                content: vec![ContentBlock::ToolCall {
+                    id: format!("tc_{step}"),
+                    name: "read_file".into(),
+                    arguments: serde_json::json!({"path": "b.rs"}),
+                    raw_arguments: String::new(),
+                    parse_error: None,
+                    incomplete: false,
+                }],
+                api: cordis_agent_ir::Api::OpenAiCompletions,
+                stop_reason: cordis_agent_ir::StopReason::ToolUse,
+                usage: Default::default(),
+                model: "m".into(),
+                provider: "p".into(),
+                response_id: None,
+                error_message: None,
+                timestamp: step as u64,
+            }));
+            msgs.push(Message::ToolResult(ToolResultMessage {
+                tool_call_id: format!("tc_{step}"),
+                tool_name: "read_file".into(),
+                content: vec![UserContent::text("ok")],
+                is_error: false,
+                timestamp: step as u64,
+            }));
+
+            let next = policy
+                .prepare_context(ContextView {
+                    session_id: "s",
+                    run_id: "r",
+                    turn: step as u32,
+                    model_alias: None,
+                    model_context_window: None,
+                    model_max_output_tokens: None,
+                    system_prompt: Some("sys"),
+                    messages: &msgs,
+                    compaction_checkpoint: Some(&cp),
+                    tools: &[],
+                    tool_choice: None,
+                    compaction_level: 0,
+                    ctx: &app.root,
+                    cancel: &cancel,
+                })
+                .await
+                .expect("next");
+            assert!(
+                next.new_checkpoint.is_none(),
+                "hysteresis should hold without re-pruning under soft_prune_tokens"
+            );
+            assert_eq!(
+                &next.context.messages[..prev_projected.len()],
+                prev_projected.as_slice(),
+                "historical prefix must stay strictly append-only at step {step}"
+            );
+            prev_projected = next.context.messages;
+        }
+        app.close().await;
     }
 }

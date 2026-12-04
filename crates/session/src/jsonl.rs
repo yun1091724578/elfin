@@ -536,9 +536,11 @@ impl JsonlSessionStore {
                 .map_err(SessionStoreError::BadRequest)?;
         }
         let message_count = messages.len();
-        let kept_compaction = source
-            .compaction
-            .filter(|cp| cp.covered_until > 0 && cp.covered_until <= message_count);
+        let kept_compaction = source.compaction.filter(|cp| {
+            (cp.covered_until > 0 || cp.pruned_until > 0)
+                && cp.covered_until <= message_count
+                && cp.pruned_until <= message_count
+        });
         let delta = SessionAppend {
             set_system_prompt: source.system_prompt.map(Some),
             messages,

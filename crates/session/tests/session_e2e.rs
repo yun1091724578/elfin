@@ -139,6 +139,7 @@ async fn t1_jsonl_incremental_append_cas_conflict_tri_state_prompt_and_listing()
     // v1 -> v2: omit set_system_prompt (`None`) -> keeps "initial sys"; persist CompactionCheckpoint!
     let cp = cordis_agent_engine::CompactionCheckpoint {
         covered_until: 1,
+        pruned_until: 0,
         summary: "earlier summary".to_string(),
         created_at_ms: 42,
     };

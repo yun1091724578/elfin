@@ -121,6 +121,7 @@ mod tests {
                 messages: vec![Message::user_text("hi")],
                 set_compaction: Some(Some(CompactionCheckpoint {
                     covered_until: 4,
+                    pruned_until: 0,
                     summary: "compact summary".to_string(),
                     created_at_ms: 123,
                 })),

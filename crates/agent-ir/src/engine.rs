@@ -335,12 +335,22 @@ pub type EngineResult<T> = std::result::Result<T, EngineError>;
 /// Canonical Cordis service key for persistent/replaceable session storage (`session@1`).
 pub const SESSION_SERVICE_KEY: &str = "session@1";
 
-/// Persisted hard-compaction checkpoint freezing a summarized prefix of historical messages so
-/// consecutive turns and resumed sessions preserve byte-identical KV prompt-cache prefixes.
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+
+/// Persisted compaction checkpoint freezing both a summarized prefix (`covered_until`) and a
+/// hysteresis micro-compaction watermark (`pruned_until`) so consecutive turns and resumed
+/// sessions preserve byte-identical KV prompt-cache prefixes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompactionCheckpoint {
     /// Exclusive index into authoritative `SessionRecord.messages` covered by `summary`.
     pub covered_until: usize,
+    /// Exclusive index into authoritative `SessionRecord.messages` up to which oversized
+    /// `ToolResult` entries are deterministically folded (pinned watermark preventing per-turn
+    /// sliding-window KV-cache invalidation).
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub pruned_until: usize,
     /// Summarized prefix text rendered as a synthetic `<context_summary>` message.
     pub summary: String,
     #[serde(default)]

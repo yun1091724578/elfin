@@ -173,7 +173,7 @@ async fn main() -> ExitCode {
                     );
                 } else {
                     println!(
-                        "cordis-agent live RSI ({}): promoted={}/{} (first_round={:.1}%, convergence={:.1}%, avg_rounds={:.2}) tokens(in={}, out={}, cache={}) avg_elapsed={}ms",
+                        "cordis-agent live RSI ({}): promoted={}/{} (first_round={:.1}%, convergence={:.1}%, avg_rounds={:.2}) tokens(in={}, out={}, cache={}, hit={:.1}%) avg_elapsed={}ms",
                         rep.model,
                         rep.trials_promoted,
                         rep.trials_total,
@@ -183,11 +183,12 @@ async fn main() -> ExitCode {
                         rep.total_input_tokens,
                         rep.total_output_tokens,
                         rep.total_cache_read_tokens,
+                        rep.cache_hit_rate * 100.0,
                         rep.avg_elapsed_ms
                     );
                     for t in &rep.trials {
                         println!(
-                            "  trial #{}: promoted={} rounds={} baseline={}/{} -> final={}/{} calls={} elapsed={}ms",
+                            "  trial #{}: promoted={} rounds={} baseline={}/{} -> final={}/{} cache_hit={:.1}% calls={} elapsed={}ms",
                             t.trial,
                             t.promoted,
                             t.rounds_used,
@@ -195,6 +196,7 @@ async fn main() -> ExitCode {
                             t.baseline_total,
                             t.post_promote_score,
                             t.baseline_total,
+                            t.cache_hit_rate * 100.0,
                             t.total_agent_tool_calls,
                             t.elapsed_ms
                         );

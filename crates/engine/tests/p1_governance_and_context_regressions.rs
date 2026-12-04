@@ -483,6 +483,7 @@ async fn p1_context_policy_rejects_tool_result_checkpoint() {
     // Checkpoint pointing directly onto Message::ToolResult at index 2 must be ignored.
     let bad_cp = CompactionCheckpoint {
         covered_until: 2,
+        pruned_until: 0,
         summary: "bad".into(),
         created_at_ms: 1,
     };
@@ -1044,6 +1045,167 @@ async fn fork_session_validates_preconditions_before_lru_eviction() {
     assert!(!listed_after.contains(&"s1".to_string()));
     assert!(listed_after.contains(&"s2".to_string()));
     assert!(listed_after.contains(&"s3".to_string()));
+
+    app.close().await;
+}
+
+#[tokio::test]
+async fn wire_prefix_is_byte_identical_across_multiturn_and_reused_session() {
+    #[derive(Clone)]
+    struct RecordingTransport {
+        responses: Arc<std::sync::Mutex<std::collections::VecDeque<String>>>,
+        captured: Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl HttpTransport for RecordingTransport {
+        async fn send(&self, req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+            let parsed: serde_json::Value =
+                serde_json::from_slice(&req.body).expect("request body must be valid JSON");
+            self.captured.lock().unwrap().push(parsed);
+            let sse = self
+                .responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("scripted SSE available");
+            let bytes = Bytes::from(sse);
+            Ok(HttpResponse {
+                status: 200,
+                headers: BTreeMap::from([("content-type".into(), "text/event-stream".into())]),
+                body: Box::pin(stream::once(async move { Ok(bytes) })),
+            })
+        }
+    }
+
+    let tool_call_sse = |id: &str| -> String {
+        let tc = json!([{
+            "index": 0,
+            "id": id,
+            "type": "function",
+            "function": { "name": "write_demo", "arguments": "{}" }
+        }]);
+        format!(
+            "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+            json!({
+                "id": "chat-1",
+                "choices": [{ "index": 0, "delta": { "role": "assistant", "tool_calls": tc }, "finish_reason": serde_json::Value::Null }]
+            }),
+            json!({
+                "id": "chat-1",
+                "choices": [{ "index": 0, "delta": {}, "finish_reason": "tool_calls" }],
+                "usage": { "prompt_tokens": 10, "completion_tokens": 5 }
+            })
+        )
+    };
+    let text_sse = |text: &str| -> String {
+        format!(
+            "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+            json!({
+                "id": "chat-2",
+                "choices": [{ "index": 0, "delta": { "role": "assistant", "content": text }, "finish_reason": serde_json::Value::Null }]
+            }),
+            json!({
+                "id": "chat-2",
+                "choices": [{ "index": 0, "delta": {}, "finish_reason": "stop" }],
+                "usage": { "prompt_tokens": 12, "completion_tokens": 3 }
+            })
+        )
+    };
+
+    let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let transport = Arc::new(RecordingTransport {
+        responses: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from(
+            vec![
+                tool_call_sse("tc_1"),
+                tool_call_sse("tc_2"),
+                text_sse("done run 1"),
+                tool_call_sse("tc_3"),
+                text_sse("done run 2"),
+            ],
+        ))),
+        captured: Arc::clone(&captured),
+    });
+
+    let app = App::new();
+    app.plugin(
+        Arc::new(ProviderPlugin::with_transport(transport)),
+        json!({
+            "providers": {
+                "rec": {
+                    "api": "openai-completions",
+                    "base_url": "https://rec.invalid/v1",
+                    "api_key": "sk-rec"
+                }
+            },
+            "models": {
+                "rec-model": { "id": "rec-model", "provider": "rec", "context_window": 128000 }
+            },
+            "default_model": "rec-model"
+        }),
+    )
+    .await
+    .unwrap();
+    app.plugin(
+        Arc::new(MockToolsPlugin {
+            fail_with_wrapped_unknown: false,
+        }),
+        Config::Null,
+    )
+    .await
+    .unwrap();
+    app.plugin(
+        Arc::new(EnginePlugin::new()),
+        json!({
+            "default_model": "rec-model",
+            "approval_mode": "allow_all",
+            "default_system_prompt": "STATIC_SYSTEM_PROMPT"
+        }),
+    )
+    .await
+    .unwrap();
+
+    let engine = EngineService::of(&app.root).unwrap();
+    let r1 = engine
+        .run(RunRequest::user_text("prefix-sess", "first prompt"), None)
+        .await
+        .unwrap();
+    assert_eq!(r1.status, RunStatus::Completed);
+
+    let r2 = engine
+        .run(
+            RunRequest::user_text("prefix-sess", "follow-up prompt"),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(r2.status, RunStatus::Completed);
+
+    let reqs = captured.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 5, "expected 3 turns in run1 + 2 turns in run2");
+
+    let tools0 = serde_json::to_vec(&reqs[0]["tools"]).unwrap();
+    for (idx, req) in reqs.iter().enumerate() {
+        assert_eq!(
+            serde_json::to_vec(&req["tools"]).unwrap(),
+            tools0,
+            "tools schema bytes drifted at request {idx}"
+        );
+    }
+    for idx in 1..reqs.len() {
+        let prev_msgs = reqs[idx - 1]["messages"].as_array().unwrap();
+        let cur_msgs = reqs[idx]["messages"].as_array().unwrap();
+        assert!(
+            cur_msgs.len() > prev_msgs.len(),
+            "expected append-only message growth at request {idx}"
+        );
+        assert_eq!(
+            serde_json::to_vec(&cur_msgs[..prev_msgs.len()]).unwrap(),
+            serde_json::to_vec(prev_msgs).unwrap(),
+            "wire prefix mutated between request {} and request {idx}",
+            idx - 1
+        );
+    }
 
     app.close().await;
 }
