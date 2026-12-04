@@ -1,7 +1,8 @@
 use cordis::core::CancelToken;
 use cordis_agent_eval::{
     builtin_golden_suite, compare_reports, run_autonomous_rsi_closed_loop,
-    run_live_rsi_closed_loop, run_t3_soak_suite, EvalReport, EvalRunner, LiveRsiConfig, SoakConfig,
+    run_live_rsi_closed_loop, run_long_horizon_kv_benchmark, run_meta_rsi_demo, run_meta_rsi_live,
+    run_t3_soak_suite, EvalReport, EvalRunner, LiveRsiConfig, SoakConfig,
 };
 use cordis_process::run_blocking_io;
 use std::process::ExitCode;
@@ -19,6 +20,9 @@ async fn main() -> ExitCode {
     let mut json_out = false;
     let mut rsi_demo = false;
     let mut rsi_live = false;
+    let mut long_horizon = false;
+    let mut meta_rsi = false;
+    let mut meta_rsi_live = false;
     let mut soak = false;
     let mut soak_cfg = SoakConfig::default();
     let mut live_base_url = "https://api.deepseek.com/v1".to_string();
@@ -35,6 +39,9 @@ async fn main() -> ExitCode {
             "--json" => json_out = true,
             "--rsi-demo" => rsi_demo = true,
             "--rsi-live" => rsi_live = true,
+            "--long-horizon" => long_horizon = true,
+            "--meta-rsi" => meta_rsi = true,
+            "--meta-rsi-live" => meta_rsi_live = true,
             "--soak" => soak = true,
             "--soak-requests" => {
                 if let Some(v) = args.next() {
@@ -86,6 +93,97 @@ async fn main() -> ExitCode {
             other => {
                 eprintln!("unknown argument: {other}");
                 return ExitCode::from(2);
+            }
+        }
+    }
+
+    if long_horizon {
+        match run_long_horizon_kv_benchmark().await {
+            Ok(rep) => {
+                if json_out {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&rep).expect("serialize LongHorizonReport")
+                    );
+                } else {
+                    println!(
+                        "long-horizon KV benchmark: passed={} turns={} cache_hit={:.1}% prefix_breaks={} cached={} uncached={} max_tokens={} p95={}us",
+                        rep.task_passed,
+                        rep.turns,
+                        rep.cache_hit_rate * 100.0,
+                        rep.prefix_break_turns,
+                        rep.total_cached_tokens,
+                        rep.total_uncached_tokens,
+                        rep.max_turn_tokens,
+                        rep.p95_turn_us
+                    );
+                }
+                return if rep.task_passed {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::from(1)
+                };
+            }
+            Err(e) => {
+                eprintln!("long-horizon KV benchmark error: {e}");
+                return ExitCode::from(1);
+            }
+        }
+    }
+
+    if meta_rsi || meta_rsi_live {
+        let res = if meta_rsi_live {
+            run_meta_rsi_live(LiveRsiConfig {
+                base_url: live_base_url,
+                model: live_model,
+                max_rounds: live_max_rounds,
+                trials: 1,
+            })
+            .await
+        } else {
+            run_meta_rsi_demo().await
+        };
+        match res {
+            Ok(rep) => {
+                if json_out {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&rep).expect("serialize MetaRsiReport")
+                    );
+                } else {
+                    println!(
+                        "cordis-agent Meta-RSI ({}): passed={} baseline_hit={:.1}% (breaks={}) -> final_hit={:.1}% (breaks={}) elapsed={}ms",
+                        rep.mode,
+                        rep.passed,
+                        rep.baseline.cache_hit_rate * 100.0,
+                        rep.baseline.prefix_break_turns,
+                        rep.final_long_horizon.cache_hit_rate * 100.0,
+                        rep.final_long_horizon.prefix_break_turns,
+                        rep.total_elapsed_ms
+                    );
+                    for r in &rep.rounds {
+                        println!(
+                            "  [{}] round {} ({}) | arch={} tests={} golden={} pareto={} | {}",
+                            r.decision,
+                            r.round,
+                            r.round_id,
+                            r.arch_passed,
+                            r.engine_tests_passed,
+                            r.golden_eval_passed,
+                            r.pareto_improved,
+                            r.reason
+                        );
+                    }
+                }
+                return if rep.passed {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::from(1)
+                };
+            }
+            Err(e) => {
+                eprintln!("cordis-agent Meta-RSI error: {e}");
+                return ExitCode::from(1);
             }
         }
     }

@@ -1,11 +1,16 @@
 //! Deterministic offline evaluation & dispatch benchmark harness for `cordis-agent`.
 
+pub mod meta_rsi;
 pub mod rsi;
 pub mod runner;
 pub mod soak;
 pub mod suite;
 pub mod types;
 
+pub use meta_rsi::{
+    run_long_horizon_kv_benchmark, run_meta_rsi_demo, run_meta_rsi_live, LongHorizonReport,
+    MetaRsiReport, MetaRsiRoundSummary,
+};
 pub use rsi::{
     run_autonomous_rsi_closed_loop, run_live_rsi_closed_loop, LiveRsiConfig, LiveRsiRoundSummary,
     LiveRsiSuiteReport, LiveRsiTrialReport, RsiClosedLoopReport, RsiRoundSummary,
