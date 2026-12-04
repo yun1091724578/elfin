@@ -389,32 +389,24 @@ async fn project_messages(
         .map_or(0, |cp| cp.pruned_until)
         .max(base_offset);
 
-    // Zero-copy fast path: a stored checkpoint may claim that the first `existing_pruned_until`
-    // authoritative messages were already micro-compacted, but persisted tool results are *not*
-    // rewritten on disk, so the claim itself guarantees nothing. Measure the authoritative history
-    // exactly once (bytes + tokens, plus the ToolResult count) and only materialize a working copy
-    // when a projection is actually required below. This keeps the steady-state turn allocation-free
-    // (no `Vec<Message>` clone, no duplicate tree walk) while remaining bit-for-bit identical.
     let (soft_tokens, hard_tokens) =
         effective_token_thresholds(cfg, model_context_window, model_max_output_tokens);
-    let mut scan = HistoryScan::default();
-    for msg in authoritative_messages {
-        let (bytes, tokens) = message_len_and_tokens(msg);
-        scan.bytes = scan.bytes.saturating_add(bytes);
-        scan.tokens = scan.tokens.saturating_add(tokens);
-        if matches!(msg, Message::ToolResult(_)) {
-            scan.tool_results += 1;
+    let overhead_tokens = system_prompt
+        .map_or(0, estimate_text_tokens)
+        .saturating_add(tools_tokens(tools));
+
+    // Zero-copy fast path: when there is no summary or microCompact watermark to apply and
+    // compaction_level == 0, check if the authoritative history already fits under `soft_tokens`.
+    // Only scan `authoritative_messages` here when that fast path is actually eligible, avoiding a
+    // duplicate scan on steady-state turns that already have `existing_pruned_until > base_offset`.
+    if compaction_level == 0 && !has_cp_prefix && existing_pruned_until <= base_offset {
+        let mut tokens = overhead_tokens;
+        for msg in authoritative_messages {
+            tokens = tokens.saturating_add(estimate_message_tokens(msg));
         }
-    }
-    let pristine_if_uncompacted = !has_cp_prefix
-        && existing_pruned_until <= base_offset
-        && scan
-            .tokens
-            .saturating_add(tools_tokens(tools))
-            .saturating_add(system_prompt.map_or(0, estimate_text_tokens))
-            <= soft_tokens;
-    if compaction_level == 0 && pristine_if_uncompacted {
-        return ProjectedMessages::Verbatim;
+        if tokens <= soft_tokens {
+            return ProjectedMessages::Verbatim;
+        }
     }
 
     let mut working: Vec<Message> = match valid_summary_cp {
@@ -442,7 +434,8 @@ async fn project_messages(
     }
 
     let mut current = measure_messages(&working);
-    if compaction_level == 0 && current.tokens <= soft_tokens {
+    let orig_bytes = current.bytes;
+    if compaction_level == 0 && current.tokens.saturating_add(overhead_tokens) <= soft_tokens {
         return ProjectedMessages::Owned(working, None);
     }
 
@@ -460,11 +453,14 @@ async fn project_messages(
     };
     let preview_bytes = if compaction_level >= 2 { 64 } else { 160 };
     let mut new_pruned_until = existing_pruned_until;
-    if let Some(pruned) =
-        prune_old_tool_results(&mut working, &mut current, keep_recent_tr, min_fold_bytes, preview_bytes)
-    {
-        let candidate_until =
-            base_offset + pruned.last_folded_idx + 1 - usize::from(has_cp_prefix);
+    if let Some(pruned) = prune_old_tool_results(
+        &mut working,
+        &mut current,
+        keep_recent_tr,
+        min_fold_bytes,
+        preview_bytes,
+    ) {
+        let candidate_until = base_offset + pruned.last_folded_idx + 1 - usize::from(has_cp_prefix);
         new_pruned_until = new_pruned_until.max(candidate_until.min(authoritative_messages.len()));
     }
 
@@ -481,7 +477,7 @@ async fn project_messages(
         }
     };
 
-    let est_after_prune = current.tokens;
+    let est_after_prune = current.tokens.saturating_add(overhead_tokens);
     if compaction_level == 0 && est_after_prune <= hard_tokens {
         return ProjectedMessages::Owned(working, maybe_build_prune_cp(new_pruned_until));
     }
@@ -498,7 +494,7 @@ async fn project_messages(
             new_pruned_until =
                 new_pruned_until.max(candidate_until.min(authoritative_messages.len()));
         }
-        if current.tokens <= hard_tokens {
+        if current.tokens.saturating_add(overhead_tokens) <= hard_tokens {
             return ProjectedMessages::Owned(working, maybe_build_prune_cp(new_pruned_until));
         }
     }
@@ -549,11 +545,11 @@ async fn project_messages(
         let mut compacted = Vec::with_capacity(1 + auth_tail.len());
         compacted.push(format_checkpoint_message(&new_cp));
         compacted.extend_from_slice(auth_tail);
-        let compacted_bytes = auth_tail
-            .iter()
-            .map(|m| message_len_and_tokens(m).0)
-            .fold(message_len_and_tokens(&compacted[0]).0, usize::saturating_add);
-        if compaction_level >= 1 && compacted_bytes >= scan.bytes {
+        let compacted_bytes = auth_tail.iter().map(|m| message_len_and_tokens(m).0).fold(
+            message_len_and_tokens(&compacted[0]).0,
+            usize::saturating_add,
+        );
+        if compaction_level >= 1 && compacted_bytes >= orig_bytes {
             compacted.truncate(1);
             compacted.extend_from_slice(&working[cut_idx..]);
         }
@@ -563,7 +559,7 @@ async fn project_messages(
     // Stage 3 (extreme fallback on overflow when a single huge exchange didn't shrink):
     // aggressively trim oversized blocks with progressive step-down so retries strictly shrink.
     let cur_bytes = current.bytes;
-    if compaction_level >= 1 && cur_bytes >= scan.bytes {
+    if compaction_level >= 1 && cur_bytes >= orig_bytes {
         let step_budget = match compaction_level {
             1 => 1024,
             2 => 512,
@@ -652,11 +648,51 @@ pub(crate) fn estimate_text_tokens(text: &str) -> usize {
         .saturating_add(non_ascii_chars.saturating_mul(3).div_ceil(2))
 }
 
-/// Exactly `estimate_text_tokens(&value.to_string())` without the throwaway `String` allocation
-/// and UTF-8 scan: JSON is always ASCII, so the token cost is just `serialized_bytes.div_ceil(4)`.
+#[derive(Default)]
+struct JsonTokenByteCounter {
+    bytes: usize,
+    ascii_bytes: usize,
+    non_ascii_chars: usize,
+}
+
+impl std::io::Write for JsonTokenByteCounter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.bytes = self.bytes.saturating_add(buf.len());
+        if buf.is_ascii() {
+            self.ascii_bytes = self.ascii_bytes.saturating_add(buf.len());
+        } else {
+            for &b in buf {
+                if b < 0x80 {
+                    self.ascii_bytes += 1;
+                } else if (b & 0xC0) != 0x80 {
+                    self.non_ascii_chars += 1;
+                }
+            }
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Zero-allocation `(serialized_bytes, estimated_tokens)` for a `serde_json::Value`,
+/// identical to `serde_json::to_string(value)` + `estimate_text_tokens`.
+fn json_value_len_and_tokens(value: &serde_json::Value) -> (usize, usize) {
+    let mut counter = JsonTokenByteCounter::default();
+    if serde_json::to_writer(&mut counter, value).is_err() {
+        return (0, 0);
+    }
+    let tokens = counter
+        .ascii_bytes
+        .div_ceil(4)
+        .saturating_add(counter.non_ascii_chars.saturating_mul(3).div_ceil(2));
+    (counter.bytes, tokens)
+}
+
 fn estimate_compact_json_tokens(value: &serde_json::Value) -> usize {
-    serde_json::to_string(value)
-        .map_or(0, |s| s.len().div_ceil(4))
+    json_value_len_and_tokens(value).1
 }
 
 fn tool_tokens(tool: &ToolDefinition) -> usize {
@@ -766,13 +802,9 @@ fn message_len_and_tokens(msg: &Message) -> (usize, usize) {
                         ..
                     } => {
                         let (args_len, args_tokens) = if !raw_arguments.is_empty() {
-                            (
-                                raw_arguments.len(),
-                                estimate_text_tokens(raw_arguments),
-                            )
+                            (raw_arguments.len(), estimate_text_tokens(raw_arguments))
                         } else {
-                            let len = compact_json_len(arguments);
-                            (len, len.div_ceil(4))
+                            json_value_len_and_tokens(arguments)
                         };
                         bytes = bytes.saturating_add(name.len()).saturating_add(args_len);
                         tokens = tokens
@@ -801,11 +833,6 @@ fn message_len_and_tokens(msg: &Message) -> (usize, usize) {
             (bytes, tokens)
         }
     }
-}
-
-/// Exact UTF-8 byte length of `serde_json::to_string(value)` without building the `String`.
-fn compact_json_len(value: &serde_json::Value) -> usize {
-    serde_json::to_string(value).map_or(0, |s| s.len())
 }
 
 fn user_content_bytes(content: &[UserContent]) -> usize {
@@ -853,26 +880,40 @@ fn prune_old_tool_results(
             seen += 1;
             let before_tokens = estimate_text_tokens(&tr.tool_name)
                 .saturating_add(estimate_user_content_tokens(&tr.content));
-            let before_bytes = tr.tool_name.len().saturating_add(user_content_bytes(&tr.content));
+            let before_bytes = tr
+                .tool_name
+                .len()
+                .saturating_add(user_content_bytes(&tr.content));
             if fold_tool_result(tr, min_fold_bytes, preview_bytes) {
                 // Replace the pre-fold contribution instead of adding the folded one on top.
                 let after_tokens = estimate_text_tokens(&tr.tool_name)
                     .saturating_add(estimate_user_content_tokens(&tr.content));
-                let after_bytes = tr.tool_name.len().saturating_add(user_content_bytes(&tr.content));
-                totals.bytes = totals.bytes.saturating_sub(before_bytes).saturating_add(after_bytes);
+                let after_bytes = tr
+                    .tool_name
+                    .len()
+                    .saturating_add(user_content_bytes(&tr.content));
+                totals.bytes = totals
+                    .bytes
+                    .saturating_sub(before_bytes)
+                    .saturating_add(after_bytes);
                 totals.tokens = totals
                     .tokens
                     .saturating_sub(before_tokens)
                     .saturating_add(after_tokens);
                 last_folded = Some(idx);
             }
-        }    }
+        }
+    }
     last_folded.map(|last_folded_idx| PruneOutcome { last_folded_idx })
 }
 
 /// Folds an oversized `ToolResult` payload into the exact `[pruned old tool_result ...]` marker.
 /// Returns `true` when the content was mutated so callers can refresh running size totals.
-fn fold_tool_result(tr: &mut ToolResultMessage, min_fold_bytes: usize, preview_bytes: usize) -> bool {
+fn fold_tool_result(
+    tr: &mut ToolResultMessage,
+    min_fold_bytes: usize,
+    preview_bytes: usize,
+) -> bool {
     if tr.content.is_empty() {
         return false;
     }
@@ -1486,6 +1527,76 @@ mod tests {
             );
             prev_projected = next.context.messages;
         }
+        app.close().await;
+    }
+
+    #[tokio::test]
+    async fn soft_and_hard_thresholds_include_system_and_tools_with_pinned_watermark() {
+        let policy = DefaultContextPolicy::new(ContextPolicyConfig {
+            soft_prune_tokens: 400,
+            hard_compact_tokens: 900,
+            keep_recent_tool_results: 1,
+            keep_recent_messages: 2,
+            folded_result_min_bytes: 128,
+            ..ContextPolicyConfig::default()
+        });
+        let app = cordis::core::App::new();
+        let cancel = CancelToken::new();
+
+        // Messages alone are ~260 tokens (< 400 soft_prune_tokens), but system_prompt + tool
+        // schema add ~200 tokens (> 400). With `pruned_until = 1`, soft pruning MUST still trigger.
+        let msgs = vec![
+            Message::user_text("start"),
+            make_tool_asst("tc_0", "read_file"),
+            make_tr("tc_0", "read_file", "A".repeat(450)),
+            make_tool_asst("tc_1", "read_file"),
+            make_tr("tc_1", "read_file", "B".repeat(450)),
+        ];
+        let cp = CompactionCheckpoint {
+            covered_until: 0,
+            pruned_until: 1,
+            summary: String::new(),
+            created_at_ms: 0,
+        };
+        let sys_prompt = "S".repeat(400);
+        let tools = vec![ToolDefinition {
+            name: "read_file".to_string(),
+            description: "D".repeat(400),
+            parameters: serde_json::json!({ "type": "object" }),
+            strict: None,
+        }];
+
+        let prepared = policy
+            .prepare_context(ContextView {
+                session_id: "s-overhead",
+                run_id: "r-overhead",
+                turn: 2,
+                model_alias: None,
+                model_context_window: None,
+                model_max_output_tokens: None,
+                system_prompt: Some(&sys_prompt),
+                messages: &msgs,
+                compaction_checkpoint: Some(&cp),
+                tools: &tools,
+                tool_choice: None,
+                compaction_level: 0,
+                ctx: &app.root,
+                cancel: &cancel,
+            })
+            .await
+            .expect("prepare_context");
+
+        assert!(
+            prepared.new_checkpoint.is_some(),
+            "system_prompt + tools overhead must count toward soft_prune_tokens"
+        );
+        let Message::ToolResult(old_tr) = &prepared.context.messages[2] else {
+            panic!("expected ToolResult at index 2");
+        };
+        let UserContent::Text { text } = &old_tr.content[0] else {
+            panic!("expected folded text");
+        };
+        assert!(text.starts_with("[pruned old tool_result for `read_file`"));
         app.close().await;
     }
 }
