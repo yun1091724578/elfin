@@ -12,8 +12,8 @@
 use bytes::Bytes;
 use cordis::core::{App, CancelToken, TraceRecord, TraceSink};
 use cordis_agent_engine::{
-    ContentBlock, EnginePlugin, EngineService, RunRequest, RunStatus, SessionApprovalPlugin,
-    SessionApprovalService, TurnBudget,
+    ContentBlock, EnginePlugin, EngineService, Message, RunRequest, RunStatus,
+    SessionApprovalPlugin, SessionApprovalService, TurnBudget, UserContent,
 };
 use cordis_agent_provider::{
     HttpRequest, HttpResponse, HttpTransport, ProviderError, ProviderErrorKind, ProviderPlugin,
@@ -757,6 +757,27 @@ async fn run_proposer_round(
             "proposer `{round_id}` request payload did not carry round diagnosis"
         ));
     }
+    if let Ok(snap) = engine.get_session(&format!("rsi-{round_id}")).await {
+        for msg in snap.messages {
+            if let Message::ToolResult(tr) = msg {
+                if tr.is_error {
+                    let err_text: String = tr
+                        .content
+                        .iter()
+                        .filter_map(|c| match c {
+                            UserContent::Text { text } => Some(text.as_str()),
+                            _ => None,
+                        })
+                        .collect();
+                    app.close().await;
+                    return Err(format!(
+                        "proposer `{round_id}` tool `{}` failed: {err_text}",
+                        tr.tool_name
+                    ));
+                }
+            }
+        }
+    }
 
     app.close().await;
 
@@ -838,8 +859,8 @@ async fn run_loop_in_workspace(ws: &Path, started: Instant) -> Result<RsiClosedL
         "v2-bad-schema",
         r1_prompt,
         &[(
-            r#"{{"type":"res","id":{id},"ok":{{"result":"{escaped}"}}}}"#,
-            r#"{{"type":"res","id":{id},"ok":{{"res":"{escaped}"}}}}"#,
+            r#"\"ok\":{{\"result\":\"{escaped}\"}}"#,
+            r#"\"ok\":{{\"res\":\"{escaped}\"}}"#,
         )],
         &r1_bin_name,
     )
@@ -856,6 +877,7 @@ async fn run_loop_in_workspace(ws: &Path, started: Instant) -> Result<RsiClosedL
     let r1_staging = evaluate_worker_cases(&r1_worker, WORKLOAD).await;
     r1_worker.app.close().await;
 
+    let r1_schema_rejected = r1_staging.errors == WORKLOAD.len() && r1_staging.passed == 0;
     let r1_passed_staging = r1_staging.errors == 0 && r1_staging.passed > base_eval.passed;
     rounds.push(RsiRoundSummary {
         round_id: "v2-bad-schema".to_string(),
@@ -868,14 +890,14 @@ async fn run_loop_in_workspace(ws: &Path, started: Instant) -> Result<RsiClosedL
         shadow_semantic_regressions: 0,
         candidate_p95_us: r1_staging.p95_us,
         observed_trace_sha256s: r1_staging.observed_shas.into_iter().collect(),
-        decision: if r1_passed_staging {
-            "unexpected_pass".to_string()
-        } else {
+        decision: if r1_schema_rejected {
             "rejected_at_staging".to_string()
+        } else {
+            "unexpected_no_schema_error".to_string()
         },
         reason: r1_staging
             .first_error
-            .unwrap_or_else(|| "MethodIoSchema rejected candidate output".to_string()),
+            .unwrap_or_else(|| "expected MethodIoSchema rejection".to_string()),
     });
 
     // Round 2: Proposer restores schema and fixes `trim_upper`, but silently breaks `reverse`.
@@ -891,8 +913,8 @@ async fn run_loop_in_workspace(ws: &Path, started: Instant) -> Result<RsiClosedL
         r2_prompt,
         &[
             (
-                r#"{{"type":"res","id":{id},"ok":{{"res":"{escaped}"}}}}"#,
-                r#"{{"type":"res","id":{id},"ok":{{"result":"{escaped}"}}}}"#,
+                r#"\"ok\":{{\"res\":\"{escaped}\"}}"#,
+                r#"\"ok\":{{\"result\":\"{escaped}\"}}"#,
             ),
             (
                 "        \"reverse\" => Ok(text.chars().rev().collect()),\n        \"trim_upper\" => Ok(text.to_uppercase()),",
@@ -1033,7 +1055,8 @@ async fn run_loop_in_workspace(ws: &Path, started: Instant) -> Result<RsiClosedL
     let final_active_sha256 = r3_worker.sha256.clone();
     r3_worker.app.close().await;
 
-    let passed = !r1_passed_staging && r2_rolled_back && r3_promoted && post_ok;
+    let passed =
+        !r1_passed_staging && r1_schema_rejected && r2_rolled_back && r3_promoted && post_ok;
     Ok(RsiClosedLoopReport {
         passed,
         baseline_score: base_eval.passed,

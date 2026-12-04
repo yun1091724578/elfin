@@ -18,7 +18,13 @@ async fn autonomous_cordis_agent_proposer_drives_full_t3_rsi_closed_loop() {
     let r1 = &report.rounds[0];
     assert_eq!(r1.round_id, "v2-bad-schema");
     assert!(!r1.staging_passed);
+    assert_eq!(r1.staging_score, 0);
     assert_eq!(r1.decision, "rejected_at_staging");
+    assert!(
+        r1.reason.contains("output schema") || r1.reason.contains("result"),
+        "expected real MethodIoSchema output rejection, got: {}",
+        r1.reason
+    );
     assert!(r1.agent_tool_calls >= 3);
 
     let r2 = &report.rounds[1];
