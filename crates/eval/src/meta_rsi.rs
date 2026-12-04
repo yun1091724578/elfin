@@ -449,6 +449,15 @@ fn find_repo_root_sync() -> Result<PathBuf, String> {
 }
 
 fn meta_target_dir() -> PathBuf {
+    if cfg!(windows) {
+        if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+            if !local_app.trim().is_empty() {
+                return PathBuf::from(local_app)
+                    .join("Temp")
+                    .join("cordis_agent_meta_rsi_target");
+            }
+        }
+    }
     std::env::temp_dir().join("cordis_agent_meta_rsi_target")
 }
 
