@@ -5,6 +5,7 @@ pub mod rsi;
 pub mod runner;
 pub mod soak;
 pub mod suite;
+pub mod swe_bench;
 pub mod types;
 
 pub use meta_rsi::{
@@ -19,6 +20,10 @@ pub use rsi::{
 pub use runner::EvalRunner;
 pub use soak::{run_t3_soak_suite, SoakConfig, SoakReport};
 pub use suite::builtin_golden_suite;
+pub use swe_bench::{
+    run_swe_eval, run_swe_meta_rsi_live, SweEvalConfig, SweEvalReport, SweMetaRsiReport,
+    SweMetaRsiRoundSummary, SweSplit, SweTaskResult,
+};
 pub use types::{
     compare_reports, BaselineComparison, CategorySummary, DispatchBenchResult, EvalAssertion,
     EvalCase, EvalCaseResult, EvalReport, EVAL_REPORT_SCHEMA_VERSION,

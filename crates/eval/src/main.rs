@@ -2,10 +2,11 @@ use cordis::core::CancelToken;
 use cordis_agent_eval::{
     builtin_golden_suite, compare_reports, run_autonomous_rsi_closed_loop, run_head_benchmark,
     run_live_rsi_closed_loop, run_long_horizon_kv_benchmark, run_meta_rsi_demo,
-    run_meta_rsi_head_live, run_meta_rsi_live, run_t3_soak_suite, EvalReport, EvalRunner,
-    LiveRsiConfig, SoakConfig,
+    run_meta_rsi_head_live, run_meta_rsi_live, run_swe_eval, run_swe_meta_rsi_live,
+    run_t3_soak_suite, EvalReport, EvalRunner, LiveRsiConfig, SoakConfig, SweEvalConfig, SweSplit,
 };
 use cordis_process::run_blocking_io;
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 fn write_text_sync(path: &str, raw: &str) -> std::io::Result<()> {
@@ -26,6 +27,9 @@ async fn main() -> ExitCode {
     let mut meta_rsi = false;
     let mut meta_rsi_live = false;
     let mut meta_rsi_head = false;
+    let mut swe_eval = false;
+    let mut swe_meta_rsi = false;
+    let mut swe_cfg = SweEvalConfig::default();
     let mut soak = false;
     let mut soak_cfg = SoakConfig::default();
     let mut live_base_url = "https://api.deepseek.com/v1".to_string();
@@ -47,6 +51,32 @@ async fn main() -> ExitCode {
             "--meta-rsi" => meta_rsi = true,
             "--meta-rsi-live" => meta_rsi_live = true,
             "--meta-rsi-head" => meta_rsi_head = true,
+            "--swe-eval" => swe_eval = true,
+            "--swe-meta-rsi" => swe_meta_rsi = true,
+            "--swe-bench-root" => {
+                if let Some(v) = args.next() {
+                    swe_cfg.bench_tasks_root = PathBuf::from(v);
+                }
+            }
+            "--swe-split" => {
+                if let Some(v) = args.next() {
+                    swe_cfg.split = match v.as_str() {
+                        "dev" => SweSplit::Dev,
+                        "heldout" => SweSplit::Heldout,
+                        _ => SweSplit::All,
+                    };
+                }
+            }
+            "--swe-tasks" => {
+                if let Some(v) = args.next() {
+                    swe_cfg.task_filter = v
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .collect();
+                }
+            }
             "--soak" => soak = true,
             "--soak-requests" => {
                 if let Some(v) = args.next() {
@@ -131,6 +161,112 @@ async fn main() -> ExitCode {
             }
             Err(e) => {
                 eprintln!("long-horizon KV benchmark error: {e}");
+                return ExitCode::from(1);
+            }
+        }
+    }
+
+    if swe_eval {
+        swe_cfg.base_url = live_base_url;
+        swe_cfg.model = live_model;
+        match run_swe_eval(swe_cfg).await {
+            Ok(rep) => {
+                if json_out {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&rep).expect("serialize SweEvalReport")
+                    );
+                } else {
+                    println!(
+                        "cordis-agent DeepSWE ({}, {}): resolved={}/{} ({:.1}%), mean_f2p={:.1}%, p2p_zero_reg={}, llm_cache_hit={:.1}%, elapsed={}ms",
+                        rep.split,
+                        rep.model,
+                        rep.tasks_resolved,
+                        rep.tasks_total,
+                        rep.resolved_rate * 100.0,
+                        rep.mean_f2p_pass_rate * 100.0,
+                        rep.p2p_zero_regression,
+                        rep.llm_cache_hit_rate * 100.0,
+                        rep.total_elapsed_ms
+                    );
+                    for t in &rep.tasks {
+                        println!(
+                            "  [{}] {} ({}) | f2p={}/{} ({:.1}%) p2p={}/{} | turns={} calls={} patch={}B | {:?}",
+                            if t.resolved { "PASS" } else { "FAIL" },
+                            t.task_id,
+                            t.split,
+                            t.f2p_passed,
+                            t.f2p_total,
+                            t.f2p_pass_rate * 100.0,
+                            t.p2p_passed,
+                            t.p2p_total,
+                            t.agent_turns,
+                            t.agent_tool_calls,
+                            t.patch_bytes,
+                            t.top_failures
+                        );
+                    }
+                }
+                return ExitCode::SUCCESS;
+            }
+            Err(e) => {
+                eprintln!("cordis-agent DeepSWE eval error: {e}");
+                return ExitCode::from(1);
+            }
+        }
+    }
+
+    if swe_meta_rsi {
+        match run_swe_meta_rsi_live(LiveRsiConfig {
+            base_url: live_base_url,
+            model: live_model,
+            max_rounds: live_max_rounds,
+            trials: 1,
+        })
+        .await
+        {
+            Ok(rep) => {
+                if json_out {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&rep).expect("serialize SweMetaRsiReport")
+                    );
+                } else {
+                    println!(
+                        "cordis-agent DeepSWE Meta-RSI ({}): passed={} dev_resolved={:.1}%->{:.1}% dev_f2p={:.1}%->{:.1}% branch={:?} elapsed={}ms",
+                        rep.mode,
+                        rep.passed,
+                        rep.baseline_dev.resolved_rate * 100.0,
+                        rep.final_dev.resolved_rate * 100.0,
+                        rep.baseline_dev.mean_f2p_pass_rate * 100.0,
+                        rep.final_dev.mean_f2p_pass_rate * 100.0,
+                        rep.winning_branch,
+                        rep.total_elapsed_ms
+                    );
+                    for r in &rep.rounds {
+                        println!(
+                            "  [{}] round {} ({}) | scope={} arch={} tests={} clippy={} golden={} pareto={} | {}",
+                            r.decision,
+                            r.round,
+                            r.round_id,
+                            r.scope_clean,
+                            r.arch_passed,
+                            r.tests_passed,
+                            r.clippy_passed,
+                            r.golden_eval_passed,
+                            r.pareto_improved,
+                            r.reason
+                        );
+                    }
+                }
+                return if rep.passed {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::from(1)
+                };
+            }
+            Err(e) => {
+                eprintln!("cordis-agent DeepSWE Meta-RSI error: {e}");
                 return ExitCode::from(1);
             }
         }
