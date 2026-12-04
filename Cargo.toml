@@ -6,6 +6,7 @@ members = [
     "crates/tools",
     "crates/session",
     "crates/engine",
+    "crates/eval",
     "xtask",
 ]
 

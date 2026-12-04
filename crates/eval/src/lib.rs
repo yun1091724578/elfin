@@ -1,0 +1,12 @@
+//! Deterministic offline evaluation & dispatch benchmark harness for `cordis-agent`.
+
+pub mod runner;
+pub mod suite;
+pub mod types;
+
+pub use runner::EvalRunner;
+pub use suite::builtin_golden_suite;
+pub use types::{
+    compare_reports, BaselineComparison, CategorySummary, DispatchBenchResult, EvalAssertion,
+    EvalCase, EvalCaseResult, EvalReport, EVAL_REPORT_SCHEMA_VERSION,
+};

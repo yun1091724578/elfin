@@ -173,6 +173,13 @@ const CRATE_RULES: &[CrateRule] = &[
         ],
         forbidden_tokio_features: &["full"],
     },
+    CrateRule {
+        name: "cordis-agent-eval",
+        tier: 3,
+        allowed_deps_only: None,
+        forbidden_deps: &["rust-cordis-host", "cordis-agent-cli", "cordis-agent-tui"],
+        forbidden_tokio_features: &["full"],
+    },
 ];
 
 pub fn check_repo(repo_root: &Path) -> Vec<String> {
@@ -2822,6 +2829,17 @@ mod tests {
                         { "name": "cordis-agent-provider", "kind": "dev", "features": [] },
                         { "name": "cordis-agent-tools", "kind": "dev", "features": [] },
                         { "name": "cordis-agent-session", "kind": "dev", "features": [] }
+                    ]
+                },
+                {
+                    "name": "cordis-agent-eval",
+                    "manifest_path": "/repo/crates/eval/Cargo.toml",
+                    "dependencies": [
+                        { "name": "cordis-agent-ir", "kind": null, "features": [] },
+                        { "name": "cordis-agent-provider", "kind": null, "features": [] },
+                        { "name": "cordis-agent-tools", "kind": null, "features": [] },
+                        { "name": "cordis-agent-session", "kind": null, "features": [] },
+                        { "name": "cordis-agent-engine", "kind": null, "features": [] }
                     ]
                 }
             ]

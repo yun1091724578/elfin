@@ -55,6 +55,10 @@ const WORKSPACE_CRATES: &[WorkspaceCrateSpec] = &[
         dir_name: "engine",
         crate_ident: "cordis_agent_engine",
     },
+    WorkspaceCrateSpec {
+        dir_name: "eval",
+        crate_ident: "cordis_agent_eval",
+    },
 ];
 
 #[derive(Debug, Clone, Copy)]
@@ -391,6 +395,25 @@ const INTRA_CRATE_MODULE_TIERS: &[ModuleTierSpec] = &[
         module_prefix: "plugin",
         subtree: false,
         tier: 12,
+    },
+    // --- eval ---
+    ModuleTierSpec {
+        crate_dir: "eval",
+        module_prefix: "types",
+        subtree: false,
+        tier: 0,
+    },
+    ModuleTierSpec {
+        crate_dir: "eval",
+        module_prefix: "runner",
+        subtree: false,
+        tier: 1,
+    },
+    ModuleTierSpec {
+        crate_dir: "eval",
+        module_prefix: "suite",
+        subtree: false,
+        tier: 2,
     },
 ];
 

@@ -18,6 +18,7 @@ Commands:
   lock-check   Run only the Cargo.lock Windows-GNU hygiene guard
   fmt          cargo fmt --all -- --check
   test         cargo test --workspace --locked (with CORDIS_TEST_BLOCK_EXTERNAL_EGRESS=1)
+  eval         cargo run --locked --offline -p cordis-agent-eval -- [args]
   clippy       cargo clippy --workspace --all-targets --locked -- -D warnings
   ci           fmt + arch + test + clippy
 ";
@@ -32,6 +33,19 @@ fn main() -> ExitCode {
         "lock-check" => lock_check(),
         "fmt" => run(&["fmt", "--all", "--", "--check"], false),
         "test" => run(&["test", "--workspace", "--locked"], true),
+        "eval" => {
+            let mut eval_args: Vec<String> = vec![
+                "run".to_string(),
+                "--locked".to_string(),
+                "--offline".to_string(),
+                "-p".to_string(),
+                "cordis-agent-eval".to_string(),
+                "--".to_string(),
+            ];
+            eval_args.extend(std::env::args().skip(2));
+            let arg_refs: Vec<&str> = eval_args.iter().map(String::as_str).collect();
+            run(&arg_refs, true)
+        }
         "clippy" => run(
             &[
                 "clippy",

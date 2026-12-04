@@ -1,0 +1,27 @@
+[package]
+name = "cordis-agent-eval"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Deterministic offline agent evaluation & benchmark harness for cordis-agent"
+
+[[bin]]
+name = "cordis-agent-eval"
+path = "src/main.rs"
+
+[dependencies]
+cordis-agent-ir.workspace = true
+cordis-agent-provider = { path = "../provider" }
+cordis-agent-tools = { path = "../tools" }
+cordis-agent-session = { path = "../session" }
+cordis-agent-engine = { path = "../engine" }
+cordis.workspace = true
+cordis-process.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+async-trait.workspace = true
+bytes.workspace = true
+futures-util.workspace = true
