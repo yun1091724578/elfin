@@ -449,11 +449,7 @@ fn find_repo_root_sync() -> Result<PathBuf, String> {
 }
 
 fn meta_target_dir() -> PathBuf {
-    if Path::new("E:\\cordis-cache").is_dir() {
-        PathBuf::from("E:\\cordis-cache\\cordis-agent-meta-rsi-target")
-    } else {
-        std::env::temp_dir().join("cordis_agent_meta_rsi_target")
-    }
+    std::env::temp_dir().join("cordis_agent_meta_rsi_target")
 }
 
 fn create_regressed_worktree_sync(repo_root: &Path) -> Result<PathBuf, String> {
