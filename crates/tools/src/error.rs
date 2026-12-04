@@ -1,6 +1,6 @@
-//! Typed error hierarchy for `cordis-agent-tools` (`tools@1`).
+//! Typed error hierarchy for `elfin-tools` (`tools@1`).
 
-use cordis_agent_ir::ToolExecutionOutput;
+use elfin_ir::ToolExecutionOutput;
 use std::fmt;
 
 #[derive(Debug, Clone)]

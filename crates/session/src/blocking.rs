@@ -1,4 +1,4 @@
-//! Single audited blocking-I/O offload boundary for `cordis-agent-session` (tracked by
+//! Single audited blocking-I/O offload boundary for `elfin-session` (tracked by
 //! `xtask arch` in `PRODUCTION_SPAWN_ALLOWLIST`).
 //!
 //! Ensures file reads, JSONL parsing, OS file-lock waits, `fsync`, and directory walks never

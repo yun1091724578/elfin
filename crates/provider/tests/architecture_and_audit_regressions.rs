@@ -4,10 +4,10 @@ use cordis::core::{
     scope_correlation, App, CallContext, CallOptions, CancelToken, ErrorPayload, Outcome,
     TraceRecord, TraceSink,
 };
-use cordis_agent_provider::config::official_env_var_for_base_url;
-use cordis_agent_provider::executor::CancelGroup;
-use cordis_agent_provider::sse::SseEvent;
-use cordis_agent_provider::{
+use elfin_provider::config::official_env_var_for_base_url;
+use elfin_provider::executor::CancelGroup;
+use elfin_provider::sse::SseEvent;
+use elfin_provider::{
     AnthropicAdapter, Api, ApiAdapter, AssistantMessage, AssistantMessageEvent, ContentBlock,
     Context, DecoderSink, HttpRequest, HttpResponse, HttpTransport, MaxTokensField, Message, Model,
     ModelCost, ModelEntryConfig, OpenAiCompat, OpenAiCompletionsAdapter, OpenAiResponsesAdapter,
@@ -24,7 +24,7 @@ use std::time::Duration;
 fn sse_ok(chunks: Vec<&'static str>) -> HttpResponse {
     let mut h = BTreeMap::new();
     h.insert("content-type".to_string(), "text/event-stream".to_string());
-    let items: Vec<cordis_agent_provider::Result<Bytes>> = chunks
+    let items: Vec<elfin_provider::Result<Bytes>> = chunks
         .into_iter()
         .map(|s| Ok(Bytes::from_static(s.as_bytes())))
         .collect();
@@ -54,11 +54,11 @@ async fn d2_d3_d4_cordis_stream_window_precheck_and_t1_tracing() {
     }
     #[async_trait]
     impl HttpTransport for MultiDeltaTransport {
-        async fn send(&self, _req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+        async fn send(&self, _req: HttpRequest) -> elfin_provider::Result<HttpResponse> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             let mut h = BTreeMap::new();
             h.insert("content-type".to_string(), "text/event-stream".to_string());
-            let mut items: Vec<cordis_agent_provider::Result<Bytes>> = Vec::new();
+            let mut items: Vec<elfin_provider::Result<Bytes>> = Vec::new();
             for i in 0..self.delta_count {
                 let frame = format!(
                     "data: {{\"id\":\"c1\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"t{i}\"}}}}]}}\n\n"
@@ -155,7 +155,7 @@ async fn d2_d3_d4_cordis_stream_window_precheck_and_t1_tracing() {
             complete_rec.correlation_id.as_deref(),
             Some("cid-t1-complete")
         );
-        assert_eq!(complete_rec.callee_plugin.as_ref(), "cordis-agent-provider");
+        assert_eq!(complete_rec.callee_plugin.as_ref(), "elfin-provider");
         assert_eq!(complete_rec.outcome, Outcome::Ok);
 
         let stream_rec = recorded
@@ -163,7 +163,7 @@ async fn d2_d3_d4_cordis_stream_window_precheck_and_t1_tracing() {
             .find(|r| r.name.as_ref() == "provider@1.stream")
             .expect("T1 call_iface_stream must emit TraceRecord for provider@1.stream");
         assert_eq!(stream_rec.correlation_id.as_deref(), Some("cid-t1-stream"));
-        assert_eq!(stream_rec.callee_plugin.as_ref(), "cordis-agent-provider");
+        assert_eq!(stream_rec.callee_plugin.as_ref(), "elfin-provider");
         assert_eq!(stream_rec.outcome, Outcome::Ok);
     }
 
@@ -217,7 +217,7 @@ async fn a7_standalone_service_close_and_drop_cancel_inflight_tasks() {
     }
     #[async_trait]
     impl HttpTransport for HangingProbeTransport {
-        async fn send(&self, _req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+        async fn send(&self, _req: HttpRequest) -> elfin_provider::Result<HttpResponse> {
             struct DropMark(Arc<AtomicBool>);
             impl Drop for DropMark {
                 fn drop(&mut self) {
@@ -331,7 +331,7 @@ async fn a1_s8_wire_schema_reserved_extra_body_headers_auth_precedence_and_unkno
     struct CaptureHeadersTransport(Arc<Mutex<Vec<BTreeMap<String, String>>>>);
     #[async_trait]
     impl HttpTransport for CaptureHeadersTransport {
-        async fn send(&self, req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+        async fn send(&self, req: HttpRequest) -> elfin_provider::Result<HttpResponse> {
             self.0.lock().unwrap().push(req.headers);
             Ok(sse_ok(vec![
                 "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n",
@@ -591,7 +591,7 @@ async fn a2_a6_s6_config_validation_hot_reload_limits_and_error_classification()
     struct DummyTransport;
     #[async_trait]
     impl HttpTransport for DummyTransport {
-        async fn send(&self, _req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+        async fn send(&self, _req: HttpRequest) -> elfin_provider::Result<HttpResponse> {
             Ok(sse_ok(vec![
                 "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"0123456789012345678901234567890123456789\"},\"finish_reason\":\"stop\"}]}\n\n",
                 "data: [DONE]\n\n",
@@ -742,15 +742,15 @@ async fn a2_a6_s6_config_validation_hot_reload_limits_and_error_classification()
 
     // S6: schemeless userinfo redaction without breaking `@` in path.
     assert_eq!(
-        cordis_agent_ir::redact_url("user:secret@proxy.local/v1"),
+        elfin_ir::redact_url("user:secret@proxy.local/v1"),
         "[REDACTED]@proxy.local/v1"
     );
     assert_eq!(
-        cordis_agent_ir::redact_url("123:secret@proxy.local/v1"),
+        elfin_ir::redact_url("123:secret@proxy.local/v1"),
         "[REDACTED]@proxy.local/v1"
     );
     assert_eq!(
-        cordis_agent_ir::redact_url("https://api.openai.com/v1/models@latest"),
+        elfin_ir::redact_url("https://api.openai.com/v1/models@latest"),
         "https://api.openai.com/v1/models@latest"
     );
 
@@ -782,7 +782,7 @@ async fn s4_http_200_non_sse_html_and_problem_json_fail_closed_without_retry() {
     }
     #[async_trait]
     impl HttpTransport for StaticReplyTransport {
-        async fn send(&self, _req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+        async fn send(&self, _req: HttpRequest) -> elfin_provider::Result<HttpResponse> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             let mut h = BTreeMap::new();
             h.insert("content-type".to_string(), self.content_type.to_string());
@@ -1244,7 +1244,7 @@ fn s1_openai_responses_decoder_edge_cases() {
 #[tokio::test]
 async fn new_base_trace_preserves_provider_error_codes_and_call_options_cancels_upstream_http() {
     use cordis::core::Plugin;
-    use cordis_agent_provider::{TapeEntry, TapeReplayTransport};
+    use elfin_provider::{TapeEntry, TapeReplayTransport};
     use std::any::TypeId;
 
     assert_eq!(
@@ -1372,7 +1372,7 @@ async fn new_base_trace_preserves_provider_error_codes_and_call_options_cancels_
     }
     #[async_trait]
     impl HttpTransport for HangingHttpTransport {
-        async fn send(&self, _req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+        async fn send(&self, _req: HttpRequest) -> elfin_provider::Result<HttpResponse> {
             struct DropMark(Arc<AtomicBool>);
             impl Drop for DropMark {
                 fn drop(&mut self) {

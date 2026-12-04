@@ -1,4 +1,4 @@
-pub use cordis_agent_ir::error::*;
+pub use elfin_ir::error::*;
 
 /// Extension trait adapting pure Tier-0 [`ProviderError`] into Cordis ADR 0004
 /// [`cordis::core::ErrorPayload`] (identical `TypeId` to `cordis::abi::ErrorPayload`).

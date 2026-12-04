@@ -15,7 +15,7 @@ use crate::run::state::{run_with_correlation, FrozenRunPlan, RunState};
 use crate::run::tool_phase::{recover_truncated_tools, run_tool_phase, ToolPhaseContext};
 use crate::session::{Clock, SessionRunGuard};
 use cordis::core::{CallOptions, Ctx};
-use cordis_agent_ir::{
+use elfin_ir::{
     AgentEvent, Api, AssistantMessage, AssistantMessageEvent, BudgetExceededReason, ContentBlock,
     Context, ModelRef, ProviderCallRequest, ProviderErrorKind, StopReason, ToolChoice, Usage,
     WireStreamOptions,

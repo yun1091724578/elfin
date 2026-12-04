@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use bytes::Bytes;
-use cordis_agent_provider::{
+use elfin_provider::{
     transform_messages, AnthropicAdapter, Api, ApiAdapter, AssistantMessage, AssistantMessageEvent,
     ContentBlock, Context, HttpRequest, HttpResponse, HttpTransport, Message, Model,
     OpenAiCompletionsAdapter, OpenAiResponsesAdapter, ProviderErrorKind, ProviderService,
@@ -217,7 +217,7 @@ async fn duplicate_tool_id_disambiguation_and_incomplete_tool_replay() {
     struct IncompleteRespTransport(Vec<u8>);
     #[async_trait]
     impl HttpTransport for IncompleteRespTransport {
-        async fn send(&self, _req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+        async fn send(&self, _req: HttpRequest) -> elfin_provider::Result<HttpResponse> {
             let mut h = BTreeMap::new();
             h.insert("content-type".to_string(), "text/event-stream".to_string());
             Ok(HttpResponse {
@@ -438,7 +438,7 @@ async fn pre_filter_tool_id_collision_and_chat_completions_length_truncation() {
     struct CcTruncTransport(Vec<u8>);
     #[async_trait]
     impl HttpTransport for CcTruncTransport {
-        async fn send(&self, _req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+        async fn send(&self, _req: HttpRequest) -> elfin_provider::Result<HttpResponse> {
             let mut h = BTreeMap::new();
             h.insert("content-type".to_string(), "text/event-stream".to_string());
             Ok(HttpResponse {
@@ -535,7 +535,7 @@ async fn anthropic_max_tokens_and_eof_message_stop_preserve_incomplete_tools() {
     struct StaticSseTransport(Vec<u8>);
     #[async_trait]
     impl HttpTransport for StaticSseTransport {
-        async fn send(&self, _req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+        async fn send(&self, _req: HttpRequest) -> elfin_provider::Result<HttpResponse> {
             let mut h = BTreeMap::new();
             h.insert("content-type".to_string(), "text/event-stream".to_string());
             Ok(HttpResponse {

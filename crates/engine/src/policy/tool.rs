@@ -9,7 +9,7 @@
 use crate::config::ApprovalMode;
 use crate::error::{EngineError, EngineErrorKind, EngineResult};
 use cordis::core::{BoxFuture, CallOptions, CancelToken, Ctx};
-use cordis_agent_ir::{
+use elfin_ir::{
     ApprovalRequest, ApprovalResponse, ContentBlock, Message, ToolExecutionOutput, UserContent,
     APPROVAL_SERVICE_KEY,
 };
@@ -612,7 +612,7 @@ fn ceil_suffix_start(s: &str, max_tail_bytes: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cordis_agent_ir::{Api, AssistantMessage, StopReason, Usage};
+    use elfin_ir::{Api, AssistantMessage, StopReason, Usage};
     use serde_json::json;
 
     fn tool_asst(calls: &[(&str, &str, Value)]) -> Message {

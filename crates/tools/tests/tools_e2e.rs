@@ -1,10 +1,10 @@
 use cordis::core::{App, CancelToken, Plugin};
-use cordis_agent_engine::{
+use elfin_engine::{
     AgentEvent, EnginePlugin, EngineService, Message, RunRequest, RunStatus, UserContent,
     TOOL_OUTCOME_UNKNOWN_PREFIX,
 };
-use cordis_agent_provider::{ProviderPlugin, TapeEntry, TapeReplayTransport};
-use cordis_agent_tools::{
+use elfin_provider::{ProviderPlugin, TapeEntry, TapeReplayTransport};
+use elfin_tools::{
     ToolExecutionRequest, ToolsPlugin, ToolsPluginConfig, ToolsService, TOOLS_SERVICE_KEY,
 };
 use serde_json::{json, Value};
@@ -47,7 +47,7 @@ impl Drop for TempWorkspace {
     }
 }
 
-fn text_of(out: &cordis_agent_tools::ToolExecutionOutput) -> String {
+fn text_of(out: &elfin_tools::ToolExecutionOutput) -> String {
     out.content
         .iter()
         .filter_map(|c| match c {

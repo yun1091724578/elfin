@@ -3,7 +3,7 @@ use crate::error::{EngineError, EngineResult};
 use crate::policy::{ToolCallContext, ToolDecision, ToolPolicy, TOOL_DENIED_PREFIX};
 use crate::session::Clock;
 use cordis::core::{CallOptions, CancelToken, Ctx};
-use cordis_agent_ir::{
+use elfin_ir::{
     ToolDefinition, ToolExecutionOutput, ToolExecutionRequest, ToolOutputStreamKind,
     ToolResultMessage, ToolSpec, ToolStreamFrame, UserContent,
 };
@@ -762,7 +762,7 @@ fn make_error_result(call: &PendingCall, message: String, clock: &dyn Clock) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cordis_agent_ir::ImageContent;
+    use elfin_ir::ImageContent;
 
     #[test]
     fn truncate_tool_output_head_tail_respects_utf8_char_boundaries() {

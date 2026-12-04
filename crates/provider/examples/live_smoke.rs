@@ -1,5 +1,5 @@
 use cordis::core::App;
-use cordis_agent_provider::{
+use elfin_provider::{
     AssistantMessageEvent, ContentBlock, Context, MaxTokensField, Message, Model, OpenAiCompat,
     ProviderPlugin, ProviderService, ReqwestTransport, SecretString, StreamOptions, TapeRecorder,
     ThinkingFormat, ToolDefinition,

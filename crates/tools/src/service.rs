@@ -12,10 +12,10 @@ use cordis::core::{
     BoxFuture, CallContext, CancelToken, Config, Ctx, ErrorPayload, ExternService, PushOutcome,
     ResolveError, StreamSink,
 };
-use cordis_agent_ir::{
+use cordis_process::{run_blocking_io, BlockingError};
+use elfin_ir::{
     unwrap_wire_args, ToolExecutionOutput, ToolExecutionRequest, ToolSpec, ToolStreamFrame,
 };
-use cordis_process::{run_blocking_io, BlockingError};
 use std::sync::{Arc, RwLock};
 
 pub const TOOLS_SERVICE_KEY: &str = "tools@1";

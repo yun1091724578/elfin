@@ -1,4 +1,4 @@
-pub use cordis_agent_ir::types::*;
+pub use elfin_ir::types::*;
 
 use crate::secret::SecretString;
 use cordis::core::CancelToken;
@@ -69,7 +69,7 @@ impl fmt::Debug for StreamOptions {
             .field("max_tokens", &self.max_tokens)
             .field("reasoning_effort", &self.reasoning_effort)
             .field("cache_retention", &self.cache_retention)
-            .field("headers", &cordis_agent_ir::redact_headers(&self.headers))
+            .field("headers", &elfin_ir::redact_headers(&self.headers))
             .field("extra_body", &self.extra_body)
             .field("timeouts", &self.timeouts)
             .field("retry", &self.retry)

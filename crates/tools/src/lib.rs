@@ -1,4 +1,4 @@
-//! Tier-1 workspace-confined Cordis tool plugin (`tools@1`) for `cordis-agent`.
+//! Tier-1 workspace-confined Cordis tool plugin (`tools@1`) for `elfin`.
 //!
 //! Provides four foundational coding-agent tools over the `tools@1` Cordis service contract:
 //! - `read_file` (`read_only = true`, `parallel_safe = true`)
@@ -10,7 +10,7 @@
 //! Available in two interchangeable carriers implementing the exact same `"tools@1"` contract:
 //! - In-process Tier-1 [`ToolsPlugin`] / [`ToolsService`] (default)
 //! - Out-of-process Tier-3 [`RemoteToolsPlugin`] / [`RemoteToolsService`] (ADR 0003: fault-domain,
-//!   resource-limit, and credential isolation via a supervised `cordis-agent-tools-worker` subprocess)
+//!   resource-limit, and credential isolation via a supervised `elfin-tools-worker` subprocess)
 //! - Stdio MCP client [`McpToolsPlugin`] / [`McpToolsService`] + [`CompositeToolsPlugin`]
 
 pub mod composite;
@@ -47,6 +47,6 @@ pub use remote::{
 pub use sandbox::WorkspaceSandbox;
 pub use service::{ToolsService, TOOLS_SERVICE_KEY};
 
-pub use cordis_agent_ir::{
+pub use elfin_ir::{
     ToolDefinition, ToolExecutionOutput, ToolExecutionRequest, ToolSpec, UserContent,
 };

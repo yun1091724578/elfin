@@ -14,7 +14,7 @@ use crate::config::ToolsPluginConfig;
 use crate::gitignore::{glob_segment_match, GitIgnoreStack};
 use crate::sandbox::WorkspaceSandbox;
 use cordis::core::CancelToken;
-use cordis_agent_ir::{ImageContent, ToolDefinition, ToolExecutionOutput, ToolSpec, UserContent};
+use elfin_ir::{ImageContent, ToolDefinition, ToolExecutionOutput, ToolSpec, UserContent};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};

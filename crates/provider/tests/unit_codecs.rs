@@ -1,7 +1,7 @@
-use cordis_agent_provider::config::expand_env_vars_with;
-use cordis_agent_provider::partial_json::{parse_final_tool_args, parse_partial_json};
-use cordis_agent_provider::sse::{SseItem, SseParser};
-use cordis_agent_provider::{
+use elfin_provider::config::expand_env_vars_with;
+use elfin_provider::partial_json::{parse_final_tool_args, parse_partial_json};
+use elfin_provider::sse::{SseItem, SseParser};
+use elfin_provider::{
     canonicalize_json, normalize_tool_call_id, transform_messages, AnthropicAdapter, Api,
     ApiAdapter, AssistantMessage, CacheRetention, ContentBlock, Context, MaxTokensField, Message,
     Model, OpenAiCompat, OpenAiCompletionsAdapter, OpenAiResponsesAdapter, ReasoningEffort,
@@ -420,9 +420,9 @@ fn anthropic_cache_control_merging_and_deterministic_serialization() {
 
 #[test]
 fn r2_p2_empty_tool_calls_array_does_not_shatter_text_block() {
-    use cordis_agent_provider::adapters::DecoderSink;
-    use cordis_agent_provider::sse::SseEvent;
-    use cordis_agent_provider::AssistantMessageEvent;
+    use elfin_provider::adapters::DecoderSink;
+    use elfin_provider::sse::SseEvent;
+    use elfin_provider::AssistantMessageEvent;
 
     let model = Model::openai_completions("gpt-4o", "https://api.openai.com/v1");
     let mut decoder = OpenAiCompletionsAdapter.new_decoder(&model);
@@ -500,7 +500,7 @@ fn r2_p2_parse_partial_json_ignores_commas_and_braces_inside_strings() {
 
 #[test]
 fn r2_p3_retry_after_ms_saturates_instead_of_truncating() {
-    use cordis_agent_provider::{ProviderError, ProviderErrorExt, ProviderErrorKind};
+    use elfin_provider::{ProviderError, ProviderErrorExt, ProviderErrorKind};
     use std::time::Duration;
 
     let huge = Duration::from_secs(u64::MAX);
@@ -575,8 +575,8 @@ fn r2_p3_anthropic_omits_whitespace_only_unsigned_thinking_fallback() {
 
 #[test]
 fn r2_p3_openai_completions_omitted_index_with_distinct_id_allocates_new_slot() {
-    use cordis_agent_provider::adapters::DecoderSink;
-    use cordis_agent_provider::sse::SseEvent;
+    use elfin_provider::adapters::DecoderSink;
+    use elfin_provider::sse::SseEvent;
 
     let model = Model::openai_completions("gpt-4o", "https://api.openai.com/v1");
     let mut decoder = OpenAiCompletionsAdapter.new_decoder(&model);
@@ -619,7 +619,7 @@ fn r2_p3_openai_completions_omitted_index_with_distinct_id_allocates_new_slot() 
 
 #[test]
 fn r2_p3_usage_compute_cost_ignores_non_finite_rates() {
-    use cordis_agent_provider::ModelCost;
+    use elfin_provider::ModelCost;
 
     let mut usage = Usage {
         input: 1000,
@@ -653,10 +653,10 @@ fn r2_p3_usage_compute_cost_ignores_non_finite_rates() {
 
 #[test]
 fn r3_p2_openai_completions_empty_finish_reason_and_max_index_safety() {
-    use cordis_agent_provider::adapters::openai_completions::OpenAiCompletionsAdapter;
-    use cordis_agent_provider::adapters::{ApiAdapter, DecoderSink};
-    use cordis_agent_provider::sse::SseEvent;
-    use cordis_agent_provider::AssistantMessageEvent;
+    use elfin_provider::adapters::openai_completions::OpenAiCompletionsAdapter;
+    use elfin_provider::adapters::{ApiAdapter, DecoderSink};
+    use elfin_provider::sse::SseEvent;
+    use elfin_provider::AssistantMessageEvent;
 
     let model = Model::openai_completions("gpt-4o", "https://api.openai.com/v1");
     let adapter = OpenAiCompletionsAdapter;
@@ -740,10 +740,10 @@ fn r3_p2_openai_completions_empty_finish_reason_and_max_index_safety() {
 
 #[test]
 fn r3_p2_openai_responses_incomplete_item_stays_incomplete_after_completed() {
-    use cordis_agent_provider::adapters::openai_responses::OpenAiResponsesAdapter;
-    use cordis_agent_provider::adapters::{ApiAdapter, DecoderSink};
-    use cordis_agent_provider::sse::SseEvent;
-    use cordis_agent_provider::AssistantMessageEvent;
+    use elfin_provider::adapters::openai_responses::OpenAiResponsesAdapter;
+    use elfin_provider::adapters::{ApiAdapter, DecoderSink};
+    use elfin_provider::sse::SseEvent;
+    use elfin_provider::AssistantMessageEvent;
 
     let model = Model::openai_responses("gpt-4o", "https://api.openai.com/v1");
     let mut decoder = OpenAiResponsesAdapter.new_decoder(&model);
@@ -792,14 +792,14 @@ fn r3_p2_openai_responses_incomplete_item_stays_incomplete_after_completed() {
 
 #[test]
 fn r3_p2_p3_sse_bom_only_first_line_and_single_buffer_event_limit() {
-    use cordis_agent_provider::sse::SseParser;
+    use elfin_provider::sse::SseParser;
 
     // 1. BOM stripped on line 1, preserved on subsequent lines (WHATWG SSE spec).
     let mut parser = SseParser::new();
     let items = parser.push("\u{FEFF}data: first\n\u{FEFF}data: second\n\n".as_bytes());
     assert_eq!(items.len(), 1);
     match &items[0] {
-        cordis_agent_provider::sse::SseItem::Event(ev) => {
+        elfin_provider::sse::SseItem::Event(ev) => {
             assert_eq!(
                 ev.data, "first",
                 "UTF-8 BOM must ONLY be stripped on the very first line of the stream"
@@ -814,14 +814,13 @@ fn r3_p2_p3_sse_bom_only_first_line_and_single_buffer_event_limit() {
     let err = limited
         .push_checked(flood.as_bytes())
         .expect_err("32 empty data lines must exceed 16-byte event limit");
-    assert_eq!(err.kind, cordis_agent_provider::ProviderErrorKind::Protocol);
+    assert_eq!(err.kind, elfin_provider::ProviderErrorKind::Protocol);
 }
 
 #[test]
 fn r3_p3_partial_json_nested_dangling_key_preserves_inner_object() {
-    let parsed =
-        cordis_agent_provider::partial_json::parse_partial_json(r#"{"outer":1,"inner":{"k""#)
-            .expect("nested partial object should parse");
+    let parsed = elfin_provider::partial_json::parse_partial_json(r#"{"outer":1,"inner":{"k""#)
+        .expect("nested partial object should parse");
     assert_eq!(
         parsed,
         json!({"outer": 1, "inner": {}}),
@@ -831,10 +830,10 @@ fn r3_p3_partial_json_nested_dangling_key_preserves_inner_object() {
 
 #[test]
 fn r3_p3_anthropic_region_prefixed_model_version_and_empty_tool_id() {
-    use cordis_agent_provider::adapters::anthropic::AnthropicAdapter;
-    use cordis_agent_provider::adapters::{ApiAdapter, DecoderSink};
-    use cordis_agent_provider::sse::SseEvent;
-    use cordis_agent_provider::{Context, Message, ReasoningEffort, StreamOptions};
+    use elfin_provider::adapters::anthropic::AnthropicAdapter;
+    use elfin_provider::adapters::{ApiAdapter, DecoderSink};
+    use elfin_provider::sse::SseEvent;
+    use elfin_provider::{Context, Message, ReasoningEffort, StreamOptions};
 
     let adapter = AnthropicAdapter;
     let ctx = Context {
@@ -912,7 +911,7 @@ fn r3_p3_anthropic_region_prefixed_model_version_and_empty_tool_id() {
 
 #[test]
 fn r4_p0_sse_large_id_does_not_amplify_memory_and_caps_meta_bytes() {
-    use cordis_agent_provider::sse::SseParser;
+    use elfin_provider::sse::SseParser;
 
     // 1. Oversized `id:` line (> 4 KiB metadata cap) must fail closed with Protocol.
     let mut parser = SseParser::new();
@@ -920,7 +919,7 @@ fn r4_p0_sse_large_id_does_not_amplify_memory_and_caps_meta_bytes() {
     let err = parser
         .push_checked(huge_id.as_bytes())
         .expect_err("oversized SSE id: metadata must be rejected");
-    assert_eq!(err.kind, cordis_agent_provider::ProviderErrorKind::Protocol);
+    assert_eq!(err.kind, elfin_provider::ProviderErrorKind::Protocol);
 
     // 2. Oversized `event:` line (> 4 KiB metadata cap) must fail closed with Protocol.
     let mut parser2 = SseParser::new();
@@ -928,10 +927,7 @@ fn r4_p0_sse_large_id_does_not_amplify_memory_and_caps_meta_bytes() {
     let err2 = parser2
         .push_checked(huge_ev.as_bytes())
         .expect_err("oversized SSE event: metadata must be rejected");
-    assert_eq!(
-        err2.kind,
-        cordis_agent_provider::ProviderErrorKind::Protocol
-    );
+    assert_eq!(err2.kind, elfin_provider::ProviderErrorKind::Protocol);
 
     // 3. Valid small id (1 KiB) + repeated events works cleanly.
     let mut parser3 = SseParser::new();
@@ -942,10 +938,10 @@ fn r4_p0_sse_large_id_does_not_amplify_memory_and_caps_meta_bytes() {
 
 #[test]
 fn r4_p1_openai_responses_output_item_done_dispatches_on_explicit_item_type() {
-    use cordis_agent_provider::adapters::openai_responses::OpenAiResponsesAdapter;
-    use cordis_agent_provider::adapters::{ApiAdapter, DecoderSink};
-    use cordis_agent_provider::sse::SseEvent;
-    use cordis_agent_provider::AssistantMessageEvent;
+    use elfin_provider::adapters::openai_responses::OpenAiResponsesAdapter;
+    use elfin_provider::adapters::{ApiAdapter, DecoderSink};
+    use elfin_provider::sse::SseEvent;
+    use elfin_provider::AssistantMessageEvent;
 
     let model = Model::openai_responses("gpt-4.1", "https://api.openai.com/v1");
     let mut decoder = OpenAiResponsesAdapter.new_decoder(&model);
@@ -1017,10 +1013,10 @@ fn r4_p1_openai_responses_output_item_done_dispatches_on_explicit_item_type() {
 
 #[test]
 fn r4_p1_openai_completions_refusal_after_tool_call_never_fabricates_tool_call_end() {
-    use cordis_agent_provider::adapters::openai_completions::OpenAiCompletionsAdapter;
-    use cordis_agent_provider::adapters::{ApiAdapter, DecoderSink};
-    use cordis_agent_provider::sse::SseEvent;
-    use cordis_agent_provider::AssistantMessageEvent;
+    use elfin_provider::adapters::openai_completions::OpenAiCompletionsAdapter;
+    use elfin_provider::adapters::{ApiAdapter, DecoderSink};
+    use elfin_provider::sse::SseEvent;
+    use elfin_provider::AssistantMessageEvent;
 
     let model = Model::openai_completions("gpt-4o", "https://api.openai.com/v1");
 
@@ -1115,11 +1111,11 @@ fn r4_p1_openai_completions_refusal_after_tool_call_never_fabricates_tool_call_e
 
 #[test]
 fn r5_p1_mismatched_block_type_deltas_dropped_and_never_bypass_limits() {
-    use cordis_agent_provider::adapters::anthropic::AnthropicAdapter;
-    use cordis_agent_provider::adapters::openai_responses::OpenAiResponsesAdapter;
-    use cordis_agent_provider::adapters::{ApiAdapter, DecoderSink};
-    use cordis_agent_provider::sse::SseEvent;
-    use cordis_agent_provider::AssistantMessageEvent;
+    use elfin_provider::adapters::anthropic::AnthropicAdapter;
+    use elfin_provider::adapters::openai_responses::OpenAiResponsesAdapter;
+    use elfin_provider::adapters::{ApiAdapter, DecoderSink};
+    use elfin_provider::sse::SseEvent;
+    use elfin_provider::AssistantMessageEvent;
 
     // 1. Anthropic: text_delta targeting a Thinking block and thinking_delta targeting a Text block
     //    MUST NOT emit mismatched events or bypass accumulated_bytes limits.
@@ -1199,11 +1195,11 @@ fn r5_p1_mismatched_block_type_deltas_dropped_and_never_bypass_limits() {
 
 #[test]
 fn r5_p2_completions_length_monotonic_and_responses_omitted_item_type_routes_open_tool() {
-    use cordis_agent_provider::adapters::openai_completions::OpenAiCompletionsAdapter;
-    use cordis_agent_provider::adapters::openai_responses::OpenAiResponsesAdapter;
-    use cordis_agent_provider::adapters::{ApiAdapter, DecoderSink};
-    use cordis_agent_provider::sse::SseEvent;
-    use cordis_agent_provider::AssistantMessageEvent;
+    use elfin_provider::adapters::openai_completions::OpenAiCompletionsAdapter;
+    use elfin_provider::adapters::openai_responses::OpenAiResponsesAdapter;
+    use elfin_provider::adapters::{ApiAdapter, DecoderSink};
+    use elfin_provider::sse::SseEvent;
+    use elfin_provider::AssistantMessageEvent;
 
     // 1. OpenAI Completions: `finish_reason: "length"` followed by `finish_reason: "tool_calls"`
     //    must preserve `StopReason::Length` and never fabricate `ToolCallEnd`.
@@ -1323,7 +1319,7 @@ fn r5_p2_completions_length_monotonic_and_responses_omitted_item_type_routes_ope
             .expect_err(
                 "single chunk with >max_content_blocks tool_calls must fail closed in-loop",
             );
-        assert_eq!(err.kind, cordis_agent_provider::ProviderErrorKind::Protocol);
+        assert_eq!(err.kind, elfin_provider::ProviderErrorKind::Protocol);
     }
 }
 

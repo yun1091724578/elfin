@@ -1,4 +1,4 @@
-//! iCode-inspired executable anti-decay architecture guards for `cordis-agent`:
+//! iCode-inspired executable anti-decay architecture guards for `elfin`:
 //! 1. Universal intra-crate module DAG cycle detection + fail-closed per-crate `TIER_ORDER`
 //!    integer layering across all workspace crates (single-pass `syn` AST parse, closing
 //!    `lib.rs` re-export and declaration-order `extern crate` alias bypasses);
@@ -37,27 +37,27 @@ pub(crate) struct WorkspaceCrateSpec {
 const WORKSPACE_CRATES: &[WorkspaceCrateSpec] = &[
     WorkspaceCrateSpec {
         dir_name: "agent-ir",
-        crate_ident: "cordis_agent_ir",
+        crate_ident: "elfin_ir",
     },
     WorkspaceCrateSpec {
         dir_name: "provider",
-        crate_ident: "cordis_agent_provider",
+        crate_ident: "elfin_provider",
     },
     WorkspaceCrateSpec {
         dir_name: "tools",
-        crate_ident: "cordis_agent_tools",
+        crate_ident: "elfin_tools",
     },
     WorkspaceCrateSpec {
         dir_name: "session",
-        crate_ident: "cordis_agent_session",
+        crate_ident: "elfin_session",
     },
     WorkspaceCrateSpec {
         dir_name: "engine",
-        crate_ident: "cordis_agent_engine",
+        crate_ident: "elfin_engine",
     },
     WorkspaceCrateSpec {
         dir_name: "eval",
-        crate_ident: "cordis_agent_eval",
+        crate_ident: "elfin_eval",
     },
 ];
 
@@ -1622,7 +1622,7 @@ mod tests {
         // 2-node direct cycle: a -> b -> a
         let c2 = synthetic_crate(
             "engine",
-            "cordis_agent_engine",
+            "elfin_engine",
             &[
                 ("a.rs", "use crate::b::B; pub struct A(pub B);"),
                 ("b.rs", "use crate::a::A; pub struct B(pub A);"),
@@ -1637,7 +1637,7 @@ mod tests {
         // 3-node cycle via crate-root re-export + bottom-of-file `extern crate self as alias;`:
         let c3 = synthetic_crate(
             "engine",
-            "cordis_agent_engine",
+            "elfin_engine",
             &[
                 ("lib.rs", "pub use config::Cfg;"),
                 (
@@ -1658,7 +1658,7 @@ mod tests {
         // `tools` -> `policy` (`mod.rs`) -> bare `pub use tool::T;` -> `policy::tool` -> `tools`
         let c4 = synthetic_crate(
             "engine",
-            "cordis_agent_engine",
+            "elfin_engine",
             &[
                 ("policy/mod.rs", "pub use tool::T;"),
                 (
@@ -1751,7 +1751,7 @@ mod tests {
     fn async_blocking_io_guard_catches_direct_and_bottom_imported_calls_and_allows_offload() {
         let bad = synthetic_crate(
             "tools",
-            "cordis_agent_tools",
+            "elfin_tools",
             &[(
                 "bad.rs",
                 r#"
@@ -1804,11 +1804,7 @@ mod tests {
         assert!(!violations.iter().any(|v| v.contains("test_only_fs")));
 
         // Stale allowlist entry must fail CI.
-        let clean = synthetic_crate(
-            "tools",
-            "cordis_agent_tools",
-            &[("clean.rs", "async fn ok() {}")],
-        );
+        let clean = synthetic_crate("tools", "elfin_tools", &[("clean.rs", "async fn ok() {}")]);
         let stale = check_async_blocking_io(
             &[clean],
             &[AsyncBlockingAllowEntry {

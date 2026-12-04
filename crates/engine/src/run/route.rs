@@ -4,7 +4,7 @@
 //! - Maps all `8 StopReason × 3 ToolCallShape` combinations deterministically into [`RouteAction`].
 
 use crate::tools::PendingCall;
-use cordis_agent_ir::{AssistantMessage, ContentBlock, Message, StopReason};
+use elfin_ir::{AssistantMessage, ContentBlock, Message, StopReason};
 use std::collections::HashSet;
 
 const SYNTHETIC_TOOL_CALL_ID_MAX_LEN: usize = 40;

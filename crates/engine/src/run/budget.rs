@@ -3,7 +3,7 @@
 
 use crate::error::{EngineError, EngineResult};
 use cordis::core::CancelToken;
-use cordis_agent_ir::{BudgetExceededReason, TurnBudget};
+use elfin_ir::{BudgetExceededReason, TurnBudget};
 use std::time::Duration;
 use tokio::time::Instant;
 

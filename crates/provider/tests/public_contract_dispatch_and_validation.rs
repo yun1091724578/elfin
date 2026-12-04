@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use bytes::Bytes;
 use cordis::core::{App, Plugin};
-use cordis_agent_provider::{
+use elfin_provider::{
     Context, HttpRequest, HttpResponse, HttpTransport, Message, Model, ProviderError,
     ProviderErrorExt, ProviderErrorKind, ProviderPlugin, ProviderPluginConfig, ProviderService,
     SecretString, StreamOptions, WireStreamOptions, PROVIDER_SERVICE_KEY,
@@ -31,7 +31,7 @@ async fn batch3_method_dispatch_matrix_across_value_and_stream_faces() {
     struct StaticOkTransport;
     #[async_trait]
     impl HttpTransport for StaticOkTransport {
-        async fn send(&self, _req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+        async fn send(&self, _req: HttpRequest) -> elfin_provider::Result<HttpResponse> {
             Ok(ok_sse_response("hello matrix"))
         }
     }
@@ -214,10 +214,10 @@ async fn batch3_slow_json_consumer_receives_deltas_and_terminal_error_partial() 
     struct PartialThenErrorTransport;
     #[async_trait]
     impl HttpTransport for PartialThenErrorTransport {
-        async fn send(&self, _req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+        async fn send(&self, _req: HttpRequest) -> elfin_provider::Result<HttpResponse> {
             let mut h = BTreeMap::new();
             h.insert("content-type".to_string(), "text/event-stream".to_string());
-            let chunks: Vec<cordis_agent_provider::Result<Bytes>> = vec![
+            let chunks: Vec<elfin_provider::Result<Bytes>> = vec![
                 Ok(Bytes::from_static(
                     b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"A\"}}]}\n\n",
                 )),
@@ -297,7 +297,7 @@ async fn batch3_structured_abi_error_payload_and_stream_fail_error_contract() {
     struct RateLimitTransport;
     #[async_trait]
     impl HttpTransport for RateLimitTransport {
-        async fn send(&self, _req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+        async fn send(&self, _req: HttpRequest) -> elfin_provider::Result<HttpResponse> {
             Err(
                 ProviderError::new(ProviderErrorKind::RateLimited, "too many requests")
                     .with_status(429)
@@ -443,7 +443,7 @@ fn wire_stream_options_preserves_api_key_over_json_roundtrip() {
 async fn atomic_config_structured_t2_error_and_header_dedup() {
     // 1. Atomic apply_config: a bad second model must not leave partial models/keys registered.
     let svc = ProviderService::new().unwrap();
-    let bad_cfg: cordis_agent_provider::ProviderPluginConfig = serde_json::from_value(json!({
+    let bad_cfg: elfin_provider::ProviderPluginConfig = serde_json::from_value(json!({
         "providers": {
             "good": { "api": "openai-completions", "base_url": "http://mock.local/v1", "api_key": "sk-ok" }
         },
@@ -492,17 +492,17 @@ async fn atomic_config_structured_t2_error_and_header_dedup() {
     let claude = Model::anthropic_messages("claude-sonnet-4", "https://api.anthropic.com");
     let ctx = Context {
         messages: vec![Message::user_text("hi")],
-        tool_choice: Some(cordis_agent_provider::ToolChoice::Required),
+        tool_choice: Some(elfin_provider::ToolChoice::Required),
         ..Default::default()
     };
     let mut opts = StreamOptions {
-        reasoning_effort: Some(cordis_agent_provider::ReasoningEffort::Low),
+        reasoning_effort: Some(elfin_provider::ReasoningEffort::Low),
         ..Default::default()
     };
     opts.headers
         .insert("X-Api-Key".to_string(), "override-key".to_string());
-    let adapter = cordis_agent_provider::AnthropicAdapter;
-    let res = cordis_agent_provider::ApiAdapter::build_request(
+    let adapter = elfin_provider::AnthropicAdapter;
+    let res = elfin_provider::ApiAdapter::build_request(
         &adapter,
         &claude,
         &ctx,
@@ -520,7 +520,7 @@ async fn atomic_config_structured_t2_error_and_header_dedup() {
         headers: BTreeMap::from([("X-Api-Key".to_string(), "override-key".to_string())]),
         ..Default::default()
     };
-    let built = cordis_agent_provider::ApiAdapter::build_request(
+    let built = elfin_provider::ApiAdapter::build_request(
         &adapter,
         &claude,
         &ctx_ok,
@@ -538,7 +538,7 @@ async fn atomic_config_structured_t2_error_and_header_dedup() {
 #[test]
 fn provider_config_schema_matches_config_struct_fields_and_roundtrips() {
     use cordis::core::Plugin;
-    use cordis_agent_provider::{
+    use elfin_provider::{
         ProviderPlugin, ProviderPluginConfig, RetryConfig, StreamLimits, TimeoutConfig,
     };
     use std::collections::BTreeSet;

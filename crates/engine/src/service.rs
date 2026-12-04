@@ -14,7 +14,7 @@ use cordis::core::{
     current_correlation_id, BoxFuture, CallContext, CallOptions, CancelToken, Config, Ctx,
     ErrorPayload, ExternService, Fiber, PushOutcome, ResolveError, SpawnScopedError, StreamSink,
 };
-use cordis_agent_ir::{
+use elfin_ir::{
     AgentEvent, AgentEventEnvelope, CancelOutcome, CancelRequest, RunRequest, RunResult, RunStatus,
     SessionDeleteRequest, SessionDeleteResponse, SessionForkRequest, SessionListResponse,
     SessionRequest, SessionSnapshot, SteerOutcome, SteerRequest, Usage, AGENT_EVENT_SCHEMA_VERSION,
@@ -29,7 +29,7 @@ pub const ENGINE_SERVICE_KEY: &str = "engine@1";
 
 /// Cancel-safe streaming handle for an active `engine@1::run`.
 ///
-/// Guarantees (matching `cordis-agent-provider`'s `AssistantMessageEventStream`):
+/// Guarantees (matching `elfin-provider`'s `AssistantMessageEventStream`):
 /// - Dropping an unfinished [`EngineEventStream`] immediately fires `run_cancel`, letting the
 ///   scoped loop task abort in-flight work, persist transactional history (`<turn_aborted>`),
 ///   and release the session lock cleanly.
@@ -115,7 +115,7 @@ impl Drop for EngineEventStream {
 ///
 /// Decoupled from concrete provider and tool crates: collaborates solely via Cordis
 /// `"provider@1"` (required) and `"tools@1"` (optional) service contracts plus Tier-0
-/// `cordis-agent-ir` DTOs.
+/// `elfin-ir` DTOs.
 ///
 /// ## Value-Face & TraceSink Semantics
 /// - Pre-flight rejections (`BadRequest`, `SessionBusy`, `SessionNotFound`, `QueueFull`,
@@ -569,7 +569,7 @@ impl EngineService {
         source_session_id: &str,
         target_session_id: &str,
         up_to_message_count: Option<usize>,
-    ) -> EngineResult<cordis_agent_ir::SessionForkResponse> {
+    ) -> EngineResult<elfin_ir::SessionForkResponse> {
         self.fork_session_with_cancel(
             source_session_id,
             target_session_id,
@@ -585,7 +585,7 @@ impl EngineService {
         target_session_id: &str,
         up_to_message_count: Option<usize>,
         external_cancel: Option<&CancelToken>,
-    ) -> EngineResult<cordis_agent_ir::SessionForkResponse> {
+    ) -> EngineResult<elfin_ir::SessionForkResponse> {
         validate_session_id(source_session_id)?;
         validate_session_id(target_session_id)?;
         let (max_sessions, eviction) = {
@@ -608,7 +608,7 @@ impl EngineService {
 }
 
 fn parse_wire<T: serde::de::DeserializeOwned>(args: Value, label: &str) -> EngineResult<T> {
-    serde_json::from_value(cordis_agent_ir::unwrap_wire_args(args))
+    serde_json::from_value(elfin_ir::unwrap_wire_args(args))
         .map_err(|e| EngineError::bad_request(format!("invalid engine {label} request: {e}")))
 }
 

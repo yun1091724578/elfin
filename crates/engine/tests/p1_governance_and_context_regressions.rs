@@ -2,7 +2,7 @@ use bytes::Bytes;
 use cordis::core::{
     App, BoxFuture, CallContext, CancelToken, Config, Ctx, Dyn, ErrorPayload, ExternService, Plugin,
 };
-use cordis_agent_engine::{
+use elfin_engine::{
     build_default_tool_policy, ApprovalMode, AssistantMessage, AtomicRunIdGenerator,
     CompactionCheckpoint, ContentBlock, ContextPolicy, ContextPolicyConfig, ContextView,
     CordisApprovalProvider, DefaultContextPolicy, EngineErrorKind, EnginePlugin,
@@ -11,7 +11,7 @@ use cordis_agent_engine::{
     ToolExecutionOutput, ToolPolicy, ToolResultMessage, ToolSpec, Usage, UserContent,
     APPROVAL_SERVICE_KEY, TOOL_NOT_STARTED_PREFIX, TOOL_OUTCOME_UNKNOWN_PREFIX,
 };
-use cordis_agent_provider::{
+use elfin_provider::{
     HttpRequest, HttpResponse, HttpTransport, ProviderPlugin, TapeEntry, TapeReplayTransport,
 };
 use futures_util::stream;
@@ -63,7 +63,7 @@ impl ExternService for MockToolsService {
         Box::pin(async move {
             match method.as_str() {
                 "list" => {
-                    let specs = vec![ToolSpec::serial(cordis_agent_engine::ToolDefinition {
+                    let specs = vec![ToolSpec::serial(elfin_engine::ToolDefinition {
                         name: "write_demo".into(),
                         description: "write".into(),
                         parameters: json!({"type": "object"}),
@@ -264,7 +264,7 @@ impl ToolPolicy for SlowBeforeToolPolicy {
         &self,
         _ctx: ToolCallContext,
         _cancel: CancelToken,
-    ) -> BoxFuture<cordis_agent_engine::EngineResult<ToolDecision>> {
+    ) -> BoxFuture<elfin_engine::EngineResult<ToolDecision>> {
         Box::pin(async move {
             tokio::time::sleep(Duration::from_secs(2)).await;
             Ok(ToolDecision::Allow)
@@ -293,7 +293,7 @@ async fn p1_unified_deadline_before_tool_and_wrapped_error_source_and_spill_fall
     .expect("tools");
     let ctx = &app.root;
 
-    let policies = cordis_agent_engine::EnginePolicies {
+    let policies = elfin_engine::EnginePolicies {
         tool: Arc::new(SlowBeforeToolPolicy),
         ..Default::default()
     };
@@ -461,7 +461,7 @@ async fn p1_context_policy_rejects_tool_result_checkpoint() {
                 parse_error: None,
                 incomplete: false,
             }],
-            api: cordis_agent_provider::Api::OpenAiCompletions,
+            api: elfin_provider::Api::OpenAiCompletions,
             provider: "p".into(),
             model: "m".into(),
             usage: Usage::default(),
@@ -513,7 +513,7 @@ struct AlwaysContextOverflowTransport(AtomicUsize);
 
 #[async_trait::async_trait]
 impl HttpTransport for AlwaysContextOverflowTransport {
-    async fn send(&self, _req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+    async fn send(&self, _req: HttpRequest) -> elfin_provider::Result<HttpResponse> {
         self.0.fetch_add(1, Ordering::Relaxed);
         let body = Bytes::from(
             json!({
@@ -572,14 +572,14 @@ async fn p1_overflow_retries_capped_at_hard_limit_of_8() {
 
 #[tokio::test]
 async fn p1_default_engine_wires_provider_summarizer_when_auto_summarize_true() {
-    use cordis_agent_engine::SessionStore;
+    use elfin_engine::SessionStore;
     assert!(EnginePluginConfig::default().auto_summarize);
 
     #[derive(Clone)]
     struct SummarizerTrackingTransport(Arc<AtomicUsize>);
     #[async_trait::async_trait]
-    impl cordis_agent_provider::HttpTransport for SummarizerTrackingTransport {
-        async fn send(&self, req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+    impl elfin_provider::HttpTransport for SummarizerTrackingTransport {
+        async fn send(&self, req: HttpRequest) -> elfin_provider::Result<HttpResponse> {
             let body_str = String::from_utf8_lossy(&req.body);
             if body_str.contains("Summarize the earlier agent conversation") {
                 self.0.fetch_add(1, Ordering::Relaxed);
@@ -614,15 +614,15 @@ async fn p1_default_engine_wires_provider_summarizer_when_auto_summarize_true() 
         }
     }
 
-    let seed_messages: Vec<cordis_agent_engine::Message> = (0..16)
-        .map(|i| cordis_agent_engine::Message::user_text(format!("msg {i}: {}", "a".repeat(600))))
+    let seed_messages: Vec<elfin_engine::Message> = (0..16)
+        .map(|i| elfin_engine::Message::user_text(format!("msg {i}: {}", "a".repeat(600))))
         .collect();
-    let store = Arc::new(cordis_agent_engine::InMemorySessionStore::new());
+    let store = Arc::new(elfin_engine::InMemorySessionStore::new());
     store
         .append(
             "s-sum",
             0,
-            cordis_agent_engine::SessionAppend {
+            elfin_engine::SessionAppend {
                 messages: seed_messages,
                 ..Default::default()
             },
@@ -690,7 +690,7 @@ async fn p1_async_spill_offload_writes_and_respects_cancel() {
         consecutive_identical_calls: 0,
     };
     let big = ToolExecutionOutput {
-        content: vec![cordis_agent_engine::UserContent::text("x".repeat(4096))],
+        content: vec![elfin_engine::UserContent::text("x".repeat(4096))],
         is_error: false,
     };
 
@@ -718,10 +718,10 @@ async fn p1_async_spill_offload_writes_and_respects_cancel() {
 #[tokio::test]
 async fn phase2_session_approval_macro_service_fork_delete_and_streaming_tool_deltas() {
     use cordis::core::{App, Outcome, TraceRecord, TraceSink};
-    use cordis_agent_engine::{
+    use elfin_engine::{
         AgentEvent, EnginePlugin, EngineService, SessionApprovalPlugin, SessionApprovalService,
     };
-    use cordis_agent_tools::ToolsPlugin;
+    use elfin_tools::ToolsPlugin;
     use std::collections::VecDeque;
     use std::sync::Mutex;
 
@@ -736,7 +736,7 @@ async fn phase2_session_approval_macro_service_fork_delete_and_streaming_tool_de
     struct ScriptedSseTransport(Arc<Mutex<VecDeque<String>>>);
     #[async_trait::async_trait]
     impl HttpTransport for ScriptedSseTransport {
-        async fn send(&self, _req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+        async fn send(&self, _req: HttpRequest) -> elfin_provider::Result<HttpResponse> {
             let sse = self
                 .0
                 .lock()
@@ -895,7 +895,7 @@ async fn phase2_session_approval_macro_service_fork_delete_and_streaming_tool_de
     let rpc_list = app
         .root
         .call_iface_with(
-            cordis_agent_engine::ENGINE_SERVICE_KEY,
+            elfin_engine::ENGINE_SERVICE_KEY,
             1,
             "list_sessions",
             json!({}),
@@ -910,7 +910,7 @@ async fn phase2_session_approval_macro_service_fork_delete_and_streaming_tool_de
     let rpc_fork = app
         .root
         .call_iface_with(
-            cordis_agent_engine::ENGINE_SERVICE_KEY,
+            elfin_engine::ENGINE_SERVICE_KEY,
             1,
             "fork_session",
             json!({ "source_session_id": "s-fork", "target_session_id": "s-rpc-fork" }),
@@ -923,7 +923,7 @@ async fn phase2_session_approval_macro_service_fork_delete_and_streaming_tool_de
     let rpc_del = app
         .root
         .call_iface_with(
-            cordis_agent_engine::ENGINE_SERVICE_KEY,
+            elfin_engine::ENGINE_SERVICE_KEY,
             1,
             "delete_session",
             json!({ "session_id": "s-rpc-fork" }),
@@ -953,8 +953,8 @@ async fn phase2_session_approval_macro_service_fork_delete_and_streaming_tool_de
 
 #[tokio::test]
 async fn fork_session_validates_preconditions_before_lru_eviction() {
-    use cordis_agent_engine::{EnginePlugin, EngineService, RunRequest};
-    use cordis_agent_provider::ProviderPlugin;
+    use elfin_engine::{EnginePlugin, EngineService, RunRequest};
+    use elfin_provider::ProviderPlugin;
     use std::collections::VecDeque;
     use std::sync::Mutex;
 
@@ -962,7 +962,7 @@ async fn fork_session_validates_preconditions_before_lru_eviction() {
     struct OkSseTransport(Arc<Mutex<VecDeque<String>>>);
     #[async_trait::async_trait]
     impl HttpTransport for OkSseTransport {
-        async fn send(&self, _req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+        async fn send(&self, _req: HttpRequest) -> elfin_provider::Result<HttpResponse> {
             let sse = self.0.lock().unwrap().pop_front().expect("sse");
             let bytes = Bytes::from(sse);
             Ok(HttpResponse {
@@ -1059,7 +1059,7 @@ async fn wire_prefix_is_byte_identical_across_multiturn_and_reused_session() {
 
     #[async_trait::async_trait]
     impl HttpTransport for RecordingTransport {
-        async fn send(&self, req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+        async fn send(&self, req: HttpRequest) -> elfin_provider::Result<HttpResponse> {
             let parsed: serde_json::Value =
                 serde_json::from_slice(&req.body).expect("request body must be valid JSON");
             self.captured.lock().unwrap().push(parsed);

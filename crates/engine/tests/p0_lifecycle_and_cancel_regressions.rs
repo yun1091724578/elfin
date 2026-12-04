@@ -1,14 +1,14 @@
 use cordis::core::{
     App, BoxFuture, CallContext, CancelToken, Config, Ctx, Dyn, ExternService, Plugin,
 };
-use cordis_agent_engine::{
+use elfin_engine::{
     AgentEvent, BudgetExceededReason, Clock, ContentBlock, EngineErrorKind, EnginePlugin,
     EnginePluginConfig, EngineResult, EngineService, InMemorySessionStore, Message, RunObserver,
     RunRequest, RunStatus, SessionAppend, SessionRecord, SessionStore, SteerRequest,
     ToolDefinition, ToolExecutionOutput, ToolSpec, TurnBudget, UserContent, MAX_SAFE_TIMEOUT_MS,
     TOOLS_SERVICE_KEY,
 };
-use cordis_agent_provider::{ProviderPlugin, TapeEntry, TapeReplayTransport};
+use elfin_provider::{ProviderPlugin, TapeEntry, TapeReplayTransport};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -507,7 +507,7 @@ async fn p0_in_memory_store_cancelled_with_ctx_has_zero_side_effects() {
     let store = InMemorySessionStore::new();
     let cancel = CancelToken::new();
     cancel.cancel();
-    let ctx = cordis_agent_engine::StoreCallCtx::new(cancel, None);
+    let ctx = elfin_engine::StoreCallCtx::new(cancel, None);
 
     let err = store
         .append_with_ctx(
@@ -594,7 +594,7 @@ impl RunObserver for OrderedObserver {
     fn on_event<'a>(
         &'a self,
         _ctx: &'a Ctx,
-        env: &'a cordis_agent_engine::AgentEventEnvelope,
+        env: &'a elfin_engine::AgentEventEnvelope,
     ) -> BoxFuture<()> {
         let log = Arc::clone(&self.log);
         let delay_finished = self.delay_finished;

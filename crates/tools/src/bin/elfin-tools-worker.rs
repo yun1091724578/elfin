@@ -1,6 +1,6 @@
 //! Out-of-process T3 `tools@1` worker binary speaking `tools-wire/1` (NDJSON over stdin/stdout).
 //!
-//! Reuses [`cordis_agent_tools::ToolsService`] verbatim inside an isolated child process:
+//! Reuses [`elfin_tools::ToolsService`] verbatim inside an isolated child process:
 //! - Emits `Hello` handshake on startup;
 //! - Answers `Ping` via a high-priority lane on a dedicated stdout writer OS thread so neither
 //!   heartbeats nor Tokio worker threads ever block on pipe `write_all`;
@@ -10,11 +10,11 @@
 //!   exits immediately once `in_flight` drains on `Shutdown` / EOF (via `tokio::sync::Notify`).
 
 use cordis::core::CancelToken;
-use cordis_agent_tools::remote::wire::{
+use elfin_tools::remote::wire::{
     read_bounded_line, BoundedLine, HostToWorker, WireCallerIdentity, WireErrorCodes,
     WireErrorPayload, WorkerToHost, DEFAULT_MAX_FRAME_BYTES, MAX_ALLOWED_FRAME_BYTES,
 };
-use cordis_agent_tools::{
+use elfin_tools::{
     tools_wire_error_codes, ToolExecutionRequest, ToolsPluginConfig, ToolsService,
     WIRE_PROTOCOL_VERSION,
 };

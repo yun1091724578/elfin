@@ -1,22 +1,22 @@
 [package]
-name = "cordis-agent-eval"
+name = "elfin-eval"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish = false
-description = "Deterministic offline agent evaluation & benchmark harness for cordis-agent"
+description = "Deterministic offline agent evaluation & benchmark harness for elfin"
 
 [[bin]]
-name = "cordis-agent-eval"
+name = "elfin-eval"
 path = "src/main.rs"
 
 [dependencies]
-cordis-agent-ir.workspace = true
-cordis-agent-provider = { path = "../provider" }
-cordis-agent-tools = { path = "../tools" }
-cordis-agent-session = { path = "../session" }
-cordis-agent-engine = { path = "../engine" }
+elfin-ir.workspace = true
+elfin-provider = { path = "../provider" }
+elfin-tools = { path = "../tools" }
+elfin-session = { path = "../session" }
+elfin-engine = { path = "../engine" }
 cordis.workspace = true
 cordis-process.workspace = true
 tokio.workspace = true

@@ -2,7 +2,7 @@
 //!
 //! Strictly decoupled from concrete provider, tool, and persistence crates:
 //! collaborates exclusively via Cordis `"provider@1"` (required) and `"tools@1"` (optional)
-//! service contracts plus Tier-0 `cordis-agent-ir` DTOs.
+//! service contracts plus Tier-0 `elfin-ir` DTOs.
 
 pub mod config;
 pub mod error;
@@ -41,7 +41,7 @@ pub use tools::{
     TOOL_OUTCOME_UNKNOWN_PREFIX,
 };
 
-pub use cordis_agent_ir::{
+pub use elfin_ir::{
     AgentEvent, AgentEventEnvelope, ApprovalRequest, ApprovalResponse, AssistantMessage,
     AssistantMessageEvent, BudgetExceededReason, CancelOutcome, CancelRequest,
     CompactionCheckpoint, ContentBlock, Context, Message, ProviderCallRequest, ProviderErrorKind,

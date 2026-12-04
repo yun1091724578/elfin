@@ -1,5 +1,5 @@
 [package]
-name = "cordis-agent-provider"
+name = "elfin-provider"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -7,7 +7,7 @@ license.workspace = true
 description = "Unified multi-provider LLM plugin (OpenAI Chat Completions, OpenAI Responses, Anthropic Messages) for rust-cordis"
 
 [dependencies]
-cordis-agent-ir.workspace = true
+elfin-ir.workspace = true
 cordis.workspace = true
 tokio.workspace = true
 serde.workspace = true

@@ -17,7 +17,7 @@ use crate::session::{
 };
 use crate::tools::{make_not_started_result, PendingCall, TOOL_OUTCOME_UNKNOWN_PREFIX};
 use cordis::core::CancelToken;
-use cordis_agent_ir::{
+use elfin_ir::{
     AssistantMessage, CompactionCheckpoint, ContentBlock, Message, ToolResultMessage, UserContent,
 };
 use std::collections::HashSet;

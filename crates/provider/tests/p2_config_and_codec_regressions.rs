@@ -1,9 +1,9 @@
 use cordis::core::App;
-use cordis_agent_ir::{ModelCost, ModelRef, Usage};
-use cordis_agent_provider::config::validate_config_static;
-use cordis_agent_provider::partial_json::parse_partial_json;
-use cordis_agent_provider::sse::SseEvent;
-use cordis_agent_provider::{
+use elfin_ir::{ModelCost, ModelRef, Usage};
+use elfin_provider::config::validate_config_static;
+use elfin_provider::partial_json::parse_partial_json;
+use elfin_provider::sse::SseEvent;
+use elfin_provider::{
     parse_retry_after, transform_messages, Api, ApiAdapter, AssistantMessage, ContentBlock,
     DecoderSink, Message, Model, OpenAiCompletionsAdapter, OpenAiResponsesAdapter, ProviderPlugin,
     ProviderPluginConfig, ProviderService, StopReason,
@@ -43,7 +43,7 @@ fn p2_config_rejects_header_crlf_injection_even_with_env_placeholder() {
     let mut cfg = ProviderPluginConfig::default();
     cfg.providers.insert(
         "oai".into(),
-        cordis_agent_provider::config::ProviderEntryConfig {
+        elfin_provider::config::ProviderEntryConfig {
             api: Api::OpenAiCompletions,
             base_url: "https://api.openai.com/v1".into(),
             api_key: Some("sk-${KEY}\r\nX-Evil: 1".into()),

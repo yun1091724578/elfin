@@ -1,7 +1,7 @@
-//! Executable architecture & supply-chain governance for `cordis-agent`.
+//! Executable architecture & supply-chain governance for `elfin`.
 //!
 //! Guards enforced:
-//! 1. Workspace crate tier DAG & Tier-0 (`cordis-agent-ir`) strict dependency allowlist.
+//! 1. Workspace crate tier DAG & Tier-0 (`elfin-ir`) strict dependency allowlist.
 //! 2. Module boundary AST guard (`syn`): `crates/provider/src/adapters/*` must never reference
 //!    `crate::service` or `crate::plugin`.
 //! 3. Production task/thread spawn inventory (`syn`) with liveness-pinned allowlist.
@@ -43,7 +43,7 @@ struct SpawnAllowEntry {
 /// allowlisted spawn with an unregistered one elsewhere in the same file always fails CI.
 /// Background async tasks still run exclusively via fiber-scoped `Ctx::spawn_scoped`; the single
 /// pinned entry below is `std::process::Command::spawn()` for OS subprocess execution inside
-/// `cordis-agent-tools` (reaped via RAII `ChildGuard` + process-tree termination on cancel/timeout).
+/// `elfin-tools` (reaped via RAII `ChildGuard` + process-tree termination on cancel/timeout).
 const PRODUCTION_SPAWN_ALLOWLIST: &[SpawnAllowEntry] = &[
     SpawnAllowEntry {
         file: "crates/tools/src/shell.rs",
@@ -60,14 +60,14 @@ const PRODUCTION_SPAWN_ALLOWLIST: &[SpawnAllowEntry] = &[
         boundary: "std::process::Command::spawn for stdio MCP server subprocess; reaped by ManagedChild Job Object / process-tree kill on cancel, timeout, or App::close",
     },
     SpawnAllowEntry {
-        file: "crates/tools/src/bin/cordis-agent-tools-worker.rs",
+        file: "crates/tools/src/bin/elfin-tools-worker.rs",
         enclosing_fn: "spawn_worker_io_thread",
         call_kind: ".spawn()",
         count: 1,
         boundary: "dedicated bounded stdin reader and priority stdout writer threads inside standalone T3 worker process; exit cleanly on host EOF or Shutdown",
     },
     SpawnAllowEntry {
-        file: "crates/tools/src/bin/cordis-agent-tools-worker.rs",
+        file: "crates/tools/src/bin/elfin-tools-worker.rs",
         enclosing_fn: "spawn_worker_request",
         call_kind: "tokio::spawn()",
         count: 1,
@@ -101,7 +101,7 @@ struct CrateRule {
 
 const CRATE_RULES: &[CrateRule] = &[
     CrateRule {
-        name: "cordis-agent-ir",
+        name: "elfin-ir",
         tier: 0,
         allowed_deps_only: Some(&["serde", "serde_json", "thiserror"]),
         forbidden_deps: &[
@@ -115,69 +115,69 @@ const CRATE_RULES: &[CrateRule] = &[
         forbidden_tokio_features: &["full"],
     },
     CrateRule {
-        name: "cordis-agent-provider",
+        name: "elfin-provider",
         tier: 1,
         allowed_deps_only: None,
         forbidden_deps: &[
             "rust-cordis-host",
-            "cordis-agent-invoker",
-            "cordis-agent-engine",
-            "cordis-agent-tools",
-            "cordis-agent-session",
-            "cordis-agent-cli",
-            "cordis-agent-tui",
+            "elfin-invoker",
+            "elfin-engine",
+            "elfin-tools",
+            "elfin-session",
+            "elfin-cli",
+            "elfin-tui",
         ],
         forbidden_tokio_features: &["full"],
     },
     CrateRule {
-        name: "cordis-agent-tools",
+        name: "elfin-tools",
         tier: 1,
         allowed_deps_only: None,
         forbidden_deps: &[
             "rust-cordis-host",
-            "cordis-agent-invoker",
-            "cordis-agent-provider",
-            "cordis-agent-engine",
-            "cordis-agent-session",
-            "cordis-agent-cli",
-            "cordis-agent-tui",
+            "elfin-invoker",
+            "elfin-provider",
+            "elfin-engine",
+            "elfin-session",
+            "elfin-cli",
+            "elfin-tui",
         ],
         forbidden_tokio_features: &["full"],
     },
     CrateRule {
-        name: "cordis-agent-session",
+        name: "elfin-session",
         tier: 1,
         allowed_deps_only: None,
         forbidden_deps: &[
             "rust-cordis-host",
-            "cordis-agent-invoker",
-            "cordis-agent-provider",
-            "cordis-agent-tools",
-            "cordis-agent-engine",
-            "cordis-agent-cli",
-            "cordis-agent-tui",
+            "elfin-invoker",
+            "elfin-provider",
+            "elfin-tools",
+            "elfin-engine",
+            "elfin-cli",
+            "elfin-tui",
         ],
         forbidden_tokio_features: &["full"],
     },
     CrateRule {
-        name: "cordis-agent-engine",
+        name: "elfin-engine",
         tier: 2,
         allowed_deps_only: None,
         forbidden_deps: &[
             "rust-cordis-host",
-            "cordis-agent-provider",
-            "cordis-agent-tools",
-            "cordis-agent-session",
-            "cordis-agent-cli",
-            "cordis-agent-tui",
+            "elfin-provider",
+            "elfin-tools",
+            "elfin-session",
+            "elfin-cli",
+            "elfin-tui",
         ],
         forbidden_tokio_features: &["full"],
     },
     CrateRule {
-        name: "cordis-agent-eval",
+        name: "elfin-eval",
         tier: 3,
         allowed_deps_only: None,
-        forbidden_deps: &["rust-cordis-host", "cordis-agent-cli", "cordis-agent-tui"],
+        forbidden_deps: &["rust-cordis-host", "elfin-cli", "elfin-tui"],
         forbidden_tokio_features: &["full"],
     },
 ];
@@ -831,7 +831,7 @@ fn check_adapter_source(
         "adapter 层",
         file_label,
         module_parts,
-        "cordis_agent_provider",
+        "elfin_provider",
         &["service", "plugin"],
         forbidden_root_reexports,
     )
@@ -964,7 +964,7 @@ fn check_engine_boundaries(repo_root: &Path) -> Vec<String> {
                 "engine service 层",
                 &label,
                 parts,
-                "cordis_agent_engine",
+                "elfin_engine",
                 &["plugin"],
                 &forbidden_for_service,
             ));
@@ -975,7 +975,7 @@ fn check_engine_boundaries(repo_root: &Path) -> Vec<String> {
                 "engine core 层",
                 &label,
                 parts,
-                "cordis_agent_engine",
+                "elfin_engine",
                 &["service", "plugin"],
                 &forbidden_for_core,
             ));
@@ -1043,9 +1043,9 @@ fn check_no_ir_reference(source: &str, file_label: &str) -> Vec<String> {
             let mut prefix = Vec::new();
             flatten_use_tree_with_glob(&mut prefix, &node.tree, &mut paths);
             for (segs, _) in paths {
-                if segs.first().map(String::as_str) == Some("cordis_agent_ir") {
+                if segs.first().map(String::as_str) == Some("elfin_ir") {
                     self.violations.push(format!(
-                        "{}: 通用 T3 载体层禁止依赖 `cordis_agent_ir`（命中 `{}`）",
+                        "{}: 通用 T3 载体层禁止依赖 `elfin_ir`（命中 `{}`）",
                         self.file_label,
                         segs.join("::")
                     ));
@@ -1056,9 +1056,9 @@ fn check_no_ir_reference(source: &str, file_label: &str) -> Vec<String> {
 
         fn visit_path(&mut self, node: &'ast syn::Path) {
             let segs: Vec<String> = node.segments.iter().map(|s| ident_name(&s.ident)).collect();
-            if segs.first().map(String::as_str) == Some("cordis_agent_ir") {
+            if segs.first().map(String::as_str) == Some("elfin_ir") {
                 self.violations.push(format!(
-                    "{}: 通用 T3 载体层禁止依赖 `cordis_agent_ir`（命中 `{}`）",
+                    "{}: 通用 T3 载体层禁止依赖 `elfin_ir`（命中 `{}`）",
                     self.file_label,
                     segs.join("::")
                 ));
@@ -2594,7 +2594,7 @@ mod tests {
         fn new(label: &str) -> Self {
             let n = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
             let path = std::env::temp_dir().join(format!(
-                "cordis-agent-arch-test-{label}-{}-{n}",
+                "elfin-arch-test-{label}-{}-{n}",
                 std::process::id()
             ));
             let _ = std::fs::remove_dir_all(&path);
@@ -2626,26 +2626,26 @@ mod tests {
         let bad_metadata = json!({
             "packages": [
                 {
-                    "name": "cordis-agent-ir",
+                    "name": "elfin-ir",
                     "manifest_path": "/repo/crates/agent-ir/Cargo.toml",
                     "dependencies": [
                         { "name": "serde", "kind": null, "features": [] },
                         { "name": "tokio", "kind": null, "features": [] },
                         { "name": "reqwest", "kind": null, "features": [] },
-                        { "name": "cordis-agent-provider", "kind": null, "features": [] }
+                        { "name": "elfin-provider", "kind": null, "features": [] }
                     ]
                 },
                 {
-                    "name": "cordis-agent-provider",
+                    "name": "elfin-provider",
                     "manifest_path": "/repo/crates/provider/Cargo.toml",
                     "dependencies": [
-                        { "name": "cordis-agent-ir", "kind": null, "features": [] },
+                        { "name": "elfin-ir", "kind": null, "features": [] },
                         { "name": "rust-cordis-host", "kind": null, "features": [] },
                         { "name": "tokio", "kind": null, "features": ["full"] }
                     ]
                 },
                 {
-                    "name": "cordis-agent-rogue",
+                    "name": "elfin-rogue",
                     "manifest_path": "/repo/crates/rogue/Cargo.toml",
                     "dependencies": []
                 }
@@ -2668,25 +2668,25 @@ mod tests {
         assert!(
             violations
                 .iter()
-                .any(|v| v.contains("逆向跨层依赖") && v.contains("cordis-agent-provider")),
+                .any(|v| v.contains("逆向跨层依赖") && v.contains("elfin-provider")),
             "{violations:?}"
         );
         assert!(
             violations
                 .iter()
-                .any(|v| v.contains("cordis-agent-provider") && v.contains("rust-cordis-host")),
+                .any(|v| v.contains("elfin-provider") && v.contains("rust-cordis-host")),
             "{violations:?}"
         );
         assert!(
             violations
                 .iter()
-                .any(|v| v.contains("cordis-agent-provider") && v.contains("full")),
+                .any(|v| v.contains("elfin-provider") && v.contains("full")),
             "{violations:?}"
         );
         assert!(
             violations
                 .iter()
-                .any(|v| v.contains("未登记分层") && v.contains("cordis-agent-rogue")),
+                .any(|v| v.contains("未登记分层") && v.contains("elfin-rogue")),
             "{violations:?}"
         );
     }
@@ -2697,17 +2697,17 @@ mod tests {
         let forwarded_metadata = json!({
             "packages": [
                 {
-                    "name": "cordis-agent-ir",
+                    "name": "elfin-ir",
                     "manifest_path": "/repo/crates/agent-ir/Cargo.toml",
                     "dependencies": [
                         { "name": "serde", "kind": null, "features": [] }
                     ]
                 },
                 {
-                    "name": "cordis-agent-provider",
+                    "name": "elfin-provider",
                     "manifest_path": "/repo/crates/provider/Cargo.toml",
                     "dependencies": [
-                        { "name": "cordis-agent-ir", "kind": null, "features": [] },
+                        { "name": "elfin-ir", "kind": null, "features": [] },
                         { "name": "tokio", "rename": "tk", "kind": null, "features": ["rt"] }
                     ],
                     "features": {
@@ -2716,10 +2716,10 @@ mod tests {
                     }
                 },
                 {
-                    "name": "cordis-agent-engine",
+                    "name": "elfin-engine",
                     "manifest_path": "/repo/crates/engine/Cargo.toml",
                     "dependencies": [
-                        { "name": "cordis-agent-ir", "kind": null, "features": [] }
+                        { "name": "elfin-ir", "kind": null, "features": [] }
                     ]
                 }
             ]
@@ -2742,32 +2742,32 @@ mod tests {
     #[test]
     fn crate_dag_guard_enforces_engine_tier2_service_decoupling() {
         let root = PathBuf::from("/repo");
-        // Normal dependency on `cordis-agent-provider` / `tools` / `session` / `host` must fail,
-        // while a `dev` dependency on `cordis-agent-provider` (for Tape replay E2E tests) passes.
+        // Normal dependency on `elfin-provider` / `tools` / `session` / `host` must fail,
+        // while a `dev` dependency on `elfin-provider` (for Tape replay E2E tests) passes.
         let bad_metadata = json!({
             "packages": [
                 {
-                    "name": "cordis-agent-ir",
+                    "name": "elfin-ir",
                     "manifest_path": "/repo/crates/agent-ir/Cargo.toml",
                     "dependencies": [
                         { "name": "serde", "kind": null, "features": [] }
                     ]
                 },
                 {
-                    "name": "cordis-agent-provider",
+                    "name": "elfin-provider",
                     "manifest_path": "/repo/crates/provider/Cargo.toml",
                     "dependencies": [
-                        { "name": "cordis-agent-ir", "kind": null, "features": [] }
+                        { "name": "elfin-ir", "kind": null, "features": [] }
                     ]
                 },
                 {
-                    "name": "cordis-agent-engine",
+                    "name": "elfin-engine",
                     "manifest_path": "/repo/crates/engine/Cargo.toml",
                     "dependencies": [
-                        { "name": "cordis-agent-ir", "kind": null, "features": [] },
-                        { "name": "cordis-agent-provider", "kind": null, "features": [] },
-                        { "name": "cordis-agent-tools", "kind": null, "features": [] },
-                        { "name": "cordis-agent-session", "kind": null, "features": [] },
+                        { "name": "elfin-ir", "kind": null, "features": [] },
+                        { "name": "elfin-provider", "kind": null, "features": [] },
+                        { "name": "elfin-tools", "kind": null, "features": [] },
+                        { "name": "elfin-session", "kind": null, "features": [] },
                         { "name": "rust-cordis-host", "kind": null, "features": [] },
                         { "name": "tokio", "kind": null, "features": ["full"] }
                     ]
@@ -2776,16 +2776,16 @@ mod tests {
         });
         let violations = check_metadata_dag(&bad_metadata, &root, CRATE_RULES);
         for forbidden in [
-            "cordis-agent-provider",
-            "cordis-agent-tools",
-            "cordis-agent-session",
+            "elfin-provider",
+            "elfin-tools",
+            "elfin-session",
             "rust-cordis-host",
             "full",
         ] {
             assert!(
                 violations
                     .iter()
-                    .any(|v| v.contains("cordis-agent-engine") && v.contains(forbidden)),
+                    .any(|v| v.contains("elfin-engine") && v.contains(forbidden)),
                 "expected violation for {forbidden}, got {violations:?}"
             );
         }
@@ -2793,53 +2793,53 @@ mod tests {
         let good_metadata = json!({
             "packages": [
                 {
-                    "name": "cordis-agent-ir",
+                    "name": "elfin-ir",
                     "manifest_path": "/repo/crates/agent-ir/Cargo.toml",
                     "dependencies": [
                         { "name": "serde", "kind": null, "features": [] }
                     ]
                 },
                 {
-                    "name": "cordis-agent-provider",
+                    "name": "elfin-provider",
                     "manifest_path": "/repo/crates/provider/Cargo.toml",
                     "dependencies": [
-                        { "name": "cordis-agent-ir", "kind": null, "features": [] }
+                        { "name": "elfin-ir", "kind": null, "features": [] }
                     ]
                 },
                 {
-                    "name": "cordis-agent-tools",
+                    "name": "elfin-tools",
                     "manifest_path": "/repo/crates/tools/Cargo.toml",
                     "dependencies": [
-                        { "name": "cordis-agent-ir", "kind": null, "features": [] }
+                        { "name": "elfin-ir", "kind": null, "features": [] }
                     ]
                 },
                 {
-                    "name": "cordis-agent-session",
+                    "name": "elfin-session",
                     "manifest_path": "/repo/crates/session/Cargo.toml",
                     "dependencies": [
-                        { "name": "cordis-agent-ir", "kind": null, "features": [] }
+                        { "name": "elfin-ir", "kind": null, "features": [] }
                     ]
                 },
                 {
-                    "name": "cordis-agent-engine",
+                    "name": "elfin-engine",
                     "manifest_path": "/repo/crates/engine/Cargo.toml",
                     "dependencies": [
-                        { "name": "cordis-agent-ir", "kind": null, "features": [] },
+                        { "name": "elfin-ir", "kind": null, "features": [] },
                         { "name": "rust-cordis-sdk", "kind": null, "features": [] },
-                        { "name": "cordis-agent-provider", "kind": "dev", "features": [] },
-                        { "name": "cordis-agent-tools", "kind": "dev", "features": [] },
-                        { "name": "cordis-agent-session", "kind": "dev", "features": [] }
+                        { "name": "elfin-provider", "kind": "dev", "features": [] },
+                        { "name": "elfin-tools", "kind": "dev", "features": [] },
+                        { "name": "elfin-session", "kind": "dev", "features": [] }
                     ]
                 },
                 {
-                    "name": "cordis-agent-eval",
+                    "name": "elfin-eval",
                     "manifest_path": "/repo/crates/eval/Cargo.toml",
                     "dependencies": [
-                        { "name": "cordis-agent-ir", "kind": null, "features": [] },
-                        { "name": "cordis-agent-provider", "kind": null, "features": [] },
-                        { "name": "cordis-agent-tools", "kind": null, "features": [] },
-                        { "name": "cordis-agent-session", "kind": null, "features": [] },
-                        { "name": "cordis-agent-engine", "kind": null, "features": [] }
+                        { "name": "elfin-ir", "kind": null, "features": [] },
+                        { "name": "elfin-provider", "kind": null, "features": [] },
+                        { "name": "elfin-tools", "kind": null, "features": [] },
+                        { "name": "elfin-session", "kind": null, "features": [] },
+                        { "name": "elfin-engine", "kind": null, "features": [] }
                     ]
                 }
             ]
@@ -3304,7 +3304,7 @@ version = "0.59.0"
             "mod a { mod b { fn f() { let _ = super::super::super::super::plugin::ProviderPlugin; } } }",
             "extern crate self as me; use me::service::ProviderService;",
             "use me::ProviderService; extern crate self as me;",
-            "use cordis_agent_provider::service::ProviderService;",
+            "use elfin_provider::service::ProviderService;",
             "use crate::svc::ProviderService;",
             "fn f() { my_macro!(crate::service::ProviderService); }",
         ] {
@@ -3350,7 +3350,7 @@ version = "0.59.0"
             "use crate::plugin::EnginePlugin;",
             "use crate::EnginePlugin;",
             "use super::service::EngineEventStream;",
-            "use cordis_agent_engine::service::EngineService;",
+            "use elfin_engine::service::EngineService;",
             "fn f() { let _ = crate::service::ENGINE_SERVICE_KEY; }",
             "fn f() { my_macro!(crate::plugin::EnginePlugin); }",
         ] {
@@ -3359,7 +3359,7 @@ version = "0.59.0"
                 "engine core 层",
                 "crates/engine/src/loop_runner.rs",
                 vec!["loop_runner".to_string()],
-                "cordis_agent_engine",
+                "elfin_engine",
                 &["service", "plugin"],
                 &forbidden_core,
             );
@@ -3380,7 +3380,7 @@ version = "0.59.0"
             "engine core 层",
             "crates/engine/src/loop_runner.rs",
             vec!["loop_runner".to_string()],
-            "cordis_agent_engine",
+            "elfin_engine",
             &["service", "plugin"],
             &forbidden_core,
         );
@@ -3390,14 +3390,14 @@ version = "0.59.0"
             "use crate::plugin::EnginePlugin;",
             "use crate::EnginePlugin;",
             "use super::plugin::EnginePlugin;",
-            "use cordis_agent_engine::plugin::EnginePlugin;",
+            "use elfin_engine::plugin::EnginePlugin;",
         ] {
             let v = check_module_boundary_source(
                 bad_service,
                 "engine service 层",
                 "crates/engine/src/service.rs",
                 vec!["service".to_string()],
-                "cordis_agent_engine",
+                "elfin_engine",
                 &["plugin"],
                 &forbidden_service,
             );
@@ -3419,7 +3419,7 @@ version = "0.59.0"
                 "engine core 层",
                 "crates/engine/src/run/tool_phase.rs",
                 vec!["run".to_string(), "tool_phase".to_string()],
-                "cordis_agent_engine",
+                "elfin_engine",
                 &["service", "plugin"],
                 &forbidden_core,
             );
@@ -3451,14 +3451,14 @@ version = "0.59.0"
             "use crate::error::ToolsError;",
             "use crate::ToolsError;",
             "use super::super::config::ToolsPluginConfig;",
-            "use cordis_agent_tools::plugin::ToolsPlugin;",
+            "use elfin_tools::plugin::ToolsPlugin;",
         ] {
             let v = check_module_boundary_source(
                 bad,
                 "通用 T3 载体层",
                 "crates/tools/src/remote/supervisor.rs",
                 vec!["remote".to_string(), "supervisor".to_string()],
-                "cordis_agent_tools",
+                "elfin_tools",
                 REMOTE_CARRIER_FORBIDDEN_ROOTS,
                 &forbidden,
             );
@@ -3468,12 +3468,9 @@ version = "0.59.0"
             );
         }
 
-        let ir_leak = "use cordis_agent_ir::ToolExecutionRequest;";
+        let ir_leak = "use elfin_ir::ToolExecutionRequest;";
         let v_ir = check_no_ir_reference(ir_leak, "crates/tools/src/remote/wire.rs");
-        assert!(
-            !v_ir.is_empty(),
-            "通用 T3 载体依赖 `cordis_agent_ir` 必须被拦截"
-        );
+        assert!(!v_ir.is_empty(), "通用 T3 载体依赖 `elfin_ir` 必须被拦截");
 
         let clean = r#"
             use crate::blocking::{run_blocking_io, BlockingError};
@@ -3485,7 +3482,7 @@ version = "0.59.0"
             "通用 T3 载体层",
             "crates/tools/src/remote/supervisor.rs",
             vec!["remote".to_string(), "supervisor".to_string()],
-            "cordis_agent_tools",
+            "elfin_tools",
             REMOTE_CARRIER_FORBIDDEN_ROOTS,
             &forbidden,
         );

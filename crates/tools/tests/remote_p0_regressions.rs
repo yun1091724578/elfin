@@ -1,8 +1,8 @@
 use cordis::core::{App, CallOptions, CancelToken, ErrorPayload, Plugin};
-use cordis_agent_ir::MAX_SAFE_TIMEOUT_MS;
-use cordis_agent_tools::remote::supervisor::{WorkerSpec, WorkerSupervisor};
-use cordis_agent_tools::remote::wire::WireErrorCodes;
-use cordis_agent_tools::{
+use elfin_ir::MAX_SAFE_TIMEOUT_MS;
+use elfin_tools::remote::supervisor::{WorkerSpec, WorkerSupervisor};
+use elfin_tools::remote::wire::WireErrorCodes;
+use elfin_tools::{
     RemoteToolsConfig, RemoteToolsPlugin, ToolsPlugin, ToolsPluginConfig, ERROR_CODE_DISCONNECTED,
     ERROR_CODE_UNAVAILABLE, TOOLS_SERVICE_KEY,
 };
@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 static P0_WS_SEQ: AtomicU64 = AtomicU64::new(1);
-const WORKER_BIN: &str = env!("CARGO_BIN_EXE_cordis-agent-tools-worker");
+const WORKER_BIN: &str = env!("CARGO_BIN_EXE_elfin-tools-worker");
 
 struct TempWorkspace {
     path: PathBuf,

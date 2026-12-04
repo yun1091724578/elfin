@@ -1,5 +1,5 @@
 //! Long-horizon multi-dimensional KV-cache benchmark (`--long-horizon`) and Second-Order
-//! Meta-RSI loop (`--meta-rsi` / `--meta-rsi-live`) optimizing `cordis-agent`'s own
+//! Meta-RSI loop (`--meta-rsi` / `--meta-rsi-live`) optimizing `elfin`'s own
 //! `crates/engine/src/policy/context.rs` inside an isolated git worktree.
 //!
 //! Architecture & hygiene invariants:
@@ -9,19 +9,19 @@
 
 use bytes::Bytes;
 use cordis::core::{App, CancelToken};
-use cordis_agent_engine::policy::estimate_context_tokens;
-use cordis_agent_engine::{
+use cordis_process::run_blocking_io;
+use elfin_engine::policy::estimate_context_tokens;
+use elfin_engine::{
     AssistantMessage, CompactionCheckpoint, ContentBlock, ContextPolicy, ContextPolicyConfig,
     ContextView, DefaultContextPolicy, EnginePlugin, EngineService, Message, RunRequest, RunStatus,
     SessionApprovalPlugin, SessionApprovalService, StopReason, ToolDefinition, ToolResultMessage,
     TurnBudget, Usage, UserContent,
 };
-use cordis_agent_ir::{Api, ImageContent};
-use cordis_agent_provider::{
+use elfin_ir::{Api, ImageContent};
+use elfin_provider::{
     HttpRequest, HttpResponse, HttpTransport, ProviderError, ProviderErrorKind, ProviderPlugin,
 };
-use cordis_agent_tools::ToolsPlugin;
-use cordis_process::run_blocking_io;
+use elfin_tools::ToolsPlugin;
 use futures_util::stream;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -96,7 +96,7 @@ struct KvCacheAccountingTransport(Arc<Mutex<KvAccountingState>>);
 
 #[async_trait::async_trait]
 impl HttpTransport for KvCacheAccountingTransport {
-    async fn send(&self, req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+    async fn send(&self, req: HttpRequest) -> elfin_provider::Result<HttpResponse> {
         let parsed: Value = serde_json::from_slice(&req.body).map_err(|e| {
             ProviderError::new(ProviderErrorKind::Protocol, format!("invalid JSON: {e}"))
         })?;
@@ -448,7 +448,7 @@ fn find_repo_root_sync() -> Result<PathBuf, String> {
             return Ok(cur);
         }
         if !cur.pop() {
-            return Err("could not locate cordis-agent git root".to_string());
+            return Err("could not locate elfin git root".to_string());
         }
     }
 }
@@ -459,11 +459,11 @@ fn meta_target_dir() -> PathBuf {
             if !local_app.trim().is_empty() {
                 return PathBuf::from(local_app)
                     .join("Temp")
-                    .join("cordis_agent_meta_rsi_target");
+                    .join("elfin_meta_rsi_target");
             }
         }
     }
-    std::env::temp_dir().join("cordis_agent_meta_rsi_target")
+    std::env::temp_dir().join("elfin_meta_rsi_target")
 }
 
 fn create_regressed_worktree_sync(repo_root: &Path) -> Result<PathBuf, String> {
@@ -578,7 +578,7 @@ fn evaluate_worktree_gates_sync(wt: &Path, target_dir: &Path) -> GateEvalOutput 
             "--locked",
             "--offline",
             "-p",
-            "cordis-agent-engine",
+            "elfin-engine",
             "--lib",
         ],
     );
@@ -592,7 +592,7 @@ fn evaluate_worktree_gates_sync(wt: &Path, target_dir: &Path) -> GateEvalOutput 
             "--locked",
             "--offline",
             "-p",
-            "cordis-agent-eval",
+            "elfin-eval",
             "--",
             "--long-horizon",
             "--json",
@@ -611,7 +611,7 @@ fn evaluate_worktree_gates_sync(wt: &Path, target_dir: &Path) -> GateEvalOutput 
             "--locked",
             "--offline",
             "-p",
-            "cordis-agent-eval",
+            "elfin-eval",
             "--",
             "--bench-iters",
             "0",
@@ -690,7 +690,7 @@ struct ScriptedMetaTransport(Arc<Mutex<VecDeque<String>>>);
 
 #[async_trait::async_trait]
 impl HttpTransport for ScriptedMetaTransport {
-    async fn send(&self, _req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+    async fn send(&self, _req: HttpRequest) -> elfin_provider::Result<HttpResponse> {
         let sse = self.0.lock().unwrap().pop_front().ok_or_else(|| {
             ProviderError::new(ProviderErrorKind::Protocol, "scripted meta SSE exhausted")
         })?;
@@ -817,7 +817,7 @@ async fn run_meta_rsi_demo_in_wt(wt: &Path, started: Instant) -> Result<MetaRsiR
                 "--locked",
                 "--offline",
                 "-p",
-                "cordis-agent-eval",
+                "elfin-eval",
                 "--",
                 "--long-horizon",
                 "--json",
@@ -1027,7 +1027,7 @@ async fn run_meta_rsi_live_in_wt(
                 "--locked",
                 "--offline",
                 "-p",
-                "cordis-agent-eval",
+                "elfin-eval",
                 "--",
                 "--long-horizon",
                 "--json",
@@ -1073,11 +1073,11 @@ async fn run_meta_rsi_live_in_wt(
     .await
     .map_err(|e| format!("mount live approval: {e}"))?;
 
-    let sys = "You are an autonomous Rust runtime engineer optimizing `cordis-agent`'s own KV-cache prefix stability.\n\
+    let sys = "You are an autonomous Rust runtime engineer optimizing `elfin`'s own KV-cache prefix stability.\n\
         Rules:\n\
         1. Read `crates/engine/src/policy/context.rs` first.\n\
         2. Fix the root cause of sliding-window `microCompact` prefix breaks so `CompactionCheckpoint.pruned_until` freezes the folded prefix, while keeping soft/hard compaction and 10k context window enforcement working.\n\
-        3. Verify locally via `shell` with `cargo test --locked --offline -p cordis-agent-engine --lib` (you may set `CARGO_TARGET_DIR` if helpful) before replying.";
+        3. Verify locally via `shell` with `cargo test --locked --offline -p elfin-engine --lib` (you may set `CARGO_TARGET_DIR` if helpful) before replying.";
 
     app.plugin(
         Arc::new(EnginePlugin::new()),
@@ -1093,7 +1093,7 @@ async fn run_meta_rsi_live_in_wt(
     let mut final_lh = base_lh.clone();
     let mut feedback = format!(
         "Baseline LongHorizonReport: task_passed={}, turns={}, cache_hit_rate={:.1}%, prefix_break_turns={}, total_uncached_tokens={}.\n\
-         Goal: fix `crates/engine/src/policy/context.rs` so `prefix_break_turns <= 2`, `cache_hit_rate >= 85%`, `task_passed == true`, and `cargo test --locked --offline -p cordis-agent-engine --lib` passes.",
+         Goal: fix `crates/engine/src/policy/context.rs` so `prefix_break_turns <= 2`, `cache_hit_rate >= 85%`, `task_passed == true`, and `cargo test --locked --offline -p elfin-engine --lib` passes.",
         base_lh.task_passed,
         base_lh.turns,
         base_lh.cache_hit_rate * 100.0,
@@ -1866,7 +1866,7 @@ fn evaluate_head_worktree_gates_sync(wt: &Path, target_dir: &Path) -> HeadGateEv
     let engine_res = run_cargo_in_worktree(
         wt,
         target_dir,
-        &["test", "--locked", "--offline", "-p", "cordis-agent-engine"],
+        &["test", "--locked", "--offline", "-p", "elfin-engine"],
     );
     if let Err(e) = engine_res {
         return HeadGateEvalOutput {
@@ -1891,9 +1891,9 @@ fn evaluate_head_worktree_gates_sync(wt: &Path, target_dir: &Path) -> HeadGateEv
             "--locked",
             "--offline",
             "-p",
-            "cordis-agent-engine",
+            "elfin-engine",
             "-p",
-            "cordis-agent-eval",
+            "elfin-eval",
             "--all-targets",
             "--",
             "-D",
@@ -1920,7 +1920,7 @@ fn evaluate_head_worktree_gates_sync(wt: &Path, target_dir: &Path) -> HeadGateEv
             "--locked",
             "--offline",
             "-p",
-            "cordis-agent-eval",
+            "elfin-eval",
             "--",
             "--bench-iters",
             "0",
@@ -1936,7 +1936,7 @@ fn evaluate_head_worktree_gates_sync(wt: &Path, target_dir: &Path) -> HeadGateEv
             "--locked",
             "--offline",
             "-p",
-            "cordis-agent-eval",
+            "elfin-eval",
             "--",
             "--head-bench",
             "--json",
@@ -2116,7 +2116,7 @@ async fn run_meta_rsi_head_live_in_wt(
                 "--locked",
                 "--offline",
                 "-p",
-                "cordis-agent-eval",
+                "elfin-eval",
                 "--",
                 "--head-bench",
                 "--json",
@@ -2163,13 +2163,13 @@ async fn run_meta_rsi_head_live_in_wt(
     .await
     .map_err(|e| format!("mount live approval: {e}"))?;
 
-    let sys = "You are an autonomous Rust runtime performance engineer optimizing clean `cordis-agent` HEAD (zero synthetic regressions).\n\
+    let sys = "You are an autonomous Rust runtime performance engineer optimizing clean `elfin` HEAD (zero synthetic regressions).\n\
         Rules:\n\
         1. Only modify files under `crates/engine/src/` (never edit `crates/eval/`, tests, `Cargo.toml`, or `xtask/`).\n\
         2. Read `crates/engine/src/policy/context.rs` lines 240-760 (`DefaultContextPolicy`, `project_messages`, `estimate_context_tokens`, `estimate_text_tokens`, `message_byte_len`, `fold_tool_result`) to diagnose real hot-path CPU allocations, repeated JSON serialization, and redundant scans/clones.\n\
         3. Prefer simple, stateless, zero-allocation hot-path optimizations (e.g., ASCII fast paths, zero-alloc JSON value traversal, avoiding redundant scans/clones/allocations) over complex stateful caches or global locks.\n\
         4. Keep ALL semantic invariants intact: exact ASCII/CJK/image token calibration, exact `[pruned old tool_result ...]` formatting, `pruned_until` hysteresis watermark, `compaction_level` escalation, and zero `std::fs` / `Command::output()` / `.spawn()` inside `async fn`.\n\
-        5. Make clean incremental edits and verify via `shell` with `CARGO_TARGET_DIR` set to the pre-warmed target dir using `cargo test --locked --offline -p cordis-agent-engine` and `cargo clippy --locked --offline -p cordis-agent-engine --all-targets -- -D warnings` before finishing.";
+        5. Make clean incremental edits and verify via `shell` with `CARGO_TARGET_DIR` set to the pre-warmed target dir using `cargo test --locked --offline -p elfin-engine` and `cargo clippy --locked --offline -p elfin-engine --all-targets -- -D warnings` before finishing.";
 
     app.plugin(
         Arc::new(EnginePlugin::new()),
@@ -2199,7 +2199,7 @@ async fn run_meta_rsi_head_live_in_wt(
          - `fixture_tokens`: {}\n\
          - `long_horizon`: task_passed={}, turns={}, cache_hit_rate={:.2}%, prefix_break_turns={}, total_uncached_tokens={}\n\
          Pre-warmed CARGO_TARGET_DIR: `{}`\n\
-         Goal: optimize `crates/engine/src/` so `projection_p50_us` drops by >=30% (with `estimate_p50_us` <= baseline and zero KV-cache regression) OR `long_horizon` improves Pareto cleanly, while passing all 5 gates (`scope`, `xtask arch`, full `cordis-agent-engine` tests, `clippy -D warnings`, golden eval 6/6, and `--head-bench` semantic checks).",
+         Goal: optimize `crates/engine/src/` so `projection_p50_us` drops by >=30% (with `estimate_p50_us` <= baseline and zero KV-cache regression) OR `long_horizon` improves Pareto cleanly, while passing all 5 gates (`scope`, `xtask arch`, full `elfin-engine` tests, `clippy -D warnings`, golden eval 6/6, and `--head-bench` semantic checks).",
         base_bench.projection_p50_us,
         base_bench.estimate_p50_us,
         base_bench.fixture_tokens,

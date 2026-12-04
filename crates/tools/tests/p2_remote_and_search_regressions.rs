@@ -1,9 +1,7 @@
 use cordis::core::CancelToken;
-use cordis_agent_tools::remote::validate_remote_config;
-use cordis_agent_tools::remote::wire::{read_bounded_line, BoundedLine};
-use cordis_agent_tools::{
-    RemoteToolsConfig, ToolExecutionRequest, ToolsPluginConfig, ToolsService,
-};
+use elfin_tools::remote::validate_remote_config;
+use elfin_tools::remote::wire::{read_bounded_line, BoundedLine};
+use elfin_tools::{RemoteToolsConfig, ToolExecutionRequest, ToolsPluginConfig, ToolsService};
 use serde_json::json;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
@@ -100,7 +98,7 @@ async fn p2_search_files_respects_early_stop_and_depth() {
         .content
         .iter()
         .filter_map(|c| match c {
-            cordis_agent_ir::UserContent::Text { text } => Some(text.as_str()),
+            elfin_ir::UserContent::Text { text } => Some(text.as_str()),
             _ => None,
         })
         .collect::<Vec<_>>()

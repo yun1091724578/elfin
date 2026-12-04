@@ -39,7 +39,7 @@ impl ProviderPlugin {
 
 impl Plugin for ProviderPlugin {
     fn name(&self) -> &str {
-        "cordis-agent-provider"
+        "elfin-provider"
     }
 
     fn version(&self) -> Option<&str> {
@@ -105,7 +105,7 @@ impl Plugin for ProviderPlugin {
             if !config.is_null() {
                 let parsed: ProviderPluginConfig =
                     serde_json::from_value(config).map_err(|e| -> cordis::core::Error {
-                        format!("invalid cordis-agent-provider config: {e}").into()
+                        format!("invalid elfin-provider config: {e}").into()
                     })?;
                 service
                     .apply_config(&parsed)

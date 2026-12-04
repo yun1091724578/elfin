@@ -9,16 +9,16 @@ use crate::types::{
 };
 use bytes::Bytes;
 use cordis::core::{App, CancelToken, TraceRecord, TraceSink};
-use cordis_agent_engine::{
+use cordis_process::run_blocking_io;
+use elfin_engine::{
     ContentBlock, EnginePlugin, EngineService, Message, RunRequest, RunStatus,
     SessionApprovalPlugin, SessionApprovalService, TurnBudget, UserContent,
 };
-use cordis_agent_provider::{
+use elfin_provider::{
     HttpRequest, HttpResponse, HttpTransport, ProviderError, ProviderErrorKind, ProviderPlugin,
 };
-use cordis_agent_session::SessionPlugin;
-use cordis_agent_tools::ToolsPlugin;
-use cordis_process::run_blocking_io;
+use elfin_session::SessionPlugin;
+use elfin_tools::ToolsPlugin;
 use futures_util::stream;
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -34,7 +34,7 @@ struct ScriptedEvalTransport(Arc<Mutex<VecDeque<String>>>);
 
 #[async_trait::async_trait]
 impl HttpTransport for ScriptedEvalTransport {
-    async fn send(&self, _req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+    async fn send(&self, _req: HttpRequest) -> elfin_provider::Result<HttpResponse> {
         let sse = self.0.lock().unwrap().pop_front().ok_or_else(|| {
             ProviderError::new(
                 ProviderErrorKind::Protocol,

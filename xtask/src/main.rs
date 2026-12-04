@@ -18,7 +18,7 @@ Commands:
   lock-check   Run only the Cargo.lock Windows-GNU hygiene guard
   fmt          cargo fmt --all -- --check
   test         cargo test --workspace --locked (with CORDIS_TEST_BLOCK_EXTERNAL_EGRESS=1)
-  eval         cargo run --locked --offline -p cordis-agent-eval -- [args]
+  eval         cargo run --locked --offline -p elfin-eval -- [args]
   clippy       cargo clippy --workspace --all-targets --locked -- -D warnings
   ci           fmt + arch + test + clippy
 ";
@@ -39,7 +39,7 @@ fn main() -> ExitCode {
                 "--locked".to_string(),
                 "--offline".to_string(),
                 "-p".to_string(),
-                "cordis-agent-eval".to_string(),
+                "elfin-eval".to_string(),
                 "--".to_string(),
             ];
             eval_args.extend(std::env::args().skip(2));
@@ -117,13 +117,10 @@ fn arch_check() -> i32 {
     let root = workspace_root();
     let violations = arch::check_repo(&root);
     if violations.is_empty() {
-        println!("cordis-agent 架构与供应链守卫通过：{}", root.display());
+        println!("elfin 架构与供应链守卫通过：{}", root.display());
         0
     } else {
-        eprintln!(
-            "cordis-agent 架构与供应链守卫失败（{} 条）：",
-            violations.len()
-        );
+        eprintln!("elfin 架构与供应链守卫失败（{} 条）：", violations.len());
         for violation in &violations {
             eprintln!("  - {violation}");
         }

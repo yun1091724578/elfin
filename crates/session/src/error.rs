@@ -1,4 +1,4 @@
-//! Typed storage error hierarchy for `cordis-agent-session` (`session@1`).
+//! Typed storage error hierarchy for `elfin-session` (`session@1`).
 
 use std::fmt;
 

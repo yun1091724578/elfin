@@ -1,5 +1,5 @@
-pub use cordis_agent_ir::engine::{EngineError, EngineErrorKind, EngineResult};
-use cordis_agent_ir::ProviderErrorKind;
+pub use elfin_ir::engine::{EngineError, EngineErrorKind, EngineResult};
+use elfin_ir::ProviderErrorKind;
 
 /// Extension trait adapting pure Tier-0 [`EngineError`] into Cordis ADR 0004
 /// [`cordis::core::ErrorPayload`] (identical `TypeId` to `cordis::abi::ErrorPayload`).
@@ -100,19 +100,19 @@ pub(crate) fn classify_provider_call_error(
                 "provider.cancelled" | "host_cancel" => ProviderErrorKind::Cancelled,
                 "provider.network" => ProviderErrorKind::Network,
                 "provider.timeout.first_chunk" => ProviderErrorKind::Timeout {
-                    phase: cordis_agent_ir::TimeoutPhase::FirstChunk,
+                    phase: elfin_ir::TimeoutPhase::FirstChunk,
                 },
                 "provider.timeout.idle" => ProviderErrorKind::Timeout {
-                    phase: cordis_agent_ir::TimeoutPhase::Idle,
+                    phase: elfin_ir::TimeoutPhase::Idle,
                 },
                 "provider.timeout.total" | "HOST_TIMEOUT" => ProviderErrorKind::Timeout {
-                    phase: cordis_agent_ir::TimeoutPhase::Total,
+                    phase: elfin_ir::TimeoutPhase::Total,
                 },
                 "provider.empty_response.premature_eof" => ProviderErrorKind::EmptyResponse {
-                    reason: cordis_agent_ir::EmptyResponseReason::PrematureEof,
+                    reason: elfin_ir::EmptyResponseReason::PrematureEof,
                 },
                 "provider.empty_response.no_content" => ProviderErrorKind::EmptyResponse {
-                    reason: cordis_agent_ir::EmptyResponseReason::NoContent,
+                    reason: elfin_ir::EmptyResponseReason::NoContent,
                 },
                 _ => ProviderErrorKind::Protocol,
             };

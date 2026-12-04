@@ -12,7 +12,6 @@ use crate::service::{bad_request_err, TOOLS_SERVICE_KEY};
 use cordis::core::{
     BoxFuture, CallContext, Config, Ctx, Dyn, ExternService, Plugin, ResolveError, ValidationError,
 };
-use cordis_agent_ir::{unwrap_wire_args, ToolExecutionRequest, MAX_SAFE_TIMEOUT_MS};
 use cordis_process::supervisor::{
     WorkerSpec, WorkerSupervisor, DEFAULT_BACKOFF_BASE_MS, DEFAULT_BACKOFF_MAX_MS,
     DEFAULT_CIRCUIT_COOLDOWN_MS, DEFAULT_HANDSHAKE_TIMEOUT_MS, DEFAULT_HEARTBEAT_INTERVAL_MS,
@@ -24,6 +23,7 @@ use cordis_process::wire::{
     MAX_ALLOWED_FRAME_BYTES,
 };
 use cordis_process::{strip_windows_verbatim_prefix, JobLimits};
+use elfin_ir::{unwrap_wire_args, ToolExecutionRequest, MAX_SAFE_TIMEOUT_MS};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
@@ -35,9 +35,9 @@ pub const ERROR_CODE_DISCONNECTED: &str = "tools.disconnected";
 pub const ERROR_CODE_PROTOCOL: &str = "tools.protocol";
 
 pub const WORKER_BINARY_NAME: &str = if cfg!(windows) {
-    "cordis-agent-tools-worker.exe"
+    "elfin-tools-worker.exe"
 } else {
-    "cordis-agent-tools-worker"
+    "elfin-tools-worker"
 };
 pub const ENV_WORKER_BIN: &str = "CORDIS_TOOLS_WORKER_BIN";
 
@@ -87,7 +87,7 @@ fn default_max_frame_bytes() -> usize {
 pub struct RemoteToolsConfig {
     #[serde(flatten)]
     pub tools: ToolsPluginConfig,
-    /// Explicit path to the `cordis-agent-tools-worker` executable (optional; defaults to
+    /// Explicit path to the `elfin-tools-worker` executable (optional; defaults to
     /// `CORDIS_TOOLS_WORKER_BIN` or sibling of current executable).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_path: Option<String>,
@@ -290,7 +290,7 @@ pub fn resolve_worker_binary(configured: Option<&str>) -> ToolsResult<PathBuf> {
         }
     }
     Err(ToolsError::Config(format!(
-        "could not locate `{WORKER_BINARY_NAME}`; build it with `cargo build -p cordis-agent-tools --bin cordis-agent-tools-worker` or configure `worker_path` / `{ENV_WORKER_BIN}`"
+        "could not locate `{WORKER_BINARY_NAME}`; build it with `cargo build -p elfin-tools --bin elfin-tools-worker` or configure `worker_path` / `{ENV_WORKER_BIN}`"
     )))
 }
 
@@ -435,7 +435,7 @@ impl RemoteToolsPlugin {
 
 impl Plugin for RemoteToolsPlugin {
     fn name(&self) -> &str {
-        "cordis-agent-tools-remote"
+        "elfin-tools-remote"
     }
 
     fn version(&self) -> Option<&str> {
@@ -515,15 +515,13 @@ impl Plugin for RemoteToolsPlugin {
                 RemoteToolsConfig::default()
             } else {
                 serde_json::from_value(config).map_err(|e| -> cordis::core::Error {
-                    format!("invalid cordis-agent-tools-remote config: {e}").into()
+                    format!("invalid elfin-tools-remote config: {e}").into()
                 })?
             };
             if let Err(issues) = validate_remote_config(&parsed) {
-                return Err(format!(
-                    "invalid cordis-agent-tools-remote config: {}",
-                    issues.join("; ")
-                )
-                .into());
+                return Err(
+                    format!("invalid elfin-tools-remote config: {}", issues.join("; ")).into(),
+                );
             }
 
             let root = parsed

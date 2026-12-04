@@ -1,4 +1,4 @@
-//! Tier-1 persistent JSONL Cordis session plugin (`session@1`) for `cordis-agent`.
+//! Tier-1 persistent JSONL Cordis session plugin (`session@1`) for `elfin`.
 //!
 //! Features:
 //! - Append-only O(delta) JSONL files (`sess_<slug>_<sha256_prefix>.jsonl`) with schema version
@@ -24,7 +24,7 @@ pub use service::{
     ERROR_CODE_CORRUPT, ERROR_CODE_IO, ERROR_CODE_PROTOCOL,
 };
 
-pub use cordis_agent_ir::{
+pub use elfin_ir::{
     SessionAppend, SessionAppendRequest, SessionAppendResponse, SessionContainsRequest,
     SessionContainsResponse, SessionCountResponse, SessionEvictIdleRequest,
     SessionEvictIdleResponse, SessionListResponse, SessionLoadRequest, SessionRecord,

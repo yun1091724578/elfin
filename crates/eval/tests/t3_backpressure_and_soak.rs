@@ -1,4 +1,4 @@
-use cordis_agent_eval::{run_t3_soak_suite, SoakConfig};
+use elfin_eval::{run_t3_soak_suite, SoakConfig};
 
 #[tokio::test]
 async fn t3_backpressure_overload_cancel_reconfigure_and_rolling_canary_soak() {

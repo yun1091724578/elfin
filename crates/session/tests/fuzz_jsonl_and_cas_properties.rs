@@ -1,5 +1,5 @@
-use cordis_agent_ir::Message;
-use cordis_agent_session::{
+use elfin_ir::Message;
+use elfin_session::{
     encode_session_filename, JsonlSessionStore, SessionAppend, SessionPluginConfig,
     SessionStoreError,
 };

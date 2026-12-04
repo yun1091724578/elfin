@@ -1,6 +1,6 @@
 //! Pure Tier-0 engine, tool-dispatch, budget, and session contract DTOs.
 //!
-//! Shared across `cordis-agent-provider`, `cordis-agent-engine`, and any T1/T2 `tools@1`
+//! Shared across `elfin-provider`, `elfin-engine`, and any T1/T2 `tools@1`
 //! provider without introducing runtime or crate-level coupling.
 
 use crate::error::ProviderErrorKind;

@@ -13,7 +13,7 @@ use crate::policy::RunObserver;
 use crate::run::budget::BudgetGuard;
 use crate::session::Clock;
 use cordis::core::Ctx;
-use cordis_agent_ir::{
+use elfin_ir::{
     AgentEvent, AgentEventEnvelope, AssistantMessageEvent, RunResult, AGENT_EVENT_SCHEMA_VERSION,
 };
 use serde_json::Value;
@@ -463,7 +463,7 @@ mod tests {
     use super::*;
     use crate::session::Clock;
     use cordis::core::CancelToken;
-    use cordis_agent_ir::{RunStatus, StopReason, TurnBudget, Usage};
+    use elfin_ir::{RunStatus, StopReason, TurnBudget, Usage};
     use std::sync::atomic::{AtomicU64, Ordering};
 
     struct SeqClock(AtomicU64);

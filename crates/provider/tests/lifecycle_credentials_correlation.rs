@@ -1,8 +1,8 @@
 use async_trait::async_trait;
 use bytes::Bytes;
 use cordis::core::{App, CallContext, CancelToken, ExternService};
-use cordis_agent_provider::config::expand_env_vars;
-use cordis_agent_provider::{
+use elfin_provider::config::expand_env_vars;
+use elfin_provider::{
     Api, AssistantMessageEvent, Context, HttpRequest, HttpResponse, HttpTransport, Message, Model,
     ModelEntryConfig, ProviderEntryConfig, ProviderErrorKind, ProviderPlugin, ProviderPluginConfig,
     ProviderService, SecretString, StreamOptions, WireStreamOptions, PROVIDER_SERVICE_KEY,
@@ -37,7 +37,7 @@ async fn batch1_cancel_all_cancels_inflight_without_disabling_service() {
     }
     #[async_trait]
     impl HttpTransport for GatedTransport {
-        async fn send(&self, _req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+        async fn send(&self, _req: HttpRequest) -> elfin_provider::Result<HttpResponse> {
             let idx = self.calls.fetch_add(1, Ordering::SeqCst);
             if idx == 0 {
                 self.first_entered.notify_one();
@@ -160,7 +160,7 @@ async fn stage2_app_close_cancels_and_awaits_scoped_provider_stream_task() {
 
     #[async_trait]
     impl HttpTransport for BlockingScopedTransport {
-        async fn send(&self, _req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+        async fn send(&self, _req: HttpRequest) -> elfin_provider::Result<HttpResponse> {
             let _guard = DropFlag(Arc::clone(&self.dropped));
             self.entered.notify_one();
             tokio::time::sleep(Duration::from_secs(30)).await;
@@ -240,7 +240,7 @@ async fn stage2_with_ctx_survives_derived_ctx_drop_no_mount_cid_leak_and_restart
 
     #[async_trait]
     impl HttpTransport for CaptureAmbientCidTransport {
-        async fn send(&self, _req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+        async fn send(&self, _req: HttpRequest) -> elfin_provider::Result<HttpResponse> {
             self.0
                 .lock()
                 .unwrap()
@@ -500,7 +500,7 @@ async fn batch1_correlation_id_host_scope_precedence_and_isolation() {
     struct CaptureCidTransport(CidLog);
     #[async_trait]
     impl HttpTransport for CaptureCidTransport {
-        async fn send(&self, req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+        async fn send(&self, req: HttpRequest) -> elfin_provider::Result<HttpResponse> {
             let cid = cordis::core::current_correlation_id().map(|s| s.to_string());
             let body = String::from_utf8_lossy(&req.body).into_owned();
             // Brief yield to encourage interleaving under concurrency.
@@ -653,7 +653,7 @@ struct CountingSlowTransport {
 
 #[async_trait]
 impl HttpTransport for CountingSlowTransport {
-    async fn send(&self, _request: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+    async fn send(&self, _request: HttpRequest) -> elfin_provider::Result<HttpResponse> {
         let pulled = Arc::clone(&self.pulled);
         let mut headers = BTreeMap::new();
         headers.insert("content-type".to_string(), "text/event-stream".to_string());
@@ -805,7 +805,7 @@ async fn host_credential_binding_blocks_inline_exfiltration() {
     struct CaptureAuthTransport(Arc<Mutex<Vec<Option<String>>>>);
     #[async_trait]
     impl HttpTransport for CaptureAuthTransport {
-        async fn send(&self, request: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+        async fn send(&self, request: HttpRequest) -> elfin_provider::Result<HttpResponse> {
             self.0
                 .lock()
                 .unwrap()
@@ -921,7 +921,7 @@ async fn backpressure_respects_cancel_and_releases_body() {
         }
     }
     impl futures_util::Stream for DropGuardStream {
-        type Item = cordis_agent_provider::Result<Bytes>;
+        type Item = elfin_provider::Result<Bytes>;
         fn poll_next(
             mut self: std::pin::Pin<&mut Self>,
             _cx: &mut std::task::Context<'_>,
@@ -937,7 +937,7 @@ async fn backpressure_respects_cancel_and_releases_body() {
     struct FloodTransport(Arc<AtomicUsize>);
     #[async_trait]
     impl HttpTransport for FloodTransport {
-        async fn send(&self, _req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+        async fn send(&self, _req: HttpRequest) -> elfin_provider::Result<HttpResponse> {
             let mut h = BTreeMap::new();
             h.insert("content-type".to_string(), "text/event-stream".to_string());
             Ok(HttpResponse {
@@ -989,7 +989,7 @@ async fn apply_config_binds_credentials_to_endpoints_and_blocks_stale_alias_drif
     }
     #[async_trait]
     impl HttpTransport for CaptureTransport {
-        async fn send(&self, req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+        async fn send(&self, req: HttpRequest) -> elfin_provider::Result<HttpResponse> {
             let auth = req
                 .headers
                 .iter()
@@ -1187,8 +1187,8 @@ async fn loopback_guard_bypasses_injected_proxy_and_blocks_injected_redirects() 
         .proxy(reqwest::Proxy::all(format!("http://{proxy_addr}")).unwrap())
         .build()
         .unwrap();
-    let transport = cordis_agent_provider::ReqwestTransport::with_client(permissive_client)
-        .with_loopback_only(true);
+    let transport =
+        elfin_provider::ReqwestTransport::with_client(permissive_client).with_loopback_only(true);
 
     let resp = transport
         .send(HttpRequest {
@@ -1257,7 +1257,7 @@ async fn url_validation_and_redaction_agree_on_ascii_and_unicode_whitespace_and_
             .expect_err(&format!("model base_url validate must reject `{sneaky:?}`"));
         assert!(err_model.to_string().contains("base_url"));
 
-        let redacted = cordis_agent_ir::redact_url(sneaky);
+        let redacted = elfin_ir::redact_url(sneaky);
         assert!(
             !redacted.contains("pw999"),
             "redact_url leaked plaintext password for `{sneaky:?}` -> `{redacted}`"
@@ -1301,7 +1301,7 @@ async fn direct_provider_service_with_ctx_is_bound_to_mount_generation_across_re
     struct CountingTransport(Arc<AtomicUsize>);
     #[async_trait]
     impl HttpTransport for CountingTransport {
-        async fn send(&self, _req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+        async fn send(&self, _req: HttpRequest) -> elfin_provider::Result<HttpResponse> {
             self.0.fetch_add(1, Ordering::SeqCst);
             Ok(ok_sse_response("ok"))
         }
@@ -1415,7 +1415,7 @@ async fn provider_service_drop_unregisters_generation_effect_without_leaking_on_
     struct SlowOkTransport(Duration);
     #[async_trait]
     impl HttpTransport for SlowOkTransport {
-        async fn send(&self, _req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+        async fn send(&self, _req: HttpRequest) -> elfin_provider::Result<HttpResponse> {
             if !self.0.is_zero() {
                 tokio::time::sleep(self.0).await;
             }
@@ -1496,10 +1496,10 @@ async fn r2_p1_executor_rejects_unbounded_sse_line_and_event_buffers() {
     }
     #[async_trait]
     impl HttpTransport for OversizedSseTransport {
-        async fn send(&self, _req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+        async fn send(&self, _req: HttpRequest) -> elfin_provider::Result<HttpResponse> {
             let mut headers = BTreeMap::new();
             headers.insert("content-type".to_string(), "text/event-stream".to_string());
-            let chunks: Vec<cordis_agent_provider::Result<Bytes>> = if self.mode == "line" {
+            let chunks: Vec<elfin_provider::Result<Bytes>> = if self.mode == "line" {
                 // 5 MiB single unterminated SSE line (no newline) -> exceeds 4 MiB line limit.
                 let chunk = Bytes::from(vec![b'a'; 1024 * 1024]);
                 (0..5).map(|_| Ok(chunk.clone())).collect()
@@ -1545,12 +1545,12 @@ async fn r2_p1_executor_rejects_unbounded_sse_line_and_event_buffers() {
 #[tokio::test]
 async fn r2_p2_http_200_json_error_body_reports_total_timeout_when_total_budget_smaller_than_idle()
 {
-    use cordis_agent_provider::{TimeoutConfig, TimeoutPhase};
+    use elfin_provider::{TimeoutConfig, TimeoutPhase};
 
     struct HangingJsonTransport;
     #[async_trait]
     impl HttpTransport for HangingJsonTransport {
-        async fn send(&self, _req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+        async fn send(&self, _req: HttpRequest) -> elfin_provider::Result<HttpResponse> {
             let mut headers = BTreeMap::new();
             headers.insert("content-type".to_string(), "application/json".to_string());
             Ok(HttpResponse {
@@ -1598,7 +1598,7 @@ async fn r2_p2_apply_config_refreshes_provider_headers_on_surviving_model_aliase
     }
     #[async_trait]
     impl HttpTransport for CaptureHeadersTransport {
-        async fn send(&self, req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+        async fn send(&self, req: HttpRequest) -> elfin_provider::Result<HttpResponse> {
             self.seen.lock().unwrap().push(req.headers);
             Ok(ok_sse_response("ok"))
         }
@@ -1725,7 +1725,7 @@ async fn r3_p2_incremental_model_apply_config_inherits_existing_provider_headers
     struct CaptureHeaders(Arc<Mutex<Vec<BTreeMap<String, String>>>>);
     #[async_trait]
     impl HttpTransport for CaptureHeaders {
-        async fn send(&self, req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+        async fn send(&self, req: HttpRequest) -> elfin_provider::Result<HttpResponse> {
             self.0.lock().unwrap().push(req.headers);
             Ok(ok_sse_response("ok"))
         }
@@ -1812,7 +1812,7 @@ async fn r4_p0_same_config_cross_endpoint_model_cannot_inherit_provider_headers(
     struct CaptureReq(Arc<Mutex<Vec<HttpRequest>>>);
     #[async_trait]
     impl HttpTransport for CaptureReq {
-        async fn send(&self, req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+        async fn send(&self, req: HttpRequest) -> elfin_provider::Result<HttpResponse> {
             self.0.lock().unwrap().push(req);
             Ok(ok_sse_response("ok"))
         }

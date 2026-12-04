@@ -7,7 +7,7 @@ use cordis::core::{
     BoxFuture, CallContext, Config, Ctx, Disposable, Dyn, ErrorPayload, ExternService, Plugin,
     PushOutcome, StreamSink,
 };
-use cordis_agent_ir::{
+use elfin_ir::{
     unwrap_wire_args, ToolExecutionOutput, ToolExecutionRequest, ToolSpec, ToolStreamFrame,
 };
 use serde_json::json;
@@ -272,7 +272,7 @@ impl CompositeToolsPlugin {
 
 impl Plugin for CompositeToolsPlugin {
     fn name(&self) -> &str {
-        "cordis-agent-composite-tools"
+        "elfin-composite-tools"
     }
 
     fn version(&self) -> Option<&str> {

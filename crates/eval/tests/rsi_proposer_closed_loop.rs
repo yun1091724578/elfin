@@ -1,7 +1,7 @@
-use cordis_agent_eval::run_autonomous_rsi_closed_loop;
+use elfin_eval::run_autonomous_rsi_closed_loop;
 
 #[tokio::test]
-async fn autonomous_cordis_agent_proposer_drives_full_t3_rsi_closed_loop() {
+async fn autonomous_elfin_proposer_drives_full_t3_rsi_closed_loop() {
     let report = run_autonomous_rsi_closed_loop()
         .await
         .expect("RSI closed loop should complete cleanly");

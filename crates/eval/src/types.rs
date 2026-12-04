@@ -1,4 +1,4 @@
-//! Pure DTOs and baseline regression comparison logic for `cordis-agent-eval`.
+//! Pure DTOs and baseline regression comparison logic for `elfin-eval`.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;

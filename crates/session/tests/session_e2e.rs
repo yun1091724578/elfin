@@ -1,13 +1,13 @@
 use cordis::core::{App, ErrorPayload, Plugin};
-use cordis_agent_engine::{
+use elfin_engine::{
     EngineErrorKind, EnginePlugin, EngineService, Message, RunRequest, RunStatus, SessionAppend,
     SESSION_SERVICE_KEY,
 };
-use cordis_agent_provider::{ProviderPlugin, TapeEntry, TapeReplayTransport};
-use cordis_agent_session::{
+use elfin_provider::{ProviderPlugin, TapeEntry, TapeReplayTransport};
+use elfin_session::{
     SessionPlugin, SessionPluginConfig, SessionService, SessionStoreError, ERROR_CODE_CORRUPT,
 };
-use cordis_agent_tools::ToolsPlugin;
+use elfin_tools::ToolsPlugin;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -137,7 +137,7 @@ async fn t1_jsonl_incremental_append_cas_conflict_tri_state_prompt_and_listing()
     assert_eq!(v1, 1);
 
     // v1 -> v2: omit set_system_prompt (`None`) -> keeps "initial sys"; persist CompactionCheckpoint!
-    let cp = cordis_agent_engine::CompactionCheckpoint {
+    let cp = elfin_engine::CompactionCheckpoint {
         covered_until: 1,
         pruned_until: 0,
         summary: "earlier summary".to_string(),
@@ -781,7 +781,7 @@ fn t5_phase4_session_plugin_exposes_valid_config_schema() {
     );
     assert_eq!(
         schema["properties"]["max_session_file_bytes"]["minimum"],
-        json!(cordis_agent_session::config::MIN_MAX_SESSION_FILE_BYTES)
+        json!(elfin_session::config::MIN_MAX_SESSION_FILE_BYTES)
     );
     let dir = TempDir::new("schema_roundtrip");
     let valid_cfg = serde_json::to_value(SessionPluginConfig::new(dir.path().to_string_lossy()))
@@ -793,7 +793,7 @@ fn t5_phase4_session_plugin_exposes_valid_config_schema() {
 
 #[tokio::test]
 async fn t6_p0_jsonl_framing_concurrent_scan_and_oversized_header() {
-    use cordis_agent_ir::{Message, SessionAppend};
+    use elfin_ir::{Message, SessionAppend};
 
     let dir = TempDir::new("p0_framing");
     let strict_cfg = SessionPluginConfig::new(dir.path().to_string_lossy()).with_fsync(false);

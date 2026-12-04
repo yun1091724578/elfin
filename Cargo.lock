@@ -90,95 +90,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
-name = "cordis-agent-engine"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "bytes",
- "cordis-agent-ir",
- "cordis-agent-provider",
- "cordis-agent-session",
- "cordis-agent-tools",
- "futures-util",
- "rust-cordis-sdk",
- "serde",
- "serde_json",
- "tokio",
-]
-
-[[package]]
-name = "cordis-agent-eval"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "bytes",
- "cordis-agent-engine",
- "cordis-agent-ir",
- "cordis-agent-provider",
- "cordis-agent-session",
- "cordis-agent-tools",
- "futures-util",
- "rust-cordis-process",
- "rust-cordis-sdk",
- "serde",
- "serde_json",
- "tokio",
-]
-
-[[package]]
-name = "cordis-agent-ir"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
- "thiserror",
-]
-
-[[package]]
-name = "cordis-agent-provider"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "bytes",
- "cordis-agent-ir",
- "futures-util",
- "reqwest",
- "rust-cordis-sdk",
- "serde",
- "serde_json",
- "thiserror",
- "tokio",
-]
-
-[[package]]
-name = "cordis-agent-session"
-version = "0.1.0"
-dependencies = [
- "cordis-agent-engine",
- "cordis-agent-ir",
- "cordis-agent-provider",
- "cordis-agent-tools",
- "rust-cordis-sdk",
- "serde",
- "serde_json",
- "tokio",
-]
-
-[[package]]
-name = "cordis-agent-tools"
-version = "0.1.0"
-dependencies = [
- "cordis-agent-engine",
- "cordis-agent-ir",
- "cordis-agent-provider",
- "rust-cordis-process",
- "rust-cordis-sdk",
- "serde",
- "serde_json",
- "tokio",
-]
-
-[[package]]
 name = "core-foundation"
 version = "0.9.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -209,6 +120,95 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "elfin-engine"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "elfin-ir",
+ "elfin-provider",
+ "elfin-session",
+ "elfin-tools",
+ "futures-util",
+ "rust-cordis-sdk",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "elfin-eval"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "elfin-engine",
+ "elfin-ir",
+ "elfin-provider",
+ "elfin-session",
+ "elfin-tools",
+ "futures-util",
+ "rust-cordis-process",
+ "rust-cordis-sdk",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "elfin-ir"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
+name = "elfin-provider"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "elfin-ir",
+ "futures-util",
+ "reqwest",
+ "rust-cordis-sdk",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "elfin-session"
+version = "0.1.0"
+dependencies = [
+ "elfin-engine",
+ "elfin-ir",
+ "elfin-provider",
+ "elfin-tools",
+ "rust-cordis-sdk",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "elfin-tools"
+version = "0.1.0"
+dependencies = [
+ "elfin-engine",
+ "elfin-ir",
+ "elfin-provider",
+ "rust-cordis-process",
+ "rust-cordis-sdk",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]

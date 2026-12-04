@@ -1,14 +1,14 @@
 use crate::config::EvictionPolicy;
 use crate::error::{EngineError, EngineErrorKind, EngineResult};
 use cordis::core::{BoxFuture, CallOptions, CancelToken, Ctx, ErrorPayload};
-use cordis_agent_ir::{
+use elfin_ir::{
     now_ms, CancelOutcome, Message, SessionAppendRequest, SessionAppendResponse,
     SessionContainsRequest, SessionContainsResponse, SessionCountResponse, SessionDeleteRequest,
     SessionDeleteResponse, SessionEvictIdleRequest, SessionEvictIdleResponse, SessionForkRequest,
     SessionForkResponse, SessionListResponse, SessionLoadRequest, SessionRepairRequest,
     SessionRepairResponse, SessionResetRequest, SessionSnapshot, SteerOutcome, UserContent,
 };
-pub use cordis_agent_ir::{SessionAppend, SessionRecord, SESSION_SERVICE_KEY};
+pub use elfin_ir::{SessionAppend, SessionRecord, SESSION_SERVICE_KEY};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -90,7 +90,7 @@ pub trait Clock: Send + Sync + 'static {
     fn now_ms(&self) -> u64;
 }
 
-/// Default system clock backed by `cordis_agent_ir::now_ms`.
+/// Default system clock backed by `elfin_ir::now_ms`.
 #[derive(Debug, Default)]
 pub struct SystemClock;
 
@@ -136,7 +136,7 @@ impl RunIdGenerator for AtomicRunIdGenerator {
 // Narrow SessionStore Seam (ADR 0001 §2 Decision 2 + ADR 0002 Step C-2)
 // ============================================================================
 
-/// Async, incremental, CAS-protected storage seam allowing `cordis-agent-engine` to run with
+/// Async, incremental, CAS-protected storage seam allowing `elfin-engine` to run with
 /// either [`InMemorySessionStore`] or a Cordis `"session@1"` service ([`CordisSessionStore`]).
 ///
 /// Session admission capacity (`max_sessions`) and eviction mode (`session_eviction`) are
@@ -382,7 +382,7 @@ struct StoredSession {
     version: u64,
     system_prompt: Option<String>,
     messages: Vec<Message>,
-    compaction: Option<cordis_agent_ir::CompactionCheckpoint>,
+    compaction: Option<elfin_ir::CompactionCheckpoint>,
     last_access_seq: AtomicU64,
 }
 
@@ -602,7 +602,7 @@ impl SessionStore for InMemorySessionStore {
             };
             if let Some(limit) = up_to_message_count {
                 messages.truncate(limit);
-                cordis_agent_ir::validate_safe_session_prefix(&messages)
+                elfin_ir::validate_safe_session_prefix(&messages)
                     .map_err(EngineError::bad_request)?;
             }
             let message_count = messages.len();
@@ -1399,7 +1399,7 @@ impl SessionCoordinator {
         };
         if let Some(limit) = up_to_message_count {
             src.messages.truncate(limit);
-            cordis_agent_ir::validate_safe_session_prefix(&src.messages)
+            elfin_ir::validate_safe_session_prefix(&src.messages)
                 .map_err(EngineError::bad_request)?;
         }
         self.ensure_ephemeral_capacity(

@@ -8,7 +8,7 @@ if exist "E:\" (
 )
 if not defined CARGO_HOME set "CARGO_HOME=%CORDIS_CACHE_BASE%\cargo-home"
 if not exist "%CARGO_HOME%" mkdir "%CARGO_HOME%"
-if not defined CARGO_TARGET_DIR set "CARGO_TARGET_DIR=%CORDIS_CACHE_BASE%\cordis-agent-target"
+if not defined CARGO_TARGET_DIR set "CARGO_TARGET_DIR=%CORDIS_CACHE_BASE%\elfin-target"
 if not defined CORDIS_TMP_DIR set "CORDIS_TMP_DIR=%CORDIS_CACHE_BASE%\tmp"
 if not exist "%CORDIS_TMP_DIR%" mkdir "%CORDIS_TMP_DIR%"
 set "TEMP=%CORDIS_TMP_DIR%"

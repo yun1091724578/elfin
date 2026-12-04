@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use bytes::Bytes;
 use cordis::core::{App, CancelToken};
-use cordis_agent_provider::{
+use elfin_provider::{
     parse_retry_after, transform_messages, AnthropicAdapter, Api, ApiAdapter, AssistantMessage,
     AssistantMessageEvent, CacheRetention, ContentBlock, Context, DecoderSink, HttpRequest,
     HttpResponse, HttpTransport, ImageContent, Message, Model, OpenAiCompletionsAdapter,
@@ -210,7 +210,7 @@ async fn batch2_chat_completions_separates_refusal_blocks_and_replays_refusal() 
     struct StaticSse(Vec<u8>);
     #[async_trait]
     impl HttpTransport for StaticSse {
-        async fn send(&self, _req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+        async fn send(&self, _req: HttpRequest) -> elfin_provider::Result<HttpResponse> {
             let mut h = BTreeMap::new();
             h.insert("content-type".to_string(), "text/event-stream".to_string());
             Ok(HttpResponse {
@@ -287,7 +287,7 @@ async fn batch2_invalid_header_is_non_retryable_bad_request_while_network_error_
     }
     #[async_trait]
     impl HttpTransport for CountingWrapper {
-        async fn send(&self, request: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+        async fn send(&self, request: HttpRequest) -> elfin_provider::Result<HttpResponse> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             self.inner.send(request).await
         }
@@ -488,7 +488,7 @@ async fn completes_immediately_on_done_without_waiting_for_http_eof() {
     struct KeepAliveAfterDoneTransport;
     #[async_trait]
     impl HttpTransport for KeepAliveAfterDoneTransport {
-        async fn send(&self, _req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+        async fn send(&self, _req: HttpRequest) -> elfin_provider::Result<HttpResponse> {
             let mut h = BTreeMap::new();
             h.insert("content-type".to_string(), "text/event-stream".to_string());
             let stream = futures_util::stream::unfold(0u8, |step| async move {
@@ -712,7 +712,7 @@ async fn sse_cr_retry_after_tool_collision_and_usage_invariants() {
     struct CidTransport(Arc<Mutex<Option<String>>>);
     #[async_trait]
     impl HttpTransport for CidTransport {
-        async fn send(&self, _req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+        async fn send(&self, _req: HttpRequest) -> elfin_provider::Result<HttpResponse> {
             *self.0.lock().unwrap() = cordis::core::current_correlation_id().map(|s| s.to_string());
             let mut h = BTreeMap::new();
             h.insert("content-type".to_string(), "text/event-stream".to_string());
@@ -864,7 +864,7 @@ async fn sse_cr_retry_after_tool_collision_and_usage_invariants() {
     struct FailingTransport;
     #[async_trait]
     impl HttpTransport for FailingTransport {
-        async fn send(&self, _req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+        async fn send(&self, _req: HttpRequest) -> elfin_provider::Result<HttpResponse> {
             Err(ProviderError::new(ProviderErrorKind::Network, "dns failed"))
         }
     }
@@ -908,7 +908,7 @@ async fn backpressure_terminal_delivery_empty_retry_encrypted_thinking_and_strea
     // 1. Backpressure cancel delivers terminal Error even after 120ms delay before resuming drain.
     struct FloodStream(usize);
     impl futures_util::Stream for FloodStream {
-        type Item = cordis_agent_provider::Result<Bytes>;
+        type Item = elfin_provider::Result<Bytes>;
         fn poll_next(
             mut self: std::pin::Pin<&mut Self>,
             _cx: &mut std::task::Context<'_>,
@@ -924,7 +924,7 @@ async fn backpressure_terminal_delivery_empty_retry_encrypted_thinking_and_strea
     struct FloodTransport;
     #[async_trait]
     impl HttpTransport for FloodTransport {
-        async fn send(&self, _req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+        async fn send(&self, _req: HttpRequest) -> elfin_provider::Result<HttpResponse> {
             let mut h = BTreeMap::new();
             h.insert("content-type".to_string(), "text/event-stream".to_string());
             Ok(HttpResponse {
@@ -1084,7 +1084,7 @@ async fn backpressure_terminal_delivery_empty_retry_encrypted_thinking_and_strea
             .build_request(
                 &m,
                 &Context {
-                    tool_choice: Some(cordis_agent_provider::ToolChoice::Required),
+                    tool_choice: Some(elfin_provider::ToolChoice::Required),
                     ..Default::default()
                 },
                 &StreamOptions {
@@ -1121,7 +1121,7 @@ async fn backpressure_terminal_delivery_empty_retry_encrypted_thinking_and_strea
     }
 
     // 5. Env-var fallback restricted to official HTTPS hosts only.
-    use cordis_agent_provider::config::official_env_var_for_base_url;
+    use elfin_provider::config::official_env_var_for_base_url;
     assert_eq!(
         official_env_var_for_base_url("https://api.openai.com/v1"),
         Some("OPENAI_API_KEY")
@@ -1145,7 +1145,7 @@ async fn backpressure_terminal_delivery_empty_retry_encrypted_thinking_and_strea
     struct StreamCidTransport(Arc<Mutex<Option<String>>>);
     #[async_trait]
     impl HttpTransport for StreamCidTransport {
-        async fn send(&self, _req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+        async fn send(&self, _req: HttpRequest) -> elfin_provider::Result<HttpResponse> {
             *self.0.lock().unwrap() = cordis::core::current_correlation_id().map(|s| s.to_string());
             let mut h = BTreeMap::new();
             h.insert("content-type".to_string(), "text/event-stream".to_string());
@@ -1348,7 +1348,7 @@ async fn truncated_tool_eof_responses_item_boundaries_tape_metadata_and_claude_x
     struct RateLimit60sTransport;
     #[async_trait]
     impl HttpTransport for RateLimit60sTransport {
-        async fn send(&self, _req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+        async fn send(&self, _req: HttpRequest) -> elfin_provider::Result<HttpResponse> {
             Err(
                 ProviderError::new(ProviderErrorKind::RateLimited, "slow down")
                     .with_status(429)
@@ -1429,7 +1429,7 @@ async fn truncated_tool_eof_responses_item_boundaries_tape_metadata_and_claude_x
     struct SlowSecondChunkTransport;
     #[async_trait]
     impl HttpTransport for SlowSecondChunkTransport {
-        async fn send(&self, _req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+        async fn send(&self, _req: HttpRequest) -> elfin_provider::Result<HttpResponse> {
             let mut h = BTreeMap::new();
             h.insert("content-type".to_string(), "text/event-stream".to_string());
             let stream = futures_util::stream::unfold(0u8, |step| async move {
@@ -1475,7 +1475,7 @@ async fn truncated_tool_eof_responses_item_boundaries_tape_metadata_and_claude_x
     assert_eq!(
         err_tot.kind,
         ProviderErrorKind::Timeout {
-            phase: cordis_agent_provider::TimeoutPhase::Total
+            phase: elfin_provider::TimeoutPhase::Total
         }
     );
 
@@ -1501,7 +1501,7 @@ async fn truncated_tool_eof_responses_item_boundaries_tape_metadata_and_claude_x
     }
 
     // 9. Cancel-safe `next()` on terminal_rx does not drop terminal event when select! cancels once.
-    let (prod, mut s_cs, _cancel) = cordis_agent_provider::AssistantMessageEventStream::channel(8);
+    let (prod, mut s_cs, _cancel) = elfin_provider::AssistantMessageEventStream::channel(8);
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(60)).await;
         prod.finish_ok(AssistantMessage::empty_for(&Model::openai_completions(
@@ -1533,7 +1533,7 @@ async fn eof_valid_events_empty_assistant_batch_responses_incomplete_and_tape_na
     struct EofFrameTransport(Vec<u8>);
     #[async_trait]
     impl HttpTransport for EofFrameTransport {
-        async fn send(&self, _req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+        async fn send(&self, _req: HttpRequest) -> elfin_provider::Result<HttpResponse> {
             let mut h = BTreeMap::new();
             h.insert("content-type".to_string(), "text/event-stream".to_string());
             Ok(HttpResponse {
@@ -1728,13 +1728,13 @@ async fn eof_valid_events_empty_assistant_batch_responses_incomplete_and_tape_na
     struct StallBodyTransport(AtomicUsize);
     #[async_trait]
     impl HttpTransport for StallBodyTransport {
-        async fn send(&self, _req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+        async fn send(&self, _req: HttpRequest) -> elfin_provider::Result<HttpResponse> {
             self.0.fetch_add(1, Ordering::SeqCst);
             let mut h = BTreeMap::new();
             h.insert("content-type".to_string(), "text/event-stream".to_string());
             let body = futures_util::stream::unfold((), |_| async {
                 tokio::time::sleep(Duration::from_millis(250)).await;
-                None::<(cordis_agent_provider::Result<Bytes>, ())>
+                None::<(elfin_provider::Result<Bytes>, ())>
             });
             Ok(HttpResponse {
                 status: 200,
@@ -1767,7 +1767,7 @@ async fn eof_valid_events_empty_assistant_batch_responses_incomplete_and_tape_na
         assert_eq!(
             err.kind,
             ProviderErrorKind::Timeout {
-                phase: cordis_agent_provider::TimeoutPhase::Total
+                phase: elfin_provider::TimeoutPhase::Total
             },
             "equal first_chunk & total deadlines must deterministically report Total"
         );
@@ -1783,7 +1783,7 @@ async fn eof_valid_events_empty_assistant_batch_responses_incomplete_and_tape_na
     struct SubMsRateLimitTransport;
     #[async_trait]
     impl HttpTransport for SubMsRateLimitTransport {
-        async fn send(&self, _req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+        async fn send(&self, _req: HttpRequest) -> elfin_provider::Result<HttpResponse> {
             Err(
                 ProviderError::new(ProviderErrorKind::RateLimited, "slow down")
                     .with_status(429)
@@ -1821,7 +1821,7 @@ async fn eof_valid_events_empty_assistant_batch_responses_incomplete_and_tape_na
     assert_eq!(replay_tr.captured_requests().len(), 1);
 
     // Legacy tape compatibility: only `retry_after_ms` present.
-    let legacy_rec: cordis_agent_provider::RecordedError = serde_json::from_str(
+    let legacy_rec: elfin_provider::RecordedError = serde_json::from_str(
         r#"{"kind":{"kind":"rate_limited"},"message":"old tape","status":429,"retry_after_ms":42}"#,
     )
     .expect("legacy RecordedError deserializes");
@@ -1833,7 +1833,7 @@ async fn eof_valid_events_empty_assistant_batch_responses_incomplete_and_tape_na
 /// a single output item and reassembles them into one `message` item on next-turn replay.
 #[test]
 fn responses_preserves_mixed_content_parts_and_reassembles_single_message_on_replay() {
-    use cordis_agent_provider::sse::SseEvent;
+    use elfin_provider::sse::SseEvent;
 
     let adapter = OpenAiResponsesAdapter;
     let model = Model::openai_responses("gpt-5.4", "https://api.openai.com/v1");
@@ -1961,7 +1961,7 @@ async fn chat_completions_sse_inband_auth_error_is_classified_and_not_retried() 
     struct CountingAuthErrTransport(Arc<AtomicUsize>);
     #[async_trait]
     impl HttpTransport for CountingAuthErrTransport {
-        async fn send(&self, _req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+        async fn send(&self, _req: HttpRequest) -> elfin_provider::Result<HttpResponse> {
             self.0.fetch_add(1, Ordering::SeqCst);
             let mut h = BTreeMap::new();
             h.insert("content-type".to_string(), "text/event-stream".to_string());
@@ -2011,7 +2011,7 @@ async fn chat_completions_sse_inband_auth_error_is_classified_and_not_retried() 
 /// and OpenAI decoders evaluate fallback sums lazily when `total_tokens` is explicitly supplied.
 #[test]
 fn all_three_decoders_handle_overflowing_token_usage_without_panic() {
-    use cordis_agent_provider::sse::SseEvent;
+    use elfin_provider::sse::SseEvent;
 
     // 1. OpenAI Completions: explicit total_tokens (lazy fallback) + missing total_tokens (saturate)
     let cc_model = Model::openai_completions("gpt-4o", "http://mock.local/v1");
@@ -2134,7 +2134,7 @@ fn all_three_decoders_handle_overflowing_token_usage_without_panic() {
 /// `StopReason::Refusal` or bypass empty-response detection/retry.
 #[tokio::test]
 async fn responses_empty_refusal_placeholder_followed_by_incomplete_is_empty_not_refusal() {
-    use cordis_agent_provider::{
+    use elfin_provider::{
         EmptyResponseReason, HttpRequest, HttpResponse, HttpTransport, ProviderErrorKind,
         ProviderService, RetryConfig, StreamOptions,
     };
@@ -2143,7 +2143,7 @@ async fn responses_empty_refusal_placeholder_followed_by_incomplete_is_empty_not
     struct EmptyRefusalOnceTransport(AtomicUsize);
     #[async_trait::async_trait]
     impl HttpTransport for EmptyRefusalOnceTransport {
-        async fn send(&self, _req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+        async fn send(&self, _req: HttpRequest) -> elfin_provider::Result<HttpResponse> {
             let attempt = self.0.fetch_add(1, Ordering::SeqCst);
             let mut headers = BTreeMap::new();
             headers.insert("content-type".to_string(), "text/event-stream".to_string());
@@ -2284,7 +2284,7 @@ fn responses_omitted_content_index_coalesces_consecutive_refusal_deltas_into_one
     for payload in events {
         decoder
             .on_event(
-                &cordis_agent_provider::sse::SseEvent {
+                &elfin_provider::sse::SseEvent {
                     event: None,
                     data: payload.to_string(),
                     id: None,
@@ -2498,7 +2498,7 @@ fn responses_omitted_content_index_does_not_reuse_closed_fallback_refusal_slot()
         for payload in events {
             decoder
                 .on_event(
-                    &cordis_agent_provider::sse::SseEvent {
+                    &elfin_provider::sse::SseEvent {
                         event: None,
                         data: payload.to_string(),
                         id: None,
@@ -2602,7 +2602,7 @@ fn responses_omitted_content_index_does_not_reuse_closed_fallback_refusal_slot()
         for payload in events {
             decoder
                 .on_event(
-                    &cordis_agent_provider::sse::SseEvent {
+                    &elfin_provider::sse::SseEvent {
                         event: None,
                         data: payload.to_string(),
                         id: None,
@@ -2816,7 +2816,7 @@ async fn r5_p1_responses_message_meta_and_tape_recorder_cannot_bypass_memory_cap
     }
     #[async_trait]
     impl HttpTransport for HeartbeatFloodTransport {
-        async fn send(&self, _req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+        async fn send(&self, _req: HttpRequest) -> elfin_provider::Result<HttpResponse> {
             let mut h = BTreeMap::new();
             h.insert("content-type".to_string(), "text/event-stream".to_string());
             let chunk = self.chunk.clone();

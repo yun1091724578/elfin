@@ -5,7 +5,7 @@ use crate::error::{EngineError, EngineErrorKind};
 use crate::event::EventSink;
 use crate::run::budget::AbortReason;
 use crate::session::{SessionCoordinator, SessionRunGuard};
-use cordis_agent_ir::{
+use elfin_ir::{
     AgentEvent, AssistantMessage, BudgetExceededReason, RunResult, RunStatus, StopReason, Usage,
     UserContent,
 };

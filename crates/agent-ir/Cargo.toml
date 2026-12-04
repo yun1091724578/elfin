@@ -1,10 +1,10 @@
 [package]
-name = "cordis-agent-ir"
+name = "elfin-ir"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Tier-0 pure IR, streaming event, error-taxonomy, and redaction contract for cordis-agent (zero async runtime, HTTP, or Cordis dependencies)"
+description = "Tier-0 pure IR, streaming event, error-taxonomy, and redaction contract for elfin (zero async runtime, HTTP, or Cordis dependencies)"
 
 [dependencies]
 serde.workspace = true

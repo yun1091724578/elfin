@@ -1,4 +1,4 @@
-use cordis_agent_eval::{run_head_benchmark, run_long_horizon_kv_benchmark};
+use elfin_eval::{run_head_benchmark, run_long_horizon_kv_benchmark};
 
 #[tokio::test]
 async fn long_horizon_kv_benchmark_preserves_high_cache_hit_rate_with_pinned_watermark() {

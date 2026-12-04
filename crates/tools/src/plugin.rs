@@ -23,7 +23,7 @@ impl ToolsPlugin {
 
 impl Plugin for ToolsPlugin {
     fn name(&self) -> &str {
-        "cordis-agent-tools"
+        "elfin-tools"
     }
 
     fn version(&self) -> Option<&str> {
@@ -76,7 +76,7 @@ impl Plugin for ToolsPlugin {
                 ToolsPluginConfig::default()
             } else {
                 serde_json::from_value(config).map_err(|e| -> cordis::core::Error {
-                    format!("invalid cordis-agent-tools config: {e}").into()
+                    format!("invalid elfin-tools config: {e}").into()
                 })?
             };
             let service = Arc::new(

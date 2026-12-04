@@ -2,7 +2,7 @@ use crate::blocking::run_blocking_io;
 use crate::config::{validate_config, SessionPluginConfig, MIN_MAX_SESSION_FILE_BYTES};
 use crate::service::SessionService;
 use cordis::core::{BoxFuture, Config, Ctx, Dyn, Plugin, ValidationError};
-use cordis_agent_ir::SESSION_SERVICE_KEY;
+use elfin_ir::SESSION_SERVICE_KEY;
 use std::sync::Arc;
 
 /// Cordis Tier-1 plugin mounting persistent JSONL [`SessionService`] on `"session@1"`.
@@ -25,7 +25,7 @@ impl SessionPlugin {
 
 impl Plugin for SessionPlugin {
     fn name(&self) -> &str {
-        "cordis-agent-session"
+        "elfin-session"
     }
 
     fn version(&self) -> Option<&str> {
@@ -69,7 +69,7 @@ impl Plugin for SessionPlugin {
         Box::pin(async move {
             let parsed: SessionPluginConfig =
                 serde_json::from_value(config).map_err(|e| -> cordis::core::Error {
-                    format!("invalid cordis-agent-session config: {e}").into()
+                    format!("invalid elfin-session config: {e}").into()
                 })?;
             let service = Arc::new(
                 run_blocking_io(ctx.generation_cancel_token(), move |_| {

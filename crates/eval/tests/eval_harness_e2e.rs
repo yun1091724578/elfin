@@ -1,4 +1,4 @@
-use cordis_agent_eval::{builtin_golden_suite, compare_reports, EvalRunner};
+use elfin_eval::{builtin_golden_suite, compare_reports, EvalRunner};
 
 #[tokio::test]
 async fn golden_eval_suite_and_bench_pass_with_regression_detection() {

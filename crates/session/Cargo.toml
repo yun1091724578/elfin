@@ -1,5 +1,5 @@
 [package]
-name = "cordis-agent-session"
+name = "elfin-session"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -7,13 +7,13 @@ license.workspace = true
 description = "Tier-1 persistent JSONL session@1 plugin with O(delta) append, optimistic CAS, and fail-closed corruption guards"
 
 [dependencies]
-cordis-agent-ir.workspace = true
+elfin-ir.workspace = true
 cordis.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
-cordis-agent-engine = { path = "../engine" }
-cordis-agent-provider = { path = "../provider" }
-cordis-agent-tools = { path = "../tools" }
+elfin-engine = { path = "../engine" }
+elfin-provider = { path = "../provider" }
+elfin-tools = { path = "../tools" }

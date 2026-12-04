@@ -1,14 +1,14 @@
-//! End-to-end real DeepSeek API evaluation harness for `cordis-agent-provider` (`provider@1`)
+//! End-to-end real DeepSeek API evaluation harness for `elfin-provider` (`provider@1`)
 //! verified against `rust-cordis` `0.1.8`.
 //!
 //! Usage (Windows GNU):
-//!   .\cargo.cmd run --locked -p cordis-agent-provider --example eval_deepseek
+//!   .\cargo.cmd run --locked -p elfin-provider --example eval_deepseek
 //!
 //! Requires `DEEPSEEK_API_KEY` in the environment (automatically resolved by
 //! `official_env_var_for_base_url` for `https://api.deepseek.com/*`).
 
 use cordis::core::{scope_correlation, App, CancelToken, FiberState};
-use cordis_agent_provider::{
+use elfin_provider::{
     Api, AssistantMessage, AssistantMessageEvent, CacheRetention, ContentBlock, Context,
     MaxTokensField, Message, Model, ModelCost, ModelEntryConfig, OpenAiCompat, ProviderEntryConfig,
     ProviderErrorKind, ProviderPlugin, ProviderPluginConfig, ProviderService, ReqwestTransport,
@@ -1976,7 +1976,7 @@ async fn main() {
     }
 
     println!("==========================================================================");
-    println!(" cordis-agent provider@1 + rust-cordis 0.1.8 Real DeepSeek API Evaluation ");
+    println!(" elfin provider@1 + rust-cordis 0.1.8 Real DeepSeek API Evaluation ");
     println!("==========================================================================");
 
     let suite_start = Instant::now();

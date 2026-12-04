@@ -3,7 +3,7 @@
 //! decisions stay on in-process traits).
 
 use cordis::core::{BoxFuture, Ctx, Dyn};
-use cordis_agent_ir::{AgentEvent, AgentEventEnvelope};
+use elfin_ir::{AgentEvent, AgentEventEnvelope};
 use std::sync::Arc;
 
 pub const EVENT_AGENT_ANY: &str = "agent/event";

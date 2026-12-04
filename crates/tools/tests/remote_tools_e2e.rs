@@ -1,11 +1,11 @@
 use cordis::core::{App, CallOptions, CancelToken, ErrorPayload, Plugin, TraceRecord, TraceSink};
-use cordis_agent_engine::{
+use elfin_engine::{
     AgentEvent, EnginePlugin, EngineService, Message, RunRequest, RunStatus, UserContent,
     TOOL_NOT_STARTED_PREFIX, TOOL_OUTCOME_UNKNOWN_PREFIX,
 };
-use cordis_agent_provider::{ProviderPlugin, TapeEntry, TapeReplayTransport};
-use cordis_agent_tools::remote::wire::sha256_file_hex;
-use cordis_agent_tools::{
+use elfin_provider::{ProviderPlugin, TapeEntry, TapeReplayTransport};
+use elfin_tools::remote::wire::sha256_file_hex;
+use elfin_tools::{
     resolve_worker_binary, validate_remote_config, RemoteToolsConfig, RemoteToolsPlugin,
     RemoteToolsService, ToolExecutionOutput, ToolExecutionRequest, ERROR_CODE_DISCONNECTED,
     ERROR_CODE_PROTOCOL, ERROR_CODE_UNAVAILABLE, MAX_ALLOWED_FRAME_BYTES, TOOLS_SERVICE_KEY,
@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 static REMOTE_WS_SEQ: AtomicU64 = AtomicU64::new(1);
 
-const WORKER_BIN: &str = env!("CARGO_BIN_EXE_cordis-agent-tools-worker");
+const WORKER_BIN: &str = env!("CARGO_BIN_EXE_elfin-tools-worker");
 
 struct TempWorkspace {
     path: PathBuf,

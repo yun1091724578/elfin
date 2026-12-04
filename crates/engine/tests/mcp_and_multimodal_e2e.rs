@@ -1,11 +1,11 @@
 use bytes::Bytes;
 use cordis::core::{App, CancelToken, ExternService};
-use cordis_agent_engine::{
+use elfin_engine::{
     AgentEvent, EnginePlugin, EngineService, Message, RunRequest, SessionApprovalPlugin,
     SessionApprovalService,
 };
-use cordis_agent_provider::{HttpRequest, HttpResponse, HttpTransport, ProviderPlugin};
-use cordis_agent_tools::{
+use elfin_provider::{HttpRequest, HttpResponse, HttpTransport, ProviderPlugin};
+use elfin_tools::{
     CompositeToolsPlugin, McpServerConfig, McpToolsService, ToolsPluginConfig, ToolsService,
 };
 use futures_util::stream;
@@ -65,7 +65,7 @@ struct RecordingSseTransport {
 
 #[async_trait::async_trait]
 impl HttpTransport for RecordingSseTransport {
-    async fn send(&self, req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+    async fn send(&self, req: HttpRequest) -> elfin_provider::Result<HttpResponse> {
         let parsed: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
         self.requests.lock().unwrap().push(parsed);
         let sse = self
@@ -212,7 +212,7 @@ async fn read_image_and_composite_mcp_e2e_with_approval_streaming_and_cancel() {
     // 1. Direct read_image checks (valid PNG + rejects plain text)
     let ok_img = local_tools
         .execute(
-            cordis_agent_ir::ToolExecutionRequest {
+            elfin_ir::ToolExecutionRequest {
                 tool_call_id: "img1".into(),
                 name: "read_image".into(),
                 arguments: json!({ "path": "tiny.png" }),
@@ -225,14 +225,14 @@ async fn read_image_and_composite_mcp_e2e_with_approval_streaming_and_cancel() {
     assert!(
         ok_img.content.iter().any(|c| matches!(
             c,
-            cordis_agent_ir::UserContent::Image(img) if img.mime_type == "image/png" && !img.is_url
+            elfin_ir::UserContent::Image(img) if img.mime_type == "image/png" && !img.is_url
         )),
         "{ok_img:?}"
     );
 
     let bad_img = local_tools
         .execute(
-            cordis_agent_ir::ToolExecutionRequest {
+            elfin_ir::ToolExecutionRequest {
                 tool_call_id: "img2".into(),
                 name: "read_image".into(),
                 arguments: json!({ "path": "not_an_image.txt" }),
@@ -288,7 +288,7 @@ async fn read_image_and_composite_mcp_e2e_with_approval_streaming_and_cancel() {
         let cancel_app = App::new();
         cancel_app
             .plugin(
-                Arc::new(cordis_agent_tools::McpToolsPlugin::with_servers(vec![
+                Arc::new(elfin_tools::McpToolsPlugin::with_servers(vec![
                     McpServerConfig {
                         name: "demo".to_string(),
                         command: python_bin,
@@ -351,13 +351,13 @@ async fn read_image_and_composite_mcp_e2e_with_approval_streaming_and_cancel() {
             )
             .await
             .expect("demo__pixel after cancel");
-        let pixel_out: cordis_agent_ir::ToolExecutionOutput =
+        let pixel_out: elfin_ir::ToolExecutionOutput =
             serde_json::from_value(pixel_raw).expect("decode pixel output");
         assert!(!pixel_out.is_error);
         assert!(
             pixel_out.content.iter().any(|c| matches!(
                 c,
-                cordis_agent_ir::UserContent::Image(img) if img.mime_type == "image/png" && !img.is_url
+                elfin_ir::UserContent::Image(img) if img.mime_type == "image/png" && !img.is_url
             )),
             "{pixel_out:?}"
         );
@@ -509,7 +509,7 @@ async fn read_image_and_composite_mcp_e2e_with_approval_streaming_and_cancel() {
             tr.content.iter().any(|c| {
                 matches!(
                     c,
-                    cordis_agent_ir::UserContent::Image(img)
+                    elfin_ir::UserContent::Image(img)
                         if img.mime_type == "image/png" && !img.data.is_empty()
                 )
             })
@@ -522,12 +522,10 @@ async fn read_image_and_composite_mcp_e2e_with_approval_streaming_and_cancel() {
     );
 
     // Confirm user-level multimodal RunRequest (used by `/image`) sends data:image/png;base64, on wire
-    let loaded_img = cordis_agent_tools::load_image_from_path(&img_path, 1024 * 1024)
-        .expect("load_image_from_path");
+    let loaded_img =
+        elfin_tools::load_image_from_path(&img_path, 1024 * 1024).expect("load_image_from_path");
     let mut mm_req = RunRequest::user_text("s-mm", "describe");
-    mm_req
-        .input
-        .push(cordis_agent_ir::UserContent::Image(loaded_img));
+    mm_req.input.push(elfin_ir::UserContent::Image(loaded_img));
     responses.lock().unwrap().push_back(
         concat!(
             "data: {\"id\":\"5\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"pixel_ok\"},\"finish_reason\":null}]}\n\n",
@@ -564,7 +562,7 @@ async fn mcp_handshake_timeout_close_no_respawn_cursor_loop_and_composite_no_res
         command: python_bin.clone(),
         ..McpServerConfig::default()
     };
-    assert!(cordis_agent_tools::validate_mcp_server_config(&bad_cfg).is_err());
+    assert!(elfin_tools::validate_mcp_server_config(&bad_cfg).is_err());
 
     let tmp = TempDirGuard::new("cordis_mcp_hardening");
     let hang_script = tmp.0.join("hang_init.py");
@@ -572,7 +570,7 @@ async fn mcp_handshake_timeout_close_no_respawn_cursor_loop_and_composite_no_res
 
     // 2. Hanging during `initialize` handshake is bounded by startup_timeout_ms & reaps cleanly,
     //    and `close()` prevents any future respawn.
-    let hang_client = cordis_agent_tools::McpClient::new(McpServerConfig {
+    let hang_client = elfin_tools::McpClient::new(McpServerConfig {
         name: "hang".to_string(),
         command: python_bin.clone(),
         args: vec![hang_script.to_string_lossy().to_string()],
@@ -616,7 +614,7 @@ for raw in sys.stdin:
 "#,
     )
     .expect("write loop_cursor.py");
-    let loop_client = cordis_agent_tools::McpClient::new(McpServerConfig {
+    let loop_client = elfin_tools::McpClient::new(McpServerConfig {
         name: "loop".to_string(),
         command: python_bin,
         args: vec![loop_script.to_string_lossy().to_string()],

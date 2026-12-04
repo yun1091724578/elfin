@@ -1,29 +1,29 @@
-//! Autonomous RSI closed loop driven by `cordis-agent` (`EngineService` + `ToolsPlugin`)
+//! Autonomous RSI closed loop driven by `elfin` (`EngineService` + `ToolsPlugin`)
 //! targeting an out-of-process `cordis-process/1` T3 worker binary.
 //!
 //! Architecture & hygiene invariants:
 //! - All filesystem I/O, SHA-256 hashing, and baseline `rustc` compilation execute inside top-level
 //!   synchronous helpers offloaded via `cordis_process::run_blocking_io`.
-//! - Candidate proposals are produced by a real `cordis-agent` `App` (`ProviderPlugin` +
+//! - Candidate proposals are produced by a real `elfin` `App` (`ProviderPlugin` +
 //!   `ToolsPlugin` with `read_file`/`edit_file`/`shell` + `SessionApprovalPlugin` + `EnginePlugin`)
 //!   and gated by `MethodIoSchema` staging, `expected_sha256` pinning, pre-warmed canary
 //!   `ShadowDiff`, and per-call `TraceRecord::variant_sha256` attribution.
 
 use bytes::Bytes;
 use cordis::core::{App, CancelToken, TraceRecord, TraceSink};
-use cordis_agent_engine::{
-    ContentBlock, EnginePlugin, EngineService, Message, RunRequest, RunStatus,
-    SessionApprovalPlugin, SessionApprovalService, TurnBudget, UserContent,
-};
-use cordis_agent_provider::{
-    HttpRequest, HttpResponse, HttpTransport, ProviderError, ProviderErrorKind, ProviderPlugin,
-};
-use cordis_agent_tools::ToolsPlugin;
 use cordis_process::supervisor::WorkerSpec;
 use cordis_process::{
     run_blocking_io, sha256_file_hex, JobLimits, MethodIoSchema, ProcessPlugin,
     ProcessServiceConfig,
 };
+use elfin_engine::{
+    ContentBlock, EnginePlugin, EngineService, Message, RunRequest, RunStatus,
+    SessionApprovalPlugin, SessionApprovalService, TurnBudget, UserContent,
+};
+use elfin_provider::{
+    HttpRequest, HttpResponse, HttpTransport, ProviderError, ProviderErrorKind, ProviderPlugin,
+};
+use elfin_tools::ToolsPlugin;
 use futures_util::stream;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -255,7 +255,7 @@ struct ScriptedRsiTransport {
 
 #[async_trait::async_trait]
 impl HttpTransport for ScriptedRsiTransport {
-    async fn send(&self, req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+    async fn send(&self, req: HttpRequest) -> elfin_provider::Result<HttpResponse> {
         let body = String::from_utf8_lossy(&req.body).into_owned();
         self.captured_requests.lock().unwrap().push(body);
         let sse = self.responses.lock().unwrap().pop_front().ok_or_else(|| {

@@ -12,14 +12,14 @@ use cordis::core::{
     BoxFuture, CallContext, CancelToken, Config, Ctx, Disposable, Dyn, ErrorPayload, ExternService,
     Plugin, ResolveError, ValidationError,
 };
-use cordis_agent_ir::{
-    unwrap_wire_args, ImageContent, ToolDefinition, ToolExecutionOutput, ToolExecutionRequest,
-    ToolSpec, UserContent, MAX_SAFE_TIMEOUT_MS,
-};
 use cordis_process::{
     apply_filtered_env, default_safe_env_allowlist, read_bounded_line, run_blocking_io,
     BlockingError, BoundedLine, JobLimits, ManagedChild, DEFAULT_MAX_FRAME_BYTES,
     MAX_ALLOWED_FRAME_BYTES,
+};
+use elfin_ir::{
+    unwrap_wire_args, ImageContent, ToolDefinition, ToolExecutionOutput, ToolExecutionRequest,
+    ToolSpec, UserContent, MAX_SAFE_TIMEOUT_MS,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -281,7 +281,7 @@ fn connect_mcp_session_sync(
             "protocolVersion": MCP_PROTOCOL_VERSION,
             "capabilities": {},
             "clientInfo": {
-                "name": "cordis-agent",
+                "name": "elfin",
                 "version": env!("CARGO_PKG_VERSION")
             }
         }
@@ -982,7 +982,7 @@ impl McpToolsPlugin {
 
 impl Plugin for McpToolsPlugin {
     fn name(&self) -> &str {
-        "cordis-agent-mcp-tools"
+        "elfin-mcp-tools"
     }
 
     fn version(&self) -> Option<&str> {
@@ -1016,7 +1016,7 @@ impl Plugin for McpToolsPlugin {
             } else {
                 let parsed: McpToolsPluginConfig =
                     serde_json::from_value(config).map_err(|e| -> cordis::core::Error {
-                        format!("invalid cordis-agent-mcp-tools config: {e}").into()
+                        format!("invalid elfin-mcp-tools config: {e}").into()
                     })?;
                 parsed.servers
             };

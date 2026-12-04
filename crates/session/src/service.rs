@@ -7,7 +7,7 @@ use crate::jsonl::JsonlSessionStore;
 use cordis::core::{
     BoxFuture, CallContext, CancelToken, Config, Ctx, ErrorPayload, ExternService, ResolveError,
 };
-use cordis_agent_ir::{
+use elfin_ir::{
     unwrap_wire_args, SessionAppend, SessionAppendRequest, SessionAppendResponse,
     SessionContainsRequest, SessionContainsResponse, SessionCountResponse, SessionDeleteRequest,
     SessionDeleteResponse, SessionEvictIdleRequest, SessionEvictIdleResponse, SessionForkRequest,
@@ -112,7 +112,7 @@ impl SessionService {
         source_session_id: &str,
         target_session_id: &str,
         up_to_message_count: Option<usize>,
-    ) -> SessionStoreResult<cordis_agent_ir::SessionForkResponse> {
+    ) -> SessionStoreResult<elfin_ir::SessionForkResponse> {
         self.store
             .fork(source_session_id, target_session_id, up_to_message_count)
     }

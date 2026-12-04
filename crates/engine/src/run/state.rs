@@ -8,9 +8,7 @@ use crate::run::journal::SessionJournal;
 use crate::run::settle::TurnDirective;
 use crate::session::Clock;
 use cordis::core::scope_correlation;
-use cordis_agent_ir::{
-    AssistantMessage, ToolChoice, TurnBudget, Usage, UserContent, WireStreamOptions,
-};
+use elfin_ir::{AssistantMessage, ToolChoice, TurnBudget, Usage, UserContent, WireStreamOptions};
 use std::future::Future;
 use std::time::Duration;
 

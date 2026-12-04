@@ -1,13 +1,13 @@
 [package]
-name = "cordis-agent-tools"
+name = "elfin-tools"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Tier-1 workspace-sandboxed tools@1 plugin (read_file, edit_file, search_files, cancellable shell) for cordis-agent"
+description = "Tier-1 workspace-sandboxed tools@1 plugin (read_file, edit_file, search_files, cancellable shell) for elfin"
 
 [dependencies]
-cordis-agent-ir.workspace = true
+elfin-ir.workspace = true
 cordis.workspace = true
 cordis-process.workspace = true
 tokio.workspace = true
@@ -15,5 +15,5 @@ serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
-cordis-agent-engine = { path = "../engine" }
-cordis-agent-provider = { path = "../provider" }
+elfin-engine = { path = "../engine" }
+elfin-provider = { path = "../provider" }

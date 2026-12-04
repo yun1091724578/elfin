@@ -1,5 +1,5 @@
 use cordis::core::{App, CallOptions, CancelToken, Plugin};
-use cordis_agent_tools::{
+use elfin_tools::{
     ToolExecutionRequest, ToolsPlugin, ToolsPluginConfig, ToolsService, TOOLS_SERVICE_KEY,
 };
 use serde_json::{json, Value};
@@ -34,11 +34,11 @@ impl Drop for TempWorkspace {
     }
 }
 
-fn text_of(out: &cordis_agent_ir::ToolExecutionOutput) -> String {
+fn text_of(out: &elfin_ir::ToolExecutionOutput) -> String {
     out.content
         .iter()
         .filter_map(|c| match c {
-            cordis_agent_ir::UserContent::Text { text } => Some(text.as_str()),
+            elfin_ir::UserContent::Text { text } => Some(text.as_str()),
             _ => None,
         })
         .collect::<Vec<_>>()

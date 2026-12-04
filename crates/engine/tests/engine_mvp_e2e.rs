@@ -4,7 +4,7 @@ use cordis::core::{
     scope_correlation, App, BoxFuture, CallContext, CallOptions, CancelToken, Config, Ctx, Dyn,
     ErrorPayload, ExternService, Inject, Outcome, Plugin, StreamSink, TraceRecord, TraceSink,
 };
-use cordis_agent_engine::{
+use elfin_engine::{
     AgentEvent, AgentEventEnvelope, ApprovalDecision, ApprovalProvider, ApprovalRequest,
     ApprovalResponse, AssistantMessage, AssistantMessageEvent, AtomicRunIdGenerator,
     BudgetExceededReason, Clock, ContentBlock, ContextPolicyConfig, DefaultContextPolicy,
@@ -19,7 +19,7 @@ use cordis_agent_engine::{
     TOOL_ARGS_REWRITTEN_NOTICE, TOOL_DENIED_PREFIX, TOOL_NOT_STARTED_PREFIX,
     TOOL_OUTCOME_UNKNOWN_PREFIX,
 };
-use cordis_agent_provider::{
+use elfin_provider::{
     Api, HttpRequest, HttpResponse, HttpTransport, ProviderPlugin, TapeEntry, TapeReplayTransport,
 };
 use serde_json::{json, Value};
@@ -899,7 +899,7 @@ async fn t4_cancel_turn_aborted_three_state_tools_turn1_vs_turn2_rollback_and_st
         }
         #[async_trait]
         impl HttpTransport for HangTransport {
-            async fn send(&self, _req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+            async fn send(&self, _req: HttpRequest) -> elfin_provider::Result<HttpResponse> {
                 struct DropFlag(Arc<AtomicBool>);
                 impl Drop for DropFlag {
                     fn drop(&mut self) {
@@ -1121,7 +1121,7 @@ async fn t4_cancel_turn_aborted_three_state_tools_turn1_vs_turn2_rollback_and_st
         }
         #[async_trait]
         impl HttpTransport for HangOnceThenOkTransport {
-            async fn send(&self, _req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+            async fn send(&self, _req: HttpRequest) -> elfin_provider::Result<HttpResponse> {
                 if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
                     self.first_started.notify_one();
                     std::future::pending::<()>().await;
@@ -1325,7 +1325,7 @@ async fn t5_steer_three_timings_queue_bounds_late_steer_and_unconsumed_return() 
         }
         #[async_trait]
         impl HttpTransport for GatedStreamTransport {
-            async fn send(&self, _req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+            async fn send(&self, _req: HttpRequest) -> elfin_provider::Result<HttpResponse> {
                 let idx = self.calls.fetch_add(1, Ordering::SeqCst);
                 let mut h = BTreeMap::new();
                 h.insert("content-type".to_string(), "text/event-stream".to_string());
@@ -1677,7 +1677,7 @@ async fn t6_turn_budget_dual_face_trace_reload_and_app_close() {
         struct SlowTransport(Arc<tokio::sync::Notify>, Arc<AtomicBool>);
         #[async_trait]
         impl HttpTransport for SlowTransport {
-            async fn send(&self, _req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+            async fn send(&self, _req: HttpRequest) -> elfin_provider::Result<HttpResponse> {
                 struct Mark(Arc<AtomicBool>);
                 impl Drop for Mark {
                     fn drop(&mut self) {
@@ -1778,7 +1778,7 @@ async fn t6b_default_in_memory_store_clears_when_provider_restarts_and_session_b
     struct HoldTransport(Arc<tokio::sync::Notify>);
     #[async_trait]
     impl HttpTransport for HoldTransport {
-        async fn send(&self, _req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+        async fn send(&self, _req: HttpRequest) -> elfin_provider::Result<HttpResponse> {
             self.0.notify_one();
             std::future::pending::<()>().await;
             unreachable!()
@@ -1836,7 +1836,7 @@ async fn t7_hardening_slow_consumer_close_timeout_bounds_hanging_tools_store_err
         }
         #[async_trait]
         impl HttpTransport for BurstThenHangTransport {
-            async fn send(&self, _req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+            async fn send(&self, _req: HttpRequest) -> elfin_provider::Result<HttpResponse> {
                 let mut h = BTreeMap::new();
                 h.insert("content-type".to_string(), "text/event-stream".to_string());
                 let notify = Arc::clone(&self.burst_done);
@@ -2274,7 +2274,7 @@ async fn t7_hardening_slow_consumer_close_timeout_bounds_hanging_tools_store_err
                         EngineService::with_ctx(
                             &ctx,
                             EnginePluginConfig {
-                                approval_mode: cordis_agent_engine::ApprovalMode::AllowAll,
+                                approval_mode: elfin_engine::ApprovalMode::AllowAll,
                                 ..EnginePluginConfig::default()
                             },
                         )
@@ -2342,7 +2342,7 @@ async fn t8_new_base_three_planes_optional_inject_trace_codes_and_cooperative_ca
         eng_plugin.optional_inject(),
         vec![
             TOOLS_SERVICE_KEY.to_string(),
-            cordis_agent_engine::SESSION_SERVICE_KEY.to_string(),
+            elfin_engine::SESSION_SERVICE_KEY.to_string(),
             APPROVAL_SERVICE_KEY.to_string(),
         ],
         "EnginePlugin must statically declare tools@1, session@1, and approval@1 in Plugin::optional_inject()"
@@ -2812,7 +2812,7 @@ async fn t9a_same_name_duplicate_and_empty_tool_call_ids_preserved_on_wire() {
                 let n = self.turns.fetch_add(1, Ordering::SeqCst);
                 Box::pin(async move {
                     let msg = if n == 0 {
-                        cordis_agent_engine::AssistantMessage {
+                        elfin_engine::AssistantMessage {
                             content: vec![ContentBlock::ToolCall {
                                 id: "   ".to_string(),
                                 name: "ping".to_string(),
@@ -2821,27 +2821,27 @@ async fn t9a_same_name_duplicate_and_empty_tool_call_ids_preserved_on_wire() {
                                 parse_error: None,
                                 incomplete: false,
                             }],
-                            api: cordis_agent_ir::Api::OpenAiCompletions,
+                            api: elfin_ir::Api::OpenAiCompletions,
                             provider: "mock".to_string(),
                             model: "mock".to_string(),
-                            usage: cordis_agent_ir::Usage::default(),
+                            usage: elfin_ir::Usage::default(),
                             stop_reason: StopReason::ToolUse,
                             error_message: None,
                             response_id: None,
                             timestamp: 1,
                         }
                     } else {
-                        cordis_agent_engine::AssistantMessage {
+                        elfin_engine::AssistantMessage {
                             content: vec![ContentBlock::Text {
                                 text: "ok".to_string(),
                                 phase: None,
                                 item_id: None,
                                 is_refusal: false,
                             }],
-                            api: cordis_agent_ir::Api::OpenAiCompletions,
+                            api: elfin_ir::Api::OpenAiCompletions,
                             provider: "mock".to_string(),
                             model: "mock".to_string(),
-                            usage: cordis_agent_ir::Usage::default(),
+                            usage: elfin_ir::Usage::default(),
                             stop_reason: StopReason::Stop,
                             error_message: None,
                             response_id: None,
@@ -2927,8 +2927,8 @@ async fn t9a_same_name_duplicate_and_empty_tool_call_ids_preserved_on_wire() {
 async fn t9b_forced_tool_choice_relaxes_after_turn1_while_none_stays_frozen() {
     // Subcase 1: ToolChoice::Required & ToolChoice::Tool { name } apply on Turn 1, then relax to Auto.
     for forced_choice in [
-        cordis_agent_engine::ToolChoice::Required,
-        cordis_agent_engine::ToolChoice::Tool {
+        elfin_engine::ToolChoice::Required,
+        elfin_engine::ToolChoice::Tool {
             name: "ping".to_string(),
         },
     ] {
@@ -2965,10 +2965,10 @@ async fn t9b_forced_tool_choice_relaxes_after_turn1_while_none_stays_frozen() {
         let t1_body: Value = serde_json::from_str(&captured[0].2).unwrap();
         let t2_body: Value = serde_json::from_str(&captured[1].2).unwrap();
         match forced_choice {
-            cordis_agent_engine::ToolChoice::Required => {
+            elfin_engine::ToolChoice::Required => {
                 assert_eq!(t1_body["tool_choice"], "required");
             }
-            cordis_agent_engine::ToolChoice::Tool { .. } => {
+            elfin_engine::ToolChoice::Tool { .. } => {
                 assert_eq!(t1_body["tool_choice"]["function"]["name"], "ping");
             }
             _ => unreachable!(),
@@ -2990,7 +2990,7 @@ async fn t9b_forced_tool_choice_relaxes_after_turn1_while_none_stays_frozen() {
         }
         #[async_trait]
         impl HttpTransport for GateOneTransport {
-            async fn send(&self, req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+            async fn send(&self, req: HttpRequest) -> elfin_provider::Result<HttpResponse> {
                 let body_val: Value = serde_json::from_slice(&req.body).unwrap();
                 self.seen_choices
                     .lock()
@@ -3041,7 +3041,7 @@ async fn t9b_forced_tool_choice_relaxes_after_turn1_while_none_stays_frozen() {
 
         let engine = EngineService::of(&app.root).unwrap();
         let mut req = RunRequest::user_text("tc-none", "no tools");
-        req.tool_choice = Some(cordis_agent_engine::ToolChoice::None);
+        req.tool_choice = Some(elfin_engine::ToolChoice::None);
         let mut st = engine.run_stream(req, None).await.unwrap();
         gate.notified().await;
         engine
@@ -3072,7 +3072,7 @@ async fn t9c_steer_zero_loss_across_truncated_turn1_max_turns_stop_and_persist_e
         }
         #[async_trait]
         impl HttpTransport for TruncateThenFailTransport {
-            async fn send(&self, _req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+            async fn send(&self, _req: HttpRequest) -> elfin_provider::Result<HttpResponse> {
                 let idx = self.calls.fetch_add(1, Ordering::SeqCst);
                 let mut h = BTreeMap::new();
                 if idx == 0 {
@@ -3164,7 +3164,7 @@ async fn t9c_steer_zero_loss_across_truncated_turn1_max_turns_stop_and_persist_e
         }
         #[async_trait]
         impl HttpTransport for GateStopTransport {
-            async fn send(&self, _req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+            async fn send(&self, _req: HttpRequest) -> elfin_provider::Result<HttpResponse> {
                 self.gate.notify_one();
                 self.release.notified().await;
                 let mut h = BTreeMap::new();
@@ -3275,7 +3275,7 @@ async fn t9c_steer_zero_loss_across_truncated_turn1_max_turns_stop_and_persist_e
         }
         #[async_trait]
         impl HttpTransport for GateStopTransport {
-            async fn send(&self, _req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+            async fn send(&self, _req: HttpRequest) -> elfin_provider::Result<HttpResponse> {
                 self.gate.notify_one();
                 self.release.notified().await;
                 let mut h = BTreeMap::new();
@@ -3542,7 +3542,7 @@ async fn t9e_mid_stream_cancel_preserves_accumulated_partial_and_early_run_start
         }
         #[async_trait]
         impl HttpTransport for ChunkThenHangTransport {
-            async fn send(&self, _req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+            async fn send(&self, _req: HttpRequest) -> elfin_provider::Result<HttpResponse> {
                 let mut h = BTreeMap::new();
                 h.insert("content-type".to_string(), "text/event-stream".to_string());
                 let notify = Arc::clone(&self.chunks_sent);
@@ -3726,7 +3726,7 @@ async fn t9f_head_tail_truncation_turn_cap_and_image_cap() {
                     "img" => Ok(ToolExecutionOutput {
                         content: vec![
                             UserContent::text("shot"),
-                            UserContent::Image(cordis_agent_ir::ImageContent {
+                            UserContent::Image(elfin_ir::ImageContent {
                                 mime_type: "image/png".to_string(),
                                 data: "Z".repeat(4096),
                                 is_url: false,
@@ -4023,7 +4023,7 @@ async fn t10a_session_store_incremental_append_and_cas_conflict_detection() {
         }
         #[async_trait]
         impl HttpTransport for GateTransport {
-            async fn send(&self, _req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+            async fn send(&self, _req: HttpRequest) -> elfin_provider::Result<HttpResponse> {
                 self.entered.notify_one();
                 self.release.notified().await;
                 let mut h = BTreeMap::new();
@@ -4110,7 +4110,7 @@ async fn t10b_session_lru_idle_eviction_protects_active_runs_and_handles_dynamic
     }
     #[async_trait]
     impl HttpTransport for HoldThirdTransport {
-        async fn send(&self, _req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+        async fn send(&self, _req: HttpRequest) -> elfin_provider::Result<HttpResponse> {
             let idx = self.calls.fetch_add(1, Ordering::SeqCst);
             if idx >= 3 {
                 self.hold_started.notify_one();
@@ -4447,7 +4447,7 @@ async fn t11_event_envelope_seq_coalescing_and_resume_without_duplicate_tools() 
         }
         #[async_trait]
         impl HttpTransport for BurstStreamTransport {
-            async fn send(&self, _req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+            async fn send(&self, _req: HttpRequest) -> elfin_provider::Result<HttpResponse> {
                 let idx = self.calls.fetch_add(1, Ordering::SeqCst);
                 let mut h = BTreeMap::new();
                 h.insert("content-type".to_string(), "text/event-stream".to_string());
@@ -5710,7 +5710,7 @@ async fn t13_phase1_orphan_repair_turn1_budget_flush_grace_retention_and_store_g
 
 #[tokio::test]
 async fn t14_phase2_kv_cache_frozen_checkpoint_persists_across_runs_and_scales_with_model_window() {
-    use cordis_agent_engine::{ContextSummarizer, SummarizeRequest};
+    use elfin_engine::{ContextSummarizer, SummarizeRequest};
 
     // Subcase 1: Once hard compaction produces a CompactionCheckpoint, subsequent turns AND a
     //            brand-new `run()` reuse the persisted checkpoint byte-for-byte (summarizer called
@@ -6523,7 +6523,7 @@ async fn t16_phase4_config_schema_volatile_hot_update_and_call_auth_hook() {
         .set_call_auth_hook(Some(Arc::new(|caller, service, method| {
             if service == TOOLS_SERVICE_KEY
                 && method == "execute"
-                && !(caller.is_root || caller.plugin == "cordis-agent-engine")
+                && !(caller.is_root || caller.plugin == "elfin-engine")
             {
                 return Err(format!(
                     "caller `{}` denied tools@1::execute",

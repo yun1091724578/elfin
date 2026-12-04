@@ -1,5 +1,5 @@
 use cordis::core::CancelToken;
-use cordis_agent_session::{
+use elfin_session::{
     encode_session_filename, JsonlSessionStore, SessionAppend, SessionPluginConfig,
     SessionStoreError,
 };
@@ -67,7 +67,7 @@ fn p2_append_exceeding_max_file_bytes_preserves_prior_valid_journal() {
             sid,
             0,
             SessionAppend {
-                messages: vec![cordis_agent_ir::Message::user_text("hello")],
+                messages: vec![elfin_ir::Message::user_text("hello")],
                 ..SessionAppend::default()
             },
         )
@@ -79,7 +79,7 @@ fn p2_append_exceeding_max_file_bytes_preserves_prior_valid_journal() {
             sid,
             1,
             SessionAppend {
-                messages: vec![cordis_agent_ir::Message::user_text("x".repeat(5000))],
+                messages: vec![elfin_ir::Message::user_text("x".repeat(5000))],
                 ..SessionAppend::default()
             },
         )
@@ -114,7 +114,7 @@ fn p1_repair_truncates_torn_tail_and_preserves_fail_closed_header_checks() {
             sid,
             0,
             SessionAppend {
-                messages: vec![cordis_agent_ir::Message::user_text("turn 1")],
+                messages: vec![elfin_ir::Message::user_text("turn 1")],
                 ..SessionAppend::default()
             },
         )
@@ -154,7 +154,7 @@ fn p1_repair_truncates_torn_tail_and_preserves_fail_closed_header_checks() {
             sid,
             1,
             SessionAppend {
-                messages: vec![cordis_agent_ir::Message::user_text("turn 2")],
+                messages: vec![elfin_ir::Message::user_text("turn 2")],
                 ..SessionAppend::default()
             },
         )
@@ -188,7 +188,7 @@ fn repair_salvages_torn_multibyte_utf8_tail_and_rejects_mid_file_invalid_utf8() 
             sid,
             0,
             SessionAppend {
-                messages: vec![cordis_agent_ir::Message::user_text("你好世界")],
+                messages: vec![elfin_ir::Message::user_text("你好世界")],
                 ..SessionAppend::default()
             },
         )
@@ -265,8 +265,8 @@ fn fork_and_delete_preserve_history_enforce_target_uniqueness_and_support_prefix
             SessionAppend {
                 set_system_prompt: Some(Some("sys-prompt".to_string())),
                 messages: vec![
-                    cordis_agent_ir::Message::user_text("m1"),
-                    cordis_agent_ir::Message::user_text("m2"),
+                    elfin_ir::Message::user_text("m1"),
+                    elfin_ir::Message::user_text("m2"),
                 ],
                 ..SessionAppend::default()
             },

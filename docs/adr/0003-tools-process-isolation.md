@@ -20,7 +20,7 @@
 | 共享凭据 | 宿主进程持有 provider API Key；同进程代码理论上都能读到（环境变量白名单只保护 shell 子进程，不保护工具插件本身） |
 | 无单插件资源上限 | `rust-cordis` policy.rs:83-84 明确：真正的硬限制需要 cgroup/Job Object 或进程外载体 |
 
-对比 DSH（见对比报告）：DSH 用 OS 沙箱解决，但其插件全部同进程，**拿不到故障域隔离**。进程外 `tools@1` 是 cordis-agent 可以做出差异化的方向。
+对比 DSH（见对比报告）：DSH 用 OS 沙箱解决，但其插件全部同进程，**拿不到故障域隔离**。进程外 `tools@1` 是 Elfin 可以做出差异化的方向。
 
 ### 1.2 对 rust-cordis 0.1.9 的核实（重要更正）
 
@@ -39,7 +39,7 @@
 | 子进程优先于 Wasm（可 kill、任意语言、无需 ABI 冻结） | ADR 0009 L218-219 |
 | 跨 T2 边界只传 `caller_meta`，**不传 caller 身份与 correlation_id** | `crates/host/src/ffi_exports.rs:441-455`；ADR 0011 |
 
-**结论**：T3 必须由 cordis-agent 自己实现，但可以严格按 rust-cordis 已写好的契约做，并且**不需要依赖 `rust-cordis-host`**——只用 `rust-cordis-core` 的 `Plugin` + `ExternService` + `Ctx::provide` + `Ctx::spawn_scoped` 即可，正好符合本仓 `xtask arch` 对核心 crate 禁止依赖 host 的约束。
+**结论**：T3 必须由 Elfin 自己实现，但可以严格按 rust-cordis 已写好的契约做，并且**不需要依赖 `rust-cordis-host`**——只用 `rust-cordis-core` 的 `Plugin` + `ExternService` + `Ctx::provide` + `Ctx::spawn_scoped` 即可，正好符合本仓 `xtask arch` 对核心 crate 禁止依赖 host 的约束。
 
 ---
 
@@ -70,7 +70,7 @@ flowchart LR
         P --> S["Supervisor：spawn / 健康检查 / 重启 / 熔断"]
         S --> J["Job Object（KILL_ON_JOB_CLOSE + 内存/进程数上限）"]
     end
-    subgraph Worker["cordis-agent-tools-worker 子进程（清空环境，cwd = workspace）"]
+    subgraph Worker["elfin-tools-worker 子进程（清空环境，cwd = workspace）"]
         W["NDJSON 帧循环（多路复用 id）"] --> T["ToolsService（现有实现，零改动复用）"]
         T --> SH["shell 孙进程（再嵌套 Job）"]
     end
@@ -89,7 +89,7 @@ crates/tools/
       supervisor.rs   子进程生命周期、重启退避、熔断、Job Object
       transport.rs    帧读写（有界行长度）、id 多路复用、待决表
     bin/
-      cordis-agent-tools-worker.rs   worker 入口：读 stdin 帧 → ToolsService::execute → 写 stdout 帧
+      elfin-tools-worker.rs          worker 入口：读 stdin 帧 → ToolsService::execute → 写 stdout 帧
 ```
 
 - worker 直接复用现有 `ToolsService`（读写文件、搜索、shell 全部不改），只多一个帧循环外壳。
@@ -184,7 +184,7 @@ engine 侧唯一改动：`invoke_tools_service` 按 ADR 0004 `ErrorPayload` 的 
 
 1. **零新增依赖（已锁定）**：worker 管道读写不启用 `tokio/process` feature（避免引入 `signal-hook-registry` 或额外 `windows-sys` feature 触碰 Windows-GNU lockfile 守卫）。采用 `std::process` 管道 + 专用有界阻塞读线程（统一收口至 `xtask arch` `PRODUCTION_SPAWN_ALLOWLIST` 审计白名单），通过 `tokio::sync` 通道将帧送回异步侧。
 2. **单实例多路复用 worker（已锁定）**：v1 每个 `RemoteToolsPlugin` 实例起一个 worker 子进程，通过单调 `id` 多路复用并发请求；按会话隔离的独立 worker 留待后续按需演进。
-3. **worker 二进制定位**：默认按 `worker_path` 配置 → 环境变量 `CORDIS_TOOLS_WORKER_BIN` → 当前可执行文件同目录 `cordis-agent-tools-worker(.exe)` 依次定位；`cargo test` 下优先支持 `CARGO_BIN_EXE_cordis-agent-tools-worker`。
+3. **worker 二进制定位**：默认按 `worker_path` 配置 → 环境变量 `CORDIS_TOOLS_WORKER_BIN` → 当前可执行文件同目录 `elfin-tools-worker(.exe)` 依次定位；`cargo test` 下优先支持 `CARGO_BIN_EXE_elfin-tools-worker`。
 4. **同步元信息声明与上提准备**：`Plugin::provision` / `inject` / `config_schema` / `volatile_paths` 在 `apply()` 前同步调用；`RemoteToolsPlugin` 当前静态声明，未来上提为通用 `rust-cordis-process` 时通过外部 manifest / Builder 显式规格或启动前 `--describe` 探针提供声明。
 5. **心跳参数**：默认空闲 5s `ping`、15s 无 `pong` 判死；worker 端 `ping` 由独立读线程即时回复 `pong`，与长耗时工具执行解耦。
 

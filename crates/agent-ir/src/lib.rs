@@ -1,4 +1,4 @@
-//! Tier-0 pure contract crate for `cordis-agent`.
+//! Tier-0 pure contract crate for `elfin`.
 //!
 //! Holds provider-agnostic IR types (`Model`, `Message`, `ContentBlock`, `AssistantMessage`,
 //! `AssistantMessageEvent`, `Context`, `ToolDefinition`), error taxonomy (`ProviderError`,

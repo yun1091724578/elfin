@@ -69,7 +69,7 @@ crates/engine/src/
 - 将 `loop_runner.rs` 拆分为 `event.rs` + `run/{mod,budget,route,turn,tool_phase,settle}.rs`，补齐 `route.rs` 24 格表驱动单测、`EventSink` 无损合并单测与 `resume` 端到端测试。
 - 验收：`run/mod.rs ≤ 260 行`；`fmt` / `clippy -D warnings` / `xtask arch` / `xtask test` 全绿。
 
-### Step B：落地首批真实 `tools@1` 插件（Tier 1，`cordis-agent-tools`）
+### Step B：落地首批真实 `tools@1` 插件（Tier 1，`elfin-tools`）
 - 实现工作区路径约束（非 OS 内核沙箱）与 `read_file`、`edit_file`、`search_files`、`shell`（默认 `enable_shell: false` 显式开启），已完成生产级加固：
   - `shell` 默认环境变量白名单隔离（`env_clear()` 防止 API Key/Token 泄漏）、Windows Job Object 进程树/孙进程杀灭、`cmd /D /S /C` `raw_arg` 原生引号保留、Windows 控制台/ANSI 代码页无损解码、受控阻塞 IO 卸载（`blocking::run_blocking_io` 登记于 `xtask arch` 白名单）；
   - `fs_tools` 支持 UTF-8 BOM + CRLF/LF 无损编辑、唯一临时文件 + `sync_data` + `MoveFileExW`/`rename` 原子写、先读后改与外部修改 `(len, mtime, hash)` 冲突校验、递归 `.gitignore` 规则遵守。
@@ -80,7 +80,7 @@ crates/engine/src/
   - `EnginePlugin::optional_inject()` 静态声明 `["tools@1", "session@1", "approval@1"]`；新增 `CordisApprovalProvider` 调用 `approval@1::decide`（`EnginePluginConfig` 默认 `ApprovalMode::FailClosedWrites` + 协作取消传播），支持外部 UI 插件接入审批；
   - 引擎级与请求级 `read_only_mode` 在 `snapshot_tool_catalog` 阶段直接隐藏非只读工具并在 `before_tool` 二次兜底；
   - O(1) 尾部窗口 doom-loop 防护（支持周期 1 与周期 2 `A→B→A→B` 震荡检测）、碰撞安全的 `{pid}_{seq}` 有界 spill 目录、`AllowWithArgs` 改写审计留痕。
-- **持久化 `session@1`（Tier 1，`cordis-agent-session`）**：
+- **持久化 `session@1`（Tier 1，`elfin-session`）**：
   - JSONL 增量追加 + 跨进程 OS 排他文件锁（Windows `LockFileEx` / Unix `flock`，支持取消轮询）+ 锁校验 O(1) 元数据缓存 + 受控阻塞 IO 卸载；
   - 引擎侧 `SessionJournal::load` 自动修复崩溃遗留孤儿 `ToolCall`（补 `[TOOL_OUTCOME_UNKNOWN]` + `<turn_aborted reason="recovered_crash">`），`EventSink` 修复慢消费者合并卡滞并支持 `ToolCallDelta` 无损合并与终态不丢字。
 - **Cordis 高级能力与向前兼容**：

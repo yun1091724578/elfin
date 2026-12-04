@@ -1,8 +1,8 @@
 use async_trait::async_trait;
 use bytes::Bytes;
-use cordis_agent_provider::config::expand_env_vars_with;
-use cordis_agent_provider::sse::SseEvent;
-use cordis_agent_provider::{
+use elfin_provider::config::expand_env_vars_with;
+use elfin_provider::sse::SseEvent;
+use elfin_provider::{
     AnthropicAdapter, Api, ApiAdapter, AssistantMessage, ContentBlock, Context, DecoderSink,
     HttpRequest, HttpResponse, HttpTransport, Message, Model, ModelEntryConfig,
     OpenAiCompletionsAdapter, OpenAiResponsesAdapter, ProviderEntryConfig, ProviderErrorKind,
@@ -36,7 +36,7 @@ async fn p0_stream_validates_per_request_retry_config() {
     struct NeverCalledTransport;
     #[async_trait]
     impl HttpTransport for NeverCalledTransport {
-        async fn send(&self, _req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+        async fn send(&self, _req: HttpRequest) -> elfin_provider::Result<HttpResponse> {
             panic!("transport must not be called when retry config is invalid");
         }
     }
@@ -98,7 +98,7 @@ async fn p1_anthropic_sse_error_classifies_4xx_and_context_length_without_retry(
     }
     #[async_trait]
     impl HttpTransport for CountingAnthropicSseErrorTransport {
-        async fn send(&self, _req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+        async fn send(&self, _req: HttpRequest) -> elfin_provider::Result<HttpResponse> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             let mut h = BTreeMap::new();
             h.insert("content-type".to_string(), "text/event-stream".to_string());
@@ -296,7 +296,7 @@ async fn p1_apply_config_clears_stale_provider_key_when_api_key_none() {
     }
     #[async_trait]
     impl HttpTransport for CaptureAuthTransport {
-        async fn send(&self, req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+        async fn send(&self, req: HttpRequest) -> elfin_provider::Result<HttpResponse> {
             self.seen_auth
                 .lock()
                 .unwrap()
@@ -422,7 +422,7 @@ async fn p2_http_200_json_error_null_and_typed_classification() {
     }
     #[async_trait]
     impl HttpTransport for StaticJsonTransport {
-        async fn send(&self, _req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+        async fn send(&self, _req: HttpRequest) -> elfin_provider::Result<HttpResponse> {
             let mut h = BTreeMap::new();
             h.insert("content-type".to_string(), "application/json".to_string());
             Ok(HttpResponse {
@@ -493,7 +493,7 @@ async fn p2_oversized_error_body_is_bounded() {
     }
     #[async_trait]
     impl HttpTransport for HugeErrorBodyTransport {
-        async fn send(&self, _req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+        async fn send(&self, _req: HttpRequest) -> elfin_provider::Result<HttpResponse> {
             let counter = Arc::clone(&self.chunks_pulled);
             let stream = futures_util::stream::unfold(0usize, move |i| {
                 let counter = Arc::clone(&counter);

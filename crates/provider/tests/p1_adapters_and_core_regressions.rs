@@ -1,9 +1,9 @@
 use async_trait::async_trait;
 use bytes::Bytes;
 use cordis::core::App;
-use cordis_agent_ir::redact_url;
-use cordis_agent_provider::sse::SseEvent;
-use cordis_agent_provider::{
+use elfin_ir::redact_url;
+use elfin_provider::sse::SseEvent;
+use elfin_provider::{
     AnthropicAdapter, ApiAdapter, AssistantMessageEvent, AssistantMessageEventStream, ContentBlock,
     Context, DecoderSink, HttpRequest, HttpResponse, HttpTransport, Model,
     OpenAiCompletionsAdapter, OpenAiResponsesAdapter, ProviderError, ProviderErrorKind,
@@ -87,7 +87,7 @@ struct StaticJsonTransport {
 
 #[async_trait]
 impl HttpTransport for StaticJsonTransport {
-    async fn send(&self, _req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+    async fn send(&self, _req: HttpRequest) -> elfin_provider::Result<HttpResponse> {
         let bytes = Bytes::from(self.body.clone());
         Ok(HttpResponse {
             status: 200,
@@ -112,7 +112,7 @@ async fn p1_non_sse_error_false_and_request_bad_request_validation() {
     let svc = ProviderService::of(&app.root).expect("resolve provider");
     let model = Model::openai_completions("gpt-test", "https://api.example.com/v1");
     let ctx = Context {
-        messages: vec![cordis_agent_provider::Message::user_text("hi")],
+        messages: vec![elfin_provider::Message::user_text("hi")],
         system_prompt: None,
         tools: Vec::new(),
         tool_choice: None,

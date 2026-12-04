@@ -21,13 +21,13 @@ use crate::config::ToolsPluginConfig;
 use crate::error::ToolExecOutcome;
 use crate::sandbox::WorkspaceSandbox;
 use cordis::core::{CancelToken, StreamSink};
-use cordis_agent_ir::{
-    ToolDefinition, ToolExecutionOutput, ToolOutputStreamKind, ToolSpec, ToolStreamFrame,
-    MAX_SAFE_TIMEOUT_MS,
-};
 use cordis_process::{
     apply_filtered_env, run_blocking_io, strip_windows_verbatim_prefix, BlockingError, JobLimits,
     ManagedChild,
+};
+use elfin_ir::{
+    ToolDefinition, ToolExecutionOutput, ToolOutputStreamKind, ToolSpec, ToolStreamFrame,
+    MAX_SAFE_TIMEOUT_MS,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};

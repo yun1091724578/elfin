@@ -1,5 +1,5 @@
 [package]
-name = "cordis-agent-engine"
+name = "elfin-engine"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -7,7 +7,7 @@ license.workspace = true
 description = "Tier-2 replaceable Cordis agent main-loop plugin (engine@1) decoupled via provider@1 and tools@1 service contracts"
 
 [dependencies]
-cordis-agent-ir.workspace = true
+elfin-ir.workspace = true
 cordis.workspace = true
 tokio = { version = "1", default-features = false, features = ["rt", "sync", "time"] }
 serde.workspace = true
@@ -15,9 +15,9 @@ serde_json.workspace = true
 futures-util.workspace = true
 
 [dev-dependencies]
-cordis-agent-provider = { path = "../provider" }
-cordis-agent-tools = { path = "../tools" }
-cordis-agent-session = { path = "../session" }
+elfin-provider = { path = "../provider" }
+elfin-tools = { path = "../tools" }
+elfin-session = { path = "../session" }
 tokio = { workspace = true, features = ["test-util"] }
 async-trait.workspace = true
 bytes.workspace = true

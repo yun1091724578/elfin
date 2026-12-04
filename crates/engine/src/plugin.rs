@@ -9,7 +9,7 @@ use crate::session::{
 };
 use crate::tools::TOOLS_SERVICE_KEY;
 use cordis::core::{BoxFuture, Config, Ctx, Dyn, Inject, Plugin, ValidationError};
-use cordis_agent_ir::{APPROVAL_SERVICE_KEY, MAX_SAFE_TIMEOUT_MS};
+use elfin_ir::{APPROVAL_SERVICE_KEY, MAX_SAFE_TIMEOUT_MS};
 use std::sync::Arc;
 
 /// Cordis T1 plugin mounting [`EngineService`] on service key `"engine@1"`.
@@ -98,7 +98,7 @@ impl EnginePlugin {
 
 impl Plugin for EnginePlugin {
     fn name(&self) -> &str {
-        "cordis-agent-engine"
+        "elfin-engine"
     }
 
     fn version(&self) -> Option<&str> {
@@ -263,13 +263,11 @@ impl Plugin for EnginePlugin {
                 EnginePluginConfig::default()
             } else {
                 serde_json::from_value(config).map_err(|e| -> cordis::core::Error {
-                    format!("invalid cordis-agent-engine config: {e}").into()
+                    format!("invalid elfin-engine config: {e}").into()
                 })?
             };
             if let Err(issues) = validate_config(&parsed) {
-                return Err(
-                    format!("invalid cordis-agent-engine config: {}", issues.join("; ")).into(),
-                );
+                return Err(format!("invalid elfin-engine config: {}", issues.join("; ")).into());
             }
             if !custom_context_policy && parsed.auto_summarize {
                 policies.context = Arc::new(

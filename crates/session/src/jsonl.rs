@@ -6,7 +6,7 @@ use crate::config::{validate_config, SessionPluginConfig};
 pub use crate::error::{SessionStoreError, SessionStoreResult};
 use crate::lock::acquire_exclusive_lock;
 use cordis::core::CancelToken;
-use cordis_agent_ir::{
+use elfin_ir::{
     CompactionCheckpoint, Message, SessionAppend, SessionForkResponse, SessionRecord,
     SessionRepairResponse,
 };
@@ -532,7 +532,7 @@ impl JsonlSessionStore {
         let mut messages = source.messages;
         if let Some(limit) = up_to_message_count {
             messages.truncate(limit);
-            cordis_agent_ir::validate_safe_session_prefix(&messages)
+            elfin_ir::validate_safe_session_prefix(&messages)
                 .map_err(SessionStoreError::BadRequest)?;
         }
         let message_count = messages.len();

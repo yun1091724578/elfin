@@ -1,6 +1,6 @@
 //! Zero-Docker native DeepSWE task-success-rate evaluator (`--swe-eval`) and
 //! Task-Success-Rate Second-Order Meta-RSI loop (`--swe-meta-rsi`) optimizing
-//! `cordis-agent`'s own `crates/tools/src/**` and `crates/engine/src/**`.
+//! `elfin`'s own `crates/tools/src/**` and `crates/engine/src/**`.
 //!
 //! Architecture & hygiene invariants:
 //! - All filesystem, `git`, `uv`, `pytest`, and `cargo` calls execute inside top-level
@@ -8,13 +8,13 @@
 //! - Zero `.spawn()` / `tokio::spawn()` / `tokio::task::spawn_blocking()` calls.
 
 use cordis::core::{App, CancelToken};
-use cordis_agent_engine::{
+use cordis_process::run_blocking_io;
+use elfin_engine::{
     EnginePlugin, EngineService, RunRequest, SessionApprovalPlugin, SessionApprovalService,
     TurnBudget,
 };
-use cordis_agent_provider::ProviderPlugin;
-use cordis_agent_tools::ToolsPlugin;
-use cordis_process::run_blocking_io;
+use elfin_provider::ProviderPlugin;
+use elfin_tools::ToolsPlugin;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -968,7 +968,7 @@ fn find_repo_root_sync() -> Result<PathBuf, String> {
             return Ok(cur);
         }
         if !cur.pop() {
-            return Err("could not locate cordis-agent git root".to_string());
+            return Err("could not locate elfin git root".to_string());
         }
     }
 }
@@ -979,11 +979,11 @@ fn meta_target_dir() -> PathBuf {
             if !local_app.trim().is_empty() {
                 return PathBuf::from(local_app)
                     .join("Temp")
-                    .join("cordis_agent_meta_rsi_target");
+                    .join("elfin_meta_rsi_target");
             }
         }
     }
-    std::env::temp_dir().join("cordis_agent_meta_rsi_target")
+    std::env::temp_dir().join("elfin_meta_rsi_target")
 }
 
 fn git_head_sha_sync(repo_root: &Path) -> Result<String, String> {
@@ -1272,9 +1272,9 @@ fn evaluate_swe_gates_sync(
             "--locked",
             "--offline",
             "-p",
-            "cordis-agent-engine",
+            "elfin-engine",
             "-p",
-            "cordis-agent-tools",
+            "elfin-tools",
         ],
         true,
     ) {
@@ -1301,11 +1301,11 @@ fn evaluate_swe_gates_sync(
             "--locked",
             "--offline",
             "-p",
-            "cordis-agent-engine",
+            "elfin-engine",
             "-p",
-            "cordis-agent-tools",
+            "elfin-tools",
             "-p",
-            "cordis-agent-eval",
+            "elfin-eval",
             "--all-targets",
             "--",
             "-D",
@@ -1333,7 +1333,7 @@ fn evaluate_swe_gates_sync(
             "--locked",
             "--offline",
             "-p",
-            "cordis-agent-eval",
+            "elfin-eval",
             "--",
             "--bench-iters",
             "0",
@@ -1349,7 +1349,7 @@ fn evaluate_swe_gates_sync(
             "--locked",
             "--offline",
             "-p",
-            "cordis-agent-eval",
+            "elfin-eval",
             "--",
             "--long-horizon",
             "--json",
@@ -1381,7 +1381,7 @@ fn evaluate_swe_gates_sync(
             "--locked",
             "--offline",
             "-p",
-            "cordis-agent-eval",
+            "elfin-eval",
             "--",
             "--swe-eval",
             "--swe-split",
@@ -1435,7 +1435,7 @@ fn evaluate_swe_gates_sync(
             "--locked",
             "--offline",
             "-p",
-            "cordis-agent-eval",
+            "elfin-eval",
             "--",
             "--swe-eval",
             "--swe-split",
@@ -1472,7 +1472,7 @@ fn evaluate_swe_gates_sync(
     }
 }
 
-/// Live Second-Order Meta-RSI optimizing `cordis-agent`'s coding-agent harness
+/// Live Second-Order Meta-RSI optimizing `elfin`'s coding-agent harness
 /// (`crates/tools/src/**` and `crates/engine/src/**`) directly for DeepSWE task success rate.
 pub async fn run_swe_meta_rsi_live(cfg: LiveRsiConfig) -> Result<SweMetaRsiReport, String> {
     let api_key_ref = resolve_live_api_key_ref()?;
@@ -1531,7 +1531,7 @@ async fn run_swe_meta_rsi_in_wt(
                 "--locked",
                 "--offline",
                 "-p",
-                "cordis-agent-eval",
+                "elfin-eval",
                 "--",
                 "--swe-eval",
                 "--swe-split",
@@ -1554,7 +1554,7 @@ async fn run_swe_meta_rsi_in_wt(
                 "--locked",
                 "--offline",
                 "-p",
-                "cordis-agent-eval",
+                "elfin-eval",
                 "--",
                 "--swe-eval",
                 "--swe-split",
@@ -1609,12 +1609,12 @@ async fn run_swe_meta_rsi_in_wt(
     .await
     .map_err(|e| format!("mount swe meta approval: {e}"))?;
 
-    let sys = "You are an autonomous Rust Agent-Harness Engineer improving `cordis-agent`'s real-world software engineering task success rate.\n\
+    let sys = "You are an autonomous Rust Agent-Harness Engineer improving `elfin`'s real-world software engineering task success rate.\n\
         Rules:\n\
         1. Only modify files under `crates/tools/src/` or `crates/engine/src/` (never touch `crates/eval/`, tests, `Cargo.toml`, or `xtask/`).\n\
         2. Inspect `crates/tools/src/fs_tools.rs`, `crates/tools/src/shell.rs`, `crates/engine/src/tools.rs`, and `crates/engine/src/run/turn.rs` to diagnose why the agent failed or timed out on Dev tasks (e.g., `read_file` line/byte budget, `edit_file` mismatch feedback, `search_files` ergonomics, tool error recovery, or turn/context guidance).\n\
         3. Keep ALL existing tests, `xtask arch` guards, and KV-cache stability intact.\n\
-        4. Verify locally via `shell` with `CARGO_TARGET_DIR` set to the pre-warmed target dir using `cargo test --locked --offline -p cordis-agent-engine -p cordis-agent-tools` and `cargo clippy --locked --offline -p cordis-agent-engine -p cordis-agent-tools --all-targets -- -D warnings` before finishing.";
+        4. Verify locally via `shell` with `CARGO_TARGET_DIR` set to the pre-warmed target dir using `cargo test --locked --offline -p elfin-engine -p elfin-tools` and `cargo clippy --locked --offline -p elfin-engine -p elfin-tools --all-targets -- -D warnings` before finishing.";
 
     app.plugin(
         Arc::new(EnginePlugin::new()),

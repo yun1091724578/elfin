@@ -1,5 +1,5 @@
 use cordis::core::{App, CancelToken};
-use cordis_agent_provider::{
+use elfin_provider::{
     Api, AssistantMessage, AssistantMessageEvent, ContentBlock, Context, EmptyResponseReason,
     HttpTransport, Message, Model, ProviderErrorKind, ProviderPlugin, ProviderService,
     ReqwestTransport, RetryConfig, SecretString, StopReason, StreamOptions, TapeEntry,

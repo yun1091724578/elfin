@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use bytes::Bytes;
 use cordis::core::App;
-use cordis_agent_provider::{
+use elfin_provider::{
     parse_retry_after, AnthropicAdapter, ApiAdapter, Context, HttpRequest, HttpResponse,
     HttpTransport, Message, Model, OpenAiCompletionsAdapter, OpenAiResponsesAdapter, ProviderError,
     ProviderErrorKind, ProviderPlugin, ProviderService, RetryConfig, StopReason, StreamOptions,
@@ -129,7 +129,7 @@ async fn url_redaction_timeout_validation_http_date_http200_and_refusal_replay()
     struct Http200RateLimitTransport;
     #[async_trait]
     impl HttpTransport for Http200RateLimitTransport {
-        async fn send(&self, _req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+        async fn send(&self, _req: HttpRequest) -> elfin_provider::Result<HttpResponse> {
             let mut h = BTreeMap::new();
             h.insert("content-type".to_string(), "application/json".to_string());
             h.insert("retry-after".to_string(), "30".to_string());
@@ -172,7 +172,7 @@ async fn url_redaction_timeout_validation_http_date_http200_and_refusal_replay()
     struct HangingSendTransport;
     #[async_trait]
     impl HttpTransport for HangingSendTransport {
-        async fn send(&self, _req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+        async fn send(&self, _req: HttpRequest) -> elfin_provider::Result<HttpResponse> {
             tokio::time::sleep(Duration::from_secs(5)).await;
             unreachable!()
         }
@@ -204,7 +204,7 @@ async fn url_redaction_timeout_validation_http_date_http200_and_refusal_replay()
     assert_eq!(
         hang_err.kind,
         ProviderErrorKind::Timeout {
-            phase: cordis_agent_provider::TimeoutPhase::Total
+            phase: elfin_provider::TimeoutPhase::Total
         }
     );
     let recorded_entries = rec_hang.entries();
@@ -234,7 +234,7 @@ async fn url_redaction_timeout_validation_http_date_http200_and_refusal_replay()
     assert_eq!(
         replay_hang_err.kind,
         ProviderErrorKind::Timeout {
-            phase: cordis_agent_provider::TimeoutPhase::Total
+            phase: elfin_provider::TimeoutPhase::Total
         }
     );
 
@@ -242,7 +242,7 @@ async fn url_redaction_timeout_validation_http_date_http200_and_refusal_replay()
     let anth_model = Model::anthropic_messages("claude-sonnet-4-6", "https://api.anthropic.com");
     let ctx_strict = Context {
         messages: vec![Message::user_text("use tool")],
-        tools: vec![cordis_agent_provider::ToolDefinition {
+        tools: vec![elfin_provider::ToolDefinition {
             name: "strict_fn".into(),
             description: "desc".into(),
             parameters: json!({"type": "object", "properties": {}, "additionalProperties": false}),
@@ -259,7 +259,7 @@ async fn url_redaction_timeout_validation_http_date_http200_and_refusal_replay()
     struct RefusalRespTransport;
     #[async_trait]
     impl HttpTransport for RefusalRespTransport {
-        async fn send(&self, _req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+        async fn send(&self, _req: HttpRequest) -> elfin_provider::Result<HttpResponse> {
             let mut h = BTreeMap::new();
             h.insert("content-type".to_string(), "text/event-stream".to_string());
             let sse = concat!(
@@ -343,7 +343,7 @@ async fn built_request_reqwest_url_redaction_tape_retry_and_error_candidates() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let closed_port = listener.local_addr().unwrap().port();
     drop(listener);
-    let reqwest_tr = cordis_agent_provider::ReqwestTransport::new().unwrap();
+    let reqwest_tr = elfin_provider::ReqwestTransport::new().unwrap();
     let net_err = reqwest_tr
         .send(HttpRequest {
             url: format!(
@@ -369,7 +369,7 @@ async fn built_request_reqwest_url_redaction_tape_retry_and_error_candidates() {
     struct TimeoutThenOkTransport(AtomicUsize);
     #[async_trait]
     impl HttpTransport for TimeoutThenOkTransport {
-        async fn send(&self, _req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+        async fn send(&self, _req: HttpRequest) -> elfin_provider::Result<HttpResponse> {
             let attempt = self.0.fetch_add(1, Ordering::SeqCst);
             if attempt == 0 {
                 tokio::time::sleep(Duration::from_secs(5)).await;
@@ -421,7 +421,7 @@ async fn built_request_reqwest_url_redaction_tape_retry_and_error_candidates() {
     assert_eq!(
         entries[0].send_error.as_ref().map(|e| e.kind.clone()),
         Some(ProviderErrorKind::Timeout {
-            phase: cordis_agent_provider::TimeoutPhase::FirstChunk
+            phase: elfin_provider::TimeoutPhase::FirstChunk
         })
     );
     assert_eq!(entries[1].status, 200);
@@ -469,7 +469,7 @@ async fn concurrent_tape_abort_isolation() {
     struct HangingTransport;
     #[async_trait]
     impl HttpTransport for HangingTransport {
-        async fn send(&self, _req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+        async fn send(&self, _req: HttpRequest) -> elfin_provider::Result<HttpResponse> {
             tokio::time::sleep(Duration::from_secs(5)).await;
             unreachable!()
         }
@@ -541,13 +541,13 @@ async fn concurrent_tape_abort_isolation() {
     assert_eq!(
         err_a.kind,
         ProviderErrorKind::Timeout {
-            phase: cordis_agent_provider::TimeoutPhase::FirstChunk
+            phase: elfin_provider::TimeoutPhase::FirstChunk
         }
     );
     assert_eq!(
         err_b.kind,
         ProviderErrorKind::Timeout {
-            phase: cordis_agent_provider::TimeoutPhase::Total
+            phase: elfin_provider::TimeoutPhase::Total
         }
     );
 
@@ -566,14 +566,14 @@ async fn concurrent_tape_abort_isolation() {
     assert_eq!(
         entry_a.send_error.as_ref().map(|e| e.kind.clone()),
         Some(ProviderErrorKind::Timeout {
-            phase: cordis_agent_provider::TimeoutPhase::FirstChunk
+            phase: elfin_provider::TimeoutPhase::FirstChunk
         }),
         "Request A must record its own FirstChunk timeout"
     );
     assert_eq!(
         entry_b.send_error.as_ref().map(|e| e.kind.clone()),
         Some(ProviderErrorKind::Timeout {
-            phase: cordis_agent_provider::TimeoutPhase::Total
+            phase: elfin_provider::TimeoutPhase::Total
         }),
         "Request B must record its own Total timeout"
     );
@@ -587,7 +587,7 @@ async fn tape_records_post_header_timeout_and_replay_preserves_error_and_retry_b
     struct StallOnceAfterHeaders(AtomicUsize);
     #[async_trait]
     impl HttpTransport for StallOnceAfterHeaders {
-        async fn send(&self, _req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+        async fn send(&self, _req: HttpRequest) -> elfin_provider::Result<HttpResponse> {
             let attempt = self.0.fetch_add(1, Ordering::SeqCst);
             let mut h = BTreeMap::new();
             h.insert("content-type".to_string(), "text/event-stream".to_string());
@@ -649,7 +649,7 @@ async fn tape_records_post_header_timeout_and_replay_preserves_error_and_retry_b
     assert_eq!(
         entries[0].stream_error.as_ref().map(|e| e.kind.clone()),
         Some(ProviderErrorKind::Timeout {
-            phase: cordis_agent_provider::TimeoutPhase::FirstChunk
+            phase: elfin_provider::TimeoutPhase::FirstChunk
         }),
         "post-header timeout must be persisted as TapeEntry.stream_error"
     );
@@ -679,7 +679,7 @@ async fn tape_records_post_header_timeout_and_replay_preserves_error_and_retry_b
     assert_eq!(
         replay_err.kind,
         ProviderErrorKind::Timeout {
-            phase: cordis_agent_provider::TimeoutPhase::FirstChunk
+            phase: elfin_provider::TimeoutPhase::FirstChunk
         }
     );
 
@@ -713,11 +713,11 @@ async fn tape_replay_preserves_cancelled_on_non_2xx_error_body() {
     }
     #[async_trait]
     impl HttpTransport for Stalled500Transport {
-        async fn send(&self, _req: HttpRequest) -> cordis_agent_provider::Result<HttpResponse> {
+        async fn send(&self, _req: HttpRequest) -> elfin_provider::Result<HttpResponse> {
             let mut h = BTreeMap::new();
             h.insert("content-type".to_string(), "application/json".to_string());
             self.headers_sent.notify_one();
-            let stalled = futures_util::stream::pending::<cordis_agent_provider::Result<Bytes>>();
+            let stalled = futures_util::stream::pending::<elfin_provider::Result<Bytes>>();
             Ok(HttpResponse {
                 status: 500,
                 headers: h,

@@ -5,7 +5,7 @@ use crate::error::EngineErrorKind;
 use crate::policy::tool::{ApprovalDecision, ApprovalProvider, ToolCallContext};
 use cordis::core::{BoxFuture, Config, Ctx, Plugin, Result};
 use cordis::{CallContext, ErrorPayload};
-use cordis_agent_ir::{ApprovalRequest, ApprovalResponse, APPROVAL_SERVICE_KEY};
+use elfin_ir::{ApprovalRequest, ApprovalResponse, APPROVAL_SERVICE_KEY};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 
@@ -172,7 +172,7 @@ impl SessionApprovalPlugin {
 
 impl Plugin for SessionApprovalPlugin {
     fn name(&self) -> &str {
-        "cordis-agent-approval"
+        "elfin-approval"
     }
 
     fn version(&self) -> Option<&str> {

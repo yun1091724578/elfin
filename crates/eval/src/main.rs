@@ -1,11 +1,11 @@
 use cordis::core::CancelToken;
-use cordis_agent_eval::{
+use cordis_process::run_blocking_io;
+use elfin_eval::{
     builtin_golden_suite, compare_reports, run_autonomous_rsi_closed_loop, run_head_benchmark,
     run_live_rsi_closed_loop, run_long_horizon_kv_benchmark, run_meta_rsi_demo,
     run_meta_rsi_head_live, run_meta_rsi_live, run_swe_eval, run_swe_meta_rsi_live,
     run_t3_soak_suite, EvalReport, EvalRunner, LiveRsiConfig, SoakConfig, SweEvalConfig, SweSplit,
 };
-use cordis_process::run_blocking_io;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -178,7 +178,7 @@ async fn main() -> ExitCode {
                     );
                 } else {
                     println!(
-                        "cordis-agent DeepSWE ({}, {}): resolved={}/{} ({:.1}%), mean_f2p={:.1}%, p2p_zero_reg={}, llm_cache_hit={:.1}%, elapsed={}ms",
+                        "elfin DeepSWE ({}, {}): resolved={}/{} ({:.1}%), mean_f2p={:.1}%, p2p_zero_reg={}, llm_cache_hit={:.1}%, elapsed={}ms",
                         rep.split,
                         rep.model,
                         rep.tasks_resolved,
@@ -210,7 +210,7 @@ async fn main() -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             Err(e) => {
-                eprintln!("cordis-agent DeepSWE eval error: {e}");
+                eprintln!("elfin DeepSWE eval error: {e}");
                 return ExitCode::from(1);
             }
         }
@@ -233,7 +233,7 @@ async fn main() -> ExitCode {
                     );
                 } else {
                     println!(
-                        "cordis-agent DeepSWE Meta-RSI ({}): passed={} dev_resolved={:.1}%->{:.1}% dev_f2p={:.1}%->{:.1}% branch={:?} elapsed={}ms",
+                        "elfin DeepSWE Meta-RSI ({}): passed={} dev_resolved={:.1}%->{:.1}% dev_f2p={:.1}%->{:.1}% branch={:?} elapsed={}ms",
                         rep.mode,
                         rep.passed,
                         rep.baseline_dev.resolved_rate * 100.0,
@@ -266,7 +266,7 @@ async fn main() -> ExitCode {
                 };
             }
             Err(e) => {
-                eprintln!("cordis-agent DeepSWE Meta-RSI error: {e}");
+                eprintln!("elfin DeepSWE Meta-RSI error: {e}");
                 return ExitCode::from(1);
             }
         }
@@ -322,7 +322,7 @@ async fn main() -> ExitCode {
                     );
                 } else {
                     println!(
-                        "cordis-agent Clean-HEAD Meta-RSI ({}): passed={} base={} proj_p50={}us -> {}us est_p50={}us -> {}us branch={:?} elapsed={}ms",
+                        "elfin Clean-HEAD Meta-RSI ({}): passed={} base={} proj_p50={}us -> {}us est_p50={}us -> {}us branch={:?} elapsed={}ms",
                         rep.mode,
                         rep.passed,
                         &rep.base_commit[..12.min(rep.base_commit.len())],
@@ -356,7 +356,7 @@ async fn main() -> ExitCode {
                 };
             }
             Err(e) => {
-                eprintln!("cordis-agent Clean-HEAD Meta-RSI error: {e}");
+                eprintln!("elfin Clean-HEAD Meta-RSI error: {e}");
                 return ExitCode::from(1);
             }
         }
@@ -383,7 +383,7 @@ async fn main() -> ExitCode {
                     );
                 } else {
                     println!(
-                        "cordis-agent Meta-RSI ({}): passed={} baseline_hit={:.1}% (breaks={}) -> final_hit={:.1}% (breaks={}) elapsed={}ms",
+                        "elfin Meta-RSI ({}): passed={} baseline_hit={:.1}% (breaks={}) -> final_hit={:.1}% (breaks={}) elapsed={}ms",
                         rep.mode,
                         rep.passed,
                         rep.baseline.cache_hit_rate * 100.0,
@@ -413,7 +413,7 @@ async fn main() -> ExitCode {
                 };
             }
             Err(e) => {
-                eprintln!("cordis-agent Meta-RSI error: {e}");
+                eprintln!("elfin Meta-RSI error: {e}");
                 return ExitCode::from(1);
             }
         }
@@ -429,7 +429,7 @@ async fn main() -> ExitCode {
                     );
                 } else {
                     println!(
-                        "cordis-agent T3 soak: passed={} elapsed={}ms",
+                        "elfin T3 soak: passed={} elapsed={}ms",
                         rep.passed, rep.total_elapsed_ms
                     );
                     println!(
@@ -480,7 +480,7 @@ async fn main() -> ExitCode {
                 };
             }
             Err(e) => {
-                eprintln!("cordis-agent T3 soak error: {e}");
+                eprintln!("elfin T3 soak error: {e}");
                 return ExitCode::from(1);
             }
         }
@@ -502,7 +502,7 @@ async fn main() -> ExitCode {
                     );
                 } else {
                     println!(
-                        "cordis-agent live RSI ({}): promoted={}/{} (first_round={:.1}%, convergence={:.1}%, avg_rounds={:.2}) tokens(in={}, out={}, cache={}, hit={:.1}%) avg_elapsed={}ms",
+                        "elfin live RSI ({}): promoted={}/{} (first_round={:.1}%, convergence={:.1}%, avg_rounds={:.2}) tokens(in={}, out={}, cache={}, hit={:.1}%) avg_elapsed={}ms",
                         rep.model,
                         rep.trials_promoted,
                         rep.trials_total,
@@ -538,7 +538,7 @@ async fn main() -> ExitCode {
                 };
             }
             Err(e) => {
-                eprintln!("cordis-agent live RSI error: {e}");
+                eprintln!("elfin live RSI error: {e}");
                 return ExitCode::from(1);
             }
         }
@@ -554,7 +554,7 @@ async fn main() -> ExitCode {
                     );
                 } else {
                     println!(
-                        "cordis-agent RSI closed loop: passed={} baseline={}/{} (sha256={}.., p95={}us) -> final={}/{} (sha256={}..) agent_tool_calls={} elapsed={}ms",
+                        "elfin RSI closed loop: passed={} baseline={}/{} (sha256={}.., p95={}us) -> final={}/{} (sha256={}..) agent_tool_calls={} elapsed={}ms",
                         rep.passed,
                         rep.baseline_score,
                         rep.baseline_total,
@@ -590,7 +590,7 @@ async fn main() -> ExitCode {
                 };
             }
             Err(e) => {
-                eprintln!("cordis-agent RSI closed loop error: {e}");
+                eprintln!("elfin RSI closed loop error: {e}");
                 return ExitCode::from(1);
             }
         }
@@ -659,7 +659,7 @@ async fn main() -> ExitCode {
         );
     } else {
         println!(
-            "cordis-agent eval: {}/{} passed ({:.1}%), p50={}ms, p95={}ms, tokens(in={}, out={})",
+            "elfin eval: {}/{} passed ({:.1}%), p50={}ms, p95={}ms, tokens(in={}, out={})",
             report.passed_cases,
             report.total_cases,
             report.pass_rate * 100.0,

@@ -1,4 +1,4 @@
-use cordis_agent_tools::remote::wire::{
+use elfin_tools::remote::wire::{
     read_bounded_line, BoundedLine, HostToWorker, WireErrorCodes, WireErrorPayload, WorkerToHost,
 };
 use serde_json::json;

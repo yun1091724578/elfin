@@ -6,7 +6,7 @@
 use crate::config::PROVIDER_SERVICE_KEY;
 use crate::error::{EngineError, EngineResult};
 use cordis::core::{BoxFuture, CallOptions, CancelToken, Ctx};
-use cordis_agent_ir::{
+use elfin_ir::{
     AssistantMessage, CompactionCheckpoint, ContentBlock, Context, Message, ModelRef,
     ProviderCallRequest, ToolChoice, ToolDefinition, ToolResultMessage, UserContent,
     WireStreamOptions,
@@ -1272,7 +1272,7 @@ fn utf8_prefix(s: &str, max_bytes: usize) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cordis_agent_ir::{Api, ImageContent, StopReason, Usage};
+    use elfin_ir::{Api, ImageContent, StopReason, Usage};
 
     fn make_tool_asst(call_id: &str, name: &str) -> Message {
         Message::Assistant(AssistantMessage {
@@ -1426,8 +1426,8 @@ mod tests {
                     parse_error: None,
                     incomplete: false,
                 }],
-                api: cordis_agent_ir::Api::OpenAiCompletions,
-                stop_reason: cordis_agent_ir::StopReason::ToolUse,
+                api: elfin_ir::Api::OpenAiCompletions,
+                stop_reason: elfin_ir::StopReason::ToolUse,
                 usage: Default::default(),
                 model: "m".into(),
                 provider: "p".into(),
@@ -1480,8 +1480,8 @@ mod tests {
                     parse_error: None,
                     incomplete: false,
                 }],
-                api: cordis_agent_ir::Api::OpenAiCompletions,
-                stop_reason: cordis_agent_ir::StopReason::ToolUse,
+                api: elfin_ir::Api::OpenAiCompletions,
+                stop_reason: elfin_ir::StopReason::ToolUse,
                 usage: Default::default(),
                 model: "m".into(),
                 provider: "p".into(),

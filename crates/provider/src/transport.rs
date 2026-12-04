@@ -478,7 +478,7 @@ pub struct TapeEntry {
     pub stream_error: Option<RecordedError>,
 }
 
-pub(crate) use cordis_agent_ir::redact::{redact_headers, redact_url};
+pub(crate) use elfin_ir::redact::{redact_headers, redact_url};
 
 /// Default maximum response bytes recorded per `TapeEntry` (64 MiB) to prevent OOM on
 /// unbounded heartbeat/comment floods.

@@ -1,9 +1,9 @@
-//! Interactive / scripted multi-turn DeepSeek chat REPL powered by `cordis-agent-engine`
-//! (`engine@1`) + `cordis-agent-provider` (`provider@1`) on `rust-cordis 0.1.9`.
+//! Interactive / scripted multi-turn DeepSeek chat REPL powered by `elfin-engine`
+//! (`engine@1`) + `elfin-provider` (`provider@1`) on `rust-cordis 0.1.9`.
 //!
 //! Usage (Windows GNU):
 //!   $env:DEEPSEEK_API_KEY = "sk-..."
-//!   .\cargo.cmd run --locked -p cordis-agent-engine --example chat_repl
+//!   .\cargo.cmd run --locked -p elfin-engine --example chat_repl
 //!
 //! Optional flags:
 //!   --model <deepseek-chat|deepseek-reasoner>  (default: deepseek-chat)
@@ -22,14 +22,14 @@
 //!   --prompt "<message>"   (repeatable; runs scripted multi-turn chat and exits)
 
 use cordis::core::{App, BoxFuture, CancelToken};
-use cordis_agent_engine::{
+use elfin_engine::{
     AgentEvent, ApprovalDecision, ApprovalProvider, AssistantMessageEvent, EnginePlugin,
     EngineResult, EngineService, RunRequest, RunStatus, SessionApprovalPlugin,
     SessionApprovalService, SessionRepairResponse, ToolCallContext,
 };
-use cordis_agent_provider::ProviderPlugin;
-use cordis_agent_session::SessionPlugin;
-use cordis_agent_tools::{RemoteToolsPlugin, ToolsPlugin};
+use elfin_provider::ProviderPlugin;
+use elfin_session::SessionPlugin;
+use elfin_tools::{RemoteToolsPlugin, ToolsPlugin};
 use serde_json::json;
 use std::io::{self, Write};
 use std::sync::Arc;
@@ -49,7 +49,7 @@ impl ApprovalProvider for StdinApprovalProvider {
         let approval_svc = Arc::clone(&self.approval_svc);
         Box::pin(async move {
             if cancel.is_cancelled() {
-                return Err(cordis_agent_engine::EngineError::cancelled(
+                return Err(elfin_engine::EngineError::cancelled(
                     "approval prompt cancelled",
                 ));
             }
@@ -64,7 +64,7 @@ impl ApprovalProvider for StdinApprovalProvider {
             });
             tokio::select! {
                 biased;
-                _ = cancel.cancelled() => Err(cordis_agent_engine::EngineError::cancelled(
+                _ = cancel.cancelled() => Err(elfin_engine::EngineError::cancelled(
                     "approval prompt cancelled",
                 )),
                 joined = read_handle => match joined {
@@ -107,8 +107,7 @@ struct CliArgs {
 
 fn parse_args() -> CliArgs {
     let mut model = "deepseek-chat".to_string();
-    let mut system_prompt =
-        "You are a concise, helpful AI assistant running on cordis-agent.".to_string();
+    let mut system_prompt = "You are a concise, helpful AI assistant running on elfin.".to_string();
     let mut workspace = None;
     let mut isolate_tools = false;
     let mut enable_shell = false;
@@ -345,13 +344,13 @@ async fn main() {
     }
     let app = App::new();
 
-    // Host-level least-privilege authorization hook: only `cordis-agent-engine` (or host root)
+    // Host-level least-privilege authorization hook: only `elfin-engine` (or host root)
     // may invoke `tools@1::execute`, preventing arbitrary sibling plugins from calling shell/fs.
     app.store
         .set_call_auth_hook(Some(Arc::new(|caller, service, method| {
             if service == "tools@1"
                 && method == "execute"
-                && !(caller.is_root || caller.plugin == "cordis-agent-engine")
+                && !(caller.is_root || caller.plugin == "elfin-engine")
             {
                 return Err(format!(
                     "caller `{}` is not authorized to invoke tools@1::execute",
@@ -546,7 +545,7 @@ async fn main() {
     }
 
     let mut current_model = args.model;
-    println!("cordis-agent DeepSeek REPL (model={current_model}, session={session_id})");
+    println!("elfin DeepSeek REPL (model={current_model}, session={session_id})");
     println!(
         "Commands: /model <id> | /image <path> [prompt] | /sessions | /fork <new_id> | /delete <id> | /reset | /exit\n"
     );
@@ -609,13 +608,13 @@ async fn main() {
         if let Some(rest) = trimmed.strip_prefix("/image ") {
             let (img_path, prompt) = parse_image_cmd_args(rest);
             if !img_path.is_empty() {
-                match cordis_agent_tools::load_image_from_path(
+                match elfin_tools::load_image_from_path(
                     std::path::Path::new(img_path),
                     2 * 1024 * 1024,
                 ) {
                     Ok(img) => {
                         let mut req = RunRequest::user_text(&session_id, prompt);
-                        req.input.push(cordis_agent_engine::UserContent::Image(img));
+                        req.input.push(elfin_engine::UserContent::Image(img));
                         run_request(&engine, &current_model, req).await;
                     }
                     Err(err) => eprintln!("  [image error] {err}"),

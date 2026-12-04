@@ -22,7 +22,7 @@ use crate::run::turn::{prepare_run_resources, run_one_turn};
 use crate::session::{Clock, SessionCoordinator, SessionRunGuard, SessionStore};
 use crate::tools::FrozenToolCatalog;
 use cordis::core::{CancelToken, Ctx};
-use cordis_agent_ir::{AgentEvent, AgentEventEnvelope, BudgetExceededReason, RunResult, Usage};
+use elfin_ir::{AgentEvent, AgentEventEnvelope, BudgetExceededReason, RunResult, Usage};
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;

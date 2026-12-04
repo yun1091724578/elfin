@@ -1,4 +1,8 @@
-# cordis-agent
+<p align="center">
+  <img src="docs/assets/elfin-logo-banner.jpg" alt="Elfin" width="640" />
+</p>
+
+# Elfin
 
 基于 [`rust-cordis-sdk`](https://crates.io/crates/rust-cordis-sdk) `0.1.9` 的模块化 AI Agent 运行时，也是 `rust-cordis`「Agent + 模块化服务宿主 + 自演进（RSI）」演进主线的第一真实消费者。
 
@@ -10,10 +14,10 @@
 $env:DEEPSEEK_API_KEY = "sk-..."
 
 # 1. 纯对话模式
-.\cargo.cmd run --locked -p cordis-agent-engine --example chat_repl
+.\cargo.cmd run --locked -p elfin-engine --example chat_repl
 
 # 2. 挂载工作区工具 + 显式交互审批 + T3 子进程隔离（推荐）
-.\cargo.cmd run --locked -p cordis-agent-engine --example chat_repl -- `
+.\cargo.cmd run --locked -p elfin-engine --example chat_repl -- `
   --workspace . --approve-writes --isolate-tools
 ```
 
@@ -24,7 +28,7 @@ $env:DEEPSEEK_API_KEY = "sk-..."
 - **默认可用性与反证测试**：补齐默认 `ProviderContextSummarizer` 装配、显式 `session` 修复入口、异步 spill 写盘，以及 ABI/SSE/JSONL 边界的 fuzz/proptest。
 - **T3 载体上提与生态打通**：将 `crates/tools/src/remote` 上提为独立 `rust-cordis-process`；通过 MCP Client 接入外部工具生态；补齐工具流式输出与会话 `list`/`fork`。
 - **Eval 驱动基线**：建立离线 Tape + 真实仓库多步任务评测集，以通过率、轮次、token 成本与错误分布校准演进。
-- **RSI 最小闭环**：以 `cordis-agent` 自身 T3 策略/工具 worker 为首个被演化对象，跑通双版本并行金丝雀 + IO Schema 校验 + Trace 归因回滚。
+- **RSI 最小闭环**：以 `Elfin` 自身 T3 策略/工具 worker 为首个被演化对象，跑通双版本并行金丝雀 + IO Schema 校验 + Trace 归因回滚。
 
 详细设计决策见 [`docs/adr/0002-agent-loop-evolution.md`](docs/adr/0002-agent-loop-evolution.md) 与 [`docs/adr/0003-tools-process-isolation.md`](docs/adr/0003-tools-process-isolation.md)。
 

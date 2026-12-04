@@ -1,5 +1,5 @@
 use crate::error::{ToolsError, ToolsResult};
-use cordis_agent_ir::MAX_SAFE_TIMEOUT_MS;
+use elfin_ir::MAX_SAFE_TIMEOUT_MS;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 

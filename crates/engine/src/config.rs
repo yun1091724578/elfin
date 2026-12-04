@@ -1,5 +1,5 @@
 use crate::error::{EngineError, EngineResult};
-use cordis_agent_ir::{RunRequest, SteerRequest, TurnBudget, MAX_SAFE_TIMEOUT_MS};
+use elfin_ir::{RunRequest, SteerRequest, TurnBudget, MAX_SAFE_TIMEOUT_MS};
 use serde::{Deserialize, Serialize};
 
 pub const PROVIDER_SERVICE_KEY: &str = "provider@1";

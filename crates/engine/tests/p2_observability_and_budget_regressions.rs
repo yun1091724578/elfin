@@ -1,11 +1,11 @@
 use bytes::Bytes;
 use cordis::core::{App, BoxFuture, Ctx};
-use cordis_agent_engine::{
+use elfin_engine::{
     AgentEvent, AgentEventEnvelope, AtomicRunIdGenerator, EnginePluginConfig, EnginePolicies,
     EngineService, InMemorySessionStore, RunIdGenerator, RunObserver, RunRequest, RunStatus,
     SystemClock, TurnBudget,
 };
-use cordis_agent_provider::{ProviderPlugin, TapeEntry, TapeReplayTransport};
+use elfin_provider::{ProviderPlugin, TapeEntry, TapeReplayTransport};
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};

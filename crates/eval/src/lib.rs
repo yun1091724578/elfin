@@ -1,4 +1,4 @@
-//! Deterministic offline evaluation & dispatch benchmark harness for `cordis-agent`.
+//! Deterministic offline evaluation & dispatch benchmark harness for `elfin`.
 
 pub mod meta_rsi;
 pub mod rsi;

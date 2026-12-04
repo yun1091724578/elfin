@@ -1,7 +1,7 @@
-use cordis_agent_provider::partial_json::{
+use elfin_provider::partial_json::{
     maybe_parse_partial_json, parse_final_tool_args, parse_partial_json,
 };
-use cordis_agent_provider::sse::SseParser;
+use elfin_provider::sse::SseParser;
 use serde_json::{json, Value};
 
 struct Rng(u64);

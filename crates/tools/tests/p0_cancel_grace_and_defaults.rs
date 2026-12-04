@@ -1,10 +1,10 @@
 use cordis::core::{App, CallOptions, CancelToken, Config, ErrorPayload, Plugin};
-use cordis_agent_engine::{
+use elfin_engine::{
     AgentEvent, ApprovalMode, EnginePlugin, EnginePluginConfig, EngineService, Message, RunRequest,
     RunStatus, UserContent, TOOL_DENIED_PREFIX, TOOL_NOT_STARTED_PREFIX,
 };
-use cordis_agent_provider::{ProviderPlugin, TapeEntry, TapeReplayTransport};
-use cordis_agent_tools::{
+use elfin_provider::{ProviderPlugin, TapeEntry, TapeReplayTransport};
+use elfin_tools::{
     RemoteToolsPlugin, ToolExecutionOutput, ToolsPlugin, ToolsPluginConfig, ToolsService,
     TOOLS_SERVICE_KEY,
 };
@@ -58,7 +58,7 @@ fn text_of(out: &ToolExecutionOutput) -> String {
         .join("")
 }
 
-fn tool_result_text(tr: &cordis_agent_engine::ToolResultMessage) -> String {
+fn tool_result_text(tr: &elfin_engine::ToolResultMessage) -> String {
     tr.content
         .iter()
         .filter_map(|c| match c {
@@ -291,7 +291,7 @@ async fn p0_tools_execute_preserves_completed_result_when_cancelled_during_grace
         assert!(
             tr.is_error
                 && (txt.starts_with(TOOL_NOT_STARTED_PREFIX)
-                    || txt.starts_with(cordis_agent_engine::TOOL_OUTCOME_UNKNOWN_PREFIX)),
+                    || txt.starts_with(elfin_engine::TOOL_OUTCOME_UNKNOWN_PREFIX)),
             "unwritten edit_file cancelled must be [TOOL_NOT_STARTED] or [TOOL_OUTCOME_UNKNOWN], got: {txt}"
         );
     }
@@ -332,7 +332,7 @@ async fn p0_default_security_posture_is_fail_closed() {
         .call_iface(TOOLS_SERVICE_KEY, 1, "list", json!({}))
         .await
         .expect("list tools");
-    let specs: Vec<cordis_agent_ir::ToolSpec> =
+    let specs: Vec<elfin_ir::ToolSpec> =
         serde_json::from_value(list_val).expect("parse tool specs");
     assert!(
         !specs.iter().any(|s| s.definition.name == "shell"),
