@@ -27,6 +27,13 @@ use std::time::SystemTime;
 
 const BINARY_PROBE_BYTES: usize = 8192;
 const MAX_READ_LEDGER_ENTRIES: usize = 4096;
+/// Default `read_file` page size in lines when the caller omits `limit`. Paging a medium file in at
+/// most a couple of calls keeps within-turn context/tool-output budgets predictable.
+const DEFAULT_READ_WINDOW_LINES: usize = 400;
+/// Soft per-call byte ceiling for a single `read_file` page (the model pages on via `offset`).
+const DEFAULT_READ_WINDOW_BYTES: usize = 24 * 1024;
+/// Longest single source line rendered by `read_file` / `search_files` (minified files, lockfiles).
+const MAX_READ_LINE_BYTES: usize = 2000;
 static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -156,7 +163,7 @@ pub(crate) fn read_file_spec() -> ToolSpec {
                 "limit": {
                     "type": "integer",
                     "minimum": 1,
-                    "description": "Maximum number of lines to read (default: 200)."
+                    "description": "Maximum number of lines to read (default: 400, capped by config; a page is also bounded to ~24KB so use offset to page on)."
                 }
             },
             "required": ["path"],
@@ -371,7 +378,7 @@ pub(crate) fn exec_read_file(
     let offset = parsed.offset.unwrap_or(1).max(1);
     let limit = parsed
         .limit
-        .unwrap_or(200)
+        .unwrap_or(DEFAULT_READ_WINDOW_LINES)
         .clamp(1, cfg.max_read_lines.max(1));
     let total = lines.len();
     if offset > total {
@@ -381,7 +388,17 @@ pub(crate) fn exec_read_file(
     }
 
     let start_idx = offset - 1;
-    let end_idx = start_idx.saturating_add(limit).min(total);
+    let mut end_idx = start_idx.saturating_add(limit).min(total);
+    // Keep a single page compact in bytes so one read cannot consume the whole turn tool-output
+    // budget; the model can always page on with `offset`. Only shrink when the page is oversized.
+    let mut page_bytes = 0usize;
+    for (i, line) in lines[start_idx..end_idx].iter().enumerate() {
+        page_bytes = page_bytes.saturating_add(line.len().min(MAX_READ_LINE_BYTES) + 8);
+        if page_bytes > DEFAULT_READ_WINDOW_BYTES && i > 0 {
+            end_idx = start_idx + i;
+            break;
+        }
+    }
     let mut tags = String::new();
     if has_crlf {
         tags.push_str(" | CRLF");
@@ -394,7 +411,11 @@ pub(crate) fn exec_read_file(
         "[file: {rel} | lines {offset}-{end_idx} of {total}{tags}]\n"
     ));
     for (idx, line) in lines[start_idx..end_idx].iter().enumerate() {
-        out.push_str(&format!("{}: {line}\n", offset + idx));
+        out.push_str(&format!(
+            "{}: {}\n",
+            offset + idx,
+            truncate_line(line, MAX_READ_LINE_BYTES)
+        ));
     }
     if end_idx < total {
         out.push_str(&format!(
@@ -572,14 +593,27 @@ fn exec_edit_file_inner(
 
     let matches = norm_body.matches(&norm_old).count();
     if matches == 0 {
-        return Ok(ToolExecutionOutput::err_text(format!(
-            "old_text not found in `{rel}`; call read_file to verify exact whitespace and indentation"
+        return Ok(ToolExecutionOutput::err_text(explain_old_text_mismatch(
+            &rel, &norm_body, &norm_old,
         )));
     }
     if matches > 1 && !parsed.replace_all {
-        return Ok(ToolExecutionOutput::err_text(format!(
+        let mut out = format!(
             "old_text matched {matches} locations in `{rel}`; provide more surrounding context or set replace_all: true"
-        )));
+        );
+        for (line_no, first_line) in occurrence_line_numbers(&norm_body, &norm_old)
+            .into_iter()
+            .take(8)
+        {
+            out.push_str(&format!(
+                "\n- line {line_no}: {}",
+                truncate_line(&first_line, 120)
+            ));
+        }
+        if matches > 8 {
+            out.push_str(&format!("\n[... {} more occurrence(s)]", matches - 8));
+        }
+        return Ok(ToolExecutionOutput::err_text(out));
     }
 
     let replaced_count = if parsed.replace_all { matches } else { 1 };
@@ -660,6 +694,156 @@ fn normalize_lf(s: &str) -> String {
     } else {
         s.to_string()
     }
+}
+
+/// 1-based line numbers (plus the first matched line text) of every occurrence of `needle`.
+fn occurrence_line_numbers(haystack: &str, needle: &str) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    if needle.is_empty() {
+        return out;
+    }
+    let mut from = 0usize;
+    while let Some(pos) = haystack[from..].find(needle) {
+        let abs = from + pos;
+        let line_no = haystack[..abs].bytes().filter(|&b| b == b'\n').count() + 1;
+        let first_line = haystack[abs..]
+            .split('\n')
+            .next()
+            .unwrap_or_default()
+            .to_string();
+        out.push((line_no, first_line));
+        from = abs + needle.len().max(1);
+        if from >= haystack.len() {
+            break;
+        }
+    }
+    out
+}
+
+/// Normalize a single line for fuzzy comparison: trim and collapse internal whitespace runs.
+fn squeeze_line(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut prev_space = false;
+    for ch in line.trim().chars() {
+        if ch.is_whitespace() {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch);
+            prev_space = false;
+        }
+    }
+    out
+}
+
+/// Build an actionable `old_text not found` diagnostic: point at the closest region in the file and
+/// render a unified-ish excerpt so the model can copy the exact text instead of re-reading the file.
+fn explain_old_text_mismatch(rel: &str, body: &str, old: &str) -> String {
+    let body_lines: Vec<&str> = body.split('\n').collect();
+    let total = body_lines.len();
+
+    // Probe lines of `old_text`, preferring non-trivial ones (longest first).
+    let mut probes: Vec<(&str, usize)> = old
+        .split('\n')
+        .enumerate()
+        .filter(|(_, l)| l.trim().chars().count() >= 4)
+        .map(|(idx, l)| (l, idx))
+        .collect();
+    probes.sort_by_key(|(l, _)| std::cmp::Reverse(l.trim().len()));
+
+    let mut best: Option<(usize, usize, &str)> = None; // (score, body_line_idx, probe)
+    for (probe, _) in probes.iter().take(24) {
+        let squeezed_probe = squeeze_line(probe);
+        if squeezed_probe.is_empty() {
+            continue;
+        }
+        for (idx, cand) in body_lines.iter().enumerate() {
+            let squeezed_cand = squeeze_line(cand);
+            if squeezed_cand.is_empty() {
+                continue;
+            }
+            let score = {
+                let exact = usize::from(squeezed_cand == squeezed_probe) * 1000;
+                let contains = usize::from(
+                    squeezed_cand.contains(&squeezed_probe)
+                        || squeezed_probe.contains(&squeezed_cand),
+                ) * 200;
+                exact + contains + squeezed_probe.len().min(120)
+            };
+            if best.is_none_or(|(prev, _, _)| score > prev) {
+                best = Some((score, idx, *probe));
+            }
+        }
+    }
+
+    let mut out = format!(
+        "old_text not found in `{rel}` ({total} lines); it must match the file byte-for-byte apart from line endings."
+    );
+    // Trailing-whitespace / indentation diagnostics for the model's own text.
+    let old_lines: Vec<&str> = old.split('\n').collect();
+    let has_crlf = old.contains("\r\n");
+    if has_crlf {
+        out.push_str(
+            "\n- your old_text contains CRLF line endings; the file section is normalized to LF",
+        );
+    }
+    let tabs = old_lines.iter().filter(|l| l.starts_with('\t')).count();
+    let spaces = old_lines
+        .iter()
+        .filter(|l| l.starts_with("    ") || l.starts_with("  "))
+        .count();
+    if tabs > 0 || spaces > 0 {
+        out.push_str(&format!(
+            "\n- indentation detected in your old_text: {tabs} tab-indented line(s), {spaces} space-indented line(s)"
+        ));
+    }
+    let trailing: Vec<usize> = old_lines
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| l.len() != l.trim_end().len())
+        .map(|(i, _)| i + 1)
+        .take(5)
+        .collect();
+    if !trailing.is_empty() {
+        out.push_str(&format!(
+            "\n- trailing whitespace on your old_text line(s): {trailing:?} (the file may not have it)"
+        ));
+    }
+
+    match best {
+        Some((_, idx, probe)) => {
+            let start = idx.saturating_sub(3);
+            let end = (idx + old_lines.len().max(1) + 2).min(total);
+            out.push_str(&format!(
+                "\n- closest match around line {}: your probe `{}` vs file `{}`",
+                idx + 1,
+                truncate_line(probe.trim(), 120),
+                truncate_line(body_lines[idx].trim(), 120)
+            ));
+            out.push_str(&format!(
+                "\n- exact file text at lines {}-{}:",
+                start + 1,
+                end
+            ));
+            for (off, line) in body_lines[start..end].iter().enumerate() {
+                out.push_str(&format!("\n{}: {}", start + off + 1, line));
+            }
+            out.push_str(
+                "\n- copy `old_text` verbatim from the excerpt above (or narrow it to a unique shorter snippet)",
+            );
+        }
+        None => out.push_str(
+            "\n- no similar line found; call read_file on this region to locate the exact text",
+        ),
+    }
+    if total > 0 {
+        out.push_str(&format!(
+            "\n[file: {rel} | {total} line(s)] use read_file with offset/limit to page through it"
+        ));
+    }
+    out
 }
 
 /// Write `data` to `target` atomically via a unique sibling temporary file + `sync_data` +
@@ -915,9 +1099,18 @@ fn exec_search_files_inner(
     }
 
     if hits.is_empty() {
-        return Ok(ToolExecutionOutput::ok_text(
-            "[search_files: 0 matches]".to_string(),
-        ));
+        let mut msg = "[search_files: 0 matches]".to_string();
+        if let Some(q) = query {
+            if parsed.case_sensitive {
+                msg.push_str(&format!(
+                    " no line contains `{q}`; retry with case_sensitive: false or a shorter substring"
+                ));
+            }
+        }
+        if let Some(pat) = glob {
+            msg.push_str(&format!(" (glob filter `{pat}` was applied)"));
+        }
+        return Ok(ToolExecutionOutput::ok_text(msg));
     }
     let mut out = hits.join("\n");
     if truncated {
