@@ -1868,7 +1868,20 @@ fn evaluate_head_worktree_gates_sync(wt: &Path, target_dir: &Path) -> HeadGateEv
         target_dir,
         &["test", "--locked", "--offline", "-p", "cordis-agent-engine"],
     );
-    let engine_tests_passed = engine_res.is_ok();
+    if let Err(e) = engine_res {
+        return HeadGateEvalOutput {
+            scope_clean: true,
+            arch_passed: true,
+            engine_tests_passed: false,
+            clippy_passed: false,
+            golden_eval_passed: false,
+            head_bench: None,
+            failure_summary: Some(format!(
+                "engine tests/compile failed:\n{}",
+                tail_lines(&e, 30)
+            )),
+        };
+    }
 
     let clippy_res = run_cargo_in_worktree(
         wt,
@@ -1887,7 +1900,17 @@ fn evaluate_head_worktree_gates_sync(wt: &Path, target_dir: &Path) -> HeadGateEv
             "warnings",
         ],
     );
-    let clippy_passed = clippy_res.is_ok();
+    if let Err(e) = clippy_res {
+        return HeadGateEvalOutput {
+            scope_clean: true,
+            arch_passed: true,
+            engine_tests_passed: true,
+            clippy_passed: false,
+            golden_eval_passed: false,
+            head_bench: None,
+            failure_summary: Some(format!("clippy failed:\n{}", tail_lines(&e, 25))),
+        };
+    }
 
     let golden_res = run_cargo_in_worktree(
         wt,
@@ -1925,12 +1948,6 @@ fn evaluate_head_worktree_gates_sync(wt: &Path, target_dir: &Path) -> HeadGateEv
         .and_then(|s| serde_json::from_str::<HeadBenchReport>(s.trim()).ok());
 
     let mut failures = Vec::new();
-    if let Err(e) = engine_res {
-        failures.push(format!("engine tests failed:\n{}", tail_lines(&e, 15)));
-    }
-    if let Err(e) = clippy_res {
-        failures.push(format!("clippy failed:\n{}", tail_lines(&e, 15)));
-    }
     if let Err(e) = golden_res {
         failures.push(format!("golden eval failed:\n{}", tail_lines(&e, 12)));
     }
@@ -1943,8 +1960,8 @@ fn evaluate_head_worktree_gates_sync(wt: &Path, target_dir: &Path) -> HeadGateEv
     HeadGateEvalOutput {
         scope_clean: true,
         arch_passed: true,
-        engine_tests_passed,
-        clippy_passed,
+        engine_tests_passed: true,
+        clippy_passed: true,
         golden_eval_passed,
         head_bench,
         failure_summary: if failures.is_empty() {
@@ -2149,9 +2166,10 @@ async fn run_meta_rsi_head_live_in_wt(
     let sys = "You are an autonomous Rust runtime performance engineer optimizing clean `cordis-agent` HEAD (zero synthetic regressions).\n\
         Rules:\n\
         1. Only modify files under `crates/engine/src/` (never edit `crates/eval/`, tests, `Cargo.toml`, or `xtask/`).\n\
-        2. Read `crates/engine/src/policy/context.rs` carefully to diagnose real hot-path CPU allocations, repeated JSON serialization, redundant scans/clones, or KV-cache inefficiencies affecting `DefaultContextPolicy::prepare_context` and `estimate_context_tokens`.\n\
-        3. Keep ALL semantic invariants intact: exact ASCII/CJK/image token calibration, exact `[pruned old tool_result ...]` formatting, `pruned_until` hysteresis watermark, `compaction_level` escalation, and zero `std::fs` / `Command::output()` / `.spawn()` inside `async fn`.\n\
-        4. Before finishing, verify via `shell` using `CARGO_TARGET_DIR` set to the pre-warmed target dir with `cargo test --locked --offline -p cordis-agent-engine` and `cargo clippy --locked --offline -p cordis-agent-engine --all-targets -- -D warnings`.";
+        2. Read `crates/engine/src/policy/context.rs` lines 240-760 (`DefaultContextPolicy`, `project_messages`, `estimate_context_tokens`, `estimate_text_tokens`, `message_byte_len`, `fold_tool_result`) to diagnose real hot-path CPU allocations, repeated JSON serialization, and redundant scans/clones.\n\
+        3. Prefer simple, stateless, zero-allocation hot-path optimizations (e.g., ASCII fast paths, zero-alloc JSON value traversal, avoiding redundant scans/clones/allocations) over complex stateful caches or global locks.\n\
+        4. Keep ALL semantic invariants intact: exact ASCII/CJK/image token calibration, exact `[pruned old tool_result ...]` formatting, `pruned_until` hysteresis watermark, `compaction_level` escalation, and zero `std::fs` / `Command::output()` / `.spawn()` inside `async fn`.\n\
+        5. Make clean incremental edits and verify via `shell` with `CARGO_TARGET_DIR` set to the pre-warmed target dir using `cargo test --locked --offline -p cordis-agent-engine` and `cargo clippy --locked --offline -p cordis-agent-engine --all-targets -- -D warnings` before finishing.";
 
     app.plugin(
         Arc::new(EnginePlugin::new()),
@@ -2169,10 +2187,15 @@ async fn run_meta_rsi_head_live_in_wt(
     let mut winning_commit = None;
     let mut diff_stat = None;
 
+    let est_pct = if base_bench.projection_p50_us > 0 {
+        (base_bench.estimate_p50_us as f64 / base_bench.projection_p50_us as f64) * 100.0
+    } else {
+        0.0
+    };
     let mut feedback = format!(
         "Clean HEAD baseline (`{base_commit}`):\n\
          - `projection_p50_us`: {} us\n\
-         - `estimate_p50_us`: {} us\n\
+         - `estimate_p50_us`: {} us (~{est_pct:.0}% of `projection_p50_us`)\n\
          - `fixture_tokens`: {}\n\
          - `long_horizon`: task_passed={}, turns={}, cache_hit_rate={:.2}%, prefix_break_turns={}, total_uncached_tokens={}\n\
          Pre-warmed CARGO_TARGET_DIR: `{}`\n\
@@ -2191,9 +2214,9 @@ async fn run_meta_rsi_head_live_in_wt(
     for round in 1..=cfg.max_rounds.max(1) {
         let mut req = RunRequest::user_text(session_id, feedback.clone());
         req.budget = Some(TurnBudget {
-            max_turns: 14,
-            max_tool_calls: 20,
-            max_wall_time_ms: Some(180_000),
+            max_turns: 26,
+            max_tool_calls: 36,
+            max_wall_time_ms: Some(240_000),
         });
         let res = engine.run(req, None).await;
         let (turns, tool_calls, in_tok, out_tok, cache_tok) = match res {
