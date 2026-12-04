@@ -21,8 +21,9 @@ pub use runner::EvalRunner;
 pub use soak::{run_t3_soak_suite, SoakConfig, SoakReport};
 pub use suite::builtin_golden_suite;
 pub use swe_bench::{
-    run_swe_eval, run_swe_meta_rsi_live, SweEvalConfig, SweEvalReport, SweMetaRsiReport,
-    SweMetaRsiRoundSummary, SweSplit, SweTaskResult,
+    run_swe_eval, run_swe_meta_rsi_live, run_swe_smoke_cache, SweEvalConfig, SweEvalReport,
+    SweMetaRsiReport, SweMetaRsiRoundSummary, SweSmokeReport, SweSmokeTaskResult, SweSplit,
+    SweTaskResult,
 };
 pub use types::{
     compare_reports, BaselineComparison, CategorySummary, DispatchBenchResult, EvalAssertion,

@@ -4,7 +4,8 @@ use elfin_eval::{
     builtin_golden_suite, compare_reports, run_autonomous_rsi_closed_loop, run_head_benchmark,
     run_live_rsi_closed_loop, run_long_horizon_kv_benchmark, run_meta_rsi_demo,
     run_meta_rsi_head_live, run_meta_rsi_live, run_swe_eval, run_swe_meta_rsi_live,
-    run_t3_soak_suite, EvalReport, EvalRunner, LiveRsiConfig, SoakConfig, SweEvalConfig, SweSplit,
+    run_swe_smoke_cache, run_t3_soak_suite, EvalReport, EvalRunner, LiveRsiConfig, SoakConfig,
+    SweEvalConfig, SweSplit,
 };
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -28,12 +29,13 @@ async fn main() -> ExitCode {
     let mut meta_rsi_live = false;
     let mut meta_rsi_head = false;
     let mut swe_eval = false;
+    let mut swe_smoke_cache = false;
     let mut swe_meta_rsi = false;
     let mut swe_cfg = SweEvalConfig::default();
     let mut soak = false;
     let mut soak_cfg = SoakConfig::default();
     let mut live_base_url = "https://api.deepseek.com/v1".to_string();
-    let mut live_model = "deepseek-chat".to_string();
+    let mut live_model = "deepseek-flash".to_string();
     let mut live_max_rounds: u32 = 3;
     let mut live_trials: u32 = 1;
     let mut bench_iters: usize = 20;
@@ -52,6 +54,7 @@ async fn main() -> ExitCode {
             "--meta-rsi-live" => meta_rsi_live = true,
             "--meta-rsi-head" => meta_rsi_head = true,
             "--swe-eval" => swe_eval = true,
+            "--swe-smoke-cache" => swe_smoke_cache = true,
             "--swe-meta-rsi" => swe_meta_rsi = true,
             "--swe-bench-root" => {
                 if let Some(v) = args.next() {
@@ -88,6 +91,13 @@ async fn main() -> ExitCode {
                 if let Some(v) = args.next() {
                     if let Ok(n) = v.parse::<u32>() {
                         swe_cfg.max_tool_calls = n.max(1);
+                    }
+                }
+            }
+            "--swe-max-wall-time-ms" => {
+                if let Some(v) = args.next() {
+                    if let Ok(n) = v.parse::<u64>() {
+                        swe_cfg.max_wall_time_ms = n.max(1_000);
                     }
                 }
             }
@@ -175,6 +185,48 @@ async fn main() -> ExitCode {
             }
             Err(e) => {
                 eprintln!("long-horizon KV benchmark error: {e}");
+                return ExitCode::from(1);
+            }
+        }
+    }
+
+    if swe_smoke_cache {
+        match run_swe_smoke_cache(swe_cfg).await {
+            Ok(rep) => {
+                if json_out {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&rep).expect("serialize SweSmokeReport")
+                    );
+                } else {
+                    println!(
+                        "elfin DeepSWE smoke-cache: {}/{} passed (elapsed={}ms)",
+                        rep.tasks_passed, rep.tasks_total, rep.total_elapsed_ms
+                    );
+                    for t in &rep.tasks {
+                        println!(
+                            "  [{}] {} ({}, {}) | p2p={}/{} f2p={}/{} | {}ms | {:?}",
+                            if t.ok { "OK" } else { "FAIL" },
+                            t.task_id,
+                            t.split,
+                            t.language,
+                            t.p2p_passed,
+                            t.p2p_total,
+                            t.f2p_passed,
+                            t.f2p_total,
+                            t.elapsed_ms,
+                            t.error
+                        );
+                    }
+                }
+                return if rep.tasks_passed == rep.tasks_total {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::from(1)
+                };
+            }
+            Err(e) => {
+                eprintln!("elfin DeepSWE smoke-cache error: {e}");
                 return ExitCode::from(1);
             }
         }

@@ -107,7 +107,7 @@ fn build_plugin_config() -> ProviderPluginConfig {
     models.insert(
         "ds-chat".to_string(),
         ModelEntryConfig {
-            id: Some("deepseek-chat".to_string()),
+            id: Some("deepseek-flash".to_string()),
             name: Some("DeepSeek Chat (V3)".to_string()),
             provider: "deepseek-oai".to_string(),
             api: None,
@@ -123,7 +123,7 @@ fn build_plugin_config() -> ProviderPluginConfig {
     models.insert(
         "ds-reasoner".to_string(),
         ModelEntryConfig {
-            id: Some("deepseek-reasoner".to_string()),
+            id: Some("deepseek-flash".to_string()),
             name: Some("DeepSeek Reasoner (R1/Thinking)".to_string()),
             provider: "deepseek-oai".to_string(),
             api: None,
@@ -139,7 +139,7 @@ fn build_plugin_config() -> ProviderPluginConfig {
     models.insert(
         "ds-anthropic".to_string(),
         ModelEntryConfig {
-            id: Some("deepseek-chat".to_string()),
+            id: Some("deepseek-flash".to_string()),
             name: Some("DeepSeek Chat via Anthropic Messages".to_string()),
             provider: "deepseek-anthropic".to_string(),
             api: None,
@@ -593,7 +593,7 @@ async fn run_eval_suite() -> Vec<EvalResult> {
         results.push(EvalResult {
             id: "E01_dual_face_and_config".to_string(),
             category: "cordis-contract".to_string(),
-            model: "deepseek-chat".to_string(),
+            model: "deepseek-flash".to_string(),
             api: "openai-completions".to_string(),
             passed: outcome.is_ok(),
             turns: 2,
@@ -634,7 +634,7 @@ async fn run_eval_suite() -> Vec<EvalResult> {
                 results.push(EvalResult {
                     id: "E02_rust_coding_rustc".to_string(),
                     category: "coding".to_string(),
-                    model: "deepseek-chat".to_string(),
+                    model: "deepseek-flash".to_string(),
                     api: "openai-completions".to_string(),
                     passed: check.is_ok() && m.terminal_events == 1,
                     turns: 1,
@@ -651,7 +651,7 @@ async fn run_eval_suite() -> Vec<EvalResult> {
             Err(e) => results.push(EvalResult {
                 id: "E02_rust_coding_rustc".to_string(),
                 category: "coding".to_string(),
-                model: "deepseek-chat".to_string(),
+                model: "deepseek-flash".to_string(),
                 api: "openai-completions".to_string(),
                 passed: false,
                 turns: 1,
@@ -725,7 +725,7 @@ fn drain_on_timeout(instance: &Instance) {
                 results.push(EvalResult {
                     id: "E03_code_review_json".to_string(),
                     category: "coding".to_string(),
-                    model: "deepseek-chat".to_string(),
+                    model: "deepseek-flash".to_string(),
                     api: "openai-completions".to_string(),
                     passed,
                     turns: 1,
@@ -742,7 +742,7 @@ fn drain_on_timeout(instance: &Instance) {
             Err(e) => results.push(EvalResult {
                 id: "E03_code_review_json".to_string(),
                 category: "coding".to_string(),
-                model: "deepseek-chat".to_string(),
+                model: "deepseek-flash".to_string(),
                 api: "openai-completions".to_string(),
                 passed: false,
                 turns: 1,
@@ -808,7 +808,7 @@ fn drain_on_timeout(instance: &Instance) {
                 results.push(EvalResult {
                     id: "E04_single_tool_call".to_string(),
                     category: "tool-calling".to_string(),
-                    model: "deepseek-chat".to_string(),
+                    model: "deepseek-flash".to_string(),
                     api: "openai-completions".to_string(),
                     passed,
                     turns: 1,
@@ -825,7 +825,7 @@ fn drain_on_timeout(instance: &Instance) {
             Err(e) => results.push(EvalResult {
                 id: "E04_single_tool_call".to_string(),
                 category: "tool-calling".to_string(),
-                model: "deepseek-chat".to_string(),
+                model: "deepseek-flash".to_string(),
                 api: "openai-completions".to_string(),
                 passed: false,
                 turns: 1,
@@ -922,7 +922,7 @@ fn drain_on_timeout(instance: &Instance) {
         results.push(EvalResult {
             id: "E05_multiturn_tool_chain".to_string(),
             category: "tool-calling".to_string(),
-            model: "deepseek-chat".to_string(),
+            model: "deepseek-flash".to_string(),
             api: "openai-completions".to_string(),
             passed,
             turns,
@@ -1026,7 +1026,7 @@ fn drain_on_timeout(instance: &Instance) {
         results.push(EvalResult {
             id: "E06_parallel_tool_calls".to_string(),
             category: "tool-calling".to_string(),
-            model: "deepseek-chat".to_string(),
+            model: "deepseek-flash".to_string(),
             api: "openai-completions".to_string(),
             passed,
             turns,
@@ -1134,7 +1134,7 @@ fn drain_on_timeout(instance: &Instance) {
         results.push(EvalResult {
             id: "E07_tool_error_recovery".to_string(),
             category: "tool-calling".to_string(),
-            model: "deepseek-chat".to_string(),
+            model: "deepseek-flash".to_string(),
             api: "openai-completions".to_string(),
             passed,
             turns,
@@ -1215,7 +1215,7 @@ fn drain_on_timeout(instance: &Instance) {
         results.push(EvalResult {
             id: "E08_reasoner_thinking_replay".to_string(),
             category: "reasoning".to_string(),
-            model: "deepseek-reasoner".to_string(),
+            model: "deepseek-flash".to_string(),
             api: "openai-completions".to_string(),
             passed,
             turns: 2,
@@ -1306,7 +1306,7 @@ fn drain_on_timeout(instance: &Instance) {
         results.push(EvalResult {
             id: "E09_reasoner_tool_calling".to_string(),
             category: "reasoning+tool".to_string(),
-            model: "deepseek-reasoner".to_string(),
+            model: "deepseek-flash".to_string(),
             api: "openai-completions".to_string(),
             passed: outcome.is_ok(),
             turns,
@@ -1392,7 +1392,7 @@ fn drain_on_timeout(instance: &Instance) {
         results.push(EvalResult {
             id: "E10_anthropic_compat_endpoint".to_string(),
             category: "cross-protocol".to_string(),
-            model: "deepseek-chat".to_string(),
+            model: "deepseek-flash".to_string(),
             api: "anthropic-messages".to_string(),
             passed: outcome.is_ok(),
             turns,
@@ -1499,7 +1499,7 @@ fn drain_on_timeout(instance: &Instance) {
         results.push(EvalResult {
             id: "E11_live_cancel_and_close".to_string(),
             category: "lifecycle".to_string(),
-            model: "deepseek-chat".to_string(),
+            model: "deepseek-flash".to_string(),
             api: "openai-completions".to_string(),
             passed: outcome.is_ok(),
             turns: 1,
@@ -1568,7 +1568,7 @@ fn drain_on_timeout(instance: &Instance) {
             // Deterministic zero-network replay
             let replay = Arc::new(TapeReplayTransport::new(entries));
             let replay_app = App::new();
-            let mut replay_model = Model::openai_completions("deepseek-chat", DEEPSEEK_OAI_BASE);
+            let mut replay_model = Model::openai_completions("deepseek-flash", DEEPSEEK_OAI_BASE);
             replay_model.provider = "deepseek-oai".to_string();
             replay_model.compat = Some(deepseek_compat());
             replay_model.cost = deepseek_cost();
@@ -1607,7 +1607,7 @@ fn drain_on_timeout(instance: &Instance) {
         results.push(EvalResult {
             id: "E12_tape_record_and_replay".to_string(),
             category: "replay+security".to_string(),
-            model: "deepseek-chat".to_string(),
+            model: "deepseek-flash".to_string(),
             api: "openai-completions".to_string(),
             passed: outcome.is_ok(),
             turns: 1,
@@ -1626,7 +1626,7 @@ fn drain_on_timeout(instance: &Instance) {
     // E13: Out-of-the-box `Model::openai_completions` with `compat: None` on official DeepSeek
     // -------------------------------------------------------------------------
     {
-        let mut bare_model = Model::openai_completions("deepseek-chat", DEEPSEEK_OAI_BASE);
+        let mut bare_model = Model::openai_completions("deepseek-flash", DEEPSEEK_OAI_BASE);
         bare_model.provider = "deepseek".to_string();
         bare_model.cost = deepseek_cost();
         svc.register_model("ds-chat-default-compat", bare_model);
@@ -1643,7 +1643,7 @@ fn drain_on_timeout(instance: &Instance) {
                 results.push(EvalResult {
                     id: "E13_default_compat_ergonomics".to_string(),
                     category: "ergonomics".to_string(),
-                    model: "deepseek-chat".to_string(),
+                    model: "deepseek-flash".to_string(),
                     api: "openai-completions".to_string(),
                     passed: ok,
                     turns: 1,
@@ -1660,7 +1660,7 @@ fn drain_on_timeout(instance: &Instance) {
             Err(e) => results.push(EvalResult {
                 id: "E13_default_compat_ergonomics".to_string(),
                 category: "ergonomics".to_string(),
-                model: "deepseek-chat".to_string(),
+                model: "deepseek-flash".to_string(),
                 api: "openai-completions".to_string(),
                 passed: false,
                 turns: 1,
@@ -1681,7 +1681,7 @@ fn drain_on_timeout(instance: &Instance) {
     // -------------------------------------------------------------------------
     {
         let mut anth_reasoner =
-            Model::anthropic_messages("deepseek-reasoner", DEEPSEEK_ANTHROPIC_BASE);
+            Model::anthropic_messages("deepseek-flash", DEEPSEEK_ANTHROPIC_BASE);
         anth_reasoner.provider = "deepseek-anthropic".to_string();
         anth_reasoner.cost = deepseek_cost();
         svc.register_model("ds-anthropic-reasoner", anth_reasoner);
@@ -1737,7 +1737,7 @@ fn drain_on_timeout(instance: &Instance) {
         results.push(EvalResult {
             id: "E14_anthropic_reasoner_think".to_string(),
             category: "cross-protocol".to_string(),
-            model: "deepseek-reasoner".to_string(),
+            model: "deepseek-flash".to_string(),
             api: "anthropic-messages".to_string(),
             passed: outcome.is_ok(),
             turns: 2,
@@ -1935,7 +1935,7 @@ fn drain_on_timeout(instance: &Instance) {
         results.push(EvalResult {
             id: "E16_concurrent_4x_cancel_all".to_string(),
             category: "concurrency".to_string(),
-            model: "deepseek-chat".to_string(),
+            model: "deepseek-flash".to_string(),
             api: "openai-completions".to_string(),
             passed: outcome.is_ok(),
             turns: 5,

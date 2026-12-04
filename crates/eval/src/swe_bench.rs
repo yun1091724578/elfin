@@ -47,9 +47,13 @@ pub struct SweTaskSpec {
     pub pip_packages: &'static [&'static str],
     pub new_test_paths: &'static [&'static str],
     pub base_test_paths: &'static [&'static str],
+    pub cargo_setup_args: &'static [&'static str],
+    pub cargo_new_args: &'static [&'static str],
+    pub cargo_base_args: &'static [&'static str],
 }
 
 pub const VERIFIED_DEEPSWE_TASKS: &[SweTaskSpec] = &[
+    // --- Dev (6 tasks: 5 Python + 1 Rust) ---
     SweTaskSpec {
         task_id: "vulture-persistent-analysis-cache",
         split: "dev",
@@ -59,6 +63,9 @@ pub const VERIFIED_DEEPSWE_TASKS: &[SweTaskSpec] = &[
         pip_packages: &["-e", ".", "pytest", "pytest-cov", "setuptools", "wheel"],
         new_test_paths: &["tests/test_cache.py"],
         base_test_paths: &["tests/test_config.py"],
+        cargo_setup_args: &[],
+        cargo_new_args: &[],
+        cargo_base_args: &[],
     },
     SweTaskSpec {
         task_id: "cattrs-partial-structuring-recovery",
@@ -80,7 +87,103 @@ pub const VERIFIED_DEEPSWE_TASKS: &[SweTaskSpec] = &[
         ],
         new_test_paths: &["tests/test_partial_structure.py"],
         base_test_paths: &["tests/test_baseconverter.py"],
+        cargo_setup_args: &[],
+        cargo_new_args: &[],
+        cargo_base_args: &[],
     },
+    SweTaskSpec {
+        task_id: "tomlkit-toml-table-converters",
+        split: "dev",
+        language: "python",
+        repo_url: "https://github.com/python-poetry/tomlkit",
+        base_commit: "dd05eebc8ed9e30fc6c223088a5a450cb54c1cab",
+        pip_packages: &["-e", ".", "pytest", "poetry-core"],
+        new_test_paths: &["tests/test_convert.py"],
+        base_test_paths: &["tests/test_api.py"],
+        cargo_setup_args: &[],
+        cargo_new_args: &[],
+        cargo_base_args: &[],
+    },
+    SweTaskSpec {
+        task_id: "httpx-streaming-json-iteration",
+        split: "dev",
+        language: "python",
+        repo_url: "https://github.com/encode/httpx",
+        base_commit: "b5addb64f0161ff6bfe94c124ef76f6a1fba5254",
+        pip_packages: &[
+            "-e",
+            ".",
+            "pytest",
+            "anyio",
+            "trio",
+            "trustme",
+            "uvicorn",
+            "chardet",
+            "zstandard",
+            "brotli",
+            "hatchling",
+            "hatch-fancy-pypi-readme",
+            "editables",
+        ],
+        new_test_paths: &["tests/test_json_stream.py"],
+        base_test_paths: &[
+            "tests/models/test_headers.py",
+            "tests/models/test_cookies.py",
+        ],
+        cargo_setup_args: &[],
+        cargo_new_args: &[],
+        cargo_base_args: &[],
+    },
+    SweTaskSpec {
+        task_id: "sqlite-utils-safe-import-checkpoints",
+        split: "dev",
+        language: "python",
+        repo_url: "https://github.com/simonw/sqlite-utils",
+        base_commit: "8d74ffc93292c604d5827e2b44fffedca0c28c19",
+        pip_packages: &[
+            "-e",
+            ".",
+            "pytest",
+            "pytest-cov",
+            "hypothesis",
+            "click",
+            "click-default-group",
+            "pluggy",
+            "python-dateutil",
+            "sqlite-fts4",
+            "tabulate",
+            "setuptools",
+        ],
+        new_test_paths: &["tests/test_safe_bulk_import.py"],
+        base_test_paths: &["tests/test_analyze.py"],
+        cargo_setup_args: &[],
+        cargo_new_args: &[],
+        cargo_base_args: &[],
+    },
+    SweTaskSpec {
+        task_id: "python-statemachine-state-data-scoping",
+        split: "dev",
+        language: "python",
+        repo_url: "https://github.com/fgmacedo/python-statemachine",
+        base_commit: "8d17ba9f6ba8420cf05fddb94013bc221ed9a222",
+        pip_packages: &[
+            "-e",
+            ".",
+            "pytest",
+            "pytest-asyncio",
+            "pytest-mock",
+            "pytest-timeout",
+            "pydot",
+            "hatchling",
+            "editables",
+        ],
+        new_test_paths: &["tests/test_state_data.py"],
+        base_test_paths: &["tests/test_callbacks.py", "tests/test_copy.py"],
+        cargo_setup_args: &[],
+        cargo_new_args: &[],
+        cargo_base_args: &[],
+    },
+    // --- Held-out (6 tasks: 5 Python + 1 Rust) ---
     SweTaskSpec {
         task_id: "textual-richlog-follow-state",
         split: "heldout",
@@ -97,6 +200,9 @@ pub const VERIFIED_DEEPSWE_TASKS: &[SweTaskSpec] = &[
         ],
         new_test_paths: &["tests/test_rich_log_follow_state.py"],
         base_test_paths: &["tests/test_log.py"],
+        cargo_setup_args: &[],
+        cargo_new_args: &[],
+        cargo_base_args: &[],
     },
     SweTaskSpec {
         task_id: "sqlfmt-create-table-ddl-formatting",
@@ -117,6 +223,117 @@ pub const VERIFIED_DEEPSWE_TASKS: &[SweTaskSpec] = &[
             "tests/functional_tests/test_create_table_functional.py",
         ],
         base_test_paths: &["tests/unit_tests/test_formatter.py"],
+        cargo_setup_args: &[],
+        cargo_new_args: &[],
+        cargo_base_args: &[],
+    },
+    SweTaskSpec {
+        task_id: "httpx-deterministic-cookie-store",
+        split: "heldout",
+        language: "python",
+        repo_url: "https://github.com/encode/httpx",
+        base_commit: "b5addb64f0161ff6bfe94c124ef76f6a1fba5254",
+        pip_packages: &[
+            "-e",
+            ".",
+            "pytest",
+            "anyio",
+            "trio",
+            "trustme",
+            "uvicorn",
+            "chardet",
+            "zstandard",
+            "brotli",
+            "hatchling",
+            "hatch-fancy-pypi-readme",
+            "editables",
+        ],
+        new_test_paths: &["tests/models/test_cookie_store.py"],
+        base_test_paths: &["tests/models/test_cookies.py"],
+        cargo_setup_args: &[],
+        cargo_new_args: &[],
+        cargo_base_args: &[],
+    },
+    SweTaskSpec {
+        task_id: "bandit-incremental-cache-control",
+        split: "heldout",
+        language: "python",
+        repo_url: "https://github.com/PyCQA/bandit",
+        base_commit: "765f00d3f202f83f61d03f882f80a2d5142d81f8",
+        pip_packages: &[
+            "-e",
+            ".",
+            "pytest",
+            "testtools",
+            "fixtures",
+            "PyYAML",
+            "tomli",
+            "stevedore",
+            "rich",
+            "pbr",
+            "setuptools",
+        ],
+        new_test_paths: &["tests/functional/test_incremental_cli.py"],
+        base_test_paths: &[
+            "tests/unit/core/test_issue.py",
+            "tests/unit/core/test_blacklisting.py",
+        ],
+        cargo_setup_args: &[],
+        cargo_new_args: &[],
+        cargo_base_args: &[],
+    },
+    SweTaskSpec {
+        task_id: "mashumaro-flattened-dataclass-fields",
+        split: "heldout",
+        language: "python",
+        repo_url: "https://github.com/Fatal1ty/mashumaro",
+        base_commit: "de139fd51c4d347666d109a8aea9d25451d908f6",
+        pip_packages: &[
+            "-e",
+            ".",
+            "pytest",
+            "typing-extensions",
+            "pyyaml",
+            "msgpack",
+            "orjson",
+            "tomli",
+            "setuptools",
+        ],
+        new_test_paths: &["test.py"],
+        base_test_paths: &["tests/test_aliases.py", "tests/test_slots.py"],
+        cargo_setup_args: &[],
+        cargo_new_args: &[],
+        cargo_base_args: &[],
+    },
+    SweTaskSpec {
+        task_id: "httpx-multipart-response-parsing",
+        split: "heldout",
+        language: "python",
+        repo_url: "https://github.com/encode/httpx",
+        base_commit: "b5addb64f0161ff6bfe94c124ef76f6a1fba5254",
+        pip_packages: &[
+            "-e",
+            ".",
+            "pytest",
+            "anyio",
+            "trio",
+            "trustme",
+            "uvicorn",
+            "chardet",
+            "zstandard",
+            "brotli",
+            "hatchling",
+            "hatch-fancy-pypi-readme",
+            "editables",
+        ],
+        new_test_paths: &["tests/test_multipart_response.py"],
+        base_test_paths: &[
+            "tests/models/test_headers.py",
+            "tests/models/test_cookies.py",
+        ],
+        cargo_setup_args: &[],
+        cargo_new_args: &[],
+        cargo_base_args: &[],
     },
 ];
 
@@ -139,10 +356,10 @@ impl Default for SweEvalConfig {
             split: SweSplit::All,
             task_filter: Vec::new(),
             base_url: "https://api.deepseek.com/v1".to_string(),
-            model: "deepseek-chat".to_string(),
-            max_turns: 52,
-            max_tool_calls: 84,
-            max_wall_time_ms: 300_000,
+            model: "deepseek-flash".to_string(),
+            max_turns: 200,
+            max_tool_calls: 320,
+            max_wall_time_ms: 900_000,
         }
     }
 }
@@ -358,6 +575,28 @@ fn ensure_task_cache_sync(spec: &SweTaskSpec) -> Result<(PathBuf, PathBuf), Stri
             .output();
     }
 
+    if spec.language == "rust" {
+        let target_dir = cache_base.join("cargo_targets").join(spec.task_id);
+        std::fs::create_dir_all(&target_dir)
+            .map_err(|e| format!("create swe cargo target dir {}: {e}", spec.task_id))?;
+        if !spec.cargo_setup_args.is_empty() {
+            let setup_out = Command::new("cargo")
+                .current_dir(&repo_dir)
+                .env("CARGO_TARGET_DIR", &target_dir)
+                .args(spec.cargo_setup_args)
+                .output()
+                .map_err(|e| format!("cargo setup {}: {e}", spec.task_id))?;
+            if !setup_out.status.success() {
+                return Err(format!(
+                    "cargo setup {} failed: {}",
+                    spec.task_id,
+                    String::from_utf8_lossy(&setup_out.stderr)
+                ));
+            }
+        }
+        return Ok((repo_dir, target_dir));
+    }
+
     let py = venv_python_path(&venv_dir);
     if !py.exists() {
         let _ = std::fs::remove_dir_all(&venv_dir);
@@ -395,6 +634,7 @@ fn ensure_task_cache_sync(spec: &SweTaskSpec) -> Result<(PathBuf, PathBuf), Stri
 }
 
 fn prepare_isolated_ws_sync(
+    language: &str,
     cached_repo: &Path,
     venv_dir: &Path,
     ws_dir: &Path,
@@ -414,6 +654,9 @@ fn prepare_isolated_ws_sync(
             "git clone local ws failed: {}",
             String::from_utf8_lossy(&clone_out.stderr)
         ));
+    }
+    if language == "rust" {
+        return Ok(());
     }
     let py = venv_python_path(venv_dir);
     let pip_out = Command::new("uv")
@@ -458,6 +701,7 @@ fn extract_agent_patch_sync(agent_ws: &Path, base_commit: &str) -> Result<String
             ":(exclude).pytest_cache",
             ":(exclude)htmlcov",
             ":(exclude)coverage.xml",
+            ":(exclude)target",
         ])
         .output();
     let out = Command::new("git")
@@ -544,6 +788,54 @@ fn extract_patch_target_paths(patch: &str) -> Vec<String> {
     paths.into_iter().collect()
 }
 
+fn parse_cargo_test_output(stdout: &str, stderr: &str, exit_ok: bool) -> JunitSummary {
+    let mut total = 0usize;
+    let mut passed = 0usize;
+    let mut failed = 0usize;
+    let mut failures = Vec::new();
+    for line in stdout.lines().chain(stderr.lines()) {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix("test ") else {
+            continue;
+        };
+        if rest.strip_suffix(" ... ok").is_some() {
+            total += 1;
+            passed += 1;
+        } else if let Some(name) = rest.strip_suffix(" ... FAILED") {
+            total += 1;
+            failed += 1;
+            if failures.len() < 15 {
+                failures.push(format!("{name}: FAILED"));
+            }
+        }
+    }
+    if total == 0 && !exit_ok {
+        let err_tail = tail_lines(
+            if stderr.trim().is_empty() {
+                stdout
+            } else {
+                stderr
+            },
+            8,
+        );
+        return JunitSummary {
+            total: 1,
+            passed: 0,
+            failed: 1,
+            failures: vec![format!(
+                "cargo test failed: {}",
+                compact_excerpt(&err_tail, 200)
+            )],
+        };
+    }
+    JunitSummary {
+        total,
+        passed,
+        failed,
+        failures,
+    }
+}
+
 fn verify_patch_in_pristine_ws_sync(
     spec: &SweTaskSpec,
     tasks_root: &Path,
@@ -552,7 +844,7 @@ fn verify_patch_in_pristine_ws_sync(
     verify_ws: &Path,
     patch_text: &str,
 ) -> Result<(JunitSummary, JunitSummary), String> {
-    prepare_isolated_ws_sync(cached_repo, venv_dir, verify_ws)?;
+    prepare_isolated_ws_sync(spec.language, cached_repo, venv_dir, verify_ws)?;
     if !patch_text.trim().is_empty() {
         let patch_file = verify_ws.join(".elfin_model.patch");
         std::fs::write(&patch_file, patch_text).map_err(|e| format!("write model patch: {e}"))?;
@@ -610,6 +902,37 @@ fn verify_patch_in_pristine_ws_sync(
             "heldout test.patch apply failed: {}",
             String::from_utf8_lossy(&test_apply.stderr)
         ));
+    }
+
+    if spec.language == "rust" {
+        let mut new_cmd = Command::new("cargo");
+        new_cmd
+            .current_dir(verify_ws)
+            .env("CARGO_TARGET_DIR", venv_dir)
+            .args(spec.cargo_new_args);
+        let new_out = new_cmd
+            .output()
+            .map_err(|e| format!("run cargo new tests: {e}"))?;
+        let f2p = parse_cargo_test_output(
+            &String::from_utf8_lossy(&new_out.stdout),
+            &String::from_utf8_lossy(&new_out.stderr),
+            new_out.status.success(),
+        );
+
+        let mut base_cmd = Command::new("cargo");
+        base_cmd
+            .current_dir(verify_ws)
+            .env("CARGO_TARGET_DIR", venv_dir)
+            .args(spec.cargo_base_args);
+        let base_out = base_cmd
+            .output()
+            .map_err(|e| format!("run cargo base tests: {e}"))?;
+        let p2p = parse_cargo_test_output(
+            &String::from_utf8_lossy(&base_out.stdout),
+            &String::from_utf8_lossy(&base_out.stderr),
+            base_out.status.success(),
+        );
+        return Ok((f2p, p2p));
     }
 
     let py = venv_python_path(venv_dir);
@@ -752,7 +1075,7 @@ async fn run_single_swe_task_inner(
     let vd = venv_dir.clone();
     let aws = agent_ws.to_path_buf();
     match run_blocking_io(CancelToken::new(), move |_| {
-        prepare_isolated_ws_sync(&cr, &vd, &aws)
+        prepare_isolated_ws_sync(spec.language, &cr, &vd, &aws)
     })
     .await
     {
@@ -788,16 +1111,54 @@ async fn run_single_swe_task_inner(
         return make_err(format!("mount swe provider: {e}"));
     }
 
+    let shell_allowlist = if spec.language == "rust" {
+        json!([
+            "PATH",
+            "PATHEXT",
+            "SYSTEMROOT",
+            "WINDIR",
+            "COMSPEC",
+            "TEMP",
+            "TMP",
+            "TMPDIR",
+            "HOME",
+            "USERPROFILE",
+            "HOMEDRIVE",
+            "HOMEPATH",
+            "RUSTUP_HOME",
+            "RUSTUP_TOOLCHAIN",
+            "CARGO_HOME",
+            "RUSTC",
+            "CARGO",
+            "RUSTFLAGS",
+            "CARGO_TARGET_DIR",
+            "LOCALAPPDATA"
+        ])
+    } else {
+        json!([
+            "PATH",
+            "PATHEXT",
+            "SYSTEMROOT",
+            "WINDIR",
+            "COMSPEC",
+            "TEMP",
+            "TMP",
+            "TMPDIR",
+            "HOME",
+            "USERPROFILE",
+            "HOMEDRIVE",
+            "HOMEPATH",
+            "PYTHONUTF8",
+            "VIRTUAL_ENV"
+        ])
+    };
     if let Err(e) = app
         .plugin(
             Arc::new(ToolsPlugin::new()),
             json!({
                 "workspace_root": agent_ws.to_string_lossy(),
                 "enable_shell": true,
-                "shell_env_allowlist": [
-                    "PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "COMSPEC", "TEMP", "TMP", "TMPDIR",
-                    "HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "PYTHONUTF8", "VIRTUAL_ENV"
-                ]
+                "shell_env_allowlist": shell_allowlist
             }),
         )
         .await
@@ -850,18 +1211,42 @@ async fn run_single_swe_task_inner(
         }
     };
 
-    let py_exe = venv_python_path(&venv_dir);
+    let env_section = if spec.language == "rust" {
+        let cmd_hint = if cfg!(windows) {
+            format!(
+                "set \"CARGO_TARGET_DIR={}\" && cargo {}",
+                venv_dir.display(),
+                spec.cargo_base_args.join(" ")
+            )
+        } else {
+            format!(
+                "CARGO_TARGET_DIR=\"{}\" cargo {}",
+                venv_dir.display(),
+                spec.cargo_base_args.join(" ")
+            )
+        };
+        format!(
+            "- Rust/Cargo target cache dir: `{}`\n- Run existing tests via `shell` with: `{cmd_hint}`",
+            venv_dir.display()
+        )
+    } else {
+        let py_exe = venv_python_path(&venv_dir);
+        format!(
+            "- Python interpreter with project dependencies installed: `{}`\n- Run existing tests via `shell` with: `\"{}\" -m pytest -q -o addopts=\"\" {}`",
+            py_exe.display(),
+            py_exe.display(),
+            spec.base_test_paths.join(" ")
+        )
+    };
     let prompt = format!(
-        "Task `{}` ({}):\n\n{}\n\nEnvironment & Budget:\n- OS shell: {}\n- Budget: max_turns={}, max_tool_calls={}\n- Python interpreter with project dependencies installed: `{}`\n- Run existing tests via `shell` with: `\"{}\" -m pytest -q -o addopts=\"\" {}`\nImplement the requested changes, keep the git diff clean (source + requested tests only, no stray cache/temp files), and verify existing tests and new behavior pass.",
+        "Task `{}` ({}):\n\n{}\n\nEnvironment & Budget:\n- OS shell: {}\n- Budget: max_turns={}, max_tool_calls={}\n{}\nImplement the requested changes, keep the git diff clean (source + requested tests only, no stray cache/temp files), and verify existing tests and new behavior pass.",
         spec.task_id,
         spec.language,
         instruction,
         shell_platform,
         cfg.max_turns,
         cfg.max_tool_calls,
-        py_exe.display(),
-        py_exe.display(),
-        spec.base_test_paths.join(" ")
+        env_section
     );
 
     let mut req = RunRequest::user_text(format!("swe-{}", spec.task_id), prompt);
@@ -924,7 +1309,9 @@ async fn run_single_swe_task_inner(
                                     if let Some(cmd) =
                                         arguments.get("command").and_then(|v| v.as_str())
                                     {
-                                        if cmd.to_ascii_lowercase().contains("pytest") {
+                                        let lower = cmd.to_ascii_lowercase();
+                                        if lower.contains("pytest") || lower.contains("cargo test")
+                                        {
                                             shell_pytest_runs += 1;
                                         }
                                         call_args_by_id
@@ -1271,6 +1658,120 @@ pub async fn run_swe_eval(cfg: SweEvalConfig) -> Result<SweEvalReport, String> {
         total_output_tokens: out_tok,
         total_cache_read_tokens: cache_tok,
         llm_cache_hit_rate: llm_hit,
+        total_elapsed_ms: started.elapsed().as_millis() as u64,
+        tasks: results,
+    })
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SweSmokeTaskResult {
+    pub task_id: String,
+    pub split: String,
+    pub language: String,
+    pub ok: bool,
+    pub p2p_passed: usize,
+    pub p2p_total: usize,
+    pub f2p_passed: usize,
+    pub f2p_total: usize,
+    pub elapsed_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SweSmokeReport {
+    pub tasks_total: usize,
+    pub tasks_passed: usize,
+    pub total_elapsed_ms: u64,
+    pub tasks: Vec<SweSmokeTaskResult>,
+}
+
+/// Zero-LLM environment & baseline smoke validator for selected DeepSWE tasks (`--swe-smoke-cache`).
+pub async fn run_swe_smoke_cache(cfg: SweEvalConfig) -> Result<SweSmokeReport, String> {
+    let started = Instant::now();
+    let specs = select_swe_tasks(&cfg)?;
+    let mut results = Vec::with_capacity(specs.len());
+
+    for spec in specs {
+        let t0 = Instant::now();
+        let tr_root = cfg.bench_tasks_root.clone();
+        let res = run_blocking_io(CancelToken::new(), move |_| {
+            let _instruction = read_instruction_sync(&tr_root, spec.task_id)?;
+            let (cached_repo, env_dir) = ensure_task_cache_sync(spec)?;
+            let run_root = swe_run_root_dir();
+            let verify_ws = run_root.join("verify");
+            let verify_out = verify_patch_in_pristine_ws_sync(
+                spec,
+                &tr_root,
+                &cached_repo,
+                &env_dir,
+                &verify_ws,
+                "",
+            );
+            cleanup_dir_sync(&run_root);
+            verify_out
+        })
+        .await;
+
+        let task_res = match res {
+            Ok(Ok((f2p, p2p))) => {
+                let ok = p2p.total > 0
+                    && p2p.passed == p2p.total
+                    && f2p.total > 0
+                    && f2p.passed < f2p.total;
+                let err = if ok {
+                    None
+                } else {
+                    Some(format!(
+                        "smoke invariant failed: p2p={}/{}, f2p={}/{}, failures={:?}",
+                        p2p.passed, p2p.total, f2p.passed, f2p.total, f2p.failures
+                    ))
+                };
+                SweSmokeTaskResult {
+                    task_id: spec.task_id.to_string(),
+                    split: spec.split.to_string(),
+                    language: spec.language.to_string(),
+                    ok,
+                    p2p_passed: p2p.passed,
+                    p2p_total: p2p.total,
+                    f2p_passed: f2p.passed,
+                    f2p_total: f2p.total,
+                    elapsed_ms: t0.elapsed().as_millis() as u64,
+                    error: err,
+                }
+            }
+            Ok(Err(e)) => SweSmokeTaskResult {
+                task_id: spec.task_id.to_string(),
+                split: spec.split.to_string(),
+                language: spec.language.to_string(),
+                ok: false,
+                p2p_passed: 0,
+                p2p_total: 0,
+                f2p_passed: 0,
+                f2p_total: 0,
+                elapsed_ms: t0.elapsed().as_millis() as u64,
+                error: Some(e),
+            },
+            Err(e) => SweSmokeTaskResult {
+                task_id: spec.task_id.to_string(),
+                split: spec.split.to_string(),
+                language: spec.language.to_string(),
+                ok: false,
+                p2p_passed: 0,
+                p2p_total: 0,
+                f2p_passed: 0,
+                f2p_total: 0,
+                elapsed_ms: t0.elapsed().as_millis() as u64,
+                error: Some(format!("smoke blocking error: {e}")),
+            },
+        };
+        results.push(task_res);
+    }
+
+    let passed = results.iter().filter(|r| r.ok).count();
+    Ok(SweSmokeReport {
+        tasks_total: results.len(),
+        tasks_passed: passed,
         total_elapsed_ms: started.elapsed().as_millis() as u64,
         tasks: results,
     })
@@ -2329,5 +2830,26 @@ diff --git a/tests/test_config.py b/tests/test_config.py
         let short = extract_tool_result_excerpt(&content, 20);
         assert!(short.ends_with("..."));
         assert!(short.chars().count() <= 20);
+    }
+
+    #[test]
+    fn parse_cargo_test_output_handles_ok_failed_and_compile_errors() {
+        let out = "\
+running 3 tests
+test foo::one ... ok
+test foo::two ... FAILED
+test foo::three ... ok
+";
+        let summary = parse_cargo_test_output(out, "", false);
+        assert_eq!(summary.total, 3);
+        assert_eq!(summary.passed, 2);
+        assert_eq!(summary.failed, 1);
+        assert_eq!(summary.failures, vec!["foo::two: FAILED"]);
+
+        let err = parse_cargo_test_output("", "error[E0425]: cannot find value `x`", false);
+        assert_eq!(err.total, 1);
+        assert_eq!(err.passed, 0);
+        assert_eq!(err.failed, 1);
+        assert!(err.failures[0].contains("cargo test failed"));
     }
 }
