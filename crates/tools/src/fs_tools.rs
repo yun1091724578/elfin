@@ -393,8 +393,7 @@ pub(crate) fn exec_read_file(
     // budget; the model can always page on with `offset`. Only shrink when the page is oversized.
     let mut page_bytes = 0usize;
     for (i, line) in lines[start_idx..end_idx].iter().enumerate() {
-        page_bytes = page_bytes
-            .saturating_add(line.len().min(MAX_READ_LINE_BYTES) + 8);
+        page_bytes = page_bytes.saturating_add(line.len().min(MAX_READ_LINE_BYTES) + 8);
         if page_bytes > DEFAULT_READ_WINDOW_BYTES && i > 0 {
             end_idx = start_idx + i;
             break;
@@ -412,7 +411,11 @@ pub(crate) fn exec_read_file(
         "[file: {rel} | lines {offset}-{end_idx} of {total}{tags}]\n"
     ));
     for (idx, line) in lines[start_idx..end_idx].iter().enumerate() {
-        out.push_str(&format!("{}: {}\n", offset + idx, truncate_line(line, MAX_READ_LINE_BYTES)));
+        out.push_str(&format!(
+            "{}: {}\n",
+            offset + idx,
+            truncate_line(line, MAX_READ_LINE_BYTES)
+        ));
     }
     if end_idx < total {
         out.push_str(&format!(
@@ -590,9 +593,9 @@ fn exec_edit_file_inner(
 
     let matches = norm_body.matches(&norm_old).count();
     if matches == 0 {
-        return Ok(ToolExecutionOutput::err_text(
-            explain_old_text_mismatch(&rel, &norm_body, &norm_old),
-        ));
+        return Ok(ToolExecutionOutput::err_text(explain_old_text_mismatch(
+            &rel, &norm_body, &norm_old,
+        )));
     }
     if matches > 1 && !parsed.replace_all {
         let mut out = format!(
@@ -602,7 +605,10 @@ fn exec_edit_file_inner(
             .into_iter()
             .take(8)
         {
-            out.push_str(&format!("\n- line {line_no}: {}", truncate_line(&first_line, 120)));
+            out.push_str(&format!(
+                "\n- line {line_no}: {}",
+                truncate_line(&first_line, 120)
+            ));
         }
         if matches > 8 {
             out.push_str(&format!("\n[... {} more occurrence(s)]", matches - 8));
@@ -779,7 +785,9 @@ fn explain_old_text_mismatch(rel: &str, body: &str, old: &str) -> String {
     let old_lines: Vec<&str> = old.split('\n').collect();
     let has_crlf = old.contains("\r\n");
     if has_crlf {
-        out.push_str("\n- your old_text contains CRLF line endings; the file section is normalized to LF");
+        out.push_str(
+            "\n- your old_text contains CRLF line endings; the file section is normalized to LF",
+        );
     }
     let tabs = old_lines.iter().filter(|l| l.starts_with('\t')).count();
     let spaces = old_lines
@@ -814,7 +822,11 @@ fn explain_old_text_mismatch(rel: &str, body: &str, old: &str) -> String {
                 truncate_line(probe.trim(), 120),
                 truncate_line(body_lines[idx].trim(), 120)
             ));
-            out.push_str(&format!("\n- exact file text at lines {}-{}:", start + 1, end));
+            out.push_str(&format!(
+                "\n- exact file text at lines {}-{}:",
+                start + 1,
+                end
+            ));
             for (off, line) in body_lines[start..end].iter().enumerate() {
                 out.push_str(&format!("\n{}: {}", start + off + 1, line));
             }

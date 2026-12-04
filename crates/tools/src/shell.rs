@@ -742,13 +742,15 @@ fn shell_exit_hint(exit_code: i32, stdout: &str, stderr: &str) -> String {
             .to_string();
     }
     if exit_code == 9009 {
-        return "\n[hint: exit code 9009 means the command name was not found by cmd.exe]".to_string();
+        return "\n[hint: exit code 9009 means the command name was not found by cmd.exe]"
+            .to_string();
     }
     if exit_code == 2 && combined_lower.contains("usage") {
         return "\n[hint: exit code 2 usually indicates a usage/argument error]".to_string();
     }
     if combined_lower.contains("error: ") && exit_code != 0 {
-        return "\n[hint: inspect the preceding stderr lines for the first `error:` cause]".to_string();
+        return "\n[hint: inspect the preceding stderr lines for the first `error:` cause]"
+            .to_string();
     }
     String::new()
 }
