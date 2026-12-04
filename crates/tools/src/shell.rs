@@ -449,7 +449,9 @@ pub(crate) async fn exec_shell_with_sink(
                 let (stdout, stderr) =
                     collect_outputs_offloaded(Some(guard), temp_files, max_output_bytes).await;
                 return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(format!(
-                    "[shell timed out after {effective_timeout_ms}ms]\n{}",
+                    "[shell timed out after {effective_timeout_ms}ms]\n{}\n[hint: narrow the command \
+                     (e.g. run a single test file or pass `-x -q`) and retry with a larger `timeout_ms`; \
+                     the command was killed and its partial output is shown above]",
                     format_partial_streams(&stdout, &stderr)
                 )));
             }
@@ -716,7 +718,39 @@ fn format_shell_output(exit_code: i32, stdout: &str, stderr: &str) -> String {
         out.push_str("\n--- stderr ---\n");
         out.push_str(stderr.trim_end_matches(['\r', '\n']));
     }
+    out.push_str(&shell_exit_hint(exit_code, stdout, stderr));
     out
+}
+
+/// Append a short, actionable hint for common non-zero exits so the model can self-correct instead
+/// of burning further turns on blind retries.
+fn shell_exit_hint(exit_code: i32, stdout: &str, stderr: &str) -> String {
+    if exit_code == 0 {
+        return String::new();
+    }
+    let combined_lower = format!("{stdout}\n{stderr}").to_lowercase();
+    if combined_lower.contains("no module named") {
+        return "\n[hint: missing Python module — check that the interpreter path is correct and the \
+                package name refers to the installed distribution name, not the import name]"
+            .to_string();
+    }
+    if combined_lower.contains("command not found")
+        || combined_lower.contains("is not recognized as an internal or external command")
+    {
+        return "\n[hint: executable not found on PATH — prefer an absolute interpreter path such as \
+                `\"<venv>/Scripts/python.exe\" -m <module>`]"
+            .to_string();
+    }
+    if exit_code == 9009 {
+        return "\n[hint: exit code 9009 means the command name was not found by cmd.exe]".to_string();
+    }
+    if exit_code == 2 && combined_lower.contains("usage") {
+        return "\n[hint: exit code 2 usually indicates a usage/argument error]".to_string();
+    }
+    if combined_lower.contains("error: ") && exit_code != 0 {
+        return "\n[hint: inspect the preceding stderr lines for the first `error:` cause]".to_string();
+    }
+    String::new()
 }
 
 fn format_partial_streams(stdout: &str, stderr: &str) -> String {
