@@ -23,7 +23,7 @@ pub use suite::builtin_golden_suite;
 pub use swe_bench::{
     run_swe_eval, run_swe_meta_rsi_live, run_swe_smoke_cache, SweEvalConfig, SweEvalReport,
     SweMetaRsiReport, SweMetaRsiRoundSummary, SweSmokeReport, SweSmokeTaskResult, SweSplit,
-    SweTaskResult,
+    SweStrategyProfile, SweTaskResult,
 };
 pub use types::{
     compare_reports, BaselineComparison, CategorySummary, DispatchBenchResult, EvalAssertion,

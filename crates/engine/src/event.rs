@@ -498,7 +498,12 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(2);
         let (term_ev_tx, term_ev_rx) = oneshot::channel();
         let (term_res_tx, term_res_rx) = oneshot::channel();
-        let budget = BudgetGuard::new(TurnBudget::default(), CancelToken::new(), None);
+        let budget = BudgetGuard::new(
+            TurnBudget::default(),
+            CancelToken::new(),
+            None,
+            crate::run::budget::SoftBudgetConfig::default(),
+        );
         let mut sink = EventSink::new(
             "sess-1".to_string(),
             "run-1".to_string(),
@@ -577,7 +582,12 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(1);
         let (term_ev_tx, _term_ev_rx) = oneshot::channel();
         let (term_res_tx, _term_res_rx) = oneshot::channel();
-        let budget = BudgetGuard::new(TurnBudget::default(), CancelToken::new(), None);
+        let budget = BudgetGuard::new(
+            TurnBudget::default(),
+            CancelToken::new(),
+            None,
+            crate::run::budget::SoftBudgetConfig::default(),
+        );
         let mut sink = EventSink::new(
             "s-drain".to_string(),
             "r-drain".to_string(),
@@ -633,7 +643,12 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(1);
         let (term_ev_tx, term_ev_rx) = oneshot::channel();
         let (term_res_tx, term_res_rx) = oneshot::channel();
-        let budget = BudgetGuard::new(TurnBudget::default(), CancelToken::new(), None);
+        let budget = BudgetGuard::new(
+            TurnBudget::default(),
+            CancelToken::new(),
+            None,
+            crate::run::budget::SoftBudgetConfig::default(),
+        );
         let mut sink = EventSink::new(
             "s-full".to_string(),
             "r-full".to_string(),
@@ -689,7 +704,12 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(1);
         let (term_ev_tx, _term_ev_rx) = oneshot::channel();
         let (term_res_tx, _term_res_rx) = oneshot::channel();
-        let budget = BudgetGuard::new(TurnBudget::default(), CancelToken::new(), None);
+        let budget = BudgetGuard::new(
+            TurnBudget::default(),
+            CancelToken::new(),
+            None,
+            crate::run::budget::SoftBudgetConfig::default(),
+        );
         let mut sink = EventSink::new(
             "s-tc".to_string(),
             "r-tc".to_string(),

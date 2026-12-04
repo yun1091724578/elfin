@@ -194,6 +194,7 @@ async fn p1_shell_rejects_zero_timeout_and_bounds_arg_timeout_and_preserves_utf8
         workspace_root: Some(ws.path().to_string_lossy().into_owned()),
         enable_shell: true,
         default_shell_timeout_ms: 150,
+        max_shell_timeout_ms: 150,
         max_shell_output_bytes: 1024,
         ..ToolsPluginConfig::default()
     })

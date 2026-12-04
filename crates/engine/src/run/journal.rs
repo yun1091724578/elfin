@@ -202,6 +202,14 @@ impl SessionJournal {
             .push(Message::user_content(content, timestamp));
     }
 
+    /// Stage a synthetic user notice (e.g. tail soft-budget reminder) in memory; persisted
+    /// atomically on the turn's next `flush_delta` so subsequent turns preserve prefix identity.
+    pub(crate) fn stage_synthetic_user_text(&mut self, text: String, timestamp: u64) {
+        self.record
+            .messages
+            .push(Message::synthetic_user_text(text, timestamp));
+    }
+
     /// Commit an assistant message into history and flush all staged deltas to `SessionStore`.
     pub(crate) async fn commit_and_persist_assistant(
         &mut self,

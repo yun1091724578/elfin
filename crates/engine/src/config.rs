@@ -17,6 +17,8 @@ pub const DEFAULT_MAX_CONCURRENT_RUNS: usize = 64;
 pub const DEFAULT_STORE_TIMEOUT_MS: u64 = 10_000;
 pub const DEFAULT_EVENT_CHANNEL_CAPACITY: usize = 64;
 pub const MAX_SESSION_ID_BYTES: usize = 256;
+pub const DEFAULT_SOFT_BUDGET_WARN_PCT: u8 = 75;
+pub const DEFAULT_SOFT_BUDGET_FINAL_PCT: u8 = 90;
 
 /// Policy applied when admitting a new session at `max_sessions` capacity (ephemeral in-memory
 /// stores only; persistent stores bound concurrency via `max_concurrent_runs` instead of rejecting
@@ -122,6 +124,16 @@ pub struct EnginePluginConfig {
     /// to the default [`crate::DefaultContextPolicy`] unless a custom [`crate::ContextPolicy`] was
     /// injected via `EnginePlugin::with_context_policy`.
     pub auto_summarize: bool,
+    /// When `true`, injects one-shot synthetic user `<budget_notice>` wrap-up reminders at the
+    /// tail of the prompt when turn, tool-call, or wall-time usage crosses
+    /// `soft_budget_warn_pct` and `soft_budget_final_pct` (default: `false`).
+    pub enable_soft_budget_notices: bool,
+    /// First soft-budget threshold percentage (`1..=99`, strictly less than
+    /// `soft_budget_final_pct`, default: `75`).
+    pub soft_budget_warn_pct: u8,
+    /// Final soft-budget threshold percentage (`1..=99`, strictly greater than
+    /// `soft_budget_warn_pct`, default: `90`).
+    pub soft_budget_final_pct: u8,
 }
 
 impl Default for EnginePluginConfig {
@@ -147,6 +159,9 @@ impl Default for EnginePluginConfig {
             read_only_mode: false,
             approval_mode: ApprovalMode::FailClosedWrites,
             auto_summarize: true,
+            enable_soft_budget_notices: false,
+            soft_budget_warn_pct: DEFAULT_SOFT_BUDGET_WARN_PCT,
+            soft_budget_final_pct: DEFAULT_SOFT_BUDGET_FINAL_PCT,
         }
     }
 }
@@ -220,6 +235,15 @@ pub fn validate_config(cfg: &EnginePluginConfig) -> std::result::Result<(), Vec<
     }
     if cfg.event_channel_capacity == 0 {
         issues.push("event_channel_capacity must be >= 1".to_string());
+    }
+    if !(1..=99).contains(&cfg.soft_budget_warn_pct) {
+        issues.push("soft_budget_warn_pct must be between 1 and 99".to_string());
+    }
+    if !(1..=99).contains(&cfg.soft_budget_final_pct) {
+        issues.push("soft_budget_final_pct must be between 1 and 99".to_string());
+    }
+    if cfg.soft_budget_warn_pct >= cfg.soft_budget_final_pct {
+        issues.push("soft_budget_warn_pct must be < soft_budget_final_pct".to_string());
     }
     if issues.is_empty() {
         Ok(())

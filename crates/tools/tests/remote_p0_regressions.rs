@@ -365,6 +365,10 @@ fn p0_tools_and_remote_tools_config_schema_match_structs_and_bounds() {
         tools_schema["properties"]["default_shell_timeout_ms"]["maximum"],
         json!(MAX_SAFE_TIMEOUT_MS)
     );
+    assert_eq!(
+        tools_schema["properties"]["max_shell_timeout_ms"]["maximum"],
+        json!(MAX_SAFE_TIMEOUT_MS)
+    );
     tools_plugin.validate(tools_json).unwrap();
 
     let remote_plugin = RemoteToolsPlugin::new();

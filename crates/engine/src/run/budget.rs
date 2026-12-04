@@ -23,14 +23,25 @@ impl AbortReason {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct SoftBudgetConfig {
+    pub(crate) enabled: bool,
+    pub(crate) warn_pct: u8,
+    pub(crate) final_pct: u8,
+}
+
 /// Consolidates cancellation, wall-clock deadline, turn count, and tool call count into one
 /// owner so budget invariants are enforced consistently across streaming, routing, and tools.
 pub(crate) struct BudgetGuard {
     limits: TurnBudget,
     cancel: CancelToken,
+    started_at: Instant,
     wall_deadline: Option<Instant>,
     turns: u32,
     tool_calls_executed: u32,
+    soft_budget: SoftBudgetConfig,
+    warned_soft: bool,
+    warned_final: bool,
 }
 
 impl BudgetGuard {
@@ -54,13 +65,18 @@ impl BudgetGuard {
         limits: TurnBudget,
         cancel: CancelToken,
         wall_deadline: Option<Instant>,
+        soft_budget: SoftBudgetConfig,
     ) -> Self {
         Self {
             limits,
             cancel,
+            started_at: Instant::now(),
             wall_deadline,
             turns: 0,
             tool_calls_executed: 0,
+            soft_budget,
+            warned_soft: false,
+            warned_final: false,
         }
     }
 
@@ -161,5 +177,84 @@ impl BudgetGuard {
             Some(d) => store_timeout.min(d.saturating_duration_since(Instant::now())),
             None => store_timeout,
         }
+    }
+
+    /// Emit at most one `warn` and one `final` synthetic wrap-up notice when turn, tool-call, or
+    /// wall-time consumption crosses configured thresholds.
+    pub(crate) fn next_soft_budget_notice(&mut self) -> Option<String> {
+        if !self.soft_budget.enabled || self.turns == 0 {
+            return None;
+        }
+        let turn_pct = (u64::from(self.turns) * 100) / u64::from(self.limits.max_turns.max(1));
+        let tool_pct = (u64::from(self.tool_calls_executed) * 100)
+            / u64::from(self.limits.max_tool_calls.max(1));
+        let wall_pct = match (self.wall_deadline, self.limits.max_wall_time_ms) {
+            (Some(_), Some(max_ms)) if max_ms > 0 => {
+                let elapsed_ms = self.started_at.elapsed().as_millis() as u64;
+                ((elapsed_ms * 100) / max_ms).min(100)
+            }
+            _ => 0,
+        };
+        let max_pct = turn_pct.max(tool_pct).max(wall_pct);
+        let rem_turns = self.limits.max_turns.saturating_sub(self.turns);
+        let rem_tools = self
+            .limits
+            .max_tool_calls
+            .saturating_sub(self.tool_calls_executed);
+
+        if !self.warned_final && max_pct >= u64::from(self.soft_budget.final_pct) {
+            self.warned_soft = true;
+            self.warned_final = true;
+            return Some(format!(
+                "<budget_notice level=\"final\">Budget ~{max_pct}% consumed (remaining: {rem_turns} turns, {rem_tools} tool calls). Stop opening new investigations: finalize minimal edits, run verification tests, remove any temporary files, and deliver your final response.</budget_notice>"
+            ));
+        }
+        if !self.warned_soft && max_pct >= u64::from(self.soft_budget.warn_pct) {
+            self.warned_soft = true;
+            return Some(format!(
+                "<budget_notice level=\"warn\">Budget ~{max_pct}% consumed (turns {}/{}, tool calls {}/{}). Transition from exploration to targeted implementation and test verification.</budget_notice>",
+                self.turns, self.limits.max_turns, self.tool_calls_executed, self.limits.max_tool_calls
+            ));
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn soft_budget_notices_fire_once_per_threshold() {
+        let mut guard = BudgetGuard::new(
+            TurnBudget {
+                max_turns: 10,
+                max_tool_calls: 20,
+                max_wall_time_ms: None,
+            },
+            CancelToken::new(),
+            None,
+            SoftBudgetConfig {
+                enabled: true,
+                warn_pct: 75,
+                final_pct: 90,
+            },
+        );
+        assert!(guard.next_soft_budget_notice().is_none());
+        for _ in 0..7 {
+            guard.record_turn_completed();
+        }
+        assert!(guard.next_soft_budget_notice().is_none());
+        guard.record_turn_completed(); // 8/10 = 80% >= 75%
+        let warn = guard.next_soft_budget_notice().expect("warn notice at 80%");
+        assert!(warn.contains("level=\"warn\""), "{warn}");
+        assert!(guard.next_soft_budget_notice().is_none());
+
+        guard.record_turn_completed(); // 9/10 = 90% >= 90%
+        let final_notice = guard
+            .next_soft_budget_notice()
+            .expect("final notice at 90%");
+        assert!(final_notice.contains("level=\"final\""), "{final_notice}");
+        assert!(guard.next_soft_budget_notice().is_none());
     }
 }

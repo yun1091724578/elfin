@@ -5,6 +5,7 @@ use crate::config::{
 use crate::error::{EngineError, EngineErrorExt, EngineErrorKind, EngineResult};
 use crate::event::TerminalEventBundle;
 use crate::policy::EnginePolicies;
+use crate::run::budget::SoftBudgetConfig;
 use crate::run::{execute_run, FrozenRunPlan, LoopRuntime};
 use crate::session::{
     AtomicRunIdGenerator, Clock, InMemorySessionStore, RunIdGenerator, SessionCoordinator,
@@ -385,6 +386,11 @@ impl EngineService {
             max_tool_output_bytes: cfg.max_tool_output_bytes,
             max_turn_tool_output_bytes: cfg.max_turn_tool_output_bytes,
             max_tool_image_bytes: cfg.max_tool_image_bytes,
+            soft_budget: SoftBudgetConfig {
+                enabled: cfg.enable_soft_budget_notices,
+                warn_pct: cfg.soft_budget_warn_pct,
+                final_pct: cfg.soft_budget_final_pct,
+            },
         };
 
         let (event_tx, event_rx) = mpsc::channel(cfg.event_channel_capacity);

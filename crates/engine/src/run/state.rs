@@ -3,7 +3,7 @@
 
 use crate::error::EngineError;
 use crate::event::EventSink;
-use crate::run::budget::BudgetGuard;
+use crate::run::budget::{BudgetGuard, SoftBudgetConfig};
 use crate::run::journal::SessionJournal;
 use crate::run::settle::TurnDirective;
 use crate::session::Clock;
@@ -35,6 +35,7 @@ pub(crate) struct FrozenRunPlan {
     pub(crate) max_tool_output_bytes: usize,
     pub(crate) max_turn_tool_output_bytes: usize,
     pub(crate) max_tool_image_bytes: usize,
+    pub(crate) soft_budget: SoftBudgetConfig,
 }
 
 pub(crate) struct RunState {

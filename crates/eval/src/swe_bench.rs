@@ -337,6 +337,119 @@ pub const VERIFIED_DEEPSWE_TASKS: &[SweTaskSpec] = &[
     },
 ];
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SweStrategyProfile {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_prompt_template: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_system_guidance: Option<String>,
+    pub enable_soft_budget_notices: bool,
+    pub soft_budget_warn_pct: u8,
+    pub soft_budget_final_pct: u8,
+    pub default_shell_timeout_ms: u64,
+    pub max_shell_timeout_ms: u64,
+    pub max_read_lines: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_turns: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tool_calls: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_wall_time_ms: Option<u64>,
+}
+
+impl Default for SweStrategyProfile {
+    fn default() -> Self {
+        Self {
+            name: "default".to_string(),
+            system_prompt_template: None,
+            extra_system_guidance: None,
+            enable_soft_budget_notices: true,
+            soft_budget_warn_pct: 75,
+            soft_budget_final_pct: 90,
+            default_shell_timeout_ms: 30_000,
+            max_shell_timeout_ms: 180_000,
+            max_read_lines: 500,
+            max_turns: None,
+            max_tool_calls: None,
+            max_wall_time_ms: None,
+        }
+    }
+}
+
+impl SweStrategyProfile {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.name.trim().is_empty() {
+            return Err("strategy.name must not be empty".to_string());
+        }
+        if !(1..=99).contains(&self.soft_budget_warn_pct) {
+            return Err("strategy.soft_budget_warn_pct must be between 1 and 99".to_string());
+        }
+        if !(1..=99).contains(&self.soft_budget_final_pct) {
+            return Err("strategy.soft_budget_final_pct must be between 1 and 99".to_string());
+        }
+        if self.soft_budget_warn_pct >= self.soft_budget_final_pct {
+            return Err(
+                "strategy.soft_budget_warn_pct must be < soft_budget_final_pct".to_string(),
+            );
+        }
+        if self.default_shell_timeout_ms == 0 {
+            return Err("strategy.default_shell_timeout_ms must be >= 1".to_string());
+        }
+        if self.default_shell_timeout_ms > self.max_shell_timeout_ms {
+            return Err(
+                "strategy.default_shell_timeout_ms must be <= max_shell_timeout_ms".to_string(),
+            );
+        }
+        if self.max_read_lines == 0 {
+            return Err("strategy.max_read_lines must be >= 1".to_string());
+        }
+        if self.max_turns == Some(0) {
+            return Err("strategy.max_turns must be >= 1 when set".to_string());
+        }
+        if self.max_tool_calls == Some(0) {
+            return Err("strategy.max_tool_calls must be >= 1 when set".to_string());
+        }
+        if self.max_wall_time_ms.is_some_and(|ms| ms < 1_000) {
+            return Err("strategy.max_wall_time_ms must be >= 1000 when set".to_string());
+        }
+        Ok(())
+    }
+
+    pub fn from_json_str(raw: &str) -> Result<Self, String> {
+        let profile: Self =
+            serde_json::from_str(raw).map_err(|e| format!("invalid SWE strategy JSON: {e}"))?;
+        profile.validate()?;
+        Ok(profile)
+    }
+
+    pub fn render_system_prompt(&self, shell_platform: &str) -> String {
+        let mut base = if let Some(tpl) = &self.system_prompt_template {
+            tpl.replace("{shell_platform}", shell_platform)
+        } else {
+            format!(
+                "You are an autonomous software engineer solving a real repository issue in a clean workspace on {shell_platform}.\n\
+                Rules:\n\
+                1. On large files (>300 lines), call `read_file` with `outline: true` first to locate classes/functions, then read targeted `offset`/`limit` ranges; use `search_files` (with `context_lines` when searching text), batch independent read-only calls in parallel, and avoid re-reading unchanged files.\n\
+                2. On Windows `cmd.exe`, NEVER run Unix utilities (`ls`, `grep`, `cat`, `head`, `sed`, `find`) or bash syntax; use `search_files`/`read_file`/`edit_file` for file operations and `shell` primarily for running Python/pytest commands (pass a larger `timeout_ms` up to {}ms for full test suites if 30s is insufficient). For multi-line Python debugging, write a temporary `.py` script (and remove it before finishing) instead of passing `\\n` in `python -c`.\n\
+                3. Start implementing promptly (do not spend >10 turns on exploration alone); use `edit_file` with `edits` array to apply multiple hunks to a file in one call.\n\
+                4. Always run the provided `pytest` command AND focused verification checks before finishing; heed any `<budget_notice>` checkpoints by shifting to targeted edits, test verification, and clean wrap-up.\n\
+                5. Do not modify git history, leave untracked scratch files, or make unrelated changes.",
+                self.max_shell_timeout_ms
+            )
+        };
+        if let Some(extra) = &self.extra_system_guidance {
+            let trimmed = extra.trim();
+            if !trimmed.is_empty() {
+                base.push_str("\n\nAdditional guidance:\n");
+                base.push_str(trimmed);
+            }
+        }
+        base
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SweEvalConfig {
     pub bench_tasks_root: PathBuf,
@@ -347,6 +460,7 @@ pub struct SweEvalConfig {
     pub max_turns: u32,
     pub max_tool_calls: u32,
     pub max_wall_time_ms: u64,
+    pub strategy: SweStrategyProfile,
 }
 
 impl Default for SweEvalConfig {
@@ -360,6 +474,7 @@ impl Default for SweEvalConfig {
             max_turns: 200,
             max_tool_calls: 320,
             max_wall_time_ms: 900_000,
+            strategy: SweStrategyProfile::default(),
         }
     }
 }
@@ -1158,7 +1273,10 @@ async fn run_single_swe_task_inner(
             json!({
                 "workspace_root": agent_ws.to_string_lossy(),
                 "enable_shell": true,
-                "shell_env_allowlist": shell_allowlist
+                "shell_env_allowlist": shell_allowlist,
+                "default_shell_timeout_ms": cfg.strategy.default_shell_timeout_ms,
+                "max_shell_timeout_ms": cfg.strategy.max_shell_timeout_ms,
+                "max_read_lines": cfg.strategy.max_read_lines
             }),
         )
         .await
@@ -1183,20 +1301,20 @@ async fn run_single_swe_task_inner(
     } else {
         "Unix (sh)"
     };
-    let sys = format!(
-        "You are an autonomous software engineer solving a real repository issue in a clean workspace on {shell_platform}.\n\
-        Rules:\n\
-        1. Use `search_files` (with `context_lines` when searching text) and targeted `read_file` (`offset`/`limit`) — batch independent read-only calls in parallel and avoid re-reading unchanged files.\n\
-        2. On Windows `cmd.exe`, NEVER run Unix utilities (`ls`, `grep`, `cat`, `head`, `sed`, `find`) or bash syntax; use `search_files`/`read_file`/`edit_file` for file operations and `shell` primarily for running Python/pytest commands. For multi-line Python debugging, write a temporary `.py` script (and remove it before finishing) instead of passing `\\n` in `python -c`.\n\
-        3. Start implementing promptly (do not spend >10 turns on exploration alone); use `edit_file` with `edits` array to apply multiple hunks to a file in one call.\n\
-        4. Always run the provided `pytest` command AND focused verification checks (e.g. via `python -c` or targeted tests) before finishing; do not leave untracked scratch files or unrelated large diffs in the workspace.\n\
-        5. Do not modify git history or unrelated files."
-    );
+    let sys = cfg.strategy.render_system_prompt(shell_platform);
 
     if let Err(e) = app
         .plugin(
             Arc::new(EnginePlugin::new()),
-            json!({ "default_model": "coder", "approval_mode": "allow_all", "default_system_prompt": sys }),
+            json!({
+                "default_model": "coder",
+                "approval_mode": "allow_all",
+                "default_system_prompt": sys,
+                "default_tool_timeout_ms": cfg.strategy.max_shell_timeout_ms,
+                "enable_soft_budget_notices": cfg.strategy.enable_soft_budget_notices,
+                "soft_budget_warn_pct": cfg.strategy.soft_budget_warn_pct,
+                "soft_budget_final_pct": cfg.strategy.soft_budget_final_pct
+            }),
         )
         .await
     {
@@ -2851,5 +2969,35 @@ test foo::three ... ok
         assert_eq!(err.passed, 0);
         assert_eq!(err.failed, 1);
         assert!(err.failures[0].contains("cargo test failed"));
+    }
+
+    #[test]
+    fn swe_strategy_profile_parses_validates_and_renders_prompt() {
+        let p = SweStrategyProfile::from_json_str(
+            r#"{
+                "name": "fast-wrapup",
+                "soft_budget_warn_pct": 70,
+                "soft_budget_final_pct": 85,
+                "default_shell_timeout_ms": 45000,
+                "max_shell_timeout_ms": 240000,
+                "extra_system_guidance": "Prefer pytest -x -q."
+            }"#,
+        )
+        .expect("valid strategy json");
+        assert_eq!(p.name, "fast-wrapup");
+        assert_eq!(p.max_shell_timeout_ms, 240_000);
+        let rendered = p.render_system_prompt("Windows (cmd.exe)");
+        assert!(rendered.contains("outline: true"), "{rendered}");
+        assert!(rendered.contains("240000ms"), "{rendered}");
+        assert!(rendered.contains("Prefer pytest -x -q."), "{rendered}");
+
+        assert!(SweStrategyProfile::from_json_str(
+            r#"{ "soft_budget_warn_pct": 90, "soft_budget_final_pct": 80 }"#,
+        )
+        .is_err());
+        assert!(SweStrategyProfile::from_json_str(
+            r#"{ "default_shell_timeout_ms": 200000, "max_shell_timeout_ms": 100000 }"#,
+        )
+        .is_err());
     }
 }

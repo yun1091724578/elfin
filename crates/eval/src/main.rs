@@ -5,7 +5,7 @@ use elfin_eval::{
     run_live_rsi_closed_loop, run_long_horizon_kv_benchmark, run_meta_rsi_demo,
     run_meta_rsi_head_live, run_meta_rsi_live, run_swe_eval, run_swe_meta_rsi_live,
     run_swe_smoke_cache, run_t3_soak_suite, EvalReport, EvalRunner, LiveRsiConfig, SoakConfig,
-    SweEvalConfig, SweSplit,
+    SweEvalConfig, SweSplit, SweStrategyProfile,
 };
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -32,6 +32,10 @@ async fn main() -> ExitCode {
     let mut swe_smoke_cache = false;
     let mut swe_meta_rsi = false;
     let mut swe_cfg = SweEvalConfig::default();
+    let mut swe_strategy_path: Option<String> = None;
+    let mut cli_max_turns = false;
+    let mut cli_max_tool_calls = false;
+    let mut cli_max_wall_time_ms = false;
     let mut soak = false;
     let mut soak_cfg = SoakConfig::default();
     let mut live_base_url = "https://api.deepseek.com/v1".to_string();
@@ -84,6 +88,7 @@ async fn main() -> ExitCode {
                 if let Some(v) = args.next() {
                     if let Ok(n) = v.parse::<u32>() {
                         swe_cfg.max_turns = n.max(1);
+                        cli_max_turns = true;
                     }
                 }
             }
@@ -91,6 +96,7 @@ async fn main() -> ExitCode {
                 if let Some(v) = args.next() {
                     if let Ok(n) = v.parse::<u32>() {
                         swe_cfg.max_tool_calls = n.max(1);
+                        cli_max_tool_calls = true;
                     }
                 }
             }
@@ -98,9 +104,11 @@ async fn main() -> ExitCode {
                 if let Some(v) = args.next() {
                     if let Ok(n) = v.parse::<u64>() {
                         swe_cfg.max_wall_time_ms = n.max(1_000);
+                        cli_max_wall_time_ms = true;
                     }
                 }
             }
+            "--swe-strategy" => swe_strategy_path = args.next(),
             "--soak" => soak = true,
             "--soak-requests" => {
                 if let Some(v) = args.next() {
@@ -154,6 +162,43 @@ async fn main() -> ExitCode {
                 return ExitCode::from(2);
             }
         }
+    }
+
+    if let Some(path) = swe_strategy_path {
+        let raw = match run_blocking_io(CancelToken::new(), move |_| read_text_sync(&path)).await {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) => {
+                eprintln!("failed to read --swe-strategy file: {e}");
+                return ExitCode::from(2);
+            }
+            Err(e) => {
+                eprintln!("failed to read --swe-strategy file: {e}");
+                return ExitCode::from(2);
+            }
+        };
+        let profile = match SweStrategyProfile::from_json_str(&raw) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("{e}");
+                return ExitCode::from(2);
+            }
+        };
+        if !cli_max_turns {
+            if let Some(n) = profile.max_turns {
+                swe_cfg.max_turns = n;
+            }
+        }
+        if !cli_max_tool_calls {
+            if let Some(n) = profile.max_tool_calls {
+                swe_cfg.max_tool_calls = n;
+            }
+        }
+        if !cli_max_wall_time_ms {
+            if let Some(ms) = profile.max_wall_time_ms {
+                swe_cfg.max_wall_time_ms = ms;
+            }
+        }
+        swe_cfg.strategy = profile;
     }
 
     if long_horizon {

@@ -999,3 +999,116 @@ async fn t9_search_files_context_lines_and_sorted_listing() {
     assert!(txt.contains("\n--\n"), "{txt}");
     assert!(txt.contains("code.rs:9: // hit 3"), "{txt}");
 }
+
+#[tokio::test]
+async fn t10_read_file_outline_and_shell_max_timeout() {
+    let ws = TempWorkspace::new("outline_and_timeout");
+    std::fs::write(
+        ws.path().join("sample.py"),
+        "\"\"\"\ndef fake_in_docstring():\n    pass\n\"\"\"\n\nclass Engine:\n    def start(self):\n        pass\n\n    async def run(self):\n        pass\n\ndef helper():\n    return 1\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.path().join("lib.rs"),
+        "pub mod inner {\n    pub struct Config;\n}\npub(crate) async fn execute() {}\nimpl Default for inner::Config {\n    fn default() -> Self { Self }\n}\n",
+    )
+    .unwrap();
+
+    let svc = ToolsService::new(ToolsPluginConfig {
+        workspace_root: Some(ws.path_str()),
+        enable_shell: true,
+        default_shell_timeout_ms: 150,
+        max_shell_timeout_ms: 2_500,
+        ..ToolsPluginConfig::default()
+    })
+    .expect("create tools service");
+
+    // 1. Python outline finds class/def/async def and skips docstring fake def.
+    let py_outline = svc
+        .execute(
+            exec_req("read_file", json!({ "path": "sample.py", "outline": true })),
+            CancelToken::new(),
+        )
+        .await;
+    assert!(!py_outline.is_error, "{}", text_of(&py_outline));
+    let py_txt = text_of(&py_outline);
+    assert!(py_txt.contains("6: class Engine:"), "{py_txt}");
+    assert!(py_txt.contains("7:     def start(self):"), "{py_txt}");
+    assert!(py_txt.contains("10:     async def run(self):"), "{py_txt}");
+    assert!(py_txt.contains("13: def helper():"), "{py_txt}");
+    assert!(!py_txt.contains("fake_in_docstring"), "{py_txt}");
+
+    // 2. Outline-only read must NOT satisfy require_read_before_edit.
+    let edit_before_full_read = svc
+        .execute(
+            exec_req(
+                "edit_file",
+                json!({
+                    "path": "sample.py",
+                    "old_text": "return 1",
+                    "new_text": "return 2"
+                }),
+            ),
+            CancelToken::new(),
+        )
+        .await;
+    assert!(edit_before_full_read.is_error);
+    assert!(text_of(&edit_before_full_read).contains("has not been read yet"));
+
+    // 3. Outline supports offset/limit pagination and Rust symbols.
+    let py_page = svc
+        .execute(
+            exec_req(
+                "read_file",
+                json!({ "path": "sample.py", "outline": true, "offset": 7, "limit": 2 }),
+            ),
+            CancelToken::new(),
+        )
+        .await;
+    assert!(!py_page.is_error);
+    let page_txt = text_of(&py_page);
+    assert!(
+        page_txt.contains("2 of 4 symbol(s) from line 7"),
+        "{page_txt}"
+    );
+    assert!(
+        page_txt.contains("offset=13 with outline=true"),
+        "{page_txt}"
+    );
+
+    let rs_outline = svc
+        .execute(
+            exec_req("read_file", json!({ "path": "lib.rs", "outline": true })),
+            CancelToken::new(),
+        )
+        .await;
+    assert!(!rs_outline.is_error, "{}", text_of(&rs_outline));
+    let rs_txt = text_of(&rs_outline);
+    assert!(rs_txt.contains("1: pub mod inner"), "{rs_txt}");
+    assert!(rs_txt.contains("2:     pub struct Config;"), "{rs_txt}");
+    assert!(
+        rs_txt.contains("4: pub(crate) async fn execute()"),
+        "{rs_txt}"
+    );
+    assert!(
+        rs_txt.contains("5: impl Default for inner::Config"),
+        "{rs_txt}"
+    );
+
+    // 4. shell honors arg timeout_ms > default_shell_timeout_ms up to max_shell_timeout_ms.
+    #[cfg(windows)]
+    let sleep_cmd = "ping -n 2 127.0.0.1 >nul";
+    #[cfg(unix)]
+    let sleep_cmd = "sleep 0.35";
+
+    let extended_out = svc
+        .execute(
+            exec_req(
+                "shell",
+                json!({ "command": sleep_cmd, "timeout_ms": 2_000 }),
+            ),
+            CancelToken::new(),
+        )
+        .await;
+    assert!(!extended_out.is_error, "{}", text_of(&extended_out));
+}

@@ -286,6 +286,7 @@ pub(crate) async fn exec_shell_with_sink(
 
     let effective_timeout_ms = compute_effective_timeout_ms(
         cfg.default_shell_timeout_ms,
+        cfg.max_shell_timeout_ms,
         parsed.timeout_ms,
         request_timeout_ms,
     );
@@ -453,9 +454,15 @@ pub(crate) async fn exec_shell_with_sink(
             _ = tokio::time::sleep_until(deadline) => {
                 let (stdout, stderr) =
                     collect_outputs_offloaded(Some(guard), temp_files, max_output_bytes).await;
+                let max_allowed = cfg.max_shell_timeout_ms.max(cfg.default_shell_timeout_ms);
+                let retry_hint = if effective_timeout_ms < max_allowed {
+                    format!(" and retry with a larger `timeout_ms` (up to {max_allowed}ms)")
+                } else {
+                    String::new()
+                };
                 return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(format!(
                     "[shell timed out after {effective_timeout_ms}ms]\n{}\n[hint: narrow the command \
-                     (e.g. run a single test file or pass `-x -q`) and retry with a larger `timeout_ms`; \
+                     (e.g. run a single test file or pass `-x -q`){retry_hint}; \
                      the command was killed and its partial output is shown above]",
                     format_partial_streams(&stdout, &stderr)
                 )));
@@ -573,12 +580,14 @@ async fn collect_outputs_offloaded(
 
 fn compute_effective_timeout_ms(
     default_ms: u64,
+    max_ms: u64,
     arg_ms: Option<u64>,
     request_ms: Option<u64>,
 ) -> u64 {
+    let cap_ms = max_ms.max(default_ms).max(1);
     let mut ms = match arg_ms {
-        Some(arg) => arg.min(default_ms.max(1)),
-        None => default_ms,
+        Some(arg) => arg.min(cap_ms),
+        None => default_ms.min(cap_ms),
     };
     if let Some(req) = request_ms {
         ms = ms.min(req);
@@ -861,6 +870,26 @@ mod tests {
         assert!(
             py_inline.contains("inline `python -c` syntax error"),
             "{py_inline}"
+        );
+    }
+
+    #[test]
+    fn compute_effective_timeout_ms_honors_arg_up_to_max_and_respects_request_cap() {
+        assert_eq!(
+            compute_effective_timeout_ms(30_000, 180_000, None, None),
+            30_000
+        );
+        assert_eq!(
+            compute_effective_timeout_ms(30_000, 180_000, Some(90_000), None),
+            90_000
+        );
+        assert_eq!(
+            compute_effective_timeout_ms(30_000, 180_000, Some(300_000), None),
+            180_000
+        );
+        assert_eq!(
+            compute_effective_timeout_ms(30_000, 180_000, Some(90_000), Some(60_000)),
+            60_000
         );
     }
 }

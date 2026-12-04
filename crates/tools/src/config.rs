@@ -7,6 +7,7 @@ pub const DEFAULT_MAX_FILE_BYTES: usize = 2 * 1024 * 1024;
 pub const DEFAULT_MAX_READ_LINES: usize = 500;
 pub const DEFAULT_MAX_SEARCH_RESULTS: usize = 100;
 pub const DEFAULT_SHELL_TIMEOUT_MS: u64 = 30_000;
+pub const DEFAULT_MAX_SHELL_TIMEOUT_MS: u64 = 180_000;
 pub const DEFAULT_MAX_SHELL_OUTPUT_BYTES: usize = 64 * 1024;
 
 fn default_true() -> bool {
@@ -83,6 +84,8 @@ pub struct ToolsPluginConfig {
     pub max_search_results: usize,
     /// Default timeout in milliseconds for `shell` commands when request `timeout_ms` is unset.
     pub default_shell_timeout_ms: u64,
+    /// Maximum timeout in milliseconds allowed when a `shell` call specifies `timeout_ms`.
+    pub max_shell_timeout_ms: u64,
     /// Maximum captured bytes per stream (`stdout` / `stderr`) from `shell` commands.
     pub max_shell_output_bytes: usize,
     /// Directory names skipped during recursive `search_files` walks.
@@ -103,6 +106,7 @@ impl Default for ToolsPluginConfig {
             max_read_lines: DEFAULT_MAX_READ_LINES,
             max_search_results: DEFAULT_MAX_SEARCH_RESULTS,
             default_shell_timeout_ms: DEFAULT_SHELL_TIMEOUT_MS,
+            max_shell_timeout_ms: DEFAULT_MAX_SHELL_TIMEOUT_MS,
             max_shell_output_bytes: DEFAULT_MAX_SHELL_OUTPUT_BYTES,
             ignore_dirs: vec![
                 ".git".to_string(),
@@ -193,6 +197,14 @@ pub fn validate_config(cfg: &ToolsPluginConfig) -> Result<(), Vec<String>> {
             "default_shell_timeout_ms must be between 1 and {MAX_SAFE_TIMEOUT_MS}"
         ));
     }
+    if cfg.max_shell_timeout_ms == 0 || cfg.max_shell_timeout_ms > MAX_SAFE_TIMEOUT_MS {
+        issues.push(format!(
+            "max_shell_timeout_ms must be between 1 and {MAX_SAFE_TIMEOUT_MS}"
+        ));
+    }
+    if cfg.default_shell_timeout_ms > cfg.max_shell_timeout_ms {
+        issues.push("default_shell_timeout_ms must be <= max_shell_timeout_ms".to_string());
+    }
     if cfg.max_shell_output_bytes < 1024 {
         issues.push("max_shell_output_bytes must be >= 1024".to_string());
     }
@@ -207,6 +219,7 @@ pub fn validate_config(cfg: &ToolsPluginConfig) -> Result<(), Vec<String>> {
 /// [`crate::ToolsPlugin`] and out-of-process [`crate::RemoteToolsPlugin`].
 pub(crate) const TOOLS_VOLATILE_PATHS: &[&str] = &[
     "default_shell_timeout_ms",
+    "max_shell_timeout_ms",
     "max_read_lines",
     "max_search_results",
     "require_read_before_edit",
@@ -228,6 +241,7 @@ pub(crate) fn tools_config_schema_properties() -> serde_json::Map<String, serde_
         "max_read_lines": { "type": "integer", "minimum": 1 },
         "max_search_results": { "type": "integer", "minimum": 1 },
         "default_shell_timeout_ms": { "type": "integer", "minimum": 1, "maximum": MAX_SAFE_TIMEOUT_MS },
+        "max_shell_timeout_ms": { "type": "integer", "minimum": 1, "maximum": MAX_SAFE_TIMEOUT_MS },
         "max_shell_output_bytes": { "type": "integer", "minimum": 1024 },
         "ignore_dirs": { "type": "array", "items": { "type": "string" } }
     })
@@ -246,6 +260,10 @@ pub(crate) fn apply_volatile_tools_config(
             "default_shell_timeout_ms" => {
                 cfg.default_shell_timeout_ms = serde_json::from_value(val.clone())
                     .map_err(|e| format!("invalid volatile default_shell_timeout_ms: {e}"))?;
+            }
+            "max_shell_timeout_ms" => {
+                cfg.max_shell_timeout_ms = serde_json::from_value(val.clone())
+                    .map_err(|e| format!("invalid volatile max_shell_timeout_ms: {e}"))?;
             }
             "max_read_lines" => {
                 cfg.max_read_lines = serde_json::from_value(val.clone())

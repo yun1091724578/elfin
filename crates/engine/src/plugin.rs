@@ -156,7 +156,10 @@ impl Plugin for EnginePlugin {
                     "require_session_service": { "type": "boolean" },
                     "read_only_mode": { "type": "boolean" },
                     "approval_mode": { "type": "string", "enum": ["auto", "allow_all", "fail_closed_writes"] },
-                    "auto_summarize": { "type": "boolean" }
+                    "auto_summarize": { "type": "boolean" },
+                    "enable_soft_budget_notices": { "type": "boolean" },
+                    "soft_budget_warn_pct": { "type": "integer", "minimum": 1, "maximum": 99 },
+                    "soft_budget_final_pct": { "type": "integer", "minimum": 1, "maximum": 99 }
                 }
             })
             .to_string(),
@@ -167,9 +170,14 @@ impl Plugin for EnginePlugin {
         vec![
             "default_budget.max_turns".to_string(),
             "default_budget.max_tool_calls".to_string(),
+            "default_budget.max_wall_time_ms".to_string(),
+            "default_system_prompt".to_string(),
             "default_tool_timeout_ms".to_string(),
+            "enable_soft_budget_notices".to_string(),
             "max_parallel_tools".to_string(),
             "read_only_mode".to_string(),
+            "soft_budget_final_pct".to_string(),
+            "soft_budget_warn_pct".to_string(),
             "store_timeout_ms".to_string(),
         ]
     }
@@ -196,11 +204,51 @@ impl Plugin for EnginePlugin {
                                 ))
                             })?;
                     }
+                    "default_budget.max_wall_time_ms" => {
+                        cfg.default_budget.max_wall_time_ms = serde_json::from_value(val.clone())
+                            .map_err(|e| {
+                            crate::error::EngineError::config(format!(
+                                "invalid volatile default_budget.max_wall_time_ms: {e}"
+                            ))
+                        })?;
+                    }
+                    "default_system_prompt" => {
+                        cfg.default_system_prompt =
+                            serde_json::from_value(val.clone()).map_err(|e| {
+                                crate::error::EngineError::config(format!(
+                                    "invalid volatile default_system_prompt: {e}"
+                                ))
+                            })?;
+                    }
                     "default_tool_timeout_ms" => {
                         cfg.default_tool_timeout_ms =
                             serde_json::from_value(val.clone()).map_err(|e| {
                                 crate::error::EngineError::config(format!(
                                     "invalid volatile default_tool_timeout_ms: {e}"
+                                ))
+                            })?;
+                    }
+                    "enable_soft_budget_notices" => {
+                        cfg.enable_soft_budget_notices = serde_json::from_value(val.clone())
+                            .map_err(|e| {
+                                crate::error::EngineError::config(format!(
+                                    "invalid volatile enable_soft_budget_notices: {e}"
+                                ))
+                            })?;
+                    }
+                    "soft_budget_warn_pct" => {
+                        cfg.soft_budget_warn_pct =
+                            serde_json::from_value(val.clone()).map_err(|e| {
+                                crate::error::EngineError::config(format!(
+                                    "invalid volatile soft_budget_warn_pct: {e}"
+                                ))
+                            })?;
+                    }
+                    "soft_budget_final_pct" => {
+                        cfg.soft_budget_final_pct =
+                            serde_json::from_value(val.clone()).map_err(|e| {
+                                crate::error::EngineError::config(format!(
+                                    "invalid volatile soft_budget_final_pct: {e}"
                                 ))
                             })?;
                     }

@@ -703,3 +703,128 @@ fn p0_engine_config_schema_matches_struct_fields_and_bounds() {
         .validate(serialized)
         .expect("serialized EnginePluginConfig must pass EnginePlugin::validate");
 }
+
+#[tokio::test]
+async fn p0_soft_budget_notices_fire_once_per_threshold_and_preserve_kv_prefix() {
+    // 5-turn run (max_turns=5):
+    // T1 (turns=0): tool_call -> T2 (turns=1, 20%) -> tool_call -> T3 (turns=2, 40%)
+    // -> tool_call -> T4 (turns=3, 60% -> warn!) -> tool_call -> T5 (turns=4, 80% -> final!) -> text
+    let replay = Arc::new(TapeReplayTransport::new(vec![
+        openai_tool_calls_tape(&[("c1", "noop", "{}")]),
+        openai_tool_calls_tape(&[("c2", "noop", "{}")]),
+        openai_tool_calls_tape(&[("c3", "noop", "{}")]),
+        openai_tool_calls_tape(&[("c4", "noop", "{}")]),
+        openai_text_tape("wrapped up cleanly"),
+    ]));
+    let tools = Arc::new(SimpleTools {
+        specs: vec![ToolSpec::read_only_parallel(tool_def("noop"))],
+        on_exec: Arc::new(|_| Box::pin(async { ToolExecutionOutput::ok_text("ok") })),
+    });
+
+    let app = App::new();
+    app.plugin(
+        Arc::new(ProviderPlugin::with_transport(Arc::clone(&replay) as _)),
+        mock_provider_config(),
+    )
+    .await
+    .unwrap();
+    app.plugin(Arc::new(SimpleToolsPlugin(tools)), Config::Null)
+        .await
+        .unwrap();
+    let engine_plugin = Arc::new(EnginePlugin::new());
+    let fiber = app
+        .plugin(
+            Arc::clone(&engine_plugin) as Arc<dyn Plugin>,
+            json!({
+                "approval_mode": "allow_all",
+                "enable_soft_budget_notices": true,
+                "soft_budget_warn_pct": 60,
+                "soft_budget_final_pct": 80
+            }),
+        )
+        .await
+        .unwrap();
+
+    // Verify volatile hot-update validation & acceptance for soft-budget fields.
+    assert!(engine_plugin
+        .apply_volatile(
+            &fiber.ctx(),
+            &[("soft_budget_warn_pct".to_string(), json!(85))],
+        )
+        .is_err());
+    engine_plugin
+        .apply_volatile(
+            &fiber.ctx(),
+            &[
+                ("enable_soft_budget_notices".to_string(), json!(true)),
+                ("soft_budget_warn_pct".to_string(), json!(60)),
+                ("soft_budget_final_pct".to_string(), json!(80)),
+            ],
+        )
+        .unwrap();
+
+    let engine = EngineService::of(&app.root).unwrap();
+    let mut req = RunRequest::user_text("s-soft-budget", "solve task");
+    req.budget = Some(TurnBudget {
+        max_turns: 5,
+        max_tool_calls: 20,
+        max_wall_time_ms: None,
+    });
+    let res = engine.run(req, None).await.unwrap();
+    assert_eq!(res.status, RunStatus::Completed);
+    assert_eq!(res.turns, 5);
+
+    let snap = engine.get_session("s-soft-budget").await.unwrap();
+    assert_authoritative_history_invariants(&snap.messages);
+
+    let notices: Vec<&str> = snap
+        .messages
+        .iter()
+        .filter_map(|m| match m {
+            Message::User {
+                synthetic: true,
+                content,
+                ..
+            } => match content.first() {
+                Some(UserContent::Text { text }) if text.contains("<budget_notice") => {
+                    Some(text.as_str())
+                }
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        notices.len(),
+        2,
+        "expected warn + final once each: {notices:?}"
+    );
+    assert!(notices[0].contains("level=\"warn\""), "{}", notices[0]);
+    assert!(notices[1].contains("level=\"final\""), "{}", notices[1]);
+
+    // Verify KV-cache prefix invariance: every turn's `messages` array is a strict prefix
+    // extension of the previous turn's `messages` array.
+    let reqs = replay.captured_requests();
+    assert_eq!(reqs.len(), 5);
+    let mut prev_msgs: Option<Vec<Value>> = None;
+    for (idx, (_, _, body_str)) in reqs.iter().enumerate() {
+        let body: Value = serde_json::from_str(body_str).unwrap();
+        let msgs = body["messages"].as_array().unwrap().clone();
+        if let Some(prev) = prev_msgs {
+            assert!(
+                msgs.len() > prev.len(),
+                "turn {} should strictly append messages",
+                idx + 1
+            );
+            assert_eq!(
+                &msgs[..prev.len()],
+                prev.as_slice(),
+                "turn {} mutated historical prefix",
+                idx + 1
+            );
+        }
+        prev_msgs = Some(msgs);
+    }
+
+    app.close().await;
+}

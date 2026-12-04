@@ -164,6 +164,10 @@ pub(crate) fn read_file_spec() -> ToolSpec {
                     "type": "integer",
                     "minimum": 1,
                     "description": "Maximum number of lines to read (default: 400, capped by config; a page is also bounded to ~24KB so use offset to page on)."
+                },
+                "outline": {
+                    "type": "boolean",
+                    "description": "Return symbol outline with line numbers instead of raw text."
                 }
             },
             "required": ["path"],
@@ -304,6 +308,8 @@ struct ReadFileArgs {
     offset: Option<usize>,
     #[serde(default)]
     limit: Option<usize>,
+    #[serde(default)]
+    outline: bool,
 }
 
 #[derive(Deserialize)]
@@ -410,8 +416,6 @@ pub(crate) fn exec_read_file(
         }
     };
 
-    read_ledger.record(path.clone(), &meta, text.as_bytes());
-
     let (has_bom, body) = match text.strip_prefix('\u{feff}') {
         Some(stripped) => (true, stripped),
         None => (false, text.as_str()),
@@ -420,16 +424,33 @@ pub(crate) fn exec_read_file(
 
     let rel = sandbox.display_rel(&path);
     let lines: Vec<&str> = body.lines().collect();
-    if lines.is_empty() {
-        let bom_tag = if has_bom { " | BOM" } else { "" };
-        return ToolExecutionOutput::ok_text(format!("[file: {rel} | empty (0 lines){bom_tag}]"));
-    }
 
     let offset = parsed.offset.unwrap_or(1).max(1);
     let limit = parsed
         .limit
         .unwrap_or(DEFAULT_READ_WINDOW_LINES)
         .clamp(1, cfg.max_read_lines.max(1));
+
+    if parsed.outline {
+        if lines.is_empty() {
+            return ToolExecutionOutput::ok_text(format!("[outline: {rel} | empty (0 lines)]"));
+        }
+        if offset > lines.len() {
+            return ToolExecutionOutput::err_text(format!(
+                "offset {offset} exceeds total line count ({}) of `{rel}`",
+                lines.len()
+            ));
+        }
+        return render_file_outline(&rel, &path, &lines, offset, limit);
+    }
+
+    read_ledger.record(path.clone(), &meta, text.as_bytes());
+
+    if lines.is_empty() {
+        let bom_tag = if has_bom { " | BOM" } else { "" };
+        return ToolExecutionOutput::ok_text(format!("[file: {rel} | empty (0 lines){bom_tag}]"));
+    }
+
     let total = lines.len();
     if offset > total {
         return ToolExecutionOutput::err_text(format!(
@@ -472,6 +493,244 @@ pub(crate) fn exec_read_file(
             "[... {} more line(s); pass offset={} to continue]",
             total - end_idx,
             end_idx + 1
+        ));
+    }
+    ToolExecutionOutput::ok_text(out)
+}
+
+#[derive(Clone, Copy)]
+enum OutlineLang {
+    Python,
+    Rust,
+    JsTs,
+    Go,
+    Markdown,
+    Generic,
+}
+
+fn detect_outline_lang(path: &Path) -> OutlineLang {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    match ext.as_deref() {
+        Some("py" | "pyi") => OutlineLang::Python,
+        Some("rs") => OutlineLang::Rust,
+        Some("js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs") => OutlineLang::JsTs,
+        Some("go") => OutlineLang::Go,
+        Some("md" | "markdown") => OutlineLang::Markdown,
+        _ => OutlineLang::Generic,
+    }
+}
+
+fn count_triple_quote_delim(line: &str, delim: &str) -> usize {
+    let mut count = 0usize;
+    let mut rest = line;
+    while let Some(pos) = rest.find(delim) {
+        count += 1;
+        rest = &rest[pos + delim.len()..];
+    }
+    count
+}
+
+fn is_rust_symbol_line(trimmed: &str) -> bool {
+    if trimmed.starts_with("//") || trimmed.starts_with("/*") || trimmed.starts_with('*') {
+        return false;
+    }
+    let mut rest = trimmed;
+    if let Some(after_pub) = rest.strip_prefix("pub") {
+        if after_pub.starts_with('(') {
+            if let Some(end) = after_pub.find(')') {
+                rest = after_pub[end + 1..].trim_start();
+            }
+        } else if after_pub.starts_with(char::is_whitespace) {
+            rest = after_pub.trim_start();
+        }
+    }
+    for kw in ["async ", "unsafe ", "const ", "default "] {
+        if let Some(next) = rest.strip_prefix(kw) {
+            rest = next.trim_start();
+        }
+    }
+    if let Some(after_extern) = rest.strip_prefix("extern ") {
+        let after_extern = after_extern.trim_start();
+        if let Some(after_quote) = after_extern.strip_prefix('"') {
+            if let Some(end_q) = after_quote.find('"') {
+                rest = after_quote[end_q + 1..].trim_start();
+            }
+        } else {
+            rest = after_extern;
+        }
+    }
+    [
+        "fn ",
+        "struct ",
+        "enum ",
+        "trait ",
+        "impl ",
+        "impl<",
+        "mod ",
+        "type ",
+        "macro_rules!",
+    ]
+    .iter()
+    .any(|prefix| rest.starts_with(prefix))
+}
+
+fn is_jsts_symbol_line(raw: &str, trimmed: &str) -> bool {
+    if trimmed.starts_with("//") || trimmed.starts_with("/*") || trimmed.starts_with('*') {
+        return false;
+    }
+    let mut rest = trimmed;
+    for kw in ["export ", "default ", "declare ", "abstract ", "async "] {
+        if let Some(next) = rest.strip_prefix(kw) {
+            rest = next.trim_start();
+        }
+    }
+    if [
+        "function ",
+        "function*",
+        "class ",
+        "interface ",
+        "type ",
+        "enum ",
+    ]
+    .iter()
+    .any(|prefix| rest.starts_with(prefix))
+    {
+        return true;
+    }
+    let indent_zero = raw.len() == trimmed.len();
+    if indent_zero
+        && (rest.starts_with("const ") || rest.starts_with("let ") || rest.starts_with("var "))
+    {
+        return rest.contains("=>") || rest.contains("= function");
+    }
+    false
+}
+
+fn is_go_symbol_line(trimmed: &str) -> bool {
+    if trimmed.starts_with("//") || trimmed.starts_with("/*") {
+        return false;
+    }
+    trimmed.starts_with("func ") || trimmed.starts_with("type ")
+}
+
+fn is_markdown_heading(trimmed: &str) -> bool {
+    let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+    (1..=6).contains(&hashes) && trimmed.as_bytes().get(hashes) == Some(&b' ')
+}
+
+fn is_generic_symbol_line(raw: &str, trimmed: &str) -> bool {
+    if raw.len() != trimmed.len() {
+        return false;
+    }
+    [
+        "class ",
+        "def ",
+        "async def ",
+        "fn ",
+        "pub fn ",
+        "struct ",
+        "enum ",
+        "trait ",
+        "impl ",
+        "func ",
+        "function ",
+        "interface ",
+    ]
+    .iter()
+    .any(|prefix| trimmed.starts_with(prefix))
+}
+
+fn render_file_outline(
+    rel: &str,
+    path: &Path,
+    lines: &[&str],
+    offset: usize,
+    limit: usize,
+) -> ToolExecutionOutput {
+    let total = lines.len();
+    let lang = detect_outline_lang(path);
+    let mut symbols: Vec<(usize, &str)> = Vec::new();
+    let mut py_triple_delim: Option<&'static str> = None;
+
+    for (idx, &raw) in lines.iter().enumerate() {
+        let line_no = idx + 1;
+        let trimmed = raw.trim_start();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let matched = match lang {
+            OutlineLang::Python => {
+                if let Some(delim) = py_triple_delim {
+                    if count_triple_quote_delim(raw, delim) % 2 == 1 {
+                        py_triple_delim = None;
+                    }
+                    false
+                } else {
+                    let is_def = trimmed.starts_with("class ")
+                        || trimmed.starts_with("def ")
+                        || trimmed.starts_with("async def ");
+                    let dq = count_triple_quote_delim(raw, "\"\"\"");
+                    let sq = count_triple_quote_delim(raw, "'''");
+                    if dq % 2 == 1 {
+                        py_triple_delim = Some("\"\"\"");
+                    } else if sq % 2 == 1 {
+                        py_triple_delim = Some("'''");
+                    }
+                    is_def
+                }
+            }
+            OutlineLang::Rust => is_rust_symbol_line(trimmed),
+            OutlineLang::JsTs => is_jsts_symbol_line(raw, trimmed),
+            OutlineLang::Go => is_go_symbol_line(trimmed),
+            OutlineLang::Markdown => is_markdown_heading(trimmed),
+            OutlineLang::Generic => is_generic_symbol_line(raw, trimmed),
+        };
+        if matched {
+            symbols.push((line_no, raw.trim_end()));
+        }
+    }
+
+    if symbols.is_empty() {
+        return ToolExecutionOutput::ok_text(format!(
+            "[outline: {rel} | {total} lines | 0 symbols matched; call read_file without outline]"
+        ));
+    }
+
+    let total_syms = symbols.len();
+    let start_pos = symbols.partition_point(|(ln, _)| *ln < offset);
+    if start_pos >= total_syms {
+        return ToolExecutionOutput::ok_text(format!(
+            "[outline: {rel} | {total} lines | 0 of {total_syms} symbol(s) from line {offset}]"
+        ));
+    }
+
+    let mut shown: Vec<(usize, &str)> = Vec::new();
+    let mut bytes = 0usize;
+    for &(ln, text) in symbols[start_pos..].iter().take(limit) {
+        let entry_len = text.len().min(160) + 12;
+        if bytes.saturating_add(entry_len) > DEFAULT_READ_WINDOW_BYTES && !shown.is_empty() {
+            break;
+        }
+        bytes = bytes.saturating_add(entry_len);
+        shown.push((ln, text));
+    }
+
+    let mut out = format!(
+        "[outline: {rel} | {total} lines | {} of {total_syms} symbol(s) from line {offset}]\n",
+        shown.len()
+    );
+    for (ln, text) in &shown {
+        out.push_str(&format!("{ln}: {}\n", truncate_line(text, 160)));
+    }
+    let next_idx = start_pos + shown.len();
+    if next_idx < total_syms {
+        let next_ln = symbols[next_idx].0;
+        out.push_str(&format!(
+            "[... {} more symbol(s); pass offset={next_ln} with outline=true to continue]",
+            total_syms - next_idx
         ));
     }
     ToolExecutionOutput::ok_text(out)

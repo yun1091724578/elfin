@@ -75,7 +75,7 @@ impl RunExecution {
         )
         .with_observers(rt.ctx.clone(), rt.policies.observers.clone());
         let state = RunState {
-            budget: BudgetGuard::new(plan.budget, rt.cancel, wall_deadline),
+            budget: BudgetGuard::new(plan.budget, rt.cancel, wall_deadline, plan.soft_budget),
             journal: SessionJournal::new(
                 plan.session_id.clone(),
                 rt.store,
@@ -171,6 +171,12 @@ impl RunExecution {
                         last,
                     ))
                     .await;
+            }
+
+            if let Some(notice) = self.state.budget.next_soft_budget_notice() {
+                self.state
+                    .journal
+                    .stage_synthetic_user_text(notice, self.clock.now_ms());
             }
 
             let env = ToolPhaseContext {
