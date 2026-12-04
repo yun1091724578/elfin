@@ -5,7 +5,10 @@ pub mod runner;
 pub mod suite;
 pub mod types;
 
-pub use rsi::{run_autonomous_rsi_closed_loop, RsiClosedLoopReport, RsiRoundSummary};
+pub use rsi::{
+    run_autonomous_rsi_closed_loop, run_live_rsi_closed_loop, LiveRsiConfig, LiveRsiRoundSummary,
+    LiveRsiSuiteReport, LiveRsiTrialReport, RsiClosedLoopReport, RsiRoundSummary,
+};
 pub use runner::EvalRunner;
 pub use suite::builtin_golden_suite;
 pub use types::{

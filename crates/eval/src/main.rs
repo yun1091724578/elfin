@@ -1,6 +1,7 @@
 use cordis::core::CancelToken;
 use cordis_agent_eval::{
-    builtin_golden_suite, compare_reports, run_autonomous_rsi_closed_loop, EvalReport, EvalRunner,
+    builtin_golden_suite, compare_reports, run_autonomous_rsi_closed_loop,
+    run_live_rsi_closed_loop, EvalReport, EvalRunner, LiveRsiConfig,
 };
 use cordis_process::run_blocking_io;
 use std::process::ExitCode;
@@ -17,6 +18,11 @@ fn read_text_sync(path: &str) -> std::io::Result<String> {
 async fn main() -> ExitCode {
     let mut json_out = false;
     let mut rsi_demo = false;
+    let mut rsi_live = false;
+    let mut live_base_url = "https://api.deepseek.com/v1".to_string();
+    let mut live_model = "deepseek-chat".to_string();
+    let mut live_max_rounds: u32 = 3;
+    let mut live_trials: u32 = 1;
     let mut bench_iters: usize = 20;
     let mut baseline_path: Option<String> = None;
     let mut write_baseline_path: Option<String> = None;
@@ -26,6 +32,31 @@ async fn main() -> ExitCode {
         match arg.as_str() {
             "--json" => json_out = true,
             "--rsi-demo" => rsi_demo = true,
+            "--rsi-live" => rsi_live = true,
+            "--base-url" => {
+                if let Some(v) = args.next() {
+                    live_base_url = v;
+                }
+            }
+            "--model" => {
+                if let Some(v) = args.next() {
+                    live_model = v;
+                }
+            }
+            "--max-rounds" => {
+                if let Some(v) = args.next() {
+                    if let Ok(n) = v.parse::<u32>() {
+                        live_max_rounds = n.max(1);
+                    }
+                }
+            }
+            "--trials" => {
+                if let Some(v) = args.next() {
+                    if let Ok(n) = v.parse::<u32>() {
+                        live_trials = n.max(1);
+                    }
+                }
+            }
             "--bench-iters" => {
                 if let Some(v) = args.next() {
                     if let Ok(n) = v.parse::<usize>() {
@@ -38,6 +69,62 @@ async fn main() -> ExitCode {
             other => {
                 eprintln!("unknown argument: {other}");
                 return ExitCode::from(2);
+            }
+        }
+    }
+
+    if rsi_live {
+        let cfg = LiveRsiConfig {
+            base_url: live_base_url,
+            model: live_model,
+            max_rounds: live_max_rounds,
+            trials: live_trials,
+        };
+        match run_live_rsi_closed_loop(cfg).await {
+            Ok(rep) => {
+                if json_out {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&rep).expect("serialize LiveRsiSuiteReport")
+                    );
+                } else {
+                    println!(
+                        "cordis-agent live RSI ({}): promoted={}/{} (first_round={:.1}%, convergence={:.1}%, avg_rounds={:.2}) tokens(in={}, out={}, cache={}) avg_elapsed={}ms",
+                        rep.model,
+                        rep.trials_promoted,
+                        rep.trials_total,
+                        rep.first_round_fix_rate * 100.0,
+                        rep.convergence_rate * 100.0,
+                        rep.avg_rounds_to_promote,
+                        rep.total_input_tokens,
+                        rep.total_output_tokens,
+                        rep.total_cache_read_tokens,
+                        rep.avg_elapsed_ms
+                    );
+                    for t in &rep.trials {
+                        println!(
+                            "  trial #{}: promoted={} rounds={} baseline={}/{} -> final={}/{} calls={} elapsed={}ms",
+                            t.trial,
+                            t.promoted,
+                            t.rounds_used,
+                            t.baseline_score,
+                            t.baseline_total,
+                            t.post_promote_score,
+                            t.baseline_total,
+                            t.total_agent_tool_calls,
+                            t.elapsed_ms
+                        );
+                    }
+                }
+                return if rep.trials_promoted == rep.trials_total {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::from(1)
+                };
+            }
+            Err(e) => {
+                eprintln!("cordis-agent live RSI error: {e}");
+                return ExitCode::from(1);
             }
         }
     }
