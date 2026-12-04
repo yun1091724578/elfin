@@ -2,6 +2,7 @@
 
 pub mod rsi;
 pub mod runner;
+pub mod soak;
 pub mod suite;
 pub mod types;
 
@@ -10,6 +11,7 @@ pub use rsi::{
     LiveRsiSuiteReport, LiveRsiTrialReport, RsiClosedLoopReport, RsiRoundSummary,
 };
 pub use runner::EvalRunner;
+pub use soak::{run_t3_soak_suite, SoakConfig, SoakReport};
 pub use suite::builtin_golden_suite;
 pub use types::{
     compare_reports, BaselineComparison, CategorySummary, DispatchBenchResult, EvalAssertion,

@@ -1,7 +1,7 @@
 use cordis::core::CancelToken;
 use cordis_agent_eval::{
     builtin_golden_suite, compare_reports, run_autonomous_rsi_closed_loop,
-    run_live_rsi_closed_loop, EvalReport, EvalRunner, LiveRsiConfig,
+    run_live_rsi_closed_loop, run_t3_soak_suite, EvalReport, EvalRunner, LiveRsiConfig, SoakConfig,
 };
 use cordis_process::run_blocking_io;
 use std::process::ExitCode;
@@ -19,6 +19,8 @@ async fn main() -> ExitCode {
     let mut json_out = false;
     let mut rsi_demo = false;
     let mut rsi_live = false;
+    let mut soak = false;
+    let mut soak_cfg = SoakConfig::default();
     let mut live_base_url = "https://api.deepseek.com/v1".to_string();
     let mut live_model = "deepseek-chat".to_string();
     let mut live_max_rounds: u32 = 3;
@@ -33,6 +35,21 @@ async fn main() -> ExitCode {
             "--json" => json_out = true,
             "--rsi-demo" => rsi_demo = true,
             "--rsi-live" => rsi_live = true,
+            "--soak" => soak = true,
+            "--soak-requests" => {
+                if let Some(v) = args.next() {
+                    if let Ok(n) = v.parse::<usize>() {
+                        soak_cfg.sustained_requests = n.max(1);
+                    }
+                }
+            }
+            "--soak-concurrency" => {
+                if let Some(v) = args.next() {
+                    if let Ok(n) = v.parse::<usize>() {
+                        soak_cfg.concurrency = n.max(1);
+                    }
+                }
+            }
             "--base-url" => {
                 if let Some(v) = args.next() {
                     live_base_url = v;
@@ -69,6 +86,73 @@ async fn main() -> ExitCode {
             other => {
                 eprintln!("unknown argument: {other}");
                 return ExitCode::from(2);
+            }
+        }
+    }
+
+    if soak {
+        match run_t3_soak_suite(soak_cfg).await {
+            Ok(rep) => {
+                if json_out {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&rep).expect("serialize SoakReport")
+                    );
+                } else {
+                    println!(
+                        "cordis-agent T3 soak: passed={} elapsed={}ms",
+                        rep.passed, rep.total_elapsed_ms
+                    );
+                    println!(
+                        "  sustained_rpc: {}/{} ok, {:.0} rps, p50={}us p95={}us p99={}us max={}us pid_preserved={} traced={}",
+                        rep.sustained_rpc.ok_count,
+                        rep.sustained_rpc.requests,
+                        rep.sustained_rpc.throughput_rps,
+                        rep.sustained_rpc.p50_us,
+                        rep.sustained_rpc.p95_us,
+                        rep.sustained_rpc.p99_us,
+                        rep.sustained_rpc.max_us,
+                        rep.sustained_rpc.pid_preserved,
+                        rep.sustained_rpc.traced_sha_match_count
+                    );
+                    println!(
+                        "  backpressure: ok={} capacity_rejected={} transport_err={} pid_preserved={} tripped={} post_health={}",
+                        rep.backpressure.ok_count,
+                        rep.backpressure.capacity_rejected,
+                        rep.backpressure.transport_errors,
+                        rep.backpressure.pid_preserved,
+                        rep.backpressure.supervisor_tripped,
+                        rep.backpressure.post_burst_health_ok
+                    );
+                    println!(
+                        "  cancel_reconfigure: fast={}/{} not_exec={} unknown={} transport_err={} p95={}us final_tag={} converged={}",
+                        rep.cancel_reconfigure.fast_ok,
+                        rep.cancel_reconfigure.fast_expected,
+                        rep.cancel_reconfigure.cancelled_not_executed,
+                        rep.cancel_reconfigure.cancelled_unknown,
+                        rep.cancel_reconfigure.transport_errors,
+                        rep.cancel_reconfigure.fast_p95_us,
+                        rep.cancel_reconfigure.final_tag,
+                        rep.cancel_reconfigure.converged_to_final_gen
+                    );
+                    println!(
+                        "  rolling_canary: gens={} promoted={} rolled_back={} active={} ({}..)",
+                        rep.rolling_canary.generations_tested,
+                        rep.rolling_canary.promoted_count,
+                        rep.rolling_canary.rolled_back_count,
+                        rep.rolling_canary.final_active_version,
+                        &rep.rolling_canary.final_active_sha256[..12]
+                    );
+                }
+                return if rep.passed {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::from(1)
+                };
+            }
+            Err(e) => {
+                eprintln!("cordis-agent T3 soak error: {e}");
+                return ExitCode::from(1);
             }
         }
     }

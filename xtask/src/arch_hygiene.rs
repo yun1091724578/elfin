@@ -421,6 +421,12 @@ const INTRA_CRATE_MODULE_TIERS: &[ModuleTierSpec] = &[
         subtree: false,
         tier: 3,
     },
+    ModuleTierSpec {
+        crate_dir: "eval",
+        module_prefix: "soak",
+        subtree: false,
+        tier: 3,
+    },
 ];
 
 #[derive(Debug, Clone, Copy)]
