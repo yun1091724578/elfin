@@ -1,5 +1,7 @@
 use cordis::core::CancelToken;
-use cordis_agent_eval::{builtin_golden_suite, compare_reports, EvalReport, EvalRunner};
+use cordis_agent_eval::{
+    builtin_golden_suite, compare_reports, run_autonomous_rsi_closed_loop, EvalReport, EvalRunner,
+};
 use cordis_process::run_blocking_io;
 use std::process::ExitCode;
 
@@ -14,6 +16,7 @@ fn read_text_sync(path: &str) -> std::io::Result<String> {
 #[tokio::main]
 async fn main() -> ExitCode {
     let mut json_out = false;
+    let mut rsi_demo = false;
     let mut bench_iters: usize = 20;
     let mut baseline_path: Option<String> = None;
     let mut write_baseline_path: Option<String> = None;
@@ -22,6 +25,7 @@ async fn main() -> ExitCode {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--json" => json_out = true,
+            "--rsi-demo" => rsi_demo = true,
             "--bench-iters" => {
                 if let Some(v) = args.next() {
                     if let Ok(n) = v.parse::<usize>() {
@@ -34,6 +38,58 @@ async fn main() -> ExitCode {
             other => {
                 eprintln!("unknown argument: {other}");
                 return ExitCode::from(2);
+            }
+        }
+    }
+
+    if rsi_demo {
+        match run_autonomous_rsi_closed_loop().await {
+            Ok(rep) => {
+                if json_out {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&rep).expect("serialize RsiClosedLoopReport")
+                    );
+                } else {
+                    println!(
+                        "cordis-agent RSI closed loop: passed={} baseline={}/{} (sha256={}.., p95={}us) -> final={}/{} (sha256={}..) agent_tool_calls={} elapsed={}ms",
+                        rep.passed,
+                        rep.baseline_score,
+                        rep.baseline_total,
+                        &rep.baseline_sha256[..12],
+                        rep.baseline_p95_us,
+                        rep.post_promote_score,
+                        rep.baseline_total,
+                        &rep.final_active_sha256[..12],
+                        rep.total_agent_tool_calls,
+                        rep.total_elapsed_ms
+                    );
+                    for r in &rep.rounds {
+                        println!(
+                            "  [{}] {} | sha={}.. | staging={} ({}/{}) | canary_err={:.2} | shadow_reg={} | p95={}us | traces={} | {}",
+                            r.decision,
+                            r.round_id,
+                            &r.candidate_sha256[..12],
+                            r.staging_passed,
+                            r.staging_score,
+                            rep.baseline_total,
+                            r.canary_error_rate,
+                            r.shadow_semantic_regressions,
+                            r.candidate_p95_us,
+                            r.observed_trace_sha256s.len(),
+                            r.reason
+                        );
+                    }
+                }
+                return if rep.passed {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::from(1)
+                };
+            }
+            Err(e) => {
+                eprintln!("cordis-agent RSI closed loop error: {e}");
+                return ExitCode::from(1);
             }
         }
     }
