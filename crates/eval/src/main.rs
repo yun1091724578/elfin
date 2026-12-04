@@ -1,8 +1,9 @@
 use cordis::core::CancelToken;
 use cordis_agent_eval::{
-    builtin_golden_suite, compare_reports, run_autonomous_rsi_closed_loop,
-    run_live_rsi_closed_loop, run_long_horizon_kv_benchmark, run_meta_rsi_demo, run_meta_rsi_live,
-    run_t3_soak_suite, EvalReport, EvalRunner, LiveRsiConfig, SoakConfig,
+    builtin_golden_suite, compare_reports, run_autonomous_rsi_closed_loop, run_head_benchmark,
+    run_live_rsi_closed_loop, run_long_horizon_kv_benchmark, run_meta_rsi_demo,
+    run_meta_rsi_head_live, run_meta_rsi_live, run_t3_soak_suite, EvalReport, EvalRunner,
+    LiveRsiConfig, SoakConfig,
 };
 use cordis_process::run_blocking_io;
 use std::process::ExitCode;
@@ -21,8 +22,10 @@ async fn main() -> ExitCode {
     let mut rsi_demo = false;
     let mut rsi_live = false;
     let mut long_horizon = false;
+    let mut head_bench = false;
     let mut meta_rsi = false;
     let mut meta_rsi_live = false;
+    let mut meta_rsi_head = false;
     let mut soak = false;
     let mut soak_cfg = SoakConfig::default();
     let mut live_base_url = "https://api.deepseek.com/v1".to_string();
@@ -40,8 +43,10 @@ async fn main() -> ExitCode {
             "--rsi-demo" => rsi_demo = true,
             "--rsi-live" => rsi_live = true,
             "--long-horizon" => long_horizon = true,
+            "--head-bench" => head_bench = true,
             "--meta-rsi" => meta_rsi = true,
             "--meta-rsi-live" => meta_rsi_live = true,
+            "--meta-rsi-head" => meta_rsi_head = true,
             "--soak" => soak = true,
             "--soak-requests" => {
                 if let Some(v) = args.next() {
@@ -126,6 +131,96 @@ async fn main() -> ExitCode {
             }
             Err(e) => {
                 eprintln!("long-horizon KV benchmark error: {e}");
+                return ExitCode::from(1);
+            }
+        }
+    }
+
+    if head_bench {
+        match run_head_benchmark().await {
+            Ok(rep) => {
+                if json_out {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&rep).expect("serialize HeadBenchReport")
+                    );
+                } else {
+                    println!(
+                        "head benchmark: semantic={} proj_p50={}us est_p50={}us fixture_tokens={} kv_hit={:.1}% breaks={} uncached={}",
+                        rep.semantic_checks_passed,
+                        rep.projection_p50_us,
+                        rep.estimate_p50_us,
+                        rep.fixture_tokens,
+                        rep.long_horizon.cache_hit_rate * 100.0,
+                        rep.long_horizon.prefix_break_turns,
+                        rep.long_horizon.total_uncached_tokens
+                    );
+                }
+                return if rep.semantic_checks_passed && rep.long_horizon.task_passed {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::from(1)
+                };
+            }
+            Err(e) => {
+                eprintln!("head benchmark error: {e}");
+                return ExitCode::from(1);
+            }
+        }
+    }
+
+    if meta_rsi_head {
+        match run_meta_rsi_head_live(LiveRsiConfig {
+            base_url: live_base_url,
+            model: live_model,
+            max_rounds: live_max_rounds,
+            trials: 1,
+        })
+        .await
+        {
+            Ok(rep) => {
+                if json_out {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&rep).expect("serialize HeadMetaRsiReport")
+                    );
+                } else {
+                    println!(
+                        "cordis-agent Clean-HEAD Meta-RSI ({}): passed={} base={} proj_p50={}us -> {}us est_p50={}us -> {}us branch={:?} elapsed={}ms",
+                        rep.mode,
+                        rep.passed,
+                        &rep.base_commit[..12.min(rep.base_commit.len())],
+                        rep.baseline.projection_p50_us,
+                        rep.final_bench.projection_p50_us,
+                        rep.baseline.estimate_p50_us,
+                        rep.final_bench.estimate_p50_us,
+                        rep.winning_branch,
+                        rep.total_elapsed_ms
+                    );
+                    for r in &rep.rounds {
+                        println!(
+                            "  [{}] round {} ({}) | scope={} arch={} tests={} clippy={} golden={} pareto={} | {}",
+                            r.decision,
+                            r.round,
+                            r.round_id,
+                            r.scope_clean,
+                            r.arch_passed,
+                            r.engine_tests_passed,
+                            r.clippy_passed,
+                            r.golden_eval_passed,
+                            r.pareto_improved,
+                            r.reason
+                        );
+                    }
+                }
+                return if rep.passed {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::from(1)
+                };
+            }
+            Err(e) => {
+                eprintln!("cordis-agent Clean-HEAD Meta-RSI error: {e}");
                 return ExitCode::from(1);
             }
         }

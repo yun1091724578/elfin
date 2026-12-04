@@ -8,8 +8,9 @@ pub mod suite;
 pub mod types;
 
 pub use meta_rsi::{
-    run_long_horizon_kv_benchmark, run_meta_rsi_demo, run_meta_rsi_live, LongHorizonReport,
-    MetaRsiReport, MetaRsiRoundSummary,
+    run_head_benchmark, run_long_horizon_kv_benchmark, run_meta_rsi_demo, run_meta_rsi_head_live,
+    run_meta_rsi_live, HeadBenchReport, HeadMetaRsiReport, HeadMetaRsiRoundSummary,
+    LongHorizonReport, MetaRsiReport, MetaRsiRoundSummary,
 };
 pub use rsi::{
     run_autonomous_rsi_closed_loop, run_live_rsi_closed_loop, LiveRsiConfig, LiveRsiRoundSummary,
