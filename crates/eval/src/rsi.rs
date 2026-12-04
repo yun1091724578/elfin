@@ -1452,7 +1452,7 @@ async fn run_live_proposer_round(
         json!({
             "default_model": "proposer",
             "approval_mode": "allow_all",
-            "system_prompt": system_prompt
+            "default_system_prompt": system_prompt
         }),
     )
     .await
