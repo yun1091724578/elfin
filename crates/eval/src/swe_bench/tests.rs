@@ -80,6 +80,14 @@ fn swe_diagnostics_classify_and_excerpt_safely() {
         "runtime_error"
     );
     assert_eq!(
+        classify_swe_failure(false, "completed", 120, 0, true, true),
+        "runtime_error"
+    );
+    assert_eq!(
+        classify_swe_failure(false, "budget_exceeded:max_turns", 120, 0, true, true),
+        "runtime_error"
+    );
+    assert_eq!(
         classify_swe_failure(false, "budget_exceeded:max_turns", 42, 0, false, false),
         "budget_exhausted_turns"
     );

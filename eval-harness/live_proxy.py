@@ -16,6 +16,7 @@ import argparse
 import http.client
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -42,6 +43,17 @@ class LogWriter:
                 f.flush()
 
 
+SSE_DELIM_RE = re.compile(rb"\r?\n\r?\n")
+
+
+def open_upstream_connection(timeout):
+    if PARSED.scheme == "http":
+        return http.client.HTTPConnection(UPSTREAM_HOST, UPSTREAM_PORT, timeout=timeout)
+    if PARSED.scheme == "https":
+        return http.client.HTTPSConnection(UPSTREAM_HOST, UPSTREAM_PORT, timeout=timeout)
+    raise ValueError(f"unsupported DEEPSEEK_BASE_URL scheme: {PARSED.scheme!r}")
+
+
 def apply_usage_snapshot(record, obj):
     usage = obj.get("usage")
     if isinstance(usage, dict) and usage:
@@ -50,9 +62,13 @@ def apply_usage_snapshot(record, obj):
 
 def feed_sse(record, buf):
     """Parse complete SSE frames from `buf`; returns the unconsumed tail."""
-    while b"\n\n" in buf:
-        frame, buf = buf.split(b"\n\n", 1)
-        for line in frame.split(b"\n"):
+    while True:
+        match = SSE_DELIM_RE.search(buf)
+        if not match:
+            break
+        frame = buf[:match.start()]
+        buf = buf[match.end():]
+        for line in frame.splitlines():
             line = line.strip()
             if not line.startswith(b"data:"):
                 continue
@@ -103,8 +119,9 @@ class Handler(BaseHTTPRequestHandler):
         if not API_KEY:
             self._error(500, {"error": {"message": "DEEPSEEK_API_KEY is not set"}})
             return
+        conn = None
         try:
-            conn = http.client.HTTPSConnection(UPSTREAM_HOST, UPSTREAM_PORT, timeout=60)
+            conn = open_upstream_connection(60)
             conn.request("GET", UPSTREAM_PATH + "/models",
                          headers={"Authorization": "Bearer " + API_KEY})
             resp = conn.getresponse()
@@ -118,6 +135,12 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.flush()
         except Exception as exc:  # pragma: no cover - network failure path
             self._error(502, {"error": {"message": f"upstream models failed: {exc}"}})
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
 
     def do_POST(self):
         path = urlparse(self.path).path
@@ -146,7 +169,7 @@ class Handler(BaseHTTPRequestHandler):
         }
 
         try:
-            conn = http.client.HTTPSConnection(UPSTREAM_HOST, UPSTREAM_PORT, timeout=300)
+            conn = open_upstream_connection(300)
             conn.request(
                 "POST",
                 UPSTREAM_PATH + "/chat/completions",
@@ -194,7 +217,7 @@ class Handler(BaseHTTPRequestHandler):
         record["t_first_byte"] = None
         try:
             while True:
-                chunk = resp.read(1024)
+                chunk = resp.read1(1024)
                 if not chunk:
                     break
                 if record["t_first_byte"] is None:
@@ -203,6 +226,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.flush()
                 buf += chunk
                 buf = feed_sse(record, buf)
+            if buf.strip():
+                feed_sse(record, buf + b"\n\n")
             record["t_done"] = time.time()
         except (BrokenPipeError, ConnectionResetError):
             record["t_done"] = time.time()

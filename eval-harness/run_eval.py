@@ -14,12 +14,16 @@ import argparse
 import glob
 import json
 import os
+import queue
 import re
 import shutil
 import statistics
 import subprocess
 import sys
+import tempfile
+import threading
 import time
+import traceback
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 HARNESS = os.path.join(ROOT, "eval-harness")
@@ -36,8 +40,47 @@ if hasattr(sys.stdout, "reconfigure"):
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 METRICS_RE = re.compile(
     r"\[ok \| ttft=(\d+)ms total=(\d+)ms tps=([0-9.]+) tok/s \| "
-    r"turns=(\d+) \| in=(\d+) out=(\d+) cache_read=(\d+)\]"
+    r"turns=(\d+) \| in=(\d+) out=(\d+) cache_read=(\d+)(?: cache_hit=([0-9.]+)%)?\]"
 )
+
+
+def read_port_with_deadline(proc, timeout_sec=15.0, label="server"):
+    q = queue.Queue()
+
+    def _reader():
+        try:
+            for line in iter(proc.stdout.readline, ""):
+                q.put(line)
+        except Exception:
+            pass
+        finally:
+            q.put(None)
+
+    threading.Thread(target=_reader, daemon=True).start()
+    deadline = time.monotonic() + timeout_sec
+    while True:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            break
+        try:
+            line = q.get(timeout=min(rem, 0.25))
+        except queue.Empty:
+            continue
+        if line is None:
+            break
+        if line.startswith("PORT "):
+            return int(line.split()[1])
+
+    proc.terminate()
+    try:
+        _, err = proc.communicate(timeout=2)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        try:
+            _, err = proc.communicate(timeout=2)
+        except Exception:
+            err = ""
+    raise RuntimeError(f"{label} failed to start within {timeout_sec:.0f}s: {err}")
 
 ELFIN_VERSION = None
 
@@ -143,9 +186,23 @@ class CaseRunner:
         self.dir = os.path.join(CASES_DIR, name)
         shutil.rmtree(self.dir, ignore_errors=True)
         os.makedirs(self.dir, exist_ok=True)
+        self.home_dir = os.path.join(self.dir, "home")
+        os.makedirs(self.home_dir, exist_ok=True)
+        self.settings_path = os.path.join(self.home_dir, ".elfin", "settings.json")
         self.checks = Checker()
         self.artifacts = {}
         self.notes = []
+
+    def _isolated_env(self, strip_keys=(), env_extra=None):
+        skip = set(strip_keys) | {"ELFIN_SETTINGS_PATH"}
+        env = {k: v for k, v in os.environ.items() if k not in skip}
+        env["HOME"] = self.home_dir
+        env["USERPROFILE"] = self.home_dir
+        env["XDG_CONFIG_HOME"] = os.path.join(self.home_dir, ".config")
+        env["ELFIN_SETTINGS_PATH"] = self.settings_path
+        if env_extra:
+            env.update(env_extra)
+        return env
 
     # -- low level ---------------------------------------------------
     def start_server(self, steps):
@@ -156,19 +213,7 @@ class CaseRunner:
         proc = subprocess.Popen(
             [PY, MOCK, "--scenario", scenario, "--log", log],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8")
-        port = None
-        deadline = time.time() + 15
-        while time.time() < deadline:
-            line = proc.stdout.readline()
-            if not line:
-                break
-            if line.startswith("PORT "):
-                port = int(line.split()[1])
-                break
-        if port is None:
-            err = proc.stderr.read() if proc.poll() is not None else ""
-            proc.kill()
-            raise RuntimeError(f"mock provider failed to start: {err}")
+        port = read_port_with_deadline(proc, timeout_sec=15.0, label="mock provider")
         return proc, port, log
 
     def _execute(self, cmd, stdin_text, timeout, env, cwd):
@@ -229,18 +274,21 @@ class CaseRunner:
 
     def run_cli(self, args, steps=None, stdin_text=None, timeout=90, env_extra=None,
                 cwd=None, server=True):
-        env = {k: v for k, v in os.environ.items() if k not in
-               ("DEEPSEEK_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "NO_COLOR")}
-        if env_extra:
-            env.update(env_extra)
+        env = self._isolated_env(
+            strip_keys=("DEEPSEEK_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "NO_COLOR"),
+            env_extra=env_extra,
+        )
+        args = list(args)
         server_proc = None
         log = None
         if server:
             server_proc, port, log = self.start_server(steps or text_steps())
-            args = ["--base-url", f"http://127.0.0.1:{port}/v1", "--model", "mock-chat"] + list(args)
+            args = ["--base-url", f"http://127.0.0.1:{port}/v1", "--model", "mock-chat"] + args
+            if "--settings" not in args:
+                args = ["--settings", self.settings_path] + args
         try:
             exit_code, out, err, wall_ms, timed_out = self._execute(
-                [ELFIN] + list(args), stdin_text, timeout, env, cwd)
+                [ELFIN] + args, stdin_text, timeout, env, cwd)
         finally:
             self._stop(server_proc)
         requests = read_jsonl(log) if log else []
@@ -254,31 +302,19 @@ class CaseRunner:
         proc = subprocess.Popen(
             [PY, LIVE_PROXY, "--log", log],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8")
-        port = None
-        deadline = time.time() + 15
-        while time.time() < deadline:
-            line = proc.stdout.readline()
-            if not line:
-                break
-            if line.startswith("PORT "):
-                port = int(line.split()[1])
-                break
-        if port is None:
-            err = proc.stderr.read() if proc.poll() is not None else ""
-            proc.kill()
-            raise RuntimeError(f"live proxy failed to start: {err}")
+        port = read_port_with_deadline(proc, timeout_sec=15.0, label="live proxy")
         return proc, port, log
 
     def run_live(self, args, stdin_text=None, timeout=300, env_extra=None, cwd=None):
-        env = {k: v for k, v in os.environ.items() if k != "NO_COLOR"}
-        if env_extra:
-            env.update(env_extra)
+        env = self._isolated_env(strip_keys=("NO_COLOR",), env_extra=env_extra)
         proxy_proc, port, log = self.start_live_proxy()
         args = ["--base-url", f"http://127.0.0.1:{port}/v1",
                 "--model", os.environ.get("ELFIN_LIVE_MODEL", "deepseek-flash")] + list(args)
+        if "--settings" not in args:
+            args = ["--settings", self.settings_path] + args
         try:
             exit_code, out, err, wall_ms, timed_out = self._execute(
-                [ELFIN] + list(args), stdin_text, timeout, env, cwd)
+                [ELFIN] + args, stdin_text, timeout, env, cwd)
         finally:
             self._stop(proxy_proc)
         requests = read_jsonl(log)
@@ -310,6 +346,7 @@ class CaseRunner:
             "ttft": int(m.group(1)), "total": int(m.group(2)), "tps": float(m.group(3)),
             "turns": int(m.group(4)), "input": int(m.group(5)), "output": int(m.group(6)),
             "cache": int(m.group(7)),
+            "cache_hit": float(m.group(8)) if m.group(8) is not None else None,
         }
 
     def json_events(self, run):
@@ -912,11 +949,14 @@ def case_isolate():
               text_steps(1, content=("read ok",))[0]]
     r2 = c2.run(["--workspace", ws2, "-p", "read"], steps=steps2)
     c2.checks.eq(r2["exit"], 0, "baseline exit code 0")
-    c2.save("PASS")
+    c2.checks.contains(r2["stdout"], "[tool ok] read_file", "baseline read_file ok")
+    second2 = json.dumps(r2["requests"][1]["body"]["messages"]) if len(r2["requests"]) > 1 else ""
+    c2.checks.contains(second2, "isolated payload", "baseline returned file contents")
+    baseline_rec = c2.save(c2.status(), wall_ms=r2["wall_ms"])
     c.artifacts = {"isolated_wall_ms": r["wall_ms"], "inprocess_wall_ms": r2["wall_ms"]}
     c.notes.append(f"isolated wall {r['wall_ms']}ms vs in-process {r2['wall_ms']}ms")
-    return c.save("PASS" if c.checks.passed else "FAIL", wall_ms=r["wall_ms"],
-                  baseline_wall_ms=r2["wall_ms"])
+    iso_rec = c.save(c.status(), wall_ms=r["wall_ms"], baseline_wall_ms=r2["wall_ms"])
+    return [iso_rec, baseline_rec]
 
 
 def case_session_persist():
@@ -1107,19 +1147,24 @@ def case_sse_exhausted():
 
 
 def timed(args, n=5, env_extra=None, cwd=None):
-    env = {k: v for k, v in os.environ.items() if k not in ("NO_COLOR",)}
-    if env_extra:
-        env.update(env_extra)
-    times = []
-    for _ in range(n):
-        t0 = time.perf_counter()
-        p = subprocess.run([ELFIN] + args, stdin=subprocess.DEVNULL,
-                           capture_output=True, text=True, encoding="utf-8",
-                           errors="replace", cwd=cwd, env=env, timeout=60)
-        times.append((time.perf_counter() - t0) * 1000.0)
-        if p.returncode != 0:
-            times[-1] = None
-    return [t for t in times if t is not None]
+    with tempfile.TemporaryDirectory(prefix="elfin-timed-") as tmp_home:
+        env = {k: v for k, v in os.environ.items() if k not in ("NO_COLOR", "ELFIN_SETTINGS_PATH")}
+        env["HOME"] = tmp_home
+        env["USERPROFILE"] = tmp_home
+        env["XDG_CONFIG_HOME"] = os.path.join(tmp_home, ".config")
+        env["ELFIN_SETTINGS_PATH"] = os.path.join(tmp_home, ".elfin", "settings.json")
+        if env_extra:
+            env.update(env_extra)
+        times = []
+        for _ in range(n):
+            t0 = time.perf_counter()
+            p = subprocess.run([ELFIN] + args, stdin=subprocess.DEVNULL,
+                               capture_output=True, text=True, encoding="utf-8",
+                               errors="replace", cwd=cwd, env=env, timeout=60)
+            times.append((time.perf_counter() - t0) * 1000.0)
+            if p.returncode != 0:
+                times[-1] = None
+        return [t for t in times if t is not None]
 
 
 def case_perf():
@@ -1379,13 +1424,14 @@ def case_live_cache():
                    "cache_run2": hit,
                    "input_run2": metrics[-1]["input"] if metrics else None}
     c.notes.append(f"prompt cache: run1={c.artifacts['cache_run1']} run2={hit}")
+    prior_passed = c.checks.passed
     if hit > 0:
         c.checks.ok(True, "second identical prefix hit the prompt cache", f"cache={hit}")
         status = c.status()
     else:
         c.checks.ok(False, "second identical prefix hit the prompt cache",
                     "cache_read stayed 0; DeepSeek may not cache this model/prefix")
-        status = "INFO"
+        status = "INFO" if prior_passed else "FAIL"
     return c.save(status, wall_ms=r["wall_ms"], cache=hit)
 
 
@@ -1430,17 +1476,31 @@ def main():
     os.makedirs(CASES_DIR, exist_ok=True)
 
     results = []
+    ran_any_group = False
     for group in selected:
         if group == "live" and not os.environ.get("DEEPSEEK_API_KEY"):
             print("[SKIP] live group requires DEEPSEEK_API_KEY", flush=True)
             continue
+        ran_any_group = True
         for fn in CASES[group]:
             try:
                 produced = fn()
             except Exception as exc:  # keep going; surface the harness failure
                 print(f"[ERROR] {fn.__name__}: {exc}", flush=True)
-                import traceback
+                tb = traceback.format_exc()
                 traceback.print_exc()
+                results.append({
+                    "id": fn.__name__,
+                    "group": group,
+                    "status": "FAIL",
+                    "checks": [{
+                        "label": "harness execution",
+                        "ok": False,
+                        "detail": f"{type(exc).__name__}: {exc}",
+                    }],
+                    "notes": [tb],
+                    "artifacts": {},
+                })
                 continue
             if isinstance(produced, list):
                 results.extend(produced)
@@ -1462,7 +1522,9 @@ def main():
             if not f["ok"]:
                 print(f"        FAIL: {f['label']} :: {f['detail'][:300]}")
     print(f"\n{passed} passed, {failed} failed, {info} info, {len(results)} total")
-    return 0 if failed == 0 else 1
+    if failed > 0 or (ran_any_group and len(results) == 0):
+        return 1
+    return 0
 
 
 if __name__ == "__main__":

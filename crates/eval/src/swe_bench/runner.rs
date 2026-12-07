@@ -613,7 +613,7 @@ pub(crate) fn classify_swe_failure(
 ) -> &'static str {
     if resolved {
         "resolved"
-    } else if has_error && patch_bytes == 0 {
+    } else if has_error {
         "runtime_error"
     } else if run_status == "budget_exceeded:max_turns" {
         "budget_exhausted_turns"

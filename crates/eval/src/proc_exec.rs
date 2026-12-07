@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 static EVAL_PROC_SEQ: AtomicU64 = AtomicU64::new(1);
 const MAX_CAPTURE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_DISK_SAFETY_CAP: u64 = 2 * MAX_CAPTURE_BYTES;
 const POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 /// Single pinned production `std::process::Command::spawn()` call site for `elfin-eval`
@@ -77,13 +78,23 @@ impl Drop for TempIoFiles {
     }
 }
 
-fn read_bounded_file(path: &Path) -> Vec<u8> {
+fn read_bounded_file(path: &Path, cap: u64) -> Vec<u8> {
     let Ok(f) = File::open(path) else {
         return Vec::new();
     };
     let mut buf = Vec::new();
-    let _ = f.take(MAX_CAPTURE_BYTES).read_to_end(&mut buf);
+    let _ = f.take(cap).read_to_end(&mut buf);
     buf
+}
+
+fn combined_temp_output_bytes(temp_files: &TempIoFiles) -> u64 {
+    let out_len = std::fs::metadata(&temp_files.out_path)
+        .map(|m| m.len())
+        .unwrap_or(0);
+    let err_len = std::fs::metadata(&temp_files.err_path)
+        .map(|m| m.len())
+        .unwrap_or(0);
+    out_len.saturating_add(err_len)
 }
 
 /// Run a synchronous `Command` to completion under a wall-clock `timeout`, attaching it to a
@@ -92,6 +103,16 @@ fn read_bounded_file(path: &Path) -> Vec<u8> {
 pub(crate) fn run_command_with_timeout(
     cmd: &mut Command,
     timeout: Duration,
+    label: &str,
+) -> Result<Output, String> {
+    run_command_with_timeout_and_cap(cmd, timeout, MAX_CAPTURE_BYTES, MAX_DISK_SAFETY_CAP, label)
+}
+
+fn run_command_with_timeout_and_cap(
+    cmd: &mut Command,
+    timeout: Duration,
+    capture_cap: u64,
+    disk_cap: u64,
     label: &str,
 ) -> Result<Output, String> {
     let (temp_files, out_file, err_file) =
@@ -107,8 +128,21 @@ pub(crate) fn run_command_with_timeout(
     let deadline = Instant::now() + timeout;
     let status: ExitStatus = loop {
         match guard.try_wait() {
-            Ok(Some(st)) => break st,
+            Ok(Some(st)) => {
+                if combined_temp_output_bytes(&temp_files) > disk_cap {
+                    return Err(format!(
+                        "{label}: output exceeded safety cap ({disk_cap} bytes)"
+                    ));
+                }
+                break st;
+            }
             Ok(None) => {
+                if combined_temp_output_bytes(&temp_files) > disk_cap {
+                    guard.terminate_and_reap();
+                    return Err(format!(
+                        "{label}: output exceeded safety cap ({disk_cap} bytes)"
+                    ));
+                }
                 let now = Instant::now();
                 if now >= deadline {
                     guard.terminate_and_reap();
@@ -123,8 +157,8 @@ pub(crate) fn run_command_with_timeout(
         }
     };
 
-    let stdout = read_bounded_file(&temp_files.out_path);
-    let stderr = read_bounded_file(&temp_files.err_path);
+    let stdout = read_bounded_file(&temp_files.out_path, capture_cap);
+    let stderr = read_bounded_file(&temp_files.err_path, capture_cap);
     Ok(Output {
         status,
         stdout,
@@ -152,5 +186,30 @@ mod tests {
             .expect_err("sleeping child must time out");
         assert!(err.contains("timed out"), "{err}");
         assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn eval_command_aborts_when_output_exceeds_disk_safety_cap() {
+        let mut cmd = if cfg!(windows) {
+            let mut c = Command::new("cmd");
+            c.args([
+                "/C",
+                "for /L %i in (1,1,500) do @echo 1234567890123456789012345678901234567890",
+            ]);
+            c
+        } else {
+            let mut c = Command::new("sh");
+            c.args(["-c", "i=0; while [ $i -lt 500 ]; do echo 1234567890123456789012345678901234567890; i=$((i+1)); done"]);
+            c
+        };
+        let err = run_command_with_timeout_and_cap(
+            &mut cmd,
+            Duration::from_secs(10),
+            1024,
+            4096,
+            "cap-test",
+        )
+        .expect_err("excessive output must trip disk safety cap");
+        assert!(err.contains("output exceeded safety cap"), "{err}");
     }
 }
