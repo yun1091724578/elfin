@@ -490,15 +490,16 @@ async fn run_eval_suite() -> Vec<EvalResult> {
         ReqwestTransport::new().expect("reqwest transport"),
     )));
     let app = App::new();
+    let provider_plugin = Arc::new(ProviderPlugin::with_transport(recorder.clone()));
     let fiber = app
         .plugin(
-            Arc::new(ProviderPlugin::with_transport(recorder.clone())),
+            Arc::clone(&provider_plugin) as Arc<dyn cordis::core::Plugin>,
             cfg_json,
         )
         .await
-        .expect("mount ProviderPlugin on rust-cordis 0.1.8");
+        .expect("mount ProviderPlugin on rust-cordis 0.3.0");
     assert_eq!(fiber.state(), FiberState::Active);
-    let svc = ProviderService::of(&app.root).expect("resolve provider@1");
+    let svc = provider_plugin.service().expect("resolve provider@1");
 
     // -------------------------------------------------------------------------
     // E01: Cordis 0.1.8 Dual-Face (call_iface + call_iface_stream + list_models + correlation_id)
@@ -1414,11 +1415,15 @@ fn drain_on_timeout(instance: &Instance) {
     {
         let cancel_app = App::new();
         let cfg_val = serde_json::to_value(build_plugin_config()).unwrap();
+        let cancel_plugin = Arc::new(ProviderPlugin::new());
         cancel_app
-            .plugin(Arc::new(ProviderPlugin::new()), cfg_val)
+            .plugin(
+                Arc::clone(&cancel_plugin) as Arc<dyn cordis::core::Plugin>,
+                cfg_val,
+            )
             .await
             .expect("mount cancel app");
-        let cancel_svc = ProviderService::of(&cancel_app.root).expect("resolve");
+        let cancel_svc = cancel_plugin.service().expect("resolve");
         let token = CancelToken::new();
         let mut opts = default_opts(1024);
         opts.cancel = Some(token.clone());
@@ -1524,14 +1529,15 @@ fn drain_on_timeout(instance: &Instance) {
         )));
         let rec_app = App::new();
         let cfg_val = serde_json::to_value(build_plugin_config()).unwrap();
+        let rec_plugin = Arc::new(ProviderPlugin::with_transport(tap_rec.clone()));
         rec_app
             .plugin(
-                Arc::new(ProviderPlugin::with_transport(tap_rec.clone())),
+                Arc::clone(&rec_plugin) as Arc<dyn cordis::core::Plugin>,
                 cfg_val,
             )
             .await
             .expect("mount rec app");
-        let rec_svc = ProviderService::of(&rec_app.root).expect("resolve");
+        let rec_svc = rec_plugin.service().expect("resolve");
 
         let ctx = Context {
             system_prompt: Some("Reply concisely.".to_string()),
@@ -1574,14 +1580,15 @@ fn drain_on_timeout(instance: &Instance) {
             replay_model.compat = Some(deepseek_compat());
             replay_model.cost = deepseek_cost();
             let replay_res: std::result::Result<AssistantMessage, String> = async {
+                let replay_plugin = Arc::new(ProviderPlugin::with_transport(replay));
                 replay_app
                     .plugin(
-                        Arc::new(ProviderPlugin::with_transport(replay)),
+                        Arc::clone(&replay_plugin) as Arc<dyn cordis::core::Plugin>,
                         json!(null),
                     )
                     .await
                     .map_err(|e| format!("mount replay plugin: {e}"))?;
-                let replay_svc = ProviderService::of(&replay_app.root).expect("resolve replay");
+                let replay_svc = replay_plugin.service().expect("resolve replay");
                 replay_svc.register_model("ds-chat", replay_model);
                 let (replayed_msg, _) =
                     run_one_stream(&replay_svc, "ds-chat", ctx, default_opts(128)).await?;

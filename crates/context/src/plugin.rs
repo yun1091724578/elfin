@@ -4,9 +4,10 @@ use crate::config::{validate_config, ContextPluginConfig, MAX_OVERFLOW_RETRIES_H
 use crate::error::ContextError;
 use crate::policy::{ContextPolicy, ContextSummarizer};
 use crate::service::ContextService;
-use cordis::core::{BoxFuture, Config, Ctx, Dyn, Plugin, ValidationError};
+use cordis::core::{BoxFuture, Config, Ctx, Disposable, Plugin, ValidationError};
+use elfin_contracts::ContextContractService;
 use elfin_ir::CONTEXT_SERVICE_KEY;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 const PROVIDER_SERVICE_KEY: &str = "provider@1";
 
@@ -19,6 +20,7 @@ const PROVIDER_SERVICE_KEY: &str = "provider@1";
 pub struct ContextPlugin {
     custom_policy: Option<Arc<dyn ContextPolicy>>,
     custom_summarizer: Option<Arc<dyn ContextSummarizer>>,
+    mounted: Arc<RwLock<Option<Arc<ContextService>>>>,
 }
 
 impl ContextPlugin {
@@ -34,6 +36,14 @@ impl ContextPlugin {
     pub fn with_summarizer(mut self, summarizer: Arc<dyn ContextSummarizer>) -> Self {
         self.custom_summarizer = Some(summarizer);
         self
+    }
+
+    /// Host-side control-plane handle to the currently mounted [`ContextService`].
+    pub fn service(&self) -> Option<Arc<ContextService>> {
+        self.mounted
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 }
 
@@ -91,9 +101,10 @@ impl Plugin for ContextPlugin {
         ]
     }
 
-    fn apply_volatile(&self, ctx: &Ctx, values: &[(String, Config)]) -> cordis::core::Result<()> {
-        let svc =
-            ContextService::of(ctx).map_err(|e| -> cordis::core::Error { e.to_string().into() })?;
+    fn apply_volatile(&self, _ctx: &Ctx, values: &[(String, Config)]) -> cordis::core::Result<()> {
+        let svc = self.service().ok_or_else(|| -> cordis::core::Error {
+            "elfin-context plugin is not mounted".into()
+        })?;
         svc.update_config(|cfg| {
             for (path, val) in values {
                 match path.as_str() {
@@ -193,6 +204,7 @@ impl Plugin for ContextPlugin {
     fn apply(&self, ctx: Ctx, config: Config) -> BoxFuture<cordis::core::Result<()>> {
         let custom_policy = self.custom_policy.clone();
         let custom_summarizer = self.custom_summarizer.clone();
+        let mounted = Arc::clone(&self.mounted);
         Box::pin(async move {
             let parsed: ContextPluginConfig = if config.is_null() {
                 ContextPluginConfig::default()
@@ -210,8 +222,17 @@ impl Plugin for ContextPlugin {
                 custom_summarizer,
                 ctx.clone(),
             ));
-            let dyn_service = Dyn::shared(Arc::clone(&service)).with_adapter(service);
-            ctx.provide(CONTEXT_SERVICE_KEY, dyn_service)?;
+            ContextContractService::provide(&ctx, Arc::clone(&service))?;
+            *mounted.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&service));
+            let mounted_clear = Arc::clone(&mounted);
+            ctx.effect(move |_| {
+                Disposable::sync(move || {
+                    let mut slot = mounted_clear.write().unwrap_or_else(|e| e.into_inner());
+                    if slot.as_ref().is_some_and(|s| Arc::ptr_eq(s, &service)) {
+                        *slot = None;
+                    }
+                })
+            });
             Ok(())
         })
     }

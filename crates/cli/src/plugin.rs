@@ -4,6 +4,7 @@ use crate::service::{CliService, CLI_SERVICE_KEY};
 use cordis::core::{BoxFuture, Config, Ctx, Dyn, Inject, Plugin, Result, ValidationError};
 use elfin_engine::{EngineService, ENGINE_SERVICE_KEY};
 use elfin_provider::{ProviderService, PROVIDER_SERVICE_KEY};
+use elfin_tools::ToolsService;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
@@ -12,22 +13,19 @@ pub struct CliPlugin {
     io: Option<Arc<dyn TerminalIo>>,
     auto_approve: Option<Arc<AtomicBool>>,
     runtime_api_key: Option<String>,
+    provider: Option<Arc<ProviderService>>,
+    tools: Option<Arc<ToolsService>>,
 }
 
 impl CliPlugin {
     pub fn new() -> Self {
-        Self {
-            io: None,
-            auto_approve: None,
-            runtime_api_key: None,
-        }
+        Self::default()
     }
 
     pub fn with_io(io: Arc<dyn TerminalIo>) -> Self {
         Self {
             io: Some(io),
-            auto_approve: None,
-            runtime_api_key: None,
+            ..Self::default()
         }
     }
 
@@ -38,12 +36,22 @@ impl CliPlugin {
         Self {
             io: Some(io),
             auto_approve: Some(auto_approve),
-            runtime_api_key: None,
+            ..Self::default()
         }
     }
 
     pub fn with_runtime_api_key(mut self, key: Option<String>) -> Self {
         self.runtime_api_key = key;
+        self
+    }
+
+    pub fn with_provider(mut self, provider: Option<Arc<ProviderService>>) -> Self {
+        self.provider = provider;
+        self
+    }
+
+    pub fn with_tools(mut self, tools: Option<Arc<ToolsService>>) -> Self {
+        self.tools = tools;
         self
     }
 }
@@ -95,6 +103,8 @@ impl Plugin for CliPlugin {
             .unwrap_or_else(|| Arc::new(StdTerminalIo::default()));
         let auto_approve = self.auto_approve.clone();
         let runtime_api_key = self.runtime_api_key.clone();
+        let provider = self.provider.clone();
+        let tools = self.tools.clone();
         Box::pin(async move {
             let parsed: CliPluginConfig = if config.is_null() {
                 CliPluginConfig::default()
@@ -107,8 +117,6 @@ impl Plugin for CliPlugin {
                 return Err(format!("invalid elfin-cli config: {}", issues.join("; ")).into());
             }
             let engine = EngineService::of(&ctx)?;
-            let provider = ProviderService::of(&ctx).ok();
-            let tools = elfin_tools::ToolsService::of(&ctx).ok();
             let mut service = CliService::with_provider(engine, provider, parsed, io)
                 .with_runtime_api_key(runtime_api_key)
                 .with_tools(tools);

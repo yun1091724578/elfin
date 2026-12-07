@@ -278,8 +278,9 @@ async fn p1_tools_service_immutable_root_strict_volatile_and_cancel_parity() {
     let ws = TempWorkspace::new("svc");
     let other_ws = TempWorkspace::new("svc_other");
     let app = App::new();
+    let plugin = Arc::new(ToolsPlugin::new());
     app.plugin(
-        Arc::new(ToolsPlugin::new()),
+        Arc::clone(&plugin) as Arc<dyn Plugin>,
         json!({
             "workspace_root": ws.path().to_string_lossy(),
             "enable_shell": true,
@@ -288,13 +289,12 @@ async fn p1_tools_service_immutable_root_strict_volatile_and_cancel_parity() {
     .await
     .expect("mount tools plugin");
     let ctx = &app.root;
-    let svc: Arc<ToolsService> = ToolsService::of(ctx).expect("resolve tools");
+    let svc: Arc<ToolsService> = plugin.service().expect("resolve tools");
 
     let mut bad_cfg = svc.config();
     bad_cfg.workspace_root = Some(other_ws.path().to_string_lossy().into_owned());
     assert!(svc.apply_config(bad_cfg).is_err());
 
-    let plugin = ToolsPlugin::new();
     assert!(plugin
         .apply_volatile(ctx, &[("max_read_lines".into(), Value::Null)])
         .is_err());

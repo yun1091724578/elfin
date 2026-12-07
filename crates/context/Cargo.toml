@@ -8,6 +8,7 @@ description = "Tier-1 KV-cache-friendly context@1 projection, pruning, summariza
 
 [dependencies]
 elfin-ir.workspace = true
+elfin-contracts.workspace = true
 cordis.workspace = true
 serde.workspace = true
 serde_json.workspace = true

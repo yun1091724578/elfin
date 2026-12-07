@@ -3,11 +3,12 @@ use crate::error::{EngineError, EngineResult};
 use crate::policy::{ToolCallContext, ToolDecision, ToolPolicy, TOOL_DENIED_PREFIX};
 use crate::session::Clock;
 use cordis::core::{CallOptions, CancelToken, Ctx};
+use elfin_contracts::ToolsContractClient;
 use elfin_ir::{
     ToolDefinition, ToolExecutionOutput, ToolExecutionRequest, ToolOutputStreamKind,
     ToolResultMessage, ToolSpec, ToolStreamFrame, UserContent,
 };
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
@@ -62,21 +63,11 @@ pub(crate) async fn snapshot_tool_catalog(
         empty.read_only_mode = read_only_mode;
         return Ok(empty);
     }
-    let raw = ctx
-        .call_iface_with(
-            TOOLS_SERVICE_KEY,
-            1,
-            "list",
-            json!({}),
-            CallOptions::new().with_cancel(cancel.clone()),
-        )
+    let specs = ToolsContractClient::new(ctx)
+        .with_options(CallOptions::new().with_cancel(cancel.clone()))
+        .list()
         .await
         .map_err(|err| EngineError::protocol(format!("tools@1::list failed: {err}")))?;
-    let specs: Vec<ToolSpec> = serde_json::from_value(raw).map_err(|err| {
-        EngineError::protocol(format!(
-            "tools@1::list returned invalid ToolSpec list: {err}"
-        ))
-    })?;
     let mut seen_names = BTreeSet::new();
     let mut by_name = BTreeMap::new();
     let mut filtered_write_tools = BTreeSet::new();
@@ -569,27 +560,20 @@ async fn invoke_tools_service(
         arguments,
         timeout_ms,
     };
-    let args_val = serde_json::to_value(&req).map_err(|err| {
-        make_error_result(
-            call,
-            format!("failed to serialize tool execution request: {err}"),
-            clock,
-        )
-    })?;
 
     let started = tokio::time::Instant::now();
-    let is_streaming_tools = ctx
+    let mut opts = CallOptions::new().with_cancel(tool_cancel.clone());
+    if let Some(rem) = remaining {
+        opts = opts.with_timeout(rem);
+    }
+
+    let has_execute_stream = ctx
         .get(TOOLS_SERVICE_KEY)
         .and_then(|d| d.adapter())
-        .is_some_and(|iface| iface.is_async_stream());
-    if !is_streaming_tools {
-        let call_fut = ctx.call_iface_with(
-            TOOLS_SERVICE_KEY,
-            1,
-            "execute",
-            args_val,
-            CallOptions::new().with_cancel(tool_cancel.clone()),
-        );
+        .is_some_and(|iface| iface.is_method_stream("execute_stream"));
+    if !has_execute_stream {
+        let client = ToolsContractClient::new(ctx).with_options(opts);
+        let call_fut = client.execute(req);
         let raw_outcome = match deadline {
             Some(dl) => match tokio::time::timeout_at(dl, call_fut).await {
                 Ok(res) => res,
@@ -609,23 +593,15 @@ async fn invoke_tools_service(
             None => call_fut.await,
         };
         return match raw_outcome {
-            Ok(raw) => match serde_json::from_value::<ToolExecutionOutput>(raw) {
-                Ok(out) => Ok(out),
-                Err(err) => Ok(ToolExecutionOutput::err_text(format!(
-                    "tools@1::execute returned invalid ToolExecutionOutput: {err}"
-                ))),
-            },
+            Ok(out) => Ok(out),
             Err(err) => map_tools_rpc_error(call, err, clock),
         };
     }
 
-    let mut stream = match ctx.call_iface_stream_with(
-        TOOLS_SERVICE_KEY,
-        1,
-        "execute",
-        args_val,
-        CallOptions::new().with_cancel(tool_cancel.clone()),
-    ) {
+    let mut stream = match ToolsContractClient::new(ctx)
+        .with_options(opts)
+        .execute_stream(req)
+    {
         Ok(s) => s,
         Err(err) => {
             return map_tools_rpc_error(call, err, clock);
@@ -694,7 +670,7 @@ fn map_tools_rpc_error(
     if let Some(payload) = find_error_payload(err.as_ref()) {
         let is_infra_cat = matches!(
             payload.category.as_str(),
-            "transport" | "protocol" | "lifecycle" | "cancel"
+            "transport" | "protocol" | "lifecycle" | "cancel" | "timeout"
         );
         if is_infra_cat && payload.certainty == "unknown" {
             return Err(make_error_result(

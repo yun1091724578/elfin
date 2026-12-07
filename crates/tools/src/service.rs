@@ -9,16 +9,12 @@ use crate::fs_tools::{
 };
 use crate::sandbox::WorkspaceSandbox;
 use crate::shell::{exec_shell_with_sink, shell_spec};
-use crate::wire_dispatch::{
-    cancel_err, decode_execute_request, err_future, protocol_err, send_final_stream_frame,
-    stream_unary_call, tools_has_method, tools_methods, unknown_method_err, TOOLS_SERVICE_NAME,
-    TOOLS_SERVICE_VERSION, TOOLS_STREAM_WINDOW,
-};
+use crate::wire_dispatch::{cancel_payload, send_final_stream_frame};
 use crate::write_tool::{delete_file_spec, exec_delete_file, exec_write_file, write_file_spec};
 use cordis::core::{
-    BoxFuture, CallContext, CancelToken, Config, Ctx, ExternService, ResolveError, StreamSink,
+    run_blocking_io, BlockingError, CallContext, CancelToken, ErrorPayload, StreamSink,
 };
-use cordis_process::{run_blocking_io, BlockingError};
+use elfin_contracts::ToolsContract;
 use elfin_ir::{ToolExecutionOutput, ToolExecutionRequest, ToolSpec};
 use std::sync::{Arc, RwLock};
 
@@ -42,10 +38,6 @@ impl ToolsService {
             sandbox: Arc::new(sandbox),
             read_ledger: Arc::new(ReadLedger::default()),
         })
-    }
-
-    pub fn of(ctx: &Ctx) -> std::result::Result<Arc<Self>, ResolveError> {
-        ctx.require_as::<Self>(TOOLS_SERVICE_KEY)
     }
 
     pub fn sandbox(&self) -> &WorkspaceSandbox {
@@ -287,118 +279,60 @@ impl ToolsService {
     }
 }
 
-impl ExternService for ToolsService {
-    fn service(&self) -> &str {
-        TOOLS_SERVICE_NAME
+#[cordis::service_impl]
+impl ToolsContract for ToolsService {
+    async fn list(
+        &self,
+        _call_ctx: CallContext,
+    ) -> std::result::Result<Vec<ToolSpec>, ErrorPayload> {
+        Ok(self.list())
     }
 
-    fn version(&self) -> u32 {
-        TOOLS_SERVICE_VERSION
-    }
-
-    fn methods(&self) -> Vec<String> {
-        tools_methods()
-    }
-
-    fn has_method(&self, method: &str) -> bool {
-        tools_has_method(method)
-    }
-
-    fn trace_native_calls(&self) -> bool {
-        true
-    }
-
-    fn stream_window(&self) -> usize {
-        TOOLS_STREAM_WINDOW
-    }
-
-    fn is_async_stream(&self) -> bool {
-        true
-    }
-
-    fn call(
+    async fn execute(
         &self,
         call_ctx: CallContext,
-        method: String,
-        args: Config,
-    ) -> BoxFuture<cordis::core::Result<Config>> {
-        match method.as_str() {
-            "list" => {
-                let specs = self.list();
-                Box::pin(async move {
-                    serde_json::to_value(&specs).map_err(|e| {
-                        protocol_err(
-                            format!("failed to serialize tools@1::list response: {e}"),
-                            "unknown",
-                            "unknown",
-                        )
-                    })
-                })
+        mut req: ToolExecutionRequest,
+    ) -> std::result::Result<ToolExecutionOutput, ErrorPayload> {
+        if let Some(deadline_ms) = call_ctx.deadline_ms() {
+            req.timeout_ms = Some(match req.timeout_ms {
+                Some(t) => t.min(deadline_ms),
+                None => deadline_ms,
+            });
+        }
+        match self.execute_checked(req, call_ctx.cancel().clone()).await {
+            ToolExecOutcome::Completed(out) => Ok(out),
+            ToolExecOutcome::Cancelled { certainty, message } => {
+                Err(cancel_payload(message, certainty))
             }
-            "execute" => {
-                let req = match decode_execute_request(args) {
-                    Ok(r) => r,
-                    Err(err) => return err_future(err),
-                };
-                let cancel = call_ctx.cancel().clone();
-                let svc = ToolsService {
-                    config: Arc::clone(&self.config),
-                    sandbox: Arc::clone(&self.sandbox),
-                    read_ledger: Arc::clone(&self.read_ledger),
-                };
-                Box::pin(async move {
-                    match svc.execute_checked(req, cancel).await {
-                        ToolExecOutcome::Completed(out) => {
-                            serde_json::to_value(&out).map_err(|e| {
-                                protocol_err(
-                                    format!("failed to serialize tools@1::execute output: {e}"),
-                                    "unknown",
-                                    "unknown",
-                                )
-                            })
-                        }
-                        ToolExecOutcome::Cancelled { certainty, message } => {
-                            Err(cancel_err(message, certainty))
-                        }
-                    }
-                })
-            }
-            other => err_future(unknown_method_err(other)),
         }
     }
 
-    fn call_stream(
+    async fn execute_stream(
         &self,
         call_ctx: CallContext,
-        method: String,
-        args: Config,
+        mut req: ToolExecutionRequest,
         sink: StreamSink,
-    ) -> BoxFuture<cordis::core::Result<()>> {
-        if method != "execute" {
-            return stream_unary_call(self.call(call_ctx, method, args), sink);
+    ) -> std::result::Result<(), ErrorPayload> {
+        if let Some(deadline_ms) = call_ctx.deadline_ms() {
+            req.timeout_ms = Some(match req.timeout_ms {
+                Some(t) => t.min(deadline_ms),
+                None => deadline_ms,
+            });
         }
-        let req = match decode_execute_request(args) {
-            Ok(r) => r,
-            Err(err) => return err_future(err),
-        };
-        let cancel = call_ctx.cancel().clone();
-        let svc = ToolsService {
-            config: Arc::clone(&self.config),
-            sandbox: Arc::clone(&self.sandbox),
-            read_ledger: Arc::clone(&self.read_ledger),
-        };
-        Box::pin(async move {
-            match svc
-                .execute_checked_with_sink(req, cancel, Some(&sink))
-                .await
-            {
-                ToolExecOutcome::Completed(out) => {
-                    send_final_stream_frame(&sink, out, "unknown", "unknown").await
-                }
-                ToolExecOutcome::Cancelled { certainty, message } => {
-                    Err(cancel_err(message, certainty))
-                }
+        match self
+            .execute_checked_with_sink(req, call_ctx.cancel().clone(), Some(&sink))
+            .await
+        {
+            ToolExecOutcome::Completed(out) => {
+                send_final_stream_frame(&sink, out, "unknown", "unknown")
+                    .await
+                    .map_err(|e| *e)
             }
-        })
+            ToolExecOutcome::Cancelled { certainty, message } => {
+                let payload = cancel_payload(message, certainty);
+                let _ = sink.fail_after_drain_payload(payload.clone());
+                Err(payload)
+            }
+        }
     }
 }

@@ -355,7 +355,7 @@ async fn cordis_context_plugin_prepare_overflow_estimate_volatile_and_summarizer
         stream_error: None,
     }]));
 
-    let plugin = ContextPlugin::new();
+    let plugin = Arc::new(ContextPlugin::new());
     assert!(plugin.config_schema().is_some());
     assert!(plugin
         .validate(json!({ "soft_prune_tokens": 2000, "hard_compact_tokens": 1000 }))
@@ -374,7 +374,7 @@ async fn cordis_context_plugin_prepare_overflow_estimate_volatile_and_summarizer
     .await
     .expect("mount provider@1");
     app.plugin(
-        Arc::new(plugin),
+        Arc::clone(&plugin) as Arc<dyn Plugin>,
         json!({
             "soft_prune_tokens": 300,
             "hard_compact_tokens": 600,
@@ -480,8 +480,8 @@ async fn cordis_context_plugin_prepare_overflow_estimate_volatile_and_summarizer
     assert!(ov.prepared.is_some());
 
     // 4. apply_volatile hot-reload
-    let svc = elfin_context::ContextService::of(&app.root).expect("svc");
-    ContextPlugin::new()
+    let svc = plugin.service().expect("svc");
+    plugin
         .apply_volatile(&app.root, &[("auto_summarize".to_string(), json!(false))])
         .expect("volatile");
     assert!(!svc.config().auto_summarize);

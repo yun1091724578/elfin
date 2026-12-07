@@ -87,7 +87,7 @@ pub fn builtin_golden_suite() -> Vec<EvalCase> {
                     needle: "gamma".to_string(),
                 },
                 EvalAssertion::TraceRecorded {
-                    name: "tools@1.execute".to_string(),
+                    name: "tools@1.execute_stream".to_string(),
                 },
             ],
             max_turns: 6,

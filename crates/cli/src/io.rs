@@ -5,8 +5,8 @@ use crate::editor::{
     select_menu_crossterm, watch_interrupt_crossterm, PromptOutcome,
 };
 use crate::markdown::sanitize_terminal_text;
+use cordis::core::{run_blocking_io, BlockingError};
 use cordis::core::{BoxFuture, CancelToken};
-use cordis_process::{run_blocking_io, BlockingError};
 use elfin_engine::{
     ApprovalDecision, ApprovalProvider, EngineError, EngineResult, SessionApprovalService,
     ToolCallContext,

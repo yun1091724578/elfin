@@ -1,5 +1,5 @@
+use cordis::core::run_blocking_io;
 use cordis::core::{App, CancelToken};
-use cordis_process::run_blocking_io;
 use elfin_context::{
     estimate_context_tokens, ContextPlugin, ContextPolicy, ContextPolicyConfig, ContextView,
     DefaultContextPolicy,

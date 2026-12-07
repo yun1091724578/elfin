@@ -247,10 +247,11 @@ async fn read_image_and_composite_mcp_e2e_with_approval_streaming_and_cancel() {
     let dup_app = App::new();
     dup_app
         .plugin(
-            Arc::new(CompositeToolsPlugin::new(vec![
-                Arc::clone(&local_tools) as Arc<dyn ExternService>,
-                Arc::clone(&local_tools) as Arc<dyn ExternService>,
-            ])),
+            Arc::new(
+                CompositeToolsPlugin::new(vec![])
+                    .with_tools_contract(Arc::clone(&local_tools))
+                    .with_tools_contract(Arc::clone(&local_tools)),
+            ),
             json!({}),
         )
         .await
@@ -423,7 +424,8 @@ async fn read_image_and_composite_mcp_e2e_with_approval_streaming_and_cancel() {
     .expect("provider");
     app.plugin(
         Arc::new(
-            CompositeToolsPlugin::new(vec![Arc::clone(&local_tools) as Arc<dyn ExternService>])
+            CompositeToolsPlugin::new(vec![])
+                .with_tools_contract(Arc::clone(&local_tools))
                 .with_mcp_service(Arc::clone(&mcp_svc)),
         ),
         json!({}),

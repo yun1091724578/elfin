@@ -1,6 +1,6 @@
 use bytes::Bytes;
+use cordis::core::run_blocking_io;
 use cordis::core::{App, CancelToken};
-use cordis_process::run_blocking_io;
 use elfin_engine::{
     EnginePlugin, EngineService, RunRequest, SessionApprovalPlugin, SessionApprovalService,
     TurnBudget,

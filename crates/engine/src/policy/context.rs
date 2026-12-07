@@ -5,9 +5,8 @@ use crate::config::{ContextBackendMode, EnginePluginConfig};
 use crate::error::{EngineError, EngineResult};
 use cordis::core::{BoxFuture, CallOptions, CancelToken, Ctx};
 use elfin_ir::{
-    CompactionCheckpoint, ContentBlock, Context, ContextOverflowRequest, ContextOverflowResponse,
-    ContextPrepareRequest, ContextPrepareResponse, Message, ToolChoice, ToolDefinition,
-    UserContent,
+    CompactionCheckpoint, ContentBlock, Context, ContextOverflowRequest, ContextPrepareRequest,
+    ContextPrepareResponse, Message, ToolChoice, ToolDefinition, UserContent,
 };
 use std::sync::Arc;
 
@@ -180,22 +179,11 @@ impl ContextPolicy for CordisContextPolicy {
             if cancel.is_cancelled() {
                 return Err(EngineError::cancelled("context@1::prepare cancelled"));
             }
-            let req_val = serde_json::to_value(&req).map_err(|e| {
-                EngineError::protocol(format!("failed to serialize context@1::prepare: {e}"))
-            })?;
-            let raw = ctx
-                .call_iface_with(
-                    CONTEXT_SERVICE_KEY,
-                    1,
-                    "prepare",
-                    req_val,
-                    CallOptions::new().with_cancel(cancel.clone()),
-                )
+            let resp = elfin_contracts::ContextContractClient::new(&ctx)
+                .with_options(CallOptions::new().with_cancel(cancel.clone()))
+                .prepare(req)
                 .await
                 .map_err(|e| map_context_rpc_error(e, &cancel))?;
-            let resp: ContextPrepareResponse = serde_json::from_value(raw).map_err(|e| {
-                EngineError::protocol(format!("invalid context@1::prepare response: {e}"))
-            })?;
             Ok(from_prepare_response(resp))
         })
     }
@@ -220,22 +208,11 @@ impl ContextPolicy for CordisContextPolicy {
             if cancel.is_cancelled() {
                 return Err(EngineError::cancelled("context@1::on_overflow cancelled"));
             }
-            let req_val = serde_json::to_value(&req).map_err(|e| {
-                EngineError::protocol(format!("failed to serialize context@1::on_overflow: {e}"))
-            })?;
-            let raw = ctx
-                .call_iface_with(
-                    CONTEXT_SERVICE_KEY,
-                    1,
-                    "on_overflow",
-                    req_val,
-                    CallOptions::new().with_cancel(cancel.clone()),
-                )
+            let resp = elfin_contracts::ContextContractClient::new(&ctx)
+                .with_options(CallOptions::new().with_cancel(cancel.clone()))
+                .on_overflow(req)
                 .await
                 .map_err(|e| map_context_rpc_error(e, &cancel))?;
-            let resp: ContextOverflowResponse = serde_json::from_value(raw).map_err(|e| {
-                EngineError::protocol(format!("invalid context@1::on_overflow response: {e}"))
-            })?;
             Ok(resp.prepared.map(from_prepare_response))
         })
     }

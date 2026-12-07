@@ -1,8 +1,8 @@
 use cordis::core::App;
 use elfin_provider::{
     AssistantMessageEvent, ContentBlock, Context, MaxTokensField, Message, Model, OpenAiCompat,
-    ProviderPlugin, ProviderService, ReqwestTransport, SecretString, StreamOptions, TapeRecorder,
-    ThinkingFormat, ToolDefinition,
+    ProviderPlugin, ReqwestTransport, SecretString, StreamOptions, TapeRecorder, ThinkingFormat,
+    ToolDefinition,
 };
 use serde_json::json;
 use std::sync::Arc;
@@ -20,14 +20,15 @@ async fn test_provider(label: &str, model: Model, api_key: String, with_tool: bo
         ReqwestTransport::new().expect("reqwest transport"),
     )));
     let app = App::new();
+    let plugin = Arc::new(ProviderPlugin::with_transport(recorder.clone()));
     app.plugin(
-        Arc::new(ProviderPlugin::with_transport(recorder.clone())),
+        Arc::clone(&plugin) as Arc<dyn cordis::core::Plugin>,
         json!(null),
     )
     .await
     .expect("mount provider plugin");
 
-    let svc = ProviderService::of(&app.root).expect("resolve provider@1");
+    let svc = plugin.service().expect("resolve provider@1");
     svc.register_model("target", model);
 
     let mut ctx = Context {

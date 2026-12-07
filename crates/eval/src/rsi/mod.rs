@@ -3,7 +3,7 @@
 //!
 //! Architecture & hygiene invariants:
 //! - All filesystem I/O, SHA-256 hashing, and baseline `rustc` compilation execute inside top-level
-//!   synchronous helpers offloaded via `cordis_process::run_blocking_io`.
+//!   synchronous helpers offloaded via `cordis::core::run_blocking_io`.
 //! - Candidate proposals are produced by a real `elfin` `App` (`ProviderPlugin` +
 //!   `ToolsPlugin` with `read_file`/`edit_file`/`shell` + `SessionApprovalPlugin` + `EnginePlugin`)
 //!   and gated by `MethodIoSchema` staging, `expected_sha256` pinning, pre-warmed canary

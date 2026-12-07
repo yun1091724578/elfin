@@ -3,8 +3,7 @@ use elfin_ir::ToolStreamFrame;
 use elfin_tools::remote::validate_remote_config;
 use elfin_tools::remote::wire::{read_bounded_line, BoundedLine};
 use elfin_tools::{
-    RemoteToolsConfig, RemoteToolsPlugin, RemoteToolsService, ToolExecutionRequest,
-    ToolsPluginConfig, ToolsService,
+    RemoteToolsConfig, RemoteToolsPlugin, ToolExecutionRequest, ToolsPluginConfig, ToolsService,
 };
 use serde_json::json;
 use std::io::Cursor;
@@ -138,20 +137,15 @@ async fn remote_tools_t3_streams_live_shell_deltas_and_records_variant_sha256() 
     .await
     .expect("mount remote tools");
 
-    let mut stream = app
-        .root
-        .call_iface_stream_with(
-            "tools@1",
-            1,
-            "execute",
-            json!({
-                "tool_call_id": "tc-stream-1",
-                "name": "shell",
-                "arguments": { "command": "echo hello-t3-stream" }
-            }),
-            CallOptions::new().with_cancel(CancelToken::new()),
-        )
-        .expect("call_iface_stream_with");
+    let mut stream = elfin_contracts::ToolsContractClient::new(&app.root)
+        .with_options(CallOptions::new().with_cancel(CancelToken::new()))
+        .execute_stream(elfin_ir::ToolExecutionRequest {
+            tool_call_id: "tc-stream-1".to_string(),
+            name: "shell".to_string(),
+            arguments: json!({ "command": "echo hello-t3-stream" }),
+            timeout_ms: None,
+        })
+        .expect("execute_stream");
 
     let mut deltas = Vec::new();
     let mut finals = Vec::new();
@@ -190,12 +184,12 @@ async fn remote_tools_t3_streams_live_shell_deltas_and_records_variant_sha256() 
     let recs = traces.lock().unwrap().clone();
     assert!(
         recs.iter().any(|r| {
-            r.name.as_ref() == "tools@1.execute"
+            r.name.as_ref() == "tools@1.execute_stream"
                 && r.variant_sha256
                     .as_deref()
                     .is_some_and(|sha| sha.len() == 64)
         }),
-        "expected variant_sha256 recorded on tools@1.execute trace: {recs:?}"
+        "expected variant_sha256 recorded on tools@1.execute_stream trace: {recs:?}"
     );
     app.close().await;
 }
@@ -205,9 +199,10 @@ async fn remote_tools_sandbox_policy_reports_truthful_caps_and_strict_fails_clos
     let ws = TempWorkspace::new("t3_sandbox");
 
     let app_adv = App::new();
+    let adv_plugin = Arc::new(RemoteToolsPlugin::new());
     app_adv
         .plugin(
-            Arc::new(RemoteToolsPlugin::new()),
+            Arc::clone(&adv_plugin) as Arc<dyn cordis::core::Plugin>,
             json!({
                 "workspace_root": ws.path().to_string_lossy(),
                 "worker_path": env!("CARGO_BIN_EXE_elfin-tools-worker"),
@@ -219,7 +214,7 @@ async fn remote_tools_sandbox_policy_reports_truthful_caps_and_strict_fails_clos
         )
         .await
         .expect("advisory sandbox policy must mount");
-    let svc = RemoteToolsService::of(&app_adv.root).expect("resolve RemoteToolsService");
+    let svc = adv_plugin.service().expect("resolve RemoteToolsService");
     let caps = svc
         .effective_sandbox_capabilities()
         .expect("capabilities reported after eager_start");
@@ -257,8 +252,9 @@ async fn remote_tools_sandbox_policy_reports_truthful_caps_and_strict_fails_clos
 async fn p2_remote_shell_inherit_all_env_does_not_disable_worker_env_isolation() {
     let ws = TempWorkspace::new("worker_env_decouple");
     let app = App::new();
+    let plugin = Arc::new(RemoteToolsPlugin::new());
     app.plugin(
-        Arc::new(RemoteToolsPlugin::new()),
+        Arc::clone(&plugin) as Arc<dyn cordis::core::Plugin>,
         json!({
             "workspace_root": ws.path().to_string_lossy(),
             "worker_path": env!("CARGO_BIN_EXE_elfin-tools-worker"),
@@ -269,7 +265,7 @@ async fn p2_remote_shell_inherit_all_env_does_not_disable_worker_env_isolation()
     )
     .await
     .expect("mount remote tools with shell_inherit_all_env=true");
-    let svc = RemoteToolsService::of(&app.root).expect("resolve RemoteToolsService");
+    let svc = plugin.service().expect("resolve RemoteToolsService");
     let caps = svc
         .effective_sandbox_capabilities()
         .expect("capabilities reported after eager_start");

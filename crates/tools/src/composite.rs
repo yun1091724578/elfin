@@ -3,15 +3,13 @@
 
 use crate::mcp::McpToolsService;
 use crate::service::TOOLS_SERVICE_KEY;
-use crate::wire_dispatch::{
-    decode_execute_request, err_future, protocol_err, send_final_stream_frame, stream_unary_call,
-    tools_has_method, tools_methods, unknown_method_err, TOOLS_SERVICE_NAME, TOOLS_SERVICE_VERSION,
-    TOOLS_STREAM_WINDOW,
-};
+use crate::wire_dispatch::{cordis_error_to_payload, protocol_payload, send_final_stream_frame};
 use cordis::core::{
-    BoxFuture, CallContext, Config, Ctx, Disposable, Dyn, ExternService, Plugin, StreamSink,
+    BoxFuture, CallContext, Config, Ctx, Disposable, ErrorPayload, ExternService, Plugin,
+    StreamSink,
 };
-use elfin_ir::{ToolExecutionOutput, ToolSpec};
+use elfin_contracts::{ToolsContract, ToolsContractService};
+use elfin_ir::{ToolExecutionOutput, ToolExecutionRequest, ToolSpec};
 use serde_json::json;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -34,36 +32,40 @@ impl CompositeToolsService {
         }
     }
 
-    async fn collect_specs(&self, call_ctx: &CallContext) -> cordis::core::Result<Vec<ToolSpec>> {
+    async fn collect_specs(
+        &self,
+        call_ctx: &CallContext,
+    ) -> std::result::Result<Vec<ToolSpec>, Box<ErrorPayload>> {
         let mut merged = Vec::new();
         let mut seen = BTreeSet::new();
         let mut new_routes = HashMap::new();
         for (idx, delegate) in self.delegates.iter().enumerate() {
             let raw = delegate
                 .call(call_ctx.clone(), "list".to_string(), json!({}))
-                .await?;
+                .await
+                .map_err(|e| Box::new(cordis_error_to_payload(e.as_ref())))?;
             let specs: Vec<ToolSpec> = serde_json::from_value(raw).map_err(|e| {
-                protocol_err(
+                Box::new(protocol_payload(
                     format!("delegate tools@1::list invalid response: {e}"),
                     "not_executed",
                     "never",
-                )
+                ))
             })?;
             for spec in specs {
                 let name = spec.definition.name.clone();
                 if name.trim().is_empty() {
-                    return Err(protocol_err(
+                    return Err(Box::new(protocol_payload(
                         "delegate tools@1::list returned a tool with an empty name",
                         "not_executed",
                         "never",
-                    ));
+                    )));
                 }
                 if !seen.insert(name.clone()) {
-                    return Err(protocol_err(
+                    return Err(Box::new(protocol_payload(
                         format!("composite tools@1 detected duplicate tool name `{name}`"),
                         "not_executed",
                         "never",
-                    ));
+                    )));
                 }
                 new_routes.insert(name, idx);
                 merged.push(spec);
@@ -79,7 +81,7 @@ impl CompositeToolsService {
         &self,
         call_ctx: &CallContext,
         tool_name: &str,
-    ) -> cordis::core::Result<Option<Arc<dyn ExternService>>> {
+    ) -> std::result::Result<Option<Arc<dyn ExternService>>, Box<ErrorPayload>> {
         if let Some(&idx) = self
             .routes
             .read()
@@ -100,126 +102,103 @@ impl CompositeToolsService {
     }
 }
 
-impl ExternService for CompositeToolsService {
-    fn service(&self) -> &str {
-        TOOLS_SERVICE_NAME
-    }
-
-    fn version(&self) -> u32 {
-        TOOLS_SERVICE_VERSION
-    }
-
-    fn methods(&self) -> Vec<String> {
-        tools_methods()
-    }
-
-    fn has_method(&self, method: &str) -> bool {
-        tools_has_method(method)
-    }
-
-    fn trace_native_calls(&self) -> bool {
-        true
-    }
-
-    fn stream_window(&self) -> usize {
-        TOOLS_STREAM_WINDOW
-    }
-
-    fn is_async_stream(&self) -> bool {
-        self.delegates.iter().any(|d| d.is_async_stream())
-    }
-
-    fn call(
+#[cordis::service_impl]
+impl ToolsContract for CompositeToolsService {
+    async fn list(
         &self,
         call_ctx: CallContext,
-        method: String,
-        args: Config,
-    ) -> BoxFuture<cordis::core::Result<Config>> {
-        let this = CompositeToolsService {
-            delegates: self.delegates.clone(),
-            routes: Arc::clone(&self.routes),
-            populated: Arc::clone(&self.populated),
+    ) -> std::result::Result<Vec<ToolSpec>, ErrorPayload> {
+        self.collect_specs(&call_ctx).await.map_err(|e| *e)
+    }
+
+    async fn execute(
+        &self,
+        call_ctx: CallContext,
+        req: ToolExecutionRequest,
+    ) -> std::result::Result<ToolExecutionOutput, ErrorPayload> {
+        let Some(delegate) = self
+            .resolve_delegate(&call_ctx, &req.name)
+            .await
+            .map_err(|e| *e)?
+        else {
+            return Ok(ToolExecutionOutput::err_text(format!(
+                "unknown tool `{}`",
+                req.name
+            )));
         };
-        match method.as_str() {
-            "list" => Box::pin(async move {
-                let specs = this.collect_specs(&call_ctx).await?;
-                serde_json::to_value(&specs).map_err(|e| {
-                    protocol_err(
-                        format!("failed to serialize composite tools@1::list response: {e}"),
-                        "not_executed",
-                        "never",
-                    )
-                })
-            }),
-            "execute" => {
-                let req = match decode_execute_request(args.clone()) {
-                    Ok(r) => r,
-                    Err(err) => return err_future(err),
-                };
-                Box::pin(async move {
-                    let Some(delegate) = this.resolve_delegate(&call_ctx, &req.name).await? else {
-                        let out =
-                            ToolExecutionOutput::err_text(format!("unknown tool `{}`", req.name));
-                        return serde_json::to_value(&out).map_err(|e| {
-                            protocol_err(
-                                format!("failed to serialize tools@1::execute output: {e}"),
-                                "not_executed",
-                                "never",
-                            )
-                        });
-                    };
-                    delegate.call(call_ctx, "execute".to_string(), args).await
-                })
-            }
-            other => err_future(unknown_method_err(other)),
-        }
+        let args = serde_json::to_value(&req).map_err(|e| {
+            protocol_payload(
+                format!("failed to serialize composite tools@1::execute request: {e}"),
+                "not_executed",
+                "never",
+            )
+        })?;
+        let raw = delegate
+            .call(call_ctx, "execute".to_string(), args)
+            .await
+            .map_err(|e| cordis_error_to_payload(e.as_ref()))?;
+        serde_json::from_value(raw).map_err(|e| {
+            protocol_payload(
+                format!("delegate tools@1::execute invalid output: {e}"),
+                "unknown",
+                "unknown",
+            )
+        })
     }
 
-    fn call_stream(
+    async fn execute_stream(
         &self,
         call_ctx: CallContext,
-        method: String,
-        args: Config,
+        req: ToolExecutionRequest,
         sink: StreamSink,
-    ) -> BoxFuture<cordis::core::Result<()>> {
-        if method != "execute" {
-            return stream_unary_call(self.call(call_ctx, method, args), sink);
-        }
-        let req = match decode_execute_request(args.clone()) {
-            Ok(r) => r,
-            Err(err) => return err_future(err),
+    ) -> std::result::Result<(), ErrorPayload> {
+        let Some(delegate) = self
+            .resolve_delegate(&call_ctx, &req.name)
+            .await
+            .map_err(|e| *e)?
+        else {
+            return send_final_stream_frame(
+                &sink,
+                ToolExecutionOutput::err_text(format!("unknown tool `{}`", req.name)),
+                "not_executed",
+                "never",
+            )
+            .await
+            .map_err(|e| *e);
         };
-        let this = CompositeToolsService {
-            delegates: self.delegates.clone(),
-            routes: Arc::clone(&self.routes),
-            populated: Arc::clone(&self.populated),
-        };
-        Box::pin(async move {
-            let Some(delegate) = this.resolve_delegate(&call_ctx, &req.name).await? else {
-                return send_final_stream_frame(
-                    &sink,
-                    ToolExecutionOutput::err_text(format!("unknown tool `{}`", req.name)),
+        let args = serde_json::to_value(&req).map_err(|e| {
+            protocol_payload(
+                format!("failed to serialize composite tools@1::execute_stream request: {e}"),
+                "not_executed",
+                "never",
+            )
+        })?;
+        if delegate.is_method_stream("execute_stream") {
+            delegate
+                .call_stream(call_ctx, "execute_stream".to_string(), args, sink)
+                .await
+                .map_err(|e| cordis_error_to_payload(e.as_ref()))
+        } else if delegate.is_async_stream() {
+            delegate
+                .call_stream(call_ctx, "execute".to_string(), args, sink)
+                .await
+                .map_err(|e| cordis_error_to_payload(e.as_ref()))
+        } else {
+            let raw = delegate
+                .call(call_ctx, "execute".to_string(), args)
+                .await
+                .map_err(|e| cordis_error_to_payload(e.as_ref()))?;
+            let output: ToolExecutionOutput = serde_json::from_value(raw).map_err(|e| {
+                protocol_payload(
+                    format!("delegate tools@1::execute invalid output: {e}"),
                     "not_executed",
                     "never",
                 )
-                .await;
-            };
-            if delegate.is_async_stream() {
-                delegate
-                    .call_stream(call_ctx, "execute".to_string(), args, sink)
-                    .await
-            } else {
-                let raw = delegate.call(call_ctx, "execute".to_string(), args).await?;
-                let output: ToolExecutionOutput = serde_json::from_value(raw).map_err(|e| {
-                    protocol_err(
-                        format!("delegate tools@1::execute invalid output: {e}"),
-                        "not_executed",
-                        "never",
-                    )
-                })?;
-                send_final_stream_frame(&sink, output, "not_executed", "never").await
-            }
-        })
+            })?;
+            send_final_stream_frame(&sink, output, "not_executed", "never")
+                .await
+                .map_err(|e| *e)
+        }
     }
 }
 
@@ -237,9 +216,15 @@ impl CompositeToolsPlugin {
         }
     }
 
+    pub fn with_tools_contract<T: ToolsContract + 'static>(mut self, svc: Arc<T>) -> Self {
+        self.delegates.push(ToolsContractService::adapter(svc));
+        self
+    }
+
     pub fn with_mcp_service(mut self, mcp: Arc<McpToolsService>) -> Self {
-        self.delegates
-            .push(Arc::clone(&mcp) as Arc<dyn ExternService>);
+        self.delegates.push(ToolsContractService::adapter(
+            Arc::clone(&mcp) as Arc<dyn ToolsContract>
+        ));
         self.mcp_services.push(mcp);
         self
     }
@@ -266,7 +251,7 @@ impl Plugin for CompositeToolsPlugin {
                 ctx.effect(move |_| {
                     Disposable::new(move || {
                         Box::pin(async move {
-                            let _ = cordis_process::run_blocking_io(
+                            let _ = cordis::core::run_blocking_io(
                                 cordis::core::CancelToken::new(),
                                 move |_| mcp.close_all(),
                             )
@@ -275,8 +260,7 @@ impl Plugin for CompositeToolsPlugin {
                     })
                 });
             }
-            let dyn_service = Dyn::shared(Arc::clone(&svc)).with_adapter(svc);
-            ctx.provide(TOOLS_SERVICE_KEY, dyn_service)?;
+            ToolsContractService::provide(&ctx, svc)?;
             Ok(())
         })
     }

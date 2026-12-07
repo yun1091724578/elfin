@@ -238,6 +238,14 @@ fn crate_dag_guard_enforces_engine_tier2_service_decoupling() {
                 ]
             },
             {
+                "name": "elfin-contracts",
+                "manifest_path": "/repo/crates/contracts/Cargo.toml",
+                "dependencies": [
+                    { "name": "elfin-ir", "kind": null, "features": [] },
+                    { "name": "rust-cordis-sdk", "kind": null, "features": [] }
+                ]
+            },
+            {
                 "name": "elfin-provider",
                 "manifest_path": "/repo/crates/provider/Cargo.toml",
                 "dependencies": [

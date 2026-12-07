@@ -7,12 +7,12 @@ use crate::policy::{
     ContextPolicy, ContextSummarizer, ContextView, DefaultContextPolicy, PreparedContext,
     ProviderContextSummarizer,
 };
-use cordis::core::{
-    BoxFuture, CallContext, CancelToken, Config, Ctx, ErrorPayload, ExternService, ResolveError,
-};
+use cordis::core::{CancelToken, Ctx, ErrorPayload};
+use cordis::CallContext;
+use elfin_contracts::ContextContract;
 use elfin_ir::{
     ContextEstimateRequest, ContextEstimateResponse, ContextOverflowRequest,
-    ContextOverflowResponse, ContextPrepareRequest, ContextPrepareResponse, CONTEXT_SERVICE_KEY,
+    ContextOverflowResponse, ContextPrepareRequest, ContextPrepareResponse,
 };
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
@@ -38,10 +38,6 @@ impl ContextService {
             custom_summarizer,
             plugin_ctx,
         }
-    }
-
-    pub fn of(ctx: &Ctx) -> std::result::Result<Arc<Self>, ResolveError> {
-        ctx.require_as::<Self>(CONTEXT_SERVICE_KEY)
     }
 
     fn read_config(&self) -> RwLockReadGuard<'_, ContextPluginConfig> {
@@ -188,118 +184,39 @@ fn to_prepare_response(prepared: PreparedContext) -> ContextPrepareResponse {
     }
 }
 
-fn to_abi_error(err: ContextError) -> cordis::core::Error {
-    Box::new(to_abi_error_payload(err))
-}
-
-fn bad_request_err(msg: impl Into<String>) -> cordis::core::Error {
-    Box::new(
-        ErrorPayload::new(msg.into())
-            .with_code("context.bad_request")
-            .with_category("bad_request")
-            .with_certainty("not_executed")
-            .with_retry("never"),
-    )
-}
-
-fn protocol_err(msg: impl Into<String>) -> cordis::core::Error {
-    Box::new(
-        ErrorPayload::new(msg.into())
-            .with_code("context.protocol")
-            .with_category("protocol")
-            .with_certainty("unknown")
-            .with_retry("never"),
-    )
-}
-
-impl ExternService for ContextService {
-    fn service(&self) -> &str {
-        "context"
-    }
-
-    fn version(&self) -> u32 {
-        1
-    }
-
-    fn methods(&self) -> Vec<String> {
-        vec![
-            "prepare".to_string(),
-            "on_overflow".to_string(),
-            "estimate".to_string(),
-        ]
-    }
-
-    fn has_method(&self, method: &str) -> bool {
-        matches!(method, "prepare" | "on_overflow" | "estimate")
-    }
-
-    fn trace_native_calls(&self) -> bool {
-        true
-    }
-
-    fn call(
+#[cordis::service_impl]
+impl ContextContract for ContextService {
+    async fn prepare(
         &self,
         call_ctx: CallContext,
-        method: String,
-        args: Config,
-    ) -> BoxFuture<cordis::core::Result<Config>> {
+        req: ContextPrepareRequest,
+    ) -> std::result::Result<ContextPrepareResponse, ErrorPayload> {
         let cancel = call_ctx.cancel().clone();
-        let wire = args;
-        match method.as_str() {
-            "prepare" => match serde_json::from_value::<ContextPrepareRequest>(wire) {
-                Ok(req) => {
-                    let policy = self.active_policy();
-                    let plugin_ctx = self.plugin_ctx.clone();
-                    Box::pin(async move {
-                        let resp = prepare_with_policy(&*policy, &plugin_ctx, req, &cancel)
-                            .await
-                            .map_err(to_abi_error)?;
-                        serde_json::to_value(resp).map_err(|e| {
-                            protocol_err(format!("serialize context@1::prepare failed: {e}"))
-                        })
-                    })
-                }
-                Err(e) => {
-                    let msg = format!("invalid context@1::prepare request: {e}");
-                    Box::pin(async move { Err(bad_request_err(msg)) })
-                }
-            },
-            "on_overflow" => match serde_json::from_value::<ContextOverflowRequest>(wire) {
-                Ok(req) => {
-                    let policy = self.active_policy();
-                    let plugin_ctx = self.plugin_ctx.clone();
-                    Box::pin(async move {
-                        let resp = on_overflow_with_policy(&*policy, &plugin_ctx, req, &cancel)
-                            .await
-                            .map_err(to_abi_error)?;
-                        serde_json::to_value(resp).map_err(|e| {
-                            protocol_err(format!("serialize context@1::on_overflow failed: {e}"))
-                        })
-                    })
-                }
-                Err(e) => {
-                    let msg = format!("invalid context@1::on_overflow request: {e}");
-                    Box::pin(async move { Err(bad_request_err(msg)) })
-                }
-            },
-            "estimate" => match serde_json::from_value::<ContextEstimateRequest>(wire) {
-                Ok(req) => {
-                    let resp = self.estimate(&req);
-                    Box::pin(async move {
-                        serde_json::to_value(resp).map_err(|e| {
-                            protocol_err(format!("serialize context@1::estimate failed: {e}"))
-                        })
-                    })
-                }
-                Err(e) => {
-                    let msg = format!("invalid context@1::estimate request: {e}");
-                    Box::pin(async move { Err(bad_request_err(msg)) })
-                }
-            },
-            other => {
-                let msg = format!("context@1 has no method `{other}`");
-                Box::pin(async move { Err(bad_request_err(msg)) })
-            }
-        }
+        let policy = self.active_policy();
+        let plugin_ctx = self.plugin_ctx.clone();
+        prepare_with_policy(&*policy, &plugin_ctx, req, &cancel)
+            .await
+            .map_err(to_abi_error_payload)
+    }
+
+    async fn on_overflow(
+        &self,
+        call_ctx: CallContext,
+        req: ContextOverflowRequest,
+    ) -> std::result::Result<ContextOverflowResponse, ErrorPayload> {
+        let cancel = call_ctx.cancel().clone();
+        let policy = self.active_policy();
+        let plugin_ctx = self.plugin_ctx.clone();
+        on_overflow_with_policy(&*policy, &plugin_ctx, req, &cancel)
+            .await
+            .map_err(to_abi_error_payload)
+    }
+
+    async fn estimate(
+        &self,
+        _call_ctx: CallContext,
+        req: ContextEstimateRequest,
+    ) -> std::result::Result<ContextEstimateResponse, ErrorPayload> {
+        Ok(self.estimate(&req))
     }
 }

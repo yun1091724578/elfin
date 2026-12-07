@@ -8,6 +8,7 @@ description = "Unified multi-provider LLM plugin (OpenAI Chat Completions, OpenA
 
 [dependencies]
 elfin-ir.workspace = true
+elfin-contracts.workspace = true
 cordis.workspace = true
 tokio.workspace = true
 serde.workspace = true

@@ -7,8 +7,8 @@ use elfin_provider::{ProviderPlugin, TapeEntry, TapeReplayTransport};
 use elfin_tools::remote::wire::sha256_file_hex;
 use elfin_tools::{
     resolve_worker_binary, validate_remote_config, RemoteToolsConfig, RemoteToolsPlugin,
-    RemoteToolsService, ToolExecutionOutput, ToolExecutionRequest, ERROR_CODE_DISCONNECTED,
-    ERROR_CODE_PROTOCOL, ERROR_CODE_UNAVAILABLE, MAX_ALLOWED_FRAME_BYTES, TOOLS_SERVICE_KEY,
+    ToolExecutionOutput, ToolExecutionRequest, ERROR_CODE_DISCONNECTED, ERROR_CODE_PROTOCOL,
+    ERROR_CODE_UNAVAILABLE, MAX_ALLOWED_FRAME_BYTES, TOOLS_SERVICE_KEY,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -267,7 +267,7 @@ async fn r1_p0_remote_parity_full_engine_e2e_cancel_env_isolation_and_volatile()
     .await
     .unwrap();
 
-    let remote_svc = RemoteToolsService::of(&app.root).unwrap();
+    let remote_svc = remote_plugin.service().unwrap();
     let initial_pid = remote_svc
         .worker_pid()
         .expect("eager_start must leave worker ready with live PID");
@@ -399,8 +399,9 @@ async fn r2_p1_worker_killed_mid_call_yields_tool_outcome_unknown_and_lazy_resta
     )
     .await
     .unwrap();
+    let crash_plugin = Arc::new(RemoteToolsPlugin::new());
     app.plugin(
-        Arc::new(RemoteToolsPlugin::new()),
+        Arc::clone(&crash_plugin) as Arc<dyn Plugin>,
         json!({
             "workspace_root": ws.path_str(),
             "worker_path": WORKER_BIN,
@@ -419,7 +420,7 @@ async fn r2_p1_worker_killed_mid_call_yields_tool_outcome_unknown_and_lazy_resta
     .await
     .unwrap();
 
-    let remote_svc = RemoteToolsService::of(&app.root).unwrap();
+    let remote_svc = crash_plugin.service().unwrap();
     let pid_before = remote_svc.worker_pid().expect("initial worker pid");
     let engine = EngineService::of(&app.root).unwrap();
 
@@ -708,8 +709,9 @@ async fn r4_p1_fake_worker_fault_matrix_protocol_oversized_heartbeat_circuit_and
     {
         let (bin, args) = fake_shell_worker("exit 1");
         let app = App::new();
+        let cb_plugin = Arc::new(RemoteToolsPlugin::new());
         app.plugin(
-            Arc::new(RemoteToolsPlugin::new()),
+            Arc::clone(&cb_plugin) as Arc<dyn Plugin>,
             json!({
                 "workspace_root": ws.path_str(),
                 "worker_path": bin,
@@ -722,7 +724,7 @@ async fn r4_p1_fake_worker_fault_matrix_protocol_oversized_heartbeat_circuit_and
         )
         .await
         .unwrap();
-        let svc = RemoteToolsService::of(&app.root).unwrap();
+        let svc = cb_plugin.service().unwrap();
         assert!(app
             .root
             .call_iface(TOOLS_SERVICE_KEY, 1, "list", json!({}))
@@ -992,7 +994,7 @@ async fn r6_multiplexing_cancel_isolation_reconfigure_race_certainty_and_config_
             )
             .await
             .unwrap();
-        let svc = RemoteToolsService::of(&app.root).unwrap();
+        let svc = remote_plugin.service().unwrap();
 
         // Race lazy first call with concurrent `apply_volatile(max_read_lines = 2)`:
         // regardless of interleaving, subsequent read MUST see `lines 1-2 of 4`.
@@ -1232,9 +1234,10 @@ async fn r6_multiplexing_cancel_isolation_reconfigure_race_certainty_and_config_
         // failure does NOT immediately re-trip when max_restarts_in_window == 2.
         let (bad_bin, bad_args) = fake_shell_worker("exit 1");
         let app_cb = App::new();
+        let cb_plugin = Arc::new(RemoteToolsPlugin::new());
         app_cb
             .plugin(
-                Arc::new(RemoteToolsPlugin::new()),
+                Arc::clone(&cb_plugin) as Arc<dyn Plugin>,
                 json!({
                     "workspace_root": ws.path_str(),
                     "worker_path": bad_bin,
@@ -1248,7 +1251,7 @@ async fn r6_multiplexing_cancel_isolation_reconfigure_race_certainty_and_config_
             )
             .await
             .unwrap();
-        let svc = RemoteToolsService::of(&app_cb.root).unwrap();
+        let svc = cb_plugin.service().unwrap();
         assert!(app_cb
             .root
             .call_iface(TOOLS_SERVICE_KEY, 1, "list", json!({}))

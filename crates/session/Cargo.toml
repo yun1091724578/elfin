@@ -8,6 +8,7 @@ description = "Tier-1 persistent JSONL session@1 plugin with O(delta) append, op
 
 [dependencies]
 elfin-ir.workspace = true
+elfin-contracts.workspace = true
 cordis.workspace = true
 serde.workspace = true
 serde_json.workspace = true

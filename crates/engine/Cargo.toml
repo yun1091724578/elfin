@@ -8,6 +8,7 @@ description = "Tier-2 replaceable Cordis agent main-loop plugin (engine@1) decou
 
 [dependencies]
 elfin-ir.workspace = true
+elfin-contracts.workspace = true
 cordis.workspace = true
 tokio = { version = "1", default-features = false, features = ["rt", "sync", "time"] }
 serde.workspace = true

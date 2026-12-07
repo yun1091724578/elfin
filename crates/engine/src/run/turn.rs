@@ -1,7 +1,6 @@
 //! Single-turn `provider@1::stream` invocation, streaming `PartialAccumulator`, correlation
 //! scoping, and post-turn `RouteAction` execution (ADR 0002 §3 `turn.rs`).
 
-use crate::config::PROVIDER_SERVICE_KEY;
 use crate::error::classify_provider_call_error;
 use crate::error::EngineError;
 use crate::policy::context::{
@@ -21,24 +20,14 @@ use crate::run::state::{run_with_correlation, FrozenRunPlan, RunState};
 use crate::run::tool_phase::{recover_truncated_tools, run_tool_phase, ToolPhaseContext};
 use crate::session::{Clock, SessionRunGuard};
 use cordis::core::{CallOptions, Ctx};
+use elfin_contracts::ProviderContractClient;
 use elfin_ir::{
     context_request_fingerprint, messages_prefix_fingerprint, AgentEvent, Api, AssistantMessage,
     AssistantMessageEvent, BudgetExceededReason, CompactionStage, ContentBlock, Context, ModelRef,
-    ProviderErrorKind, StopReason, ToolChoice, Usage, WireStreamOptions,
+    ProviderCallRequest, ProviderErrorKind, StopReason, ToolChoice, Usage, WireStreamOptions,
 };
-use serde::Deserialize;
-use std::sync::Arc;
 
 const MAX_ACCUMULATOR_BLOCKS: usize = 1024;
-
-#[derive(Deserialize)]
-struct ListedModelMeta {
-    alias: String,
-    #[serde(default)]
-    context_window: u32,
-    #[serde(default)]
-    max_tokens: u32,
-}
 
 /// Best-effort query of `provider@1::list_models` to resolve the active model's
 /// `(context_window, max_output_tokens)` so context compaction scales with the model's real window.
@@ -90,38 +79,19 @@ async fn resolve_model_context_limits(
     if budget.is_aborted() {
         return (None, None);
     }
-    let call_opts = CallOptions::new().with_cancel(budget.cancel_token().clone());
-    let call_fut = match correlation_id {
-        Some(cid) => {
-            let _guard = cordis::core::enter_correlation(Some(Arc::from(cid)));
-            ctx.call_iface_with(
-                PROVIDER_SERVICE_KEY,
-                1,
-                "list_models",
-                serde_json::json!({}),
-                call_opts,
-            )
-        }
-        None => ctx.call_iface_with(
-            PROVIDER_SERVICE_KEY,
-            1,
-            "list_models",
-            serde_json::json!({}),
-            call_opts,
-        ),
-    };
-    let raw = tokio::select! {
+    let mut call_opts = CallOptions::new().with_cancel(budget.cancel_token().clone());
+    if let Some(cid) = correlation_id {
+        call_opts = call_opts.with_correlation_id(cid);
+    }
+    let client = ProviderContractClient::new(ctx).with_options(call_opts);
+    let models = tokio::select! {
         biased;
         _ = budget.cancelled() => return (None, None),
         _ = budget.wait_wall_deadline() => return (None, None),
-        res = call_fut => match res {
+        res = client.list_models() => match res {
             Ok(v) => v,
             Err(_) => return (None, None),
         },
-    };
-    let models: Vec<ListedModelMeta> = match serde_json::from_value(raw) {
-        Ok(m) => m,
-        Err(_) => return (None, None),
     };
     let matched = match model_alias {
         Some(alias) => models.iter().find(|m| m.alias == alias),
@@ -426,14 +396,6 @@ impl PartialAccumulator {
     }
 }
 
-#[derive(serde::Serialize)]
-struct BorrowedProviderCallRequest<'a> {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    model: Option<ModelRef>,
-    context: &'a Context,
-    options: &'a WireStreamOptions,
-}
-
 fn open_provider_stream(
     ctx: &Ctx,
     params: &TurnCallParams<'_>,
@@ -446,39 +408,23 @@ fn open_provider_stream(
     if state.budget.is_wall_time_expired() {
         return Err(Box::new(ProviderStreamOutcome::WallTimeExceeded));
     }
-    let effective_options =
-        if state.strip_reasoning && params.provider_options.reasoning_effort.is_some() {
-            let mut opts = params.provider_options.clone();
-            opts.reasoning_effort = None;
-            Some(opts)
-        } else {
-            None
-        };
-    let call_req = BorrowedProviderCallRequest {
+    let mut effective_options = params.provider_options.clone();
+    if state.strip_reasoning && effective_options.reasoning_effort.is_some() {
+        effective_options.reasoning_effort = None;
+    }
+    let call_req = ProviderCallRequest {
         model: params.model_alias.map(|s| ModelRef::Alias(s.to_string())),
-        context,
-        options: effective_options
-            .as_ref()
-            .unwrap_or(params.provider_options),
+        context: context.clone(),
+        options: effective_options,
     };
-    let req_val = serde_json::to_value(&call_req).map_err(|err| {
-        Box::new(ProviderStreamOutcome::ProviderError {
-            kind: ProviderErrorKind::Protocol,
-            message: format!("failed to serialize provider@1 request: {err}"),
-            status: None,
-            provider_code: None,
-            partial: None,
-        })
-    })?;
 
-    let call_opts = CallOptions::new().with_cancel(state.budget.cancel_token().clone());
-    let open_res = match params.correlation_id {
-        Some(cid) => {
-            let _guard = cordis::core::enter_correlation(Some(Arc::from(cid)));
-            ctx.call_iface_stream_with(PROVIDER_SERVICE_KEY, 1, "stream", req_val, call_opts)
-        }
-        None => ctx.call_iface_stream_with(PROVIDER_SERVICE_KEY, 1, "stream", req_val, call_opts),
-    };
+    let mut call_opts = CallOptions::new().with_cancel(state.budget.cancel_token().clone());
+    if let Some(cid) = params.correlation_id {
+        call_opts = call_opts.with_correlation_id(cid);
+    }
+    let open_res = ProviderContractClient::new(ctx)
+        .with_options(call_opts)
+        .stream(call_req);
     open_res.map_err(|err| {
         if state.budget.is_cancelled() {
             return Box::new(ProviderStreamOutcome::Cancelled { partial: None });

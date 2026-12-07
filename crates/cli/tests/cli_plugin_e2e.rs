@@ -8,8 +8,7 @@ use elfin_engine::{
     SessionApprovalPlugin, SessionApprovalService, ToolCallContext, ENGINE_SERVICE_KEY,
 };
 use elfin_provider::{
-    HttpRequest, HttpResponse, HttpTransport, ProviderPlugin, ProviderService, TapeEntry,
-    TapeReplayTransport,
+    HttpRequest, HttpResponse, HttpTransport, ProviderPlugin, TapeEntry, TapeReplayTransport,
 };
 use elfin_tools::ToolsPlugin;
 use serde_json::{json, Value};
@@ -380,8 +379,9 @@ async fn cli_service_settings_hot_updates_provider_and_persists_settings_json() 
     ));
 
     let app = App::new();
+    let provider_plugin = Arc::new(ProviderPlugin::with_transport(transport));
     app.plugin(
-        Arc::new(ProviderPlugin::with_transport(transport)),
+        Arc::clone(&provider_plugin) as Arc<dyn Plugin>,
         mock_provider_cfg(),
     )
     .await
@@ -393,7 +393,10 @@ async fn cli_service_settings_hot_updates_provider_and_persists_settings_json() 
     .await
     .unwrap();
     app.plugin(
-        Arc::new(CliPlugin::with_io(Arc::clone(&io) as Arc<dyn TerminalIo>)),
+        Arc::new(
+            CliPlugin::with_io(Arc::clone(&io) as Arc<dyn TerminalIo>)
+                .with_provider(provider_plugin.service()),
+        ),
         json!({
             "mode": "tui",
             "model": "mock-chat",
@@ -430,7 +433,7 @@ async fn cli_service_settings_hot_updates_provider_and_persists_settings_json() 
     assert_eq!(saved_json["api_key"], "sk-test-secret-123456");
     assert_eq!(saved_json["model"], "custom-flash");
 
-    let provider = ProviderService::of(&app.root).unwrap();
+    let provider = provider_plugin.service().unwrap();
     let models = provider.list_models();
     let (_, custom) = models
         .iter()
@@ -820,8 +823,9 @@ async fn cli_explicit_runtime_api_key_survives_model_switch_without_persisting()
     ));
 
     let app = App::new();
+    let provider_plugin = Arc::new(ProviderPlugin::with_transport(transport.clone()));
     app.plugin(
-        Arc::new(ProviderPlugin::with_transport(transport.clone())),
+        Arc::clone(&provider_plugin) as Arc<dyn Plugin>,
         json!({
             "providers": {
                 "deepseek": {
@@ -848,7 +852,8 @@ async fn cli_explicit_runtime_api_key_survives_model_switch_without_persisting()
     app.plugin(
         Arc::new(
             CliPlugin::with_io(Arc::clone(&io) as Arc<dyn TerminalIo>)
-                .with_runtime_api_key(Some("sk-cli-only".to_string())),
+                .with_runtime_api_key(Some("sk-cli-only".to_string()))
+                .with_provider(provider_plugin.service()),
         ),
         json!({
             "mode": "cli",
@@ -893,10 +898,11 @@ async fn cli_settings_persist_failure_rolls_back_provider_config() {
     ));
 
     let app = App::new();
+    let provider_plugin = Arc::new(ProviderPlugin::with_transport(Arc::new(
+        TapeReplayTransport::new(vec![]),
+    )));
     app.plugin(
-        Arc::new(ProviderPlugin::with_transport(Arc::new(
-            TapeReplayTransport::new(vec![]),
-        ))),
+        Arc::clone(&provider_plugin) as Arc<dyn Plugin>,
         json!({
             "providers": {
                 "deepseek": {
@@ -920,7 +926,10 @@ async fn cli_settings_persist_failure_rolls_back_provider_config() {
     .await
     .unwrap();
     app.plugin(
-        Arc::new(CliPlugin::with_io(Arc::clone(&io) as Arc<dyn TerminalIo>)),
+        Arc::new(
+            CliPlugin::with_io(Arc::clone(&io) as Arc<dyn TerminalIo>)
+                .with_provider(provider_plugin.service()),
+        ),
         json!({
             "mode": "cli",
             "model": "deepseek-flash",
@@ -936,7 +945,7 @@ async fn cli_settings_persist_failure_rolls_back_provider_config() {
     let cli = CliService::of(&app.root).unwrap();
     assert_eq!(cli.run_interactive(false).await, 0);
 
-    let provider = ProviderService::of(&app.root).unwrap();
+    let provider = provider_plugin.service().unwrap();
     let rolled_back = provider
         .resolve_model(&elfin_provider::ModelRef::Alias(
             "deepseek-flash".to_string(),
@@ -1046,10 +1055,11 @@ async fn cli_settings_provider_switch_clears_credentials_and_redacts_base_url() 
     ));
 
     let app = App::new();
+    let provider_plugin = Arc::new(ProviderPlugin::with_transport(Arc::new(
+        TapeReplayTransport::new(vec![]),
+    )));
     app.plugin(
-        Arc::new(ProviderPlugin::with_transport(Arc::new(
-            TapeReplayTransport::new(vec![]),
-        ))),
+        Arc::clone(&provider_plugin) as Arc<dyn Plugin>,
         json!({
             "providers": {
                 "deepseek": {
@@ -1073,7 +1083,10 @@ async fn cli_settings_provider_switch_clears_credentials_and_redacts_base_url() 
     .await
     .unwrap();
     app.plugin(
-        Arc::new(CliPlugin::with_io(Arc::clone(&io) as Arc<dyn TerminalIo>)),
+        Arc::new(
+            CliPlugin::with_io(Arc::clone(&io) as Arc<dyn TerminalIo>)
+                .with_provider(provider_plugin.service()),
+        ),
         json!({
             "mode": "cli",
             "model": "deepseek-flash",
@@ -1126,16 +1139,18 @@ async fn cli_slash_switch_compact_shell_and_reasoning_work_end_to_end() {
     ));
 
     let app = App::new();
+    let provider_plugin = Arc::new(ProviderPlugin::with_transport(Arc::new(
+        TapeReplayTransport::new(vec![]),
+    )));
     app.plugin(
-        Arc::new(ProviderPlugin::with_transport(Arc::new(
-            TapeReplayTransport::new(vec![]),
-        ))),
+        Arc::clone(&provider_plugin) as Arc<dyn Plugin>,
         mock_provider_cfg(),
     )
     .await
     .unwrap();
+    let tools_plugin = Arc::new(ToolsPlugin::new());
     app.plugin(
-        Arc::new(ToolsPlugin::new()),
+        Arc::clone(&tools_plugin) as Arc<dyn Plugin>,
         json!({ "workspace_root": dir.to_string_lossy(), "enable_shell": false }),
     )
     .await
@@ -1147,7 +1162,11 @@ async fn cli_slash_switch_compact_shell_and_reasoning_work_end_to_end() {
     .await
     .unwrap();
     app.plugin(
-        Arc::new(CliPlugin::with_io(Arc::clone(&io) as Arc<dyn TerminalIo>)),
+        Arc::new(
+            CliPlugin::with_io(Arc::clone(&io) as Arc<dyn TerminalIo>)
+                .with_provider(provider_plugin.service())
+                .with_tools(tools_plugin.service()),
+        ),
         json!({
             "mode": "cli",
             "model": "mock-chat",

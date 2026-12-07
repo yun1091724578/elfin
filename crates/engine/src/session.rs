@@ -2,11 +2,10 @@ use crate::config::EvictionPolicy;
 use crate::error::{EngineError, EngineErrorKind, EngineResult};
 use cordis::core::{BoxFuture, CallOptions, CancelToken, Ctx, ErrorPayload};
 use elfin_ir::{
-    now_ms, CancelOutcome, Message, SessionAppendRequest, SessionAppendResponse,
-    SessionContainsRequest, SessionContainsResponse, SessionCountResponse, SessionDeleteRequest,
-    SessionDeleteResponse, SessionEvictIdleRequest, SessionEvictIdleResponse, SessionForkRequest,
-    SessionForkResponse, SessionListResponse, SessionLoadRequest, SessionRepairRequest,
-    SessionRepairResponse, SessionResetRequest, SessionSnapshot, SteerOutcome, UserContent,
+    now_ms, CancelOutcome, Message, SessionAppendRequest, SessionContainsRequest,
+    SessionDeleteRequest, SessionEvictIdleRequest, SessionForkRequest, SessionForkResponse,
+    SessionLoadRequest, SessionRepairRequest, SessionRepairResponse, SessionResetRequest,
+    SessionSnapshot, SteerOutcome, UserContent,
 };
 pub use elfin_ir::{SessionAppend, SessionRecord, SESSION_SERVICE_KEY};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -624,7 +623,7 @@ impl SessionStore for InMemorySessionStore {
 }
 
 /// Fail-closed [`SessionStore`] adapter delegating every operation to Cordis `"session@1"` via
-/// `Ctx::call_iface_with` (zero silent fallback to in-memory storage).
+/// [`elfin_contracts::SessionContractClient`] (zero silent fallback to in-memory storage).
 #[derive(Clone)]
 pub struct CordisSessionStore {
     ctx: Ctx,
@@ -635,21 +634,25 @@ impl CordisSessionStore {
         Self { ctx }
     }
 
-    async fn call_session_with_ctx(
+    async fn call_session_client<T, F, Fut>(
         &self,
         method: &'static str,
-        payload: serde_json::Value,
         call_ctx: &StoreCallCtx,
-    ) -> EngineResult<serde_json::Value> {
+        op: F,
+    ) -> EngineResult<T>
+    where
+        F: FnOnce(elfin_contracts::SessionContractClient) -> Fut,
+        Fut: std::future::Future<Output = cordis::core::Result<T>>,
+    {
         if self.ctx.get(SESSION_SERVICE_KEY).is_none() {
             return Err(EngineError::lifecycle_unavailable(format!(
                 "session@1 service is not available for `{method}` (fail-closed)"
             )));
         }
-        let call_opts = CallOptions::new().with_cancel(call_ctx.cancel.clone());
-        let call_fut = async {
-            self.ctx
-                .call_iface_with(SESSION_SERVICE_KEY, 1, method, payload, call_opts)
+        let client = elfin_contracts::SessionContractClient::new(&self.ctx)
+            .with_options(CallOptions::new().with_cancel(call_ctx.cancel.clone()));
+        let call_fut = async move {
+            op(client)
                 .await
                 .map_err(|err| classify_session_call_error(method, &err))
         };
@@ -696,11 +699,12 @@ impl SessionStore for CordisSessionStore {
             session_id: session_id.to_string(),
         };
         Box::pin(async move {
-            let payload = serde_json::to_value(req)
-                .map_err(|e| EngineError::protocol(format!("serialize session load: {e}")))?;
-            let raw = this.call_session_with_ctx("load", payload, &ctx).await?;
-            serde_json::from_value(raw)
-                .map_err(|e| EngineError::protocol(format!("invalid session@1::load reply: {e}")))
+            this.call_session_client(
+                "load",
+                &ctx,
+                move |client| async move { client.load(req).await },
+            )
+            .await
         })
     }
 
@@ -733,12 +737,11 @@ impl SessionStore for CordisSessionStore {
             delta,
         };
         Box::pin(async move {
-            let payload = serde_json::to_value(req)
-                .map_err(|e| EngineError::protocol(format!("serialize session append: {e}")))?;
-            let raw = this.call_session_with_ctx("append", payload, &ctx).await?;
-            let resp: SessionAppendResponse = serde_json::from_value(raw).map_err(|e| {
-                EngineError::protocol(format!("invalid session@1::append reply: {e}"))
-            })?;
+            let resp = this
+                .call_session_client("append", &ctx, move |client| async move {
+                    client.append(req).await
+                })
+                .await?;
             Ok(resp.version)
         })
     }
@@ -758,9 +761,11 @@ impl SessionStore for CordisSessionStore {
             session_id: session_id.to_string(),
         };
         Box::pin(async move {
-            let payload = serde_json::to_value(req)
-                .map_err(|e| EngineError::protocol(format!("serialize session reset: {e}")))?;
-            let _ = this.call_session_with_ctx("reset", payload, &ctx).await?;
+            let _ = this
+                .call_session_client("reset", &ctx, move |client| async move {
+                    client.reset(req).await
+                })
+                .await?;
             Ok(())
         })
     }
@@ -773,12 +778,9 @@ impl SessionStore for CordisSessionStore {
         let this = self.clone();
         let ctx = call_ctx.clone();
         Box::pin(async move {
-            let raw = this
-                .call_session_with_ctx("count", serde_json::json!({}), &ctx)
+            let resp = this
+                .call_session_client("count", &ctx, |client| async move { client.count().await })
                 .await?;
-            let resp: SessionCountResponse = serde_json::from_value(raw).map_err(|e| {
-                EngineError::protocol(format!("invalid session@1::count reply: {e}"))
-            })?;
             Ok(resp.count)
         })
     }
@@ -798,14 +800,11 @@ impl SessionStore for CordisSessionStore {
             session_id: session_id.to_string(),
         };
         Box::pin(async move {
-            let payload = serde_json::to_value(req)
-                .map_err(|e| EngineError::protocol(format!("serialize session contains: {e}")))?;
-            let raw = this
-                .call_session_with_ctx("contains", payload, &ctx)
+            let resp = this
+                .call_session_client("contains", &ctx, move |client| async move {
+                    client.contains(req).await
+                })
                 .await?;
-            let resp: SessionContainsResponse = serde_json::from_value(raw).map_err(|e| {
-                EngineError::protocol(format!("invalid session@1::contains reply: {e}"))
-            })?;
             Ok(resp.exists)
         })
     }
@@ -825,14 +824,11 @@ impl SessionStore for CordisSessionStore {
             protected_ids: protected_ids.iter().cloned().collect(),
         };
         Box::pin(async move {
-            let payload = serde_json::to_value(req)
-                .map_err(|e| EngineError::protocol(format!("serialize session evict_idle: {e}")))?;
-            let raw = this
-                .call_session_with_ctx("evict_idle", payload, &ctx)
+            let resp = this
+                .call_session_client("evict_idle", &ctx, move |client| async move {
+                    client.evict_idle(req).await
+                })
                 .await?;
-            let resp: SessionEvictIdleResponse = serde_json::from_value(raw).map_err(|e| {
-                EngineError::protocol(format!("invalid session@1::evict_idle reply: {e}"))
-            })?;
             Ok(resp.evicted)
         })
     }
@@ -848,11 +844,10 @@ impl SessionStore for CordisSessionStore {
             session_id: session_id.to_string(),
         };
         Box::pin(async move {
-            let payload = serde_json::to_value(req)
-                .map_err(|e| EngineError::protocol(format!("serialize session repair: {e}")))?;
-            let raw = this.call_session_with_ctx("repair", payload, &ctx).await?;
-            serde_json::from_value(raw)
-                .map_err(|e| EngineError::protocol(format!("invalid session@1::repair reply: {e}")))
+            this.call_session_client("repair", &ctx, move |client| async move {
+                client.repair(req).await
+            })
+            .await
         })
     }
 
@@ -863,12 +858,9 @@ impl SessionStore for CordisSessionStore {
         let this = self.clone();
         let ctx = call_ctx.clone();
         Box::pin(async move {
-            let raw = this
-                .call_session_with_ctx("list", serde_json::json!({}), &ctx)
+            let resp = this
+                .call_session_client("list", &ctx, |client| async move { client.list().await })
                 .await?;
-            let resp: SessionListResponse = serde_json::from_value(raw).map_err(|e| {
-                EngineError::protocol(format!("invalid session@1::list reply: {e}"))
-            })?;
             Ok(resp.session_ids)
         })
     }
@@ -884,12 +876,11 @@ impl SessionStore for CordisSessionStore {
             session_id: session_id.to_string(),
         };
         Box::pin(async move {
-            let payload = serde_json::to_value(req)
-                .map_err(|e| EngineError::protocol(format!("serialize session delete: {e}")))?;
-            let raw = this.call_session_with_ctx("delete", payload, &ctx).await?;
-            let resp: SessionDeleteResponse = serde_json::from_value(raw).map_err(|e| {
-                EngineError::protocol(format!("invalid session@1::delete reply: {e}"))
-            })?;
+            let resp = this
+                .call_session_client("delete", &ctx, move |client| async move {
+                    client.delete(req).await
+                })
+                .await?;
             Ok(resp.deleted)
         })
     }
@@ -909,11 +900,12 @@ impl SessionStore for CordisSessionStore {
             up_to_message_count,
         };
         Box::pin(async move {
-            let payload = serde_json::to_value(req)
-                .map_err(|e| EngineError::protocol(format!("serialize session fork: {e}")))?;
-            let raw = this.call_session_with_ctx("fork", payload, &ctx).await?;
-            serde_json::from_value(raw)
-                .map_err(|e| EngineError::protocol(format!("invalid session@1::fork reply: {e}")))
+            this.call_session_client(
+                "fork",
+                &ctx,
+                move |client| async move { client.fork(req).await },
+            )
+            .await
         })
     }
 }

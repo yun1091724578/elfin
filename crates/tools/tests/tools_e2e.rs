@@ -528,8 +528,9 @@ async fn t4_full_cordis_app_provider_tools_engine_end_to_end_and_cancel() {
     )
     .await
     .unwrap();
+    let tools_plugin = Arc::new(ToolsPlugin::new());
     app.plugin(
-        Arc::new(ToolsPlugin::new()),
+        Arc::clone(&tools_plugin) as Arc<dyn Plugin>,
         json!({ "workspace_root": ws.path_str(), "enable_shell": true }),
     )
     .await
@@ -541,8 +542,8 @@ async fn t4_full_cordis_app_provider_tools_engine_end_to_end_and_cancel() {
     .await
     .unwrap();
 
-    // Verify `ToolsService::of` resolves cleanly on root.
-    assert!(ToolsService::of(&app.root).is_ok());
+    // Verify mounted control-plane handle and contract bus key.
+    assert!(tools_plugin.service().is_some());
     assert_eq!(TOOLS_SERVICE_KEY, "tools@1");
 
     let engine = EngineService::of(&app.root).unwrap();
@@ -841,7 +842,7 @@ async fn t7_phase4_config_schema_and_volatile_hot_update() {
         )
         .await
         .unwrap();
-    let svc = ToolsService::of(&app.root).unwrap();
+    let svc = plugin.service().unwrap();
     assert_eq!(svc.config().max_read_lines, 500);
 
     // Invalid volatile value rejected atomically.

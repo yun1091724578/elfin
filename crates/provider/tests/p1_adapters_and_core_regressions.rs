@@ -7,7 +7,7 @@ use elfin_provider::{
     AnthropicAdapter, ApiAdapter, AssistantMessageEvent, AssistantMessageEventStream, ContentBlock,
     Context, DecoderSink, HttpRequest, HttpResponse, HttpTransport, Model,
     OpenAiCompletionsAdapter, OpenAiResponsesAdapter, ProviderError, ProviderErrorKind,
-    ProviderPlugin, ProviderService, RetryConfig, StreamLimits, StreamOptions,
+    ProviderPlugin, RetryConfig, StreamLimits, StreamOptions,
 };
 use futures_util::stream;
 use serde_json::json;
@@ -103,13 +103,14 @@ async fn p1_non_sse_error_false_and_request_bad_request_validation() {
         body: json!({ "error": false, "ok": true }).to_string(),
     });
     let app = App::new();
+    let plugin = Arc::new(ProviderPlugin::with_transport(transport));
     app.plugin(
-        Arc::new(ProviderPlugin::with_transport(transport)),
+        Arc::clone(&plugin) as Arc<dyn cordis::core::Plugin>,
         json!({}),
     )
     .await
     .expect("mount provider");
-    let svc = ProviderService::of(&app.root).expect("resolve provider");
+    let svc = plugin.service().expect("resolve provider");
     let model = Model::openai_completions("gpt-test", "https://api.example.com/v1");
     let ctx = Context {
         messages: vec![elfin_provider::Message::user_text("hi")],

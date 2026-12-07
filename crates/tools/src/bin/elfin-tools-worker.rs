@@ -7,7 +7,7 @@
 //! backpressure, per-request `CancelToken` propagation, and `Shutdown` draining to
 //! `cordis_process::async_worker::run_async_stdio_worker_with_config`.
 
-use cordis::core::{CallContext, CallerIdentity, ExternService, StreamSink};
+use cordis::core::{CallContext, CallerIdentity, StreamSink};
 use cordis_process::async_worker::{
     run_async_stdio_worker_with_config, AsyncStreamSender, AsyncWorkerConfig, AsyncWorkerHandler,
     WorkerCancelToken,
@@ -17,6 +17,7 @@ use cordis_process::wire::{
     MAX_ALLOWED_FRAME_BYTES,
 };
 use cordis_process::worker::WorkerRequest;
+use elfin_contracts::ToolsContract;
 use elfin_tools::{
     tools_wire_error_codes, ToolExecutionRequest, ToolsPluginConfig, ToolsService,
     WIRE_PROTOCOL_VERSION,
@@ -226,9 +227,17 @@ impl AsyncWorkerHandler for ToolsWorkerHandler {
             let cancel_bridge = cancel.bridge_core_cancel();
             let core_cancel = cancel_bridge.token().clone();
 
-            let effective_args = if req.method == "execute" {
-                let mut exec_req: ToolExecutionRequest = serde_json::from_value(req.args.clone())
-                    .map_err(|e| {
+            if !matches!(req.method.as_str(), "execute_stream" | "execute") {
+                return Err(WireErrorPayload::new(
+                    "tools.bad_request",
+                    "business",
+                    "not_executed",
+                    "never",
+                    format!("tools@1 has no stream method `{}`", req.method),
+                ));
+            }
+            let mut exec_req: ToolExecutionRequest = serde_json::from_value(req.args.clone())
+                .map_err(|e| {
                     let caller_name = req
                         .caller
                         .as_ref()
@@ -243,26 +252,16 @@ impl AsyncWorkerHandler for ToolsWorkerHandler {
                         "business",
                         "not_executed",
                         "never",
-                        format!("invalid tools@1::execute request: {e}"),
+                        format!("invalid tools@1::execute_stream request: {e}"),
                     )
                 })?;
-                if exec_req.timeout_ms.is_none() {
-                    exec_req.timeout_ms = req.deadline_ms;
-                }
-                serde_json::to_value(&exec_req).map_err(|e| {
-                    WireErrorPayload::protocol_unknown(
-                        &self.error_codes,
-                        format!("re-serialize tools@1::execute request: {e}"),
-                    )
-                })?
-            } else {
-                req.args.clone()
-            };
+            if exec_req.timeout_ms.is_none() {
+                exec_req.timeout_ms = req.deadline_ms;
+            }
 
             let call_ctx = build_call_context(&req, core_cancel);
             let (core_sink, mut rx_stream) = StreamSink::new(32);
-            let prod_fut =
-                ExternService::call_stream(&*svc, call_ctx, req.method, effective_args, core_sink);
+            let prod_fut = ToolsContract::execute_stream(&*svc, call_ctx, exec_req, core_sink);
 
             let mut stream_send_err: Option<WireErrorPayload> = None;
             let mut stream_read_err: Option<WireErrorPayload> = None;
@@ -296,7 +295,7 @@ impl AsyncWorkerHandler for ToolsWorkerHandler {
                 return Err(err);
             }
             if let Err(err) = prod_res {
-                return Err(cordis_err_to_wire(&self.error_codes, err.as_ref()));
+                return Err(WireErrorPayload::from(&err));
             }
             Ok(())
         })

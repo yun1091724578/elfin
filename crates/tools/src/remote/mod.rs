@@ -9,12 +9,9 @@ use crate::config::{
 };
 use crate::error::{ToolsError, ToolsResult};
 use crate::service::TOOLS_SERVICE_KEY;
-use crate::wire_dispatch::{
-    bad_request_err, err_future, stream_unary_call, tools_has_method, tools_methods,
-    unknown_method_err, TOOLS_SERVICE_NAME, TOOLS_SERVICE_VERSION, TOOLS_STREAM_WINDOW,
-};
+use crate::wire_dispatch::{cordis_error_to_payload, protocol_payload, TOOLS_STREAM_WINDOW};
 use cordis::core::{
-    BoxFuture, CallContext, Config, Ctx, Dyn, ExternService, Plugin, ResolveError, StreamSink,
+    BoxFuture, CallContext, Config, Ctx, Disposable, ErrorPayload, Plugin, StreamSink,
     ValidationError,
 };
 use cordis_process::supervisor::{
@@ -31,7 +28,8 @@ use cordis_process::{
     strip_windows_verbatim_prefix, JobLimits, ProcessLauncher, SandboxCapabilities,
     SandboxEnforcement, SandboxPolicy,
 };
-use elfin_ir::{ToolExecutionRequest, MAX_SAFE_TIMEOUT_MS};
+use elfin_contracts::{ToolsContract, ToolsContractService};
+use elfin_ir::{ToolExecutionOutput, ToolExecutionRequest, ToolSpec, MAX_SAFE_TIMEOUT_MS};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
@@ -370,10 +368,6 @@ pub struct RemoteToolsService {
 }
 
 impl RemoteToolsService {
-    pub fn of(ctx: &Ctx) -> std::result::Result<Arc<Self>, ResolveError> {
-        ctx.require_as::<Self>(TOOLS_SERVICE_KEY)
-    }
-
     pub fn config(&self) -> ToolsPluginConfig {
         self.config
             .read()
@@ -460,122 +454,121 @@ fn build_call_meta(call_ctx: &CallContext, deadline_ms: Option<u64>) -> WorkerCa
     }
 }
 
-impl ExternService for RemoteToolsService {
-    fn service(&self) -> &str {
-        TOOLS_SERVICE_NAME
+fn effective_deadline_ms(call_ctx: &CallContext, req_timeout_ms: Option<u64>) -> Option<u64> {
+    match (call_ctx.deadline_ms(), req_timeout_ms) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
     }
+}
 
-    fn version(&self) -> u32 {
-        TOOLS_SERVICE_VERSION
-    }
+fn wire_err_to_payload(err: WireErrorPayload) -> ErrorPayload {
+    cordis_error_to_payload(err.to_cordis_error().as_ref())
+}
 
-    fn methods(&self) -> Vec<String> {
-        tools_methods()
-    }
-
-    fn has_method(&self, method: &str) -> bool {
-        tools_has_method(method)
-    }
-
-    fn trace_native_calls(&self) -> bool {
-        true
-    }
-
-    fn stream_window(&self) -> usize {
-        TOOLS_STREAM_WINDOW
-    }
-
-    fn is_async_stream(&self) -> bool {
-        true
-    }
-
-    fn variant_sha256(&self) -> Option<Arc<str>> {
-        self.supervisor.verified_binary_sha256()
-    }
-
-    fn call(
+#[cordis::service_impl]
+impl ToolsContract for RemoteToolsService {
+    async fn list(
         &self,
         call_ctx: CallContext,
-        method: String,
-        args: Config,
-    ) -> BoxFuture<cordis::core::Result<Config>> {
-        if !tools_has_method(&method) {
-            return err_future(unknown_method_err(&method));
+    ) -> std::result::Result<Vec<ToolSpec>, ErrorPayload> {
+        let meta = build_call_meta(&call_ctx, call_ctx.deadline_ms());
+        let (res, variant_sha) = self
+            .supervisor
+            .call_with_meta(
+                "list",
+                serde_json::json!({}),
+                meta,
+                call_ctx.cancel(),
+                call_ctx.caller_cancel(),
+            )
+            .await;
+        if let Some(sha) = variant_sha {
+            call_ctx.record_variant_sha256(sha);
         }
-
-        let deadline_ms = if method == "execute" {
-            match serde_json::from_value::<ToolExecutionRequest>(args.clone()) {
-                Ok(req) => req.timeout_ms,
-                Err(e) => {
-                    return err_future(bad_request_err(format!(
-                        "invalid tools@1::execute request: {e}"
-                    )));
-                }
-            }
-        } else {
-            None
-        };
-
-        let meta = build_call_meta(&call_ctx, deadline_ms);
-        let cancel = call_ctx.cancel().clone();
-        let caller_cancel = call_ctx.caller_cancel().clone();
-        let supervisor = Arc::clone(&self.supervisor);
-
-        Box::pin(async move {
-            let (res, variant_sha) = supervisor
-                .call_with_meta(&method, args, meta, &cancel, &caller_cancel)
-                .await;
-            if let Some(sha) = variant_sha {
-                call_ctx.record_variant_sha256(sha);
-            }
-            res.map_err(|err: WireErrorPayload| err.to_cordis_error())
+        let raw = res.map_err(wire_err_to_payload)?;
+        serde_json::from_value(raw).map_err(|e| {
+            protocol_payload(
+                format!("remote tools@1::list returned invalid ToolSpec list: {e}"),
+                "unknown",
+                "unknown",
+            )
         })
     }
 
-    fn call_stream(
+    async fn execute(
         &self,
         call_ctx: CallContext,
-        method: String,
-        args: Config,
+        req: ToolExecutionRequest,
+    ) -> std::result::Result<ToolExecutionOutput, ErrorPayload> {
+        let deadline_ms = effective_deadline_ms(&call_ctx, req.timeout_ms);
+        let args = serde_json::to_value(&req).map_err(|e| {
+            protocol_payload(
+                format!("failed to serialize tools@1::execute request: {e}"),
+                "not_executed",
+                "never",
+            )
+        })?;
+        let meta = build_call_meta(&call_ctx, deadline_ms);
+        let (res, variant_sha) = self
+            .supervisor
+            .call_with_meta(
+                "execute",
+                args,
+                meta,
+                call_ctx.cancel(),
+                call_ctx.caller_cancel(),
+            )
+            .await;
+        if let Some(sha) = variant_sha {
+            call_ctx.record_variant_sha256(sha);
+        }
+        let raw = res.map_err(wire_err_to_payload)?;
+        serde_json::from_value(raw).map_err(|e| {
+            protocol_payload(
+                format!("remote tools@1::execute returned invalid ToolExecutionOutput: {e}"),
+                "unknown",
+                "unknown",
+            )
+        })
+    }
+
+    async fn execute_stream(
+        &self,
+        call_ctx: CallContext,
+        req: ToolExecutionRequest,
         sink: StreamSink,
-    ) -> BoxFuture<cordis::core::Result<()>> {
-        if method != "execute" {
-            return stream_unary_call(self.call(call_ctx, method, args), sink);
+    ) -> std::result::Result<(), ErrorPayload> {
+        let deadline_ms = effective_deadline_ms(&call_ctx, req.timeout_ms);
+        let args = serde_json::to_value(&req).map_err(|e| {
+            protocol_payload(
+                format!("failed to serialize tools@1::execute_stream request: {e}"),
+                "not_executed",
+                "never",
+            )
+        })?;
+        if let Some(sha) = self.supervisor.verified_binary_sha256() {
+            call_ctx.record_variant_sha256(sha);
         }
-
-        let deadline_ms = match serde_json::from_value::<ToolExecutionRequest>(args.clone()) {
-            Ok(req) => req.timeout_ms,
-            Err(e) => {
-                return err_future(bad_request_err(format!(
-                    "invalid tools@1::execute request: {e}"
-                )));
-            }
-        };
-
         let meta = build_call_meta(&call_ctx, deadline_ms);
-        let cancel = call_ctx.cancel().clone();
-        let caller_cancel = call_ctx.caller_cancel().clone();
-        let supervisor = Arc::clone(&self.supervisor);
-        let window = self.stream_window();
-
-        Box::pin(async move {
-            let (res, variant_sha) = supervisor
-                .call_stream(
-                    "execute",
-                    args,
-                    meta,
-                    sink,
-                    None,
-                    window,
-                    &cancel,
-                    &caller_cancel,
-                )
-                .await;
-            if let Some(sha) = variant_sha {
-                call_ctx.record_variant_sha256(sha);
-            }
-            res.map_err(|err: WireErrorPayload| err.to_cordis_error())
-        })
+        let (res, variant_sha) = self
+            .supervisor
+            .call_stream(
+                "execute_stream",
+                args,
+                meta,
+                sink,
+                None,
+                TOOLS_STREAM_WINDOW,
+                call_ctx.cancel(),
+                call_ctx.caller_cancel(),
+            )
+            .await;
+        if let Some(sha) = variant_sha {
+            call_ctx.record_variant_sha256(sha);
+        }
+        res.map_err(wire_err_to_payload)
     }
 }
 
@@ -587,6 +580,7 @@ impl ExternService for RemoteToolsService {
 /// fail-closed OS execution boundaries when supported.
 pub struct RemoteToolsPlugin {
     launcher: Option<Arc<dyn ProcessLauncher>>,
+    mounted: Arc<RwLock<Option<Arc<RemoteToolsService>>>>,
 }
 
 impl Default for RemoteToolsPlugin {
@@ -597,12 +591,23 @@ impl Default for RemoteToolsPlugin {
 
 impl RemoteToolsPlugin {
     pub fn new() -> Self {
-        Self { launcher: None }
+        Self {
+            launcher: None,
+            mounted: Arc::new(RwLock::new(None)),
+        }
     }
 
     pub fn with_launcher(mut self, launcher: Arc<dyn ProcessLauncher>) -> Self {
         self.launcher = Some(launcher);
         self
+    }
+
+    /// Host-side control-plane handle to the currently mounted [`RemoteToolsService`].
+    pub fn service(&self) -> Option<Arc<RemoteToolsService>> {
+        self.mounted
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 }
 
@@ -670,9 +675,10 @@ impl Plugin for RemoteToolsPlugin {
             .collect()
     }
 
-    fn apply_volatile(&self, ctx: &Ctx, values: &[(String, Config)]) -> cordis::core::Result<()> {
-        let svc = RemoteToolsService::of(ctx)
-            .map_err(|e| -> cordis::core::Error { e.to_string().into() })?;
+    fn apply_volatile(&self, _ctx: &Ctx, values: &[(String, Config)]) -> cordis::core::Result<()> {
+        let svc = self
+            .service()
+            .ok_or_else(|| -> cordis::core::Error { "elfin-tools-remote is not mounted".into() })?;
         svc.update_tools_config(|cfg| apply_volatile_tools_config(cfg, values))
     }
 
@@ -687,6 +693,7 @@ impl Plugin for RemoteToolsPlugin {
 
     fn apply(&self, ctx: Ctx, config: Config) -> BoxFuture<cordis::core::Result<()>> {
         let custom_launcher = self.launcher.clone();
+        let mounted = Arc::clone(&self.mounted);
         Box::pin(async move {
             let parsed: RemoteToolsConfig = if config.is_null() {
                 RemoteToolsConfig::default()
@@ -772,8 +779,17 @@ impl Plugin for RemoteToolsPlugin {
                 config_update_lock: std::sync::Mutex::new(()),
                 supervisor,
             });
-            let dyn_service = Dyn::shared(Arc::clone(&service)).with_adapter(service);
-            ctx.provide(TOOLS_SERVICE_KEY, dyn_service)?;
+            ToolsContractService::provide(&ctx, Arc::clone(&service))?;
+            *mounted.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&service));
+            let cleanup_mounted = Arc::clone(&mounted);
+            ctx.effect(move |_| {
+                Disposable::sync(move || {
+                    let mut guard = cleanup_mounted.write().unwrap_or_else(|e| e.into_inner());
+                    if guard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &service)) {
+                        *guard = None;
+                    }
+                })
+            });
             Ok(())
         })
     }

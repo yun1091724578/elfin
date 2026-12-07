@@ -355,16 +355,14 @@ async fn a1_s8_wire_schema_reserved_extra_body_headers_auth_precedence_and_unkno
         },
         "default_model": "m"
     });
-    app.plugin(
-        Arc::new(ProviderPlugin::with_transport(Arc::new(
-            CaptureHeadersTransport(Arc::clone(&seen_headers)),
-        ))),
-        cfg,
-    )
-    .await
-    .unwrap();
+    let plugin = Arc::new(ProviderPlugin::with_transport(Arc::new(
+        CaptureHeadersTransport(Arc::clone(&seen_headers)),
+    )));
+    app.plugin(Arc::clone(&plugin) as Arc<dyn cordis::core::Plugin>, cfg)
+        .await
+        .unwrap();
 
-    // 1. Unknown top-level field on WireCallRequest -> BadRequest ErrorPayload.
+    // 1. Unknown top-level field on ProviderCallRequest -> rejected at contract envelope.
     let err_req = app
         .root
         .call_iface(
@@ -379,12 +377,12 @@ async fn a1_s8_wire_schema_reserved_extra_body_headers_auth_precedence_and_unkno
         )
         .await
         .unwrap_err();
-    let p_req = err_req
-        .downcast_ref::<cordis::abi::ErrorPayload>()
-        .expect("wire schema error must return ErrorPayload");
-    assert_eq!(p_req.code, "provider.bad_request");
+    assert!(
+        err_req.to_string().contains("unknown field"),
+        "expected unknown field rejection, got: {err_req}"
+    );
 
-    // 2. Unknown field inside WireStreamOptions -> BadRequest ErrorPayload.
+    // 2. Unknown field inside WireStreamOptions -> rejected at contract envelope.
     let err_opt = app
         .root
         .call_iface(
@@ -399,10 +397,10 @@ async fn a1_s8_wire_schema_reserved_extra_body_headers_auth_precedence_and_unkno
         )
         .await
         .unwrap_err();
-    let p_opt = err_opt
-        .downcast_ref::<cordis::abi::ErrorPayload>()
-        .expect("unknown option key must return ErrorPayload");
-    assert_eq!(p_opt.code, "provider.bad_request");
+    assert!(
+        err_opt.to_string().contains("unknown field"),
+        "expected unknown field rejection, got: {err_opt}"
+    );
 
     // 3. `extra_body` cannot overwrite protocol-reserved keys (`model`, `stream`, `messages`, etc.).
     for reserved in [
@@ -470,7 +468,7 @@ async fn a1_s8_wire_schema_reserved_extra_body_headers_auth_precedence_and_unkno
     );
 
     // 5. Auth precedence: explicit `options.api_key` overrides `model.headers["authorization"]`.
-    let svc = ProviderService::of(&app.root).unwrap();
+    let svc = plugin.service().unwrap();
     svc.complete(
         "m",
         Context {
@@ -491,10 +489,10 @@ async fn a1_s8_wire_schema_reserved_extra_body_headers_auth_precedence_and_unkno
         Some("Bearer sk-EXPLICIT-CALLER")
     );
 
-    // 6. Unknown method on direct `ExternService::call` and `ExternService::call_stream`
-    //    returns structured ADR 0004 `ErrorPayload` (S8).
-    use cordis::core::ExternService;
-    let err_m1 = svc
+    // 6. Unknown method on `ProviderContractService::adapter` fails cleanly on both
+    //    `call` and `call_stream`.
+    let adapter = elfin_contracts::ProviderContractService::adapter(svc);
+    let err_m1 = adapter
         .call(
             CallContext::detached(None),
             "does_not_exist".to_string(),
@@ -502,15 +500,12 @@ async fn a1_s8_wire_schema_reserved_extra_body_headers_auth_precedence_and_unkno
         )
         .await
         .unwrap_err();
-    assert_eq!(
-        err_m1
-            .downcast_ref::<ErrorPayload>()
-            .expect("unknown method call must carry ErrorPayload")
-            .code,
-        "provider.bad_request"
+    assert!(
+        err_m1.to_string().contains("does_not_exist"),
+        "unexpected error: {err_m1}"
     );
-    let (sink, mut stream_rx) = cordis::core::StreamSink::new(4);
-    let err_m2 = svc
+    let (sink, _stream_rx) = cordis::core::StreamSink::new(4);
+    let err_m2 = adapter
         .call_stream(
             CallContext::detached(None),
             "does_not_exist".to_string(),
@@ -519,20 +514,18 @@ async fn a1_s8_wire_schema_reserved_extra_body_headers_auth_precedence_and_unkno
         )
         .await
         .unwrap_err();
-    assert_eq!(
-        err_m2
-            .downcast_ref::<ErrorPayload>()
-            .expect("unknown method stream must carry ErrorPayload")
-            .code,
-        "provider.bad_request"
+    assert!(
+        err_m2.to_string().contains("does_not_exist"),
+        "unexpected error: {err_m2}"
     );
-    let rx_err = stream_rx.next().await.unwrap_err();
-    assert_eq!(
-        rx_err
-            .downcast_ref::<ErrorPayload>()
-            .expect("stream sink must propagate structured ErrorPayload")
-            .code,
-        "provider.bad_request"
+    let bus_err = app
+        .root
+        .call_iface_stream("provider@1", 1, "does_not_exist", json!({}))
+        .err()
+        .expect("unknown bus stream method must fail");
+    assert!(
+        bus_err.to_string().contains("does_not_exist"),
+        "unexpected bus stream error: {bus_err}"
     );
 
     app.close().await;

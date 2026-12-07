@@ -3,15 +3,15 @@
 use crate::config::SessionPluginConfig;
 use crate::error::{run_blocking_io, SessionStoreError, SessionStoreResult};
 use crate::jsonl::JsonlSessionStore;
-use cordis::core::{
-    BoxFuture, CallContext, CancelToken, Config, Ctx, ErrorPayload, ExternService, ResolveError,
-};
+use cordis::core::{CancelToken, ErrorPayload};
+use cordis::CallContext;
+use elfin_contracts::SessionContract;
 use elfin_ir::{
     SessionAppend, SessionAppendRequest, SessionAppendResponse, SessionContainsRequest,
     SessionContainsResponse, SessionCountResponse, SessionDeleteRequest, SessionDeleteResponse,
-    SessionEvictIdleRequest, SessionEvictIdleResponse, SessionForkRequest, SessionListResponse,
-    SessionLoadRequest, SessionRecord, SessionRepairRequest, SessionResetRequest,
-    SessionResetResponse, SESSION_SERVICE_KEY,
+    SessionEvictIdleRequest, SessionEvictIdleResponse, SessionForkRequest, SessionForkResponse,
+    SessionListResponse, SessionLoadRequest, SessionRecord, SessionRepairRequest,
+    SessionRepairResponse, SessionResetRequest, SessionResetResponse,
 };
 use std::collections::HashSet;
 use std::path::Path;
@@ -36,10 +36,6 @@ impl SessionService {
         Ok(Self {
             store: Arc::new(store),
         })
-    }
-
-    pub fn of(ctx: &Ctx) -> std::result::Result<Arc<Self>, ResolveError> {
-        ctx.require_as::<Self>(SESSION_SERVICE_KEY)
     }
 
     pub fn data_dir(&self) -> &Path {
@@ -117,10 +113,10 @@ impl SessionService {
     }
 }
 
-fn to_abi_error_with_cancel_certainty(
+fn to_abi_error_payload_with_cancel_certainty(
     err: SessionStoreError,
     mutating_in_flight: bool,
-) -> cordis::core::Error {
+) -> ErrorPayload {
     let (code, category, certainty, retry, msg) = match err {
         SessionStoreError::BadRequest(m) => {
             (ERROR_CODE_BAD_REQUEST, "business", "reported", "never", m)
@@ -136,253 +132,167 @@ fn to_abi_error_with_cancel_certainty(
         SessionStoreError::Corrupt(m) => (ERROR_CODE_CORRUPT, "protocol", "unknown", "never", m),
         SessionStoreError::Io(m) => (ERROR_CODE_IO, "business", "unknown", "unknown", m),
     };
-    Box::new(
-        ErrorPayload::new(msg)
-            .with_code(code)
-            .with_category(category)
-            .with_certainty(certainty)
-            .with_retry(retry),
-    )
+    ErrorPayload::new(msg)
+        .with_code(code)
+        .with_category(category)
+        .with_certainty(certainty)
+        .with_retry(retry)
 }
 
-fn to_abi_error(err: SessionStoreError) -> cordis::core::Error {
-    to_abi_error_with_cancel_certainty(err, false)
+fn to_abi_error_payload(err: SessionStoreError) -> ErrorPayload {
+    to_abi_error_payload_with_cancel_certainty(err, false)
 }
 
-fn to_abi_mutating_error(err: SessionStoreError, pre_cancelled: bool) -> cordis::core::Error {
-    to_abi_error_with_cancel_certainty(err, !pre_cancelled)
+fn to_abi_error_payload_mutating(err: SessionStoreError, pre_cancelled: bool) -> ErrorPayload {
+    to_abi_error_payload_with_cancel_certainty(err, !pre_cancelled)
 }
 
-fn bad_request_err(msg: impl Into<String>) -> cordis::core::Error {
-    to_abi_error(SessionStoreError::BadRequest(msg.into()))
-}
-
-fn protocol_err(msg: impl Into<String>) -> cordis::core::Error {
-    Box::new(
-        ErrorPayload::new(msg.into())
-            .with_code(ERROR_CODE_PROTOCOL)
-            .with_category("protocol")
-            .with_certainty("unknown")
-            .with_retry("unknown"),
-    )
-}
-
-impl ExternService for SessionService {
-    fn service(&self) -> &str {
-        "session"
-    }
-
-    fn version(&self) -> u32 {
-        1
-    }
-
-    fn methods(&self) -> Vec<String> {
-        vec![
-            "load".to_string(),
-            "append".to_string(),
-            "reset".to_string(),
-            "contains".to_string(),
-            "count".to_string(),
-            "list".to_string(),
-            "evict_idle".to_string(),
-            "repair".to_string(),
-            "delete".to_string(),
-            "fork".to_string(),
-        ]
-    }
-
-    fn has_method(&self, method: &str) -> bool {
-        matches!(
-            method,
-            "load"
-                | "append"
-                | "reset"
-                | "contains"
-                | "count"
-                | "list"
-                | "evict_idle"
-                | "repair"
-                | "delete"
-                | "fork"
-        )
-    }
-
-    fn trace_native_calls(&self) -> bool {
-        true
-    }
-
-    fn call(
+#[cordis::service_impl]
+impl SessionContract for SessionService {
+    async fn load(
         &self,
         call_ctx: CallContext,
-        method: String,
-        args: Config,
-    ) -> BoxFuture<cordis::core::Result<Config>> {
+        req: SessionLoadRequest,
+    ) -> std::result::Result<Option<SessionRecord>, ErrorPayload> {
         let store = Arc::clone(&self.store);
         let cancel = call_ctx.cancel().clone();
-        let wire = args;
-        match method.as_str() {
-            "load" => match serde_json::from_value::<SessionLoadRequest>(wire) {
-                Ok(req) => Box::pin(async move {
-                    let rec = run_blocking_io(cancel, move |c| {
-                        store.load_with_cancel(&req.session_id, c)
-                    })
-                    .await
-                    .map_err(to_abi_error)?;
-                    serde_json::to_value(&rec)
-                        .map_err(|e| protocol_err(format!("serialize session@1::load failed: {e}")))
-                }),
-                Err(e) => {
-                    let msg = format!("invalid session@1::load request: {e}");
-                    Box::pin(async move { Err(bad_request_err(msg)) })
-                }
-            },
-            "append" => match serde_json::from_value::<SessionAppendRequest>(wire) {
-                Ok(req) => Box::pin(async move {
-                    let pre_cancelled = cancel.is_cancelled();
-                    let version = run_blocking_io(cancel, move |c| {
-                        store.append_with_cancel(
-                            &req.session_id,
-                            req.expected_version,
-                            req.delta,
-                            c,
-                        )
-                    })
-                    .await
-                    .map_err(|e| to_abi_mutating_error(e, pre_cancelled))?;
-                    serde_json::to_value(SessionAppendResponse { version }).map_err(|e| {
-                        protocol_err(format!("serialize session@1::append failed: {e}"))
-                    })
-                }),
-                Err(e) => {
-                    let msg = format!("invalid session@1::append request: {e}");
-                    Box::pin(async move { Err(bad_request_err(msg)) })
-                }
-            },
-            "reset" => match serde_json::from_value::<SessionResetRequest>(wire) {
-                Ok(req) => Box::pin(async move {
-                    let pre_cancelled = cancel.is_cancelled();
-                    let reset = run_blocking_io(cancel, move |c| {
-                        store.reset_with_cancel(&req.session_id, c)
-                    })
-                    .await
-                    .map_err(|e| to_abi_mutating_error(e, pre_cancelled))?;
-                    serde_json::to_value(SessionResetResponse { reset }).map_err(|e| {
-                        protocol_err(format!("serialize session@1::reset failed: {e}"))
-                    })
-                }),
-                Err(e) => {
-                    let msg = format!("invalid session@1::reset request: {e}");
-                    Box::pin(async move { Err(bad_request_err(msg)) })
-                }
-            },
-            "contains" => match serde_json::from_value::<SessionContainsRequest>(wire) {
-                Ok(req) => Box::pin(async move {
-                    let exists = run_blocking_io(cancel, move |c| {
-                        store.contains_with_cancel(&req.session_id, c)
-                    })
-                    .await
-                    .map_err(to_abi_error)?;
-                    serde_json::to_value(SessionContainsResponse { exists }).map_err(|e| {
-                        protocol_err(format!("serialize session@1::contains failed: {e}"))
-                    })
-                }),
-                Err(e) => {
-                    let msg = format!("invalid session@1::contains request: {e}");
-                    Box::pin(async move { Err(bad_request_err(msg)) })
-                }
-            },
-            "count" => Box::pin(async move {
-                let count = run_blocking_io(cancel, move |c| store.session_count_with_cancel(c))
-                    .await
-                    .map_err(to_abi_error)?;
-                serde_json::to_value(SessionCountResponse { count })
-                    .map_err(|e| protocol_err(format!("serialize session@1::count failed: {e}")))
-            }),
-            "list" => Box::pin(async move {
-                let session_ids =
-                    run_blocking_io(cancel, move |c| store.list_sessions_with_cancel(c))
-                        .await
-                        .map_err(to_abi_error)?;
-                serde_json::to_value(SessionListResponse { session_ids })
-                    .map_err(|e| protocol_err(format!("serialize session@1::list failed: {e}")))
-            }),
-            "evict_idle" => match serde_json::from_value::<SessionEvictIdleRequest>(wire) {
-                Ok(req) => Box::pin(async move {
-                    let pre_cancelled = cancel.is_cancelled();
-                    let protected: HashSet<String> = req.protected_ids.into_iter().collect();
-                    let evicted = run_blocking_io(cancel, move |c| {
-                        store.evict_idle_with_cancel(&protected, c)
-                    })
-                    .await
-                    .map_err(|e| to_abi_mutating_error(e, pre_cancelled))?;
-                    serde_json::to_value(SessionEvictIdleResponse { evicted }).map_err(|e| {
-                        protocol_err(format!("serialize session@1::evict_idle failed: {e}"))
-                    })
-                }),
-                Err(e) => {
-                    let msg = format!("invalid session@1::evict_idle request: {e}");
-                    Box::pin(async move { Err(bad_request_err(msg)) })
-                }
-            },
-            "repair" => match serde_json::from_value::<SessionRepairRequest>(wire) {
-                Ok(req) => Box::pin(async move {
-                    let pre_cancelled = cancel.is_cancelled();
-                    let resp = run_blocking_io(cancel, move |c| {
-                        store.repair_with_cancel(&req.session_id, c)
-                    })
-                    .await
-                    .map_err(|e| to_abi_mutating_error(e, pre_cancelled))?;
-                    serde_json::to_value(resp).map_err(|e| {
-                        protocol_err(format!("serialize session@1::repair failed: {e}"))
-                    })
-                }),
-                Err(e) => {
-                    let msg = format!("invalid session@1::repair request: {e}");
-                    Box::pin(async move { Err(bad_request_err(msg)) })
-                }
-            },
-            "delete" => match serde_json::from_value::<SessionDeleteRequest>(wire) {
-                Ok(req) => Box::pin(async move {
-                    let pre_cancelled = cancel.is_cancelled();
-                    let deleted = run_blocking_io(cancel, move |c| {
-                        store.delete_with_cancel(&req.session_id, c)
-                    })
-                    .await
-                    .map_err(|e| to_abi_mutating_error(e, pre_cancelled))?;
-                    serde_json::to_value(SessionDeleteResponse { deleted }).map_err(|e| {
-                        protocol_err(format!("serialize session@1::delete failed: {e}"))
-                    })
-                }),
-                Err(e) => {
-                    let msg = format!("invalid session@1::delete request: {e}");
-                    Box::pin(async move { Err(bad_request_err(msg)) })
-                }
-            },
-            "fork" => match serde_json::from_value::<SessionForkRequest>(wire) {
-                Ok(req) => Box::pin(async move {
-                    let pre_cancelled = cancel.is_cancelled();
-                    let resp = run_blocking_io(cancel, move |c| {
-                        store.fork_with_cancel(
-                            &req.source_session_id,
-                            &req.target_session_id,
-                            req.up_to_message_count,
-                            c,
-                        )
-                    })
-                    .await
-                    .map_err(|e| to_abi_mutating_error(e, pre_cancelled))?;
-                    serde_json::to_value(resp)
-                        .map_err(|e| protocol_err(format!("serialize session@1::fork failed: {e}")))
-                }),
-                Err(e) => {
-                    let msg = format!("invalid session@1::fork request: {e}");
-                    Box::pin(async move { Err(bad_request_err(msg)) })
-                }
-            },
-            other => {
-                let msg = format!("session@1 has no method `{other}`");
-                Box::pin(async move { Err(bad_request_err(msg)) })
-            }
-        }
+        run_blocking_io(cancel, move |c| store.load_with_cancel(&req.session_id, c))
+            .await
+            .map_err(to_abi_error_payload)
+    }
+
+    async fn append(
+        &self,
+        call_ctx: CallContext,
+        req: SessionAppendRequest,
+    ) -> std::result::Result<SessionAppendResponse, ErrorPayload> {
+        let store = Arc::clone(&self.store);
+        let cancel = call_ctx.cancel().clone();
+        let pre_cancelled = cancel.is_cancelled();
+        let version = run_blocking_io(cancel, move |c| {
+            store.append_with_cancel(&req.session_id, req.expected_version, req.delta, c)
+        })
+        .await
+        .map_err(|e| to_abi_error_payload_mutating(e, pre_cancelled))?;
+        Ok(SessionAppendResponse { version })
+    }
+
+    async fn reset(
+        &self,
+        call_ctx: CallContext,
+        req: SessionResetRequest,
+    ) -> std::result::Result<SessionResetResponse, ErrorPayload> {
+        let store = Arc::clone(&self.store);
+        let cancel = call_ctx.cancel().clone();
+        let pre_cancelled = cancel.is_cancelled();
+        let reset = run_blocking_io(cancel, move |c| store.reset_with_cancel(&req.session_id, c))
+            .await
+            .map_err(|e| to_abi_error_payload_mutating(e, pre_cancelled))?;
+        Ok(SessionResetResponse { reset })
+    }
+
+    async fn contains(
+        &self,
+        call_ctx: CallContext,
+        req: SessionContainsRequest,
+    ) -> std::result::Result<SessionContainsResponse, ErrorPayload> {
+        let store = Arc::clone(&self.store);
+        let cancel = call_ctx.cancel().clone();
+        let exists = run_blocking_io(cancel, move |c| {
+            store.contains_with_cancel(&req.session_id, c)
+        })
+        .await
+        .map_err(to_abi_error_payload)?;
+        Ok(SessionContainsResponse { exists })
+    }
+
+    async fn count(
+        &self,
+        call_ctx: CallContext,
+    ) -> std::result::Result<SessionCountResponse, ErrorPayload> {
+        let store = Arc::clone(&self.store);
+        let cancel = call_ctx.cancel().clone();
+        let count = run_blocking_io(cancel, move |c| store.session_count_with_cancel(c))
+            .await
+            .map_err(to_abi_error_payload)?;
+        Ok(SessionCountResponse { count })
+    }
+
+    async fn list(
+        &self,
+        call_ctx: CallContext,
+    ) -> std::result::Result<SessionListResponse, ErrorPayload> {
+        let store = Arc::clone(&self.store);
+        let cancel = call_ctx.cancel().clone();
+        let session_ids = run_blocking_io(cancel, move |c| store.list_sessions_with_cancel(c))
+            .await
+            .map_err(to_abi_error_payload)?;
+        Ok(SessionListResponse { session_ids })
+    }
+
+    async fn evict_idle(
+        &self,
+        call_ctx: CallContext,
+        req: SessionEvictIdleRequest,
+    ) -> std::result::Result<SessionEvictIdleResponse, ErrorPayload> {
+        let store = Arc::clone(&self.store);
+        let cancel = call_ctx.cancel().clone();
+        let pre_cancelled = cancel.is_cancelled();
+        let protected: HashSet<String> = req.protected_ids.into_iter().collect();
+        let evicted = run_blocking_io(cancel, move |c| store.evict_idle_with_cancel(&protected, c))
+            .await
+            .map_err(|e| to_abi_error_payload_mutating(e, pre_cancelled))?;
+        Ok(SessionEvictIdleResponse { evicted })
+    }
+
+    async fn repair(
+        &self,
+        call_ctx: CallContext,
+        req: SessionRepairRequest,
+    ) -> std::result::Result<SessionRepairResponse, ErrorPayload> {
+        let store = Arc::clone(&self.store);
+        let cancel = call_ctx.cancel().clone();
+        let pre_cancelled = cancel.is_cancelled();
+        run_blocking_io(cancel, move |c| {
+            store.repair_with_cancel(&req.session_id, c)
+        })
+        .await
+        .map_err(|e| to_abi_error_payload_mutating(e, pre_cancelled))
+    }
+
+    async fn delete(
+        &self,
+        call_ctx: CallContext,
+        req: SessionDeleteRequest,
+    ) -> std::result::Result<SessionDeleteResponse, ErrorPayload> {
+        let store = Arc::clone(&self.store);
+        let cancel = call_ctx.cancel().clone();
+        let pre_cancelled = cancel.is_cancelled();
+        let deleted = run_blocking_io(cancel, move |c| {
+            store.delete_with_cancel(&req.session_id, c)
+        })
+        .await
+        .map_err(|e| to_abi_error_payload_mutating(e, pre_cancelled))?;
+        Ok(SessionDeleteResponse { deleted })
+    }
+
+    async fn fork(
+        &self,
+        call_ctx: CallContext,
+        req: SessionForkRequest,
+    ) -> std::result::Result<SessionForkResponse, ErrorPayload> {
+        let store = Arc::clone(&self.store);
+        let cancel = call_ctx.cancel().clone();
+        let pre_cancelled = cancel.is_cancelled();
+        run_blocking_io(cancel, move |c| {
+            store.fork_with_cancel(
+                &req.source_session_id,
+                &req.target_session_id,
+                req.up_to_message_count,
+                c,
+            )
+        })
+        .await
+        .map_err(|e| to_abi_error_payload_mutating(e, pre_cancelled))
     }
 }

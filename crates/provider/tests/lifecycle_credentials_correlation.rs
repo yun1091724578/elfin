@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use bytes::Bytes;
-use cordis::core::{App, CallContext, CancelToken, ExternService};
+use cordis::core::{App, CallContext, CancelToken};
 use elfin_provider::config::expand_env_vars;
 use elfin_provider::{
     Api, AssistantMessageEvent, Context, HttpRequest, HttpResponse, HttpTransport, Message, Model,
@@ -107,11 +107,12 @@ async fn batch1_cancel_all_cancels_inflight_without_disabling_service() {
 
     // Fiber unload (`App::close()`) must still permanently disable old service handles.
     let app = App::new();
+    let plugin_close = Arc::new(ProviderPlugin::with_transport(Arc::new(GatedTransport {
+        calls: AtomicUsize::new(1),
+        first_entered: Notify::new(),
+    })));
     app.plugin(
-        Arc::new(ProviderPlugin::with_transport(Arc::new(GatedTransport {
-            calls: AtomicUsize::new(1),
-            first_entered: Notify::new(),
-        }))),
+        Arc::clone(&plugin_close) as Arc<dyn cordis::core::Plugin>,
         json!({
             "providers": {
                 "oai": { "api": "openai-completions", "base_url": "http://mock.local/v1" }
@@ -123,7 +124,7 @@ async fn batch1_cancel_all_cancels_inflight_without_disabling_service() {
     )
     .await
     .unwrap();
-    let old_handle = ProviderService::of(&app.root).unwrap();
+    let old_handle = plugin_close.service().unwrap();
     app.close().await;
 
     let err_after_close = old_handle
@@ -171,14 +172,15 @@ async fn stage2_app_close_cancels_and_awaits_scoped_provider_stream_task() {
     let entered = Arc::new(Notify::new());
     let dropped = Arc::new(AtomicBool::new(false));
     let app = App::new();
+    let scoped_plugin = Arc::new(ProviderPlugin::with_transport(Arc::new(
+        BlockingScopedTransport {
+            entered: Arc::clone(&entered),
+            dropped: Arc::clone(&dropped),
+        },
+    )));
     let provider_fiber = app
         .plugin(
-            Arc::new(ProviderPlugin::with_transport(Arc::new(
-                BlockingScopedTransport {
-                    entered: Arc::clone(&entered),
-                    dropped: Arc::clone(&dropped),
-                },
-            ))),
+            Arc::clone(&scoped_plugin) as Arc<dyn cordis::core::Plugin>,
             json!({
                 "providers": {
                     "oai": { "api": "openai-completions", "base_url": "http://mock.local/v1" }
@@ -191,7 +193,7 @@ async fn stage2_app_close_cancels_and_awaits_scoped_provider_stream_task() {
         .await
         .unwrap();
 
-    let svc = ProviderService::of(&app.root).unwrap();
+    let svc = scoped_plugin.service().unwrap();
     let mut stream = svc
         .stream(
             "m",
@@ -285,11 +287,12 @@ async fn stage2_with_ctx_survives_derived_ctx_drop_no_mount_cid_leak_and_restart
     let app2 = App::new();
     let seen2 = Arc::new(Mutex::new(Vec::new()));
     let mount_ctx = app2.root.with_correlation("mount-only-cid");
+    let restart_plugin = Arc::new(ProviderPlugin::with_transport(Arc::new(
+        CaptureAmbientCidTransport(seen2.clone()),
+    )));
     let fiber = mount_ctx
         .plugin_and_await(
-            Arc::new(ProviderPlugin::with_transport(Arc::new(
-                CaptureAmbientCidTransport(seen2.clone()),
-            ))),
+            Arc::clone(&restart_plugin) as Arc<dyn cordis::core::Plugin>,
             json!({
                 "providers": {
                     "oai": { "api": "openai-completions", "base_url": "http://mock.local/v1" }
@@ -302,7 +305,7 @@ async fn stage2_with_ctx_survives_derived_ctx_drop_no_mount_cid_leak_and_restart
         .await
         .unwrap();
 
-    let gen1_svc = ProviderService::of(&app2.root).unwrap();
+    let gen1_svc = restart_plugin.service().unwrap();
 
     // Uncorrelated request -> must see `None`, NOT `"mount-only-cid"`.
     gen1_svc
@@ -376,7 +379,7 @@ async fn stage2_with_ctx_survives_derived_ctx_drop_no_mount_cid_leak_and_restart
         .expect_err("stale gen1 handle must be rejected after fiber.restart()");
     assert_eq!(stale_err.kind, ProviderErrorKind::Cancelled);
 
-    let gen2_svc = ProviderService::of(&app2.root).unwrap();
+    let gen2_svc = restart_plugin.service().unwrap();
     let gen2_msg = gen2_svc
         .complete(
             "m",
@@ -514,10 +517,11 @@ async fn batch1_correlation_id_host_scope_precedence_and_isolation() {
 
     let seen = Arc::new(Mutex::new(Vec::new()));
     let app = App::new();
+    let cid_plugin = Arc::new(ProviderPlugin::with_transport(Arc::new(
+        CaptureCidTransport(seen.clone()),
+    )));
     app.plugin(
-        Arc::new(ProviderPlugin::with_transport(Arc::new(
-            CaptureCidTransport(seen.clone()),
-        ))),
+        Arc::clone(&cid_plugin) as Arc<dyn cordis::core::Plugin>,
         json!({
             "providers": {
                 "oai": { "api": "openai-completions", "base_url": "http://mock.local/v1" }
@@ -560,8 +564,8 @@ async fn batch1_correlation_id_host_scope_precedence_and_isolation() {
         .unwrap();
     while st.next().await.unwrap().is_some() {}
 
-    // Also verify directly through `ExternService::call` with all 3 sources simultaneously.
-    let svc = ProviderService::of(&app.root).unwrap();
+    // Also verify directly through `ProviderContractService::adapter` with all 3 sources simultaneously.
+    let svc = elfin_contracts::ProviderContractService::adapter(cid_plugin.service().unwrap());
     let _ = cordis::core::scope_correlation(
         Arc::<str>::from("host-cid-direct"),
         svc.call(
@@ -822,10 +826,11 @@ async fn host_credential_binding_blocks_inline_exfiltration() {
     }
 
     let app = App::new();
+    let auth_plugin = Arc::new(ProviderPlugin::with_transport(Arc::new(
+        CaptureAuthTransport(Arc::clone(&captured_auth)),
+    )));
     app.plugin(
-        Arc::new(ProviderPlugin::with_transport(Arc::new(
-            CaptureAuthTransport(Arc::clone(&captured_auth)),
-        ))),
+        Arc::clone(&auth_plugin) as Arc<dyn cordis::core::Plugin>,
         json!({
             "providers": {
                 "openai": {
@@ -872,7 +877,7 @@ async fn host_credential_binding_blocks_inline_exfiltration() {
     );
 
     // 2. T1 inline model must NEVER inherit host provider_keys ("sk-HOST-SECRET").
-    let svc = ProviderService::of(&app.root).unwrap();
+    let svc = auth_plugin.service().unwrap();
     let inline_model = Model::openai_completions("gpt-4o", "https://custom.local/v1");
     let _ = svc
         .complete(
@@ -1133,15 +1138,10 @@ async fn url_validation_and_list_models_redaction_agree_on_non_canonical_urls() 
         "sneaky",
         Model::openai_completions("gpt-4o", "http:user:pw123@example.com/v1"),
     );
-    let listed = svc
-        .call(
-            CallContext::detached(None),
-            "list_models".to_string(),
-            json!(null),
-        )
+    let listed = elfin_contracts::ProviderContract::list_models(&svc, CallContext::detached(None))
         .await
         .unwrap();
-    let json_text = listed.to_string();
+    let json_text = serde_json::to_string(&listed).unwrap();
     assert!(
         !json_text.contains("pw123"),
         "list_models leaked plaintext password: {json_text}"
@@ -1276,15 +1276,10 @@ async fn url_validation_and_redaction_agree_on_ascii_and_unicode_whitespace_and_
             Model::openai_completions("gpt-4o", *sneaky),
         );
     }
-    let listed = svc
-        .call(
-            CallContext::detached(None),
-            "list_models".to_string(),
-            json!(null),
-        )
+    let listed = elfin_contracts::ProviderContract::list_models(&svc, CallContext::detached(None))
         .await
         .unwrap();
-    let json_text = listed.to_string();
+    let json_text = serde_json::to_string(&listed).unwrap();
     assert!(
         !json_text.contains("pw999"),
         "list_models leaked plaintext password: {json_text}"

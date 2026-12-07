@@ -468,9 +468,10 @@ async fn t3_four_plugin_cordis_app_cross_restart_persistence_resume_and_fail_clo
         )
         .await
         .unwrap();
+        let session_plugin = Arc::new(SessionPlugin::new());
         let session_fiber = app2
             .plugin(
-                Arc::new(SessionPlugin::new()),
+                Arc::clone(&session_plugin) as Arc<dyn Plugin>,
                 json!({ "data_dir": session_dir.path_str() }),
             )
             .await
@@ -530,7 +531,7 @@ async fn t3_four_plugin_cordis_app_cross_restart_persistence_resume_and_fail_clo
                 .status,
             RunStatus::Completed
         );
-        let sess_svc = SessionService::of(&app2.root).unwrap();
+        let sess_svc = session_plugin.service().unwrap();
         assert_eq!(sess_svc.session_count().unwrap(), 3);
         assert!(sess_svc.contains("persist-1").unwrap());
         assert!(sess_svc.contains("persist-2").unwrap());

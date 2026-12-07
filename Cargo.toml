@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/agent-ir",
+    "crates/contracts",
     "crates/context",
     "crates/provider",
     "crates/tools",
@@ -20,6 +21,7 @@ license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
 elfin-ir = { path = "crates/agent-ir" }
+elfin-contracts = { path = "crates/contracts" }
 elfin-context = { path = "crates/context" }
 elfin-provider = { path = "crates/provider" }
 elfin-tools = { path = "crates/tools" }

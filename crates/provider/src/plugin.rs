@@ -1,16 +1,16 @@
 use crate::config::{validate_config_complete, ProviderPluginConfig};
 use crate::service::{ProviderService, PROVIDER_SERVICE_KEY};
 use crate::transport::HttpTransport;
-use cordis::core::{BoxFuture, Config, Ctx, Dyn, Plugin, ValidationError};
-use std::sync::{Arc, OnceLock};
+use cordis::core::{BoxFuture, Config, Ctx, Disposable, Plugin, ValidationError};
+use elfin_contracts::ProviderContractService;
+use std::sync::{Arc, OnceLock, RwLock};
 
-/// T1 Cordis plugin that mounts [`ProviderService`] on key `"provider@1"`.
+/// T1 Cordis plugin that mounts [`ProviderService`] on key `"provider@1"` via
+/// [`ProviderContractService`].
 ///
-/// Registers a single `Dyn::shared(service).with_adapter(service)` so both:
-/// - T1 typed callers (`ProviderService::of(&ctx)?`)
-/// - T2 / JSON callers (`ctx.call_iface("provider@1", 1, ...)` / `ctx.call_iface_stream(...)`)
-///
-/// hit the exact same service instance.
+/// Cross-service callers consume `"provider@1"` through [`elfin_contracts::ProviderContractClient`];
+/// host-side control-plane code (model/credential hot updates) obtains the concrete
+/// [`ProviderService`] handle via [`ProviderPlugin::service`].
 ///
 /// When using the default `ReqwestTransport`, the plugin retains a shared lazily initialized
 /// transport instance so Cordis `fiber.update()` restarts reuse the HTTP/2 and TLS connection pool.
@@ -18,6 +18,7 @@ use std::sync::{Arc, OnceLock};
 pub struct ProviderPlugin {
     transport: Option<Arc<dyn HttpTransport>>,
     default_transport: Arc<OnceLock<Arc<dyn HttpTransport>>>,
+    mounted: Arc<RwLock<Option<Arc<ProviderService>>>>,
 }
 
 impl ProviderPlugin {
@@ -25,6 +26,7 @@ impl ProviderPlugin {
         Self {
             transport: None,
             default_transport: Arc::new(OnceLock::new()),
+            mounted: Arc::new(RwLock::new(None)),
         }
     }
 
@@ -33,7 +35,16 @@ impl ProviderPlugin {
         Self {
             transport: Some(transport),
             default_transport: Arc::new(OnceLock::new()),
+            mounted: Arc::new(RwLock::new(None)),
         }
+    }
+
+    /// Host-side control-plane handle to the currently mounted [`ProviderService`].
+    pub fn service(&self) -> Option<Arc<ProviderService>> {
+        self.mounted
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 }
 
@@ -85,6 +96,7 @@ impl Plugin for ProviderPlugin {
     fn apply(&self, ctx: Ctx, config: Config) -> BoxFuture<cordis::core::Result<()>> {
         let transport = self.transport.clone();
         let default_transport = Arc::clone(&self.default_transport);
+        let mounted = Arc::clone(&self.mounted);
         Box::pin(async move {
             let transport = match transport {
                 Some(t) => t,
@@ -112,8 +124,17 @@ impl Plugin for ProviderPlugin {
                     .map_err(|e| -> cordis::core::Error { e.to_string().into() })?;
             }
 
-            let dyn_service = Dyn::shared(Arc::clone(&service)).with_adapter(service);
-            ctx.provide(PROVIDER_SERVICE_KEY, dyn_service)?;
+            ProviderContractService::provide(&ctx, Arc::clone(&service))?;
+            *mounted.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&service));
+            let mounted_clear = Arc::clone(&mounted);
+            ctx.effect(move |_| {
+                Disposable::sync(move || {
+                    let mut slot = mounted_clear.write().unwrap_or_else(|e| e.into_inner());
+                    if slot.as_ref().is_some_and(|s| Arc::ptr_eq(s, &service)) {
+                        *slot = None;
+                    }
+                })
+            });
             Ok(())
         })
     }

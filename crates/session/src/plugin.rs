@@ -1,25 +1,31 @@
 use crate::config::{validate_config, SessionPluginConfig, MIN_MAX_SESSION_FILE_BYTES};
 use crate::error::run_blocking_io;
 use crate::service::SessionService;
-use cordis::core::{BoxFuture, Config, Ctx, Dyn, Plugin, ValidationError};
+use cordis::core::{BoxFuture, Config, Ctx, Disposable, Plugin, ValidationError};
+use elfin_contracts::SessionContractService;
 use elfin_ir::SESSION_SERVICE_KEY;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 /// Cordis Tier-1 plugin mounting persistent JSONL [`SessionService`] on `"session@1"`.
 ///
 /// Explicitly requires `data_dir` in configuration and fails closed on missing/unwritable storage
 /// rather than silently falling back to in-memory storage.
-pub struct SessionPlugin;
-
-impl Default for SessionPlugin {
-    fn default() -> Self {
-        Self::new()
-    }
+#[derive(Default)]
+pub struct SessionPlugin {
+    mounted: Arc<RwLock<Option<Arc<SessionService>>>>,
 }
 
 impl SessionPlugin {
     pub fn new() -> Self {
-        Self
+        Self::default()
+    }
+
+    /// Host-side control-plane handle to the currently mounted [`SessionService`].
+    pub fn service(&self) -> Option<Arc<SessionService>> {
+        self.mounted
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 }
 
@@ -66,6 +72,7 @@ impl Plugin for SessionPlugin {
     }
 
     fn apply(&self, ctx: Ctx, config: Config) -> BoxFuture<cordis::core::Result<()>> {
+        let mounted = Arc::clone(&self.mounted);
         Box::pin(async move {
             let parsed: SessionPluginConfig =
                 serde_json::from_value(config).map_err(|e| -> cordis::core::Error {
@@ -78,8 +85,17 @@ impl Plugin for SessionPlugin {
                 .await
                 .map_err(|e| -> cordis::core::Error { e.to_string().into() })?,
             );
-            let dyn_service = Dyn::shared(Arc::clone(&service)).with_adapter(service);
-            ctx.provide(SESSION_SERVICE_KEY, dyn_service)?;
+            SessionContractService::provide(&ctx, Arc::clone(&service))?;
+            *mounted.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&service));
+            let mounted_clear = Arc::clone(&mounted);
+            ctx.effect(move |_| {
+                Disposable::sync(move || {
+                    let mut slot = mounted_clear.write().unwrap_or_else(|e| e.into_inner());
+                    if slot.as_ref().is_some_and(|s| Arc::ptr_eq(s, &service)) {
+                        *slot = None;
+                    }
+                })
+            });
             Ok(())
         })
     }

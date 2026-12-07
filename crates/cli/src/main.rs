@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
+use cordis::core::run_blocking_io;
 use cordis::core::CancelToken;
-use cordis_process::run_blocking_io;
 use elfin_cli::{
     apply_settings_to_args, bootstrap_app, default_settings_path, has_configured_api_key,
     load_settings_sync, required_api_key_env, CliArgs, CliParseOutcome, CliService, StdTerminalIo,

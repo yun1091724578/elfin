@@ -6,7 +6,7 @@ use elfin_provider::sse::SseEvent;
 use elfin_provider::{
     parse_retry_after, transform_messages, Api, ApiAdapter, AssistantMessage, ContentBlock,
     DecoderSink, Message, Model, OpenAiCompletionsAdapter, OpenAiResponsesAdapter, ProviderPlugin,
-    ProviderPluginConfig, ProviderService, StopReason,
+    ProviderPluginConfig, StopReason,
 };
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -61,8 +61,9 @@ fn p2_config_rejects_header_crlf_injection_even_with_env_placeholder() {
 #[tokio::test]
 async fn p2_apply_config_refreshes_provider_base_url_query_on_surviving_models() {
     let app = App::new();
+    let plugin = Arc::new(ProviderPlugin::new());
     app.plugin(
-        Arc::new(ProviderPlugin::new()),
+        Arc::clone(&plugin) as Arc<dyn cordis::core::Plugin>,
         json!({
             "providers": {
                 "azure": {
@@ -78,7 +79,7 @@ async fn p2_apply_config_refreshes_provider_base_url_query_on_surviving_models()
     .await
     .expect("mount provider");
 
-    let svc = ProviderService::of(&app.root).expect("resolve provider");
+    let svc = plugin.service().expect("resolve provider");
     let updated: ProviderPluginConfig = serde_json::from_value(json!({
         "providers": {
             "azure": {

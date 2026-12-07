@@ -598,15 +598,16 @@ async fn cordis_plugin_dual_face_and_tape_record_replay() {
         }
     });
 
+    let provider_plugin = Arc::new(ProviderPlugin::with_transport(recorder.clone()));
     app.plugin(
-        Arc::new(ProviderPlugin::with_transport(recorder.clone())),
+        Arc::clone(&provider_plugin) as Arc<dyn cordis::core::Plugin>,
         cfg,
     )
     .await
     .unwrap();
 
-    // 1. T1 typed face
-    let svc = ProviderService::of(&app.root).unwrap();
+    // 1. T1 host control-plane handle
+    let svc = provider_plugin.service().unwrap();
     let msg = svc
         .complete(
             "fast",
@@ -675,9 +676,10 @@ async fn cordis_plugin_dual_face_and_tape_record_replay() {
 
     let replay_transport: Arc<dyn HttpTransport> = Arc::new(TapeReplayTransport::new(entries));
     let replay_app = App::new();
+    let replay_plugin = Arc::new(ProviderPlugin::with_transport(replay_transport));
     replay_app
         .plugin(
-            Arc::new(ProviderPlugin::with_transport(replay_transport)),
+            Arc::clone(&replay_plugin) as Arc<dyn cordis::core::Plugin>,
             json!({
                 "providers": {
                     "local": {
@@ -692,7 +694,7 @@ async fn cordis_plugin_dual_face_and_tape_record_replay() {
         )
         .await
         .unwrap();
-    let replay_svc = ProviderService::of(&replay_app.root).unwrap();
+    let replay_svc = replay_plugin.service().unwrap();
     let replayed = replay_svc
         .complete(
             "fast",

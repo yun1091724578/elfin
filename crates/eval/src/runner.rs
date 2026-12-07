@@ -1,6 +1,6 @@
 //! Deterministic offline eval & dispatch benchmark runner.
 //!
-//! All filesystem setup/teardown and assertion reads run via `cordis_process::run_blocking_io`
+//! All filesystem setup/teardown and assertion reads run via `cordis::core::run_blocking_io`
 //! so zero blocking I/O occurs on Tokio worker threads.
 
 use crate::types::{
@@ -8,8 +8,8 @@ use crate::types::{
     EvalReport, EVAL_REPORT_SCHEMA_VERSION,
 };
 use bytes::Bytes;
+use cordis::core::run_blocking_io;
 use cordis::core::{App, CancelToken, TraceRecord, TraceSink};
-use cordis_process::run_blocking_io;
 use elfin_engine::{
     ContentBlock, EnginePlugin, EngineService, Message, RunRequest, RunStatus,
     SessionApprovalPlugin, SessionApprovalService, TurnBudget, UserContent,

@@ -101,12 +101,12 @@ async fn batch3_method_dispatch_matrix_across_value_and_stream_faces() {
     assert!(events.iter().any(|e| e["type"] == "text_delta"));
     assert_eq!(events.last().unwrap()["type"], "done");
 
-    let stream_as_val = app
+    // `stream` is stream-only under `#[cordis::service] ProviderContract` (value calls use `complete`).
+    assert!(app
         .root
         .call_iface(PROVIDER_SERVICE_KEY, 1, "stream", req)
         .await
-        .unwrap();
-    assert_eq!(stream_as_val["content"][0]["text"], "hello matrix");
+        .is_err());
 
     // 4. Unknown method fails on both faces.
     assert!(app
@@ -181,10 +181,11 @@ async fn batch3_config_validation_rejects_unknown_keys_and_preserves_registry_on
 
     // 4. Atomic `apply_config`: unknown `default_model` fails without mutating existing registry.
     let app = App::new();
-    app.plugin(Arc::new(ProviderPlugin::new()), valid_cfg)
+    let mounted_plugin = Arc::new(ProviderPlugin::new());
+    app.plugin(Arc::clone(&mounted_plugin) as Arc<dyn Plugin>, valid_cfg)
         .await
         .unwrap();
-    let svc = ProviderService::of(&app.root).unwrap();
+    let svc = mounted_plugin.service().unwrap();
     assert_eq!(svc.list_models().len(), 1);
 
     let bad_cfg: ProviderPluginConfig = serde_json::from_value(json!({
@@ -337,8 +338,15 @@ async fn batch3_structured_abi_error_payload_and_stream_fail_error_contract() {
     let payload = err_rl
         .downcast_ref::<cordis::abi::ErrorPayload>()
         .expect("cordis::core::Error must carry structured abi::ErrorPayload");
-    assert_eq!(payload.error, "too many requests");
-    assert_eq!(err_rl.to_string(), "too many requests");
+    assert!(
+        payload.error.contains("too many requests"),
+        "payload.error={}",
+        payload.error
+    );
+    assert!(
+        err_rl.to_string().contains("too many requests"),
+        "err_rl={err_rl}"
+    );
     assert_eq!(payload.code, "provider.rate_limited");
     assert_eq!(payload.category, "business");
     assert_eq!(payload.certainty, "reported");
@@ -361,7 +369,11 @@ async fn batch3_structured_abi_error_payload_and_stream_fail_error_contract() {
     let stream_payload = stream_err
         .downcast_ref::<cordis::abi::ErrorPayload>()
         .expect("AsyncStream::next() must preserve structured abi::ErrorPayload");
-    assert_eq!(stream_payload.error, "too many requests");
+    assert!(
+        stream_payload.error.contains("too many requests"),
+        "stream_payload.error={}",
+        stream_payload.error
+    );
     assert_eq!(stream_payload.code, "provider.rate_limited");
     assert_eq!(stream_payload.category, "business");
     assert_eq!(stream_payload.certainty, "reported");

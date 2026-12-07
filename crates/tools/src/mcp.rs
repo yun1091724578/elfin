@@ -8,21 +8,19 @@
 //! - Conservative `read_only = false` / `parallel_safe = false` defaults unless explicitly opted in.
 
 use crate::error::{ToolsError, ToolsResult};
-use crate::wire_dispatch::{
-    cancel_err, decode_execute_request, err_future, protocol_err, tools_has_method, tools_methods,
-    unknown_method_err, TOOLS_SERVICE_NAME, TOOLS_SERVICE_VERSION,
-};
+use crate::wire_dispatch::{cancel_payload, protocol_payload, send_final_stream_frame};
 use cordis::core::{
-    BoxFuture, CallContext, CancelToken, Config, Ctx, Disposable, Dyn, ExternService, Plugin,
-    ResolveError, ValidationError,
+    run_blocking_io, BlockingError, BoxFuture, CallContext, CancelToken, Config, Ctx, Disposable,
+    Dyn, ErrorPayload, Plugin, StreamSink, ValidationError,
 };
 use cordis_process::{
-    apply_filtered_env, default_safe_env_allowlist, read_bounded_line, run_blocking_io,
-    BlockingError, BoundedLine, JobLimits, ManagedChild, DEFAULT_MAX_FRAME_BYTES,
-    MAX_ALLOWED_FRAME_BYTES,
+    apply_filtered_env, default_safe_env_allowlist, read_bounded_line, BoundedLine, JobLimits,
+    ManagedChild, DEFAULT_MAX_FRAME_BYTES, MAX_ALLOWED_FRAME_BYTES,
 };
+use elfin_contracts::{ToolsContract, ToolsContractService};
 use elfin_ir::{
-    ImageContent, ToolDefinition, ToolExecutionOutput, ToolSpec, UserContent, MAX_SAFE_TIMEOUT_MS,
+    ImageContent, ToolDefinition, ToolExecutionOutput, ToolExecutionRequest, ToolSpec, UserContent,
+    MAX_SAFE_TIMEOUT_MS,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -30,7 +28,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufReader, BufWriter};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, RwLock};
 use std::time::Duration;
 use tokio::sync::Mutex as AsyncMutex;
 
@@ -838,10 +836,6 @@ impl McpToolsService {
         Ok(Self { clients })
     }
 
-    pub fn of(ctx: &Ctx, service_key: &str) -> std::result::Result<Arc<Self>, ResolveError> {
-        ctx.require_as::<Self>(service_key)
-    }
-
     pub async fn list_all(&self, cancel: &CancelToken) -> ToolsResult<Vec<ToolSpec>> {
         let mut all = Vec::new();
         for client in self.clients.values() {
@@ -867,94 +861,60 @@ impl McpToolsService {
     }
 }
 
-impl ExternService for McpToolsService {
-    fn service(&self) -> &str {
-        TOOLS_SERVICE_NAME
-    }
-
-    fn version(&self) -> u32 {
-        TOOLS_SERVICE_VERSION
-    }
-
-    fn methods(&self) -> Vec<String> {
-        tools_methods()
-    }
-
-    fn has_method(&self, method: &str) -> bool {
-        tools_has_method(method)
-    }
-
-    fn trace_native_calls(&self) -> bool {
-        true
-    }
-
-    fn call(
+#[cordis::service_impl]
+impl ToolsContract for McpToolsService {
+    async fn list(
         &self,
         call_ctx: CallContext,
-        method: String,
-        args: Config,
-    ) -> BoxFuture<cordis::core::Result<Config>> {
-        let cancel = call_ctx.cancel().clone();
-        let clients = self.clients.clone();
-        match method.as_str() {
-            "list" => Box::pin(async move {
-                let svc = McpToolsService { clients };
-                let specs = svc
-                    .list_all(&cancel)
-                    .await
-                    .map_err(|e| protocol_err(e.to_string(), "not_executed", "unknown"))?;
-                serde_json::to_value(&specs).map_err(|e| {
-                    protocol_err(
-                        format!("failed to serialize MCP tools@1::list response: {e}"),
-                        "not_executed",
-                        "unknown",
-                    )
-                })
-            }),
-            "execute" => {
-                let req = match decode_execute_request(args) {
-                    Ok(r) => r,
-                    Err(err) => return err_future(err),
-                };
-                Box::pin(async move {
-                    let svc = McpToolsService { clients };
-                    let Some((client, raw_tool)) = svc.resolve_tool(&req.name) else {
-                        let out = ToolExecutionOutput::err_text(format!(
-                            "unknown MCP tool `{}`",
-                            req.name
-                        ));
-                        return serde_json::to_value(&out).map_err(|e| {
-                            protocol_err(
-                                format!("failed to serialize tools@1::execute output: {e}"),
-                                "unknown",
-                                "unknown",
-                            )
-                        });
-                    };
-                    match client
-                        .call_tool(raw_tool, req.arguments, req.timeout_ms, &cancel)
-                        .await
-                    {
-                        Ok(out) => serde_json::to_value(&out).map_err(|e| {
-                            protocol_err(
-                                format!("failed to serialize MCP tools@1::execute output: {e}"),
-                                "unknown",
-                                "unknown",
-                            )
-                        }),
-                        Err((in_flight, err)) => {
-                            let certainty = if in_flight { "unknown" } else { "not_executed" };
-                            if cancel.is_cancelled() {
-                                Err(cancel_err(err.to_string(), certainty))
-                            } else {
-                                Err(protocol_err(err.to_string(), certainty, "unknown"))
-                            }
-                        }
-                    }
-                })
+    ) -> std::result::Result<Vec<ToolSpec>, ErrorPayload> {
+        self.list_all(call_ctx.cancel())
+            .await
+            .map_err(|e| protocol_payload(e.to_string(), "not_executed", "unknown"))
+    }
+
+    async fn execute(
+        &self,
+        call_ctx: CallContext,
+        req: ToolExecutionRequest,
+    ) -> std::result::Result<ToolExecutionOutput, ErrorPayload> {
+        let Some((client, raw_tool)) = self.resolve_tool(&req.name) else {
+            return Ok(ToolExecutionOutput::err_text(format!(
+                "unknown MCP tool `{}`",
+                req.name
+            )));
+        };
+        let timeout_ms = match (call_ctx.deadline_ms(), req.timeout_ms) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        match client
+            .call_tool(raw_tool, req.arguments, timeout_ms, call_ctx.cancel())
+            .await
+        {
+            Ok(out) => Ok(out),
+            Err((in_flight, err)) => {
+                let certainty = if in_flight { "unknown" } else { "not_executed" };
+                if call_ctx.cancel().is_cancelled() {
+                    Err(cancel_payload(err.to_string(), certainty))
+                } else {
+                    Err(protocol_payload(err.to_string(), certainty, "unknown"))
+                }
             }
-            other => err_future(unknown_method_err(other)),
         }
+    }
+
+    async fn execute_stream(
+        &self,
+        call_ctx: CallContext,
+        req: ToolExecutionRequest,
+        sink: StreamSink,
+    ) -> std::result::Result<(), ErrorPayload> {
+        let output = ToolsContract::execute(self, call_ctx, req).await?;
+        send_final_stream_frame(&sink, output, "unknown", "unknown")
+            .await
+            .map_err(|e| *e)
     }
 }
 
@@ -962,6 +922,7 @@ impl ExternService for McpToolsService {
 pub struct McpToolsPlugin {
     service_key: String,
     inline_servers: Option<Vec<McpServerConfig>>,
+    mounted: Arc<RwLock<Option<Arc<McpToolsService>>>>,
 }
 
 impl Default for McpToolsPlugin {
@@ -975,6 +936,7 @@ impl McpToolsPlugin {
         Self {
             service_key: "tools@1".to_string(),
             inline_servers: None,
+            mounted: Arc::new(RwLock::new(None)),
         }
     }
 
@@ -982,12 +944,21 @@ impl McpToolsPlugin {
         Self {
             service_key: "tools@1".to_string(),
             inline_servers: Some(servers),
+            mounted: Arc::new(RwLock::new(None)),
         }
     }
 
     pub fn with_service_key(mut self, key: impl Into<String>) -> Self {
         self.service_key = key.into();
         self
+    }
+
+    /// Host-side control-plane handle to the currently mounted [`McpToolsService`].
+    pub fn service(&self) -> Option<Arc<McpToolsService>> {
+        self.mounted
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 }
 
@@ -1019,6 +990,7 @@ impl Plugin for McpToolsPlugin {
     fn apply(&self, ctx: Ctx, config: Config) -> BoxFuture<cordis::core::Result<()>> {
         let service_key = self.service_key.clone();
         let inline_servers = self.inline_servers.clone();
+        let mounted = Arc::clone(&self.mounted);
         Box::pin(async move {
             let servers = if let Some(srvs) = inline_servers {
                 srvs
@@ -1035,20 +1007,35 @@ impl Plugin for McpToolsPlugin {
                 McpToolsService::new(servers)
                     .map_err(|e| -> cordis::core::Error { Box::new(e) })?,
             );
+            if service_key == "tools@1" {
+                ToolsContractService::provide(&ctx, Arc::clone(&svc))?;
+            } else {
+                let dyn_service = Dyn::shared(Arc::clone(&svc)).with_adapter(
+                    ToolsContractService::adapter(Arc::clone(&svc) as Arc<dyn ToolsContract>),
+                );
+                ctx.provide(&service_key, dyn_service)?;
+            }
+            *mounted.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&svc));
+            let cleanup_mounted = Arc::clone(&mounted);
             let close_svc = Arc::clone(&svc);
             ctx.effect(move |_| {
                 Disposable::new(move || {
                     Box::pin(async move {
-                        let _ = cordis_process::run_blocking_io(
-                            cordis::core::CancelToken::new(),
-                            move |_| close_svc.close_all(),
-                        )
-                        .await;
+                        {
+                            let mut guard =
+                                cleanup_mounted.write().unwrap_or_else(|e| e.into_inner());
+                            if guard
+                                .as_ref()
+                                .is_some_and(|cur| Arc::ptr_eq(cur, &close_svc))
+                            {
+                                *guard = None;
+                            }
+                        }
+                        let _ = run_blocking_io(CancelToken::new(), move |_| close_svc.close_all())
+                            .await;
                     })
                 })
             });
-            let dyn_service = Dyn::shared(Arc::clone(&svc)).with_adapter(svc);
-            ctx.provide(&service_key, dyn_service)?;
             Ok(())
         })
     }

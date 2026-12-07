@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
+use cordis::core::run_blocking_io;
 use cordis::core::CancelToken;
-use cordis_process::run_blocking_io;
 use elfin_eval::{
     builtin_golden_suite, compare_reports, run_autonomous_rsi_closed_loop, run_head_benchmark,
     run_live_rsi_closed_loop, run_long_horizon_kv_benchmark, run_meta_rsi_demo,

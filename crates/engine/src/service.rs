@@ -921,7 +921,7 @@ impl ExternService for EngineService {
                                             "failed to serialize agent event: {err}"
                                         ))
                                         .to_abi_error_payload();
-                                        sink.fail_after_drain(payload.clone());
+                                        sink.fail_after_drain_payload(payload.clone());
                                         return Err(Box::new(payload) as cordis::core::Error);
                                     }
                                 };

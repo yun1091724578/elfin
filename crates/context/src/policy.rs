@@ -13,13 +13,10 @@ use crate::prune::{
 };
 use cordis::core::{BoxFuture, CallOptions, CancelToken, Ctx};
 use elfin_ir::{
-    AssistantMessage, CompactionCheckpoint, CompactionDecision, CompactionStage, Context, Message,
-    ModelRef, ProviderCallRequest, ToolChoice, ToolDefinition, Usage, UsageCheckpoint,
-    WireStreamOptions,
+    CompactionCheckpoint, CompactionDecision, CompactionStage, Context, Message, ModelRef,
+    ProviderCallRequest, ToolChoice, ToolDefinition, Usage, UsageCheckpoint, WireStreamOptions,
 };
 use std::sync::Arc;
-
-const PROVIDER_SERVICE_KEY: &str = "provider@1";
 
 /// Result of projecting authoritative session history into a wire [`Context`].
 #[derive(Debug, Clone)]
@@ -154,28 +151,15 @@ impl ContextSummarizer for ProviderContextSummarizer {
                     ..WireStreamOptions::default()
                 },
             };
-            let req_val = serde_json::to_value(&call_req).map_err(|e| {
-                ContextError::protocol(format!("failed to serialize compaction request: {e}"))
-            })?;
-            let raw = ctx
-                .call_iface_with(
-                    PROVIDER_SERVICE_KEY,
-                    1,
-                    "complete",
-                    req_val,
-                    CallOptions::new().with_cancel(cancel),
-                )
+            let msg = elfin_contracts::ProviderContractClient::new(&ctx)
+                .with_options(CallOptions::new().with_cancel(cancel))
+                .complete(call_req)
                 .await
                 .map_err(|e| {
                     ContextError::summarize_failed(format!(
                         "compaction summarizer call failed: {e}"
                     ))
                 })?;
-            let msg: AssistantMessage = serde_json::from_value(raw).map_err(|e| {
-                ContextError::protocol(format!(
-                    "compaction summarizer returned invalid AssistantMessage: {e}"
-                ))
-            })?;
             let text = msg.text();
             if text.trim().is_empty() {
                 return Err(ContextError::summarize_failed(

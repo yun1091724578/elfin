@@ -8,29 +8,10 @@ use crate::policy::tool::{
 };
 use cordis::core::{BoxFuture, CallOptions, CancelToken, Config, Ctx, Plugin, Result};
 use cordis::{CallContext, ErrorPayload};
+pub use elfin_contracts::{ApprovalContract, ApprovalContractClient, ApprovalContractService};
 use elfin_ir::{ApprovalRequest, ApprovalResponse, APPROVAL_SERVICE_KEY};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
-
-#[cordis::service(name = "approval", version = 1, envelope = "object")]
-pub trait ApprovalContract {
-    async fn decide(
-        &self,
-        ctx: CallContext,
-        #[flatten] req: ApprovalRequest,
-    ) -> std::result::Result<ApprovalResponse, ErrorPayload>;
-
-    async fn allow_session_tool(
-        &self,
-        session_id: String,
-        tool_name: String,
-    ) -> std::result::Result<bool, ErrorPayload>;
-
-    async fn clear_session_rules(
-        &self,
-        session_id: String,
-    ) -> std::result::Result<bool, ErrorPayload>;
-}
 
 const DEFAULT_MAX_APPROVAL_SESSIONS: usize = 4096;
 

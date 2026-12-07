@@ -1,12 +1,14 @@
 use crate::config::{build_dynamic_workspace_system_prompt, build_provider_config, CliArgs};
 use crate::io::{TerminalApprovalProvider, TerminalIo};
 use crate::plugin::CliPlugin;
-use cordis::core::{App, BoxFuture, CancelToken, ExternService};
+use cordis::core::{App, BoxFuture, CancelToken, Plugin};
 use elfin_context::ContextPlugin;
+use elfin_contracts::SessionContractClient;
 use elfin_engine::{
     ApprovalDecision, ApprovalProvider, EnginePlugin, EngineResult, SessionApprovalPlugin,
-    SessionApprovalService, SessionRepairResponse, ToolCallContext,
+    SessionApprovalService, ToolCallContext,
 };
+use elfin_ir::SessionRepairRequest;
 use elfin_provider::ProviderPlugin;
 use elfin_session::SessionPlugin;
 use elfin_tools::{
@@ -22,11 +24,11 @@ pub async fn bootstrap_app(args: &CliArgs, io: Arc<dyn TerminalIo>) -> Result<Ap
 
     let _ = app.add_call_auth_hook(Arc::new(|caller, service, method| {
         if service == "tools@1"
-            && method == "execute"
+            && matches!(method, "execute" | "execute_stream")
             && !(caller.is_root || caller.plugin == "elfin-engine")
         {
             return Err(format!(
-                "caller `{}` is not authorized to invoke tools@1::execute",
+                "caller `{}` is not authorized to invoke tools@1::{method}",
                 caller.plugin
             ));
         }
@@ -34,10 +36,16 @@ pub async fn bootstrap_app(args: &CliArgs, io: Arc<dyn TerminalIo>) -> Result<Ap
     }));
 
     let provider_cfg = build_provider_config(args);
-    app.plugin(Arc::new(ProviderPlugin::new()), provider_cfg)
-        .await
-        .map_err(|e| format!("mount provider@1: {e}"))?;
+    let provider_plugin = Arc::new(ProviderPlugin::new());
+    app.plugin(
+        Arc::clone(&provider_plugin) as Arc<dyn Plugin>,
+        provider_cfg,
+    )
+    .await
+    .map_err(|e| format!("mount provider@1: {e}"))?;
+    let provider_svc = provider_plugin.service();
 
+    let mut local_tools_svc: Option<Arc<ToolsService>> = None;
     if !args.mcp_servers.is_empty() {
         if args.workspace.is_some() && args.isolate_tools {
             return Err(
@@ -60,11 +68,13 @@ pub async fn bootstrap_app(args: &CliArgs, io: Arc<dyn TerminalIo>) -> Result<Ap
             let local = Arc::new(
                 ToolsService::new(local_cfg).map_err(|e| format!("init local tools@1: {e}"))?,
             );
+            local_tools_svc = Some(Arc::clone(&local));
             let mcp = Arc::new(
                 McpToolsService::new(args.mcp_servers.clone())
                     .map_err(|e| format!("init mcp tools@1: {e}"))?,
             );
-            let composite = CompositeToolsPlugin::new(vec![local as Arc<dyn ExternService>])
+            let composite = CompositeToolsPlugin::new(vec![])
+                .with_tools_contract(local)
                 .with_mcp_service(mcp);
             app.plugin(Arc::new(composite), json!(null))
                 .await
@@ -86,9 +96,11 @@ pub async fn bootstrap_app(args: &CliArgs, io: Arc<dyn TerminalIo>) -> Result<Ap
                 .await
                 .map_err(|e| format!("mount remote tools@1 (process-isolated): {e}"))?;
         } else {
-            app.plugin(Arc::new(ToolsPlugin::new()), tools_cfg)
+            let tools_plugin = Arc::new(ToolsPlugin::new());
+            app.plugin(Arc::clone(&tools_plugin) as Arc<dyn Plugin>, tools_cfg)
                 .await
                 .map_err(|e| format!("mount tools@1: {e}"))?;
+            local_tools_svc = tools_plugin.service();
         }
     }
 
@@ -97,18 +109,12 @@ pub async fn bootstrap_app(args: &CliArgs, io: Arc<dyn TerminalIo>) -> Result<Ap
             .await
             .map_err(|e| format!("mount session@1: {e}"))?;
         if args.repair_session {
-            let raw = app
-                .root
-                .call_iface(
-                    "session@1",
-                    1,
-                    "repair",
-                    json!({ "session_id": args.session_id }),
-                )
+            let report = SessionContractClient::new(&app.root)
+                .repair(SessionRepairRequest {
+                    session_id: args.session_id.clone(),
+                })
                 .await
                 .map_err(|e| format!("repair session@1: {e}"))?;
-            let report: SessionRepairResponse = serde_json::from_value(raw)
-                .map_err(|e| format!("decode session@1::repair response: {e}"))?;
             if !args.json_output {
                 io.write_out(&format!(
                     "[session repair] existed={} repaired={} version={} truncated_bytes={}\n",
@@ -214,7 +220,9 @@ pub async fn bootstrap_app(args: &CliArgs, io: Arc<dyn TerminalIo>) -> Result<Ap
     app.plugin(
         Arc::new(
             CliPlugin::with_io_and_auto_approve(io, auto_approve)
-                .with_runtime_api_key(runtime_api_key),
+                .with_runtime_api_key(runtime_api_key)
+                .with_provider(provider_svc)
+                .with_tools(local_tools_svc),
         ),
         cli_cfg,
     )

@@ -203,7 +203,8 @@ impl CallInterceptor for DenyToolsExecuteInterceptor {
         _cancel: CancelToken,
     ) -> BoxFuture<std::result::Result<InterceptDecision, ErrorPayload>> {
         self.before_calls.fetch_add(1, Ordering::Relaxed);
-        let is_tools_exec = call.service.as_ref() == "tools@1" && call.method.as_ref() == "execute";
+        let is_tools_exec = call.service.as_ref() == "tools@1"
+            && matches!(call.method.as_ref(), "execute" | "execute_stream");
         if is_tools_exec {
             self.saw_tools_execute.fetch_add(1, Ordering::Relaxed);
         }

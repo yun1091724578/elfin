@@ -12,7 +12,7 @@
 //!   commands are not mangled by MSVCRT escaping, and decodes Windows console/ANSI codepages
 //!   cleanly when subprocess output is non-UTF-8;
 //! - Offloads blocking subprocess spawn, termination/wait, and output file reads through
-//!   [`cordis_process::run_blocking_io`] so Tokio worker threads never block.
+//!   [`cordis::core::run_blocking_io`] so Tokio worker threads never block.
 //!
 //! **Security scope note**: this tool enforces workspace `cwd`, environment allowlisting, and
 //! process-tree cleanup; it is **not** an OS kernel sandbox (Seatbelt/Landlock/AppContainer).
@@ -20,11 +20,8 @@
 use crate::config::ToolsPluginConfig;
 use crate::error::ToolExecOutcome;
 use crate::sandbox::WorkspaceSandbox;
-use cordis::core::{CancelToken, PushOutcome, StreamSink};
-use cordis_process::{
-    apply_filtered_env, run_blocking_io, strip_windows_verbatim_prefix, BlockingError, JobLimits,
-    ManagedChild,
-};
+use cordis::core::{run_blocking_io, BlockingError, CancelToken, PushOutcome, StreamSink};
+use cordis_process::{apply_filtered_env, strip_windows_verbatim_prefix, JobLimits, ManagedChild};
 use elfin_ir::{
     ToolDefinition, ToolExecutionOutput, ToolOutputStreamKind, ToolSpec, ToolStreamFrame,
     MAX_SAFE_TIMEOUT_MS,

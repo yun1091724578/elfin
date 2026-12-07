@@ -4,7 +4,7 @@
 //!
 //! Architecture & hygiene invariants:
 //! - All filesystem I/O, `git worktree`, and `cargo` gate subprocesses execute inside top-level
-//!   synchronous helpers offloaded via `cordis_process::run_blocking_io`.
+//!   synchronous helpers offloaded via `cordis::core::run_blocking_io`.
 //! - Zero `.spawn()` / `tokio::spawn()` / `tokio::task::spawn_blocking()` calls.
 
 mod head_meta;

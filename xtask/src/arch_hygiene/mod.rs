@@ -109,6 +109,12 @@ const INTRA_CRATE_MODULE_TIERS: &[ModuleTierSpec] = &[
         subtree: false,
         tier: 3,
     },
+    // --- contracts ---
+    mod_tier("contracts", "approval", 0),
+    mod_tier("contracts", "context", 0),
+    mod_tier("contracts", "provider", 0),
+    mod_tier("contracts", "session", 0),
+    mod_tier("contracts", "tools", 0),
     // --- context ---
     mod_tier("context", "error", 0),
     mod_tier("context", "config", 1),

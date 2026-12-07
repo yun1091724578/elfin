@@ -1019,3 +1019,20 @@ pub fn default_max_tokens_for_model(model_id: &str, reasoning: bool) -> u32 {
         8_192
     }
 }
+
+/// Redacted model summary returned by `provider@1::list_models`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WireModelSummary {
+    pub alias: String,
+    pub id: String,
+    pub name: String,
+    pub api: Api,
+    pub provider: String,
+    pub base_url: String,
+    pub reasoning: bool,
+    pub context_window: u32,
+    pub max_tokens: u32,
+    pub cost: ModelCost,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compat: Option<OpenAiCompat>,
+}

@@ -436,7 +436,7 @@ async fn concurrent_apply_volatile_serializes_updates_without_lost_fields() {
         h.join().expect("thread join");
     }
 
-    let svc = elfin_tools::RemoteToolsService::of(&app.root).unwrap();
+    let svc = plugin.service().unwrap();
     let final_cfg = svc.config();
     assert_eq!(
         final_cfg.max_read_lines, 123,

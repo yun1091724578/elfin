@@ -13,11 +13,12 @@ use crate::types::{
     TimeoutConfig,
 };
 use cordis::core::{
-    App as CordisApp, BoxFuture, CallContext, CancelToken, Config, Ctx, ErrorPayload,
-    ExternService, Fiber, PushOutcome, ResolveError, SpawnScopedError, StreamSink,
+    App as CordisApp, CancelToken, Ctx, ErrorPayload, Fiber, PushOutcome, SpawnScopedError,
+    StreamSink,
 };
-use serde::Serialize;
-use serde_json::Value;
+use cordis::CallContext;
+use elfin_contracts::ProviderContract;
+use elfin_ir::{ProviderCallRequest, WireModelSummary};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
 
@@ -178,17 +179,6 @@ impl ProviderService {
         }
     }
 
-    fn clone_handle(&self) -> Self {
-        Self {
-            transport: Arc::clone(&self.transport),
-            state: Arc::clone(&self.state),
-            owner_fiber: Weak::clone(&self.owner_fiber),
-            owned_app: self.owned_app.clone(),
-            lifecycle_cancel: self.lifecycle_cancel.clone(),
-            inflight_batch_cancel: Arc::clone(&self.inflight_batch_cancel),
-        }
-    }
-
     /// Lifecycle cancel token tied to the owning Cordis fiber (`App::close()` / plugin unload).
     pub fn lifecycle_token(&self) -> CancelToken {
         self.lifecycle_cancel.clone()
@@ -220,11 +210,6 @@ impl ProviderService {
             std::mem::replace(&mut *guard, CancelToken::new())
         };
         prev.cancel();
-    }
-
-    /// Retrieve the T1 typed `ProviderService` from a Cordis `Ctx`.
-    pub fn of(ctx: &Ctx) -> std::result::Result<Arc<Self>, ResolveError> {
-        ctx.require_as::<Self>(PROVIDER_SERVICE_KEY)
     }
 
     /// Atomically validate and apply a `ProviderPluginConfig` (expanding `${ENV_VAR}` placeholders).
@@ -775,203 +760,67 @@ impl ProviderService {
     }
 }
 
-use elfin_ir::ProviderCallRequest;
-
-#[derive(Debug, Serialize)]
-struct WireModelSummary {
-    alias: String,
-    id: String,
-    name: String,
-    api: crate::types::Api,
-    provider: String,
-    base_url: String,
-    reasoning: bool,
-    context_window: u32,
-    max_tokens: u32,
-    cost: crate::types::ModelCost,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    compat: Option<crate::types::OpenAiCompat>,
-}
-
-impl WireModelSummary {
-    fn from_model(alias: String, model: Model) -> Self {
-        Self {
-            alias,
-            id: model.id,
-            name: model.name,
-            api: model.api,
-            provider: model.provider,
-            base_url: crate::transport::redact_url(&model.base_url),
-            reasoning: model.reasoning,
-            context_window: model.context_window,
-            max_tokens: model.max_tokens,
-            cost: model.cost,
-            compat: model.compat,
-        }
+fn wire_model_summary_from_model(alias: String, model: Model) -> WireModelSummary {
+    WireModelSummary {
+        alias,
+        id: model.id,
+        name: model.name,
+        api: model.api,
+        provider: model.provider,
+        base_url: crate::transport::redact_url(&model.base_url),
+        reasoning: model.reasoning,
+        context_window: model.context_window,
+        max_tokens: model.max_tokens,
+        cost: model.cost,
+        compat: model.compat,
     }
 }
 
-impl ExternService for ProviderService {
-    fn service(&self) -> &str {
-        "provider"
+#[cordis::service_impl]
+impl ProviderContract for ProviderService {
+    async fn list_models(
+        &self,
+        _call_ctx: CallContext,
+    ) -> std::result::Result<Vec<WireModelSummary>, ErrorPayload> {
+        Ok(self
+            .list_models()
+            .into_iter()
+            .map(|(alias, model)| wire_model_summary_from_model(alias, model))
+            .collect())
     }
 
-    fn version(&self) -> u32 {
-        1
-    }
-
-    fn methods(&self) -> Vec<String> {
-        vec![
-            "complete".to_string(),
-            "stream".to_string(),
-            "list_models".to_string(),
-        ]
-    }
-
-    fn has_method(&self, method: &str) -> bool {
-        matches!(method, "complete" | "stream" | "list_models")
-    }
-
-    fn stream_window(&self) -> usize {
-        64
-    }
-
-    fn is_async_stream(&self) -> bool {
-        true
-    }
-
-    fn trace_native_calls(&self) -> bool {
-        true
-    }
-
-    fn call(
+    async fn complete(
         &self,
         call_ctx: CallContext,
-        method: String,
-        args: Config,
-    ) -> BoxFuture<cordis::core::Result<Config>> {
-        match method.as_str() {
-            "list_models" => {
-                let entries: Vec<WireModelSummary> = self
-                    .list_models()
-                    .into_iter()
-                    .map(|(alias, model)| WireModelSummary::from_model(alias, model))
-                    .collect();
-                Box::pin(async move {
-                    serde_json::to_value(entries).map_err(|e| -> cordis::core::Error {
-                        Box::new(
-                            ProviderError::new(
-                                ProviderErrorKind::Protocol,
-                                format!("failed to serialize model list: {e}"),
-                            )
-                            .to_abi_error_payload(),
-                        )
-                    })
-                })
-            }
-            "complete" | "stream" => {
-                let parsed = parse_wire_request(args, self);
-                let svc = self.clone_handle();
-                match parsed {
-                    Ok((model_ref, context, mut options)) => Box::pin(async move {
-                        // Propagate caller cooperative cancellation (explicit `CallOptions::with_cancel`,
-                        // Drop-to-Cancel, or T2 `OP_CANCEL`) directly into the upstream stream.
-                        options.cancel = Some(call_ctx.cancel().clone());
-                        // Start stream inside the polled future so Cordis ScopedCaller's
-                        // thread-local correlation_id is active and captured!
-                        let mut stream = svc.stream(model_ref, context, options).map_err(
-                            |e| -> cordis::core::Error { Box::new(e.to_abi_error_payload()) },
-                        )?;
-                        let msg = stream.result().await.map_err(|e| -> cordis::core::Error {
-                            Box::new(e.to_abi_error_payload())
-                        })?;
-                        serde_json::to_value(msg).map_err(|e| -> cordis::core::Error {
-                            Box::new(
-                                ProviderError::new(
-                                    ProviderErrorKind::Protocol,
-                                    format!("failed to serialize assistant message: {e}"),
-                                )
-                                .to_abi_error_payload(),
-                            )
-                        })
-                    }),
-                    Err(e) => Box::pin(async move {
-                        Err(Box::new(e.to_abi_error_payload()) as cordis::core::Error)
-                    }),
-                }
-            }
-            other => {
-                let payload = ProviderError::new(
-                    ProviderErrorKind::BadRequest,
-                    format!("provider@1 has no method `{other}`"),
-                )
-                .to_abi_error_payload();
-                Box::pin(async move { Err(Box::new(payload) as cordis::core::Error) })
-            }
-        }
+        req: ProviderCallRequest,
+    ) -> std::result::Result<AssistantMessage, ErrorPayload> {
+        let (model_ref, context, mut options) =
+            resolve_wire_request(req, self).map_err(|e| e.to_abi_error_payload())?;
+        options.cancel = Some(call_ctx.cancel().clone());
+        let mut stream = self
+            .stream(model_ref, context, options)
+            .map_err(|e| e.to_abi_error_payload())?;
+        stream.result().await.map_err(|e| e.to_abi_error_payload())
     }
 
-    fn call_stream(
+    async fn stream(
         &self,
         call_ctx: CallContext,
-        method: String,
-        args: Config,
+        req: ProviderCallRequest,
         sink: StreamSink,
-    ) -> BoxFuture<cordis::core::Result<()>> {
-        match method.as_str() {
-            "stream" => {
-                let parsed = parse_wire_request(args, self);
-                let svc = self.clone_handle();
-                match parsed {
-                    Ok((model_ref, context, mut options)) => Box::pin(async move {
-                        options.cancel = Some(call_ctx.cancel().clone());
-                        drive_provider_stream(&svc, model_ref, context, options, sink).await
-                    }),
-                    Err(e) => Box::pin(async move {
-                        let payload = e.to_abi_error_payload();
-                        sink.fail_error(payload.clone());
-                        Err(Box::new(payload) as cordis::core::Error)
-                    }),
-                }
+    ) -> std::result::Result<(), ErrorPayload> {
+        let (model_ref, context, mut options) = match resolve_wire_request(req, self) {
+            Ok(parsed) => parsed,
+            Err(e) => {
+                let payload = e.to_abi_error_payload();
+                sink.fail_error_payload(payload.clone());
+                return Err(payload);
             }
-            "complete" | "list_models" => {
-                // Restore Cordis SDK default 1-element stream wrapping for value methods,
-                // preserving structured ADR 0004 `ErrorPayload` on failure via `fail_error`.
-                let fut = self.call(call_ctx, method, args);
-                Box::pin(async move {
-                    match fut.await {
-                        Ok(val) => {
-                            let _ = sink.send(val).await;
-                            sink.close();
-                            Ok(())
-                        }
-                        Err(e) => {
-                            if let Some(payload) = e.downcast_ref::<ErrorPayload>() {
-                                sink.fail_error(payload.clone());
-                                Err(e)
-                            } else {
-                                let payload =
-                                    ProviderError::new(ProviderErrorKind::Protocol, e.to_string())
-                                        .to_abi_error_payload();
-                                sink.fail_error(payload.clone());
-                                Err(Box::new(payload) as cordis::core::Error)
-                            }
-                        }
-                    }
-                })
-            }
-            other => {
-                let payload = ProviderError::new(
-                    ProviderErrorKind::BadRequest,
-                    format!("provider@1 has no method `{other}`"),
-                )
-                .to_abi_error_payload();
-                Box::pin(async move {
-                    sink.fail_error(payload.clone());
-                    Err(Box::new(payload) as cordis::core::Error)
-                })
-            }
-        }
+        };
+        options.cancel = Some(call_ctx.cancel().clone());
+        drive_provider_stream(self, model_ref, context, options, sink)
+            .await
+            .map_err(|e| *e)
     }
 }
 
@@ -981,7 +830,7 @@ async fn drive_provider_stream(
     context: Context,
     options: StreamOptions,
     sink: StreamSink,
-) -> cordis::core::Result<()> {
+) -> std::result::Result<(), Box<ErrorPayload>> {
     let fallback_model = match &model_ref {
         ModelRef::Alias(alias) => read_state(&svc.state).models.get(alias).cloned(),
         ModelRef::Inline(m) => Some((**m).clone()),
@@ -990,8 +839,8 @@ async fn drive_provider_stream(
         Ok(s) => s,
         Err(e) => {
             let payload = e.to_abi_error_payload();
-            sink.fail_error(payload.clone());
-            return Err(Box::new(payload) as cordis::core::Error);
+            sink.fail_error_payload(payload.clone());
+            return Err(Box::new(payload));
         }
     };
     let mut saw_terminal = false;
@@ -1011,8 +860,8 @@ async fn drive_provider_stream(
                     format!("failed to serialize stream event: {err}"),
                 )
                 .to_abi_error_payload();
-                sink.fail_after_drain(payload.clone());
-                return Err(Box::new(payload) as cordis::core::Error);
+                sink.fail_after_drain_payload(payload.clone());
+                return Err(Box::new(payload));
             }
         };
         if sink.send(val).await != PushOutcome::Sent {
@@ -1030,7 +879,7 @@ async fn drive_provider_stream(
 async fn emit_missing_terminal_fallback(
     fallback_model: Option<&Model>,
     sink: &StreamSink,
-) -> cordis::core::Result<()> {
+) -> std::result::Result<(), Box<ErrorPayload>> {
     let mut partial = match fallback_model {
         Some(m) => crate::types::AssistantMessage::empty_for(m),
         None => crate::types::AssistantMessage {
@@ -1068,22 +917,16 @@ async fn emit_missing_terminal_fallback(
                 format!("failed to serialize terminal fallback event: {err}"),
             )
             .to_abi_error_payload();
-            sink.fail_after_drain(payload.clone());
-            Err(Box::new(payload) as cordis::core::Error)
+            sink.fail_after_drain_payload(payload.clone());
+            Err(Box::new(payload))
         }
     }
 }
 
-fn parse_wire_request(
-    args: Value,
+fn resolve_wire_request(
+    req: ProviderCallRequest,
     svc: &ProviderService,
 ) -> Result<(ModelRef, Context, StreamOptions)> {
-    let req: ProviderCallRequest = serde_json::from_value(args).map_err(|e| {
-        ProviderError::new(
-            ProviderErrorKind::BadRequest,
-            format!("invalid provider wire request: {e}"),
-        )
-    })?;
     let model_ref = match req.model {
         Some(ModelRef::Alias(alias)) => ModelRef::Alias(alias),
         Some(ModelRef::Inline(_)) => {

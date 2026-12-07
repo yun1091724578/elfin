@@ -1,0 +1,14 @@
+[package]
+name = "elfin-contracts"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Pure rust-cordis 0.3.0 #[cordis::service] contracts and typed Clients for elfin"
+
+[dependencies]
+elfin-ir.workspace = true
+cordis.workspace = true
+serde.workspace = true
+serde_json.workspace = true

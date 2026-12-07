@@ -45,7 +45,7 @@ pub use types::{
     AssistantMessageEvent, CacheRetention, ContentBlock, Context, ImageContent, KnownModelSpec,
     MaxTokensField, Message, Model, ModelCost, ModelRef, OpenAiCompat, ReasoningEffort,
     RetryConfig, StopReason, ThinkingFormat, TimeoutConfig, ToolChoice, ToolDefinition,
-    ToolResultMessage, Usage, UsageCost, UserContent, WireStreamOptions,
+    ToolResultMessage, Usage, UsageCost, UserContent, WireModelSummary, WireStreamOptions,
 };
 
 #[cfg(test)]

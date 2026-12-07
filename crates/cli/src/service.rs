@@ -15,8 +15,8 @@ use crate::settings::{
     build_live_provider_config, load_settings_sync, redact_api_key, save_settings_sync,
     settings_match_target_scope, switch_settings_provider, CliSettings,
 };
+use cordis::core::run_blocking_io;
 use cordis::core::{CancelToken, Ctx, ResolveError};
-use cordis_process::run_blocking_io;
 use elfin_engine::{EngineService, RunRequest, RunStatus, UserContent};
 use elfin_provider::ProviderService;
 use std::path::Path;
