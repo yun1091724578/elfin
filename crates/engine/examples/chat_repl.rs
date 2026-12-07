@@ -1,7 +1,7 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 //! Interactive / scripted multi-turn DeepSeek chat REPL powered by `elfin-engine`
-//! (`engine@1`) + `elfin-provider` (`provider@1`) on `rust-cordis 0.2.2`.
+//! (`engine@1`) + `elfin-provider` (`provider@1`) on `rust-cordis 0.3.0`.
 //!
 //! Usage (Windows GNU):
 //!   $env:DEEPSEEK_API_KEY = "sk-..."
