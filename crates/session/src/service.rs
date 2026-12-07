@@ -1,8 +1,7 @@
 //! Cordis Tier-1 `"session@1"` service exposing persistent JSONL session storage.
 
-use crate::blocking::run_blocking_io;
 use crate::config::SessionPluginConfig;
-use crate::error::{SessionStoreError, SessionStoreResult};
+use crate::error::{run_blocking_io, SessionStoreError, SessionStoreResult};
 use crate::jsonl::JsonlSessionStore;
 use cordis::core::{
     BoxFuture, CallContext, CancelToken, Config, Ctx, ErrorPayload, ExternService, ResolveError,

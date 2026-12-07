@@ -182,21 +182,8 @@ impl ApprovalProvider for CordisApprovalProvider {
 }
 
 fn error_is_cancel(err: &cordis::core::Error) -> bool {
-    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(err.as_ref());
-    while let Some(node) = current {
-        if let Some(payload) = node.downcast_ref::<cordis::core::ErrorPayload>() {
-            if payload.category == "cancel" || payload.code == "host_cancel" {
-                return true;
-            }
-        }
-        if let Some(stream_err) = node.downcast_ref::<cordis::core::StreamError>() {
-            if matches!(stream_err.kind, cordis::core::StreamErrorKind::Cancelled) {
-                return true;
-            }
-        }
-        current = node.source();
-    }
-    false
+    let payload = cordis::core::to_error_payload(err.as_ref());
+    payload.category == "cancel" || payload.code == "host_cancel"
 }
 
 /// Decision trait governing pre-dispatch validation/approval and post-dispatch output shaping.
@@ -385,7 +372,7 @@ impl ToolPolicy for GovernedToolPolicy {
             );
             let spill_path = spill_dir.join(file_name);
             let spill_path_for_task = spill_path.clone();
-            let write_ok = run_blocking_io(cancel, move || {
+            let write_ok = cordis::core::run_blocking_io(cancel, move |_| {
                 let ok = std::fs::create_dir_all(&spill_dir).is_ok()
                     && std::fs::OpenOptions::new()
                         .write(true)
@@ -398,7 +385,8 @@ impl ToolPolicy for GovernedToolPolicy {
                 }
                 ok
             })
-            .await;
+            .await
+            .unwrap_or(false);
             let spill_note = if write_ok {
                 format!(
                     "[full output ({total_text_bytes} bytes) spilled to: {}]",
@@ -414,21 +402,6 @@ impl ToolPolicy for GovernedToolPolicy {
             output.content.extend(kept_images);
             Ok(output)
         })
-    }
-}
-
-async fn run_blocking_io<F>(cancel: CancelToken, op: F) -> bool
-where
-    F: FnOnce() -> bool + Send + 'static,
-{
-    if cancel.is_cancelled() {
-        return false;
-    }
-    let mut handle = tokio::task::spawn_blocking(op);
-    tokio::select! {
-        biased;
-        joined = &mut handle => joined.unwrap_or(false),
-        _ = cancel.cancelled() => false,
     }
 }
 

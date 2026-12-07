@@ -357,19 +357,18 @@ async fn run_main() -> Result<(), String> {
 
     // Host-level least-privilege authorization hook: only `elfin-engine` (or host root)
     // may invoke `tools@1::execute`, preventing arbitrary sibling plugins from calling shell/fs.
-    app.store
-        .set_call_auth_hook(Some(Arc::new(|caller, service, method| {
-            if service == "tools@1"
-                && method == "execute"
-                && !(caller.is_root || caller.plugin == "elfin-engine")
-            {
-                return Err(format!(
-                    "caller `{}` is not authorized to invoke tools@1::execute",
-                    caller.plugin
-                ));
-            }
-            Ok(())
-        })));
+    let _ = app.add_call_auth_hook(Arc::new(|caller, service, method| {
+        if service == "tools@1"
+            && method == "execute"
+            && !(caller.is_root || caller.plugin == "elfin-engine")
+        {
+            return Err(format!(
+                "caller `{}` is not authorized to invoke tools@1::execute",
+                caller.plugin
+            ));
+        }
+        Ok(())
+    }));
 
     // Mount provider@1 configured for DeepSeek OpenAI-compatible endpoint.
     // `api_key` is intentionally omitted so ProviderService resolves `DEEPSEEK_API_KEY` from env.

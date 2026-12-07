@@ -276,7 +276,7 @@ async fn p0_worker_oversized_outbound_frame_returns_compact_error_without_killin
         .unwrap_err();
     let payload = err.downcast_ref::<ErrorPayload>().expect("ErrorPayload");
     assert_eq!(payload.category, "protocol");
-    assert_eq!(payload.certainty, "reported");
+    assert_eq!(payload.certainty, "unknown");
 
     // Worker stays alive and healthy for subsequent calls!
     let small_val = app

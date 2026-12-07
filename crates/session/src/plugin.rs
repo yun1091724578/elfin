@@ -1,5 +1,5 @@
-use crate::blocking::run_blocking_io;
 use crate::config::{validate_config, SessionPluginConfig, MIN_MAX_SESSION_FILE_BYTES};
+use crate::error::run_blocking_io;
 use crate::service::SessionService;
 use cordis::core::{BoxFuture, Config, Ctx, Dyn, Plugin, ValidationError};
 use elfin_ir::SESSION_SERVICE_KEY;

@@ -83,61 +83,51 @@ pub fn to_abi_error_payload(err: &EngineError) -> cordis::core::ErrorPayload {
 pub(crate) fn classify_provider_call_error(
     err: &cordis::core::Error,
 ) -> (ProviderErrorKind, String, Option<u16>, Option<String>) {
-    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(err.as_ref());
-    while let Some(node) = current {
-        if let Some(payload) = node.downcast_ref::<cordis::core::ErrorPayload>() {
-            let status = payload
-                .detail
-                .get("status")
-                .and_then(|v| v.as_u64())
-                .and_then(|n| u16::try_from(n).ok());
-            let provider_code = payload
-                .detail
-                .get("provider_code")
-                .and_then(|v| v.as_str())
-                .map(str::to_string);
-            if let Some(kind_val) = payload.detail.get("kind") {
-                if let Ok(parsed) = serde_json::from_value::<ProviderErrorKind>(kind_val.clone()) {
-                    return (parsed, payload.error.clone(), status, provider_code);
-                }
-            }
-            let kind = match payload.code.as_str() {
-                "provider.auth" => ProviderErrorKind::Auth,
-                "provider.rate_limited" => ProviderErrorKind::RateLimited,
-                "provider.context_length_exceeded" => ProviderErrorKind::ContextLengthExceeded,
-                "provider.bad_request" => ProviderErrorKind::BadRequest,
-                "provider.model_not_found" => ProviderErrorKind::ModelNotFound,
-                "provider.config" => ProviderErrorKind::Config,
-                "provider.upstream" => ProviderErrorKind::Upstream { status },
-                "provider.cancelled" | "host_cancel" => ProviderErrorKind::Cancelled,
-                "provider.network" => ProviderErrorKind::Network,
-                "provider.timeout.first_chunk" => ProviderErrorKind::Timeout {
-                    phase: elfin_ir::TimeoutPhase::FirstChunk,
-                },
-                "provider.timeout.idle" => ProviderErrorKind::Timeout {
-                    phase: elfin_ir::TimeoutPhase::Idle,
-                },
-                "provider.timeout.total" | "HOST_TIMEOUT" => ProviderErrorKind::Timeout {
-                    phase: elfin_ir::TimeoutPhase::Total,
-                },
-                "provider.empty_response.premature_eof" => ProviderErrorKind::EmptyResponse {
-                    reason: elfin_ir::EmptyResponseReason::PrematureEof,
-                },
-                "provider.empty_response.no_content" => ProviderErrorKind::EmptyResponse {
-                    reason: elfin_ir::EmptyResponseReason::NoContent,
-                },
-                _ => ProviderErrorKind::Protocol,
-            };
-            return (kind, payload.error.clone(), status, provider_code);
+    let payload = cordis::core::to_error_payload(err.as_ref());
+    let status = payload
+        .detail
+        .get("status")
+        .and_then(|v| v.as_u64())
+        .and_then(|n| u16::try_from(n).ok());
+    let provider_code = payload
+        .detail
+        .get("provider_code")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    if let Some(kind_val) = payload.detail.get("kind") {
+        if let Ok(parsed) = serde_json::from_value::<ProviderErrorKind>(kind_val.clone()) {
+            return (parsed, payload.error, status, provider_code);
         }
-        if let Some(stream_err) = node.downcast_ref::<cordis::core::StreamError>() {
-            let kind = match stream_err.kind {
-                cordis::core::StreamErrorKind::Cancelled => ProviderErrorKind::Cancelled,
-                _ => ProviderErrorKind::Protocol,
-            };
-            return (kind, stream_err.message.clone(), None, None);
-        }
-        current = node.source();
     }
-    (ProviderErrorKind::Protocol, err.to_string(), None, None)
+    let kind = match payload.code.as_str() {
+        "provider.auth" => ProviderErrorKind::Auth,
+        "provider.rate_limited" => ProviderErrorKind::RateLimited,
+        "provider.context_length_exceeded" => ProviderErrorKind::ContextLengthExceeded,
+        "provider.bad_request" => ProviderErrorKind::BadRequest,
+        "provider.model_not_found" => ProviderErrorKind::ModelNotFound,
+        "provider.config" => ProviderErrorKind::Config,
+        "provider.upstream" => ProviderErrorKind::Upstream { status },
+        "provider.cancelled" | "host_cancel" | "cordis.stream.cancelled" => {
+            ProviderErrorKind::Cancelled
+        }
+        "provider.network" => ProviderErrorKind::Network,
+        "provider.timeout.first_chunk" => ProviderErrorKind::Timeout {
+            phase: elfin_ir::TimeoutPhase::FirstChunk,
+        },
+        "provider.timeout.idle" => ProviderErrorKind::Timeout {
+            phase: elfin_ir::TimeoutPhase::Idle,
+        },
+        "provider.timeout.total" | "HOST_TIMEOUT" => ProviderErrorKind::Timeout {
+            phase: elfin_ir::TimeoutPhase::Total,
+        },
+        "provider.empty_response.premature_eof" => ProviderErrorKind::EmptyResponse {
+            reason: elfin_ir::EmptyResponseReason::PrematureEof,
+        },
+        "provider.empty_response.no_content" => ProviderErrorKind::EmptyResponse {
+            reason: elfin_ir::EmptyResponseReason::NoContent,
+        },
+        _ if payload.category == "cancel" => ProviderErrorKind::Cancelled,
+        _ => ProviderErrorKind::Protocol,
+    };
+    (kind, payload.error, status, provider_code)
 }

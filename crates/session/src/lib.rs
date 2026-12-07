@@ -10,7 +10,6 @@
 //!   concurrent writers and service instances;
 //! - Fail-closed backend initialization and corruption detection (zero silent fallback to memory).
 
-mod blocking;
 pub mod config;
 pub mod error;
 pub mod jsonl;

@@ -17,19 +17,18 @@ use std::sync::{Arc, Weak};
 pub async fn bootstrap_app(args: &CliArgs, io: Arc<dyn TerminalIo>) -> Result<App, String> {
     let app = App::new();
 
-    app.store
-        .set_call_auth_hook(Some(Arc::new(|caller, service, method| {
-            if service == "tools@1"
-                && method == "execute"
-                && !(caller.is_root || caller.plugin == "elfin-engine")
-            {
-                return Err(format!(
-                    "caller `{}` is not authorized to invoke tools@1::execute",
-                    caller.plugin
-                ));
-            }
-            Ok(())
-        })));
+    let _ = app.add_call_auth_hook(Arc::new(|caller, service, method| {
+        if service == "tools@1"
+            && method == "execute"
+            && !(caller.is_root || caller.plugin == "elfin-engine")
+        {
+            return Err(format!(
+                "caller `{}` is not authorized to invoke tools@1::execute",
+                caller.plugin
+            ));
+        }
+        Ok(())
+    }));
 
     let provider_cfg = build_provider_config(args);
     app.plugin(Arc::new(ProviderPlugin::new()), provider_cfg)

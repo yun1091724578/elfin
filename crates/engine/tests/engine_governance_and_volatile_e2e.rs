@@ -604,19 +604,18 @@ async fn t16_phase4_config_schema_volatile_hot_update_and_call_auth_hook() {
 
     let app = App::new();
     // 3. Host least-privilege call auth hook restricts `tools@1::execute` to engine/root only.
-    app.store
-        .set_call_auth_hook(Some(Arc::new(|caller, service, method| {
-            if service == TOOLS_SERVICE_KEY
-                && method == "execute"
-                && !(caller.is_root || caller.plugin == "elfin-engine")
-            {
-                return Err(format!(
-                    "caller `{}` denied tools@1::execute",
-                    caller.plugin
-                ));
-            }
-            Ok(())
-        })));
+    let _ = app.add_call_auth_hook(Arc::new(|caller, service, method| {
+        if service == TOOLS_SERVICE_KEY
+            && method == "execute"
+            && !(caller.is_root || caller.plugin == "elfin-engine")
+        {
+            return Err(format!(
+                "caller `{}` denied tools@1::execute",
+                caller.plugin
+            ));
+        }
+        Ok(())
+    }));
 
     app.plugin(
         Arc::new(ProviderPlugin::with_transport(replay.clone())),

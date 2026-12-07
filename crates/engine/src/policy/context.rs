@@ -3,7 +3,7 @@
 
 use crate::config::{ContextBackendMode, EnginePluginConfig};
 use crate::error::{EngineError, EngineResult};
-use cordis::core::{BoxFuture, CallOptions, CancelToken, Ctx, ErrorPayload};
+use cordis::core::{BoxFuture, CallOptions, CancelToken, Ctx};
 use elfin_ir::{
     CompactionCheckpoint, ContentBlock, Context, ContextOverflowRequest, ContextOverflowResponse,
     ContextPrepareRequest, ContextPrepareResponse, Message, ToolChoice, ToolDefinition,
@@ -147,23 +147,20 @@ fn from_prepare_response(resp: ContextPrepareResponse) -> PreparedContext {
 }
 
 fn map_context_rpc_error(err: cordis::core::Error, cancel: &CancelToken) -> EngineError {
-    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(err.as_ref());
-    while let Some(node) = current {
-        if let Some(payload) = node.downcast_ref::<ErrorPayload>() {
-            if payload.category.as_str() == "cancel"
-                || matches!(payload.code.as_str(), "context.cancelled" | "host_cancel")
-            {
-                return EngineError::cancelled(payload.error.clone());
-            }
-            return EngineError::protocol(format!(
-                "context@1 call failed ({}): {}",
-                payload.code, payload.error
-            ));
-        }
-        current = node.source();
+    let payload = cordis::core::to_error_payload(err.as_ref());
+    if payload.category == "cancel"
+        || matches!(payload.code.as_str(), "context.cancelled" | "host_cancel")
+    {
+        return EngineError::cancelled(payload.error);
     }
-    if cancel.is_cancelled() {
+    if cancel.is_cancelled() && payload.code == "unknown" {
         return EngineError::cancelled(format!("context@1 call cancelled: {err}"));
+    }
+    if payload.code != "unknown" {
+        return EngineError::protocol(format!(
+            "context@1 call failed ({}): {}",
+            payload.code, payload.error
+        ));
     }
     EngineError::protocol(format!("context@1 call failed: {err}"))
 }

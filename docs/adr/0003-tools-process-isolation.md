@@ -77,7 +77,7 @@ flowchart LR
 | W→H | `hello` | `proto: "tools-wire/1"`, `worker_version`, `pid`, `capabilities` | 启动握手；`proto` 不匹配立即拒绝 |
 | H→W | `configure` | `id`, `config: ToolsPluginConfig` | 握手后首帧及 volatile 热更新下发 |
 | H→W | `req` | `id`, `method: "list" \| "execute"`, `args`, `deadline_ms?`, `correlation_id?`, `caller?` | 显式携带 correlation 与调用方身份 |
-| H→W | `req_stream` | `id`, `method`, `args`, `window`, `deadline_ms?`, `correlation_id?`, `caller?` | 启动带初始信用窗口的流式工具调用 |
+| H→W | `req_stream` | `id`, `method`, `args`, `initial_credits`, `deadline_ms?`, `correlation_id?`, `caller?` | 启动带初始信用窗口的流式工具调用 |
 | H→W | `stream_credit` | `id`, `credits` | 宿主消费后补充流式信用配额（背压控制） |
 | W→H | `stream_chunk` | `id`, `item` | 单条流式进度/输出帧 |
 | W→H | `stream_end` | `id`, `err?` | 流式终态（正常关闭或附带 `ErrorPayload` 结束） |
@@ -87,7 +87,7 @@ flowchart LR
 | H→W | `shutdown` | `deadline_ms` | 优雅退出；超时后由 Job 强杀 |
 
 > [!NOTE]
-> `tools@1` 的远程代理同时支持一元调用（`list` / `execute`）与基于 `rust-cordis-process 0.2.2` 信用窗口背压的流式转发（`req_stream` / `stream_credit` / `stream_chunk` / `stream_end`）。
+> `tools@1` 的远程代理同时支持一元调用（`list` / `execute`）与基于 `rust-cordis-process 0.3.0`（`run_async_stdio_worker`）信用窗口背压的流式转发（`req_stream` / `stream_credit` / `stream_chunk` / `stream_end`）。
 
 ---
 
