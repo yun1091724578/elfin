@@ -179,8 +179,12 @@ async fn remote_tools_t3_streams_live_shell_deltas_and_records_variant_sha256() 
         "final output missing marker: {final_text}"
     );
     assert!(
-        !deltas.is_empty() || final_text.contains("hello-t3-stream"),
-        "expected streamed delta or final output"
+        !deltas.is_empty(),
+        "expected at least one streamed ToolStreamFrame::Delta"
+    );
+    assert!(
+        deltas.concat().contains("hello-t3-stream"),
+        "streamed deltas missing marker: {deltas:?}"
     );
 
     let recs = traces.lock().unwrap().clone();

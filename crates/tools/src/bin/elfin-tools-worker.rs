@@ -648,7 +648,12 @@ async fn worker_main() {
                     };
 
                     let (sink, mut rx_stream) = StreamSink::new(32);
-                    let call_ctx = CallContext::detached(None).with_cancel(cancel.clone());
+                    let call_ctx = CallContext::detached(
+                        correlation_id
+                            .as_deref()
+                            .map(|id| serde_json::json!({ "correlation_id": id })),
+                    )
+                    .with_cancel(cancel.clone());
                     let prod_fut =
                         ExternService::call_stream(&*svc, call_ctx, method, effective_args, sink);
                     let mut stream_send_err: Option<WireErrorPayload> = None;

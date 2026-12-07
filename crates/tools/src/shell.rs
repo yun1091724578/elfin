@@ -20,7 +20,7 @@
 use crate::config::ToolsPluginConfig;
 use crate::error::ToolExecOutcome;
 use crate::sandbox::WorkspaceSandbox;
-use cordis::core::{CancelToken, StreamSink};
+use cordis::core::{CancelToken, PushOutcome, StreamSink};
 use cordis_process::{
     apply_filtered_env, run_blocking_io, strip_windows_verbatim_prefix, BlockingError, JobLimits,
     ManagedChild,
@@ -269,7 +269,7 @@ pub(crate) async fn exec_shell_with_sink(
     #[cfg(windows)]
     if command_text.contains('\r') || command_text.contains('\n') {
         return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(
-            "Windows cmd.exe shell commands must be single-line; chain commands with `&&`. For multi-line Python snippets, write a short temporary `.py` script with `edit_file(create_if_missing: true)`, run it via python, and delete it afterwards.",
+            "Windows cmd.exe shell commands must be single-line; chain commands with `&&`. For multi-line Python snippets, write a short temporary `.py` script with `write_file`, run it via python, and delete it afterwards.",
         ));
     }
     if parsed.timeout_ms == Some(0) {
@@ -383,28 +383,45 @@ pub(crate) async fn exec_shell_with_sink(
 
     loop {
         if let Some(stream_sink) = sink {
-            stream_new_shell_deltas(
+            let _ = stream_new_shell_deltas(
                 &temp_files,
                 &mut stdout_offset,
                 &mut stderr_offset,
                 &mut streamed_bytes,
                 max_output_bytes,
                 stream_sink,
+                cancel,
+                deadline,
+                false,
             )
             .await;
         }
         match guard.try_wait() {
             Ok(Some(status)) => {
+                if let Some(max_temp_bytes) =
+                    check_disk_safety_cap(&temp_files, max_output_bytes).await
+                {
+                    let (stdout, stderr) =
+                        collect_outputs_offloaded(None, temp_files, max_output_bytes).await;
+                    return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(format!(
+                        "[shell output exceeded disk safety cap ({max_temp_bytes} bytes); command killed]\n{}",
+                        format_partial_streams(&stdout, &stderr)
+                    )));
+                }
                 if let Some(stream_sink) = sink {
-                    stream_new_shell_deltas(
+                    while stream_new_shell_deltas(
                         &temp_files,
                         &mut stdout_offset,
                         &mut stderr_offset,
                         &mut streamed_bytes,
                         max_output_bytes,
                         stream_sink,
+                        cancel,
+                        deadline,
+                        true,
                     )
-                    .await;
+                    .await
+                    {}
                 }
                 let (stdout, stderr) =
                     collect_outputs_offloaded(None, temp_files, max_output_bytes).await;
@@ -418,25 +435,15 @@ pub(crate) async fn exec_shell_with_sink(
                 return ToolExecOutcome::Completed(out);
             }
             Ok(None) => {
-                let max_temp_bytes: u64 = (max_output_bytes as u64)
-                    .saturating_mul(16)
-                    .max(16 * 1024 * 1024);
-                let out_p = temp_files.stdout_path.clone();
-                let err_p = temp_files.stderr_path.clone();
-                if let Ok(total_disk_bytes) = run_blocking_io(CancelToken::new(), move |_| {
-                    temp_files_total_bytes(&out_p, &err_p)
-                })
-                .await
+                if let Some(max_temp_bytes) =
+                    check_disk_safety_cap(&temp_files, max_output_bytes).await
                 {
-                    if total_disk_bytes > max_temp_bytes {
-                        let (stdout, stderr) =
-                            collect_outputs_offloaded(Some(guard), temp_files, max_output_bytes)
-                                .await;
-                        return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(format!(
-                            "[shell output exceeded disk safety cap ({max_temp_bytes} bytes); command killed]\n{}",
-                            format_partial_streams(&stdout, &stderr)
-                        )));
-                    }
+                    let (stdout, stderr) =
+                        collect_outputs_offloaded(Some(guard), temp_files, max_output_bytes).await;
+                    return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(format!(
+                        "[shell output exceeded disk safety cap ({max_temp_bytes} bytes); command killed]\n{}",
+                        format_partial_streams(&stdout, &stderr)
+                    )));
                 }
             }
             Err(e) => {
@@ -452,6 +459,16 @@ pub(crate) async fn exec_shell_with_sink(
             _ = cancel.cancelled() => {
                 // If the child process already exited before termination, preserve its real outcome.
                 if let Ok(Some(status)) = guard.try_wait() {
+                    if let Some(max_temp_bytes) =
+                        check_disk_safety_cap(&temp_files, max_output_bytes).await
+                    {
+                        let (stdout, stderr) =
+                            collect_outputs_offloaded(None, temp_files, max_output_bytes).await;
+                        return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(format!(
+                            "[shell output exceeded disk safety cap ({max_temp_bytes} bytes); command killed]\n{}",
+                            format_partial_streams(&stdout, &stderr)
+                        )));
+                    }
                     let (stdout, stderr) =
                         collect_outputs_offloaded(None, temp_files, max_output_bytes).await;
                     let code = status.code().unwrap_or(-1);
@@ -494,6 +511,28 @@ pub(crate) async fn exec_shell_with_sink(
     }
 }
 
+async fn check_disk_safety_cap(
+    temp_files: &TempOutputFiles,
+    max_output_bytes: usize,
+) -> Option<u64> {
+    let max_temp_bytes: u64 = (max_output_bytes as u64)
+        .saturating_mul(16)
+        .max(16 * 1024 * 1024);
+    let out_p = temp_files.stdout_path.clone();
+    let err_p = temp_files.stderr_path.clone();
+    if let Ok(total_disk_bytes) = run_blocking_io(CancelToken::new(), move |_| {
+        temp_files_total_bytes(&out_p, &err_p)
+    })
+    .await
+    {
+        if total_disk_bytes > max_temp_bytes {
+            return Some(max_temp_bytes);
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn stream_new_shell_deltas(
     temp_files: &TempOutputFiles,
     stdout_offset: &mut u64,
@@ -501,9 +540,12 @@ async fn stream_new_shell_deltas(
     streamed_bytes: &mut usize,
     max_output_bytes: usize,
     sink: &StreamSink,
-) {
+    cancel: &CancelToken,
+    deadline: Instant,
+    is_final: bool,
+) -> bool {
     if *streamed_bytes >= max_output_bytes {
-        return;
+        return false;
     }
     let out_path = temp_files.stdout_path.clone();
     let err_path = temp_files.stderr_path.clone();
@@ -519,30 +561,66 @@ async fn stream_new_shell_deltas(
         })
         .await
     else {
-        return;
+        return false;
     };
-    *stdout_offset = new_out_off;
-    *stderr_offset = new_err_off;
-    if !out_bytes.is_empty() {
-        *streamed_bytes = streamed_bytes.saturating_add(out_bytes.len());
-        let text = decode_shell_bytes(&out_bytes);
-        if let Ok(val) = serde_json::to_value(ToolStreamFrame::Delta {
-            stream: ToolOutputStreamKind::Stdout,
+
+    let mut sent_any = false;
+    let slice_deadline = if is_final {
+        deadline.min(Instant::now() + Duration::from_secs(5))
+    } else {
+        deadline.min(Instant::now() + POLL_INTERVAL)
+    };
+
+    for (bytes, new_off, offset_slot, kind) in [
+        (
+            out_bytes,
+            new_out_off,
+            stdout_offset,
+            ToolOutputStreamKind::Stdout,
+        ),
+        (
+            err_bytes,
+            new_err_off,
+            stderr_offset,
+            ToolOutputStreamKind::Stderr,
+        ),
+    ] {
+        if bytes.is_empty() {
+            continue;
+        }
+        let text = decode_shell_bytes(&bytes);
+        let Ok(val) = serde_json::to_value(ToolStreamFrame::Delta {
+            stream: kind,
             delta: text,
-        }) {
-            let _ = sink.push(val);
+        }) else {
+            continue;
+        };
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return false,
+            res = sink.send(val) => {
+                match res {
+                    PushOutcome::Sent => {
+                        *offset_slot = new_off;
+                        *streamed_bytes = streamed_bytes.saturating_add(bytes.len());
+                        sent_any = true;
+                    }
+                    PushOutcome::Pending => {
+                        return sent_any;
+                    }
+                    PushOutcome::Gone => {
+                        *streamed_bytes = max_output_bytes;
+                        return false;
+                    }
+                }
+            }
+            _ = tokio::time::sleep_until(slice_deadline) => {
+                // Backpressure: leave offset untouched so the next poll retries these bytes.
+                return sent_any;
+            }
         }
     }
-    if !err_bytes.is_empty() {
-        *streamed_bytes = streamed_bytes.saturating_add(err_bytes.len());
-        let text = decode_shell_bytes(&err_bytes);
-        if let Ok(val) = serde_json::to_value(ToolStreamFrame::Delta {
-            stream: ToolOutputStreamKind::Stderr,
-            delta: text,
-        }) {
-            let _ = sink.push(val);
-        }
-    }
+    sent_any
 }
 
 fn temp_files_total_bytes(out_path: &Path, err_path: &Path) -> u64 {
@@ -794,7 +872,7 @@ fn shell_exit_hint(exit_code: i32, stdout: &str, stderr: &str) -> String {
     }
     let combined_lower = format!("{stdout}\n{stderr}").to_lowercase();
     if is_missing_optional_linter(&combined_lower) {
-        return "\n[hint: optional linter/formatter is not installed in this offline venv; skip it and rely on pytest / project tests]"
+        return "\n[hint: optional linter/formatter is not installed in this environment; skip it and rely on the project's test suite]"
             .to_string();
     }
     if combined_lower.contains("no module named") {
@@ -808,7 +886,7 @@ fn shell_exit_hint(exit_code: i32, stdout: &str, stderr: &str) -> String {
         || stderr.contains("不是内部或外部命令")
         || stdout.contains("不是内部或外部命令")
     {
-        return "\n[hint: command not found — on Windows cmd.exe, use search_files/read_file/edit_file/write_file instead of Unix ls/grep/cat/sed/head, and quote full executable paths like \"<venv>\\Scripts\\python.exe\" -m pytest]"
+        return "\n[hint: command not found — on Windows cmd.exe, use search_files/read_file/edit_file/write_file instead of Unix ls/grep/cat/sed/head, and quote full executable paths]"
             .to_string();
     }
     if combined_lower.contains("syntaxerror") && combined_lower.contains("file \"<string>\"") {
@@ -962,5 +1040,79 @@ mod tests {
             compute_effective_timeout_ms(30_000, 180_000, Some(90_000), Some(60_000)),
             60_000
         );
+    }
+
+    #[tokio::test]
+    async fn stream_new_shell_deltas_never_drops_chunks_under_backpressure() {
+        let dir =
+            std::env::temp_dir().join(format!("elfin_shell_bp_{}_{}", std::process::id(), 9991));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let out_path = dir.join("out.txt");
+        let err_path = dir.join("err.txt");
+        std::fs::write(&out_path, b"chunk-1-payload").unwrap();
+        std::fs::write(&err_path, b"").unwrap();
+        let temp_files = TempOutputFiles {
+            stdout_path: out_path.clone(),
+            stderr_path: err_path,
+        };
+
+        // Fill a 1-slot sink so the next delta hits backpressure.
+        let (sink, mut stream) = StreamSink::new(1);
+        assert_eq!(
+            sink.send(serde_json::json!({ "type": "sentinel" })).await,
+            PushOutcome::Sent
+        );
+
+        let mut stdout_offset = 0u64;
+        let mut stderr_offset = 0u64;
+        let mut streamed_bytes = 0usize;
+        let cancel = CancelToken::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+
+        let progressed = stream_new_shell_deltas(
+            &temp_files,
+            &mut stdout_offset,
+            &mut stderr_offset,
+            &mut streamed_bytes,
+            1024,
+            &sink,
+            &cancel,
+            deadline,
+            false,
+        )
+        .await;
+        assert!(
+            !progressed,
+            "full sink must backpressure instead of dropping"
+        );
+        assert_eq!(stdout_offset, 0, "offset must not advance on backpressure");
+        assert_eq!(streamed_bytes, 0);
+
+        // Drain the sentinel and retry: chunk-1-payload must be delivered intact.
+        let _ = stream.next().await.unwrap();
+        let progressed_after = stream_new_shell_deltas(
+            &temp_files,
+            &mut stdout_offset,
+            &mut stderr_offset,
+            &mut streamed_bytes,
+            1024,
+            &sink,
+            &cancel,
+            deadline,
+            true,
+        )
+        .await;
+        assert!(progressed_after);
+        assert_eq!(stdout_offset, b"chunk-1-payload".len() as u64);
+        sink.close();
+
+        let item = stream.next().await.unwrap().expect("delta frame");
+        let frame: ToolStreamFrame = serde_json::from_value(item).unwrap();
+        match frame {
+            ToolStreamFrame::Delta { delta, .. } => assert_eq!(delta, "chunk-1-payload"),
+            other => panic!("expected Delta, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -435,13 +435,14 @@ impl JsonlSessionStore {
                     self.max_file_bytes
                 )));
             }
-            if path.exists() {
+            if std::fs::symlink_metadata(&path).is_ok() {
                 return Err(SessionStoreError::Busy(format!(
                     "optimistic concurrency conflict creating session `{session_id}`: file created concurrently"
                 )));
             }
-            // Write header + initial append into a hidden sibling temp file and atomically rename
-            // into place so a crash mid-create can never leave a 0-byte `sess_*.jsonl` debris file.
+            // Write header + initial append into a hidden sibling temp file and publish exclusively
+            // via hard_link so a crash mid-create never leaves 0-byte debris AND an external writer
+            // or dangling symlink can never be silently overwritten.
             static INIT_TMP_SEQ: std::sync::atomic::AtomicU64 =
                 std::sync::atomic::AtomicU64::new(1);
             let stem = encode_session_stem(session_id);
@@ -488,14 +489,53 @@ impl JsonlSessionStore {
                 }
             }
             drop(file);
-            if let Err(e) = std::fs::rename(&tmp_path, &path) {
-                let _ = std::fs::remove_file(&tmp_path);
-                if path.exists() {
+            match std::fs::hard_link(&tmp_path, &path) {
+                Ok(()) => {
+                    let _ = std::fs::remove_file(&tmp_path);
+                }
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                    let _ = std::fs::remove_file(&tmp_path);
                     return Err(SessionStoreError::Busy(format!(
                         "optimistic concurrency conflict creating session `{session_id}`: file created concurrently"
                     )));
                 }
-                return Err(map_io_err("commit initial session file", &path, e));
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        ErrorKind::Unsupported | ErrorKind::PermissionDenied
+                    ) =>
+                {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    let mut direct = OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&path)
+                        .map_err(|err| {
+                            if err.kind() == ErrorKind::AlreadyExists {
+                                SessionStoreError::Busy(format!(
+                                    "optimistic concurrency conflict creating session `{session_id}`: file created concurrently"
+                                ))
+                            } else {
+                                map_io_err("commit initial session file", &path, err)
+                            }
+                        })?;
+                    if let Err(io_err) = direct.write_all(&buf).and_then(|_| direct.flush()) {
+                        drop(direct);
+                        let _ = std::fs::remove_file(&path);
+                        return Err(map_io_err("commit initial session file", &path, io_err));
+                    }
+                    if self.fsync {
+                        if let Err(io_err) = direct.sync_data() {
+                            drop(direct);
+                            let _ = std::fs::remove_file(&path);
+                            return Err(map_io_err("fsync initial session file", &path, io_err));
+                        }
+                    }
+                }
+                Err(e) => {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    return Err(map_io_err("commit initial session file", &path, e));
+                }
             }
             total
         };

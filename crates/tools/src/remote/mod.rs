@@ -365,6 +365,7 @@ pub fn resolve_worker_binary(configured: Option<&str>) -> ToolsResult<PathBuf> {
 /// subprocess (`engine@1` sees zero wire difference vs in-process [`crate::ToolsService`]).
 pub struct RemoteToolsService {
     config: Arc<RwLock<ToolsPluginConfig>>,
+    config_update_lock: std::sync::Mutex<()>,
     supervisor: Arc<WorkerSupervisor>,
 }
 
@@ -384,6 +385,45 @@ impl RemoteToolsService {
     /// Even if pushing to an already-dying worker fails, the validated config is retained as the
     /// supervisor's latest configuration for the next worker generation.
     pub fn apply_tools_config(&self, next: ToolsPluginConfig) -> ToolsResult<()> {
+        self.update_tools_config_inner(move |_| Ok(next))
+    }
+
+    /// Atomically read-modify-validate-commit `ToolsPluginConfig` and push a live `Configure`
+    /// frame under `config_update_lock`, preventing lost updates on concurrent `apply_volatile`.
+    pub fn update_tools_config<F>(&self, mutate: F) -> cordis::core::Result<()>
+    where
+        F: FnOnce(&mut ToolsPluginConfig) -> cordis::core::Result<()>,
+    {
+        let _guard = self
+            .config_update_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut next = self.config();
+        mutate(&mut next)?;
+        validate_config(&next).map_err(|issues| -> cordis::core::Error {
+            Box::new(ToolsError::Config(issues.join("; ")))
+        })?;
+        let next_val = serde_json::to_value(&next).map_err(|e| -> cordis::core::Error {
+            Box::new(ToolsError::Protocol(format!(
+                "failed to serialize tools config: {e}"
+            )))
+        })?;
+        *self.config.write().unwrap_or_else(|e| e.into_inner()) = next;
+        self.supervisor
+            .reconfigure(next_val)
+            .map_err(|e| -> cordis::core::Error { Box::new(ToolsError::Io(e.message)) })
+    }
+
+    fn update_tools_config_inner<F>(&self, build_next: F) -> ToolsResult<()>
+    where
+        F: FnOnce(&ToolsPluginConfig) -> ToolsResult<ToolsPluginConfig>,
+    {
+        let _guard = self
+            .config_update_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let current = self.config();
+        let next = build_next(&current)?;
         validate_config(&next).map_err(|issues| ToolsError::Config(issues.join("; ")))?;
         let next_val = serde_json::to_value(&next)
             .map_err(|e| ToolsError::Protocol(format!("failed to serialize tools config: {e}")))?;
@@ -635,10 +675,7 @@ impl Plugin for RemoteToolsPlugin {
     fn apply_volatile(&self, ctx: &Ctx, values: &[(String, Config)]) -> cordis::core::Result<()> {
         let svc = RemoteToolsService::of(ctx)
             .map_err(|e| -> cordis::core::Error { e.to_string().into() })?;
-        let mut cfg = svc.config();
-        apply_volatile_tools_config(&mut cfg, values)?;
-        svc.apply_tools_config(cfg)
-            .map_err(|e| -> cordis::core::Error { Box::new(e) })
+        svc.update_tools_config(|cfg| apply_volatile_tools_config(cfg, values))
     }
 
     fn validate(&self, raw: Config) -> std::result::Result<Config, ValidationError> {
@@ -734,6 +771,7 @@ impl Plugin for RemoteToolsPlugin {
 
             let service = Arc::new(RemoteToolsService {
                 config: Arc::new(RwLock::new(tools_cfg)),
+                config_update_lock: std::sync::Mutex::new(()),
                 supervisor,
             });
             let dyn_service = Dyn::shared(Arc::clone(&service)).with_adapter(service);

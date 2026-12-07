@@ -18,7 +18,7 @@ mod search;
 mod tests;
 
 pub(crate) use common::{
-    atomic_write_file, detect_file_eol, fnv1a64, is_binary_bytes, normalize_lf,
+    create_new_file_atomically, detect_file_eol, fnv1a64, is_binary_bytes, normalize_lf,
     read_regular_file_bounded, FileEol, ReadBoundedError, ReadLedger,
 };
 pub(crate) use edit::{edit_file_spec, exec_edit_file, finalize_and_write_edit};

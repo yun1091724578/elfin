@@ -398,3 +398,54 @@ fn p0_tools_and_remote_tools_config_schema_match_structs_and_bounds() {
     assert_eq!(remote_keys, remote_schema_keys);
     remote_plugin.validate(remote_json).unwrap();
 }
+
+#[tokio::test]
+async fn concurrent_apply_volatile_serializes_updates_without_lost_fields() {
+    let ws = TempWorkspace::new("concurrent_volatile");
+    let app = App::new();
+    let plugin = Arc::new(RemoteToolsPlugin::new());
+    app.plugin(
+        Arc::clone(&plugin) as Arc<dyn Plugin>,
+        json!({
+            "workspace_root": ws.path_str(),
+            "max_read_lines": 500,
+            "max_search_results": 100,
+            "worker_path": WORKER_BIN,
+            "eager_start": true
+        }),
+    )
+    .await
+    .expect("mount RemoteToolsPlugin");
+
+    let mut handles = Vec::new();
+    for i in 0..8usize {
+        let p = Arc::clone(&plugin);
+        let root_ctx = app.root.clone();
+        handles.push(std::thread::spawn(move || {
+            for j in 0..10usize {
+                let val = if (i + j) % 2 == 0 {
+                    vec![("max_read_lines".to_string(), json!(123))]
+                } else {
+                    vec![("max_search_results".to_string(), json!(45))]
+                };
+                p.apply_volatile(&root_ctx, &val).expect("apply_volatile");
+            }
+        }));
+    }
+    for h in handles {
+        h.join().expect("thread join");
+    }
+
+    let svc = elfin_tools::RemoteToolsService::of(&app.root).unwrap();
+    let final_cfg = svc.config();
+    assert_eq!(
+        final_cfg.max_read_lines, 123,
+        "max_read_lines update was lost under concurrent apply_volatile"
+    );
+    assert_eq!(
+        final_cfg.max_search_results, 45,
+        "max_search_results update was lost under concurrent apply_volatile"
+    );
+
+    app.close().await;
+}

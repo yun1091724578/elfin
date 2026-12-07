@@ -6,7 +6,7 @@
 
 use crate::config::ToolsPluginConfig;
 use crate::fs_tools::{
-    atomic_write_file, detect_file_eol, finalize_and_write_edit, fnv1a64, is_binary_bytes,
+    create_new_file_atomically, detect_file_eol, finalize_and_write_edit, fnv1a64, is_binary_bytes,
     normalize_lf, read_regular_file_bounded, FileEol, ReadBoundedError, ReadLedger,
 };
 use crate::sandbox::WorkspaceSandbox;
@@ -93,7 +93,7 @@ fn exec_write_file_inner(
     };
     let rel = sandbox.display_rel(&target);
 
-    if !target.exists() {
+    if std::fs::symlink_metadata(&target).is_err() {
         read_ledger.remove(&target);
         if parsed.content.len() > cfg.max_file_bytes {
             return Ok(ToolExecutionOutput::err_text(format!(
@@ -112,7 +112,12 @@ fn exec_write_file_inner(
                 )));
             }
         }
-        if let Err(e) = atomic_write_file(&target, parsed.content.as_bytes()) {
+        if let Err(e) = create_new_file_atomically(&target, parsed.content.as_bytes()) {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                return Ok(ToolExecutionOutput::err_text(format!(
+                    "file `{rel}` already exists (created concurrently); call read_file before overwriting"
+                )));
+            }
             return Ok(ToolExecutionOutput::err_text(format!(
                 "failed to create `{rel}`: {e}"
             )));

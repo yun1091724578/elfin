@@ -195,6 +195,90 @@ pub(crate) fn atomic_write_file(target: &Path, data: &[u8]) -> std::io::Result<(
     Ok(())
 }
 
+/// Crash-atomic exclusive file creation (`write_file` new-file path): writes to a sibling temp
+/// file, fsyncs, and publishes via `hard_link` so an existing file or concurrent creator is never
+/// silently overwritten (`AlreadyExists`). Falls back to `OpenOptions::create_new(true)` only when
+/// the filesystem does not support hard links (`Unsupported` / `PermissionDenied`).
+pub(crate) fn create_new_file_atomically(target: &Path, data: &[u8]) -> std::io::Result<()> {
+    let parent = target.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "target path has no parent directory",
+        )
+    })?;
+    let pid = std::process::id();
+
+    let mut allocated = None;
+    for _ in 0..32 {
+        let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".elfin_tmp.{pid}.{seq}"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(f) => {
+                allocated = Some((candidate, f));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    let (tmp_path, mut tmp_file) = allocated.ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "failed to allocate unique atomic temp file",
+        )
+    })?;
+
+    let write_res = (|| -> std::io::Result<()> {
+        tmp_file.write_all(data)?;
+        tmp_file.flush()?;
+        tmp_file.sync_data()?;
+        Ok(())
+    })();
+    drop(tmp_file);
+
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+
+    match std::fs::hard_link(&tmp_path, target) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            Ok(())
+        }
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            let _ = std::fs::remove_file(&tmp_path);
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(target)?;
+            if let Err(io_err) = file
+                .write_all(data)
+                .and_then(|_| file.flush())
+                .and_then(|_| file.sync_data())
+            {
+                drop(file);
+                let _ = std::fs::remove_file(target);
+                return Err(io_err);
+            }
+            Ok(())
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            Err(e)
+        }
+    }
+}
+
 #[cfg(unix)]
 fn replace_file_atomically(src: &Path, dst: &Path) -> std::io::Result<()> {
     std::fs::rename(src, dst)

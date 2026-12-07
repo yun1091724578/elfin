@@ -45,3 +45,21 @@ fn mixed_eol_splice_preserves_untouched_lf_and_crlf_lines() {
     splice_mixed_eol(&mut orig, "line2_lf", "line2_edited", false, true);
     assert_eq!(orig, "line1_crlf\r\nline2_edited\nline3_crlf\r\n");
 }
+
+#[test]
+fn create_new_file_atomically_never_overwrites_existing_target() {
+    let dir =
+        std::env::temp_dir().join(format!("elfin_create_new_{}_{}", std::process::id(), 8842));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let target = dir.join("exclusive.txt");
+
+    create_new_file_atomically(&target, b"first-winner").expect("initial create");
+    assert_eq!(std::fs::read(&target).unwrap(), b"first-winner");
+
+    let err = create_new_file_atomically(&target, b"second-loser")
+        .expect_err("must reject existing target");
+    assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(std::fs::read(&target).unwrap(), b"first-winner");
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -664,12 +664,6 @@ fn explain_old_text_mismatch(rel: &str, body: &str, old: &str) -> String {
     );
     // Trailing-whitespace / indentation diagnostics for the model's own text.
     let old_lines: Vec<&str> = old.split('\n').collect();
-    let has_crlf = old.contains("\r\n");
-    if has_crlf {
-        out.push_str(
-            "\n- your old_text contains CRLF line endings; the file section is normalized to LF",
-        );
-    }
     let tabs = old_lines.iter().filter(|l| l.starts_with('\t')).count();
     let spaces = old_lines
         .iter()

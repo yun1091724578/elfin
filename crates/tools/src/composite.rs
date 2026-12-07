@@ -264,8 +264,14 @@ impl Plugin for CompositeToolsPlugin {
         Box::pin(async move {
             for mcp in mcp_services {
                 ctx.effect(move |_| {
-                    Disposable::sync(move || {
-                        mcp.close_all();
+                    Disposable::new(move || {
+                        Box::pin(async move {
+                            let _ = cordis_process::run_blocking_io(
+                                cordis::core::CancelToken::new(),
+                                move |_| mcp.close_all(),
+                            )
+                            .await;
+                        })
                     })
                 });
             }

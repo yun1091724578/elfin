@@ -1037,8 +1037,14 @@ impl Plugin for McpToolsPlugin {
             );
             let close_svc = Arc::clone(&svc);
             ctx.effect(move |_| {
-                Disposable::sync(move || {
-                    close_svc.close_all();
+                Disposable::new(move || {
+                    Box::pin(async move {
+                        let _ = cordis_process::run_blocking_io(
+                            cordis::core::CancelToken::new(),
+                            move |_| close_svc.close_all(),
+                        )
+                        .await;
+                    })
                 })
             });
             let dyn_service = Dyn::shared(Arc::clone(&svc)).with_adapter(svc);

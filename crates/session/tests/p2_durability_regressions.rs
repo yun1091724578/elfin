@@ -356,3 +356,45 @@ fn rollback_truncation_via_write_reopen_succeeds_after_append_failure_on_windows
     }
     assert_eq!(std::fs::read(&p).unwrap(), b"line1\n");
 }
+
+#[test]
+fn initial_session_create_rejects_preexisting_file_without_overwriting() {
+    let dir = TempDir::new("session_exclusive_create");
+    let cfg = SessionPluginConfig::new(dir.path().to_string_lossy().into_owned());
+    let store_a = JsonlSessionStore::open(&cfg).expect("open store A");
+    let store_b = JsonlSessionStore::open(&cfg).expect("open store B");
+
+    store_a
+        .append(
+            "ext-race",
+            0,
+            elfin_session::SessionAppend {
+                messages: vec![elfin_ir::Message::user_text("winner")],
+                set_system_prompt: None,
+                set_compaction: None,
+            },
+        )
+        .expect("initial create by store A");
+
+    let target = dir
+        .path()
+        .join(elfin_session::encode_session_filename("ext-race"));
+    let before = std::fs::read(&target).expect("read winner file");
+
+    let err = store_b
+        .append(
+            "ext-race",
+            0,
+            elfin_session::SessionAppend {
+                messages: vec![elfin_ir::Message::user_text("loser")],
+                set_system_prompt: None,
+                set_compaction: None,
+            },
+        )
+        .expect_err("expected Busy conflict when target file already exists");
+    assert!(
+        matches!(err, elfin_session::SessionStoreError::Busy(_)),
+        "expected Busy, got {err:?}"
+    );
+    assert_eq!(std::fs::read(&target).unwrap(), before);
+}
