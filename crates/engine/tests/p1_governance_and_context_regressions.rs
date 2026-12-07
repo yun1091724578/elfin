@@ -2,10 +2,13 @@ use bytes::Bytes;
 use cordis::core::{
     App, BoxFuture, CallContext, CancelToken, Config, Ctx, Dyn, ErrorPayload, ExternService, Plugin,
 };
+use elfin_context::{
+    ContextPlugin, ContextPluginConfig, ContextPolicy as PolicyContextTrait, ContextPolicyConfig,
+    ContextView as PolicyContextView, DefaultContextPolicy,
+};
 use elfin_engine::{
     build_default_tool_policy, ApprovalMode, AssistantMessage, AtomicRunIdGenerator,
-    CompactionCheckpoint, ContentBlock, ContextPolicy, ContextPolicyConfig, ContextView,
-    CordisApprovalProvider, DefaultContextPolicy, EngineErrorKind, EnginePlugin,
+    CompactionCheckpoint, ContentBlock, CordisApprovalProvider, EngineErrorKind, EnginePlugin,
     EnginePluginConfig, EngineService, GovernedToolPolicy, InMemorySessionStore, Message,
     RunRequest, RunStatus, StopReason, SystemClock, ToolCallContext, ToolDecision,
     ToolExecutionOutput, ToolPolicy, ToolResultMessage, ToolSpec, Usage, UserContent,
@@ -488,7 +491,7 @@ async fn p1_context_policy_rejects_tool_result_checkpoint() {
         created_at_ms: 1,
     };
     let prepared = policy
-        .prepare_context(ContextView {
+        .prepare_context(PolicyContextView {
             session_id: "s",
             run_id: "r",
             turn: 1,
@@ -498,6 +501,7 @@ async fn p1_context_policy_rejects_tool_result_checkpoint() {
             tools: &[],
             tool_choice: None,
             compaction_level: 0,
+            usage_checkpoint: None,
             model_alias: None,
             model_context_window: Some(128_000),
             model_max_output_tokens: Some(4_096),
@@ -573,7 +577,7 @@ async fn p1_overflow_retries_capped_at_hard_limit_of_8() {
 #[tokio::test]
 async fn p1_default_engine_wires_provider_summarizer_when_auto_summarize_true() {
     use elfin_engine::SessionStore;
-    assert!(EnginePluginConfig::default().auto_summarize);
+    assert!(ContextPluginConfig::default().auto_summarize);
 
     #[derive(Clone)]
     struct SummarizerTrackingTransport(Arc<AtomicUsize>);
@@ -652,9 +656,12 @@ async fn p1_default_engine_wires_provider_summarizer_when_auto_summarize_true() 
     )
     .await
     .expect("provider");
+    app.plugin(Arc::new(ContextPlugin::new()), json!({}))
+        .await
+        .expect("context");
     app.plugin(
         Arc::new(EnginePlugin::new().with_session_store(store.clone())),
-        json!({ "default_model": "small-win" }),
+        json!({ "default_model": "small-win", "require_context_service": true }),
     )
     .await
     .expect("engine");
@@ -667,8 +674,33 @@ async fn p1_default_engine_wires_provider_summarizer_when_auto_summarize_true() 
     assert_eq!(res.status, RunStatus::Completed);
     assert!(
         sum_calls.load(Ordering::Relaxed) >= 1,
-        "expected default EnginePlugin to invoke ProviderContextSummarizer"
+        "expected default ContextPlugin to invoke ProviderContextSummarizer"
     );
+    app.close().await;
+}
+
+#[tokio::test]
+async fn p1_engine_requires_context_service_fails_closed_when_unmounted() {
+    let app = App::new();
+    app.plugin(
+        Arc::new(ProviderPlugin::with_transport(Arc::new(
+            TapeReplayTransport::new(vec![]),
+        ))),
+        provider_cfg(),
+    )
+    .await
+    .expect("provider");
+
+    let Err(err) = app
+        .plugin(
+            Arc::new(EnginePlugin::new()),
+            json!({ "require_context_service": true }),
+        )
+        .await
+    else {
+        panic!("require_context_service=true must fail closed without context@1");
+    };
+    assert!(err.to_string().contains("context@1"), "{err}");
     app.close().await;
 }
 

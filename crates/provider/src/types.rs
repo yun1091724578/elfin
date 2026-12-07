@@ -59,6 +59,9 @@ pub struct StreamOptions {
     /// Optional fallback correlation_id used only when no active Cordis host scope
     /// (`current_correlation_id()`) is present. Precedence: host scope > options.correlation_id.
     pub correlation_id: Option<String>,
+    /// Optional prefix-cache routing key (e.g. session ID) forwarded as `prompt_cache_key` /
+    /// `session_id` / `x-session-id` where supported.
+    pub cache_key: Option<String>,
 }
 
 impl fmt::Debug for StreamOptions {
@@ -77,6 +80,7 @@ impl fmt::Debug for StreamOptions {
             .field("cancel", &self.cancel.is_some())
             .field("on_payload", &self.on_payload.is_some())
             .field("correlation_id", &self.correlation_id)
+            .field("cache_key", &self.cache_key)
             .finish()
     }
 }
@@ -97,6 +101,7 @@ impl From<WireStreamOptions> for StreamOptions {
             cancel: None,
             on_payload: None,
             correlation_id: w.correlation_id,
+            cache_key: w.cache_key,
         }
     }
 }

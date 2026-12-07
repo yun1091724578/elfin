@@ -203,6 +203,19 @@ impl JsonlSessionStore {
         validate_session_id(session_id)?;
         let _lock = acquire_exclusive_lock(&self.session_lock_path(session_id), cancel)?;
         let path = self.session_path(session_id);
+        if let Ok(meta) = std::fs::metadata(&path) {
+            if meta.is_file() && meta.len() == 0 {
+                std::fs::remove_file(&path)
+                    .map_err(|e| map_io_err("remove empty session debris", &path, e))?;
+                self.drop_cache(session_id);
+                return Ok(SessionRepairResponse {
+                    existed: true,
+                    repaired: true,
+                    recovered_version: 0,
+                    truncated_bytes: 0,
+                });
+            }
+        }
         match self.read_journal_locked(&path, session_id, true, cancel)? {
             None => {
                 self.drop_cache(session_id);
@@ -396,7 +409,12 @@ impl JsonlSessionStore {
                 Ok(())
             })();
             if let Err(e) = write_res {
-                let _ = file.set_len(valid_prefix_bytes as u64);
+                if file.set_len(valid_prefix_bytes as u64).is_err() {
+                    drop(file);
+                    if let Ok(trunc_file) = OpenOptions::new().write(true).open(&path) {
+                        let _ = trunc_file.set_len(valid_prefix_bytes as u64);
+                    }
+                }
                 self.drop_cache(session_id);
                 return Err(map_io_err("append journal line", &path, e));
             }
@@ -417,29 +435,67 @@ impl JsonlSessionStore {
                     self.max_file_bytes
                 )));
             }
-            // `create_new(true)` provides defense-in-depth alongside the OS exclusive lock.
-            let mut file = match OpenOptions::new().write(true).create_new(true).open(&path) {
-                Ok(f) => f,
-                Err(e) if e.kind() == ErrorKind::AlreadyExists => {
-                    return Err(SessionStoreError::Busy(format!(
-                        "optimistic concurrency conflict creating session `{session_id}`: file created concurrently"
-                    )));
+            if path.exists() {
+                return Err(SessionStoreError::Busy(format!(
+                    "optimistic concurrency conflict creating session `{session_id}`: file created concurrently"
+                )));
+            }
+            // Write header + initial append into a hidden sibling temp file and atomically rename
+            // into place so a crash mid-create can never leave a 0-byte `sess_*.jsonl` debris file.
+            static INIT_TMP_SEQ: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(1);
+            let stem = encode_session_stem(session_id);
+            let pid = std::process::id();
+            let (tmp_path, mut file) = {
+                let mut opened = None;
+                for _ in 0..32 {
+                    let seq = INIT_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let candidate = self.data_dir.join(format!(".tmp.{stem}.{pid}.{seq}"));
+                    match OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&candidate)
+                    {
+                        Ok(f) => {
+                            opened = Some((candidate, f));
+                            break;
+                        }
+                        Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+                        Err(e) => {
+                            return Err(map_io_err("create temp session file", &candidate, e))
+                        }
+                    }
                 }
-                Err(e) => return Err(map_io_err("create session file", &path, e)),
+                opened.ok_or_else(|| {
+                    SessionStoreError::Io(format!(
+                        "exhausted temp session file retries for `{session_id}`"
+                    ))
+                })?
             };
             let mut buf = Vec::with_capacity(total);
             buf.extend_from_slice(header_json.as_bytes());
             buf.extend_from_slice(append_json.as_bytes());
             if let Err(e) = file.write_all(&buf).and_then(|_| file.flush()) {
-                let _ = std::fs::remove_file(&path);
-                return Err(map_io_err("write initial session file", &path, e));
+                drop(file);
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(map_io_err("write initial session file", &tmp_path, e));
             }
             if self.fsync {
                 if let Err(e) = file.sync_data() {
                     drop(file);
-                    let _ = std::fs::remove_file(&path);
-                    return Err(map_io_err("fsync initial session file", &path, e));
+                    let _ = std::fs::remove_file(&tmp_path);
+                    return Err(map_io_err("fsync initial session file", &tmp_path, e));
                 }
+            }
+            drop(file);
+            if let Err(e) = std::fs::rename(&tmp_path, &path) {
+                let _ = std::fs::remove_file(&tmp_path);
+                if path.exists() {
+                    return Err(SessionStoreError::Busy(format!(
+                        "optimistic concurrency conflict creating session `{session_id}`: file created concurrently"
+                    )));
+                }
+                return Err(map_io_err("commit initial session file", &path, e));
             }
             total
         };
@@ -566,7 +622,7 @@ impl JsonlSessionStore {
         let _lock = acquire_exclusive_lock(&self.session_lock_path(session_id), cancel)?;
         let path = self.session_path(session_id);
         match std::fs::metadata(&path) {
-            Ok(meta) if meta.is_file() => Ok(true),
+            Ok(meta) if meta.is_file() => Ok(meta.len() > 0),
             Ok(_) => Err(SessionStoreError::Corrupt(format!(
                 "session path `{}` is not a regular file",
                 path.display()
@@ -585,7 +641,7 @@ impl JsonlSessionStore {
         cancel: &CancelToken,
     ) -> SessionStoreResult<Vec<String>> {
         let entries = self.scan_session_entries(cancel)?;
-        let mut ids: Vec<String> = entries.into_iter().map(|(id, _, _)| id).collect();
+        let mut ids: Vec<String> = entries.into_iter().map(|(id, _, _, _)| id).collect();
         ids.sort();
         Ok(ids)
     }
@@ -607,23 +663,37 @@ impl JsonlSessionStore {
         protected_ids: &HashSet<String>,
         cancel: &CancelToken,
     ) -> SessionStoreResult<bool> {
-        let mut candidates: Vec<(SystemTime, String, PathBuf)> = self
+        let mut candidates: Vec<(SystemTime, u64, String, PathBuf)> = self
             .scan_session_entries(cancel)?
             .into_iter()
-            .filter(|(id, _, _)| !protected_ids.contains(id))
-            .map(|(id, path, mtime)| (mtime, id, path))
+            .filter(|(id, _, _, _)| !protected_ids.contains(id))
+            .map(|(id, path, mtime, len)| (mtime, len, id, path))
             .collect();
         if candidates.is_empty() {
             return Ok(false);
         }
-        candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        for (_, sid, victim_path) in candidates {
+        candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
+        for (snapshot_mtime, snapshot_len, sid, victim_path) in candidates {
             if cancel.is_cancelled() {
                 return Err(SessionStoreError::Cancelled(
                     "evict_idle cancelled".to_string(),
                 ));
             }
             let _lock = acquire_exclusive_lock(&self.session_lock_path(&sid), cancel)?;
+            match std::fs::metadata(&victim_path) {
+                Ok(cur_meta) => {
+                    if cur_meta
+                        .modified()
+                        .ok()
+                        .is_some_and(|cur_mtime| cur_mtime != snapshot_mtime)
+                        || cur_meta.len() != snapshot_len
+                    {
+                        continue;
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                Err(e) => return Err(map_io_err("stat idle session candidate", &victim_path, e)),
+            }
             self.drop_cache(&sid);
             match std::fs::remove_file(&victim_path) {
                 Ok(()) => return Ok(true),
@@ -674,7 +744,7 @@ impl JsonlSessionStore {
     fn scan_session_entries(
         &self,
         cancel: &CancelToken,
-    ) -> SessionStoreResult<Vec<(String, PathBuf, SystemTime)>> {
+    ) -> SessionStoreResult<Vec<(String, PathBuf, SystemTime, u64)>> {
         if cancel.is_cancelled() {
             return Err(SessionStoreError::Cancelled(
                 "session directory scan cancelled".to_string(),
@@ -711,6 +781,9 @@ impl JsonlSessionStore {
             if !meta.is_file() {
                 continue;
             }
+            if meta.len() == 0 {
+                continue;
+            }
             let sid = match read_header_session_id(&path) {
                 Ok(Some(id)) => id,
                 Ok(None) => continue,
@@ -724,7 +797,7 @@ impl JsonlSessionStore {
                 )));
             }
             let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-            out.push((sid, path, mtime));
+            out.push((sid, path, mtime, meta.len()));
         }
         Ok(out)
     }

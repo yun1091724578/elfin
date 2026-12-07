@@ -172,17 +172,42 @@ impl ApiAdapter for AnthropicAdapter {
             }
         }
 
-        // Attach cache_control breakpoint to the last content block of the last user message.
+        // Attach budget-aware sliding cache_control breakpoints (respecting Anthropic's
+        // 4-breakpoint cap across system + tools + user turns) on up to the last 3 user turns.
         if let Some(cc) = &cache_ctrl {
-            if let Some(last_user) = wire_messages
-                .iter_mut()
-                .rev()
-                .find(|m| m.get("role").and_then(|r| r.as_str()) == Some("user"))
-            {
-                if let Some(arr) = last_user.get_mut("content").and_then(|c| c.as_array_mut()) {
-                    if let Some(last_block) = arr.last_mut().and_then(|b| b.as_object_mut()) {
-                        last_block.insert("cache_control".to_string(), cc.clone());
-                    }
+            let has_system = context
+                .system_prompt
+                .as_deref()
+                .is_some_and(|s| !s.is_empty());
+            let has_tools = !context.tools.is_empty();
+            let used_breakpoints = usize::from(has_system) + usize::from(has_tools);
+            let msg_budget = 4usize.saturating_sub(used_breakpoints).min(3);
+            let mut placed = 0usize;
+            for msg in wire_messages.iter_mut().rev() {
+                if placed >= msg_budget {
+                    break;
+                }
+                if msg.get("role").and_then(|r| r.as_str()) != Some("user") {
+                    continue;
+                }
+                let Some(arr) = msg.get_mut("content").and_then(|c| c.as_array_mut()) else {
+                    continue;
+                };
+                let Some(last_block) = arr.last_mut().and_then(|b| b.as_object_mut()) else {
+                    continue;
+                };
+                let block_type = last_block.get("type").and_then(Value::as_str);
+                let empty_text = block_type == Some("text")
+                    && last_block
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .is_some_and(str::is_empty);
+                let cacheable = !matches!(block_type, Some("thinking" | "redacted_thinking"))
+                    && !empty_text
+                    && !last_block.contains_key("cache_control");
+                if cacheable {
+                    last_block.insert("cache_control".to_string(), cc.clone());
+                    placed += 1;
                 }
             }
         }
@@ -438,22 +463,11 @@ impl AnthropicDecoder {
         );
         let indices: Vec<usize> = (0..self.message.content.len()).collect();
         for idx in indices {
-            if truncated && !self.closed_slots.get(&idx).copied().unwrap_or(false) {
-                if let Some(ContentBlock::ToolCall {
-                    arguments,
-                    parse_error,
-                    incomplete,
-                    ..
-                }) = self.message.content.get_mut(idx)
-                {
-                    *arguments = Value::Null;
-                    *incomplete = true;
-                    if parse_error.is_none() {
-                        *parse_error =
-                            Some("tool call incomplete (response truncated)".to_string());
-                    }
-                    continue;
-                }
+            if truncated
+                && !self.closed_slots.get(&idx).copied().unwrap_or(false)
+                && super::mark_tool_call_truncated(&mut self.message.content, idx)
+            {
+                continue;
             }
             self.close_slot(idx, sink);
         }
@@ -582,15 +596,7 @@ impl SseDecoder for AnthropicDecoder {
                 if let Some(&prev_idx) = self.block_slots.get(&wire_index) {
                     self.close_slot(prev_idx, sink);
                 }
-                if self.message.content.len() >= sink.max_content_blocks() {
-                    return Err(ProviderError::new(
-                        ProviderErrorKind::Protocol,
-                        format!(
-                            "stream content blocks exceeded maximum allowed limit of {}",
-                            sink.max_content_blocks()
-                        ),
-                    ));
-                }
+                sink.ensure_block_capacity(self.message.content.len())?;
                 match cb.get("type").and_then(|v| v.as_str()) {
                     Some("text") => {
                         let initial = cb

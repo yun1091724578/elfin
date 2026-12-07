@@ -73,6 +73,7 @@ pub(crate) fn acquire_exclusive_lock(
 }
 
 #[cfg(windows)]
+#[allow(unsafe_code)]
 mod sys {
     use std::fs::File;
     use std::os::windows::io::AsRawHandle;
@@ -159,6 +160,7 @@ mod sys {
 }
 
 #[cfg(unix)]
+#[allow(unsafe_code)]
 mod sys {
     use std::fs::File;
     use std::os::unix::io::AsRawFd;
@@ -193,6 +195,109 @@ mod sys {
         // SAFETY: `file` owns a live POSIX fd; best-effort unlock before close.
         unsafe {
             let _ = flock(file.as_raw_fd(), LOCK_UN);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Barrier};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_lock_path(label: &str) -> std::path::PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "elfin_session_lock_test_{label}_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("session.lock")
+    }
+
+    #[test]
+    fn acquire_exclusive_lock_respects_pre_cancelled_token() {
+        let lock_path = temp_lock_path("precancel");
+        let cancel = CancelToken::new();
+        cancel.cancel();
+        let err = match acquire_exclusive_lock(&lock_path, &cancel) {
+            Ok(_) => panic!("pre-cancelled token must fail lock acquisition"),
+            Err(e) => e,
+        };
+        assert!(matches!(err, SessionStoreError::Cancelled(_)), "{err:?}");
+        if let Some(dir) = lock_path.parent() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn acquire_exclusive_lock_serializes_concurrent_holders_and_releases_on_drop() {
+        let lock_path = temp_lock_path("serialize");
+        let cancel = CancelToken::new();
+        let guard = acquire_exclusive_lock(&lock_path, &cancel).unwrap();
+
+        let acquired_after_drop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let acquired_clone = Arc::clone(&acquired_after_drop);
+        let ready = Arc::new(Barrier::new(2));
+        let ready_clone = Arc::clone(&ready);
+        let path_clone = lock_path.clone();
+
+        let handle = std::thread::spawn(move || {
+            ready_clone.wait();
+            let t_cancel = CancelToken::new();
+            let _g2 = acquire_exclusive_lock(&path_clone, &t_cancel).unwrap();
+            acquired_clone.store(true, std::sync::atomic::Ordering::Release);
+        });
+
+        ready.wait();
+        std::thread::sleep(Duration::from_millis(25));
+        assert!(
+            !acquired_after_drop.load(std::sync::atomic::Ordering::Acquire),
+            "second thread must block while first guard is held"
+        );
+        drop(guard);
+        handle.join().unwrap();
+        assert!(acquired_after_drop.load(std::sync::atomic::Ordering::Acquire));
+
+        if let Some(dir) = lock_path.parent() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn acquire_exclusive_lock_aborts_contended_waiter_on_cancel() {
+        let lock_path = temp_lock_path("contended_cancel");
+        let hold_cancel = CancelToken::new();
+        let _guard = acquire_exclusive_lock(&lock_path, &hold_cancel).unwrap();
+
+        let waiter_cancel = CancelToken::new();
+        let waiter_cancel_clone = waiter_cancel.clone();
+        let path_clone = lock_path.clone();
+        let ready = Arc::new(Barrier::new(2));
+        let ready_clone = Arc::clone(&ready);
+
+        let handle = std::thread::spawn(move || {
+            ready_clone.wait();
+            acquire_exclusive_lock(&path_clone, &waiter_cancel_clone).map(|_| ())
+        });
+
+        ready.wait();
+        std::thread::sleep(Duration::from_millis(20));
+        waiter_cancel.cancel();
+
+        let res = handle.join().unwrap();
+        assert!(
+            matches!(res, Err(SessionStoreError::Cancelled(_))),
+            "expected Cancelled while waiting on held lock, got {res:?}"
+        );
+
+        drop(_guard);
+        if let Some(dir) = lock_path.parent() {
+            let _ = std::fs::remove_dir_all(dir);
         }
     }
 }

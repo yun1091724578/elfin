@@ -1,0 +1,418 @@
+#[cfg(unix)]
+use crate::editor::is_raw_mode_active;
+use crate::editor::{
+    display_width, read_prompt_crossterm, read_single_approval_key_crossterm,
+    select_menu_crossterm, watch_interrupt_crossterm, PromptOutcome,
+};
+use crate::markdown::sanitize_terminal_text;
+use cordis::core::{BoxFuture, CancelToken};
+use cordis_process::{run_blocking_io, BlockingError};
+use elfin_engine::{
+    ApprovalDecision, ApprovalProvider, EngineError, EngineResult, SessionApprovalService,
+    ToolCallContext,
+};
+use std::io::{self, IsTerminal, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+pub trait TerminalIo: Send + Sync {
+    fn is_tty(&self) -> bool;
+    fn write_out(&self, text: &str);
+    fn write_err(&self, text: &str);
+    fn flush(&self);
+    fn read_line(&self, cancel: CancelToken) -> BoxFuture<Result<Option<String>, String>>;
+
+    fn read_prompt(
+        &self,
+        prompt_prefix: &str,
+        _mode_hint: &str,
+        _history: &[String],
+        _slash_cmds: &[(&'static str, &'static str)],
+        _workspace_files: &[String],
+        cancel: CancelToken,
+    ) -> BoxFuture<Result<PromptOutcome, String>> {
+        self.write_out(prompt_prefix);
+        self.flush();
+        let fut = self.read_line(cancel);
+        Box::pin(async move {
+            match fut.await? {
+                Some(line) => Ok(PromptOutcome::Submit(line)),
+                None => Ok(PromptOutcome::Eof),
+            }
+        })
+    }
+
+    fn read_approval_key(&self, cancel: CancelToken) -> BoxFuture<Result<Option<char>, String>> {
+        let fut = self.read_line(cancel);
+        Box::pin(async move {
+            match fut.await? {
+                Some(line) => Ok(line.trim().chars().next()),
+                None => Ok(None),
+            }
+        })
+    }
+
+    fn select_menu(
+        &self,
+        _title: &str,
+        _items: &[String],
+        _cancel: CancelToken,
+    ) -> BoxFuture<Result<Option<usize>, String>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn watch_interrupt(&self, _cancel: CancelToken, _stop: Arc<AtomicBool>) -> BoxFuture<()> {
+        Box::pin(async {})
+    }
+
+    fn set_interrupt_watch_paused(&self, _paused: bool) {}
+
+    fn wait_interrupt_watch_not_in_raw(&self) {}
+}
+
+struct InterruptWatchPauseGuard {
+    io: Arc<dyn TerminalIo>,
+}
+
+impl InterruptWatchPauseGuard {
+    fn new(io: Arc<dyn TerminalIo>) -> Self {
+        io.set_interrupt_watch_paused(true);
+        io.wait_interrupt_watch_not_in_raw();
+        Self { io }
+    }
+}
+
+impl Drop for InterruptWatchPauseGuard {
+    fn drop(&mut self) {
+        self.io.set_interrupt_watch_paused(false);
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct StdTerminalIo {
+    interrupt_paused: Arc<AtomicBool>,
+    watcher_in_raw: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl StdTerminalIo {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+fn strip_ansi_width(s: &str) -> usize {
+    let mut plain = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            for esc in chars.by_ref() {
+                if esc == 'm' {
+                    break;
+                }
+            }
+        } else {
+            plain.push(c);
+        }
+    }
+    display_width(&plain)
+}
+
+impl TerminalIo for StdTerminalIo {
+    fn is_tty(&self) -> bool {
+        io::stdin().is_terminal() && io::stdout().is_terminal()
+    }
+
+    fn write_out(&self, text: &str) {
+        #[cfg(unix)]
+        if is_raw_mode_active() && text.contains('\n') {
+            let mut normalized = String::with_capacity(text.len() + 8);
+            let mut prev_cr = false;
+            for ch in text.chars() {
+                if ch == '\n' && !prev_cr {
+                    normalized.push('\r');
+                }
+                normalized.push(ch);
+                prev_cr = ch == '\r';
+            }
+            print!("{normalized}");
+            return;
+        }
+        print!("{text}");
+    }
+
+    fn write_err(&self, text: &str) {
+        #[cfg(unix)]
+        if is_raw_mode_active() && text.contains('\n') {
+            let mut normalized = String::with_capacity(text.len() + 8);
+            let mut prev_cr = false;
+            for ch in text.chars() {
+                if ch == '\n' && !prev_cr {
+                    normalized.push('\r');
+                }
+                normalized.push(ch);
+                prev_cr = ch == '\r';
+            }
+            eprint!("{normalized}");
+            return;
+        }
+        eprint!("{text}");
+    }
+
+    fn flush(&self) {
+        let _ = io::stdout().flush();
+        let _ = io::stderr().flush();
+    }
+
+    fn read_line(&self, cancel: CancelToken) -> BoxFuture<Result<Option<String>, String>> {
+        Box::pin(async move {
+            match run_blocking_io(cancel, |_| {
+                let mut line = String::new();
+                match io::stdin().read_line(&mut line) {
+                    Ok(0) => Ok(None),
+                    Ok(_) => Ok(Some(line)),
+                    Err(err) => Err(err.to_string()),
+                }
+            })
+            .await
+            {
+                Ok(res) => res,
+                Err(
+                    BlockingError::CancelledBeforeStart(msg)
+                    | BlockingError::CancelledInFlight(msg),
+                ) => Err(msg),
+                Err(BlockingError::Failed(msg)) => Err(msg),
+            }
+        })
+    }
+
+    fn read_prompt(
+        &self,
+        prompt_prefix: &str,
+        mode_hint: &str,
+        history: &[String],
+        slash_cmds: &[(&'static str, &'static str)],
+        workspace_files: &[String],
+        cancel: CancelToken,
+    ) -> BoxFuture<Result<PromptOutcome, String>> {
+        if !self.is_tty() {
+            self.write_out(prompt_prefix);
+            self.flush();
+            let fut = self.read_line(cancel);
+            return Box::pin(async move {
+                match fut.await? {
+                    Some(line) => Ok(PromptOutcome::Submit(line)),
+                    None => Ok(PromptOutcome::Eof),
+                }
+            });
+        }
+        let prefix = prompt_prefix.to_string();
+        let prompt_cols = strip_ansi_width(prompt_prefix) as u16;
+        let hint = mode_hint.to_string();
+        let hist = history.to_vec();
+        let cmds = slash_cmds.to_vec();
+        let files = workspace_files.to_vec();
+        Box::pin(async move {
+            match run_blocking_io(cancel.clone(), move |c| {
+                read_prompt_crossterm(&prefix, prompt_cols, &hint, &hist, &cmds, &files, c)
+            })
+            .await
+            {
+                Ok(res) => res,
+                Err(
+                    BlockingError::CancelledBeforeStart(msg)
+                    | BlockingError::CancelledInFlight(msg),
+                ) => Err(msg),
+                Err(BlockingError::Failed(msg)) => Err(msg),
+            }
+        })
+    }
+
+    fn read_approval_key(&self, cancel: CancelToken) -> BoxFuture<Result<Option<char>, String>> {
+        if !self.is_tty() {
+            let fut = self.read_line(cancel);
+            return Box::pin(async move {
+                match fut.await? {
+                    Some(line) => Ok(line.trim().chars().next()),
+                    None => Ok(None),
+                }
+            });
+        }
+        Box::pin(async move {
+            match run_blocking_io(cancel.clone(), move |c| {
+                read_single_approval_key_crossterm(c)
+            })
+            .await
+            {
+                Ok(res) => res,
+                Err(
+                    BlockingError::CancelledBeforeStart(msg)
+                    | BlockingError::CancelledInFlight(msg),
+                ) => Err(msg),
+                Err(BlockingError::Failed(msg)) => Err(msg),
+            }
+        })
+    }
+
+    fn select_menu(
+        &self,
+        title: &str,
+        items: &[String],
+        cancel: CancelToken,
+    ) -> BoxFuture<Result<Option<usize>, String>> {
+        if !self.is_tty() {
+            return Box::pin(async { Ok(None) });
+        }
+        let title = title.to_string();
+        let items = items.to_vec();
+        Box::pin(async move {
+            match run_blocking_io(cancel.clone(), move |c| {
+                select_menu_crossterm(&title, &items, c)
+            })
+            .await
+            {
+                Ok(res) => res,
+                Err(
+                    BlockingError::CancelledBeforeStart(msg)
+                    | BlockingError::CancelledInFlight(msg),
+                ) => Err(msg),
+                Err(BlockingError::Failed(msg)) => Err(msg),
+            }
+        })
+    }
+
+    fn set_interrupt_watch_paused(&self, paused: bool) {
+        self.interrupt_paused.store(paused, Ordering::Release);
+    }
+
+    fn wait_interrupt_watch_not_in_raw(&self) {
+        let deadline = Instant::now() + Duration::from_millis(250);
+        let mut guard = self
+            .watcher_in_raw
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        while *guard {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            let (g, wait_res) = self
+                .watcher_in_raw
+                .1
+                .wait_timeout(guard, rem)
+                .unwrap_or_else(|e| e.into_inner());
+            guard = g;
+            if wait_res.timed_out() {
+                break;
+            }
+        }
+    }
+
+    fn watch_interrupt(&self, cancel: CancelToken, stop: Arc<AtomicBool>) -> BoxFuture<()> {
+        let paused = Arc::clone(&self.interrupt_paused);
+        let watcher_in_raw = Arc::clone(&self.watcher_in_raw);
+        Box::pin(async move {
+            let _ = run_blocking_io(CancelToken::new(), move |_| {
+                watch_interrupt_crossterm(&cancel, &stop, &paused, &watcher_in_raw);
+            })
+            .await;
+        })
+    }
+}
+
+pub struct TerminalApprovalProvider {
+    approval_svc: Arc<SessionApprovalService>,
+    io: Arc<dyn TerminalIo>,
+    auto_approve: Arc<AtomicBool>,
+    json_mode: bool,
+}
+
+impl TerminalApprovalProvider {
+    pub fn new(approval_svc: Arc<SessionApprovalService>, io: Arc<dyn TerminalIo>) -> Self {
+        Self::new_with_auto_approve_and_json(
+            approval_svc,
+            io,
+            Arc::new(AtomicBool::new(false)),
+            false,
+        )
+    }
+
+    pub fn new_with_auto_approve(
+        approval_svc: Arc<SessionApprovalService>,
+        io: Arc<dyn TerminalIo>,
+        auto_approve: Arc<AtomicBool>,
+    ) -> Self {
+        Self::new_with_auto_approve_and_json(approval_svc, io, auto_approve, false)
+    }
+
+    pub fn new_with_auto_approve_and_json(
+        approval_svc: Arc<SessionApprovalService>,
+        io: Arc<dyn TerminalIo>,
+        auto_approve: Arc<AtomicBool>,
+        json_mode: bool,
+    ) -> Self {
+        Self {
+            approval_svc,
+            io,
+            auto_approve,
+            json_mode,
+        }
+    }
+}
+
+impl ApprovalProvider for TerminalApprovalProvider {
+    fn approve(
+        &self,
+        req: ToolCallContext,
+        cancel: CancelToken,
+    ) -> BoxFuture<EngineResult<ApprovalDecision>> {
+        let approval_svc = Arc::clone(&self.approval_svc);
+        let io = Arc::clone(&self.io);
+        let auto_approve = Arc::clone(&self.auto_approve);
+        let json_mode = self.json_mode;
+        Box::pin(async move {
+            if cancel.is_cancelled() {
+                return Err(EngineError::cancelled("approval prompt cancelled"));
+            }
+            if auto_approve.load(Ordering::Acquire) {
+                return Ok(ApprovalDecision::Approve);
+            }
+            if json_mode {
+                return Ok(ApprovalDecision::Deny {
+                    reason: "interactive approval unavailable in --json mode (use --dangerously-allow-all or --read-only)".to_string(),
+                });
+            }
+            let _pause = InterruptWatchPauseGuard::new(Arc::clone(&io));
+            let clean_name = sanitize_terminal_text(&req.tool_name);
+            let clean_args = sanitize_terminal_text(&req.arguments.to_string());
+            io.write_out(&format!(
+                "\n  [approve?] tool=`{clean_name}` args={clean_args} [y=once / a=session / n=deny]: "
+            ));
+            io.flush();
+            match io.read_approval_key(cancel.clone()).await {
+                Ok(Some(ch)) => match ch.to_ascii_lowercase() {
+                    'a' => {
+                        approval_svc.allow_session_tool_sync(&req.session_id, &req.tool_name);
+                        Ok(ApprovalDecision::Approve)
+                    }
+                    'y' => Ok(ApprovalDecision::Approve),
+                    _ => Ok(ApprovalDecision::Deny {
+                        reason: "denied by user in CLI prompt".to_string(),
+                    }),
+                },
+                Ok(None) => Ok(ApprovalDecision::Deny {
+                    reason: "stdin EOF during approval prompt (fail-closed)".to_string(),
+                }),
+                Err(msg) => {
+                    if cancel.is_cancelled() {
+                        Err(EngineError::cancelled(msg))
+                    } else {
+                        Ok(ApprovalDecision::Deny {
+                            reason: format!("stdin read failed (fail-closed): {msg}"),
+                        })
+                    }
+                }
+            }
+        })
+    }
+}

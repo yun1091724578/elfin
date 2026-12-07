@@ -1,3 +1,6 @@
+#![deny(unsafe_code)]
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+
 //! Tier-1 persistent JSONL Cordis session plugin (`session@1`) for `elfin`.
 //!
 //! Features:

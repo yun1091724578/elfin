@@ -1,5 +1,7 @@
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+
 //! Interactive / scripted multi-turn DeepSeek chat REPL powered by `elfin-engine`
-//! (`engine@1`) + `elfin-provider` (`provider@1`) on `rust-cordis 0.2.0`.
+//! (`engine@1`) + `elfin-provider` (`provider@1`) on `rust-cordis 0.2.2`.
 //!
 //! Usage (Windows GNU):
 //!   $env:DEEPSEEK_API_KEY = "sk-..."
@@ -323,24 +325,33 @@ async fn run_request(engine: &EngineService, model: &str, mut req: RunRequest) {
 }
 
 #[tokio::main]
-async fn main() {
+async fn main() -> std::process::ExitCode {
+    match run_main().await {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("{err}");
+            std::process::ExitCode::from(1)
+        }
+    }
+}
+
+async fn run_main() -> Result<(), String> {
     if std::env::var("DEEPSEEK_API_KEY")
         .map(|v| v.trim().is_empty())
         .unwrap_or(true)
     {
-        eprintln!("Missing DEEPSEEK_API_KEY environment variable.");
-        eprintln!("Example (PowerShell): $env:DEEPSEEK_API_KEY = \"sk-...\"");
-        std::process::exit(2);
+        return Err(
+            "Missing DEEPSEEK_API_KEY environment variable.\nExample (PowerShell): $env:DEEPSEEK_API_KEY = \"sk-...\""
+                .to_string(),
+        );
     }
 
     let args = parse_args();
     if args.isolate_tools && args.workspace.is_none() {
-        eprintln!("--isolate-tools requires --workspace <dir>.");
-        std::process::exit(2);
+        return Err("--isolate-tools requires --workspace <dir>.".to_string());
     }
     if args.repair_session && args.session_dir.is_none() {
-        eprintln!("--repair-session requires --session-dir <dir>.");
-        std::process::exit(2);
+        return Err("--repair-session requires --session-dir <dir>.".to_string());
     }
     let app = App::new();
 
@@ -432,7 +443,7 @@ async fn main() {
     });
     app.plugin(Arc::new(ProviderPlugin::new()), provider_cfg)
         .await
-        .expect("mount provider@1");
+        .map_err(|e| format!("mount provider@1: {e}"))?;
 
     if let Some(ws) = args.workspace.as_deref() {
         let tools_cfg = json!({
@@ -442,18 +453,18 @@ async fn main() {
         if args.isolate_tools {
             app.plugin(Arc::new(RemoteToolsPlugin::new()), tools_cfg)
                 .await
-                .expect("mount remote tools@1 (process-isolated)");
+                .map_err(|e| format!("mount remote tools@1 (process-isolated): {e}"))?;
         } else {
             app.plugin(Arc::new(ToolsPlugin::new()), tools_cfg)
                 .await
-                .expect("mount tools@1");
+                .map_err(|e| format!("mount tools@1: {e}"))?;
         }
     }
 
     if let Some(sdir) = args.session_dir.as_deref() {
         app.plugin(Arc::new(SessionPlugin::new()), json!({ "data_dir": sdir }))
             .await
-            .expect("mount session@1");
+            .map_err(|e| format!("mount session@1: {e}"))?;
         if args.repair_session {
             let raw = app
                 .root
@@ -464,9 +475,9 @@ async fn main() {
                     json!({ "session_id": args.session_id }),
                 )
                 .await
-                .expect("repair session@1");
-            let report: SessionRepairResponse =
-                serde_json::from_value(raw).expect("decode session@1::repair response");
+                .map_err(|e| format!("repair session@1: {e}"))?;
+            let report: SessionRepairResponse = serde_json::from_value(raw)
+                .map_err(|e| format!("decode session@1::repair response: {e}"))?;
             println!(
                 "[session repair] existed={} repaired={} version={} truncated_bytes={}",
                 report.existed, report.repaired, report.recovered_version, report.truncated_bytes
@@ -502,23 +513,28 @@ async fn main() {
             json!({}),
         )
         .await
-        .expect("mount approval@1");
+        .map_err(|e| format!("mount approval@1: {e}"))?;
     }
 
-    // Mount engine@1 (tools@1, session@1, and approval@1 are statically declared optional).
+    app.plugin(Arc::new(elfin_context::ContextPlugin::new()), json!({}))
+        .await
+        .map_err(|e| format!("mount context@1: {e}"))?;
+
+    // Mount engine@1 (tools@1, session@1, context@1, and approval@1 are statically declared optional).
     let engine_cfg = json!({
         "default_model": args.model,
         "default_system_prompt": args.system_prompt,
         "require_session_service": args.session_dir.is_some(),
+        "require_context_service": true,
         "read_only_mode": args.read_only,
         "approval_mode": if args.approve_writes { "fail_closed_writes" } else { "allow_all" }
     });
     let engine_plugin = EnginePlugin::new();
     app.plugin(Arc::new(engine_plugin), engine_cfg)
         .await
-        .expect("mount engine@1");
+        .map_err(|e| format!("mount engine@1: {e}"))?;
 
-    let engine = EngineService::of(&app.root).expect("resolve engine@1");
+    let engine = EngineService::of(&app.root).map_err(|e| format!("resolve engine@1: {e}"))?;
     let mut session_id = args.session_id;
 
     if args.resume {
@@ -526,7 +542,7 @@ async fn main() {
         run_request(&engine, &args.model, RunRequest::resume(&session_id)).await;
         if args.prompts.is_empty() {
             app.close().await;
-            return;
+            return Ok(());
         }
     }
 
@@ -541,7 +557,7 @@ async fn main() {
             .await;
         }
         app.close().await;
-        return;
+        return Ok(());
     }
 
     let mut current_model = args.model;
@@ -639,6 +655,7 @@ async fn main() {
     }
 
     app.close().await;
+    Ok(())
 }
 
 fn parse_image_cmd_args(rest: &str) -> (&str, &str) {

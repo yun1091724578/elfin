@@ -1,7 +1,10 @@
 use crate::config::{
     validate_config, EnginePluginConfig, SessionBackendMode, PROVIDER_SERVICE_KEY,
 };
-use crate::policy::{ContextPolicy, EnginePolicies, RunObserver, ToolPolicy};
+use crate::policy::{
+    resolve_context_policy, ContextPolicy, EnginePolicies, RunObserver, ToolPolicy,
+    CONTEXT_SERVICE_KEY,
+};
 use crate::service::{EngineService, ENGINE_SERVICE_KEY};
 use crate::session::{
     AtomicRunIdGenerator, Clock, CordisSessionStore, InMemorySessionStore, RunIdGenerator,
@@ -14,8 +17,8 @@ use std::sync::Arc;
 
 /// Cordis T1 plugin mounting [`EngineService`] on service key `"engine@1"`.
 ///
-/// - Statically declares `"provider@1"` as a required dependency (`Plugin::inject`) and `"tools@1"`
-///   as an optional dependency (`Plugin::optional_inject`) so pre-mount capability reviews
+/// - Statically declares `"provider@1"` as a required dependency (`Plugin::inject`) and
+///   `["tools@1", "session@1", "approval@1", "context@1"]` as optional dependencies (`Plugin::optional_inject`) so pre-mount capability reviews
 ///   (`Capabilities` / `inspect` / `loader.report` / `MethodAllowList`) see the complete dependency
 ///   surface before `apply()` runs, while allowing pure-chat activation when `"tools@1"` is absent.
 /// - Note on Cordis lifecycle: because `"provider@1"` is a required dependency, unloading or
@@ -82,7 +85,7 @@ impl EnginePlugin {
         self
     }
 
-    /// Append an additional read-only [`RunObserver`] alongside the default [`CordisEventObserver`].
+    /// Append an additional read-only [`RunObserver`] alongside the default `CordisEventObserver`.
     pub fn with_observer(mut self, observer: Arc<dyn RunObserver>) -> Self {
         self.policies.observers.push(observer);
         self
@@ -114,6 +117,7 @@ impl Plugin for EnginePlugin {
             TOOLS_SERVICE_KEY.to_string(),
             SESSION_SERVICE_KEY.to_string(),
             APPROVAL_SERVICE_KEY.to_string(),
+            CONTEXT_SERVICE_KEY.to_string(),
         ]
     }
 
@@ -135,9 +139,10 @@ impl Plugin for EnginePlugin {
                         "type": "object",
                         "additionalProperties": false,
                         "properties": {
-                            "max_turns": { "type": "integer", "minimum": 1 },
-                            "max_tool_calls": { "type": "integer", "minimum": 1 },
-                            "max_wall_time_ms": { "type": ["integer", "null"], "minimum": 1, "maximum": MAX_SAFE_TIMEOUT_MS }
+                            "max_turns": { "type": ["integer", "null"], "minimum": 1 },
+                            "max_tool_calls": { "type": ["integer", "null"], "minimum": 1 },
+                            "max_wall_time_ms": { "type": ["integer", "null"], "minimum": 1, "maximum": MAX_SAFE_TIMEOUT_MS },
+                            "max_cost_usd": { "type": ["number", "null"], "exclusiveMinimum": 0 }
                         }
                     },
                     "max_parallel_tools": { "type": "integer", "minimum": 1 },
@@ -156,7 +161,8 @@ impl Plugin for EnginePlugin {
                     "require_session_service": { "type": "boolean" },
                     "read_only_mode": { "type": "boolean" },
                     "approval_mode": { "type": "string", "enum": ["auto", "allow_all", "fail_closed_writes"] },
-                    "auto_summarize": { "type": "boolean" },
+                    "context_backend": { "type": "string", "enum": ["auto", "passthrough", "cordis_service"] },
+                    "require_context_service": { "type": "boolean" },
                     "enable_soft_budget_notices": { "type": "boolean" },
                     "soft_budget_warn_pct": { "type": "integer", "minimum": 1, "maximum": 99 },
                     "soft_budget_final_pct": { "type": "integer", "minimum": 1, "maximum": 99 }
@@ -168,6 +174,7 @@ impl Plugin for EnginePlugin {
 
     fn volatile_paths(&self) -> Vec<String> {
         vec![
+            "default_budget.max_cost_usd".to_string(),
             "default_budget.max_turns".to_string(),
             "default_budget.max_tool_calls".to_string(),
             "default_budget.max_wall_time_ms".to_string(),
@@ -211,6 +218,14 @@ impl Plugin for EnginePlugin {
                                 "invalid volatile default_budget.max_wall_time_ms: {e}"
                             ))
                         })?;
+                    }
+                    "default_budget.max_cost_usd" => {
+                        cfg.default_budget.max_cost_usd = serde_json::from_value(val.clone())
+                            .map_err(|e| {
+                                crate::error::EngineError::config(format!(
+                                    "invalid volatile default_budget.max_cost_usd: {e}"
+                                ))
+                            })?;
                     }
                     "default_system_prompt" => {
                         cfg.default_system_prompt =
@@ -317,12 +332,9 @@ impl Plugin for EnginePlugin {
             if let Err(issues) = validate_config(&parsed) {
                 return Err(format!("invalid elfin-engine config: {}", issues.join("; ")).into());
             }
-            if !custom_context_policy && parsed.auto_summarize {
-                policies.context = Arc::new(
-                    crate::policy::DefaultContextPolicy::default().with_summarizer(Arc::new(
-                        crate::policy::ProviderContextSummarizer::default(),
-                    )),
-                );
+            if !custom_context_policy {
+                policies.context = resolve_context_policy(&ctx, &parsed)
+                    .map_err(|e| -> cordis::core::Error { e.into() })?;
             }
             if !custom_tool_policy {
                 policies.tool =

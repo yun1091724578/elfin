@@ -1,4 +1,7 @@
-//! Unified multi-provider LLM plugin for `rust-cordis` (`0.2.0`).
+#![forbid(unsafe_code)]
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+
+//! Unified multi-provider LLM plugin for `rust-cordis` (`0.2.2`).
 //!
 //! Supports:
 //! - OpenAI Chat Completions (`openai-completions`) + OpenAI-compatible third-party endpoints

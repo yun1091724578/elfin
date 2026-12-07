@@ -1,5 +1,5 @@
 //! High-concurrency T3 stress, backpressure isolation, cancel/reconfigure convergence, and
-//! rolling canary soak suite against published `rust-cordis 0.2.0`.
+//! rolling canary soak suite against published `rust-cordis 0.2.2`.
 //!
 //! Architecture & hygiene invariants:
 //! - All `std::fs`, SHA-256 hashing, and `rustc` calls run in top-level synchronous helpers offloaded
@@ -11,7 +11,7 @@ use cordis::core::{App, CallOptions, CancelToken, ErrorPayload, TraceRecord, Tra
 use cordis_process::supervisor::WorkerSpec;
 use cordis_process::{
     run_blocking_io, sha256_file_hex, JobLimits, ProcessPlugin, ProcessService,
-    ProcessServiceConfig,
+    ProcessServiceConfig, SandboxPolicy,
 };
 use futures_util::future::join_all;
 use futures_util::stream::{self, StreamExt};
@@ -231,7 +231,10 @@ struct TraceCollector(Arc<Mutex<Vec<TraceRecord>>>);
 
 impl TraceSink for TraceCollector {
     fn record(&self, record: TraceRecord) {
-        self.0.lock().unwrap().push(record);
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(record);
     }
 }
 
@@ -258,13 +261,13 @@ fn compile_soak_worker_sync(
     );
     std::fs::write(&src_path, source)
         .map_err(|e| format!("write `{}` failed: {e}", src_path.display()))?;
-    let output = Command::new(&rustc)
-        .current_dir(ws)
-        .arg(&src_path)
-        .arg("-o")
-        .arg(&bin_path)
-        .output()
-        .map_err(|e| format!("spawn `{rustc}` failed: {e}"))?;
+    let mut cmd = Command::new(&rustc);
+    cmd.current_dir(ws).arg(&src_path).arg("-o").arg(&bin_path);
+    let output = crate::proc_exec::run_command_with_timeout(
+        &mut cmd,
+        std::time::Duration::from_secs(120),
+        "compile soak worker",
+    )?;
     if !output.status.success() {
         return Err(format!(
             "`{rustc}` failed ({:?}): {}",
@@ -314,6 +317,9 @@ async fn mount_soak_worker(
         job_memory_limit_bytes: Some(256 * 1024 * 1024),
         active_process_limit: Some(4),
     };
+    spec.sandbox = SandboxPolicy::default()
+        .with_deny_privilege_escalation(true)
+        .with_deny_ui_access(true);
 
     let cfg = ProcessServiceConfig::new("echo", 1, spec)
         .with_methods(["echo"])
@@ -415,7 +421,7 @@ async fn run_soak_in_workspace(
     let traced_sha_match_count = sustained_app
         .traces
         .lock()
-        .unwrap()
+        .unwrap_or_else(|e| e.into_inner())
         .iter()
         .filter(|r| r.variant_sha256.as_deref() == Some(v1_sha.as_str()))
         .count();
@@ -715,8 +721,12 @@ async fn run_soak_in_workspace(
         )
         .await?;
 
-        let base_start = active.traces.lock().unwrap().len();
-        let cand_start = cand.traces.lock().unwrap().len();
+        let base_start = active
+            .traces
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len();
+        let cand_start = cand.traces.lock().unwrap_or_else(|e| e.into_inner()).len();
         let mut regressions = 0usize;
         let mut errors = 0usize;
         for seq in 0..16u64 {
@@ -739,12 +749,12 @@ async fn run_soak_in_workspace(
             }
         }
         let mut shas = BTreeSet::new();
-        for tr in &active.traces.lock().unwrap()[base_start..] {
+        for tr in &active.traces.lock().unwrap_or_else(|e| e.into_inner())[base_start..] {
             if let Some(s) = tr.variant_sha256.as_deref() {
                 shas.insert(s.to_string());
             }
         }
-        for tr in &cand.traces.lock().unwrap()[cand_start..] {
+        for tr in &cand.traces.lock().unwrap_or_else(|e| e.into_inner())[cand_start..] {
             if let Some(s) = tr.variant_sha256.as_deref() {
                 shas.insert(s.to_string());
             }

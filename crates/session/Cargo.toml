@@ -14,6 +14,6 @@ serde_json.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
-elfin-engine = { path = "../engine" }
-elfin-provider = { path = "../provider" }
-elfin-tools = { path = "../tools" }
+elfin-engine.workspace = true
+elfin-provider.workspace = true
+elfin-tools.workspace = true

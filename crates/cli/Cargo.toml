@@ -1,0 +1,31 @@
+[package]
+name = "elfin-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Minimal Cordis CLI/TUI plugin and binary entry point for elfin"
+
+[[bin]]
+name = "elfin"
+path = "src/main.rs"
+
+[dependencies]
+elfin-ir.workspace = true
+elfin-context.workspace = true
+elfin-provider.workspace = true
+elfin-tools.workspace = true
+elfin-session.workspace = true
+elfin-engine.workspace = true
+cordis.workspace = true
+cordis-process.workspace = true
+tokio = { workspace = true, features = ["signal"] }
+serde.workspace = true
+serde_json.workspace = true
+crossterm.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true
+bytes.workspace = true
+futures-util.workspace = true

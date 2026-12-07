@@ -3,7 +3,7 @@
 
 use crate::error::{EngineError, EngineResult};
 use cordis::core::CancelToken;
-use elfin_ir::{BudgetExceededReason, TurnBudget};
+use elfin_ir::{BudgetExceededReason, TurnBudget, Usage};
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -39,6 +39,7 @@ pub(crate) struct BudgetGuard {
     wall_deadline: Option<Instant>,
     turns: u32,
     tool_calls_executed: u32,
+    spent_cost_usd: f64,
     soft_budget: SoftBudgetConfig,
     warned_soft: bool,
     warned_final: bool,
@@ -74,6 +75,7 @@ impl BudgetGuard {
             wall_deadline,
             turns: 0,
             tool_calls_executed: 0,
+            spent_cost_usd: 0.0,
             soft_budget,
             warned_soft: false,
             warned_final: false,
@@ -131,7 +133,7 @@ impl BudgetGuard {
     }
 
     pub(crate) fn has_remaining_turn_budget(&self) -> bool {
-        self.turns < self.limits.max_turns
+        self.limits.max_turns.is_none_or(|limit| self.turns < limit)
     }
 
     pub(crate) fn tool_calls_executed(&self) -> u32 {
@@ -142,15 +144,40 @@ impl BudgetGuard {
         self.tool_calls_executed = self.tool_calls_executed.saturating_add(1);
     }
 
-    /// Verify both turn and tool-call budgets before committing a tool batch (zero half-batches).
+    pub(crate) fn record_usage_cost(&mut self, usage: &Usage) {
+        let Some(cost) = usage.cost else {
+            return;
+        };
+        if cost.total.is_finite() && cost.total >= 0.0 {
+            let next = self.spent_cost_usd + cost.total;
+            self.spent_cost_usd = if next.is_finite() { next } else { f64::MAX };
+        }
+    }
+
+    pub(crate) fn has_remaining_cost_budget(&self) -> bool {
+        self.limits
+            .max_cost_usd
+            .is_none_or(|limit| self.spent_cost_usd < limit)
+    }
+
+    pub(crate) fn can_continue_turn(&self) -> bool {
+        !self.is_aborted() && self.has_remaining_turn_budget() && self.has_remaining_cost_budget()
+    }
+
+    /// Verify turn, cost, and tool-call budgets before committing a tool batch (zero half-batches).
     pub(crate) fn check_tool_batch(&self, batch_len: usize) -> Option<BudgetExceededReason> {
         if !self.has_remaining_turn_budget() {
             return Some(BudgetExceededReason::MaxTurns);
         }
-        let executed = u64::from(self.tool_calls_executed);
-        let batch = u64::try_from(batch_len).unwrap_or(u64::MAX);
-        if executed.saturating_add(batch) > u64::from(self.limits.max_tool_calls) {
-            return Some(BudgetExceededReason::MaxToolCalls);
+        if !self.has_remaining_cost_budget() {
+            return Some(BudgetExceededReason::MaxCostUsd);
+        }
+        if let Some(max_tools) = self.limits.max_tool_calls {
+            let executed = u64::from(self.tool_calls_executed);
+            let batch = u64::try_from(batch_len).unwrap_or(u64::MAX);
+            if executed.saturating_add(batch) > u64::from(max_tools) {
+                return Some(BudgetExceededReason::MaxToolCalls);
+            }
         }
         None
     }
@@ -179,41 +206,88 @@ impl BudgetGuard {
         }
     }
 
-    /// Emit at most one `warn` and one `final` synthetic wrap-up notice when turn, tool-call, or
-    /// wall-time consumption crosses configured thresholds.
+    /// Emit at most one `warn` and one `final` synthetic wrap-up notice when turn, tool-call,
+    /// wall-time, or cost consumption crosses configured thresholds.
     pub(crate) fn next_soft_budget_notice(&mut self) -> Option<String> {
         if !self.soft_budget.enabled || self.turns == 0 {
             return None;
         }
-        let turn_pct = (u64::from(self.turns) * 100) / u64::from(self.limits.max_turns.max(1));
-        let tool_pct = (u64::from(self.tool_calls_executed) * 100)
-            / u64::from(self.limits.max_tool_calls.max(1));
+        let turn_pct = self.limits.max_turns.map_or(0, |limit| {
+            (u64::from(self.turns) * 100) / u64::from(limit.max(1))
+        });
+        let tool_pct = self.limits.max_tool_calls.map_or(0, |limit| {
+            (u64::from(self.tool_calls_executed) * 100) / u64::from(limit.max(1))
+        });
         let wall_pct = match (self.wall_deadline, self.limits.max_wall_time_ms) {
             (Some(_), Some(max_ms)) if max_ms > 0 => {
                 let elapsed_ms = self.started_at.elapsed().as_millis() as u64;
-                ((elapsed_ms * 100) / max_ms).min(100)
+                (elapsed_ms.saturating_mul(100) / max_ms).min(100)
             }
             _ => 0,
         };
-        let max_pct = turn_pct.max(tool_pct).max(wall_pct);
-        let rem_turns = self.limits.max_turns.saturating_sub(self.turns);
+        let cost_pct = match self.limits.max_cost_usd {
+            Some(limit) if limit > 0.0 && limit.is_finite() => {
+                ((self.spent_cost_usd / limit) * 100.0)
+                    .floor()
+                    .clamp(0.0, 100.0) as u64
+            }
+            _ => 0,
+        };
+        let max_pct = turn_pct.max(tool_pct).max(wall_pct).max(cost_pct);
+        if max_pct == 0 {
+            return None;
+        }
+        let rem_turns = self
+            .limits
+            .max_turns
+            .map(|limit| format!("{} turns", limit.saturating_sub(self.turns)))
+            .unwrap_or_else(|| "unlimited turns".to_string());
         let rem_tools = self
             .limits
             .max_tool_calls
-            .saturating_sub(self.tool_calls_executed);
+            .map(|limit| {
+                format!(
+                    "{} tool calls",
+                    limit.saturating_sub(self.tool_calls_executed)
+                )
+            })
+            .unwrap_or_else(|| "unlimited tool calls".to_string());
+        let cost_suffix = match self.limits.max_cost_usd {
+            Some(limit) if limit > 0.0 && limit.is_finite() => {
+                format!(", cost ${:.4}/${:.4}", self.spent_cost_usd, limit)
+            }
+            _ => String::new(),
+        };
+
+        let wall_suffix = match self.wall_deadline {
+            Some(deadline) => {
+                let rem_secs = deadline.saturating_duration_since(Instant::now()).as_secs();
+                format!(", wall ~{rem_secs}s left")
+            }
+            None => String::new(),
+        };
 
         if !self.warned_final && max_pct >= u64::from(self.soft_budget.final_pct) {
             self.warned_soft = true;
             self.warned_final = true;
             return Some(format!(
-                "<budget_notice level=\"final\">Budget ~{max_pct}% consumed (remaining: {rem_turns} turns, {rem_tools} tool calls). Stop opening new investigations: finalize minimal edits, run verification tests, remove any temporary files, and deliver your final response.</budget_notice>"
+                "<budget_notice level=\"final\">Budget ~{max_pct}% consumed (remaining: {rem_turns}, {rem_tools}{wall_suffix}{cost_suffix}). Stop opening new investigations: finalize minimal edits, run verification tests, remove any temporary files, and deliver your final response.</budget_notice>"
             ));
         }
         if !self.warned_soft && max_pct >= u64::from(self.soft_budget.warn_pct) {
             self.warned_soft = true;
+            let turns_usage = self
+                .limits
+                .max_turns
+                .map(|limit| format!("{}/{}", self.turns, limit))
+                .unwrap_or_else(|| format!("{}/unlimited", self.turns));
+            let tools_usage = self
+                .limits
+                .max_tool_calls
+                .map(|limit| format!("{}/{}", self.tool_calls_executed, limit))
+                .unwrap_or_else(|| format!("{}/unlimited", self.tool_calls_executed));
             return Some(format!(
-                "<budget_notice level=\"warn\">Budget ~{max_pct}% consumed (turns {}/{}, tool calls {}/{}). Transition from exploration to targeted implementation and test verification.</budget_notice>",
-                self.turns, self.limits.max_turns, self.tool_calls_executed, self.limits.max_tool_calls
+                "<budget_notice level=\"warn\">Budget ~{max_pct}% consumed (turns {turns_usage}, tool calls {tools_usage}{wall_suffix}{cost_suffix}). Transition from exploration to targeted implementation and test verification.</budget_notice>"
             ));
         }
         None
@@ -228,9 +302,10 @@ mod tests {
     fn soft_budget_notices_fire_once_per_threshold() {
         let mut guard = BudgetGuard::new(
             TurnBudget {
-                max_turns: 10,
-                max_tool_calls: 20,
+                max_turns: Some(10),
+                max_tool_calls: Some(20),
                 max_wall_time_ms: None,
+                max_cost_usd: None,
             },
             CancelToken::new(),
             None,
@@ -256,5 +331,99 @@ mod tests {
             .expect("final notice at 90%");
         assert!(final_notice.contains("level=\"final\""), "{final_notice}");
         assert!(guard.next_soft_budget_notice().is_none());
+    }
+
+    #[test]
+    fn soft_budget_notices_track_usd_cost_thresholds() {
+        let mut guard = BudgetGuard::new(
+            TurnBudget {
+                max_turns: Some(100),
+                max_tool_calls: Some(200),
+                max_wall_time_ms: None,
+                max_cost_usd: Some(1.00),
+            },
+            CancelToken::new(),
+            None,
+            SoftBudgetConfig {
+                enabled: true,
+                warn_pct: 75,
+                final_pct: 90,
+            },
+        );
+        guard.record_turn_completed();
+        guard.record_usage_cost(&Usage {
+            cost: Some(elfin_ir::UsageCost {
+                total: 0.76,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let warn = guard
+            .next_soft_budget_notice()
+            .expect("warn notice at 76% USD");
+        assert!(warn.contains("level=\"warn\""), "{warn}");
+        assert!(warn.contains("cost $0.7600/$1.0000"), "{warn}");
+
+        guard.record_usage_cost(&Usage {
+            cost: Some(elfin_ir::UsageCost {
+                total: 0.16,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let final_notice = guard
+            .next_soft_budget_notice()
+            .expect("final notice at 92% USD");
+        assert!(final_notice.contains("level=\"final\""), "{final_notice}");
+        assert!(
+            final_notice.contains("cost $0.9200/$1.0000"),
+            "{final_notice}"
+        );
+    }
+
+    #[test]
+    fn soft_budget_notices_include_wall_time_remaining() {
+        let now = Instant::now();
+        let mut guard = BudgetGuard::new(
+            TurnBudget {
+                max_turns: Some(10),
+                max_tool_calls: Some(20),
+                max_wall_time_ms: Some(60_000),
+                max_cost_usd: None,
+            },
+            CancelToken::new(),
+            Some(now + Duration::from_secs(60)),
+            SoftBudgetConfig {
+                enabled: true,
+                warn_pct: 75,
+                final_pct: 90,
+            },
+        );
+        for _ in 0..8 {
+            guard.record_turn_completed();
+        }
+        let warn = guard.next_soft_budget_notice().expect("warn notice");
+        assert!(warn.contains("wall ~"), "{warn}");
+    }
+
+    #[test]
+    fn unbounded_budget_allows_turns_and_emits_no_soft_notices() {
+        let mut guard = BudgetGuard::new(
+            TurnBudget::default(),
+            CancelToken::new(),
+            None,
+            SoftBudgetConfig {
+                enabled: true,
+                warn_pct: 75,
+                final_pct: 90,
+            },
+        );
+        for _ in 0..500 {
+            guard.record_turn_completed();
+            guard.record_tool_dispatched();
+            assert!(guard.has_remaining_turn_budget());
+            assert_eq!(guard.check_tool_batch(10), None);
+            assert_eq!(guard.next_soft_budget_notice(), None);
+        }
     }
 }

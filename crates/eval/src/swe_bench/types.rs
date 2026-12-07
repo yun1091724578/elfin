@@ -1,0 +1,575 @@
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::atomic::AtomicU64;
+
+pub(crate) static SWE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SweSplit {
+    All,
+    Dev,
+    Heldout,
+}
+
+#[derive(Debug, Clone)]
+pub struct SweTaskSpec {
+    pub task_id: &'static str,
+    pub split: &'static str,
+    pub language: &'static str,
+    pub repo_url: &'static str,
+    pub base_commit: &'static str,
+    pub pip_packages: &'static [&'static str],
+    pub new_test_paths: &'static [&'static str],
+    pub base_test_paths: &'static [&'static str],
+    pub cargo_setup_args: &'static [&'static str],
+    pub cargo_new_args: &'static [&'static str],
+    pub cargo_base_args: &'static [&'static str],
+}
+
+pub const VERIFIED_DEEPSWE_TASKS: &[SweTaskSpec] = &[
+    // --- Dev (6 tasks: 6 Python) ---
+    SweTaskSpec {
+        task_id: "vulture-persistent-analysis-cache",
+        split: "dev",
+        language: "python",
+        repo_url: "https://github.com/jendrikseipp/vulture",
+        base_commit: "1eb212f0a0707ad6f4c720bb2010c2b7517cf0f9",
+        pip_packages: &["-e", ".", "pytest", "pytest-cov", "setuptools", "wheel"],
+        new_test_paths: &["tests/test_cache.py"],
+        base_test_paths: &["tests/test_config.py"],
+        cargo_setup_args: &[],
+        cargo_new_args: &[],
+        cargo_base_args: &[],
+    },
+    SweTaskSpec {
+        task_id: "cattrs-partial-structuring-recovery",
+        split: "dev",
+        language: "python",
+        repo_url: "https://github.com/python-attrs/cattrs",
+        base_commit: "6bc4708fb9b2ac52d9a18997e923da6a58916102",
+        pip_packages: &[
+            "-e",
+            ".",
+            "pytest",
+            "pytest-timeout",
+            "pytest-benchmark",
+            "hypothesis",
+            "attrs",
+            "hatchling",
+            "hatch-vcs",
+            "editables",
+        ],
+        new_test_paths: &["tests/test_partial_structure.py"],
+        base_test_paths: &["tests/test_baseconverter.py"],
+        cargo_setup_args: &[],
+        cargo_new_args: &[],
+        cargo_base_args: &[],
+    },
+    SweTaskSpec {
+        task_id: "tomlkit-toml-table-converters",
+        split: "dev",
+        language: "python",
+        repo_url: "https://github.com/python-poetry/tomlkit",
+        base_commit: "dd05eebc8ed9e30fc6c223088a5a450cb54c1cab",
+        pip_packages: &["-e", ".", "pytest", "poetry-core"],
+        new_test_paths: &["tests/test_convert.py"],
+        base_test_paths: &["tests/test_api.py"],
+        cargo_setup_args: &[],
+        cargo_new_args: &[],
+        cargo_base_args: &[],
+    },
+    SweTaskSpec {
+        task_id: "httpx-streaming-json-iteration",
+        split: "dev",
+        language: "python",
+        repo_url: "https://github.com/encode/httpx",
+        base_commit: "b5addb64f0161ff6bfe94c124ef76f6a1fba5254",
+        pip_packages: &[
+            "-e",
+            ".",
+            "pytest",
+            "anyio",
+            "trio",
+            "trustme",
+            "uvicorn",
+            "chardet",
+            "zstandard",
+            "brotli",
+            "hatchling",
+            "hatch-fancy-pypi-readme",
+            "editables",
+        ],
+        new_test_paths: &["tests/test_json_stream.py"],
+        base_test_paths: &[
+            "tests/models/test_headers.py",
+            "tests/models/test_cookies.py",
+        ],
+        cargo_setup_args: &[],
+        cargo_new_args: &[],
+        cargo_base_args: &[],
+    },
+    SweTaskSpec {
+        task_id: "sqlite-utils-safe-import-checkpoints",
+        split: "dev",
+        language: "python",
+        repo_url: "https://github.com/simonw/sqlite-utils",
+        base_commit: "8d74ffc93292c604d5827e2b44fffedca0c28c19",
+        pip_packages: &[
+            "-e",
+            ".",
+            "pytest",
+            "pytest-cov",
+            "hypothesis",
+            "click",
+            "click-default-group",
+            "pluggy",
+            "python-dateutil",
+            "sqlite-fts4",
+            "tabulate",
+            "setuptools",
+        ],
+        new_test_paths: &["tests/test_safe_bulk_import.py"],
+        base_test_paths: &["tests/test_analyze.py"],
+        cargo_setup_args: &[],
+        cargo_new_args: &[],
+        cargo_base_args: &[],
+    },
+    SweTaskSpec {
+        task_id: "python-statemachine-state-data-scoping",
+        split: "dev",
+        language: "python",
+        repo_url: "https://github.com/fgmacedo/python-statemachine",
+        base_commit: "8d17ba9f6ba8420cf05fddb94013bc221ed9a222",
+        pip_packages: &[
+            "-e",
+            ".",
+            "pytest",
+            "pytest-asyncio",
+            "pytest-mock",
+            "pytest-timeout",
+            "pydot",
+            "hatchling",
+            "editables",
+        ],
+        new_test_paths: &["tests/test_state_data.py"],
+        base_test_paths: &["tests/test_callbacks.py", "tests/test_copy.py"],
+        cargo_setup_args: &[],
+        cargo_new_args: &[],
+        cargo_base_args: &[],
+    },
+    // --- Held-out (6 tasks: 6 Python) ---
+    SweTaskSpec {
+        task_id: "textual-richlog-follow-state",
+        split: "heldout",
+        language: "python",
+        repo_url: "https://github.com/Textualize/textual",
+        base_commit: "0f0849fd37fbd0d4d6f81889476c22340129df67",
+        pip_packages: &[
+            "-e",
+            ".",
+            "pytest",
+            "pytest-asyncio",
+            "poetry-core",
+            "editables",
+        ],
+        new_test_paths: &["tests/test_rich_log_follow_state.py"],
+        base_test_paths: &["tests/test_log.py"],
+        cargo_setup_args: &[],
+        cargo_new_args: &[],
+        cargo_base_args: &[],
+    },
+    SweTaskSpec {
+        task_id: "sqlfmt-create-table-ddl-formatting",
+        split: "heldout",
+        language: "python",
+        repo_url: "https://github.com/tconbeer/sqlfmt",
+        base_commit: "da140993a4547170ef85dc5ce7ce1c270f4322b3",
+        pip_packages: &[
+            "-e",
+            ".[jinjafmt]",
+            "pytest",
+            "pytest-timeout",
+            "hatchling",
+            "editables",
+        ],
+        new_test_paths: &[
+            "tests/unit_tests/test_create_table.py",
+            "tests/functional_tests/test_create_table_functional.py",
+        ],
+        base_test_paths: &["tests/unit_tests/test_formatter.py"],
+        cargo_setup_args: &[],
+        cargo_new_args: &[],
+        cargo_base_args: &[],
+    },
+    SweTaskSpec {
+        task_id: "httpx-deterministic-cookie-store",
+        split: "heldout",
+        language: "python",
+        repo_url: "https://github.com/encode/httpx",
+        base_commit: "b5addb64f0161ff6bfe94c124ef76f6a1fba5254",
+        pip_packages: &[
+            "-e",
+            ".",
+            "pytest",
+            "anyio",
+            "trio",
+            "trustme",
+            "uvicorn",
+            "chardet",
+            "zstandard",
+            "brotli",
+            "hatchling",
+            "hatch-fancy-pypi-readme",
+            "editables",
+        ],
+        new_test_paths: &["tests/models/test_cookie_store.py"],
+        base_test_paths: &["tests/models/test_cookies.py"],
+        cargo_setup_args: &[],
+        cargo_new_args: &[],
+        cargo_base_args: &[],
+    },
+    SweTaskSpec {
+        task_id: "bandit-incremental-cache-control",
+        split: "heldout",
+        language: "python",
+        repo_url: "https://github.com/PyCQA/bandit",
+        base_commit: "765f00d3f202f83f61d03f882f80a2d5142d81f8",
+        pip_packages: &[
+            "-e",
+            ".",
+            "pytest",
+            "testtools",
+            "fixtures",
+            "PyYAML",
+            "tomli",
+            "stevedore",
+            "rich",
+            "pbr",
+            "setuptools",
+        ],
+        new_test_paths: &["tests/functional/test_incremental_cli.py"],
+        base_test_paths: &[
+            "tests/unit/core/test_issue.py",
+            "tests/unit/core/test_blacklisting.py",
+        ],
+        cargo_setup_args: &[],
+        cargo_new_args: &[],
+        cargo_base_args: &[],
+    },
+    SweTaskSpec {
+        task_id: "mashumaro-flattened-dataclass-fields",
+        split: "heldout",
+        language: "python",
+        repo_url: "https://github.com/Fatal1ty/mashumaro",
+        base_commit: "de139fd51c4d347666d109a8aea9d25451d908f6",
+        pip_packages: &[
+            "-e",
+            ".",
+            "pytest",
+            "typing-extensions",
+            "pyyaml",
+            "msgpack",
+            "orjson",
+            "tomli",
+            "setuptools",
+        ],
+        new_test_paths: &["test.py"],
+        base_test_paths: &["tests/test_aliases.py", "tests/test_slots.py"],
+        cargo_setup_args: &[],
+        cargo_new_args: &[],
+        cargo_base_args: &[],
+    },
+    SweTaskSpec {
+        task_id: "httpx-multipart-response-parsing",
+        split: "heldout",
+        language: "python",
+        repo_url: "https://github.com/encode/httpx",
+        base_commit: "b5addb64f0161ff6bfe94c124ef76f6a1fba5254",
+        pip_packages: &[
+            "-e",
+            ".",
+            "pytest",
+            "anyio",
+            "trio",
+            "trustme",
+            "uvicorn",
+            "chardet",
+            "zstandard",
+            "brotli",
+            "hatchling",
+            "hatch-fancy-pypi-readme",
+            "editables",
+        ],
+        new_test_paths: &["tests/test_multipart_response.py"],
+        base_test_paths: &[
+            "tests/models/test_headers.py",
+            "tests/models/test_cookies.py",
+        ],
+        cargo_setup_args: &[],
+        cargo_new_args: &[],
+        cargo_base_args: &[],
+    },
+];
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SweStrategyProfile {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_prompt_template: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_system_guidance: Option<String>,
+    pub enable_soft_budget_notices: bool,
+    pub soft_budget_warn_pct: u8,
+    pub soft_budget_final_pct: u8,
+    pub default_shell_timeout_ms: u64,
+    pub max_shell_timeout_ms: u64,
+    pub max_read_lines: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_turns: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tool_calls: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_wall_time_ms: Option<u64>,
+}
+
+impl Default for SweStrategyProfile {
+    fn default() -> Self {
+        Self {
+            name: "default".to_string(),
+            system_prompt_template: None,
+            extra_system_guidance: None,
+            enable_soft_budget_notices: true,
+            soft_budget_warn_pct: 75,
+            soft_budget_final_pct: 90,
+            default_shell_timeout_ms: 30_000,
+            max_shell_timeout_ms: 90_000,
+            max_read_lines: 500,
+            max_turns: None,
+            max_tool_calls: None,
+            max_wall_time_ms: None,
+        }
+    }
+}
+
+impl SweStrategyProfile {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.name.trim().is_empty() {
+            return Err("strategy.name must not be empty".to_string());
+        }
+        if !(1..=99).contains(&self.soft_budget_warn_pct) {
+            return Err("strategy.soft_budget_warn_pct must be between 1 and 99".to_string());
+        }
+        if !(1..=99).contains(&self.soft_budget_final_pct) {
+            return Err("strategy.soft_budget_final_pct must be between 1 and 99".to_string());
+        }
+        if self.soft_budget_warn_pct >= self.soft_budget_final_pct {
+            return Err(
+                "strategy.soft_budget_warn_pct must be < soft_budget_final_pct".to_string(),
+            );
+        }
+        if self.default_shell_timeout_ms == 0 {
+            return Err("strategy.default_shell_timeout_ms must be >= 1".to_string());
+        }
+        if self.default_shell_timeout_ms > self.max_shell_timeout_ms {
+            return Err(
+                "strategy.default_shell_timeout_ms must be <= max_shell_timeout_ms".to_string(),
+            );
+        }
+        if self.max_read_lines == 0 {
+            return Err("strategy.max_read_lines must be >= 1".to_string());
+        }
+        if self.max_turns == Some(0) {
+            return Err("strategy.max_turns must be >= 1 when set".to_string());
+        }
+        if self.max_tool_calls == Some(0) {
+            return Err("strategy.max_tool_calls must be >= 1 when set".to_string());
+        }
+        if self.max_wall_time_ms.is_some_and(|ms| ms < 1_000) {
+            return Err("strategy.max_wall_time_ms must be >= 1000 when set".to_string());
+        }
+        Ok(())
+    }
+
+    pub fn from_json_str(raw: &str) -> Result<Self, String> {
+        let profile: Self =
+            serde_json::from_str(raw).map_err(|e| format!("invalid SWE strategy JSON: {e}"))?;
+        profile.validate()?;
+        Ok(profile)
+    }
+
+    pub fn render_system_prompt(&self, shell_platform: &str) -> String {
+        let mut base = if let Some(tpl) = &self.system_prompt_template {
+            tpl.replace("{shell_platform}", shell_platform)
+        } else {
+            format!(
+                "You are an autonomous software engineer solving a real repository issue in a clean workspace on {shell_platform}.\n\
+                Rules:\n\
+                1. On large files (>300 lines), call `read_file` with `outline: true` first to locate classes/functions, then read targeted `offset`/`limit` ranges; use `search_files` (with `context_lines`), batch independent read-only calls in parallel, and avoid re-reading unchanged files.\n\
+                2. On Windows `cmd.exe`, NEVER run Unix utilities (`ls`, `grep`, `cat`, `head`, `sed`, `find`) or bash syntax; use `write_file` to create new files or temporary `.py` debug scripts, `edit_file` (with `edits` array for multi-hunk) for partial edits, and `shell` for targeted Python/pytest commands. The workspace is strictly offline: NEVER run `pip install`, `pip download`, network commands, unrequested linters (`ruff`/`mypy`/`flake8`), or unrelated doc/changelog edits (`CHANGELOG.md`).\n\
+                3. NEVER run a bare whole-repo `pytest` (it can hang or exhaust wall-time budget); always pass explicit test paths with `-x --maxfail=5` and `timeout_ms <= 60000` (hard cap {}ms).\n\
+                4. Start implementing promptly (<=10 exploration turns); before wrapping up, re-read the task requirements line by line and verify every edge case, boundary condition, and exception type; heed any `<budget_notice>` checkpoints.\n\
+                5. NEVER run `git commit`, `git checkout -b`, or modify git history; delete all temporary scratch scripts, run `git status --short`, and re-run targeted + base tests before finishing.",
+                self.max_shell_timeout_ms
+            )
+        };
+        if let Some(extra) = &self.extra_system_guidance {
+            let trimmed = extra.trim();
+            if !trimmed.is_empty() {
+                base.push_str("\n\nAdditional guidance:\n");
+                base.push_str(trimmed);
+            }
+        }
+        base
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SweEvalConfig {
+    pub bench_tasks_root: PathBuf,
+    pub split: SweSplit,
+    pub task_filter: Vec<String>,
+    pub base_url: String,
+    pub model: String,
+    pub max_turns: u32,
+    pub max_tool_calls: u32,
+    pub max_wall_time_ms: u64,
+    pub concurrency: usize,
+    pub strategy: SweStrategyProfile,
+}
+
+impl Default for SweEvalConfig {
+    fn default() -> Self {
+        Self {
+            bench_tasks_root: PathBuf::from(r"E:\code\bench\deep-swe\tasks"),
+            split: SweSplit::All,
+            task_filter: Vec::new(),
+            base_url: "https://api.deepseek.com/v1".to_string(),
+            model: "deepseek-flash".to_string(),
+            max_turns: 200,
+            max_tool_calls: 320,
+            max_wall_time_ms: 900_000,
+            concurrency: 1,
+            strategy: SweStrategyProfile::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SweTaskResult {
+    pub task_id: String,
+    pub split: String,
+    pub language: String,
+    pub resolved: bool,
+    pub f2p_passed: usize,
+    pub f2p_total: usize,
+    pub f2p_pass_rate: f64,
+    pub p2p_passed: usize,
+    pub p2p_total: usize,
+    pub p2p_regressed: bool,
+    pub agent_turns: u32,
+    pub agent_tool_calls: u32,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub llm_cache_hit_rate: f64,
+    pub patch_bytes: usize,
+    pub elapsed_ms: u64,
+    #[serde(default)]
+    pub top_failures: Vec<String>,
+    #[serde(default)]
+    pub run_status: String,
+    #[serde(default)]
+    pub failure_category: String,
+    #[serde(default)]
+    pub tool_calls_by_name: BTreeMap<String, u32>,
+    #[serde(default)]
+    pub tool_errors_by_name: BTreeMap<String, u32>,
+    #[serde(default)]
+    pub shell_pytest_runs: u32,
+    #[serde(default)]
+    pub edit_failures: u32,
+    #[serde(default)]
+    pub edit_multi_hunk_calls: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shell_error_samples: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub edit_error_samples: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_assistant_excerpt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SweEvalReport {
+    pub split: String,
+    pub model: String,
+    pub tasks_total: usize,
+    pub tasks_resolved: usize,
+    pub resolved_rate: f64,
+    pub mean_f2p_pass_rate: f64,
+    pub mean_p2p_pass_rate: f64,
+    pub p2p_zero_regression: bool,
+    pub total_input_tokens: u64,
+    pub total_output_tokens: u64,
+    pub total_cache_read_tokens: u64,
+    pub llm_cache_hit_rate: f64,
+    pub total_elapsed_ms: u64,
+    pub tasks: Vec<SweTaskResult>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SweMetaRsiRoundSummary {
+    pub round: u32,
+    pub round_id: String,
+    pub agent_turns: u32,
+    pub agent_tool_calls: u32,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub llm_cache_hit_rate: f64,
+    pub scope_clean: bool,
+    pub arch_passed: bool,
+    pub tests_passed: bool,
+    pub clippy_passed: bool,
+    pub golden_eval_passed: bool,
+    pub dev_eval: Option<SweEvalReport>,
+    pub heldout_eval: Option<SweEvalReport>,
+    pub pareto_improved: bool,
+    pub decision: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SweMetaRsiReport {
+    pub passed: bool,
+    pub mode: String,
+    pub base_commit: String,
+    pub baseline_dev: SweEvalReport,
+    pub baseline_heldout: SweEvalReport,
+    pub final_dev: SweEvalReport,
+    pub final_heldout: SweEvalReport,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub winning_branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub winning_commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_stat: Option<String>,
+    pub rounds: Vec<SweMetaRsiRoundSummary>,
+    pub total_elapsed_ms: u64,
+}
+
+pub(crate) fn compact_excerpt(raw: &str, max_chars: usize) -> String {
+    let compact: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let count = compact.chars().count();
+    if count <= max_chars {
+        compact
+    } else {
+        let mut out: String = compact.chars().take(max_chars.saturating_sub(3)).collect();
+        out.push_str("...");
+        out
+    }
+}

@@ -1,0 +1,707 @@
+use cordis::core::{App, BoxFuture, CancelToken, Plugin};
+use elfin_cli::{
+    editor::PromptOutcome, CliPlugin, CliService, TerminalApprovalProvider, TerminalIo,
+    CLI_SERVICE_KEY,
+};
+use elfin_engine::{
+    ApprovalDecision, ApprovalProvider, EnginePlugin, EngineResult, EngineService, RunStatus,
+    SessionApprovalPlugin, SessionApprovalService, ToolCallContext, ENGINE_SERVICE_KEY,
+};
+use elfin_provider::{
+    HttpRequest, HttpResponse, HttpTransport, ProviderPlugin, ProviderService, TapeEntry,
+    TapeReplayTransport,
+};
+use elfin_tools::ToolsPlugin;
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+
+struct MockTerminalIo {
+    tty: bool,
+    inputs: Mutex<VecDeque<String>>,
+    out: Mutex<String>,
+    err: Mutex<String>,
+}
+
+impl MockTerminalIo {
+    fn new(tty: bool, lines: &[&str]) -> Self {
+        Self {
+            tty,
+            inputs: Mutex::new(lines.iter().map(|s| format!("{s}\n")).collect()),
+            out: Mutex::new(String::new()),
+            err: Mutex::new(String::new()),
+        }
+    }
+}
+
+impl TerminalIo for MockTerminalIo {
+    fn is_tty(&self) -> bool {
+        self.tty
+    }
+
+    fn write_out(&self, text: &str) {
+        self.out.lock().unwrap().push_str(text);
+    }
+
+    fn write_err(&self, text: &str) {
+        self.err.lock().unwrap().push_str(text);
+    }
+
+    fn flush(&self) {}
+
+    fn read_line(&self, cancel: CancelToken) -> BoxFuture<Result<Option<String>, String>> {
+        let next = if cancel.is_cancelled() {
+            Err("cancelled".to_string())
+        } else {
+            Ok(self.inputs.lock().unwrap().pop_front())
+        };
+        Box::pin(async move { next })
+    }
+}
+
+fn sse_tape_entry(frames: &[String]) -> TapeEntry {
+    let mut headers = BTreeMap::new();
+    headers.insert("content-type".to_string(), "text/event-stream".to_string());
+    TapeEntry {
+        url: "http://mock.local/v1/chat/completions".to_string(),
+        request_headers: BTreeMap::new(),
+        request_body: String::new(),
+        status: 200,
+        response_headers: headers,
+        chunks: frames.iter().map(|s| s.as_bytes().to_vec()).collect(),
+        send_error: None,
+        stream_error: None,
+    }
+}
+
+fn openai_text_tape(text: &str, input_tok: u64, output_tok: u64) -> TapeEntry {
+    let f1 = format!(
+        "data: {}\n\n",
+        json!({
+            "id": "chatcmpl-1",
+            "choices": [{
+                "index": 0,
+                "delta": { "content": text },
+                "finish_reason": "stop"
+            }],
+            "usage": {
+                "prompt_tokens": input_tok,
+                "completion_tokens": output_tok,
+                "total_tokens": input_tok + output_tok
+            }
+        })
+    );
+    sse_tape_entry(&[f1, "data: [DONE]\n\n".to_string()])
+}
+
+fn openai_tool_call_tape(id: &str, name: &str, args: &str) -> TapeEntry {
+    let f1 = format!(
+        "data: {}\n\n",
+        json!({
+            "id": "chatcmpl-tool",
+            "choices": [{
+                "index": 0,
+                "delta": {
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": id,
+                        "type": "function",
+                        "function": { "name": name, "arguments": args }
+                    }]
+                },
+                "finish_reason": "tool_calls"
+            }],
+            "usage": { "prompt_tokens": 20, "completion_tokens": 10, "total_tokens": 30 }
+        })
+    );
+    sse_tape_entry(&[f1, "data: [DONE]\n\n".to_string()])
+}
+
+fn mock_provider_cfg() -> Value {
+    json!({
+        "providers": {
+            "mock": {
+                "api": "openai-completions",
+                "base_url": "http://mock.local/v1",
+                "api_key": "mock-key"
+            }
+        },
+        "models": {
+            "mock-chat": {
+                "id": "mock-chat",
+                "provider": "mock",
+                "max_tokens": 1024
+            }
+        },
+        "default_model": "mock-chat"
+    })
+}
+
+#[tokio::test]
+async fn cli_plugin_validates_config_and_requires_engine_dependency() {
+    let plugin = CliPlugin::new();
+    assert_eq!(plugin.name(), "elfin-cli");
+    assert!(plugin
+        .inject()
+        .0
+        .iter()
+        .any(|(k, _)| k.as_ref() == ENGINE_SERVICE_KEY));
+    assert_eq!(plugin.provision(), vec![CLI_SERVICE_KEY]);
+
+    let bad_cfg = json!({ "unknown_field": true });
+    assert!(plugin.validate(bad_cfg).is_err());
+
+    let app = App::new();
+    let _ = app.plugin(Arc::new(CliPlugin::new()), json!({})).await;
+    assert!(
+        CliService::of(&app.root).is_err(),
+        "cli@1 must not be provided without engine@1"
+    );
+    app.close().await;
+}
+
+#[tokio::test]
+async fn cli_service_headless_scripted_cli_tui_and_json_modes() {
+    for (mode_str, json_output, tty) in [
+        ("cli", false, false),
+        ("tui", false, true),
+        ("headless", true, false),
+    ] {
+        let transport = Arc::new(TapeReplayTransport::new(vec![openai_text_tape(
+            "pong", 11, 7,
+        )]));
+        let io = Arc::new(MockTerminalIo::new(tty, &[]));
+
+        let app = App::new();
+        app.plugin(
+            Arc::new(ProviderPlugin::with_transport(transport)),
+            mock_provider_cfg(),
+        )
+        .await
+        .unwrap();
+        app.plugin(
+            Arc::new(EnginePlugin::new()),
+            json!({ "default_model": "mock-chat", "approval_mode": "allow_all" }),
+        )
+        .await
+        .unwrap();
+        app.plugin(
+            Arc::new(CliPlugin::with_io(Arc::clone(&io) as Arc<dyn TerminalIo>)),
+            json!({
+                "mode": mode_str,
+                "model": "mock-chat",
+                "json_output": json_output,
+                "color": false
+            }),
+        )
+        .await
+        .unwrap();
+
+        let cli = CliService::of(&app.root).unwrap();
+        let summary = cli.run_scripted(&["ping".to_string()], false).await;
+        assert_eq!(summary.status, Some(RunStatus::Completed));
+        assert_eq!(summary.exit_code, 0);
+        assert_eq!(summary.assistant_text, "pong");
+
+        let out = io.out.lock().unwrap().clone();
+        if json_output {
+            let lines: Vec<&str> = out.lines().filter(|l| !l.trim().is_empty()).collect();
+            assert!(!lines.is_empty(), "json mode should emit NDJSON lines");
+            for line in lines {
+                let parsed: Value = serde_json::from_str(line).expect("valid NDJSON line");
+                assert_eq!(parsed["v"], 1);
+            }
+        } else {
+            assert!(out.contains("pong"), "expected assistant output in {out}");
+        }
+        app.close().await;
+    }
+}
+
+#[tokio::test]
+async fn cli_service_interactive_repl_commands_and_approval_flow() {
+    let ws = std::env::temp_dir().join(format!(
+        "elfin_cli_e2e_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&ws).unwrap();
+    let target_file = ws.join("note.txt");
+    std::fs::write(&target_file, "before\n").unwrap();
+
+    let read_args = json!({ "path": "note.txt" }).to_string();
+    let edit_args = json!({
+        "path": "note.txt",
+        "old_text": "before",
+        "new_text": "after"
+    })
+    .to_string();
+    let transport = Arc::new(TapeReplayTransport::new(vec![
+        openai_tool_call_tape("tc-0", "read_file", &read_args),
+        openai_tool_call_tape("tc-1", "edit_file", &edit_args),
+        openai_text_tape("denied ok", 10, 5),
+        openai_tool_call_tape("tc-2", "edit_file", &edit_args),
+        openai_text_tape("approved ok", 10, 5),
+    ]));
+
+    let io = Arc::new(MockTerminalIo::new(
+        true,
+        &[
+            "/help",
+            "/model mock-chat",
+            "/thinking",
+            "/mode cli",
+            "/mode tui",
+            "/sessions",
+            "try edit 1",
+            "n",
+            "try edit 2",
+            "y",
+            "/exit",
+        ],
+    ));
+
+    let app = App::new();
+    app.plugin(
+        Arc::new(ProviderPlugin::with_transport(transport)),
+        mock_provider_cfg(),
+    )
+    .await
+    .unwrap();
+    app.plugin(
+        Arc::new(ToolsPlugin::new()),
+        json!({ "workspace_root": ws.to_string_lossy(), "enable_shell": false }),
+    )
+    .await
+    .unwrap();
+
+    let io_for_approval: Arc<dyn TerminalIo> = Arc::clone(&io) as Arc<dyn TerminalIo>;
+    let approval_svc = Arc::new_cyclic(|weak: &Weak<SessionApprovalService>| {
+        let weak_clone = weak.clone();
+        struct TestApproval {
+            svc: Weak<SessionApprovalService>,
+            io: Arc<dyn TerminalIo>,
+        }
+        impl ApprovalProvider for TestApproval {
+            fn approve(
+                &self,
+                req: ToolCallContext,
+                cancel: CancelToken,
+            ) -> BoxFuture<EngineResult<ApprovalDecision>> {
+                if let Some(svc) = self.svc.upgrade() {
+                    TerminalApprovalProvider::new(svc, Arc::clone(&self.io)).approve(req, cancel)
+                } else {
+                    Box::pin(async {
+                        Ok(ApprovalDecision::Deny {
+                            reason: "dropped".to_string(),
+                        })
+                    })
+                }
+            }
+        }
+        SessionApprovalService::with_fallback(Arc::new(TestApproval {
+            svc: weak_clone,
+            io: io_for_approval,
+        }))
+    });
+    app.plugin(
+        Arc::new(SessionApprovalPlugin::new(approval_svc)),
+        json!({}),
+    )
+    .await
+    .unwrap();
+
+    app.plugin(
+        Arc::new(EnginePlugin::new()),
+        json!({ "default_model": "mock-chat", "approval_mode": "fail_closed_writes" }),
+    )
+    .await
+    .unwrap();
+    app.plugin(
+        Arc::new(CliPlugin::with_io(Arc::clone(&io) as Arc<dyn TerminalIo>)),
+        json!({
+            "mode": "tui",
+            "model": "mock-chat",
+            "color": false,
+            "workspace_label": "."
+        }),
+    )
+    .await
+    .unwrap();
+
+    let cli = CliService::of(&app.root).unwrap();
+    let code = cli.run_interactive(false).await;
+    assert_eq!(code, 0);
+
+    let out = io.out.lock().unwrap().clone();
+    assert!(out.contains("Slash commands:"));
+    assert!(out.contains("denied ok"));
+    assert!(out.contains("approved ok"));
+
+    let content = std::fs::read_to_string(&target_file).unwrap();
+    assert_eq!(content, "after\n");
+
+    app.close().await;
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+#[tokio::test]
+async fn cli_service_settings_hot_updates_provider_and_persists_settings_json() {
+    let dir = std::env::temp_dir().join(format!(
+        "elfin_cli_settings_e2e_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let settings_path = dir.join("settings.json");
+
+    let transport = Arc::new(TapeReplayTransport::new(vec![openai_text_tape(
+        "hot settings ok",
+        12,
+        6,
+    )]));
+    let io = Arc::new(MockTerminalIo::new(
+        true,
+        &[
+            "/settings base_url http://mock2.local/v1",
+            "/settings api_key sk-test-secret-123456",
+            "/settings model custom-flash",
+            "/settings show",
+            "hello",
+            "/exit",
+        ],
+    ));
+
+    let app = App::new();
+    app.plugin(
+        Arc::new(ProviderPlugin::with_transport(transport)),
+        mock_provider_cfg(),
+    )
+    .await
+    .unwrap();
+    app.plugin(
+        Arc::new(EnginePlugin::new()),
+        json!({ "default_model": "mock-chat", "approval_mode": "allow_all" }),
+    )
+    .await
+    .unwrap();
+    app.plugin(
+        Arc::new(CliPlugin::with_io(Arc::clone(&io) as Arc<dyn TerminalIo>)),
+        json!({
+            "mode": "tui",
+            "model": "mock-chat",
+            "color": false,
+            "settings_path": settings_path.to_string_lossy(),
+            "provider": "deepseek",
+            "base_url": "http://mock.local/v1"
+        }),
+    )
+    .await
+    .unwrap();
+
+    let cli = CliService::of(&app.root).unwrap();
+    let code = cli.run_interactive(false).await;
+    assert_eq!(code, 0);
+
+    let out = io.out.lock().unwrap().clone();
+    assert!(
+        !out.contains("sk-test-secret-123456"),
+        "raw api_key must never appear in terminal output: {out}"
+    );
+    assert!(
+        out.contains("sk-te...3456"),
+        "redacted api_key expected in output: {out}"
+    );
+    assert!(
+        out.contains("hot settings ok"),
+        "prompt after /settings must succeed: {out}"
+    );
+
+    let saved_raw = std::fs::read_to_string(&settings_path).expect("settings.json persisted");
+    let saved_json: Value = serde_json::from_str(&saved_raw).expect("valid settings.json");
+    assert_eq!(saved_json["base_url"], "http://mock2.local/v1");
+    assert_eq!(saved_json["api_key"], "sk-test-secret-123456");
+    assert_eq!(saved_json["model"], "custom-flash");
+
+    let provider = ProviderService::of(&app.root).unwrap();
+    let models = provider.list_models();
+    let (_, custom) = models
+        .iter()
+        .find(|(alias, _)| alias == "custom-flash")
+        .expect("custom-flash registered in live ProviderService");
+    assert_eq!(custom.base_url, "http://mock2.local/v1");
+
+    app.close().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn cli_service_interrupt_watch_cancels_active_turn_and_keeps_repl_alive() {
+    struct InterruptMockIo {
+        inputs: Mutex<VecDeque<String>>,
+        out: Mutex<String>,
+        err: Mutex<String>,
+        turn_idx: AtomicUsize,
+    }
+
+    impl InterruptMockIo {
+        fn new(lines: &[&str]) -> Self {
+            Self {
+                inputs: Mutex::new(lines.iter().map(|s| format!("{s}\n")).collect()),
+                out: Mutex::new(String::new()),
+                err: Mutex::new(String::new()),
+                turn_idx: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl TerminalIo for InterruptMockIo {
+        fn is_tty(&self) -> bool {
+            true
+        }
+        fn write_out(&self, text: &str) {
+            self.out.lock().unwrap().push_str(text);
+        }
+        fn write_err(&self, text: &str) {
+            self.err.lock().unwrap().push_str(text);
+        }
+        fn flush(&self) {}
+        fn read_line(&self, _cancel: CancelToken) -> BoxFuture<Result<Option<String>, String>> {
+            let next = Ok(self.inputs.lock().unwrap().pop_front());
+            Box::pin(async move { next })
+        }
+        fn watch_interrupt(&self, cancel: CancelToken, _stop: Arc<AtomicBool>) -> BoxFuture<()> {
+            let idx = self.turn_idx.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                if idx == 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+                    cancel.cancel();
+                }
+            })
+        }
+    }
+
+    struct SlowFirstTransport {
+        inner: TapeReplayTransport,
+        calls: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl HttpTransport for SlowFirstTransport {
+        async fn send(&self, request: HttpRequest) -> elfin_provider::Result<HttpResponse> {
+            let idx = self.calls.fetch_add(1, Ordering::SeqCst);
+            if idx == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+            self.inner.send(request).await
+        }
+    }
+
+    let transport = Arc::new(SlowFirstTransport {
+        inner: TapeReplayTransport::new(vec![openai_text_tape("second turn ok", 10, 4)]),
+        calls: AtomicUsize::new(0),
+    });
+    let io = Arc::new(InterruptMockIo::new(&[
+        "first slow prompt",
+        "second prompt",
+        "/exit",
+    ]));
+
+    let app = App::new();
+    app.plugin(
+        Arc::new(ProviderPlugin::with_transport(transport)),
+        mock_provider_cfg(),
+    )
+    .await
+    .unwrap();
+    app.plugin(
+        Arc::new(EnginePlugin::new()),
+        json!({ "default_model": "mock-chat", "approval_mode": "allow_all" }),
+    )
+    .await
+    .unwrap();
+    app.plugin(
+        Arc::new(CliPlugin::with_io(Arc::clone(&io) as Arc<dyn TerminalIo>)),
+        json!({ "mode": "tui", "model": "mock-chat", "color": false }),
+    )
+    .await
+    .unwrap();
+
+    let cli = CliService::of(&app.root).unwrap();
+    let code = cli.run_interactive(false).await;
+    assert_eq!(code, 0);
+
+    let out = io.out.lock().unwrap().clone();
+    assert!(
+        out.contains("[cancelled]"),
+        "expected cancelled turn: {out}"
+    );
+    assert!(
+        out.contains("second turn ok"),
+        "expected REPL to stay alive after cancellation: {out}"
+    );
+    app.close().await;
+}
+
+#[tokio::test]
+async fn cli_service_shift_tab_cycles_permission_mode_and_auto_approves() {
+    struct CycleMockIo {
+        outcomes: Mutex<VecDeque<PromptOutcome>>,
+        out: Mutex<String>,
+        err: Mutex<String>,
+    }
+
+    impl TerminalIo for CycleMockIo {
+        fn is_tty(&self) -> bool {
+            true
+        }
+        fn write_out(&self, text: &str) {
+            self.out.lock().unwrap().push_str(text);
+        }
+        fn write_err(&self, text: &str) {
+            self.err.lock().unwrap().push_str(text);
+        }
+        fn flush(&self) {}
+        fn read_line(&self, _cancel: CancelToken) -> BoxFuture<Result<Option<String>, String>> {
+            Box::pin(async { Ok(None) })
+        }
+        fn read_prompt(
+            &self,
+            _prompt_prefix: &str,
+            _mode_hint: &str,
+            _history: &[String],
+            _slash_cmds: &[(&'static str, &'static str)],
+            _workspace_files: &[String],
+            _cancel: CancelToken,
+        ) -> BoxFuture<Result<PromptOutcome, String>> {
+            let next = self
+                .outcomes
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(PromptOutcome::Eof);
+            Box::pin(async move { Ok(next) })
+        }
+    }
+
+    let io = Arc::new(CycleMockIo {
+        outcomes: Mutex::new(VecDeque::from([
+            PromptOutcome::CyclePermissionMode, // approve-writes -> auto-approve
+            PromptOutcome::CyclePermissionMode, // auto-approve -> read-only
+            PromptOutcome::CyclePermissionMode, // read-only -> approve-writes
+            PromptOutcome::Submit("/exit".to_string()),
+        ])),
+        out: Mutex::new(String::new()),
+        err: Mutex::new(String::new()),
+    });
+    let auto_approve = Arc::new(AtomicBool::new(false));
+    let transport = Arc::new(TapeReplayTransport::new(Vec::new()));
+
+    let app = App::new();
+    app.plugin(
+        Arc::new(ProviderPlugin::with_transport(transport)),
+        mock_provider_cfg(),
+    )
+    .await
+    .unwrap();
+    app.plugin(
+        Arc::new(EnginePlugin::new()),
+        json!({ "default_model": "mock-chat", "approval_mode": "fail_closed_writes" }),
+    )
+    .await
+    .unwrap();
+    app.plugin(
+        Arc::new(CliPlugin::with_io_and_auto_approve(
+            Arc::clone(&io) as Arc<dyn TerminalIo>,
+            Arc::clone(&auto_approve),
+        )),
+        json!({ "mode": "tui", "model": "mock-chat", "color": false }),
+    )
+    .await
+    .unwrap();
+
+    let cli = CliService::of(&app.root).unwrap();
+    let code = cli.run_interactive(false).await;
+    assert_eq!(code, 0);
+    assert!(!auto_approve.load(Ordering::Acquire));
+
+    let out = io.out.lock().unwrap().clone();
+    assert!(out.contains("permission mode -> auto-approve"), "{out}");
+    assert!(out.contains("permission mode -> read-only"), "{out}");
+    assert!(out.contains("permission mode -> approve-writes"), "{out}");
+    app.close().await;
+}
+
+#[tokio::test]
+async fn cli_service_default_unbounded_budget_completes_multi_turn_run() {
+    let ws = std::env::temp_dir().join(format!(
+        "elfin_cli_unbounded_e2e_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(ws.join("note.txt"), "hello unbounded\n").unwrap();
+
+    let read_args = json!({ "path": "note.txt" }).to_string();
+    let transport = Arc::new(TapeReplayTransport::new(vec![
+        openai_tool_call_tape("tc-b1", "read_file", &read_args),
+        openai_tool_call_tape("tc-b2", "read_file", &read_args),
+        openai_text_tape("completed without budget stop", 15, 5),
+    ]));
+    let io = Arc::new(MockTerminalIo::new(true, &["inspect note", "/exit"]));
+
+    let app = App::new();
+    app.plugin(
+        Arc::new(ProviderPlugin::with_transport(transport)),
+        mock_provider_cfg(),
+    )
+    .await
+    .unwrap();
+    app.plugin(
+        Arc::new(ToolsPlugin::new()),
+        json!({ "workspace_root": ws.to_string_lossy(), "enable_shell": false }),
+    )
+    .await
+    .unwrap();
+    app.plugin(
+        Arc::new(EnginePlugin::new()),
+        json!({
+            "default_model": "mock-chat",
+            "approval_mode": "allow_all"
+        }),
+    )
+    .await
+    .unwrap();
+    let engine = EngineService::of(&app.root).unwrap();
+    assert_eq!(engine.config().default_budget.max_turns, None);
+    assert_eq!(engine.config().default_budget.max_tool_calls, None);
+
+    app.plugin(
+        Arc::new(CliPlugin::with_io(Arc::clone(&io) as Arc<dyn TerminalIo>)),
+        json!({ "mode": "tui", "model": "mock-chat", "color": false }),
+    )
+    .await
+    .unwrap();
+
+    let cli = CliService::of(&app.root).unwrap();
+    let code = cli.run_interactive(false).await;
+    assert_eq!(code, 0);
+
+    let out = io.out.lock().unwrap().clone();
+    assert!(!out.contains("[budget checkpoint]"), "{out}");
+    assert!(!out.contains("[budget exceeded"), "{out}");
+    assert!(out.contains("completed without budget stop"), "{out}");
+
+    app.close().await;
+    let _ = std::fs::remove_dir_all(&ws);
+}

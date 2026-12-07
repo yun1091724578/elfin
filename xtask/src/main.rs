@@ -1,3 +1,6 @@
+#![forbid(unsafe_code)]
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+
 //! Workspace build & architecture governance runner: `cargo run -p xtask -- <command>`.
 
 use std::path::PathBuf;
@@ -10,7 +13,8 @@ const USAGE: &str = "\
 cargo run -p xtask -- <command>
 
 Commands:
-  arch         Run all architecture & supply-chain guards (crate DAG, Tier-0 purity,
+  arch [--root <dir>]
+               Run all architecture & supply-chain guards (crate DAG, Tier-0 purity,
                adapter AST boundaries, production spawn inventory, Cargo.lock hygiene,
                rust-toolchain pin, GitHub Actions SHA & permissions)
   verify-toolchain <ver>
@@ -28,7 +32,7 @@ fn main() -> ExitCode {
         .nth(1)
         .unwrap_or_else(|| "help".to_string());
     let code = match command.as_str() {
-        "arch" => arch_check(),
+        "arch" => arch_check(std::env::args().skip(2).collect()),
         "verify-toolchain" => verify_toolchain_command(std::env::args().skip(2).collect()),
         "lock-check" => lock_check(),
         "fmt" => run(&["fmt", "--all", "--", "--check"], false),
@@ -88,7 +92,7 @@ fn exit_code_from_i32(code: i32) -> ExitCode {
 fn ci() -> i32 {
     for step in [
         || run(&["fmt", "--all", "--", "--check"], false),
-        arch_check,
+        || arch_check(Vec::new()),
         || run(&["test", "--workspace", "--locked"], true),
         || {
             run(
@@ -113,8 +117,56 @@ fn ci() -> i32 {
     0
 }
 
-fn arch_check() -> i32 {
-    let root = workspace_root();
+fn parse_arch_root(args: Vec<String>) -> Result<PathBuf, String> {
+    let mut root_override: Option<PathBuf> = None;
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--root" {
+            let val = iter
+                .next()
+                .ok_or_else(|| "xtask arch: `--root` requires a directory argument".to_string())?;
+            root_override = Some(PathBuf::from(val));
+        } else if let Some(val) = arg.strip_prefix("--root=") {
+            if val.trim().is_empty() {
+                return Err("xtask arch: `--root=` requires a non-empty directory".to_string());
+            }
+            root_override = Some(PathBuf::from(val));
+        } else {
+            return Err(format!(
+                "xtask arch: unknown argument `{arg}` (expected optional `--root <dir>`)"
+            ));
+        }
+    }
+    let root = root_override.unwrap_or_else(workspace_root);
+    if !root.is_dir() {
+        return Err(format!(
+            "xtask arch: root `{}` is not an existing directory",
+            root.display()
+        ));
+    }
+    let canon = std::fs::canonicalize(&root).map_err(|err| {
+        format!(
+            "xtask arch: failed to canonicalize root `{}`: {err}",
+            root.display()
+        )
+    })?;
+    let canon_str = canon.to_string_lossy();
+    let normalized = if let Some(rest) = canon_str.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        canon
+    };
+    Ok(normalized)
+}
+
+fn arch_check(args: Vec<String>) -> i32 {
+    let root = match parse_arch_root(args) {
+        Ok(r) => r,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return 2;
+        }
+    };
     let violations = arch::check_repo(&root);
     if violations.is_empty() {
         println!("elfin 架构与供应链守卫通过：{}", root.display());
@@ -204,8 +256,8 @@ fn run(args: &[&str], block_external_egress: bool) -> i32 {
 pub(crate) fn workspace_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
-        .expect("xtask must sit directly under workspace root")
-        .to_path_buf()
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")))
 }
 
 #[cfg(test)]

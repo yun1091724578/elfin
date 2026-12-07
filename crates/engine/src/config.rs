@@ -48,6 +48,20 @@ pub enum SessionBackendMode {
     CordisService,
 }
 
+/// Explicit selection of the context projection backend resolved during `EnginePlugin::apply()`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextBackendMode {
+    /// Use Cordis `"context@1"` if mounted at `apply()` time, otherwise fall back to
+    /// [`crate::PassThroughContextPolicy`] (unless `require_context_service` is `true`).
+    #[default]
+    Auto,
+    /// Explicitly stay on [`crate::PassThroughContextPolicy`] even if `"context@1"` is mounted.
+    Passthrough,
+    /// Require Cordis `"context@1"`, failing closed at `apply()` if unavailable.
+    CordisService,
+}
+
 /// Default write-tool approval governance mode assembled by [`crate::EnginePlugin`] when no
 /// custom [`crate::ToolPolicy`] was injected via `EnginePlugin::with_tool_policy`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -65,7 +79,7 @@ pub enum ApprovalMode {
 }
 
 /// Configuration schema for [`crate::EnginePlugin`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct EnginePluginConfig {
     /// Default registered model alias passed to `provider@1` when `RunRequest::model` is `None`.
@@ -120,12 +134,14 @@ pub struct EnginePluginConfig {
     /// (`fail_closed_writes` by default: denies non-`read_only` tools unless `"approval@1"`
     /// explicitly approves; `auto` and `allow_all` are explicit opt-ins).
     pub approval_mode: ApprovalMode,
-    /// When `true` (default), [`crate::EnginePlugin`] attaches [`crate::ProviderContextSummarizer`]
-    /// to the default [`crate::DefaultContextPolicy`] unless a custom [`crate::ContextPolicy`] was
-    /// injected via `EnginePlugin::with_context_policy`.
-    pub auto_summarize: bool,
+    /// Explicit context policy backend selection (`auto` by default; `cordis_service` fails
+    /// closed if `"context@1"` is absent at `apply()`; `passthrough` skips compaction).
+    pub context_backend: ContextBackendMode,
+    /// When `true`, `EnginePlugin::apply()` fails closed unless either a custom `ContextPolicy`
+    /// was injected via `EnginePlugin::with_context_policy` or Cordis `"context@1"` is mounted.
+    pub require_context_service: bool,
     /// When `true`, injects one-shot synthetic user `<budget_notice>` wrap-up reminders at the
-    /// tail of the prompt when turn, tool-call, or wall-time usage crosses
+    /// tail of the prompt when turn, tool-call, wall-time, or cost usage crosses
     /// `soft_budget_warn_pct` and `soft_budget_final_pct` (default: `false`).
     pub enable_soft_budget_notices: bool,
     /// First soft-budget threshold percentage (`1..=99`, strictly less than
@@ -158,7 +174,8 @@ impl Default for EnginePluginConfig {
             require_session_service: false,
             read_only_mode: false,
             approval_mode: ApprovalMode::FailClosedWrites,
-            auto_summarize: true,
+            context_backend: ContextBackendMode::Auto,
+            require_context_service: false,
             enable_soft_budget_notices: false,
             soft_budget_warn_pct: DEFAULT_SOFT_BUDGET_WARN_PCT,
             soft_budget_final_pct: DEFAULT_SOFT_BUDGET_FINAL_PCT,
@@ -232,6 +249,11 @@ pub fn validate_config(cfg: &EnginePluginConfig) -> std::result::Result<(), Vec<
     }
     if cfg.session_backend == SessionBackendMode::Memory && cfg.require_session_service {
         issues.push("session_backend=memory contradicts require_session_service=true".to_string());
+    }
+    if cfg.context_backend == ContextBackendMode::Passthrough && cfg.require_context_service {
+        issues.push(
+            "context_backend=passthrough contradicts require_context_service=true".to_string(),
+        );
     }
     if cfg.event_channel_capacity == 0 {
         issues.push("event_channel_capacity must be >= 1".to_string());

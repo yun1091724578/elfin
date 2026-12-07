@@ -149,6 +149,7 @@ impl Drop for TempOutputFiles {
 }
 
 #[cfg(windows)]
+#[allow(unsafe_code)]
 mod win_os {
     const CP_UTF8: u32 = 65001;
     const MB_ERR_INVALID_CHARS: u32 = 0x0000_0008;
@@ -416,7 +417,28 @@ pub(crate) async fn exec_shell_with_sink(
                 };
                 return ToolExecOutcome::Completed(out);
             }
-            Ok(None) => {}
+            Ok(None) => {
+                let max_temp_bytes: u64 = (max_output_bytes as u64)
+                    .saturating_mul(16)
+                    .max(16 * 1024 * 1024);
+                let out_p = temp_files.stdout_path.clone();
+                let err_p = temp_files.stderr_path.clone();
+                if let Ok(total_disk_bytes) = run_blocking_io(CancelToken::new(), move |_| {
+                    temp_files_total_bytes(&out_p, &err_p)
+                })
+                .await
+                {
+                    if total_disk_bytes > max_temp_bytes {
+                        let (stdout, stderr) =
+                            collect_outputs_offloaded(Some(guard), temp_files, max_output_bytes)
+                                .await;
+                        return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(format!(
+                            "[shell output exceeded disk safety cap ({max_temp_bytes} bytes); command killed]\n{}",
+                            format_partial_streams(&stdout, &stderr)
+                        )));
+                    }
+                }
+            }
             Err(e) => {
                 let _ = collect_outputs_offloaded(Some(guard), temp_files, max_output_bytes).await;
                 return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(format!(
@@ -461,8 +483,8 @@ pub(crate) async fn exec_shell_with_sink(
                     String::new()
                 };
                 return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(format!(
-                    "[shell timed out after {effective_timeout_ms}ms]\n{}\n[hint: narrow the command \
-                     (e.g. run a single test file or pass `-x -q`){retry_hint}; \
+                    "[shell timed out after {effective_timeout_ms}ms]\n{}\n[hint: avoid running the entire test suite at once; \
+                     run targeted test files with `-x --maxfail=5`{retry_hint}; \
                      the command was killed and its partial output is shown above]",
                     format_partial_streams(&stdout, &stderr)
                 )));
@@ -521,6 +543,12 @@ async fn stream_new_shell_deltas(
             let _ = sink.push(val);
         }
     }
+}
+
+fn temp_files_total_bytes(out_path: &Path, err_path: &Path) -> u64 {
+    let out_len = std::fs::metadata(out_path).map(|m| m.len()).unwrap_or(0);
+    let err_len = std::fs::metadata(err_path).map(|m| m.len()).unwrap_or(0);
+    out_len.saturating_add(err_len)
 }
 
 fn read_delta_chunk(path: &Path, offset: u64, max_bytes: usize) -> (u64, Vec<u8>) {
@@ -700,7 +728,7 @@ fn read_bounded_file(path: &Path, max_bytes: usize) -> String {
         let buf = read_up_to(&mut file, max_bytes);
         return decode_shell_bytes(&buf);
     }
-    let head_len = (max_bytes / 5).saturating_mul(2);
+    let head_len = max_bytes / 5;
     let tail_len = max_bytes.saturating_sub(head_len);
     let head = read_up_to(&mut file, head_len);
     let tail = if tail_len > 0
@@ -736,6 +764,28 @@ fn format_shell_output(exit_code: i32, stdout: &str, stderr: &str) -> String {
     out
 }
 
+fn is_missing_optional_linter(combined_lower: &str) -> bool {
+    const LINTERS: &[&str] = &["ruff", "mypy", "flake8", "pylint", "black", "isort"];
+    if combined_lower.contains("no module named") {
+        return LINTERS.iter().any(|name| {
+            combined_lower.contains(&format!("no module named '{name}'"))
+                || combined_lower.contains(&format!("no module named \"{name}\""))
+                || combined_lower.contains(&format!("no module named {name}"))
+        });
+    }
+    if combined_lower.contains("command not found")
+        || combined_lower.contains("is not recognized as an internal or external command")
+        || combined_lower.contains("不是内部或外部命令")
+    {
+        return LINTERS.iter().any(|name| {
+            combined_lower.contains(&format!("'{name}'"))
+                || combined_lower.contains(&format!("\"{name}\""))
+                || combined_lower.contains(&format!("{name}:"))
+        });
+    }
+    false
+}
+
 /// Append a short, actionable hint for common non-zero exits so the model can self-correct instead
 /// of burning further turns on blind retries.
 fn shell_exit_hint(exit_code: i32, stdout: &str, stderr: &str) -> String {
@@ -743,6 +793,10 @@ fn shell_exit_hint(exit_code: i32, stdout: &str, stderr: &str) -> String {
         return String::new();
     }
     let combined_lower = format!("{stdout}\n{stderr}").to_lowercase();
+    if is_missing_optional_linter(&combined_lower) {
+        return "\n[hint: optional linter/formatter is not installed in this offline venv; skip it and rely on pytest / project tests]"
+            .to_string();
+    }
     if combined_lower.contains("no module named") {
         return "\n[hint: missing Python module — check that the interpreter path is correct and the \
                 package name refers to the installed distribution name, not the import name]"
@@ -754,11 +808,11 @@ fn shell_exit_hint(exit_code: i32, stdout: &str, stderr: &str) -> String {
         || stderr.contains("不是内部或外部命令")
         || stdout.contains("不是内部或外部命令")
     {
-        return "\n[hint: command not found — on Windows cmd.exe, use search_files/read_file/edit_file instead of Unix ls/grep/cat/sed/head, and quote full executable paths like \"<venv>\\Scripts\\python.exe\" -m pytest]"
+        return "\n[hint: command not found — on Windows cmd.exe, use search_files/read_file/edit_file/write_file instead of Unix ls/grep/cat/sed/head, and quote full executable paths like \"<venv>\\Scripts\\python.exe\" -m pytest]"
             .to_string();
     }
     if combined_lower.contains("syntaxerror") && combined_lower.contains("file \"<string>\"") {
-        return "\n[hint: inline `python -c` syntax error — avoid stuffing multi-line Python or `\\n` into a single-line cmd.exe command; write a temporary `.py` file with `edit_file(create_if_missing: true)` and run it instead]"
+        return "\n[hint: inline `python -c` syntax error — avoid stuffing multi-line Python or `\\n` into a single-line cmd.exe command; write a temporary `.py` file with `write_file` and run it instead]"
             .to_string();
     }
     if combined_lower.contains("the syntax of the command is incorrect")
@@ -870,6 +924,23 @@ mod tests {
         assert!(
             py_inline.contains("inline `python -c` syntax error"),
             "{py_inline}"
+        );
+        assert!(py_inline.contains("write_file"), "{py_inline}");
+
+        let ruff_missing = shell_exit_hint(1, "", "No module named 'ruff'");
+        assert!(
+            ruff_missing.contains("optional linter/formatter is not installed"),
+            "{ruff_missing}"
+        );
+
+        let mypy_missing = shell_exit_hint(
+            1,
+            "",
+            "'mypy' is not recognized as an internal or external command",
+        );
+        assert!(
+            mypy_missing.contains("optional linter/formatter is not installed"),
+            "{mypy_missing}"
         );
     }
 

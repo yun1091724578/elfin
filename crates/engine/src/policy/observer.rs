@@ -14,6 +14,8 @@ pub const EVENT_AGENT_TOOL_STARTED: &str = "agent/tool_started";
 pub const EVENT_AGENT_TOOL_DELTA: &str = "agent/tool_delta";
 pub const EVENT_AGENT_TOOL_FINISHED: &str = "agent/tool_finished";
 pub const EVENT_AGENT_STEER_APPLIED: &str = "agent/steer_applied";
+pub const EVENT_AGENT_CONTEXT_COMPACTED: &str = "agent/context_compacted";
+pub const EVENT_AGENT_CONTEXT_OVERFLOW_RETRY: &str = "agent/context_overflow_retry";
 pub const EVENT_AGENT_RUN_FINISHED: &str = "agent/run_finished";
 
 /// Read-only observer invoked whenever the engine emits a lifecycle (or model) event envelope.
@@ -95,6 +97,8 @@ impl RunObserver for CordisEventObserver {
             }
             AgentEvent::ToolCallFinished { .. } => Some(EVENT_AGENT_TOOL_FINISHED),
             AgentEvent::SteerApplied { .. } => Some(EVENT_AGENT_STEER_APPLIED),
+            AgentEvent::ContextCompacted { .. } => Some(EVENT_AGENT_CONTEXT_COMPACTED),
+            AgentEvent::ContextOverflowRetry { .. } => Some(EVENT_AGENT_CONTEXT_OVERFLOW_RETRY),
             AgentEvent::RunCompleted { .. }
             | AgentEvent::RunBudgetExceeded { .. }
             | AgentEvent::RunCancelled { .. }

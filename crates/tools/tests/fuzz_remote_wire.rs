@@ -85,7 +85,7 @@ fn prop_t3_wire_frame_serde_roundtrip_and_garbage_reject() {
     let codes = WireErrorCodes::default();
 
     for iter in 0..200 {
-        let host_frame = match rng.gen_range(4) {
+        let host_frame = match rng.gen_range(6) {
             0 => HostToWorker::Configure {
                 id: rng.next_u64(),
                 config: json!({ "enable_shell": false, "n": iter }),
@@ -97,8 +97,25 @@ fn prop_t3_wire_frame_serde_roundtrip_and_garbage_reject() {
                 deadline_ms: Some(1000 + iter as u64),
                 correlation_id: Some(format!("corr-{iter}")),
                 caller: None,
+                call_id: Some(iter as u64 + 1),
+                parent_call_id: None,
             },
-            2 => HostToWorker::Cancel {
+            2 => HostToWorker::ReqStream {
+                id: rng.next_u64(),
+                method: "execute".to_string(),
+                args: json!({ "name": "shell" }),
+                initial_credits: 4,
+                deadline_ms: Some(500),
+                correlation_id: Some(format!("corr-stream-{iter}")),
+                caller: None,
+                call_id: Some(iter as u64 + 100),
+                parent_call_id: Some(1),
+            },
+            3 => HostToWorker::StreamCredit {
+                id: rng.next_u64(),
+                credits: 8,
+            },
+            4 => HostToWorker::Cancel {
                 id: rng.next_u64(),
                 reason: format!("cancel-{iter}"),
             },
@@ -118,7 +135,7 @@ fn prop_t3_wire_frame_serde_roundtrip_and_garbage_reject() {
             other => panic!("seed={seed} iter={iter}: unexpected {other:?}"),
         }
 
-        let worker_frame = match rng.gen_range(3) {
+        let worker_frame = match rng.gen_range(5) {
             0 => WorkerToHost::Res {
                 id: rng.next_u64(),
                 ok: Some(json!({ "ok": iter })),
@@ -131,6 +148,14 @@ fn prop_t3_wire_frame_serde_roundtrip_and_garbage_reject() {
                     &codes,
                     format!("err-{iter}"),
                 )),
+            },
+            2 => WorkerToHost::StreamChunk {
+                id: rng.next_u64(),
+                chunk: json!({ "kind": "delta", "delta": format!("chunk-{iter}") }),
+            },
+            3 => WorkerToHost::StreamEnd {
+                id: rng.next_u64(),
+                err: None,
             },
             _ => WorkerToHost::Pong {
                 seq: rng.next_u64(),

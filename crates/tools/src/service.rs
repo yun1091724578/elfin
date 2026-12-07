@@ -8,20 +8,23 @@ use crate::fs_tools::{
 };
 use crate::sandbox::WorkspaceSandbox;
 use crate::shell::{exec_shell_with_sink, shell_spec};
+use crate::wire_dispatch::{
+    cancel_err, decode_execute_request, err_future, protocol_err, send_final_stream_frame,
+    stream_unary_call, tools_has_method, tools_methods, unknown_method_err, TOOLS_SERVICE_NAME,
+    TOOLS_SERVICE_VERSION, TOOLS_STREAM_WINDOW,
+};
+use crate::write_tool::{exec_write_file, write_file_spec};
 use cordis::core::{
-    BoxFuture, CallContext, CancelToken, Config, Ctx, ErrorPayload, ExternService, PushOutcome,
-    ResolveError, StreamSink,
+    BoxFuture, CallContext, CancelToken, Config, Ctx, ExternService, ResolveError, StreamSink,
 };
 use cordis_process::{run_blocking_io, BlockingError};
-use elfin_ir::{
-    unwrap_wire_args, ToolExecutionOutput, ToolExecutionRequest, ToolSpec, ToolStreamFrame,
-};
+use elfin_ir::{ToolExecutionOutput, ToolExecutionRequest, ToolSpec};
 use std::sync::{Arc, RwLock};
 
 pub const TOOLS_SERVICE_KEY: &str = "tools@1";
 
 /// Concrete Tier-1 `tools@1` service backed by a canonical [`WorkspaceSandbox`] and a shared
-/// [`ReadLedger`] for read-before-edit and external-modification conflict checks.
+/// `ReadLedger` for read-before-edit and external-modification conflict checks.
 pub struct ToolsService {
     config: Arc<RwLock<ToolsPluginConfig>>,
     sandbox: Arc<WorkspaceSandbox>,
@@ -89,6 +92,7 @@ impl ToolsService {
         let mut specs = vec![read_file_spec(), read_image_spec(), search_files_spec()];
         if cfg.enable_write {
             specs.push(edit_file_spec());
+            specs.push(write_file_spec());
         }
         if cfg.enable_shell {
             specs.push(shell_spec());
@@ -110,7 +114,8 @@ impl ToolsService {
         }
     }
 
-    pub(crate) async fn execute_checked(
+    #[doc(hidden)]
+    pub async fn execute_checked(
         &self,
         req: ToolExecutionRequest,
         cancel: CancelToken,
@@ -186,6 +191,26 @@ impl ToolsService {
                     }
                 }
             }
+            "write_file" => {
+                match run_blocking_io(cancel, move |task_cancel| {
+                    exec_write_file(&sandbox, &cfg, &ledger, req.arguments, task_cancel)
+                })
+                .await
+                {
+                    Ok(outcome) => outcome,
+                    Err(BlockingError::CancelledBeforeStart(m)) => ToolExecOutcome::Cancelled {
+                        certainty: "not_executed",
+                        message: m,
+                    },
+                    Err(BlockingError::CancelledInFlight(m)) => ToolExecOutcome::Cancelled {
+                        certainty: "unknown",
+                        message: m,
+                    },
+                    Err(BlockingError::Failed(m)) => {
+                        ToolExecOutcome::Completed(ToolExecutionOutput::err_text(m))
+                    }
+                }
+            }
             "search_files" => {
                 match run_blocking_io(cancel, move |task_cancel| {
                     exec_search_files(&sandbox, &cfg, req.arguments, task_cancel)
@@ -216,41 +241,21 @@ impl ToolsService {
     }
 }
 
-pub(crate) fn bad_request_err(msg: impl Into<String>) -> cordis::core::Error {
-    Box::new(
-        ErrorPayload::new(msg.into())
-            .with_code("tools.bad_request")
-            .with_category("business")
-            .with_certainty("reported")
-            .with_retry("never"),
-    )
-}
-
-fn protocol_err(msg: impl Into<String>) -> cordis::core::Error {
-    Box::new(
-        ErrorPayload::new(msg.into())
-            .with_code("tools.protocol")
-            .with_category("protocol")
-            .with_certainty("unknown")
-            .with_retry("unknown"),
-    )
-}
-
 impl ExternService for ToolsService {
     fn service(&self) -> &str {
-        "tools"
+        TOOLS_SERVICE_NAME
     }
 
     fn version(&self) -> u32 {
-        1
+        TOOLS_SERVICE_VERSION
     }
 
     fn methods(&self) -> Vec<String> {
-        vec!["list".to_string(), "execute".to_string()]
+        tools_methods()
     }
 
     fn has_method(&self, method: &str) -> bool {
-        matches!(method, "list" | "execute")
+        tools_has_method(method)
     }
 
     fn trace_native_calls(&self) -> bool {
@@ -258,7 +263,7 @@ impl ExternService for ToolsService {
     }
 
     fn stream_window(&self) -> usize {
-        32
+        TOOLS_STREAM_WINDOW
     }
 
     fn is_async_stream(&self) -> bool {
@@ -276,18 +281,18 @@ impl ExternService for ToolsService {
                 let specs = self.list();
                 Box::pin(async move {
                     serde_json::to_value(&specs).map_err(|e| {
-                        protocol_err(format!("failed to serialize tools@1::list response: {e}"))
+                        protocol_err(
+                            format!("failed to serialize tools@1::list response: {e}"),
+                            "unknown",
+                            "unknown",
+                        )
                     })
                 })
             }
             "execute" => {
-                let req: ToolExecutionRequest = match serde_json::from_value(unwrap_wire_args(args))
-                {
+                let req = match decode_execute_request(args) {
                     Ok(r) => r,
-                    Err(e) => {
-                        let msg = format!("invalid tools@1::execute request: {e}");
-                        return Box::pin(async move { Err(bad_request_err(msg)) });
-                    }
+                    Err(err) => return err_future(err),
                 };
                 let cancel = call_ctx.cancel().clone();
                 let svc = ToolsService {
@@ -299,26 +304,20 @@ impl ExternService for ToolsService {
                     match svc.execute_checked(req, cancel).await {
                         ToolExecOutcome::Completed(out) => {
                             serde_json::to_value(&out).map_err(|e| {
-                                protocol_err(format!(
-                                    "failed to serialize tools@1::execute output: {e}"
-                                ))
+                                protocol_err(
+                                    format!("failed to serialize tools@1::execute output: {e}"),
+                                    "unknown",
+                                    "unknown",
+                                )
                             })
                         }
-                        ToolExecOutcome::Cancelled { certainty, message } => Err(Box::new(
-                            ErrorPayload::new(message)
-                                .with_code("host_cancel")
-                                .with_category("cancel")
-                                .with_certainty(certainty)
-                                .with_retry("unknown"),
-                        )
-                            as cordis::core::Error),
+                        ToolExecOutcome::Cancelled { certainty, message } => {
+                            Err(cancel_err(message, certainty))
+                        }
                     }
                 })
             }
-            other => {
-                let msg = format!("tools@1 has no method `{other}`");
-                Box::pin(async move { Err(bad_request_err(msg)) })
-            }
+            other => err_future(unknown_method_err(other)),
         }
     }
 
@@ -330,24 +329,11 @@ impl ExternService for ToolsService {
         sink: StreamSink,
     ) -> BoxFuture<cordis::core::Result<()>> {
         if method != "execute" {
-            let fut = self.call(call_ctx, method, args);
-            return Box::pin(async move {
-                let val = fut.await?;
-                match sink.send(val).await {
-                    PushOutcome::Sent => {
-                        sink.close();
-                        Ok(())
-                    }
-                    _ => Ok(()),
-                }
-            });
+            return stream_unary_call(self.call(call_ctx, method, args), sink);
         }
-        let req: ToolExecutionRequest = match serde_json::from_value(unwrap_wire_args(args)) {
+        let req = match decode_execute_request(args) {
             Ok(r) => r,
-            Err(e) => {
-                let msg = format!("invalid tools@1::execute request: {e}");
-                return Box::pin(async move { Err(bad_request_err(msg)) });
-            }
+            Err(err) => return err_future(err),
         };
         let cancel = call_ctx.cancel().clone();
         let svc = ToolsService {
@@ -361,22 +347,11 @@ impl ExternService for ToolsService {
                 .await
             {
                 ToolExecOutcome::Completed(out) => {
-                    let frame = serde_json::to_value(ToolStreamFrame::Final { output: out })
-                        .map_err(|e| {
-                            protocol_err(format!("failed to serialize tools@1::execute frame: {e}"))
-                        })?;
-                    let _ = sink.send(frame).await;
-                    sink.close();
-                    Ok(())
+                    send_final_stream_frame(&sink, out, "unknown", "unknown").await
                 }
-                ToolExecOutcome::Cancelled { certainty, message } => Err(Box::new(
-                    ErrorPayload::new(message)
-                        .with_code("host_cancel")
-                        .with_category("cancel")
-                        .with_certainty(certainty)
-                        .with_retry("unknown"),
-                )
-                    as cordis::core::Error),
+                ToolExecOutcome::Cancelled { certainty, message } => {
+                    Err(cancel_err(message, certainty))
+                }
             }
         })
     }

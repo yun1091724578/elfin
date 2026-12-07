@@ -307,7 +307,8 @@ async fn url_redaction_timeout_validation_http_date_http200_and_refusal_replay()
         .iter()
         .find(|it| it["role"] == "assistant")
         .expect("assistant refusal item present");
-    assert_eq!(asst_item["id"], "msg_ref_1");
+    assert!(asst_item.get("id").is_none());
+    assert_eq!(asst_item["status"], "completed");
     assert_eq!(asst_item["content"][0]["type"], "refusal");
     assert_eq!(
         asst_item["content"][0]["refusal"],

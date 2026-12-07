@@ -1,6 +1,6 @@
 use crate::adapters::{
-    build_request_headers, join_url_path, resolve_tool_choice, ApiAdapter, AuthHeaderScheme,
-    BuiltRequest, DecoderSink, SseDecoder,
+    build_request_headers, clean_cache_key, is_header_value_safe, join_url_path,
+    resolve_tool_choice, ApiAdapter, AuthHeaderScheme, BuiltRequest, DecoderSink, SseDecoder,
 };
 use crate::error::{ProviderError, ProviderErrorKind, Result};
 use crate::partial_json::{maybe_parse_partial_json, parse_final_tool_args};
@@ -19,6 +19,13 @@ use std::collections::BTreeMap;
 #[derive(Debug, Default, Clone)]
 pub struct OpenAiCompletionsAdapter;
 
+fn is_openrouter_base_url(base_url: &str) -> bool {
+    reqwest::Url::parse(base_url)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+        .is_some_and(|host| host == "openrouter.ai" || host.ends_with(".openrouter.ai"))
+}
+
 impl ApiAdapter for OpenAiCompletionsAdapter {
     fn api(&self) -> Api {
         Api::OpenAiCompletions
@@ -33,8 +40,19 @@ impl ApiAdapter for OpenAiCompletionsAdapter {
     ) -> Result<BuiltRequest> {
         let compat = model.compat.clone().unwrap_or_default();
         let url = join_url_path(&model.base_url, "chat/completions", &["/chat/completions"]);
-        let headers =
-            build_request_headers(AuthHeaderScheme::Bearer, &[], model, options, api_key)?;
+        let mut extra_headers: Vec<(&str, &str)> = Vec::new();
+        if is_openrouter_base_url(&model.base_url) {
+            if let Some(key) = clean_cache_key(options).filter(|k| is_header_value_safe(k)) {
+                extra_headers.push(("x-session-id", key));
+            }
+        }
+        let headers = build_request_headers(
+            AuthHeaderScheme::Bearer,
+            &extra_headers,
+            model,
+            options,
+            api_key,
+        )?;
 
         let transformed = transform_messages(&context.messages, model);
         let mut wire_messages: Vec<Value> = Vec::new();
@@ -383,20 +401,7 @@ impl OpenAiCompletionsDecoder {
                 // incomplete (never emit `ToolCallEnd` or set `incomplete = false`) so callers and
                 // history replay never treat truncated arguments as valid tool invocations.
                 if !self.closed_tool_slots.get(&idx).copied().unwrap_or(false) {
-                    if let Some(ContentBlock::ToolCall {
-                        arguments,
-                        parse_error,
-                        incomplete,
-                        ..
-                    }) = self.message.content.get_mut(idx)
-                    {
-                        *arguments = Value::Null;
-                        *incomplete = true;
-                        if parse_error.is_none() {
-                            *parse_error =
-                                Some("tool call incomplete (response truncated)".to_string());
-                        }
-                    }
+                    super::mark_tool_call_truncated(&mut self.message.content, idx);
                 }
             } else {
                 self.finalize_tool_call(idx, sink);
@@ -556,15 +561,7 @@ impl SseDecoder for OpenAiCompletionsDecoder {
                     Some(ActiveTextBlock::Thinking(i)) => i,
                     _ => {
                         self.close_text_active(sink);
-                        if self.message.content.len() >= sink.max_content_blocks() {
-                            return Err(ProviderError::new(
-                                ProviderErrorKind::Protocol,
-                                format!(
-                                    "stream content blocks exceeded maximum allowed limit of {}",
-                                    sink.max_content_blocks()
-                                ),
-                            ));
-                        }
+                        sink.ensure_block_capacity(self.message.content.len())?;
                         let i = self.message.content.len();
                         self.message.content.push(ContentBlock::Thinking {
                             thinking: String::new(),
@@ -597,15 +594,7 @@ impl SseDecoder for OpenAiCompletionsDecoder {
                     Some(ActiveTextBlock::Text(i)) => i,
                     _ => {
                         self.close_text_active(sink);
-                        if self.message.content.len() >= sink.max_content_blocks() {
-                            return Err(ProviderError::new(
-                                ProviderErrorKind::Protocol,
-                                format!(
-                                    "stream content blocks exceeded maximum allowed limit of {}",
-                                    sink.max_content_blocks()
-                                ),
-                            ));
-                        }
+                        sink.ensure_block_capacity(self.message.content.len())?;
                         let i = self.message.content.len();
                         self.message.content.push(ContentBlock::Text {
                             text: String::new(),
@@ -638,15 +627,7 @@ impl SseDecoder for OpenAiCompletionsDecoder {
                     Some(ActiveTextBlock::Refusal(i)) => i,
                     _ => {
                         self.close_text_active(sink);
-                        if self.message.content.len() >= sink.max_content_blocks() {
-                            return Err(ProviderError::new(
-                                ProviderErrorKind::Protocol,
-                                format!(
-                                    "stream content blocks exceeded maximum allowed limit of {}",
-                                    sink.max_content_blocks()
-                                ),
-                            ));
-                        }
+                        sink.ensure_block_capacity(self.message.content.len())?;
                         let i = self.message.content.len();
                         self.message.content.push(ContentBlock::Text {
                             text: String::new(),
@@ -749,15 +730,7 @@ impl SseDecoder for OpenAiCompletionsDecoder {
                     {
                         (existing, false)
                     } else {
-                        if self.message.content.len() >= sink.max_content_blocks() {
-                            return Err(ProviderError::new(
-                                ProviderErrorKind::Protocol,
-                                format!(
-                                    "stream content blocks exceeded maximum allowed limit of {}",
-                                    sink.max_content_blocks()
-                                ),
-                            ));
-                        }
+                        sink.ensure_block_capacity(self.message.content.len())?;
                         let i = self.message.content.len();
                         let call_id = id_part
                                 .filter(|s| !s.is_empty())

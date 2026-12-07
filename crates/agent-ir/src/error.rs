@@ -134,7 +134,7 @@ impl ProviderError {
         } else {
             status
         };
-        let msg = extracted_msg.unwrap_or_else(|| {
+        let raw_msg = extracted_msg.unwrap_or_else(|| {
             let trimmed = body.trim();
             if trimmed.is_empty() {
                 format!("HTTP {effective_status} with empty error body")
@@ -145,6 +145,7 @@ impl ProviderError {
                 )
             }
         });
+        let msg = crate::redact::redact_secrets_in_text(&raw_msg);
 
         let lower = msg.to_ascii_lowercase();
         let code_lower = format!(
@@ -191,7 +192,8 @@ impl ProviderError {
     pub fn from_sse_error_object(err_obj: &serde_json::Value, fallback_msg: &str) -> Self {
         let (code, err_type, extracted_msg, embedded_status) = extract_error_fields(Some(err_obj));
         let provider_code = code.clone().or_else(|| err_type.clone());
-        let msg = extracted_msg.unwrap_or_else(|| fallback_msg.to_string());
+        let raw_msg = extracted_msg.unwrap_or_else(|| fallback_msg.to_string());
+        let msg = crate::redact::redact_secrets_in_text(&raw_msg);
         let lower = msg.to_ascii_lowercase();
         let code_lower = format!(
             "{} {}",
@@ -237,6 +239,116 @@ impl ProviderError {
         }
         err
     }
+
+    /// True when an upstream endpoint rejected `stream_options` / `include_usage` as an
+    /// unsupported parameter (eligible for one-shot protocol capability downgrade).
+    pub fn is_stream_options_rejected(&self) -> bool {
+        if !matches!(self.kind, ProviderErrorKind::BadRequest) && self.status != Some(400) {
+            return false;
+        }
+        let lower_msg = self.message.to_ascii_lowercase();
+        let lower_code = self
+            .provider_code
+            .as_deref()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        lower_msg.contains("stream_options")
+            || lower_msg.contains("include_usage")
+            || lower_code.contains("stream_options")
+    }
+
+    /// True when this error indicates the upstream rejected an attached image input.
+    pub fn is_image_input_rejected(&self) -> bool {
+        is_image_input_rejected_fields(self.status, self.provider_code.as_deref(), &self.message)
+    }
+
+    /// True when this error indicates the upstream rejected replayed encrypted/signed reasoning
+    /// or thinking history items (e.g. after cross-model switching).
+    pub fn is_reasoning_replay_rejected(&self) -> bool {
+        is_reasoning_replay_rejected_fields(
+            self.status,
+            self.provider_code.as_deref(),
+            &self.message,
+        )
+    }
+}
+
+/// SSOT classifier for image-input rejection errors across `elfin-provider` and `elfin-engine`.
+pub fn is_image_input_rejected_fields(
+    status: Option<u16>,
+    provider_code: Option<&str>,
+    message: &str,
+) -> bool {
+    if !matches!(status, None | Some(200 | 400 | 422)) {
+        return false;
+    }
+    let msg_lower = message.to_ascii_lowercase();
+    let code_lower = provider_code.unwrap_or("").to_ascii_lowercase();
+    let combined = format!("{code_lower} {msg_lower}");
+    if combined.contains("image_input_error")
+        || combined.contains("invalid_image")
+        || combined.contains("unsupported_image")
+        || combined.contains("vision")
+        || combined.contains("multimodal")
+    {
+        return true;
+    }
+    combined.contains("image")
+        && [
+            "invalid",
+            "unsupported",
+            "corrupt",
+            "decode",
+            "format",
+            "too large",
+            "not supported",
+            "cannot process",
+            "unable to",
+            "failed to download",
+            "could not process",
+        ]
+        .iter()
+        .any(|kw| combined.contains(kw))
+}
+
+/// SSOT classifier for cross-model reasoning/thinking replay rejection errors across
+/// `elfin-provider` and `elfin-engine`.
+pub fn is_reasoning_replay_rejected_fields(
+    status: Option<u16>,
+    provider_code: Option<&str>,
+    message: &str,
+) -> bool {
+    if !matches!(status, None | Some(400 | 422)) {
+        return false;
+    }
+    let msg_lower = message.to_ascii_lowercase();
+    let code_lower = provider_code.unwrap_or("").to_ascii_lowercase();
+    let combined = format!("{code_lower} {msg_lower}");
+    if combined.contains("encrypted_content")
+        || combined.contains("thought_signature")
+        || combined.contains("redacted_thinking")
+        || combined.contains("invalid signature")
+        || combined.contains("expected `thinking`")
+        || combined.contains("expected thinking")
+        || combined.contains("must start with a thinking")
+    {
+        return true;
+    }
+    (combined.contains("thinking") || combined.contains("reasoning"))
+        && [
+            "signature",
+            "encrypted",
+            "decrypt",
+            "verify",
+            "invalid",
+            "not found",
+            "corrupt",
+            "mismatch",
+            "belong",
+            "cannot be modified",
+        ]
+        .iter()
+        .any(|kw| combined.contains(kw))
 }
 
 fn extract_error_fields(
@@ -245,7 +357,30 @@ fn extract_error_fields(
     let Some(v) = value else {
         return (None, None, None, None);
     };
-    let err = v.get("error").unwrap_or(v);
+    extract_error_fields_depth(v, 0)
+}
+
+fn extract_error_fields_depth(
+    v: &serde_json::Value,
+    depth: usize,
+) -> (Option<String>, Option<String>, Option<String>, Option<u16>) {
+    let err = match v.get("error") {
+        Some(serde_json::Value::String(raw_json)) if depth < 4 => {
+            if let Ok(inner_val) = serde_json::from_str::<serde_json::Value>(raw_json) {
+                let (c, t, m, s) = extract_error_fields_depth(&inner_val, depth + 1);
+                return (
+                    c,
+                    t,
+                    m.or_else(|| Some(truncate_for_error(raw_json, 1024).to_string())),
+                    s,
+                );
+            }
+            v
+        }
+        Some(inner_obj) if inner_obj.is_object() => inner_obj,
+        _ => v,
+    };
+
     let extract_str_or_u64 = |field: Option<&serde_json::Value>| -> Option<String> {
         field.and_then(|c| {
             c.as_str()
@@ -254,9 +389,9 @@ fn extract_error_fields(
                 .or_else(|| c.as_u64().map(|n| n.to_string()))
         })
     };
-    let code = extract_str_or_u64(err.get("code"));
-    let err_type = extract_str_or_u64(err.get("type"));
-    let embedded_status = [
+    let mut code = extract_str_or_u64(err.get("code"));
+    let mut err_type = extract_str_or_u64(err.get("type"));
+    let mut embedded_status = [
         err.get("status"),
         err.get("status_code"),
         err.get("code"),
@@ -270,10 +405,53 @@ fn extract_error_fields(
             .or_else(|| s.as_str().and_then(|st| st.parse::<u16>().ok()))
             .filter(|&st| (400..=599).contains(&st))
     });
-    let message = err
+    let mut message = err
         .get("message")
         .and_then(|m| m.as_str())
         .map(|m| truncate_for_error(m, 1024).to_string());
+
+    if depth < 4 {
+        // Unwrap gateway metadata.raw (e.g. OpenRouter / LiteLLM wrapper envelopes).
+        if let Some(raw_meta) = err.get("metadata").and_then(|m| m.get("raw")) {
+            let parsed_meta = match raw_meta {
+                serde_json::Value::String(s) => serde_json::from_str::<serde_json::Value>(s).ok(),
+                serde_json::Value::Object(_) => Some(raw_meta.clone()),
+                _ => None,
+            };
+            if let Some(inner_val) = parsed_meta {
+                let (ic, it, im, is) = extract_error_fields_depth(&inner_val, depth + 1);
+                code = ic.or(code);
+                err_type = it.or(err_type);
+                message = im.or(message);
+                embedded_status = is.or(embedded_status);
+            }
+        }
+        // Unwrap embedded JSON object inside outer wrapper `message` strings (e.g. LiteLLM
+        // `"litellm.BadRequestError: OpenAIException - {\"error\":{...}}"`).
+        if let Some(msg_str) = err.get("message").and_then(|m| m.as_str()) {
+            if let (Some(start), Some(end)) = (msg_str.find('{'), msg_str.rfind('}')) {
+                if start < end {
+                    if let Ok(inner_val) =
+                        serde_json::from_str::<serde_json::Value>(&msg_str[start..=end])
+                    {
+                        let looks_like_error = inner_val.get("error").is_some()
+                            || inner_val.get("message").is_some()
+                            || inner_val.get("code").is_some()
+                            || inner_val.get("type").is_some();
+                        if looks_like_error {
+                            let (ic, it, im, is) =
+                                extract_error_fields_depth(&inner_val, depth + 1);
+                            code = ic.or(code);
+                            err_type = it.or(err_type);
+                            message = im.or(message);
+                            embedded_status = is.or(embedded_status);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     (code, err_type, message, embedded_status)
 }
 

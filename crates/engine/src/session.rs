@@ -140,7 +140,7 @@ impl RunIdGenerator for AtomicRunIdGenerator {
 /// either [`InMemorySessionStore`] or a Cordis `"session@1"` service ([`CordisSessionStore`]).
 ///
 /// Session admission capacity (`max_sessions`) and eviction mode (`session_eviction`) are
-/// enforced centrally by [`SessionCoordinator`] from the active
+/// enforced centrally by `SessionCoordinator` from the active
 /// [`crate::config::EnginePluginConfig`] so hot config updates never split-brain against stale
 /// store-side settings.
 pub trait SessionStore: Send + Sync + 'static {
@@ -362,15 +362,8 @@ pub trait SessionStore: Send + Sync + 'static {
                 ))
             });
         }
-        let load_fut = self.load_with_ctx(source_session_id, call_ctx);
-        let src_id = source_session_id.to_string();
-        let target_id = target_session_id.to_string();
-        let ctx = call_ctx.clone();
-        let append_fn = |delta: SessionAppend| self.append_with_ctx(&target_id, 0, delta, &ctx);
-        // Note: construct delta before calling append_fn via async block below.
-        let _ = append_fn;
+        let _ = up_to_message_count;
         Box::pin(async move {
-            let _ = (load_fut, src_id, up_to_message_count);
             Err(EngineError::lifecycle_unavailable(
                 "session store does not implement `fork_with_ctx`",
             ))

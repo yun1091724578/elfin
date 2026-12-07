@@ -291,10 +291,10 @@ impl SseParser {
                 Err(err) => {
                     let valid_up_to = err.valid_up_to();
                     if valid_up_to > 0 {
-                        // Safe because `valid_up_to` is guaranteed valid UTF-8.
-                        let valid = std::str::from_utf8(&buf[pos..pos + valid_up_to]).unwrap();
-                        out.push_str(valid);
-                        pos += valid_up_to;
+                        if let Ok(valid) = std::str::from_utf8(&buf[pos..pos + valid_up_to]) {
+                            out.push_str(valid);
+                            pos += valid_up_to;
+                        }
                     }
                     match err.error_len() {
                         Some(invalid_len) => {

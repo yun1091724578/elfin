@@ -1,3 +1,6 @@
+#![forbid(unsafe_code)]
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+
 use cordis::core::CancelToken;
 use cordis_process::run_blocking_io;
 use elfin_eval::{
@@ -10,6 +13,10 @@ use elfin_eval::{
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+fn short_sha(s: &str) -> &str {
+    &s[..s.len().min(12)]
+}
+
 fn write_text_sync(path: &str, raw: &str) -> std::io::Result<()> {
     std::fs::write(path, raw)
 }
@@ -18,151 +25,265 @@ fn read_text_sync(path: &str) -> std::io::Result<String> {
     std::fs::read_to_string(path)
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
-    let mut json_out = false;
-    let mut rsi_demo = false;
-    let mut rsi_live = false;
-    let mut long_horizon = false;
-    let mut head_bench = false;
-    let mut meta_rsi = false;
-    let mut meta_rsi_live = false;
-    let mut meta_rsi_head = false;
-    let mut swe_eval = false;
-    let mut swe_smoke_cache = false;
-    let mut swe_meta_rsi = false;
-    let mut swe_cfg = SweEvalConfig::default();
-    let mut swe_strategy_path: Option<String> = None;
-    let mut cli_max_turns = false;
-    let mut cli_max_tool_calls = false;
-    let mut cli_max_wall_time_ms = false;
-    let mut soak = false;
-    let mut soak_cfg = SoakConfig::default();
-    let mut live_base_url = "https://api.deepseek.com/v1".to_string();
-    let mut live_model = "deepseek-flash".to_string();
-    let mut live_max_rounds: u32 = 3;
-    let mut live_trials: u32 = 1;
-    let mut bench_iters: usize = 20;
-    let mut baseline_path: Option<String> = None;
-    let mut write_baseline_path: Option<String> = None;
-
-    let mut args = std::env::args().skip(1);
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--json" => json_out = true,
-            "--rsi-demo" => rsi_demo = true,
-            "--rsi-live" => rsi_live = true,
-            "--long-horizon" => long_horizon = true,
-            "--head-bench" => head_bench = true,
-            "--meta-rsi" => meta_rsi = true,
-            "--meta-rsi-live" => meta_rsi_live = true,
-            "--meta-rsi-head" => meta_rsi_head = true,
-            "--swe-eval" => swe_eval = true,
-            "--swe-smoke-cache" => swe_smoke_cache = true,
-            "--swe-meta-rsi" => swe_meta_rsi = true,
-            "--swe-bench-root" => {
-                if let Some(v) = args.next() {
-                    swe_cfg.bench_tasks_root = PathBuf::from(v);
-                }
-            }
-            "--swe-split" => {
-                if let Some(v) = args.next() {
-                    swe_cfg.split = match v.as_str() {
-                        "dev" => SweSplit::Dev,
-                        "heldout" => SweSplit::Heldout,
-                        _ => SweSplit::All,
-                    };
-                }
-            }
-            "--swe-tasks" => {
-                if let Some(v) = args.next() {
-                    swe_cfg.task_filter = v
-                        .split(',')
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string)
-                        .collect();
-                }
-            }
-            "--swe-max-turns" => {
-                if let Some(v) = args.next() {
-                    if let Ok(n) = v.parse::<u32>() {
-                        swe_cfg.max_turns = n.max(1);
-                        cli_max_turns = true;
-                    }
-                }
-            }
-            "--swe-max-tool-calls" => {
-                if let Some(v) = args.next() {
-                    if let Ok(n) = v.parse::<u32>() {
-                        swe_cfg.max_tool_calls = n.max(1);
-                        cli_max_tool_calls = true;
-                    }
-                }
-            }
-            "--swe-max-wall-time-ms" => {
-                if let Some(v) = args.next() {
-                    if let Ok(n) = v.parse::<u64>() {
-                        swe_cfg.max_wall_time_ms = n.max(1_000);
-                        cli_max_wall_time_ms = true;
-                    }
-                }
-            }
-            "--swe-strategy" => swe_strategy_path = args.next(),
-            "--soak" => soak = true,
-            "--soak-requests" => {
-                if let Some(v) = args.next() {
-                    if let Ok(n) = v.parse::<usize>() {
-                        soak_cfg.sustained_requests = n.max(1);
-                    }
-                }
-            }
-            "--soak-concurrency" => {
-                if let Some(v) = args.next() {
-                    if let Ok(n) = v.parse::<usize>() {
-                        soak_cfg.concurrency = n.max(1);
-                    }
-                }
-            }
-            "--base-url" => {
-                if let Some(v) = args.next() {
-                    live_base_url = v;
-                }
-            }
-            "--model" => {
-                if let Some(v) = args.next() {
-                    live_model = v;
-                }
-            }
-            "--max-rounds" => {
-                if let Some(v) = args.next() {
-                    if let Ok(n) = v.parse::<u32>() {
-                        live_max_rounds = n.max(1);
-                    }
-                }
-            }
-            "--trials" => {
-                if let Some(v) = args.next() {
-                    if let Ok(n) = v.parse::<u32>() {
-                        live_trials = n.max(1);
-                    }
-                }
-            }
-            "--bench-iters" => {
-                if let Some(v) = args.next() {
-                    if let Ok(n) = v.parse::<usize>() {
-                        bench_iters = n;
-                    }
-                }
-            }
-            "--baseline" => baseline_path = args.next(),
-            "--write-baseline" => write_baseline_path = args.next(),
-            other => {
-                eprintln!("unknown argument: {other}");
-                return ExitCode::from(2);
-            }
+fn print_pretty_json<T: serde::Serialize>(val: &T, label: &str) -> Result<(), ExitCode> {
+    match serde_json::to_string_pretty(val) {
+        Ok(raw) => {
+            println!("{raw}");
+            Ok(())
+        }
+        Err(err) => {
+            eprintln!("failed serializing {label}: {err}");
+            Err(ExitCode::from(1))
         }
     }
+}
+
+struct EvalCliArgs {
+    json_out: bool,
+    rsi_demo: bool,
+    rsi_live: bool,
+    long_horizon: bool,
+    head_bench: bool,
+    meta_rsi: bool,
+    meta_rsi_live: bool,
+    meta_rsi_head: bool,
+    swe_eval: bool,
+    min_resolved: Option<f64>,
+    swe_smoke_cache: bool,
+    swe_meta_rsi: bool,
+    swe_cfg: SweEvalConfig,
+    swe_strategy_path: Option<String>,
+    cli_max_turns: bool,
+    cli_max_tool_calls: bool,
+    cli_max_wall_time_ms: bool,
+    soak: bool,
+    soak_cfg: SoakConfig,
+    live_base_url: String,
+    live_model: String,
+    live_max_rounds: u32,
+    live_trials: u32,
+    bench_iters: usize,
+    baseline_path: Option<String>,
+    write_baseline_path: Option<String>,
+}
+
+fn next_arg_value<I: Iterator<Item = String>>(args: &mut I, flag: &str) -> Result<String, String> {
+    args.next()
+        .ok_or_else(|| format!("option `{flag}` requires a value"))
+}
+
+fn parse_u32_min<I: Iterator<Item = String>>(
+    args: &mut I,
+    flag: &str,
+    min: u32,
+) -> Result<u32, String> {
+    let raw = next_arg_value(args, flag)?;
+    let val = raw
+        .parse::<u32>()
+        .map_err(|_| format!("invalid `{flag}` value `{raw}`: expected integer >= {min}"))?;
+    if val < min {
+        return Err(format!("invalid `{flag}` value `{raw}`: must be >= {min}"));
+    }
+    Ok(val)
+}
+
+fn parse_u64_min<I: Iterator<Item = String>>(
+    args: &mut I,
+    flag: &str,
+    min: u64,
+) -> Result<u64, String> {
+    let raw = next_arg_value(args, flag)?;
+    let val = raw
+        .parse::<u64>()
+        .map_err(|_| format!("invalid `{flag}` value `{raw}`: expected integer >= {min}"))?;
+    if val < min {
+        return Err(format!("invalid `{flag}` value `{raw}`: must be >= {min}"));
+    }
+    Ok(val)
+}
+
+fn parse_usize_min<I: Iterator<Item = String>>(
+    args: &mut I,
+    flag: &str,
+    min: usize,
+) -> Result<usize, String> {
+    let raw = next_arg_value(args, flag)?;
+    let val = raw
+        .parse::<usize>()
+        .map_err(|_| format!("invalid `{flag}` value `{raw}`: expected integer >= {min}"))?;
+    if val < min {
+        return Err(format!("invalid `{flag}` value `{raw}`: must be >= {min}"));
+    }
+    Ok(val)
+}
+
+fn parse_unit_f64<I: Iterator<Item = String>>(args: &mut I, flag: &str) -> Result<f64, String> {
+    let raw = next_arg_value(args, flag)?;
+    let val = raw
+        .parse::<f64>()
+        .map_err(|_| format!("invalid `{flag}` value `{raw}`: expected number in 0.0..=1.0"))?;
+    if !val.is_finite() || !(0.0..=1.0).contains(&val) {
+        return Err(format!(
+            "invalid `{flag}` value `{raw}`: must be finite and within 0.0..=1.0"
+        ));
+    }
+    Ok(val)
+}
+
+fn parse_eval_args<I: IntoIterator<Item = String>>(iter: I) -> Result<EvalCliArgs, String> {
+    let mut cfg = EvalCliArgs {
+        json_out: false,
+        rsi_demo: false,
+        rsi_live: false,
+        long_horizon: false,
+        head_bench: false,
+        meta_rsi: false,
+        meta_rsi_live: false,
+        meta_rsi_head: false,
+        swe_eval: false,
+        min_resolved: None,
+        swe_smoke_cache: false,
+        swe_meta_rsi: false,
+        swe_cfg: SweEvalConfig::default(),
+        swe_strategy_path: None,
+        cli_max_turns: false,
+        cli_max_tool_calls: false,
+        cli_max_wall_time_ms: false,
+        soak: false,
+        soak_cfg: SoakConfig::default(),
+        live_base_url: "https://api.deepseek.com/v1".to_string(),
+        live_model: "deepseek-flash".to_string(),
+        live_max_rounds: 3,
+        live_trials: 1,
+        bench_iters: 20,
+        baseline_path: None,
+        write_baseline_path: None,
+    };
+
+    let mut args = iter.into_iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--json" => cfg.json_out = true,
+            "--rsi-demo" => cfg.rsi_demo = true,
+            "--rsi-live" => cfg.rsi_live = true,
+            "--long-horizon" => cfg.long_horizon = true,
+            "--head-bench" => cfg.head_bench = true,
+            "--meta-rsi" => cfg.meta_rsi = true,
+            "--meta-rsi-live" => cfg.meta_rsi_live = true,
+            "--meta-rsi-head" => cfg.meta_rsi_head = true,
+            "--swe-eval" => cfg.swe_eval = true,
+            "--min-resolved" => {
+                cfg.min_resolved = Some(parse_unit_f64(&mut args, "--min-resolved")?)
+            }
+            "--swe-smoke-cache" => cfg.swe_smoke_cache = true,
+            "--swe-meta-rsi" => cfg.swe_meta_rsi = true,
+            "--swe-bench-root" => {
+                cfg.swe_cfg.bench_tasks_root =
+                    PathBuf::from(next_arg_value(&mut args, "--swe-bench-root")?);
+            }
+            "--swe-split" => {
+                let raw = next_arg_value(&mut args, "--swe-split")?;
+                cfg.swe_cfg.split = match raw.as_str() {
+                    "all" => SweSplit::All,
+                    "dev" => SweSplit::Dev,
+                    "heldout" => SweSplit::Heldout,
+                    other => {
+                        return Err(format!(
+                            "invalid `--swe-split` value `{other}` (expected all, dev, or heldout)"
+                        ));
+                    }
+                };
+            }
+            "--swe-tasks" => {
+                let raw = next_arg_value(&mut args, "--swe-tasks")?;
+                let tasks: Vec<String> = raw
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect();
+                if tasks.is_empty() {
+                    return Err("`--swe-tasks` must contain at least one task id".to_string());
+                }
+                cfg.swe_cfg.task_filter = tasks;
+            }
+            "--swe-max-turns" => {
+                cfg.swe_cfg.max_turns = parse_u32_min(&mut args, "--swe-max-turns", 1)?;
+                cfg.cli_max_turns = true;
+            }
+            "--swe-max-tool-calls" => {
+                cfg.swe_cfg.max_tool_calls = parse_u32_min(&mut args, "--swe-max-tool-calls", 1)?;
+                cfg.cli_max_tool_calls = true;
+            }
+            "--swe-max-wall-time-ms" => {
+                cfg.swe_cfg.max_wall_time_ms =
+                    parse_u64_min(&mut args, "--swe-max-wall-time-ms", 1_000)?;
+                cfg.cli_max_wall_time_ms = true;
+            }
+            "--swe-strategy" => {
+                cfg.swe_strategy_path = Some(next_arg_value(&mut args, "--swe-strategy")?);
+            }
+            "--concurrency" => {
+                cfg.swe_cfg.concurrency = parse_usize_min(&mut args, "--concurrency", 1)?;
+            }
+            "--soak" => cfg.soak = true,
+            "--soak-requests" => {
+                cfg.soak_cfg.sustained_requests = parse_usize_min(&mut args, "--soak-requests", 1)?;
+            }
+            "--soak-concurrency" => {
+                cfg.soak_cfg.concurrency = parse_usize_min(&mut args, "--soak-concurrency", 1)?;
+            }
+            "--base-url" => cfg.live_base_url = next_arg_value(&mut args, "--base-url")?,
+            "--model" => cfg.live_model = next_arg_value(&mut args, "--model")?,
+            "--max-rounds" => cfg.live_max_rounds = parse_u32_min(&mut args, "--max-rounds", 1)?,
+            "--trials" => cfg.live_trials = parse_u32_min(&mut args, "--trials", 1)?,
+            "--bench-iters" => cfg.bench_iters = parse_usize_min(&mut args, "--bench-iters", 0)?,
+            "--baseline" => cfg.baseline_path = Some(next_arg_value(&mut args, "--baseline")?),
+            "--write-baseline" => {
+                cfg.write_baseline_path = Some(next_arg_value(&mut args, "--write-baseline")?);
+            }
+            other => return Err(format!("unknown argument: {other}")),
+        }
+    }
+    Ok(cfg)
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let EvalCliArgs {
+        json_out,
+        rsi_demo,
+        rsi_live,
+        long_horizon,
+        head_bench,
+        meta_rsi,
+        meta_rsi_live,
+        meta_rsi_head,
+        swe_eval,
+        min_resolved,
+        swe_smoke_cache,
+        swe_meta_rsi,
+        mut swe_cfg,
+        swe_strategy_path,
+        cli_max_turns,
+        cli_max_tool_calls,
+        cli_max_wall_time_ms,
+        soak,
+        soak_cfg,
+        live_base_url,
+        live_model,
+        live_max_rounds,
+        live_trials,
+        bench_iters,
+        baseline_path,
+        write_baseline_path,
+    } = match parse_eval_args(std::env::args().skip(1)) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            eprintln!("{err}");
+            return ExitCode::from(2);
+        }
+    };
 
     if let Some(path) = swe_strategy_path {
         let raw = match run_blocking_io(CancelToken::new(), move |_| read_text_sync(&path)).await {
@@ -205,10 +326,9 @@ async fn main() -> ExitCode {
         match run_long_horizon_kv_benchmark().await {
             Ok(rep) => {
                 if json_out {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&rep).expect("serialize LongHorizonReport")
-                    );
+                    if let Err(code) = print_pretty_json(&rep, "LongHorizonReport") {
+                        return code;
+                    }
                 } else {
                     println!(
                         "long-horizon KV benchmark: passed={} turns={} cache_hit={:.1}% prefix_breaks={} cached={} uncached={} max_tokens={} p95={}us",
@@ -239,10 +359,9 @@ async fn main() -> ExitCode {
         match run_swe_smoke_cache(swe_cfg).await {
             Ok(rep) => {
                 if json_out {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&rep).expect("serialize SweSmokeReport")
-                    );
+                    if let Err(code) = print_pretty_json(&rep, "SweSmokeReport") {
+                        return code;
+                    }
                 } else {
                     println!(
                         "elfin DeepSWE smoke-cache: {}/{} passed (elapsed={}ms)",
@@ -283,10 +402,9 @@ async fn main() -> ExitCode {
         match run_swe_eval(swe_cfg).await {
             Ok(rep) => {
                 if json_out {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&rep).expect("serialize SweEvalReport")
-                    );
+                    if let Err(code) = print_pretty_json(&rep, "SweEvalReport") {
+                        return code;
+                    }
                 } else {
                     println!(
                         "elfin DeepSWE ({}, {}): resolved={}/{} ({:.1}%), mean_f2p={:.1}%, p2p_zero_reg={}, llm_cache_hit={:.1}%, elapsed={}ms",
@@ -322,6 +440,15 @@ async fn main() -> ExitCode {
                         );
                     }
                 }
+                if let Some(min_rate) = min_resolved {
+                    let has_infra_err = rep
+                        .tasks
+                        .iter()
+                        .any(|t| t.failure_category == "runtime_error");
+                    if has_infra_err || rep.resolved_rate < min_rate {
+                        return ExitCode::from(1);
+                    }
+                }
                 return ExitCode::SUCCESS;
             }
             Err(e) => {
@@ -342,10 +469,9 @@ async fn main() -> ExitCode {
         {
             Ok(rep) => {
                 if json_out {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&rep).expect("serialize SweMetaRsiReport")
-                    );
+                    if let Err(code) = print_pretty_json(&rep, "SweMetaRsiReport") {
+                        return code;
+                    }
                 } else {
                     println!(
                         "elfin DeepSWE Meta-RSI ({}): passed={} dev_resolved={:.1}%->{:.1}% dev_f2p={:.1}%->{:.1}% branch={:?} elapsed={}ms",
@@ -391,10 +517,9 @@ async fn main() -> ExitCode {
         match run_head_benchmark().await {
             Ok(rep) => {
                 if json_out {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&rep).expect("serialize HeadBenchReport")
-                    );
+                    if let Err(code) = print_pretty_json(&rep, "HeadBenchReport") {
+                        return code;
+                    }
                 } else {
                     println!(
                         "head benchmark: semantic={} proj_p50={}us est_p50={}us fixture_tokens={} kv_hit={:.1}% breaks={} uncached={}",
@@ -431,10 +556,9 @@ async fn main() -> ExitCode {
         {
             Ok(rep) => {
                 if json_out {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&rep).expect("serialize HeadMetaRsiReport")
-                    );
+                    if let Err(code) = print_pretty_json(&rep, "HeadMetaRsiReport") {
+                        return code;
+                    }
                 } else {
                     println!(
                         "elfin Clean-HEAD Meta-RSI ({}): passed={} base={} proj_p50={}us -> {}us est_p50={}us -> {}us branch={:?} elapsed={}ms",
@@ -492,10 +616,9 @@ async fn main() -> ExitCode {
         match res {
             Ok(rep) => {
                 if json_out {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&rep).expect("serialize MetaRsiReport")
-                    );
+                    if let Err(code) = print_pretty_json(&rep, "MetaRsiReport") {
+                        return code;
+                    }
                 } else {
                     println!(
                         "elfin Meta-RSI ({}): passed={} baseline_hit={:.1}% (breaks={}) -> final_hit={:.1}% (breaks={}) elapsed={}ms",
@@ -538,10 +661,9 @@ async fn main() -> ExitCode {
         match run_t3_soak_suite(soak_cfg).await {
             Ok(rep) => {
                 if json_out {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&rep).expect("serialize SoakReport")
-                    );
+                    if let Err(code) = print_pretty_json(&rep, "SoakReport") {
+                        return code;
+                    }
                 } else {
                     println!(
                         "elfin T3 soak: passed={} elapsed={}ms",
@@ -585,7 +707,7 @@ async fn main() -> ExitCode {
                         rep.rolling_canary.promoted_count,
                         rep.rolling_canary.rolled_back_count,
                         rep.rolling_canary.final_active_version,
-                        &rep.rolling_canary.final_active_sha256[..12]
+                        short_sha(&rep.rolling_canary.final_active_sha256)
                     );
                 }
                 return if rep.passed {
@@ -611,10 +733,9 @@ async fn main() -> ExitCode {
         match run_live_rsi_closed_loop(cfg).await {
             Ok(rep) => {
                 if json_out {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&rep).expect("serialize LiveRsiSuiteReport")
-                    );
+                    if let Err(code) = print_pretty_json(&rep, "LiveRsiSuiteReport") {
+                        return code;
+                    }
                 } else {
                     println!(
                         "elfin live RSI ({}): promoted={}/{} (first_round={:.1}%, convergence={:.1}%, avg_rounds={:.2}) tokens(in={}, out={}, cache={}, hit={:.1}%) avg_elapsed={}ms",
@@ -663,21 +784,20 @@ async fn main() -> ExitCode {
         match run_autonomous_rsi_closed_loop().await {
             Ok(rep) => {
                 if json_out {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&rep).expect("serialize RsiClosedLoopReport")
-                    );
+                    if let Err(code) = print_pretty_json(&rep, "RsiClosedLoopReport") {
+                        return code;
+                    }
                 } else {
                     println!(
                         "elfin RSI closed loop: passed={} baseline={}/{} (sha256={}.., p95={}us) -> final={}/{} (sha256={}..) agent_tool_calls={} elapsed={}ms",
                         rep.passed,
                         rep.baseline_score,
                         rep.baseline_total,
-                        &rep.baseline_sha256[..12],
+                        short_sha(&rep.baseline_sha256),
                         rep.baseline_p95_us,
                         rep.post_promote_score,
                         rep.baseline_total,
-                        &rep.final_active_sha256[..12],
+                        short_sha(&rep.final_active_sha256),
                         rep.total_agent_tool_calls,
                         rep.total_elapsed_ms
                     );
@@ -686,7 +806,7 @@ async fn main() -> ExitCode {
                             "  [{}] {} | sha={}.. | staging={} ({}/{}) | canary_err={:.2} | shadow_reg={} | p95={}us | traces={} | {}",
                             r.decision,
                             r.round_id,
-                            &r.candidate_sha256[..12],
+                            short_sha(&r.candidate_sha256),
                             r.staging_passed,
                             r.staging_score,
                             rep.baseline_total,
@@ -715,7 +835,13 @@ async fn main() -> ExitCode {
     let suite = builtin_golden_suite();
     let mut report = runner.run_suite(&suite).await;
     if bench_iters > 0 {
-        report.bench = Some(runner.run_dispatch_bench(bench_iters).await);
+        match runner.run_dispatch_bench(bench_iters).await {
+            Ok(bench) => report.bench = Some(bench),
+            Err(err) => {
+                eprintln!("elfin dispatch bench error: {err}");
+                return ExitCode::from(1);
+            }
+        }
     }
 
     if let Some(path) = write_baseline_path {
@@ -768,10 +894,9 @@ async fn main() -> ExitCode {
     }
 
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&report).expect("serialize EvalReport")
-        );
+        if let Err(code) = print_pretty_json(&report, "EvalReport") {
+            return code;
+        }
     } else {
         println!(
             "elfin eval: {}/{} passed ({:.1}%), p50={}ms, p95={}ms, tokens(in={}, out={})",
@@ -802,5 +927,39 @@ async fn main() -> ExitCode {
         ExitCode::SUCCESS
     } else {
         ExitCode::from(1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn eval_cli_parses_valid_flags_and_rejects_invalid_values() {
+        let parsed = parse_eval_args([
+            "--swe-eval".into(),
+            "--swe-split".into(),
+            "dev".into(),
+            "--min-resolved".into(),
+            "0.25".into(),
+            "--max-rounds".into(),
+            "4".into(),
+            "--concurrency".into(),
+            "3".into(),
+        ])
+        .expect("valid eval args");
+        assert!(parsed.swe_eval);
+        assert_eq!(parsed.swe_cfg.split, SweSplit::Dev);
+        assert_eq!(parsed.min_resolved, Some(0.25));
+        assert_eq!(parsed.live_max_rounds, 4);
+        assert_eq!(parsed.swe_cfg.concurrency, 3);
+
+        assert!(parse_eval_args(["--max-rounds".into(), "abc".into()]).is_err());
+        assert!(parse_eval_args(["--max-rounds".into(), "0".into()]).is_err());
+        assert!(parse_eval_args(["--concurrency".into(), "0".into()]).is_err());
+        assert!(parse_eval_args(["--concurrency".into(), "abc".into()]).is_err());
+        assert!(parse_eval_args(["--min-resolved".into(), "1.5".into()]).is_err());
+        assert!(parse_eval_args(["--swe-split".into(), "bogus".into()]).is_err());
+        assert!(parse_eval_args(["--model".into()]).is_err());
     }
 }

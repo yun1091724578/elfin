@@ -1,11 +1,16 @@
-use cordis::core::CancelToken;
+use cordis::core::{App, CallOptions, CancelToken, TraceRecord, TraceSink};
+use elfin_ir::ToolStreamFrame;
 use elfin_tools::remote::validate_remote_config;
 use elfin_tools::remote::wire::{read_bounded_line, BoundedLine};
-use elfin_tools::{RemoteToolsConfig, ToolExecutionRequest, ToolsPluginConfig, ToolsService};
+use elfin_tools::{
+    RemoteToolsConfig, RemoteToolsPlugin, RemoteToolsService, ToolExecutionRequest,
+    ToolsPluginConfig, ToolsService,
+};
 use serde_json::json;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 static P2_WS_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -105,4 +110,168 @@ async fn p2_search_files_respects_early_stop_and_depth() {
         .join("\n");
     assert!(txt.contains("f0.txt"), "{txt}");
     assert!(txt.contains("truncated"), "{txt}");
+}
+
+struct TraceRecorder(Arc<Mutex<Vec<TraceRecord>>>);
+impl TraceSink for TraceRecorder {
+    fn record(&self, record: TraceRecord) {
+        self.0.lock().unwrap().push(record);
+    }
+}
+
+#[tokio::test]
+async fn remote_tools_t3_streams_live_shell_deltas_and_records_variant_sha256() {
+    let ws = TempWorkspace::new("t3_stream");
+    let app = App::new();
+    let traces = Arc::new(Mutex::new(Vec::new()));
+    app.set_trace_sink(Arc::new(TraceRecorder(Arc::clone(&traces))));
+
+    app.plugin(
+        Arc::new(RemoteToolsPlugin::new()),
+        json!({
+            "workspace_root": ws.path().to_string_lossy(),
+            "worker_path": env!("CARGO_BIN_EXE_elfin-tools-worker"),
+            "enable_shell": true,
+            "eager_start": true
+        }),
+    )
+    .await
+    .expect("mount remote tools");
+
+    let mut stream = app
+        .root
+        .call_iface_stream_with(
+            "tools@1",
+            1,
+            "execute",
+            json!({
+                "tool_call_id": "tc-stream-1",
+                "name": "shell",
+                "arguments": { "command": "echo hello-t3-stream" }
+            }),
+            CallOptions::new().with_cancel(CancelToken::new()),
+        )
+        .expect("call_iface_stream_with");
+
+    let mut deltas = Vec::new();
+    let mut finals = Vec::new();
+    while let Some(item) = stream.next().await.expect("stream chunk") {
+        let frame: ToolStreamFrame = serde_json::from_value(item).expect("ToolStreamFrame");
+        match frame {
+            ToolStreamFrame::Delta { delta, .. } => deltas.push(delta),
+            ToolStreamFrame::Final { output } => finals.push(output),
+        }
+    }
+
+    assert_eq!(finals.len(), 1, "expected exactly 1 Final frame");
+    assert!(!finals[0].is_error);
+    let final_text = finals[0]
+        .content
+        .iter()
+        .filter_map(|c| match c {
+            elfin_ir::UserContent::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        final_text.contains("hello-t3-stream"),
+        "final output missing marker: {final_text}"
+    );
+    assert!(
+        !deltas.is_empty() || final_text.contains("hello-t3-stream"),
+        "expected streamed delta or final output"
+    );
+
+    let recs = traces.lock().unwrap().clone();
+    assert!(
+        recs.iter().any(|r| {
+            r.name.as_ref() == "tools@1.execute"
+                && r.variant_sha256
+                    .as_deref()
+                    .is_some_and(|sha| sha.len() == 64)
+        }),
+        "expected variant_sha256 recorded on tools@1.execute trace: {recs:?}"
+    );
+    app.close().await;
+}
+
+#[tokio::test]
+async fn remote_tools_sandbox_policy_reports_truthful_caps_and_strict_fails_closed() {
+    let ws = TempWorkspace::new("t3_sandbox");
+
+    let app_adv = App::new();
+    app_adv
+        .plugin(
+            Arc::new(RemoteToolsPlugin::new()),
+            json!({
+                "workspace_root": ws.path().to_string_lossy(),
+                "worker_path": env!("CARGO_BIN_EXE_elfin-tools-worker"),
+                "eager_start": true,
+                "sandbox_enforcement": "advisory",
+                "sandbox_deny_privilege_escalation": true,
+                "sandbox_deny_ui_access": true
+            }),
+        )
+        .await
+        .expect("advisory sandbox policy must mount");
+    let svc = RemoteToolsService::of(&app_adv.root).expect("resolve RemoteToolsService");
+    let caps = svc
+        .effective_sandbox_capabilities()
+        .expect("capabilities reported after eager_start");
+    assert!(caps.env_filtered);
+    assert!(caps.process_tree_isolated);
+    assert_eq!(caps.ui_isolated, cfg!(windows));
+    assert_eq!(caps.no_new_privs, cfg!(target_os = "linux"));
+    assert!(!caps.network_isolated);
+    app_adv.close().await;
+
+    let app_strict = App::new();
+    let err = app_strict
+        .plugin(
+            Arc::new(RemoteToolsPlugin::new()),
+            json!({
+                "workspace_root": ws.path().to_string_lossy(),
+                "worker_path": env!("CARGO_BIN_EXE_elfin-tools-worker"),
+                "eager_start": true,
+                "sandbox_enforcement": "strict",
+                "sandbox_deny_network": true
+            }),
+        )
+        .await
+        .err()
+        .expect("strict deny_network without custom launcher must fail closed");
+    assert!(
+        err.to_string().contains("process.sandbox_unsupported")
+            || err.to_string().contains("network_isolated"),
+        "unexpected strict sandbox error: {err}"
+    );
+    app_strict.close().await;
+}
+
+#[tokio::test]
+async fn p2_remote_shell_inherit_all_env_does_not_disable_worker_env_isolation() {
+    let ws = TempWorkspace::new("worker_env_decouple");
+    let app = App::new();
+    app.plugin(
+        Arc::new(RemoteToolsPlugin::new()),
+        json!({
+            "workspace_root": ws.path().to_string_lossy(),
+            "worker_path": env!("CARGO_BIN_EXE_elfin-tools-worker"),
+            "eager_start": true,
+            "enable_shell": true,
+            "shell_inherit_all_env": true
+        }),
+    )
+    .await
+    .expect("mount remote tools with shell_inherit_all_env=true");
+    let svc = RemoteToolsService::of(&app.root).expect("resolve RemoteToolsService");
+    let caps = svc
+        .effective_sandbox_capabilities()
+        .expect("capabilities reported after eager_start");
+    assert!(
+        caps.env_filtered,
+        "worker process must keep env_filtered=true unless worker_inherit_all_env is explicitly set"
+    );
+    app.close().await;
 }

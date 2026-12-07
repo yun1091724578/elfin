@@ -334,3 +334,55 @@ async fn p1_tools_service_immutable_root_strict_volatile_and_cancel_parity() {
     assert_eq!(payload.category, "cancel");
     assert_eq!(payload.certainty, "unknown");
 }
+
+#[tokio::test]
+async fn p1_edit_file_accepts_create_missing_alias_and_benign_mtime_jitter() {
+    let ws = TempWorkspace::new("ergonomics");
+    let svc = ToolsService::new(ToolsPluginConfig {
+        workspace_root: Some(ws.path().to_string_lossy().into_owned()),
+        enable_write: true,
+        ..ToolsPluginConfig::default()
+    })
+    .expect("open tools");
+
+    let created = svc
+        .execute(
+            ToolExecutionRequest {
+                tool_call_id: "e1".into(),
+                name: "edit_file".into(),
+                arguments: json!({
+                    "path": "fresh.txt",
+                    "new_text": "hello world\n",
+                    "create_missing": true
+                }),
+                timeout_ms: None,
+            },
+            CancelToken::new(),
+        )
+        .await;
+    assert!(!created.is_error, "{}", text_of(&created));
+
+    // Rewrite identical bytes to bump mtime without changing content; edit_file should allow it.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    std::fs::write(ws.path().join("fresh.txt"), "hello world\n").expect("rewrite identical");
+    let edited = svc
+        .execute(
+            ToolExecutionRequest {
+                tool_call_id: "e2".into(),
+                name: "edit_file".into(),
+                arguments: json!({
+                    "path": "fresh.txt",
+                    "old_text": "world",
+                    "new_text": "elfin"
+                }),
+                timeout_ms: None,
+            },
+            CancelToken::new(),
+        )
+        .await;
+    assert!(!edited.is_error, "{}", text_of(&edited));
+    assert_eq!(
+        std::fs::read_to_string(ws.path().join("fresh.txt")).unwrap(),
+        "hello elfin\n"
+    );
+}

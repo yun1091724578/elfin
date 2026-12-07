@@ -34,7 +34,7 @@ async fn golden_eval_suite_and_bench_pass_with_regression_detection() {
         .any(|r| r.contains("flipped from PASS to FAIL")));
 
     // Dispatch benchmark runs cleanly
-    let bench = runner.run_dispatch_bench(8).await;
+    let bench = runner.run_dispatch_bench(8).await.unwrap();
     assert_eq!(bench.iterations, 8);
     assert!(bench.avg_us_per_run > 0.0);
 }

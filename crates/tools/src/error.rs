@@ -3,8 +3,9 @@
 use elfin_ir::ToolExecutionOutput;
 use std::fmt;
 
+#[doc(hidden)]
 #[derive(Debug, Clone)]
-pub(crate) enum ToolExecOutcome {
+pub enum ToolExecOutcome {
     Completed(ToolExecutionOutput),
     Cancelled {
         certainty: &'static str,

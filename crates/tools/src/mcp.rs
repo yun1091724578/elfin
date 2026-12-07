@@ -8,9 +8,13 @@
 //! - Conservative `read_only = false` / `parallel_safe = false` defaults unless explicitly opted in.
 
 use crate::error::{ToolsError, ToolsResult};
+use crate::wire_dispatch::{
+    cancel_err, decode_execute_request, err_future, protocol_err, tools_has_method, tools_methods,
+    unknown_method_err, TOOLS_SERVICE_NAME, TOOLS_SERVICE_VERSION,
+};
 use cordis::core::{
-    BoxFuture, CallContext, CancelToken, Config, Ctx, Disposable, Dyn, ErrorPayload, ExternService,
-    Plugin, ResolveError, ValidationError,
+    BoxFuture, CallContext, CancelToken, Config, Ctx, Disposable, Dyn, ExternService, Plugin,
+    ResolveError, ValidationError,
 };
 use cordis_process::{
     apply_filtered_env, default_safe_env_allowlist, read_bounded_line, run_blocking_io,
@@ -18,13 +22,12 @@ use cordis_process::{
     MAX_ALLOWED_FRAME_BYTES,
 };
 use elfin_ir::{
-    unwrap_wire_args, ImageContent, ToolDefinition, ToolExecutionOutput, ToolExecutionRequest,
-    ToolSpec, UserContent, MAX_SAFE_TIMEOUT_MS,
+    ImageContent, ToolDefinition, ToolExecutionOutput, ToolSpec, UserContent, MAX_SAFE_TIMEOUT_MS,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{BufReader, BufWriter, Write};
+use std::io::{BufReader, BufWriter};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -151,36 +154,6 @@ pub fn validate_mcp_server_config(cfg: &McpServerConfig) -> std::result::Result<
     }
 }
 
-fn mcp_bad_request_err(msg: impl Into<String>) -> cordis::core::Error {
-    Box::new(
-        ErrorPayload::new(msg.into())
-            .with_code("tools.bad_request")
-            .with_category("business")
-            .with_certainty("reported")
-            .with_retry("never"),
-    )
-}
-
-fn mcp_protocol_err(msg: impl Into<String>, certainty: &str) -> cordis::core::Error {
-    Box::new(
-        ErrorPayload::new(msg.into())
-            .with_code("tools.protocol")
-            .with_category("protocol")
-            .with_certainty(certainty)
-            .with_retry("unknown"),
-    )
-}
-
-fn mcp_cancel_err(msg: impl Into<String>, certainty: &str) -> cordis::core::Error {
-    Box::new(
-        ErrorPayload::new(msg.into())
-            .with_code("host_cancel")
-            .with_category("cancel")
-            .with_certainty(certainty)
-            .with_retry("unknown"),
-    )
-}
-
 struct McpSession {
     child: Arc<StdMutex<ManagedChild>>,
     stdin: BufWriter<ChildStdin>,
@@ -288,8 +261,13 @@ fn connect_mcp_session_sync(
     });
     let handshake_res = (|| -> ToolsResult<()> {
         send_jsonrpc_line(&mut session.stdin, &init_req, &cfg.name)?;
-        let _init_res =
-            read_jsonrpc_response(&mut session.stdout, init_id, cfg.max_frame_bytes, &cfg.name)?;
+        let _init_res = read_jsonrpc_response(
+            &mut session.stdout,
+            &mut session.stdin,
+            init_id,
+            cfg.max_frame_bytes,
+            &cfg.name,
+        )?;
         let initialized_note = json!({
             "jsonrpc": "2.0",
             "method": "notifications/initialized",
@@ -308,8 +286,8 @@ fn connect_mcp_session_sync(
     Ok(session)
 }
 
-fn send_jsonrpc_line(
-    stdin: &mut BufWriter<ChildStdin>,
+fn send_jsonrpc_line<W: std::io::Write>(
+    stdin: &mut W,
     msg: &Value,
     server_name: &str,
 ) -> ToolsResult<()> {
@@ -329,8 +307,9 @@ fn send_jsonrpc_line(
         })
 }
 
-fn read_jsonrpc_response(
-    stdout: &mut BufReader<ChildStdout>,
+fn read_jsonrpc_response<R: std::io::BufRead, W: std::io::Write>(
+    stdout: &mut R,
+    stdin: &mut W,
     expected_id: u64,
     max_frame_bytes: usize,
     server_name: &str,
@@ -367,6 +346,29 @@ fn read_jsonrpc_response(
                 "MCP server `{server_name}` emitted invalid JSON-RPC frame: {e}"
             ))
         })?;
+        if let (Some(req_method), Some(req_id)) = (
+            val.get("method").and_then(Value::as_str),
+            val.get("id").filter(|id| !id.is_null()),
+        ) {
+            let reply = if req_method == "ping" {
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {}
+                })
+            } else {
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {
+                        "code": -32601,
+                        "message": format!("client does not support server request `{req_method}`")
+                    }
+                })
+            };
+            send_jsonrpc_line(stdin, &reply, server_name)?;
+            continue;
+        }
         let Some(resp_id) = val.get("id").and_then(Value::as_u64) else {
             // Skip JSON-RPC notifications / logs without an `id`.
             continue;
@@ -558,8 +560,13 @@ impl McpClient {
                 }
                 return Err(err);
             }
-            match read_jsonrpc_response(&mut session.stdout, req_id, cfg.max_frame_bytes, &cfg.name)
-            {
+            match read_jsonrpc_response(
+                &mut session.stdout,
+                &mut session.stdin,
+                req_id,
+                cfg.max_frame_bytes,
+                &cfg.name,
+            ) {
                 Ok(res) => Ok((session, res)),
                 Err(err) => {
                     slot.lock().unwrap_or_else(|e| e.into_inner()).active = None;
@@ -570,6 +577,14 @@ impl McpClient {
                 }
             }
         });
+
+        struct CancelOnDrop(CancelToken);
+        impl Drop for CancelOnDrop {
+            fn drop(&mut self) {
+                self.0.cancel();
+            }
+        }
+        let _cancel_guard = CancelOnDrop(rpc_cancel.clone());
 
         tokio::pin!(io_fut);
         let timeout_dur = Duration::from_millis(timeout_ms);
@@ -854,19 +869,19 @@ impl McpToolsService {
 
 impl ExternService for McpToolsService {
     fn service(&self) -> &str {
-        "tools"
+        TOOLS_SERVICE_NAME
     }
 
     fn version(&self) -> u32 {
-        1
+        TOOLS_SERVICE_VERSION
     }
 
     fn methods(&self) -> Vec<String> {
-        vec!["list".to_string(), "execute".to_string()]
+        tools_methods()
     }
 
     fn has_method(&self, method: &str) -> bool {
-        matches!(method, "list" | "execute")
+        tools_has_method(method)
     }
 
     fn trace_native_calls(&self) -> bool {
@@ -887,22 +902,19 @@ impl ExternService for McpToolsService {
                 let specs = svc
                     .list_all(&cancel)
                     .await
-                    .map_err(|e| mcp_protocol_err(e.to_string(), "not_executed"))?;
+                    .map_err(|e| protocol_err(e.to_string(), "not_executed", "unknown"))?;
                 serde_json::to_value(&specs).map_err(|e| {
-                    mcp_protocol_err(
+                    protocol_err(
                         format!("failed to serialize MCP tools@1::list response: {e}"),
                         "not_executed",
+                        "unknown",
                     )
                 })
             }),
             "execute" => {
-                let req: ToolExecutionRequest = match serde_json::from_value(unwrap_wire_args(args))
-                {
+                let req = match decode_execute_request(args) {
                     Ok(r) => r,
-                    Err(e) => {
-                        let msg = format!("invalid tools@1::execute request: {e}");
-                        return Box::pin(async move { Err(mcp_bad_request_err(msg)) });
-                    }
+                    Err(err) => return err_future(err),
                 };
                 Box::pin(async move {
                     let svc = McpToolsService { clients };
@@ -912,8 +924,9 @@ impl ExternService for McpToolsService {
                             req.name
                         ));
                         return serde_json::to_value(&out).map_err(|e| {
-                            mcp_protocol_err(
+                            protocol_err(
                                 format!("failed to serialize tools@1::execute output: {e}"),
+                                "unknown",
                                 "unknown",
                             )
                         });
@@ -923,26 +936,24 @@ impl ExternService for McpToolsService {
                         .await
                     {
                         Ok(out) => serde_json::to_value(&out).map_err(|e| {
-                            mcp_protocol_err(
+                            protocol_err(
                                 format!("failed to serialize MCP tools@1::execute output: {e}"),
+                                "unknown",
                                 "unknown",
                             )
                         }),
                         Err((in_flight, err)) => {
                             let certainty = if in_flight { "unknown" } else { "not_executed" };
                             if cancel.is_cancelled() {
-                                Err(mcp_cancel_err(err.to_string(), certainty))
+                                Err(cancel_err(err.to_string(), certainty))
                             } else {
-                                Err(mcp_protocol_err(err.to_string(), certainty))
+                                Err(protocol_err(err.to_string(), certainty, "unknown"))
                             }
                         }
                     }
                 })
             }
-            other => {
-                let msg = format!("tools@1 has no method `{other}`");
-                Box::pin(async move { Err(mcp_bad_request_err(msg)) })
-            }
+            other => err_future(unknown_method_err(other)),
         }
     }
 }
@@ -1034,5 +1045,38 @@ impl Plugin for McpToolsPlugin {
             ctx.provide(&service_key, dyn_service)?;
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mcp_read_jsonrpc_response_replies_to_server_ping_and_rejects_unknown_server_requests() {
+        let incoming = concat!(
+            r#"{"jsonrpc":"2.0","id":99,"method":"ping","params":{}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":"srv-1","method":"roots/list","params":{}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":42,"result":{"ok":true}}"#,
+            "\n"
+        );
+        let mut reader = std::io::Cursor::new(incoming.as_bytes());
+        let mut writer = Vec::<u8>::new();
+        let res = read_jsonrpc_response(&mut reader, &mut writer, 42, 64 * 1024, "mock-srv")
+            .expect("must complete expected response");
+        assert_eq!(res, json!({ "ok": true }));
+
+        let sent = String::from_utf8(writer).unwrap();
+        let replies: Vec<Value> = sent
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(replies.len(), 2);
+        assert_eq!(replies[0]["id"], json!(99));
+        assert_eq!(replies[0]["result"], json!({}));
+        assert_eq!(replies[1]["id"], json!("srv-1"));
+        assert_eq!(replies[1]["error"]["code"], json!(-32601));
     }
 }

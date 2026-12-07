@@ -1,0 +1,308 @@
+use super::meta_loop::{
+    check_swe_dev_improved, check_swe_heldout_no_regression, check_swe_scope_paths,
+};
+use super::runner::{
+    classify_swe_failure, extract_final_excerpt, extract_tool_result_excerpt, format_run_status,
+};
+use super::verify::{
+    extract_patch_target_paths, is_test_or_scaffold_path, parse_cargo_test_output,
+    parse_junit_summary_json,
+};
+use super::*;
+use elfin_engine::{
+    AssistantMessage, BudgetExceededReason, ContentBlock, RunResult, RunStatus, UserContent,
+};
+use std::collections::BTreeMap;
+
+fn mock_report(resolved_rate: f64, f2p: f64, p2p_ok: bool) -> SweEvalReport {
+    SweEvalReport {
+        split: "dev".to_string(),
+        model: "m".to_string(),
+        tasks_total: 2,
+        tasks_resolved: if resolved_rate >= 0.5 { 1 } else { 0 },
+        resolved_rate,
+        mean_f2p_pass_rate: f2p,
+        mean_p2p_pass_rate: if p2p_ok { 1.0 } else { 0.5 },
+        p2p_zero_regression: p2p_ok,
+        total_input_tokens: 0,
+        total_output_tokens: 0,
+        total_cache_read_tokens: 0,
+        llm_cache_hit_rate: 0.0,
+        total_elapsed_ms: 0,
+        tasks: Vec::new(),
+    }
+}
+
+#[test]
+fn junit_summary_json_and_scope_guards_work() {
+    let parsed = parse_junit_summary_json(
+        r#"{"total":10,"passed":7,"failed":3,"failures":["t1: AssertionError"]}"#,
+    )
+    .expect("parse junit summary");
+    assert_eq!(parsed.total, 10);
+    assert_eq!(parsed.passed, 7);
+    assert_eq!(parsed.failed, 3);
+
+    assert!(check_swe_scope_paths(&["crates/tools/src/fs_tools.rs".into()]).is_ok());
+    assert!(check_swe_scope_paths(&["crates/engine/src/run/turn.rs".into()]).is_ok());
+    assert!(check_swe_scope_paths(&["crates/eval/src/swe_bench.rs".into()]).is_err());
+    assert!(check_swe_scope_paths(&[]).is_err());
+}
+
+#[test]
+fn swe_pareto_gates_accept_f2p_or_resolved_gain_and_block_regressions() {
+    let base = mock_report(0.0, 0.20, true);
+    let gain_f2p = mock_report(0.0, 0.30, true);
+    let gain_res = mock_report(0.5, 0.20, true);
+    let p2p_reg = mock_report(0.5, 0.80, false);
+    let tiny_noise = mock_report(0.0, 0.22, true);
+
+    assert!(check_swe_dev_improved(&base, &gain_f2p).is_ok());
+    assert!(check_swe_dev_improved(&base, &gain_res).is_ok());
+    assert!(check_swe_dev_improved(&base, &p2p_reg).is_err());
+    assert!(check_swe_dev_improved(&base, &tiny_noise).is_err());
+
+    let base_h = mock_report(0.5, 0.60, true);
+    let ok_h = mock_report(0.5, 0.59, true);
+    let bad_h = mock_report(0.5, 0.50, true);
+    assert!(check_swe_heldout_no_regression(&base_h, &ok_h).is_ok());
+    assert!(check_swe_heldout_no_regression(&base_h, &bad_h).is_err());
+}
+
+#[test]
+fn swe_diagnostics_classify_and_excerpt_safely() {
+    assert_eq!(
+        classify_swe_failure(true, "completed", 120, 3, false, false),
+        "resolved"
+    );
+    assert_eq!(
+        classify_swe_failure(false, "error", 0, 0, false, true),
+        "runtime_error"
+    );
+    assert_eq!(
+        classify_swe_failure(false, "budget_exceeded:max_turns", 42, 0, false, false),
+        "budget_exhausted_turns"
+    );
+    assert_eq!(
+        classify_swe_failure(false, "budget_exceeded:max_tool_calls", 42, 0, false, false),
+        "budget_exhausted_tool_calls"
+    );
+    assert_eq!(
+        classify_swe_failure(false, "budget_exceeded:wall_time", 42, 0, false, false),
+        "budget_exhausted_wall_time"
+    );
+    assert_eq!(
+        classify_swe_failure(false, "completed", 0, 0, false, false),
+        "empty_patch"
+    );
+    assert_eq!(
+        classify_swe_failure(false, "completed", 50, 1, true, false),
+        "p2p_regression"
+    );
+    assert_eq!(
+        classify_swe_failure(false, "completed", 50, 2, false, false),
+        "partial_f2p"
+    );
+    assert_eq!(
+        classify_swe_failure(false, "completed", 50, 0, false, false),
+        "zero_f2p"
+    );
+
+    let mut rr = RunResult {
+        session_id: "s".into(),
+        run_id: "r".into(),
+        client_run_id: None,
+        parent_run_id: None,
+        status: RunStatus::BudgetExceeded,
+        stop_reason: None,
+        budget_reason: Some(BudgetExceededReason::MaxTurns),
+        error: None,
+        final_message: None,
+        turns: 10,
+        tool_calls: 20,
+        usage: Default::default(),
+        unconsumed_steers: Vec::new(),
+        event_seq_start: 1,
+        event_seq_end: 2,
+    };
+    assert_eq!(format_run_status(&rr), "budget_exceeded:max_turns");
+    rr.status = RunStatus::Completed;
+    rr.budget_reason = None;
+    assert_eq!(format_run_status(&rr), "completed");
+
+    let msg = AssistantMessage {
+        content: vec![ContentBlock::Text {
+            text: "你好世界\n   测试截断安全边界".to_string(),
+            phase: None,
+            item_id: None,
+            is_refusal: false,
+        }],
+        api: elfin_ir::Api::Custom(String::new()),
+        provider: "p".into(),
+        model: "m".into(),
+        usage: Default::default(),
+        stop_reason: elfin_engine::StopReason::Stop,
+        error_message: None,
+        response_id: None,
+        timestamp: 0,
+    };
+    let excerpt = extract_final_excerpt(Some(&msg), 8).expect("excerpt");
+    assert!(excerpt.ends_with("..."));
+    assert!(excerpt.chars().count() <= 8);
+}
+
+#[test]
+fn test_or_scaffold_paths_are_detected_and_infra_errors_block_promotion() {
+    for p in [
+        "conftest.py",
+        "tests/conftest.py",
+        "sub/conftest.py",
+        "pyproject.toml",
+        "pytest.ini",
+        "tests/helper.py",
+        "src/pkg/test_extra.py",
+    ] {
+        assert!(
+            is_test_or_scaffold_path(p, "python"),
+            "python scaffold expected: {p}"
+        );
+    }
+    assert!(!is_test_or_scaffold_path("src/app.py", "python"));
+    assert!(!is_test_or_scaffold_path("vulture/core.py", "python"));
+
+    assert!(is_test_or_scaffold_path("tests/it.rs", "rust"));
+    assert!(is_test_or_scaffold_path("Cargo.toml", "rust"));
+    assert!(!is_test_or_scaffold_path("src/lib.rs", "rust"));
+
+    let mut base = mock_report(0.0, 0.20, true);
+    let cand = mock_report(0.5, 0.80, true);
+    base.tasks.push(SweTaskResult {
+        task_id: "t1".into(),
+        split: "dev".into(),
+        language: "python".into(),
+        resolved: false,
+        f2p_passed: 0,
+        f2p_total: 1,
+        f2p_pass_rate: 0.0,
+        p2p_passed: 1,
+        p2p_total: 1,
+        p2p_regressed: false,
+        agent_turns: 0,
+        agent_tool_calls: 0,
+        input_tokens: 0,
+        output_tokens: 0,
+        cache_read_tokens: 0,
+        llm_cache_hit_rate: 0.0,
+        patch_bytes: 0,
+        elapsed_ms: 0,
+        top_failures: vec![],
+        run_status: "error".into(),
+        failure_category: "runtime_error".into(),
+        tool_calls_by_name: BTreeMap::new(),
+        tool_errors_by_name: BTreeMap::new(),
+        shell_pytest_runs: 0,
+        edit_failures: 0,
+        edit_multi_hunk_calls: 0,
+        final_assistant_excerpt: None,
+        shell_error_samples: vec![],
+        edit_error_samples: vec![],
+        error: None,
+    });
+    assert!(check_swe_dev_improved(&base, &cand).is_err());
+    assert!(check_swe_heldout_no_regression(&base, &cand).is_err());
+}
+
+#[test]
+fn extract_patch_target_paths_handles_new_modified_and_test_sh() {
+    let sample = "\
+diff --git a/test.sh b/test.sh
+--- a/test.sh
++++ b/test.sh
+@@ -1 +1 @@
+-a
++b
+diff --git a/tests/test_cache.py b/tests/test_cache.py
+new file mode 100644
+--- /dev/null
++++ b/tests/test_cache.py
+@@ -0,0 +1 @@
++def test_ok(): pass
+diff --git a/tests/test_config.py b/tests/test_config.py
+--- a/tests/test_config.py\t2026-01-01
++++ b/tests/test_config.py\t2026-01-02
+@@ -1 +1 @@
+-x
++y
+";
+    assert_eq!(
+        extract_patch_target_paths(sample),
+        vec![
+            "tests/test_cache.py".to_string(),
+            "tests/test_config.py".to_string(),
+        ]
+    );
+}
+
+#[test]
+fn extract_tool_result_excerpt_compacts_and_truncates_utf8_safely() {
+    let content = vec![
+        UserContent::text("  exit_code:   1\n--- stderr ---\n"),
+        UserContent::text("命令语法不正确   测试截断"),
+    ];
+    let full = extract_tool_result_excerpt(&content, 100);
+    assert_eq!(full, "exit_code: 1 --- stderr --- 命令语法不正确 测试截断");
+    let short = extract_tool_result_excerpt(&content, 20);
+    assert!(short.ends_with("..."));
+    assert!(short.chars().count() <= 20);
+}
+
+#[test]
+fn parse_cargo_test_output_handles_ok_failed_and_compile_errors() {
+    let out = "\
+running 3 tests
+test foo::one ... ok
+test foo::two ... FAILED
+test foo::three ... ok
+";
+    let summary = parse_cargo_test_output(out, "", false);
+    assert_eq!(summary.total, 3);
+    assert_eq!(summary.passed, 2);
+    assert_eq!(summary.failed, 1);
+    assert_eq!(summary.failures, vec!["foo::two: FAILED"]);
+
+    let err = parse_cargo_test_output("", "error[E0425]: cannot find value `x`", false);
+    assert_eq!(err.total, 1);
+    assert_eq!(err.passed, 0);
+    assert_eq!(err.failed, 1);
+    assert!(err.failures[0].contains("cargo test failed"));
+}
+
+#[test]
+fn swe_strategy_profile_parses_validates_and_renders_prompt() {
+    let p = SweStrategyProfile::from_json_str(
+        r#"{
+            "name": "fast-wrapup",
+            "soft_budget_warn_pct": 70,
+            "soft_budget_final_pct": 85,
+            "default_shell_timeout_ms": 45000,
+            "max_shell_timeout_ms": 240000,
+            "extra_system_guidance": "Prefer pytest -x -q."
+        }"#,
+    )
+    .expect("valid strategy json");
+    assert_eq!(p.name, "fast-wrapup");
+    assert_eq!(p.max_shell_timeout_ms, 240_000);
+    let rendered = p.render_system_prompt("Windows (cmd.exe)");
+    assert!(rendered.contains("outline: true"), "{rendered}");
+    assert!(rendered.contains("240000ms"), "{rendered}");
+    assert!(rendered.contains("Prefer pytest -x -q."), "{rendered}");
+
+    assert!(SweStrategyProfile::from_json_str(
+        r#"{ "soft_budget_warn_pct": 90, "soft_budget_final_pct": 80 }"#,
+    )
+    .is_err());
+    assert!(SweStrategyProfile::from_json_str(
+        r#"{ "default_shell_timeout_ms": 200000, "max_shell_timeout_ms": 100000 }"#,
+    )
+    .is_err());
+}

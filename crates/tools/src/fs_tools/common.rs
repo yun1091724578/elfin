@@ -1,0 +1,363 @@
+use std::collections::HashMap;
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::time::SystemTime;
+
+pub(crate) fn default_true() -> bool {
+    true
+}
+pub(crate) const BINARY_PROBE_BYTES: usize = 8192;
+pub(crate) const MAX_READ_LEDGER_ENTRIES: usize = 4096;
+/// Default `read_file` page size in lines when the caller omits `limit`. Paging a medium file in at
+/// most a couple of calls keeps within-turn context/tool-output budgets predictable.
+pub(crate) const DEFAULT_READ_WINDOW_LINES: usize = 400;
+/// Soft per-call byte ceiling for a single `read_file` page (the model pages on via `offset`).
+pub(crate) const DEFAULT_READ_WINDOW_BYTES: usize = 24 * 1024;
+/// Longest single source line rendered by `read_file` / `search_files` (minified files, lockfiles).
+pub(crate) const MAX_READ_LINE_BYTES: usize = 2000;
+pub(crate) static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FileReadStamp {
+    pub len: u64,
+    pub modified: Option<SystemTime>,
+    pub content_hash: u64,
+}
+
+#[derive(Debug, Clone)]
+struct ReadLedgerEntry {
+    stamp: FileReadStamp,
+    seq: u64,
+}
+
+/// Tracks files read or created within a [`crate::ToolsService`] instance so `edit_file` can
+/// enforce read-before-edit and detect concurrent external modifications.
+#[derive(Debug, Default)]
+pub(crate) struct ReadLedger {
+    state: Mutex<(u64, HashMap<PathBuf, ReadLedgerEntry>)>,
+}
+
+impl ReadLedger {
+    pub(crate) fn record(&self, canonical_path: PathBuf, meta: &std::fs::Metadata, bytes: &[u8]) {
+        let stamp = FileReadStamp {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            content_hash: fnv1a64(bytes),
+        };
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let (next_seq, entries) = &mut *guard;
+        *next_seq = next_seq.wrapping_add(1);
+        let seq = *next_seq;
+        if entries.len() >= MAX_READ_LEDGER_ENTRIES && !entries.contains_key(&canonical_path) {
+            if let Some(oldest_key) = entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.seq)
+                .map(|(path, _)| path.clone())
+            {
+                entries.remove(&oldest_key);
+            }
+        }
+        entries.insert(canonical_path, ReadLedgerEntry { stamp, seq });
+    }
+
+    pub(crate) fn get(&self, canonical_path: &Path) -> Option<FileReadStamp> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .1
+            .get(canonical_path)
+            .map(|entry| entry.stamp.clone())
+    }
+
+    pub(crate) fn remove(&self, canonical_path: &Path) {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .1
+            .remove(canonical_path);
+    }
+}
+
+pub(crate) enum ReadBoundedError {
+    NotRegularFile,
+    TooLarge { len: u64, limit: usize },
+    Io(std::io::Error),
+}
+
+pub(crate) fn read_regular_file_bounded(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<(std::fs::Metadata, Vec<u8>), ReadBoundedError> {
+    use std::io::Read;
+
+    let mut file = std::fs::File::open(path).map_err(ReadBoundedError::Io)?;
+    let meta = file.metadata().map_err(ReadBoundedError::Io)?;
+    if !meta.is_file() {
+        return Err(ReadBoundedError::NotRegularFile);
+    }
+    if meta.len() > max_bytes as u64 {
+        return Err(ReadBoundedError::TooLarge {
+            len: meta.len(),
+            limit: max_bytes,
+        });
+    }
+    let cap = (meta.len() as usize).min(max_bytes).min(64 * 1024);
+    let mut buf = Vec::with_capacity(cap);
+    std::io::Read::by_ref(&mut file)
+        .take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(ReadBoundedError::Io)?;
+    if buf.len() > max_bytes {
+        return Err(ReadBoundedError::TooLarge {
+            len: buf.len() as u64,
+            limit: max_bytes,
+        });
+    }
+    Ok((meta, buf))
+}
+
+pub(crate) fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+pub(crate) fn normalize_lf(s: &str) -> String {
+    if s.contains("\r\n") {
+        s.replace("\r\n", "\n")
+    } else {
+        s.to_string()
+    }
+}
+
+/// Write `data` to `target` atomically via a unique sibling temporary file + `sync_data` +
+/// platform atomic replace.
+pub(crate) fn atomic_write_file(target: &Path, data: &[u8]) -> std::io::Result<()> {
+    let parent = target.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "target path has no parent directory",
+        )
+    })?;
+    let pid = std::process::id();
+
+    let mut allocated = None;
+    for _ in 0..32 {
+        let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".elfin_tmp.{pid}.{seq}"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(f) => {
+                allocated = Some((candidate, f));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    let (tmp_path, mut tmp_file) = allocated.ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "failed to allocate unique atomic temp file",
+        )
+    })?;
+
+    let write_res = (|| -> std::io::Result<()> {
+        tmp_file.write_all(data)?;
+        tmp_file.flush()?;
+        tmp_file.sync_data()?;
+        Ok(())
+    })();
+    drop(tmp_file);
+
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+
+    if let Ok(existing_meta) = std::fs::metadata(target) {
+        let _ = std::fs::set_permissions(&tmp_path, existing_meta.permissions());
+    }
+
+    if let Err(e) = replace_file_atomically(&tmp_path, target) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn replace_file_atomically(src: &Path, dst: &Path) -> std::io::Result<()> {
+    std::fs::rename(src, dst)
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn replace_file_atomically(src: &Path, dst: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn MoveFileExW(
+            lp_existing_file_name: *const u16,
+            lp_new_file_name: *const u16,
+            dw_flags: u32,
+        ) -> i32;
+    }
+
+    let src_w: Vec<u16> = src
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let dst_w: Vec<u16> = dst
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: Both pointers are NUL-terminated UTF-16 paths valid for the duration of the call.
+    let ok = unsafe {
+        MoveFileExW(
+            src_w.as_ptr(),
+            dst_w.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+pub(crate) fn is_binary_bytes(bytes: &[u8]) -> bool {
+    let probe_len = bytes.len().min(BINARY_PROBE_BYTES);
+    bytes[..probe_len].contains(&0)
+}
+
+pub(crate) fn truncate_line(line: &str, max_bytes: usize) -> &str {
+    if line.len() <= max_bytes {
+        return line;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !line.is_char_boundary(end) {
+        end -= 1;
+    }
+    &line[..end]
+}
+
+const BASE64_TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+pub(crate) fn encode_base64(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as usize;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as usize;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as usize;
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(BASE64_TABLE[(triple >> 18) & 0x3F] as char);
+        out.push(BASE64_TABLE[(triple >> 12) & 0x3F] as char);
+        if chunk.len() > 1 {
+            out.push(BASE64_TABLE[(triple >> 6) & 0x3F] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(BASE64_TABLE[triple & 0x3F] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FileEol {
+    Lf,
+    Crlf,
+    Mixed { majority_crlf: bool },
+}
+
+pub(crate) fn detect_file_eol(body: &str) -> FileEol {
+    let crlf_count = body.matches("\r\n").count();
+    let lf_total = body.bytes().filter(|&b| b == b'\n').count();
+    let lf_only = lf_total.saturating_sub(crlf_count);
+    if crlf_count == 0 {
+        FileEol::Lf
+    } else if lf_only == 0 {
+        FileEol::Crlf
+    } else {
+        FileEol::Mixed {
+            majority_crlf: crlf_count >= lf_only,
+        }
+    }
+}
+
+pub(crate) fn splice_mixed_eol(
+    orig: &mut String,
+    norm_old: &str,
+    norm_new: &str,
+    replace_all: bool,
+    majority_crlf: bool,
+) {
+    let orig_bytes = orig.as_bytes();
+    let mut norm = String::with_capacity(orig.len());
+    let mut norm_to_orig = Vec::with_capacity(orig.len() + 1);
+    let mut i = 0usize;
+    while i < orig_bytes.len() {
+        if orig_bytes[i] == b'\r' && orig_bytes.get(i + 1) == Some(&b'\n') {
+            norm.push('\n');
+            norm_to_orig.push(i);
+            i += 2;
+        } else {
+            let Some(ch) = orig[i..].chars().next() else {
+                break;
+            };
+            let clen = ch.len_utf8();
+            for offset in 0..clen {
+                norm_to_orig.push(i + offset);
+            }
+            norm.push(ch);
+            i += clen;
+        }
+    }
+    norm_to_orig.push(orig_bytes.len());
+
+    let spans: Vec<(usize, usize)> = if replace_all {
+        norm.match_indices(norm_old)
+            .map(|(s, _)| (s, s + norm_old.len()))
+            .collect()
+    } else if let Some(s) = norm.find(norm_old) {
+        vec![(s, s + norm_old.len())]
+    } else {
+        Vec::new()
+    };
+
+    for (ns, ne) in spans.into_iter().rev() {
+        let os = norm_to_orig[ns];
+        let oe = norm_to_orig[ne];
+        let span_crlf = if orig[os..oe].contains('\n') {
+            orig[os..oe].contains("\r\n")
+        } else {
+            majority_crlf
+        };
+        let encoded_new = if span_crlf {
+            norm_new.replace('\n', "\r\n")
+        } else {
+            norm_new.to_string()
+        };
+        orig.replace_range(os..oe, &encoded_new);
+    }
+}

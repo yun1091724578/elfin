@@ -1,4 +1,7 @@
-//! Tier-2 replaceable Cordis agent main-loop plugin (`engine@1`) for `rust-cordis` (`0.2.0`).
+#![forbid(unsafe_code)]
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+
+//! Tier-2 replaceable Cordis agent main-loop plugin (`engine@1`) for `rust-cordis` (`0.2.2`).
 //!
 //! Strictly decoupled from concrete provider, tool, and persistence crates:
 //! collaborates exclusively via Cordis `"provider@1"` (required) and `"tools@1"` (optional)
@@ -15,18 +18,19 @@ pub mod session;
 pub mod tools;
 
 pub use config::{
-    validate_config, ApprovalMode, EnginePluginConfig, EvictionPolicy, SessionBackendMode,
-    PROVIDER_SERVICE_KEY,
+    validate_config, ApprovalMode, ContextBackendMode, EnginePluginConfig, EvictionPolicy,
+    SessionBackendMode, PROVIDER_SERVICE_KEY,
 };
 pub use error::{to_abi_error_payload, EngineError, EngineErrorExt, EngineErrorKind, EngineResult};
 pub use plugin::EnginePlugin;
 pub use policy::{
     build_default_tool_policy, AllowAllToolPolicy, ApprovalContract, ApprovalContractService,
-    ApprovalDecision, ApprovalProvider, ContextPolicy, ContextPolicyConfig, ContextSummarizer,
-    ContextView, CordisApprovalProvider, CordisEventObserver, DefaultContextPolicy, EnginePolicies,
-    GovernedToolPolicy, PreparedContext, ProviderContextSummarizer, RunObserver,
-    SessionApprovalPlugin, SessionApprovalService, SummarizeRequest, ToolCallContext, ToolDecision,
-    ToolPolicy, EVENT_AGENT_ANY, EVENT_AGENT_MODEL_EVENT, EVENT_AGENT_RUN_FINISHED,
+    ApprovalDecision, ApprovalProvider, CompactionDecision, CompactionStage, ContextPolicy,
+    ContextView, CordisApprovalProvider, CordisContextPolicy, CordisEventObserver, EnginePolicies,
+    GovernedToolPolicy, PassThroughContextPolicy, PreparedContext, RunObserver,
+    SessionApprovalPlugin, SessionApprovalService, ToolCallContext, ToolDecision, ToolPolicy,
+    UsageCheckpoint, CONTEXT_SERVICE_KEY, EVENT_AGENT_ANY, EVENT_AGENT_CONTEXT_COMPACTED,
+    EVENT_AGENT_CONTEXT_OVERFLOW_RETRY, EVENT_AGENT_MODEL_EVENT, EVENT_AGENT_RUN_FINISHED,
     EVENT_AGENT_RUN_STARTED, EVENT_AGENT_STEER_APPLIED, EVENT_AGENT_TOOL_DELTA,
     EVENT_AGENT_TOOL_FINISHED, EVENT_AGENT_TOOL_STARTED, EVENT_AGENT_TURN_STARTED,
     TOOL_DENIED_PREFIX,

@@ -1,0 +1,30 @@
+#![forbid(unsafe_code)]
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+
+//! Minimal Cordis CLI/TUI plugin (`cli@1`) and binary entry point for `elfin`.
+
+pub mod app;
+pub mod commands;
+pub mod config;
+pub mod editor;
+pub mod io;
+pub mod markdown;
+pub mod plugin;
+pub mod render;
+pub mod service;
+pub mod settings;
+
+pub use app::bootstrap_app;
+pub use config::{
+    build_provider_config, build_provider_config_value, cli_help_text, has_configured_api_key,
+    required_api_key_env, CliArgs, CliParseOutcome, CliPluginConfig, ProviderPreset,
+    ResolvedUiMode, UiMode,
+};
+pub use io::{StdTerminalIo, TerminalApprovalProvider, TerminalIo};
+pub use plugin::CliPlugin;
+pub use render::{HeaderState, TurnStats};
+pub use service::{CliRunSummary, CliService, CLI_SERVICE_KEY};
+pub use settings::{
+    apply_settings_to_args, build_live_provider_config, default_settings_path, load_settings_sync,
+    redact_api_key, save_settings_sync, CliSettings,
+};

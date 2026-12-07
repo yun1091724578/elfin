@@ -1,0 +1,685 @@
+use crate::editor::display_width;
+pub use crate::editor::sanitize_terminal_text;
+
+pub struct MarkdownStreamRenderer {
+    color: bool,
+    max_width: usize,
+    pending_line: String,
+    in_code_block: bool,
+    table_buf: Vec<String>,
+}
+
+impl MarkdownStreamRenderer {
+    pub fn new(color: bool) -> Self {
+        let width = crossterm::terminal::size()
+            .map(|(w, _)| (w as usize).clamp(40, 160))
+            .unwrap_or(100);
+        Self::with_width(color, width)
+    }
+
+    pub fn with_width(color: bool, max_width: usize) -> Self {
+        Self {
+            color,
+            max_width: max_width.max(30),
+            pending_line: String::new(),
+            in_code_block: false,
+            table_buf: Vec::new(),
+        }
+    }
+
+    pub fn push(&mut self, delta: &str) -> String {
+        if delta.is_empty() {
+            return String::new();
+        }
+        let clean = sanitize_terminal_text(delta);
+        let norm = if clean.contains("\r\n") || clean.contains('\r') {
+            clean.replace("\r\n", "\n").replace('\r', "\n")
+        } else {
+            clean
+        };
+        self.pending_line.push_str(&norm);
+
+        let mut out = String::new();
+        while let Some(nl_pos) = self.pending_line.find('\n') {
+            let line = self.pending_line[..nl_pos].to_string();
+            self.pending_line.drain(..=nl_pos);
+            self.process_line(&line, &mut out, true);
+        }
+        out
+    }
+
+    pub fn finish(&mut self) -> String {
+        let mut out = String::new();
+        if !self.pending_line.is_empty() {
+            let rem = std::mem::take(&mut self.pending_line);
+            self.process_line(&rem, &mut out, false);
+        }
+        self.flush_table(&mut out);
+        if self.in_code_block {
+            self.in_code_block = false;
+            out.push_str(&self.style("2", "└────────────────────────────────────────"));
+            out.push('\n');
+        }
+        out
+    }
+
+    fn style(&self, code: &str, text: &str) -> String {
+        if self.color {
+            format!("\x1b[{code}m{text}\x1b[0m")
+        } else {
+            text.to_string()
+        }
+    }
+
+    fn process_line(&mut self, line: &str, out: &mut String, trailing_nl: bool) {
+        let trimmed = line.trim_start();
+        if let Some(fence_rest) = trimmed.strip_prefix("```") {
+            self.flush_table(out);
+            if !self.in_code_block {
+                self.in_code_block = true;
+                let lang = fence_rest.trim();
+                let header = if lang.is_empty() {
+                    "┌────────────────────────────────────────".to_string()
+                } else {
+                    format!("┌─ {lang} ────────────────────────────────")
+                };
+                out.push_str(&self.style("2", &header));
+                out.push('\n');
+            } else {
+                self.in_code_block = false;
+                out.push_str(&self.style("2", "└────────────────────────────────────────"));
+                if trailing_nl {
+                    out.push('\n');
+                }
+            }
+            return;
+        }
+
+        if self.in_code_block {
+            let bar = self.style("2", "│ ");
+            let body = self.style("33", line);
+            out.push_str(&bar);
+            out.push_str(&body);
+            if trailing_nl {
+                out.push('\n');
+            }
+            return;
+        }
+
+        if is_table_candidate_line(line) {
+            self.table_buf.push(line.to_string());
+            return;
+        }
+
+        self.flush_table(out);
+        self.render_non_table_line(line, out, trailing_nl);
+    }
+
+    fn render_non_table_line(&self, line: &str, out: &mut String, trailing_nl: bool) {
+        let trimmed = line.trim();
+        if is_horizontal_rule(trimmed) {
+            let rule = "─".repeat(self.max_width.min(60));
+            out.push_str(&self.style("2", &rule));
+            if trailing_nl {
+                out.push('\n');
+            }
+            return;
+        }
+
+        if let Some((level, heading_text)) = parse_heading(line) {
+            let rendered = strip_inline_markers(heading_text);
+            let styled = if level <= 2 {
+                self.style("1;36", &rendered)
+            } else {
+                self.style("1;33", &rendered)
+            };
+            out.push_str(&styled);
+            if trailing_nl {
+                out.push('\n');
+            }
+            return;
+        }
+
+        if let Some(quote_body) = line.trim_start().strip_prefix("> ") {
+            out.push_str(&self.style("2;36", "┃ "));
+            out.push_str(&render_inline(quote_body, self.color));
+            if trailing_nl {
+                out.push('\n');
+            }
+            return;
+        }
+
+        if let Some((indent, marker, rest)) = parse_list_item(line) {
+            out.push_str(indent);
+            out.push_str(&self.style("36", marker));
+            out.push_str(&render_inline(rest, self.color));
+            if trailing_nl {
+                out.push('\n');
+            }
+            return;
+        }
+
+        out.push_str(&render_inline(line, self.color));
+        if trailing_nl {
+            out.push('\n');
+        }
+    }
+
+    fn flush_table(&mut self, out: &mut String) {
+        if self.table_buf.is_empty() {
+            return;
+        }
+        let raw_rows = std::mem::take(&mut self.table_buf);
+        if raw_rows.len() < 2 || !is_separator_row(&raw_rows[1]) {
+            for r in raw_rows {
+                self.render_non_table_line(&r, out, true);
+            }
+            return;
+        }
+
+        let header = split_table_cells(&raw_rows[0]);
+        let col_count = header.len();
+        if col_count == 0 {
+            for r in raw_rows {
+                self.render_non_table_line(&r, out, true);
+            }
+            return;
+        }
+
+        let mut rows: Vec<Vec<String>> = Vec::with_capacity(raw_rows.len() - 1);
+        rows.push(header);
+        for raw in raw_rows.iter().skip(2) {
+            if is_separator_row(raw) {
+                continue;
+            }
+            let mut cells = split_table_cells(raw);
+            cells.resize(col_count, String::new());
+            rows.push(cells);
+        }
+
+        let mut col_widths = vec![3usize; col_count];
+        for row in &rows {
+            for (idx, cell) in row.iter().enumerate() {
+                let w = display_width(&strip_inline_markers(cell));
+                if w > col_widths[idx] {
+                    col_widths[idx] = w;
+                }
+            }
+        }
+
+        let overhead = 3 * col_count + 1;
+        let avail = self.max_width.saturating_sub(overhead).max(col_count * 4);
+        fit_column_widths(&mut col_widths, avail);
+
+        let top_border = build_border('┌', '┬', '┐', &col_widths);
+        let mid_border = build_border('├', '┼', '┤', &col_widths);
+        let bot_border = build_border('└', '┴', '┘', &col_widths);
+
+        out.push_str(&self.style("2", &top_border));
+        out.push('\n');
+
+        for (row_idx, row) in rows.iter().enumerate() {
+            let wrapped_cols: Vec<Vec<String>> = row
+                .iter()
+                .enumerate()
+                .map(|(col_idx, cell)| wrap_markdown_cell(cell, col_widths[col_idx]))
+                .collect();
+            let row_height = wrapped_cols.iter().map(|c| c.len()).max().unwrap_or(1);
+
+            for line_idx in 0..row_height {
+                out.push_str(&self.style("2", "│"));
+                for (col_idx, col_lines) in wrapped_cols.iter().enumerate() {
+                    let raw_seg = col_lines.get(line_idx).map(String::as_str).unwrap_or("");
+                    let plain_w = display_width(&strip_inline_markers(raw_seg));
+                    let pad = col_widths[col_idx].saturating_sub(plain_w);
+                    let rendered = if row_idx == 0 {
+                        self.style("1;36", &strip_inline_markers(raw_seg))
+                    } else {
+                        render_inline(raw_seg, self.color)
+                    };
+                    out.push(' ');
+                    out.push_str(&rendered);
+                    for _ in 0..pad {
+                        out.push(' ');
+                    }
+                    out.push(' ');
+                    out.push_str(&self.style("2", "│"));
+                }
+                out.push('\n');
+            }
+
+            if row_idx == 0 && rows.len() > 1 {
+                out.push_str(&self.style("2", &mid_border));
+                out.push('\n');
+            }
+        }
+
+        out.push_str(&self.style("2", &bot_border));
+        out.push('\n');
+    }
+}
+
+fn is_table_candidate_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.contains('|') && split_table_cells(trimmed).len() >= 2
+}
+
+fn is_separator_row(line: &str) -> bool {
+    let cells = split_table_cells(line);
+    if cells.is_empty() {
+        return false;
+    }
+    cells.iter().all(|c| {
+        let t = c.trim();
+        !t.is_empty() && t.chars().all(|ch| ch == '-' || ch == ':') && t.chars().any(|ch| ch == '-')
+    })
+}
+
+fn split_table_cells(line: &str) -> Vec<String> {
+    let mut trimmed = line.trim();
+    if let Some(rest) = trimmed.strip_prefix('|') {
+        trimmed = rest;
+    }
+    if let Some(rest) = trimmed.strip_suffix('|') {
+        trimmed = rest;
+    }
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    trimmed
+        .split('|')
+        .map(|cell| cell.trim().to_string())
+        .collect()
+}
+
+fn build_border(left: char, mid: char, right: char, widths: &[usize]) -> String {
+    let mut s = String::new();
+    s.push(left);
+    for (idx, &w) in widths.iter().enumerate() {
+        for _ in 0..(w + 2) {
+            s.push('─');
+        }
+        if idx + 1 < widths.len() {
+            s.push(mid);
+        }
+    }
+    s.push(right);
+    s
+}
+
+fn fit_column_widths(widths: &mut [usize], avail: usize) {
+    let sum: usize = widths.iter().sum();
+    if sum <= avail {
+        return;
+    }
+    let min_col = 6usize;
+    let fixed_small: usize = widths.iter().filter(|&&w| w <= 12).sum();
+    let shrink_pool: usize = widths.iter().filter(|&&w| w > 12).sum();
+    if shrink_pool == 0 || fixed_small >= avail {
+        let per = (avail / widths.len().max(1)).max(4);
+        for w in widths.iter_mut() {
+            *w = (*w).min(per);
+        }
+        return;
+    }
+    let budget_for_wide = avail.saturating_sub(fixed_small);
+    for w in widths.iter_mut() {
+        if *w > 12 {
+            let scaled = (*w * budget_for_wide) / shrink_pool;
+            *w = scaled.max(min_col);
+        }
+    }
+}
+
+fn wrap_markdown_cell(raw: &str, max_col_width: usize) -> Vec<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return vec![String::new()];
+    }
+    let max_w = max_col_width.max(4);
+    let mut lines = Vec::new();
+    let mut cur = String::new();
+    let mut cur_plain_w = 0usize;
+
+    for ch in trimmed.chars() {
+        if ch == '\n' {
+            lines.push(cur.trim_end().to_string());
+            cur.clear();
+            cur_plain_w = 0;
+            continue;
+        }
+        let cw = display_width(&ch.to_string());
+        if cur_plain_w + cw > max_w && !cur.is_empty() {
+            // Avoid breaking inside inline ASCII word when a space exists nearby.
+            if let Some(space_pos) = cur.rfind(' ') {
+                let tail = cur[space_pos + 1..].to_string();
+                let head = cur[..space_pos].trim_end().to_string();
+                if !head.is_empty() && display_width(&strip_inline_markers(&tail)) < max_w {
+                    lines.push(head);
+                    cur = tail;
+                    cur.push(ch);
+                    cur_plain_w = display_width(&strip_inline_markers(&cur));
+                    continue;
+                }
+            }
+            lines.push(cur.trim_end().to_string());
+            cur.clear();
+            if ch != ' ' {
+                cur.push(ch);
+            }
+            cur_plain_w = display_width(&strip_inline_markers(&cur));
+        } else {
+            cur.push(ch);
+            cur_plain_w = display_width(&strip_inline_markers(&cur));
+        }
+    }
+    if !cur.is_empty() || lines.is_empty() {
+        lines.push(cur.trim_end().to_string());
+    }
+    lines
+}
+
+fn is_horizontal_rule(trimmed: &str) -> bool {
+    if trimmed.len() < 3 {
+        return false;
+    }
+    let first = trimmed.chars().next().unwrap_or(' ');
+    matches!(first, '-' | '*' | '_') && trimmed.chars().all(|c| c == first || c == ' ')
+}
+
+fn parse_heading(line: &str) -> Option<(usize, &str)> {
+    let trimmed = line.trim_start();
+    let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+    if (1..=6).contains(&hashes) {
+        let rest = &trimmed[hashes..];
+        if let Some(body) = rest.strip_prefix(' ') {
+            return Some((hashes, body.trim()));
+        }
+    }
+    None
+}
+
+fn parse_list_item(line: &str) -> Option<(&str, &str, &str)> {
+    let trimmed = line.trim_start();
+    let indent_len = line.len() - trimmed.len();
+    let indent = &line[..indent_len];
+    for bullet in ["- ", "* ", "+ "] {
+        if let Some(rest) = trimmed.strip_prefix(bullet) {
+            return Some((indent, "• ", rest));
+        }
+    }
+    let digits = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits > 0 {
+        let after = &trimmed[digits..];
+        if let Some(rest) = after.strip_prefix(". ") {
+            let marker = &trimmed[..digits + 2];
+            return Some((indent, marker, rest));
+        }
+    }
+    None
+}
+
+pub fn strip_inline_markers(input: &str) -> String {
+    render_inline(input, false)
+}
+
+pub fn render_inline(input: &str, color: bool) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    let bytes = input.as_bytes();
+
+    while i < input.len() {
+        if bytes[i] == b'`' {
+            if let Some(rel_end) = input[i + 1..].find('`') {
+                let code = &input[i + 1..i + 1 + rel_end];
+                if color {
+                    out.push_str("\x1b[33m");
+                    out.push_str(code);
+                    out.push_str("\x1b[0m");
+                } else {
+                    out.push_str(code);
+                }
+                i += 1 + rel_end + 1;
+                continue;
+            }
+        }
+
+        if input[i..].starts_with("***") {
+            if let Some(rel_end) = input[i + 3..].find("***") {
+                let inner = &input[i + 3..i + 3 + rel_end];
+                let rendered = render_inline(inner, color);
+                if color {
+                    out.push_str("\x1b[1;3m");
+                    out.push_str(&rendered);
+                    out.push_str("\x1b[0m");
+                } else {
+                    out.push_str(&rendered);
+                }
+                i += 3 + rel_end + 3;
+                continue;
+            }
+        }
+
+        if input[i..].starts_with("**") {
+            if let Some(rel_end) = input[i + 2..].find("**") {
+                let inner = &input[i + 2..i + 2 + rel_end];
+                if !inner.trim().is_empty() {
+                    let rendered = render_inline(inner, color);
+                    if color {
+                        out.push_str("\x1b[1m");
+                        out.push_str(&rendered);
+                        out.push_str("\x1b[0m");
+                    } else {
+                        out.push_str(&rendered);
+                    }
+                    i += 2 + rel_end + 2;
+                    continue;
+                }
+            }
+        }
+
+        if input[i..].starts_with("__") {
+            let prev_is_word = input[..i]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_alphanumeric() || c == '_');
+            if !prev_is_word {
+                if let Some(rel_end) = input[i + 2..].find("__") {
+                    let after_idx = i + 2 + rel_end + 2;
+                    let next_is_word = input[after_idx..]
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_alphanumeric() || c == '_');
+                    let inner = &input[i + 2..i + 2 + rel_end];
+                    let is_dunder_ident = !inner.is_empty()
+                        && inner.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+                    if !next_is_word
+                        && !inner.trim().is_empty()
+                        && !inner.starts_with(char::is_whitespace)
+                        && !inner.ends_with(char::is_whitespace)
+                        && !is_dunder_ident
+                    {
+                        let rendered = render_inline(inner, color);
+                        if color {
+                            out.push_str("\x1b[1m");
+                            out.push_str(&rendered);
+                            out.push_str("\x1b[0m");
+                        } else {
+                            out.push_str(&rendered);
+                        }
+                        i = after_idx;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        if input[i..].starts_with("~~") {
+            if let Some(rel_end) = input[i + 2..].find("~~") {
+                let inner = &input[i + 2..i + 2 + rel_end];
+                let rendered = render_inline(inner, color);
+                if color {
+                    out.push_str("\x1b[9m");
+                    out.push_str(&rendered);
+                    out.push_str("\x1b[0m");
+                } else {
+                    out.push_str(&rendered);
+                }
+                i += 2 + rel_end + 2;
+                continue;
+            }
+        }
+
+        if bytes[i] == b'*' && !input[i..].starts_with("**") {
+            let next_ok = input[i + 1..].chars().next().is_some_and(|c| c != ' ');
+            if next_ok {
+                if let Some(rel_end) = find_closing_single_star(&input[i + 1..]) {
+                    let inner = &input[i + 1..i + 1 + rel_end];
+                    let rendered = render_inline(inner, color);
+                    if color {
+                        out.push_str("\x1b[3m");
+                        out.push_str(&rendered);
+                        out.push_str("\x1b[0m");
+                    } else {
+                        out.push_str(&rendered);
+                    }
+                    i += 1 + rel_end + 1;
+                    continue;
+                }
+            }
+        }
+
+        if bytes[i] == b'[' {
+            if let Some((label, url, total_len)) = parse_markdown_link(&input[i..]) {
+                let rendered_label = render_inline(label, color);
+                if color {
+                    out.push_str("\x1b[4;36m");
+                    out.push_str(&rendered_label);
+                    out.push_str("\x1b[0m \x1b[2m(");
+                    out.push_str(url);
+                    out.push_str(")\x1b[0m");
+                } else {
+                    out.push_str(&rendered_label);
+                    out.push_str(" (");
+                    out.push_str(url);
+                    out.push(')');
+                }
+                i += total_len;
+                continue;
+            }
+        }
+
+        if let Some(ch) = input[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn find_closing_single_star(s: &str) -> Option<usize> {
+    let mut idx = 0usize;
+    let bytes = s.as_bytes();
+    while idx < s.len() {
+        if bytes[idx] == b'*' {
+            let is_double = s[idx..].starts_with("**");
+            let prev_space = idx == 0 || s[..idx].ends_with(' ');
+            if !is_double && !prev_space {
+                return Some(idx);
+            }
+            if is_double {
+                idx += 2;
+                continue;
+            }
+        }
+        let ch = s[idx..].chars().next()?;
+        idx += ch.len_utf8();
+    }
+    None
+}
+
+fn parse_markdown_link(s: &str) -> Option<(&str, &str, usize)> {
+    let rest = s.strip_prefix('[')?;
+    let close_bracket = rest.find("](")?;
+    let label = &rest[..close_bracket];
+    if label.contains('[') || label.contains(']') {
+        return None;
+    }
+    let after = &rest[close_bracket + 2..];
+    let close_paren = after.find(')')?;
+    let url = &after[..close_paren];
+    let total_len = 1 + close_bracket + 2 + close_paren + 1;
+    Some((label, url, total_len))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inline_markdown_renders_bold_code_italic_and_preserves_math_stars() {
+        let plain = render_inline(
+            "**架构治理**与`xtask/src/arch.rs`，计算 a * b 与 *斜体*",
+            false,
+        );
+        assert_eq!(plain, "架构治理与xtask/src/arch.rs，计算 a * b 与 斜体");
+
+        let colored = render_inline("**加粗** `code` [doc](https://example.com)", true);
+        assert!(colored.contains("\x1b[1m加粗\x1b[0m"));
+        assert!(colored.contains("\x1b[33mcode\x1b[0m"));
+        assert!(colored.contains("https://example.com"));
+    }
+
+    #[test]
+    fn streaming_markdown_renders_headings_lists_and_code_blocks() {
+        let mut md = MarkdownStreamRenderer::with_width(false, 80);
+        let mut out =
+            md.push("## 亮点\n1. **安全**：`fail-closed`\n```rust\nlet x = 2 * 3;\n```\n");
+        out.push_str(&md.finish());
+        assert!(out.contains("亮点\n"));
+        assert!(!out.contains("**"));
+        assert!(out.contains("│ let x = 2 * 3;"));
+    }
+
+    #[test]
+    fn cjk_markdown_table_wraps_and_aligns_box_borders() {
+        let input = "\
+| 优先级 | 问题 | 说明 |
+|---|---|---|
+| P0 | `.acl-recovery/` 残留 | 根目录有备份 json 和 `798` 行脚本，应移除或忽略 |
+| P1 | **巨型文件** | `swe_bench.rs` 3052、`arch.rs` 3594 仍是维护热点 |
+";
+        let mut md = MarkdownStreamRenderer::with_width(false, 68);
+        let mut out = String::new();
+        for chunk in input.as_bytes().chunks(17) {
+            out.push_str(&md.push(&String::from_utf8_lossy(chunk)));
+        }
+        out.push_str(&md.finish());
+
+        assert!(out.contains('┌') && out.contains('┬') && out.contains('┐'));
+        assert!(out.contains('├') && out.contains('┼') && out.contains('┤'));
+        assert!(out.contains('└') && out.contains('┴') && out.contains('┘'));
+        assert!(!out.contains("**"));
+
+        let widths: Vec<usize> = out.lines().map(display_width).collect();
+        assert!(widths.len() >= 6);
+        let first_w = widths[0];
+        assert!(
+            widths.iter().all(|&w| w == first_w),
+            "all table lines must have identical display width ({first_w}): {widths:?}\n{out}"
+        );
+    }
+
+    #[test]
+    fn inline_markdown_preserves_dunder_identifiers_and_nested_brackets() {
+        assert_eq!(
+            render_inline("call __init__ and foo__bar__baz", false),
+            "call __init__ and foo__bar__baz"
+        );
+        assert_eq!(render_inline("__bold text__", false), "bold text");
+        let link = render_inline("[a] and [b](https://example.com)", false);
+        assert!(link.contains("[a] and b (https://example.com)"), "{link}");
+    }
+}

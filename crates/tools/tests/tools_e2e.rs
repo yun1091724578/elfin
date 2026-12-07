@@ -157,7 +157,8 @@ async fn t1_tool_catalog_read_only_flags_and_config_toggles() {
             "read_file",
             "read_image",
             "search_files",
-            "shell"
+            "shell",
+            "write_file"
         ]
     );
 
@@ -166,7 +167,7 @@ async fn t1_tool_catalog_read_only_flags_and_config_toggles() {
             "read_file" | "read_image" | "search_files" => {
                 assert!(spec.read_only && spec.parallel_safe, "{spec:?}");
             }
-            "edit_file" | "shell" => {
+            "edit_file" | "shell" | "write_file" => {
                 assert!(!spec.read_only && !spec.parallel_safe, "{spec:?}");
             }
             other => panic!("unexpected tool `{other}`"),
@@ -195,6 +196,13 @@ async fn t1_tool_catalog_read_only_flags_and_config_toggles() {
         )
         .await;
     assert!(denied_edit.is_error);
+    let denied_write = ro_svc
+        .execute(
+            exec_req("write_file", json!({ "path": "b.txt", "content": "x" })),
+            CancelToken::new(),
+        )
+        .await;
+    assert!(denied_write.is_error);
     let denied_shell = ro_svc
         .execute(
             exec_req("shell", json!({ "command": "echo hi" })),
@@ -1111,4 +1119,114 @@ async fn t10_read_file_outline_and_shell_max_timeout() {
         )
         .await;
     assert!(!extended_out.is_error, "{}", text_of(&extended_out));
+}
+
+#[tokio::test]
+async fn t_write_file_create_read_ledger_and_conflict_guards() {
+    let ws = TempWorkspace::new("write_file");
+    let svc = ToolsService::new(ToolsPluginConfig::default().with_workspace_root(ws.path_str()))
+        .expect("create tools service");
+
+    // 1. Creating a nested file auto-creates parent directories and records it in ReadLedger.
+    let created = svc
+        .execute(
+            exec_req(
+                "write_file",
+                json!({
+                    "path": "nested/mod.py",
+                    "content": "def greet():\n    return 'hi'\n"
+                }),
+            ),
+            CancelToken::new(),
+        )
+        .await;
+    assert!(!created.is_error, "{}", text_of(&created));
+    assert!(text_of(&created).contains("[created: nested/mod.py"));
+
+    // Immediate edit_file succeeds without a separate read_file because write_file updated ReadLedger.
+    let edited = svc
+        .execute(
+            exec_req(
+                "edit_file",
+                json!({
+                    "path": "nested/mod.py",
+                    "old_text": "'hi'",
+                    "new_text": "'hello'"
+                }),
+            ),
+            CancelToken::new(),
+        )
+        .await;
+    assert!(!edited.is_error, "{}", text_of(&edited));
+    assert_eq!(
+        std::fs::read_to_string(ws.path().join("nested/mod.py")).unwrap(),
+        "def greet():\n    return 'hello'\n"
+    );
+
+    // 2. Overwriting an unread existing file fails closed when require_read_before_edit is true.
+    std::fs::write(ws.path().join("existing.txt"), "\u{feff}line1\r\nline2\r\n").unwrap();
+    let unread_overwrite = svc
+        .execute(
+            exec_req(
+                "write_file",
+                json!({ "path": "existing.txt", "content": "replaced\n" }),
+            ),
+            CancelToken::new(),
+        )
+        .await;
+    assert!(unread_overwrite.is_error);
+    assert!(
+        text_of(&unread_overwrite).contains("has not been read yet"),
+        "{}",
+        text_of(&unread_overwrite)
+    );
+
+    // 3. Reading existing BOM+CRLF file then calling write_file succeeds and preserves BOM+CRLF.
+    let read_existing = svc
+        .execute(
+            exec_req("read_file", json!({ "path": "existing.txt" })),
+            CancelToken::new(),
+        )
+        .await;
+    assert!(!read_existing.is_error, "{}", text_of(&read_existing));
+
+    let valid_overwrite = svc
+        .execute(
+            exec_req(
+                "write_file",
+                json!({ "path": "existing.txt", "content": "replaced\nsecond\n" }),
+            ),
+            CancelToken::new(),
+        )
+        .await;
+    assert!(!valid_overwrite.is_error, "{}", text_of(&valid_overwrite));
+    assert!(text_of(&valid_overwrite).contains("[overwrote: existing.txt"));
+    let raw_bytes = std::fs::read(ws.path().join("existing.txt")).unwrap();
+    assert!(raw_bytes.starts_with(&[0xEF, 0xBB, 0xBF]));
+    assert_eq!(
+        String::from_utf8(raw_bytes).unwrap(),
+        "\u{feff}replaced\r\nsecond\r\n"
+    );
+
+    // 4. External modification after read_file triggers content conflict on write_file.
+    std::fs::write(
+        ws.path().join("existing.txt"),
+        "\u{feff}external\r\nchange\r\n",
+    )
+    .unwrap();
+    let conflict = svc
+        .execute(
+            exec_req(
+                "write_file",
+                json!({ "path": "existing.txt", "content": "stale overwrite\n" }),
+            ),
+            CancelToken::new(),
+        )
+        .await;
+    assert!(conflict.is_error);
+    assert!(
+        text_of(&conflict).contains("content conflict"),
+        "{}",
+        text_of(&conflict)
+    );
 }

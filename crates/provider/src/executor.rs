@@ -208,7 +208,7 @@ pub async fn run_stream(
         }
     };
 
-    let request = HttpRequest {
+    let mut request = HttpRequest {
         url: built.url,
         headers: built.headers,
         body: body_bytes,
@@ -216,6 +216,7 @@ pub async fn run_stream(
 
     let max_retries = retry.max_retries;
     let mut attempt: u32 = 0;
+    let mut stripped_stream_options = false;
 
     loop {
         if cancel_group.is_cancelled() {
@@ -246,6 +247,37 @@ pub async fn run_stream(
                 return;
             }
             Err((err, partial)) => {
+                if !producer.has_emitted_content()
+                    && !cancel_group.is_cancelled()
+                    && !stripped_stream_options
+                    && err.is_stream_options_rejected()
+                    && payload
+                        .as_object_mut()
+                        .and_then(|obj| obj.remove("stream_options"))
+                        .is_some()
+                {
+                    stripped_stream_options = true;
+                    let canonical = canonicalize_json(&payload);
+                    match serde_json::to_vec(&canonical) {
+                        Ok(b) => {
+                            request.body = b;
+                            continue;
+                        }
+                        Err(e) => {
+                            producer
+                                .finish_err(
+                                    ProviderError::new(
+                                        ProviderErrorKind::Protocol,
+                                        format!("failed to serialize request payload: {e}"),
+                                    ),
+                                    partial,
+                                )
+                                .await;
+                            return;
+                        }
+                    }
+                }
+
                 let can_retry = !producer.has_emitted_content()
                     && !cancel_group.is_cancelled()
                     && attempt < max_retries
@@ -282,6 +314,10 @@ pub async fn run_stream(
 /// Tokio timer wheel registrations never overflow or panic on any platform.
 const MAX_SAFE_TIMEOUT: Duration = Duration::from_secs(365 * 24 * 3600);
 
+/// Upper bound on pre-first-chunk retry count so a misconfigured or untrusted JSON caller cannot
+/// trigger an unbounded retry loop.
+pub(crate) const MAX_SAFE_RETRIES: u32 = 16;
+
 /// Upper bound on error response bodies buffered into memory (256 KiB).
 const MAX_ERROR_BODY_BYTES: usize = 256 * 1024;
 
@@ -309,6 +345,12 @@ pub(crate) fn validate_timeouts(timeouts: TimeoutConfig) -> Result<()> {
         ("first_chunk", timeouts.first_chunk),
         ("idle", timeouts.idle),
     ] {
+        if dur.is_zero() {
+            return Err(ProviderError::new(
+                ProviderErrorKind::BadRequest,
+                format!("timeout `{name}` must be greater than zero"),
+            ));
+        }
         if dur > MAX_SAFE_TIMEOUT || now.checked_add(dur).is_none() {
             return Err(ProviderError::new(
                 ProviderErrorKind::BadRequest,
@@ -328,6 +370,12 @@ pub(crate) fn validate_retry_for_request(retry: RetryConfig) -> Result<()> {
 }
 
 fn validate_retry_with_kind(retry: RetryConfig, kind: ProviderErrorKind) -> Result<()> {
+    if retry.max_retries > MAX_SAFE_RETRIES {
+        return Err(ProviderError::new(
+            kind,
+            format!("max_retries: must be <= {MAX_SAFE_RETRIES}"),
+        ));
+    }
     let now = Instant::now();
     for (name, dur) in [
         ("initial_backoff", retry.initial_backoff),
@@ -339,6 +387,12 @@ fn validate_retry_with_kind(retry: RetryConfig, kind: ProviderErrorKind) -> Resu
                 format!("{name}: exceeds maximum supported duration"),
             ));
         }
+    }
+    if retry.max_retries > 0 && retry.initial_backoff.is_zero() {
+        return Err(ProviderError::new(
+            kind,
+            "initial_backoff: must be greater than zero when max_retries > 0",
+        ));
     }
     if retry.initial_backoff > retry.max_backoff {
         return Err(ProviderError::new(
@@ -505,23 +559,21 @@ async fn run_single_attempt(
                         && !matches!(e, Value::String(s) if s.trim().is_empty())
                 });
                 if has_error {
-                    let fallback_msg = format!(
-                        "HTTP {} error payload: {}",
-                        resp.status,
-                        body_text.chars().take(256).collect::<String>()
+                    let snippet = elfin_ir::redact_secrets_in_text(
+                        &body_text.chars().take(256).collect::<String>(),
                     );
+                    let fallback_msg = format!("HTTP {} error payload: {snippet}", resp.status);
                     let err = ProviderError::from_sse_error_object(&v, &fallback_msg)
                         .with_retry_after(retry_after);
                     return Err((err, AssistantMessage::empty_for(model)));
                 }
             }
+            let snippet =
+                elfin_ir::redact_secrets_in_text(&body_text.chars().take(256).collect::<String>());
             return Err((
                 ProviderError::new(
                     ProviderErrorKind::Protocol,
-                    format!(
-                        "expected text/event-stream response, got {media_type}: {}",
-                        body_text.chars().take(256).collect::<String>()
-                    ),
+                    format!("expected text/event-stream response, got {media_type}: {snippet}"),
                 ),
                 AssistantMessage::empty_for(model),
             ));
@@ -724,10 +776,12 @@ async fn run_single_attempt(
     //      Any buffered placeholder events (`TextStart`/`TextEnd`) are dropped without leaking!
     //    - Thinking-only (has Thinking block + usage, no visible text/tool) -> NOT empty; returns Done.
     if final_msg.is_completely_empty() {
-        if matches!(
-            final_msg.stop_reason,
-            StopReason::Refusal | StopReason::ContentFilter
-        ) {
+        if saw_terminal
+            && (matches!(
+                final_msg.stop_reason,
+                StopReason::Refusal | StopReason::ContentFilter
+            ) || (final_msg.stop_reason == StopReason::Length && final_msg.usage.output > 0))
+        {
             if let Err(err) = flush_final_pending(
                 &mut pending_events,
                 &mut emitted_start,

@@ -1,0 +1,452 @@
+use crate::config::{effective_token_thresholds, ContextPolicyConfig};
+use crate::estimate::{
+    estimate_context_tokens, estimate_text_tokens, measure_messages, IMAGE_TOKEN_ESTIMATE,
+};
+use crate::policy::{ContextPolicy, ContextView, DefaultContextPolicy};
+use crate::prune::{
+    deterministic_prefix_digest, find_safe_compaction_cut, prune_old_tool_results,
+    render_messages_for_summary,
+};
+use cordis::core::CancelToken;
+use elfin_ir::{
+    context_request_fingerprint, messages_prefix_fingerprint, Api, AssistantMessage,
+    CompactionCheckpoint, ContentBlock, ImageContent, Message, StopReason, ToolDefinition,
+    ToolResultMessage, Usage, UsageCheckpoint, UserContent,
+};
+
+fn make_tool_asst(call_id: &str, name: &str) -> Message {
+    Message::Assistant(AssistantMessage {
+        content: vec![ContentBlock::ToolCall {
+            id: call_id.to_string(),
+            name: name.to_string(),
+            arguments: serde_json::json!({}),
+            raw_arguments: "{}".to_string(),
+            parse_error: None,
+            incomplete: false,
+        }],
+        api: Api::OpenAiCompletions,
+        provider: "p".to_string(),
+        model: "m".to_string(),
+        usage: Usage::default(),
+        stop_reason: StopReason::ToolUse,
+        error_message: None,
+        response_id: None,
+        timestamp: 1,
+    })
+}
+
+fn make_tr(call_id: &str, name: &str, body: String) -> Message {
+    Message::ToolResult(ToolResultMessage {
+        tool_call_id: call_id.to_string(),
+        tool_name: name.to_string(),
+        content: vec![UserContent::text(body)],
+        is_error: false,
+        timestamp: 2,
+    })
+}
+
+#[test]
+fn safe_compaction_cut_never_splits_tool_call_from_tool_result() {
+    let msgs = vec![
+        Message::user_text("u1"),
+        make_tool_asst("c1", "read_file"),
+        make_tr("c1", "read_file", "x".repeat(2000)),
+        make_tool_asst("c2", "read_file"),
+        make_tr("c2", "read_file", "y".repeat(2000)),
+        Message::user_text("u2"),
+    ];
+    let cut = find_safe_compaction_cut(&msgs, 2, false, 1).unwrap();
+    assert_eq!(cut, 3);
+    assert!(matches!(msgs[cut], Message::Assistant(_)));
+}
+
+#[test]
+fn deterministic_pruning_keeps_recent_and_folds_older_tool_results() {
+    let mut msgs = vec![
+        Message::user_text("start"),
+        make_tool_asst("c1", "read_file"),
+        make_tr("c1", "read_file", "A".repeat(4000)),
+        make_tool_asst("c2", "search_files"),
+        make_tr("c2", "search_files", "B".repeat(4000)),
+    ];
+    let mut totals = measure_messages(&msgs);
+    prune_old_tool_results(&mut msgs, &mut totals, 1, 512, 64);
+    let Message::ToolResult(old_tr) = &msgs[2] else {
+        panic!("expected tool result");
+    };
+    let Message::ToolResult(new_tr) = &msgs[4] else {
+        panic!("expected tool result");
+    };
+    let UserContent::Text { text: old_t } = &old_tr.content[0] else {
+        panic!("expected text");
+    };
+    let UserContent::Text { text: new_t } = &new_tr.content[0] else {
+        panic!("expected text");
+    };
+    assert!(old_t.starts_with("[pruned old tool_result for `read_file`"));
+    assert_eq!(new_t.len(), 4000);
+}
+
+#[test]
+fn token_estimator_uses_fixed_image_cost_and_cjk_weighting() {
+    let img_msg = Message::User {
+        content: vec![UserContent::Image(ImageContent {
+            mime_type: "image/png".to_string(),
+            data: "A".repeat(500_000),
+            is_url: false,
+        })],
+        timestamp: 1,
+        synthetic: false,
+    };
+    let img_tokens = estimate_context_tokens(None, &[img_msg], &[]);
+    assert_eq!(img_tokens, IMAGE_TOKEN_ESTIMATE);
+
+    let cjk = "中".repeat(100);
+    let cjk_tokens = estimate_text_tokens(&cjk);
+    assert_eq!(cjk_tokens, 150);
+
+    let (soft, hard) =
+        effective_token_thresholds(&ContextPolicyConfig::default(), Some(8_192), Some(2_048));
+    assert!(
+        soft < 4_000 && hard < 5_000 && soft < hard,
+        "soft={soft} hard={hard}"
+    );
+}
+
+#[test]
+fn summary_render_and_digest_preserve_initial_goal_and_most_recent_tail() {
+    let mut msgs = Vec::new();
+    msgs.push(Message::user_text("INITIAL_GOAL_KEEP_ME"));
+    for i in 1..=60 {
+        msgs.push(Message::user_text(format!(
+            "MIDDLE_MSG_{i}_{}",
+            "x".repeat(450)
+        )));
+    }
+    msgs.push(Message::user_text("LATEST_CRITICAL_ERROR_KEEP_ME"));
+
+    let rendered = render_messages_for_summary(&msgs, 4_000);
+    assert!(rendered.contains("INITIAL_GOAL_KEEP_ME"), "{rendered}");
+    assert!(
+        rendered.contains("LATEST_CRITICAL_ERROR_KEEP_ME"),
+        "{rendered}"
+    );
+    assert!(rendered.contains("middle message(s) omitted"), "{rendered}");
+
+    let digest = deterministic_prefix_digest(&msgs);
+    assert!(digest.contains("INITIAL_GOAL_KEEP_ME"), "{digest}");
+    assert!(digest.contains("LATEST_CRITICAL_ERROR_KEEP_ME"), "{digest}");
+}
+
+#[tokio::test]
+async fn pinned_pruned_until_watermark_prevents_sliding_window_prefix_churn() {
+    let policy = DefaultContextPolicy::new(ContextPolicyConfig {
+        soft_prune_tokens: 1_200,
+        hard_compact_tokens: 2_800,
+        keep_recent_tool_results: 2,
+        keep_recent_messages: 4,
+        folded_result_min_bytes: 256,
+        ..ContextPolicyConfig::default()
+    });
+    let app = cordis::core::App::new();
+    let cancel = CancelToken::new();
+
+    let mut msgs = vec![Message::user_text("start")];
+    for i in 0..4 {
+        msgs.push(Message::Assistant(AssistantMessage {
+            content: vec![ContentBlock::ToolCall {
+                id: format!("tc_{i}"),
+                name: "read_file".into(),
+                arguments: serde_json::json!({"path": "a.rs"}),
+                raw_arguments: String::new(),
+                parse_error: None,
+                incomplete: false,
+            }],
+            api: elfin_ir::Api::OpenAiCompletions,
+            stop_reason: elfin_ir::StopReason::ToolUse,
+            usage: Default::default(),
+            model: "m".into(),
+            provider: "p".into(),
+            response_id: None,
+            error_message: None,
+            timestamp: i as u64,
+        }));
+        msgs.push(Message::ToolResult(ToolResultMessage {
+            tool_call_id: format!("tc_{i}"),
+            tool_name: "read_file".into(),
+            content: vec![UserContent::text("A".repeat(1_400))],
+            is_error: false,
+            timestamp: i as u64,
+        }));
+    }
+
+    let p1 = policy
+        .prepare_context(ContextView {
+            session_id: "s",
+            run_id: "r",
+            turn: 1,
+            model_alias: None,
+            model_context_window: None,
+            model_max_output_tokens: None,
+            system_prompt: Some("sys"),
+            messages: &msgs,
+            compaction_checkpoint: None,
+            tools: &[],
+            tool_choice: None,
+            compaction_level: 0,
+            usage_checkpoint: None,
+            ctx: &app.root,
+            cancel: &cancel,
+        })
+        .await
+        .expect("p1");
+    let cp = p1.new_checkpoint.expect("soft prune must pin pruned_until");
+    assert_eq!(cp.covered_until, 0);
+    assert!(cp.pruned_until > 0);
+    let mut prev_projected = p1.context.messages;
+
+    for step in 4..7 {
+        msgs.push(Message::Assistant(AssistantMessage {
+            content: vec![ContentBlock::ToolCall {
+                id: format!("tc_{step}"),
+                name: "read_file".into(),
+                arguments: serde_json::json!({"path": "b.rs"}),
+                raw_arguments: String::new(),
+                parse_error: None,
+                incomplete: false,
+            }],
+            api: elfin_ir::Api::OpenAiCompletions,
+            stop_reason: elfin_ir::StopReason::ToolUse,
+            usage: Default::default(),
+            model: "m".into(),
+            provider: "p".into(),
+            response_id: None,
+            error_message: None,
+            timestamp: step as u64,
+        }));
+        msgs.push(Message::ToolResult(ToolResultMessage {
+            tool_call_id: format!("tc_{step}"),
+            tool_name: "read_file".into(),
+            content: vec![UserContent::text("ok")],
+            is_error: false,
+            timestamp: step as u64,
+        }));
+
+        let next = policy
+            .prepare_context(ContextView {
+                session_id: "s",
+                run_id: "r",
+                turn: step as u32,
+                model_alias: None,
+                model_context_window: None,
+                model_max_output_tokens: None,
+                system_prompt: Some("sys"),
+                messages: &msgs,
+                compaction_checkpoint: Some(&cp),
+                tools: &[],
+                tool_choice: None,
+                compaction_level: 0,
+                usage_checkpoint: None,
+                ctx: &app.root,
+                cancel: &cancel,
+            })
+            .await
+            .expect("next");
+        assert!(
+            next.new_checkpoint.is_none(),
+            "hysteresis should hold without re-pruning under soft_prune_tokens"
+        );
+        assert_eq!(
+            &next.context.messages[..prev_projected.len()],
+            prev_projected.as_slice(),
+            "historical prefix must stay strictly append-only at step {step}"
+        );
+        prev_projected = next.context.messages;
+    }
+    app.close().await;
+}
+
+#[tokio::test]
+async fn soft_and_hard_thresholds_include_system_and_tools_with_pinned_watermark() {
+    let policy = DefaultContextPolicy::new(ContextPolicyConfig {
+        soft_prune_tokens: 400,
+        hard_compact_tokens: 900,
+        keep_recent_tool_results: 1,
+        keep_recent_messages: 2,
+        folded_result_min_bytes: 128,
+        ..ContextPolicyConfig::default()
+    });
+    let app = cordis::core::App::new();
+    let cancel = CancelToken::new();
+
+    let msgs = vec![
+        Message::user_text("start"),
+        make_tool_asst("tc_0", "read_file"),
+        make_tr("tc_0", "read_file", "A".repeat(450)),
+        make_tool_asst("tc_1", "read_file"),
+        make_tr("tc_1", "read_file", "B".repeat(450)),
+    ];
+    let cp = CompactionCheckpoint {
+        covered_until: 0,
+        pruned_until: 1,
+        summary: String::new(),
+        created_at_ms: 0,
+    };
+    let sys_prompt = "S".repeat(400);
+    let tools = vec![ToolDefinition {
+        name: "read_file".to_string(),
+        description: "D".repeat(400),
+        parameters: serde_json::json!({ "type": "object" }),
+        strict: None,
+    }];
+
+    let prepared = policy
+        .prepare_context(ContextView {
+            session_id: "s-overhead",
+            run_id: "r-overhead",
+            turn: 2,
+            model_alias: None,
+            model_context_window: None,
+            model_max_output_tokens: None,
+            system_prompt: Some(&sys_prompt),
+            messages: &msgs,
+            compaction_checkpoint: Some(&cp),
+            tools: &tools,
+            tool_choice: None,
+            compaction_level: 0,
+            usage_checkpoint: None,
+            ctx: &app.root,
+            cancel: &cancel,
+        })
+        .await
+        .expect("prepare_context");
+
+    assert!(
+        prepared.new_checkpoint.is_some(),
+        "system_prompt + tools overhead must count toward soft_prune_tokens"
+    );
+    let Message::ToolResult(old_tr) = &prepared.context.messages[2] else {
+        panic!("expected ToolResult at index 2");
+    };
+    let UserContent::Text { text } = &old_tr.content[0] else {
+        panic!("expected folded text");
+    };
+    assert!(text.starts_with("[pruned old tool_result for `read_file`"));
+    app.close().await;
+}
+
+#[tokio::test]
+async fn usage_checkpoint_positive_calibration_and_sanity_bounds() {
+    let policy = DefaultContextPolicy::new(ContextPolicyConfig {
+        soft_prune_tokens: 500,
+        hard_compact_tokens: 2_500,
+        keep_recent_tool_results: 1,
+        keep_recent_messages: 2,
+        folded_result_min_bytes: 128,
+        ..ContextPolicyConfig::default()
+    });
+    let app = cordis::core::App::new();
+    let cancel = CancelToken::new();
+
+    let prefix = vec![
+        Message::user_text("start"),
+        make_tool_asst("tc_1", "read_file"),
+        make_tr("tc_1", "read_file", "A".repeat(800)),
+    ];
+    let mut full = prefix.clone();
+    full.push(make_tool_asst("tc_2", "read_file"));
+    full.push(make_tr("tc_2", "read_file", "ok".into()));
+
+    let req_fp = context_request_fingerprint(None, Some("sys"), &[], false, false);
+    let prefix_fp = messages_prefix_fingerprint(&prefix);
+    let calibrated_uc = UsageCheckpoint {
+        measured_prompt_tokens: 520,
+        authoritative_len: prefix.len(),
+        covered_until: 0,
+        pruned_until: 0,
+        compaction_level: 0,
+        request_fingerprint: req_fp,
+        prefix_fingerprint: prefix_fp,
+    };
+    let calibrated_res = policy
+        .prepare_context(ContextView {
+            session_id: "s-cal",
+            run_id: "r-cal",
+            turn: 2,
+            model_alias: None,
+            model_context_window: None,
+            model_max_output_tokens: None,
+            system_prompt: Some("sys"),
+            messages: &full,
+            compaction_checkpoint: None,
+            tools: &[],
+            tool_choice: None,
+            compaction_level: 0,
+            usage_checkpoint: Some(&calibrated_uc),
+            ctx: &app.root,
+            cancel: &cancel,
+        })
+        .await
+        .expect("calibrated prepare");
+    assert!(
+        calibrated_res.new_checkpoint.is_some(),
+        "calibrated 520 + delta > 500 must trigger soft prune even when heuristic < 500"
+    );
+
+    let huge_msgs = vec![
+        Message::user_text("start"),
+        make_tool_asst("tc_1", "read_file"),
+        make_tr("tc_1", "read_file", "X".repeat(16_000)),
+        make_tool_asst("tc_2", "read_file"),
+        make_tr("tc_2", "read_file", "ok".into()),
+    ];
+    let dummy_uc = UsageCheckpoint {
+        measured_prompt_tokens: 20,
+        authoritative_len: huge_msgs.len(),
+        covered_until: 0,
+        pruned_until: 0,
+        compaction_level: 0,
+        request_fingerprint: context_request_fingerprint(None, None, &[], false, false),
+        prefix_fingerprint: messages_prefix_fingerprint(&huge_msgs),
+    };
+    let huge_res = policy
+        .prepare_context(ContextView {
+            session_id: "s-dummy",
+            run_id: "r-dummy",
+            turn: 2,
+            model_alias: None,
+            model_context_window: None,
+            model_max_output_tokens: None,
+            system_prompt: None,
+            messages: &huge_msgs,
+            compaction_checkpoint: None,
+            tools: &[],
+            tool_choice: None,
+            compaction_level: 0,
+            usage_checkpoint: Some(&dummy_uc),
+            ctx: &app.root,
+            cancel: &cancel,
+        })
+        .await
+        .expect("dummy prepare");
+    assert!(
+        huge_res.new_checkpoint.is_some(),
+        "sanity bounds must reject implausible dummy measured_prompt_tokens"
+    );
+    app.close().await;
+}
+
+#[test]
+fn fold_tool_result_is_idempotent_on_already_pruned_marker() {
+    let mut tr = ToolResultMessage {
+        tool_call_id: "tc_1".into(),
+        tool_name: "read_file".into(),
+        content: vec![UserContent::text("A".repeat(512))],
+        is_error: false,
+        timestamp: 1,
+    };
+    assert!(crate::prune::fold_tool_result(&mut tr, 128, 64));
+    let folded_once = tr.content.clone();
+    assert!(!crate::prune::fold_tool_result(&mut tr, 32, 64));
+    assert_eq!(tr.content, folded_once);
+}

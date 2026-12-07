@@ -1,3 +1,6 @@
+#![forbid(unsafe_code)]
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+
 //! Tier-0 pure contract crate for `elfin`.
 //!
 //! Holds provider-agnostic IR types (`Model`, `Message`, `ContentBlock`, `AssistantMessage`,
@@ -8,12 +11,19 @@
 //! Strictly zero async runtime (`tokio`), zero HTTP (`reqwest`), and zero `rust-cordis-*`
 //! dependencies — enforced by `cargo xtask arch`.
 
+pub mod context;
 pub mod engine;
 pub mod error;
 pub mod redact;
 pub mod secret;
 pub mod types;
 
+pub use context::{
+    context_request_fingerprint, messages_prefix_fingerprint, CompactionDecision, CompactionStage,
+    ContextEstimateRequest, ContextEstimateResponse, ContextOverflowRequest,
+    ContextOverflowResponse, ContextPrepareRequest, ContextPrepareResponse, UsageCheckpoint,
+    CONTEXT_SERVICE_KEY,
+};
 pub use engine::{
     unwrap_wire_args, validate_safe_session_prefix, AgentEvent, AgentEventEnvelope,
     ApprovalRequest, ApprovalResponse, BudgetExceededReason, CancelOutcome, CancelRequest,
@@ -28,7 +38,7 @@ pub use engine::{
     AGENT_EVENT_SCHEMA_VERSION, APPROVAL_SERVICE_KEY, MAX_SAFE_TIMEOUT_MS, SESSION_SERVICE_KEY,
 };
 pub use error::{EmptyResponseReason, ProviderError, ProviderErrorKind, Result, TimeoutPhase};
-pub use redact::{redact_headers, redact_url};
+pub use redact::{redact_headers, redact_secrets_in_text, redact_url};
 pub use secret::{serialize_wire_opt, SecretString};
 pub use types::{
     now_ms, Api, AssistantMessage, AssistantMessageEvent, CacheRetention, ContentBlock, Context,
@@ -140,5 +150,31 @@ mod tests {
         assert_eq!(ev, AgentEvent::Unknown);
         assert!(!ev.is_terminal());
         assert!(ev.terminal_result().is_none());
+    }
+
+    #[test]
+    fn provider_error_redacts_echoed_keys_bearer_tokens_and_urls() {
+        let body = r#"{"error":{"message":"Incorrect API key provided: sk-proj-1234567890abcdef and Bearer secret_tok_987654 at https://user:pw@proxy.local/v1?api_key=abc"}}"#;
+        let err = ProviderError::from_http_status(401, body, None);
+        assert!(
+            !err.message.contains("sk-proj-1234567890abcdef"),
+            "{}",
+            err.message
+        );
+        assert!(
+            !err.message.contains("secret_tok_987654"),
+            "{}",
+            err.message
+        );
+        assert!(!err.message.contains("pw@"), "{}", err.message);
+        assert!(!err.message.contains("api_key=abc"), "{}", err.message);
+        assert!(err.message.contains("[REDACTED_KEY]"), "{}", err.message);
+        assert!(err.message.contains("Bearer [REDACTED]"), "{}", err.message);
+
+        let sse_val: serde_json::Value = serde_json::from_str(body).unwrap();
+        let sse_err = ProviderError::from_sse_error_object(&sse_val, "fallback");
+        assert!(!sse_err.message.contains("sk-proj-1234567890abcdef"));
+        assert!(!sse_err.message.contains("secret_tok_987654"));
+        assert!(!sse_err.message.contains("pw@"));
     }
 }

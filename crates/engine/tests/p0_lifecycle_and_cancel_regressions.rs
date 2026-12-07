@@ -487,9 +487,10 @@ async fn p0_slow_store_hitting_wall_time_budget_settles_as_budget_exceeded() {
     let engine = EngineService::of(&app.root).unwrap();
     let mut req = RunRequest::user_text("s-wall-store", "hello");
     req.budget = Some(TurnBudget {
-        max_turns: 5,
-        max_tool_calls: 10,
+        max_turns: Some(5),
+        max_tool_calls: Some(10),
         max_wall_time_ms: Some(40),
+        max_cost_usd: None,
     });
     let res = tokio::time::timeout(Duration::from_secs(2), engine.run(req, None))
         .await
@@ -766,9 +767,10 @@ async fn p0_soft_budget_notices_fire_once_per_threshold_and_preserve_kv_prefix()
     let engine = EngineService::of(&app.root).unwrap();
     let mut req = RunRequest::user_text("s-soft-budget", "solve task");
     req.budget = Some(TurnBudget {
-        max_turns: 5,
-        max_tool_calls: 20,
+        max_turns: Some(5),
+        max_tool_calls: Some(20),
         max_wall_time_ms: None,
+        max_cost_usd: None,
     });
     let res = engine.run(req, None).await.unwrap();
     assert_eq!(res.status, RunStatus::Completed);

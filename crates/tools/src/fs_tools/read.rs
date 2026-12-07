@@ -1,0 +1,542 @@
+use super::common::{
+    encode_base64, is_binary_bytes, read_regular_file_bounded, truncate_line, ReadBoundedError,
+    ReadLedger, DEFAULT_READ_WINDOW_BYTES, DEFAULT_READ_WINDOW_LINES, MAX_READ_LINE_BYTES,
+};
+use crate::config::ToolsPluginConfig;
+use crate::sandbox::WorkspaceSandbox;
+use elfin_ir::{ImageContent, ToolDefinition, ToolExecutionOutput, ToolSpec, UserContent};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::path::Path;
+pub(crate) fn read_file_spec() -> ToolSpec {
+    ToolSpec::read_only_parallel(ToolDefinition {
+        name: "read_file".to_string(),
+        description: "Read UTF-8 text from a file inside the workspace with optional 1-based line offset and line limit.".to_string(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Relative or absolute path inside the workspace."
+                },
+                "offset": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "1-based starting line number (default: 1)."
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Maximum number of lines to read (default: 400, capped by config; a page is also bounded to ~24KB so use offset to page on)."
+                },
+                "outline": {
+                    "type": "boolean",
+                    "description": "Return symbol outline with line numbers instead of raw text."
+                }
+            },
+            "required": ["path"],
+            "additionalProperties": false
+        }),
+        strict: None,
+    })
+}
+
+pub(crate) fn read_image_spec() -> ToolSpec {
+    ToolSpec::read_only_parallel(ToolDefinition {
+        name: "read_image".to_string(),
+        description: "Load a workspace image file (PNG, JPEG, GIF, or WebP) as a base64 multimodal content block.".to_string(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Relative or absolute path inside the workspace."
+                }
+            },
+            "required": ["path"],
+            "additionalProperties": false
+        }),
+        strict: None,
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReadFileArgs {
+    path: String,
+    #[serde(default)]
+    offset: Option<usize>,
+    #[serde(default)]
+    limit: Option<usize>,
+    #[serde(default)]
+    outline: bool,
+}
+
+pub(crate) fn exec_read_file(
+    sandbox: &WorkspaceSandbox,
+    cfg: &ToolsPluginConfig,
+    read_ledger: &ReadLedger,
+    args: Value,
+) -> ToolExecutionOutput {
+    let parsed: ReadFileArgs = match serde_json::from_value(args) {
+        Ok(a) => a,
+        Err(e) => {
+            return ToolExecutionOutput::err_text(format!("invalid read_file arguments: {e}"))
+        }
+    };
+    let path = match sandbox.resolve_existing(&parsed.path) {
+        Ok(p) => p,
+        Err(e) => return ToolExecutionOutput::err_text(e.to_string()),
+    };
+    if path.is_dir() {
+        return ToolExecutionOutput::err_text(format!(
+            "`{}` is a directory; use `search_files` to inspect directory contents",
+            sandbox.display_rel(&path)
+        ));
+    }
+    let (meta, bytes) = match read_regular_file_bounded(&path, cfg.max_file_bytes) {
+        Ok(res) => res,
+        Err(ReadBoundedError::NotRegularFile) => {
+            return ToolExecutionOutput::err_text(format!(
+                "`{}` is not a regular file",
+                sandbox.display_rel(&path)
+            ));
+        }
+        Err(ReadBoundedError::TooLarge { len, limit }) => {
+            return ToolExecutionOutput::err_text(format!(
+                "file `{}` is {len} bytes, exceeding max_file_bytes ({limit})",
+                sandbox.display_rel(&path)
+            ));
+        }
+        Err(ReadBoundedError::Io(e)) => {
+            return ToolExecutionOutput::err_text(format!("failed to read file: {e}"));
+        }
+    };
+    if is_binary_bytes(&bytes) {
+        return ToolExecutionOutput::err_text(format!(
+            "file `{}` appears to be binary (contains NUL byte) and cannot be read as UTF-8 text",
+            sandbox.display_rel(&path)
+        ));
+    }
+    let text = match String::from_utf8(bytes) {
+        Ok(s) => s,
+        Err(_) => {
+            return ToolExecutionOutput::err_text(format!(
+                "file `{}` is not valid UTF-8 text",
+                sandbox.display_rel(&path)
+            ));
+        }
+    };
+
+    let (has_bom, body) = match text.strip_prefix('\u{feff}') {
+        Some(stripped) => (true, stripped),
+        None => (false, text.as_str()),
+    };
+    let has_crlf = body.contains("\r\n");
+
+    let rel = sandbox.display_rel(&path);
+    let lines: Vec<&str> = body.lines().collect();
+
+    let offset = parsed.offset.unwrap_or(1).max(1);
+    let limit = parsed
+        .limit
+        .unwrap_or(DEFAULT_READ_WINDOW_LINES)
+        .clamp(1, cfg.max_read_lines.max(1));
+
+    if parsed.outline {
+        if lines.is_empty() {
+            return ToolExecutionOutput::ok_text(format!("[outline: {rel} | empty (0 lines)]"));
+        }
+        if offset > lines.len() {
+            return ToolExecutionOutput::err_text(format!(
+                "offset {offset} exceeds total line count ({}) of `{rel}`",
+                lines.len()
+            ));
+        }
+        return render_file_outline(&rel, &path, &lines, offset, limit);
+    }
+
+    if lines.is_empty() {
+        read_ledger.record(path.clone(), &meta, text.as_bytes());
+        let bom_tag = if has_bom { " | BOM" } else { "" };
+        return ToolExecutionOutput::ok_text(format!("[file: {rel} | empty (0 lines){bom_tag}]"));
+    }
+
+    let total = lines.len();
+    if offset > total {
+        return ToolExecutionOutput::err_text(format!(
+            "offset {offset} exceeds total line count ({total}) of `{rel}`"
+        ));
+    }
+
+    read_ledger.record(path.clone(), &meta, text.as_bytes());
+
+    let start_idx = offset - 1;
+    let mut end_idx = start_idx.saturating_add(limit).min(total);
+    // Keep a single page compact in bytes so one read cannot consume the whole turn tool-output
+    // budget; the model can always page on with `offset`. Only shrink when the page is oversized.
+    let mut page_bytes = 0usize;
+    for (i, line) in lines[start_idx..end_idx].iter().enumerate() {
+        page_bytes = page_bytes.saturating_add(line.len().min(MAX_READ_LINE_BYTES) + 8);
+        if page_bytes > DEFAULT_READ_WINDOW_BYTES && i > 0 {
+            end_idx = start_idx + i;
+            break;
+        }
+    }
+    let mut tags = String::new();
+    if has_crlf {
+        tags.push_str(" | CRLF");
+    }
+    if has_bom {
+        tags.push_str(" | BOM");
+    }
+    let mut out = String::new();
+    out.push_str(&format!(
+        "[file: {rel} | lines {offset}-{end_idx} of {total}{tags}]\n"
+    ));
+    for (idx, line) in lines[start_idx..end_idx].iter().enumerate() {
+        out.push_str(&format!(
+            "{}: {}\n",
+            offset + idx,
+            truncate_line(line, MAX_READ_LINE_BYTES)
+        ));
+    }
+    if end_idx < total {
+        out.push_str(&format!(
+            "[... {} more line(s); pass offset={} to continue]",
+            total - end_idx,
+            end_idx + 1
+        ));
+    }
+    ToolExecutionOutput::ok_text(out)
+}
+
+#[derive(Clone, Copy)]
+enum OutlineLang {
+    Python,
+    Rust,
+    JsTs,
+    Go,
+    Markdown,
+    Generic,
+}
+
+fn detect_outline_lang(path: &Path) -> OutlineLang {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    match ext.as_deref() {
+        Some("py" | "pyi") => OutlineLang::Python,
+        Some("rs") => OutlineLang::Rust,
+        Some("js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs") => OutlineLang::JsTs,
+        Some("go") => OutlineLang::Go,
+        Some("md" | "markdown") => OutlineLang::Markdown,
+        _ => OutlineLang::Generic,
+    }
+}
+
+fn count_triple_quote_delim(line: &str, delim: &str) -> usize {
+    let mut count = 0usize;
+    let mut rest = line;
+    while let Some(pos) = rest.find(delim) {
+        count += 1;
+        rest = &rest[pos + delim.len()..];
+    }
+    count
+}
+
+fn is_rust_symbol_line(trimmed: &str) -> bool {
+    if trimmed.starts_with("//") || trimmed.starts_with("/*") || trimmed.starts_with('*') {
+        return false;
+    }
+    let mut rest = trimmed;
+    if let Some(after_pub) = rest.strip_prefix("pub") {
+        if after_pub.starts_with('(') {
+            if let Some(end) = after_pub.find(')') {
+                rest = after_pub[end + 1..].trim_start();
+            }
+        } else if after_pub.starts_with(char::is_whitespace) {
+            rest = after_pub.trim_start();
+        }
+    }
+    for kw in ["async ", "unsafe ", "const ", "default "] {
+        if let Some(next) = rest.strip_prefix(kw) {
+            rest = next.trim_start();
+        }
+    }
+    if let Some(after_extern) = rest.strip_prefix("extern ") {
+        let after_extern = after_extern.trim_start();
+        if let Some(after_quote) = after_extern.strip_prefix('"') {
+            if let Some(end_q) = after_quote.find('"') {
+                rest = after_quote[end_q + 1..].trim_start();
+            }
+        } else {
+            rest = after_extern;
+        }
+    }
+    [
+        "fn ",
+        "struct ",
+        "enum ",
+        "trait ",
+        "impl ",
+        "impl<",
+        "mod ",
+        "type ",
+        "macro_rules!",
+    ]
+    .iter()
+    .any(|prefix| rest.starts_with(prefix))
+}
+
+fn is_jsts_symbol_line(raw: &str, trimmed: &str) -> bool {
+    if trimmed.starts_with("//") || trimmed.starts_with("/*") || trimmed.starts_with('*') {
+        return false;
+    }
+    let mut rest = trimmed;
+    for kw in ["export ", "default ", "declare ", "abstract ", "async "] {
+        if let Some(next) = rest.strip_prefix(kw) {
+            rest = next.trim_start();
+        }
+    }
+    if [
+        "function ",
+        "function*",
+        "class ",
+        "interface ",
+        "type ",
+        "enum ",
+    ]
+    .iter()
+    .any(|prefix| rest.starts_with(prefix))
+    {
+        return true;
+    }
+    let indent_zero = raw.len() == trimmed.len();
+    if indent_zero
+        && (rest.starts_with("const ") || rest.starts_with("let ") || rest.starts_with("var "))
+    {
+        return rest.contains("=>") || rest.contains("= function");
+    }
+    false
+}
+
+fn is_go_symbol_line(trimmed: &str) -> bool {
+    if trimmed.starts_with("//") || trimmed.starts_with("/*") {
+        return false;
+    }
+    trimmed.starts_with("func ") || trimmed.starts_with("type ")
+}
+
+fn is_markdown_heading(trimmed: &str) -> bool {
+    let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+    (1..=6).contains(&hashes) && trimmed.as_bytes().get(hashes) == Some(&b' ')
+}
+
+fn is_generic_symbol_line(raw: &str, trimmed: &str) -> bool {
+    if raw.len() != trimmed.len() {
+        return false;
+    }
+    [
+        "class ",
+        "def ",
+        "async def ",
+        "fn ",
+        "pub fn ",
+        "struct ",
+        "enum ",
+        "trait ",
+        "impl ",
+        "func ",
+        "function ",
+        "interface ",
+    ]
+    .iter()
+    .any(|prefix| trimmed.starts_with(prefix))
+}
+
+fn render_file_outline(
+    rel: &str,
+    path: &Path,
+    lines: &[&str],
+    offset: usize,
+    limit: usize,
+) -> ToolExecutionOutput {
+    let total = lines.len();
+    let lang = detect_outline_lang(path);
+    let mut symbols: Vec<(usize, &str)> = Vec::new();
+    let mut py_triple_delim: Option<&'static str> = None;
+
+    for (idx, &raw) in lines.iter().enumerate() {
+        let line_no = idx + 1;
+        let trimmed = raw.trim_start();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let matched = match lang {
+            OutlineLang::Python => {
+                if let Some(delim) = py_triple_delim {
+                    if count_triple_quote_delim(raw, delim) % 2 == 1 {
+                        py_triple_delim = None;
+                    }
+                    false
+                } else {
+                    let is_def = trimmed.starts_with("class ")
+                        || trimmed.starts_with("def ")
+                        || trimmed.starts_with("async def ");
+                    let dq = count_triple_quote_delim(raw, "\"\"\"");
+                    let sq = count_triple_quote_delim(raw, "'''");
+                    if dq % 2 == 1 {
+                        py_triple_delim = Some("\"\"\"");
+                    } else if sq % 2 == 1 {
+                        py_triple_delim = Some("'''");
+                    }
+                    is_def
+                }
+            }
+            OutlineLang::Rust => is_rust_symbol_line(trimmed),
+            OutlineLang::JsTs => is_jsts_symbol_line(raw, trimmed),
+            OutlineLang::Go => is_go_symbol_line(trimmed),
+            OutlineLang::Markdown => is_markdown_heading(trimmed),
+            OutlineLang::Generic => is_generic_symbol_line(raw, trimmed),
+        };
+        if matched {
+            symbols.push((line_no, raw.trim_end()));
+        }
+    }
+
+    if symbols.is_empty() {
+        return ToolExecutionOutput::ok_text(format!(
+            "[outline: {rel} | {total} lines | 0 symbols matched; call read_file without outline]"
+        ));
+    }
+
+    let total_syms = symbols.len();
+    let start_pos = symbols.partition_point(|(ln, _)| *ln < offset);
+    if start_pos >= total_syms {
+        return ToolExecutionOutput::ok_text(format!(
+            "[outline: {rel} | {total} lines | 0 of {total_syms} symbol(s) from line {offset}]"
+        ));
+    }
+
+    let mut shown: Vec<(usize, &str)> = Vec::new();
+    let mut bytes = 0usize;
+    for &(ln, text) in symbols[start_pos..].iter().take(limit) {
+        let entry_len = text.len().min(160) + 12;
+        if bytes.saturating_add(entry_len) > DEFAULT_READ_WINDOW_BYTES && !shown.is_empty() {
+            break;
+        }
+        bytes = bytes.saturating_add(entry_len);
+        shown.push((ln, text));
+    }
+
+    let mut out = format!(
+        "[outline: {rel} | {total} lines | {} of {total_syms} symbol(s) from line {offset}]\n",
+        shown.len()
+    );
+    for (ln, text) in &shown {
+        out.push_str(&format!("{ln}: {}\n", truncate_line(text, 160)));
+    }
+    let next_idx = start_pos + shown.len();
+    if next_idx < total_syms {
+        let next_ln = symbols[next_idx].0;
+        out.push_str(&format!(
+            "[... {} more symbol(s); pass offset={next_ln} with outline=true to continue]",
+            total_syms - next_idx
+        ));
+    }
+    ToolExecutionOutput::ok_text(out)
+}
+
+pub(crate) fn detect_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
+/// Load a bounded regular image file (PNG, JPEG, GIF, or WebP) into an [`ImageContent`] block.
+pub fn load_image_from_path(path: &Path, max_bytes: usize) -> Result<ImageContent, String> {
+    let (_meta, bytes) = read_regular_file_bounded(path, max_bytes).map_err(|err| match err {
+        ReadBoundedError::NotRegularFile => {
+            format!("`{}` is not a regular file", path.display())
+        }
+        ReadBoundedError::TooLarge { len, limit } => format!(
+            "image `{}` is {len} bytes, exceeding max_bytes ({limit})",
+            path.display()
+        ),
+        ReadBoundedError::Io(e) => format!("failed to read `{}`: {e}", path.display()),
+    })?;
+    let mime = detect_image_mime(&bytes).ok_or_else(|| {
+        format!(
+            "`{}` is not a supported image (expected PNG, JPEG, GIF, or WebP)",
+            path.display()
+        )
+    })?;
+    Ok(ImageContent {
+        data: encode_base64(&bytes),
+        mime_type: mime.to_string(),
+        is_url: false,
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReadImageArgs {
+    path: String,
+}
+
+pub(crate) fn exec_read_image(
+    sandbox: &WorkspaceSandbox,
+    cfg: &ToolsPluginConfig,
+    args: Value,
+) -> ToolExecutionOutput {
+    let parsed: ReadImageArgs = match serde_json::from_value(args) {
+        Ok(a) => a,
+        Err(e) => return ToolExecutionOutput::err_text(format!("invalid read_image args: {e}")),
+    };
+    let canonical = match sandbox.resolve_existing(&parsed.path) {
+        Ok(p) => p,
+        Err(e) => return ToolExecutionOutput::err_text(e.to_string()),
+    };
+    let display = sandbox.display_rel(&canonical);
+    let (_meta, bytes) = match read_regular_file_bounded(&canonical, cfg.max_file_bytes) {
+        Ok(v) => v,
+        Err(ReadBoundedError::NotRegularFile) => {
+            return ToolExecutionOutput::err_text(format!("`{display}` is not a regular file"));
+        }
+        Err(ReadBoundedError::TooLarge { len, limit }) => {
+            return ToolExecutionOutput::err_text(format!(
+                "image `{display}` is {len} bytes, exceeding max_file_bytes ({limit})"
+            ));
+        }
+        Err(ReadBoundedError::Io(e)) => {
+            return ToolExecutionOutput::err_text(format!("failed to read `{display}`: {e}"));
+        }
+    };
+    let Some(mime) = detect_image_mime(&bytes) else {
+        return ToolExecutionOutput::err_text(format!(
+            "`{display}` is not a supported image (expected PNG, JPEG, GIF, or WebP)"
+        ));
+    };
+    let byte_len = bytes.len();
+    ToolExecutionOutput {
+        content: vec![
+            UserContent::text(format!("Loaded image {display} ({mime}, {byte_len} bytes)")),
+            UserContent::Image(ImageContent {
+                data: encode_base64(&bytes),
+                mime_type: mime.to_string(),
+                is_url: false,
+            }),
+        ],
+        is_error: false,
+    }
+}

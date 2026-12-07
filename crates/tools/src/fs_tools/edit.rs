@@ -1,0 +1,728 @@
+use super::common::{
+    atomic_write_file, detect_file_eol, fnv1a64, is_binary_bytes, normalize_lf,
+    read_regular_file_bounded, splice_mixed_eol, truncate_line, FileEol, ReadBoundedError,
+    ReadLedger,
+};
+use crate::config::ToolsPluginConfig;
+use crate::sandbox::WorkspaceSandbox;
+use cordis::core::CancelToken;
+use elfin_ir::{ToolDefinition, ToolExecutionOutput, ToolSpec};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::path::PathBuf;
+pub(crate) fn edit_file_spec() -> ToolSpec {
+    ToolSpec::serial(ToolDefinition {
+        name: "edit_file".to_string(),
+        description: "Replace exact text in a workspace file (preserves BOM/CRLF), apply atomic multi-hunk edits, overwrite, or create a file.".to_string(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Workspace file path."
+                },
+                "old_text": {
+                    "type": "string",
+                    "description": "Exact text to replace (unique unless replace_all)."
+                },
+                "new_text": {
+                    "type": "string",
+                    "description": "Replacement or full file text."
+                },
+                "edits": {
+                    "type": "array",
+                    "description": "Atomic sequential [{old_text, new_text, replace_all?}] hunks.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "old_text": {
+                                "type": "string",
+                                "description": "Exact text to replace."
+                            },
+                            "new_text": {
+                                "type": "string",
+                                "description": "Replacement text."
+                            },
+                            "replace_all": {
+                                "type": "boolean",
+                                "description": "Replace all matches."
+                            }
+                        },
+                        "required": ["old_text", "new_text"],
+                        "additionalProperties": false
+                    }
+                },
+                "replace_all": {
+                    "type": "boolean",
+                    "description": "Replace all matches (default: false)."
+                },
+                "create_if_missing": {
+                    "type": "boolean",
+                    "description": "Create file if missing (default: false)."
+                },
+                "overwrite": {
+                    "type": "boolean",
+                    "description": "Replace full existing file with new_text (default: false)."
+                }
+            },
+            "required": ["path"],
+            "additionalProperties": false
+        }),
+        strict: None,
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EditHunk {
+    old_text: String,
+    new_text: String,
+    #[serde(default)]
+    replace_all: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EditFileArgs {
+    path: String,
+    #[serde(default)]
+    old_text: Option<String>,
+    #[serde(default)]
+    new_text: Option<String>,
+    #[serde(default)]
+    edits: Option<Vec<EditHunk>>,
+    #[serde(default)]
+    replace_all: bool,
+    #[serde(default, alias = "create_missing")]
+    create_if_missing: bool,
+    #[serde(default)]
+    overwrite: bool,
+}
+
+pub(crate) fn exec_edit_file(
+    sandbox: &WorkspaceSandbox,
+    cfg: &ToolsPluginConfig,
+    read_ledger: &ReadLedger,
+    args: Value,
+    cancel: &CancelToken,
+) -> crate::error::ToolExecOutcome {
+    match exec_edit_file_inner(sandbox, cfg, read_ledger, args, cancel) {
+        Ok(out) => crate::error::ToolExecOutcome::Completed(out),
+        Err(message) => crate::error::ToolExecOutcome::Cancelled {
+            certainty: "not_executed",
+            message,
+        },
+    }
+}
+
+fn exec_edit_file_inner(
+    sandbox: &WorkspaceSandbox,
+    cfg: &ToolsPluginConfig,
+    read_ledger: &ReadLedger,
+    args: Value,
+    cancel: &CancelToken,
+) -> Result<ToolExecutionOutput, String> {
+    if !cfg.enable_write {
+        return Ok(ToolExecutionOutput::err_text(
+            "edit_file is disabled by workspace configuration",
+        ));
+    }
+    if cancel.is_cancelled() {
+        return Err("edit_file cancelled".to_string());
+    }
+    let parsed: EditFileArgs = match serde_json::from_value(args) {
+        Ok(a) => a,
+        Err(e) => {
+            return Ok(ToolExecutionOutput::err_text(format!(
+                "invalid edit_file arguments: {e}"
+            )));
+        }
+    };
+    if let Some(hunks) = parsed.edits.as_ref() {
+        if hunks.is_empty() {
+            return Ok(ToolExecutionOutput::err_text(
+                "edits must be non-empty when provided",
+            ));
+        }
+        if parsed.old_text.is_some()
+            || parsed.new_text.is_some()
+            || parsed.replace_all
+            || parsed.create_if_missing
+            || parsed.overwrite
+        {
+            return Ok(ToolExecutionOutput::err_text(
+                "cannot combine `edits` with `old_text`, `new_text`, `replace_all`, `create_if_missing`, or `overwrite`",
+            ));
+        }
+    } else if parsed.new_text.is_none() {
+        return Ok(ToolExecutionOutput::err_text(
+            "missing required field `new_text` (or provide `edits`)",
+        ));
+    }
+
+    let target = match sandbox.resolve_for_write(&parsed.path) {
+        Ok(p) => p,
+        Err(e) => return Ok(ToolExecutionOutput::err_text(e.to_string())),
+    };
+    let rel = sandbox.display_rel(&target);
+
+    if !target.exists() {
+        read_ledger.remove(&target);
+        if !parsed.create_if_missing {
+            return Ok(ToolExecutionOutput::err_text(format!(
+                "file `{rel}` does not exist (use `write_file` to create a new file, or pass create_if_missing: true)"
+            )));
+        }
+        if parsed.old_text.as_deref().is_some_and(|s| !s.is_empty()) {
+            return Ok(ToolExecutionOutput::err_text(
+                "cannot specify non-empty old_text when creating a new file",
+            ));
+        }
+        let new_text = parsed.new_text.as_deref().unwrap_or("");
+        if new_text.len() > cfg.max_file_bytes {
+            return Ok(ToolExecutionOutput::err_text(format!(
+                "new file `{rel}` content is {} bytes, exceeding max_file_bytes ({})",
+                new_text.len(),
+                cfg.max_file_bytes
+            )));
+        }
+        if cancel.is_cancelled() {
+            return Err("edit_file cancelled".to_string());
+        }
+        if let Some(parent) = target.parent() {
+            if let Err(e) = std::fs::create_dir_all(parent) {
+                return Ok(ToolExecutionOutput::err_text(format!(
+                    "failed to create parent directory for `{rel}`: {e}"
+                )));
+            }
+        }
+        if let Err(e) = atomic_write_file(&target, new_text.as_bytes()) {
+            return Ok(ToolExecutionOutput::err_text(format!(
+                "failed to create `{rel}`: {e}"
+            )));
+        }
+        if let Ok(meta) = std::fs::metadata(&target) {
+            let canon = std::fs::canonicalize(&target).unwrap_or_else(|_| target.clone());
+            read_ledger.record(canon, &meta, new_text.as_bytes());
+        }
+        let line_count = new_text.lines().count();
+        return Ok(ToolExecutionOutput::ok_text(format!(
+            "[created: {rel} ({} bytes, {line_count} lines)]",
+            new_text.len()
+        )));
+    }
+
+    if target.is_dir() {
+        return Ok(ToolExecutionOutput::err_text(format!(
+            "cannot edit directory `{rel}`"
+        )));
+    }
+
+    let (meta, raw_bytes) = match read_regular_file_bounded(&target, cfg.max_file_bytes) {
+        Ok(res) => res,
+        Err(ReadBoundedError::NotRegularFile) => {
+            return Ok(ToolExecutionOutput::err_text(format!(
+                "`{rel}` is not a regular file"
+            )));
+        }
+        Err(ReadBoundedError::TooLarge { len, limit }) => {
+            return Ok(ToolExecutionOutput::err_text(format!(
+                "file `{rel}` is {len} bytes, exceeding max_file_bytes ({limit})"
+            )));
+        }
+        Err(ReadBoundedError::Io(e)) => {
+            return Ok(ToolExecutionOutput::err_text(format!(
+                "failed to read `{rel}`: {e}"
+            )));
+        }
+    };
+
+    if cfg.require_read_before_edit {
+        let Some(stamp) = read_ledger.get(&target) else {
+            return Ok(ToolExecutionOutput::err_text(format!(
+                "file `{rel}` has not been read yet; call read_file on `{rel}` before editing"
+            )));
+        };
+        let current_hash = fnv1a64(&raw_bytes);
+        if stamp.content_hash != current_hash {
+            return Ok(ToolExecutionOutput::err_text(format!(
+                "file `{rel}` was modified externally since it was last read ({} -> {} bytes, content conflict); call read_file again before editing",
+                stamp.len,
+                meta.len()
+            )));
+        }
+        if stamp.len != meta.len() || stamp.modified != meta.modified().ok() {
+            read_ledger.record(target.clone(), &meta, &raw_bytes);
+        }
+    }
+    if is_binary_bytes(&raw_bytes) {
+        return Ok(ToolExecutionOutput::err_text(format!(
+            "file `{rel}` appears to be binary and cannot be edited as UTF-8 text"
+        )));
+    }
+    let existing_raw = match String::from_utf8(raw_bytes) {
+        Ok(s) => s,
+        Err(_) => {
+            return Ok(ToolExecutionOutput::err_text(format!(
+                "file `{rel}` is not valid UTF-8 text"
+            )));
+        }
+    };
+
+    let (has_bom, body) = match existing_raw.strip_prefix('\u{feff}') {
+        Some(stripped) => (true, stripped),
+        None => (false, existing_raw.as_str()),
+    };
+    let eol = detect_file_eol(body);
+    let use_crlf = matches!(
+        eol,
+        FileEol::Crlf
+            | FileEol::Mixed {
+                majority_crlf: true
+            }
+    );
+
+    let norm_body = normalize_lf(body);
+    let old_lines = norm_body.lines().count();
+
+    if parsed.overwrite {
+        if parsed.old_text.as_deref().is_some_and(|s| !s.is_empty()) || parsed.replace_all {
+            return Ok(ToolExecutionOutput::err_text(
+                "cannot specify `old_text` or `replace_all` when `overwrite` is true",
+            ));
+        }
+        let new_text = parsed.new_text.as_deref().unwrap_or("");
+        let norm_updated = normalize_lf(new_text);
+        if norm_updated.len() > cfg.max_file_bytes {
+            return Ok(ToolExecutionOutput::err_text(format!(
+                "edited content for `{rel}` would exceed max_file_bytes ({})",
+                cfg.max_file_bytes
+            )));
+        }
+        let new_lines = norm_updated.lines().count();
+        if let Some(err_out) = finalize_and_write_edit(
+            target,
+            &rel,
+            norm_updated,
+            use_crlf,
+            has_bom,
+            cfg.max_file_bytes,
+            read_ledger,
+            cancel,
+        )? {
+            return Ok(err_out);
+        }
+        return Ok(ToolExecutionOutput::ok_text(format!(
+            "[overwrote: {rel} | {old_lines} -> {new_lines} lines]"
+        )));
+    }
+
+    if let Some(hunks) = parsed.edits {
+        let mut working = norm_body;
+        let mut working_orig = matches!(eol, FileEol::Mixed { .. }).then(|| body.to_string());
+        let mut total_replaced = 0usize;
+        let mut hunk_ranges: Vec<String> = Vec::with_capacity(hunks.len());
+        let total_hunks = hunks.len();
+        for (idx, hunk) in hunks.into_iter().enumerate() {
+            if hunk.old_text.is_empty() {
+                return Ok(ToolExecutionOutput::err_text(format!(
+                    "[hunk {}/{} failed; no changes written to `{rel}`] old_text must be non-empty",
+                    idx + 1,
+                    total_hunks
+                )));
+            }
+            let norm_old = normalize_lf(&hunk.old_text);
+            let norm_new = normalize_lf(&hunk.new_text);
+            let matches = working.matches(&norm_old).count();
+            if matches == 0 {
+                return Ok(ToolExecutionOutput::err_text(format!(
+                    "[hunk {}/{} failed; no changes written to `{rel}`]\n{}",
+                    idx + 1,
+                    total_hunks,
+                    explain_old_text_mismatch(&rel, &working, &norm_old)
+                )));
+            }
+            if matches > 1 && !hunk.replace_all {
+                return Ok(ToolExecutionOutput::err_text(format!(
+                    "[hunk {}/{} failed; no changes written to `{rel}`]\n{}",
+                    idx + 1,
+                    total_hunks,
+                    format_ambiguous_match(&rel, &working, &norm_old, matches)
+                )));
+            }
+            let replaced_count = if hunk.replace_all { matches } else { 1 };
+            if !within_max_file_bytes(
+                working.len(),
+                norm_old.len(),
+                norm_new.len(),
+                replaced_count,
+                cfg.max_file_bytes,
+            ) {
+                return Ok(ToolExecutionOutput::err_text(format!(
+                    "edited content for `{rel}` would exceed max_file_bytes ({})",
+                    cfg.max_file_bytes
+                )));
+            }
+            if let Some((start_l, end_l)) = matched_line_range(&working, &norm_old, &norm_new) {
+                hunk_ranges.push(format!("L{start_l}-{end_l}"));
+            }
+            if let (Some(orig), FileEol::Mixed { majority_crlf }) = (working_orig.as_mut(), eol) {
+                splice_mixed_eol(orig, &norm_old, &norm_new, hunk.replace_all, majority_crlf);
+            }
+            working = if hunk.replace_all {
+                working.replace(&norm_old, &norm_new)
+            } else {
+                working.replacen(&norm_old, &norm_new, 1)
+            };
+            total_replaced += matches;
+        }
+        let new_lines = working.lines().count();
+        let (final_body, convert_crlf) = match working_orig {
+            Some(orig) => (orig, false),
+            None => (working, use_crlf),
+        };
+        if let Some(err_out) = finalize_and_write_edit(
+            target,
+            &rel,
+            final_body,
+            convert_crlf,
+            has_bom,
+            cfg.max_file_bytes,
+            read_ledger,
+            cancel,
+        )? {
+            return Ok(err_out);
+        }
+        let range_note = if hunk_ranges.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", hunk_ranges.join(", "))
+        };
+        return Ok(ToolExecutionOutput::ok_text(format!(
+            "[edited: {rel} | applied {total_hunks} hunk(s), replaced {total_replaced} occurrence(s), {old_lines} -> {new_lines} lines{range_note}]"
+        )));
+    }
+
+    let old_text = match parsed.old_text.as_deref() {
+        Some(s) if !s.is_empty() => s,
+        _ => {
+            return Ok(ToolExecutionOutput::err_text(
+                "old_text must be non-empty when editing an existing file",
+            ));
+        }
+    };
+    let new_text = parsed.new_text.as_deref().unwrap_or("");
+    let norm_old = normalize_lf(old_text);
+    let norm_new = normalize_lf(new_text);
+
+    let matches = norm_body.matches(&norm_old).count();
+    if matches == 0 {
+        return Ok(ToolExecutionOutput::err_text(explain_old_text_mismatch(
+            &rel, &norm_body, &norm_old,
+        )));
+    }
+    if matches > 1 && !parsed.replace_all {
+        return Ok(ToolExecutionOutput::err_text(format_ambiguous_match(
+            &rel, &norm_body, &norm_old, matches,
+        )));
+    }
+
+    let replaced_count = if parsed.replace_all { matches } else { 1 };
+    if !within_max_file_bytes(
+        norm_body.len(),
+        norm_old.len(),
+        norm_new.len(),
+        replaced_count,
+        cfg.max_file_bytes,
+    ) {
+        return Ok(ToolExecutionOutput::err_text(format!(
+            "edited content for `{rel}` would exceed max_file_bytes ({})",
+            cfg.max_file_bytes
+        )));
+    }
+
+    let range_note = matched_line_range(&norm_body, &norm_old, &norm_new)
+        .map(|(s, e)| format!(" (around L{s}-{e})"))
+        .unwrap_or_default();
+    let (final_body, convert_crlf, new_lines) = if let FileEol::Mixed { majority_crlf } = eol {
+        let mut orig = body.to_string();
+        splice_mixed_eol(
+            &mut orig,
+            &norm_old,
+            &norm_new,
+            parsed.replace_all,
+            majority_crlf,
+        );
+        let lines = orig.lines().count();
+        (orig, false, lines)
+    } else {
+        let norm_updated = if parsed.replace_all {
+            norm_body.replace(&norm_old, &norm_new)
+        } else {
+            norm_body.replacen(&norm_old, &norm_new, 1)
+        };
+        let lines = norm_updated.lines().count();
+        (norm_updated, use_crlf, lines)
+    };
+
+    if let Some(err_out) = finalize_and_write_edit(
+        target,
+        &rel,
+        final_body,
+        convert_crlf,
+        has_bom,
+        cfg.max_file_bytes,
+        read_ledger,
+        cancel,
+    )? {
+        return Ok(err_out);
+    }
+
+    Ok(ToolExecutionOutput::ok_text(format!(
+        "[edited: {rel} | replaced {matches} occurrence(s), {old_lines} -> {new_lines} lines{range_note}]"
+    )))
+}
+
+fn within_max_file_bytes(
+    body_len: usize,
+    old_len: usize,
+    new_len: usize,
+    replaced_count: usize,
+    max_file_bytes: usize,
+) -> bool {
+    old_len
+        .checked_mul(replaced_count)
+        .and_then(|removed| body_len.checked_sub(removed))
+        .and_then(|rem| {
+            new_len
+                .checked_mul(replaced_count)
+                .and_then(|added| rem.checked_add(added))
+        })
+        .is_some_and(|len| len <= max_file_bytes)
+}
+
+fn matched_line_range(haystack: &str, needle: &str, replacement: &str) -> Option<(usize, usize)> {
+    let idx = haystack.find(needle)?;
+    let start_line = haystack[..idx].bytes().filter(|&b| b == b'\n').count() + 1;
+    let rep_lines = replacement.split('\n').count().max(1);
+    let end_line = start_line + rep_lines - 1;
+    Some((start_line, end_line))
+}
+
+fn format_ambiguous_match(rel: &str, norm_body: &str, norm_old: &str, matches: usize) -> String {
+    let mut out = format!(
+        "old_text matched {matches} locations in `{rel}`; provide more surrounding context or set replace_all: true"
+    );
+    for (line_no, first_line) in occurrence_line_numbers(norm_body, norm_old)
+        .into_iter()
+        .take(8)
+    {
+        out.push_str(&format!(
+            "\n- line {line_no}: {}",
+            truncate_line(&first_line, 120)
+        ));
+    }
+    if matches > 8 {
+        out.push_str(&format!("\n[... {} more occurrence(s)]", matches - 8));
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn finalize_and_write_edit(
+    target: PathBuf,
+    rel: &str,
+    norm_updated: String,
+    use_crlf: bool,
+    has_bom: bool,
+    max_file_bytes: usize,
+    read_ledger: &ReadLedger,
+    cancel: &CancelToken,
+) -> Result<Option<ToolExecutionOutput>, String> {
+    let mut final_text = if use_crlf {
+        let lf_count = norm_updated.bytes().filter(|&b| b == b'\n').count();
+        if norm_updated.len().saturating_add(lf_count) > max_file_bytes {
+            return Ok(Some(ToolExecutionOutput::err_text(format!(
+                "edited content for `{rel}` would exceed max_file_bytes ({max_file_bytes})"
+            ))));
+        }
+        norm_updated.replace('\n', "\r\n")
+    } else {
+        norm_updated
+    };
+    if has_bom && !final_text.starts_with('\u{feff}') {
+        if final_text.len().saturating_add(3) > max_file_bytes {
+            return Ok(Some(ToolExecutionOutput::err_text(format!(
+                "edited content for `{rel}` would exceed max_file_bytes ({max_file_bytes})"
+            ))));
+        }
+        final_text.insert(0, '\u{feff}');
+    }
+    if final_text.len() > max_file_bytes {
+        return Ok(Some(ToolExecutionOutput::err_text(format!(
+            "edited content for `{rel}` is {} bytes, exceeding max_file_bytes ({max_file_bytes})",
+            final_text.len()
+        ))));
+    }
+    if cancel.is_cancelled() {
+        return Err("edit_file cancelled".to_string());
+    }
+    if let Err(e) = atomic_write_file(&target, final_text.as_bytes()) {
+        return Ok(Some(ToolExecutionOutput::err_text(format!(
+            "failed to write `{rel}`: {e}"
+        ))));
+    }
+    if let Ok(new_meta) = std::fs::metadata(&target) {
+        read_ledger.record(target, &new_meta, final_text.as_bytes());
+    }
+    Ok(None)
+}
+
+fn occurrence_line_numbers(haystack: &str, needle: &str) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    if needle.is_empty() {
+        return out;
+    }
+    let mut from = 0usize;
+    while let Some(pos) = haystack[from..].find(needle) {
+        let abs = from + pos;
+        let line_no = haystack[..abs].bytes().filter(|&b| b == b'\n').count() + 1;
+        let first_line = haystack[abs..]
+            .split('\n')
+            .next()
+            .unwrap_or_default()
+            .to_string();
+        out.push((line_no, first_line));
+        from = abs + needle.len().max(1);
+        if from >= haystack.len() {
+            break;
+        }
+    }
+    out
+}
+
+/// Normalize a single line for fuzzy comparison: trim and collapse internal whitespace runs.
+fn squeeze_line(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut prev_space = false;
+    for ch in line.trim().chars() {
+        if ch.is_whitespace() {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch);
+            prev_space = false;
+        }
+    }
+    out
+}
+
+/// Build an actionable `old_text not found` diagnostic: point at the closest region in the file and
+/// render a unified-ish excerpt so the model can copy the exact text instead of re-reading the file.
+fn explain_old_text_mismatch(rel: &str, body: &str, old: &str) -> String {
+    let body_lines: Vec<&str> = body.split('\n').collect();
+    let total = body_lines.len();
+
+    // Probe lines of `old_text`, preferring non-trivial ones (longest first).
+    let mut probes: Vec<(&str, usize)> = old
+        .split('\n')
+        .enumerate()
+        .filter(|(_, l)| l.trim().chars().count() >= 4)
+        .map(|(idx, l)| (l, idx))
+        .collect();
+    probes.sort_by_key(|(l, _)| std::cmp::Reverse(l.trim().len()));
+
+    let mut best: Option<(usize, usize, &str)> = None; // (score, body_line_idx, probe)
+    for (probe, _) in probes.iter().take(24) {
+        let squeezed_probe = squeeze_line(probe);
+        if squeezed_probe.is_empty() {
+            continue;
+        }
+        for (idx, cand) in body_lines.iter().enumerate() {
+            let squeezed_cand = squeeze_line(cand);
+            if squeezed_cand.is_empty() {
+                continue;
+            }
+            let score = {
+                let exact = usize::from(squeezed_cand == squeezed_probe) * 1000;
+                let contains = usize::from(
+                    squeezed_cand.contains(&squeezed_probe)
+                        || squeezed_probe.contains(&squeezed_cand),
+                ) * 200;
+                exact + contains + squeezed_probe.len().min(120)
+            };
+            if best.is_none_or(|(prev, _, _)| score > prev) {
+                best = Some((score, idx, *probe));
+            }
+        }
+    }
+
+    let mut out = format!(
+        "old_text not found in `{rel}` ({total} lines); it must match the file byte-for-byte apart from line endings."
+    );
+    // Trailing-whitespace / indentation diagnostics for the model's own text.
+    let old_lines: Vec<&str> = old.split('\n').collect();
+    let has_crlf = old.contains("\r\n");
+    if has_crlf {
+        out.push_str(
+            "\n- your old_text contains CRLF line endings; the file section is normalized to LF",
+        );
+    }
+    let tabs = old_lines.iter().filter(|l| l.starts_with('\t')).count();
+    let spaces = old_lines
+        .iter()
+        .filter(|l| l.starts_with("    ") || l.starts_with("  "))
+        .count();
+    if tabs > 0 || spaces > 0 {
+        out.push_str(&format!(
+            "\n- indentation detected in your old_text: {tabs} tab-indented line(s), {spaces} space-indented line(s)"
+        ));
+    }
+    let trailing: Vec<usize> = old_lines
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| l.len() != l.trim_end().len())
+        .map(|(i, _)| i + 1)
+        .take(5)
+        .collect();
+    if !trailing.is_empty() {
+        out.push_str(&format!(
+            "\n- trailing whitespace on your old_text line(s): {trailing:?} (the file may not have it)"
+        ));
+    }
+
+    match best {
+        Some((_, idx, probe)) => {
+            let start = idx.saturating_sub(3);
+            let end = (idx + old_lines.len().max(1) + 2).min(total);
+            out.push_str(&format!(
+                "\n- closest match around line {}: your probe `{}` vs file `{}`",
+                idx + 1,
+                truncate_line(probe.trim(), 120),
+                truncate_line(body_lines[idx].trim(), 120)
+            ));
+            out.push_str(&format!(
+                "\n- exact file text at lines {}-{}:",
+                start + 1,
+                end
+            ));
+            for (off, line) in body_lines[start..end].iter().enumerate() {
+                out.push_str(&format!("\n{}: {}", start + off + 1, line));
+            }
+            out.push_str(
+                "\n- copy `old_text` verbatim from the excerpt above (or narrow it to a unique shorter snippet)",
+            );
+        }
+        None => out.push_str(
+            "\n- no similar line found; call read_file on this region to locate the exact text",
+        ),
+    }
+    if total > 0 {
+        out.push_str(&format!(
+            "\n[file: {rel} | {total} line(s)] use read_file with offset/limit to page through it"
+        ));
+    }
+    out
+}

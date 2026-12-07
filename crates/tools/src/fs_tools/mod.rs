@@ -1,0 +1,27 @@
+//! Workspace-confined filesystem tools: `read_file`, `edit_file`, and `search_files`.
+//!
+//! Hardening invariants:
+//! - `read_file` strips leading UTF-8 BOM for display and records a `(len, mtime, content_hash)`
+//!   fingerprint in [`ReadLedger`];
+//! - `edit_file` enforces read-before-edit & external-modification conflict checks (for existing
+//!   files when `require_read_before_edit` is enabled), preserves original UTF-8 BOM and CRLF/LF
+//!   line endings across edits, and commits atomically via unique sibling temp file + `sync_data`
+//!   + atomic replace (`MoveFileExW` on Windows, `rename` on Unix);
+//! - `search_files` honors workspace `.gitignore` rules (including negation `!` and `**` globs)
+//!   when `respect_gitignore` is enabled.
+
+mod common;
+mod edit;
+mod read;
+mod search;
+#[cfg(test)]
+mod tests;
+
+pub(crate) use common::{
+    atomic_write_file, detect_file_eol, fnv1a64, is_binary_bytes, normalize_lf,
+    read_regular_file_bounded, FileEol, ReadBoundedError, ReadLedger,
+};
+pub(crate) use edit::{edit_file_spec, exec_edit_file, finalize_and_write_edit};
+pub use read::load_image_from_path;
+pub(crate) use read::{exec_read_file, exec_read_image, read_file_spec, read_image_spec};
+pub(crate) use search::{exec_search_files, search_files_spec};

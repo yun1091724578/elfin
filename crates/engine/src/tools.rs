@@ -455,6 +455,16 @@ pub(crate) async fn execute_single_tool_with_deltas(
             let output = after_tool(denied, max_output_bytes, max_image_bytes);
             return build_tool_result(call, output, clock);
         }
+        Err(err) if err.kind == crate::error::EngineErrorKind::Cancelled => {
+            return make_not_started_result(
+                call,
+                &format!(
+                    "tool `{}` approval/policy cancelled before execution: {err}",
+                    call.name
+                ),
+                clock,
+            );
+        }
         Err(err) => {
             let denied = ToolExecutionOutput::err_text(format!(
                 "{TOOL_DENIED_PREFIX} tool policy error (fail-closed): {err}"
@@ -490,9 +500,10 @@ pub(crate) async fn execute_single_tool_with_deltas(
                 Ok(res) => res,
                 Err(_) => {
                     tool_cancel.cancel();
-                    Ok(ToolExecutionOutput::err_text(
-                        "tool post-policy timed out (fail-closed)",
-                    ))
+                    Ok(ToolExecutionOutput::err_text(format!(
+                        "{TOOL_OUTCOME_UNKNOWN_PREFIX} tool `{}` already executed, but post-policy timed out (fail-closed); do not blindly repeat side-effecting calls",
+                        call.name
+                    )))
                 }
             }
         }
@@ -500,9 +511,10 @@ pub(crate) async fn execute_single_tool_with_deltas(
     };
     let mut output = match after_res {
         Ok(shaped) => shaped,
-        Err(err) => {
-            ToolExecutionOutput::err_text(format!("tool post-policy error (fail-closed): {err}"))
-        }
+        Err(err) => ToolExecutionOutput::err_text(format!(
+            "{TOOL_OUTCOME_UNKNOWN_PREFIX} tool `{}` already executed, but post-policy failed (fail-closed): {err}; do not blindly repeat side-effecting calls",
+            call.name
+        )),
     };
     if args_rewritten {
         output.content.insert(

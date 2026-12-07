@@ -4,8 +4,14 @@
 use crate::config::PROVIDER_SERVICE_KEY;
 use crate::error::classify_provider_call_error;
 use crate::error::EngineError;
-use crate::policy::context::{context_byte_size, ContextView, PreparedContext};
+use crate::policy::context::{
+    context_byte_size, sanitize_context_for_recovery, ContextView, PreparedContext,
+};
+use crate::policy::UsageCheckpoint;
 use crate::run::budget::AbortReason;
+use crate::run::recovery::{
+    classify_provider_error_recovery, settle_overflow_retry, RecoveryDecision,
+};
 use crate::run::route::{
     canonicalize_and_extract_tool_calls, classify_tool_call_shape, route_done_message,
     strip_all_tool_calls, RouteAction,
@@ -16,9 +22,9 @@ use crate::run::tool_phase::{recover_truncated_tools, run_tool_phase, ToolPhaseC
 use crate::session::{Clock, SessionRunGuard};
 use cordis::core::{CallOptions, Ctx};
 use elfin_ir::{
-    AgentEvent, Api, AssistantMessage, AssistantMessageEvent, BudgetExceededReason, ContentBlock,
-    Context, ModelRef, ProviderCallRequest, ProviderErrorKind, StopReason, ToolChoice, Usage,
-    WireStreamOptions,
+    context_request_fingerprint, messages_prefix_fingerprint, AgentEvent, Api, AssistantMessage,
+    AssistantMessageEvent, BudgetExceededReason, CompactionStage, ContentBlock, Context, ModelRef,
+    ProviderErrorKind, StopReason, ToolChoice, Usage, WireStreamOptions,
 };
 use serde::Deserialize;
 use std::sync::Arc;
@@ -136,6 +142,8 @@ pub(crate) enum ProviderStreamOutcome {
     ProviderError {
         kind: ProviderErrorKind,
         message: String,
+        status: Option<u16>,
+        provider_code: Option<String>,
         partial: Option<AssistantMessage>,
     },
     Cancelled {
@@ -418,10 +426,18 @@ impl PartialAccumulator {
     }
 }
 
+#[derive(serde::Serialize)]
+struct BorrowedProviderCallRequest<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<ModelRef>,
+    context: &'a Context,
+    options: &'a WireStreamOptions,
+}
+
 fn open_provider_stream(
     ctx: &Ctx,
     params: &TurnCallParams<'_>,
-    context: Context,
+    context: &Context,
     state: &RunState,
 ) -> std::result::Result<cordis::core::AsyncStream, Box<ProviderStreamOutcome>> {
     if state.budget.is_cancelled() {
@@ -430,15 +446,27 @@ fn open_provider_stream(
     if state.budget.is_wall_time_expired() {
         return Err(Box::new(ProviderStreamOutcome::WallTimeExceeded));
     }
-    let call_req = ProviderCallRequest {
+    let effective_options =
+        if state.strip_reasoning && params.provider_options.reasoning_effort.is_some() {
+            let mut opts = params.provider_options.clone();
+            opts.reasoning_effort = None;
+            Some(opts)
+        } else {
+            None
+        };
+    let call_req = BorrowedProviderCallRequest {
         model: params.model_alias.map(|s| ModelRef::Alias(s.to_string())),
         context,
-        options: params.provider_options.clone(),
+        options: effective_options
+            .as_ref()
+            .unwrap_or(params.provider_options),
     };
     let req_val = serde_json::to_value(&call_req).map_err(|err| {
         Box::new(ProviderStreamOutcome::ProviderError {
             kind: ProviderErrorKind::Protocol,
             message: format!("failed to serialize provider@1 request: {err}"),
+            status: None,
+            provider_code: None,
             partial: None,
         })
     })?;
@@ -458,10 +486,12 @@ fn open_provider_stream(
         if state.budget.is_wall_time_expired() {
             return Box::new(ProviderStreamOutcome::WallTimeExceeded);
         }
-        let (kind, msg) = classify_provider_call_error(&err);
+        let (kind, msg, status, provider_code) = classify_provider_call_error(&err);
         Box::new(ProviderStreamOutcome::ProviderError {
             kind,
             message: msg,
+            status,
+            provider_code,
             partial: None,
         })
     })
@@ -470,7 +500,7 @@ fn open_provider_stream(
 pub(crate) async fn call_provider_turn(
     ctx: &Ctx,
     params: TurnCallParams<'_>,
-    context: Context,
+    context: &Context,
     clock: &dyn Clock,
     state: &mut RunState,
 ) -> ProviderStreamOutcome {
@@ -487,13 +517,13 @@ pub(crate) async fn call_provider_turn(
             _ = state.budget.cancelled() => {
                 drop(provider_stream);
                 let partial = acc.snapshot(StopReason::Aborted, clock);
-                add_partial_usage(&mut state.cumulative_usage, &partial);
+                add_partial_usage(state, &partial);
                 return ProviderStreamOutcome::Cancelled { partial };
             }
             _ = state.budget.wait_wall_deadline() => {
                 drop(provider_stream);
                 let partial = acc.snapshot(StopReason::Aborted, clock);
-                add_partial_usage(&mut state.cumulative_usage, &partial);
+                add_partial_usage(state, &partial);
                 return ProviderStreamOutcome::WallTimeExceeded;
             }
             item = provider_stream.next() => item,
@@ -521,12 +551,14 @@ async fn handle_provider_stream_item(
                 Ok(e) => e,
                 Err(err) => {
                     let partial = acc.snapshot(StopReason::Error, clock);
-                    add_partial_usage(&mut state.cumulative_usage, &partial);
+                    add_partial_usage(state, &partial);
                     return Some(ProviderStreamOutcome::ProviderError {
                         kind: ProviderErrorKind::Protocol,
                         message: format!(
                             "provider@1::stream emitted invalid AssistantMessageEvent: {err}"
                         ),
+                        status: None,
+                        provider_code: None,
                         partial,
                     });
                 }
@@ -545,19 +577,23 @@ async fn handle_provider_stream_item(
 
             match ev {
                 AssistantMessageEvent::Done { message, .. } => {
-                    state.cumulative_usage.saturating_add_assign(&message.usage);
+                    record_turn_usage(state, &message.usage);
                     Some(ProviderStreamOutcome::Done(message))
                 }
                 AssistantMessageEvent::Error {
                     error,
                     message,
+                    status,
+                    provider_code,
                     partial,
                     ..
                 } => {
-                    state.cumulative_usage.saturating_add_assign(&partial.usage);
+                    record_turn_usage(state, &partial.usage);
                     Some(ProviderStreamOutcome::ProviderError {
                         kind: error,
                         message,
+                        status,
+                        provider_code,
                         partial: Some(partial),
                     })
                 }
@@ -566,11 +602,13 @@ async fn handle_provider_stream_item(
         }
         Ok(None) => {
             let partial = acc.snapshot(StopReason::Error, clock);
-            add_partial_usage(&mut state.cumulative_usage, &partial);
+            add_partial_usage(state, &partial);
             Some(ProviderStreamOutcome::ProviderError {
                 kind: ProviderErrorKind::Protocol,
                 message: "provider@1 stream ended (EOF) without terminal Done/Error event"
                     .to_string(),
+                status: None,
+                provider_code: None,
                 partial,
             })
         }
@@ -581,14 +619,16 @@ async fn handle_provider_stream_item(
                 StopReason::Error
             };
             let partial = acc.snapshot(stop_reason, clock);
-            add_partial_usage(&mut state.cumulative_usage, &partial);
+            add_partial_usage(state, &partial);
             if state.budget.is_cancelled() {
                 return Some(ProviderStreamOutcome::Cancelled { partial });
             }
-            let (kind, msg) = classify_provider_call_error(&err);
+            let (kind, msg, status, provider_code) = classify_provider_call_error(&err);
             Some(ProviderStreamOutcome::ProviderError {
                 kind,
                 message: msg,
+                status,
+                provider_code,
                 partial,
             })
         }
@@ -611,22 +651,53 @@ pub(crate) async fn run_one_turn(
         .await;
 
     let (mut context, mut sent_bytes) = match assemble_context(plan, env, turn, state).await {
-        ContextStep::Ready(prepared) => {
+        ContextStep::Ready(mut prepared) => {
             if let Some(cp) = prepared.new_checkpoint {
                 state.journal.stage_compaction_checkpoint(cp);
             }
+            if prepared.decision.stage != CompactionStage::None {
+                state
+                    .sink
+                    .emit(
+                        AgentEvent::ContextCompacted {
+                            turn,
+                            stage: prepared.decision.stage,
+                            cut_at: prepared.decision.cut_at,
+                            tokens_before: prepared.decision.tokens_before,
+                            tokens_after: prepared.decision.tokens_after,
+                            compaction_level: prepared.decision.compaction_level,
+                        },
+                        &state.budget,
+                    )
+                    .await;
+            }
+            sanitize_context_for_recovery(
+                &mut prepared.context,
+                state.strip_images,
+                state.strip_reasoning,
+            );
             let sz = context_byte_size(&prepared.context);
             (prepared.context, sz)
         }
         ContextStep::Stop(directive) => return *directive,
     };
 
-    const MAX_OVERFLOW_RETRIES_HARD_CAP: u32 = 8;
-
     let base_compaction_level = state.compaction_level;
     let mut overflow_attempt = 0u32;
 
     loop {
+        let sent_auth_len = state.journal.messages().len();
+        let sent_covered_until = state.journal.compaction().map_or(0, |cp| cp.covered_until);
+        let sent_pruned_until = state.journal.compaction().map_or(0, |cp| cp.pruned_until);
+        let sent_req_fp = context_request_fingerprint(
+            plan.model_alias.as_deref(),
+            state.journal.effective_system_prompt().as_deref(),
+            &env.catalog.definitions,
+            state.strip_images,
+            state.strip_reasoning,
+        );
+        let sent_prefix_fp = messages_prefix_fingerprint(state.journal.messages());
+
         let outcome = call_provider_turn(
             env.ctx,
             TurnCallParams {
@@ -635,7 +706,7 @@ pub(crate) async fn run_one_turn(
                 correlation_id: plan.correlation_id.as_deref(),
                 turn,
             },
-            context,
+            &context,
             env.clock.as_ref(),
             state,
         )
@@ -663,63 +734,129 @@ pub(crate) async fn run_one_turn(
                 return TurnDirective::BudgetExceeded(BudgetExceededReason::WallTime);
             }
             ProviderStreamOutcome::ProviderError {
-                kind: ProviderErrorKind::ContextLengthExceeded,
+                kind,
                 message,
+                status,
+                provider_code,
                 partial,
-            } if overflow_attempt < MAX_OVERFLOW_RETRIES_HARD_CAP
-                && partial.as_ref().is_none_or(|p| p.content.is_empty())
-                && !state.budget.is_aborted() =>
-            {
-                overflow_attempt = overflow_attempt.saturating_add(1);
-                match retry_context_after_overflow(
-                    plan,
-                    env,
-                    turn,
-                    base_compaction_level,
+            } => {
+                let decision = classify_provider_error_recovery(
+                    &kind,
+                    &message,
+                    status,
+                    provider_code.as_deref(),
+                    partial.as_ref(),
+                    state.budget.is_aborted(),
                     overflow_attempt,
-                    sent_bytes,
-                    state,
-                )
-                .await
-                {
-                    ContextStep::Ready(Some((prepared, new_bytes))) => {
-                        if let Some(cp) = prepared.new_checkpoint {
-                            // Persisting a new checkpoint permanently shrinks future turns while
-                            // keeping `compaction_level = 0` so subsequent turns freeze the new
-                            // KV-cache prefix instead of re-summarizing on every turn!
-                            state.journal.stage_compaction_checkpoint(cp);
-                            state.compaction_level = 0;
-                        } else {
-                            state.compaction_level =
-                                base_compaction_level.saturating_add(overflow_attempt);
+                    state.strip_images,
+                    state.strip_reasoning,
+                    plan.provider_options.reasoning_effort.is_some(),
+                    &mut context,
+                );
+                match decision {
+                    RecoveryDecision::RetryOverflow { next_attempt } => {
+                        overflow_attempt = next_attempt;
+                        match retry_context_after_overflow(
+                            plan,
+                            env,
+                            turn,
+                            base_compaction_level,
+                            overflow_attempt,
+                            sent_bytes,
+                            state,
+                        )
+                        .await
+                        {
+                            ContextStep::Ready(Some((prepared, next_level, new_bytes))) => {
+                                if let Some(cp) = prepared.new_checkpoint {
+                                    state.journal.stage_compaction_checkpoint(cp);
+                                }
+                                state.compaction_level = next_level;
+                                state
+                                    .sink
+                                    .emit(
+                                        AgentEvent::ContextOverflowRetry {
+                                            turn,
+                                            attempt: overflow_attempt,
+                                            compaction_level: prepared.decision.compaction_level,
+                                        },
+                                        &state.budget,
+                                    )
+                                    .await;
+                                if prepared.decision.stage != CompactionStage::None {
+                                    state
+                                        .sink
+                                        .emit(
+                                            AgentEvent::ContextCompacted {
+                                                turn,
+                                                stage: prepared.decision.stage,
+                                                cut_at: prepared.decision.cut_at,
+                                                tokens_before: prepared.decision.tokens_before,
+                                                tokens_after: prepared.decision.tokens_after,
+                                                compaction_level: prepared
+                                                    .decision
+                                                    .compaction_level,
+                                            },
+                                            &state.budget,
+                                        )
+                                        .await;
+                                }
+                                sent_bytes = new_bytes;
+                                context = prepared.context;
+                                continue;
+                            }
+                            ContextStep::Ready(None) => {
+                                return TurnDirective::Failed {
+                                    error: EngineError::from_provider(
+                                        ProviderErrorKind::ContextLengthExceeded,
+                                        message,
+                                    ),
+                                    partial,
+                                };
+                            }
+                            ContextStep::Stop(directive) => return *directive,
                         }
-                        context = prepared.context;
-                        sent_bytes = new_bytes;
+                    }
+                    RecoveryDecision::StripImages { notice } => {
+                        state.strip_images = true;
+                        state.usage_checkpoint = None;
+                        let now_ms = env.clock.now_ms();
+                        state
+                            .journal
+                            .stage_synthetic_user_text(notice.to_string(), now_ms);
+                        context
+                            .messages
+                            .push(elfin_ir::Message::synthetic_user_text(notice, now_ms));
+                        sent_bytes = context_byte_size(&context);
                         continue;
                     }
-                    ContextStep::Ready(None) => {
+                    RecoveryDecision::StripReasoning => {
+                        state.strip_reasoning = true;
+                        state.usage_checkpoint = None;
+                        sent_bytes = context_byte_size(&context);
+                        continue;
+                    }
+                    RecoveryDecision::Fail => {
                         return TurnDirective::Failed {
-                            error: EngineError::from_provider(
-                                ProviderErrorKind::ContextLengthExceeded,
-                                message,
-                            ),
+                            error: EngineError::from_provider(kind, message),
                             partial,
                         };
                     }
-                    ContextStep::Stop(directive) => return *directive,
                 }
             }
-            ProviderStreamOutcome::ProviderError {
-                kind,
-                message,
-                partial,
-            } => {
-                return TurnDirective::Failed {
-                    error: EngineError::from_provider(kind, message),
-                    partial,
-                };
-            }
             ProviderStreamOutcome::Done(assistant_msg) => {
+                let prompt_toks = assistant_msg.usage.prompt_tokens();
+                if prompt_toks > 0 && !state.strip_images && !state.strip_reasoning {
+                    state.usage_checkpoint = Some(UsageCheckpoint {
+                        measured_prompt_tokens: usize::try_from(prompt_toks).unwrap_or(usize::MAX),
+                        authoritative_len: sent_auth_len,
+                        covered_until: sent_covered_until,
+                        pruned_until: sent_pruned_until,
+                        compaction_level: state.compaction_level,
+                        request_fingerprint: sent_req_fp,
+                        prefix_fingerprint: sent_prefix_fp,
+                    });
+                }
                 state.budget.record_turn_completed();
                 return complete_turn(env, guard, turn, assistant_msg, state).await;
             }
@@ -767,6 +904,7 @@ async fn project_context_step(
         tools: &env.catalog.definitions,
         tool_choice: tool_choice.as_ref(),
         compaction_level,
+        usage_checkpoint: state.usage_checkpoint.as_ref(),
         ctx: env.ctx,
         cancel: &cancel,
     };
@@ -844,14 +982,19 @@ async fn retry_context_after_overflow(
     attempt: u32,
     prev_bytes: usize,
     state: &mut RunState,
-) -> ContextStep<Option<(PreparedContext, usize)>> {
+) -> ContextStep<Option<(PreparedContext, u32, usize)>> {
     match project_context_step(plan, env, turn, base_compaction_level, Some(attempt), state).await {
-        ContextStep::Ready(Some(prepared)) => {
-            let new_bytes = context_byte_size(&prepared.context);
-            if new_bytes < prev_bytes {
-                ContextStep::Ready(Some((prepared, new_bytes)))
-            } else {
-                ContextStep::Ready(None)
+        ContextStep::Ready(Some(mut prepared)) => {
+            sanitize_context_for_recovery(
+                &mut prepared.context,
+                state.strip_images,
+                state.strip_reasoning,
+            );
+            match settle_overflow_retry(base_compaction_level, attempt, prev_bytes, &prepared) {
+                Some((next_level, new_bytes)) => {
+                    ContextStep::Ready(Some((prepared, next_level, new_bytes)))
+                }
+                None => ContextStep::Ready(None),
             }
         }
         ContextStep::Ready(None) => ContextStep::Ready(None),
@@ -912,7 +1055,7 @@ async fn complete_turn(
                     .settle_journal_error(error, Some(msg), env.clock.as_ref())
                     .await;
             }
-            if state.budget.has_remaining_turn_budget() {
+            if state.budget.can_continue_turn() {
                 if let Some(steers) = env.coordinator.try_begin_closing_or_drain_steers(guard) {
                     return match state
                         .journal
@@ -968,8 +1111,13 @@ async fn persist_assistant_if_non_empty(
     }
 }
 
-fn add_partial_usage(cumulative_usage: &mut Usage, partial: &Option<AssistantMessage>) {
+fn record_turn_usage(state: &mut RunState, usage: &Usage) {
+    state.cumulative_usage.saturating_add_assign(usage);
+    state.budget.record_usage_cost(usage);
+}
+
+fn add_partial_usage(state: &mut RunState, partial: &Option<AssistantMessage>) {
     if let Some(p) = partial {
-        cumulative_usage.saturating_add_assign(&p.usage);
+        record_turn_usage(state, &p.usage);
     }
 }

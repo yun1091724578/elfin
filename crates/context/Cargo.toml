@@ -1,0 +1,20 @@
+[package]
+name = "elfin-context"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Tier-1 KV-cache-friendly context@1 projection, pruning, summarization, and overflow-recovery plugin for elfin"
+
+[dependencies]
+elfin-ir.workspace = true
+cordis.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+elfin-engine.workspace = true
+elfin-provider.workspace = true
+elfin-tools.workspace = true

@@ -3,6 +3,7 @@
 //! Shared across `elfin-provider`, `elfin-engine`, and any T1/T2 `tools@1`
 //! provider without introducing runtime or crate-level coupling.
 
+pub use crate::context::{CompactionCheckpoint, CompactionStage};
 use crate::error::ProviderErrorKind;
 use crate::types::{
     AssistantMessage, AssistantMessageEvent, ContentBlock, Context, Message, ModelRef, StopReason,
@@ -179,36 +180,47 @@ pub struct ApprovalResponse {
 pub const MAX_SAFE_TIMEOUT_MS: u64 = 365 * 24 * 3600 * 1000;
 
 /// Execution circuit-breaker limits for a single agent run.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct TurnBudget {
-    /// Maximum LLM turns executed in a single run (must be `>= 1`).
-    pub max_turns: u32,
-    /// Maximum tool executions allowed across a single run (must be `>= 1`).
-    pub max_tool_calls: u32,
+    /// Optional maximum LLM turns executed in a single run (`Some(0)` rejected; `None` = unbounded).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_turns: Option<u32>,
+    /// Optional maximum tool executions allowed across a single run (`Some(0)` rejected; `None` = unbounded).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tool_calls: Option<u32>,
     /// Optional wall-clock hard deadline for the entire run in milliseconds (`Some(0)` and
     /// values above [`MAX_SAFE_TIMEOUT_MS`] rejected).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_wall_time_ms: Option<u64>,
+    /// Optional cumulative USD spend limit across the run (must be finite and `> 0.0` when set).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_cost_usd: Option<f64>,
 }
 
 impl Default for TurnBudget {
     fn default() -> Self {
-        Self {
-            max_turns: 50,
-            max_tool_calls: 200,
-            max_wall_time_ms: None,
-        }
+        Self::unbounded()
     }
 }
 
 impl TurnBudget {
-    pub fn validate(&self) -> std::result::Result<(), String> {
-        if self.max_turns == 0 {
-            return Err("budget.max_turns must be >= 1".to_string());
+    /// Returns an unbounded [`TurnBudget`] with no turn, tool-call, wall-time, or cost caps.
+    pub const fn unbounded() -> Self {
+        Self {
+            max_turns: None,
+            max_tool_calls: None,
+            max_wall_time_ms: None,
+            max_cost_usd: None,
         }
-        if self.max_tool_calls == 0 {
-            return Err("budget.max_tool_calls must be >= 1".to_string());
+    }
+
+    pub fn validate(&self) -> std::result::Result<(), String> {
+        if self.max_turns == Some(0) {
+            return Err("budget.max_turns must be >= 1 when set".to_string());
+        }
+        if self.max_tool_calls == Some(0) {
+            return Err("budget.max_tool_calls must be >= 1 when set".to_string());
         }
         if let Some(ms) = self.max_wall_time_ms {
             if ms == 0 {
@@ -218,6 +230,11 @@ impl TurnBudget {
                 return Err(format!(
                     "budget.max_wall_time_ms exceeds maximum supported duration ({MAX_SAFE_TIMEOUT_MS}ms)"
                 ));
+            }
+        }
+        if let Some(usd) = self.max_cost_usd {
+            if !usd.is_finite() || usd <= 0.0 {
+                return Err("budget.max_cost_usd must be finite and > 0.0 when set".to_string());
             }
         }
         Ok(())
@@ -230,6 +247,7 @@ pub enum BudgetExceededReason {
     MaxTurns,
     MaxToolCalls,
     WallTime,
+    MaxCostUsd,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -334,28 +352,6 @@ pub type EngineResult<T> = std::result::Result<T, EngineError>;
 
 /// Canonical Cordis service key for persistent/replaceable session storage (`session@1`).
 pub const SESSION_SERVICE_KEY: &str = "session@1";
-
-fn is_zero_usize(v: &usize) -> bool {
-    *v == 0
-}
-
-/// Persisted compaction checkpoint freezing both a summarized prefix (`covered_until`) and a
-/// hysteresis micro-compaction watermark (`pruned_until`) so consecutive turns and resumed
-/// sessions preserve byte-identical KV prompt-cache prefixes.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CompactionCheckpoint {
-    /// Exclusive index into authoritative `SessionRecord.messages` covered by `summary`.
-    pub covered_until: usize,
-    /// Exclusive index into authoritative `SessionRecord.messages` up to which oversized
-    /// `ToolResult` entries are deterministically folded (pinned watermark preventing per-turn
-    /// sliding-window KV-cache invalidation).
-    #[serde(default, skip_serializing_if = "is_zero_usize")]
-    pub pruned_until: usize,
-    /// Summarized prefix text rendered as a synthetic `<context_summary>` message.
-    pub summary: String,
-    #[serde(default)]
-    pub created_at_ms: u64,
-}
 
 /// Persisted state of a single agent session, versioned for optimistic concurrency control (CAS).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -750,6 +746,20 @@ pub enum AgentEvent {
     SteerApplied {
         turn: u32,
         messages: Vec<Message>,
+    },
+    ContextCompacted {
+        turn: u32,
+        stage: CompactionStage,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cut_at: Option<usize>,
+        tokens_before: usize,
+        tokens_after: usize,
+        compaction_level: u32,
+    },
+    ContextOverflowRetry {
+        turn: u32,
+        attempt: u32,
+        compaction_level: u32,
     },
     RunCompleted {
         result: RunResult,

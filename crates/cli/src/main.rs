@@ -1,0 +1,111 @@
+#![forbid(unsafe_code)]
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+
+use cordis::core::CancelToken;
+use cordis_process::run_blocking_io;
+use elfin_cli::{
+    apply_settings_to_args, bootstrap_app, default_settings_path, has_configured_api_key,
+    load_settings_sync, required_api_key_env, CliArgs, CliParseOutcome, CliService, StdTerminalIo,
+    TerminalIo,
+};
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::Arc;
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let mut args = match CliArgs::parse_from(std::env::args().skip(1)) {
+        Ok(CliParseOutcome::Help(text)) => {
+            print!("{text}");
+            return ExitCode::SUCCESS;
+        }
+        Ok(CliParseOutcome::Version(ver)) => {
+            println!("{ver}");
+            return ExitCode::SUCCESS;
+        }
+        Ok(CliParseOutcome::Run(args)) => *args,
+        Err(err) => {
+            eprintln!("error: {err}");
+            eprintln!("Run `elfin --help` for usage.");
+            return ExitCode::from(2);
+        }
+    };
+
+    let settings_path = args
+        .settings_path
+        .clone()
+        .map(PathBuf::from)
+        .unwrap_or_else(default_settings_path);
+    let sp_load = settings_path.clone();
+    match run_blocking_io(CancelToken::new(), move |_| load_settings_sync(&sp_load)).await {
+        Ok(Ok(loaded)) => {
+            if let Err(err) = apply_settings_to_args(&mut args, &loaded) {
+                eprintln!("settings error ({}): {err}", settings_path.display());
+                return ExitCode::from(2);
+            }
+        }
+        Ok(Err(err)) => {
+            eprintln!("settings error: {err}");
+            return ExitCode::from(2);
+        }
+        Err(err) => {
+            eprintln!("settings error: {err:?}");
+            return ExitCode::from(2);
+        }
+    }
+    args.settings_path = Some(settings_path.to_string_lossy().to_string());
+
+    let io: Arc<dyn TerminalIo> = Arc::new(StdTerminalIo::default());
+    let is_scripted = !args.prompts.is_empty()
+        || args.json_output
+        || !io.is_tty()
+        || (args.resume && !io.is_tty());
+    if is_scripted && !has_configured_api_key(&args) {
+        if let Some(env_var) = required_api_key_env(&args) {
+            eprintln!(
+                "Missing {env_var} environment variable or saved api_key in `{}`.",
+                settings_path.display()
+            );
+            eprintln!("Set $env:{env_var} = \"sk-...\" or run interactive `elfin` and use `/settings setup`.");
+            return ExitCode::from(2);
+        }
+    }
+
+    let app = match bootstrap_app(&args, Arc::clone(&io)).await {
+        Ok(app) => app,
+        Err(err) => {
+            eprintln!("startup error: {err}");
+            return ExitCode::from(1);
+        }
+    };
+
+    let cli = match CliService::of(&app.root) {
+        Ok(svc) => svc,
+        Err(err) => {
+            eprintln!("resolve cli@1 failed: {err}");
+            app.close().await;
+            return ExitCode::from(1);
+        }
+    };
+
+    let exit_code = if !args.prompts.is_empty() || (args.resume && !io.is_tty()) {
+        let prompts = args.prompts.clone();
+        let resume = args.resume;
+        let session_id = args.session_id.clone();
+        let engine = elfin_engine::EngineService::of(&app.root).ok();
+        tokio::select! {
+            summary = cli.run_scripted(&prompts, resume) => summary.exit_code,
+            _ = tokio::signal::ctrl_c() => {
+                if let Some(eng) = engine {
+                    let _ = eng.cancel(&session_id);
+                }
+                130
+            }
+        }
+    } else {
+        cli.run_interactive(args.resume).await
+    };
+
+    app.close().await;
+    ExitCode::from(exit_code)
+}

@@ -1,6 +1,6 @@
 //! In-process decision policy plane & read-only Cordis observation plane (ADR 0002 D1 & Step C):
-//! - [`context`]: [`ContextPolicy`] (`DefaultContextPolicy` deterministic pruning + optional
-//!   [`ContextSummarizer`] / [`ProviderContextSummarizer`] + `ContextLengthExceeded` recovery);
+//! - [`context`]: [`ContextPolicy`] ([`CordisContextPolicy`] bridging `"context@1"` +
+//!   [`PassThroughContextPolicy`] fallback + `ContextLengthExceeded` recovery);
 //! - [`tool`]: [`ToolPolicy`] + fail-closed [`ApprovalProvider`] + [`GovernedToolPolicy`]
 //!   (approval gating by `ToolSpec.read_only`, doom-loop detection, large-output spill-to-disk);
 //! - [`observer`]: [`RunObserver`] + [`CordisEventObserver`] (emits read-only `agent/*`
@@ -15,15 +15,16 @@ pub use approval::{
     ApprovalContract, ApprovalContractService, SessionApprovalPlugin, SessionApprovalService,
 };
 
+pub(crate) use context::resolve_context_policy;
 pub use context::{
-    estimate_context_tokens, ContextPolicy, ContextPolicyConfig, ContextSummarizer, ContextView,
-    DefaultContextPolicy, PreparedContext, ProviderContextSummarizer, SummarizeRequest,
+    CompactionDecision, CompactionStage, ContextPolicy, ContextView, CordisContextPolicy,
+    PassThroughContextPolicy, PreparedContext, UsageCheckpoint, CONTEXT_SERVICE_KEY,
 };
 pub use observer::{
-    CordisEventObserver, RunObserver, EVENT_AGENT_ANY, EVENT_AGENT_MODEL_EVENT,
-    EVENT_AGENT_RUN_FINISHED, EVENT_AGENT_RUN_STARTED, EVENT_AGENT_STEER_APPLIED,
-    EVENT_AGENT_TOOL_DELTA, EVENT_AGENT_TOOL_FINISHED, EVENT_AGENT_TOOL_STARTED,
-    EVENT_AGENT_TURN_STARTED,
+    CordisEventObserver, RunObserver, EVENT_AGENT_ANY, EVENT_AGENT_CONTEXT_COMPACTED,
+    EVENT_AGENT_CONTEXT_OVERFLOW_RETRY, EVENT_AGENT_MODEL_EVENT, EVENT_AGENT_RUN_FINISHED,
+    EVENT_AGENT_RUN_STARTED, EVENT_AGENT_STEER_APPLIED, EVENT_AGENT_TOOL_DELTA,
+    EVENT_AGENT_TOOL_FINISHED, EVENT_AGENT_TOOL_STARTED, EVENT_AGENT_TURN_STARTED,
 };
 pub use tool::{
     build_default_tool_policy, canonical_json_string, count_consecutive_identical_calls,
@@ -44,7 +45,7 @@ pub struct EnginePolicies {
 impl Default for EnginePolicies {
     fn default() -> Self {
         Self {
-            context: Arc::new(DefaultContextPolicy::default()),
+            context: Arc::new(PassThroughContextPolicy),
             tool: Arc::new(AllowAllToolPolicy),
             observers: vec![Arc::new(CordisEventObserver::default())],
         }

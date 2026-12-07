@@ -1,3 +1,6 @@
+#![forbid(unsafe_code)]
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+
 //! Out-of-process T3 `tools@1` worker binary speaking `tools-wire/1` (NDJSON over stdin/stdout).
 //!
 //! Reuses [`elfin_tools::ToolsService`] verbatim inside an isolated child process:
@@ -9,10 +12,13 @@
 //! - Executes `list` / `execute` concurrently with per-request `CancelToken` cancellation and
 //!   exits immediately once `in_flight` drains on `Shutdown` / EOF (via `tokio::sync::Notify`).
 
-use cordis::core::CancelToken;
+use cordis::core::{
+    CallContext, CancelToken, ErrorPayload, ExternService, StreamError, StreamErrorKind, StreamSink,
+};
 use elfin_tools::remote::wire::{
     read_bounded_line, BoundedLine, HostToWorker, WireCallerIdentity, WireErrorCodes,
-    WireErrorPayload, WorkerToHost, DEFAULT_MAX_FRAME_BYTES, MAX_ALLOWED_FRAME_BYTES,
+    WireErrorPayload, WorkerToHost, CAPABILITY_STREAM, DEFAULT_MAX_FRAME_BYTES,
+    MAX_ALLOWED_FRAME_BYTES,
 };
 use elfin_tools::{
     tools_wire_error_codes, ToolExecutionRequest, ToolsPluginConfig, ToolsService,
@@ -129,41 +135,60 @@ impl StdoutWriter {
         if bytes.len() <= self.max_frame_bytes {
             return Ok(bytes);
         }
-        if let WorkerToHost::Res { id, .. } = frame {
+        #[derive(Clone, Copy)]
+        enum DowngradeFrame {
+            Res(u64),
+            StreamEnd(u64),
+        }
+        let build_downgrade =
+            |target: DowngradeFrame, certainty: &str, err_msg: String| -> io::Result<Vec<u8>> {
+                let err_payload = WireErrorPayload::new(
+                    &self.error_codes.protocol,
+                    "protocol",
+                    certainty,
+                    "never",
+                    err_msg,
+                );
+                match target {
+                    DowngradeFrame::Res(id) => serde_json::to_vec(&WorkerToHost::Res {
+                        id,
+                        ok: None,
+                        err: Some(err_payload),
+                    }),
+                    DowngradeFrame::StreamEnd(id) => serde_json::to_vec(&WorkerToHost::StreamEnd {
+                        id,
+                        err: Some(err_payload),
+                    }),
+                }
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+            };
+        let downgrade_target = match frame {
+            WorkerToHost::Res { id, err, .. } => Some((
+                DowngradeFrame::Res(*id),
+                err.as_ref()
+                    .map(|e| e.certainty.as_str())
+                    .unwrap_or("reported"),
+            )),
+            WorkerToHost::StreamEnd {
+                id, err: Some(err), ..
+            } => Some((DowngradeFrame::StreamEnd(*id), err.certainty.as_str())),
+            _ => None,
+        };
+        if let Some((target, certainty)) = downgrade_target {
             let msg = format!(
                 "tool output frame ({} bytes) exceeded worker max_frame_bytes ({})",
                 bytes.len(),
                 self.max_frame_bytes
             );
-            let compact = WorkerToHost::Res {
-                id: *id,
-                ok: None,
-                err: Some(WireErrorPayload::new(
-                    &self.error_codes.protocol,
-                    "business",
-                    "reported",
-                    "never",
-                    msg,
-                )),
-            };
-            let compact_bytes = serde_json::to_vec(&compact)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            let compact_bytes = build_downgrade(target, certainty, msg)?;
             if compact_bytes.len() <= self.max_frame_bytes {
                 return Ok(compact_bytes);
             }
-            let minimal = WorkerToHost::Res {
-                id: *id,
-                ok: None,
-                err: Some(WireErrorPayload::new(
-                    &self.error_codes.protocol,
-                    "business",
-                    "reported",
-                    "never",
-                    "tool output exceeded max_frame_bytes",
-                )),
-            };
-            let minimal_bytes = serde_json::to_vec(&minimal)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            let minimal_bytes = build_downgrade(
+                target,
+                certainty,
+                "tool output exceeded max_frame_bytes".to_string(),
+            )?;
             if minimal_bytes.len() <= self.max_frame_bytes {
                 return Ok(minimal_bytes);
             }
@@ -205,11 +230,16 @@ impl StdoutWriter {
 struct InFlightGuard {
     id: u64,
     map: Arc<Mutex<HashMap<u64, CancelToken>>>,
+    stream_credits: Arc<Mutex<HashMap<u64, Arc<Semaphore>>>>,
     notify: Arc<Notify>,
 }
 
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
+        self.stream_credits
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.id);
         let became_empty = {
             let mut guard = self.map.lock().unwrap_or_else(|e| e.into_inner());
             guard.remove(&self.id);
@@ -287,7 +317,10 @@ async fn worker_main() {
         proto: WIRE_PROTOCOL_VERSION.to_string(),
         worker_version: env!("CARGO_PKG_VERSION").to_string(),
         pid: std::process::id(),
-        capabilities: vec![format!("max_frame_bytes={max_frame_bytes}")],
+        capabilities: vec![
+            CAPABILITY_STREAM.to_string(),
+            format!("max_frame_bytes={max_frame_bytes}"),
+        ],
     };
     if stdout.send_frame(&hello).await.is_err() {
         stdout.close();
@@ -353,6 +386,8 @@ async fn worker_main() {
 
     let mut service: Option<Arc<ToolsService>> = None;
     let in_flight: Arc<Mutex<HashMap<u64, CancelToken>>> = Arc::new(Mutex::new(HashMap::new()));
+    let stream_credits: Arc<Mutex<HashMap<u64, Arc<Semaphore>>>> =
+        Arc::new(Mutex::new(HashMap::new()));
     let mut recently_cancelled: VecDeque<u64> = VecDeque::new();
     let idle_notify = Arc::new(Notify::new());
     let concurrency = Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS));
@@ -391,6 +426,7 @@ async fn worker_main() {
                 deadline_ms,
                 correlation_id,
                 caller,
+                ..
             } => {
                 if let Some(pos) = recently_cancelled.iter().position(|&cid| cid == id) {
                     recently_cancelled.remove(pos);
@@ -428,11 +464,17 @@ async fn worker_main() {
                     .insert(id, cancel.clone());
                 let out = Arc::clone(&stdout);
                 let map = Arc::clone(&in_flight);
+                let credits_map = Arc::clone(&stream_credits);
                 let notify = Arc::clone(&idle_notify);
                 let sem = Arc::clone(&concurrency);
                 let codes = error_codes.clone();
                 spawn_worker_request(async move {
-                    let _guard = InFlightGuard { id, map, notify };
+                    let _guard = InFlightGuard {
+                        id,
+                        map,
+                        stream_credits: credits_map,
+                        notify,
+                    };
                     let permit = tokio::select! {
                         biased;
                         _ = cancel.cancelled() => None,
@@ -475,6 +517,208 @@ async fn worker_main() {
                         out.close();
                     }
                 });
+            }
+            HostToWorker::ReqStream {
+                id,
+                method,
+                args,
+                initial_credits,
+                deadline_ms,
+                correlation_id,
+                caller,
+                ..
+            } => {
+                if let Some(pos) = recently_cancelled.iter().position(|&cid| cid == id) {
+                    recently_cancelled.remove(pos);
+                    let end_frame = WorkerToHost::StreamEnd {
+                        id,
+                        err: Some(WireErrorPayload::host_cancel(
+                            "not_executed",
+                            "worker stream request already cancelled",
+                        )),
+                    };
+                    if stdout.send_frame(&end_frame).await.is_err() {
+                        break;
+                    }
+                    continue;
+                }
+                let Some(svc) = service.as_ref().map(Arc::clone) else {
+                    let end_frame = WorkerToHost::StreamEnd {
+                        id,
+                        err: Some(WireErrorPayload::protocol_not_executed(
+                            &error_codes,
+                            "worker received stream request before configure handshake",
+                        )),
+                    };
+                    if stdout.send_frame(&end_frame).await.is_err() {
+                        break;
+                    }
+                    continue;
+                };
+                let cancel = CancelToken::new();
+                in_flight
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(id, cancel.clone());
+                let credit_sem = Arc::new(Semaphore::new((initial_credits as usize).min(1024)));
+                stream_credits
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(id, Arc::clone(&credit_sem));
+                let out = Arc::clone(&stdout);
+                let map = Arc::clone(&in_flight);
+                let credits_map = Arc::clone(&stream_credits);
+                let notify = Arc::clone(&idle_notify);
+                let sem = Arc::clone(&concurrency);
+                let codes = error_codes.clone();
+                spawn_worker_request(async move {
+                    let _guard = InFlightGuard {
+                        id,
+                        map,
+                        stream_credits: credits_map,
+                        notify,
+                    };
+                    let permit = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => None,
+                        p = sem.acquire_owned() => p.ok(),
+                    };
+                    let Some(_permit) = permit else {
+                        let end_frame = WorkerToHost::StreamEnd {
+                            id,
+                            err: Some(WireErrorPayload::host_cancel(
+                                "not_executed",
+                                "worker stream request cancelled before acquiring execution slot",
+                            )),
+                        };
+                        if out.send_frame(&end_frame).await.is_err() {
+                            out.close();
+                        }
+                        return;
+                    };
+
+                    let effective_args = if method == "execute" {
+                        match serde_json::from_value::<ToolExecutionRequest>(args) {
+                            Ok(mut req) => {
+                                if req.timeout_ms.is_none() {
+                                    req.timeout_ms = deadline_ms;
+                                }
+                                match serde_json::to_value(&req) {
+                                    Ok(v) => v,
+                                    Err(e) => {
+                                        let end_frame = WorkerToHost::StreamEnd {
+                                            id,
+                                            err: Some(WireErrorPayload::protocol_unknown(
+                                                &codes,
+                                                format!("serialize tool request: {e}"),
+                                            )),
+                                        };
+                                        if out.send_frame(&end_frame).await.is_err() {
+                                            out.close();
+                                        }
+                                        return;
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                let caller_name =
+                                    caller.as_ref().map(|c| c.plugin.as_str()).unwrap_or("-");
+                                let corr = correlation_id.as_deref().unwrap_or("-");
+                                eprintln!(
+                                    "[cordis-tools-worker] bad_request caller={caller_name} corr={corr}: {e}"
+                                );
+                                let end_frame = WorkerToHost::StreamEnd {
+                                    id,
+                                    err: Some(WireErrorPayload::new(
+                                        "tools.bad_request",
+                                        "business",
+                                        "not_executed",
+                                        "never",
+                                        format!("invalid tools@1::execute request: {e}"),
+                                    )),
+                                };
+                                if out.send_frame(&end_frame).await.is_err() {
+                                    out.close();
+                                }
+                                return;
+                            }
+                        }
+                    } else {
+                        args
+                    };
+
+                    let (sink, mut rx_stream) = StreamSink::new(32);
+                    let call_ctx = CallContext::detached(None).with_cancel(cancel.clone());
+                    let prod_fut =
+                        ExternService::call_stream(&*svc, call_ctx, method, effective_args, sink);
+                    let mut stream_send_err: Option<WireErrorPayload> = None;
+                    let mut stream_read_err: Option<WireErrorPayload> = None;
+                    let cons_fut = async {
+                        loop {
+                            let next_item = tokio::select! {
+                                biased;
+                                _ = cancel.cancelled() => break,
+                                item = rx_stream.next() => item,
+                            };
+                            match next_item {
+                                Ok(Some(chunk)) => {
+                                    let credit_permit = tokio::select! {
+                                        biased;
+                                        _ = cancel.cancelled() => None,
+                                        p = credit_sem.acquire() => p.ok(),
+                                    };
+                                    let Some(permit) = credit_permit else {
+                                        break;
+                                    };
+                                    permit.forget();
+                                    if let Err(e) = out
+                                        .send_frame(&WorkerToHost::StreamChunk { id, chunk })
+                                        .await
+                                    {
+                                        if e.kind() == io::ErrorKind::BrokenPipe {
+                                            out.close();
+                                        } else {
+                                            stream_send_err =
+                                                Some(WireErrorPayload::protocol_unknown(
+                                                    &codes,
+                                                    format!("stream chunk frame error: {e}"),
+                                                ));
+                                        }
+                                        cancel.cancel();
+                                        break;
+                                    }
+                                }
+                                Ok(None) => break,
+                                Err(err) => {
+                                    stream_read_err =
+                                        Some(cordis_err_to_wire(&codes, err.as_ref()));
+                                    cancel.cancel();
+                                    break;
+                                }
+                            }
+                        }
+                    };
+                    let (prod_res, ()) = tokio::join!(prod_fut, cons_fut);
+                    let final_err = stream_send_err.or(stream_read_err).or_else(|| {
+                        prod_res
+                            .err()
+                            .map(|e| cordis_err_to_wire(&codes, e.as_ref()))
+                    });
+                    let end_frame = WorkerToHost::StreamEnd { id, err: final_err };
+                    if out.send_frame(&end_frame).await.is_err() {
+                        out.close();
+                    }
+                });
+            }
+            HostToWorker::StreamCredit { id, credits } => {
+                if let Some(sem) = stream_credits
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&id)
+                    .cloned()
+                {
+                    sem.add_permits((credits as usize).min(1024));
+                }
             }
             HostToWorker::Cancel { id, .. } => {
                 if let Some(tok) = in_flight
@@ -604,7 +848,18 @@ async fn dispatch_request(
             if req.timeout_ms.is_none() {
                 req.timeout_ms = deadline_ms;
             }
-            let out = svc.execute(req, cancel).await;
+            let out = match svc.execute_checked(req, cancel).await {
+                elfin_tools::ToolExecOutcome::Completed(out) => out,
+                elfin_tools::ToolExecOutcome::Cancelled { certainty, message } => {
+                    return Err(WireErrorPayload::new(
+                        "host_cancel",
+                        "cancel",
+                        certainty,
+                        "never",
+                        message,
+                    ));
+                }
+            };
             serde_json::to_value(&out).map_err(|e| {
                 WireErrorPayload::protocol_unknown(codes, format!("serialize tool output: {e}"))
             })
@@ -617,6 +872,52 @@ async fn dispatch_request(
             format!("tools@1 has no method `{other}`"),
         )),
     }
+}
+
+fn cordis_err_to_wire(
+    codes: &WireErrorCodes,
+    err: &(dyn std::error::Error + 'static),
+) -> WireErrorPayload {
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(node) = cur {
+        if let Some(payload) = node.downcast_ref::<ErrorPayload>() {
+            let code = if payload.code.is_empty() {
+                codes.protocol.clone()
+            } else {
+                payload.code.clone()
+            };
+            let category = if payload.category.is_empty() {
+                "business".to_string()
+            } else {
+                payload.category.clone()
+            };
+            let certainty = if payload.certainty.is_empty() {
+                "unknown".to_string()
+            } else {
+                payload.certainty.clone()
+            };
+            let retry = if payload.retry.is_empty() {
+                "never".to_string()
+            } else {
+                payload.retry.clone()
+            };
+            return WireErrorPayload::new(code, category, certainty, retry, payload.error.clone());
+        }
+        if let Some(se) = node.downcast_ref::<StreamError>() {
+            if se.kind == StreamErrorKind::Cancelled {
+                return WireErrorPayload::host_cancel("unknown", se.message.clone());
+            }
+            return WireErrorPayload::new(
+                se.code(),
+                se.category(),
+                "unknown",
+                "never",
+                se.message.clone(),
+            );
+        }
+        cur = node.source();
+    }
+    WireErrorPayload::protocol_unknown(codes, err.to_string())
 }
 
 fn cancel_all_in_flight(in_flight: &Mutex<HashMap<u64, CancelToken>>) {

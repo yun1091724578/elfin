@@ -177,6 +177,8 @@ impl EngineService {
     ) -> EngineResult<Self> {
         let policies = EnginePolicies {
             tool: crate::policy::build_default_tool_policy(ctx, config.approval_mode),
+            context: crate::policy::resolve_context_policy(ctx, &config)
+                .map_err(EngineError::config)?,
             ..EnginePolicies::default()
         };
         Self::with_dependencies_and_policies(ctx, config, store, clock, run_id_gen, policies)
@@ -286,11 +288,13 @@ impl EngineService {
         update(&mut next)?;
         if next.session_backend != guard.session_backend
             || next.require_session_service != guard.require_session_service
+            || next.context_backend != guard.context_backend
+            || next.require_context_service != guard.require_context_service
             || next.event_channel_capacity != guard.event_channel_capacity
             || next.approval_mode != guard.approval_mode
         {
             return Err(EngineError::config(
-                "session_backend, require_session_service, event_channel_capacity, and approval_mode are immutable at runtime",
+                "session_backend, require_session_service, context_backend, require_context_service, event_channel_capacity, and approval_mode are immutable at runtime",
             ));
         }
         if let Err(issues) = validate_config(&next) {
@@ -363,6 +367,10 @@ impl EngineService {
             .tool_timeout_ms
             .or(cfg.default_tool_timeout_ms)
             .map(Duration::from_millis);
+        let mut provider_options = req.provider_options;
+        if provider_options.cache_key.is_none() {
+            provider_options.cache_key = Some(req.session_id.clone());
+        }
 
         let plan = FrozenRunPlan {
             session_id: req.session_id,
@@ -376,7 +384,7 @@ impl EngineService {
             requested_system_prompt: req.system_prompt,
             default_system_prompt: cfg.default_system_prompt,
             tool_choice: req.tool_choice,
-            provider_options: req.provider_options,
+            provider_options,
             correlation_id,
             budget: effective_budget,
             tool_timeout: effective_tool_timeout,

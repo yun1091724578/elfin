@@ -329,6 +329,13 @@ pub struct Usage {
 }
 
 impl Usage {
+    /// Total prompt tokens reported by the upstream provider (`input + cache_read + cache_write`).
+    pub fn prompt_tokens(&self) -> u64 {
+        self.input
+            .saturating_add(self.cache_read)
+            .saturating_add(self.cache_write)
+    }
+
     pub fn compute_cost(&mut self, pricing: &ModelCost) {
         if self.total_tokens == 0 {
             self.total_tokens = self
@@ -695,6 +702,10 @@ pub struct WireStreamOptions {
     pub retry: Option<RetryConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub correlation_id: Option<String>,
+    /// Optional prefix-cache routing key (e.g. session ID) forwarded as `prompt_cache_key` /
+    /// `session_id` / `x-session-id` where supported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_key: Option<String>,
 }
 
 impl fmt::Debug for WireStreamOptions {
@@ -710,6 +721,7 @@ impl fmt::Debug for WireStreamOptions {
             .field("timeouts", &self.timeouts)
             .field("retry", &self.retry)
             .field("correlation_id", &self.correlation_id)
+            .field("cache_key", &self.cache_key)
             .finish()
     }
 }

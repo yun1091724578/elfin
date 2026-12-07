@@ -1,0 +1,226 @@
+//! Dedicated `write_file` tool for creating new files or atomically overwriting existing ones.
+//!
+//! Keeps whole-file creation/overwrite separate from `edit_file`'s surgical replacement API while
+//! enforcing workspace confinement, `max_file_bytes`, and `ReadLedger` read-before-overwrite /
+//! external-modification conflict protection.
+
+use crate::config::ToolsPluginConfig;
+use crate::fs_tools::{
+    atomic_write_file, detect_file_eol, finalize_and_write_edit, fnv1a64, is_binary_bytes,
+    normalize_lf, read_regular_file_bounded, FileEol, ReadBoundedError, ReadLedger,
+};
+use crate::sandbox::WorkspaceSandbox;
+use cordis::core::CancelToken;
+use elfin_ir::{ToolDefinition, ToolExecutionOutput, ToolSpec};
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WriteFileArgs {
+    path: String,
+    content: String,
+}
+
+/// Return the [`ToolSpec`] for `write_file`.
+pub(crate) fn write_file_spec() -> ToolSpec {
+    ToolSpec::serial(ToolDefinition {
+        name: "write_file".to_string(),
+        description: "Create a new workspace file (auto-creating parent dirs) or overwrite an existing file (read_file first).".to_string(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Workspace file path."
+                },
+                "content": {
+                    "type": "string",
+                    "description": "Full UTF-8 file content."
+                }
+            },
+            "required": ["path", "content"],
+            "additionalProperties": false
+        }),
+        strict: None,
+    })
+}
+
+/// Execute `write_file` inside the workspace sandbox with cooperative cancellation.
+pub(crate) fn exec_write_file(
+    sandbox: &WorkspaceSandbox,
+    cfg: &ToolsPluginConfig,
+    read_ledger: &ReadLedger,
+    args: Value,
+    cancel: &CancelToken,
+) -> crate::error::ToolExecOutcome {
+    match exec_write_file_inner(sandbox, cfg, read_ledger, args, cancel) {
+        Ok(out) => crate::error::ToolExecOutcome::Completed(out),
+        Err(message) => crate::error::ToolExecOutcome::Cancelled {
+            certainty: "not_executed",
+            message,
+        },
+    }
+}
+
+fn exec_write_file_inner(
+    sandbox: &WorkspaceSandbox,
+    cfg: &ToolsPluginConfig,
+    read_ledger: &ReadLedger,
+    args: Value,
+    cancel: &CancelToken,
+) -> Result<ToolExecutionOutput, String> {
+    if !cfg.enable_write {
+        return Ok(ToolExecutionOutput::err_text(
+            "write_file is disabled by workspace configuration",
+        ));
+    }
+    if cancel.is_cancelled() {
+        return Err("write_file cancelled".to_string());
+    }
+    let parsed: WriteFileArgs = match serde_json::from_value(args) {
+        Ok(a) => a,
+        Err(e) => {
+            return Ok(ToolExecutionOutput::err_text(format!(
+                "invalid write_file arguments: {e}"
+            )));
+        }
+    };
+
+    let target = match sandbox.resolve_for_write(&parsed.path) {
+        Ok(p) => p,
+        Err(e) => return Ok(ToolExecutionOutput::err_text(e.to_string())),
+    };
+    let rel = sandbox.display_rel(&target);
+
+    if !target.exists() {
+        read_ledger.remove(&target);
+        if parsed.content.len() > cfg.max_file_bytes {
+            return Ok(ToolExecutionOutput::err_text(format!(
+                "new file `{rel}` content is {} bytes, exceeding max_file_bytes ({})",
+                parsed.content.len(),
+                cfg.max_file_bytes
+            )));
+        }
+        if cancel.is_cancelled() {
+            return Err("write_file cancelled".to_string());
+        }
+        if let Some(parent) = target.parent() {
+            if let Err(e) = std::fs::create_dir_all(parent) {
+                return Ok(ToolExecutionOutput::err_text(format!(
+                    "failed to create parent directory for `{rel}`: {e}"
+                )));
+            }
+        }
+        if let Err(e) = atomic_write_file(&target, parsed.content.as_bytes()) {
+            return Ok(ToolExecutionOutput::err_text(format!(
+                "failed to create `{rel}`: {e}"
+            )));
+        }
+        if let Ok(meta) = std::fs::metadata(&target) {
+            let canon = std::fs::canonicalize(&target).unwrap_or_else(|_| target.clone());
+            read_ledger.record(canon, &meta, parsed.content.as_bytes());
+        }
+        let line_count = parsed.content.lines().count();
+        return Ok(ToolExecutionOutput::ok_text(format!(
+            "[created: {rel} ({} bytes, {line_count} lines)]",
+            parsed.content.len()
+        )));
+    }
+
+    if target.is_dir() {
+        return Ok(ToolExecutionOutput::err_text(format!(
+            "cannot overwrite directory `{rel}`"
+        )));
+    }
+
+    let (meta, raw_bytes) = match read_regular_file_bounded(&target, cfg.max_file_bytes) {
+        Ok(res) => res,
+        Err(ReadBoundedError::NotRegularFile) => {
+            return Ok(ToolExecutionOutput::err_text(format!(
+                "`{rel}` is not a regular file"
+            )));
+        }
+        Err(ReadBoundedError::TooLarge { len, limit }) => {
+            return Ok(ToolExecutionOutput::err_text(format!(
+                "file `{rel}` is {len} bytes, exceeding max_file_bytes ({limit})"
+            )));
+        }
+        Err(ReadBoundedError::Io(e)) => {
+            return Ok(ToolExecutionOutput::err_text(format!(
+                "failed to read `{rel}`: {e}"
+            )));
+        }
+    };
+
+    if cfg.require_read_before_edit {
+        let Some(stamp) = read_ledger.get(&target) else {
+            return Ok(ToolExecutionOutput::err_text(format!(
+                "file `{rel}` already exists and has not been read yet; call read_file on `{rel}` before overwriting"
+            )));
+        };
+        let current_hash = fnv1a64(&raw_bytes);
+        if stamp.content_hash != current_hash {
+            return Ok(ToolExecutionOutput::err_text(format!(
+                "file `{rel}` was modified externally since it was last read ({} -> {} bytes, content conflict); call read_file again before overwriting",
+                stamp.len,
+                meta.len()
+            )));
+        }
+        if stamp.len != meta.len() || stamp.modified != meta.modified().ok() {
+            read_ledger.record(target.clone(), &meta, &raw_bytes);
+        }
+    }
+
+    if is_binary_bytes(&raw_bytes) {
+        return Ok(ToolExecutionOutput::err_text(format!(
+            "file `{rel}` appears to be binary and cannot be overwritten as UTF-8 text"
+        )));
+    }
+    let existing_raw = match String::from_utf8(raw_bytes) {
+        Ok(s) => s,
+        Err(_) => {
+            return Ok(ToolExecutionOutput::err_text(format!(
+                "file `{rel}` is not valid UTF-8 text"
+            )));
+        }
+    };
+
+    let (has_bom, body) = match existing_raw.strip_prefix('\u{feff}') {
+        Some(stripped) => (true, stripped),
+        None => (false, existing_raw.as_str()),
+    };
+    let eol = detect_file_eol(body);
+    let use_crlf = matches!(
+        eol,
+        FileEol::Crlf
+            | FileEol::Mixed {
+                majority_crlf: true
+            }
+    );
+    let old_lines = normalize_lf(body).lines().count();
+    let norm_updated = normalize_lf(&parsed.content);
+    if norm_updated.len() > cfg.max_file_bytes {
+        return Ok(ToolExecutionOutput::err_text(format!(
+            "edited content for `{rel}` would exceed max_file_bytes ({})",
+            cfg.max_file_bytes
+        )));
+    }
+    let new_lines = norm_updated.lines().count();
+    if let Some(err_out) = finalize_and_write_edit(
+        target,
+        &rel,
+        norm_updated,
+        use_crlf,
+        has_bom,
+        cfg.max_file_bytes,
+        read_ledger,
+        cancel,
+    )? {
+        return Ok(err_out);
+    }
+
+    Ok(ToolExecutionOutput::ok_text(format!(
+        "[overwrote: {rel} | {old_lines} -> {new_lines} lines]"
+    )))
+}

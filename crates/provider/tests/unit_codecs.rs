@@ -1,6 +1,6 @@
 use elfin_provider::config::expand_env_vars_with;
 use elfin_provider::partial_json::{parse_final_tool_args, parse_partial_json};
-use elfin_provider::sse::{SseItem, SseParser};
+use elfin_provider::sse::{SseEvent, SseItem, SseParser};
 use elfin_provider::{
     canonicalize_json, normalize_tool_call_id, transform_messages, AnthropicAdapter, Api,
     ApiAdapter, AssistantMessage, CacheRetention, ContentBlock, Context, MaxTokensField, Message,
@@ -310,7 +310,10 @@ fn openai_responses_stateless_and_encrypted_content_encoding() {
     assert_eq!(built.payload["instructions"], "Be concise");
     assert_eq!(built.payload["reasoning"]["effort"], "medium");
     assert_eq!(built.payload["input"][1]["type"], "reasoning");
-    assert_eq!(built.payload["input"][1]["id"], "rs_123");
+    assert!(
+        built.payload["input"][1].get("id").is_none(),
+        "stateless store=false must omit server item id"
+    );
     assert_eq!(
         built.payload["input"][1]["encrypted_content"],
         "enc_blob_xyz"
@@ -421,7 +424,6 @@ fn anthropic_cache_control_merging_and_deterministic_serialization() {
 #[test]
 fn r2_p2_empty_tool_calls_array_does_not_shatter_text_block() {
     use elfin_provider::adapters::DecoderSink;
-    use elfin_provider::sse::SseEvent;
     use elfin_provider::AssistantMessageEvent;
 
     let model = Model::openai_completions("gpt-4o", "https://api.openai.com/v1");
@@ -576,7 +578,6 @@ fn r2_p3_anthropic_omits_whitespace_only_unsigned_thinking_fallback() {
 #[test]
 fn r2_p3_openai_completions_omitted_index_with_distinct_id_allocates_new_slot() {
     use elfin_provider::adapters::DecoderSink;
-    use elfin_provider::sse::SseEvent;
 
     let model = Model::openai_completions("gpt-4o", "https://api.openai.com/v1");
     let mut decoder = OpenAiCompletionsAdapter.new_decoder(&model);
@@ -655,7 +656,6 @@ fn r2_p3_usage_compute_cost_ignores_non_finite_rates() {
 fn r3_p2_openai_completions_empty_finish_reason_and_max_index_safety() {
     use elfin_provider::adapters::openai_completions::OpenAiCompletionsAdapter;
     use elfin_provider::adapters::{ApiAdapter, DecoderSink};
-    use elfin_provider::sse::SseEvent;
     use elfin_provider::AssistantMessageEvent;
 
     let model = Model::openai_completions("gpt-4o", "https://api.openai.com/v1");
@@ -742,7 +742,6 @@ fn r3_p2_openai_completions_empty_finish_reason_and_max_index_safety() {
 fn r3_p2_openai_responses_incomplete_item_stays_incomplete_after_completed() {
     use elfin_provider::adapters::openai_responses::OpenAiResponsesAdapter;
     use elfin_provider::adapters::{ApiAdapter, DecoderSink};
-    use elfin_provider::sse::SseEvent;
     use elfin_provider::AssistantMessageEvent;
 
     let model = Model::openai_responses("gpt-4o", "https://api.openai.com/v1");
@@ -757,7 +756,7 @@ fn r3_p2_openai_responses_incomplete_item_stays_incomplete_after_completed() {
     ] {
         decoder
             .on_event(
-                &SseEvent {
+                &elfin_provider::sse::SseEvent {
                     event: None,
                     data: data.to_string(),
                     id: None,
@@ -832,7 +831,6 @@ fn r3_p3_partial_json_nested_dangling_key_preserves_inner_object() {
 fn r3_p3_anthropic_region_prefixed_model_version_and_empty_tool_id() {
     use elfin_provider::adapters::anthropic::AnthropicAdapter;
     use elfin_provider::adapters::{ApiAdapter, DecoderSink};
-    use elfin_provider::sse::SseEvent;
     use elfin_provider::{Context, Message, ReasoningEffort, StreamOptions};
 
     let adapter = AnthropicAdapter;
@@ -940,7 +938,6 @@ fn r4_p0_sse_large_id_does_not_amplify_memory_and_caps_meta_bytes() {
 fn r4_p1_openai_responses_output_item_done_dispatches_on_explicit_item_type() {
     use elfin_provider::adapters::openai_responses::OpenAiResponsesAdapter;
     use elfin_provider::adapters::{ApiAdapter, DecoderSink};
-    use elfin_provider::sse::SseEvent;
     use elfin_provider::AssistantMessageEvent;
 
     let model = Model::openai_responses("gpt-4.1", "https://api.openai.com/v1");
@@ -962,7 +959,7 @@ fn r4_p1_openai_responses_output_item_done_dispatches_on_explicit_item_type() {
     for data in events {
         decoder
             .on_event(
-                &SseEvent {
+                &elfin_provider::sse::SseEvent {
                     event: None,
                     data: data.to_string(),
                     id: None,
@@ -1015,7 +1012,6 @@ fn r4_p1_openai_responses_output_item_done_dispatches_on_explicit_item_type() {
 fn r4_p1_openai_completions_refusal_after_tool_call_never_fabricates_tool_call_end() {
     use elfin_provider::adapters::openai_completions::OpenAiCompletionsAdapter;
     use elfin_provider::adapters::{ApiAdapter, DecoderSink};
-    use elfin_provider::sse::SseEvent;
     use elfin_provider::AssistantMessageEvent;
 
     let model = Model::openai_completions("gpt-4o", "https://api.openai.com/v1");
@@ -1032,7 +1028,7 @@ fn r4_p1_openai_completions_refusal_after_tool_call_never_fabricates_tool_call_e
         for data in events {
             decoder
                 .on_event(
-                    &SseEvent {
+                    &elfin_provider::sse::SseEvent {
                         event: None,
                         data: data.to_string(),
                         id: None,
@@ -1082,7 +1078,7 @@ fn r4_p1_openai_completions_refusal_after_tool_call_never_fabricates_tool_call_e
         for data in events {
             decoder
                 .on_event(
-                    &SseEvent {
+                    &elfin_provider::sse::SseEvent {
                         event: None,
                         data: data.to_string(),
                         id: None,
@@ -1114,7 +1110,6 @@ fn r5_p1_mismatched_block_type_deltas_dropped_and_never_bypass_limits() {
     use elfin_provider::adapters::anthropic::AnthropicAdapter;
     use elfin_provider::adapters::openai_responses::OpenAiResponsesAdapter;
     use elfin_provider::adapters::{ApiAdapter, DecoderSink};
-    use elfin_provider::sse::SseEvent;
     use elfin_provider::AssistantMessageEvent;
 
     // 1. Anthropic: text_delta targeting a Thinking block and thinking_delta targeting a Text block
@@ -1136,7 +1131,7 @@ fn r5_p1_mismatched_block_type_deltas_dropped_and_never_bypass_limits() {
         for data in events {
             decoder
                 .on_event(
-                    &SseEvent {
+                    &elfin_provider::sse::SseEvent {
                         event: None,
                         data: data.to_string(),
                         id: None,
@@ -1172,7 +1167,7 @@ fn r5_p1_mismatched_block_type_deltas_dropped_and_never_bypass_limits() {
         for data in events {
             decoder
                 .on_event(
-                    &SseEvent {
+                    &elfin_provider::sse::SseEvent {
                         event: None,
                         data: data.to_string(),
                         id: None,
@@ -1198,7 +1193,6 @@ fn r5_p2_completions_length_monotonic_and_responses_omitted_item_type_routes_ope
     use elfin_provider::adapters::openai_completions::OpenAiCompletionsAdapter;
     use elfin_provider::adapters::openai_responses::OpenAiResponsesAdapter;
     use elfin_provider::adapters::{ApiAdapter, DecoderSink};
-    use elfin_provider::sse::SseEvent;
     use elfin_provider::AssistantMessageEvent;
 
     // 1. OpenAI Completions: `finish_reason: "length"` followed by `finish_reason: "tool_calls"`
@@ -1216,7 +1210,7 @@ fn r5_p2_completions_length_monotonic_and_responses_omitted_item_type_routes_ope
         for data in events {
             decoder
                 .on_event(
-                    &SseEvent {
+                    &elfin_provider::sse::SseEvent {
                         event: None,
                         data: data.to_string(),
                         id: None,
@@ -1260,7 +1254,7 @@ fn r5_p2_completions_length_monotonic_and_responses_omitted_item_type_routes_ope
         for data in events {
             decoder
                 .on_event(
-                    &SseEvent {
+                    &elfin_provider::sse::SseEvent {
                         event: None,
                         data: data.to_string(),
                         id: None,
@@ -1309,7 +1303,7 @@ fn r5_p2_completions_length_monotonic_and_responses_omitted_item_type_routes_ope
         });
         let err = decoder
             .on_event(
-                &SseEvent {
+                &elfin_provider::sse::SseEvent {
                     event: None,
                     data: payload.to_string(),
                     id: None,
@@ -1550,4 +1544,50 @@ fn a8b_deepseek_synthetic_user_marker_preserves_same_turn_reasoning_content() {
     let msgs = built.payload["messages"].as_array().unwrap();
     assert_eq!(msgs[1]["reasoning_content"], "step 1 thought");
     assert_eq!(msgs[4]["reasoning_content"], "step 2 thought");
+}
+
+#[test]
+fn openai_responses_sequential_omitted_output_index_function_calls_allocate_distinct_slots() {
+    let model = Model::openai_responses("gpt-4o", "https://api.openai.com/v1");
+    let mut decoder = OpenAiResponsesAdapter.new_decoder(&model);
+    let mut sink = elfin_provider::DecoderSink::default();
+
+    let events = [
+        r#"{"type":"response.output_item.done","item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"tool_a","status":"completed","arguments":"{\"a\":1}"}}"#,
+        r#"{"type":"response.output_item.done","item":{"type":"function_call","id":"fc_2","call_id":"call_2","name":"tool_b","status":"completed","arguments":"{\"b\":2}"}}"#,
+    ];
+    for raw in events {
+        decoder
+            .on_event(
+                &elfin_provider::sse::SseEvent {
+                    event: None,
+                    data: raw.to_string(),
+                    id: None,
+                },
+                &mut sink,
+            )
+            .unwrap();
+    }
+    let (msg, _) = decoder.finish();
+    assert_eq!(msg.content.len(), 2);
+    match (&msg.content[0], &msg.content[1]) {
+        (
+            ContentBlock::ToolCall {
+                id: id1,
+                name: name1,
+                ..
+            },
+            ContentBlock::ToolCall {
+                id: id2,
+                name: name2,
+                ..
+            },
+        ) => {
+            assert_eq!(id1, "call_1");
+            assert_eq!(name1, "tool_a");
+            assert_eq!(id2, "call_2");
+            assert_eq!(name2, "tool_b");
+        }
+        other => panic!("expected 2 distinct ToolCall blocks, got {other:?}"),
+    }
 }

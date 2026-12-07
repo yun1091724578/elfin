@@ -35,12 +35,17 @@ struct ScriptedEvalTransport(Arc<Mutex<VecDeque<String>>>);
 #[async_trait::async_trait]
 impl HttpTransport for ScriptedEvalTransport {
     async fn send(&self, _req: HttpRequest) -> elfin_provider::Result<HttpResponse> {
-        let sse = self.0.lock().unwrap().pop_front().ok_or_else(|| {
-            ProviderError::new(
-                ProviderErrorKind::Protocol,
-                "scripted eval SSE queue exhausted",
-            )
-        })?;
+        let sse = self
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop_front()
+            .ok_or_else(|| {
+                ProviderError::new(
+                    ProviderErrorKind::Protocol,
+                    "scripted eval SSE queue exhausted",
+                )
+            })?;
         let bytes = Bytes::from(sse);
         Ok(HttpResponse {
             status: 200,
@@ -54,7 +59,10 @@ struct TraceCollector(Arc<Mutex<Vec<TraceRecord>>>);
 
 impl TraceSink for TraceCollector {
     fn record(&self, record: TraceRecord) {
-        self.0.lock().unwrap().push(record);
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(record);
     }
 }
 
@@ -255,9 +263,10 @@ impl EvalRunner {
                     for prompt in &case.prompts {
                         let mut req = RunRequest::user_text("eval-session", prompt);
                         req.budget = Some(TurnBudget {
-                            max_turns: case.max_turns,
-                            max_tool_calls: case.max_tool_calls,
+                            max_turns: Some(case.max_turns),
+                            max_tool_calls: Some(case.max_tool_calls),
                             max_wall_time_ms: Some(15_000),
+                            max_cost_usd: None,
                         });
                         match engine.run(req, None).await {
                             Ok(res) => {
@@ -289,7 +298,7 @@ impl EvalRunner {
                     }
 
                     let snap = engine.get_session("eval-session").await;
-                    let trace_snapshot = traces.lock().unwrap().clone();
+                    let trace_snapshot = traces.lock().unwrap_or_else(|e| e.into_inner()).clone();
                     for tr in &trace_snapshot {
                         if let Some(sha) = tr.variant_sha256.as_deref() {
                             if !sha.is_empty() {
@@ -416,7 +425,7 @@ impl EvalRunner {
             }
         }
 
-        let trace_spans = traces.lock().unwrap().len();
+        let trace_spans = traces.lock().unwrap_or_else(|e| e.into_inner()).len();
         app.close().await;
         let _ = run_blocking_io(CancelToken::new(), move |_| cleanup_dir_sync(&root_dir)).await;
 
@@ -495,7 +504,10 @@ impl EvalRunner {
         }
     }
 
-    pub async fn run_dispatch_bench(&self, iterations: usize) -> DispatchBenchResult {
+    pub async fn run_dispatch_bench(
+        &self,
+        iterations: usize,
+    ) -> Result<DispatchBenchResult, String> {
         let iters = iterations.max(1);
         let sse = concat!(
             "data: {\"id\":\"b\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":null}]}\n\n",
@@ -519,24 +531,25 @@ impl EvalRunner {
             }),
         )
         .await
-        .expect("bench provider");
+        .map_err(|e| format!("mount bench provider: {e}"))?;
         app.plugin(
             Arc::new(EnginePlugin::new()),
             json!({ "default_model": "eval-model", "approval_mode": "allow_all" }),
         )
         .await
-        .expect("bench engine");
-        let engine = EngineService::of(&app.root).expect("bench engine@1");
+        .map_err(|e| format!("mount bench engine: {e}"))?;
+        let engine =
+            EngineService::of(&app.root).map_err(|e| format!("resolve bench engine@1: {e}"))?;
 
         let total_started = Instant::now();
         let mut samples_us = Vec::with_capacity(iters);
         for i in 0..iters {
             let sid = format!("bench-{i}");
             let t0 = Instant::now();
-            let _ = engine
-                .run(RunRequest::user_text(&sid, "ping"), None)
-                .await
-                .expect("bench run");
+            if let Err(e) = engine.run(RunRequest::user_text(&sid, "ping"), None).await {
+                app.close().await;
+                return Err(format!("bench run `{sid}` failed: {e}"));
+            }
             samples_us.push(t0.elapsed().as_micros() as u64);
             let _ = engine.delete_session(&sid).await;
         }
@@ -545,12 +558,107 @@ impl EvalRunner {
 
         samples_us.sort_unstable();
         let sum_us: u64 = samples_us.iter().copied().sum();
-        DispatchBenchResult {
+        Ok(DispatchBenchResult {
             iterations: iters,
             total_ms,
             avg_us_per_run: sum_us as f64 / iters as f64,
             p50_us: percentile_u64(&samples_us, 50),
             p95_us: percentile_u64(&samples_us, 95),
-        }
+        })
+    }
+}
+
+pub(crate) fn build_live_provider_config(
+    base_url: &str,
+    model: &str,
+    api_key_ref: &str,
+) -> serde_json::Value {
+    build_live_provider_config_with_alias(base_url, model, api_key_ref, "coder", 8192)
+}
+
+pub(crate) fn build_live_provider_config_with_alias(
+    base_url: &str,
+    model: &str,
+    api_key_ref: &str,
+    model_alias: &str,
+    max_tokens: u32,
+) -> serde_json::Value {
+    let url_lower = base_url.to_ascii_lowercase();
+    let model_lower = model.to_ascii_lowercase();
+    let is_deepseek = url_lower.contains("deepseek") || model_lower.starts_with("deepseek-");
+    let is_reasoning = matches!(
+        model_lower.as_str(),
+        "deepseek-flash" | "deepseek-reasoner" | "deepseek-v4-pro"
+    ) || model_lower.contains("reason");
+    let context_window = if matches!(model_lower.as_str(), "deepseek-flash" | "deepseek-v4-pro") {
+        1_048_576
+    } else {
+        128_000
+    };
+
+    let mut provider_entry = serde_json::Map::new();
+    provider_entry.insert("api".to_string(), json!("openai-completions"));
+    provider_entry.insert("base_url".to_string(), json!(base_url));
+    provider_entry.insert("api_key".to_string(), json!(api_key_ref));
+    if is_deepseek {
+        provider_entry.insert(
+            "compat".to_string(),
+            json!({
+                "supports_store": false,
+                "supports_developer_role": false,
+                "supports_reasoning_effort": false,
+                "supports_usage_in_streaming": true,
+                "max_tokens_field": "max_tokens",
+                "thinking_format": "reasoning_content",
+                "supports_strict_tools": false
+            }),
+        );
+    }
+
+    let mut model_entry = serde_json::Map::new();
+    model_entry.insert("id".to_string(), json!(model));
+    model_entry.insert("provider".to_string(), json!("live"));
+    model_entry.insert("context_window".to_string(), json!(context_window));
+    model_entry.insert("max_tokens".to_string(), json!(max_tokens));
+    if is_reasoning {
+        model_entry.insert("reasoning".to_string(), json!(true));
+    }
+
+    let mut models = serde_json::Map::new();
+    models.insert(
+        model_alias.to_string(),
+        serde_json::Value::Object(model_entry),
+    );
+
+    json!({
+        "providers": { "live": serde_json::Value::Object(provider_entry) },
+        "models": serde_json::Value::Object(models),
+        "default_model": model_alias
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_live_provider_config_sets_deepseek_compat_and_reasoning() {
+        let ds = build_live_provider_config(
+            "https://api.deepseek.com/v1",
+            "deepseek-flash",
+            "${DEEPSEEK_API_KEY}",
+        );
+        assert_eq!(
+            ds["providers"]["live"]["compat"]["thinking_format"],
+            "reasoning_content"
+        );
+        assert_eq!(ds["models"]["coder"]["reasoning"], true);
+        assert_eq!(ds["models"]["coder"]["context_window"], 1_048_576);
+
+        let generic =
+            build_live_provider_config("https://api.openai.com/v1", "gpt-4o", "${OPENAI_API_KEY}");
+        assert!(generic["providers"]["live"].get("compat").is_none());
+        assert!(generic["models"]["coder"].get("reasoning").is_none());
+        assert_eq!(generic["models"]["coder"]["context_window"], 128_000);
     }
 }

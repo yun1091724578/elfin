@@ -8,12 +8,17 @@ use crate::config::{
     ToolsPluginConfig, TOOLS_VOLATILE_PATHS,
 };
 use crate::error::{ToolsError, ToolsResult};
-use crate::service::{bad_request_err, TOOLS_SERVICE_KEY};
+use crate::service::TOOLS_SERVICE_KEY;
+use crate::wire_dispatch::{
+    bad_request_err, err_future, stream_unary_call, tools_has_method, tools_methods,
+    unknown_method_err, TOOLS_SERVICE_NAME, TOOLS_SERVICE_VERSION, TOOLS_STREAM_WINDOW,
+};
 use cordis::core::{
-    BoxFuture, CallContext, Config, Ctx, Dyn, ExternService, Plugin, ResolveError, ValidationError,
+    BoxFuture, CallContext, Config, Ctx, Dyn, ExternService, Plugin, ResolveError, StreamSink,
+    ValidationError,
 };
 use cordis_process::supervisor::{
-    WorkerSpec, WorkerSupervisor, DEFAULT_BACKOFF_BASE_MS, DEFAULT_BACKOFF_MAX_MS,
+    WorkerCallMeta, WorkerSpec, WorkerSupervisor, DEFAULT_BACKOFF_BASE_MS, DEFAULT_BACKOFF_MAX_MS,
     DEFAULT_CIRCUIT_COOLDOWN_MS, DEFAULT_HANDSHAKE_TIMEOUT_MS, DEFAULT_HEARTBEAT_INTERVAL_MS,
     DEFAULT_HEARTBEAT_TIMEOUT_MS, DEFAULT_MAX_RESTARTS_IN_WINDOW, DEFAULT_RESTART_WINDOW_MS,
     DEFAULT_SHUTDOWN_GRACE_MS,
@@ -22,7 +27,10 @@ use cordis_process::wire::{
     WireCallerIdentity, WireErrorCodes, WireErrorPayload, DEFAULT_MAX_FRAME_BYTES,
     MAX_ALLOWED_FRAME_BYTES,
 };
-use cordis_process::{strip_windows_verbatim_prefix, JobLimits};
+use cordis_process::{
+    strip_windows_verbatim_prefix, JobLimits, ProcessLauncher, SandboxCapabilities,
+    SandboxEnforcement, SandboxPolicy,
+};
 use elfin_ir::{unwrap_wire_args, ToolExecutionRequest, MAX_SAFE_TIMEOUT_MS};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -128,6 +136,25 @@ pub struct RemoteToolsConfig {
     /// Optional Windows Job Object active-process count cap for worker + shell descendants.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_process_limit: Option<u32>,
+    /// Optional OS sandbox enforcement mode (`"advisory"` or `"strict"`, defaults to `"advisory"`).
+    #[serde(default)]
+    pub sandbox_enforcement: Option<String>,
+    /// Request OS privilege escalation denial (e.g. `PR_SET_NO_NEW_PRIVS` on Linux).
+    #[serde(default)]
+    pub sandbox_deny_privilege_escalation: bool,
+    /// Request UI access isolation (e.g. `JOB_OBJECT_UILIMIT_ALL` on Windows).
+    #[serde(default)]
+    pub sandbox_deny_ui_access: bool,
+    /// Request network isolation (fails closed under `"strict"` unless a custom launcher enforces it).
+    #[serde(default)]
+    pub sandbox_deny_network: bool,
+    /// Optional writable filesystem paths for sandboxed workers (fails closed under `"strict"` unless enforced).
+    #[serde(default)]
+    pub sandbox_writable_paths: Vec<String>,
+    /// Explicitly allow the T3 worker process itself to inherit all host environment variables
+    /// (default: `false`, preserving ADR 0003 D8 credential isolation even when `shell_inherit_all_env` is enabled).
+    #[serde(default)]
+    pub worker_inherit_all_env: bool,
 }
 
 impl Default for RemoteToolsConfig {
@@ -150,7 +177,28 @@ impl Default for RemoteToolsConfig {
             max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
             job_memory_limit_bytes: None,
             active_process_limit: None,
+            sandbox_enforcement: None,
+            sandbox_deny_privilege_escalation: false,
+            sandbox_deny_ui_access: false,
+            sandbox_deny_network: false,
+            sandbox_writable_paths: Vec::new(),
+            worker_inherit_all_env: false,
         }
+    }
+}
+
+impl RemoteToolsConfig {
+    pub fn sandbox_policy(&self) -> SandboxPolicy {
+        let enforcement = match self.sandbox_enforcement.as_deref() {
+            Some(mode) if mode.eq_ignore_ascii_case("strict") => SandboxEnforcement::Strict,
+            _ => SandboxEnforcement::Advisory,
+        };
+        SandboxPolicy::default()
+            .with_enforcement(enforcement)
+            .with_deny_privilege_escalation(self.sandbox_deny_privilege_escalation)
+            .with_deny_ui_access(self.sandbox_deny_ui_access)
+            .with_deny_network(self.sandbox_deny_network)
+            .with_writable_paths(self.sandbox_writable_paths.iter().map(PathBuf::from))
     }
 }
 
@@ -202,6 +250,22 @@ pub fn validate_remote_config(cfg: &RemoteToolsConfig) -> Result<(), Vec<String>
     }
     if cfg.job_memory_limit_bytes == Some(0) {
         issues.push("job_memory_limit_bytes must be >= 1 when set".to_string());
+    }
+    if let Some(mode) = cfg.sandbox_enforcement.as_deref() {
+        if !matches!(mode, "advisory" | "strict") {
+            issues.push(format!(
+                "sandbox_enforcement must be `advisory` or `strict` (got `{mode}`)"
+            ));
+        }
+    }
+    for path in &cfg.sandbox_writable_paths {
+        if path.trim().is_empty() || path.contains('\0') {
+            issues.push(
+                "sandbox_writable_paths entries must be non-empty and free of NUL bytes"
+                    .to_string(),
+            );
+            break;
+        }
     }
     let mut expect_frame_val = false;
     for arg in &cfg.worker_args {
@@ -337,29 +401,51 @@ impl RemoteToolsService {
         self.supervisor.is_tripped()
     }
 
+    pub fn effective_sandbox_capabilities(&self) -> Option<SandboxCapabilities> {
+        self.supervisor.effective_sandbox_capabilities()
+    }
+
     pub async fn shutdown(&self) {
         self.supervisor.shutdown().await;
     }
 }
 
+fn build_call_meta(call_ctx: &CallContext, deadline_ms: Option<u64>) -> WorkerCallMeta {
+    WorkerCallMeta {
+        deadline_ms,
+        correlation_id: call_ctx.correlation_id().map(str::to_string),
+        caller: Some(WireCallerIdentity::from(call_ctx.caller())),
+        call_id: (call_ctx.call_id() != 0).then_some(call_ctx.call_id()),
+        parent_call_id: (call_ctx.parent_call_id() != 0).then_some(call_ctx.parent_call_id()),
+    }
+}
+
 impl ExternService for RemoteToolsService {
     fn service(&self) -> &str {
-        "tools"
+        TOOLS_SERVICE_NAME
     }
 
     fn version(&self) -> u32 {
-        1
+        TOOLS_SERVICE_VERSION
     }
 
     fn methods(&self) -> Vec<String> {
-        vec!["list".to_string(), "execute".to_string()]
+        tools_methods()
     }
 
     fn has_method(&self, method: &str) -> bool {
-        matches!(method, "list" | "execute")
+        tools_has_method(method)
     }
 
     fn trace_native_calls(&self) -> bool {
+        true
+    }
+
+    fn stream_window(&self) -> usize {
+        TOOLS_STREAM_WINDOW
+    }
+
+    fn is_async_stream(&self) -> bool {
         true
     }
 
@@ -373,9 +459,8 @@ impl ExternService for RemoteToolsService {
         method: String,
         args: Config,
     ) -> BoxFuture<cordis::core::Result<Config>> {
-        if !matches!(method.as_str(), "list" | "execute") {
-            let msg = format!("tools@1 has no method `{method}`");
-            return Box::pin(async move { Err(bad_request_err(msg)) });
+        if !tools_has_method(&method) {
+            return err_future(unknown_method_err(&method));
         }
 
         let unwrapped = unwrap_wire_args(args);
@@ -383,28 +468,67 @@ impl ExternService for RemoteToolsService {
             match serde_json::from_value::<ToolExecutionRequest>(unwrapped.clone()) {
                 Ok(req) => req.timeout_ms,
                 Err(e) => {
-                    let msg = format!("invalid tools@1::execute request: {e}");
-                    return Box::pin(async move { Err(bad_request_err(msg)) });
+                    return err_future(bad_request_err(format!(
+                        "invalid tools@1::execute request: {e}"
+                    )));
                 }
             }
         } else {
             None
         };
 
-        let correlation_id = call_ctx.correlation_id().map(str::to_string);
-        let caller = Some(WireCallerIdentity::from(call_ctx.caller()));
+        let meta = build_call_meta(&call_ctx, deadline_ms);
         let cancel = call_ctx.cancel().clone();
         let caller_cancel = call_ctx.caller_cancel().clone();
         let supervisor = Arc::clone(&self.supervisor);
 
         Box::pin(async move {
             let (res, variant_sha) = supervisor
-                .call_with_attribution(
-                    &method,
+                .call_with_meta(&method, unwrapped, meta, &cancel, &caller_cancel)
+                .await;
+            if let Some(sha) = variant_sha {
+                call_ctx.record_variant_sha256(sha);
+            }
+            res.map_err(|err: WireErrorPayload| err.to_cordis_error())
+        })
+    }
+
+    fn call_stream(
+        &self,
+        call_ctx: CallContext,
+        method: String,
+        args: Config,
+        sink: StreamSink,
+    ) -> BoxFuture<cordis::core::Result<()>> {
+        if method != "execute" {
+            return stream_unary_call(self.call(call_ctx, method, args), sink);
+        }
+
+        let unwrapped = unwrap_wire_args(args);
+        let deadline_ms = match serde_json::from_value::<ToolExecutionRequest>(unwrapped.clone()) {
+            Ok(req) => req.timeout_ms,
+            Err(e) => {
+                return err_future(bad_request_err(format!(
+                    "invalid tools@1::execute request: {e}"
+                )));
+            }
+        };
+
+        let meta = build_call_meta(&call_ctx, deadline_ms);
+        let cancel = call_ctx.cancel().clone();
+        let caller_cancel = call_ctx.caller_cancel().clone();
+        let supervisor = Arc::clone(&self.supervisor);
+        let window = self.stream_window();
+
+        Box::pin(async move {
+            let (res, variant_sha) = supervisor
+                .call_stream(
+                    "execute",
                     unwrapped,
-                    deadline_ms,
-                    correlation_id,
-                    caller,
+                    meta,
+                    sink,
+                    None,
+                    window,
                     &cancel,
                     &caller_cancel,
                 )
@@ -421,8 +545,11 @@ impl ExternService for RemoteToolsService {
 ///
 /// Provides fault-domain isolation, OS Job Object resource caps, and credential isolation (the
 /// worker starts with a cleared allowlisted environment so provider API keys never enter its
-/// address space). This is process/fault-domain isolation, **not** an OS filesystem/network sandbox.
-pub struct RemoteToolsPlugin;
+/// address space). Optional [`SandboxPolicy`] / [`ProcessLauncher`] settings enable explicit
+/// fail-closed OS execution boundaries when supported.
+pub struct RemoteToolsPlugin {
+    launcher: Option<Arc<dyn ProcessLauncher>>,
+}
 
 impl Default for RemoteToolsPlugin {
     fn default() -> Self {
@@ -432,7 +559,12 @@ impl Default for RemoteToolsPlugin {
 
 impl RemoteToolsPlugin {
     pub fn new() -> Self {
-        Self
+        Self { launcher: None }
+    }
+
+    pub fn with_launcher(mut self, launcher: Arc<dyn ProcessLauncher>) -> Self {
+        self.launcher = Some(launcher);
+        self
     }
 }
 
@@ -467,7 +599,13 @@ impl Plugin for RemoteToolsPlugin {
             "circuit_cooldown_ms": { "type": "integer", "minimum": 1, "maximum": MAX_SAFE_TIMEOUT_MS },
             "max_frame_bytes": { "type": "integer", "minimum": 1024, "maximum": MAX_ALLOWED_FRAME_BYTES },
             "job_memory_limit_bytes": { "type": ["integer", "null"], "minimum": 1 },
-            "active_process_limit": { "type": ["integer", "null"], "minimum": 1 }
+            "active_process_limit": { "type": ["integer", "null"], "minimum": 1 },
+            "sandbox_enforcement": { "type": ["string", "null"], "enum": ["advisory", "strict", null] },
+            "sandbox_deny_privilege_escalation": { "type": "boolean" },
+            "sandbox_deny_ui_access": { "type": "boolean" },
+            "sandbox_deny_network": { "type": "boolean" },
+            "sandbox_writable_paths": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+            "worker_inherit_all_env": { "type": "boolean" }
         });
         if let Some(obj) = remote_props.as_object() {
             for (k, v) in obj {
@@ -513,6 +651,7 @@ impl Plugin for RemoteToolsPlugin {
     }
 
     fn apply(&self, ctx: Ctx, config: Config) -> BoxFuture<cordis::core::Result<()>> {
+        let custom_launcher = self.launcher.clone();
         Box::pin(async move {
             let parsed: RemoteToolsConfig = if config.is_null() {
                 RemoteToolsConfig::default()
@@ -542,18 +681,22 @@ impl Plugin for RemoteToolsPlugin {
                     .into_owned(),
             );
 
+            let sandbox_policy = parsed.sandbox_policy();
             let mut spec = WorkerSpec::new(worker_bin, root, tools_cfg.shell_env_allowlist.clone());
             spec.protocol_version = WIRE_PROTOCOL_VERSION.to_string();
             spec.error_codes = tools_wire_error_codes();
-            if parsed.worker_args.is_empty() {
-                spec.args = vec![
-                    "--max-frame-bytes".to_string(),
-                    parsed.max_frame_bytes.to_string(),
-                ];
-            } else {
-                spec.args = parsed.worker_args;
+            let has_max_frame_flag = parsed
+                .worker_args
+                .iter()
+                .any(|a| a == "--max-frame-bytes" || a.starts_with("--max-frame-bytes="));
+            spec.args = parsed.worker_args;
+            if !has_max_frame_flag
+                && (spec.args.is_empty() || parsed.max_frame_bytes != DEFAULT_MAX_FRAME_BYTES)
+            {
+                spec.args.push("--max-frame-bytes".to_string());
+                spec.args.push(parsed.max_frame_bytes.to_string());
             }
-            spec.inherit_all_env = tools_cfg.shell_inherit_all_env;
+            spec.inherit_all_env = parsed.worker_inherit_all_env;
             spec.expected_sha256 = parsed.worker_sha256;
             spec.max_frame_bytes = parsed.max_frame_bytes;
             spec.handshake_timeout = Duration::from_millis(parsed.handshake_timeout_ms);
@@ -569,6 +712,10 @@ impl Plugin for RemoteToolsPlugin {
                 job_memory_limit_bytes: parsed.job_memory_limit_bytes,
                 active_process_limit: parsed.active_process_limit,
             };
+            spec.sandbox = sandbox_policy;
+            if let Some(launcher) = custom_launcher {
+                spec.launcher = Some(launcher);
+            }
 
             let initial_val =
                 serde_json::to_value(&tools_cfg).map_err(|e| -> cordis::core::Error {

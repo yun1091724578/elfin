@@ -1,15 +1,19 @@
 use bytes::Bytes;
-use cordis::core::{App, BoxFuture, Ctx};
+use cordis::core::{
+    App, BoxFuture, CallInterceptor, CallInvocation, CancelToken, Config, Ctx, ErrorPayload,
+    InterceptDecision, Outcome, TraceRecord, TraceSink,
+};
 use elfin_engine::{
-    AgentEvent, AgentEventEnvelope, AtomicRunIdGenerator, EnginePluginConfig, EnginePolicies,
-    EngineService, InMemorySessionStore, RunIdGenerator, RunObserver, RunRequest, RunStatus,
-    SystemClock, TurnBudget,
+    AgentEvent, AgentEventEnvelope, AtomicRunIdGenerator, EnginePlugin, EnginePluginConfig,
+    EnginePolicies, EngineService, InMemorySessionStore, RunIdGenerator, RunObserver, RunRequest,
+    RunStatus, SystemClock, TurnBudget,
 };
 use elfin_provider::{ProviderPlugin, TapeEntry, TapeReplayTransport};
+use elfin_tools::ToolsPlugin;
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 #[test]
@@ -153,9 +157,10 @@ async fn p2_wall_time_expired_before_stream_returns_budget_exceeded() {
         EnginePluginConfig {
             default_model: Some("gpt-4o".into()),
             default_budget: TurnBudget {
-                max_turns: 4,
-                max_tool_calls: 4,
+                max_turns: Some(4),
+                max_tool_calls: Some(4),
                 max_wall_time_ms: Some(1),
+                max_cost_usd: None,
             },
             ..EnginePluginConfig::default()
         },
@@ -171,4 +176,218 @@ async fn p2_wall_time_expired_before_stream_returns_budget_exceeded() {
         .await
         .expect("run");
     assert_eq!(res.status, RunStatus::BudgetExceeded);
+}
+
+struct TraceCollector(Arc<Mutex<Vec<TraceRecord>>>);
+impl TraceSink for TraceCollector {
+    fn record(&self, record: TraceRecord) {
+        self.0.lock().unwrap().push(record);
+    }
+}
+
+struct DenyToolsExecuteInterceptor {
+    before_calls: Arc<AtomicUsize>,
+    after_calls: Arc<AtomicUsize>,
+    saw_tools_execute: Arc<AtomicUsize>,
+}
+
+impl CallInterceptor for DenyToolsExecuteInterceptor {
+    fn name(&self) -> &str {
+        "deny-tools-execute"
+    }
+
+    fn before_call(
+        &self,
+        call: CallInvocation,
+        _args: Config,
+        _cancel: CancelToken,
+    ) -> BoxFuture<std::result::Result<InterceptDecision, ErrorPayload>> {
+        self.before_calls.fetch_add(1, Ordering::Relaxed);
+        let is_tools_exec = call.service.as_ref() == "tools@1" && call.method.as_ref() == "execute";
+        if is_tools_exec {
+            self.saw_tools_execute.fetch_add(1, Ordering::Relaxed);
+        }
+        Box::pin(async move {
+            if is_tools_exec {
+                Ok(InterceptDecision::Deny(
+                    ErrorPayload::new("blocked by test interceptor")
+                        .with_code("policy.denied")
+                        .with_category("business")
+                        .with_certainty("not_executed")
+                        .with_retry("never"),
+                ))
+            } else {
+                Ok(InterceptDecision::Allow)
+            }
+        })
+    }
+
+    fn after_call(
+        &self,
+        _call: &CallInvocation,
+        _outcome: &Outcome,
+        _duration: std::time::Duration,
+    ) {
+        self.after_calls.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[tokio::test]
+async fn p2_adr0014_span_tree_and_call_interceptor_cover_engine_provider_and_tools() {
+    let ws = std::env::temp_dir().join(format!("elfin_p2_adr0014_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&ws);
+    std::fs::create_dir_all(&ws).expect("create temp ws");
+    std::fs::write(ws.join("note.txt"), "secret-content").expect("write note");
+
+    let tape = TapeReplayTransport::new(vec![
+        TapeEntry {
+            url: "http://mock.local/v1/chat/completions".into(),
+            request_headers: BTreeMap::new(),
+            request_body: String::new(),
+            status: 200,
+            response_headers: BTreeMap::from([("content-type".into(), "text/event-stream".into())]),
+            chunks: vec![
+                format!(
+                    "data: {}\n\n",
+                    json!({
+                        "choices": [{
+                            "index": 0,
+                            "delta": {
+                                "tool_calls": [{
+                                    "index": 0,
+                                    "id": "tc-1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "read_file",
+                                        "arguments": "{\"path\":\"note.txt\"}"
+                                    }
+                                }]
+                            },
+                            "finish_reason": "tool_calls"
+                        }]
+                    })
+                )
+                .into_bytes(),
+                Bytes::from("data: [DONE]\n\n").to_vec(),
+            ],
+            send_error: None,
+            stream_error: None,
+        },
+        TapeEntry {
+            url: "http://mock.local/v1/chat/completions".into(),
+            request_headers: BTreeMap::new(),
+            request_body: String::new(),
+            status: 200,
+            response_headers: BTreeMap::from([("content-type".into(), "text/event-stream".into())]),
+            chunks: vec![
+                format!(
+                    "data: {}\n\n",
+                    json!({
+                        "choices": [{
+                            "index": 0,
+                            "delta": { "content": "done" },
+                            "finish_reason": "stop"
+                        }]
+                    })
+                )
+                .into_bytes(),
+                Bytes::from("data: [DONE]\n\n").to_vec(),
+            ],
+            send_error: None,
+            stream_error: None,
+        },
+    ]);
+
+    let app = App::new();
+    let traces = Arc::new(Mutex::new(Vec::new()));
+    assert!(app.set_trace_sink(Arc::new(TraceCollector(Arc::clone(&traces)))));
+
+    let before_calls = Arc::new(AtomicUsize::new(0));
+    let after_calls = Arc::new(AtomicUsize::new(0));
+    let saw_tools_execute = Arc::new(AtomicUsize::new(0));
+    app.add_call_interceptor(Arc::new(DenyToolsExecuteInterceptor {
+        before_calls: Arc::clone(&before_calls),
+        after_calls: Arc::clone(&after_calls),
+        saw_tools_execute: Arc::clone(&saw_tools_execute),
+    }));
+
+    app.plugin(
+        Arc::new(ProviderPlugin::with_transport(Arc::new(tape))),
+        json!({
+            "providers": {
+                "openai": { "api": "openai-completions", "base_url": "http://mock.local/v1" }
+            },
+            "models": { "gpt-4o": { "id": "gpt-4o", "provider": "openai" } },
+            "default_model": "gpt-4o"
+        }),
+    )
+    .await
+    .expect("provider");
+
+    app.plugin(
+        Arc::new(ToolsPlugin::new()),
+        json!({
+            "workspace_root": ws.to_string_lossy(),
+            "enable_shell": false
+        }),
+    )
+    .await
+    .expect("tools");
+
+    app.plugin(
+        Arc::new(EnginePlugin::new()),
+        json!({ "default_model": "gpt-4o" }),
+    )
+    .await
+    .expect("engine");
+
+    let raw_res = app
+        .root
+        .call_iface(
+            "engine@1",
+            1,
+            "run",
+            serde_json::to_value(RunRequest::user_text("s-adr0014", "read note"))
+                .expect("serialize RunRequest"),
+        )
+        .await
+        .expect("engine@1::run");
+    assert_eq!(raw_res["status"], json!("completed"));
+
+    let entered = before_calls.load(Ordering::Relaxed);
+    assert!(
+        entered >= 4,
+        "expected engine + tools::list + provider + tools::execute, got {entered}"
+    );
+    assert_eq!(
+        after_calls.load(Ordering::Relaxed),
+        entered,
+        "after_call must unwind every entered before_call"
+    );
+    assert_eq!(saw_tools_execute.load(Ordering::Relaxed), 1);
+
+    let recs = traces.lock().unwrap().clone();
+    let engine_span = recs
+        .iter()
+        .find(|r| r.name.as_ref() == "engine@1.run")
+        .expect("engine@1.run trace");
+    assert_ne!(engine_span.call_id, 0);
+    let child_spans: Vec<&TraceRecord> = recs
+        .iter()
+        .filter(|r| {
+            r.name.as_ref().starts_with("provider@1.") || r.name.as_ref().starts_with("tools@1.")
+        })
+        .collect();
+    assert!(!child_spans.is_empty());
+    for child in child_spans {
+        assert_ne!(child.call_id, 0);
+        assert_eq!(
+            child.parent_call_id, engine_span.call_id,
+            "child span {} must link to engine@1.run",
+            child.name
+        );
+    }
+
+    app.close().await;
+    let _ = std::fs::remove_dir_all(&ws);
 }

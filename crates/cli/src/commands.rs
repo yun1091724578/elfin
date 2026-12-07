@@ -1,0 +1,289 @@
+use crate::config::UiMode;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SettingsCommand {
+    Menu,
+    Show,
+    Setup,
+    SetBaseUrl(String),
+    SetApiKey(String),
+    SetModel(String),
+    SetProvider(String),
+    SetApi(String),
+    ClearApiKey,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SlashCommand {
+    Help,
+    Exit,
+    Reset,
+    Sessions,
+    Fork(String),
+    Delete(String),
+    Model(String),
+    Settings(SettingsCommand),
+    ToggleThinking,
+    SwitchMode(UiMode),
+    Clear,
+    Image { path: String, prompt: String },
+    Unknown(String),
+}
+
+pub const SLASH_COMMAND_CATALOG: &[(&str, &str)] = &[
+    ("/help", "Show slash command help"),
+    ("/settings", "Interactive settings menu"),
+    ("/settings show", "Print current settings"),
+    ("/settings setup", "Setup base_url, api_key, model"),
+    ("/model ", "Switch active model"),
+    ("/thinking", "Toggle thinking output"),
+    ("/mode ", "Switch UI mode (tui|cli|auto)"),
+    ("/clear", "Clear screen and redraw header"),
+    ("/image ", "Attach local image"),
+    ("/sessions", "List sessions"),
+    ("/fork ", "Fork current session"),
+    ("/delete ", "Delete a session"),
+    ("/reset", "Reset current session"),
+    ("/exit", "Exit elfin"),
+];
+
+pub fn help_text() -> &'static str {
+    concat!(
+        "Slash commands:\n",
+        "  /help                           Show this help\n",
+        "  /settings                       Show active settings.json values\n",
+        "  /settings setup                 Interactive wizard (base_url, api_key, model)\n",
+        "  /settings base_url <url>        Set and persist base_url\n",
+        "  /settings api_key <key>         Set and persist api_key (or ${ENV_VAR})\n",
+        "  /settings model <id>            Set and persist default model\n",
+        "  /settings provider <name>       Set provider (deepseek|openai|anthropic)\n",
+        "  /settings api <wire>            Set wire api\n",
+        "  /settings clear_key             Clear saved api_key\n",
+        "  /model <id>                     Switch active model\n",
+        "  /thinking                       Toggle thinking output\n",
+        "  /mode <tui|cli|auto>            Switch UI mode\n",
+        "  /clear                          Clear screen and redraw header\n",
+        "  /image <path> [text]            Attach a local image with optional prompt\n",
+        "  /sessions                       List sessions\n",
+        "  /fork <new_id>                  Fork current session\n",
+        "  /delete <id>                    Delete a session\n",
+        "  /reset                          Reset current session\n",
+        "  /exit, /quit                    Exit elfin",
+    )
+}
+
+pub fn parse_slash_command(line: &str) -> Option<SlashCommand> {
+    let trimmed = line.trim();
+    if !trimmed.starts_with('/') {
+        return None;
+    }
+    if trimmed == "/help" || trimmed == "/?" {
+        return Some(SlashCommand::Help);
+    }
+    if trimmed == "/exit" || trimmed == "/quit" {
+        return Some(SlashCommand::Exit);
+    }
+    if trimmed == "/reset" {
+        return Some(SlashCommand::Reset);
+    }
+    if trimmed == "/sessions" {
+        return Some(SlashCommand::Sessions);
+    }
+    if trimmed == "/thinking" {
+        return Some(SlashCommand::ToggleThinking);
+    }
+    if trimmed == "/clear" {
+        return Some(SlashCommand::Clear);
+    }
+    if trimmed == "/settings" || trimmed == "/config" {
+        return Some(SlashCommand::Settings(SettingsCommand::Menu));
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("/settings ")
+        .or_else(|| trimmed.strip_prefix("/config "))
+    {
+        return Some(parse_settings_command(rest));
+    }
+    if let Some(target_id) = trimmed.strip_prefix("/fork ") {
+        let target_id = target_id.trim();
+        if !target_id.is_empty() {
+            return Some(SlashCommand::Fork(target_id.to_string()));
+        }
+        return Some(SlashCommand::Unknown("usage: /fork <new_id>".to_string()));
+    }
+    if let Some(del_id) = trimmed.strip_prefix("/delete ") {
+        let del_id = del_id.trim();
+        if !del_id.is_empty() {
+            return Some(SlashCommand::Delete(del_id.to_string()));
+        }
+        return Some(SlashCommand::Unknown("usage: /delete <id>".to_string()));
+    }
+    if let Some(next_model) = trimmed.strip_prefix("/model ") {
+        let next_model = next_model.trim();
+        if !next_model.is_empty() {
+            return Some(SlashCommand::Model(next_model.to_string()));
+        }
+        return Some(SlashCommand::Unknown("usage: /model <id>".to_string()));
+    }
+    if let Some(mode_raw) = trimmed.strip_prefix("/mode ") {
+        let mode_raw = mode_raw.trim().to_ascii_lowercase();
+        let mode = match mode_raw.as_str() {
+            "tui" => UiMode::Tui,
+            "cli" | "plain" => UiMode::Cli,
+            "auto" => UiMode::Auto,
+            _ => {
+                return Some(SlashCommand::Unknown(
+                    "usage: /mode <tui|cli|auto>".to_string(),
+                ));
+            }
+        };
+        return Some(SlashCommand::SwitchMode(mode));
+    }
+    if let Some(rest) = trimmed.strip_prefix("/image ") {
+        let (path, prompt) = parse_image_cmd_args(rest);
+        if !path.is_empty() {
+            return Some(SlashCommand::Image {
+                path: path.to_string(),
+                prompt: prompt.to_string(),
+            });
+        }
+        return Some(SlashCommand::Unknown(
+            "usage: /image <path> [prompt]".to_string(),
+        ));
+    }
+    Some(SlashCommand::Unknown(trimmed.to_string()))
+}
+
+fn parse_settings_command(rest: &str) -> SlashCommand {
+    let trimmed = rest.trim();
+    if trimmed.is_empty() || trimmed == "show" {
+        return SlashCommand::Settings(SettingsCommand::Show);
+    }
+    if matches!(trimmed, "setup" | "edit" | "init") {
+        return SlashCommand::Settings(SettingsCommand::Setup);
+    }
+    if matches!(trimmed, "clear_key" | "clear-key") {
+        return SlashCommand::Settings(SettingsCommand::ClearApiKey);
+    }
+    if let Some((key, val)) = trimmed.split_once(char::is_whitespace) {
+        let val = val.trim();
+        if !val.is_empty() {
+            return match key.to_ascii_lowercase().as_str() {
+                "base_url" | "baseurl" | "url" => {
+                    SlashCommand::Settings(SettingsCommand::SetBaseUrl(val.to_string()))
+                }
+                "api_key" | "apikey" | "key" => {
+                    SlashCommand::Settings(SettingsCommand::SetApiKey(val.to_string()))
+                }
+                "model" => SlashCommand::Settings(SettingsCommand::SetModel(val.to_string())),
+                "provider" => {
+                    SlashCommand::Settings(SettingsCommand::SetProvider(val.to_string()))
+                }
+                "api" => SlashCommand::Settings(SettingsCommand::SetApi(val.to_string())),
+                _ => SlashCommand::Unknown(
+                    "usage: /settings [show|setup|base_url <url>|api_key <key>|model <id>|provider <name>|api <wire>|clear_key]"
+                        .to_string(),
+                ),
+            };
+        }
+    }
+    SlashCommand::Unknown(
+        "usage: /settings [show|setup|base_url <url>|api_key <key>|model <id>|provider <name>|api <wire>|clear_key]"
+            .to_string(),
+    )
+}
+
+fn parse_image_cmd_args(rest: &str) -> (&str, &str) {
+    let trimmed = rest.trim();
+    if let Some(after_open) = trimmed.strip_prefix('"') {
+        if let Some(end_quote) = after_open.find('"') {
+            let path = &after_open[..end_quote];
+            let prompt = after_open[end_quote + 1..].trim();
+            return (
+                path,
+                if prompt.is_empty() {
+                    "Describe this image."
+                } else {
+                    prompt
+                },
+            );
+        }
+    }
+    match trimmed.split_once(char::is_whitespace) {
+        Some((p, q)) => {
+            let q = q.trim();
+            (
+                p.trim(),
+                if q.is_empty() {
+                    "Describe this image."
+                } else {
+                    q
+                },
+            )
+        }
+        None => (trimmed, "Describe this image."),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_slash_commands_and_quoted_image_paths() {
+        assert_eq!(parse_slash_command("hello"), None);
+        assert_eq!(parse_slash_command("/help"), Some(SlashCommand::Help));
+        assert_eq!(
+            parse_slash_command("/mode tui"),
+            Some(SlashCommand::SwitchMode(UiMode::Tui))
+        );
+        assert_eq!(
+            parse_slash_command("/settings"),
+            Some(SlashCommand::Settings(SettingsCommand::Menu))
+        );
+        assert_eq!(
+            parse_slash_command("/settings show"),
+            Some(SlashCommand::Settings(SettingsCommand::Show))
+        );
+        assert_eq!(
+            parse_slash_command("/config setup"),
+            Some(SlashCommand::Settings(SettingsCommand::Setup))
+        );
+        assert_eq!(
+            parse_slash_command("/settings base_url https://api.example.com/v1"),
+            Some(SlashCommand::Settings(SettingsCommand::SetBaseUrl(
+                "https://api.example.com/v1".to_string()
+            )))
+        );
+        assert_eq!(
+            parse_slash_command("/settings api_key sk-test-123"),
+            Some(SlashCommand::Settings(SettingsCommand::SetApiKey(
+                "sk-test-123".to_string()
+            )))
+        );
+        assert_eq!(
+            parse_slash_command("/settings model deepseek-flash"),
+            Some(SlashCommand::Settings(SettingsCommand::SetModel(
+                "deepseek-flash".to_string()
+            )))
+        );
+        assert_eq!(
+            parse_slash_command("/settings clear_key"),
+            Some(SlashCommand::Settings(SettingsCommand::ClearApiKey))
+        );
+        assert_eq!(
+            parse_slash_command("/image \"my dir/a.png\" inspect this"),
+            Some(SlashCommand::Image {
+                path: "my dir/a.png".to_string(),
+                prompt: "inspect this".to_string()
+            })
+        );
+        assert_eq!(
+            parse_slash_command("/image pic.png"),
+            Some(SlashCommand::Image {
+                path: "pic.png".to_string(),
+                prompt: "Describe this image.".to_string()
+            })
+        );
+    }
+}

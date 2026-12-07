@@ -132,3 +132,85 @@ pub fn redact_headers(headers: &BTreeMap<String, String>) -> BTreeMap<String, St
         })
         .collect()
 }
+
+/// Redact echoed credentials (URL userinfo/query tokens, `Bearer <token>`, and common API key
+/// prefixes such as `sk-...` / `AIza...`) from arbitrary error text before surfacing or logging.
+pub fn redact_secrets_in_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+
+    while i < raw.len() {
+        let rest = &raw[i..];
+
+        // 1. Embedded URLs (`http://`, `https://`, `ws://`, `wss://`)
+        if let Some(scheme_len) = ["https://", "http://", "wss://", "ws://"]
+            .iter()
+            .find_map(|p| {
+                if rest.len() >= p.len() && rest[..p.len()].eq_ignore_ascii_case(p) {
+                    Some(p.len())
+                } else {
+                    None
+                }
+            })
+        {
+            let _ = scheme_len;
+            let end = rest
+                .find(|c: char| {
+                    c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ')' | ']' | ',' | ';')
+                })
+                .unwrap_or(rest.len());
+            out.push_str(&redact_url(&rest[..end]));
+            i += end;
+            continue;
+        }
+
+        // 2. `Bearer <token>` (case-insensitive)
+        if rest.len() > 7
+            && rest[..7].eq_ignore_ascii_case("bearer ")
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
+        {
+            let after = &rest[7..];
+            let tok_len = after
+                .find(|c: char| {
+                    c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | ')' | ']')
+                })
+                .unwrap_or(after.len());
+            if tok_len >= 8 {
+                out.push_str(&rest[..7]);
+                out.push_str("[REDACTED]");
+                i += 7 + tok_len;
+                continue;
+            }
+        }
+
+        // 3. Common API key prefixes at token boundaries
+        let prev_is_word = i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+        if !prev_is_word {
+            if let Some(pfx) = [
+                "sk-ant-", "sk-proj-", "sk-", "AIza", "ghp_", "gho_", "xoxb-", "xoxp-",
+            ]
+            .iter()
+            .find(|p| rest.starts_with(*p))
+            {
+                let after = &rest[pfx.len()..];
+                let tok_len = after
+                    .bytes()
+                    .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                    .count();
+                if tok_len >= 12 {
+                    out.push_str("[REDACTED_KEY]");
+                    i += pfx.len() + tok_len;
+                    continue;
+                }
+            }
+        }
+
+        let Some(ch) = rest.chars().next() else {
+            break;
+        };
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}

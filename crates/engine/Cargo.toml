@@ -15,9 +15,10 @@ serde_json.workspace = true
 futures-util.workspace = true
 
 [dev-dependencies]
-elfin-provider = { path = "../provider" }
-elfin-tools = { path = "../tools" }
-elfin-session = { path = "../session" }
+elfin-context.workspace = true
+elfin-provider.workspace = true
+elfin-tools.workspace = true
+elfin-session.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 async-trait.workspace = true
 bytes.workspace = true

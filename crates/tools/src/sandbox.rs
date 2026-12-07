@@ -12,7 +12,7 @@
 //! isolation for untrusted workloads.
 
 use crate::error::{ToolsError, ToolsResult};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 
 #[derive(Debug, Clone)]
 pub struct WorkspaceSandbox {
@@ -142,7 +142,28 @@ impl WorkspaceSandbox {
                 "device or verbatim path `{raw}` is not allowed"
             )));
         }
+        if slash_norm.starts_with(r"\\") {
+            return Err(ToolsError::SandboxViolation(format!(
+                "UNC or network path `{raw}` is not allowed"
+            )));
+        }
         let p = Path::new(trimmed);
+        for comp in p.components() {
+            if let Component::Prefix(prefix) = comp {
+                match prefix.kind() {
+                    Prefix::Disk(_) => {}
+                    Prefix::UNC(..)
+                    | Prefix::VerbatimUNC(..)
+                    | Prefix::DeviceNS(..)
+                    | Prefix::Verbatim(..)
+                    | Prefix::VerbatimDisk(_) => {
+                        return Err(ToolsError::SandboxViolation(format!(
+                            "UNC, device, or verbatim prefix in path `{raw}` is not allowed"
+                        )));
+                    }
+                }
+            }
+        }
         if !p.is_absolute()
             && p.components()
                 .any(|c| matches!(c, Component::Prefix(_) | Component::RootDir))
@@ -164,7 +185,14 @@ impl WorkspaceSandbox {
         } else {
             self.canonical_root.join(p)
         };
-        Ok(normalize_lexical(&joined))
+        let normalized = normalize_lexical(&joined);
+        if !lexical_within_root(&normalized, &self.canonical_root) {
+            return Err(ToolsError::SandboxViolation(format!(
+                "path `{raw}` escapes workspace sandbox `{}`",
+                self.canonical_root.display()
+            )));
+        }
+        Ok(normalized)
     }
 }
 
@@ -200,6 +228,43 @@ fn is_windows_reserved_device_name(component: &str) -> bool {
             | "LPT8"
             | "LPT9"
     )
+}
+
+/// Lexically verify that `candidate` stays inside `canonical_root` BEFORE any filesystem
+/// syscall (`canonicalize`, `exists`, `symlink_metadata`), comparing disk prefixes uniformly
+/// across `Disk` and `VerbatimDisk` on Windows.
+fn lexical_within_root(candidate: &Path, canonical_root: &Path) -> bool {
+    #[derive(PartialEq, Eq)]
+    enum NormComp<'a> {
+        Disk(u8),
+        Root,
+        Normal(std::borrow::Cow<'a, str>),
+        Other(&'a std::ffi::OsStr),
+    }
+
+    fn norm<'a>(c: Component<'a>) -> NormComp<'a> {
+        match c {
+            Component::Prefix(p) => match p.kind() {
+                Prefix::Disk(d) | Prefix::VerbatimDisk(d) => NormComp::Disk(d.to_ascii_uppercase()),
+                _ => NormComp::Other(c.as_os_str()),
+            },
+            Component::RootDir => NormComp::Root,
+            Component::Normal(s) => {
+                if cfg!(windows) {
+                    NormComp::Normal(std::borrow::Cow::Owned(
+                        s.to_string_lossy().to_ascii_lowercase(),
+                    ))
+                } else {
+                    NormComp::Other(s)
+                }
+            }
+            other => NormComp::Other(other.as_os_str()),
+        }
+    }
+
+    let root_comps: Vec<NormComp<'_>> = canonical_root.components().map(norm).collect();
+    let cand_comps: Vec<NormComp<'_>> = candidate.components().map(norm).collect();
+    cand_comps.len() >= root_comps.len() && cand_comps[..root_comps.len()] == root_comps[..]
 }
 
 /// Lexically collapse `.` and `..` without touching the filesystem so nonexistent create paths
@@ -241,6 +306,27 @@ mod tests {
         assert!(sb.resolve_existing("../outside.txt").is_err());
         assert!(sb.resolve_for_write("../../escape.txt").is_err());
         assert!(sb.resolve_existing("a\0b").is_err());
+
+        for unc in [
+            r"\\attacker.example\share\secret.txt",
+            "//attacker.example/share/secret.txt",
+            r"\\?\UNC\attacker.example\share\secret.txt",
+        ] {
+            assert!(
+                matches!(
+                    sb.resolve_existing(unc),
+                    Err(ToolsError::SandboxViolation(_))
+                ),
+                "UNC path `{unc}` must be rejected with SandboxViolation before fs access"
+            );
+            assert!(
+                matches!(
+                    sb.resolve_for_write(unc),
+                    Err(ToolsError::SandboxViolation(_))
+                ),
+                "UNC write path `{unc}` must be rejected with SandboxViolation before fs access"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&base);
     }

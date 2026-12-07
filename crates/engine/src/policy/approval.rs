@@ -1,4 +1,4 @@
-//! Session-scoped `"approval@1"` Cordis service built with `rust-cordis 0.1.11`'s
+//! Session-scoped `"approval@1"` Cordis service built with `rust-cordis`'s
 //! `#[cordis::service]` / `#[cordis::service_impl]` macros (`CallContext` + `trace_native_calls`).
 
 use crate::error::EngineErrorKind;

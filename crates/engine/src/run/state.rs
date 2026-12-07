@@ -3,6 +3,7 @@
 
 use crate::error::EngineError;
 use crate::event::EventSink;
+use crate::policy::UsageCheckpoint;
 use crate::run::budget::{BudgetGuard, SoftBudgetConfig};
 use crate::run::journal::SessionJournal;
 use crate::run::settle::TurnDirective;
@@ -46,6 +47,9 @@ pub(crate) struct RunState {
     pub(crate) compaction_level: u32,
     pub(crate) model_context_window: Option<u32>,
     pub(crate) model_max_output_tokens: Option<u32>,
+    pub(crate) strip_images: bool,
+    pub(crate) strip_reasoning: bool,
+    pub(crate) usage_checkpoint: Option<UsageCheckpoint>,
 }
 
 impl RunState {

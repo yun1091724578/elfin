@@ -3,6 +3,7 @@
 
 pub(crate) mod budget;
 mod journal;
+mod recovery;
 pub(crate) mod route;
 mod settle;
 mod state;
@@ -88,6 +89,9 @@ impl RunExecution {
             compaction_level: 0,
             model_context_window: None,
             model_max_output_tokens: None,
+            strip_images: false,
+            strip_reasoning: false,
+            usage_checkpoint: None,
         };
         Self {
             plan,
@@ -168,6 +172,15 @@ impl RunExecution {
                 return self
                     .finish(Settlement::budget_exceeded(
                         BudgetExceededReason::MaxTurns,
+                        last,
+                    ))
+                    .await;
+            }
+            if !self.state.budget.has_remaining_cost_budget() {
+                let last = self.state.journal.last_committed_assistant();
+                return self
+                    .finish(Settlement::budget_exceeded(
+                        BudgetExceededReason::MaxCostUsd,
                         last,
                     ))
                     .await;

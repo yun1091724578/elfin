@@ -1,12 +1,17 @@
+#![forbid(unsafe_code)]
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+
 //! Deterministic offline evaluation & dispatch benchmark harness for `elfin`.
 
 pub mod meta_rsi;
+pub(crate) mod proc_exec;
 pub mod rsi;
 pub mod runner;
 pub mod soak;
 pub mod suite;
 pub mod swe_bench;
 pub mod types;
+pub(crate) mod worktree;
 
 pub use meta_rsi::{
     run_head_benchmark, run_long_horizon_kv_benchmark, run_meta_rsi_demo, run_meta_rsi_head_live,

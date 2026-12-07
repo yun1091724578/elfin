@@ -77,17 +77,28 @@ pub fn to_abi_error_payload(err: &EngineError) -> cordis::core::ErrorPayload {
         .with_detail(detail)
 }
 
-/// Extract a best-effort [`ProviderErrorKind`] and human-readable message from an opaque
-/// Cordis service call error returned by `provider@1`, walking the full `Error::source()` chain.
+/// Extract a best-effort [`ProviderErrorKind`], human-readable message, optional HTTP status,
+/// and optional upstream `provider_code` from an opaque Cordis service call error returned by
+/// `provider@1`, walking the full `Error::source()` chain.
 pub(crate) fn classify_provider_call_error(
     err: &cordis::core::Error,
-) -> (ProviderErrorKind, String) {
+) -> (ProviderErrorKind, String, Option<u16>, Option<String>) {
     let mut current: Option<&(dyn std::error::Error + 'static)> = Some(err.as_ref());
     while let Some(node) = current {
         if let Some(payload) = node.downcast_ref::<cordis::core::ErrorPayload>() {
+            let status = payload
+                .detail
+                .get("status")
+                .and_then(|v| v.as_u64())
+                .and_then(|n| u16::try_from(n).ok());
+            let provider_code = payload
+                .detail
+                .get("provider_code")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
             if let Some(kind_val) = payload.detail.get("kind") {
                 if let Ok(parsed) = serde_json::from_value::<ProviderErrorKind>(kind_val.clone()) {
-                    return (parsed, payload.error.clone());
+                    return (parsed, payload.error.clone(), status, provider_code);
                 }
             }
             let kind = match payload.code.as_str() {
@@ -116,16 +127,16 @@ pub(crate) fn classify_provider_call_error(
                 },
                 _ => ProviderErrorKind::Protocol,
             };
-            return (kind, payload.error.clone());
+            return (kind, payload.error.clone(), status, provider_code);
         }
         if let Some(stream_err) = node.downcast_ref::<cordis::core::StreamError>() {
             let kind = match stream_err.kind {
                 cordis::core::StreamErrorKind::Cancelled => ProviderErrorKind::Cancelled,
                 _ => ProviderErrorKind::Protocol,
             };
-            return (kind, stream_err.message.clone());
+            return (kind, stream_err.message.clone(), None, None);
         }
         current = node.source();
     }
-    (ProviderErrorKind::Protocol, err.to_string())
+    (ProviderErrorKind::Protocol, err.to_string(), None, None)
 }

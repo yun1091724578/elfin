@@ -66,6 +66,21 @@ pub(crate) enum AuthHeaderScheme {
     XApiKey,
 }
 
+pub(crate) fn clean_cache_key(options: &StreamOptions) -> Option<&str> {
+    if options.cache_retention == crate::types::CacheRetention::None {
+        return None;
+    }
+    options
+        .cache_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+pub(crate) fn is_header_value_safe(val: &str) -> bool {
+    reqwest::header::HeaderValue::from_str(val).is_ok()
+}
+
 /// Centralized request header construction shared by all built-in adapters.
 ///
 /// Precedence (lowest -> highest):
@@ -215,8 +230,42 @@ impl DecoderSink {
         self.max_content_blocks
     }
 
+    pub(crate) fn ensure_block_capacity(&self, current_len: usize) -> Result<()> {
+        if current_len >= self.max_content_blocks {
+            return Err(ProviderError::new(
+                ProviderErrorKind::Protocol,
+                format!(
+                    "stream content blocks exceeded maximum allowed limit of {}",
+                    self.max_content_blocks
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn push(&mut self, event: AssistantMessageEvent) {
         self.events.push(event);
+    }
+}
+
+pub(crate) const TRUNCATED_TOOL_CALL_ERR: &str = "tool call incomplete (response truncated)";
+
+pub(crate) fn mark_tool_call_truncated(content: &mut [elfin_ir::ContentBlock], idx: usize) -> bool {
+    if let Some(elfin_ir::ContentBlock::ToolCall {
+        arguments,
+        parse_error,
+        incomplete,
+        ..
+    }) = content.get_mut(idx)
+    {
+        *arguments = serde_json::Value::Null;
+        *incomplete = true;
+        if parse_error.is_none() {
+            *parse_error = Some(TRUNCATED_TOOL_CALL_ERR.to_string());
+        }
+        true
+    } else {
+        false
     }
 }
 

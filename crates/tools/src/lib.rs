@@ -1,9 +1,13 @@
+#![deny(unsafe_code)]
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+
 //! Tier-1 workspace-confined Cordis tool plugin (`tools@1`) for `elfin`.
 //!
-//! Provides four foundational coding-agent tools over the `tools@1` Cordis service contract:
+//! Provides foundational coding-agent tools over the `tools@1` Cordis service contract:
 //! - `read_file` (`read_only = true`, `parallel_safe = true`)
 //! - `read_image` (`read_only = true`, `parallel_safe = true`)
 //! - `search_files` (`read_only = true`, `parallel_safe = true`, honors `.gitignore`)
+//! - `write_file` (`read_only = false`, `parallel_safe = false`, atomic create/overwrite + read-before-overwrite)
 //! - `edit_file` (`read_only = false`, `parallel_safe = false`, read-before-edit + atomic write + CRLF/BOM preservation)
 //! - `shell` (`read_only = false`, `parallel_safe = false`, env allowlisting + process-tree termination)
 //!
@@ -24,10 +28,17 @@ pub mod remote;
 pub mod sandbox;
 pub mod service;
 mod shell;
+pub(crate) mod wire_dispatch;
+mod write_tool;
 
 pub use composite::{CompositeToolsPlugin, CompositeToolsService};
 pub use config::{default_shell_env_allowlist, validate_config, ToolsPluginConfig};
-pub use cordis_process::JobLimits;
+pub use cordis_process::{
+    DefaultProcessLauncher, JobLimits, ProcessLauncher, SandboxCapabilities, SandboxEnforcement,
+    SandboxPolicy,
+};
+#[doc(hidden)]
+pub use error::ToolExecOutcome;
 pub use error::{ToolsError, ToolsResult};
 pub use fs_tools::load_image_from_path;
 pub use mcp::{

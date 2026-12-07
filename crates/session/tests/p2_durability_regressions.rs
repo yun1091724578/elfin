@@ -299,3 +299,60 @@ fn fork_and_delete_preserve_history_enforce_target_uniqueness_and_support_prefix
     assert!(!store.delete("fork-cut").expect("delete missing"));
     assert!(store.load("fork-cut").expect("load deleted").is_none());
 }
+
+#[test]
+fn empty_zero_byte_debris_does_not_poison_scan_and_repairs_cleanly() {
+    let dir = TempDir::new("session_zero_byte");
+    let cfg = SessionPluginConfig::new(dir.path().to_string_lossy().into_owned()).with_fsync(false);
+    let store = JsonlSessionStore::open(&cfg).expect("open store");
+
+    store
+        .append(
+            "healthy-sess",
+            0,
+            SessionAppend {
+                messages: vec![elfin_ir::Message::user_text("ok")],
+                ..SessionAppend::default()
+            },
+        )
+        .expect("append healthy");
+
+    let zero_path = store.session_path("crashed-zero");
+    std::fs::write(&zero_path, b"").expect("create 0-byte debris");
+
+    let list = store
+        .list_sessions()
+        .expect("0-byte debris must not break list_sessions");
+    assert_eq!(list, vec!["healthy-sess".to_string()]);
+    assert_eq!(store.session_count().expect("session_count"), 1);
+
+    let rep = store
+        .repair("crashed-zero")
+        .expect("repair cleans 0-byte debris");
+    assert!(rep.existed && rep.repaired);
+    assert!(!zero_path.exists());
+}
+
+#[test]
+fn rollback_truncation_via_write_reopen_succeeds_after_append_failure_on_windows() {
+    use std::io::Write;
+    let dir = TempDir::new("session_append_set_len");
+    let p = dir.path().join("test.jsonl");
+    std::fs::write(&p, b"line1\n").expect("seed");
+    let mut f = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&p)
+        .expect("open append");
+    f.write_all(b"partial").expect("write");
+    if f.set_len(6).is_err() {
+        drop(f);
+        let trunc = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&p)
+            .expect("reopen write-only for truncate");
+        trunc
+            .set_len(6)
+            .expect("reopened write handle must truncate");
+    }
+    assert_eq!(std::fs::read(&p).unwrap(), b"line1\n");
+}
