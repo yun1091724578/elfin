@@ -218,8 +218,12 @@ impl CordisApprovalProvider {
     }
 }
 
-pub fn build_default_tool_policy(ctx: &Ctx, mode: ApprovalMode) -> Arc<dyn ToolPolicy> {
-    let governed = match mode {
+pub fn build_default_tool_policy(
+    ctx: &Ctx,
+    mode: ApprovalMode,
+    spill_dir: Option<&str>,
+) -> Arc<dyn ToolPolicy> {
+    let mut governed = match mode {
         ApprovalMode::AllowAll => GovernedToolPolicy::new().with_require_approval_for_writes(false),
         ApprovalMode::FailClosedWrites => GovernedToolPolicy::new()
             .with_require_approval_for_writes(true)
@@ -230,6 +234,12 @@ pub fn build_default_tool_policy(ctx: &Ctx, mode: ApprovalMode) -> Arc<dyn ToolP
                 CordisApprovalProvider::with_auto_allow_when_unmounted(ctx.clone()),
             )),
     };
+    if let Some(dir) = spill_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        governed = governed.with_spill(
+            std::path::PathBuf::from(dir),
+            crate::config::DEFAULT_MAX_TOOL_OUTPUT_BYTES,
+        );
+    }
     Arc::new(governed)
 }
 
@@ -372,5 +382,20 @@ mod tests {
             .expect_err("must propagate cancel");
         assert_eq!(err.kind, EngineErrorKind::Cancelled);
         app.close().await;
+    }
+
+    #[test]
+    fn engine_config_validates_spill_dir_and_builds_policy() {
+        let bad = crate::config::EnginePluginConfig {
+            spill_dir: Some("   ".to_string()),
+            ..Default::default()
+        };
+        assert!(crate::config::validate_config(&bad).is_err());
+
+        let ok = crate::config::EnginePluginConfig {
+            spill_dir: Some("eval-spill".to_string()),
+            ..Default::default()
+        };
+        assert!(crate::config::validate_config(&ok).is_ok());
     }
 }

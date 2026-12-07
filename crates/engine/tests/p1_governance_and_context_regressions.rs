@@ -201,7 +201,7 @@ async fn p1_dynamic_approval_probing_and_with_dependencies_approval_mode() {
     let ctx = &app.root;
 
     // Auto mode allows when approval@1 is unmounted.
-    let auto_policy = build_default_tool_policy(ctx, ApprovalMode::Auto);
+    let auto_policy = build_default_tool_policy(ctx, ApprovalMode::Auto, None);
     let tc = ToolCallContext {
         session_id: "s1".into(),
         run_id: "r1".into(),

@@ -3,11 +3,15 @@ use super::common::{
     ReadLedger, DEFAULT_READ_WINDOW_BYTES, DEFAULT_READ_WINDOW_LINES, MAX_READ_LINE_BYTES,
 };
 use crate::config::ToolsPluginConfig;
+use crate::error::ToolExecOutcome;
+use crate::gitignore::GitIgnoreStack;
 use crate::sandbox::WorkspaceSandbox;
+use cordis::core::CancelToken;
 use elfin_ir::{ImageContent, ToolDefinition, ToolExecutionOutput, ToolSpec, UserContent};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::path::Path;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 pub(crate) fn read_file_spec() -> ToolSpec {
     ToolSpec::read_only_parallel(ToolDefinition {
         name: "read_file".to_string(),
@@ -538,5 +542,226 @@ pub(crate) fn exec_read_image(
             }),
         ],
         is_error: false,
+    }
+}
+
+pub(crate) fn list_dir_spec() -> ToolSpec {
+    ToolSpec::read_only_parallel(ToolDefinition {
+        name: "list_dir".to_string(),
+        description: "List workspace directory entries (honors .gitignore).".to_string(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Workspace dir (default: '.')."
+                },
+                "max_depth": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 4,
+                    "description": "Depth (1..=4, default: 1)."
+                },
+                "max_entries": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 500,
+                    "description": "Max entries (1..=500)."
+                },
+                "include_hidden": {
+                    "type": "boolean",
+                    "description": "Include dotfiles."
+                }
+            },
+            "additionalProperties": false
+        }),
+        strict: None,
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListDirArgs {
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    max_depth: Option<usize>,
+    #[serde(default)]
+    max_entries: Option<usize>,
+    #[serde(default)]
+    include_hidden: bool,
+}
+
+pub(crate) fn exec_list_dir(
+    sandbox: &WorkspaceSandbox,
+    cfg: &ToolsPluginConfig,
+    args: Value,
+    cancel: &CancelToken,
+) -> ToolExecOutcome {
+    if cancel.is_cancelled() {
+        return ToolExecOutcome::Cancelled {
+            certainty: "not_executed",
+            message: "list_dir cancelled".to_string(),
+        };
+    }
+    let parsed: ListDirArgs = match serde_json::from_value(args) {
+        Ok(a) => a,
+        Err(e) => {
+            return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(format!(
+                "invalid list_dir arguments: {e}"
+            )));
+        }
+    };
+    let raw_path = parsed.path.as_deref().unwrap_or(".");
+    let start_dir = match sandbox.resolve_existing(raw_path) {
+        Ok(p) => p,
+        Err(e) => return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(e.to_string())),
+    };
+    if !start_dir.is_dir() {
+        let rel = sandbox.display_rel(&start_dir);
+        return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(format!(
+            "`{rel}` is not a directory"
+        )));
+    }
+    let max_depth = parsed.max_depth.unwrap_or(1).clamp(1, 4);
+    let max_entries = parsed.max_entries.unwrap_or(200).clamp(1, 500);
+    let ignore_set: HashSet<&str> = cfg.ignore_dirs.iter().map(String::as_str).collect();
+    let initial_gitignore = if cfg.respect_gitignore {
+        let base_rel = if start_dir == sandbox.root() {
+            String::new()
+        } else {
+            sandbox.display_rel(&start_dir)
+        };
+        GitIgnoreStack::default()
+            .extend_from_dir(&start_dir, &base_rel)
+            .into_owned()
+    } else {
+        GitIgnoreStack::default()
+    };
+
+    let mut lines = Vec::new();
+    let mut visited = HashSet::new();
+    let mut truncated = false;
+    collect_list_dir_entries(
+        sandbox,
+        &start_dir,
+        &ignore_set,
+        cfg.respect_gitignore,
+        &initial_gitignore,
+        parsed.include_hidden,
+        0,
+        max_depth,
+        max_entries,
+        &mut visited,
+        &mut lines,
+        &mut truncated,
+        cancel,
+    );
+    if cancel.is_cancelled() {
+        return ToolExecOutcome::Cancelled {
+            certainty: "not_executed",
+            message: "list_dir cancelled".to_string(),
+        };
+    }
+    let rel = sandbox.display_rel(&start_dir);
+    let header = if rel.is_empty() { ".".to_string() } else { rel };
+    if lines.is_empty() {
+        return ToolExecOutcome::Completed(ToolExecutionOutput::ok_text(format!(
+            "[{header}: empty directory]"
+        )));
+    }
+    let mut out = format!("[{header}]\n{}", lines.join("\n"));
+    if truncated {
+        out.push_str(&format!("\n[truncated at max_entries={max_entries}]"));
+    }
+    ToolExecOutcome::Completed(ToolExecutionOutput::ok_text(out))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_list_dir_entries(
+    sandbox: &WorkspaceSandbox,
+    dir: &Path,
+    ignore_dirs: &HashSet<&str>,
+    respect_gitignore: bool,
+    parent_gitignore: &GitIgnoreStack,
+    include_hidden: bool,
+    depth: usize,
+    max_depth: usize,
+    max_entries: usize,
+    visited: &mut HashSet<PathBuf>,
+    out_lines: &mut Vec<String>,
+    truncated: &mut bool,
+    cancel: &CancelToken,
+) {
+    if cancel.is_cancelled() || depth >= max_depth || *truncated {
+        return;
+    }
+    if !visited.insert(dir.to_path_buf()) {
+        return;
+    }
+    let dir_gitignore: std::borrow::Cow<'_, GitIgnoreStack> = if respect_gitignore && depth > 0 {
+        let base_rel = sandbox.display_rel(dir);
+        parent_gitignore.extend_from_dir(dir, &base_rel)
+    } else {
+        std::borrow::Cow::Borrowed(parent_gitignore)
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut children: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|d| d.path())).collect();
+    children.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+    let indent = "  ".repeat(depth);
+    for child in children {
+        if cancel.is_cancelled() {
+            return;
+        }
+        let Some(name) = child.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !include_hidden && name.starts_with('.') {
+            continue;
+        }
+        let Ok(canon_child) = std::fs::canonicalize(&child) else {
+            continue;
+        };
+        if !canon_child.starts_with(sandbox.root()) {
+            continue;
+        }
+        let raw_rel = sandbox.display_rel(&child);
+        let child_rel = sandbox.display_rel(&canon_child);
+        let is_dir = canon_child.is_dir();
+        if is_dir && ignore_dirs.contains(name) {
+            continue;
+        }
+        if respect_gitignore
+            && (dir_gitignore.is_ignored(&raw_rel, is_dir)
+                || dir_gitignore.is_ignored(&child_rel, is_dir))
+        {
+            continue;
+        }
+        if out_lines.len() >= max_entries {
+            *truncated = true;
+            return;
+        }
+        if is_dir {
+            out_lines.push(format!("{indent}{name}/"));
+            collect_list_dir_entries(
+                sandbox,
+                &canon_child,
+                ignore_dirs,
+                respect_gitignore,
+                dir_gitignore.as_ref(),
+                include_hidden,
+                depth + 1,
+                max_depth,
+                max_entries,
+                visited,
+                out_lines,
+                truncated,
+                cancel,
+            );
+        } else if let Ok(meta) = std::fs::metadata(&canon_child) {
+            out_lines.push(format!("{indent}{name} ({} bytes)", meta.len()));
+        }
     }
 }

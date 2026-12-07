@@ -165,7 +165,8 @@ impl Plugin for EnginePlugin {
                     "require_context_service": { "type": "boolean" },
                     "enable_soft_budget_notices": { "type": "boolean" },
                     "soft_budget_warn_pct": { "type": "integer", "minimum": 1, "maximum": 99 },
-                    "soft_budget_final_pct": { "type": "integer", "minimum": 1, "maximum": 99 }
+                    "soft_budget_final_pct": { "type": "integer", "minimum": 1, "maximum": 99 },
+                    "spill_dir": { "type": ["string", "null"] }
                 }
             })
             .to_string(),
@@ -337,8 +338,11 @@ impl Plugin for EnginePlugin {
                     .map_err(|e| -> cordis::core::Error { e.into() })?;
             }
             if !custom_tool_policy {
-                policies.tool =
-                    crate::policy::build_default_tool_policy(&ctx, parsed.approval_mode);
+                policies.tool = crate::policy::build_default_tool_policy(
+                    &ctx,
+                    parsed.approval_mode,
+                    parsed.spill_dir.as_deref(),
+                );
             }
             let store: Arc<dyn SessionStore> = if let Some(ext) = external_store {
                 ext

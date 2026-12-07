@@ -176,7 +176,11 @@ impl EngineService {
         run_id_gen: Arc<dyn RunIdGenerator>,
     ) -> EngineResult<Self> {
         let policies = EnginePolicies {
-            tool: crate::policy::build_default_tool_policy(ctx, config.approval_mode),
+            tool: crate::policy::build_default_tool_policy(
+                ctx,
+                config.approval_mode,
+                config.spill_dir.as_deref(),
+            ),
             context: crate::policy::resolve_context_policy(ctx, &config)
                 .map_err(EngineError::config)?,
             ..EnginePolicies::default()

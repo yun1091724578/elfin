@@ -153,7 +153,9 @@ async fn t1_tool_catalog_read_only_flags_and_config_toggles() {
     assert_eq!(
         names,
         vec![
+            "delete_file",
             "edit_file",
+            "list_dir",
             "read_file",
             "read_image",
             "search_files",
@@ -164,10 +166,10 @@ async fn t1_tool_catalog_read_only_flags_and_config_toggles() {
 
     for spec in &specs {
         match spec.definition.name.as_str() {
-            "read_file" | "read_image" | "search_files" => {
+            "list_dir" | "read_file" | "read_image" | "search_files" => {
                 assert!(spec.read_only && spec.parallel_safe, "{spec:?}");
             }
-            "edit_file" | "shell" | "write_file" => {
+            "delete_file" | "edit_file" | "shell" | "write_file" => {
                 assert!(!spec.read_only && !spec.parallel_safe, "{spec:?}");
             }
             other => panic!("unexpected tool `{other}`"),
@@ -184,7 +186,10 @@ async fn t1_tool_catalog_read_only_flags_and_config_toggles() {
         .into_iter()
         .map(|s| s.definition.name)
         .collect();
-    assert_eq!(ro_names, vec!["read_file", "read_image", "search_files"]);
+    assert_eq!(
+        ro_names,
+        vec!["list_dir", "read_file", "read_image", "search_files"]
+    );
 
     let denied_edit = ro_svc
         .execute(
@@ -203,6 +208,13 @@ async fn t1_tool_catalog_read_only_flags_and_config_toggles() {
         )
         .await;
     assert!(denied_write.is_error);
+    let denied_delete = ro_svc
+        .execute(
+            exec_req("delete_file", json!({ "path": "a.txt" })),
+            CancelToken::new(),
+        )
+        .await;
+    assert!(denied_delete.is_error);
     let denied_shell = ro_svc
         .execute(
             exec_req("shell", json!({ "command": "echo hi" })),
@@ -1229,4 +1241,97 @@ async fn t_write_file_create_read_ledger_and_conflict_guards() {
         "{}",
         text_of(&conflict)
     );
+}
+
+#[tokio::test]
+async fn t11_search_regex_glob_list_dir_and_delete_file() {
+    let ws = TempWorkspace::new("e_opt_3");
+    std::fs::create_dir_all(ws.path().join("src/nested")).unwrap();
+    std::fs::create_dir_all(ws.path().join(".hidden_dir")).unwrap();
+    std::fs::write(
+        ws.path().join("src/main.rs"),
+        "fn alpha_1() {}\nfn beta_2() {}\nfn gamma_3() {}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.path().join("src/nested/Cargo.toml"),
+        "name = \"alpha_pkg\"\n",
+    )
+    .unwrap();
+    std::fs::write(ws.path().join(".hidden_dir/secret.txt"), "secret\n").unwrap();
+    std::fs::write(ws.path().join("temp.txt"), "delete me\n").unwrap();
+
+    let svc =
+        ToolsService::new(ToolsPluginConfig::default().with_workspace_root(ws.path_str())).unwrap();
+
+    // 1. search_files with regex: true and glob: "src/**/*.{rs,toml}" + max_results early-stop.
+    let re_hit = svc
+        .execute(
+            exec_req(
+                "search_files",
+                json!({
+                    "query": "^fn (alpha|beta)_[0-9]+",
+                    "regex": true,
+                    "glob": "src/**/*.{rs,toml}",
+                    "max_results": 1
+                }),
+            ),
+            CancelToken::new(),
+        )
+        .await;
+    assert!(!re_hit.is_error, "{}", text_of(&re_hit));
+    let re_txt = text_of(&re_hit);
+    assert!(re_txt.contains("src/main.rs:1: fn alpha_1()"), "{re_txt}");
+    assert!(re_txt.contains("[truncated at max_results=1]"), "{re_txt}");
+
+    let bad_re = svc
+        .execute(
+            exec_req(
+                "search_files",
+                json!({ "query": "(unclosed", "regex": true }),
+            ),
+            CancelToken::new(),
+        )
+        .await;
+    assert!(bad_re.is_error, "{}", text_of(&bad_re));
+    assert!(text_of(&bad_re).contains("invalid regex"));
+
+    // 2. list_dir hides dotfiles by default and respects max_depth.
+    let list_out = svc
+        .execute(
+            exec_req("list_dir", json!({ "max_depth": 2 })),
+            CancelToken::new(),
+        )
+        .await;
+    assert!(!list_out.is_error, "{}", text_of(&list_out));
+    let list_txt = text_of(&list_out);
+    assert!(list_txt.contains("src/"), "{list_txt}");
+    assert!(list_txt.contains("  main.rs ("), "{list_txt}");
+    assert!(!list_txt.contains(".hidden_dir"), "{list_txt}");
+
+    // 3. delete_file deletes regular file, rejects directory & workspace escape.
+    let del_dir = svc
+        .execute(
+            exec_req("delete_file", json!({ "path": "src" })),
+            CancelToken::new(),
+        )
+        .await;
+    assert!(del_dir.is_error, "{}", text_of(&del_dir));
+
+    let del_escape = svc
+        .execute(
+            exec_req("delete_file", json!({ "path": "../outside.txt" })),
+            CancelToken::new(),
+        )
+        .await;
+    assert!(del_escape.is_error, "{}", text_of(&del_escape));
+
+    let del_ok = svc
+        .execute(
+            exec_req("delete_file", json!({ "path": "temp.txt" })),
+            CancelToken::new(),
+        )
+        .await;
+    assert!(!del_ok.is_error, "{}", text_of(&del_ok));
+    assert!(!ws.path().join("temp.txt").exists());
 }

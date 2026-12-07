@@ -1,6 +1,6 @@
 use super::common::{default_true, is_binary_bytes, read_regular_file_bounded, truncate_line};
 use crate::config::ToolsPluginConfig;
-use crate::gitignore::{glob_segment_match, GitIgnoreStack};
+use crate::gitignore::{glob_matches_path, GitIgnoreStack};
 use crate::sandbox::WorkspaceSandbox;
 use cordis::core::CancelToken;
 use elfin_ir::{ToolDefinition, ToolExecutionOutput, ToolSpec};
@@ -18,7 +18,11 @@ pub(crate) fn search_files_spec() -> ToolSpec {
             "properties": {
                 "query": {
                     "type": "string",
-                    "description": "Substring to match; omit to list files."
+                    "description": "Substring (or regex when regex=true) to match; omit to list files."
+                },
+                "regex": {
+                    "type": "boolean",
+                    "description": "Treat query as a regular expression (default: false)."
                 },
                 "path": {
                     "type": "string",
@@ -26,7 +30,7 @@ pub(crate) fn search_files_spec() -> ToolSpec {
                 },
                 "glob": {
                     "type": "string",
-                    "description": "Wildcard filter ('*','?'), e.g. '*.rs'."
+                    "description": "Glob filter ('*','?','**','{a,b}'), e.g. 'src/**/*.{rs,toml}'."
                 },
                 "case_sensitive": {
                     "type": "boolean",
@@ -56,6 +60,8 @@ struct SearchFilesArgs {
     #[serde(default)]
     query: Option<String>,
     #[serde(default)]
+    regex: bool,
+    #[serde(default)]
     path: Option<String>,
     #[serde(default)]
     glob: Option<String>,
@@ -65,6 +71,426 @@ struct SearchFilesArgs {
     max_results: Option<usize>,
     #[serde(default)]
     context_lines: usize,
+}
+
+const MAX_NFA_STATES: usize = 512;
+
+#[derive(Clone)]
+enum RegexMatcher {
+    Any,
+    Literal(char),
+    Class {
+        negated: bool,
+        ranges: Vec<(char, char)>,
+        shorthands: Vec<RegexMatcher>,
+    },
+    Digit,
+    NonDigit,
+    Word,
+    NonWord,
+    Space,
+    NonSpace,
+}
+
+impl RegexMatcher {
+    fn matches(&self, ch: char, case_sensitive: bool) -> bool {
+        match self {
+            Self::Any => ch != '\n' && ch != '\r',
+            Self::Literal(c) => {
+                if case_sensitive {
+                    ch == *c
+                } else {
+                    ch.to_lowercase().eq(c.to_lowercase())
+                }
+            }
+            Self::Digit => ch.is_ascii_digit(),
+            Self::NonDigit => !ch.is_ascii_digit(),
+            Self::Word => ch.is_ascii_alphanumeric() || ch == '_',
+            Self::NonWord => !(ch.is_ascii_alphanumeric() || ch == '_'),
+            Self::Space => ch.is_whitespace(),
+            Self::NonSpace => !ch.is_whitespace(),
+            Self::Class {
+                negated,
+                ranges,
+                shorthands,
+            } => {
+                let mut hit = shorthands.iter().any(|s| s.matches(ch, case_sensitive));
+                if !hit {
+                    for &(lo, hi) in ranges {
+                        if case_sensitive {
+                            if ch >= lo && ch <= hi {
+                                hit = true;
+                                break;
+                            }
+                        } else {
+                            let cl = ch.to_ascii_lowercase();
+                            let cu = ch.to_ascii_uppercase();
+                            let lo_l = lo.to_ascii_lowercase();
+                            let hi_l = hi.to_ascii_lowercase();
+                            if (cl >= lo_l && cl <= hi_l) || (cu >= lo && cu <= hi) {
+                                hit = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if *negated {
+                    !hit
+                } else {
+                    hit
+                }
+            }
+        }
+    }
+}
+
+enum NfaState {
+    Match,
+    Split(usize, usize),
+    Step(RegexMatcher, usize),
+    AnchorStart(usize),
+    AnchorEnd(usize),
+}
+
+struct NfaFrag {
+    start: usize,
+    out: Vec<usize>,
+}
+
+struct SimpleRegex {
+    states: Vec<NfaState>,
+    start: usize,
+    match_state: usize,
+    case_sensitive: bool,
+}
+
+impl SimpleRegex {
+    fn compile(pattern: &str, case_sensitive: bool) -> Result<Self, String> {
+        let chars: Vec<char> = pattern.chars().collect();
+        let mut builder = NfaBuilder {
+            chars: &chars,
+            pos: 0,
+            states: Vec::new(),
+        };
+        let frag = builder.parse_alt()?;
+        if builder.pos != chars.len() {
+            return Err(format!("unexpected `{}` in regex", chars[builder.pos]));
+        }
+        let match_state = builder.push_state(NfaState::Match)?;
+        builder.patch(&frag.out, match_state);
+        Ok(Self {
+            states: builder.states,
+            start: frag.start,
+            match_state,
+            case_sensitive,
+        })
+    }
+
+    fn epsilon_closure(&self, active: &mut [bool], pos: usize, text_len: usize) {
+        let mut stack: Vec<usize> = active
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &on)| on.then_some(i))
+            .collect();
+        while let Some(idx) = stack.pop() {
+            match self.states[idx] {
+                NfaState::Split(a, b) => {
+                    for target in [a, b] {
+                        if !active[target] {
+                            active[target] = true;
+                            stack.push(target);
+                        }
+                    }
+                }
+                NfaState::AnchorStart(target) if pos == 0 && !active[target] => {
+                    active[target] = true;
+                    stack.push(target);
+                }
+                NfaState::AnchorEnd(target) if pos == text_len && !active[target] => {
+                    active[target] = true;
+                    stack.push(target);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn is_match(&self, text: &str) -> bool {
+        let chars: Vec<char> = text.chars().collect();
+        let n = self.states.len();
+        let mut curr = vec![false; n];
+        let mut next = vec![false; n];
+        for pos in 0..=chars.len() {
+            curr[self.start] = true;
+            self.epsilon_closure(&mut curr, pos, chars.len());
+            if curr[self.match_state] {
+                return true;
+            }
+            if pos == chars.len() {
+                break;
+            }
+            let ch = chars[pos];
+            next.fill(false);
+            for (idx, &on) in curr.iter().enumerate() {
+                if on {
+                    if let NfaState::Step(ref matcher, target) = self.states[idx] {
+                        if matcher.matches(ch, self.case_sensitive) {
+                            next[target] = true;
+                        }
+                    }
+                }
+            }
+            std::mem::swap(&mut curr, &mut next);
+        }
+        false
+    }
+}
+
+struct NfaBuilder<'a> {
+    chars: &'a [char],
+    pos: usize,
+    states: Vec<NfaState>,
+}
+
+impl<'a> NfaBuilder<'a> {
+    fn push_state(&mut self, st: NfaState) -> Result<usize, String> {
+        if self.states.len() >= MAX_NFA_STATES {
+            return Err("regex pattern too complex".to_string());
+        }
+        let idx = self.states.len();
+        self.states.push(st);
+        Ok(idx)
+    }
+
+    fn patch(&mut self, outs: &[usize], target: usize) {
+        for &idx in outs {
+            match &mut self.states[idx] {
+                NfaState::Step(_, t) | NfaState::AnchorStart(t) | NfaState::AnchorEnd(t) => {
+                    *t = target
+                }
+                NfaState::Split(_, b) => *b = target,
+                NfaState::Match => {}
+            }
+        }
+    }
+
+    fn parse_alt(&mut self) -> Result<NfaFrag, String> {
+        let mut lhs = self.parse_seq()?;
+        while self.pos < self.chars.len() && self.chars[self.pos] == '|' {
+            self.pos += 1;
+            let rhs = self.parse_seq()?;
+            let split = self.push_state(NfaState::Split(lhs.start, rhs.start))?;
+            let mut out = lhs.out;
+            out.extend(rhs.out);
+            lhs = NfaFrag { start: split, out };
+        }
+        Ok(lhs)
+    }
+
+    fn parse_seq(&mut self) -> Result<NfaFrag, String> {
+        let mut head: Option<NfaFrag> = None;
+        while self.pos < self.chars.len() {
+            let ch = self.chars[self.pos];
+            if ch == ')' || ch == '|' {
+                break;
+            }
+            let frag = self.parse_rep()?;
+            head = Some(match head {
+                None => frag,
+                Some(mut prev) => {
+                    self.patch(&prev.out, frag.start);
+                    prev.out = frag.out;
+                    prev
+                }
+            });
+        }
+        match head {
+            Some(f) => Ok(f),
+            None => {
+                // Empty alternative (e.g. `a|`) matches epsilon.
+                let s = self.push_state(NfaState::Split(usize::MAX, usize::MAX))?;
+                self.states[s] = NfaState::Split(s, s);
+                Ok(NfaFrag {
+                    start: s,
+                    out: vec![s],
+                })
+            }
+        }
+    }
+
+    fn parse_rep(&mut self) -> Result<NfaFrag, String> {
+        let atom = self.parse_atom()?;
+        if self.pos < self.chars.len() {
+            match self.chars[self.pos] {
+                '*' => {
+                    self.pos += 1;
+                    let split = self.push_state(NfaState::Split(atom.start, usize::MAX))?;
+                    self.patch(&atom.out, split);
+                    return Ok(NfaFrag {
+                        start: split,
+                        out: vec![split],
+                    });
+                }
+                '+' => {
+                    self.pos += 1;
+                    let split = self.push_state(NfaState::Split(atom.start, usize::MAX))?;
+                    self.patch(&atom.out, split);
+                    return Ok(NfaFrag {
+                        start: atom.start,
+                        out: vec![split],
+                    });
+                }
+                '?' => {
+                    self.pos += 1;
+                    let split = self.push_state(NfaState::Split(atom.start, usize::MAX))?;
+                    let mut out = atom.out;
+                    out.push(split);
+                    return Ok(NfaFrag { start: split, out });
+                }
+                _ => {}
+            }
+        }
+        Ok(atom)
+    }
+
+    fn parse_atom(&mut self) -> Result<NfaFrag, String> {
+        let ch = self.chars[self.pos];
+        match ch {
+            '*' | '+' | '?' => Err(format!("dangling quantifier `{ch}`")),
+            '(' => {
+                self.pos += 1;
+                let inner = self.parse_alt()?;
+                if self.pos >= self.chars.len() || self.chars[self.pos] != ')' {
+                    return Err("unclosed `(` in regex".to_string());
+                }
+                self.pos += 1;
+                Ok(inner)
+            }
+            '^' => {
+                self.pos += 1;
+                let s = self.push_state(NfaState::AnchorStart(usize::MAX))?;
+                Ok(NfaFrag {
+                    start: s,
+                    out: vec![s],
+                })
+            }
+            '$' => {
+                self.pos += 1;
+                let s = self.push_state(NfaState::AnchorEnd(usize::MAX))?;
+                Ok(NfaFrag {
+                    start: s,
+                    out: vec![s],
+                })
+            }
+            '.' => {
+                self.pos += 1;
+                let s = self.push_state(NfaState::Step(RegexMatcher::Any, usize::MAX))?;
+                Ok(NfaFrag {
+                    start: s,
+                    out: vec![s],
+                })
+            }
+            '[' => self.parse_class(),
+            '\\' => {
+                self.pos += 1;
+                if self.pos >= self.chars.len() {
+                    return Err("trailing `\\` in regex".to_string());
+                }
+                let esc = self.chars[self.pos];
+                self.pos += 1;
+                let matcher = Self::escape_matcher(esc);
+                let s = self.push_state(NfaState::Step(matcher, usize::MAX))?;
+                Ok(NfaFrag {
+                    start: s,
+                    out: vec![s],
+                })
+            }
+            other => {
+                self.pos += 1;
+                let s =
+                    self.push_state(NfaState::Step(RegexMatcher::Literal(other), usize::MAX))?;
+                Ok(NfaFrag {
+                    start: s,
+                    out: vec![s],
+                })
+            }
+        }
+    }
+
+    fn escape_matcher(esc: char) -> RegexMatcher {
+        match esc {
+            'd' => RegexMatcher::Digit,
+            'D' => RegexMatcher::NonDigit,
+            'w' => RegexMatcher::Word,
+            'W' => RegexMatcher::NonWord,
+            's' => RegexMatcher::Space,
+            'S' => RegexMatcher::NonSpace,
+            'n' => RegexMatcher::Literal('\n'),
+            'r' => RegexMatcher::Literal('\r'),
+            't' => RegexMatcher::Literal('\t'),
+            other => RegexMatcher::Literal(other),
+        }
+    }
+
+    fn parse_class(&mut self) -> Result<NfaFrag, String> {
+        self.pos += 1; // skip '['
+        let negated = if self.pos < self.chars.len() && self.chars[self.pos] == '^' {
+            self.pos += 1;
+            true
+        } else {
+            false
+        };
+        let mut ranges = Vec::new();
+        let mut shorthands = Vec::new();
+        let mut first = true;
+        while self.pos < self.chars.len() {
+            let ch = self.chars[self.pos];
+            if ch == ']' && !first {
+                self.pos += 1;
+                let s = self.push_state(NfaState::Step(
+                    RegexMatcher::Class {
+                        negated,
+                        ranges,
+                        shorthands,
+                    },
+                    usize::MAX,
+                ))?;
+                return Ok(NfaFrag {
+                    start: s,
+                    out: vec![s],
+                });
+            }
+            first = false;
+            if ch == '\\' {
+                self.pos += 1;
+                if self.pos >= self.chars.len() {
+                    return Err("unclosed `[` in regex".to_string());
+                }
+                let esc = self.chars[self.pos];
+                self.pos += 1;
+                match Self::escape_matcher(esc) {
+                    RegexMatcher::Literal(c) => ranges.push((c, c)),
+                    other => shorthands.push(other),
+                }
+                continue;
+            }
+            self.pos += 1;
+            if self.pos + 1 < self.chars.len()
+                && self.chars[self.pos] == '-'
+                && self.chars[self.pos + 1] != ']'
+            {
+                let hi = self.chars[self.pos + 1];
+                if hi < ch {
+                    return Err(format!("invalid character range `{ch}-{hi}`"));
+                }
+                self.pos += 2;
+                ranges.push((ch, hi));
+            } else {
+                ranges.push((ch, ch));
+            }
+        }
+        Err("unclosed `[` in regex".to_string())
+    }
 }
 
 pub(crate) fn exec_search_files(
@@ -111,7 +537,21 @@ fn exec_search_files_inner(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let needle_lower = query.map(|q| q.to_lowercase());
+    let compiled_regex = if let (true, Some(q)) = (parsed.regex, query) {
+        match SimpleRegex::compile(q, parsed.case_sensitive) {
+            Ok(re) => Some(re),
+            Err(err) => {
+                return Ok(ToolExecutionOutput::err_text(format!(
+                    "invalid regex `{q}`: {err}"
+                )));
+            }
+        }
+    } else {
+        None
+    };
+    let needle_lower = (!parsed.regex)
+        .then(|| query.map(|q| q.to_lowercase()))
+        .flatten();
     let glob = parsed
         .glob
         .as_deref()
@@ -119,48 +559,13 @@ fn exec_search_files_inner(
         .filter(|s| !s.is_empty());
     let ignore_set: HashSet<&str> = cfg.ignore_dirs.iter().map(String::as_str).collect();
 
-    let mut files: Vec<PathBuf> = Vec::new();
-    let mut visited_dirs: HashSet<PathBuf> = HashSet::new();
-    let mut visited_files: HashSet<PathBuf> = HashSet::new();
-    if start_path.is_file() {
-        files.push(start_path);
-    } else {
-        let initial_gitignore = if cfg.respect_gitignore {
-            preload_ancestor_gitignore(sandbox, &start_path)
-        } else {
-            GitIgnoreStack::default()
-        };
-        let early_stop = if query.is_none() && glob.is_none() {
-            Some(max_results.saturating_add(1))
-        } else {
-            None
-        };
-        walk_workspace_files(
-            sandbox,
-            &start_path,
-            &ignore_set,
-            cfg.respect_gitignore,
-            &initial_gitignore,
-            &mut visited_dirs,
-            &mut visited_files,
-            &mut files,
-            0,
-            early_stop,
-            cancel,
-        );
-    }
-
-    if cancel.is_cancelled() {
-        return Err("search_files cancelled".to_string());
-    }
-
     let mut hits: Vec<String> = Vec::new();
     let mut match_count = 0usize;
     let mut truncated = false;
 
-    for file in files {
+    let mut process_file = |file: PathBuf| -> bool {
         if cancel.is_cancelled() {
-            return Err("search_files cancelled".to_string());
+            return false;
         }
         let rel = sandbox.display_rel(&file);
         if let Some(pat) = glob {
@@ -168,42 +573,47 @@ fn exec_search_files_inner(
                 .file_name()
                 .map(|s| s.to_string_lossy())
                 .unwrap_or_default();
-            if !glob_segment_match(pat, &rel) && !glob_segment_match(pat, &file_name) {
-                continue;
+            if !glob_matches_path(pat, &rel, &file_name) {
+                return true;
             }
         }
 
         let Some(q) = query else {
             if hits.len() >= max_results {
                 truncated = true;
-                break;
+                return false;
             }
             hits.push(rel);
-            continue;
+            return true;
         };
 
         let Ok((_, bytes)) = read_regular_file_bounded(&file, cfg.max_file_bytes) else {
-            continue;
+            return true;
         };
         if is_binary_bytes(&bytes) {
-            continue;
+            return true;
         }
         let Ok(text) = String::from_utf8(bytes) else {
-            continue;
+            return true;
         };
         let body = text.strip_prefix('\u{feff}').unwrap_or(&text);
+        let line_matches = |line: &str| -> bool {
+            if let Some(re) = &compiled_regex {
+                re.is_match(line)
+            } else if parsed.case_sensitive {
+                line.contains(q)
+            } else {
+                line.to_lowercase()
+                    .contains(needle_lower.as_deref().unwrap_or(""))
+            }
+        };
+
         if ctx_lines == 0 {
             for (idx, line) in body.lines().enumerate() {
-                let matched = if parsed.case_sensitive {
-                    line.contains(q)
-                } else {
-                    line.to_lowercase()
-                        .contains(needle_lower.as_deref().unwrap_or(""))
-                };
-                if matched {
+                if line_matches(line) {
                     if match_count >= max_results {
                         truncated = true;
-                        break;
+                        return false;
                     }
                     match_count += 1;
                     let trimmed = truncate_line(line.trim(), 240);
@@ -214,16 +624,10 @@ fn exec_search_files_inner(
             let lines: Vec<&str> = body.lines().collect();
             let mut matched_indices: Vec<usize> = Vec::new();
             for (idx, line) in lines.iter().enumerate() {
-                let matched = if parsed.case_sensitive {
-                    line.contains(q)
-                } else {
-                    line.to_lowercase()
-                        .contains(needle_lower.as_deref().unwrap_or(""))
-                };
-                if matched {
+                if line_matches(line) {
                     if match_count >= max_results {
                         truncated = true;
-                        break;
+                        return false;
                     }
                     match_count += 1;
                     matched_indices.push(idx);
@@ -256,9 +660,35 @@ fn exec_search_files_inner(
                 }
             }
         }
-        if truncated {
-            break;
-        }
+        !truncated
+    };
+
+    if start_path.is_file() {
+        let _ = process_file(start_path);
+    } else {
+        let mut visited_dirs: HashSet<PathBuf> = HashSet::new();
+        let mut visited_files: HashSet<PathBuf> = HashSet::new();
+        let initial_gitignore = if cfg.respect_gitignore {
+            preload_ancestor_gitignore(sandbox, &start_path)
+        } else {
+            GitIgnoreStack::default()
+        };
+        walk_workspace_files_visit(
+            sandbox,
+            &start_path,
+            &ignore_set,
+            cfg.respect_gitignore,
+            &initial_gitignore,
+            &mut visited_dirs,
+            &mut visited_files,
+            0,
+            cancel,
+            &mut process_file,
+        );
+    }
+
+    if cancel.is_cancelled() {
+        return Err("search_files cancelled".to_string());
     }
 
     if query.is_none() {
@@ -316,7 +746,7 @@ fn preload_ancestor_gitignore(sandbox: &WorkspaceSandbox, start_dir: &Path) -> G
 }
 
 #[allow(clippy::too_many_arguments)]
-fn walk_workspace_files(
+fn walk_workspace_files_visit(
     sandbox: &WorkspaceSandbox,
     dir: &Path,
     ignore_dirs: &HashSet<&str>,
@@ -324,23 +754,19 @@ fn walk_workspace_files(
     parent_gitignore: &GitIgnoreStack,
     visited_dirs: &mut HashSet<PathBuf>,
     visited_files: &mut HashSet<PathBuf>,
-    out_files: &mut Vec<PathBuf>,
     depth: usize,
-    early_stop: Option<usize>,
     cancel: &CancelToken,
-) {
+    on_file: &mut impl FnMut(PathBuf) -> bool,
+) -> bool {
     const MAX_SEARCH_DEPTH: usize = 64;
-    if cancel.is_cancelled()
-        || depth > MAX_SEARCH_DEPTH
-        || early_stop.is_some_and(|cap| out_files.len() >= cap)
-    {
-        return;
+    if cancel.is_cancelled() || depth > MAX_SEARCH_DEPTH {
+        return false;
     }
     let Ok(canon_dir) = std::fs::canonicalize(dir) else {
-        return;
+        return true;
     };
     if !canon_dir.starts_with(sandbox.root()) || !visited_dirs.insert(canon_dir.clone()) {
-        return;
+        return true;
     }
     let dir_gitignore: std::borrow::Cow<'_, GitIgnoreStack> = if respect_gitignore {
         let base_rel = if canon_dir == sandbox.root() {
@@ -354,13 +780,13 @@ fn walk_workspace_files(
     };
 
     let Ok(entries) = std::fs::read_dir(&canon_dir) else {
-        return;
+        return true;
     };
     let mut children: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|d| d.path())).collect();
     children.sort();
     for child in children {
-        if cancel.is_cancelled() || early_stop.is_some_and(|cap| out_files.len() >= cap) {
-            return;
+        if cancel.is_cancelled() {
+            return false;
         }
         let Some(name) = child.file_name().and_then(|n| n.to_str()) else {
             continue;
@@ -381,7 +807,7 @@ fn walk_workspace_files(
             {
                 continue;
             }
-            walk_workspace_files(
+            if !walk_workspace_files_visit(
                 sandbox,
                 &canon_child,
                 ignore_dirs,
@@ -389,11 +815,12 @@ fn walk_workspace_files(
                 dir_gitignore.as_ref(),
                 visited_dirs,
                 visited_files,
-                out_files,
                 depth + 1,
-                early_stop,
                 cancel,
-            );
+                on_file,
+            ) {
+                return false;
+            }
         } else if canon_child.is_file() {
             if respect_gitignore
                 && (dir_gitignore.is_ignored(&raw_rel, false)
@@ -401,9 +828,10 @@ fn walk_workspace_files(
             {
                 continue;
             }
-            if visited_files.insert(canon_child.clone()) {
-                out_files.push(canon_child);
+            if visited_files.insert(canon_child.clone()) && !on_file(canon_child) {
+                return false;
             }
         }
     }
+    true
 }

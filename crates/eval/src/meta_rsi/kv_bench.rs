@@ -297,7 +297,7 @@ async fn run_long_horizon_in_ws(ws: &Path) -> Result<LongHorizonReport, String> 
     app.plugin(
         Arc::new(ContextPlugin::new()),
         json!({
-            "soft_prune_tokens": 3_750,
+            "soft_prune_tokens": 3_950,
             "hard_compact_tokens": 6_500,
             "keep_recent_tool_results": 3,
             "keep_recent_messages": 6,

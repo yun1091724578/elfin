@@ -5,6 +5,7 @@
 //! external-modification conflict protection.
 
 use crate::config::ToolsPluginConfig;
+use crate::error::ToolExecOutcome;
 use crate::fs_tools::{
     create_new_file_atomically, detect_file_eol, finalize_and_write_edit, fnv1a64, is_binary_bytes,
     normalize_lf, read_regular_file_bounded, FileEol, ReadBoundedError, ReadLedger,
@@ -228,4 +229,98 @@ fn exec_write_file_inner(
     Ok(ToolExecutionOutput::ok_text(format!(
         "[overwrote: {rel} | {old_lines} -> {new_lines} lines]"
     )))
+}
+
+pub(crate) fn delete_file_spec() -> ToolSpec {
+    ToolSpec::serial(ToolDefinition {
+        name: "delete_file".to_string(),
+        description: "Delete a file inside the workspace (not directories).".to_string(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Workspace file path."
+                }
+            },
+            "required": ["path"],
+            "additionalProperties": false
+        }),
+        strict: None,
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeleteFileArgs {
+    path: String,
+}
+
+pub(crate) fn exec_delete_file(
+    sandbox: &WorkspaceSandbox,
+    cfg: &ToolsPluginConfig,
+    read_ledger: &ReadLedger,
+    args: Value,
+    cancel: &CancelToken,
+) -> ToolExecOutcome {
+    if cancel.is_cancelled() {
+        return ToolExecOutcome::Cancelled {
+            certainty: "not_executed",
+            message: "delete_file cancelled".to_string(),
+        };
+    }
+    if !cfg.enable_write {
+        return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(
+            "delete_file is disabled (enable_write=false)",
+        ));
+    }
+    let parsed: DeleteFileArgs = match serde_json::from_value(args) {
+        Ok(a) => a,
+        Err(e) => {
+            return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(format!(
+                "invalid delete_file arguments: {e}"
+            )));
+        }
+    };
+    let target = match sandbox.resolve_for_write(&parsed.path) {
+        Ok(p) => p,
+        Err(e) => return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(e.to_string())),
+    };
+    if target == sandbox.root() {
+        return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(
+            "cannot delete workspace root",
+        ));
+    }
+    let rel = sandbox.display_rel(&target);
+    let meta = match std::fs::symlink_metadata(&target) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(format!(
+                "file `{rel}` does not exist"
+            )));
+        }
+        Err(e) => {
+            return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(format!(
+                "failed to stat `{rel}`: {e}"
+            )));
+        }
+    };
+    if meta.is_dir() {
+        return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(format!(
+            "delete_file only deletes files, not directory `{rel}`"
+        )));
+    }
+    if cancel.is_cancelled() {
+        return ToolExecOutcome::Cancelled {
+            certainty: "not_executed",
+            message: "delete_file cancelled".to_string(),
+        };
+    }
+    if let Err(e) = std::fs::remove_file(&target) {
+        return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(format!(
+            "failed to delete `{rel}`: {e}"
+        )));
+    }
+    read_ledger.remove(&target);
+    ToolExecOutcome::Completed(ToolExecutionOutput::ok_text(format!("deleted `{rel}`")))
 }

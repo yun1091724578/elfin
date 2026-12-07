@@ -3,8 +3,9 @@
 use crate::config::{validate_config, ToolsPluginConfig};
 use crate::error::{ToolExecOutcome, ToolsError, ToolsResult};
 use crate::fs_tools::{
-    edit_file_spec, exec_edit_file, exec_read_file, exec_read_image, exec_search_files,
-    read_file_spec, read_image_spec, search_files_spec, ReadLedger,
+    edit_file_spec, exec_edit_file, exec_list_dir, exec_read_file, exec_read_image,
+    exec_search_files, list_dir_spec, read_file_spec, read_image_spec, search_files_spec,
+    ReadLedger,
 };
 use crate::sandbox::WorkspaceSandbox;
 use crate::shell::{exec_shell_with_sink, shell_spec};
@@ -13,7 +14,7 @@ use crate::wire_dispatch::{
     stream_unary_call, tools_has_method, tools_methods, unknown_method_err, TOOLS_SERVICE_NAME,
     TOOLS_SERVICE_VERSION, TOOLS_STREAM_WINDOW,
 };
-use crate::write_tool::{exec_write_file, write_file_spec};
+use crate::write_tool::{delete_file_spec, exec_delete_file, exec_write_file, write_file_spec};
 use cordis::core::{
     BoxFuture, CallContext, CancelToken, Config, Ctx, ExternService, ResolveError, StreamSink,
 };
@@ -89,8 +90,14 @@ impl ToolsService {
     /// Return the deterministic, canonically ordered tool catalog for `tools@1::list`.
     pub fn list(&self) -> Vec<ToolSpec> {
         let cfg = self.config();
-        let mut specs = vec![read_file_spec(), read_image_spec(), search_files_spec()];
+        let mut specs = vec![
+            list_dir_spec(),
+            read_file_spec(),
+            read_image_spec(),
+            search_files_spec(),
+        ];
         if cfg.enable_write {
+            specs.push(delete_file_spec());
             specs.push(edit_file_spec());
             specs.push(write_file_spec());
         }
@@ -133,6 +140,45 @@ impl ToolsService {
         let sandbox = Arc::clone(&self.sandbox);
         let ledger = Arc::clone(&self.read_ledger);
         match req.name.as_str() {
+            "list_dir" => {
+                match run_blocking_io(cancel, move |task_cancel| {
+                    exec_list_dir(&sandbox, &cfg, req.arguments, task_cancel)
+                })
+                .await
+                {
+                    Ok(outcome) => outcome,
+                    Err(
+                        BlockingError::CancelledBeforeStart(m)
+                        | BlockingError::CancelledInFlight(m),
+                    ) => ToolExecOutcome::Cancelled {
+                        certainty: "not_executed",
+                        message: m,
+                    },
+                    Err(BlockingError::Failed(m)) => {
+                        ToolExecOutcome::Completed(ToolExecutionOutput::err_text(m))
+                    }
+                }
+            }
+            "delete_file" => {
+                match run_blocking_io(cancel, move |task_cancel| {
+                    exec_delete_file(&sandbox, &cfg, &ledger, req.arguments, task_cancel)
+                })
+                .await
+                {
+                    Ok(outcome) => outcome,
+                    Err(BlockingError::CancelledBeforeStart(m)) => ToolExecOutcome::Cancelled {
+                        certainty: "not_executed",
+                        message: m,
+                    },
+                    Err(BlockingError::CancelledInFlight(m)) => ToolExecOutcome::Cancelled {
+                        certainty: "unknown",
+                        message: m,
+                    },
+                    Err(BlockingError::Failed(m)) => {
+                        ToolExecOutcome::Completed(ToolExecutionOutput::err_text(m))
+                    }
+                }
+            }
             "read_file" => {
                 match run_blocking_io(cancel, move |_| {
                     exec_read_file(&sandbox, &cfg, &ledger, req.arguments)

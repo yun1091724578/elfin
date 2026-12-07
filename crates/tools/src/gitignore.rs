@@ -146,10 +146,75 @@ fn rule_matches(rule: &GitIgnoreRule, sub_rel: &str) -> bool {
 
 /// Match a gitignore path pattern supporting `*` (single segment), `?`, and `**` (zero or more
 /// path segments).
-fn glob_path_match(pattern: &str, path: &str) -> bool {
+pub(crate) fn glob_path_match(pattern: &str, path: &str) -> bool {
     let p_segs: Vec<&str> = pattern.split('/').collect();
     let t_segs: Vec<&str> = path.split('/').collect();
     match_segments(&p_segs, &t_segs)
+}
+
+/// Expand non-nested `{a,b,c}` brace groups left-to-right (capped at 64 variants).
+pub(crate) fn expand_braces(pattern: &str) -> Vec<String> {
+    const MAX_EXPANSIONS: usize = 64;
+    let mut results = vec![pattern.to_string()];
+    loop {
+        let mut expanded_any = false;
+        let mut next_results = Vec::new();
+        for item in &results {
+            if let Some(open) = item.find('{') {
+                if let Some(rel_close) = item[open + 1..].find('}') {
+                    let close = open + 1 + rel_close;
+                    let inner = &item[open + 1..close];
+                    if inner.contains(',') && !inner.contains('{') {
+                        let prefix = &item[..open];
+                        let suffix = &item[close + 1..];
+                        for alt in inner.split(',') {
+                            if next_results.len() < MAX_EXPANSIONS {
+                                next_results.push(format!("{prefix}{alt}{suffix}"));
+                            }
+                        }
+                        expanded_any = true;
+                        continue;
+                    }
+                }
+            }
+            if next_results.len() < MAX_EXPANSIONS {
+                next_results.push(item.clone());
+            }
+        }
+        results = next_results;
+        if !expanded_any || results.len() >= MAX_EXPANSIONS {
+            break;
+        }
+    }
+    results
+}
+
+/// Match a user-supplied glob filter (supporting `*`, `?`, `**`, and `{a,b}`) against a
+/// workspace-relative POSIX path or basename.
+pub(crate) fn glob_matches_path(pattern: &str, rel_path: &str, file_name: &str) -> bool {
+    let mut norm = pattern.trim().replace('\\', "/");
+    while let Some(stripped) = norm.strip_prefix("./") {
+        norm = stripped.to_string();
+    }
+    let norm = norm.trim_start_matches('/');
+    if norm.is_empty() {
+        return true;
+    }
+    let rel = rel_path.trim_start_matches('/');
+    for p in expand_braces(norm) {
+        if p.contains('/') || p.contains("**") {
+            if glob_path_match(&p, rel)
+                || p.strip_prefix("**/").is_some_and(|rest| {
+                    glob_path_match(rest, rel) || glob_segment_match(rest, file_name)
+                })
+            {
+                return true;
+            }
+        } else if glob_segment_match(&p, file_name) || glob_segment_match(&p, rel) {
+            return true;
+        }
+    }
+    false
 }
 
 fn match_segments(p: &[&str], t: &[&str]) -> bool {
@@ -226,5 +291,37 @@ mod tests {
         assert!(!stack.is_ignored("sub/root_only.txt", false));
         assert!(stack.is_ignored("dist/a/b/app.js", false));
         assert!(!stack.is_ignored("dist/a/b/app.ts", false));
+    }
+
+    #[test]
+    fn glob_matches_path_supports_doublestar_and_braces() {
+        assert!(glob_matches_path("**/*.rs", "src/main.rs", "main.rs"));
+        assert!(glob_matches_path("**/*.rs", "main.rs", "main.rs"));
+        assert!(glob_matches_path(
+            "src/**/*.{rs,toml}",
+            "src/a/b/lib.rs",
+            "lib.rs"
+        ));
+        assert!(glob_matches_path(
+            "src/**/*.{rs,toml}",
+            "src/Cargo.toml",
+            "Cargo.toml"
+        ));
+        assert!(!glob_matches_path(
+            "src/**/*.{rs,toml}",
+            "tests/Cargo.toml",
+            "Cargo.toml"
+        ));
+        assert!(glob_matches_path(
+            "*.{txt,md}",
+            "notes/readme.md",
+            "readme.md"
+        ));
+        assert!(!glob_matches_path("*.{txt,md}", "src/lib.rs", "lib.rs"));
+        assert!(glob_matches_path(
+            "unclosed_{abc",
+            "unclosed_{abc",
+            "unclosed_{abc"
+        ));
     }
 }

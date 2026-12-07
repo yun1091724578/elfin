@@ -150,6 +150,9 @@ pub struct EnginePluginConfig {
     /// Final soft-budget threshold percentage (`1..=99`, strictly greater than
     /// `soft_budget_warn_pct`, default: `90`).
     pub soft_budget_final_pct: u8,
+    /// Optional directory for spilling oversized tool outputs (`GovernedToolPolicy::with_spill`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spill_dir: Option<String>,
 }
 
 impl Default for EnginePluginConfig {
@@ -179,6 +182,7 @@ impl Default for EnginePluginConfig {
             enable_soft_budget_notices: false,
             soft_budget_warn_pct: DEFAULT_SOFT_BUDGET_WARN_PCT,
             soft_budget_final_pct: DEFAULT_SOFT_BUDGET_FINAL_PCT,
+            spill_dir: None,
         }
     }
 }
@@ -266,6 +270,11 @@ pub fn validate_config(cfg: &EnginePluginConfig) -> std::result::Result<(), Vec<
     }
     if cfg.soft_budget_warn_pct >= cfg.soft_budget_final_pct {
         issues.push("soft_budget_warn_pct must be < soft_budget_final_pct".to_string());
+    }
+    if let Some(dir) = cfg.spill_dir.as_deref() {
+        if dir.trim().is_empty() || dir.contains('\0') {
+            issues.push("spill_dir must be non-empty and free of NUL bytes when set".to_string());
+        }
     }
     if issues.is_empty() {
         Ok(())

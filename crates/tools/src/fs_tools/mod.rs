@@ -23,5 +23,7 @@ pub(crate) use common::{
 };
 pub(crate) use edit::{edit_file_spec, exec_edit_file, finalize_and_write_edit};
 pub use read::load_image_from_path;
-pub(crate) use read::{exec_read_file, exec_read_image, read_file_spec, read_image_spec};
+pub(crate) use read::{
+    exec_list_dir, exec_read_file, exec_read_image, list_dir_spec, read_file_spec, read_image_spec,
+};
 pub(crate) use search::{exec_search_files, search_files_spec};

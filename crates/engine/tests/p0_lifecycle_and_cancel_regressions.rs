@@ -673,6 +673,7 @@ fn p0_engine_config_schema_matches_struct_fields_and_bounds() {
         default_model: Some("m1".to_string()),
         default_system_prompt: Some("sys".to_string()),
         default_tool_timeout_ms: Some(1000),
+        spill_dir: Some("spill".to_string()),
         ..Default::default()
     };
     let serialized = serde_json::to_value(&full_cfg).expect("serialize EnginePluginConfig");

@@ -426,4 +426,39 @@ mod tests {
             assert_eq!(guard.next_soft_budget_notice(), None);
         }
     }
+
+    #[test]
+    fn soft_budget_notices_track_wall_time_thresholds() {
+        let now = Instant::now();
+        let mut guard = BudgetGuard::new(
+            TurnBudget {
+                max_turns: None,
+                max_tool_calls: None,
+                max_wall_time_ms: Some(1_000),
+                max_cost_usd: None,
+            },
+            CancelToken::new(),
+            Some(now + Duration::from_millis(200)),
+            SoftBudgetConfig {
+                enabled: true,
+                warn_pct: 75,
+                final_pct: 90,
+            },
+        );
+        guard.started_at = now - Duration::from_millis(800);
+        guard.record_turn_completed();
+        let warn = guard
+            .next_soft_budget_notice()
+            .expect("warn notice at 80% wall time");
+        assert!(warn.contains("level=\"warn\""), "{warn}");
+        assert!(warn.contains("wall ~"), "{warn}");
+
+        guard.started_at = now - Duration::from_millis(920);
+        guard.wall_deadline = Some(now + Duration::from_millis(80));
+        let final_notice = guard
+            .next_soft_budget_notice()
+            .expect("final notice at 92% wall time");
+        assert!(final_notice.contains("level=\"final\""), "{final_notice}");
+        assert!(final_notice.contains("wall ~"), "{final_notice}");
+    }
 }
