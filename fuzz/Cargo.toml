@@ -1,0 +1,47 @@
+[package]
+name = "elfin-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+# Isolated from the root workspace so nightly libfuzzer-sys dependencies never alter root Cargo.lock.
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+elfin-ir = { path = "../crates/agent-ir" }
+elfin-provider = { path = "../crates/provider" }
+elfin-session = { path = "../crates/session" }
+elfin-tools = { path = "../crates/tools" }
+serde_json = "1"
+
+[[bin]]
+name = "sse_parser"
+path = "fuzz_targets/sse_parser.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "partial_json"
+path = "fuzz_targets/partial_json.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "jsonl_session"
+path = "fuzz_targets/jsonl_session.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "remote_wire"
+path = "fuzz_targets/remote_wire.rs"
+test = false
+doc = false
+bench = false

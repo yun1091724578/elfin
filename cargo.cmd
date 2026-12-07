@@ -1,10 +1,12 @@
 @echo off
 rem Local convenience wrapper for Windows GNU + non-ASCII workspace paths.
 setlocal
-if exist "E:\" (
-  set "CORDIS_CACHE_BASE=E:\cordis-cache"
-) else (
-  set "CORDIS_CACHE_BASE=%LOCALAPPDATA%\cordis-cache"
+if not defined CORDIS_CACHE_BASE (
+  if exist "E:\" (
+    set "CORDIS_CACHE_BASE=E:\cordis-cache"
+  ) else (
+    set "CORDIS_CACHE_BASE=%LOCALAPPDATA%\cordis-cache"
+  )
 )
 if not defined CARGO_HOME set "CARGO_HOME=%CORDIS_CACHE_BASE%\cargo-home"
 if not exist "%CARGO_HOME%" mkdir "%CARGO_HOME%"

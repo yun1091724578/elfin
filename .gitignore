@@ -4,3 +4,9 @@
 .env
 .env.*
 tmp-sessions/
+.acl-recovery/
+eval-out/
+fuzz/artifacts/
+fuzz/target/
+__pycache__/
+*.pyc

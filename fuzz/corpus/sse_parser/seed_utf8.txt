@@ -1,0 +1,4 @@
+\x05: keepalive
+event: response.output_text.delta
+data: {"delta":"中"}
+

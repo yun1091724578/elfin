@@ -1,0 +1,3 @@
+{"kind":"meta","version":1,"session_id":"fuzz"}
+{"kind":"msg","seq":1,"msg":{"role":"user","content":[{"type":"text","text":"hi"}]}}
+{"kind":"msg","torn":true
