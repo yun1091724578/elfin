@@ -93,12 +93,20 @@ async fn main() -> ExitCode {
         let resume = args.resume;
         let session_id = args.session_id.clone();
         let engine = elfin_engine::EngineService::of(&app.root).ok();
+        let cancel = CancelToken::new();
+        let run_fut = cli.run_scripted_with_cancel(&prompts, resume, cancel.clone());
+        tokio::pin!(run_fut);
         tokio::select! {
-            summary = cli.run_scripted(&prompts, resume) => summary.exit_code,
+            summary = &mut run_fut => summary.exit_code,
             _ = tokio::signal::ctrl_c() => {
+                cancel.cancel();
                 if let Some(eng) = engine {
                     let _ = eng.cancel(&session_id);
                 }
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(3),
+                    &mut run_fut,
+                ).await;
                 130
             }
         }

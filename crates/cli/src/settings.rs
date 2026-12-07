@@ -1,8 +1,11 @@
 use crate::config::{build_provider_config_value, validate_api_name, CliArgs, ProviderPreset};
 use elfin_provider::ProviderPluginConfig;
 use serde::{Deserialize, Serialize};
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -47,23 +50,17 @@ pub fn load_settings_sync(path: &Path) -> Result<CliSettings, String> {
 }
 
 fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
     #[cfg(unix)]
     {
-        use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)?;
-        f.write_all(bytes)?;
-        f.flush()
+        opts.mode(0o600);
     }
-    #[cfg(not(unix))]
-    {
-        std::fs::write(path, bytes)
-    }
+    let mut f = opts.open(path)?;
+    f.write_all(bytes)?;
+    f.flush()?;
+    f.sync_all()
 }
 
 pub fn save_settings_sync(path: &Path, settings: &CliSettings) -> Result<(), String> {
@@ -75,32 +72,29 @@ pub fn save_settings_sync(path: &Path, settings: &CliSettings) -> Result<(), Str
         .map_err(|e| format!("failed to serialize settings: {e}"))?;
     json.push('\n');
 
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_name = format!(
-        ".{}.{}.tmp",
+        ".{}.{}.{}.tmp",
         path.file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("settings"),
-        std::process::id()
+        std::process::id(),
+        seq
     );
     let tmp_path = path.with_file_name(tmp_name);
-    write_private_file(&tmp_path, json.as_bytes()).map_err(|e| {
-        format!(
+    if let Err(e) = write_private_file(&tmp_path, json.as_bytes()) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!(
             "failed to write temp settings `{}`: {e}",
             tmp_path.display()
-        )
-    })?;
-    if let Err(_rename_err) = std::fs::rename(&tmp_path, path) {
-        let _ = std::fs::remove_file(path);
-        if let Err(e) = std::fs::rename(&tmp_path, path) {
-            let write_res = write_private_file(path, json.as_bytes());
-            let _ = std::fs::remove_file(&tmp_path);
-            write_res.map_err(|we| {
-                format!(
-                    "failed to save settings `{}`: {e}; fallback write failed: {we}",
-                    path.display()
-                )
-            })?;
-        }
+        ));
+    }
+    if let Err(e) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!(
+            "failed to replace settings `{}`: {e}",
+            path.display()
+        ));
     }
     Ok(())
 }
@@ -123,7 +117,66 @@ pub fn redact_api_key(raw: &str) -> String {
     }
 }
 
+pub fn settings_match_target_scope(
+    settings: &CliSettings,
+    explicit_provider: Option<ProviderPreset>,
+    target_base_url: Option<&str>,
+) -> Result<bool, String> {
+    let settings_provider = settings
+        .provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ProviderPreset::parse)
+        .transpose()?;
+    let effective_settings_provider = settings_provider.unwrap_or(ProviderPreset::DeepSeek);
+    if explicit_provider.is_some_and(|p| p != effective_settings_provider) {
+        return Ok(false);
+    }
+    if let Some(cli_url) = target_base_url.map(str::trim).filter(|s| !s.is_empty()) {
+        let effective_settings_url = settings
+            .base_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| effective_settings_provider.default_base_url());
+        if effective_settings_url != cli_url {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+pub fn switch_settings_provider(settings: &mut CliSettings, next_preset: ProviderPreset) -> bool {
+    let prev_preset = settings
+        .provider
+        .as_deref()
+        .and_then(|p| ProviderPreset::parse(p).ok());
+    settings.provider = Some(next_preset.name().to_string());
+    if prev_preset != Some(next_preset) {
+        settings.api = Some(next_preset.default_api().to_string());
+        settings.base_url = Some(next_preset.default_base_url().to_string());
+        settings.model = Some(next_preset.default_model().to_string());
+        settings.api_key = None;
+        settings.api_key_env = None;
+        true
+    } else {
+        if settings.base_url.is_none() {
+            settings.base_url = Some(next_preset.default_base_url().to_string());
+        }
+        if settings.model.is_none() {
+            settings.model = Some(next_preset.default_model().to_string());
+        }
+        false
+    }
+}
+
 pub fn apply_settings_to_args(args: &mut CliArgs, settings: &CliSettings) -> Result<(), String> {
+    let explicit_provider = args.provider_explicit.then_some(args.provider);
+    if !settings_match_target_scope(settings, explicit_provider, args.base_url.as_deref())? {
+        return Ok(());
+    }
+
     let settings_provider = settings
         .provider
         .as_deref()
@@ -140,18 +193,6 @@ pub fn apply_settings_to_args(args: &mut CliArgs, settings: &CliSettings) -> Res
                 provider_changed = true;
             }
         }
-    }
-
-    let provider_mismatch =
-        args.provider_explicit && settings_provider.is_some_and(|sp| sp != args.provider);
-    let base_url_mismatch = args.base_url.as_deref().is_some_and(|cli_url| {
-        settings
-            .base_url
-            .as_deref()
-            .is_some_and(|su| su.trim() != cli_url.trim())
-    });
-    if provider_mismatch || base_url_mismatch {
-        return Ok(());
     }
 
     if args.api.is_none() {
@@ -180,18 +221,21 @@ pub fn apply_settings_to_args(args: &mut CliArgs, settings: &CliSettings) -> Res
             args.model = args.provider.default_model().to_string();
         }
     }
-    if args.api_key_env.is_none() {
-        if let Some(raw_env) = settings.api_key_env.as_deref().map(str::trim) {
-            if !raw_env.is_empty() {
-                args.api_key_env = Some(raw_env.to_string());
-            }
-        }
-    }
     if args.api_key.is_none() && args.api_key_env.is_none() {
-        if let Some(raw_key) = settings.api_key.as_deref().map(str::trim) {
-            if !raw_key.is_empty() {
-                args.api_key = Some(raw_key.to_string());
-            }
+        if let Some(raw_key) = settings
+            .api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            args.api_key = Some(raw_key.to_string());
+        } else if let Some(raw_env) = settings
+            .api_key_env
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            args.api_key_env = Some(raw_env.to_string());
         }
     }
     Ok(())
@@ -235,18 +279,18 @@ pub fn build_live_provider_config(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| preset.default_model());
     let api_key = settings
-        .api_key_env
+        .api_key
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|var| format!("${{{var}}}"))
+        .map(str::to_string)
         .or_else(|| {
             settings
-                .api_key
+                .api_key_env
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .map(str::to_string)
+                .map(|var| format!("${{{var}}}"))
         });
 
     let val = build_provider_config_value(
@@ -336,6 +380,134 @@ mod tests {
         assert_eq!(switch_args.api_key, None);
         assert_eq!(switch_args.api, None);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_scope_prevents_provider_base_url_mismatch_and_sparse_key_leak() {
+        // #1: Saved non-default provider + CLI --base-url mismatch must not mutate args.provider.
+        let saved_openai = CliSettings {
+            provider: Some("openai".to_string()),
+            model: Some("gpt-4o".to_string()),
+            ..Default::default()
+        };
+        let crate::config::CliParseOutcome::Run(mut args) =
+            CliArgs::parse_from(["--base-url".into(), "https://other.example/v1".into()])
+                .expect("parse args")
+        else {
+            panic!("expected Run outcome");
+        };
+        apply_settings_to_args(&mut args, &saved_openai).expect("apply settings");
+        assert_eq!(args.provider, ProviderPreset::DeepSeek);
+        assert_eq!(args.model, ProviderPreset::DeepSeek.default_model());
+
+        // #13: Sparse settings (provider=None, base_url=None) must NOT leak key to custom --base-url or --provider.
+        let sparse = CliSettings {
+            api_key: Some("sk-sparse-secret".to_string()),
+            ..Default::default()
+        };
+        let crate::config::CliParseOutcome::Run(mut custom_url_args) =
+            CliArgs::parse_from(["--base-url".into(), "https://custom.example/v1".into()])
+                .expect("parse args")
+        else {
+            panic!("expected Run outcome");
+        };
+        apply_settings_to_args(&mut custom_url_args, &sparse).expect("apply settings");
+        assert_eq!(custom_url_args.api_key, None);
+
+        let crate::config::CliParseOutcome::Run(mut openai_args) =
+            CliArgs::parse_from(["--provider".into(), "openai".into()]).expect("parse args")
+        else {
+            panic!("expected Run outcome");
+        };
+        apply_settings_to_args(&mut openai_args, &sparse).expect("apply settings");
+        assert_eq!(openai_args.api_key, None);
+
+        // Matching default scope DOES receive sparse key.
+        let mut default_args = CliArgs::default();
+        apply_settings_to_args(&mut default_args, &sparse).expect("apply settings");
+        assert_eq!(default_args.api_key.as_deref(), Some("sk-sparse-secret"));
+    }
+
+    #[test]
+    fn explicit_api_key_beats_saved_api_key_env() {
+        // #7: Explicit --api-key overrides saved api_key_env and wins in build_provider_config.
+        let saved = CliSettings {
+            api_key_env: Some("MISSING_ENV_FOR_TEST".to_string()),
+            ..Default::default()
+        };
+        let crate::config::CliParseOutcome::Run(mut args) =
+            CliArgs::parse_from(["--api-key".into(), "sk-explicit-123".into()])
+                .expect("parse args")
+        else {
+            panic!("expected Run outcome");
+        };
+        apply_settings_to_args(&mut args, &saved).expect("apply settings");
+        assert_eq!(args.api_key.as_deref(), Some("sk-explicit-123"));
+        assert_eq!(args.api_key_env, None);
+        assert_eq!(crate::config::required_api_key_env(&args), None);
+        let cfg = crate::config::build_provider_config(&args);
+        assert_eq!(
+            cfg["providers"]["deepseek"]["api_key"].as_str(),
+            Some("sk-explicit-123")
+        );
+    }
+
+    #[test]
+    fn switch_settings_provider_resets_stale_fields_on_change() {
+        // #10
+        let mut s = CliSettings {
+            provider: Some("openai".to_string()),
+            api: Some("openai-responses".to_string()),
+            base_url: Some("https://proxy.example/v1".to_string()),
+            api_key: Some("sk-openai-key".to_string()),
+            api_key_env: Some("OPENAI_API_KEY".to_string()),
+            model: Some("gpt-4o".to_string()),
+        };
+        assert!(!switch_settings_provider(&mut s, ProviderPreset::OpenAi));
+        assert_eq!(s.api_key.as_deref(), Some("sk-openai-key"));
+
+        assert!(switch_settings_provider(&mut s, ProviderPreset::Anthropic));
+        assert_eq!(s.provider.as_deref(), Some("anthropic"));
+        assert_eq!(
+            s.api.as_deref(),
+            Some(ProviderPreset::Anthropic.default_api())
+        );
+        assert_eq!(
+            s.base_url.as_deref(),
+            Some(ProviderPreset::Anthropic.default_base_url())
+        );
+        assert_eq!(
+            s.model.as_deref(),
+            Some(ProviderPreset::Anthropic.default_model())
+        );
+        assert_eq!(s.api_key, None);
+        assert_eq!(s.api_key_env, None);
+    }
+
+    #[test]
+    fn save_settings_sync_never_deletes_target_when_replace_fails() {
+        // #11
+        let dir =
+            std::env::temp_dir().join(format!("elfin_settings_atomic_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let blocker_dir = dir.join("settings.json");
+        std::fs::create_dir_all(&blocker_dir).expect("create dir blocker");
+
+        let err = save_settings_sync(&blocker_dir, &CliSettings::default())
+            .expect_err("replacing directory must fail");
+        assert!(err.contains("failed to replace settings"), "{err}");
+        assert!(
+            blocker_dir.is_dir(),
+            "target must not be deleted on failure"
+        );
+
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .expect("read dir")
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp files must be cleaned up");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

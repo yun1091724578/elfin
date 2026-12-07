@@ -26,5 +26,6 @@ pub use render::{HeaderState, TurnStats};
 pub use service::{CliRunSummary, CliService, CLI_SERVICE_KEY};
 pub use settings::{
     apply_settings_to_args, build_live_provider_config, default_settings_path, load_settings_sync,
-    redact_api_key, save_settings_sync, CliSettings,
+    redact_api_key, save_settings_sync, settings_match_target_scope, switch_settings_provider,
+    CliSettings,
 };

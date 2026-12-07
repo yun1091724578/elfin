@@ -11,6 +11,7 @@ use std::sync::Arc;
 pub struct CliPlugin {
     io: Option<Arc<dyn TerminalIo>>,
     auto_approve: Option<Arc<AtomicBool>>,
+    runtime_api_key: Option<String>,
 }
 
 impl CliPlugin {
@@ -18,6 +19,7 @@ impl CliPlugin {
         Self {
             io: None,
             auto_approve: None,
+            runtime_api_key: None,
         }
     }
 
@@ -25,6 +27,7 @@ impl CliPlugin {
         Self {
             io: Some(io),
             auto_approve: None,
+            runtime_api_key: None,
         }
     }
 
@@ -35,7 +38,13 @@ impl CliPlugin {
         Self {
             io: Some(io),
             auto_approve: Some(auto_approve),
+            runtime_api_key: None,
         }
+    }
+
+    pub fn with_runtime_api_key(mut self, key: Option<String>) -> Self {
+        self.runtime_api_key = key;
+        self
     }
 }
 
@@ -82,6 +91,7 @@ impl Plugin for CliPlugin {
             .clone()
             .unwrap_or_else(|| Arc::new(StdTerminalIo::default()));
         let auto_approve = self.auto_approve.clone();
+        let runtime_api_key = self.runtime_api_key.clone();
         Box::pin(async move {
             let parsed: CliPluginConfig = if config.is_null() {
                 CliPluginConfig::default()
@@ -95,7 +105,8 @@ impl Plugin for CliPlugin {
             }
             let engine = EngineService::of(&ctx)?;
             let provider = ProviderService::of(&ctx).ok();
-            let mut service = CliService::with_provider(engine, provider, parsed, io);
+            let mut service = CliService::with_provider(engine, provider, parsed, io)
+                .with_runtime_api_key(runtime_api_key);
             if let Some(flag) = auto_approve {
                 service = service.with_auto_approve(flag);
             }

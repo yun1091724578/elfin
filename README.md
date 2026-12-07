@@ -4,7 +4,7 @@
 
 # Elfin
 
-基于 [`rust-cordis-sdk`](https://crates.io/crates/rust-cordis-sdk) `0.2.2` 与 `rust-cordis-process` `0.2.2` 的模块化 AI Agent 运行时。
+基于 [`rust-cordis-sdk`](https://crates.io/crates/rust-cordis-sdk) `0.3.0` 与 `rust-cordis-process` `0.3.0` 的模块化 AI Agent 运行时。
 
 ## Quickstart
 
@@ -20,7 +20,8 @@ $env:DEEPSEEK_API_KEY = "sk-..."
 # 2. 纯对话模式（不挂载工作区工具）
 .\cargo.cmd run --locked --offline -p elfin-cli -- --no-tools
 
-# 3. 挂载指定工作区 + 显式交互审批 + T3 进程隔离
+# 3. 挂载指定工作区 + 显式交互审批 + T3 进程隔离（需先构建 elfin-tools-worker）
+.\cargo.cmd build --locked --offline -p elfin-tools --bin elfin-tools-worker
 .\cargo.cmd run --locked --offline -p elfin-cli -- `
   --workspace . --approve-writes --isolate-tools
 
@@ -72,6 +73,7 @@ Windows GNU 工具链统一通过 `.\cargo.cmd` 执行（避免中文路径与�
 .\cargo.cmd run --locked --offline -p xtask -- test
 .\cargo.cmd clippy --workspace --all-targets --locked --offline -- -D warnings
 .\cargo.cmd build --release --locked --offline -p elfin-cli --bin elfin
+.\cargo.cmd build --release --locked --offline -p elfin-tools --bin elfin-tools-worker
 ```
 
 常用离线与在线评测命令（`elfin-eval`）：

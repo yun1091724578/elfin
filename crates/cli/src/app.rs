@@ -154,8 +154,15 @@ pub async fn bootstrap_app(args: &CliArgs, io: Arc<dyn TerminalIo>) -> Result<Ap
 
     let cli_cfg = serde_json::to_value(args.to_plugin_config())
         .map_err(|e| format!("serialize cli@1 config: {e}"))?;
+    let runtime_api_key = args
+        .api_key_explicit
+        .then(|| args.api_key.clone())
+        .flatten();
     app.plugin(
-        Arc::new(CliPlugin::with_io_and_auto_approve(io, auto_approve)),
+        Arc::new(
+            CliPlugin::with_io_and_auto_approve(io, auto_approve)
+                .with_runtime_api_key(runtime_api_key),
+        ),
         cli_cfg,
     )
     .await

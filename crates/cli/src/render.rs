@@ -314,6 +314,7 @@ impl Renderer {
             stats: TurnStats::default(),
             in_thinking: false,
             printed_text: false,
+            turn_saw_text_delta: false,
             assistant_text: String::new(),
             last_error: None,
             md,
@@ -328,6 +329,7 @@ pub struct TurnRenderer<'a> {
     stats: TurnStats,
     in_thinking: bool,
     printed_text: bool,
+    turn_saw_text_delta: bool,
     assistant_text: String,
     last_error: Option<String>,
     md: Option<MarkdownStreamRenderer>,
@@ -375,6 +377,12 @@ impl<'a> TurnRenderer<'a> {
 
         match &envelope.event {
             AgentEvent::ModelEvent {
+                event: AssistantMessageEvent::Start { .. },
+                ..
+            } => {
+                self.turn_saw_text_delta = false;
+            }
+            AgentEvent::ModelEvent {
                 event: AssistantMessageEvent::ThinkingDelta { delta, .. },
                 ..
             } => {
@@ -408,6 +416,7 @@ impl<'a> TurnRenderer<'a> {
                     self.ttft = Some(self.started.elapsed());
                 }
                 self.stats.text_deltas += 1;
+                self.turn_saw_text_delta = true;
                 self.assistant_text.push_str(delta);
                 if self.renderer.mode != ResolvedUiMode::Json {
                     if self.in_thinking {
@@ -422,6 +431,34 @@ impl<'a> TurnRenderer<'a> {
                         self.emit_assistant_chunk(&clean);
                     }
                 }
+            }
+            AgentEvent::ModelEvent {
+                event: AssistantMessageEvent::Done { message, .. },
+                ..
+            } => {
+                if !self.turn_saw_text_delta {
+                    let fallback = message.text();
+                    if !fallback.is_empty() {
+                        if self.ttft.is_none() {
+                            self.ttft = Some(self.started.elapsed());
+                        }
+                        self.assistant_text.push_str(&fallback);
+                        if self.renderer.mode != ResolvedUiMode::Json {
+                            if self.in_thinking {
+                                self.renderer.io.write_out("\n");
+                                self.in_thinking = false;
+                            }
+                            if let Some(md) = self.md.as_mut() {
+                                let chunk = md.push(&fallback);
+                                self.emit_assistant_chunk(&chunk);
+                            } else {
+                                let clean = sanitize_terminal_text(&fallback);
+                                self.emit_assistant_chunk(&clean);
+                            }
+                        }
+                    }
+                }
+                self.turn_saw_text_delta = false;
             }
             AgentEvent::ToolCallStarted {
                 name, tool_call_id, ..
@@ -739,5 +776,86 @@ mod tests {
         jtr.on_event(&compacted_env);
         let jout = json_io.0.lock().expect("lock").clone();
         assert!(jout.contains("\"context_compacted\""));
+    }
+
+    #[test]
+    fn turn_renderer_falls_back_to_done_message_when_no_text_delta_emitted() {
+        struct CaptureIo(std::sync::Mutex<String>);
+        impl TerminalIo for CaptureIo {
+            fn is_tty(&self) -> bool {
+                false
+            }
+            fn write_out(&self, text: &str) {
+                self.0.lock().expect("lock").push_str(text);
+            }
+            fn write_err(&self, _text: &str) {}
+            fn flush(&self) {}
+            fn read_line(
+                &self,
+                _cancel: cordis::core::CancelToken,
+            ) -> cordis::core::BoxFuture<Result<Option<String>, String>> {
+                Box::pin(async { Ok(None) })
+            }
+        }
+
+        let make_done = |txt: &str| {
+            let mut msg = elfin_ir::AssistantMessage::empty_for(
+                &elfin_ir::Model::openai_completions("m", "http://mock.local/v1"),
+            );
+            msg.content.push(elfin_ir::ContentBlock::Text {
+                text: txt.to_string(),
+                phase: None,
+                item_id: None,
+                is_refusal: false,
+            });
+            AgentEventEnvelope {
+                v: 1,
+                seq: 1,
+                ts_ms: 100,
+                session_id: "s".to_string(),
+                run_id: "r".to_string(),
+                event: AgentEvent::ModelEvent {
+                    turn: 1,
+                    event: AssistantMessageEvent::Done {
+                        reason: elfin_ir::StopReason::Stop,
+                        message: msg,
+                    },
+                },
+            }
+        };
+
+        let io = Arc::new(CaptureIo(std::sync::Mutex::new(String::new())));
+        let renderer = Renderer::new(io.clone(), ResolvedUiMode::Cli, false, false, false);
+        let mut tr = renderer.start_turn();
+        tr.on_event(&make_done("final answer without delta"));
+        let (text, _, _) = tr.finish();
+        assert_eq!(text, "final answer without delta");
+        let out = io.0.lock().expect("lock").clone();
+        assert!(
+            out.contains("assistant> final answer without delta"),
+            "{out}"
+        );
+
+        // When TextDelta was already emitted, Done must NOT duplicate it.
+        let io2 = Arc::new(CaptureIo(std::sync::Mutex::new(String::new())));
+        let renderer2 = Renderer::new(io2.clone(), ResolvedUiMode::Cli, false, false, false);
+        let mut tr2 = renderer2.start_turn();
+        tr2.on_event(&AgentEventEnvelope {
+            v: 1,
+            seq: 1,
+            ts_ms: 100,
+            session_id: "s".to_string(),
+            run_id: "r".to_string(),
+            event: AgentEvent::ModelEvent {
+                turn: 1,
+                event: AssistantMessageEvent::TextDelta {
+                    content_index: 0,
+                    delta: "streamed".to_string(),
+                },
+            },
+        });
+        tr2.on_event(&make_done("streamed"));
+        let (text2, _, _) = tr2.finish();
+        assert_eq!(text2, "streamed");
     }
 }

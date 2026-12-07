@@ -595,6 +595,69 @@ impl Drop for RawModeGuard {
     }
 }
 
+pub fn mask_sensitive_input(text: &str, cursor_byte: usize) -> (String, usize) {
+    let clamped_cursor = cursor_byte.min(text.len());
+    let first_line_end = text.find('\n').unwrap_or(text.len());
+    let first_line = &text[..first_line_end];
+
+    let mut pos = first_line
+        .find(|c: char| !matches!(c, ' ' | '\t'))
+        .unwrap_or(first_line.len());
+    let after_lead = &first_line[pos..];
+    let cmd_len = after_lead.find([' ', '\t']).unwrap_or(after_lead.len());
+    let cmd = &after_lead[..cmd_len];
+    if !(cmd.eq_ignore_ascii_case("/settings") || cmd.eq_ignore_ascii_case("/config")) {
+        return (text.to_string(), clamped_cursor);
+    }
+    pos += cmd_len;
+
+    let ws1_len = first_line[pos..]
+        .find(|c: char| !matches!(c, ' ' | '\t'))
+        .unwrap_or(first_line.len() - pos);
+    if ws1_len == 0 {
+        return (text.to_string(), clamped_cursor);
+    }
+    pos += ws1_len;
+
+    let sub_len = first_line[pos..]
+        .find([' ', '\t'])
+        .unwrap_or(first_line.len() - pos);
+    let sub = &first_line[pos..pos + sub_len];
+    if !(sub.eq_ignore_ascii_case("api_key")
+        || sub.eq_ignore_ascii_case("apikey")
+        || sub.eq_ignore_ascii_case("key"))
+    {
+        return (text.to_string(), clamped_cursor);
+    }
+    pos += sub_len;
+
+    let ws2_len = first_line[pos..]
+        .find(|c: char| !matches!(c, ' ' | '\t'))
+        .unwrap_or(first_line.len() - pos);
+    if ws2_len == 0 {
+        return (text.to_string(), clamped_cursor);
+    }
+    let secret_start = pos + ws2_len;
+    if secret_start >= text.len() || text[secret_start..].starts_with("${") {
+        return (text.to_string(), clamped_cursor);
+    }
+
+    let mut out = String::with_capacity(text.len());
+    let mut masked_cursor = None;
+    for (idx, ch) in text.char_indices() {
+        if idx == clamped_cursor {
+            masked_cursor = Some(out.len());
+        }
+        if idx >= secret_start && ch != '\n' {
+            out.push('*');
+        } else {
+            out.push(ch);
+        }
+    }
+    let final_cursor = masked_cursor.unwrap_or(out.len());
+    (out, final_cursor)
+}
+
 struct RenderedBlock {
     total_rows: u16,
     cursor_row_from_top: u16,
@@ -620,10 +683,11 @@ fn redraw_editor(
 ) -> RenderedBlock {
     clear_rendered_block(out, prev);
 
-    let text = state.text();
+    let (masked_text, masked_cursor) = mask_sensitive_input(state.text(), state.cursor_byte());
+    let text = masked_text.as_str();
     let lines: Vec<&str> = text.split('\n').collect();
 
-    let before_cursor = &text[..state.cursor_byte()];
+    let before_cursor = &text[..masked_cursor];
     let cursor_line_idx = before_cursor.bytes().filter(|&b| b == b'\n').count();
     let line_start_byte = before_cursor.rfind('\n').map(|i| i + 1).unwrap_or(0);
     let col_in_line = display_width(&before_cursor[line_start_byte..]) as u16;
@@ -780,11 +844,14 @@ pub fn read_prompt_crossterm(
                             &state,
                         );
                         clear_rendered_block(&mut out, &rendered);
-                        for (idx, line) in submitted.split('\n').enumerate() {
+                        let (display_submitted, _) =
+                            mask_sensitive_input(&submitted, submitted.len());
+                        for (idx, line) in display_submitted.split('\n').enumerate() {
+                            let clean = sanitize_terminal_text(line);
                             if idx == 0 {
-                                let _ = write!(out, "{prompt_prefix}{line}\r\n");
+                                let _ = write!(out, "{prompt_prefix}{clean}\r\n");
                             } else {
-                                let _ = write!(out, "  · {line}\r\n");
+                                let _ = write!(out, "  · {clean}\r\n");
                             }
                         }
                         let _ = out.flush();
@@ -1256,5 +1323,25 @@ mod tests {
             active_at_token("hi\u{00a0}@foo", "hi\u{00a0}@foo".len()),
             Some((4, "foo"))
         );
+    }
+
+    #[test]
+    fn mask_sensitive_input_masks_api_key_commands_and_preserves_env_placeholders() {
+        let (masked, cur) = mask_sensitive_input("/settings api_key sk-secret-1234", 32);
+        assert_eq!(masked, "/settings api_key **************");
+        assert_eq!(cur, 32);
+
+        let (masked_cfg, cur_cfg) = mask_sensitive_input("  /CONFIG key abc", 15);
+        assert_eq!(masked_cfg, "  /CONFIG key ***");
+        assert_eq!(cur_cfg, 15);
+
+        let (env_kept, _) = mask_sensitive_input("/settings api_key ${DEEPSEEK_API_KEY}", 25);
+        assert_eq!(env_kept, "/settings api_key ${DEEPSEEK_API_KEY}");
+
+        let (other, _) = mask_sensitive_input("/settings model gpt-4o", 10);
+        assert_eq!(other, "/settings model gpt-4o");
+
+        let (plain, _) = mask_sensitive_input("hello world", 5);
+        assert_eq!(plain, "hello world");
     }
 }

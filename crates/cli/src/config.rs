@@ -215,6 +215,7 @@ pub struct CliArgs {
     pub base_url: Option<String>,
     pub api_key: Option<String>,
     pub api_key_env: Option<String>,
+    pub api_key_explicit: bool,
     pub settings_path: Option<String>,
     pub model: String,
     pub provider_explicit: bool,
@@ -254,6 +255,7 @@ impl Default for CliArgs {
             base_url: None,
             api_key: None,
             api_key_env: None,
+            api_key_explicit: false,
             settings_path: None,
             model: ProviderPreset::DeepSeek.default_model().to_string(),
             provider_explicit: false,
@@ -383,6 +385,8 @@ impl CliArgs {
                         return Err("--api-key must not be empty".to_string());
                     }
                     args.api_key = Some(key);
+                    args.api_key_env = None;
+                    args.api_key_explicit = true;
                 }
                 "--api-key-env" => {
                     let var = next_flag_value(&mut it, "--api-key-env")?;
@@ -390,6 +394,8 @@ impl CliArgs {
                         return Err("--api-key-env must not be empty".to_string());
                     }
                     args.api_key_env = Some(var);
+                    args.api_key = None;
+                    args.api_key_explicit = false;
                 }
                 "--model" => {
                     let m = next_flag_value(&mut it, "--model")?;
@@ -496,15 +502,15 @@ impl CliArgs {
 }
 
 pub fn required_api_key_env(args: &CliArgs) -> Option<String> {
-    if let Some(var) = &args.api_key_env {
-        return Some(var.clone());
-    }
     if args
         .api_key
         .as_deref()
         .is_some_and(|k| !k.trim().is_empty())
     {
         return None;
+    }
+    if let Some(var) = &args.api_key_env {
+        return Some(var.clone());
     }
     if args.base_url.is_none() {
         return Some(args.provider.default_api_key_env().to_string());
@@ -544,10 +550,12 @@ pub fn build_provider_config(args: &CliArgs) -> Value {
         .as_deref()
         .unwrap_or_else(|| args.provider.default_base_url());
     let api_key = args
-        .api_key_env
+        .api_key
         .as_deref()
-        .map(|v| format!("${{{v}}}"))
-        .or_else(|| args.api_key.clone());
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| args.api_key_env.as_deref().map(|v| format!("${{{v}}}")));
     build_provider_config_value(
         args.provider,
         api,

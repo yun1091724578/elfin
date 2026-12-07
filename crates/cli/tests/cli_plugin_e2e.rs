@@ -705,3 +705,405 @@ async fn cli_service_default_unbounded_budget_completes_multi_turn_run() {
     app.close().await;
     let _ = std::fs::remove_dir_all(&ws);
 }
+
+#[tokio::test]
+async fn cli_json_mode_settings_commands_keep_stdout_pure_ndjson() {
+    let io = Arc::new(MockTerminalIo::new(
+        false,
+        &[
+            "/settings show",
+            "/settings menu",
+            "/settings setup",
+            "/exit",
+        ],
+    ));
+    let app = App::new();
+    app.plugin(
+        Arc::new(ProviderPlugin::with_transport(Arc::new(
+            TapeReplayTransport::new(vec![]),
+        ))),
+        mock_provider_cfg(),
+    )
+    .await
+    .unwrap();
+    app.plugin(
+        Arc::new(EnginePlugin::new()),
+        json!({ "default_model": "mock-chat" }),
+    )
+    .await
+    .unwrap();
+    app.plugin(
+        Arc::new(CliPlugin::with_io(Arc::clone(&io) as Arc<dyn TerminalIo>)),
+        json!({
+            "mode": "headless",
+            "json_output": true,
+            "model": "mock-chat",
+            "provider": "deepseek",
+            "base_url": "https://user:secret@mock.local/v1?token=abc"
+        }),
+    )
+    .await
+    .unwrap();
+
+    let cli = CliService::of(&app.root).unwrap();
+    assert_eq!(cli.run_interactive(false).await, 0);
+
+    let stdout = io.out.lock().unwrap().clone();
+    assert!(
+        stdout.trim().is_empty(),
+        "json mode stdout must not contain plain settings text: {stdout}"
+    );
+    let stderr = io.err.lock().unwrap().clone();
+    assert!(stderr.contains("\"cli_settings\""), "{stderr}");
+    assert!(stderr.contains("\"cli_error\""), "{stderr}");
+    assert!(!stderr.contains("secret"), "{stderr}");
+    assert!(!stderr.contains("token=abc"), "{stderr}");
+    app.close().await;
+}
+
+#[tokio::test]
+async fn cli_explicit_runtime_api_key_survives_model_switch_without_persisting() {
+    struct HeaderCaptureTransport {
+        seen_auth: Mutex<Vec<String>>,
+    }
+    #[async_trait::async_trait]
+    impl HttpTransport for HeaderCaptureTransport {
+        async fn send(&self, req: HttpRequest) -> elfin_provider::Result<HttpResponse> {
+            let auth = req
+                .headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default();
+            self.seen_auth.lock().unwrap().push(auth);
+            let body = format!(
+                "data: {}\n\ndata: [DONE]\n\n",
+                json!({
+                    "id": "c1",
+                    "choices": [{
+                        "index": 0,
+                        "delta": { "content": "ok" },
+                        "finish_reason": "stop"
+                    }],
+                    "usage": { "prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2 }
+                })
+            );
+            let mut headers = BTreeMap::new();
+            headers.insert("content-type".to_string(), "text/event-stream".to_string());
+            Ok(HttpResponse {
+                status: 200,
+                headers,
+                body: Box::pin(futures_util::stream::iter(vec![Ok(bytes::Bytes::from(
+                    body,
+                ))])),
+            })
+        }
+    }
+
+    let dir =
+        std::env::temp_dir().join(format!("elfin_cli_runtime_key_e2e_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let settings_path = dir.join("settings.json");
+    std::fs::write(
+        &settings_path,
+        r#"{"provider":"deepseek","api_key":"sk-saved-disk-key"}"#,
+    )
+    .unwrap();
+
+    let transport = Arc::new(HeaderCaptureTransport {
+        seen_auth: Mutex::new(Vec::new()),
+    });
+    let io = Arc::new(MockTerminalIo::new(
+        false,
+        &["/model deepseek-reasoner", "hello", "/exit"],
+    ));
+
+    let app = App::new();
+    app.plugin(
+        Arc::new(ProviderPlugin::with_transport(transport.clone())),
+        json!({
+            "providers": {
+                "deepseek": {
+                    "api": "openai-completions",
+                    "base_url": "http://mock.local/v1",
+                    "api_key": "sk-cli-only"
+                }
+            },
+            "models": {
+                "deepseek-flash": { "id": "deepseek-flash", "provider": "deepseek" },
+                "deepseek-reasoner": { "id": "deepseek-reasoner", "provider": "deepseek" }
+            },
+            "default_model": "deepseek-flash"
+        }),
+    )
+    .await
+    .unwrap();
+    app.plugin(
+        Arc::new(EnginePlugin::new()),
+        json!({ "default_model": "deepseek-flash" }),
+    )
+    .await
+    .unwrap();
+    app.plugin(
+        Arc::new(
+            CliPlugin::with_io(Arc::clone(&io) as Arc<dyn TerminalIo>)
+                .with_runtime_api_key(Some("sk-cli-only".to_string())),
+        ),
+        json!({
+            "mode": "cli",
+            "model": "deepseek-flash",
+            "provider": "deepseek",
+            "base_url": "http://mock.local/v1",
+            "settings_path": settings_path.to_string_lossy(),
+            "color": false
+        }),
+    )
+    .await
+    .unwrap();
+
+    let cli = CliService::of(&app.root).unwrap();
+    assert_eq!(cli.run_interactive(false).await, 0);
+
+    let auths = transport.seen_auth.lock().unwrap().clone();
+    assert_eq!(auths, vec!["Bearer sk-cli-only"]);
+
+    let disk_raw = std::fs::read_to_string(&settings_path).unwrap();
+    assert!(!disk_raw.contains("sk-cli-only"), "{disk_raw}");
+    assert!(disk_raw.contains("deepseek-reasoner"), "{disk_raw}");
+
+    app.close().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn cli_settings_persist_failure_rolls_back_provider_config() {
+    let dir = std::env::temp_dir().join(format!("elfin_cli_rollback_e2e_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let blocker_dir = dir.join("settings.json");
+    std::fs::create_dir_all(&blocker_dir).unwrap();
+
+    let io = Arc::new(MockTerminalIo::new(
+        false,
+        &[
+            "/model deepseek-reasoner",
+            "/settings base_url https://user:secret@proxy.local/v1?token=1",
+            "/exit",
+        ],
+    ));
+
+    let app = App::new();
+    app.plugin(
+        Arc::new(ProviderPlugin::with_transport(Arc::new(
+            TapeReplayTransport::new(vec![]),
+        ))),
+        json!({
+            "providers": {
+                "deepseek": {
+                    "api": "openai-completions",
+                    "base_url": "http://mock.local/v1",
+                    "api_key": "sk-mock"
+                }
+            },
+            "models": {
+                "deepseek-flash": { "id": "deepseek-flash", "provider": "deepseek" }
+            },
+            "default_model": "deepseek-flash"
+        }),
+    )
+    .await
+    .unwrap();
+    app.plugin(
+        Arc::new(EnginePlugin::new()),
+        json!({ "default_model": "deepseek-flash" }),
+    )
+    .await
+    .unwrap();
+    app.plugin(
+        Arc::new(CliPlugin::with_io(Arc::clone(&io) as Arc<dyn TerminalIo>)),
+        json!({
+            "mode": "cli",
+            "model": "deepseek-flash",
+            "provider": "deepseek",
+            "base_url": "http://mock.local/v1",
+            "settings_path": blocker_dir.to_string_lossy(),
+            "color": false
+        }),
+    )
+    .await
+    .unwrap();
+
+    let cli = CliService::of(&app.root).unwrap();
+    assert_eq!(cli.run_interactive(false).await, 0);
+
+    let provider = ProviderService::of(&app.root).unwrap();
+    let rolled_back = provider
+        .resolve_model(&elfin_provider::ModelRef::Alias(
+            "deepseek-flash".to_string(),
+        ))
+        .unwrap();
+    assert_eq!(
+        rolled_back.base_url, "http://mock.local/v1",
+        "provider config must roll back on settings persistence failure"
+    );
+    let err = io.err.lock().unwrap().clone();
+    assert!(err.contains("failed to replace settings"), "{err}");
+
+    app.close().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn cli_scripted_cancel_emits_run_cancelled_ndjson_event() {
+    struct HangingTransport;
+    #[async_trait::async_trait]
+    impl HttpTransport for HangingTransport {
+        async fn send(&self, _req: HttpRequest) -> elfin_provider::Result<HttpResponse> {
+            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+            Ok(HttpResponse {
+                status: 200,
+                headers: BTreeMap::new(),
+                body: Box::pin(futures_util::stream::empty()),
+            })
+        }
+    }
+
+    let io = Arc::new(MockTerminalIo::new(false, &[]));
+    let app = App::new();
+    app.plugin(
+        Arc::new(ProviderPlugin::with_transport(Arc::new(HangingTransport))),
+        mock_provider_cfg(),
+    )
+    .await
+    .unwrap();
+    app.plugin(
+        Arc::new(EnginePlugin::new()),
+        json!({ "default_model": "mock-chat" }),
+    )
+    .await
+    .unwrap();
+    app.plugin(
+        Arc::new(CliPlugin::with_io(Arc::clone(&io) as Arc<dyn TerminalIo>)),
+        json!({
+            "mode": "headless",
+            "json_output": true,
+            "model": "mock-chat"
+        }),
+    )
+    .await
+    .unwrap();
+
+    let cli = CliService::of(&app.root).unwrap();
+    let cancel = CancelToken::new();
+    let cancel_bg = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        cancel_bg.cancel();
+    });
+
+    let summary = cli
+        .run_scripted_with_cancel(&["hello".to_string()], false, cancel)
+        .await;
+    assert_eq!(summary.exit_code, 130);
+    assert_eq!(summary.status, Some(RunStatus::Cancelled));
+
+    let stdout = io.out.lock().unwrap().clone();
+    let mut saw_cancelled = false;
+    for line in stdout.lines() {
+        let v: Value = serde_json::from_str(line).expect("every stdout line must be valid JSON");
+        if v.get("event")
+            .and_then(|e| e.get("type"))
+            .and_then(Value::as_str)
+            == Some("run_cancelled")
+        {
+            saw_cancelled = true;
+        }
+    }
+    assert!(saw_cancelled, "expected run_cancelled in NDJSON: {stdout}");
+    app.close().await;
+}
+
+#[tokio::test]
+async fn cli_settings_provider_switch_clears_credentials_and_redacts_base_url() {
+    let dir = std::env::temp_dir().join(format!(
+        "elfin_cli_provider_redact_e2e_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let settings_path = dir.join("settings.json");
+
+    let io = Arc::new(MockTerminalIo::new(
+        false,
+        &[
+            "/settings api_key sk-deepseek-secret",
+            "/settings base_url https://user:pw@proxy.local/v1?token=abc",
+            "/settings show",
+            "/settings provider openai",
+            "/settings show",
+            "/exit",
+        ],
+    ));
+
+    let app = App::new();
+    app.plugin(
+        Arc::new(ProviderPlugin::with_transport(Arc::new(
+            TapeReplayTransport::new(vec![]),
+        ))),
+        json!({
+            "providers": {
+                "deepseek": {
+                    "api": "openai-completions",
+                    "base_url": "http://mock.local/v1",
+                    "api_key": "sk-mock"
+                }
+            },
+            "models": {
+                "deepseek-flash": { "id": "deepseek-flash", "provider": "deepseek" }
+            },
+            "default_model": "deepseek-flash"
+        }),
+    )
+    .await
+    .unwrap();
+    app.plugin(
+        Arc::new(EnginePlugin::new()),
+        json!({ "default_model": "deepseek-flash" }),
+    )
+    .await
+    .unwrap();
+    app.plugin(
+        Arc::new(CliPlugin::with_io(Arc::clone(&io) as Arc<dyn TerminalIo>)),
+        json!({
+            "mode": "cli",
+            "model": "deepseek-flash",
+            "provider": "deepseek",
+            "base_url": "http://mock.local/v1",
+            "settings_path": settings_path.to_string_lossy(),
+            "color": false
+        }),
+    )
+    .await
+    .unwrap();
+
+    let cli = CliService::of(&app.root).unwrap();
+    assert_eq!(cli.run_interactive(false).await, 0);
+
+    let out = io.out.lock().unwrap().clone();
+    assert!(!out.contains("pw@"), "password leaked in output: {out}");
+    assert!(!out.contains("token=abc"), "query leaked in output: {out}");
+    assert!(
+        out.contains("https://[REDACTED]@proxy.local/v1?[REDACTED]"),
+        "{out}"
+    );
+
+    let saved: elfin_cli::CliSettings =
+        serde_json::from_str(&std::fs::read_to_string(&settings_path).unwrap()).unwrap();
+    assert_eq!(saved.provider.as_deref(), Some("openai"));
+    assert_eq!(saved.api_key, None);
+    assert_eq!(saved.api_key_env, None);
+    assert_eq!(saved.model.as_deref(), Some("gpt-4o"));
+
+    app.close().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
