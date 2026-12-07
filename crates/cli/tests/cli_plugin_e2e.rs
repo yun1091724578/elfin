@@ -1107,3 +1107,65 @@ async fn cli_settings_provider_switch_clears_credentials_and_redacts_base_url() 
     app.close().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn cli_slash_switch_compact_shell_and_reasoning_work_end_to_end() {
+    let dir = std::env::temp_dir().join(format!("elfin_cli_e_opt_2_e2e_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let io = Arc::new(MockTerminalIo::new(
+        false,
+        &[
+            "/reasoning high",
+            "/shell",
+            "/compact",
+            "/switch sess-b",
+            "/exit",
+        ],
+    ));
+
+    let app = App::new();
+    app.plugin(
+        Arc::new(ProviderPlugin::with_transport(Arc::new(
+            TapeReplayTransport::new(vec![]),
+        ))),
+        mock_provider_cfg(),
+    )
+    .await
+    .unwrap();
+    app.plugin(
+        Arc::new(ToolsPlugin::new()),
+        json!({ "workspace_root": dir.to_string_lossy(), "enable_shell": false }),
+    )
+    .await
+    .unwrap();
+    app.plugin(
+        Arc::new(EnginePlugin::new()),
+        json!({ "default_model": "mock-chat" }),
+    )
+    .await
+    .unwrap();
+    app.plugin(
+        Arc::new(CliPlugin::with_io(Arc::clone(&io) as Arc<dyn TerminalIo>)),
+        json!({
+            "mode": "cli",
+            "model": "mock-chat",
+            "color": false
+        }),
+    )
+    .await
+    .unwrap();
+
+    let cli = CliService::of(&app.root).unwrap();
+    assert_eq!(cli.run_interactive(false).await, 0);
+
+    let out = io.out.lock().unwrap().clone();
+    assert!(out.contains("reasoning effort -> high"), "{out}");
+    assert!(out.contains("shell tool enabled"), "{out}");
+    assert!(out.contains("is empty"), "{out}");
+    assert!(out.contains("switched session -> `sess-b`"), "{out}");
+
+    app.close().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

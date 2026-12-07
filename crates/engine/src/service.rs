@@ -526,6 +526,67 @@ impl EngineService {
         let _ = tokio::time::timeout(timeout_dur, call_fut).await;
     }
 
+    /// Compact an idle session's history via the configured `ContextPolicy` and persist the
+    /// resulting `CompactionCheckpoint`.
+    pub async fn compact_session(&self, session_id: &str) -> EngineResult<String> {
+        validate_session_id(session_id)?;
+        let store_ctx = self.store_call_ctx(None);
+        let snap = self
+            .coordinator
+            .snapshot(session_id, self.store.as_ref(), &store_ctx)
+            .await?;
+        if snap.is_running {
+            return Err(EngineError::session_busy(session_id));
+        }
+        let Some(record) = self.store.load_with_ctx(session_id, &store_ctx).await? else {
+            return Ok(format!("session `{session_id}` is empty"));
+        };
+        if record.messages.is_empty() {
+            return Ok(format!("session `{session_id}` is empty"));
+        }
+        let cfg = self.config();
+        let view = crate::policy::ContextView {
+            session_id,
+            run_id: "manual-compact",
+            turn: 1,
+            model_alias: cfg.default_model.as_deref(),
+            model_context_window: None,
+            model_max_output_tokens: None,
+            system_prompt: record.system_prompt.as_deref(),
+            messages: &record.messages,
+            compaction_checkpoint: record.compaction.as_ref(),
+            tools: &[],
+            tool_choice: None,
+            compaction_level: 1,
+            usage_checkpoint: None,
+            ctx: &self.ctx,
+            cancel: &store_ctx.cancel,
+        };
+        if let Some(prepared) = self.policies.context.on_context_overflow(view, 1).await? {
+            if let Some(cp) = prepared.new_checkpoint {
+                let delta = elfin_ir::SessionAppend {
+                    set_system_prompt: None,
+                    messages: Vec::new(),
+                    set_compaction: Some(Some(cp.clone())),
+                };
+                let _ = self
+                    .store
+                    .append_with_ctx(session_id, record.version, delta, &store_ctx)
+                    .await?;
+                return Ok(format!(
+                    "compacted `{session_id}`: {} -> {} tok (covered {} msgs)",
+                    prepared.decision.tokens_before,
+                    prepared.decision.tokens_after,
+                    cp.covered_until
+                ));
+            }
+        }
+        Ok(format!(
+            "session `{session_id}` already compact ({} msgs)",
+            record.messages.len()
+        ))
+    }
+
     /// Clear stored history for an idle `session_id` (fails closed with `SessionBusy` if running).
     pub async fn reset_session(&self, session_id: &str) -> EngineResult<()> {
         self.reset_session_with_cancel(session_id, None).await

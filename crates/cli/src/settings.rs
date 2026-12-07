@@ -22,6 +22,10 @@ pub struct CliSettings {
     pub api_key_env: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spill_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp_servers: Vec<elfin_tools::McpServerConfig>,
 }
 
 pub fn default_settings_path() -> PathBuf {
@@ -172,6 +176,20 @@ pub fn switch_settings_provider(settings: &mut CliSettings, next_preset: Provide
 }
 
 pub fn apply_settings_to_args(args: &mut CliArgs, settings: &CliSettings) -> Result<(), String> {
+    if args.spill_dir.is_none() {
+        if let Some(raw_spill) = settings
+            .spill_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            args.spill_dir = Some(raw_spill.to_string());
+        }
+    }
+    if args.mcp_servers.is_empty() && !settings.mcp_servers.is_empty() {
+        args.mcp_servers = settings.mcp_servers.clone();
+    }
+
     let explicit_provider = args.provider_explicit.then_some(args.provider);
     if !settings_match_target_scope(settings, explicit_provider, args.base_url.as_deref())? {
         return Ok(());
@@ -329,6 +347,7 @@ mod tests {
             api_key: Some("sk-test-secret-987654".to_string()),
             api_key_env: None,
             model: Some("gpt-4.1-mini".to_string()),
+            ..Default::default()
         };
         save_settings_sync(&path, &saved).expect("save settings");
         let loaded = load_settings_sync(&path).expect("load settings");
@@ -463,6 +482,7 @@ mod tests {
             api_key: Some("sk-openai-key".to_string()),
             api_key_env: Some("OPENAI_API_KEY".to_string()),
             model: Some("gpt-4o".to_string()),
+            ..Default::default()
         };
         assert!(!switch_settings_provider(&mut s, ProviderPreset::OpenAi));
         assert_eq!(s.api_key.as_deref(), Some("sk-openai-key"));

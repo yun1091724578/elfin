@@ -62,7 +62,10 @@ impl Plugin for CliPlugin {
     }
 
     fn optional_inject(&self) -> Vec<String> {
-        vec![PROVIDER_SERVICE_KEY.to_string()]
+        vec![
+            PROVIDER_SERVICE_KEY.to_string(),
+            elfin_tools::TOOLS_SERVICE_KEY.to_string(),
+        ]
     }
 
     fn provision(&self) -> Vec<String> {
@@ -105,8 +108,10 @@ impl Plugin for CliPlugin {
             }
             let engine = EngineService::of(&ctx)?;
             let provider = ProviderService::of(&ctx).ok();
+            let tools = elfin_tools::ToolsService::of(&ctx).ok();
             let mut service = CliService::with_provider(engine, provider, parsed, io)
-                .with_runtime_api_key(runtime_api_key);
+                .with_runtime_api_key(runtime_api_key)
+                .with_tools(tools);
             if let Some(flag) = auto_approve {
                 service = service.with_auto_approve(flag);
             }

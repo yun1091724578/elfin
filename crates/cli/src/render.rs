@@ -318,8 +318,49 @@ impl Renderer {
             assistant_text: String::new(),
             last_error: None,
             md,
+            pending_tool_args: std::collections::HashMap::new(),
         }
     }
+}
+
+fn truncate_chars_clean(s: &str, max_chars: usize) -> String {
+    let clean = sanitize_terminal_text(s);
+    let single_line = clean.replace(['\r', '\n'], " ");
+    let trimmed = single_line.trim();
+    if trimmed.chars().count() <= max_chars {
+        trimmed.to_string()
+    } else {
+        let head: String = trimmed.chars().take(max_chars.saturating_sub(3)).collect();
+        format!("{head}...")
+    }
+}
+
+fn format_tool_arg_preview(args: &serde_json::Value) -> String {
+    let Some(obj) = args.as_object() else {
+        return truncate_chars_clean(&args.to_string(), 80);
+    };
+    for key in ["path", "command", "query", "glob", "pattern"] {
+        if let Some(val) = obj.get(key).and_then(|v| v.as_str()) {
+            return format!("{key}={}", truncate_chars_clean(val, 72));
+        }
+    }
+    if obj.is_empty() {
+        String::new()
+    } else {
+        truncate_chars_clean(&args.to_string(), 80)
+    }
+}
+
+fn format_tool_error_preview(result: &elfin_ir::ToolResultMessage) -> String {
+    for part in &result.content {
+        if let elfin_ir::UserContent::Text { text } = part {
+            let line = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+            if !line.is_empty() {
+                return truncate_chars_clean(line, 120);
+            }
+        }
+    }
+    String::new()
 }
 
 pub struct TurnRenderer<'a> {
@@ -333,6 +374,7 @@ pub struct TurnRenderer<'a> {
     assistant_text: String,
     last_error: Option<String>,
     md: Option<MarkdownStreamRenderer>,
+    pending_tool_args: std::collections::HashMap<String, String>,
 }
 
 impl<'a> TurnRenderer<'a> {
@@ -460,6 +502,15 @@ impl<'a> TurnRenderer<'a> {
                 }
                 self.turn_saw_text_delta = false;
             }
+            AgentEvent::ModelEvent {
+                event: AssistantMessageEvent::ToolCallEnd { id, arguments, .. },
+                ..
+            } => {
+                let preview = format_tool_arg_preview(arguments);
+                if !preview.is_empty() {
+                    self.pending_tool_args.insert(id.clone(), preview);
+                }
+            }
             AgentEvent::ToolCallStarted {
                 name, tool_call_id, ..
             } => {
@@ -472,11 +523,17 @@ impl<'a> TurnRenderer<'a> {
                     }
                     let clean_name = sanitize_terminal_text(name);
                     let clean_id = sanitize_terminal_text(tool_call_id);
+                    let suffix = self
+                        .pending_tool_args
+                        .remove(tool_call_id)
+                        .map(|p| format!(" {p}"))
+                        .unwrap_or_default();
                     let msg = match self.renderer.mode {
-                        ResolvedUiMode::Tui => self
-                            .renderer
-                            .style("33", &format!("  ┌ tool: {clean_name} ({clean_id})\n")),
-                        _ => format!("  [tool start] {clean_name} ({clean_id})\n"),
+                        ResolvedUiMode::Tui => self.renderer.style(
+                            "33",
+                            &format!("  ┌ tool: {clean_name} ({clean_id}){suffix}\n"),
+                        ),
+                        _ => format!("  [tool start] {clean_name} ({clean_id}){suffix}\n"),
                     };
                     self.renderer.io.write_out(&msg);
                     self.renderer.io.flush();
@@ -497,15 +554,27 @@ impl<'a> TurnRenderer<'a> {
                     let status = if result.is_error { "err" } else { "ok" };
                     let clean_name = sanitize_terminal_text(&result.tool_name);
                     let clean_id = sanitize_terminal_text(&result.tool_call_id);
+                    let err_suffix = if result.is_error {
+                        let preview = format_tool_error_preview(result);
+                        if preview.is_empty() {
+                            String::new()
+                        } else {
+                            format!(": {preview}")
+                        }
+                    } else {
+                        String::new()
+                    };
                     let msg = match self.renderer.mode {
                         ResolvedUiMode::Tui => {
                             let code = if result.is_error { "31" } else { "32" };
                             self.renderer.style(
                                 code,
-                                &format!("  └ tool {status}: {clean_name} ({clean_id})\n"),
+                                &format!(
+                                    "  └ tool {status}: {clean_name} ({clean_id}){err_suffix}\n"
+                                ),
                             )
                         }
-                        _ => format!("  [tool {status}] {clean_name} ({clean_id})\n"),
+                        _ => format!("  [tool {status}] {clean_name} ({clean_id}){err_suffix}\n"),
                     };
                     self.renderer.io.write_out(&msg);
                     self.renderer.io.flush();
@@ -857,5 +926,86 @@ mod tests {
         tr2.on_event(&make_done("streamed"));
         let (text2, _, _) = tr2.finish();
         assert_eq!(text2, "streamed");
+    }
+
+    #[test]
+    fn turn_renderer_includes_tool_arg_and_error_previews() {
+        struct CaptureIo(std::sync::Mutex<String>);
+        impl TerminalIo for CaptureIo {
+            fn is_tty(&self) -> bool {
+                false
+            }
+            fn write_out(&self, text: &str) {
+                self.0.lock().expect("lock").push_str(text);
+            }
+            fn write_err(&self, _text: &str) {}
+            fn flush(&self) {}
+            fn read_line(
+                &self,
+                _cancel: cordis::core::CancelToken,
+            ) -> cordis::core::BoxFuture<Result<Option<String>, String>> {
+                Box::pin(async { Ok(None) })
+            }
+        }
+
+        let io = Arc::new(CaptureIo(std::sync::Mutex::new(String::new())));
+        let renderer = Renderer::new(io.clone(), ResolvedUiMode::Cli, false, false, false);
+        let mut tr = renderer.start_turn();
+        tr.on_event(&AgentEventEnvelope {
+            v: 1,
+            seq: 1,
+            ts_ms: 100,
+            session_id: "s".to_string(),
+            run_id: "r".to_string(),
+            event: AgentEvent::ModelEvent {
+                turn: 1,
+                event: AssistantMessageEvent::ToolCallEnd {
+                    content_index: 0,
+                    id: "tc1".to_string(),
+                    name: "read_file".to_string(),
+                    arguments: serde_json::json!({ "path": "src/main.rs" }),
+                    raw_arguments: r#"{"path":"src/main.rs"}"#.to_string(),
+                    parse_error: None,
+                },
+            },
+        });
+        tr.on_event(&AgentEventEnvelope {
+            v: 1,
+            seq: 2,
+            ts_ms: 100,
+            session_id: "s".to_string(),
+            run_id: "r".to_string(),
+            event: AgentEvent::ToolCallStarted {
+                turn: 1,
+                tool_call_id: "tc1".to_string(),
+                name: "read_file".to_string(),
+            },
+        });
+        tr.on_event(&AgentEventEnvelope {
+            v: 1,
+            seq: 2,
+            ts_ms: 101,
+            session_id: "s".to_string(),
+            run_id: "r".to_string(),
+            event: AgentEvent::ToolCallFinished {
+                turn: 1,
+                result: elfin_ir::ToolResultMessage {
+                    tool_call_id: "tc1".to_string(),
+                    tool_name: "read_file".to_string(),
+                    content: vec![elfin_ir::UserContent::text("not found inside workspace")],
+                    is_error: true,
+                    timestamp: 101,
+                },
+            },
+        });
+        let out = io.0.lock().expect("lock").clone();
+        assert!(
+            out.contains("[tool start] read_file (tc1) path=src/main.rs"),
+            "{out}"
+        );
+        assert!(
+            out.contains("[tool err] read_file (tc1): not found inside workspace"),
+            "{out}"
+        );
     }
 }

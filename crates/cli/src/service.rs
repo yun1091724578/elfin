@@ -1,5 +1,6 @@
 use crate::commands::{
-    help_text, parse_slash_command, SettingsCommand, SlashCommand, SLASH_COMMAND_CATALOG,
+    help_text, parse_reasoning_level, parse_slash_command, SettingsCommand, SlashCommand,
+    SLASH_COMMAND_CATALOG,
 };
 use crate::config::{
     resolve_ui_mode, validate_api_name, CliPluginConfig, ProviderPreset, ResolvedUiMode,
@@ -61,6 +62,7 @@ impl PermissionMode {
 pub struct CliService {
     engine: Arc<EngineService>,
     provider: Option<Arc<ProviderService>>,
+    tools: Option<Arc<elfin_tools::ToolsService>>,
     config: CliPluginConfig,
     io: Arc<dyn TerminalIo>,
     auto_approve: Arc<AtomicBool>,
@@ -85,11 +87,17 @@ impl CliService {
         Self {
             engine,
             provider,
+            tools: None,
             config,
             io,
             auto_approve: Arc::new(AtomicBool::new(false)),
             runtime_api_key: None,
         }
+    }
+
+    pub fn with_tools(mut self, tools: Option<Arc<elfin_tools::ToolsService>>) -> Self {
+        self.tools = tools;
+        self
     }
 
     pub fn with_auto_approve(mut self, flag: Arc<AtomicBool>) -> Self {
@@ -631,6 +639,7 @@ impl CliService {
 
         let mut active_settings = self.load_initial_settings(&current_model).await;
         let mut runtime_api_key = self.runtime_api_key.clone();
+        let mut reasoning_effort: Option<elfin_ir::ReasoningEffort> = None;
         renderer.render_banner(&header);
         if self.provider.is_some()
             && !self.settings_have_key(&Self::effective_settings(
@@ -737,6 +746,53 @@ impl CliService {
                         Err(err) => {
                             renderer.render_error(&format!("{:?}: {}", err.kind, err.message))
                         }
+                    },
+                    SlashCommand::Switch(target_id) => {
+                        session_id = target_id;
+                        header.session_id = session_id.clone();
+                        header.total_turns = 0;
+                        header.total_in = 0;
+                        header.total_out = 0;
+                        header.total_cache_read = 0;
+                        renderer.render_info(&format!("switched session -> `{session_id}`"));
+                    }
+                    SlashCommand::Compact => match self.engine.compact_session(&session_id).await {
+                        Ok(summary) => renderer.render_info(&summary),
+                        Err(err) => {
+                            renderer.render_error(&format!("{:?}: {}", err.kind, err.message))
+                        }
+                    },
+                    SlashCommand::Shell => {
+                        if let Some(tools) = &self.tools {
+                            let mut next = tools.config();
+                            next.enable_shell = !next.enable_shell;
+                            match tools.apply_config(next.clone()) {
+                                Ok(()) => renderer.render_info(&format!(
+                                    "shell tool {}",
+                                    if next.enable_shell {
+                                        "enabled"
+                                    } else {
+                                        "disabled"
+                                    }
+                                )),
+                                Err(e) => renderer.render_error(&e.to_string()),
+                            }
+                        } else {
+                            renderer.render_error("shell toggle requires local in-process tools@1");
+                        }
+                    }
+                    SlashCommand::Reasoning(None) => {
+                        let label = reasoning_effort.map(|r| r.as_openai_str()).unwrap_or("off");
+                        renderer.render_info(&format!("reasoning effort: {label}"));
+                    }
+                    SlashCommand::Reasoning(Some(raw)) => match parse_reasoning_level(&raw) {
+                        Ok(next) => {
+                            reasoning_effort = next;
+                            let label =
+                                reasoning_effort.map(|r| r.as_openai_str()).unwrap_or("off");
+                            renderer.render_info(&format!("reasoning effort -> {label}"));
+                        }
+                        Err(e) => renderer.render_error(&e),
                     },
                     SlashCommand::Fork(target_id) => {
                         match self
@@ -1323,6 +1379,7 @@ impl CliService {
 
             let mut req = RunRequest::user_text(&session_id, trimmed);
             req.read_only_mode = perm_mode == PermissionMode::ReadOnly;
+            req.provider_options.reasoning_effort = reasoning_effort;
             last_exit_code = self
                 .run_interactive_turn(&renderer, &current_model, req, &mut header)
                 .await;

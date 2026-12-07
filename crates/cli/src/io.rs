@@ -320,6 +320,78 @@ impl TerminalIo for StdTerminalIo {
     }
 }
 
+pub fn format_approval_preview(tool_name: &str, args: &serde_json::Value) -> Option<String> {
+    fn preview_line(prefix: &str, line: &str) -> String {
+        let clean = sanitize_terminal_text(line);
+        if clean.chars().count() <= 120 {
+            format!("    {prefix} {clean}")
+        } else {
+            let head: String = clean.chars().take(117).collect();
+            format!("    {prefix} {head}...")
+        }
+    }
+
+    let mut out = Vec::new();
+    match tool_name {
+        "edit_file" => {
+            if let Some(path) = args.get("path").and_then(|v| v.as_str()) {
+                out.push(format!("  [diff] {}", sanitize_terminal_text(path)));
+            }
+            if let Some(edits) = args.get("edits").and_then(|v| v.as_array()) {
+                for edit in edits.iter().take(3) {
+                    if let Some(old) = edit.get("old_text").and_then(|v| v.as_str()) {
+                        for line in old.lines().take(4) {
+                            out.push(preview_line("-", line));
+                        }
+                    }
+                    if let Some(new_t) = edit.get("new_text").and_then(|v| v.as_str()) {
+                        for line in new_t.lines().take(4) {
+                            out.push(preview_line("+", line));
+                        }
+                    }
+                }
+            } else {
+                if let Some(old) = args.get("old_text").and_then(|v| v.as_str()) {
+                    for line in old.lines().take(6) {
+                        out.push(preview_line("-", line));
+                    }
+                }
+                if let Some(new_t) = args.get("new_text").and_then(|v| v.as_str()) {
+                    for line in new_t.lines().take(6) {
+                        out.push(preview_line("+", line));
+                    }
+                }
+            }
+        }
+        "write_file" => {
+            if let Some(path) = args.get("path").and_then(|v| v.as_str()) {
+                out.push(format!("  [write] {}", sanitize_terminal_text(path)));
+            }
+            if let Some(content) = args.get("content").and_then(|v| v.as_str()) {
+                let total = content.lines().count();
+                for line in content.lines().take(10) {
+                    out.push(preview_line("+", line));
+                }
+                if total > 10 {
+                    out.push(format!("    ... (+{} more lines)", total - 10));
+                }
+            }
+        }
+        "delete_file" => {
+            if let Some(path) = args.get("path").and_then(|v| v.as_str()) {
+                out.push(format!("  [delete] - {}", sanitize_terminal_text(path)));
+            }
+        }
+        "shell" => {
+            if let Some(cmd) = args.get("command").and_then(|v| v.as_str()) {
+                out.push(preview_line("$", cmd));
+            }
+        }
+        _ => {}
+    }
+    (!out.is_empty()).then(|| out.join("\n"))
+}
+
 pub struct TerminalApprovalProvider {
     approval_svc: Arc<SessionApprovalService>,
     io: Arc<dyn TerminalIo>,
@@ -383,6 +455,9 @@ impl ApprovalProvider for TerminalApprovalProvider {
                 });
             }
             let _pause = InterruptWatchPauseGuard::new(Arc::clone(&io));
+            if let Some(preview) = format_approval_preview(&req.tool_name, &req.arguments) {
+                io.write_out(&format!("\n{preview}"));
+            }
             let clean_name = sanitize_terminal_text(&req.tool_name);
             let clean_args = sanitize_terminal_text(&req.arguments.to_string());
             io.write_out(&format!(
@@ -414,5 +489,39 @@ impl ApprovalProvider for TerminalApprovalProvider {
                 }
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn format_approval_preview_renders_bounded_diff_write_delete_and_shell() {
+        let edit_preview = format_approval_preview(
+            "edit_file",
+            &json!({ "path": "src/lib.rs", "old_text": "before", "new_text": "after" }),
+        )
+        .expect("edit preview");
+        assert!(edit_preview.contains("[diff] src/lib.rs"), "{edit_preview}");
+        assert!(edit_preview.contains("- before"), "{edit_preview}");
+        assert!(edit_preview.contains("+ after"), "{edit_preview}");
+
+        let write_preview = format_approval_preview(
+            "write_file",
+            &json!({ "path": "a.txt", "content": "l1\nl2" }),
+        )
+        .expect("write preview");
+        assert!(write_preview.contains("[write] a.txt"), "{write_preview}");
+        assert!(write_preview.contains("+ l1"), "{write_preview}");
+
+        let del_preview = format_approval_preview("delete_file", &json!({ "path": "tmp.txt" }))
+            .expect("delete preview");
+        assert!(del_preview.contains("[delete] - tmp.txt"), "{del_preview}");
+
+        let sh_preview = format_approval_preview("shell", &json!({ "command": "cargo test" }))
+            .expect("shell preview");
+        assert!(sh_preview.contains("$ cargo test"), "{sh_preview}");
     }
 }

@@ -16,9 +16,9 @@ pub mod settings;
 
 pub use app::bootstrap_app;
 pub use config::{
-    build_provider_config, build_provider_config_value, cli_help_text, has_configured_api_key,
-    required_api_key_env, CliArgs, CliParseOutcome, CliPluginConfig, ProviderPreset,
-    ResolvedUiMode, UiMode,
+    build_dynamic_workspace_system_prompt, build_provider_config, build_provider_config_value,
+    cli_help_text, has_configured_api_key, required_api_key_env, CliArgs, CliParseOutcome,
+    CliPluginConfig, ProviderPreset, ResolvedUiMode, UiMode,
 };
 pub use io::{StdTerminalIo, TerminalApprovalProvider, TerminalIo};
 pub use plugin::CliPlugin;

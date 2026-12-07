@@ -1,7 +1,7 @@
-use crate::config::{build_provider_config, CliArgs};
+use crate::config::{build_dynamic_workspace_system_prompt, build_provider_config, CliArgs};
 use crate::io::{TerminalApprovalProvider, TerminalIo};
 use crate::plugin::CliPlugin;
-use cordis::core::{App, BoxFuture, CancelToken};
+use cordis::core::{App, BoxFuture, CancelToken, ExternService};
 use elfin_context::ContextPlugin;
 use elfin_engine::{
     ApprovalDecision, ApprovalProvider, EnginePlugin, EngineResult, SessionApprovalPlugin,
@@ -9,7 +9,10 @@ use elfin_engine::{
 };
 use elfin_provider::ProviderPlugin;
 use elfin_session::SessionPlugin;
-use elfin_tools::{RemoteToolsPlugin, ToolsPlugin};
+use elfin_tools::{
+    validate_mcp_plugin_config, CompositeToolsPlugin, McpToolsPlugin, McpToolsPluginConfig,
+    McpToolsService, RemoteToolsPlugin, ToolsPlugin, ToolsPluginConfig, ToolsService,
+};
 use serde_json::json;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Weak};
@@ -35,7 +38,45 @@ pub async fn bootstrap_app(args: &CliArgs, io: Arc<dyn TerminalIo>) -> Result<Ap
         .await
         .map_err(|e| format!("mount provider@1: {e}"))?;
 
-    if let Some(ws) = args.workspace.as_deref() {
+    if !args.mcp_servers.is_empty() {
+        if args.workspace.is_some() && args.isolate_tools {
+            return Err(
+                "--isolate-tools cannot currently be combined with mcp_servers; omit --isolate-tools to compose local + MCP tools"
+                    .to_string(),
+            );
+        }
+        let mcp_cfg = McpToolsPluginConfig {
+            servers: args.mcp_servers.clone(),
+        };
+        if let Err(issues) = validate_mcp_plugin_config(&mcp_cfg) {
+            return Err(format!("invalid mcp_servers config: {}", issues.join("; ")));
+        }
+        if let Some(ws) = args.workspace.as_deref() {
+            let local_cfg = ToolsPluginConfig {
+                workspace_root: Some(ws.to_string()),
+                enable_shell: args.enable_shell,
+                ..Default::default()
+            };
+            let local = Arc::new(
+                ToolsService::new(local_cfg).map_err(|e| format!("init local tools@1: {e}"))?,
+            );
+            let mcp = Arc::new(
+                McpToolsService::new(args.mcp_servers.clone())
+                    .map_err(|e| format!("init mcp tools@1: {e}"))?,
+            );
+            let composite = CompositeToolsPlugin::new(vec![local as Arc<dyn ExternService>])
+                .with_mcp_service(mcp);
+            app.plugin(Arc::new(composite), json!(null))
+                .await
+                .map_err(|e| format!("mount composite tools@1: {e}"))?;
+        } else {
+            let mcp_val = serde_json::to_value(&mcp_cfg)
+                .map_err(|e| format!("serialize mcp_servers config: {e}"))?;
+            app.plugin(Arc::new(McpToolsPlugin::new()), mcp_val)
+                .await
+                .map_err(|e| format!("mount mcp tools@1: {e}"))?;
+        }
+    } else if let Some(ws) = args.workspace.as_deref() {
         let tools_cfg = json!({
             "workspace_root": ws,
             "enable_shell": args.enable_shell,
@@ -135,16 +176,28 @@ pub async fn bootstrap_app(args: &CliArgs, io: Arc<dyn TerminalIo>) -> Result<Ap
         .await
         .map_err(|e| format!("mount context@1: {e}"))?;
 
+    let effective_system_prompt = match (args.workspace.as_deref(), args.system_explicit) {
+        (Some(ws), false) => {
+            build_dynamic_workspace_system_prompt(ws, args.enable_shell, args.read_only)
+        }
+        _ => args.system_prompt.clone(),
+    };
     let engine_cfg = json!({
         "default_model": args.model,
-        "default_system_prompt": args.system_prompt,
+        "default_system_prompt": effective_system_prompt,
         "require_session_service": args.session_dir.is_some(),
         "require_context_service": true,
         "read_only_mode": args.read_only,
-        "enable_soft_budget_notices": args.max_turns.is_some() || args.max_tool_calls.is_some(),
+        "spill_dir": args.spill_dir,
+        "enable_soft_budget_notices": args.max_turns.is_some()
+            || args.max_tool_calls.is_some()
+            || args.max_wall_time_ms.is_some()
+            || args.max_cost_usd.is_some(),
         "default_budget": {
             "max_turns": args.max_turns,
-            "max_tool_calls": args.max_tool_calls
+            "max_tool_calls": args.max_tool_calls,
+            "max_wall_time_ms": args.max_wall_time_ms,
+            "max_cost_usd": args.max_cost_usd,
         },
         "approval_mode": "fail_closed_writes",
     });

@@ -60,6 +60,14 @@ async fn main() -> ExitCode {
         || args.json_output
         || !io.is_tty()
         || (args.resume && !io.is_tty());
+    if !is_scripted && args.session_dir.is_none() && !args.ephemeral_session {
+        let default_sessions_dir = settings_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new(".elfin"))
+            .join("sessions");
+        args.session_dir = Some(default_sessions_dir.to_string_lossy().to_string());
+    }
     if is_scripted && !has_configured_api_key(&args) {
         if let Some(env_var) = required_api_key_env(&args) {
             eprintln!(

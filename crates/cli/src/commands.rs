@@ -19,8 +19,12 @@ pub enum SlashCommand {
     Exit,
     Reset,
     Sessions,
+    Switch(String),
     Fork(String),
     Delete(String),
+    Compact,
+    Shell,
+    Reasoning(Option<String>),
     Model(String),
     Settings(SettingsCommand),
     ToggleThinking,
@@ -41,8 +45,12 @@ pub const SLASH_COMMAND_CATALOG: &[(&str, &str)] = &[
     ("/clear", "Clear screen and redraw header"),
     ("/image ", "Attach local image"),
     ("/sessions", "List sessions"),
+    ("/switch ", "Switch active session ID"),
     ("/fork ", "Fork current session"),
     ("/delete ", "Delete a session"),
+    ("/compact", "Compact current session history"),
+    ("/shell", "Toggle workspace shell tool"),
+    ("/reasoning ", "Set reasoning effort (off|low|medium|high)"),
     ("/reset", "Reset current session"),
     ("/exit", "Exit elfin"),
 ];
@@ -65,8 +73,12 @@ pub fn help_text() -> &'static str {
         "  /clear                          Clear screen and redraw header\n",
         "  /image <path> [text]            Attach a local image with optional prompt\n",
         "  /sessions                       List sessions\n",
+        "  /switch <id>                    Switch active session\n",
         "  /fork <new_id>                  Fork current session\n",
         "  /delete <id>                    Delete a session\n",
+        "  /compact                        Compact current session history\n",
+        "  /shell                          Toggle workspace shell tool\n",
+        "  /reasoning [off|low|med|high]   Inspect or set reasoning effort\n",
         "  /reset                          Reset current session\n",
         "  /exit, /quit                    Exit elfin",
     )
@@ -88,6 +100,29 @@ pub fn parse_slash_command(line: &str) -> Option<SlashCommand> {
     }
     if trimmed == "/sessions" {
         return Some(SlashCommand::Sessions);
+    }
+    if trimmed == "/compact" {
+        return Some(SlashCommand::Compact);
+    }
+    if trimmed == "/shell" {
+        return Some(SlashCommand::Shell);
+    }
+    if trimmed == "/reasoning" {
+        return Some(SlashCommand::Reasoning(None));
+    }
+    if let Some(level) = trimmed.strip_prefix("/reasoning ") {
+        let level = level.trim();
+        if !level.is_empty() {
+            return Some(SlashCommand::Reasoning(Some(level.to_string())));
+        }
+        return Some(SlashCommand::Reasoning(None));
+    }
+    if let Some(target_id) = trimmed.strip_prefix("/switch ") {
+        let target_id = target_id.trim();
+        if !target_id.is_empty() {
+            return Some(SlashCommand::Switch(target_id.to_string()));
+        }
+        return Some(SlashCommand::Unknown("usage: /switch <id>".to_string()));
     }
     if trimmed == "/thinking" {
         return Some(SlashCommand::ToggleThinking);
@@ -152,6 +187,20 @@ pub fn parse_slash_command(line: &str) -> Option<SlashCommand> {
         ));
     }
     Some(SlashCommand::Unknown(trimmed.to_string()))
+}
+
+pub fn parse_reasoning_level(raw: &str) -> Result<Option<elfin_ir::ReasoningEffort>, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "off" | "none" => Ok(None),
+        "minimal" => Ok(Some(elfin_ir::ReasoningEffort::Minimal)),
+        "low" => Ok(Some(elfin_ir::ReasoningEffort::Low)),
+        "medium" | "med" => Ok(Some(elfin_ir::ReasoningEffort::Medium)),
+        "high" => Ok(Some(elfin_ir::ReasoningEffort::High)),
+        "xhigh" => Ok(Some(elfin_ir::ReasoningEffort::XHigh)),
+        other => Err(format!(
+            "unknown reasoning level `{other}` (expected off, minimal, low, medium, high, or xhigh)"
+        )),
+    }
 }
 
 fn parse_settings_command(rest: &str) -> SlashCommand {
@@ -285,5 +334,20 @@ mod tests {
                 prompt: "Describe this image.".to_string()
             })
         );
+        assert_eq!(
+            parse_slash_command("/switch sess-2"),
+            Some(SlashCommand::Switch("sess-2".to_string()))
+        );
+        assert_eq!(parse_slash_command("/compact"), Some(SlashCommand::Compact));
+        assert_eq!(parse_slash_command("/shell"), Some(SlashCommand::Shell));
+        assert_eq!(
+            parse_slash_command("/reasoning low"),
+            Some(SlashCommand::Reasoning(Some("low".to_string())))
+        );
+        assert_eq!(
+            parse_reasoning_level("low").expect("low"),
+            Some(elfin_ir::ReasoningEffort::Low)
+        );
+        assert_eq!(parse_reasoning_level("off").expect("off"), None);
     }
 }

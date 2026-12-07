@@ -203,7 +203,7 @@ impl ProviderPreset {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct CliArgs {
     pub mode: UiMode,
     pub json_output: bool,
@@ -221,21 +221,27 @@ pub struct CliArgs {
     pub provider_explicit: bool,
     pub model_explicit: bool,
     pub system_prompt: String,
+    pub system_explicit: bool,
     pub workspace: Option<String>,
     pub isolate_tools: bool,
     pub enable_shell: bool,
     pub read_only: bool,
     pub approve_writes: bool,
     pub session_dir: Option<String>,
+    pub ephemeral_session: bool,
     pub session_id: String,
     pub repair_session: bool,
     pub resume: bool,
     pub max_turns: Option<u32>,
     pub max_tool_calls: Option<u32>,
+    pub max_wall_time_ms: Option<u64>,
+    pub max_cost_usd: Option<f64>,
+    pub spill_dir: Option<String>,
+    pub mcp_servers: Vec<elfin_tools::McpServerConfig>,
     pub prompts: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum CliParseOutcome {
     Run(Box<CliArgs>),
     Help(String),
@@ -261,17 +267,23 @@ impl Default for CliArgs {
             provider_explicit: false,
             model_explicit: false,
             system_prompt: "You are elfin, a concise AI coding agent. Use the mounted workspace tools to inspect files before answering questions about the repository.".to_string(),
+            system_explicit: false,
             workspace: Some(".".to_string()),
             isolate_tools: false,
             enable_shell: false,
             read_only: false,
             approve_writes: true,
             session_dir: None,
+            ephemeral_session: false,
             session_id: DEFAULT_SESSION_ID.to_string(),
             repair_session: false,
             resume: false,
             max_turns: None,
             max_tool_calls: None,
+            max_wall_time_ms: None,
+            max_cost_usd: None,
+            spill_dir: None,
+            mcp_servers: Vec::new(),
             prompts: Vec::new(),
         }
     }
@@ -309,11 +321,15 @@ pub fn cli_help_text() -> String {
         "  --dangerously-allow-all    Skip write/shell approval prompts\n\n",
         "SESSION & EXECUTION OPTIONS:\n",
         "  --session-dir <dir>        Mount persistent JSONL session@1 under <dir>\n",
+        "  --ephemeral, --no-session  Disable default interactive session persistence\n",
         "  --session-id <id>          Session ID (default: default)\n",
         "  --repair-session           Repair torn trailing JSONL line before running\n",
         "  --resume                   Resume persisted session before prompting\n",
+        "  --spill-dir <dir>          Spill oversized tool outputs to <dir>\n",
         "  --max-turns <N>            Optional hard limit on LLM turns per run (default: unlimited)\n",
         "  --max-tool-calls <N>       Optional hard limit on tool calls per run (default: unlimited)\n",
+        "  --max-wall-time-ms <MS>    Optional hard wall-clock limit in milliseconds\n",
+        "  --max-cost-usd <USD>       Optional hard USD cost cap per run\n",
         "  -p, --prompt <text>        Run a scripted prompt and exit (repeatable)\n",
         "  -h, --help                 Print help\n",
         "  -V, --version              Print version\n",
@@ -407,6 +423,7 @@ impl CliArgs {
                 }
                 "--system" => {
                     args.system_prompt = next_flag_value(&mut it, "--system")?;
+                    args.system_explicit = true;
                     system_explicit = true;
                 }
                 "--workspace" => args.workspace = Some(next_flag_value(&mut it, "--workspace")?),
@@ -419,6 +436,14 @@ impl CliArgs {
                 "--dangerously-allow-all" => args.approve_writes = false,
                 "--session-dir" => {
                     args.session_dir = Some(next_flag_value(&mut it, "--session-dir")?)
+                }
+                "--ephemeral" | "--no-session" => args.ephemeral_session = true,
+                "--spill-dir" => {
+                    let dir = next_flag_value(&mut it, "--spill-dir")?;
+                    if dir.trim().is_empty() {
+                        return Err("--spill-dir must not be empty".to_string());
+                    }
+                    args.spill_dir = Some(dir);
                 }
                 "--session-id" => {
                     let sid = next_flag_value(&mut it, "--session-id")?;
@@ -448,6 +473,26 @@ impl CliArgs {
                         return Err("--max-tool-calls must be >= 1".to_string());
                     }
                     args.max_tool_calls = Some(n);
+                }
+                "--max-wall-time-ms" => {
+                    let raw = next_flag_value(&mut it, "--max-wall-time-ms")?;
+                    let n = raw
+                        .parse::<u64>()
+                        .map_err(|_| format!("invalid `--max-wall-time-ms` `{raw}`"))?;
+                    if n == 0 {
+                        return Err("--max-wall-time-ms must be >= 1".to_string());
+                    }
+                    args.max_wall_time_ms = Some(n);
+                }
+                "--max-cost-usd" => {
+                    let raw = next_flag_value(&mut it, "--max-cost-usd")?;
+                    let v = raw
+                        .parse::<f64>()
+                        .map_err(|_| format!("invalid `--max-cost-usd` `{raw}`"))?;
+                    if !v.is_finite() || v <= 0.0 {
+                        return Err("--max-cost-usd must be finite and > 0".to_string());
+                    }
+                    args.max_cost_usd = Some(v);
                 }
                 "-p" | "--prompt" => args.prompts.push(next_flag_value(&mut it, &arg)?),
                 other => {
@@ -538,6 +583,73 @@ pub fn has_configured_api_key(args: &CliArgs) -> bool {
             .unwrap_or(false),
         None => true,
     }
+}
+
+pub fn build_dynamic_workspace_system_prompt(
+    workspace: &str,
+    enable_shell: bool,
+    read_only: bool,
+) -> String {
+    let root =
+        std::fs::canonicalize(workspace).unwrap_or_else(|_| std::path::PathBuf::from(workspace));
+    let os = std::env::consts::OS;
+    let arch = std::env::consts::ARCH;
+    let shell_note = if cfg!(windows) {
+        if enable_shell {
+            "cmd.exe (enabled)"
+        } else {
+            "cmd.exe (disabled; use file/search tools)"
+        }
+    } else if enable_shell {
+        "sh (enabled)"
+    } else {
+        "sh (disabled; use file/search tools)"
+    };
+    let mode_note = if read_only { "read-only" } else { "read-write" };
+    let mut prompt = format!(
+        "You are elfin, a concise AI coding agent.\n\
+         Environment: os={os}/{arch}, shell={shell_note}, mode={mode_note}, workspace={}",
+        root.display()
+    );
+    if let Some(branch) = read_git_branch(&root) {
+        prompt.push_str(&format!("\nGit HEAD: {branch}"));
+    }
+    for name in ["AGENTS.md", "CLAUDE.md"] {
+        if let Some(doc) = read_bounded_instruction_file(&root.join(name), 4096) {
+            prompt.push_str(&format!("\n\n[{name}]\n{doc}"));
+        }
+    }
+    prompt
+        .push_str("\n\nUse the mounted workspace tools to inspect files before answering questions or making changes.");
+    prompt
+}
+
+fn read_git_branch(root: &std::path::Path) -> Option<String> {
+    let raw = std::fs::read_to_string(root.join(".git").join("HEAD")).ok()?;
+    let trimmed = raw.trim();
+    if let Some(branch) = trimmed.strip_prefix("ref: refs/heads/") {
+        Some(branch.to_string())
+    } else if trimmed.len() >= 8 {
+        Some(trimmed[..8].to_string())
+    } else {
+        None
+    }
+}
+
+fn read_bounded_instruction_file(path: &std::path::Path, max_bytes: usize) -> Option<String> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.len() <= max_bytes {
+        return Some(trimmed.to_string());
+    }
+    let mut end = max_bytes;
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    Some(format!("{}\n[truncated]", &trimmed[..end]))
 }
 
 pub fn build_provider_config(args: &CliArgs) -> Value {
@@ -785,5 +897,28 @@ mod tests {
             cfg["providers"]["deepseek"]["compat"]["supports_image_input"],
             false
         );
+    }
+
+    #[test]
+    fn dynamic_workspace_system_prompt_discovers_git_and_instruction_files() {
+        let dir = std::env::temp_dir().join(format!("elfin_cli_dyn_prompt_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".git")).expect("create .git");
+        std::fs::write(dir.join(".git/HEAD"), "ref: refs/heads/feat/batch4\n").expect("write HEAD");
+        std::fs::write(dir.join("AGENTS.md"), "Always run xtask test.").expect("write AGENTS");
+        std::fs::write(dir.join("CLAUDE.md"), "Keep edits minimal.").expect("write CLAUDE");
+
+        let prompt = build_dynamic_workspace_system_prompt(&dir.to_string_lossy(), false, true);
+        assert!(prompt.contains("mode=read-only"), "{prompt}");
+        assert!(prompt.contains("Git HEAD: feat/batch4"), "{prompt}");
+        assert!(
+            prompt.contains("[AGENTS.md]\nAlways run xtask test."),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("[CLAUDE.md]\nKeep edits minimal."),
+            "{prompt}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

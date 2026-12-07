@@ -52,7 +52,7 @@ fn default_max_frame_bytes() -> usize {
 }
 
 /// Configuration for a single stdio MCP server subprocess.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct McpServerConfig {
     /// Logical server name used as `<name>__<tool>` namespace prefix (`[A-Za-z0-9_-]+`).
