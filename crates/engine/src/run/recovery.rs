@@ -267,6 +267,7 @@ mod tests {
                 tokens_after: 10,
                 compaction_level: 1,
             },
+            summarizer_usage: None,
         };
         assert_eq!(settle_overflow_retry(0, 1, 100, &smaller), Some((0, 2)));
         assert_eq!(settle_overflow_retry(0, 1, 2, &smaller), None);

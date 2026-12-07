@@ -7,11 +7,11 @@ use cordis::core::{
     BoxFuture, CallContext, CancelToken, Config, Ctx, ErrorPayload, ExternService, ResolveError,
 };
 use elfin_ir::{
-    unwrap_wire_args, SessionAppend, SessionAppendRequest, SessionAppendResponse,
-    SessionContainsRequest, SessionContainsResponse, SessionCountResponse, SessionDeleteRequest,
-    SessionDeleteResponse, SessionEvictIdleRequest, SessionEvictIdleResponse, SessionForkRequest,
-    SessionListResponse, SessionLoadRequest, SessionRecord, SessionRepairRequest,
-    SessionResetRequest, SessionResetResponse, SESSION_SERVICE_KEY,
+    SessionAppend, SessionAppendRequest, SessionAppendResponse, SessionContainsRequest,
+    SessionContainsResponse, SessionCountResponse, SessionDeleteRequest, SessionDeleteResponse,
+    SessionEvictIdleRequest, SessionEvictIdleResponse, SessionForkRequest, SessionListResponse,
+    SessionLoadRequest, SessionRecord, SessionRepairRequest, SessionResetRequest,
+    SessionResetResponse, SESSION_SERVICE_KEY,
 };
 use std::collections::HashSet;
 use std::path::Path;
@@ -219,7 +219,7 @@ impl ExternService for SessionService {
     ) -> BoxFuture<cordis::core::Result<Config>> {
         let store = Arc::clone(&self.store);
         let cancel = call_ctx.cancel().clone();
-        let wire = unwrap_wire_args(args);
+        let wire = args;
         match method.as_str() {
             "load" => match serde_json::from_value::<SessionLoadRequest>(wire) {
                 Ok(req) => Box::pin(async move {

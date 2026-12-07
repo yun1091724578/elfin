@@ -945,13 +945,34 @@ async fn project_context_step(
         out = fut => out,
     };
     match (overflow_attempt, res) {
-        (None, Ok(Some(prepared))) => ContextStep::Ready(Some(prepared)),
+        (None, Ok(Some(prepared))) => {
+            if let Some(usage) = &prepared.summarizer_usage {
+                record_turn_usage(state, usage);
+                if !state.budget.has_remaining_cost_budget() {
+                    return ContextStep::Stop(Box::new(TurnDirective::BudgetExceeded(
+                        BudgetExceededReason::MaxCostUsd,
+                    )));
+                }
+            }
+            ContextStep::Ready(Some(prepared))
+        }
         (None, Ok(None)) => ContextStep::Ready(None),
         (None, Err(error)) => ContextStep::Stop(Box::new(TurnDirective::Failed {
             error,
             partial: None,
         })),
-        (Some(_), Ok(opt)) => ContextStep::Ready(opt),
+        (Some(_), Ok(Some(prepared))) => {
+            if let Some(usage) = &prepared.summarizer_usage {
+                record_turn_usage(state, usage);
+                if !state.budget.has_remaining_cost_budget() {
+                    return ContextStep::Stop(Box::new(TurnDirective::BudgetExceeded(
+                        BudgetExceededReason::MaxCostUsd,
+                    )));
+                }
+            }
+            ContextStep::Ready(Some(prepared))
+        }
+        (Some(_), Ok(None)) => ContextStep::Ready(None),
         (Some(_), Err(_)) => ContextStep::Ready(None),
     }
 }

@@ -486,3 +486,107 @@ fn effective_token_thresholds_scale_down_on_small_windows_and_cap_on_1m_windows(
     assert_eq!(soft_custom, 120_000);
     assert_eq!(hard_custom, 200_000);
 }
+
+#[tokio::test]
+async fn provider_context_summarizer_preserves_usage_and_cost() {
+    use crate::policy::{ContextSummarizer, ProviderContextSummarizer, SummarizeRequest};
+    use cordis::core::{App, BoxFuture, CallContext, Config, Ctx, Dyn, ExternService, Plugin};
+    use elfin_ir::UsageCost;
+    use std::sync::Arc;
+
+    struct FakeProviderSvc;
+    impl ExternService for FakeProviderSvc {
+        fn service(&self) -> &str {
+            "provider"
+        }
+        fn version(&self) -> u32 {
+            1
+        }
+        fn methods(&self) -> Vec<String> {
+            vec!["complete".to_string()]
+        }
+        fn call(
+            &self,
+            _call_ctx: CallContext,
+            _method: String,
+            _args: Config,
+        ) -> BoxFuture<cordis::core::Result<Config>> {
+            Box::pin(async move {
+                let msg = AssistantMessage {
+                    content: vec![ContentBlock::Text {
+                        text: "concise summary".to_string(),
+                        phase: None,
+                        item_id: None,
+                        is_refusal: false,
+                    }],
+                    api: Api::OpenAiCompletions,
+                    provider: "p".to_string(),
+                    model: "m".to_string(),
+                    usage: Usage {
+                        input: 120,
+                        output: 30,
+                        total_tokens: 150,
+                        cost: Some(UsageCost {
+                            input: 0.02,
+                            output: 0.03,
+                            cache_read: 0.0,
+                            cache_write: 0.0,
+                            total: 0.05,
+                        }),
+                        ..Usage::default()
+                    },
+                    stop_reason: StopReason::Stop,
+                    error_message: None,
+                    response_id: None,
+                    timestamp: 1,
+                };
+                Ok(serde_json::to_value(&msg).unwrap())
+            })
+        }
+    }
+
+    struct FakeProviderPlugin;
+    impl Plugin for FakeProviderPlugin {
+        fn name(&self) -> &str {
+            "fake-provider"
+        }
+        fn apply(&self, ctx: Ctx, _config: Config) -> BoxFuture<cordis::core::Result<()>> {
+            Box::pin(async move {
+                let svc = Arc::new(FakeProviderSvc);
+                ctx.provide(
+                    "provider@1",
+                    Dyn::shared(Arc::clone(&svc)).with_adapter(svc),
+                )?;
+                Ok(())
+            })
+        }
+    }
+
+    let app = App::new();
+    app.plugin(Arc::new(FakeProviderPlugin), serde_json::json!(null))
+        .await
+        .unwrap();
+
+    let summarizer = ProviderContextSummarizer::new(Some("m".to_string()));
+    let cancel = CancelToken::new();
+    let msgs = [Message::user_text("hello world")];
+    let out = summarizer
+        .summarize_with_usage(SummarizeRequest {
+            session_id: "s1",
+            run_id: "r1",
+            model_alias: Some("m"),
+            messages: &msgs,
+            ctx: &app.root,
+            cancel: &cancel,
+        })
+        .await
+        .unwrap();
+    assert_eq!(out.text, "concise summary");
+    let usage = out.usage.expect("usage must be preserved");
+    assert_eq!(usage.input, 120);
+    assert_eq!(usage.output, 30);
+    assert_eq!(usage.total_tokens, 150);
+    assert!((usage.cost.unwrap().total - 0.05).abs() < 1e-9);
+
+    app.close().await;
+}

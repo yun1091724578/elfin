@@ -6,7 +6,7 @@
 //! and [`crate::remote::RemoteToolsService`].
 
 use cordis::core::{BoxFuture, Config, ErrorPayload, PushOutcome, StreamSink};
-use elfin_ir::{unwrap_wire_args, ToolExecutionOutput, ToolExecutionRequest, ToolStreamFrame};
+use elfin_ir::{ToolExecutionOutput, ToolExecutionRequest, ToolStreamFrame};
 
 pub(crate) const TOOLS_SERVICE_NAME: &str = "tools";
 pub(crate) const TOOLS_SERVICE_VERSION: u32 = 1;
@@ -67,7 +67,7 @@ pub(crate) fn err_future<T: Send + 'static>(
 pub(crate) fn decode_execute_request(
     args: Config,
 ) -> std::result::Result<ToolExecutionRequest, cordis::core::Error> {
-    serde_json::from_value(unwrap_wire_args(args))
+    serde_json::from_value(args)
         .map_err(|e| bad_request_err(format!("invalid tools@1::execute request: {e}")))
 }
 

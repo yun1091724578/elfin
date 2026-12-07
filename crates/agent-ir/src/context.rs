@@ -1,6 +1,8 @@
 //! Tier-0 pure contract types and deterministic FNV-1a fingerprints for `"context@1"`.
 
-use crate::types::{ContentBlock, Context, Message, ToolChoice, ToolDefinition, UserContent};
+use crate::types::{
+    ContentBlock, Context, Message, ToolChoice, ToolDefinition, Usage, UserContent,
+};
 use serde::{Deserialize, Serialize};
 
 /// Cordis service key for the Tier-1 context projection/compaction plugin.
@@ -99,6 +101,9 @@ pub struct ContextPrepareResponse {
     pub new_checkpoint: Option<CompactionCheckpoint>,
     #[serde(default)]
     pub decision: CompactionDecision,
+    /// Optional token/USD usage billed by an LLM compaction summarizer during `prepare`/`on_overflow`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summarizer_usage: Option<Usage>,
 }
 
 /// Wire request for `"context@1::on_overflow"`.

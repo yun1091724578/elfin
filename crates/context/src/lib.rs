@@ -34,7 +34,7 @@ pub use estimate::estimate_context_tokens;
 pub use plugin::ContextPlugin;
 pub use policy::{
     ContextPolicy, ContextSummarizer, ContextView, DefaultContextPolicy, PreparedContext,
-    ProviderContextSummarizer, SummarizeRequest,
+    ProviderContextSummarizer, SummarizeRequest, SummaryOutput,
 };
 pub use service::ContextService;
 

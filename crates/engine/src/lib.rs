@@ -24,16 +24,16 @@ pub use config::{
 pub use error::{to_abi_error_payload, EngineError, EngineErrorExt, EngineErrorKind, EngineResult};
 pub use plugin::EnginePlugin;
 pub use policy::{
-    build_default_tool_policy, AllowAllToolPolicy, ApprovalContract, ApprovalContractService,
-    ApprovalDecision, ApprovalProvider, CompactionDecision, CompactionStage, ContextPolicy,
-    ContextView, CordisApprovalProvider, CordisContextPolicy, CordisEventObserver, EnginePolicies,
-    GovernedToolPolicy, PassThroughContextPolicy, PreparedContext, RunObserver,
-    SessionApprovalPlugin, SessionApprovalService, ToolCallContext, ToolDecision, ToolPolicy,
-    UsageCheckpoint, CONTEXT_SERVICE_KEY, EVENT_AGENT_ANY, EVENT_AGENT_CONTEXT_COMPACTED,
-    EVENT_AGENT_CONTEXT_OVERFLOW_RETRY, EVENT_AGENT_MODEL_EVENT, EVENT_AGENT_RUN_FINISHED,
-    EVENT_AGENT_RUN_STARTED, EVENT_AGENT_STEER_APPLIED, EVENT_AGENT_TOOL_DELTA,
-    EVENT_AGENT_TOOL_FINISHED, EVENT_AGENT_TOOL_STARTED, EVENT_AGENT_TURN_STARTED,
-    TOOL_DENIED_PREFIX,
+    build_default_tool_policy, AllowAllToolPolicy, ApprovalContract, ApprovalContractClient,
+    ApprovalContractService, ApprovalDecision, ApprovalProvider, CompactionDecision,
+    CompactionStage, ContextPolicy, ContextView, CordisApprovalProvider, CordisContextPolicy,
+    CordisEventObserver, EnginePolicies, GovernedToolPolicy, PassThroughContextPolicy,
+    PreparedContext, RunObserver, SessionApprovalPlugin, SessionApprovalService, ToolCallContext,
+    ToolDecision, ToolPolicy, UsageCheckpoint, CONTEXT_SERVICE_KEY, EVENT_AGENT_ANY,
+    EVENT_AGENT_CONTEXT_COMPACTED, EVENT_AGENT_CONTEXT_OVERFLOW_RETRY, EVENT_AGENT_MODEL_EVENT,
+    EVENT_AGENT_RUN_FINISHED, EVENT_AGENT_RUN_STARTED, EVENT_AGENT_STEER_APPLIED,
+    EVENT_AGENT_TOOL_DELTA, EVENT_AGENT_TOOL_FINISHED, EVENT_AGENT_TOOL_STARTED,
+    EVENT_AGENT_TURN_STARTED, TOOL_DENIED_PREFIX,
 };
 pub use service::{EngineEventStream, EngineService, ENGINE_SERVICE_KEY};
 pub use session::{

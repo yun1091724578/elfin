@@ -515,13 +515,9 @@ impl EngineService {
         if !supports_clear {
             return;
         }
-        let call_fut = self.ctx.call_iface_with(
-            APPROVAL_SERVICE_KEY,
-            1,
-            "clear_session_rules",
-            serde_json::json!([session_id]),
-            CallOptions::new().with_cancel(store_ctx.cancel.clone()),
-        );
+        let client = crate::policy::ApprovalContractClient::new(&self.ctx)
+            .with_options(CallOptions::new().with_cancel(store_ctx.cancel.clone()));
+        let call_fut = client.clear_session_rules(session_id.to_string());
         let timeout_dur = store_ctx.timeout.unwrap_or(Duration::from_secs(5));
         let _ = tokio::time::timeout(timeout_dur, call_fut).await;
     }
@@ -622,7 +618,7 @@ impl EngineService {
 }
 
 fn parse_wire<T: serde::de::DeserializeOwned>(args: Value, label: &str) -> EngineResult<T> {
-    serde_json::from_value(elfin_ir::unwrap_wire_args(args))
+    serde_json::from_value(args)
         .map_err(|e| EngineError::bad_request(format!("invalid engine {label} request: {e}")))
 }
 

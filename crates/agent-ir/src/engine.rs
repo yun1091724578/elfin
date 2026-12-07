@@ -24,15 +24,6 @@ pub struct ProviderCallRequest {
     pub options: WireStreamOptions,
 }
 
-/// Unwrap Cordis `call_iface` positional 1-element JSON array arguments `[payload]` into `payload`,
-/// leaving direct JSON objects and other values untouched.
-pub fn unwrap_wire_args(args: Value) -> Value {
-    match args {
-        Value::Array(mut arr) if arr.len() == 1 => arr.remove(0),
-        other => other,
-    }
-}
-
 // ============================================================================
 // Tool Service Contract (`tools@1`)
 // ============================================================================

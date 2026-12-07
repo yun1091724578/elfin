@@ -31,7 +31,7 @@ use cordis_process::{
     strip_windows_verbatim_prefix, JobLimits, ProcessLauncher, SandboxCapabilities,
     SandboxEnforcement, SandboxPolicy,
 };
-use elfin_ir::{unwrap_wire_args, ToolExecutionRequest, MAX_SAFE_TIMEOUT_MS};
+use elfin_ir::{ToolExecutionRequest, MAX_SAFE_TIMEOUT_MS};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
@@ -503,9 +503,8 @@ impl ExternService for RemoteToolsService {
             return err_future(unknown_method_err(&method));
         }
 
-        let unwrapped = unwrap_wire_args(args);
         let deadline_ms = if method == "execute" {
-            match serde_json::from_value::<ToolExecutionRequest>(unwrapped.clone()) {
+            match serde_json::from_value::<ToolExecutionRequest>(args.clone()) {
                 Ok(req) => req.timeout_ms,
                 Err(e) => {
                     return err_future(bad_request_err(format!(
@@ -524,7 +523,7 @@ impl ExternService for RemoteToolsService {
 
         Box::pin(async move {
             let (res, variant_sha) = supervisor
-                .call_with_meta(&method, unwrapped, meta, &cancel, &caller_cancel)
+                .call_with_meta(&method, args, meta, &cancel, &caller_cancel)
                 .await;
             if let Some(sha) = variant_sha {
                 call_ctx.record_variant_sha256(sha);
@@ -544,8 +543,7 @@ impl ExternService for RemoteToolsService {
             return stream_unary_call(self.call(call_ctx, method, args), sink);
         }
 
-        let unwrapped = unwrap_wire_args(args);
-        let deadline_ms = match serde_json::from_value::<ToolExecutionRequest>(unwrapped.clone()) {
+        let deadline_ms = match serde_json::from_value::<ToolExecutionRequest>(args.clone()) {
             Ok(req) => req.timeout_ms,
             Err(e) => {
                 return err_future(bad_request_err(format!(
@@ -564,7 +562,7 @@ impl ExternService for RemoteToolsService {
             let (res, variant_sha) = supervisor
                 .call_stream(
                     "execute",
-                    unwrapped,
+                    args,
                     meta,
                     sink,
                     None,

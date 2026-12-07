@@ -1078,9 +1078,7 @@ fn parse_wire_request(
     args: Value,
     svc: &ProviderService,
 ) -> Result<(ModelRef, Context, StreamOptions)> {
-    // Support both single object `{ model, context, options }` and 1-element JSON array `[req]`.
-    let raw = elfin_ir::unwrap_wire_args(args);
-    let req: ProviderCallRequest = serde_json::from_value(raw).map_err(|e| {
+    let req: ProviderCallRequest = serde_json::from_value(args).map_err(|e| {
         ProviderError::new(
             ProviderErrorKind::BadRequest,
             format!("invalid provider wire request: {e}"),

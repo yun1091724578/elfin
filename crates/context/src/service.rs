@@ -11,7 +11,7 @@ use cordis::core::{
     BoxFuture, CallContext, CancelToken, Config, Ctx, ErrorPayload, ExternService, ResolveError,
 };
 use elfin_ir::{
-    unwrap_wire_args, ContextEstimateRequest, ContextEstimateResponse, ContextOverflowRequest,
+    ContextEstimateRequest, ContextEstimateResponse, ContextOverflowRequest,
     ContextOverflowResponse, ContextPrepareRequest, ContextPrepareResponse, CONTEXT_SERVICE_KEY,
 };
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -184,6 +184,7 @@ fn to_prepare_response(prepared: PreparedContext) -> ContextPrepareResponse {
         context: prepared.context,
         new_checkpoint: prepared.new_checkpoint,
         decision: prepared.decision,
+        summarizer_usage: prepared.summarizer_usage,
     }
 }
 
@@ -243,7 +244,7 @@ impl ExternService for ContextService {
         args: Config,
     ) -> BoxFuture<cordis::core::Result<Config>> {
         let cancel = call_ctx.cancel().clone();
-        let wire = unwrap_wire_args(args);
+        let wire = args;
         match method.as_str() {
             "prepare" => match serde_json::from_value::<ContextPrepareRequest>(wire) {
                 Ok(req) => {

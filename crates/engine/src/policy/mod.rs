@@ -12,7 +12,8 @@ pub mod observer;
 pub mod tool;
 
 pub use approval::{
-    ApprovalContract, ApprovalContractService, SessionApprovalPlugin, SessionApprovalService,
+    build_default_tool_policy, ApprovalContract, ApprovalContractClient, ApprovalContractService,
+    CordisApprovalProvider, SessionApprovalPlugin, SessionApprovalService,
 };
 
 pub(crate) use context::resolve_context_policy;
@@ -27,9 +28,9 @@ pub use observer::{
     EVENT_AGENT_TOOL_FINISHED, EVENT_AGENT_TOOL_STARTED, EVENT_AGENT_TURN_STARTED,
 };
 pub use tool::{
-    build_default_tool_policy, canonical_json_string, count_consecutive_identical_calls,
-    AllowAllToolPolicy, ApprovalDecision, ApprovalProvider, CordisApprovalProvider,
-    GovernedToolPolicy, ToolCallContext, ToolDecision, ToolPolicy, TOOL_DENIED_PREFIX,
+    canonical_json_string, count_consecutive_identical_calls, AllowAllToolPolicy, ApprovalDecision,
+    ApprovalProvider, GovernedToolPolicy, ToolCallContext, ToolDecision, ToolPolicy,
+    TOOL_DENIED_PREFIX,
 };
 
 use std::sync::Arc;

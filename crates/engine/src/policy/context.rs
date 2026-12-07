@@ -19,6 +19,7 @@ pub struct PreparedContext {
     pub context: Context,
     pub new_checkpoint: Option<CompactionCheckpoint>,
     pub decision: CompactionDecision,
+    pub summarizer_usage: Option<elfin_ir::Usage>,
 }
 
 /// Immutable input snapshot handed to [`ContextPolicy`] before each `provider@1` turn.
@@ -80,6 +81,7 @@ impl ContextPolicy for PassThroughContextPolicy {
                     tokens_after: 0,
                     compaction_level: level,
                 },
+                summarizer_usage: None,
             })
         })
     }
@@ -143,6 +145,7 @@ fn from_prepare_response(resp: ContextPrepareResponse) -> PreparedContext {
         context: resp.context,
         new_checkpoint: resp.new_checkpoint,
         decision: resp.decision,
+        summarizer_usage: resp.summarizer_usage,
     }
 }
 

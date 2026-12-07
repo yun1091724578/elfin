@@ -1107,3 +1107,184 @@ async fn truncated_tool_recovery_respects_cancel_and_wall_time_instead_of_max_co
     assert_eq!(res_wt.budget_reason, Some(BudgetExceededReason::WallTime));
     app_wt.close().await;
 }
+
+#[tokio::test]
+async fn summarizer_usage_is_billed_to_run_result_and_enforces_max_cost_usd() {
+    fn sse_with_usage(text: &str, prompt_tokens: u64, completion_tokens: u64) -> HttpResponse {
+        let sse = format!(
+            concat!(
+                "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"assistant\",\"content\":\"{text}\"}},\"finish_reason\":null}}]}}\n\n",
+                "data: {{\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":{pt},\"completion_tokens\":{ct},\"total_tokens\":{tt}}}}}\n\n",
+                "data: [DONE]\n\n"
+            ),
+            text = text,
+            pt = prompt_tokens,
+            ct = completion_tokens,
+            tt = prompt_tokens + completion_tokens,
+        );
+        HttpResponse {
+            status: 200,
+            headers: BTreeMap::new(),
+            body: Box::pin(stream::iter(vec![Ok(Bytes::from(sse))])),
+        }
+    }
+
+    let mount_app = |responses: Vec<HttpResponse>| async move {
+        let transport = Arc::new(ScriptedTransport::new(responses));
+        let app = App::new();
+        app.plugin(
+            Arc::new(ProviderPlugin::with_transport(Arc::clone(&transport) as _)),
+            json!({
+                "providers": {
+                    "p": {
+                        "api": "openai-completions",
+                        "base_url": "http://127.0.0.1:9/v1",
+                        "api_key": "k"
+                    }
+                },
+                "models": {
+                    "m": {
+                        "id": "m",
+                        "provider": "p",
+                        "cost": {
+                            "input": 1000.0,
+                            "output": 1000.0
+                        }
+                    }
+                },
+                "default_model": "m"
+            }),
+        )
+        .await
+        .unwrap();
+        app.plugin(
+            Arc::new(elfin_context::ContextPlugin::new()),
+            json!({
+                "soft_prune_tokens": 20,
+                "hard_compact_tokens": 40,
+                "keep_recent_messages": 1
+            }),
+        )
+        .await
+        .unwrap();
+        (app, transport)
+    };
+
+    let seed_messages = vec![
+        Message::user_text("msg 1: ".to_string() + &"a".repeat(200)),
+        Message::user_text("msg 2: ".to_string() + &"b".repeat(200)),
+        Message::user_text("msg 3: ".to_string() + &"c".repeat(200)),
+    ];
+
+    // 1. Summarizer (1000+500 tokens => $1.50) + main turn (100+50 tokens => $0.15) => $1.65 total.
+    {
+        let (app, transport) = mount_app(vec![
+            sse_with_usage("summary text", 1000, 500),
+            sse_with_usage("final answer", 100, 50),
+        ])
+        .await;
+        let store = Arc::new(InMemorySessionStore::new());
+        store
+            .append(
+                "s-sum-bill",
+                0,
+                SessionAppend {
+                    messages: seed_messages.clone(),
+                    set_system_prompt: None,
+                    set_compaction: None,
+                },
+            )
+            .await
+            .unwrap();
+        let svc = EngineService::with_dependencies_and_policies(
+            &app.root,
+            EnginePluginConfig {
+                default_model: Some("m".into()),
+                context_backend: ContextBackendMode::CordisService,
+                require_context_service: true,
+                ..EnginePluginConfig::default()
+            },
+            Arc::clone(&store) as _,
+            Arc::new(SystemClock),
+            Arc::new(AtomicRunIdGenerator::new()),
+            EnginePolicies {
+                context: Arc::new(elfin_engine::CordisContextPolicy),
+                tool: Arc::new(AllowAllToolPolicy),
+                ..EnginePolicies::default()
+            },
+        )
+        .unwrap();
+
+        let res = svc
+            .run(RunRequest::user_text("s-sum-bill", "latest"), None)
+            .await
+            .unwrap();
+        assert_eq!(res.status, RunStatus::Completed);
+        assert_eq!(transport.requests().len(), 2);
+        assert_eq!(res.usage.input, 1100);
+        assert_eq!(res.usage.output, 550);
+        assert!(
+            (res.usage.cost.unwrap().total - 1.65).abs() < 1e-6,
+            "expected summarizer+turn cost 1.65, got {:?}",
+            res.usage.cost
+        );
+        app.close().await;
+    }
+
+    // 2. When max_cost_usd ($1.00) is exceeded by the summarizer ($1.50), stop before main turn.
+    {
+        let (app, transport) = mount_app(vec![
+            sse_with_usage("summary text", 1000, 500),
+            sse_with_usage("should not be called", 100, 50),
+        ])
+        .await;
+        let store = Arc::new(InMemorySessionStore::new());
+        store
+            .append(
+                "s-sum-cap",
+                0,
+                SessionAppend {
+                    messages: seed_messages,
+                    set_system_prompt: None,
+                    set_compaction: None,
+                },
+            )
+            .await
+            .unwrap();
+        let svc = EngineService::with_dependencies_and_policies(
+            &app.root,
+            EnginePluginConfig {
+                default_model: Some("m".into()),
+                context_backend: ContextBackendMode::CordisService,
+                require_context_service: true,
+                ..EnginePluginConfig::default()
+            },
+            Arc::clone(&store) as _,
+            Arc::new(SystemClock),
+            Arc::new(AtomicRunIdGenerator::new()),
+            EnginePolicies {
+                context: Arc::new(elfin_engine::CordisContextPolicy),
+                tool: Arc::new(AllowAllToolPolicy),
+                ..EnginePolicies::default()
+            },
+        )
+        .unwrap();
+
+        let mut req = RunRequest::user_text("s-sum-cap", "latest");
+        req.budget = Some(TurnBudget {
+            max_cost_usd: Some(1.0),
+            ..TurnBudget::default()
+        });
+        let res = svc.run(req, None).await.unwrap();
+        assert_eq!(res.status, RunStatus::BudgetExceeded);
+        assert_eq!(res.budget_reason, Some(BudgetExceededReason::MaxCostUsd));
+        assert_eq!(
+            transport.requests().len(),
+            1,
+            "main turn must not run after summarizer exhausts max_cost_usd"
+        );
+        assert_eq!(res.usage.input, 1000);
+        assert_eq!(res.usage.output, 500);
+        app.close().await;
+    }
+}

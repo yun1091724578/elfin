@@ -14,7 +14,8 @@ use crate::prune::{
 use cordis::core::{BoxFuture, CallOptions, CancelToken, Ctx};
 use elfin_ir::{
     AssistantMessage, CompactionCheckpoint, CompactionDecision, CompactionStage, Context, Message,
-    ModelRef, ProviderCallRequest, ToolChoice, ToolDefinition, UsageCheckpoint, WireStreamOptions,
+    ModelRef, ProviderCallRequest, ToolChoice, ToolDefinition, Usage, UsageCheckpoint,
+    WireStreamOptions,
 };
 use std::sync::Arc;
 
@@ -29,6 +30,8 @@ pub struct PreparedContext {
     /// byte-identical KV prompt-cache prefixes without re-summarizing on every turn.
     pub new_checkpoint: Option<CompactionCheckpoint>,
     pub decision: CompactionDecision,
+    /// Optional token/USD usage billed by an LLM compaction summarizer during this projection.
+    pub summarizer_usage: Option<Usage>,
 }
 
 /// Immutable input snapshot handed to [`ContextPolicy`] before each `provider@1` turn.
@@ -60,9 +63,28 @@ pub struct SummarizeRequest<'a> {
     pub cancel: &'a CancelToken,
 }
 
+/// Output returned by [`ContextSummarizer::summarize_with_usage`].
+#[derive(Debug, Clone)]
+pub struct SummaryOutput {
+    pub text: String,
+    pub usage: Option<Usage>,
+}
+
 /// Pluggable summarizer used by [`DefaultContextPolicy`] during hard context compaction.
 pub trait ContextSummarizer: Send + Sync {
     fn summarize(&self, req: SummarizeRequest<'_>) -> BoxFuture<ContextResult<String>>;
+
+    /// Summarize older history prefix and optionally report upstream token/USD [`Usage`].
+    fn summarize_with_usage(
+        &self,
+        req: SummarizeRequest<'_>,
+    ) -> BoxFuture<ContextResult<SummaryOutput>> {
+        let fut = self.summarize(req);
+        Box::pin(async move {
+            let text = fut.await?;
+            Ok(SummaryOutput { text, usage: None })
+        })
+    }
 }
 
 /// Built-in summarizer delegating compaction summary generation to Cordis `"provider@1::complete"`.
@@ -94,6 +116,14 @@ impl ProviderContextSummarizer {
 
 impl ContextSummarizer for ProviderContextSummarizer {
     fn summarize(&self, req: SummarizeRequest<'_>) -> BoxFuture<ContextResult<String>> {
+        let fut = self.summarize_with_usage(req);
+        Box::pin(async move { Ok(fut.await?.text) })
+    }
+
+    fn summarize_with_usage(
+        &self,
+        req: SummarizeRequest<'_>,
+    ) -> BoxFuture<ContextResult<SummaryOutput>> {
         let ctx = req.ctx.clone();
         let cancel = req.cancel.clone();
         let model = self
@@ -152,7 +182,10 @@ impl ContextSummarizer for ProviderContextSummarizer {
                     "compaction summarizer returned empty summary",
                 ));
             }
-            Ok(text)
+            Ok(SummaryOutput {
+                text,
+                usage: Some(msg.usage),
+            })
         })
     }
 }
@@ -236,9 +269,9 @@ impl DefaultContextPolicy {
                 &cancel,
             )
             .await?;
-            let (projected, new_checkpoint, decision) = match projection {
-                ProjectedMessages::Verbatim(decision) => (messages, None, decision),
-                ProjectedMessages::Owned(msgs, cp, decision) => (msgs, cp, decision),
+            let (projected, new_checkpoint, decision, summarizer_usage) = match projection {
+                ProjectedMessages::Verbatim(decision) => (messages, None, decision, None),
+                ProjectedMessages::Owned(msgs, cp, decision, usage) => (msgs, cp, decision, usage),
             };
             Ok(PreparedContext {
                 context: Context {
@@ -249,6 +282,7 @@ impl DefaultContextPolicy {
                 },
                 new_checkpoint,
                 decision,
+                summarizer_usage,
             })
         })
     }
@@ -397,6 +431,7 @@ async fn project_messages(
                 tokens_after: tokens_before,
                 compaction_level,
             },
+            None,
         ));
     }
 
@@ -456,6 +491,7 @@ async fn project_messages(
                 tokens_after: est_after_prune,
                 compaction_level,
             },
+            None,
         ));
     }
 
@@ -485,6 +521,7 @@ async fn project_messages(
                     tokens_after: est_after_aggressive_prune,
                     compaction_level,
                 },
+                None,
             ));
         }
     }
@@ -500,10 +537,10 @@ async fn project_messages(
     let allow_short_cut = compaction_level >= 1 || est_after_prune > hard_tokens;
     if let Some(cut_idx) = find_safe_compaction_cut(&working, keep_tail, allow_short_cut, min_cut) {
         let prefix = &working[..cut_idx];
-        let summary_text = match summarizer {
+        let (summary_text, summarizer_usage) = match summarizer {
             Some(s) if !cancel.is_cancelled() => {
                 match s
-                    .summarize(SummarizeRequest {
+                    .summarize_with_usage(SummarizeRequest {
                         session_id,
                         run_id,
                         model_alias,
@@ -513,12 +550,12 @@ async fn project_messages(
                     })
                     .await
                 {
-                    Ok(text) if !text.trim().is_empty() => text,
+                    Ok(out) if !out.text.trim().is_empty() => (out.text, out.usage),
                     Err(e) if e.kind == crate::error::ContextErrorKind::Cancelled => return Err(e),
-                    _ => deterministic_prefix_digest(prefix),
+                    _ => (deterministic_prefix_digest(prefix), None),
                 }
             }
-            _ => deterministic_prefix_digest(prefix),
+            _ => (deterministic_prefix_digest(prefix), None),
         };
         let summary_ts = working.get(cut_idx).map(message_timestamp).unwrap_or(0);
         let new_covered_until = if has_cp_prefix {
@@ -594,6 +631,7 @@ async fn project_messages(
                 tokens_after: compacted_tokens,
                 compaction_level,
             },
+            summarizer_usage,
         ));
     }
 
@@ -630,6 +668,7 @@ async fn project_messages(
             tokens_after,
             compaction_level,
         },
+        None,
     ))
 }
 
@@ -639,5 +678,6 @@ enum ProjectedMessages {
         Vec<Message>,
         Option<CompactionCheckpoint>,
         CompactionDecision,
+        Option<Usage>,
     ),
 }

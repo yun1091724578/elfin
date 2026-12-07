@@ -1,20 +1,23 @@
 //! Session-scoped `"approval@1"` Cordis service built with `rust-cordis`'s
 //! `#[cordis::service]` / `#[cordis::service_impl]` macros (`CallContext` + `trace_native_calls`).
 
-use crate::error::EngineErrorKind;
-use crate::policy::tool::{ApprovalDecision, ApprovalProvider, ToolCallContext};
-use cordis::core::{BoxFuture, Config, Ctx, Plugin, Result};
+use crate::config::ApprovalMode;
+use crate::error::{EngineError, EngineErrorKind, EngineResult};
+use crate::policy::tool::{
+    ApprovalDecision, ApprovalProvider, GovernedToolPolicy, ToolCallContext, ToolPolicy,
+};
+use cordis::core::{BoxFuture, CallOptions, CancelToken, Config, Ctx, Plugin, Result};
 use cordis::{CallContext, ErrorPayload};
 use elfin_ir::{ApprovalRequest, ApprovalResponse, APPROVAL_SERVICE_KEY};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 
-#[cordis::service(name = "approval", version = 1, trace_native_calls = true)]
+#[cordis::service(name = "approval", version = 1, envelope = "object")]
 pub trait ApprovalContract {
     async fn decide(
         &self,
         ctx: CallContext,
-        req: ApprovalRequest,
+        #[flatten] req: ApprovalRequest,
     ) -> std::result::Result<ApprovalResponse, ErrorPayload>;
 
     async fn allow_session_tool(
@@ -189,5 +192,185 @@ impl Plugin for SessionApprovalPlugin {
             ApprovalContractService::provide(&ctx, svc)?;
             Ok(())
         })
+    }
+}
+
+/// Fail-closed [`ApprovalProvider`] delegating to Cordis `"approval@1"` via [`ApprovalContractClient`].
+#[derive(Clone)]
+pub struct CordisApprovalProvider {
+    ctx: Ctx,
+    require_service: bool,
+}
+
+impl CordisApprovalProvider {
+    pub fn new(ctx: Ctx) -> Self {
+        Self {
+            ctx,
+            require_service: true,
+        }
+    }
+
+    pub fn with_auto_allow_when_unmounted(ctx: Ctx) -> Self {
+        Self {
+            ctx,
+            require_service: false,
+        }
+    }
+}
+
+pub fn build_default_tool_policy(ctx: &Ctx, mode: ApprovalMode) -> Arc<dyn ToolPolicy> {
+    let governed = match mode {
+        ApprovalMode::AllowAll => GovernedToolPolicy::new().with_require_approval_for_writes(false),
+        ApprovalMode::FailClosedWrites => GovernedToolPolicy::new()
+            .with_require_approval_for_writes(true)
+            .with_approval_provider(Arc::new(CordisApprovalProvider::new(ctx.clone()))),
+        ApprovalMode::Auto => GovernedToolPolicy::new()
+            .with_require_approval_for_writes(true)
+            .with_approval_provider(Arc::new(
+                CordisApprovalProvider::with_auto_allow_when_unmounted(ctx.clone()),
+            )),
+    };
+    Arc::new(governed)
+}
+
+impl ApprovalProvider for CordisApprovalProvider {
+    fn approve(
+        &self,
+        req: ToolCallContext,
+        cancel: CancelToken,
+    ) -> BoxFuture<EngineResult<ApprovalDecision>> {
+        let ctx = self.ctx.clone();
+        let require_service = self.require_service;
+        Box::pin(async move {
+            if cancel.is_cancelled() {
+                return Err(EngineError::cancelled("tool approval cancelled"));
+            }
+            if ctx.get(APPROVAL_SERVICE_KEY).is_none() {
+                if !require_service {
+                    return Ok(ApprovalDecision::Approve);
+                }
+                return Ok(ApprovalDecision::Deny {
+                    reason: format!(
+                        "Cordis `{APPROVAL_SERVICE_KEY}` service is not mounted (fail-closed)"
+                    ),
+                });
+            }
+            let wire = ApprovalRequest {
+                session_id: req.session_id,
+                run_id: req.run_id,
+                turn: req.turn,
+                tool_call_id: req.tool_call_id,
+                tool_name: req.tool_name,
+                arguments: req.arguments,
+                read_only: req.read_only,
+                parallel_safe: req.parallel_safe,
+                consecutive_identical_calls: req.consecutive_identical_calls,
+            };
+            let resp = ApprovalContractClient::new(&ctx)
+                .with_options(CallOptions::new().with_cancel(cancel.clone()))
+                .decide(wire)
+                .await
+                .map_err(|e| {
+                    if cancel.is_cancelled() || error_is_cancel(&e) {
+                        EngineError::cancelled("tool approval cancelled")
+                    } else {
+                        EngineError::protocol(format!("approval@1::decide failed: {e}"))
+                    }
+                })?;
+            if resp.approved {
+                Ok(ApprovalDecision::Approve)
+            } else {
+                Ok(ApprovalDecision::Deny {
+                    reason: resp
+                        .reason
+                        .unwrap_or_else(|| "denied by approval@1".to_string()),
+                })
+            }
+        })
+    }
+}
+
+fn error_is_cancel(err: &cordis::core::Error) -> bool {
+    let payload = cordis::core::to_error_payload(err.as_ref());
+    payload.category == "cancel" || payload.code == "host_cancel"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cordis_approval_provider_maps_server_host_cancel_payload_to_cancelled() {
+        use cordis::core::{
+            App, BoxFuture, CallContext, Config, Dyn, ErrorPayload, ExternService, Plugin,
+        };
+
+        struct CancelApprovalSvc;
+        impl ExternService for CancelApprovalSvc {
+            fn service(&self) -> &str {
+                APPROVAL_SERVICE_KEY
+            }
+            fn version(&self) -> u32 {
+                1
+            }
+            fn methods(&self) -> Vec<String> {
+                vec!["decide".to_string()]
+            }
+            fn call(
+                &self,
+                _call_ctx: CallContext,
+                _method: String,
+                _args: Config,
+            ) -> BoxFuture<cordis::core::Result<Config>> {
+                Box::pin(async move {
+                    let payload = ErrorPayload::new("approval cancelled on server")
+                        .with_code("host_cancel")
+                        .with_category("cancel");
+                    Err(Box::new(payload) as cordis::core::Error)
+                })
+            }
+        }
+
+        struct CancelApprovalPlugin;
+        impl Plugin for CancelApprovalPlugin {
+            fn name(&self) -> &str {
+                "test-cancel-approval"
+            }
+            fn apply(&self, ctx: Ctx, _config: Config) -> BoxFuture<cordis::core::Result<()>> {
+                Box::pin(async move {
+                    let svc = Arc::new(CancelApprovalSvc);
+                    let dyn_svc = Dyn::shared(Arc::clone(&svc)).with_adapter(svc);
+                    ctx.provide(APPROVAL_SERVICE_KEY, dyn_svc)?;
+                    Ok(())
+                })
+            }
+        }
+
+        let app = App::new();
+        app.plugin(Arc::new(CancelApprovalPlugin), serde_json::json!(null))
+            .await
+            .expect("mount");
+
+        let provider = CordisApprovalProvider::new(app.root.clone());
+        let caller_cancel = CancelToken::new();
+        let err = provider
+            .approve(
+                ToolCallContext {
+                    session_id: "s1".to_string(),
+                    run_id: "r1".to_string(),
+                    turn: 1,
+                    tool_call_id: "tc1".to_string(),
+                    tool_name: "shell".to_string(),
+                    arguments: serde_json::json!({ "command": "echo hi" }),
+                    read_only: false,
+                    parallel_safe: false,
+                    consecutive_identical_calls: 0,
+                },
+                caller_cancel,
+            )
+            .await
+            .expect_err("must propagate cancel");
+        assert_eq!(err.kind, EngineErrorKind::Cancelled);
+        app.close().await;
     }
 }
