@@ -150,13 +150,18 @@ fn parse_arch_root(args: Vec<String>) -> Result<PathBuf, String> {
             root.display()
         )
     })?;
+    Ok(normalize_windows_verbatim_path(canon))
+}
+
+fn normalize_windows_verbatim_path(canon: PathBuf) -> PathBuf {
     let canon_str = canon.to_string_lossy();
-    let normalized = if let Some(rest) = canon_str.strip_prefix(r"\\?\") {
+    if canon_str.len() >= 8 && canon_str.as_bytes()[..8].eq_ignore_ascii_case(br"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{}", &canon_str[8..]))
+    } else if let Some(rest) = canon_str.strip_prefix(r"\\?\") {
         PathBuf::from(rest)
     } else {
         canon
-    };
-    Ok(normalized)
+    }
 }
 
 fn arch_check(args: Vec<String>) -> i32 {
@@ -262,7 +267,8 @@ pub(crate) fn workspace_root() -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use super::normalize_exit_code_byte;
+    use super::{normalize_exit_code_byte, normalize_windows_verbatim_path};
+    use std::path::PathBuf;
 
     #[test]
     fn exit_code_normalization_never_clamps_negative_ntstatus_to_zero() {
@@ -275,5 +281,25 @@ mod tests {
         assert_eq!(normalize_exit_code_byte(0xC000_0005_u32 as i32), 1);
         assert_eq!(normalize_exit_code_byte(0xC000_00FD_u32 as i32), 1);
         assert_eq!(normalize_exit_code_byte(i32::MIN), 1);
+    }
+
+    #[test]
+    fn normalize_windows_verbatim_path_handles_unc_and_drive_prefixes() {
+        assert_eq!(
+            normalize_windows_verbatim_path(PathBuf::from(r"\\?\UNC\server\share\elfin")),
+            PathBuf::from(r"\\server\share\elfin")
+        );
+        assert_eq!(
+            normalize_windows_verbatim_path(PathBuf::from(r"\\?\unc\server\share\elfin")),
+            PathBuf::from(r"\\server\share\elfin")
+        );
+        assert_eq!(
+            normalize_windows_verbatim_path(PathBuf::from(r"\\?\E:\code\elfin")),
+            PathBuf::from(r"E:\code\elfin")
+        );
+        assert_eq!(
+            normalize_windows_verbatim_path(PathBuf::from(r"E:\code\elfin")),
+            PathBuf::from(r"E:\code\elfin")
+        );
     }
 }

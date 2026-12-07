@@ -69,23 +69,23 @@ pub fn to_abi_error_payload(err: ContextError) -> ErrorPayload {
     match err.kind {
         ContextErrorKind::Config => ErrorPayload::new(err.message)
             .with_code(ERROR_CODE_CONFIG)
-            .with_category("bad_request")
-            .with_certainty("not_executed")
+            .with_category("business")
+            .with_certainty("reported")
             .with_retry("never"),
         ContextErrorKind::Cancelled => ErrorPayload::new(err.message)
             .with_code(ERROR_CODE_CANCELLED)
             .with_category("cancel")
-            .with_certainty("not_executed")
-            .with_retry("safe"),
+            .with_certainty("unknown")
+            .with_retry("unknown"),
         ContextErrorKind::SummarizeFailed => ErrorPayload::new(err.message)
             .with_code(ERROR_CODE_SUMMARIZE_FAILED)
-            .with_category("upstream")
-            .with_certainty("not_executed")
+            .with_category("business")
+            .with_certainty("reported")
             .with_retry("safe"),
         ContextErrorKind::OverflowUnrecoverable => ErrorPayload::new(err.message)
             .with_code(ERROR_CODE_OVERFLOW_UNRECOVERABLE)
-            .with_category("bad_request")
-            .with_certainty("not_executed")
+            .with_category("business")
+            .with_certainty("reported")
             .with_retry("never"),
         ContextErrorKind::Protocol => ErrorPayload::new(err.message)
             .with_code(ERROR_CODE_PROTOCOL)

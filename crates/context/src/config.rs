@@ -165,17 +165,9 @@ pub(crate) fn effective_token_thresholds(
     let soft_from_window = (usable * SOFT_WINDOW_PERCENT) / 100;
     let hard_from_window = ((usable * HARD_WINDOW_PERCENT) / 100).max(soft_from_window + 1);
 
-    let soft = if cfg.soft_prune_tokens == DEFAULT_SOFT_PRUNE_TOKENS {
-        soft_from_window
-    } else {
-        cfg.soft_prune_tokens.min(soft_from_window)
-    };
-    let hard = if cfg.hard_compact_tokens == DEFAULT_HARD_COMPACT_TOKENS {
-        hard_from_window
-    } else {
-        cfg.hard_compact_tokens.min(hard_from_window)
-    };
-    (soft, hard.max(soft))
+    let soft = cfg.soft_prune_tokens.min(soft_from_window);
+    let hard = cfg.hard_compact_tokens.min(hard_from_window).max(soft);
+    (soft, hard)
 }
 
 pub(crate) fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {

@@ -1,5 +1,5 @@
 @echo off
-setlocal
+setlocal EnableDelayedExpansion
 if not defined CORDIS_CACHE_BASE (
   if exist "E:\" (
     set "CORDIS_CACHE_BASE=E:\cordis-cache"
@@ -15,7 +15,7 @@ if not exist "%ELFIN_BIN%" (
     set "ELFIN_BIN=%CARGO_TARGET_DIR%\debug\elfin.exe"
   ) else (
     call "%~dp0cargo.cmd" build --release --locked --offline -p elfin-cli --bin elfin
-    if errorlevel 1 exit /b %errorlevel%
+    if errorlevel 1 exit /b !errorlevel!
   )
 )
 

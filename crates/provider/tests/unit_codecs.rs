@@ -222,6 +222,7 @@ fn openai_completions_compat_flags_affect_wire_payload() {
         max_tokens_field: MaxTokensField::MaxTokens,
         thinking_format: ThinkingFormat::ReasoningContent,
         supports_strict_tools: false,
+        supports_image_input: false,
     });
 
     let ctx = Context {
@@ -1330,6 +1331,7 @@ fn a8_deepseek_reasoning_content_scoped_to_current_user_turn() {
         max_tokens_field: MaxTokensField::MaxTokens,
         thinking_format: ThinkingFormat::ReasoningContent,
         supports_strict_tools: false,
+        supports_image_input: false,
     });
 
     let make_asst = |content: Vec<ContentBlock>| {
@@ -1468,6 +1470,7 @@ fn a8b_deepseek_synthetic_user_marker_preserves_same_turn_reasoning_content() {
         max_tokens_field: MaxTokensField::MaxTokens,
         thinking_format: ThinkingFormat::ReasoningContent,
         supports_strict_tools: false,
+        supports_image_input: false,
     });
 
     let make_asst = |thought: &str, call_id: &str| {
@@ -1590,4 +1593,109 @@ fn openai_responses_sequential_omitted_output_index_function_calls_allocate_dist
         }
         other => panic!("expected 2 distinct ToolCall blocks, got {other:?}"),
     }
+}
+
+#[test]
+fn openai_completions_preserves_tool_result_images_when_supported_and_marks_omitted_when_unsupported(
+) {
+    let assistant_with_two_calls = Message::Assistant(AssistantMessage {
+        content: vec![
+            ContentBlock::ToolCall {
+                id: "call_img".to_string(),
+                name: "read_image".to_string(),
+                arguments: json!({"path": "a.png"}),
+                raw_arguments: r#"{"path":"a.png"}"#.to_string(),
+                parse_error: None,
+                incomplete: false,
+            },
+            ContentBlock::ToolCall {
+                id: "call_txt".to_string(),
+                name: "read_file".to_string(),
+                arguments: json!({"path": "b.txt"}),
+                raw_arguments: r#"{"path":"b.txt"}"#.to_string(),
+                parse_error: None,
+                incomplete: false,
+            },
+        ],
+        api: Api::OpenAiCompletions,
+        provider: "openai".to_string(),
+        model: "gpt-4o".to_string(),
+        usage: Usage::default(),
+        stop_reason: StopReason::ToolUse,
+        error_message: None,
+        response_id: None,
+        timestamp: 1,
+    });
+    let tr_img = Message::ToolResult(ToolResultMessage {
+        tool_call_id: "call_img".to_string(),
+        tool_name: "read_image".to_string(),
+        content: vec![
+            UserContent::text("ok"),
+            UserContent::Image(elfin_ir::ImageContent {
+                mime_type: "image/png".to_string(),
+                data: "AQID".to_string(),
+                is_url: false,
+            }),
+        ],
+        is_error: false,
+        timestamp: 2,
+    });
+    let tr_txt = Message::ToolResult(ToolResultMessage {
+        tool_call_id: "call_txt".to_string(),
+        tool_name: "read_file".to_string(),
+        content: vec![UserContent::text("hello")],
+        is_error: false,
+        timestamp: 3,
+    });
+
+    let ctx = Context {
+        system_prompt: None,
+        messages: vec![assistant_with_two_calls, tr_img, tr_txt],
+        tools: Vec::new(),
+        tool_choice: None,
+    };
+
+    // 1. Vision-capable endpoint (`supports_image_input = true`): keeps contiguous tool messages
+    // followed by a synthetic user message with `image_url`.
+    let vision_model = Model::openai_completions("gpt-4o", "https://api.openai.com/v1");
+    let built_vision = OpenAiCompletionsAdapter
+        .build_request(
+            &vision_model,
+            &ctx,
+            &StreamOptions::default(),
+            Some(&SecretString::new("sk-test")),
+        )
+        .unwrap();
+    let v_msgs = built_vision.payload["messages"].as_array().unwrap();
+    assert_eq!(v_msgs.len(), 4);
+    assert_eq!(v_msgs[0]["role"], "assistant");
+    assert_eq!(v_msgs[1]["role"], "tool");
+    assert_eq!(v_msgs[2]["role"], "tool");
+    assert_eq!(v_msgs[3]["role"], "user");
+    let parts = v_msgs[3]["content"].as_array().unwrap();
+    assert_eq!(parts[1]["type"], "image_url");
+    assert_eq!(parts[1]["image_url"]["url"], "data:image/png;base64,AQID");
+
+    // 2. Text-only endpoint (`supports_image_input = false`): omits `image_url` and marks tool text.
+    let mut text_only_model =
+        Model::openai_completions("deepseek-chat", "https://api.deepseek.com/v1");
+    text_only_model.compat = Some(elfin_ir::OpenAiCompat {
+        supports_image_input: false,
+        ..elfin_ir::OpenAiCompat::default()
+    });
+    let built_text = OpenAiCompletionsAdapter
+        .build_request(
+            &text_only_model,
+            &ctx,
+            &StreamOptions::default(),
+            Some(&SecretString::new("sk-test")),
+        )
+        .unwrap();
+    let t_msgs = built_text.payload["messages"].as_array().unwrap();
+    assert_eq!(t_msgs.len(), 3);
+    let tool_text = t_msgs[1]["content"].as_str().unwrap();
+    assert!(
+        tool_text.contains("does not support image_url input"),
+        "{tool_text}"
+    );
 }

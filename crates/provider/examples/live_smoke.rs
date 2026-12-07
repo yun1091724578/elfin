@@ -208,6 +208,7 @@ async fn main() {
             max_tokens_field: MaxTokensField::MaxTokens,
             thinking_format: ThinkingFormat::ReasoningContent,
             supports_strict_tools: false,
+            supports_image_input: false,
         });
         test_provider(
             "GLM openai-completions (text)",

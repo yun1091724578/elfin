@@ -573,7 +573,8 @@ pub(crate) fn build_live_provider_config(
     model: &str,
     api_key_ref: &str,
 ) -> serde_json::Value {
-    build_live_provider_config_with_alias(base_url, model, api_key_ref, "coder", 8192)
+    let max_tokens = elfin_ir::default_max_tokens_for_model(model, false);
+    build_live_provider_config_with_alias(base_url, model, api_key_ref, "coder", max_tokens)
 }
 
 pub(crate) fn build_live_provider_config_with_alias(
@@ -585,16 +586,12 @@ pub(crate) fn build_live_provider_config_with_alias(
 ) -> serde_json::Value {
     let url_lower = base_url.to_ascii_lowercase();
     let model_lower = model.to_ascii_lowercase();
+    let known = elfin_ir::lookup_known_model(model);
     let is_deepseek = url_lower.contains("deepseek") || model_lower.starts_with("deepseek-");
-    let is_reasoning = matches!(
-        model_lower.as_str(),
-        "deepseek-flash" | "deepseek-reasoner" | "deepseek-v4-pro"
-    ) || model_lower.contains("reason");
-    let context_window = if matches!(model_lower.as_str(), "deepseek-flash" | "deepseek-v4-pro") {
-        1_048_576
-    } else {
-        128_000
-    };
+    let is_reasoning = known
+        .map(|s| s.reasoning)
+        .unwrap_or_else(|| model_lower.contains("reason"));
+    let context_window = known.map(|s| s.context_window).unwrap_or(128_000);
 
     let mut provider_entry = serde_json::Map::new();
     provider_entry.insert("api".to_string(), json!("openai-completions"));
@@ -610,7 +607,8 @@ pub(crate) fn build_live_provider_config_with_alias(
                 "supports_usage_in_streaming": true,
                 "max_tokens_field": "max_tokens",
                 "thinking_format": "reasoning_content",
-                "supports_strict_tools": false
+                "supports_strict_tools": false,
+                "supports_image_input": false
             }),
         );
     }
@@ -622,6 +620,17 @@ pub(crate) fn build_live_provider_config_with_alias(
     model_entry.insert("max_tokens".to_string(), json!(max_tokens));
     if is_reasoning {
         model_entry.insert("reasoning".to_string(), json!(true));
+    }
+    if let Some(spec) = known {
+        model_entry.insert(
+            "cost".to_string(),
+            json!({
+                "input": spec.cost.input,
+                "output": spec.cost.output,
+                "cache_read": spec.cost.cache_read,
+                "cache_write": spec.cost.cache_write,
+            }),
+        );
     }
 
     let mut models = serde_json::Map::new();

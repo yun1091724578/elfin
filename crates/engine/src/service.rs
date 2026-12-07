@@ -917,7 +917,7 @@ impl ExternService for EngineService {
                     }),
                 }
             }
-            "steer" | "cancel" | "get_session" | "reset_session" => {
+            other if self.has_method(other) => {
                 let fut = self.call(call_ctx, method, args);
                 Box::pin(async move {
                     match fut.await {

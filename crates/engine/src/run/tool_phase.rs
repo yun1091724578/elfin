@@ -132,6 +132,14 @@ pub(crate) async fn recover_truncated_tools(
     incomplete_names: &[String],
     state: &mut RunState,
 ) -> TurnDirective {
+    if let Some(abort) = state.budget.check_abort() {
+        state.journal.flush_delta_terminal_best_effort().await;
+        state
+            .journal
+            .append_turn_aborted_best_effort(abort.turn_aborted_label(), env.clock.as_ref())
+            .await;
+        return TurnDirective::from_abort(abort, None);
+    }
     if !state.budget.can_continue_turn() {
         state.journal.flush_delta_terminal_best_effort().await;
         let reason = if !state.budget.has_remaining_turn_budget() {

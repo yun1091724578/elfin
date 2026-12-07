@@ -108,6 +108,7 @@ pub(crate) fn classify_provider_call_error(
                 "provider.bad_request" => ProviderErrorKind::BadRequest,
                 "provider.model_not_found" => ProviderErrorKind::ModelNotFound,
                 "provider.config" => ProviderErrorKind::Config,
+                "provider.upstream" => ProviderErrorKind::Upstream { status },
                 "provider.cancelled" | "host_cancel" => ProviderErrorKind::Cancelled,
                 "provider.network" => ProviderErrorKind::Network,
                 "provider.timeout.first_chunk" => ProviderErrorKind::Timeout {

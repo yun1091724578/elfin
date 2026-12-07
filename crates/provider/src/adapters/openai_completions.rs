@@ -82,19 +82,29 @@ impl ApiAdapter for OpenAiCompletionsAdapter {
             )
         });
 
+        let mut pending_tool_images: Vec<(&str, &elfin_ir::ImageContent)> = Vec::new();
         for (idx, msg) in transformed.iter().enumerate() {
             match msg {
                 Message::User { content, .. } => {
+                    flush_pending_tool_images(&mut wire_messages, &mut pending_tool_images);
                     wire_messages.push(encode_user_message(content));
                 }
                 Message::Assistant(asst) => {
+                    flush_pending_tool_images(&mut wire_messages, &mut pending_tool_images);
                     let include_reasoning = last_user_idx.is_none_or(|u| idx > u);
                     if let Some(v) = encode_assistant_message(asst, &compat, include_reasoning) {
                         wire_messages.push(v);
                     }
                 }
                 Message::ToolResult(tr) => {
-                    let text = flatten_user_content_text(&tr.content);
+                    let text = flatten_user_content_text(&tr.content, compat.supports_image_input);
+                    if compat.supports_image_input {
+                        for item in &tr.content {
+                            if let UserContent::Image(img) = item {
+                                pending_tool_images.push((tr.tool_call_id.as_str(), img));
+                            }
+                        }
+                    }
                     wire_messages.push(json!({
                         "role": "tool",
                         "tool_call_id": tr.tool_call_id,
@@ -103,6 +113,7 @@ impl ApiAdapter for OpenAiCompletionsAdapter {
                 }
             }
         }
+        flush_pending_tool_images(&mut wire_messages, &mut pending_tool_images);
 
         let mut body = Map::new();
         body.insert("model".to_string(), Value::String(model.id.clone()));
@@ -299,7 +310,33 @@ fn encode_assistant_message(
     Some(Value::Object(obj))
 }
 
-fn flatten_user_content_text(content: &[UserContent]) -> String {
+fn flush_pending_tool_images(
+    wire_messages: &mut Vec<Value>,
+    pending: &mut Vec<(&str, &elfin_ir::ImageContent)>,
+) {
+    if pending.is_empty() {
+        return;
+    }
+    let mut parts = Vec::with_capacity(1 + pending.len());
+    parts.push(json!({
+        "type": "text",
+        "text": "Attached image(s) from tool result(s):"
+    }));
+    for (_call_id, img) in pending.drain(..) {
+        let url = if img.is_url {
+            img.data.clone()
+        } else {
+            format!("data:{};base64,{}", img.mime_type, img.data)
+        };
+        parts.push(json!({
+            "type": "image_url",
+            "image_url": { "url": url }
+        }));
+    }
+    wire_messages.push(json!({ "role": "user", "content": parts }));
+}
+
+fn flatten_user_content_text(content: &[UserContent], supports_image_input: bool) -> String {
     let mut out = String::new();
     for item in content {
         match item {
@@ -313,7 +350,17 @@ fn flatten_user_content_text(content: &[UserContent]) -> String {
                 if !out.is_empty() {
                     out.push('\n');
                 }
-                out.push_str(&format!("[image: {}]", img.mime_type));
+                if supports_image_input {
+                    out.push_str(&format!(
+                        "[image: {} (attached in following user message)]",
+                        img.mime_type
+                    ));
+                } else {
+                    out.push_str(&format!(
+                        "[image: {} (omitted: model/endpoint does not support image_url input)]",
+                        img.mime_type
+                    ));
+                }
             }
         }
     }

@@ -499,16 +499,16 @@ async fn run_swe_meta_rsi_in_wt(
     .map_err(|e| format!("swe baseline blocking error: {e}"))??;
 
     let app = App::new();
-    app.plugin(
-        Arc::new(ProviderPlugin::new()),
-        json!({
-            "providers": { "live": { "api": "openai-completions", "base_url": cfg.base_url, "api_key": api_key_ref } },
-            "models": { "proposer": { "id": cfg.model, "provider": "live", "context_window": 128000, "max_tokens": 4096 } },
-            "default_model": "proposer"
-        }),
-    )
-    .await
-    .map_err(|e| format!("mount swe meta provider: {e}"))?;
+    let provider_cfg = crate::runner::build_live_provider_config_with_alias(
+        &cfg.base_url,
+        &cfg.model,
+        api_key_ref,
+        "proposer",
+        elfin_ir::default_max_tokens_for_model(&cfg.model, false),
+    );
+    app.plugin(Arc::new(ProviderPlugin::new()), provider_cfg)
+        .await
+        .map_err(|e| format!("mount swe meta provider: {e}"))?;
     app.plugin(
         Arc::new(ToolsPlugin::new()),
         json!({

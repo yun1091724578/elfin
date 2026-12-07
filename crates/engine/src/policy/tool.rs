@@ -157,7 +157,7 @@ impl ApprovalProvider for CordisApprovalProvider {
                 )
                 .await
                 .map_err(|e| {
-                    if cancel.is_cancelled() {
+                    if cancel.is_cancelled() || error_is_cancel(&e) {
                         EngineError::cancelled("tool approval cancelled")
                     } else {
                         EngineError::protocol(format!("approval@1::decide failed: {e}"))
@@ -179,6 +179,24 @@ impl ApprovalProvider for CordisApprovalProvider {
             }
         })
     }
+}
+
+fn error_is_cancel(err: &cordis::core::Error) -> bool {
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(err.as_ref());
+    while let Some(node) = current {
+        if let Some(payload) = node.downcast_ref::<cordis::core::ErrorPayload>() {
+            if payload.category == "cancel" || payload.code == "host_cancel" {
+                return true;
+            }
+        }
+        if let Some(stream_err) = node.downcast_ref::<cordis::core::StreamError>() {
+            if matches!(stream_err.kind, cordis::core::StreamErrorKind::Cancelled) {
+                return true;
+            }
+        }
+        current = node.source();
+    }
+    false
 }
 
 /// Decision trait governing pre-dispatch validation/approval and post-dispatch output shaping.
@@ -688,5 +706,80 @@ mod tests {
             count_consecutive_identical_calls(&history, "c5", "read_file", &json!({ "p": "a" })),
             2
         );
+    }
+
+    #[tokio::test]
+    async fn cordis_approval_provider_maps_server_host_cancel_payload_to_cancelled() {
+        use cordis::core::{
+            App, BoxFuture, CallContext, Config, Dyn, ErrorPayload, ExternService, Plugin,
+        };
+
+        struct CancelApprovalSvc;
+        impl ExternService for CancelApprovalSvc {
+            fn service(&self) -> &str {
+                APPROVAL_SERVICE_KEY
+            }
+            fn version(&self) -> u32 {
+                1
+            }
+            fn methods(&self) -> Vec<String> {
+                vec!["decide".to_string()]
+            }
+            fn call(
+                &self,
+                _call_ctx: CallContext,
+                _method: String,
+                _args: Config,
+            ) -> BoxFuture<cordis::core::Result<Config>> {
+                Box::pin(async move {
+                    let payload = ErrorPayload::new("approval cancelled on server")
+                        .with_code("host_cancel")
+                        .with_category("cancel");
+                    Err(Box::new(payload) as cordis::core::Error)
+                })
+            }
+        }
+
+        struct CancelApprovalPlugin;
+        impl Plugin for CancelApprovalPlugin {
+            fn name(&self) -> &str {
+                "test-cancel-approval"
+            }
+            fn apply(&self, ctx: Ctx, _config: Config) -> BoxFuture<cordis::core::Result<()>> {
+                Box::pin(async move {
+                    let svc = Arc::new(CancelApprovalSvc);
+                    let dyn_svc = Dyn::shared(Arc::clone(&svc)).with_adapter(svc);
+                    ctx.provide(APPROVAL_SERVICE_KEY, dyn_svc)?;
+                    Ok(())
+                })
+            }
+        }
+
+        let app = App::new();
+        app.plugin(Arc::new(CancelApprovalPlugin), json!(null))
+            .await
+            .expect("mount");
+
+        let provider = CordisApprovalProvider::new(app.root.clone());
+        let caller_cancel = CancelToken::new();
+        let err = provider
+            .approve(
+                ToolCallContext {
+                    session_id: "s1".to_string(),
+                    run_id: "r1".to_string(),
+                    turn: 1,
+                    tool_call_id: "tc1".to_string(),
+                    tool_name: "shell".to_string(),
+                    arguments: json!({ "command": "echo hi" }),
+                    read_only: false,
+                    parallel_safe: false,
+                    consecutive_identical_calls: 0,
+                },
+                caller_cancel,
+            )
+            .await
+            .expect_err("must propagate cancel");
+        assert_eq!(err.kind, EngineErrorKind::Cancelled);
+        app.close().await;
     }
 }

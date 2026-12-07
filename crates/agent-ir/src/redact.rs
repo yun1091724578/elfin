@@ -147,11 +147,10 @@ pub fn redact_secrets_in_text(raw: &str) -> String {
         if let Some(scheme_len) = ["https://", "http://", "wss://", "ws://"]
             .iter()
             .find_map(|p| {
-                if rest.len() >= p.len() && rest[..p.len()].eq_ignore_ascii_case(p) {
-                    Some(p.len())
-                } else {
-                    None
-                }
+                rest.as_bytes()
+                    .get(..p.len())
+                    .is_some_and(|s| s.eq_ignore_ascii_case(p.as_bytes()))
+                    .then_some(p.len())
             })
         {
             let _ = scheme_len;
@@ -167,7 +166,10 @@ pub fn redact_secrets_in_text(raw: &str) -> String {
 
         // 2. `Bearer <token>` (case-insensitive)
         if rest.len() > 7
-            && rest[..7].eq_ignore_ascii_case("bearer ")
+            && rest
+                .as_bytes()
+                .get(..7)
+                .is_some_and(|s| s.eq_ignore_ascii_case(b"bearer "))
             && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
         {
             let after = &rest[7..];
@@ -213,4 +215,28 @@ pub fn redact_secrets_in_text(raw: &str) -> String {
         i += ch.len_utf8();
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redact_secrets_in_text_handles_multibyte_utf8_without_panicking() {
+        let inputs = [
+            "请求失败：认证无效 中文错误",
+            "🔑错误 Bearer secret-token-12345 结尾",
+            "上游返回：https://user:pass@example.com/v1?api_key=abc123 与 sk-ant-1234567890abcdef。",
+            "日本語エラー 🚀 bearer my-super-secret-token",
+            "末尾多字节字符测试：你好世界",
+        ];
+        for raw in inputs {
+            let redacted = redact_secrets_in_text(raw);
+            assert!(!redacted.contains("secret-token-12345"));
+            assert!(!redacted.contains("my-super-secret-token"));
+            assert!(!redacted.contains("pass@"));
+            assert!(!redacted.contains("abc123"));
+            assert!(!redacted.contains("sk-ant-1234567890abcdef"));
+        }
+    }
 }

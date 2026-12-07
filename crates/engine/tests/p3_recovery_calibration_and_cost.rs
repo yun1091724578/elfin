@@ -974,3 +974,136 @@ fn validate_config_rejects_passthrough_when_context_service_required() {
     };
     assert!(validate_config(&cfg).is_err());
 }
+
+#[tokio::test]
+async fn truncated_tool_recovery_respects_cancel_and_wall_time_instead_of_max_cost() {
+    fn truncated_tool_response() -> HttpResponse {
+        let sse = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"a.txt\\\"}\"}}]},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"length\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        HttpResponse {
+            status: 200,
+            headers: BTreeMap::new(),
+            body: Box::pin(stream::iter(vec![Ok(Bytes::from_static(sse.as_bytes()))])),
+        }
+    }
+
+    // 1. Explicit cancel after truncated tool response -> RunStatus::Cancelled (not BudgetExceeded).
+    struct CancellingTransport(CancelToken);
+    #[async_trait]
+    impl HttpTransport for CancellingTransport {
+        async fn send(
+            &self,
+            _req: HttpRequest,
+        ) -> std::result::Result<HttpResponse, ProviderError> {
+            self.0.cancel();
+            Ok(truncated_tool_response())
+        }
+    }
+
+    let cancel = CancelToken::new();
+    let app = App::new();
+    app.plugin(
+        Arc::new(ProviderPlugin::with_transport(Arc::new(CancellingTransport(
+            cancel.clone(),
+        )))),
+        json!({
+            "providers": { "p": { "api": "openai-completions", "base_url": "http://127.0.0.1:9/v1", "api_key": "k" } },
+            "models": { "m": { "id": "m", "provider": "p" } },
+            "default_model": "m"
+        }),
+    )
+    .await
+    .unwrap();
+    let store = Arc::new(InMemorySessionStore::new());
+    let svc = EngineService::with_dependencies_and_policies(
+        &app.root,
+        EnginePluginConfig {
+            default_model: Some("m".into()),
+            ..EnginePluginConfig::default()
+        },
+        Arc::clone(&store) as _,
+        Arc::new(SystemClock),
+        Arc::new(AtomicRunIdGenerator::new()),
+        EnginePolicies {
+            tool: Arc::new(AllowAllToolPolicy),
+            ..EnginePolicies::default()
+        },
+    )
+    .unwrap();
+
+    let res = svc
+        .run(RunRequest::user_text("s-trunc-cancel", "go"), Some(cancel))
+        .await
+        .unwrap();
+    assert_eq!(
+        res.status,
+        RunStatus::Cancelled,
+        "truncated recovery under cancel must settle as Cancelled, not {:?} ({:?})",
+        res.status,
+        res.budget_reason
+    );
+    assert_eq!(res.budget_reason, None);
+    let sess = store.load("s-trunc-cancel").await.unwrap().unwrap();
+    assert!(
+        sess.messages.iter().any(|m| {
+            matches!(m, Message::User { synthetic: true, content, .. } if format!("{content:?}").contains("turn_aborted"))
+        }),
+        "expected turn_aborted marker in session journal"
+    );
+    app.close().await;
+
+    // 2. Wall-time expiry during truncated tool response -> BudgetExceeded(WallTime) (not MaxCostUsd).
+    struct SlowTransport;
+    #[async_trait]
+    impl HttpTransport for SlowTransport {
+        async fn send(
+            &self,
+            _req: HttpRequest,
+        ) -> std::result::Result<HttpResponse, ProviderError> {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            Ok(truncated_tool_response())
+        }
+    }
+
+    let app_wt = App::new();
+    app_wt
+        .plugin(
+            Arc::new(ProviderPlugin::with_transport(Arc::new(SlowTransport))),
+            json!({
+                "providers": { "p": { "api": "openai-completions", "base_url": "http://127.0.0.1:9/v1", "api_key": "k" } },
+                "models": { "m": { "id": "m", "provider": "p" } },
+                "default_model": "m"
+            }),
+        )
+        .await
+        .unwrap();
+    let store_wt = Arc::new(InMemorySessionStore::new());
+    let svc_wt = EngineService::with_dependencies_and_policies(
+        &app_wt.root,
+        EnginePluginConfig {
+            default_model: Some("m".into()),
+            ..EnginePluginConfig::default()
+        },
+        Arc::clone(&store_wt) as _,
+        Arc::new(SystemClock),
+        Arc::new(AtomicRunIdGenerator::new()),
+        EnginePolicies {
+            tool: Arc::new(AllowAllToolPolicy),
+            ..EnginePolicies::default()
+        },
+    )
+    .unwrap();
+
+    let mut req_wt = RunRequest::user_text("s-trunc-wall", "go");
+    req_wt.budget = Some(TurnBudget {
+        max_wall_time_ms: Some(1),
+        ..TurnBudget::default()
+    });
+    let res_wt = svc_wt.run(req_wt, None).await.unwrap();
+    assert_eq!(res_wt.status, RunStatus::BudgetExceeded);
+    assert_eq!(res_wt.budget_reason, Some(BudgetExceededReason::WallTime));
+    app_wt.close().await;
+}

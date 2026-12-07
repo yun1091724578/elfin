@@ -874,3 +874,70 @@ async fn t11_event_envelope_seq_coalescing_and_resume_without_duplicate_tools() 
         app.close().await;
     }
 }
+
+#[tokio::test]
+async fn engine_service_call_stream_supports_all_declared_methods() {
+    let app = App::new();
+    app.plugin(
+        Arc::new(ProviderPlugin::new()),
+        json!({
+            "providers": { "p": { "api": "openai-completions", "base_url": "http://127.0.0.1:9/v1", "api_key": "k" } },
+            "models": { "m": { "id": "m", "provider": "p" } },
+            "default_model": "m"
+        }),
+    )
+    .await
+    .unwrap();
+    app.plugin(
+        Arc::new(EnginePlugin::new().with_session_store(Arc::new(InMemorySessionStore::new()))),
+        json!({ "default_model": "m" }),
+    )
+    .await
+    .unwrap();
+
+    let svc = EngineService::of(&app.root).unwrap();
+    let methods = svc.methods();
+    assert!(methods.iter().any(|m| m == "list_sessions"));
+    assert!(methods.iter().any(|m| m == "delete_session"));
+    assert!(methods.iter().any(|m| m == "fork_session"));
+
+    for m in &methods {
+        assert!(svc.has_method(m), "has_method({m}) must be true");
+    }
+
+    // Call `list_sessions`, `delete_session`, and `fork_session` via `ExternService::call_stream`
+    // and verify none of them are rejected as unknown methods.
+    for (method, args) in [
+        ("list_sessions", json!({})),
+        ("delete_session", json!({ "session_id": "nonexistent" })),
+        (
+            "fork_session",
+            json!({ "source_session_id": "nonexistent", "target_session_id": "forked" }),
+        ),
+    ] {
+        let (sink, mut stream) = cordis::core::StreamSink::new(8);
+        let res = ExternService::call_stream(
+            &*svc,
+            CallContext::detached(None),
+            method.to_string(),
+            args,
+            sink,
+        )
+        .await;
+        match res {
+            Ok(()) => {
+                let first = stream.next().await.unwrap();
+                assert!(first.is_some(), "{method} call_stream yielded empty stream");
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                assert!(
+                    !msg.contains("has no method"),
+                    "{method} must be dispatched in call_stream, got: {msg}"
+                );
+            }
+        }
+    }
+
+    app.close().await;
+}

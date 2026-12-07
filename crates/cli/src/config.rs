@@ -584,53 +584,56 @@ pub fn build_provider_config_value(
                 "supports_usage_in_streaming": true,
                 "max_tokens_field": "max_tokens",
                 "thinking_format": "reasoning_content",
-                "supports_strict_tools": false
+                "supports_strict_tools": false,
+                "supports_image_input": false
             }),
         );
     }
 
-    let mut models = Map::new();
-    if preset == ProviderPreset::DeepSeek {
-        for (id, reasoning, ctx) in [
-            ("deepseek-flash", true, Some(1048576u32)),
-            ("deepseek-v4-pro", true, Some(1048576u32)),
-            ("deepseek-chat", false, None),
-            ("deepseek-reasoner", true, None),
-        ] {
-            let mut m = Map::new();
-            m.insert("id".to_string(), json!(id));
-            m.insert("provider".to_string(), json!(provider_name));
-            if reasoning {
+    let build_model_entry = |id: &str| -> Value {
+        let mut m = Map::new();
+        m.insert("id".to_string(), json!(id));
+        m.insert("provider".to_string(), json!(provider_name));
+        if let Some(spec) = elfin_ir::lookup_known_model(id) {
+            if spec.reasoning {
                 m.insert("reasoning".to_string(), json!(true));
             }
-            if let Some(cw) = ctx {
-                m.insert("context_window".to_string(), json!(cw));
-            }
-            m.insert("max_tokens".to_string(), json!(4096));
-            models.insert(id.to_string(), Value::Object(m));
+            m.insert("context_window".to_string(), json!(spec.context_window));
+            m.insert("max_tokens".to_string(), json!(spec.max_tokens));
+            m.insert(
+                "cost".to_string(),
+                json!({
+                    "input": spec.cost.input,
+                    "output": spec.cost.output,
+                    "cache_read": spec.cost.cache_read,
+                    "cache_write": spec.cost.cache_write,
+                }),
+            );
+        } else {
+            let max_tokens = elfin_ir::default_max_tokens_for_model(id, false);
+            m.insert("max_tokens".to_string(), json!(max_tokens));
+        }
+        Value::Object(m)
+    };
+
+    let mut models = Map::new();
+    if preset == ProviderPreset::DeepSeek {
+        for id in [
+            "deepseek-flash",
+            "deepseek-v4-pro",
+            "deepseek-chat",
+            "deepseek-reasoner",
+        ] {
+            models.insert(id.to_string(), build_model_entry(id));
         }
     }
 
     if !models.contains_key(model) {
-        models.insert(
-            model.to_string(),
-            json!({
-                "id": model,
-                "provider": provider_name,
-                "max_tokens": 4096
-            }),
-        );
+        models.insert(model.to_string(), build_model_entry(model));
     }
     for alias in extra_aliases {
         if !alias.trim().is_empty() && !models.contains_key(alias) {
-            models.insert(
-                alias.clone(),
-                json!({
-                    "id": alias,
-                    "provider": provider_name,
-                    "max_tokens": 4096
-                }),
-            );
+            models.insert(alias.clone(), build_model_entry(alias));
         }
     }
 
@@ -748,6 +751,31 @@ mod tests {
         assert_eq!(
             custom_cfg["providers"]["anthropic"]["api"],
             "anthropic-messages"
+        );
+    }
+
+    #[test]
+    fn build_provider_config_populates_reasoning_max_tokens_and_nonzero_cost() {
+        let cfg = build_provider_config(&CliArgs::default());
+        for model_id in ["deepseek-flash", "deepseek-v4-pro", "deepseek-reasoner"] {
+            let entry = &cfg["models"][model_id];
+            let max_tokens = entry["max_tokens"].as_u64().expect("max_tokens");
+            assert!(
+                max_tokens >= 8192,
+                "{model_id} max_tokens={max_tokens} should be >= 8192"
+            );
+            assert!(
+                entry["cost"]["input"].as_f64().unwrap_or(0.0) > 0.0,
+                "{model_id} should have non-zero input cost"
+            );
+            assert!(
+                entry["cost"]["output"].as_f64().unwrap_or(0.0) > 0.0,
+                "{model_id} should have non-zero output cost"
+            );
+        }
+        assert_eq!(
+            cfg["providers"]["deepseek"]["compat"]["supports_image_input"],
+            false
         );
     }
 }

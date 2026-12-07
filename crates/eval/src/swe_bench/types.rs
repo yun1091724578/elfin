@@ -442,8 +442,14 @@ pub struct SweEvalConfig {
 
 impl Default for SweEvalConfig {
     fn default() -> Self {
+        let bench_tasks_root = std::env::var("ELFIN_DEEPSWE_DIR")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"E:\code\bench\deep-swe\tasks"));
         Self {
-            bench_tasks_root: PathBuf::from(r"E:\code\bench\deep-swe\tasks"),
+            bench_tasks_root,
             split: SweSplit::All,
             task_filter: Vec::new(),
             base_url: "https://api.deepseek.com/v1".to_string(),

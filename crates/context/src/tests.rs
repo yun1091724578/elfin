@@ -450,3 +450,39 @@ fn fold_tool_result_is_idempotent_on_already_pruned_marker() {
     assert!(!crate::prune::fold_tool_result(&mut tr, 32, 64));
     assert_eq!(tr.content, folded_once);
 }
+
+#[test]
+fn effective_token_thresholds_scale_down_on_small_windows_and_cap_on_1m_windows() {
+    let default_cfg = ContextPolicyConfig::default();
+
+    // 32K window scales down below default (48K / 80K).
+    let (soft_32k, hard_32k) = effective_token_thresholds(&default_cfg, Some(32_768), Some(8_192));
+    assert!(
+        soft_32k < default_cfg.soft_prune_tokens && hard_32k < default_cfg.hard_compact_tokens,
+        "32K should scale down: soft={soft_32k}, hard={hard_32k}"
+    );
+    assert!(soft_32k < hard_32k);
+
+    // 128K window caps at default (48K / 80K).
+    let (soft_128k, hard_128k) =
+        effective_token_thresholds(&default_cfg, Some(128_000), Some(8_192));
+    assert_eq!(soft_128k, default_cfg.soft_prune_tokens);
+    assert_eq!(hard_128k, default_cfg.hard_compact_tokens);
+
+    // 1M window must stay capped at default (48K / 80K), never upscaled to ~574K / ~814K.
+    let (soft_1m, hard_1m) =
+        effective_token_thresholds(&default_cfg, Some(1_048_576), Some(16_384));
+    assert_eq!(soft_1m, default_cfg.soft_prune_tokens);
+    assert_eq!(hard_1m, default_cfg.hard_compact_tokens);
+
+    // Explicit larger caller override on 1M window is still honored up to window capacity.
+    let large_cfg = ContextPolicyConfig {
+        soft_prune_tokens: 120_000,
+        hard_compact_tokens: 200_000,
+        ..ContextPolicyConfig::default()
+    };
+    let (soft_custom, hard_custom) =
+        effective_token_thresholds(&large_cfg, Some(1_048_576), Some(16_384));
+    assert_eq!(soft_custom, 120_000);
+    assert_eq!(hard_custom, 200_000);
+}

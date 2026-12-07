@@ -41,10 +41,11 @@ pub use error::{EmptyResponseReason, ProviderError, ProviderErrorKind, Result, T
 pub use redact::{redact_headers, redact_secrets_in_text, redact_url};
 pub use secret::{serialize_wire_opt, SecretString};
 pub use types::{
-    now_ms, Api, AssistantMessage, AssistantMessageEvent, CacheRetention, ContentBlock, Context,
-    ImageContent, MaxTokensField, Message, Model, ModelCost, ModelRef, OpenAiCompat,
-    ReasoningEffort, RetryConfig, StopReason, ThinkingFormat, TimeoutConfig, ToolChoice,
-    ToolDefinition, ToolResultMessage, Usage, UsageCost, UserContent, WireStreamOptions,
+    default_max_tokens_for_model, lookup_known_model, now_ms, Api, AssistantMessage,
+    AssistantMessageEvent, CacheRetention, ContentBlock, Context, ImageContent, KnownModelSpec,
+    MaxTokensField, Message, Model, ModelCost, ModelRef, OpenAiCompat, ReasoningEffort,
+    RetryConfig, StopReason, ThinkingFormat, TimeoutConfig, ToolChoice, ToolDefinition,
+    ToolResultMessage, Usage, UsageCost, UserContent, WireStreamOptions,
 };
 
 #[cfg(test)]
