@@ -339,23 +339,49 @@ impl AsyncWorkerHandler for ToolsWireWorkerAdapter {
                         match next {
                             Ok(Some(chunk)) => {
                                 if cancel_observed {
-                                    // NOTE (cordis-process 0.3.0 dependency): `AsyncStreamSender::send`
-                                    // hard-fails once cancelled and does not expose
-                                    // `try_send_draining` on 0.3.0. On 0.3.0 we drain remaining
-                                    // frames cooperatively so we preserve the domain cancel
-                                    // `ErrorPayload` (partial output summary + certainty); once
-                                    // `elfin` upgrades to `cordis-process >= 0.4.0`, this custom
-                                    // adapter should explicitly adopt `try_send_draining` for
-                                    // credit-bounded post-cancel frame delivery.
-                                    tokio::task::yield_now().await;
+                                    match poll_before_deadline(
+                                        cancel_deadline,
+                                        sender.try_send_draining(chunk),
+                                    )
+                                    .await
+                                    {
+                                        Ok(Ok(true)) => {}
+                                        Ok(Ok(false)) => {
+                                            tokio::task::yield_now().await;
+                                        }
+                                        Ok(Err(err)) => return Err(err),
+                                        Err(()) => {
+                                            return Err(WireErrorPayload::host_cancel(
+                                                "unknown",
+                                                "worker stream cancelled",
+                                            ));
+                                        }
+                                    }
                                     continue;
                                 }
-                                if let Err(err) = sender.send(chunk).await {
+                                if let Err(err) = sender.send(chunk.clone()).await {
                                     if cancel.is_cancelled() {
                                         cancel_observed = true;
                                         core_cancel.cancel();
                                         cancel_deadline = compute_cancel_deadline();
-                                        tokio::task::yield_now().await;
+                                        match poll_before_deadline(
+                                            cancel_deadline,
+                                            sender.try_send_draining(chunk),
+                                        )
+                                        .await
+                                        {
+                                            Ok(Ok(true)) => {}
+                                            Ok(Ok(false)) => {
+                                                tokio::task::yield_now().await;
+                                            }
+                                            Ok(Err(drain_err)) => return Err(drain_err),
+                                            Err(()) => {
+                                                return Err(WireErrorPayload::host_cancel(
+                                                    "unknown",
+                                                    "worker stream cancelled",
+                                                ));
+                                            }
+                                        }
                                         continue;
                                     }
                                     return Err(err);
@@ -446,11 +472,15 @@ fn main() {
     else {
         return;
     };
-    rt.block_on(worker_main());
+    let res = rt.block_on(worker_main());
     rt.shutdown_timeout(Duration::from_millis(250));
+    if let Err(err) = res {
+        eprintln!("[cordis-tools-worker] exiting after worker io/shutdown error: {err}");
+        std::process::exit(1);
+    }
 }
 
-async fn worker_main() {
+async fn worker_main() -> std::io::Result<()> {
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         default_hook(info);
@@ -468,7 +498,7 @@ async fn worker_main() {
         error_codes: tools_wire_error_codes(),
         ..AsyncWorkerConfig::default()
     };
-    let _ = run_async_stdio_worker_with_config(adapter, cfg).await;
+    run_async_stdio_worker_with_config(adapter, cfg).await
 }
 
 #[cfg(test)]
