@@ -3,33 +3,26 @@
 
 //! Out-of-process T3 `tools@1` worker binary speaking `tools-wire/1` (NDJSON over stdin/stdout).
 //!
-//! Delegates every RPC directly to the exact same `ToolsContract` implementation used in-process
-//! (`ToolsContractService::adapter`), while preserving `tools-wire/1` wire compatibility:
-//! - advertises `"stream"` and `"max_frame_bytes=<N>"` in `Hello.capabilities`;
-//! - keeps the `tools-wire/1` streaming alias `req_stream(method="execute") -> execute_stream`;
-//! - preserves structured `tools.bad_request / business / not_executed / never` for malformed
-//!   requests and unknown methods;
-//! - grants a bounded cooperative cancel-drain window on streaming calls so `ToolsService` can
-//!   terminate subprocess trees, collect partial stdout/stderr summaries, and return the exact
-//!   T1 domain cancel `ErrorPayload`.
+//! Reuses `cordis_process::async_worker::ExternServiceWorkerAdapter` directly for all T3
+//! streaming, backpressure, cancellation-grace, and shutdown lifecycle mechanics, delegating
+//! every RPC to the exact same `ToolsContract` implementation used in-process
+//! (`ToolsContractService::adapter`). Only a thin `ToolsWireService` decorator remains to
+//! preserve `tools-wire/1` protocol specifics:
+//! - streaming alias `req_stream(method="execute") -> execute_stream`;
+//! - structured `tools.bad_request / business / not_executed / never` for untyped adapter errors
+//!   (malformed JSON requests and unknown methods).
 
-use cordis::core::{CallContext, CallerIdentity, ErrorPayload, ExternService, StreamSink};
+use cordis::core::{CallContext, ErrorPayload, ExternService, StreamSink};
 use cordis_process::async_worker::{
-    run_async_stdio_worker_with_config, AsyncStreamSender, AsyncWorkerConfig, AsyncWorkerHandler,
-    WorkerCancelToken,
+    run_async_stdio_worker_with_config, AsyncWorkerConfig, ExternServiceWorkerAdapter,
 };
-use cordis_process::wire::{
-    WireErrorPayload, CAPABILITY_STREAM, DEFAULT_MAX_FRAME_BYTES, MAX_ALLOWED_FRAME_BYTES,
-};
-use cordis_process::worker::WorkerRequest;
+use cordis_process::wire::{WireErrorPayload, DEFAULT_MAX_FRAME_BYTES, MAX_ALLOWED_FRAME_BYTES};
 use elfin_contracts::{ToolsContract, ToolsContractService};
 use elfin_tools::{
     tools_wire_error_codes, ToolExecutionOutput, ToolExecutionRequest, ToolSpec, ToolsError,
     ToolsPluginConfig, ToolsService, WIRE_PROTOCOL_VERSION,
 };
 use serde_json::Value;
-use std::future::Future;
-use std::pin::Pin;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -134,334 +127,126 @@ impl ToolsContract for WorkerToolsService {
     }
 }
 
-struct ToolsWireWorkerAdapter {
-    service: Arc<WorkerToolsService>,
-    adapter: Arc<dyn ExternService>,
-    max_frame_bytes: usize,
+/// Thin `ExternService` decorator preserving `tools-wire/1` protocol quirks while letting
+/// `cordis_process::ExternServiceWorkerAdapter` own all T3 streaming and cancellation mechanics.
+struct ToolsWireService {
+    inner: Arc<dyn ExternService>,
 }
 
-impl ToolsWireWorkerAdapter {
-    fn new(service: Arc<WorkerToolsService>, max_frame_bytes: usize) -> Self {
-        let contract: Arc<dyn ToolsContract> = service.clone();
-        let adapter = ToolsContractService::adapter(contract);
-        Self {
-            service,
-            adapter,
-            max_frame_bytes,
-        }
+impl ToolsWireService {
+    fn new(inner: Arc<dyn ExternService>) -> Self {
+        Self { inner }
     }
 
-    #[cfg(test)]
-    fn with_test_adapter(adapter: Arc<dyn ExternService>, max_frame_bytes: usize) -> Self {
-        Self {
-            service: Arc::new(WorkerToolsService::default()),
-            adapter,
-            max_frame_bytes,
+    fn normalize_error(err: cordis::core::Error, cancelled: bool) -> cordis::core::Error {
+        let payload = cordis::core::to_error_payload(err.as_ref());
+        if (!payload.code.is_empty() && payload.code != "unknown") || cancelled {
+            return err;
         }
-    }
-
-    fn build_call_context(
-        req: &WorkerRequest,
-        cancel: &WorkerCancelToken,
-    ) -> (CallContext, cordis_process::async_worker::CoreCancelBridge) {
-        let bridge = cancel.bridge_core_cancel();
-        let mut ctx = CallContext::detached(None)
-            .with_cancel(bridge.token().clone())
-            .with_span_ids(req.call_id.unwrap_or(0), req.parent_call_id.unwrap_or(0));
-        if let Some(cid) = req.correlation_id.as_deref() {
-            ctx = ctx.with_correlation_id(cid);
-        }
-        if let Some(ms) = req.deadline_ms {
-            ctx = ctx.with_deadline_ms(ms);
-        }
-        if let Some(caller) = req.caller.as_ref() {
-            ctx = ctx.with_caller(CallerIdentity {
-                fiber_uid: caller.fiber_uid,
-                plugin: caller.plugin.clone(),
-                row_label: caller.row_label.clone(),
-                is_root: caller.is_root,
-            });
-        }
-        (ctx, bridge)
-    }
-
-    fn map_core_error(
-        err: &(dyn std::error::Error + 'static),
-        cancel: &WorkerCancelToken,
-    ) -> WireErrorPayload {
-        let payload = cordis::core::to_error_payload(err);
-        if !payload.code.is_empty() && payload.code != "unknown" {
-            return WireErrorPayload::from(payload);
-        }
-        if cancel.is_cancelled() {
-            return WireErrorPayload::host_cancel("unknown", payload.error);
-        }
-        WireErrorPayload::new(
-            "tools.bad_request",
-            "business",
-            "not_executed",
-            "never",
-            payload.error,
+        Box::new(
+            ErrorPayload::new(payload.error)
+                .with_code("tools.bad_request")
+                .with_category("business")
+                .with_certainty("not_executed")
+                .with_retry("never"),
         )
     }
 }
 
-impl AsyncWorkerHandler for ToolsWireWorkerAdapter {
-    fn capabilities(&self) -> Vec<String> {
-        let mut caps = self.adapter.methods();
-        caps.push(CAPABILITY_STREAM.to_string());
-        caps.push(format!("max_frame_bytes={}", self.max_frame_bytes));
-        caps
+impl ExternService for ToolsWireService {
+    fn service(&self) -> &str {
+        self.inner.service()
     }
 
-    fn on_configure(
-        &self,
-        raw_cfg: Value,
-    ) -> Pin<Box<dyn Future<Output = Result<(), WireErrorPayload>> + Send + '_>> {
-        Box::pin(async move { self.service.configure(raw_cfg) })
+    fn version(&self) -> u32 {
+        self.inner.version()
     }
 
-    fn handle(
+    fn methods(&self) -> Vec<String> {
+        self.inner.methods()
+    }
+
+    fn has_method(&self, method: &str) -> bool {
+        self.inner.has_method(method)
+    }
+
+    fn stream_window(&self) -> usize {
+        self.inner.stream_window()
+    }
+
+    fn is_async_stream(&self) -> bool {
+        self.inner.is_async_stream()
+    }
+
+    fn is_method_stream(&self, method: &str) -> bool {
+        let mapped = if method == "execute" {
+            "execute_stream"
+        } else {
+            method
+        };
+        self.inner.is_method_stream(mapped)
+    }
+
+    fn trace_native_calls(&self) -> bool {
+        self.inner.trace_native_calls()
+    }
+
+    fn track_in_flight_calls(&self) -> bool {
+        self.inner.track_in_flight_calls()
+    }
+
+    fn variant_sha256(&self) -> Option<Arc<str>> {
+        self.inner.variant_sha256()
+    }
+
+    fn call(
         &self,
-        req: WorkerRequest,
-        cancel: WorkerCancelToken,
-    ) -> Pin<Box<dyn Future<Output = Result<Value, WireErrorPayload>> + Send + '_>> {
+        ctx: CallContext,
+        method: String,
+        args: Value,
+    ) -> cordis::core::BoxFuture<cordis::core::Result<Value>> {
+        let cancel = ctx.cancel().clone();
+        let fut = self.inner.call(ctx, method, args);
         Box::pin(async move {
-            let (call_ctx, _bridge) = Self::build_call_context(&req, &cancel);
-            self.adapter
-                .call(call_ctx, req.method, req.args)
-                .await
-                .map_err(|err| Self::map_core_error(err.as_ref(), &cancel))
+            fut.await
+                .map_err(|err| Self::normalize_error(err, cancel.is_cancelled()))
         })
     }
 
-    fn handle_stream(
+    fn call_stream(
         &self,
-        req: WorkerRequest,
-        cancel: WorkerCancelToken,
-        sender: AsyncStreamSender,
-    ) -> Pin<Box<dyn Future<Output = Result<(), WireErrorPayload>> + Send + '_>> {
+        ctx: CallContext,
+        method: String,
+        args: Value,
+        sink: StreamSink,
+    ) -> cordis::core::BoxFuture<cordis::core::Result<()>> {
+        let cancel = ctx.cancel().clone();
+        // Preserve `tools-wire/1` streaming alias: `req_stream("execute")` streams
+        // `ToolStreamFrame::{Delta, Final}` via `execute_stream`.
+        let method = if method == "execute" {
+            "execute_stream".to_string()
+        } else {
+            method
+        };
+        let fut = self.inner.call_stream(ctx, method, args, sink);
         Box::pin(async move {
-            fn checked_deadline_after(dur: Duration) -> Option<tokio::time::Instant> {
-                tokio::time::Instant::now().checked_add(dur)
-            }
-
-            async fn poll_before_deadline<F: Future>(
-                deadline: Option<tokio::time::Instant>,
-                fut: F,
-            ) -> Result<F::Output, ()> {
-                let Some(deadline) = deadline else {
-                    return Ok(fut.await);
-                };
-                if tokio::time::Instant::now() >= deadline {
-                    return Err(());
-                }
-                tokio::pin!(fut);
-                tokio::select! {
-                    biased;
-                    _ = tokio::time::sleep_until(deadline) => Err(()),
-                    out = &mut fut => Ok(out),
-                }
-            }
-
-            let req_deadline = req
-                .deadline_ms
-                .and_then(|ms| checked_deadline_after(Duration::from_millis(ms)));
-            let compute_cancel_deadline = || {
-                [checked_deadline_after(STREAM_CANCEL_GRACE), req_deadline]
-                    .into_iter()
-                    .flatten()
-                    .min()
-            };
-
-            let (call_ctx, bridge) = Self::build_call_context(&req, &cancel);
-            let core_cancel = bridge.token().clone();
-            // Preserve `tools-wire/1` streaming alias: `req_stream("execute")` streams
-            // `ToolStreamFrame::{Delta, Final}` via `execute_stream`.
-            let method = if req.method == "execute" {
-                "execute_stream".to_string()
-            } else {
-                req.method
-            };
-            let window = self.adapter.stream_window().max(1);
-            let (sink, mut stream) = StreamSink::new(window);
-            let adapter = Arc::clone(&self.adapter);
-            let args = req.args;
-            let prod_cancel = cancel.clone();
-
-            let prod_fut = async move {
-                let res = adapter
-                    .call_stream(call_ctx, method, args, sink.clone())
-                    .await;
-                if let Err(err) = res {
-                    let wire = Self::map_core_error(err.as_ref(), &prod_cancel);
-                    sink.fail_after_drain_payload(wire.clone().into());
-                    return Err(wire);
-                }
-                sink.close();
-                Ok(())
-            };
-
-            tokio::pin!(prod_fut);
-            let mut prod_done = false;
-            let mut prod_res: Result<(), WireErrorPayload> = Ok(());
-            let mut cancel_observed = false;
-            let mut cancel_deadline: Option<tokio::time::Instant> = None;
-            let cons_res = {
-                let cons_fut = async {
-                    loop {
-                        let next = if cancel_observed {
-                            match poll_before_deadline(cancel_deadline, stream.next()).await {
-                                Ok(item) => item,
-                                Err(()) => {
-                                    return Err(WireErrorPayload::host_cancel(
-                                        "unknown",
-                                        "worker stream cancelled",
-                                    ));
-                                }
-                            }
-                        } else {
-                            tokio::select! {
-                                biased;
-                                _ = cancel.cancelled() => {
-                                    // Grant a bounded cooperative cancel-drain window (capped by
-                                    // `req.deadline_ms`) so `ToolsService` kills child processes,
-                                    // collects partial stdout/stderr summaries, and delivers its
-                                    // exact T1 domain cancel `ErrorPayload`.
-                                    cancel_observed = true;
-                                    core_cancel.cancel();
-                                    cancel_deadline = compute_cancel_deadline();
-                                    continue;
-                                }
-                                item = stream.next() => item,
-                            }
-                        };
-                        match next {
-                            Ok(Some(chunk)) => {
-                                if cancel_observed {
-                                    match poll_before_deadline(
-                                        cancel_deadline,
-                                        sender.try_send_draining(chunk),
-                                    )
-                                    .await
-                                    {
-                                        Ok(Ok(true)) => {}
-                                        Ok(Ok(false)) => {
-                                            tokio::task::yield_now().await;
-                                        }
-                                        Ok(Err(err)) => return Err(err),
-                                        Err(()) => {
-                                            return Err(WireErrorPayload::host_cancel(
-                                                "unknown",
-                                                "worker stream cancelled",
-                                            ));
-                                        }
-                                    }
-                                    continue;
-                                }
-                                if let Err(err) = sender.send(chunk.clone()).await {
-                                    if cancel.is_cancelled() {
-                                        cancel_observed = true;
-                                        core_cancel.cancel();
-                                        cancel_deadline = compute_cancel_deadline();
-                                        match poll_before_deadline(
-                                            cancel_deadline,
-                                            sender.try_send_draining(chunk),
-                                        )
-                                        .await
-                                        {
-                                            Ok(Ok(true)) => {}
-                                            Ok(Ok(false)) => {
-                                                tokio::task::yield_now().await;
-                                            }
-                                            Ok(Err(drain_err)) => return Err(drain_err),
-                                            Err(()) => {
-                                                return Err(WireErrorPayload::host_cancel(
-                                                    "unknown",
-                                                    "worker stream cancelled",
-                                                ));
-                                            }
-                                        }
-                                        continue;
-                                    }
-                                    return Err(err);
-                                }
-                            }
-                            Err(err) => {
-                                return Err(Self::map_core_error(err.as_ref(), &cancel));
-                            }
-                            Ok(None) => return Ok(()),
-                        }
-                    }
-                };
-                tokio::pin!(cons_fut);
-                loop {
-                    tokio::select! {
-                        biased;
-                        res = &mut cons_fut => break res,
-                        res = &mut prod_fut, if !prod_done => {
-                            prod_done = true;
-                            prod_res = res;
-                        }
-                    }
-                }
-            };
-            if !prod_done {
-                core_cancel.cancel();
-                let mut join_deadline =
-                    cancel_deadline.or_else(|| checked_deadline_after(Duration::from_millis(250)));
-                let join_outcome = loop {
-                    if cancel_observed {
-                        break poll_before_deadline(join_deadline, &mut prod_fut).await;
-                    }
-                    tokio::select! {
-                        biased;
-                        _ = cancel.cancelled() => {
-                            cancel_observed = true;
-                            cancel_deadline = compute_cancel_deadline();
-                            join_deadline = [join_deadline, cancel_deadline]
-                                .into_iter()
-                                .flatten()
-                                .min();
-                        }
-                        res = poll_before_deadline(join_deadline, &mut prod_fut) => {
-                            break res;
-                        }
-                    }
-                };
-                match join_outcome {
-                    Ok(res) => prod_res = res,
-                    Err(()) if cons_res.is_ok() => {
-                        drop(bridge);
-                        return Err(WireErrorPayload::host_cancel(
-                            "unknown",
-                            "worker stream cancelled",
-                        ));
-                    }
-                    Err(()) => {}
-                }
-            }
-            drop(bridge);
-            finalize_stream_outcome(cons_res, prod_res, cancel_observed, &cancel)
+            fut.await
+                .map_err(|err| Self::normalize_error(err, cancel.is_cancelled()))
         })
     }
 }
 
-fn finalize_stream_outcome(
-    cons_res: Result<(), WireErrorPayload>,
-    prod_res: Result<(), WireErrorPayload>,
-    cancel_observed: bool,
-    cancel: &WorkerCancelToken,
-) -> Result<(), WireErrorPayload> {
-    cons_res?;
-    prod_res?;
-    if cancel_observed || cancel.is_cancelled() {
-        return Err(WireErrorPayload::host_cancel(
-            "unknown",
-            "worker stream cancelled",
-        ));
-    }
-    Ok(())
+fn build_worker_adapter(service: Arc<WorkerToolsService>) -> ExternServiceWorkerAdapter {
+    let contract: Arc<dyn ToolsContract> = service.clone();
+    let wrapped = Arc::new(ToolsWireService::new(ToolsContractService::adapter(
+        contract,
+    )));
+    ExternServiceWorkerAdapter::new(wrapped)
+        .with_on_configure(move |raw_cfg| {
+            let service = Arc::clone(&service);
+            async move { service.configure(raw_cfg) }
+        })
+        .with_cancel_grace(STREAM_CANCEL_GRACE)
 }
 
 fn main() {
@@ -490,7 +275,7 @@ async fn worker_main() -> std::io::Result<()> {
 
     let max_frame_bytes = parse_max_frame_bytes();
     let service = Arc::new(WorkerToolsService::default());
-    let adapter = ToolsWireWorkerAdapter::new(service, max_frame_bytes);
+    let adapter = build_worker_adapter(service);
     let cfg = AsyncWorkerConfig {
         protocol_version: WIRE_PROTOCOL_VERSION.to_string(),
         worker_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -504,38 +289,6 @@ async fn worker_main() -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn finalize_stream_outcome_never_returns_ok_eof_when_token_is_cancelled() {
-        let cancel = WorkerCancelToken::new();
-        cancel.cancel();
-
-        // Even if `cancel_observed` stayed `false` (e.g. producer join won a race right as
-        // Cancel became ready), authoritative `cancel.is_cancelled()` must prevent clean EOF.
-        let err = finalize_stream_outcome(Ok(()), Ok(()), false, &cancel)
-            .expect_err("cancelled token must not settle as Ok EOF");
-        assert_eq!(err.code, "host_cancel");
-        assert_eq!(err.category, "cancel");
-        assert_eq!(err.certainty, "unknown");
-    }
-
-    #[test]
-    fn finalize_stream_outcome_preserves_domain_error_over_generic_host_cancel() {
-        let cancel = WorkerCancelToken::new();
-        cancel.cancel();
-
-        let domain = WireErrorPayload::new(
-            "tools.cancelled",
-            "cancel",
-            "unknown",
-            "never",
-            "partial stdout captured",
-        );
-        let err = finalize_stream_outcome(Ok(()), Err(domain.clone()), true, &cancel)
-            .expect_err("domain error must propagate");
-        assert_eq!(err.code, "tools.cancelled");
-        assert_eq!(err.message, domain.message);
-    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn real_wire_loop_covers_short_deadline_and_pre_post_eof_cancel_matrix() {
@@ -660,14 +413,14 @@ mod tests {
         let pre_eof_entered = Arc::new(Notify::new());
         let post_eof_entered = Arc::new(Notify::new());
         let post_eof_release = Arc::new(Notify::new());
-        let adapter = ToolsWireWorkerAdapter::with_test_adapter(
-            Arc::new(ControllableProducer {
+        let adapter = ExternServiceWorkerAdapter::new(Arc::new(ToolsWireService::new(Arc::new(
+            ControllableProducer {
                 pre_eof_entered: Arc::clone(&pre_eof_entered),
                 post_eof_entered: Arc::clone(&post_eof_entered),
                 post_eof_release: Arc::clone(&post_eof_release),
-            }),
-            DEFAULT_MAX_FRAME_BYTES,
-        );
+            },
+        ))))
+        .with_cancel_grace(STREAM_CANCEL_GRACE);
 
         let (host_tx, worker_rx) = mpsc::channel::<Vec<u8>>();
         let (worker_tx, host_rx) = mpsc::channel::<Vec<u8>>();
