@@ -4,9 +4,9 @@ use cordis::core::{
 };
 use elfin_engine::{
     AgentEvent, ApprovalRequest, ApprovalResponse, AssistantMessage, AssistantMessageEvent,
-    EnginePlugin, EngineResult, EngineService, GovernedToolPolicy, Message, RunRequest, RunStatus,
-    StopReason, ToolCallContext, ToolDecision, ToolExecutionOutput, ToolPolicy, ToolSpec, Usage,
-    UserContent, APPROVAL_SERVICE_KEY, TOOLS_SERVICE_KEY, TOOL_ARGS_REWRITTEN_NOTICE,
+    EnginePlugin, EngineResult, GovernedToolPolicy, Message, RunRequest, RunStatus, StopReason,
+    ToolCallContext, ToolDecision, ToolExecutionOutput, ToolPolicy, ToolSpec, Usage, UserContent,
+    APPROVAL_SERVICE_KEY, TOOLS_SERVICE_KEY, TOOL_ARGS_REWRITTEN_NOTICE,
 };
 use elfin_provider::{Api, ProviderPlugin, TapeReplayTransport};
 use serde_json::{json, Value};
@@ -180,11 +180,7 @@ async fn t15_phase3_approval_service_read_only_mode_and_p2_fixes() {
         )
         .await
         .unwrap();
-        app.plugin(Arc::new(EnginePlugin::new()), Config::Null)
-            .await
-            .unwrap();
-
-        let engine = EngineService::of(&app.root).unwrap();
+        let engine = common::mount_engine(&app, EnginePlugin::new(), Config::Null).await;
         let mut req1 = RunRequest::user_text("appr-1", "test approval");
         req1.client_run_id = Some("cid-42".to_string());
         req1.parent_run_id = Some("pid-7".to_string());
@@ -290,9 +286,7 @@ async fn t15_phase3_approval_service_read_only_mode_and_p2_fixes() {
         app.plugin(Arc::new(MockToolsPlugin { svc: tools_svc }), Config::Null)
             .await
             .unwrap();
-        mount_allow_all_engine(&app).await;
-
-        let engine = EngineService::of(&app.root).unwrap();
+        let engine = mount_allow_all_engine(&app).await;
         let mut req = RunRequest::user_text("ro-1", "inspect only");
         req.read_only_mode = true;
         let res = engine.run(req, None).await.unwrap();
@@ -409,8 +403,7 @@ async fn t15_phase3_approval_service_read_only_mode_and_p2_fixes() {
         app.plugin(Arc::new(EmptyDoneProviderPlugin), Config::Null)
             .await
             .unwrap();
-        mount_allow_all_engine(&app).await;
-        let engine = EngineService::of(&app.root).unwrap();
+        let engine = mount_allow_all_engine(&app).await;
         let res = engine
             .run(RunRequest::user_text("empty-asst", "hello"), None)
             .await
@@ -508,13 +501,12 @@ async fn t15_phase3_approval_service_read_only_mode_and_p2_fixes() {
         app.plugin(Arc::new(MockToolsPlugin { svc: tools_svc }), Config::Null)
             .await
             .unwrap();
-        app.plugin(
-            Arc::new(EnginePlugin::new().with_tool_policy(policy)),
+        let engine = common::mount_engine(
+            &app,
+            EnginePlugin::new().with_tool_policy(policy),
             allow_all_cfg(),
         )
-        .await
-        .unwrap();
-        let engine = EngineService::of(&app.root).unwrap();
+        .await;
         let res = engine
             .run(RunRequest::user_text("osc-1", "loop test"), None)
             .await
@@ -606,11 +598,11 @@ async fn t16_phase4_config_schema_volatile_hot_update_and_call_auth_hook() {
     // 3. Host least-privilege call auth hook restricts `tools@1::execute` to engine/root only.
     let _ = app.add_call_auth_hook(Arc::new(|caller, service, method| {
         if service == TOOLS_SERVICE_KEY
-            && method == "execute"
+            && matches!(method, "execute" | "execute_stream")
             && !(caller.is_root || caller.plugin == "elfin-engine")
         {
             return Err(format!(
-                "caller `{}` denied tools@1::execute",
+                "caller `{}` denied tools@1::{method}",
                 caller.plugin
             ));
         }
@@ -688,7 +680,7 @@ async fn t16_phase4_config_schema_volatile_hot_update_and_call_auth_hook() {
     );
 
     // Run 1 stores session in default InMemorySessionStore.
-    let engine = EngineService::of(&app.root).unwrap();
+    let engine = mounted_engine_plugin.service().unwrap();
     let r1 = engine
         .run(RunRequest::user_text("vol-s1", "hello"), None)
         .await

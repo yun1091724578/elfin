@@ -1,10 +1,15 @@
-use cordis::core::{App, BoxFuture, CancelToken, Plugin};
+use cordis::core::{
+    to_error_payload, App, BoxFuture, CallInterceptor, CallInvocation, CallOptions, CancelToken,
+    Config, InterceptDecision, Plugin, TraceRecord, TraceSink,
+};
+use cordis::ErrorPayload;
 use elfin_cli::{
     editor::PromptOutcome, CliPlugin, CliService, TerminalApprovalProvider, TerminalIo,
     CLI_SERVICE_KEY,
 };
+use elfin_contracts::EngineContractClient;
 use elfin_engine::{
-    ApprovalDecision, ApprovalProvider, EnginePlugin, EngineResult, EngineService, RunStatus,
+    ApprovalDecision, ApprovalProvider, EnginePlugin, EngineResult, RunStatus,
     SessionApprovalPlugin, SessionApprovalService, ToolCallContext, ENGINE_SERVICE_KEY,
 };
 use elfin_provider::{
@@ -676,8 +681,9 @@ async fn cli_service_default_unbounded_budget_completes_multi_turn_run() {
     )
     .await
     .unwrap();
+    let engine_plugin = Arc::new(EnginePlugin::new());
     app.plugin(
-        Arc::new(EnginePlugin::new()),
+        Arc::clone(&engine_plugin) as Arc<dyn Plugin>,
         json!({
             "default_model": "mock-chat",
             "approval_mode": "allow_all"
@@ -685,7 +691,7 @@ async fn cli_service_default_unbounded_budget_completes_multi_turn_run() {
     )
     .await
     .unwrap();
-    let engine = EngineService::of(&app.root).unwrap();
+    let engine = engine_plugin.service().unwrap();
     assert_eq!(engine.config().default_budget.max_turns, None);
     assert_eq!(engine.config().default_budget.max_tool_calls, None);
 
@@ -1187,4 +1193,148 @@ async fn cli_slash_switch_compact_shell_and_reasoning_work_end_to_end() {
 
     app.close().await;
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+struct EngineTraceCollector(Arc<Mutex<Vec<TraceRecord>>>);
+
+impl TraceSink for EngineTraceCollector {
+    fn record(&self, record: TraceRecord) {
+        self.0.lock().unwrap().push(record);
+    }
+}
+
+struct EngineCallRecorder {
+    seen: Arc<Mutex<Vec<(String, String)>>>,
+}
+
+impl CallInterceptor for EngineCallRecorder {
+    fn name(&self) -> &str {
+        "engine-test-recorder"
+    }
+
+    fn before_call(
+        &self,
+        call: CallInvocation,
+        args: Config,
+        _cancel: CancelToken,
+    ) -> BoxFuture<Result<InterceptDecision, ErrorPayload>> {
+        let seen = Arc::clone(&self.seen);
+        Box::pin(async move {
+            seen.lock()
+                .unwrap()
+                .push((call.service.to_string(), call.method.to_string()));
+            Ok(InterceptDecision::AllowWithArgs(args))
+        })
+    }
+}
+
+#[tokio::test]
+async fn typed_client_governs_cli_run_stream_compact_and_pre_cancel() {
+    let app = App::new();
+    let traces = Arc::new(Mutex::new(Vec::new()));
+    assert!(app.set_trace_sink(Arc::new(EngineTraceCollector(Arc::clone(&traces)))));
+    let intercepted = Arc::new(Mutex::new(Vec::new()));
+    let _interceptor = app.add_call_interceptor(Arc::new(EngineCallRecorder {
+        seen: Arc::clone(&intercepted),
+    }));
+    let authorized = Arc::new(Mutex::new(Vec::new()));
+    let authorized_hook = Arc::clone(&authorized);
+    app.set_call_auth_hook(Some(Arc::new(move |_caller, service, method| {
+        authorized_hook
+            .lock()
+            .unwrap()
+            .push((service.to_string(), method.to_string()));
+        Ok(())
+    })));
+
+    app.plugin(
+        Arc::new(ProviderPlugin::with_transport(Arc::new(
+            TapeReplayTransport::new(vec![openai_text_tape("typed pong", 3, 2)]),
+        ))),
+        mock_provider_cfg(),
+    )
+    .await
+    .unwrap();
+    app.plugin(
+        Arc::new(EnginePlugin::new()),
+        json!({ "default_model": "mock-chat", "approval_mode": "allow_all" }),
+    )
+    .await
+    .unwrap();
+    let io = Arc::new(MockTerminalIo::new(false, &[]));
+    app.plugin(
+        Arc::new(CliPlugin::with_io(Arc::clone(&io) as Arc<dyn TerminalIo>)),
+        json!({ "mode": "cli", "model": "mock-chat", "color": false }),
+    )
+    .await
+    .unwrap();
+
+    let cli = CliService::of(&app.root).unwrap();
+    let summary = cli.run_scripted(&["typed ping".to_string()], false).await;
+    assert_eq!(summary.status, Some(RunStatus::Completed), "{summary:?}");
+    assert_eq!(summary.assistant_text, "typed pong");
+
+    io.inputs
+        .lock()
+        .unwrap()
+        .extend(["/compact\n".to_string(), "/exit\n".to_string()]);
+    assert_eq!(cli.run_interactive(false).await, 0);
+    assert!(io.out.lock().unwrap().contains("already compact"));
+
+    for method in ["run_stream", "compact_session"] {
+        assert!(
+            intercepted
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(service, seen_method)| service == "engine@1" && seen_method == method),
+            "CLI bypassed governed engine.{method}: {:?}",
+            intercepted.lock().unwrap()
+        );
+        assert!(
+            authorized
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(service, seen_method)| service == "engine@1" && seen_method == method),
+            "auth hook did not observe CLI engine.{method}"
+        );
+        assert!(
+            traces
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|trace| trace.name.starts_with("engine")
+                    && trace.name.ends_with(&format!(".{method}"))),
+            "trace did not observe CLI engine.{method}: {:?}",
+            traces.lock().unwrap()
+        );
+    }
+
+    let err = EngineContractClient::new(&app.root)
+        .with_options(CallOptions::new().with_cancel(CancelToken::already_cancelled()))
+        .compact_session(elfin_ir::SessionRequest {
+            session_id: "default".to_string(),
+        })
+        .await
+        .unwrap_err();
+    let payload = to_error_payload(err.as_ref());
+    assert_eq!(payload.code, "host_cancel");
+    assert_eq!(payload.category, "cancel");
+    assert_eq!(payload.certainty, "not_executed");
+
+    let err = EngineContractClient::new(&app.root)
+        .with_options(CallOptions::new().with_cancel(CancelToken::already_cancelled()))
+        .run_stream(elfin_ir::RunRequest::user_text(
+            "default",
+            "must not execute",
+        ))
+        .err()
+        .expect("pre-cancelled run_stream must be rejected before startup");
+    let payload = to_error_payload(err.as_ref());
+    assert_eq!(payload.code, "host_cancel");
+    assert_eq!(payload.category, "cancel");
+    assert_eq!(payload.certainty, "not_executed");
+
+    app.close().await;
 }

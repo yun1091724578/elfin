@@ -1,5 +1,5 @@
 use crate::config::EvictionPolicy;
-use crate::error::{EngineError, EngineErrorKind, EngineResult};
+use crate::error::{preserve_remote_error, EngineError, EngineErrorKind, EngineResult};
 use cordis::core::{BoxFuture, CallOptions, CancelToken, Ctx, ErrorPayload};
 use elfin_ir::{
     now_ms, CancelOutcome, Message, SessionAppendRequest, SessionContainsRequest,
@@ -672,7 +672,7 @@ fn classify_session_call_error(method: &str, err: &cordis::core::Error) -> Engin
                 "session.io" => EngineErrorKind::ResourceExhausted,
                 _ => EngineErrorKind::LifecycleUnavailable,
             };
-            return EngineError::new(kind, payload.error.clone());
+            return preserve_remote_error(EngineError::new(kind, payload.error.clone()), payload);
         }
         current = node.source();
     }

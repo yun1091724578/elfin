@@ -2,7 +2,8 @@ use crate::config::{cli_config_schema, validate_cli_config, CliPluginConfig};
 use crate::io::{StdTerminalIo, TerminalIo};
 use crate::service::{CliService, CLI_SERVICE_KEY};
 use cordis::core::{BoxFuture, Config, Ctx, Dyn, Inject, Plugin, Result, ValidationError};
-use elfin_engine::{EngineService, ENGINE_SERVICE_KEY};
+use elfin_contracts::EngineContractClient;
+use elfin_engine::ENGINE_SERVICE_KEY;
 use elfin_provider::{ProviderService, PROVIDER_SERVICE_KEY};
 use elfin_tools::ToolsService;
 use std::sync::atomic::AtomicBool;
@@ -116,10 +117,12 @@ impl Plugin for CliPlugin {
             if let Err(issues) = validate_cli_config(&parsed) {
                 return Err(format!("invalid elfin-cli config: {}", issues.join("; ")).into());
             }
-            let engine = EngineService::of(&ctx)?;
-            let mut service = CliService::with_provider(engine, provider, parsed, io)
-                .with_runtime_api_key(runtime_api_key)
-                .with_tools(tools);
+            let engine = EngineContractClient::new(&ctx);
+            let lifecycle_cancel = ctx.generation_cancel_token();
+            let mut service =
+                CliService::with_provider(engine, lifecycle_cancel, provider, parsed, io)
+                    .with_runtime_api_key(runtime_api_key)
+                    .with_tools(tools);
             if let Some(flag) = auto_approve {
                 service = service.with_auto_approve(flag);
             }

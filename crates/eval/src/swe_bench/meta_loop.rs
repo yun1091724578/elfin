@@ -1,8 +1,9 @@
+use crate::app::close_on_error;
 use cordis::core::run_blocking_io;
-use cordis::core::{App, CancelToken};
+use cordis::core::{App, CallOptions, CancelToken};
+use elfin_contracts::EngineContractClient;
 use elfin_engine::{
-    EnginePlugin, EngineService, RunRequest, SessionApprovalPlugin, SessionApprovalService,
-    TurnBudget,
+    EnginePlugin, RunRequest, SessionApprovalPlugin, SessionApprovalService, TurnBudget,
 };
 use elfin_provider::ProviderPlugin;
 use elfin_tools::ToolsPlugin;
@@ -506,32 +507,44 @@ async fn run_swe_meta_rsi_in_wt(
         "proposer",
         elfin_ir::default_max_tokens_for_model(&cfg.model, false),
     );
-    app.plugin(Arc::new(ProviderPlugin::new()), provider_cfg)
+    let (app, _) = close_on_error(
+        app.plugin(Arc::new(ProviderPlugin::new()), provider_cfg)
+            .await
+            .map_err(|e| format!("mount swe meta provider: {e}")),
+        app,
+    )
+    .await?;
+    let (app, _) = close_on_error(
+        app.plugin(
+            Arc::new(ToolsPlugin::new()),
+            json!({
+                "workspace_root": wt.to_string_lossy(),
+                "enable_shell": true,
+                "shell_env_allowlist": [
+                    "PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "COMSPEC", "TEMP", "TMP", "TMPDIR",
+                    "HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH",
+                    "RUSTUP_HOME", "RUSTUP_TOOLCHAIN", "CARGO_HOME", "RUSTC", "CARGO", "RUSTFLAGS",
+                    "CARGO_TARGET_DIR", "LOCALAPPDATA"
+                ]
+            }),
+        )
         .await
-        .map_err(|e| format!("mount swe meta provider: {e}"))?;
-    app.plugin(
-        Arc::new(ToolsPlugin::new()),
-        json!({
-            "workspace_root": wt.to_string_lossy(),
-            "enable_shell": true,
-            "shell_env_allowlist": [
-                "PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "COMSPEC", "TEMP", "TMP", "TMPDIR",
-                "HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH",
-                "RUSTUP_HOME", "RUSTUP_TOOLCHAIN", "CARGO_HOME", "RUSTC", "CARGO", "RUSTFLAGS",
-                "CARGO_TARGET_DIR", "LOCALAPPDATA"
-            ]
-        }),
+        .map_err(|e| format!("mount swe meta tools: {e}")),
+        app,
     )
-    .await
-    .map_err(|e| format!("mount swe meta tools: {e}"))?;
-    app.plugin(
-        Arc::new(SessionApprovalPlugin::new(Arc::new(
-            SessionApprovalService::new(),
-        ))),
-        json!({}),
+    .await?;
+    let (app, _) = close_on_error(
+        app.plugin(
+            Arc::new(SessionApprovalPlugin::new(Arc::new(
+                SessionApprovalService::new(),
+            ))),
+            json!({}),
+        )
+        .await
+        .map_err(|e| format!("mount swe meta approval: {e}")),
+        app,
     )
-    .await
-    .map_err(|e| format!("mount swe meta approval: {e}"))?;
+    .await?;
 
     let sys = "You are an autonomous Rust Agent-Harness Engineer improving `elfin`'s real-world software engineering task success rate.\n\
         Rules:\n\
@@ -540,18 +553,26 @@ async fn run_swe_meta_rsi_in_wt(
         3. Keep ALL existing tests, `xtask arch` guards, and KV-cache stability intact.\n\
         4. Verify locally via `shell` with `CARGO_TARGET_DIR` set to the pre-warmed target dir using `cargo test --locked --offline -p elfin-engine -p elfin-tools` and `cargo clippy --locked --offline -p elfin-engine -p elfin-tools --all-targets -- -D warnings` before finishing.";
 
-    app.plugin(Arc::new(elfin_context::ContextPlugin::new()), json!({}))
-        .await
-        .map_err(|e| format!("mount swe meta context: {e}"))?;
-
-    app.plugin(
-        Arc::new(EnginePlugin::new()),
-        json!({ "default_model": "proposer", "approval_mode": "allow_all", "default_system_prompt": sys }),
+    let (app, _) = close_on_error(
+        app.plugin(Arc::new(elfin_context::ContextPlugin::new()), json!({}))
+            .await
+            .map_err(|e| format!("mount swe meta context: {e}")),
+        app,
     )
-    .await
-    .map_err(|e| format!("mount swe meta engine: {e}"))?;
+    .await?;
 
-    let engine = EngineService::of(&app.root).map_err(|e| format!("resolve engine@1: {e}"))?;
+    let (app, _) = close_on_error(
+        app.plugin(
+            Arc::new(EnginePlugin::new()),
+            json!({ "default_model": "proposer", "approval_mode": "allow_all", "default_system_prompt": sys }),
+        )
+        .await
+        .map_err(|e| format!("mount swe meta engine: {e}")),
+        app,
+    )
+    .await?;
+
+    let engine = EngineContractClient::new(&app.root);
     let session_id = "swe-meta-rsi";
     let mut rounds = Vec::new();
     let mut promoted = false;
@@ -630,7 +651,7 @@ async fn run_swe_meta_rsi_in_wt(
             max_wall_time_ms: Some(240_000),
             max_cost_usd: None,
         });
-        let res = engine.run(req, None).await;
+        let res = engine.run_with(req, CallOptions::new()).await;
         let (turns, tool_calls, in_tok, out_tok, cache_tok) = match res {
             Ok(r) => (
                 r.turns,
@@ -653,11 +674,18 @@ async fn run_swe_meta_rsi_in_wt(
         let cfg_g = cfg.clone();
         let bd_g = base_dev.clone();
         let bh_g = base_heldout.clone();
-        let g = run_blocking_io(CancelToken::new(), move |_| {
+        let g = match run_blocking_io(CancelToken::new(), move |_| {
             evaluate_swe_gates_sync(&hr_g, &wt_g, &td_g, &cfg_g, &bd_g, &bh_g)
         })
         .await
-        .map_err(|e| format!("swe gate blocking error: {e}"))?;
+        .map_err(|e| format!("swe gate blocking error: {e}"))
+        {
+            Ok(g) => g,
+            Err(err) => {
+                app.close().await;
+                return Err(err);
+            }
+        };
 
         let ok = g.scope_clean
             && g.arch_passed
@@ -722,11 +750,19 @@ async fn run_swe_meta_rsi_in_wt(
             }
             let wt_c = wt.to_path_buf();
             let r_c = reason.clone();
-            let (sha, stat) = run_blocking_io(CancelToken::new(), move |_| {
+            let commit_result = run_blocking_io(CancelToken::new(), move |_| {
                 commit_swe_winner_sync(&wt_c, &r_c)
             })
             .await
-            .map_err(|e| format!("commit swe winner blocking error: {e}"))??;
+            .map_err(|e| format!("commit swe winner blocking error: {e}"))
+            .and_then(|result| result);
+            let (sha, stat) = match commit_result {
+                Ok(committed) => committed,
+                Err(err) => {
+                    app.close().await;
+                    return Err(err);
+                }
+            };
             winning_branch = Some(branch.to_string());
             winning_commit = Some(sha);
             diff_stat = Some(stat);

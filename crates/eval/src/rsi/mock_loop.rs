@@ -1,9 +1,11 @@
+use crate::app::close_on_error;
 use bytes::Bytes;
 use cordis::core::run_blocking_io;
-use cordis::core::{App, CancelToken};
+use cordis::core::{App, CallOptions, CancelToken};
+use elfin_contracts::EngineContractClient;
 use elfin_engine::{
-    ContentBlock, EnginePlugin, EngineService, Message, RunRequest, RunStatus,
-    SessionApprovalPlugin, SessionApprovalService, TurnBudget, UserContent,
+    ContentBlock, EnginePlugin, Message, RunRequest, RunStatus, SessionApprovalPlugin,
+    SessionApprovalService, TurnBudget, UserContent,
 };
 use elfin_provider::{
     HttpRequest, HttpResponse, HttpTransport, ProviderError, ProviderErrorKind, ProviderPlugin,
@@ -159,61 +161,76 @@ async fn run_proposer_round(
     });
 
     let app = App::new();
-    app.plugin(
-        Arc::new(ProviderPlugin::with_transport(transport)),
-        json!({
-            "providers": {
-                "rsi": {
-                    "api": "openai-completions",
-                    "base_url": "https://rsi.invalid/v1",
-                    "api_key": "sk-rsi"
-                }
-            },
-            "models": {
-                "rsi-proposer": {
-                    "id": "rsi-proposer",
-                    "provider": "rsi",
-                    "context_window": 128000
-                }
-            },
-            "default_model": "rsi-proposer"
-        }),
+    let (app, _) = close_on_error(
+        app.plugin(
+            Arc::new(ProviderPlugin::with_transport(transport)),
+            json!({
+                "providers": {
+                    "rsi": {
+                        "api": "openai-completions",
+                        "base_url": "https://rsi.invalid/v1",
+                        "api_key": "sk-rsi"
+                    }
+                },
+                "models": {
+                    "rsi-proposer": {
+                        "id": "rsi-proposer",
+                        "provider": "rsi",
+                        "context_window": 128000
+                    }
+                },
+                "default_model": "rsi-proposer"
+            }),
+        )
+        .await
+        .map_err(|e| format!("mount provider for `{round_id}` failed: {e}")),
+        app,
     )
-    .await
-    .map_err(|e| format!("mount provider for `{round_id}` failed: {e}"))?;
+    .await?;
 
-    app.plugin(
-        Arc::new(ToolsPlugin::new()),
-        json!({
-            "workspace_root": ws.to_string_lossy(),
-            "enable_shell": true,
-            "shell_env_allowlist": [
-                "PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "COMSPEC", "TEMP", "TMP", "TMPDIR",
-                "HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH",
-                "RUSTUP_HOME", "RUSTUP_TOOLCHAIN", "CARGO_HOME", "RUSTC"
-            ]
-        }),
+    let (app, _) = close_on_error(
+        app.plugin(
+            Arc::new(ToolsPlugin::new()),
+            json!({
+                "workspace_root": ws.to_string_lossy(),
+                "enable_shell": true,
+                "shell_env_allowlist": [
+                    "PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "COMSPEC", "TEMP", "TMP", "TMPDIR",
+                    "HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH",
+                    "RUSTUP_HOME", "RUSTUP_TOOLCHAIN", "CARGO_HOME", "RUSTC"
+                ]
+            }),
+        )
+        .await
+        .map_err(|e| format!("mount tools for `{round_id}` failed: {e}")),
+        app,
     )
-    .await
-    .map_err(|e| format!("mount tools for `{round_id}` failed: {e}"))?;
+    .await?;
 
     let approval = Arc::new(SessionApprovalService::new());
-    app.plugin(Arc::new(SessionApprovalPlugin::new(approval)), json!({}))
-        .await
-        .map_err(|e| format!("mount approval for `{round_id}` failed: {e}"))?;
-
-    app.plugin(
-        Arc::new(EnginePlugin::new()),
-        json!({
-            "default_model": "rsi-proposer",
-            "approval_mode": "allow_all"
-        }),
+    let (app, _) = close_on_error(
+        app.plugin(Arc::new(SessionApprovalPlugin::new(approval)), json!({}))
+            .await
+            .map_err(|e| format!("mount approval for `{round_id}` failed: {e}")),
+        app,
     )
-    .await
-    .map_err(|e| format!("mount engine for `{round_id}` failed: {e}"))?;
+    .await?;
 
-    let engine = EngineService::of(&app.root)
-        .map_err(|e| format!("resolve engine@1 for `{round_id}` failed: {e}"))?;
+    let (app, _) = close_on_error(
+        app.plugin(
+            Arc::new(EnginePlugin::new()),
+            json!({
+                "default_model": "rsi-proposer",
+                "approval_mode": "allow_all"
+            }),
+        )
+        .await
+        .map_err(|e| format!("mount engine for `{round_id}` failed: {e}")),
+        app,
+    )
+    .await?;
+
+    let engine = EngineContractClient::new(&app.root);
     let mut req = RunRequest::user_text(format!("rsi-{round_id}"), prompt.clone());
     req.budget = Some(TurnBudget {
         max_turns: Some(8),
@@ -221,10 +238,14 @@ async fn run_proposer_round(
         max_wall_time_ms: Some(30_000),
         max_cost_usd: None,
     });
-    let res = engine
-        .run(req, None)
-        .await
-        .map_err(|e| format!("engine.run for `{round_id}` failed: {e}"))?;
+    let (app, res) = close_on_error(
+        engine
+            .run_with(req, CallOptions::new())
+            .await
+            .map_err(|e| format!("engine.run for `{round_id}` failed: {e}")),
+        app,
+    )
+    .await?;
     if res.status != RunStatus::Completed {
         app.close().await;
         return Err(format!(
@@ -263,7 +284,15 @@ async fn run_proposer_round(
             "proposer `{round_id}` request payload did not carry round diagnosis"
         ));
     }
-    if let Ok(snap) = engine.get_session(&format!("rsi-{round_id}")).await {
+    if let Ok(snap) = engine
+        .get_session_with(
+            elfin_ir::SessionRequest {
+                session_id: format!("rsi-{round_id}"),
+            },
+            CallOptions::new(),
+        )
+        .await
+    {
         for msg in snap.messages {
             if let Message::ToolResult(tr) = msg {
                 if tr.is_error {
@@ -360,7 +389,7 @@ async fn run_loop_in_workspace(ws: &Path, started: Instant) -> Result<RsiClosedL
         WORKLOAD.len(),
         r1_bin_name
     );
-    let r1_prop = run_proposer_round(
+    let r1_prop = match run_proposer_round(
         ws,
         "v2-bad-schema",
         r1_prompt,
@@ -370,16 +399,30 @@ async fn run_loop_in_workspace(ws: &Path, started: Instant) -> Result<RsiClosedL
         )],
         &r1_bin_name,
     )
-    .await?;
+    .await
+    {
+        Ok(prop) => prop,
+        Err(err) => {
+            baseline.app.close().await;
+            return Err(err);
+        }
+    };
     total_agent_tool_calls = total_agent_tool_calls.saturating_add(r1_prop.tool_calls);
 
-    let r1_worker = mount_worker_app(
+    let r1_worker = match mount_worker_app(
         "text-v2-bad-schema",
         ws,
         &r1_prop.built_binary,
         r1_prop.built_sha256.clone(),
     )
-    .await?;
+    .await
+    {
+        Ok(worker) => worker,
+        Err(err) => {
+            baseline.app.close().await;
+            return Err(err);
+        }
+    };
     let r1_staging = evaluate_worker_cases(&r1_worker, WORKLOAD).await;
     r1_worker.app.close().await;
 
@@ -413,7 +456,7 @@ async fn run_loop_in_workspace(ws: &Path, started: Instant) -> Result<RsiClosedL
         "Round v2-silent-wrong: previous candidate rejected at staging due to output key mismatch. Restore `result` key, fix `trim_upper`, and compile {}.",
         r2_bin_name
     );
-    let r2_prop = run_proposer_round(
+    let r2_prop = match run_proposer_round(
         ws,
         "v2-silent-wrong",
         r2_prompt,
@@ -429,16 +472,30 @@ async fn run_loop_in_workspace(ws: &Path, started: Instant) -> Result<RsiClosedL
         ],
         &r2_bin_name,
     )
-    .await?;
+    .await
+    {
+        Ok(prop) => prop,
+        Err(err) => {
+            baseline.app.close().await;
+            return Err(err);
+        }
+    };
     total_agent_tool_calls = total_agent_tool_calls.saturating_add(r2_prop.tool_calls);
 
-    let r2_worker = mount_worker_app(
+    let r2_worker = match mount_worker_app(
         "text-v2-silent-wrong",
         ws,
         &r2_prop.built_binary,
         r2_prop.built_sha256.clone(),
     )
-    .await?;
+    .await
+    {
+        Ok(worker) => worker,
+        Err(err) => {
+            baseline.app.close().await;
+            return Err(err);
+        }
+    };
     // Staging gate: schema + runtime error check (passes MethodIoSchema with 0 transport/schema errors).
     let r2_staging = evaluate_worker_cases(&r2_worker, WORKLOAD).await;
     let r2_staging_passed = r2_staging.errors == 0;
@@ -487,7 +544,7 @@ async fn run_loop_in_workspace(ws: &Path, started: Instant) -> Result<RsiClosedL
         "Round v3-fixed: canary rolled back {} due to {} ShadowDiff regressions on `reverse`. Fix `reverse` while keeping `trim_upper` fix, and compile {}.",
         r2_prop.built_sha256, r2_shadow.semantic_regressions, r3_bin_name
     );
-    let r3_prop = run_proposer_round(
+    let r3_prop = match run_proposer_round(
         ws,
         "v3-fixed",
         r3_prompt,
@@ -497,16 +554,30 @@ async fn run_loop_in_workspace(ws: &Path, started: Instant) -> Result<RsiClosedL
         )],
         &r3_bin_name,
     )
-    .await?;
+    .await
+    {
+        Ok(prop) => prop,
+        Err(err) => {
+            baseline.app.close().await;
+            return Err(err);
+        }
+    };
     total_agent_tool_calls = total_agent_tool_calls.saturating_add(r3_prop.tool_calls);
 
-    let r3_worker = mount_worker_app(
+    let r3_worker = match mount_worker_app(
         "text-v3-fixed",
         ws,
         &r3_prop.built_binary,
         r3_prop.built_sha256.clone(),
     )
-    .await?;
+    .await
+    {
+        Ok(worker) => worker,
+        Err(err) => {
+            baseline.app.close().await;
+            return Err(err);
+        }
+    };
     let r3_staging = evaluate_worker_cases(&r3_worker, WORKLOAD).await;
     let r3_staging_passed = r3_staging.errors == 0 && r3_staging.passed > base_eval.passed;
 

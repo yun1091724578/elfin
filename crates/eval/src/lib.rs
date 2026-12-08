@@ -3,6 +3,7 @@
 
 //! Deterministic offline evaluation & dispatch benchmark harness for `elfin`.
 
+mod app;
 pub mod meta_rsi;
 pub(crate) mod proc_exec;
 pub mod rsi;

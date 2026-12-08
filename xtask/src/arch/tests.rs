@@ -1060,3 +1060,30 @@ fn fuzz_workflow_nightly_requires_non_ci_schedule_or_dispatch_triggers() {
         "expected duplicate case toolchain keys to fail closed, got: {bad_dup:?}"
     );
 }
+
+#[test]
+fn spawn_scoped_guard_rejects_discarded_cancel_token() {
+    let bad_src = r#"
+        fn bad_stream(fiber: &Fiber) {
+            let _ = fiber.spawn_scoped(move |_| async move {});
+            let _ = fiber.spawn_scoped(|_cancel| async move {});
+            let _ = fiber.spawn_scoped(|(_ignored): CancelToken| async move {});
+        }
+        fn good_stream(fiber: &Fiber) {
+            let _ = fiber.spawn_scoped(move |scoped_cancel| async move {
+                scoped_cancel.cancelled().await;
+            });
+        }
+    "#;
+    let (_spawns, ignored) =
+        collect_production_spawns_and_ignored_cancels_in_source(bad_src, "crates/demo/src/lib.rs")
+            .expect("parse source");
+    assert_eq!(
+        ignored,
+        vec![
+            "bad_stream".to_string(),
+            "bad_stream".to_string(),
+            "bad_stream".to_string(),
+        ]
+    );
+}

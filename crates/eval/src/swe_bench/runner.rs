@@ -1,8 +1,9 @@
 use cordis::core::run_blocking_io;
-use cordis::core::{App, CancelToken};
+use cordis::core::{App, CallOptions, CancelToken};
+use elfin_contracts::EngineContractClient;
 use elfin_engine::{
-    AgentEvent, AssistantMessage, AssistantMessageEvent, BudgetExceededReason, ContentBlock,
-    EnginePlugin, EngineService, RunRequest, RunResult, RunStatus, SessionApprovalPlugin,
+    AgentEvent, AgentEventEnvelope, AssistantMessage, AssistantMessageEvent, BudgetExceededReason,
+    ContentBlock, EnginePlugin, RunRequest, RunResult, RunStatus, SessionApprovalPlugin,
     SessionApprovalService, TurnBudget, UserContent,
 };
 use elfin_provider::ProviderPlugin;
@@ -239,13 +240,7 @@ async fn run_single_swe_task_inner(
         return make_err(format!("mount swe engine: {e}"));
     }
 
-    let engine = match EngineService::of(&app.root) {
-        Ok(svc) => svc,
-        Err(e) => {
-            app.close().await;
-            return make_err(format!("resolve engine@1: {e}"));
-        }
-    };
+    let engine = EngineContractClient::new(&app.root);
 
     let env_section = if spec.language == "rust" {
         let cmd_hint = if cfg!(windows) {
@@ -301,9 +296,31 @@ async fn run_single_swe_task_inner(
     let mut shell_error_samples: Vec<String> = Vec::new();
     let mut edit_error_samples: Vec<String> = Vec::new();
 
-    let run_res = match engine.run_stream(req, None).await {
+    let run_res: Result<RunResult, String> = match engine.run_stream_with(req, CallOptions::new()) {
         Ok(mut stream) => {
-            while let Some(env) = stream.next().await {
+            let mut terminal: Option<RunResult> = None;
+            let mut stream_error = None;
+            while let Some(value) = match stream.next().await {
+                Ok(value) => value,
+                Err(err) => {
+                    stream_error = Some(format!("engine.run_stream: {err}"));
+                    None
+                }
+            } {
+                let env = match serde_json::from_value::<AgentEventEnvelope>(value) {
+                    Ok(env) => env,
+                    Err(err) => {
+                        stream_error = Some(format!("decode engine agent event: {err}"));
+                        break;
+                    }
+                };
+                if let Some(result) = env.terminal_result() {
+                    if terminal.replace(result.clone()).is_some() {
+                        stream_error =
+                            Some("engine run stream emitted multiple terminal results".to_string());
+                        break;
+                    }
+                }
                 match env.event {
                     AgentEvent::ToolCallFinished { turn, result } => {
                         *tool_calls_by_name
@@ -387,9 +404,14 @@ async fn run_single_swe_task_inner(
                     _ => {}
                 }
             }
-            stream.result().await
+            if let Some(err) = stream_error {
+                Err(err)
+            } else {
+                terminal
+                    .ok_or_else(|| "engine run stream closed without a terminal result".to_string())
+            }
         }
-        Err(e) => Err(e),
+        Err(err) => Err(format!("engine.run_stream: {err}")),
     };
     app.close().await;
 

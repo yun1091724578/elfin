@@ -1,9 +1,10 @@
+use crate::app::close_on_error;
 use bytes::Bytes;
 use cordis::core::run_blocking_io;
-use cordis::core::{App, CancelToken};
+use cordis::core::{App, CallOptions, CancelToken};
+use elfin_contracts::EngineContractClient;
 use elfin_engine::{
-    EnginePlugin, EngineService, RunRequest, SessionApprovalPlugin, SessionApprovalService,
-    TurnBudget,
+    EnginePlugin, RunRequest, SessionApprovalPlugin, SessionApprovalService, TurnBudget,
 };
 use elfin_provider::{
     HttpRequest, HttpResponse, HttpTransport, ProviderError, ProviderErrorKind, ProviderPlugin,
@@ -278,46 +279,66 @@ async fn run_scripted_meta_round(
         turns_sse,
     )))));
     let app = App::new();
-    app.plugin(
-        Arc::new(ProviderPlugin::with_transport(transport)),
-        json!({
-            "providers": { "m": { "api": "openai-completions", "base_url": "https://m.invalid/v1", "api_key": "sk-m" } },
-            "models": { "m-model": { "id": "m-model", "provider": "m", "context_window": 128000 } },
-            "default_model": "m-model"
-        }),
-    )
-    .await
-    .map_err(|e| format!("mount meta provider: {e}"))?;
-    app.plugin(
-        Arc::new(ToolsPlugin::new()),
-        json!({ "workspace_root": wt.to_string_lossy(), "enable_shell": false }),
-    )
-    .await
-    .map_err(|e| format!("mount meta tools: {e}"))?;
-    app.plugin(
-        Arc::new(SessionApprovalPlugin::new(Arc::new(
-            SessionApprovalService::new(),
-        ))),
-        json!({}),
-    )
-    .await
-    .map_err(|e| format!("mount meta approval: {e}"))?;
-    app.plugin(Arc::new(elfin_context::ContextPlugin::new()), json!({}))
+    let (app, _) = close_on_error(
+        app.plugin(
+            Arc::new(ProviderPlugin::with_transport(transport)),
+            json!({
+                "providers": { "m": { "api": "openai-completions", "base_url": "https://m.invalid/v1", "api_key": "sk-m" } },
+                "models": { "m-model": { "id": "m-model", "provider": "m", "context_window": 128000 } },
+                "default_model": "m-model"
+            }),
+        )
         .await
-        .map_err(|e| format!("mount meta context: {e}"))?;
-    app.plugin(
-        Arc::new(EnginePlugin::new()),
-        json!({ "default_model": "m-model", "approval_mode": "allow_all" }),
+        .map_err(|e| format!("mount meta provider: {e}")),
+        app,
     )
-    .await
-    .map_err(|e| format!("mount meta engine: {e}"))?;
+    .await?;
+    let (app, _) = close_on_error(
+        app.plugin(
+            Arc::new(ToolsPlugin::new()),
+            json!({ "workspace_root": wt.to_string_lossy(), "enable_shell": false }),
+        )
+        .await
+        .map_err(|e| format!("mount meta tools: {e}")),
+        app,
+    )
+    .await?;
+    let (app, _) = close_on_error(
+        app.plugin(
+            Arc::new(SessionApprovalPlugin::new(Arc::new(
+                SessionApprovalService::new(),
+            ))),
+            json!({}),
+        )
+        .await
+        .map_err(|e| format!("mount meta approval: {e}")),
+        app,
+    )
+    .await?;
+    let (app, _) = close_on_error(
+        app.plugin(Arc::new(elfin_context::ContextPlugin::new()), json!({}))
+            .await
+            .map_err(|e| format!("mount meta context: {e}")),
+        app,
+    )
+    .await?;
+    let (app, _) = close_on_error(
+        app.plugin(
+            Arc::new(EnginePlugin::new()),
+            json!({ "default_model": "m-model", "approval_mode": "allow_all" }),
+        )
+        .await
+        .map_err(|e| format!("mount meta engine: {e}")),
+        app,
+    )
+    .await?;
 
-    let engine = EngineService::of(&app.root).map_err(|e| format!("resolve engine@1: {e}"))?;
+    let engine = EngineContractClient::new(&app.root);
     let session_id = format!("meta-{round_id}");
     let run_res = engine
-        .run(
+        .run_with(
             RunRequest::user_text(session_id.clone(), format!("patch {round_id}")),
-            None,
+            CallOptions::new(),
         )
         .await
         .map_err(|e| format!("meta engine.run: {e}"));
@@ -328,7 +349,15 @@ async fn run_scripted_meta_round(
             return Err(err);
         }
     };
-    let snap = match engine.get_session(&session_id).await {
+    let snap = match engine
+        .get_session_with(
+            elfin_ir::SessionRequest {
+                session_id: session_id.clone(),
+            },
+            CallOptions::new(),
+        )
+        .await
+    {
         Ok(s) => s,
         Err(err) => {
             app.close().await;
@@ -620,40 +649,52 @@ async fn run_meta_rsi_live_in_wt(
     .map_err(|e| format!("baseline blocking error: {e}"))??;
 
     let app = App::new();
-    app.plugin(
-        Arc::new(ProviderPlugin::new()),
-        crate::runner::build_live_provider_config_with_alias(
-            &cfg.base_url,
-            &cfg.model,
-            api_key_ref,
-            "proposer",
-            4096,
-        ),
+    let (app, _) = close_on_error(
+        app.plugin(
+            Arc::new(ProviderPlugin::new()),
+            crate::runner::build_live_provider_config_with_alias(
+                &cfg.base_url,
+                &cfg.model,
+                api_key_ref,
+                "proposer",
+                4096,
+            ),
+        )
+        .await
+        .map_err(|e| format!("mount live provider: {e}")),
+        app,
     )
-    .await
-    .map_err(|e| format!("mount live provider: {e}"))?;
-    app.plugin(
-        Arc::new(ToolsPlugin::new()),
-        json!({
-            "workspace_root": wt.to_string_lossy(),
-            "enable_shell": true,
-            "shell_env_allowlist": [
-                "PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "COMSPEC", "TEMP", "TMP", "TMPDIR",
-                "HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH",
-                "RUSTUP_HOME", "RUSTUP_TOOLCHAIN", "CARGO_HOME", "RUSTC", "CARGO", "RUSTFLAGS"
-            ]
-        }),
+    .await?;
+    let (app, _) = close_on_error(
+        app.plugin(
+            Arc::new(ToolsPlugin::new()),
+            json!({
+                "workspace_root": wt.to_string_lossy(),
+                "enable_shell": true,
+                "shell_env_allowlist": [
+                    "PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "COMSPEC", "TEMP", "TMP", "TMPDIR",
+                    "HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH",
+                    "RUSTUP_HOME", "RUSTUP_TOOLCHAIN", "CARGO_HOME", "RUSTC", "CARGO", "RUSTFLAGS"
+                ]
+            }),
+        )
+        .await
+        .map_err(|e| format!("mount live tools: {e}")),
+        app,
     )
-    .await
-    .map_err(|e| format!("mount live tools: {e}"))?;
-    app.plugin(
-        Arc::new(SessionApprovalPlugin::new(Arc::new(
-            SessionApprovalService::new(),
-        ))),
-        json!({}),
+    .await?;
+    let (app, _) = close_on_error(
+        app.plugin(
+            Arc::new(SessionApprovalPlugin::new(Arc::new(
+                SessionApprovalService::new(),
+            ))),
+            json!({}),
+        )
+        .await
+        .map_err(|e| format!("mount live approval: {e}")),
+        app,
     )
-    .await
-    .map_err(|e| format!("mount live approval: {e}"))?;
+    .await?;
 
     let sys = "You are an autonomous Rust runtime engineer optimizing `elfin`'s own KV-cache prefix stability.\n\
         Rules:\n\
@@ -661,17 +702,25 @@ async fn run_meta_rsi_live_in_wt(
         2. Fix the root cause of sliding-window `microCompact` prefix breaks so `CompactionCheckpoint.pruned_until` freezes the folded prefix, while keeping soft/hard compaction and 10k context window enforcement working.\n\
         3. Verify locally via `shell` with `cargo test --locked --offline -p elfin-context -p elfin-engine --lib` (you may set `CARGO_TARGET_DIR` if helpful) before replying.";
 
-    app.plugin(Arc::new(elfin_context::ContextPlugin::new()), json!({}))
-        .await
-        .map_err(|e| format!("mount live meta context: {e}"))?;
-    app.plugin(
-        Arc::new(EnginePlugin::new()),
-        json!({ "default_model": "proposer", "approval_mode": "allow_all", "default_system_prompt": sys }),
+    let (app, _) = close_on_error(
+        app.plugin(Arc::new(elfin_context::ContextPlugin::new()), json!({}))
+            .await
+            .map_err(|e| format!("mount live meta context: {e}")),
+        app,
     )
-    .await
-    .map_err(|e| format!("mount live engine: {e}"))?;
+    .await?;
+    let (app, _) = close_on_error(
+        app.plugin(
+            Arc::new(EnginePlugin::new()),
+            json!({ "default_model": "proposer", "approval_mode": "allow_all", "default_system_prompt": sys }),
+        )
+        .await
+        .map_err(|e| format!("mount live engine: {e}")),
+        app,
+    )
+    .await?;
 
-    let engine = EngineService::of(&app.root).map_err(|e| format!("resolve engine@1: {e}"))?;
+    let engine = EngineContractClient::new(&app.root);
     let session_id = "meta-rsi-live";
     let mut rounds = Vec::new();
     let mut promoted = false;
@@ -694,7 +743,7 @@ async fn run_meta_rsi_live_in_wt(
             max_wall_time_ms: Some(120_000),
             max_cost_usd: None,
         });
-        let res = engine.run(req, None).await;
+        let res = engine.run_with(req, CallOptions::new()).await;
         let (turns, tool_calls, in_tok, out_tok, cache_tok) = match res {
             Ok(r) => (
                 r.turns,
@@ -714,11 +763,18 @@ async fn run_meta_rsi_live_in_wt(
         let hr_g = host_repo_root.to_path_buf();
         let wt_g = wt.to_path_buf();
         let td_g = target_dir.clone();
-        let g = run_blocking_io(CancelToken::new(), move |_| {
+        let g = match run_blocking_io(CancelToken::new(), move |_| {
             evaluate_worktree_gates_sync(&hr_g, &wt_g, &td_g)
         })
         .await
-        .map_err(|e| format!("gate blocking error: {e}"))?;
+        .map_err(|e| format!("gate blocking error: {e}"))
+        {
+            Ok(g) => g,
+            Err(err) => {
+                app.close().await;
+                return Err(err);
+            }
+        };
 
         let pareto_res = g
             .long_horizon

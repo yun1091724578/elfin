@@ -256,12 +256,26 @@ pub enum EngineErrorKind {
     LifecycleUnavailable,
 }
 
+/// Structured failure received from another Cordis service. Kept runtime-free so `EngineError`
+/// can carry it through persisted/streamed domain results without depending on Cordis types.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EngineRemoteError {
+    pub code: String,
+    pub category: String,
+    pub certainty: String,
+    pub retry: String,
+    pub error: String,
+    pub detail: Value,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EngineError {
     pub kind: EngineErrorKind,
     pub message: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_kind: Option<ProviderErrorKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<Box<EngineRemoteError>>,
 }
 
 impl fmt::Display for EngineError {
@@ -278,6 +292,7 @@ impl EngineError {
             kind,
             message: message.into(),
             provider_kind: None,
+            remote: None,
         }
     }
 
@@ -331,6 +346,7 @@ impl EngineError {
             kind: EngineErrorKind::ProviderError,
             message: message.into(),
             provider_kind: Some(kind),
+            remote: None,
         }
     }
 }

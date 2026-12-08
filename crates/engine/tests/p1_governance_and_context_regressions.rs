@@ -1,3 +1,5 @@
+mod common;
+
 use bytes::Bytes;
 use cordis::core::{
     App, BoxFuture, CallContext, CancelToken, Config, Ctx, Dyn, ErrorPayload, ExternService, Plugin,
@@ -413,10 +415,7 @@ async fn p1_engine_apply_config_immutable_and_strict_volatile() {
     )
     .await
     .expect("provider");
-    app.plugin(Arc::new(EnginePlugin::new()), json!({}))
-        .await
-        .expect("engine");
-    let svc = EngineService::of(&app.root).expect("resolve engine");
+    let svc = common::mount_engine(&app, EnginePlugin::new(), json!({})).await;
 
     let mut cfg = svc.config();
     cfg.approval_mode = ApprovalMode::AllowAll;
@@ -546,13 +545,12 @@ async fn p1_overflow_retries_capped_at_hard_limit_of_8() {
     )
     .await
     .expect("provider");
-    app.plugin(
-        Arc::new(EnginePlugin::new()),
+    let svc = common::mount_engine(
+        &app,
+        EnginePlugin::new(),
         json!({ "default_model": "gpt-4o" }),
     )
-    .await
-    .expect("engine");
-    let svc = EngineService::of(&app.root).expect("resolve engine");
+    .await;
 
     let res = svc
         .run(
@@ -659,14 +657,12 @@ async fn p1_default_engine_wires_provider_summarizer_when_auto_summarize_true() 
     app.plugin(Arc::new(ContextPlugin::new()), json!({}))
         .await
         .expect("context");
-    app.plugin(
-        Arc::new(EnginePlugin::new().with_session_store(store.clone())),
+    let svc = common::mount_engine(
+        &app,
+        EnginePlugin::new().with_session_store(store.clone()),
         json!({ "default_model": "small-win", "require_context_service": true }),
     )
-    .await
-    .expect("engine");
-
-    let svc = EngineService::of(&app.root).expect("engine svc");
+    .await;
     let res = svc
         .run(RunRequest::user_text("s-sum", "continue"), None)
         .await
@@ -750,9 +746,7 @@ async fn p1_async_spill_offload_writes_and_respects_cancel() {
 #[tokio::test]
 async fn phase2_session_approval_macro_service_fork_delete_and_streaming_tool_deltas() {
     use cordis::core::{App, Outcome, TraceRecord, TraceSink};
-    use elfin_engine::{
-        AgentEvent, EnginePlugin, EngineService, SessionApprovalPlugin, SessionApprovalService,
-    };
+    use elfin_engine::{AgentEvent, EnginePlugin, SessionApprovalPlugin, SessionApprovalService};
     use elfin_tools::ToolsPlugin;
     use std::collections::VecDeque;
     use std::sync::Mutex;
@@ -858,14 +852,12 @@ async fn phase2_session_approval_macro_service_fork_delete_and_streaming_tool_de
     )
     .await
     .expect("approval");
-    app.plugin(
-        Arc::new(EnginePlugin::new()),
+    let engine = common::mount_engine(
+        &app,
+        EnginePlugin::new(),
         json!({ "default_model": "gpt-4o" }),
     )
-    .await
-    .expect("engine");
-
-    let engine = EngineService::of(&app.root).expect("engine@1");
+    .await;
 
     // 2. First run: denied fail-closed by SessionApprovalService
     let _r1 = engine
@@ -985,7 +977,7 @@ async fn phase2_session_approval_macro_service_fork_delete_and_streaming_tool_de
 
 #[tokio::test]
 async fn fork_session_validates_preconditions_before_lru_eviction() {
-    use elfin_engine::{EnginePlugin, EngineService, RunRequest};
+    use elfin_engine::{EnginePlugin, RunRequest};
     use elfin_provider::ProviderPlugin;
     use std::collections::VecDeque;
     use std::sync::Mutex;
@@ -1031,18 +1023,16 @@ async fn fork_session_validates_preconditions_before_lru_eviction() {
     )
     .await
     .expect("provider");
-    app.plugin(
-        Arc::new(EnginePlugin::new()),
+    let engine = common::mount_engine(
+        &app,
+        EnginePlugin::new(),
         json!({
             "default_model": "m",
             "max_sessions": 2,
             "session_eviction": "lru_idle"
         }),
     )
-    .await
-    .expect("engine");
-
-    let engine = EngineService::of(&app.root).expect("engine@1");
+    .await;
     engine
         .run(RunRequest::user_text("s1", "hello 1"), None)
         .await
@@ -1186,18 +1176,16 @@ async fn wire_prefix_is_byte_identical_across_multiturn_and_reused_session() {
     )
     .await
     .unwrap();
-    app.plugin(
-        Arc::new(EnginePlugin::new()),
+    let engine = common::mount_engine(
+        &app,
+        EnginePlugin::new(),
         json!({
             "default_model": "rec-model",
             "approval_mode": "allow_all",
             "default_system_prompt": "STATIC_SYSTEM_PROMPT"
         }),
     )
-    .await
-    .unwrap();
-
-    let engine = EngineService::of(&app.root).unwrap();
+    .await;
     let r1 = engine
         .run(RunRequest::user_text("prefix-sess", "first prompt"), None)
         .await

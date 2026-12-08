@@ -1,6 +1,6 @@
 use cordis::core::{App, ErrorPayload, Plugin};
 use elfin_engine::{
-    EngineErrorKind, EnginePlugin, EngineService, Message, RunRequest, RunStatus, SessionAppend,
+    EngineErrorKind, EnginePlugin, Message, RunRequest, RunStatus, SessionAppend,
     SESSION_SERVICE_KEY,
 };
 use elfin_provider::{ProviderPlugin, TapeEntry, TapeReplayTransport};
@@ -412,9 +412,10 @@ async fn t3_four_plugin_cordis_app_cross_restart_persistence_resume_and_fail_clo
         )
         .await
         .unwrap();
+        let engine_plugin = Arc::new(EnginePlugin::new());
         let engine_fiber = app1
             .plugin(
-                Arc::new(EnginePlugin::new()),
+                Arc::clone(&engine_plugin) as Arc<dyn Plugin>,
                 json!({
                     "default_system_prompt": "persisted sys",
                     "require_session_service": true,
@@ -426,7 +427,7 @@ async fn t3_four_plugin_cordis_app_cross_restart_persistence_resume_and_fail_clo
 
         assert!(engine_fiber.declares_optional_inject(SESSION_SERVICE_KEY));
 
-        let engine = EngineService::of(&app1.root).unwrap();
+        let engine = engine_plugin.service().unwrap();
         let r1 = engine
             .run(
                 RunRequest::user_text("persist-1", "upgrade hello.txt"),
@@ -444,7 +445,7 @@ async fn t3_four_plugin_cordis_app_cross_restart_persistence_resume_and_fail_clo
         // Restarting provider@1 cascades engine restart, yet session@1 retains full history!
         prov_fiber.restart().await.unwrap();
         engine_fiber.settle().await;
-        let engine_after_restart = EngineService::of(&app1.root).unwrap();
+        let engine_after_restart = engine_plugin.service().unwrap();
         let snap = engine_after_restart.get_session("persist-1").await.unwrap();
         assert_eq!(snap.messages.len(), 5);
         assert_eq!(snap.system_prompt.as_deref(), Some("persisted sys"));
@@ -476,8 +477,9 @@ async fn t3_four_plugin_cordis_app_cross_restart_persistence_resume_and_fail_clo
             )
             .await
             .unwrap();
+        let engine_plugin = Arc::new(EnginePlugin::new());
         app2.plugin(
-            Arc::new(EnginePlugin::new()),
+            Arc::clone(&engine_plugin) as Arc<dyn Plugin>,
             json!({
                 "require_session_service": true,
                 "max_sessions": 2,
@@ -487,7 +489,7 @@ async fn t3_four_plugin_cordis_app_cross_restart_persistence_resume_and_fail_clo
         .await
         .unwrap();
 
-        let engine = EngineService::of(&app2.root).unwrap();
+        let engine = engine_plugin.service().unwrap();
         let snap_loaded = engine.get_session("persist-1").await.unwrap();
         assert_eq!(snap_loaded.messages.len(), 5);
         assert!(!snap_loaded.is_running);

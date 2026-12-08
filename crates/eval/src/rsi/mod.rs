@@ -1,4 +1,4 @@
-//! Autonomous RSI closed loop driven by `elfin` (`EngineService` + `ToolsPlugin`)
+//! Autonomous RSI closed loop driven by `elfin` (`EngineContractClient` + `ToolsPlugin`)
 //! targeting an out-of-process `cordis-process/1` T3 worker binary.
 //!
 //! Architecture & hygiene invariants:

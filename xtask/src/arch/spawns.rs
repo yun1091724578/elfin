@@ -221,6 +221,7 @@ struct SpawnInventoryVisitor {
     imported_spawn_idents: BTreeSet<String>,
     scope_stack: Vec<String>,
     spawns: Vec<ObservedSpawn>,
+    ignored_scoped_cancels: Vec<String>,
 }
 
 impl SpawnInventoryVisitor {
@@ -229,6 +230,7 @@ impl SpawnInventoryVisitor {
             imported_spawn_idents,
             scope_stack: Vec::new(),
             spawns: Vec::new(),
+            ignored_scoped_cancels: Vec::new(),
         }
     }
 
@@ -443,14 +445,33 @@ impl<'ast> Visit<'ast> for SpawnInventoryVisitor {
                 call_kind: format!(".{method}()"),
             });
         }
+        if method == "spawn_scoped" {
+            if let Some(syn::Expr::Closure(closure)) = node.args.first() {
+                if let Some(first_param) = closure.inputs.first() {
+                    if pat_discards_binding(first_param) {
+                        self.ignored_scoped_cancels.push(self.current_scope());
+                    }
+                }
+            }
+        }
         visit::visit_expr_method_call(self, node);
     }
 }
 
-pub(crate) fn collect_production_spawns_in_source(
+fn pat_discards_binding(pat: &syn::Pat) -> bool {
+    match pat {
+        syn::Pat::Wild(_) => true,
+        syn::Pat::Ident(ident) => ident_name(&ident.ident).starts_with('_'),
+        syn::Pat::Type(ty) => pat_discards_binding(&ty.pat),
+        syn::Pat::Paren(paren) => pat_discards_binding(&paren.pat),
+        _ => false,
+    }
+}
+
+pub(crate) fn collect_production_spawns_and_ignored_cancels_in_source(
     source: &str,
     file_label: &str,
-) -> Result<Vec<ObservedSpawn>, String> {
+) -> Result<(Vec<ObservedSpawn>, Vec<String>), String> {
     let ast =
         syn::parse_file(source).map_err(|err| format!("{file_label}: syn AST 解析失败: {err}"))?;
     let mut import_collector = SpawnImportCollector::new();
@@ -459,7 +480,16 @@ pub(crate) fn collect_production_spawns_in_source(
     visitor.visit_file(&ast);
     let mut spawns = import_collector.reexported_spawns;
     spawns.extend(visitor.spawns);
-    Ok(spawns)
+    Ok((spawns, visitor.ignored_scoped_cancels))
+}
+
+#[cfg(test)]
+pub(crate) fn collect_production_spawns_in_source(
+    source: &str,
+    file_label: &str,
+) -> Result<Vec<ObservedSpawn>, String> {
+    collect_production_spawns_and_ignored_cancels_in_source(source, file_label)
+        .map(|(spawns, _)| spawns)
 }
 
 pub(crate) fn check_production_spawns(
@@ -494,12 +524,17 @@ pub(crate) fn check_production_spawns(
                 continue;
             }
         };
-        match collect_production_spawns_in_source(&source, &label) {
-            Ok(spawns) => {
+        match collect_production_spawns_and_ignored_cancels_in_source(&source, &label) {
+            Ok((spawns, ignored_cancels)) => {
                 for sp in spawns {
                     *observed
                         .entry((label.clone(), sp.enclosing_fn, sp.call_kind))
                         .or_insert(0) += 1;
+                }
+                for enclosing in ignored_cancels {
+                    violations.push(format!(
+                        "{label}::{enclosing}: `spawn_scoped` 丢弃了 scoped_cancel 令牌（使用 `_` 或 `_` 前缀参数）— Fiber 卸载与 `App::close()` 只取消该令牌而不会强制 abort Future，忽略它会导致关闭永久挂起"
+                    ));
                 }
             }
             Err(err) => violations.push(err),

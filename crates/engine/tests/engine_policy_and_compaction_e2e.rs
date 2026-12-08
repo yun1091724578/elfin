@@ -5,9 +5,9 @@ use elfin_context::ContextPlugin;
 use elfin_engine::{
     AgentEvent, AgentEventEnvelope, ApprovalDecision, ApprovalProvider, AssistantMessage,
     BudgetExceededReason, ContentBlock, EngineError, EngineErrorKind, EnginePlugin, EngineResult,
-    EngineService, GovernedToolPolicy, InMemorySessionStore, Message, ProviderErrorKind,
-    RunRequest, RunStatus, SessionAppend, SessionRecord, SessionStore, StopReason, ToolCallContext,
-    ToolDecision, ToolExecutionOutput, ToolPolicy, ToolSpec, TurnBudget, Usage, UserContent,
+    GovernedToolPolicy, InMemorySessionStore, Message, ProviderErrorKind, RunRequest, RunStatus,
+    SessionAppend, SessionRecord, SessionStore, StopReason, ToolCallContext, ToolDecision,
+    ToolExecutionOutput, ToolPolicy, ToolSpec, TurnBudget, Usage, UserContent,
     AGENT_EVENT_SCHEMA_VERSION, EVENT_AGENT_ANY, EVENT_AGENT_RUN_FINISHED, EVENT_AGENT_RUN_STARTED,
     EVENT_AGENT_TOOL_FINISHED, EVENT_AGENT_TOOL_STARTED, EVENT_AGENT_TURN_STARTED,
     TOOLS_SERVICE_KEY, TOOL_DENIED_PREFIX, TOOL_OUTCOME_UNKNOWN_PREFIX,
@@ -75,11 +75,7 @@ async fn t12a_context_policy_pruning_summarization_and_overflow_retry() {
         )
         .await
         .unwrap();
-        app.plugin(Arc::new(EnginePlugin::new()), allow_all_cfg())
-            .await
-            .unwrap();
-
-        let engine = EngineService::of(&app.root).unwrap();
+        let engine = common::mount_engine(&app, EnginePlugin::new(), allow_all_cfg()).await;
         let mut stream = engine
             .run_stream(RunRequest::user_text("ctx-prune", "read 3 big files"), None)
             .await
@@ -178,11 +174,7 @@ async fn t12a_context_policy_pruning_summarization_and_overflow_retry() {
         app.plugin(Arc::new(elfin_context::ContextPlugin::new()), json!({}))
             .await
             .unwrap();
-        app.plugin(Arc::new(EnginePlugin::new()), allow_all_cfg())
-            .await
-            .unwrap();
-
-        let engine = EngineService::of(&app.root).unwrap();
+        let engine = common::mount_engine(&app, EnginePlugin::new(), allow_all_cfg()).await;
         let mut stream = engine
             .run_stream(
                 RunRequest::user_text("overflow-ok", "analyze big output"),
@@ -284,14 +276,12 @@ async fn t12b_tool_policy_fail_closed_approval_doom_loop_and_spill() {
             .await
             .unwrap();
         // GovernedToolPolicy with NO ApprovalProvider -> read_only passes, write fails closed!
-        app.plugin(
-            Arc::new(EnginePlugin::new().with_tool_policy(Arc::new(GovernedToolPolicy::new()))),
+        let engine = common::mount_engine(
+            &app,
+            EnginePlugin::new().with_tool_policy(Arc::new(GovernedToolPolicy::new())),
             allow_all_cfg(),
         )
-        .await
-        .unwrap();
-
-        let engine = EngineService::of(&app.root).unwrap();
+        .await;
         let res = engine
             .run(RunRequest::user_text("gov-no-prov", "read and edit"), None)
             .await
@@ -404,14 +394,12 @@ async fn t12b_tool_policy_fail_closed_approval_doom_loop_and_spill() {
         app.plugin(Arc::new(MockToolsPlugin { svc: tools_svc }), Config::Null)
             .await
             .unwrap();
-        app.plugin(
-            Arc::new(EnginePlugin::new().with_tool_policy(policy)),
+        let engine = common::mount_engine(
+            &app,
+            EnginePlugin::new().with_tool_policy(policy),
             allow_all_cfg(),
         )
-        .await
-        .unwrap();
-
-        let engine = EngineService::of(&app.root).unwrap();
+        .await;
         let res = engine
             .run(RunRequest::user_text("gov-full", "test governance"), None)
             .await
@@ -499,14 +487,12 @@ async fn t12b_tool_policy_fail_closed_approval_doom_loop_and_spill() {
         app.plugin(Arc::new(MockToolsPlugin { svc: tools_svc }), Config::Null)
             .await
             .unwrap();
-        app.plugin(
-            Arc::new(EnginePlugin::new().with_tool_policy(Arc::new(RewritePolicy))),
+        let engine = common::mount_engine(
+            &app,
+            EnginePlugin::new().with_tool_policy(Arc::new(RewritePolicy)),
             allow_all_cfg(),
         )
-        .await
-        .unwrap();
-
-        let engine = EngineService::of(&app.root).unwrap();
+        .await;
         let res = engine
             .run(RunRequest::user_text("rw", "go"), None)
             .await
@@ -546,7 +532,7 @@ async fn t12c_observer_cordis_ctx_emit_lifecycle_and_hung_listener_bound() {
         app.plugin(Arc::new(ContextPlugin::new()), json!({}))
             .await
             .unwrap();
-        mount_allow_all_engine(&app).await;
+        let engine = mount_allow_all_engine(&app).await;
 
         let topics = Arc::new(Mutex::new(Vec::<String>::new()));
         let any_seqs = Arc::new(Mutex::new(Vec::<u64>::new()));
@@ -574,10 +560,13 @@ async fn t12c_observer_cordis_ctx_emit_lifecycle_and_hung_listener_bound() {
                     assert_eq!(env.v, AGENT_EVENT_SCHEMA_VERSION);
                     topics.lock().unwrap().push(topic.to_string());
                     if topic == EVENT_AGENT_RUN_FINISHED {
-                        if let Ok(eng) = EngineService::of(&root) {
-                            if let Ok(snap) = eng.get_session(&env.session_id).await {
-                                finished_idle.store(!snap.is_running, Ordering::SeqCst);
-                            }
+                        if let Ok(snap) = elfin_contracts::EngineContractClient::new(&root)
+                            .get_session(elfin_ir::SessionRequest {
+                                session_id: env.session_id.clone(),
+                            })
+                            .await
+                        {
+                            finished_idle.store(!snap.is_running, Ordering::SeqCst);
                         }
                     }
                     None
@@ -602,7 +591,6 @@ async fn t12c_observer_cordis_ctx_emit_lifecycle_and_hung_listener_bound() {
             })
         });
 
-        let engine = EngineService::of(&app.root).unwrap();
         let res = engine
             .run(RunRequest::user_text("obs-1", "ping"), None)
             .await
@@ -651,7 +639,7 @@ async fn t12c_observer_cordis_ctx_emit_lifecycle_and_hung_listener_bound() {
         )
         .await
         .unwrap();
-        mount_allow_all_engine(&app).await;
+        let engine = mount_allow_all_engine(&app).await;
         app.root.on(EVENT_AGENT_RUN_FINISHED, |_| {
             Box::pin(async {
                 std::future::pending::<()>().await;
@@ -659,7 +647,6 @@ async fn t12c_observer_cordis_ctx_emit_lifecycle_and_hung_listener_bound() {
             })
         });
 
-        let engine = EngineService::of(&app.root).unwrap();
         let res = tokio::time::timeout(
             Duration::from_secs(2),
             engine.run(RunRequest::user_text("obs-hung", "hi"), None),
@@ -726,16 +713,12 @@ async fn t13_phase1_orphan_repair_turn1_budget_flush_grace_retention_and_store_g
         )
         .await
         .unwrap();
-        app.plugin(
-            Arc::new(
-                EnginePlugin::new().with_session_store(Arc::clone(&store) as Arc<dyn SessionStore>),
-            ),
+        let engine = common::mount_engine(
+            &app,
+            EnginePlugin::new().with_session_store(Arc::clone(&store) as Arc<dyn SessionStore>),
             allow_all_cfg(),
         )
-        .await
-        .unwrap();
-
-        let engine = EngineService::of(&app.root).unwrap();
+        .await;
         let res = engine
             .run(RunRequest::resume("crashed-sess"), None)
             .await
@@ -791,9 +774,7 @@ async fn t13_phase1_orphan_repair_turn1_budget_flush_grace_retention_and_store_g
         app.plugin(Arc::new(ContextPlugin::new()), json!({}))
             .await
             .unwrap();
-        mount_allow_all_engine(&app).await;
-
-        let engine = EngineService::of(&app.root).unwrap();
+        let engine = mount_allow_all_engine(&app).await;
         let mut req = RunRequest::user_text("t1-budget-flush", "remember my prompt");
         req.budget = Some(TurnBudget {
             max_turns: Some(5),
@@ -907,14 +888,12 @@ async fn t13_phase1_orphan_repair_turn1_budget_flush_grace_retention_and_store_g
         )
         .await
         .unwrap();
-        app.plugin(
-            Arc::new(EnginePlugin::new()),
+        let engine = common::mount_engine(
+            &app,
+            EnginePlugin::new(),
             json!({ "cancel_grace_ms": 500, "approval_mode": "allow_all" }),
         )
-        .await
-        .unwrap();
-
-        let engine = EngineService::of(&app.root).unwrap();
+        .await;
         let mut st = engine
             .run_stream(RunRequest::user_text("grace-retain", "do it"), None)
             .await
@@ -1005,13 +984,12 @@ async fn t13_phase1_orphan_repair_turn1_budget_flush_grace_retention_and_store_g
             )
             .await
             .unwrap();
-            app.plugin(
-                Arc::new(EnginePlugin::new().with_session_store(Arc::new(SlowStore))),
+            let engine = common::mount_engine(
+                &app,
+                EnginePlugin::new().with_session_store(Arc::new(SlowStore)),
                 json!({ "store_timeout_ms": 80 }),
             )
-            .await
-            .unwrap();
-            let engine = EngineService::of(&app.root).unwrap();
+            .await;
             let err = tokio::time::timeout(Duration::from_secs(1), engine.get_session("slow-s"))
                 .await
                 .expect("store_timeout_ms must bound slow store calls")
@@ -1117,16 +1095,12 @@ async fn t14_phase2_kv_cache_frozen_checkpoint_persists_across_runs_and_scales_w
         )
         .await
         .unwrap();
-        app.plugin(
-            Arc::new(
-                EnginePlugin::new().with_session_store(Arc::clone(&store) as Arc<dyn SessionStore>),
-            ),
+        let engine = common::mount_engine(
+            &app,
+            EnginePlugin::new().with_session_store(Arc::clone(&store) as Arc<dyn SessionStore>),
             allow_all_cfg(),
         )
-        .await
-        .unwrap();
-
-        let engine = EngineService::of(&app.root).unwrap();
+        .await;
         let r1 = engine
             .run(RunRequest::user_text("kv-sess", "start long task"), None)
             .await
@@ -1232,9 +1206,7 @@ async fn t14_phase2_kv_cache_frozen_checkpoint_persists_across_runs_and_scales_w
         app.plugin(Arc::new(ContextPlugin::new()), json!({}))
             .await
             .unwrap();
-        mount_allow_all_engine(&app).await;
-
-        let engine = EngineService::of(&app.root).unwrap();
+        let engine = mount_allow_all_engine(&app).await;
         let res = engine
             .run(RunRequest::user_text("win-4k", "read twice"), None)
             .await

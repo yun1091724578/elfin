@@ -1,13 +1,15 @@
+use crate::app::close_on_error;
 use cordis::core::run_blocking_io;
-use cordis::core::{App, CancelToken};
+use cordis::core::{App, CallOptions, CancelToken};
 use elfin_context::{
     estimate_context_tokens, ContextPlugin, ContextPolicy, ContextPolicyConfig, ContextView,
     DefaultContextPolicy,
 };
+use elfin_contracts::EngineContractClient;
 use elfin_engine::{
-    AssistantMessage, CompactionCheckpoint, ContentBlock, EnginePlugin, EngineService, Message,
-    RunRequest, SessionApprovalPlugin, SessionApprovalService, StopReason, ToolDefinition,
-    ToolResultMessage, TurnBudget, Usage, UserContent,
+    AssistantMessage, CompactionCheckpoint, ContentBlock, EnginePlugin, Message, RunRequest,
+    SessionApprovalPlugin, SessionApprovalService, StopReason, ToolDefinition, ToolResultMessage,
+    TurnBudget, Usage, UserContent,
 };
 use elfin_ir::{Api, ImageContent};
 use elfin_provider::ProviderPlugin;
@@ -376,28 +378,33 @@ pub async fn run_head_benchmark() -> Result<HeadBenchReport, String> {
 
     for _ in 0..10 {
         std::hint::black_box(estimate_context_tokens(Some(sys_prompt), &messages, &tools));
-        let _ = std::hint::black_box(
-            policy
-                .prepare_context(ContextView {
-                    session_id: "head-bench",
-                    run_id: "hb-warm",
-                    turn: 30,
-                    model_alias: Some("bench-model"),
-                    model_context_window: None,
-                    model_max_output_tokens: None,
-                    system_prompt: Some(sys_prompt),
-                    messages: &messages,
-                    compaction_checkpoint: Some(&checkpoint),
-                    tools: &tools,
-                    tool_choice: None,
-                    compaction_level: 0,
-                    usage_checkpoint: None,
-                    ctx: &app.root,
-                    cancel: &cancel,
-                })
-                .await
-                .map_err(|e| format!("warmup prepare_context: {e}"))?,
-        );
+        let prepared = match policy
+            .prepare_context(ContextView {
+                session_id: "head-bench",
+                run_id: "hb-warm",
+                turn: 30,
+                model_alias: Some("bench-model"),
+                model_context_window: None,
+                model_max_output_tokens: None,
+                system_prompt: Some(sys_prompt),
+                messages: &messages,
+                compaction_checkpoint: Some(&checkpoint),
+                tools: &tools,
+                tool_choice: None,
+                compaction_level: 0,
+                usage_checkpoint: None,
+                ctx: &app.root,
+                cancel: &cancel,
+            })
+            .await
+        {
+            Ok(prepared) => prepared,
+            Err(err) => {
+                app.close().await;
+                return Err(format!("warmup prepare_context: {err}"));
+            }
+        };
+        let _ = std::hint::black_box(prepared);
     }
 
     let mut est_samples = Vec::with_capacity(7);
@@ -415,7 +422,7 @@ pub async fn run_head_benchmark() -> Result<HeadBenchReport, String> {
     for _ in 0..7 {
         let t0 = Instant::now();
         for _ in 0..25 {
-            let p = policy
+            let p = match policy
                 .prepare_context(ContextView {
                     session_id: "head-bench",
                     run_id: "hb-bench",
@@ -434,7 +441,13 @@ pub async fn run_head_benchmark() -> Result<HeadBenchReport, String> {
                     cancel: &cancel,
                 })
                 .await
-                .map_err(|e| format!("bench prepare_context: {e}"))?;
+            {
+                Ok(p) => p,
+                Err(err) => {
+                    app.close().await;
+                    return Err(format!("bench prepare_context: {err}"));
+                }
+            };
             std::hint::black_box(p);
         }
         proj_samples.push((t0.elapsed().as_micros() as u64) / 25);
@@ -817,41 +830,53 @@ async fn run_meta_rsi_head_live_in_wt(
     .map_err(|e| format!("head baseline blocking error: {e}"))??;
 
     let app = App::new();
-    app.plugin(
-        Arc::new(ProviderPlugin::new()),
-        crate::runner::build_live_provider_config_with_alias(
-            &cfg.base_url,
-            &cfg.model,
-            api_key_ref,
-            "proposer",
-            4096,
-        ),
+    let (app, _) = close_on_error(
+        app.plugin(
+            Arc::new(ProviderPlugin::new()),
+            crate::runner::build_live_provider_config_with_alias(
+                &cfg.base_url,
+                &cfg.model,
+                api_key_ref,
+                "proposer",
+                4096,
+            ),
+        )
+        .await
+        .map_err(|e| format!("mount live provider: {e}")),
+        app,
     )
-    .await
-    .map_err(|e| format!("mount live provider: {e}"))?;
-    app.plugin(
-        Arc::new(ToolsPlugin::new()),
-        json!({
-            "workspace_root": wt.to_string_lossy(),
-            "enable_shell": true,
-            "shell_env_allowlist": [
-                "PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "COMSPEC", "TEMP", "TMP", "TMPDIR",
-                "HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH",
-                "RUSTUP_HOME", "RUSTUP_TOOLCHAIN", "CARGO_HOME", "RUSTC", "CARGO", "RUSTFLAGS",
-                "CARGO_TARGET_DIR", "LOCALAPPDATA"
-            ]
-        }),
+    .await?;
+    let (app, _) = close_on_error(
+        app.plugin(
+            Arc::new(ToolsPlugin::new()),
+            json!({
+                "workspace_root": wt.to_string_lossy(),
+                "enable_shell": true,
+                "shell_env_allowlist": [
+                    "PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "COMSPEC", "TEMP", "TMP", "TMPDIR",
+                    "HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH",
+                    "RUSTUP_HOME", "RUSTUP_TOOLCHAIN", "CARGO_HOME", "RUSTC", "CARGO", "RUSTFLAGS",
+                    "CARGO_TARGET_DIR", "LOCALAPPDATA"
+                ]
+            }),
+        )
+        .await
+        .map_err(|e| format!("mount live tools: {e}")),
+        app,
     )
-    .await
-    .map_err(|e| format!("mount live tools: {e}"))?;
-    app.plugin(
-        Arc::new(SessionApprovalPlugin::new(Arc::new(
-            SessionApprovalService::new(),
-        ))),
-        json!({}),
+    .await?;
+    let (app, _) = close_on_error(
+        app.plugin(
+            Arc::new(SessionApprovalPlugin::new(Arc::new(
+                SessionApprovalService::new(),
+            ))),
+            json!({}),
+        )
+        .await
+        .map_err(|e| format!("mount live approval: {e}")),
+        app,
     )
-    .await
-    .map_err(|e| format!("mount live approval: {e}"))?;
+    .await?;
 
     let sys = "You are an autonomous Rust runtime performance engineer optimizing clean `elfin` HEAD (zero synthetic regressions).\n\
         Rules:\n\
@@ -861,17 +886,25 @@ async fn run_meta_rsi_head_live_in_wt(
         4. Keep ALL semantic invariants intact: exact ASCII/CJK/image token calibration, exact `[pruned old tool_result ...]` formatting, `pruned_until` hysteresis watermark, `compaction_level` escalation, and zero `std::fs` / `Command::output()` / `.spawn()` inside `async fn`.\n\
         5. Make clean incremental edits and verify via `shell` with `CARGO_TARGET_DIR` set to the pre-warmed target dir using `cargo test --locked --offline -p elfin-context -p elfin-engine` and `cargo clippy --locked --offline -p elfin-context -p elfin-engine --all-targets -- -D warnings` before finishing.";
 
-    app.plugin(Arc::new(ContextPlugin::new()), json!({}))
-        .await
-        .map_err(|e| format!("mount live context: {e}"))?;
-    app.plugin(
-        Arc::new(EnginePlugin::new()),
-        json!({ "default_model": "proposer", "approval_mode": "allow_all", "default_system_prompt": sys }),
+    let (app, _) = close_on_error(
+        app.plugin(Arc::new(ContextPlugin::new()), json!({}))
+            .await
+            .map_err(|e| format!("mount live context: {e}")),
+        app,
     )
-    .await
-    .map_err(|e| format!("mount live engine: {e}"))?;
+    .await?;
+    let (app, _) = close_on_error(
+        app.plugin(
+            Arc::new(EnginePlugin::new()),
+            json!({ "default_model": "proposer", "approval_mode": "allow_all", "default_system_prompt": sys }),
+        )
+        .await
+        .map_err(|e| format!("mount live engine: {e}")),
+        app,
+    )
+    .await?;
 
-    let engine = EngineService::of(&app.root).map_err(|e| format!("resolve engine@1: {e}"))?;
+    let engine = EngineContractClient::new(&app.root);
     let session_id = "meta-rsi-head";
     let mut rounds = Vec::new();
     let mut promoted = false;
@@ -912,7 +945,7 @@ async fn run_meta_rsi_head_live_in_wt(
             max_wall_time_ms: Some(240_000),
             max_cost_usd: None,
         });
-        let res = engine.run(req, None).await;
+        let res = engine.run_with(req, CallOptions::new()).await;
         let (turns, tool_calls, in_tok, out_tok, cache_tok) = match res {
             Ok(r) => (
                 r.turns,
@@ -932,11 +965,18 @@ async fn run_meta_rsi_head_live_in_wt(
         let hr_g = host_repo_root.to_path_buf();
         let wt_g = wt.to_path_buf();
         let td_g = target_dir.clone();
-        let g = run_blocking_io(CancelToken::new(), move |_| {
+        let g = match run_blocking_io(CancelToken::new(), move |_| {
             evaluate_head_worktree_gates_sync(&hr_g, &wt_g, &td_g)
         })
         .await
-        .map_err(|e| format!("head gate blocking error: {e}"))?;
+        .map_err(|e| format!("head gate blocking error: {e}"))
+        {
+            Ok(g) => g,
+            Err(err) => {
+                app.close().await;
+                return Err(err);
+            }
+        };
 
         let pareto_res = g
             .head_bench
@@ -994,11 +1034,19 @@ async fn run_meta_rsi_head_live_in_wt(
             }
             let wt_c = wt.to_path_buf();
             let reason_c = reason.clone();
-            let (sha, stat) = run_blocking_io(CancelToken::new(), move |_| {
+            let commit_result = run_blocking_io(CancelToken::new(), move |_| {
                 commit_winning_worktree_sync(&wt_c, &reason_c)
             })
             .await
-            .map_err(|e| format!("commit winning blocking error: {e}"))??;
+            .map_err(|e| format!("commit winning blocking error: {e}"))
+            .and_then(|result| result);
+            let (sha, stat) = match commit_result {
+                Ok(committed) => committed,
+                Err(err) => {
+                    app.close().await;
+                    return Err(err);
+                }
+            };
             winning_branch = Some(branch.to_string());
             winning_commit = Some(sha);
             diff_stat = Some(stat);

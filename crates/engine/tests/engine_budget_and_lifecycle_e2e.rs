@@ -1,9 +1,10 @@
 use async_trait::async_trait;
 use bytes::Bytes;
 use cordis::core::{
-    scope_correlation, App, BoxFuture, CallContext, Config, Ctx, Dyn, ExternService, Inject,
-    Outcome, Plugin,
+    scope_correlation, App, BoxFuture, CallContext, CallOptions, Config, Ctx, Dyn, ExternService,
+    Inject, Outcome, Plugin,
 };
+use elfin_contracts::{EngineContractClient, EngineContractService};
 use elfin_engine::{
     AgentEvent, BudgetExceededReason, EngineError, EngineErrorKind, EnginePlugin,
     EnginePluginConfig, EngineResult, EngineService, InMemorySessionStore, Message, RunRequest,
@@ -79,14 +80,12 @@ async fn t5_steer_three_timings_queue_bounds_late_steer_and_unconsumed_return() 
         app.plugin(Arc::new(MockToolsPlugin { svc: tools_svc }), Config::Null)
             .await
             .unwrap();
-        app.plugin(
-            Arc::new(EnginePlugin::new()),
+        let engine = common::mount_engine(
+            &app,
+            EnginePlugin::new(),
             json!({ "max_steer_queue": 2, "approval_mode": "allow_all" }),
         )
-        .await
-        .unwrap();
-
-        let engine = EngineService::of(&app.root).unwrap();
+        .await;
         let mut st = engine
             .run_stream(RunRequest::user_text("steer-batch", "start"), None)
             .await
@@ -195,9 +194,7 @@ async fn t5_steer_three_timings_queue_bounds_late_steer_and_unconsumed_return() 
         )
         .await
         .unwrap();
-        mount_allow_all_engine(&app).await;
-
-        let engine = EngineService::of(&app.root).unwrap();
+        let engine = mount_allow_all_engine(&app).await;
         // Part 1: Steer arrives during Turn 1 before Stop -> Turn 2 executes seamlessly!
         let mut st = engine
             .run_stream(RunRequest::user_text("steer-stop", "q1"), None)
@@ -270,9 +267,7 @@ async fn t6_turn_budget_dual_face_trace_reload_and_app_close() {
         app.plugin(Arc::new(MockToolsPlugin { svc: tools_svc }), Config::Null)
             .await
             .unwrap();
-        mount_allow_all_engine(&app).await;
-
-        let engine = EngineService::of(&app.root).unwrap();
+        let engine = mount_allow_all_engine(&app).await;
         let mut req1 = RunRequest::user_text("b-turns", "go");
         req1.budget = Some(TurnBudget {
             max_turns: Some(1),
@@ -330,9 +325,7 @@ async fn t6_turn_budget_dual_face_trace_reload_and_app_close() {
         app.plugin(Arc::new(MockToolsPlugin { svc: tools_svc }), Config::Null)
             .await
             .unwrap();
-        mount_allow_all_engine(&app).await;
-
-        let engine = EngineService::of(&app.root).unwrap();
+        let engine = mount_allow_all_engine(&app).await;
         let mut req = RunRequest::user_text("b-wall", "go");
         req.budget = Some(TurnBudget {
             max_turns: Some(5),
@@ -404,8 +397,8 @@ async fn t6_turn_budget_dual_face_trace_reload_and_app_close() {
         .unwrap();
         assert_eq!(val["status"], "completed");
 
-        // Unknown field on wire `run` request AND direct `ExternService::call` unknown method
-        // both return structured ADR 0004 `ErrorPayload`.
+        // Unknown fields and unknown methods are rejected by the generated contract adapter
+        // with diagnostics that identify the offending field/method and available methods.
         let bad_schema = app
             .root
             .call_iface(
@@ -420,25 +413,15 @@ async fn t6_turn_budget_dual_face_trace_reload_and_app_close() {
             )
             .await
             .unwrap_err();
-        assert_eq!(
-            bad_schema
-                .downcast_ref::<cordis::abi::ErrorPayload>()
-                .expect("expected ErrorPayload")
-                .code,
-            "engine.bad_request"
-        );
-        let eng_svc = EngineService::of(&app.root).unwrap();
+        assert!(bad_schema.to_string().contains("unknown_field"));
+        let eng_svc =
+            EngineContractService::adapter(EngineContractService::local_direct(&app.root).unwrap());
         let bad_method = eng_svc
             .call(CallContext::detached(None), "nope".to_string(), json!({}))
             .await
             .unwrap_err();
-        assert_eq!(
-            bad_method
-                .downcast_ref::<cordis::abi::ErrorPayload>()
-                .expect("expected ErrorPayload")
-                .code,
-            "engine.bad_request"
-        );
+        assert!(bad_method.to_string().contains("nope"));
+        assert!(bad_method.to_string().contains("run_stream"));
 
         // Verify TraceSink captured BOTH `engine@1.run` and downstream `provider@1.stream` with correlation_id.
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -528,9 +511,7 @@ async fn t6_turn_budget_dual_face_trace_reload_and_app_close() {
         )
         .await
         .unwrap();
-        mount_allow_all_engine(&app).await;
-
-        let engine = EngineService::of(&app.root).unwrap();
+        let engine = mount_allow_all_engine(&app).await;
         let mut st = engine
             .run_stream(RunRequest::user_text("closing", "hang"), None)
             .await
@@ -560,12 +541,15 @@ async fn t6b_default_in_memory_store_clears_when_provider_restarts_and_session_b
         )
         .await
         .unwrap();
+    let engine_plugin = Arc::new(EnginePlugin::new());
     let engine_fiber = app
-        .plugin(Arc::new(EnginePlugin::new()), allow_all_cfg())
+        .plugin(
+            Arc::clone(&engine_plugin) as Arc<dyn Plugin>,
+            allow_all_cfg(),
+        )
         .await
         .unwrap();
-
-    let engine = EngineService::of(&app.root).unwrap();
+    let engine = engine_plugin.service().unwrap();
     engine
         .run(RunRequest::user_text("ephemeral", "hi"), None)
         .await
@@ -583,7 +567,7 @@ async fn t6b_default_in_memory_store_clears_when_provider_restarts_and_session_b
     // Restarting required dependency `provider@1` restarts engine fiber and clears default memory store.
     prov_fiber.restart().await.unwrap();
     engine_fiber.settle().await;
-    let engine2 = EngineService::of(&app.root).unwrap();
+    let engine2 = engine_plugin.service().unwrap();
     assert!(
         engine2
             .get_session("ephemeral")
@@ -620,10 +604,7 @@ async fn t6b_default_in_memory_store_clears_when_provider_restarts_and_session_b
     )
     .await
     .unwrap();
-    app2.plugin(Arc::new(EnginePlugin::new()), allow_all_cfg())
-        .await
-        .unwrap();
-    let eng = EngineService::of(&app2.root).unwrap();
+    let eng = common::mount_engine(&app2, EnginePlugin::new(), allow_all_cfg()).await;
     let _active_stream = eng
         .run_stream(RunRequest::user_text("busy-s", "first"), None)
         .await
@@ -712,14 +693,12 @@ async fn t7_hardening_slow_consumer_close_timeout_bounds_hanging_tools_store_err
         )
         .await
         .unwrap();
-        app.plugin(
-            Arc::new(EnginePlugin::new()),
+        let engine = common::mount_engine(
+            &app,
+            EnginePlugin::new(),
             json!({ "event_channel_capacity": 2, "approval_mode": "allow_all" }),
         )
-        .await
-        .unwrap();
-
-        let engine = EngineService::of(&app.root).unwrap();
+        .await;
         // Consumer deliberately does NOT poll `st.next()` so the 2-slot mpsc fills completely.
         let mut st = engine
             .run_stream(RunRequest::user_text("slow-close", "stream lots"), None)
@@ -769,8 +748,7 @@ async fn t7_hardening_slow_consumer_close_timeout_bounds_hanging_tools_store_err
         )
         .await
         .unwrap();
-        mount_allow_all_engine(&app).await;
-        let engine = EngineService::of(&app.root).unwrap();
+        let engine = mount_allow_all_engine(&app).await;
 
         let mut req_wall = RunRequest::user_text("overflow-wall", "hi");
         req_wall.budget = Some(TurnBudget {
@@ -864,9 +842,7 @@ async fn t7_hardening_slow_consumer_close_timeout_bounds_hanging_tools_store_err
         )
         .await
         .unwrap();
-        mount_allow_all_engine(&app).await;
-
-        let engine = EngineService::of(&app.root).unwrap();
+        let engine = mount_allow_all_engine(&app).await;
 
         // 3a: Cancel interrupts hanging `tools@1::list`.
         let mut st = engine
@@ -951,14 +927,12 @@ async fn t7_hardening_slow_consumer_close_timeout_bounds_hanging_tools_store_err
         )
         .await
         .unwrap();
-        app.plugin(
-            Arc::new(EnginePlugin::new().with_session_store(store)),
+        let engine = common::mount_engine(
+            &app,
+            EnginePlugin::new().with_session_store(store),
             allow_all_cfg(),
         )
-        .await
-        .unwrap();
-
-        let engine = EngineService::of(&app.root).unwrap();
+        .await;
         let res = engine
             .run(RunRequest::user_text("persist-fail", "hello"), None)
             .await
@@ -992,14 +966,12 @@ async fn t7_hardening_slow_consumer_close_timeout_bounds_hanging_tools_store_err
         )
         .await
         .unwrap();
-        app.plugin(
-            Arc::new(EnginePlugin::new()),
+        let engine = common::mount_engine(
+            &app,
+            EnginePlugin::new(),
             json!({ "max_sessions": 1, "approval_mode": "allow_all" }),
         )
-        .await
-        .unwrap();
-
-        let engine = EngineService::of(&app.root).unwrap();
+        .await;
         assert_eq!(
             engine
                 .run(RunRequest::user_text("s1", "hi 1"), None)
@@ -1106,10 +1078,7 @@ async fn t7_hardening_slow_consumer_close_timeout_bounds_hanging_tools_store_err
                         )
                         .map_err(|e| -> cordis::core::Error { Box::new(e) })?,
                     );
-                    ctx.provide(
-                        ENGINE_SERVICE_KEY,
-                        Dyn::shared(Arc::clone(&svc)).with_adapter(svc),
-                    )?;
+                    EngineContractService::provide(&ctx, svc)?;
                     Ok(())
                 })
             }
@@ -1143,9 +1112,12 @@ async fn t7_hardening_slow_consumer_close_timeout_bounds_hanging_tools_store_err
             .await
             .unwrap();
 
-        let engine = EngineService::of(&app.root).unwrap();
+        let engine = EngineContractClient::new(&app.root);
         let res = engine
-            .run(RunRequest::user_text("direct-ctx", "ping it"), None)
+            .run_with(
+                RunRequest::user_text("direct-ctx", "ping it"),
+                CallOptions::new(),
+            )
             .await
             .unwrap();
         assert_eq!(res.status, RunStatus::Completed);

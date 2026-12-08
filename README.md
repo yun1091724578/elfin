@@ -34,7 +34,7 @@ $env:DEEPSEEK_API_KEY = "sk-..."
 ## 核心模块
 
 - **`elfin-ir`**：零异步运行时、零 HTTP、零 Cordis 依赖的轻量核心契约 crate（仅依赖 `serde` / `serde_json` / `thiserror`，提供 `AgentEventEnvelope`、`RunRequest`、`RunResult`、`ToolSpec`、`WireModelSummary`、`ErrorPayload` 映射与凭据脱敏原语）。
-- **`elfin-contracts`**：Tier-0 跨服务强类型契约 crate，以 `#[cordis::service(envelope = "object")]` 声明 `approval@1`、`context@1`、`session@1`、`provider@1` 与 `tools@1` 的服务 trait 与强类型 `<Trait>Client`，使 `engine@1` 与所有 Tier-1 实现完全解耦。
+- **`elfin-contracts`**：Tier-0 跨服务强类型契约 crate，以 `#[cordis::service(envelope = "object")]` 声明 `approval@1`、`context@1`、`session@1`、`provider@1`、`tools@1` 与 `engine@1` 的服务 trait 与强类型 `<Trait>Client`，使各服务实现完全解耦。CLI 与 eval 的 Engine 生产路径统一经由 `EngineContractClient` 调用，保留鉴权、拦截、追踪与协作取消。
 - **`context@1`（`elfin-context`）**：Tier-1 上下文管理插件，提供 KV-Cache 友好 `CompactionCheckpoint` 投影、确定性 `microCompact` 工具输出折叠、头尾摘要（经 `provider@1::complete`）、有界溢出升级与多语种 token 估算（`prepare` / `on_overflow` / `estimate`），并支持 `Config` 热更新。
 - **`provider@1`**：支持 OpenAI Completions / Responses、Anthropic Messages、SSE 流式与工具调用、结构化重试、凭据脱敏与离线 Tape 回放。
 - **`tools@1`**：工作区路径约束与核心工具（`read_file`、`read_image`、`search_files`、`write_file`、`edit_file`、`shell`）；基于 `rust-cordis-process` 的 T3 子进程隔离（`RemoteToolsPlugin` + `elfin-tools-worker`）；Stdio MCP Client 与 `CompositeToolsPlugin`；工具流式输出。
@@ -55,13 +55,13 @@ $env:DEEPSEEK_API_KEY = "sk-..."
 
 ## 契约锚点
 
-- **强类型契约与方法矩阵**：`approval@1`、`context@1`、`session@1`、`provider@1`、`tools@1` 全部由 `elfin-contracts` 的 `#[cordis::service(envelope = "object")]` 定义并默认通过强类型 `<Trait>Client` 调用；`provider@1` 的 `list_models` / `complete` 为值方法（流面退化为单元素流），`stream` 为流专用方法（`#[stream]`）；`tools@1` 提供 `list` / `execute` 与流专用 `execute_stream`（`#[stream]`），在 T1、T3、MCP 与 Composite 实现间统一。
+- **强类型契约与方法矩阵**：`approval@1`、`context@1`、`session@1`、`provider@1`、`tools@1` 与 `engine@1` 全部由 `elfin-contracts` 的 `#[cordis::service(envelope = "object")]` 定义并默认通过强类型 `<Trait>Client` 调用；`provider@1` 的 `list_models` / `complete` 为值方法（流面退化为单元素流），`stream` 为流专用方法（`#[stream]`）；`tools@1` 提供 `list` / `execute` 与流专用 `execute_stream`（`#[stream]`），在 T1、T3、MCP 与 Composite 实现间统一；`engine@1` 的 `run` 为值方法，`run_stream` 为流专用方法。
 - **凭证安全**：JSON 面仅接受已注册模型别名，拒绝内联模型；对外摘要、`Debug`、错误消息与 Tape 均脱敏密钥与 URL 凭据；默认禁用 HTTP 自动重定向。
 - **归因优先级**：仅两级——**宿主 Cordis 作用域 (`current_correlation_id()`) → `options.correlation_id`**，不读取 `caller_meta`。
-- **错误契约（`rust-cordis` ADR 0004 / ADR 0013 / ADR 0015）**：服务在值面与流面（通过 `StreamSink::fail_error_payload` / `fail_after_drain_payload`）统一返回结构化 `cordis::core::ErrorPayload`（与 `cordis::abi::ErrorPayload` 严格同一 `TypeId`），并在 T1/T3 `TraceSink` 中保留精确错误码与 `variant_sha256`。
+- **错误契约（`rust-cordis` ADR 0004 / ADR 0013 / ADR 0015）**：服务在值面与流面（通过 `StreamSink::fail_error_payload` / `fail_after_drain_payload`）统一返回结构化 `cordis::core::ErrorPayload`（与 `cordis::abi::ErrorPayload` 严格同一 `TypeId`），并在 T1/T3 `TraceSink` 中保留精确错误码与 `variant_sha256`。Engine 的 DTO 解码与未知方法诊断交由宏标准适配器处理，不再由手写分派特判为 `engine.bad_request`。
 - **声明式能力、超时与协作取消**：`EnginePlugin` 静态声明 `optional_inject`；主循环通过 `CallOptions::with_cancel` 与 `CallOptions::with_timeout` 跨 T1/T3 传播运行取消与单工具截止时间；阻塞 I/O 统一经 `cordis::core::run_blocking_io` 卸载。
 - **受管并发**：异步任务全部经 `Ctx::spawn_scoped` 绑定到所属 fiber 生命周期，生产源码裸 `spawn` 受 `xtask arch` 白名单守卫。
-- **流式终态**：已启动的 `stream` 总是以唯一 `Done` 或 `Error`（含 `partial`）事件结算后关闭。
+- **流式终态**：Provider 流以唯一 `Done` 或 `Error`（含 `partial`）领域事件结算；`Error` 后还必须以结构化传输 `Err` 关闭，不得将错误事件后的 EOF 当作成功。Engine 的 `RunFailed` / `RunCancelled` 仍是领域终态，传输错误单独通过流 `Err` 传播。
 - **T3 进程隔离边界**：`RemoteToolsPlugin` 提供故障域、资源上限与凭据隔离，**不是** OS 安全沙箱，不得宣称为沙箱。
 
 ## 构建与门禁

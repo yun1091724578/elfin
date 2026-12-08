@@ -220,6 +220,7 @@ dependencies = [
  "async-trait",
  "bytes",
  "elfin-context",
+ "elfin-contracts",
  "elfin-engine",
  "elfin-ir",
  "elfin-provider",

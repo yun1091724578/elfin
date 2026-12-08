@@ -2,7 +2,7 @@
 //! [`PassThroughContextPolicy`] fallback, and wire recovery sanitization helpers.
 
 use crate::config::{ContextBackendMode, EnginePluginConfig};
-use crate::error::{EngineError, EngineResult};
+use crate::error::{preserve_remote_error, EngineError, EngineResult};
 use cordis::core::{BoxFuture, CallOptions, CancelToken, Ctx};
 use elfin_ir::{
     CompactionCheckpoint, ContentBlock, Context, ContextOverflowRequest, ContextPrepareRequest,
@@ -153,16 +153,19 @@ fn map_context_rpc_error(err: cordis::core::Error, cancel: &CancelToken) -> Engi
     if payload.category == "cancel"
         || matches!(payload.code.as_str(), "context.cancelled" | "host_cancel")
     {
-        return EngineError::cancelled(payload.error);
+        return preserve_remote_error(EngineError::cancelled(payload.error.clone()), &payload);
     }
     if cancel.is_cancelled() && payload.code == "unknown" {
         return EngineError::cancelled(format!("context@1 call cancelled: {err}"));
     }
     if payload.code != "unknown" {
-        return EngineError::protocol(format!(
-            "context@1 call failed ({}): {}",
-            payload.code, payload.error
-        ));
+        return preserve_remote_error(
+            EngineError::protocol(format!(
+                "context@1 call failed ({}): {}",
+                payload.code, payload.error
+            )),
+            &payload,
+        );
     }
     EngineError::protocol(format!("context@1 call failed: {err}"))
 }
@@ -339,4 +342,30 @@ pub(crate) fn context_byte_size(ctx: &Context) -> usize {
         }
     }
     bytes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::{EngineErrorExt, EngineErrorKind};
+    use cordis::core::ErrorPayload;
+
+    #[test]
+    fn context_rpc_error_preserves_remote_payload() {
+        let remote = ErrorPayload::new("context backend unavailable")
+            .with_code("context.unavailable")
+            .with_category("lifecycle")
+            .with_certainty("not_executed")
+            .with_retry("safe")
+            .with_detail(serde_json::json!({"operation": "prepare"}));
+        let err: cordis::core::Error = Box::new(remote);
+        let mapped = map_context_rpc_error(err, &CancelToken::new());
+        assert_eq!(mapped.kind, EngineErrorKind::Protocol);
+        let payload = mapped.to_abi_error_payload();
+        assert_eq!(payload.code, "context.unavailable");
+        assert_eq!(payload.category, "lifecycle");
+        assert_eq!(payload.certainty, "not_executed");
+        assert_eq!(payload.retry, "safe");
+        assert_eq!(payload.detail, serde_json::json!({"operation": "prepare"}));
+    }
 }

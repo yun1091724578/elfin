@@ -16,14 +16,59 @@ use crate::settings::{
     settings_match_target_scope, switch_settings_provider, CliSettings,
 };
 use cordis::core::run_blocking_io;
-use cordis::core::{CancelToken, Ctx, ResolveError};
-use elfin_engine::{EngineService, RunRequest, RunStatus, UserContent};
+use cordis::core::{to_error_payload, AsyncStream, CallOptions, CancelToken, Ctx, ResolveError};
+use elfin_contracts::EngineContractClient;
+use elfin_engine::{
+    AgentEventEnvelope, EngineErrorKind, RunRequest, RunResult, RunStatus, UserContent,
+};
 use elfin_provider::ProviderService;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 pub const CLI_SERVICE_KEY: &str = "cli@1";
+
+fn engine_error_message(err: &cordis::core::Error) -> String {
+    let payload = to_error_payload(err.as_ref());
+    let kind = payload
+        .detail
+        .get("kind")
+        .cloned()
+        .and_then(|value| serde_json::from_value::<EngineErrorKind>(value).ok());
+    let message = payload
+        .detail
+        .get("message")
+        .and_then(|value| value.as_str())
+        .unwrap_or(&payload.error);
+    match kind {
+        Some(kind) => format!("{kind:?}: {message}"),
+        None => format!("{}: {message}", payload.code),
+    }
+}
+
+async fn consume_engine_stream(
+    stream: &mut AsyncStream,
+    mut on_event: impl FnMut(AgentEventEnvelope),
+) -> Result<RunResult, String> {
+    let mut terminal = None;
+    loop {
+        let value = match stream.next().await {
+            Ok(Some(value)) => value,
+            Ok(None) => break,
+            Err(err) => return Err(engine_error_message(&err)),
+        };
+        let envelope = serde_json::from_value::<AgentEventEnvelope>(value)
+            .map_err(|err| format!("Protocol: failed to decode engine agent event: {err}"))?;
+        if let Some(result) = envelope.terminal_result() {
+            if terminal.is_some() {
+                return Err("Protocol: engine run stream emitted multiple terminal results".into());
+            }
+            terminal = Some(result.clone());
+        }
+        on_event(envelope);
+    }
+    terminal.ok_or_else(|| "Protocol: engine run stream closed without a terminal result".into())
+}
 
 #[derive(Debug, Clone)]
 pub struct CliRunSummary {
@@ -60,7 +105,8 @@ impl PermissionMode {
 }
 
 pub struct CliService {
-    engine: Arc<EngineService>,
+    engine: EngineContractClient,
+    lifecycle_cancel: CancelToken,
     provider: Option<Arc<ProviderService>>,
     tools: Option<Arc<elfin_tools::ToolsService>>,
     config: CliPluginConfig,
@@ -71,21 +117,24 @@ pub struct CliService {
 
 impl CliService {
     pub fn new(
-        engine: Arc<EngineService>,
+        engine: EngineContractClient,
+        lifecycle_cancel: CancelToken,
         config: CliPluginConfig,
         io: Arc<dyn TerminalIo>,
     ) -> Self {
-        Self::with_provider(engine, None, config, io)
+        Self::with_provider(engine, lifecycle_cancel, None, config, io)
     }
 
     pub fn with_provider(
-        engine: Arc<EngineService>,
+        engine: EngineContractClient,
+        lifecycle_cancel: CancelToken,
         provider: Option<Arc<ProviderService>>,
         config: CliPluginConfig,
         io: Arc<dyn TerminalIo>,
     ) -> Self {
         Self {
             engine,
+            lifecycle_cancel,
             provider,
             tools: None,
             config,
@@ -127,6 +176,10 @@ impl CliService {
             .unwrap_or(true)
     }
 
+    fn engine_call_opts(&self) -> CallOptions {
+        CallOptions::new().with_cancel(self.lifecycle_cancel.clone())
+    }
+
     fn build_renderer(&self, has_prompts: bool) -> Renderer {
         let mode = resolve_ui_mode(
             self.config.mode,
@@ -157,15 +210,17 @@ impl CliService {
                 .or_else(|| self.config.model.clone());
         }
 
-        let effective_cancel = cancel.unwrap_or_default();
-        let mut stream = match self
-            .engine
-            .run_stream(req, Some(effective_cancel.clone()))
-            .await
-        {
-            Ok(s) => s,
+        let effective_cancel = match cancel {
+            Some(ext) => CancelToken::link_all([&self.lifecycle_cancel, &ext]),
+            None => self.lifecycle_cancel.child(),
+        };
+        let mut stream = match self.engine.run_stream_with(
+            req,
+            CallOptions::new().with_cancel(effective_cancel.clone()),
+        ) {
+            Ok(stream) => stream,
             Err(err) => {
-                let msg = format!("{:?}: {}", err.kind, err.message);
+                let msg = engine_error_message(&err);
                 renderer.render_error(&msg);
                 return CliRunSummary {
                     status: None,
@@ -178,7 +233,7 @@ impl CliService {
         };
 
         let mut turn_renderer = renderer.start_turn();
-        if renderer.mode() != ResolvedUiMode::Json && self.io.is_tty() {
+        let result = if renderer.mode() != ResolvedUiMode::Json && self.io.is_tty() {
             struct StopFlagGuard(Arc<AtomicBool>);
             impl Drop for StopFlagGuard {
                 fn drop(&mut self) {
@@ -189,23 +244,27 @@ impl CliService {
             let _stop_guard = StopFlagGuard(Arc::clone(&watch_stop));
             let stop_after = Arc::clone(&watch_stop);
             let stream_fut = async {
-                while let Some(envelope) = stream.next().await {
+                let result = consume_engine_stream(&mut stream, |envelope| {
                     turn_renderer.on_event(&envelope);
-                }
+                })
+                .await;
                 stop_after.store(true, Ordering::Release);
+                result
             };
             let watch_fut = self
                 .io
                 .watch_interrupt(effective_cancel.clone(), Arc::clone(&watch_stop));
-            tokio::join!(stream_fut, watch_fut);
+            let (result, _) = tokio::join!(stream_fut, watch_fut);
+            result
         } else {
-            while let Some(envelope) = stream.next().await {
+            consume_engine_stream(&mut stream, |envelope| {
                 turn_renderer.on_event(&envelope);
-            }
-        }
+            })
+            .await
+        };
         let (assistant_text, stats, last_error) = turn_renderer.finish();
 
-        match stream.result().await {
+        match result {
             Ok(res) => {
                 let exit_code = match res.status {
                     RunStatus::Completed => 0,
@@ -220,8 +279,7 @@ impl CliService {
                     error: last_error,
                 }
             }
-            Err(err) => {
-                let msg = format!("{:?}: {}", err.kind, err.message);
+            Err(msg) => {
                 renderer.render_error(&msg);
                 CliRunSummary {
                     status: None,
@@ -556,7 +614,7 @@ impl CliService {
         self.io
             .write_out(&format!("  {label} [{current_display}]: "));
         self.io.flush();
-        match self.io.read_line(self.engine.lifecycle_token()).await? {
+        match self.io.read_line(self.lifecycle_cancel.clone()).await? {
             Some(line) => {
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
@@ -675,7 +733,7 @@ impl CliService {
                     &history,
                     SLASH_COMMAND_CATALOG,
                     &workspace_files,
-                    self.engine.lifecycle_token(),
+                    self.lifecycle_cancel.clone(),
                 )
                 .await
             {
@@ -729,24 +787,36 @@ impl CliService {
                         }
                     }
                     SlashCommand::Exit => break,
-                    SlashCommand::Reset => match self.engine.reset_session(&session_id).await {
-                        Ok(()) => {
+                    SlashCommand::Reset => match self
+                        .engine
+                        .reset_session_with(
+                            elfin_ir::SessionRequest {
+                                session_id: session_id.clone(),
+                            },
+                            self.engine_call_opts(),
+                        )
+                        .await
+                    {
+                        Ok(_) => {
                             header.total_turns = 0;
                             header.total_in = 0;
                             header.total_out = 0;
                             header.total_cache_read = 0;
                             renderer.render_info("session reset");
                         }
-                        Err(err) => {
-                            renderer.render_error(&format!("{:?}: {}", err.kind, err.message))
-                        }
+                        Err(err) => renderer.render_error(&engine_error_message(&err)),
                     },
-                    SlashCommand::Sessions => match self.engine.list_sessions().await {
-                        Ok(ids) => renderer.render_info(&format!("sessions: {ids:?}")),
-                        Err(err) => {
-                            renderer.render_error(&format!("{:?}: {}", err.kind, err.message))
+                    SlashCommand::Sessions => {
+                        match self
+                            .engine
+                            .list_sessions_with(self.engine_call_opts())
+                            .await
+                        {
+                            Ok(response) => renderer
+                                .render_info(&format!("sessions: {:?}", response.session_ids)),
+                            Err(err) => renderer.render_error(&engine_error_message(&err)),
                         }
-                    },
+                    }
                     SlashCommand::Switch(target_id) => {
                         session_id = target_id;
                         header.session_id = session_id.clone();
@@ -756,11 +826,18 @@ impl CliService {
                         header.total_cache_read = 0;
                         renderer.render_info(&format!("switched session -> `{session_id}`"));
                     }
-                    SlashCommand::Compact => match self.engine.compact_session(&session_id).await {
+                    SlashCommand::Compact => match self
+                        .engine
+                        .compact_session_with(
+                            elfin_ir::SessionRequest {
+                                session_id: session_id.clone(),
+                            },
+                            self.engine_call_opts(),
+                        )
+                        .await
+                    {
                         Ok(summary) => renderer.render_info(&summary),
-                        Err(err) => {
-                            renderer.render_error(&format!("{:?}: {}", err.kind, err.message))
-                        }
+                        Err(err) => renderer.render_error(&engine_error_message(&err)),
                     },
                     SlashCommand::Shell => {
                         if let Some(tools) = &self.tools {
@@ -797,7 +874,14 @@ impl CliService {
                     SlashCommand::Fork(target_id) => {
                         match self
                             .engine
-                            .fork_session(&session_id, &target_id, None)
+                            .fork_session_with(
+                                elfin_ir::SessionForkRequest {
+                                    source_session_id: session_id.clone(),
+                                    target_session_id: target_id.clone(),
+                                    up_to_message_count: None,
+                                },
+                                self.engine_call_opts(),
+                            )
                             .await
                         {
                             Ok(rep) => {
@@ -808,18 +892,25 @@ impl CliService {
                                 session_id = target_id;
                                 header.session_id = session_id.clone();
                             }
-                            Err(err) => {
-                                renderer.render_error(&format!("{:?}: {}", err.kind, err.message))
-                            }
+                            Err(err) => renderer.render_error(&engine_error_message(&err)),
                         }
                     }
                     SlashCommand::Delete(del_id) => {
-                        match self.engine.delete_session(&del_id).await {
-                            Ok(deleted) => renderer
-                                .render_info(&format!("delete `{del_id}`: deleted={deleted}")),
-                            Err(err) => {
-                                renderer.render_error(&format!("{:?}: {}", err.kind, err.message))
-                            }
+                        match self
+                            .engine
+                            .delete_session_with(
+                                elfin_ir::SessionDeleteRequest {
+                                    session_id: del_id.clone(),
+                                },
+                                self.engine_call_opts(),
+                            )
+                            .await
+                        {
+                            Ok(response) => renderer.render_info(&format!(
+                                "delete `{del_id}`: deleted={}",
+                                response.deleted
+                            )),
+                            Err(err) => renderer.render_error(&engine_error_message(&err)),
                         }
                     }
                     SlashCommand::Model(next_model) => {
@@ -901,7 +992,7 @@ impl CliService {
                                     .select_menu(
                                         "Elfin Settings",
                                         &items,
-                                        self.engine.lifecycle_token(),
+                                        self.lifecycle_cancel.clone(),
                                     )
                                     .await
                                 {
@@ -1345,7 +1436,7 @@ impl CliService {
                     }
                     SlashCommand::Image { path, prompt } => {
                         let path_clone = path.clone();
-                        let loaded = run_blocking_io(self.engine.lifecycle_token(), move |_| {
+                        let loaded = run_blocking_io(self.lifecycle_cancel.clone(), move |_| {
                             elfin_tools::load_image_from_path(
                                 std::path::Path::new(&path_clone),
                                 2 * 1024 * 1024,

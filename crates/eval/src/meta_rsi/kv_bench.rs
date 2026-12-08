@@ -1,10 +1,11 @@
+use crate::app::close_on_error;
 use bytes::Bytes;
 use cordis::core::run_blocking_io;
-use cordis::core::{App, CancelToken};
+use cordis::core::{App, CallOptions, CancelToken};
 use elfin_context::ContextPlugin;
+use elfin_contracts::EngineContractClient;
 use elfin_engine::{
-    EnginePlugin, EngineService, RunRequest, RunStatus, SessionApprovalPlugin,
-    SessionApprovalService, TurnBudget,
+    EnginePlugin, RunRequest, RunStatus, SessionApprovalPlugin, SessionApprovalService, TurnBudget,
 };
 use elfin_provider::{
     HttpRequest, HttpResponse, HttpTransport, ProviderError, ProviderErrorKind, ProviderPlugin,
@@ -255,72 +256,92 @@ async fn run_long_horizon_in_ws(ws: &Path) -> Result<LongHorizonReport, String> 
     let transport = Arc::new(KvCacheAccountingTransport(Arc::clone(&state)));
 
     let app = App::new();
-    app.plugin(
-        Arc::new(ProviderPlugin::with_transport(transport)),
-        json!({
-            "providers": {
-                "lh": {
-                    "api": "openai-completions",
-                    "base_url": "https://lh.invalid/v1",
-                    "api_key": "sk-lh"
-                }
-            },
-            "models": {
-                "lh-model": {
-                    "id": "lh-model",
-                    "provider": "lh",
-                    "context_window": 10000,
-                    "max_tokens": 1000
-                }
-            },
-            "default_model": "lh-model"
-        }),
+    let (app, _) = close_on_error(
+        app.plugin(
+            Arc::new(ProviderPlugin::with_transport(transport)),
+            json!({
+                "providers": {
+                    "lh": {
+                        "api": "openai-completions",
+                        "base_url": "https://lh.invalid/v1",
+                        "api_key": "sk-lh"
+                    }
+                },
+                "models": {
+                    "lh-model": {
+                        "id": "lh-model",
+                        "provider": "lh",
+                        "context_window": 10000,
+                        "max_tokens": 1000
+                    }
+                },
+                "default_model": "lh-model"
+            }),
+        )
+        .await
+        .map_err(|e| format!("mount lh provider: {e}")),
+        app,
     )
-    .await
-    .map_err(|e| format!("mount lh provider: {e}"))?;
+    .await?;
 
-    app.plugin(
-        Arc::new(ToolsPlugin::new()),
-        json!({
-            "workspace_root": ws.to_string_lossy(),
-            "enable_shell": false
-        }),
+    let (app, _) = close_on_error(
+        app.plugin(
+            Arc::new(ToolsPlugin::new()),
+            json!({
+                "workspace_root": ws.to_string_lossy(),
+                "enable_shell": false
+            }),
+        )
+        .await
+        .map_err(|e| format!("mount lh tools: {e}")),
+        app,
     )
-    .await
-    .map_err(|e| format!("mount lh tools: {e}"))?;
+    .await?;
 
     let approval = Arc::new(SessionApprovalService::new());
-    app.plugin(Arc::new(SessionApprovalPlugin::new(approval)), json!({}))
+    let (app, _) = close_on_error(
+        app.plugin(Arc::new(SessionApprovalPlugin::new(approval)), json!({}))
+            .await
+            .map_err(|e| format!("mount lh approval: {e}")),
+        app,
+    )
+    .await?;
+
+    let (app, _) = close_on_error(
+        app.plugin(
+            Arc::new(ContextPlugin::new()),
+            json!({
+                "soft_prune_tokens": 3_950,
+                "hard_compact_tokens": 6_500,
+                "keep_recent_tool_results": 3,
+                "keep_recent_messages": 6,
+                "folded_result_min_bytes": 256,
+                "auto_summarize": false
+            }),
+        )
         .await
-        .map_err(|e| format!("mount lh approval: {e}"))?;
-
-    app.plugin(
-        Arc::new(ContextPlugin::new()),
-        json!({
-            "soft_prune_tokens": 3_950,
-            "hard_compact_tokens": 6_500,
-            "keep_recent_tool_results": 3,
-            "keep_recent_messages": 6,
-            "folded_result_min_bytes": 256,
-            "auto_summarize": false
-        }),
+        .map_err(|e| format!("mount lh context: {e}")),
+        app,
     )
-    .await
-    .map_err(|e| format!("mount lh context: {e}"))?;
+    .await?;
 
-    app.plugin(
-        Arc::new(EnginePlugin::new()),
-        json!({
-            "default_model": "lh-model",
-            "approval_mode": "allow_all",
-            "default_system_prompt": "Execute the 30-turn multi-file engineering workflow.",
-            "require_context_service": true
-        }),
+    let (app, _) = close_on_error(
+        app.plugin(
+            Arc::new(EnginePlugin::new()),
+            json!({
+                "default_model": "lh-model",
+                "approval_mode": "allow_all",
+                "default_system_prompt": "Execute the 30-turn multi-file engineering workflow.",
+                "require_context_service": true
+            }),
+        )
+        .await
+        .map_err(|e| format!("mount lh engine: {e}")),
+        app,
     )
-    .await
-    .map_err(|e| format!("mount lh engine: {e}"))?;
+    .await?;
 
-    let engine = EngineService::of(&app.root).map_err(|e| format!("resolve engine@1: {e}"))?;
+    let engine = EngineContractClient::new(&app.root);
     let mut req = RunRequest::user_text("lh-session", "Inspect modules and update summary.");
     req.budget = Some(TurnBudget {
         max_turns: Some(40),
@@ -328,7 +349,7 @@ async fn run_long_horizon_in_ws(ws: &Path) -> Result<LongHorizonReport, String> 
         max_wall_time_ms: Some(30_000),
         max_cost_usd: None,
     });
-    let run_res = engine.run(req, None).await;
+    let run_res = engine.run_with(req, CallOptions::new()).await;
     app.close().await;
 
     let st = state.lock().unwrap_or_else(|e| e.into_inner());

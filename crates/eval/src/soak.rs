@@ -7,6 +7,7 @@
 //! - Zero `.spawn()` / `tokio::spawn()` / `tokio::task::spawn_blocking()` calls; high-concurrency
 //!   fan-out uses `futures_util::future::join_all` and `futures_util::stream::StreamExt`.
 
+use crate::app::close_on_error;
 use cordis::core::{
     run_blocking_io, App, CallOptions, CancelToken, ErrorPayload, TraceRecord, TraceSink,
 };
@@ -328,9 +329,13 @@ async fn mount_soak_worker(
         .with_eager_start(true)
         .with_trace_native_calls(true);
 
-    app.plugin(Arc::new(ProcessPlugin::new(plugin_name, cfg)), Value::Null)
-        .await
-        .map_err(|e| format!("mount `{plugin_name}` failed: {e}"))?;
+    let (app, _) = close_on_error(
+        app.plugin(Arc::new(ProcessPlugin::new(plugin_name, cfg)), Value::Null)
+            .await
+            .map_err(|e| format!("mount `{plugin_name}` failed: {e}")),
+        app,
+    )
+    .await?;
 
     Ok(MountedSoakApp {
         app,
@@ -375,11 +380,18 @@ async fn run_soak_in_workspace(
     // ------------------------------------------------------------------------
     let sustained_app =
         mount_soak_worker("soak-sustained", ws, &v1_bin, v1_sha.clone(), "v1", 65_536).await?;
-    let svc_s1 = sustained_app
+    let svc_s1 = match sustained_app
         .app
         .root
         .require_as::<ProcessService>("echo@1")
-        .map_err(|e| format!("resolve echo@1: {e}"))?;
+        .map_err(|e| format!("resolve echo@1: {e}"))
+    {
+        Ok(svc) => svc,
+        Err(err) => {
+            sustained_app.app.close().await;
+            return Err(err);
+        }
+    };
     let pid_s1_before = svc_s1.supervisor().current_worker_pid();
 
     let s1_t0 = Instant::now();
@@ -459,11 +471,18 @@ async fn run_soak_in_workspace(
         65_536,
     )
     .await?;
-    let svc_s2 = bp_app
+    let svc_s2 = match bp_app
         .app
         .root
         .require_as::<ProcessService>("echo@1")
-        .map_err(|e| format!("resolve echo@1 s2: {e}"))?;
+        .map_err(|e| format!("resolve echo@1 s2: {e}"))
+    {
+        Ok(svc) => svc,
+        Err(err) => {
+            bp_app.app.close().await;
+            return Err(err);
+        }
+    };
     let pid_s2_before = svc_s2.supervisor().current_worker_pid();
 
     let payload = "X".repeat(cfg.burst_payload_bytes.max(1024));
@@ -556,11 +575,18 @@ async fn run_soak_in_workspace(
         65_536,
     )
     .await?;
-    let svc_s3 = cr_app
+    let svc_s3 = match cr_app
         .app
         .root
         .require_as::<ProcessService>("echo@1")
-        .map_err(|e| format!("resolve echo@1 s3: {e}"))?;
+        .map_err(|e| format!("resolve echo@1 s3: {e}"))
+    {
+        Ok(svc) => svc,
+        Err(err) => {
+            cr_app.app.close().await;
+            return Err(err);
+        }
+    };
     let pid_s3_before = svc_s3.supervisor().current_worker_pid();
 
     let pairs = cfg.cancel_storm_pairs.max(1);
@@ -658,12 +684,19 @@ async fn run_soak_in_workspace(
     }
 
     let pid_s3_after = svc_s3.supervisor().current_worker_pid();
-    let final_echo = cr_app
+    let final_echo = match cr_app
         .app
         .root
         .call_iface("echo@1", 1, "echo", json!({ "seq": 99_999u64 }))
         .await
-        .map_err(|e| format!("final echo after reconfigure failed: {e}"))?;
+        .map_err(|e| format!("final echo after reconfigure failed: {e}"))
+    {
+        Ok(value) => value,
+        Err(err) => {
+            cr_app.app.close().await;
+            return Err(err);
+        }
+    };
     let final_tag = final_echo
         .get("tag")
         .and_then(|v| v.as_str())
@@ -706,13 +739,21 @@ async fn run_soak_in_workspace(
         let silent_wrong = g == 3;
         let ws_g = ws.to_path_buf();
         let ver_c = ver.clone();
-        let (cand_bin, cand_sha) = run_blocking_io(CancelToken::new(), move |_| {
+        let compiled = run_blocking_io(CancelToken::new(), move |_| {
             compile_soak_worker_sync(&ws_g, &ver_c, silent_wrong)
         })
         .await
-        .map_err(|e| format!("compile {ver} blocking error: {e}"))??;
+        .map_err(|e| format!("compile {ver} blocking error: {e}"))
+        .and_then(|result| result);
+        let (cand_bin, cand_sha) = match compiled {
+            Ok(compiled) => compiled,
+            Err(err) => {
+                active.app.close().await;
+                return Err(err);
+            }
+        };
 
-        let cand = mount_soak_worker(
+        let cand = match mount_soak_worker(
             &format!("soak-roll-{ver}"),
             ws,
             &cand_bin,
@@ -720,7 +761,14 @@ async fn run_soak_in_workspace(
             &ver,
             65_536,
         )
-        .await?;
+        .await
+        {
+            Ok(cand) => cand,
+            Err(err) => {
+                active.app.close().await;
+                return Err(err);
+            }
+        };
 
         let base_start = active
             .traces

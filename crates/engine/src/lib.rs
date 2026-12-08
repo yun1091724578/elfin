@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
-//! Tier-2 replaceable Cordis agent main-loop plugin (`engine@1`) for `rust-cordis` (`0.2.2`).
+//! Tier-2 replaceable Cordis agent main-loop plugin (`engine@1`) for `rust-cordis` (`0.3.0`).
 //!
 //! Strictly decoupled from concrete provider, tool, and persistence crates:
 //! collaborates exclusively via Cordis `"provider@1"` (required) and `"tools@1"` (optional)
@@ -21,7 +21,10 @@ pub use config::{
     validate_config, ApprovalMode, ContextBackendMode, EnginePluginConfig, EvictionPolicy,
     SessionBackendMode, PROVIDER_SERVICE_KEY,
 };
-pub use error::{to_abi_error_payload, EngineError, EngineErrorExt, EngineErrorKind, EngineResult};
+pub use error::{
+    to_abi_error_payload, EngineError, EngineErrorExt, EngineErrorKind, EngineRemoteError,
+    EngineResult,
+};
 pub use plugin::EnginePlugin;
 pub use policy::{
     build_default_tool_policy, AllowAllToolPolicy, ApprovalContract, ApprovalContractClient,

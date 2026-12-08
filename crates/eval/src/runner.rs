@@ -3,16 +3,18 @@
 //! All filesystem setup/teardown and assertion reads run via `cordis::core::run_blocking_io`
 //! so zero blocking I/O occurs on Tokio worker threads.
 
+use crate::app::close_on_error;
 use crate::types::{
     percentile_u64, CategorySummary, DispatchBenchResult, EvalAssertion, EvalCase, EvalCaseResult,
     EvalReport, EVAL_REPORT_SCHEMA_VERSION,
 };
 use bytes::Bytes;
 use cordis::core::run_blocking_io;
-use cordis::core::{App, CancelToken, TraceRecord, TraceSink};
+use cordis::core::{App, CallOptions, CancelToken, TraceRecord, TraceSink};
+use elfin_contracts::EngineContractClient;
 use elfin_engine::{
-    ContentBlock, EnginePlugin, EngineService, Message, RunRequest, RunStatus,
-    SessionApprovalPlugin, SessionApprovalService, TurnBudget, UserContent,
+    ContentBlock, EnginePlugin, Message, RunRequest, RunStatus, SessionApprovalPlugin,
+    SessionApprovalService, TurnBudget, UserContent,
 };
 use elfin_provider::{
     HttpRequest, HttpResponse, HttpTransport, ProviderError, ProviderErrorKind, ProviderPlugin,
@@ -258,170 +260,192 @@ impl EvalRunner {
         let mut observed_variant_shas: BTreeSet<String> = BTreeSet::new();
 
         if failure_reasons.is_empty() {
-            match EngineService::of(&app.root) {
-                Ok(engine) => {
-                    for prompt in &case.prompts {
-                        let mut req = RunRequest::user_text("eval-session", prompt);
-                        req.budget = Some(TurnBudget {
-                            max_turns: Some(case.max_turns),
-                            max_tool_calls: Some(case.max_tool_calls),
-                            max_wall_time_ms: Some(15_000),
-                            max_cost_usd: None,
-                        });
-                        match engine.run(req, None).await {
-                            Ok(res) => {
-                                turns = turns.saturating_add(res.turns);
-                                tool_calls = tool_calls.saturating_add(res.tool_calls);
-                                input_tokens = input_tokens.saturating_add(res.usage.input);
-                                output_tokens = output_tokens.saturating_add(res.usage.output);
-                                cache_read_tokens =
-                                    cache_read_tokens.saturating_add(res.usage.cache_read);
-                                if !matches!(
-                                    res.status,
-                                    RunStatus::Completed | RunStatus::BudgetExceeded
-                                ) {
-                                    failure_reasons
-                                        .push(format!("unexpected run status: {:?}", res.status));
-                                }
-                                if let Some(msg) = res.final_message {
-                                    for blk in msg.content {
-                                        if let ContentBlock::Text { text, .. } = blk {
-                                            final_output.push_str(&text);
-                                        }
+            let engine = EngineContractClient::new(&app.root);
+            {
+                for prompt in &case.prompts {
+                    let mut req = RunRequest::user_text("eval-session", prompt);
+                    req.budget = Some(TurnBudget {
+                        max_turns: Some(case.max_turns),
+                        max_tool_calls: Some(case.max_tool_calls),
+                        max_wall_time_ms: Some(15_000),
+                        max_cost_usd: None,
+                    });
+                    match engine.run_with(req, CallOptions::new()).await {
+                        Ok(res) => {
+                            turns = turns.saturating_add(res.turns);
+                            tool_calls = tool_calls.saturating_add(res.tool_calls);
+                            input_tokens = input_tokens.saturating_add(res.usage.input);
+                            output_tokens = output_tokens.saturating_add(res.usage.output);
+                            cache_read_tokens =
+                                cache_read_tokens.saturating_add(res.usage.cache_read);
+                            if !matches!(
+                                res.status,
+                                RunStatus::Completed | RunStatus::BudgetExceeded
+                            ) {
+                                failure_reasons
+                                    .push(format!("unexpected run status: {:?}", res.status));
+                            }
+                            if let Some(msg) = res.final_message {
+                                for blk in msg.content {
+                                    if let ContentBlock::Text { text, .. } = blk {
+                                        final_output.push_str(&text);
                                     }
                                 }
                             }
-                            Err(e) => {
-                                failure_reasons.push(format!("engine.run failed: {e}"));
-                            }
+                        }
+                        Err(e) => {
+                            failure_reasons.push(format!("engine.run failed: {e}"));
                         }
                     }
+                }
 
-                    let snap = engine.get_session("eval-session").await;
-                    let trace_snapshot = traces.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                    for tr in &trace_snapshot {
-                        if let Some(sha) = tr.variant_sha256.as_deref() {
-                            if !sha.is_empty() {
-                                observed_variant_shas.insert(sha.to_string());
-                            }
+                let snap = engine
+                    .get_session_with(
+                        elfin_ir::SessionRequest {
+                            session_id: "eval-session".to_string(),
+                        },
+                        CallOptions::new(),
+                    )
+                    .await;
+                let trace_snapshot = traces.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                for tr in &trace_snapshot {
+                    if let Some(sha) = tr.variant_sha256.as_deref() {
+                        if !sha.is_empty() {
+                            observed_variant_shas.insert(sha.to_string());
                         }
                     }
+                }
 
-                    for assertion in &case.assertions {
-                        match assertion {
-                            EvalAssertion::FinalOutputContains(needle) => {
-                                if !final_output.contains(needle) {
+                for assertion in &case.assertions {
+                    match assertion {
+                        EvalAssertion::FinalOutputContains(needle) => {
+                            if !final_output.contains(needle) {
+                                failure_reasons.push(format!(
+                                    "final output `{final_output}` missing `{needle}`"
+                                ));
+                            }
+                        }
+                        EvalAssertion::WorkspaceFileContains { path, needle } => {
+                            let ws_clone = ws_dir.clone();
+                            let rel = path.clone();
+                            match run_blocking_io(CancelToken::new(), move |_| {
+                                read_workspace_text_sync(&ws_clone, &rel)
+                            })
+                            .await
+                            {
+                                Ok(Ok(content)) if content.contains(needle) => {}
+                                Ok(Ok(content)) => {
                                     failure_reasons.push(format!(
-                                        "final output `{final_output}` missing `{needle}`"
-                                    ));
-                                }
-                            }
-                            EvalAssertion::WorkspaceFileContains { path, needle } => {
-                                let ws_clone = ws_dir.clone();
-                                let rel = path.clone();
-                                match run_blocking_io(CancelToken::new(), move |_| {
-                                    read_workspace_text_sync(&ws_clone, &rel)
-                                })
-                                .await
-                                {
-                                    Ok(Ok(content)) if content.contains(needle) => {}
-                                    Ok(Ok(content)) => {
-                                        failure_reasons.push(format!(
                                             "workspace file `{path}` missing `{needle}` (got `{content}`)"
                                         ));
-                                    }
-                                    Ok(Err(e)) => {
-                                        failure_reasons.push(format!(
-                                            "failed reading workspace file `{path}`: {e}"
-                                        ));
-                                    }
-                                    Err(e) => {
-                                        failure_reasons
-                                            .push(format!("blocking read error for `{path}`: {e}"));
-                                    }
                                 }
-                            }
-                            EvalAssertion::TraceRecorded { name } => {
-                                if !trace_snapshot.iter().any(|t| t.name.as_ref() == name) {
-                                    failure_reasons.push(format!("missing trace span `{name}`"));
-                                }
-                            }
-                            EvalAssertion::ToolResultErrorContains { tool_name, needle } => {
-                                let matched = match &snap {
-                                    Ok(s) => s.messages.iter().any(|m| match m {
-                                        Message::ToolResult(tr)
-                                            if tr.tool_name == *tool_name && tr.is_error =>
-                                        {
-                                            tr.content.iter().any(|c| match c {
-                                                UserContent::Text { text } => text.contains(needle),
-                                                _ => false,
-                                            })
-                                        }
-                                        _ => false,
-                                    }),
-                                    Err(_) => false,
-                                };
-                                if !matched {
+                                Ok(Err(e)) => {
                                     failure_reasons.push(format!(
+                                        "failed reading workspace file `{path}`: {e}"
+                                    ));
+                                }
+                                Err(e) => {
+                                    failure_reasons
+                                        .push(format!("blocking read error for `{path}`: {e}"));
+                                }
+                            }
+                        }
+                        EvalAssertion::TraceRecorded { name } => {
+                            if !trace_snapshot.iter().any(|t| t.name.as_ref() == name) {
+                                failure_reasons.push(format!("missing trace span `{name}`"));
+                            }
+                        }
+                        EvalAssertion::ToolResultErrorContains { tool_name, needle } => {
+                            let matched = match &snap {
+                                Ok(s) => s.messages.iter().any(|m| match m {
+                                    Message::ToolResult(tr)
+                                        if tr.tool_name == *tool_name && tr.is_error =>
+                                    {
+                                        tr.content.iter().any(|c| match c {
+                                            UserContent::Text { text } => text.contains(needle),
+                                            _ => false,
+                                        })
+                                    }
+                                    _ => false,
+                                }),
+                                Err(_) => false,
+                            };
+                            if !matched {
+                                failure_reasons.push(format!(
                                         "missing error ToolResult for `{tool_name}` containing `{needle}`"
                                     ));
-                                }
                             }
-                            EvalAssertion::SessionMessageContainsImage => {
-                                let has_img = match &snap {
-                                    Ok(s) => s.messages.iter().any(|m| match m {
-                                        Message::ToolResult(tr) => tr
-                                            .content
-                                            .iter()
-                                            .any(|c| matches!(c, UserContent::Image(_))),
-                                        Message::User { content, .. } => content
-                                            .iter()
-                                            .any(|c| matches!(c, UserContent::Image(_))),
-                                        _ => false,
-                                    }),
-                                    Err(_) => false,
-                                };
-                                if !has_img {
-                                    failure_reasons.push(
-                                        "expected session history to contain UserContent::Image"
-                                            .to_string(),
-                                    );
-                                }
+                        }
+                        EvalAssertion::SessionMessageContainsImage => {
+                            let has_img = match &snap {
+                                Ok(s) => s.messages.iter().any(|m| match m {
+                                    Message::ToolResult(tr) => tr
+                                        .content
+                                        .iter()
+                                        .any(|c| matches!(c, UserContent::Image(_))),
+                                    Message::User { content, .. } => {
+                                        content.iter().any(|c| matches!(c, UserContent::Image(_)))
+                                    }
+                                    _ => false,
+                                }),
+                                Err(_) => false,
+                            };
+                            if !has_img {
+                                failure_reasons.push(
+                                    "expected session history to contain UserContent::Image"
+                                        .to_string(),
+                                );
                             }
-                            EvalAssertion::MaxTurnsAtMost(max_t) => {
-                                if turns > *max_t {
+                        }
+                        EvalAssertion::MaxTurnsAtMost(max_t) => {
+                            if turns > *max_t {
+                                failure_reasons.push(format!(
+                                    "turns={turns} exceeded MaxTurnsAtMost({max_t})"
+                                ));
+                            }
+                        }
+                        EvalAssertion::SessionForkSafe => {
+                            match engine
+                                .fork_session_with(
+                                    elfin_ir::SessionForkRequest {
+                                        source_session_id: "eval-session".to_string(),
+                                        target_session_id: "eval-fork".to_string(),
+                                        up_to_message_count: None,
+                                    },
+                                    CallOptions::new(),
+                                )
+                                .await
+                            {
+                                Ok(rep) if rep.message_count > 0 => {
+                                    let _ = engine
+                                        .delete_session_with(
+                                            elfin_ir::SessionDeleteRequest {
+                                                session_id: "eval-fork".to_string(),
+                                            },
+                                            CallOptions::new(),
+                                        )
+                                        .await;
+                                }
+                                Ok(rep) => {
                                     failure_reasons.push(format!(
-                                        "turns={turns} exceeded MaxTurnsAtMost({max_t})"
+                                        "forked session unexpectedly empty: {rep:?}"
                                     ));
                                 }
-                            }
-                            EvalAssertion::SessionForkSafe => {
-                                match engine.fork_session("eval-session", "eval-fork", None).await {
-                                    Ok(rep) if rep.message_count > 0 => {
-                                        let _ = engine.delete_session("eval-fork").await;
-                                    }
-                                    Ok(rep) => {
-                                        failure_reasons.push(format!(
-                                            "forked session unexpectedly empty: {rep:?}"
-                                        ));
-                                    }
-                                    Err(e) => {
-                                        failure_reasons.push(format!("fork_session failed: {e}"));
-                                    }
+                                Err(e) => {
+                                    failure_reasons.push(format!("fork_session failed: {e}"));
                                 }
                             }
-                            EvalAssertion::VariantSha256Recorded => {
-                                if observed_variant_shas.is_empty() {
-                                    failure_reasons.push(
-                                        "expected at least one trace span with variant_sha256"
-                                            .to_string(),
-                                    );
-                                }
+                        }
+                        EvalAssertion::VariantSha256Recorded => {
+                            if observed_variant_shas.is_empty() {
+                                failure_reasons.push(
+                                    "expected at least one trace span with variant_sha256"
+                                        .to_string(),
+                                );
                             }
                         }
                     }
                 }
-                Err(e) => failure_reasons.push(format!("resolve engine@1 failed: {e}")),
             }
         }
 
@@ -516,42 +540,59 @@ impl EvalRunner {
         );
         let queue = Arc::new(Mutex::new(VecDeque::from(vec![sse.to_string(); iters])));
         let app = App::new();
-        app.plugin(
-            Arc::new(ProviderPlugin::with_transport(Arc::new(
-                ScriptedEvalTransport(queue),
-            ))),
-            json!({
-                "providers": {
-                    "eval": { "api": "openai-completions", "base_url": "https://eval.invalid/v1", "api_key": "sk-eval" }
-                },
-                "models": {
-                    "eval-model": { "id": "eval-model", "provider": "eval", "context_window": 128000 }
-                },
-                "default_model": "eval-model"
-            }),
+        let (app, _) = close_on_error(
+            app.plugin(
+                Arc::new(ProviderPlugin::with_transport(Arc::new(
+                    ScriptedEvalTransport(queue),
+                ))),
+                json!({
+                    "providers": {
+                        "eval": { "api": "openai-completions", "base_url": "https://eval.invalid/v1", "api_key": "sk-eval" }
+                    },
+                    "models": {
+                        "eval-model": { "id": "eval-model", "provider": "eval", "context_window": 128000 }
+                    },
+                    "default_model": "eval-model"
+                }),
+            )
+            .await
+            .map_err(|e| format!("mount bench provider: {e}")),
+            app,
         )
-        .await
-        .map_err(|e| format!("mount bench provider: {e}"))?;
-        app.plugin(
-            Arc::new(EnginePlugin::new()),
-            json!({ "default_model": "eval-model", "approval_mode": "allow_all" }),
+        .await?;
+        let (app, _) = close_on_error(
+            app.plugin(
+                Arc::new(EnginePlugin::new()),
+                json!({ "default_model": "eval-model", "approval_mode": "allow_all" }),
+            )
+            .await
+            .map_err(|e| format!("mount bench engine: {e}")),
+            app,
         )
-        .await
-        .map_err(|e| format!("mount bench engine: {e}"))?;
-        let engine =
-            EngineService::of(&app.root).map_err(|e| format!("resolve bench engine@1: {e}"))?;
+        .await?;
+        let engine = EngineContractClient::new(&app.root);
 
         let total_started = Instant::now();
         let mut samples_us = Vec::with_capacity(iters);
         for i in 0..iters {
             let sid = format!("bench-{i}");
             let t0 = Instant::now();
-            if let Err(e) = engine.run(RunRequest::user_text(&sid, "ping"), None).await {
+            if let Err(e) = engine
+                .run_with(RunRequest::user_text(&sid, "ping"), CallOptions::new())
+                .await
+            {
                 app.close().await;
                 return Err(format!("bench run `{sid}` failed: {e}"));
             }
             samples_us.push(t0.elapsed().as_micros() as u64);
-            let _ = engine.delete_session(&sid).await;
+            let _ = engine
+                .delete_session_with(
+                    elfin_ir::SessionDeleteRequest {
+                        session_id: sid.clone(),
+                    },
+                    CallOptions::new(),
+                )
+                .await;
         }
         let total_ms = total_started.elapsed().as_millis() as u64;
         app.close().await;

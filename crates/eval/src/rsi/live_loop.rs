@@ -1,8 +1,9 @@
+use crate::app::close_on_error;
 use cordis::core::run_blocking_io;
-use cordis::core::{App, CancelToken};
+use cordis::core::{App, CallOptions, CancelToken};
+use elfin_contracts::EngineContractClient;
 use elfin_engine::{
-    EnginePlugin, EngineService, RunRequest, RunStatus, SessionApprovalPlugin,
-    SessionApprovalService, TurnBudget,
+    EnginePlugin, RunRequest, RunStatus, SessionApprovalPlugin, SessionApprovalService, TurnBudget,
 };
 use elfin_provider::ProviderPlugin;
 use elfin_tools::ToolsPlugin;
@@ -266,38 +267,50 @@ async fn mount_live_proposer_app(
     ws: &Path,
 ) -> Result<App, String> {
     let app = App::new();
-    app.plugin(
-        Arc::new(ProviderPlugin::new()),
-        crate::runner::build_live_provider_config_with_alias(
-            &cfg.base_url,
-            &cfg.model,
-            api_key_ref,
-            "proposer",
-            4096,
-        ),
+    let (app, _) = close_on_error(
+        app.plugin(
+            Arc::new(ProviderPlugin::new()),
+            crate::runner::build_live_provider_config_with_alias(
+                &cfg.base_url,
+                &cfg.model,
+                api_key_ref,
+                "proposer",
+                4096,
+            ),
+        )
+        .await
+        .map_err(|e| format!("mount live provider failed: {e}")),
+        app,
     )
-    .await
-    .map_err(|e| format!("mount live provider failed: {e}"))?;
+    .await?;
 
-    app.plugin(
-        Arc::new(ToolsPlugin::new()),
-        json!({
-            "workspace_root": ws.to_string_lossy(),
-            "enable_shell": true,
-            "shell_env_allowlist": [
-                "PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "COMSPEC", "TEMP", "TMP", "TMPDIR",
-                "HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH",
-                "RUSTUP_HOME", "RUSTUP_TOOLCHAIN", "CARGO_HOME", "RUSTC"
-            ]
-        }),
+    let (app, _) = close_on_error(
+        app.plugin(
+            Arc::new(ToolsPlugin::new()),
+            json!({
+                "workspace_root": ws.to_string_lossy(),
+                "enable_shell": true,
+                "shell_env_allowlist": [
+                    "PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "COMSPEC", "TEMP", "TMP", "TMPDIR",
+                    "HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH",
+                    "RUSTUP_HOME", "RUSTUP_TOOLCHAIN", "CARGO_HOME", "RUSTC"
+                ]
+            }),
+        )
+        .await
+        .map_err(|e| format!("mount tools failed: {e}")),
+        app,
     )
-    .await
-    .map_err(|e| format!("mount tools failed: {e}"))?;
+    .await?;
 
     let approval = Arc::new(SessionApprovalService::new());
-    app.plugin(Arc::new(SessionApprovalPlugin::new(approval)), json!({}))
-        .await
-        .map_err(|e| format!("mount approval failed: {e}"))?;
+    let (app, _) = close_on_error(
+        app.plugin(Arc::new(SessionApprovalPlugin::new(approval)), json!({}))
+            .await
+            .map_err(|e| format!("mount approval failed: {e}")),
+        app,
+    )
+    .await?;
 
     let system_prompt = "You are an autonomous Rust systems engineer improving a `cordis-process/1` stdio worker in `worker.rs`.\n\
         Rules:\n\
@@ -306,26 +319,34 @@ async fn mount_live_proposer_app(
         3. Compile the exact requested output binary in the workspace using `shell` and verify exit code 0 before replying.\n\
         4. Keep pure Rust `std` only (no external crates).";
 
-    app.plugin(Arc::new(elfin_context::ContextPlugin::new()), json!({}))
-        .await
-        .map_err(|e| format!("mount context failed: {e}"))?;
-
-    app.plugin(
-        Arc::new(EnginePlugin::new()),
-        json!({
-            "default_model": "proposer",
-            "approval_mode": "allow_all",
-            "default_system_prompt": system_prompt
-        }),
+    let (app, _) = close_on_error(
+        app.plugin(Arc::new(elfin_context::ContextPlugin::new()), json!({}))
+            .await
+            .map_err(|e| format!("mount context failed: {e}")),
+        app,
     )
-    .await
-    .map_err(|e| format!("mount engine failed: {e}"))?;
+    .await?;
+
+    let (app, _) = close_on_error(
+        app.plugin(
+            Arc::new(EnginePlugin::new()),
+            json!({
+                "default_model": "proposer",
+                "approval_mode": "allow_all",
+                "default_system_prompt": system_prompt
+            }),
+        )
+        .await
+        .map_err(|e| format!("mount engine failed: {e}")),
+        app,
+    )
+    .await?;
 
     Ok(app)
 }
 
 async fn run_live_proposer_round(
-    engine: &EngineService,
+    engine: &EngineContractClient,
     session_id: &str,
     ws: &Path,
     prompt: String,
@@ -340,7 +361,7 @@ async fn run_live_proposer_round(
         max_cost_usd: None,
     });
 
-    let run_res = engine.run(req, None).await;
+    let run_res = engine.run_with(req, CallOptions::new()).await;
     let elapsed_ms = t0.elapsed().as_millis() as u64;
     match run_res {
         Ok(res) => {
@@ -450,17 +471,16 @@ async fn run_live_trial_in_workspace(
         .filter(|c| c.baseline_passing)
         .collect();
 
-    let agent_app = mount_live_proposer_app(cfg, api_key_ref, ws).await?;
-    let engine = match EngineService::of(&agent_app.root) {
-        Ok(e) => e,
-        Err(e) => {
-            agent_app.close().await;
+    let agent_app = match mount_live_proposer_app(cfg, api_key_ref, ws).await {
+        Ok(app) => app,
+        Err(err) => {
             if let Some(b) = baseline.take() {
                 b.app.close().await;
             }
-            return Err(format!("resolve engine@1: {e}"));
+            return Err(err);
         }
     };
+    let engine = EngineContractClient::new(&agent_app.root);
     let session_id = format!("rsi-live-t{trial}");
 
     let mut rounds = Vec::new();
@@ -497,7 +517,17 @@ async fn run_live_trial_in_workspace(
             )
         };
 
-        let agent = run_live_proposer_round(&engine, &session_id, ws, prompt, &cand_name).await?;
+        let agent =
+            match run_live_proposer_round(&engine, &session_id, ws, prompt, &cand_name).await {
+                Ok(agent) => agent,
+                Err(err) => {
+                    agent_app.close().await;
+                    if let Some(b) = baseline.take() {
+                        b.app.close().await;
+                    }
+                    return Err(err);
+                }
+            };
         let round_hit_rate = compute_cache_hit_rate(agent.input_tokens, agent.cache_read_tokens);
         total_input_tokens = total_input_tokens.saturating_add(agent.input_tokens);
         total_output_tokens = total_output_tokens.saturating_add(agent.output_tokens);
@@ -613,6 +643,8 @@ async fn run_live_trial_in_workspace(
         }
 
         let Some(base_ref) = baseline.as_ref() else {
+            cand_worker.app.close().await;
+            agent_app.close().await;
             return Err("baseline worker unexpectedly unmounted".to_string());
         };
         let shadow = run_canary_shadow_diff(base_ref, &cand_worker, &baseline_passing_cases).await;

@@ -1,8 +1,7 @@
 use bytes::Bytes;
 use cordis::core::{App, CancelToken, ExternService};
 use elfin_engine::{
-    AgentEvent, EnginePlugin, EngineService, Message, RunRequest, SessionApprovalPlugin,
-    SessionApprovalService,
+    AgentEvent, EnginePlugin, Message, RunRequest, SessionApprovalPlugin, SessionApprovalService,
 };
 use elfin_provider::{HttpRequest, HttpResponse, HttpTransport, ProviderPlugin};
 use elfin_tools::{
@@ -438,8 +437,9 @@ async fn read_image_and_composite_mcp_e2e_with_approval_streaming_and_cancel() {
     )
     .await
     .expect("approval");
+    let engine_plugin = Arc::new(EnginePlugin::new());
     app.plugin(
-        Arc::new(EnginePlugin::new()),
+        Arc::clone(&engine_plugin) as Arc<dyn cordis::core::Plugin>,
         json!({
             "default_model": "gpt-4o",
             "approval_mode": "fail_closed_writes"
@@ -448,7 +448,7 @@ async fn read_image_and_composite_mcp_e2e_with_approval_streaming_and_cancel() {
     .await
     .expect("engine");
 
-    let engine = EngineService::of(&app.root).expect("engine@1");
+    let engine = engine_plugin.service().expect("engine@1");
 
     // Run 1: demo__echo is denied fail-closed
     engine

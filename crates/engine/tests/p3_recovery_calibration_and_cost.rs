@@ -193,14 +193,15 @@ async fn engine_recovers_from_poisoned_image_once_and_persists_notice() {
     )
     .await
     .unwrap();
+    let engine_plugin = Arc::new(EnginePlugin::new());
     app.plugin(
-        Arc::new(EnginePlugin::new()),
+        Arc::clone(&engine_plugin) as Arc<dyn Plugin>,
         json!({ "default_model": "m", "approval_mode": "allow_all" }),
     )
     .await
     .unwrap();
 
-    let engine = EngineService::of(&app.root).unwrap();
+    let engine = engine_plugin.service().unwrap();
     let req = RunRequest {
         session_id: "img-poison".into(),
         input: vec![

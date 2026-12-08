@@ -24,11 +24,13 @@
 //!   --prompt "<message>"   (repeatable; runs scripted multi-turn chat and exits)
 
 use cordis::core::{App, BoxFuture, CancelToken};
+use elfin_contracts::{EngineContractClient, SessionContractClient};
 use elfin_engine::{
     AgentEvent, ApprovalDecision, ApprovalProvider, AssistantMessageEvent, EnginePlugin,
-    EngineResult, EngineService, RunRequest, RunStatus, SessionApprovalPlugin,
-    SessionApprovalService, SessionRepairResponse, ToolCallContext,
+    EngineResult, RunRequest, RunStatus, SessionApprovalPlugin, SessionApprovalService,
+    SessionForkRequest, SessionRequest, ToolCallContext,
 };
+use elfin_ir::SessionRepairRequest;
 use elfin_provider::ProviderPlugin;
 use elfin_session::SessionPlugin;
 use elfin_tools::{RemoteToolsPlugin, ToolsPlugin};
@@ -202,13 +204,13 @@ fn parse_args() -> CliArgs {
     }
 }
 
-async fn run_request(engine: &EngineService, model: &str, mut req: RunRequest) {
+async fn run_request(engine: &EngineContractClient, model: &str, mut req: RunRequest) {
     req.model = Some(model.to_string());
 
-    let mut stream = match engine.run_stream(req, None).await {
+    let mut stream = match engine.run_stream(req) {
         Ok(s) => s,
         Err(err) => {
-            eprintln!("[engine error] {:?}: {}", err.kind, err.message);
+            eprintln!("[engine error] {err}");
             return;
         }
     };
@@ -219,7 +221,26 @@ async fn run_request(engine: &EngineService, model: &str, mut req: RunRequest) {
     let mut thinking_deltas = 0usize;
     let mut in_thinking = false;
     let mut printed_text = false;
-    while let Some(envelope) = stream.next().await {
+    let mut terminal_result = None;
+    loop {
+        let value = match stream.next().await {
+            Ok(Some(value)) => value,
+            Ok(None) => break,
+            Err(err) => {
+                eprintln!("\n  [engine stream error] {err}");
+                return;
+            }
+        };
+        let envelope = match serde_json::from_value::<elfin_engine::AgentEventEnvelope>(value) {
+            Ok(envelope) => envelope,
+            Err(err) => {
+                eprintln!("\n  [engine protocol error] {err}");
+                return;
+            }
+        };
+        if let Some(result) = envelope.terminal_result() {
+            terminal_result = Some(result.clone());
+        }
         match envelope.event {
             AgentEvent::ModelEvent {
                 event: AssistantMessageEvent::ThinkingDelta { delta, .. },
@@ -317,10 +338,12 @@ async fn run_request(engine: &EngineService, model: &str, mut req: RunRequest) {
         }
     }
 
-    if let Ok(res) = stream.result().await {
-        if res.status != RunStatus::Completed && !printed_text {
+    match terminal_result {
+        Some(res) if res.status != RunStatus::Completed && !printed_text => {
             eprintln!("  [status={:?}]", res.status);
         }
+        Some(_) => {}
+        None => eprintln!("  [engine protocol error] stream closed without a terminal result"),
     }
 }
 
@@ -354,16 +377,22 @@ async fn run_main() -> Result<(), String> {
         return Err("--repair-session requires --session-dir <dir>.".to_string());
     }
     let app = App::new();
+    let res = run_main_with_app(&app, args).await;
+    app.close().await;
+    res
+}
 
+async fn run_main_with_app(app: &App, args: CliArgs) -> Result<(), String> {
     // Host-level least-privilege authorization hook: only `elfin-engine` (or host root)
-    // may invoke `tools@1::execute`, preventing arbitrary sibling plugins from calling shell/fs.
+    // may invoke `tools@1::execute` / `tools@1::execute_stream`, preventing arbitrary sibling
+    // plugins from calling shell/fs.
     let _ = app.add_call_auth_hook(Arc::new(|caller, service, method| {
         if service == "tools@1"
-            && method == "execute"
+            && matches!(method, "execute" | "execute_stream")
             && !(caller.is_root || caller.plugin == "elfin-engine")
         {
             return Err(format!(
-                "caller `{}` is not authorized to invoke tools@1::execute",
+                "caller `{}` is not authorized to invoke tools@1::{method}",
                 caller.plugin
             ));
         }
@@ -465,18 +494,12 @@ async fn run_main() -> Result<(), String> {
             .await
             .map_err(|e| format!("mount session@1: {e}"))?;
         if args.repair_session {
-            let raw = app
-                .root
-                .call_iface(
-                    "session@1",
-                    1,
-                    "repair",
-                    json!({ "session_id": args.session_id }),
-                )
+            let report = SessionContractClient::new(&app.root)
+                .repair(SessionRepairRequest {
+                    session_id: args.session_id.clone(),
+                })
                 .await
                 .map_err(|e| format!("repair session@1: {e}"))?;
-            let report: SessionRepairResponse = serde_json::from_value(raw)
-                .map_err(|e| format!("decode session@1::repair response: {e}"))?;
             println!(
                 "[session repair] existed={} repaired={} version={} truncated_bytes={}",
                 report.existed, report.repaired, report.recovered_version, report.truncated_bytes
@@ -533,14 +556,13 @@ async fn run_main() -> Result<(), String> {
         .await
         .map_err(|e| format!("mount engine@1: {e}"))?;
 
-    let engine = EngineService::of(&app.root).map_err(|e| format!("resolve engine@1: {e}"))?;
+    let engine = EngineContractClient::new(&app.root);
     let mut session_id = args.session_id;
 
     if args.resume {
         println!("[resuming session `{session_id}`]");
         run_request(&engine, &args.model, RunRequest::resume(&session_id)).await;
         if args.prompts.is_empty() {
-            app.close().await;
             return Ok(());
         }
     }
@@ -555,7 +577,6 @@ async fn run_main() -> Result<(), String> {
             )
             .await;
         }
-        app.close().await;
         return Ok(());
     }
 
@@ -581,23 +602,35 @@ async fn run_main() -> Result<(), String> {
             break;
         }
         if trimmed == "/reset" {
-            match engine.reset_session(&session_id).await {
-                Ok(()) => println!("  [session reset]"),
-                Err(err) => eprintln!("  [reset error] {:?}: {}", err.kind, err.message),
+            match engine
+                .reset_session(SessionRequest {
+                    session_id: session_id.clone(),
+                })
+                .await
+            {
+                Ok(_) => println!("  [session reset]"),
+                Err(err) => eprintln!("  [reset error] {err}"),
             }
             continue;
         }
         if trimmed == "/sessions" {
             match engine.list_sessions().await {
-                Ok(ids) => println!("  [sessions] {ids:?}"),
-                Err(err) => eprintln!("  [list error] {:?}: {}", err.kind, err.message),
+                Ok(ids) => println!("  [sessions] {:?}", ids.session_ids),
+                Err(err) => eprintln!("  [list error] {err}"),
             }
             continue;
         }
         if let Some(target_id) = trimmed.strip_prefix("/fork ") {
             let target_id = target_id.trim();
             if !target_id.is_empty() {
-                match engine.fork_session(&session_id, target_id, None).await {
+                match engine
+                    .fork_session(SessionForkRequest {
+                        source_session_id: session_id.clone(),
+                        target_session_id: target_id.to_string(),
+                        up_to_message_count: None,
+                    })
+                    .await
+                {
                     Ok(rep) => {
                         println!(
                             "  [forked `{session_id}` -> `{target_id}`: version={}, messages={}]",
@@ -605,7 +638,7 @@ async fn run_main() -> Result<(), String> {
                         );
                         session_id = target_id.to_string();
                     }
-                    Err(err) => eprintln!("  [fork error] {:?}: {}", err.kind, err.message),
+                    Err(err) => eprintln!("  [fork error] {err}"),
                 }
             }
             continue;
@@ -613,9 +646,14 @@ async fn run_main() -> Result<(), String> {
         if let Some(del_id) = trimmed.strip_prefix("/delete ") {
             let del_id = del_id.trim();
             if !del_id.is_empty() {
-                match engine.delete_session(del_id).await {
-                    Ok(deleted) => println!("  [delete `{del_id}`: deleted={deleted}]"),
-                    Err(err) => eprintln!("  [delete error] {:?}: {}", err.kind, err.message),
+                match engine
+                    .delete_session(elfin_engine::SessionDeleteRequest {
+                        session_id: del_id.to_string(),
+                    })
+                    .await
+                {
+                    Ok(rep) => println!("  [delete `{del_id}`: deleted={}]", rep.deleted),
+                    Err(err) => eprintln!("  [delete error] {err}"),
                 }
             }
             continue;
@@ -653,7 +691,6 @@ async fn run_main() -> Result<(), String> {
         .await;
     }
 
-    app.close().await;
     Ok(())
 }
 

@@ -1,12 +1,12 @@
 use async_trait::async_trait;
 use bytes::Bytes;
 use cordis::core::{App, BoxFuture, CallContext, Config, Ctx, Dyn, ExternService, Plugin};
+use elfin_contracts::EngineContractService;
 use elfin_engine::{
     AgentEvent, AgentEventEnvelope, AssistantMessageEvent, AtomicRunIdGenerator, EngineErrorKind,
-    EnginePlugin, EnginePluginConfig, EngineResult, EngineService, EvictionPolicy,
-    InMemorySessionStore, Message, RunRequest, RunStatus, SessionAppend, SessionRecord,
-    SessionStore, ToolExecutionOutput, ToolSpec, AGENT_EVENT_SCHEMA_VERSION, ENGINE_SERVICE_KEY,
-    TOOLS_SERVICE_KEY,
+    EnginePlugin, EnginePluginConfig, EngineResult, EvictionPolicy, InMemorySessionStore, Message,
+    RunRequest, RunStatus, SessionAppend, SessionRecord, SessionStore, ToolExecutionOutput,
+    ToolSpec, AGENT_EVENT_SCHEMA_VERSION, ENGINE_SERVICE_KEY, TOOLS_SERVICE_KEY,
 };
 use elfin_provider::{
     HttpRequest, HttpResponse, HttpTransport, ProviderPlugin, TapeEntry, TapeReplayTransport,
@@ -105,14 +105,12 @@ async fn t10a_session_store_incremental_append_and_cas_conflict_detection() {
         app.plugin(Arc::new(MockToolsPlugin { svc: tools_svc }), Config::Null)
             .await
             .unwrap();
-        app.plugin(
-            Arc::new(EnginePlugin::new().with_session_store(store)),
+        let engine = common::mount_engine(
+            &app,
+            EnginePlugin::new().with_session_store(store),
             json!({ "default_system_prompt": "sys" }),
         )
-        .await
-        .unwrap();
-
-        let engine = EngineService::of(&app.root).unwrap();
+        .await;
 
         // Turn-1 failure must perform ZERO appends and ZERO resets (pure deferred append-only).
         let r_err = engine
@@ -195,17 +193,13 @@ async fn t10a_session_store_incremental_append_and_cas_conflict_detection() {
         )
         .await
         .unwrap();
-        app.plugin(
-            Arc::new(
-                EnginePlugin::new()
-                    .with_session_store(Arc::clone(&shared_store) as Arc<dyn SessionStore>),
-            ),
+        let engine = common::mount_engine(
+            &app,
+            EnginePlugin::new()
+                .with_session_store(Arc::clone(&shared_store) as Arc<dyn SessionStore>),
             allow_all_cfg(),
         )
-        .await
-        .unwrap();
-
-        let engine = EngineService::of(&app.root).unwrap();
+        .await;
         let mut st = engine
             .run_stream(RunRequest::user_text("cas-shared", "engine input"), None)
             .await
@@ -286,17 +280,15 @@ async fn t10b_session_lru_idle_eviction_protects_active_runs_and_handles_dynamic
     )
     .await
     .unwrap();
-    app.plugin(
-        Arc::new(EnginePlugin::new()),
+    let engine = common::mount_engine(
+        &app,
+        EnginePlugin::new(),
         json!({
             "max_sessions": 2,
             "session_eviction": "lru_idle"
         }),
     )
-    .await
-    .unwrap();
-
-    let engine = EngineService::of(&app.root).unwrap();
+    .await;
     // Create s1 then s2.
     assert_eq!(
         engine
@@ -484,14 +476,12 @@ async fn t10c_cancel_grace_period_waits_for_tool_cleanup_and_bounds_hung_tools()
         )
         .await
         .unwrap();
-        app.plugin(
-            Arc::new(EnginePlugin::new()),
+        let engine = common::mount_engine(
+            &app,
+            EnginePlugin::new(),
             json!({ "cancel_grace_ms": 500, "approval_mode": "allow_all" }),
         )
-        .await
-        .unwrap();
-
-        let engine = EngineService::of(&app.root).unwrap();
+        .await;
         let mut st = engine
             .run_stream(RunRequest::user_text("grace-ok", "run subproc"), None)
             .await
@@ -546,14 +536,12 @@ async fn t10c_cancel_grace_period_waits_for_tool_cleanup_and_bounds_hung_tools()
         app.plugin(Arc::new(MockToolsPlugin { svc: tools_svc }), Config::Null)
             .await
             .unwrap();
-        app.plugin(
-            Arc::new(EnginePlugin::new()),
+        let engine = common::mount_engine(
+            &app,
+            EnginePlugin::new(),
             json!({ "cancel_grace_ms": 60, "approval_mode": "allow_all" }),
         )
-        .await
-        .unwrap();
-
-        let engine = EngineService::of(&app.root).unwrap();
+        .await;
         let mut st = engine
             .run_stream(RunRequest::user_text("grace-hung", "hang"), None)
             .await
@@ -669,18 +657,14 @@ async fn t11_event_envelope_seq_coalescing_and_resume_without_duplicate_tools() 
         )
         .await
         .unwrap();
-        app.plugin(
-            Arc::new(
-                EnginePlugin::new()
-                    .with_clock(Arc::new(SteppingClock::new(5_000)))
-                    .with_run_id_generator(Arc::new(AtomicRunIdGenerator::new())),
-            ),
+        let engine = common::mount_engine(
+            &app,
+            EnginePlugin::new()
+                .with_clock(Arc::new(SteppingClock::new(5_000)))
+                .with_run_id_generator(Arc::new(AtomicRunIdGenerator::new())),
             json!({ "event_channel_capacity": 2, "approval_mode": "allow_all" }),
         )
-        .await
-        .unwrap();
-
-        let engine = EngineService::of(&app.root).unwrap();
+        .await;
         let mut st = engine
             .run_stream(RunRequest::user_text("coalesce-s", "burst"), None)
             .await
@@ -739,7 +723,7 @@ async fn t11_event_envelope_seq_coalescing_and_resume_without_duplicate_tools() 
             .call_iface_stream(
                 ENGINE_SERVICE_KEY,
                 1,
-                "run",
+                "run_stream",
                 json!({
                     "session_id": "wire-env",
                     "input": [{ "type": "text", "text": "hi" }]
@@ -815,9 +799,7 @@ async fn t11_event_envelope_seq_coalescing_and_resume_without_duplicate_tools() 
         app.plugin(Arc::new(MockToolsPlugin { svc: tools_svc }), Config::Null)
             .await
             .unwrap();
-        mount_allow_all_engine(&app).await;
-
-        let engine = EngineService::of(&app.root).unwrap();
+        let engine = mount_allow_all_engine(&app).await;
 
         // Resuming a brand-new empty session fails closed with BadRequest.
         let empty_res = engine
@@ -895,7 +877,8 @@ async fn engine_service_call_stream_supports_all_declared_methods() {
     .await
     .unwrap();
 
-    let svc = EngineService::of(&app.root).unwrap();
+    let svc =
+        EngineContractService::adapter(EngineContractService::local_direct(&app.root).unwrap());
     let methods = svc.methods();
     assert!(methods.iter().any(|m| m == "list_sessions"));
     assert!(methods.iter().any(|m| m == "delete_session"));

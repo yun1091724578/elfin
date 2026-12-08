@@ -20,8 +20,30 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Weak};
 
 pub async fn bootstrap_app(args: &CliArgs, io: Arc<dyn TerminalIo>) -> Result<App, String> {
-    let app = App::new();
+    bootstrap_app_with_provider(args, io, Arc::new(ProviderPlugin::new())).await
+}
 
+async fn bootstrap_app_with_provider(
+    args: &CliArgs,
+    io: Arc<dyn TerminalIo>,
+    provider_plugin: Arc<ProviderPlugin>,
+) -> Result<App, String> {
+    let app = App::new();
+    match bootstrap_app_inner(args, io, provider_plugin, &app).await {
+        Ok(()) => Ok(app),
+        Err(err) => {
+            app.close().await;
+            Err(err)
+        }
+    }
+}
+
+async fn bootstrap_app_inner(
+    args: &CliArgs,
+    io: Arc<dyn TerminalIo>,
+    provider_plugin: Arc<ProviderPlugin>,
+    app: &App,
+) -> Result<(), String> {
     let _ = app.add_call_auth_hook(Arc::new(|caller, service, method| {
         if service == "tools@1"
             && matches!(method, "execute" | "execute_stream")
@@ -36,7 +58,6 @@ pub async fn bootstrap_app(args: &CliArgs, io: Arc<dyn TerminalIo>) -> Result<Ap
     }));
 
     let provider_cfg = build_provider_config(args);
-    let provider_plugin = Arc::new(ProviderPlugin::new());
     app.plugin(
         Arc::clone(&provider_plugin) as Arc<dyn Plugin>,
         provider_cfg,
@@ -229,5 +250,93 @@ pub async fn bootstrap_app(args: &CliArgs, io: Arc<dyn TerminalIo>) -> Result<Ap
     .await
     .map_err(|e| format!("mount cli@1: {e}"))?;
 
-    Ok(app)
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use elfin_provider::TapeReplayTransport;
+    use elfin_tools::McpServerConfig;
+
+    struct TestIo;
+
+    impl TerminalIo for TestIo {
+        fn is_tty(&self) -> bool {
+            false
+        }
+
+        fn write_out(&self, _text: &str) {}
+
+        fn write_err(&self, _text: &str) {}
+
+        fn flush(&self) {}
+
+        fn read_line(&self, _cancel: CancelToken) -> BoxFuture<Result<Option<String>, String>> {
+            Box::pin(async { Ok(None) })
+        }
+    }
+
+    fn provider_plugin() -> Arc<ProviderPlugin> {
+        Arc::new(ProviderPlugin::with_transport(Arc::new(
+            TapeReplayTransport::new(Vec::new()),
+        )))
+    }
+
+    #[tokio::test]
+    async fn bootstrap_error_after_provider_mount_runs_provider_disposer() {
+        let provider = provider_plugin();
+        let args = CliArgs {
+            workspace: Some(".".to_string()),
+            isolate_tools: true,
+            mcp_servers: vec![McpServerConfig {
+                name: "test".to_string(),
+                command: "unused".to_string(),
+                ..McpServerConfig::default()
+            }],
+            ..CliArgs::default()
+        };
+
+        let err = match bootstrap_app_with_provider(&args, Arc::new(TestIo), Arc::clone(&provider))
+            .await
+        {
+            Ok(app) => {
+                app.close().await;
+                panic!("conflicting MCP and isolate options must fail");
+            }
+            Err(err) => err,
+        };
+
+        assert_eq!(
+            err,
+            "--isolate-tools cannot currently be combined with mcp_servers; omit --isolate-tools to compose local + MCP tools"
+        );
+        assert!(
+            provider.service().is_none(),
+            "provider disposer must clear the mounted service before bootstrap returns the error"
+        );
+    }
+
+    #[tokio::test]
+    async fn bootstrap_success_transfers_live_app_without_closing_it() {
+        let provider = provider_plugin();
+        let args = CliArgs {
+            workspace: None,
+            ..CliArgs::default()
+        };
+
+        let app = bootstrap_app_with_provider(&args, Arc::new(TestIo), Arc::clone(&provider))
+            .await
+            .expect("valid bootstrap must succeed");
+        let service = provider
+            .service()
+            .expect("successful bootstrap must retain the mounted provider");
+        let lifecycle = service.lifecycle_token();
+        assert!(!lifecycle.is_cancelled());
+        assert!(!app.root_fiber().is_disposed());
+
+        app.close().await;
+        assert!(lifecycle.is_cancelled());
+        assert!(provider.service().is_none());
+    }
 }

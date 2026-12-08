@@ -1,3 +1,4 @@
+use crate::app::close_on_error;
 use cordis::core::{App, TraceRecord, TraceSink};
 use cordis_process::supervisor::WorkerSpec;
 use cordis_process::{
@@ -309,9 +310,13 @@ pub(crate) async fn mount_worker_app(
         .with_eager_start(true)
         .with_trace_native_calls(true);
 
-    app.plugin(Arc::new(ProcessPlugin::new(plugin_name, cfg)), Value::Null)
-        .await
-        .map_err(|e| format!("mount `{plugin_name}` failed: {e}"))?;
+    let (app, _) = close_on_error(
+        app.plugin(Arc::new(ProcessPlugin::new(plugin_name, cfg)), Value::Null)
+            .await
+            .map_err(|e| format!("mount `{plugin_name}` failed: {e}")),
+        app,
+    )
+    .await?;
 
     Ok(MountedWorker {
         app,

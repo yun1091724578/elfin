@@ -28,6 +28,10 @@ use elfin_ir::{
 };
 
 const MAX_ACCUMULATOR_BLOCKS: usize = 1024;
+/// Bounded grace window to observe the trailing transport-level `Err` frame after a provider
+/// already emitted a terminal `AssistantMessageEvent::Error`. Prevents a broken/stalled provider
+/// from hanging the run indefinitely when neither caller cancel nor wall deadline is configured.
+const ERROR_TRANSPORT_SETTLE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// Best-effort query of `provider@1::list_models` to resolve the active model's
 /// `(context_window, max_output_tokens)` so context compaction scales with the model's real window.
@@ -107,18 +111,19 @@ async fn resolve_model_context_limits(
     }
 }
 
+pub(crate) struct ProviderFailure {
+    kind: ProviderErrorKind,
+    message: String,
+    status: Option<u16>,
+    provider_code: Option<String>,
+    partial: Option<AssistantMessage>,
+    from_error_event: bool,
+}
+
 pub(crate) enum ProviderStreamOutcome {
     Done(AssistantMessage),
-    ProviderError {
-        kind: ProviderErrorKind,
-        message: String,
-        status: Option<u16>,
-        provider_code: Option<String>,
-        partial: Option<AssistantMessage>,
-    },
-    Cancelled {
-        partial: Option<AssistantMessage>,
-    },
+    ProviderError(ProviderFailure),
+    Cancelled { partial: Option<AssistantMessage> },
     WallTimeExceeded,
 }
 
@@ -433,13 +438,14 @@ fn open_provider_stream(
             return Box::new(ProviderStreamOutcome::WallTimeExceeded);
         }
         let (kind, msg, status, provider_code) = classify_provider_call_error(&err);
-        Box::new(ProviderStreamOutcome::ProviderError {
+        Box::new(ProviderStreamOutcome::ProviderError(ProviderFailure {
             kind,
             message: msg,
             status,
             provider_code,
             partial: None,
-        })
+            from_error_event: false,
+        }))
     })
 }
 
@@ -456,30 +462,95 @@ pub(crate) async fn call_provider_turn(
     };
 
     let mut acc = PartialAccumulator::default();
+    let mut pending_error: Option<ProviderFailure> = None;
+    let mut error_settle_deadline: Option<tokio::time::Instant> = None;
+    let mut usage_recorded = false;
 
     loop {
         let next_item = tokio::select! {
             biased;
             _ = state.budget.cancelled() => {
                 drop(provider_stream);
+                if let Some(failure) = pending_error.take() {
+                    return ProviderStreamOutcome::ProviderError(failure);
+                }
                 let partial = acc.snapshot(StopReason::Aborted, clock);
-                add_partial_usage(state, &partial);
+                if !usage_recorded {
+                    add_partial_usage(state, &partial);
+                }
                 return ProviderStreamOutcome::Cancelled { partial };
             }
             _ = state.budget.wait_wall_deadline() => {
                 drop(provider_stream);
+                if let Some(failure) = pending_error.take() {
+                    return ProviderStreamOutcome::ProviderError(failure);
+                }
                 let partial = acc.snapshot(StopReason::Aborted, clock);
-                add_partial_usage(state, &partial);
+                if !usage_recorded {
+                    add_partial_usage(state, &partial);
+                }
                 return ProviderStreamOutcome::WallTimeExceeded;
+            }
+            _ = async {
+                match error_settle_deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                drop(provider_stream);
+                if let Some(failure) = pending_error.take() {
+                    return ProviderStreamOutcome::ProviderError(failure);
+                }
+                unreachable!("error_settle_deadline is only armed while pending_error is Some");
             }
             item = provider_stream.next() => item,
         };
 
-        if let Some(outcome) =
-            handle_provider_stream_item(next_item, params.turn, &mut acc, clock, state).await
+        if let Some(failure) = pending_error.take() {
+            return match next_item {
+                Err(_) => ProviderStreamOutcome::ProviderError(failure),
+                Ok(None) => ProviderStreamOutcome::ProviderError(ProviderFailure {
+                    kind: ProviderErrorKind::Protocol,
+                    message: "provider@1 stream closed normally after Error event; expected structured transport failure"
+                        .to_string(),
+                    status: None,
+                    provider_code: None,
+                    partial: failure.partial,
+                    from_error_event: false,
+                }),
+                Ok(Some(_)) => ProviderStreamOutcome::ProviderError(ProviderFailure {
+                    kind: ProviderErrorKind::Protocol,
+                    message: "provider@1 stream emitted another event after Error event"
+                        .to_string(),
+                    status: None,
+                    provider_code: None,
+                    partial: failure.partial,
+                    from_error_event: false,
+                }),
+            };
+        }
+
+        if let Some(outcome) = handle_provider_stream_item(
+            next_item,
+            params.turn,
+            &mut acc,
+            clock,
+            state,
+            &mut usage_recorded,
+        )
+        .await
         {
-            drop(provider_stream);
-            return outcome;
+            match outcome {
+                ProviderStreamOutcome::ProviderError(failure) if failure.from_error_event => {
+                    pending_error = Some(failure);
+                    error_settle_deadline =
+                        Some(tokio::time::Instant::now() + ERROR_TRANSPORT_SETTLE_TIMEOUT);
+                }
+                other => {
+                    drop(provider_stream);
+                    return other;
+                }
+            }
         }
     }
 }
@@ -490,6 +561,7 @@ async fn handle_provider_stream_item(
     acc: &mut PartialAccumulator,
     clock: &dyn Clock,
     state: &mut RunState,
+    usage_recorded: &mut bool,
 ) -> Option<ProviderStreamOutcome> {
     match item {
         Ok(Some(val)) => {
@@ -497,8 +569,11 @@ async fn handle_provider_stream_item(
                 Ok(e) => e,
                 Err(err) => {
                     let partial = acc.snapshot(StopReason::Error, clock);
-                    add_partial_usage(state, &partial);
-                    return Some(ProviderStreamOutcome::ProviderError {
+                    if !*usage_recorded {
+                        add_partial_usage(state, &partial);
+                        *usage_recorded = true;
+                    }
+                    return Some(ProviderStreamOutcome::ProviderError(ProviderFailure {
                         kind: ProviderErrorKind::Protocol,
                         message: format!(
                             "provider@1::stream emitted invalid AssistantMessageEvent: {err}"
@@ -506,7 +581,8 @@ async fn handle_provider_stream_item(
                         status: None,
                         provider_code: None,
                         partial,
-                    });
+                        from_error_event: false,
+                    }));
                 }
             };
             acc.on_event(&ev);
@@ -523,7 +599,10 @@ async fn handle_provider_stream_item(
 
             match ev {
                 AssistantMessageEvent::Done { message, .. } => {
-                    record_turn_usage(state, &message.usage);
+                    if !*usage_recorded {
+                        record_turn_usage(state, &message.usage);
+                        *usage_recorded = true;
+                    }
                     Some(ProviderStreamOutcome::Done(message))
                 }
                 AssistantMessageEvent::Error {
@@ -534,29 +613,37 @@ async fn handle_provider_stream_item(
                     partial,
                     ..
                 } => {
-                    record_turn_usage(state, &partial.usage);
-                    Some(ProviderStreamOutcome::ProviderError {
+                    if !*usage_recorded {
+                        record_turn_usage(state, &partial.usage);
+                        *usage_recorded = true;
+                    }
+                    Some(ProviderStreamOutcome::ProviderError(ProviderFailure {
                         kind: error,
                         message,
                         status,
                         provider_code,
                         partial: Some(partial),
-                    })
+                        from_error_event: true,
+                    }))
                 }
                 _ => None,
             }
         }
         Ok(None) => {
             let partial = acc.snapshot(StopReason::Error, clock);
-            add_partial_usage(state, &partial);
-            Some(ProviderStreamOutcome::ProviderError {
+            if !*usage_recorded {
+                add_partial_usage(state, &partial);
+                *usage_recorded = true;
+            }
+            Some(ProviderStreamOutcome::ProviderError(ProviderFailure {
                 kind: ProviderErrorKind::Protocol,
                 message: "provider@1 stream ended (EOF) without terminal Done/Error event"
                     .to_string(),
                 status: None,
                 provider_code: None,
                 partial,
-            })
+                from_error_event: false,
+            }))
         }
         Err(err) => {
             let stop_reason = if state.budget.is_cancelled() {
@@ -565,18 +652,22 @@ async fn handle_provider_stream_item(
                 StopReason::Error
             };
             let partial = acc.snapshot(stop_reason, clock);
-            add_partial_usage(state, &partial);
+            if !*usage_recorded {
+                add_partial_usage(state, &partial);
+                *usage_recorded = true;
+            }
             if state.budget.is_cancelled() {
                 return Some(ProviderStreamOutcome::Cancelled { partial });
             }
             let (kind, msg, status, provider_code) = classify_provider_call_error(&err);
-            Some(ProviderStreamOutcome::ProviderError {
+            Some(ProviderStreamOutcome::ProviderError(ProviderFailure {
                 kind,
                 message: msg,
                 status,
                 provider_code,
                 partial,
-            })
+                from_error_event: false,
+            }))
         }
     }
 }
@@ -679,13 +770,14 @@ pub(crate) async fn run_one_turn(
                     .await;
                 return TurnDirective::BudgetExceeded(BudgetExceededReason::WallTime);
             }
-            ProviderStreamOutcome::ProviderError {
+            ProviderStreamOutcome::ProviderError(ProviderFailure {
                 kind,
                 message,
                 status,
                 provider_code,
                 partial,
-            } => {
+                ..
+            }) => {
                 let decision = classify_provider_error_recovery(
                     &kind,
                     &message,

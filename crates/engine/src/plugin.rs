@@ -11,9 +11,10 @@ use crate::session::{
     SessionStore, SystemClock, SESSION_SERVICE_KEY,
 };
 use crate::tools::TOOLS_SERVICE_KEY;
-use cordis::core::{BoxFuture, Config, Ctx, Dyn, Inject, Plugin, ValidationError};
+use cordis::core::{BoxFuture, Config, Ctx, Disposable, Inject, Plugin, ValidationError};
+use elfin_contracts::EngineContractService;
 use elfin_ir::{APPROVAL_SERVICE_KEY, MAX_SAFE_TIMEOUT_MS};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 /// Cordis T1 plugin mounting [`EngineService`] on service key `"engine@1"`.
 ///
@@ -32,6 +33,7 @@ pub struct EnginePlugin {
     policies: EnginePolicies,
     custom_context_policy: bool,
     custom_tool_policy: bool,
+    mounted: Arc<RwLock<Option<Arc<EngineService>>>>,
 }
 
 impl Default for EnginePlugin {
@@ -49,7 +51,17 @@ impl EnginePlugin {
             policies: EnginePolicies::default(),
             custom_context_policy: false,
             custom_tool_policy: false,
+            mounted: Arc::new(RwLock::new(None)),
         }
+    }
+
+    /// Host-side control-plane handle to the currently mounted [`EngineService`].
+    /// Cross-service callers must use [`elfin_contracts::EngineContractClient`].
+    pub fn service(&self) -> Option<Arc<EngineService>> {
+        self.mounted
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Inject an externally owned [`SessionStore`] (for cross-reload retention or custom
@@ -190,9 +202,10 @@ impl Plugin for EnginePlugin {
         ]
     }
 
-    fn apply_volatile(&self, ctx: &Ctx, values: &[(String, Config)]) -> cordis::core::Result<()> {
-        let svc =
-            EngineService::of(ctx).map_err(|e| -> cordis::core::Error { e.to_string().into() })?;
+    fn apply_volatile(&self, _ctx: &Ctx, values: &[(String, Config)]) -> cordis::core::Result<()> {
+        let svc = self
+            .service()
+            .ok_or_else(|| -> cordis::core::Error { "elfin-engine is not mounted".into() })?;
         svc.update_config(|cfg| {
             for (path, val) in values {
                 match path.as_str() {
@@ -322,6 +335,7 @@ impl Plugin for EnginePlugin {
         let mut policies = self.policies.clone();
         let custom_context_policy = self.custom_context_policy;
         let custom_tool_policy = self.custom_tool_policy;
+        let mounted = Arc::clone(&self.mounted);
         Box::pin(async move {
             let parsed: EnginePluginConfig = if config.is_null() {
                 EnginePluginConfig::default()
@@ -379,8 +393,17 @@ impl Plugin for EnginePlugin {
                 )
                 .map_err(|e| -> cordis::core::Error { e.to_string().into() })?,
             );
-            let dyn_service = Dyn::shared(Arc::clone(&service)).with_adapter(service);
-            ctx.provide(ENGINE_SERVICE_KEY, dyn_service)?;
+            EngineContractService::provide(&ctx, Arc::clone(&service))?;
+            *mounted.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&service));
+            let cleanup_mounted = Arc::clone(&mounted);
+            ctx.effect(move |_| {
+                Disposable::sync(move || {
+                    let mut guard = cleanup_mounted.write().unwrap_or_else(|e| e.into_inner());
+                    if guard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &service)) {
+                        *guard = None;
+                    }
+                })
+            });
             Ok(())
         })
     }

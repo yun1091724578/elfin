@@ -2,12 +2,13 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 use cordis::core::run_blocking_io;
-use cordis::core::CancelToken;
+use cordis::core::{CallOptions, CancelToken};
 use elfin_cli::{
     apply_settings_to_args, bootstrap_app, default_settings_path, has_configured_api_key,
     load_settings_sync, required_api_key_env, CliArgs, CliParseOutcome, CliService, StdTerminalIo,
     TerminalIo,
 };
+use elfin_contracts::EngineContractClient;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -100,7 +101,7 @@ async fn main() -> ExitCode {
         let prompts = args.prompts.clone();
         let resume = args.resume;
         let session_id = args.session_id.clone();
-        let engine = elfin_engine::EngineService::of(&app.root).ok();
+        let engine = EngineContractClient::new(&app.root);
         let cancel = CancelToken::new();
         let run_fut = cli.run_scripted_with_cancel(&prompts, resume, cancel.clone());
         tokio::pin!(run_fut);
@@ -108,12 +109,17 @@ async fn main() -> ExitCode {
             summary = &mut run_fut => summary.exit_code,
             _ = tokio::signal::ctrl_c() => {
                 cancel.cancel();
-                if let Some(eng) = engine {
-                    let _ = eng.cancel(&session_id);
-                }
                 let _ = tokio::time::timeout(
                     std::time::Duration::from_secs(3),
-                    &mut run_fut,
+                    async {
+                        let _ = engine
+                            .cancel_with(
+                                elfin_ir::CancelRequest { session_id },
+                                CallOptions::new(),
+                            )
+                            .await;
+                        let _ = (&mut run_fut).await;
+                    },
                 ).await;
                 130
             }

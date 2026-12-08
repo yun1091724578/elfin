@@ -4,10 +4,12 @@ use cordis::core::{
     App, BoxFuture, CallContext, Config, Ctx, Dyn, ExternService, Plugin, StreamSink,
 };
 use elfin_engine::{
-    AgentEvent, AtomicRunIdGenerator, EngineErrorKind, EnginePlugin, EngineService, Message,
-    ProviderErrorKind, RunRequest, RunStatus, StopReason, ToolExecutionOutput, ToolSpec,
-    UserContent, AGENT_EVENT_SCHEMA_VERSION, TOOL_NOT_STARTED_PREFIX, TOOL_OUTCOME_UNKNOWN_PREFIX,
+    AgentEvent, AssistantMessage, AssistantMessageEvent, AtomicRunIdGenerator, EngineErrorKind,
+    EnginePlugin, Message, ProviderErrorKind, RunRequest, RunStatus, StopReason,
+    ToolExecutionOutput, ToolSpec, Usage, UserContent, AGENT_EVENT_SCHEMA_VERSION,
+    TOOL_NOT_STARTED_PREFIX, TOOL_OUTCOME_UNKNOWN_PREFIX,
 };
+use elfin_ir::Api;
 use elfin_provider::{
     HttpRequest, HttpResponse, HttpTransport, ProviderPlugin, TapeEntry, TapeReplayTransport,
 };
@@ -106,18 +108,14 @@ async fn t1_multiturn_tools_prefix_freeze_barrier_concurrency_and_duplicate_id_s
     app.plugin(Arc::new(MockToolsPlugin { svc: tools_svc }), Config::Null)
         .await
         .unwrap();
-    app.plugin(
-        Arc::new(
-            EnginePlugin::new()
-                .with_clock(Arc::new(SteppingClock::new(1_000)))
-                .with_run_id_generator(Arc::new(AtomicRunIdGenerator::new())),
-        ),
+    let engine = common::mount_engine(
+        &app,
+        EnginePlugin::new()
+            .with_clock(Arc::new(SteppingClock::new(1_000)))
+            .with_run_id_generator(Arc::new(AtomicRunIdGenerator::new())),
         json!({ "default_system_prompt": "frozen sys prompt", "approval_mode": "allow_all" }),
     )
-    .await
-    .unwrap();
-
-    let engine = EngineService::of(&app.root).unwrap();
+    .await;
     let res = engine
         .run(RunRequest::user_text("sess-1", "do work"), None)
         .await
@@ -208,9 +206,7 @@ async fn t1b_duplicate_tool_names_from_tools_list_fail_closed() {
     app.plugin(Arc::new(MockToolsPlugin { svc: tools_svc }), Config::Null)
         .await
         .unwrap();
-    mount_allow_all_engine(&app).await;
-
-    let engine = EngineService::of(&app.root).unwrap();
+    let engine = mount_allow_all_engine(&app).await;
     let res = engine
         .run(RunRequest::user_text("s-dup", "hi"), None)
         .await
@@ -247,8 +243,7 @@ async fn t2_tool_self_healing_timeout_and_utf8_output_truncation() {
         )
         .await
         .unwrap();
-        mount_allow_all_engine(&app).await;
-        let engine = EngineService::of(&app.root).unwrap();
+        let engine = mount_allow_all_engine(&app).await;
         let res = engine
             .run(RunRequest::user_text("no-tools", "hello"), None)
             .await
@@ -319,18 +314,16 @@ async fn t2_tool_self_healing_timeout_and_utf8_output_truncation() {
         app.plugin(Arc::new(MockToolsPlugin { svc: tools_svc }), Config::Null)
             .await
             .unwrap();
-        app.plugin(
-            Arc::new(EnginePlugin::new()),
+        let engine = common::mount_engine(
+            &app,
+            EnginePlugin::new(),
             json!({
                 "max_tool_output_bytes": 1024,
                 "default_tool_timeout_ms": 40,
                 "approval_mode": "allow_all"
             }),
         )
-        .await
-        .unwrap();
-
-        let engine = EngineService::of(&app.root).unwrap();
+        .await;
         let res = engine
             .run(RunRequest::user_text("heal", "go"), None)
             .await
@@ -396,8 +389,7 @@ async fn t3_stop_reason_routing_and_length_truncated_tool_recovery() {
         app.plugin(Arc::new(MockToolsPlugin { svc: tools_svc }), Config::Null)
             .await
             .unwrap();
-        mount_allow_all_engine(&app).await;
-        let engine = EngineService::of(&app.root).unwrap();
+        let engine = mount_allow_all_engine(&app).await;
         let res = engine
             .run(RunRequest::user_text("compat-stop", "run"), None)
             .await
@@ -426,8 +418,7 @@ async fn t3_stop_reason_routing_and_length_truncated_tool_recovery() {
         )
         .await
         .unwrap();
-        mount_allow_all_engine(&app).await;
-        let engine = EngineService::of(&app.root).unwrap();
+        let engine = mount_allow_all_engine(&app).await;
         let mut st = engine
             .run_stream(RunRequest::user_text("empty-tu", "go"), None)
             .await
@@ -499,9 +490,7 @@ async fn t3_stop_reason_routing_and_length_truncated_tool_recovery() {
         app.plugin(Arc::new(MockToolsPlugin { svc: tools_svc }), Config::Null)
             .await
             .unwrap();
-        mount_allow_all_engine(&app).await;
-
-        let engine = EngineService::of(&app.root).unwrap();
+        let engine = mount_allow_all_engine(&app).await;
         let res = engine
             .run(RunRequest::user_text("len-recover", "write big file"), None)
             .await
@@ -593,13 +582,20 @@ async fn t3_stop_reason_routing_and_length_truncated_tool_recovery() {
         app.plugin(Arc::new(PrematureProviderPlugin), Config::Null)
             .await
             .unwrap();
-        mount_allow_all_engine(&app).await;
-        let engine = EngineService::of(&app.root).unwrap();
+        let engine = mount_allow_all_engine(&app).await;
         let res = engine
             .run(RunRequest::user_text("eof-prov", "hi"), None)
             .await
             .unwrap();
         assert_eq!(res.status, RunStatus::Failed);
+        let error = res.error.expect("premature EOF must carry an error");
+        assert_eq!(error.provider_kind, Some(ProviderErrorKind::Protocol));
+        assert!(
+            error
+                .message
+                .contains("ended (EOF) without terminal Done/Error event"),
+            "EOF without an Error event must retain its original protocol failure: {error:?}"
+        );
         assert!(engine
             .get_session("eof-prov")
             .await
@@ -608,6 +604,101 @@ async fn t3_stop_reason_routing_and_length_truncated_tool_recovery() {
             .is_empty());
         app.close().await;
     }
+}
+
+#[tokio::test]
+async fn provider_error_event_must_be_followed_by_structured_transport_failure() {
+    struct CleanEofAfterError;
+    impl ExternService for CleanEofAfterError {
+        fn service(&self) -> &str {
+            "provider"
+        }
+        fn version(&self) -> u32 {
+            1
+        }
+        fn methods(&self) -> Vec<String> {
+            vec!["stream".to_string()]
+        }
+        fn call(
+            &self,
+            _: CallContext,
+            _: String,
+            _: Config,
+        ) -> BoxFuture<cordis::core::Result<Config>> {
+            Box::pin(async { Ok(Config::Null) })
+        }
+        fn call_stream(
+            &self,
+            _: CallContext,
+            _: String,
+            _: Config,
+            sink: StreamSink,
+        ) -> BoxFuture<cordis::core::Result<()>> {
+            Box::pin(async move {
+                let partial = AssistantMessage {
+                    content: Vec::new(),
+                    api: Api::OpenAiCompletions,
+                    provider: "mock".into(),
+                    model: "mock-m".into(),
+                    usage: Usage::default(),
+                    stop_reason: StopReason::Error,
+                    error_message: Some("upstream disconnected".into()),
+                    response_id: None,
+                    timestamp: 1,
+                };
+                let event = AssistantMessageEvent::Error {
+                    reason: StopReason::Error,
+                    error: ProviderErrorKind::Network,
+                    message: "upstream disconnected".into(),
+                    status: None,
+                    provider_code: None,
+                    retry_after_ms: None,
+                    partial,
+                };
+                let _ = sink.send(serde_json::to_value(event).unwrap()).await;
+                sink.close();
+                Ok(())
+            })
+        }
+    }
+    struct CleanEofAfterErrorPlugin;
+    impl Plugin for CleanEofAfterErrorPlugin {
+        fn name(&self) -> &str {
+            "clean-eof-after-error"
+        }
+        fn provision(&self) -> Vec<String> {
+            vec!["provider@1".to_string()]
+        }
+        fn apply(&self, ctx: Ctx, _: Config) -> BoxFuture<cordis::core::Result<()>> {
+            Box::pin(async move {
+                let svc = Arc::new(CleanEofAfterError);
+                ctx.provide(
+                    "provider@1",
+                    Dyn::shared(Arc::clone(&svc)).with_adapter(svc),
+                )?;
+                Ok(())
+            })
+        }
+    }
+
+    let app = App::new();
+    app.plugin(Arc::new(CleanEofAfterErrorPlugin), Config::Null)
+        .await
+        .unwrap();
+    let engine = mount_allow_all_engine(&app).await;
+    let result = engine
+        .run(RunRequest::user_text("error-clean-eof", "hi"), None)
+        .await
+        .unwrap();
+
+    assert_eq!(result.status, RunStatus::Failed);
+    let error = result.error.expect("failed run must carry an error");
+    assert_eq!(error.provider_kind, Some(ProviderErrorKind::Protocol));
+    assert!(
+        error.message.contains("closed normally after Error event"),
+        "unexpected error: {error:?}"
+    );
+    app.close().await;
 }
 
 // ============================================================================
@@ -649,9 +740,7 @@ async fn t4_cancel_turn_aborted_three_state_tools_turn1_vs_turn2_rollback_and_st
         )
         .await
         .unwrap();
-        mount_allow_all_engine(&app).await;
-
-        let engine = EngineService::of(&app.root).unwrap();
+        let engine = mount_allow_all_engine(&app).await;
         let mut st = engine
             .run_stream(RunRequest::user_text("cancel-stream", "open a PR"), None)
             .await
@@ -742,8 +831,7 @@ async fn t4_cancel_turn_aborted_three_state_tools_turn1_vs_turn2_rollback_and_st
         app.plugin(Arc::new(MockToolsPlugin { svc: tools_svc }), Config::Null)
             .await
             .unwrap();
-        mount_allow_all_engine(&app).await;
-        let engine = EngineService::of(&app.root).unwrap();
+        let engine = mount_allow_all_engine(&app).await;
         let mut st = engine
             .run_stream(RunRequest::user_text("cancel-tools", "run 3"), None)
             .await
@@ -815,9 +903,7 @@ async fn t4_cancel_turn_aborted_three_state_tools_turn1_vs_turn2_rollback_and_st
         app.plugin(Arc::new(MockToolsPlugin { svc: tools_svc }), Config::Null)
             .await
             .unwrap();
-        mount_allow_all_engine(&app).await;
-
-        let engine = EngineService::of(&app.root).unwrap();
+        let engine = mount_allow_all_engine(&app).await;
         // Run 1 fails on Turn 1 -> rolled back cleanly.
         let r1 = engine
             .run(RunRequest::user_text("rb", "try 1"), None)
@@ -878,14 +964,14 @@ async fn t4_cancel_turn_aborted_three_state_tools_turn1_vs_turn2_rollback_and_st
         )
         .await
         .unwrap();
-        mount_allow_all_engine(&app).await;
+        let engine = mount_allow_all_engine(&app).await;
 
         let mut st = app
             .root
             .call_iface_stream(
                 "engine@1",
                 1,
-                "run",
+                "run_stream",
                 json!({
                     "session_id": "drop-stream",
                     "input": [{ "type": "text", "text": "first" }]
@@ -902,7 +988,6 @@ async fn t4_cancel_turn_aborted_three_state_tools_turn1_vs_turn2_rollback_and_st
         drop(st);
 
         // Wait briefly for scoped loop task to release SessionRunGuard.
-        let engine = EngineService::of(&app.root).unwrap();
         for _ in 0..50 {
             if !engine.get_session("drop-stream").await.unwrap().is_running {
                 break;

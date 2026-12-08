@@ -4,7 +4,7 @@ use cordis::core::{
     App, BoxFuture, CallContext, Config, Ctx, Dyn, ExternService, Plugin, TraceRecord, TraceSink,
 };
 use elfin_engine::{
-    Clock, ContentBlock, EnginePlugin, Message, ToolDefinition, ToolExecutionOutput,
+    Clock, ContentBlock, EnginePlugin, EngineService, Message, ToolDefinition, ToolExecutionOutput,
     ToolExecutionRequest, ToolSpec, TOOLS_SERVICE_KEY,
 };
 use elfin_provider::TapeEntry;
@@ -17,10 +17,16 @@ use std::sync::{Arc, Mutex};
 // Test Helpers: Deterministic Clock, Tape Builders, Mock `tools@1` Plugin
 // ============================================================================
 
-pub async fn mount_allow_all_engine(app: &App) {
-    app.plugin(Arc::new(EnginePlugin::new()), allow_all_cfg())
+pub async fn mount_engine(app: &App, plugin: EnginePlugin, cfg: Config) -> Arc<EngineService> {
+    let plugin = Arc::new(plugin);
+    app.plugin(Arc::clone(&plugin) as Arc<dyn Plugin>, cfg)
         .await
         .unwrap();
+    plugin.service().expect("mounted EngineService")
+}
+
+pub async fn mount_allow_all_engine(app: &App) -> Arc<EngineService> {
+    mount_engine(app, EnginePlugin::new(), allow_all_cfg()).await
 }
 
 pub fn allow_all_cfg() -> Config {

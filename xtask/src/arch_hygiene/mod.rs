@@ -112,6 +112,7 @@ const INTRA_CRATE_MODULE_TIERS: &[ModuleTierSpec] = &[
     // --- contracts ---
     mod_tier("contracts", "approval", 0),
     mod_tier("contracts", "context", 0),
+    mod_tier("contracts", "engine", 0),
     mod_tier("contracts", "provider", 0),
     mod_tier("contracts", "session", 0),
     mod_tier("contracts", "tools", 0),
@@ -434,6 +435,7 @@ const INTRA_CRATE_MODULE_TIERS: &[ModuleTierSpec] = &[
     mod_tier("cli", "plugin", 4),
     mod_tier("cli", "app", 5),
     // --- eval ---
+    mod_tier("eval", "app", 0),
     ModuleTierSpec {
         crate_dir: "eval",
         module_prefix: "proc_exec",

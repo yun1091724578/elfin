@@ -1,12 +1,13 @@
+mod common;
+
 use cordis::core::{
     App, BoxFuture, CallContext, CancelToken, Config, Ctx, Dyn, ExternService, Plugin,
 };
 use elfin_engine::{
     AgentEvent, BudgetExceededReason, Clock, ContentBlock, EngineErrorKind, EnginePlugin,
-    EnginePluginConfig, EngineResult, EngineService, InMemorySessionStore, Message, RunObserver,
-    RunRequest, RunStatus, SessionAppend, SessionRecord, SessionStore, SteerRequest,
-    ToolDefinition, ToolExecutionOutput, ToolSpec, TurnBudget, UserContent, MAX_SAFE_TIMEOUT_MS,
-    TOOLS_SERVICE_KEY,
+    EnginePluginConfig, EngineResult, InMemorySessionStore, Message, RunObserver, RunRequest,
+    RunStatus, SessionAppend, SessionRecord, SessionStore, SteerRequest, ToolDefinition,
+    ToolExecutionOutput, ToolSpec, TurnBudget, UserContent, MAX_SAFE_TIMEOUT_MS, TOOLS_SERVICE_KEY,
 };
 use elfin_provider::{ProviderPlugin, TapeEntry, TapeReplayTransport};
 use serde_json::{json, Value};
@@ -339,18 +340,14 @@ async fn p0_cancel_during_apply_steers_flushes_completed_tools_without_dangling_
     app.plugin(Arc::new(SimpleToolsPlugin(tools)), Config::Null)
         .await
         .unwrap();
-    app.plugin(
-        Arc::new(
-            EnginePlugin::new()
-                .with_session_store(Arc::clone(&store) as Arc<dyn SessionStore>)
-                .with_clock(Arc::new(SteppingClock::new(1000))),
-        ),
+    let engine = common::mount_engine(
+        &app,
+        EnginePlugin::new()
+            .with_session_store(Arc::clone(&store) as Arc<dyn SessionStore>)
+            .with_clock(Arc::new(SteppingClock::new(1000))),
         json!({ "approval_mode": "allow_all" }),
     )
-    .await
-    .unwrap();
-
-    let engine = EngineService::of(&app.root).unwrap();
+    .await;
     let mut st = engine
         .run_stream(RunRequest::user_text("s-apply-cancel", "go"), None)
         .await
@@ -424,14 +421,12 @@ async fn p0_steer_does_not_mask_concurrent_cancel_or_wall_time() {
     app.plugin(Arc::new(SimpleToolsPlugin(tools)), Config::Null)
         .await
         .unwrap();
-    app.plugin(
-        Arc::new(EnginePlugin::new()),
+    let engine = common::mount_engine(
+        &app,
+        EnginePlugin::new(),
         json!({ "cancel_grace_ms": 10, "approval_mode": "allow_all" }),
     )
-    .await
-    .unwrap();
-
-    let engine = EngineService::of(&app.root).unwrap();
+    .await;
     let mut st = engine
         .run_stream(RunRequest::user_text("s-mask", "run"), None)
         .await
@@ -475,16 +470,12 @@ async fn p0_slow_store_hitting_wall_time_budget_settles_as_budget_exceeded() {
     )
     .await
     .unwrap();
-    app.plugin(
-        Arc::new(
-            EnginePlugin::new().with_session_store(Arc::clone(&store) as Arc<dyn SessionStore>),
-        ),
+    let engine = common::mount_engine(
+        &app,
+        EnginePlugin::new().with_session_store(Arc::clone(&store) as Arc<dyn SessionStore>),
         Config::Null,
     )
-    .await
-    .unwrap();
-
-    let engine = EngineService::of(&app.root).unwrap();
+    .await;
     let mut req = RunRequest::user_text("s-wall-store", "hello");
     req.budget = Some(TurnBudget {
         max_turns: Some(5),
@@ -541,16 +532,14 @@ async fn p0_persistent_reset_slot_rejects_steer_and_pre_cancelled_external_token
     )
     .await
     .unwrap();
-    app.plugin(
-        Arc::new(
+    let engine = Arc::new(
+        common::mount_engine(
+            &app,
             EnginePlugin::new().with_session_store(Arc::clone(&store) as Arc<dyn SessionStore>),
-        ),
-        Config::Null,
-    )
-    .await
-    .unwrap();
-
-    let engine = Arc::new(EngineService::of(&app.root).unwrap());
+            Config::Null,
+        )
+        .await,
+    );
     let reset_fut = tokio::spawn({
         let eng = Arc::clone(&engine);
         async move { eng.reset_session("s-resetting").await }
@@ -631,17 +620,15 @@ async fn p0_terminal_observer_completes_before_next_run_can_acquire_session() {
     )
     .await
     .unwrap();
-    app.plugin(
-        Arc::new(EnginePlugin::new().with_observer(Arc::new(OrderedObserver {
+    let engine = common::mount_engine(
+        &app,
+        EnginePlugin::new().with_observer(Arc::new(OrderedObserver {
             log: Arc::clone(&obs_log),
             delay_finished: true,
-        }))),
+        })),
         Config::Null,
     )
-    .await
-    .unwrap();
-
-    let engine = EngineService::of(&app.root).unwrap();
+    .await;
     let r1 = engine
         .run(RunRequest::user_text("s-order", "first"), None)
         .await
@@ -765,7 +752,7 @@ async fn p0_soft_budget_notices_fire_once_per_threshold_and_preserve_kv_prefix()
         )
         .unwrap();
 
-    let engine = EngineService::of(&app.root).unwrap();
+    let engine = engine_plugin.service().unwrap();
     let mut req = RunRequest::user_text("s-soft-budget", "solve task");
     req.budget = Some(TurnBudget {
         max_turns: Some(5),
