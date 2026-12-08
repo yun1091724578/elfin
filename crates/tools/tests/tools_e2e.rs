@@ -1,6 +1,6 @@
 use cordis::core::{App, CancelToken, Plugin};
 use elfin_engine::{
-    AgentEvent, EnginePlugin, EngineService, Message, RunRequest, RunStatus, UserContent,
+    AgentEvent, EnginePlugin, Message, RunRequest, RunStatus, UserContent,
     TOOL_OUTCOME_UNKNOWN_PREFIX,
 };
 use elfin_provider::{ProviderPlugin, TapeEntry, TapeReplayTransport};
@@ -535,8 +535,9 @@ async fn t4_full_cordis_app_provider_tools_engine_end_to_end_and_cancel() {
     )
     .await
     .unwrap();
+    let engine_plugin = Arc::new(EnginePlugin::new());
     app.plugin(
-        Arc::new(EnginePlugin::new()),
+        Arc::clone(&engine_plugin) as Arc<dyn Plugin>,
         json!({ "cancel_grace_ms": 1000, "approval_mode": "allow_all" }),
     )
     .await
@@ -546,7 +547,7 @@ async fn t4_full_cordis_app_provider_tools_engine_end_to_end_and_cancel() {
     assert!(tools_plugin.service().is_some());
     assert_eq!(TOOLS_SERVICE_KEY, "tools@1");
 
-    let engine = EngineService::of(&app.root).unwrap();
+    let engine = engine_plugin.service().unwrap();
 
     // Run 1: full multi-tool ReAct loop with real filesystem & shell side effects.
     let r1 = engine

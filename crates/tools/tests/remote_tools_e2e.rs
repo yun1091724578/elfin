@@ -1,7 +1,7 @@
 use cordis::core::{App, CallOptions, CancelToken, ErrorPayload, Plugin, TraceRecord, TraceSink};
 use elfin_engine::{
-    AgentEvent, EnginePlugin, EngineService, Message, RunRequest, RunStatus, UserContent,
-    TOOL_NOT_STARTED_PREFIX, TOOL_OUTCOME_UNKNOWN_PREFIX,
+    AgentEvent, EnginePlugin, Message, RunRequest, RunStatus, UserContent, TOOL_NOT_STARTED_PREFIX,
+    TOOL_OUTCOME_UNKNOWN_PREFIX,
 };
 use elfin_provider::{ProviderPlugin, TapeEntry, TapeReplayTransport};
 use elfin_tools::remote::wire::sha256_file_hex;
@@ -260,8 +260,9 @@ async fn r1_p0_remote_parity_full_engine_e2e_cancel_env_isolation_and_volatile()
         )
         .await
         .unwrap();
+    let engine_plugin = Arc::new(EnginePlugin::new());
     app.plugin(
-        Arc::new(EnginePlugin::new()),
+        Arc::clone(&engine_plugin) as Arc<dyn Plugin>,
         json!({ "cancel_grace_ms": 500, "approval_mode": "allow_all" }),
     )
     .await
@@ -273,7 +274,7 @@ async fn r1_p0_remote_parity_full_engine_e2e_cancel_env_isolation_and_volatile()
         .expect("eager_start must leave worker ready with live PID");
     assert_ne!(initial_pid, std::process::id());
 
-    let engine = EngineService::of(&app.root).unwrap();
+    let engine = engine_plugin.service().unwrap();
     let r1 = engine
         .run(RunRequest::user_text("rem-1", "update readme"), None)
         .await
@@ -413,8 +414,9 @@ async fn r2_p1_worker_killed_mid_call_yields_tool_outcome_unknown_and_lazy_resta
     )
     .await
     .unwrap();
+    let engine_plugin = Arc::new(EnginePlugin::new());
     app.plugin(
-        Arc::new(EnginePlugin::new()),
+        Arc::clone(&engine_plugin) as Arc<dyn Plugin>,
         json!({ "approval_mode": "allow_all" }),
     )
     .await
@@ -422,7 +424,7 @@ async fn r2_p1_worker_killed_mid_call_yields_tool_outcome_unknown_and_lazy_resta
 
     let remote_svc = crash_plugin.service().unwrap();
     let pid_before = remote_svc.worker_pid().expect("initial worker pid");
-    let engine = EngineService::of(&app.root).unwrap();
+    let engine = engine_plugin.service().unwrap();
 
     let mut st = engine
         .run_stream(RunRequest::user_text("crash-1", "run slow"), None)
@@ -1194,14 +1196,15 @@ async fn r6_multiplexing_cancel_isolation_reconfigure_race_certainty_and_config_
             )
             .await
             .unwrap();
+        let engine_plugin = Arc::new(EnginePlugin::new());
         app_not_started
             .plugin(
-                Arc::new(EnginePlugin::new()),
+                Arc::clone(&engine_plugin) as Arc<dyn Plugin>,
                 json!({ "approval_mode": "allow_all" }),
             )
             .await
             .unwrap();
-        let eng = EngineService::of(&app_not_started.root).unwrap();
+        let eng = engine_plugin.service().unwrap();
         let run_res = eng
             .run(RunRequest::user_text("not-started-1", "run shell"), None)
             .await

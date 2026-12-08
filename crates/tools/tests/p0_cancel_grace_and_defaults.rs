@@ -1,7 +1,7 @@
 use cordis::core::{App, CallOptions, CancelToken, Config, ErrorPayload, Plugin};
 use elfin_engine::{
-    AgentEvent, ApprovalMode, EnginePlugin, EnginePluginConfig, EngineService, Message, RunRequest,
-    RunStatus, UserContent, TOOL_DENIED_PREFIX, TOOL_NOT_STARTED_PREFIX,
+    AgentEvent, ApprovalMode, EnginePlugin, EnginePluginConfig, Message, RunRequest, RunStatus,
+    UserContent, TOOL_DENIED_PREFIX, TOOL_NOT_STARTED_PREFIX,
 };
 use elfin_provider::{ProviderPlugin, TapeEntry, TapeReplayTransport};
 use elfin_tools::{
@@ -245,8 +245,9 @@ async fn p0_tools_execute_preserves_completed_result_when_cancelled_during_grace
     )
     .await
     .expect("mount provider@1");
+    let engine_plugin = Arc::new(EnginePlugin::new());
     app.plugin(
-        Arc::new(EnginePlugin::new()),
+        Arc::clone(&engine_plugin) as Arc<dyn cordis::core::Plugin>,
         json!({
             "cancel_grace_ms": 1000,
             "approval_mode": "allow_all"
@@ -255,7 +256,7 @@ async fn p0_tools_execute_preserves_completed_result_when_cancelled_during_grace
     .await
     .expect("mount engine@1");
 
-    let engine = EngineService::of(&app.root).expect("resolve engine@1");
+    let engine = engine_plugin.service().expect("resolve engine@1");
     let mut stream = engine
         .run_stream(RunRequest::user_text("s-grace", "create grace.txt"), None)
         .await
@@ -386,11 +387,15 @@ async fn p0_default_security_posture_is_fail_closed() {
     )
     .await
     .expect("mount provider@1");
-    app.plugin(Arc::new(EnginePlugin::new()), Config::Null)
-        .await
-        .expect("mount engine@1 with defaults");
+    let engine_plugin = Arc::new(EnginePlugin::new());
+    app.plugin(
+        Arc::clone(&engine_plugin) as Arc<dyn cordis::core::Plugin>,
+        Config::Null,
+    )
+    .await
+    .expect("mount engine@1 with defaults");
 
-    let engine = EngineService::of(&app.root).expect("resolve engine@1");
+    let engine = engine_plugin.service().expect("resolve engine@1");
     let run_res = engine
         .run(
             RunRequest::user_text("s-default", "read readme and try write"),
