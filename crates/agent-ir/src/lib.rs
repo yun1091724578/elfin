@@ -8,7 +8,7 @@
 //! `ProviderErrorKind`), and credential-redaction primitives (`SecretString`, `redact_url`,
 //! `redact_headers`).
 //!
-//! Strictly zero async runtime (`tokio`), zero HTTP (`reqwest`), and zero `rust-cordis-*`
+//! Strictly zero async runtime (`tokio`), zero HTTP (`reqwest`), and zero `corin-*`
 //! dependencies — enforced by `cargo xtask arch`.
 
 pub mod context;

@@ -13,7 +13,7 @@ use crate::tools::{
     PendingCall, ToolDeltaTx, ToolInvocationMeta, TOOL_NOT_STARTED_PREFIX,
     TOOL_OUTCOME_UNKNOWN_PREFIX,
 };
-use cordis::core::{CancelToken, Ctx, SpawnScopedError};
+use corin::core::{CancelToken, Ctx, SpawnScopedError};
 use elfin_ir::{
     AgentEvent, AssistantMessage, BudgetExceededReason, Message, ToolOutputStreamKind,
     ToolResultMessage, UserContent,

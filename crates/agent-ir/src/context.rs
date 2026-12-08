@@ -5,7 +5,7 @@ use crate::types::{
 };
 use serde::{Deserialize, Serialize};
 
-/// Cordis service key for the Tier-1 context projection/compaction plugin.
+/// Corin service key for the Tier-1 context projection/compaction plugin.
 pub const CONTEXT_SERVICE_KEY: &str = "context@1";
 
 fn is_zero_usize(v: &usize) -> bool {

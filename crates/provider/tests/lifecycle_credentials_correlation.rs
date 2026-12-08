@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use bytes::Bytes;
-use cordis::core::{App, CallContext, CancelToken};
+use corin::core::{App, CallContext, CancelToken};
 use elfin_provider::config::expand_env_vars;
 use elfin_provider::{
     Api, AssistantMessageEvent, Context, HttpRequest, HttpResponse, HttpTransport, Message, Model,
@@ -112,7 +112,7 @@ async fn batch1_cancel_all_cancels_inflight_without_disabling_service() {
         first_entered: Notify::new(),
     })));
     app.plugin(
-        Arc::clone(&plugin_close) as Arc<dyn cordis::core::Plugin>,
+        Arc::clone(&plugin_close) as Arc<dyn corin::core::Plugin>,
         json!({
             "providers": {
                 "oai": { "api": "openai-completions", "base_url": "http://mock.local/v1" }
@@ -142,7 +142,7 @@ async fn batch1_cancel_all_cancels_inflight_without_disabling_service() {
 }
 
 /// Stage 2: `ProviderService::stream` tasks are spawned via `Ctx::spawn_scoped` onto the plugin's
-/// Cordis fiber, so `App::close()` cancels AND awaits in-flight stream teardown before returning.
+/// Corin fiber, so `App::close()` cancels AND awaits in-flight stream teardown before returning.
 #[tokio::test]
 async fn stage2_app_close_cancels_and_awaits_scoped_provider_stream_task() {
     use std::sync::atomic::AtomicBool;
@@ -180,7 +180,7 @@ async fn stage2_app_close_cancels_and_awaits_scoped_provider_stream_task() {
     )));
     let provider_fiber = app
         .plugin(
-            Arc::clone(&scoped_plugin) as Arc<dyn cordis::core::Plugin>,
+            Arc::clone(&scoped_plugin) as Arc<dyn corin::core::Plugin>,
             json!({
                 "providers": {
                     "oai": { "api": "openai-completions", "base_url": "http://mock.local/v1" }
@@ -246,7 +246,7 @@ async fn stage2_with_ctx_survives_derived_ctx_drop_no_mount_cid_leak_and_restart
             self.0
                 .lock()
                 .unwrap()
-                .push(cordis::core::current_correlation_id().map(|s| s.to_string()));
+                .push(corin::core::current_correlation_id().map(|s| s.to_string()));
             Ok(ok_sse_response("ok"))
         }
     }
@@ -292,7 +292,7 @@ async fn stage2_with_ctx_survives_derived_ctx_drop_no_mount_cid_leak_and_restart
     )));
     let fiber = mount_ctx
         .plugin_and_await(
-            Arc::clone(&restart_plugin) as Arc<dyn cordis::core::Plugin>,
+            Arc::clone(&restart_plugin) as Arc<dyn corin::core::Plugin>,
             json!({
                 "providers": {
                     "oai": { "api": "openai-completions", "base_url": "http://mock.local/v1" }
@@ -337,7 +337,7 @@ async fn stage2_with_ctx_survives_derived_ctx_drop_no_mount_cid_leak_and_restart
         .unwrap();
 
     // Host scope `scope_correlation` -> overrides `options.correlation_id`.
-    cordis::core::scope_correlation("host-scope-cid", async {
+    corin::core::scope_correlation("host-scope-cid", async {
         gen1_svc
             .complete(
                 "m",
@@ -495,7 +495,7 @@ fn batch1_config_and_options_debug_redacts_secrets_while_preserving_serde_roundt
 }
 
 /// Batch 1 · #6: `correlation_id` precedence is strictly 2-level:
-/// active Cordis host scope -> `options.correlation_id` (`caller_meta` is ignored),
+/// active Corin host scope -> `options.correlation_id` (`caller_meta` is ignored),
 /// with concurrent session isolation across both `complete` and `stream`.
 #[tokio::test]
 async fn batch1_correlation_id_host_scope_precedence_and_isolation() {
@@ -504,11 +504,11 @@ async fn batch1_correlation_id_host_scope_precedence_and_isolation() {
     #[async_trait]
     impl HttpTransport for CaptureCidTransport {
         async fn send(&self, req: HttpRequest) -> elfin_provider::Result<HttpResponse> {
-            let cid = cordis::core::current_correlation_id().map(|s| s.to_string());
+            let cid = corin::core::current_correlation_id().map(|s| s.to_string());
             let body = String::from_utf8_lossy(&req.body).into_owned();
             // Brief yield to encourage interleaving under concurrency.
             tokio::time::sleep(Duration::from_millis(10)).await;
-            let cid_after = cordis::core::current_correlation_id().map(|s| s.to_string());
+            let cid_after = corin::core::current_correlation_id().map(|s| s.to_string());
             assert_eq!(cid, cid_after, "correlation_id drifted across await");
             self.0.lock().unwrap().push((body, cid));
             Ok(ok_sse_response("ok"))
@@ -521,7 +521,7 @@ async fn batch1_correlation_id_host_scope_precedence_and_isolation() {
         CaptureCidTransport(seen.clone()),
     )));
     app.plugin(
-        Arc::clone(&cid_plugin) as Arc<dyn cordis::core::Plugin>,
+        Arc::clone(&cid_plugin) as Arc<dyn corin::core::Plugin>,
         json!({
             "providers": {
                 "oai": { "api": "openai-completions", "base_url": "http://mock.local/v1" }
@@ -534,7 +534,7 @@ async fn batch1_correlation_id_host_scope_precedence_and_isolation() {
     .await
     .unwrap();
 
-    // 1. Host Cordis scope wins over BOTH `options.correlation_id` AND `caller_meta` on `complete` & `stream`.
+    // 1. Host Corin scope wins over BOTH `options.correlation_id` AND `caller_meta` on `complete` & `stream`.
     let ctx_host = app.root.with_correlation("host-cid-1");
     let _ = ctx_host
         .call_iface(
@@ -566,7 +566,7 @@ async fn batch1_correlation_id_host_scope_precedence_and_isolation() {
 
     // Also verify directly through `ProviderContractService::adapter` with all 3 sources simultaneously.
     let svc = elfin_contracts::ProviderContractService::adapter(cid_plugin.service().unwrap());
-    let _ = cordis::core::scope_correlation(
+    let _ = corin::core::scope_correlation(
         Arc::<str>::from("host-cid-direct"),
         svc.call(
             CallContext::detached(Some(json!({ "correlation_id": "meta-should-lose" }))),
@@ -683,7 +683,7 @@ impl HttpTransport for CountingSlowTransport {
     }
 }
 
-/// Dropping a consumer stream or closing the Cordis App stops upstream body pulls.
+/// Dropping a consumer stream or closing the Corin App stops upstream body pulls.
 #[tokio::test]
 async fn dropping_stream_or_closing_app_stops_upstream_pull() {
     // 1A: Dropping T1 AssistantMessageEventStream must immediately stop pulling upstream chunks.
@@ -717,7 +717,7 @@ async fn dropping_stream_or_closing_app_stops_upstream_pull() {
         "upstream kept pulling chunks after stream drop: pulled={count_after_drop}"
     );
 
-    // 1B: Closing Cordis App must also cancel in-flight streams spawned under ProviderPlugin.
+    // 1B: Closing Corin App must also cancel in-flight streams spawned under ProviderPlugin.
     let pulled2 = Arc::new(AtomicUsize::new(0));
     let transport2 = Arc::new(CountingSlowTransport {
         pulled: Arc::clone(&pulled2),
@@ -830,7 +830,7 @@ async fn host_credential_binding_blocks_inline_exfiltration() {
         CaptureAuthTransport(Arc::clone(&captured_auth)),
     )));
     app.plugin(
-        Arc::clone(&auth_plugin) as Arc<dyn cordis::core::Plugin>,
+        Arc::clone(&auth_plugin) as Arc<dyn corin::core::Plugin>,
         json!({
             "providers": {
                 "openai": {
@@ -867,7 +867,7 @@ async fn host_credential_binding_blocks_inline_exfiltration() {
         .await
         .unwrap_err();
     let payload = err
-        .downcast_ref::<cordis::core::ErrorPayload>()
+        .downcast_ref::<corin::core::ErrorPayload>()
         .expect("inline model rejection must carry structured abi::ErrorPayload");
     assert_eq!(payload.code, "provider.bad_request");
     assert_eq!(payload.detail["kind"]["kind"], "bad_request");
@@ -1113,7 +1113,7 @@ async fn apply_config_binds_credentials_to_endpoints_and_blocks_stale_alias_drif
 /// registered programmatically.
 #[tokio::test]
 async fn url_validation_and_list_models_redaction_agree_on_non_canonical_urls() {
-    use cordis::core::Plugin;
+    use corin::core::Plugin;
     let plugin = ProviderPlugin::new();
     for sneaky in [
         "http:user:pw123@example.com/v1",
@@ -1216,7 +1216,7 @@ async fn loopback_guard_bypasses_injected_proxy_and_blocks_injected_redirects() 
 /// ASCII and Unicode whitespace, control characters, and BOM so credentials can never leak.
 #[tokio::test]
 async fn url_validation_and_redaction_agree_on_ascii_and_unicode_whitespace_and_controls() {
-    use cordis::core::Plugin;
+    use corin::core::Plugin;
     let plugin = ProviderPlugin::new();
     let cases = [
         "https://\n/user:pw999@example.com/v1",
@@ -1291,7 +1291,7 @@ async fn url_validation_and_redaction_agree_on_ascii_and_unicode_whitespace_and_
 /// the old service handle is permanently cancelled and cannot issue requests on the new generation.
 #[tokio::test]
 async fn direct_provider_service_with_ctx_is_bound_to_mount_generation_across_restart() {
-    use cordis::core::{plugin_fn, App, Config, Inject};
+    use corin::core::{plugin_fn, App, Config, Inject};
 
     struct CountingTransport(Arc<AtomicUsize>);
     #[async_trait]
@@ -1405,7 +1405,7 @@ async fn direct_provider_service_with_ctx_is_bound_to_mount_generation_across_re
 /// fibers), while dropping a temporary handle must not spuriously cancel in-flight streams.
 #[tokio::test]
 async fn provider_service_drop_unregisters_generation_effect_without_leaking_on_long_lived_fiber() {
-    use cordis::core::App;
+    use corin::core::App;
 
     struct SlowOkTransport(Duration);
     #[async_trait]

@@ -12,7 +12,7 @@
 //!   commands are not mangled by MSVCRT escaping, and decodes Windows console/ANSI codepages
 //!   cleanly when subprocess output is non-UTF-8;
 //! - Offloads blocking subprocess spawn, termination/wait, and output file reads through
-//!   [`cordis::core::run_blocking_io`] so Tokio worker threads never block.
+//!   [`corin::core::run_blocking_io`] so Tokio worker threads never block.
 //!
 //! **Security scope note**: this tool enforces workspace `cwd`, environment allowlisting, and
 //! process-tree cleanup; it is **not** an OS kernel sandbox (Seatbelt/Landlock/AppContainer).
@@ -20,8 +20,8 @@
 use crate::config::ToolsPluginConfig;
 use crate::error::ToolExecOutcome;
 use crate::sandbox::WorkspaceSandbox;
-use cordis::core::{run_blocking_io, BlockingError, CancelToken, PushOutcome, StreamSink};
-use cordis_process::{apply_filtered_env, strip_windows_verbatim_prefix, JobLimits, ManagedChild};
+use corin::core::{run_blocking_io, BlockingError, CancelToken, PushOutcome, StreamSink};
+use corin_process::{apply_filtered_env, strip_windows_verbatim_prefix, JobLimits, ManagedChild};
 use elfin_ir::{
     ToolDefinition, ToolExecutionOutput, ToolOutputStreamKind, ToolSpec, ToolStreamFrame,
     MAX_SAFE_TIMEOUT_MS,
@@ -931,7 +931,7 @@ fn format_partial_streams(stdout: &str, stderr: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cordis_process::is_allowed_env_name;
+    use corin_process::is_allowed_env_name;
     use std::ffi::OsStr;
 
     #[test]

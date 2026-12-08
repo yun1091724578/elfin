@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use bytes::Bytes;
-use cordis::core::{App, BoxFuture, CallContext, Config, Ctx, Dyn, ExternService, Plugin};
+use corin::core::{App, BoxFuture, CallContext, Config, Ctx, Dyn, ExternService, Plugin};
 use elfin_contracts::EngineContractService;
 use elfin_engine::{
     AgentEvent, AgentEventEnvelope, AssistantMessageEvent, AtomicRunIdGenerator, EngineErrorKind,
@@ -406,7 +406,7 @@ async fn t10c_cancel_grace_period_waits_for_tool_cleanup_and_bounds_hung_tools()
                 call_ctx: CallContext,
                 method: String,
                 _args: Config,
-            ) -> BoxFuture<cordis::core::Result<Config>> {
+            ) -> BoxFuture<corin::core::Result<Config>> {
                 let entered = Arc::clone(&self.entered);
                 let cleanup_done = Arc::clone(&self.cleanup_done);
                 match method.as_str() {
@@ -440,7 +440,7 @@ async fn t10c_cancel_grace_period_waits_for_tool_cleanup_and_bounds_hung_tools()
             fn provision(&self) -> Vec<String> {
                 vec![TOOLS_SERVICE_KEY.to_string()]
             }
-            fn apply(&self, ctx: Ctx, _: Config) -> BoxFuture<cordis::core::Result<()>> {
+            fn apply(&self, ctx: Ctx, _: Config) -> BoxFuture<corin::core::Result<()>> {
                 let svc = Arc::clone(&self.0);
                 Box::pin(async move {
                     ctx.provide(
@@ -898,7 +898,7 @@ async fn engine_service_call_stream_supports_all_declared_methods() {
             json!({ "source_session_id": "nonexistent", "target_session_id": "forked" }),
         ),
     ] {
-        let (sink, mut stream) = cordis::core::StreamSink::new(8);
+        let (sink, mut stream) = corin::core::StreamSink::new(8);
         let res = ExternService::call_stream(
             &*svc,
             CallContext::detached(None),

@@ -1,10 +1,10 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
-//! Tier-2 replaceable Cordis agent main-loop plugin (`engine@1`) for `rust-cordis` (`0.3.0`).
+//! Tier-2 replaceable Corin agent main-loop plugin (`engine@1`) for `corin` (`0.3.0`).
 //!
 //! Strictly decoupled from concrete provider, tool, and persistence crates:
-//! collaborates exclusively via Cordis `"provider@1"` (required) and `"tools@1"` (optional)
+//! collaborates exclusively via Corin `"provider@1"` (required) and `"tools@1"` (optional)
 //! service contracts plus Tier-0 `elfin-ir` DTOs.
 
 pub mod config;
@@ -29,8 +29,8 @@ pub use plugin::EnginePlugin;
 pub use policy::{
     build_default_tool_policy, AllowAllToolPolicy, ApprovalContract, ApprovalContractClient,
     ApprovalContractService, ApprovalDecision, ApprovalProvider, CompactionDecision,
-    CompactionStage, ContextPolicy, ContextView, CordisApprovalProvider, CordisContextPolicy,
-    CordisEventObserver, EnginePolicies, GovernedToolPolicy, PassThroughContextPolicy,
+    CompactionStage, ContextPolicy, ContextView, CorinApprovalProvider, CorinContextPolicy,
+    CorinEventObserver, EnginePolicies, GovernedToolPolicy, PassThroughContextPolicy,
     PreparedContext, RunObserver, SessionApprovalPlugin, SessionApprovalService, ToolCallContext,
     ToolDecision, ToolPolicy, UsageCheckpoint, CONTEXT_SERVICE_KEY, EVENT_AGENT_ANY,
     EVENT_AGENT_CONTEXT_COMPACTED, EVENT_AGENT_CONTEXT_OVERFLOW_RETRY, EVENT_AGENT_MODEL_EVENT,
@@ -40,7 +40,7 @@ pub use policy::{
 };
 pub use service::{EngineEventStream, EngineService, ENGINE_SERVICE_KEY};
 pub use session::{
-    AtomicRunIdGenerator, Clock, CordisSessionStore, InMemorySessionStore, RunIdGenerator,
+    AtomicRunIdGenerator, Clock, CorinSessionStore, InMemorySessionStore, RunIdGenerator,
     SessionAppend, SessionRecord, SessionStore, StoreCallCtx, SystemClock, SESSION_SERVICE_KEY,
 };
 pub use tools::{

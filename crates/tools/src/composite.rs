@@ -3,8 +3,8 @@
 
 use crate::mcp::McpToolsService;
 use crate::service::TOOLS_SERVICE_KEY;
-use crate::wire_dispatch::{cordis_error_to_payload, protocol_payload, send_final_stream_frame};
-use cordis::core::{
+use crate::wire_dispatch::{corin_error_to_payload, protocol_payload, send_final_stream_frame};
+use corin::core::{
     BoxFuture, CallContext, Config, Ctx, Disposable, ErrorPayload, ExternService, Plugin,
     StreamSink,
 };
@@ -43,7 +43,7 @@ impl CompositeToolsService {
             let raw = delegate
                 .call(call_ctx.clone(), "list".to_string(), json!({}))
                 .await
-                .map_err(|e| Box::new(cordis_error_to_payload(e.as_ref())))?;
+                .map_err(|e| Box::new(corin_error_to_payload(e.as_ref())))?;
             let specs: Vec<ToolSpec> = serde_json::from_value(raw).map_err(|e| {
                 Box::new(protocol_payload(
                     format!("delegate tools@1::list invalid response: {e}"),
@@ -102,7 +102,7 @@ impl CompositeToolsService {
     }
 }
 
-#[cordis::service_impl]
+#[corin::service_impl]
 impl ToolsContract for CompositeToolsService {
     async fn list(
         &self,
@@ -136,7 +136,7 @@ impl ToolsContract for CompositeToolsService {
         let raw = delegate
             .call(call_ctx, "execute".to_string(), args)
             .await
-            .map_err(|e| cordis_error_to_payload(e.as_ref()))?;
+            .map_err(|e| corin_error_to_payload(e.as_ref()))?;
         serde_json::from_value(raw).map_err(|e| {
             protocol_payload(
                 format!("delegate tools@1::execute invalid output: {e}"),
@@ -177,17 +177,17 @@ impl ToolsContract for CompositeToolsService {
             delegate
                 .call_stream(call_ctx, "execute_stream".to_string(), args, sink)
                 .await
-                .map_err(|e| cordis_error_to_payload(e.as_ref()))
+                .map_err(|e| corin_error_to_payload(e.as_ref()))
         } else if delegate.is_async_stream() {
             delegate
                 .call_stream(call_ctx, "execute".to_string(), args, sink)
                 .await
-                .map_err(|e| cordis_error_to_payload(e.as_ref()))
+                .map_err(|e| corin_error_to_payload(e.as_ref()))
         } else {
             let raw = delegate
                 .call(call_ctx, "execute".to_string(), args)
                 .await
-                .map_err(|e| cordis_error_to_payload(e.as_ref()))?;
+                .map_err(|e| corin_error_to_payload(e.as_ref()))?;
             let output: ToolExecutionOutput = serde_json::from_value(raw).map_err(|e| {
                 protocol_payload(
                     format!("delegate tools@1::execute invalid output: {e}"),
@@ -202,7 +202,7 @@ impl ToolsContract for CompositeToolsService {
     }
 }
 
-/// Cordis plugin mounting [`CompositeToolsService`] on `"tools@1"`.
+/// Corin plugin mounting [`CompositeToolsService`] on `"tools@1"`.
 pub struct CompositeToolsPlugin {
     delegates: Vec<Arc<dyn ExternService>>,
     mcp_services: Vec<Arc<McpToolsService>>,
@@ -243,7 +243,7 @@ impl Plugin for CompositeToolsPlugin {
         vec![TOOLS_SERVICE_KEY.to_string()]
     }
 
-    fn apply(&self, ctx: Ctx, _config: Config) -> BoxFuture<cordis::core::Result<()>> {
+    fn apply(&self, ctx: Ctx, _config: Config) -> BoxFuture<corin::core::Result<()>> {
         let svc = Arc::new(CompositeToolsService::new(self.delegates.clone()));
         let mcp_services = self.mcp_services.clone();
         Box::pin(async move {
@@ -251,8 +251,8 @@ impl Plugin for CompositeToolsPlugin {
                 ctx.effect(move |_| {
                     Disposable::new(move || {
                         Box::pin(async move {
-                            let _ = cordis::core::run_blocking_io(
-                                cordis::core::CancelToken::new(),
+                            let _ = corin::core::run_blocking_io(
+                                corin::core::CancelToken::new(),
                                 move |_| mcp.close_all(),
                             )
                             .await;

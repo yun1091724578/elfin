@@ -26,7 +26,7 @@ pub(crate) fn swe_cache_base_dir() -> PathBuf {
         std::env::temp_dir()
     };
     let elfin_dir = base.join("elfin_swe_cache");
-    let legacy_dir = base.join("cordis_swe_cache");
+    let legacy_dir = base.join("corin_swe_cache");
     if !elfin_dir.exists() && legacy_dir.exists() {
         return legacy_dir;
     }

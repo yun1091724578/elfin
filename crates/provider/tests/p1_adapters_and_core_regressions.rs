@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use bytes::Bytes;
-use cordis::core::App;
+use corin::core::App;
 use elfin_ir::redact_url;
 use elfin_provider::sse::SseEvent;
 use elfin_provider::{
@@ -105,7 +105,7 @@ async fn p1_non_sse_error_false_and_request_bad_request_validation() {
     let app = App::new();
     let plugin = Arc::new(ProviderPlugin::with_transport(transport));
     app.plugin(
-        Arc::clone(&plugin) as Arc<dyn cordis::core::Plugin>,
+        Arc::clone(&plugin) as Arc<dyn corin::core::Plugin>,
         json!({}),
     )
     .await

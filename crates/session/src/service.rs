@@ -1,10 +1,10 @@
-//! Cordis Tier-1 `"session@1"` service exposing persistent JSONL session storage.
+//! Corin Tier-1 `"session@1"` service exposing persistent JSONL session storage.
 
 use crate::config::SessionPluginConfig;
 use crate::error::{run_blocking_io, SessionStoreError, SessionStoreResult};
 use crate::jsonl::JsonlSessionStore;
-use cordis::core::{CancelToken, ErrorPayload};
-use cordis::CallContext;
+use corin::core::{CancelToken, ErrorPayload};
+use corin::CallContext;
 use elfin_contracts::SessionContract;
 use elfin_ir::{
     SessionAppend, SessionAppendRequest, SessionAppendResponse, SessionContainsRequest,
@@ -24,7 +24,7 @@ pub const ERROR_CODE_CORRUPT: &str = "session.corrupt";
 pub const ERROR_CODE_IO: &str = "session.io";
 pub const ERROR_CODE_PROTOCOL: &str = "session.protocol";
 
-/// Tier-1 Cordis service providing persistent, OS-lock + CAS-protected JSONL session storage on
+/// Tier-1 Corin service providing persistent, OS-lock + CAS-protected JSONL session storage on
 /// `"session@1"`.
 pub struct SessionService {
     store: Arc<JsonlSessionStore>,
@@ -147,7 +147,7 @@ fn to_abi_error_payload_mutating(err: SessionStoreError, pre_cancelled: bool) ->
     to_abi_error_payload_with_cancel_certainty(err, !pre_cancelled)
 }
 
-#[cordis::service_impl]
+#[corin::service_impl]
 impl SessionContract for SessionService {
     async fn load(
         &self,

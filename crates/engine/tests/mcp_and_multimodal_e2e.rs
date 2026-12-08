@@ -1,5 +1,5 @@
 use bytes::Bytes;
-use cordis::core::{App, CancelToken, ExternService};
+use corin::core::{App, CancelToken, ExternService};
 use elfin_engine::{
     AgentEvent, EnginePlugin, Message, RunRequest, SessionApprovalPlugin, SessionApprovalService,
 };
@@ -178,7 +178,7 @@ async fn read_image_and_composite_mcp_e2e_with_approval_streaming_and_cancel() {
         return;
     };
 
-    let tmp = TempDirGuard::new("cordis_mcp_mm_e2e");
+    let tmp = TempDirGuard::new("corin_mcp_mm_e2e");
     let img_path = tmp.0.join("tiny.png");
     std::fs::write(&img_path, ONE_BY_ONE_PNG).expect("write tiny.png");
     let txt_path = tmp.0.join("not_an_image.txt");
@@ -262,7 +262,7 @@ async fn read_image_and_composite_mcp_e2e_with_approval_streaming_and_cancel() {
             1,
             "list",
             json!({}),
-            cordis::core::CallOptions::new(),
+            corin::core::CallOptions::new(),
         )
         .await;
     assert!(
@@ -324,12 +324,12 @@ async fn read_image_and_composite_mcp_e2e_with_approval_streaming_and_cancel() {
                     "name": "demo__slow",
                     "arguments": {}
                 }),
-                cordis::core::CallOptions::new().with_cancel(slow_cancel),
+                corin::core::CallOptions::new().with_cancel(slow_cancel),
             )
             .await
             .expect_err("expected slow MCP call to cancel");
         let payload = cancel_err
-            .downcast_ref::<cordis::core::ErrorPayload>()
+            .downcast_ref::<corin::core::ErrorPayload>()
             .expect("expected ErrorPayload on cold-start in-flight MCP cancel");
         assert_eq!(
             payload.certainty, "unknown",
@@ -347,7 +347,7 @@ async fn read_image_and_composite_mcp_e2e_with_approval_streaming_and_cancel() {
                     "name": "demo__pixel",
                     "arguments": {}
                 }),
-                cordis::core::CallOptions::new(),
+                corin::core::CallOptions::new(),
             )
             .await
             .expect("demo__pixel after cancel");
@@ -439,7 +439,7 @@ async fn read_image_and_composite_mcp_e2e_with_approval_streaming_and_cancel() {
     .expect("approval");
     let engine_plugin = Arc::new(EnginePlugin::new());
     app.plugin(
-        Arc::clone(&engine_plugin) as Arc<dyn cordis::core::Plugin>,
+        Arc::clone(&engine_plugin) as Arc<dyn corin::core::Plugin>,
         json!({
             "default_model": "gpt-4o",
             "approval_mode": "fail_closed_writes"
@@ -566,7 +566,7 @@ async fn mcp_handshake_timeout_close_no_respawn_cursor_loop_and_composite_no_res
     };
     assert!(elfin_tools::validate_mcp_server_config(&bad_cfg).is_err());
 
-    let tmp = TempDirGuard::new("cordis_mcp_hardening");
+    let tmp = TempDirGuard::new("corin_mcp_hardening");
     let hang_script = tmp.0.join("hang_init.py");
     std::fs::write(&hang_script, "import time\ntime.sleep(30)\n").expect("write hang_init.py");
 
@@ -652,10 +652,10 @@ for raw in sys.stdin:
         }
         fn call(
             &self,
-            _ctx: cordis::core::CallContext,
+            _ctx: corin::core::CallContext,
             method: String,
             _args: Value,
-        ) -> cordis::core::BoxFuture<cordis::core::Result<Value>> {
+        ) -> corin::core::BoxFuture<corin::core::Result<Value>> {
             let cnt = Arc::clone(&self.0);
             Box::pin(async move {
                 if method == "list" {
@@ -685,7 +685,7 @@ for raw in sys.stdin:
                 1,
                 "execute",
                 json!({ "tool_call_id": "u1", "name": "missing_tool", "arguments": {} }),
-                cordis::core::CallOptions::new(),
+                corin::core::CallOptions::new(),
             )
             .await
             .expect("unknown tool returns ToolExecutionOutput");

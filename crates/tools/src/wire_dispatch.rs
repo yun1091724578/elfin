@@ -1,10 +1,10 @@
-//! Shared `"tools@1"` Cordis `ToolsContract` error envelope & streaming helpers.
+//! Shared `"tools@1"` Corin `ToolsContract` error envelope & streaming helpers.
 //!
 //! Centralizes structured ADR 0004 `ErrorPayload` construction and streaming frame helpers
 //! used across [`crate::service::ToolsService`], [`crate::composite::CompositeToolsService`],
 //! [`crate::mcp::McpToolsService`], and [`crate::remote::RemoteToolsService`].
 
-use cordis::core::{ErrorPayload, StreamSink};
+use corin::core::{ErrorPayload, StreamSink};
 use elfin_ir::{ToolExecutionOutput, ToolStreamFrame};
 
 pub(crate) const TOOLS_STREAM_WINDOW: usize = 32;
@@ -29,8 +29,8 @@ pub(crate) fn cancel_payload(msg: impl Into<String>, certainty: &str) -> ErrorPa
         .with_retry("unknown")
 }
 
-pub(crate) fn cordis_error_to_payload(err: &(dyn std::error::Error + 'static)) -> ErrorPayload {
-    let payload = cordis::core::to_error_payload(err);
+pub(crate) fn corin_error_to_payload(err: &(dyn std::error::Error + 'static)) -> ErrorPayload {
+    let payload = corin::core::to_error_payload(err);
     if !payload.code.is_empty() && payload.code != "unknown" {
         return payload;
     }

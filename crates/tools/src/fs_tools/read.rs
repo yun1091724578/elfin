@@ -6,7 +6,7 @@ use crate::config::ToolsPluginConfig;
 use crate::error::ToolExecOutcome;
 use crate::gitignore::GitIgnoreStack;
 use crate::sandbox::WorkspaceSandbox;
-use cordis::core::CancelToken;
+use corin::core::CancelToken;
 use elfin_ir::{ImageContent, ToolDefinition, ToolExecutionOutput, ToolSpec, UserContent};
 use serde::Deserialize;
 use serde_json::{json, Value};

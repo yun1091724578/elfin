@@ -1,4 +1,4 @@
-use cordis::core::{CallContext, CancelToken, StreamSink};
+use corin::core::{CallContext, CancelToken, StreamSink};
 use elfin_contracts::{ToolsContract, ToolsContractService};
 use elfin_ir::{ToolExecutionRequest, ToolStreamFrame};
 use elfin_tools::{ToolsPluginConfig, ToolsService, WIRE_PROTOCOL_VERSION};
@@ -255,7 +255,7 @@ async fn t3_execute_cancel_uses_the_same_contract_error_as_t1() {
         )
         .await
         .expect_err("T1 shell execution should be cancelled");
-    let t1_payload = cordis::core::to_error_payload(t1_err.as_ref());
+    let t1_payload = corin::core::to_error_payload(t1_err.as_ref());
     cancel_task.await.expect("T1 cancellation trigger");
 
     let t3_ws = TempWorkspace::new();
@@ -343,7 +343,7 @@ async fn t3_execute_stream_cancel_preserves_partial_output_and_domain_error_as_t
         t1_saw_delta,
         "T1 must emit partial stdout Delta before cancel"
     );
-    let t1_payload = cordis::core::to_error_payload(t1_err.as_ref());
+    let t1_payload = corin::core::to_error_payload(t1_err.as_ref());
 
     // --- T3 streaming cancel ---
     let t3_ws = TempWorkspace::new();

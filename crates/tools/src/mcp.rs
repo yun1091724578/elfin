@@ -1,6 +1,6 @@
 //! Minimal stdio JSON-RPC 2.0 MCP client and `"tools@1"` service/plugin (`McpToolsPlugin`).
 //!
-//! Built atop `rust-cordis-process` (`ManagedChild`, `JobLimits`, `apply_filtered_env`,
+//! Built atop `corin-process` (`ManagedChild`, `JobLimits`, `apply_filtered_env`,
 //! `read_bounded_line`, `run_blocking_io`) so MCP subprocesses inherit:
 //! - Filtered environment isolation (secrets stripped by default);
 //! - Windows Job Object / Unix process-group tree kill on cancel, timeout, or `App::close()`;
@@ -9,11 +9,11 @@
 
 use crate::error::{ToolsError, ToolsResult};
 use crate::wire_dispatch::{cancel_payload, protocol_payload, send_final_stream_frame};
-use cordis::core::{
+use corin::core::{
     run_blocking_io, BlockingError, BoxFuture, CallContext, CancelToken, Config, Ctx, Disposable,
     Dyn, ErrorPayload, Plugin, StreamSink, ValidationError,
 };
-use cordis_process::{
+use corin_process::{
     apply_filtered_env, default_safe_env_allowlist, read_bounded_line, BoundedLine, JobLimits,
     ManagedChild, DEFAULT_MAX_FRAME_BYTES, MAX_ALLOWED_FRAME_BYTES,
 };
@@ -819,7 +819,7 @@ pub fn validate_mcp_plugin_config(
     }
 }
 
-/// Cordis `tools@1` service aggregating one or more stdio [`McpClient`] servers.
+/// Corin `tools@1` service aggregating one or more stdio [`McpClient`] servers.
 pub struct McpToolsService {
     clients: BTreeMap<String, Arc<McpClient>>,
 }
@@ -861,7 +861,7 @@ impl McpToolsService {
     }
 }
 
-#[cordis::service_impl]
+#[corin::service_impl]
 impl ToolsContract for McpToolsService {
     async fn list(
         &self,
@@ -918,7 +918,7 @@ impl ToolsContract for McpToolsService {
     }
 }
 
-/// Cordis plugin mounting [`McpToolsService`] on `"tools@1"` (or a custom key).
+/// Corin plugin mounting [`McpToolsService`] on `"tools@1"` (or a custom key).
 pub struct McpToolsPlugin {
     service_key: String,
     inline_servers: Option<Vec<McpServerConfig>>,
@@ -987,7 +987,7 @@ impl Plugin for McpToolsPlugin {
         Ok(raw)
     }
 
-    fn apply(&self, ctx: Ctx, config: Config) -> BoxFuture<cordis::core::Result<()>> {
+    fn apply(&self, ctx: Ctx, config: Config) -> BoxFuture<corin::core::Result<()>> {
         let service_key = self.service_key.clone();
         let inline_servers = self.inline_servers.clone();
         let mounted = Arc::clone(&self.mounted);
@@ -998,14 +998,13 @@ impl Plugin for McpToolsPlugin {
                 Vec::new()
             } else {
                 let parsed: McpToolsPluginConfig =
-                    serde_json::from_value(config).map_err(|e| -> cordis::core::Error {
+                    serde_json::from_value(config).map_err(|e| -> corin::core::Error {
                         format!("invalid elfin-mcp-tools config: {e}").into()
                     })?;
                 parsed.servers
             };
             let svc = Arc::new(
-                McpToolsService::new(servers)
-                    .map_err(|e| -> cordis::core::Error { Box::new(e) })?,
+                McpToolsService::new(servers).map_err(|e| -> corin::core::Error { Box::new(e) })?,
             );
             if service_key == "tools@1" {
                 ToolsContractService::provide(&ctx, Arc::clone(&svc))?;

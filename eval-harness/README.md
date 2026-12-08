@@ -6,11 +6,11 @@ TTFT / 总耗时 / tok/s / token 计数与服务端真值逐项比对。
 ## 运行
 
 ```powershell
-# 默认使用 E:\cordis-cache\elfin-target\debug\elfin.exe
+# 默认使用 E:\corin-cache\elfin-target\debug\elfin.exe
 python eval-harness\run_eval.py
 
 # 指定其他二进制（例如 release 构建）
-$env:ELFIN_BIN = "E:\cordis-cache\elfin-target\release\elfin.exe"
+$env:ELFIN_BIN = "E:\corin-cache\elfin-target\release\elfin.exe"
 python eval-harness\run_eval.py
 
 # 只跑某些维度：cli / ui / provider / metrics / tools / session / resilience / perf

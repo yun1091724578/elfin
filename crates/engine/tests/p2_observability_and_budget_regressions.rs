@@ -1,5 +1,5 @@
 use bytes::Bytes;
-use cordis::core::{
+use corin::core::{
     App, BoxFuture, CallInterceptor, CallInvocation, CancelToken, Config, Ctx, ErrorPayload,
     InterceptDecision, Outcome, TraceRecord, TraceSink,
 };

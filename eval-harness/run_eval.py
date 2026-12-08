@@ -27,7 +27,7 @@ import traceback
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 HARNESS = os.path.join(ROOT, "eval-harness")
-ELFIN = os.environ.get("ELFIN_BIN", r"E:\cordis-cache\elfin-target\debug\elfin.exe")
+ELFIN = os.environ.get("ELFIN_BIN", r"E:\corin-cache\elfin-target\debug\elfin.exe")
 MOCK = os.path.join(HARNESS, "mock_provider.py")
 LIVE_PROXY = os.path.join(HARNESS, "live_proxy.py")
 PY = sys.executable

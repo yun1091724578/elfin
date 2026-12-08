@@ -1,7 +1,7 @@
 //! Bounded synchronous subprocess execution for `elfin-eval` with OS Job Object / process-tree
 //! termination on timeout and capped stdout/stderr capture.
 
-use cordis_process::{JobLimits, ManagedChild};
+use corin_process::{JobLimits, ManagedChild};
 use std::fs::{File, OpenOptions};
 use std::io::Read;
 use std::path::{Path, PathBuf};

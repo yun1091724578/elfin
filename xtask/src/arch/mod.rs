@@ -86,10 +86,10 @@ pub(crate) const CRATE_RULES: &[CrateRule] = &[
         forbidden_deps: &[
             "tokio",
             "reqwest",
-            "rust-cordis-sdk",
-            "rust-cordis-core",
-            "rust-cordis-abi",
-            "rust-cordis-host",
+            "corin",
+            "corin-core",
+            "corin-abi",
+            "corin-host",
         ],
         forbidden_tokio_features: &["full"],
     },
@@ -98,12 +98,12 @@ pub(crate) const CRATE_RULES: &[CrateRule] = &[
         dir_name: "contracts",
         crate_ident: "elfin_contracts",
         tier: 0,
-        allowed_deps_only: Some(&["elfin-ir", "rust-cordis-sdk", "serde", "serde_json"]),
+        allowed_deps_only: Some(&["elfin-ir", "corin", "serde", "serde_json"]),
         forbidden_deps: &[
             "tokio",
             "reqwest",
-            "rust-cordis-host",
-            "rust-cordis-process",
+            "corin-host",
+            "corin-process",
             "elfin-context",
             "elfin-provider",
             "elfin-tools",
@@ -122,7 +122,7 @@ pub(crate) const CRATE_RULES: &[CrateRule] = &[
         tier: 1,
         allowed_deps_only: None,
         forbidden_deps: &[
-            "rust-cordis-host",
+            "corin-host",
             "elfin-invoker",
             "elfin-provider",
             "elfin-tools",
@@ -140,7 +140,7 @@ pub(crate) const CRATE_RULES: &[CrateRule] = &[
         tier: 1,
         allowed_deps_only: None,
         forbidden_deps: &[
-            "rust-cordis-host",
+            "corin-host",
             "elfin-invoker",
             "elfin-context",
             "elfin-engine",
@@ -158,7 +158,7 @@ pub(crate) const CRATE_RULES: &[CrateRule] = &[
         tier: 1,
         allowed_deps_only: None,
         forbidden_deps: &[
-            "rust-cordis-host",
+            "corin-host",
             "elfin-invoker",
             "elfin-context",
             "elfin-provider",
@@ -176,7 +176,7 @@ pub(crate) const CRATE_RULES: &[CrateRule] = &[
         tier: 1,
         allowed_deps_only: None,
         forbidden_deps: &[
-            "rust-cordis-host",
+            "corin-host",
             "elfin-invoker",
             "elfin-context",
             "elfin-provider",
@@ -194,7 +194,7 @@ pub(crate) const CRATE_RULES: &[CrateRule] = &[
         tier: 2,
         allowed_deps_only: None,
         forbidden_deps: &[
-            "rust-cordis-host",
+            "corin-host",
             "elfin-context",
             "elfin-provider",
             "elfin-tools",
@@ -210,7 +210,7 @@ pub(crate) const CRATE_RULES: &[CrateRule] = &[
         crate_ident: "elfin_cli",
         tier: 3,
         allowed_deps_only: None,
-        forbidden_deps: &["rust-cordis-host", "elfin-eval", "elfin-tui"],
+        forbidden_deps: &["corin-host", "elfin-eval", "elfin-tui"],
         forbidden_tokio_features: &["full"],
     },
     CrateRule {
@@ -219,7 +219,7 @@ pub(crate) const CRATE_RULES: &[CrateRule] = &[
         crate_ident: "elfin_eval",
         tier: 3,
         allowed_deps_only: None,
-        forbidden_deps: &["rust-cordis-host", "elfin-cli", "elfin-tui"],
+        forbidden_deps: &["corin-host", "elfin-cli", "elfin-tui"],
         forbidden_tokio_features: &["full"],
     },
 ];

@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use bytes::Bytes;
-use cordis::core::{
+use corin::core::{
     App, BoxFuture, CallContext, CallOptions, CancelToken, Config, Ctx, Dyn, ErrorPayload,
     ExternService, Outcome, Plugin,
 };
@@ -71,7 +71,7 @@ async fn t8_new_base_three_planes_optional_inject_trace_codes_and_cooperative_ca
             call_ctx: CallContext,
             method: String,
             _args: Config,
-        ) -> BoxFuture<cordis::core::Result<Config>> {
+        ) -> BoxFuture<corin::core::Result<Config>> {
             let entered = Arc::clone(&self.entered);
             let observed = Arc::clone(&self.cancel_observed);
             match method.as_str() {
@@ -88,7 +88,7 @@ async fn t8_new_base_three_planes_optional_inject_trace_codes_and_cooperative_ca
                         observed.store(true, Ordering::SeqCst);
                     });
                     entered.notify_one();
-                    std::future::pending::<cordis::core::Result<Config>>().await
+                    std::future::pending::<corin::core::Result<Config>>().await
                 }),
                 other => {
                     let msg = format!("unknown tools@1 method `{other}`");
@@ -105,7 +105,7 @@ async fn t8_new_base_three_planes_optional_inject_trace_codes_and_cooperative_ca
         fn provision(&self) -> Vec<String> {
             vec![TOOLS_SERVICE_KEY.to_string()]
         }
-        fn apply(&self, ctx: Ctx, _: Config) -> BoxFuture<cordis::core::Result<()>> {
+        fn apply(&self, ctx: Ctx, _: Config) -> BoxFuture<corin::core::Result<()>> {
             let svc = Arc::clone(&self.0);
             Box::pin(async move {
                 ctx.provide(
@@ -490,7 +490,7 @@ async fn t9a_same_name_duplicate_and_empty_tool_call_ids_preserved_on_wire() {
                 _ctx: CallContext,
                 _method: String,
                 _args: Config,
-            ) -> BoxFuture<cordis::core::Result<Config>> {
+            ) -> BoxFuture<corin::core::Result<Config>> {
                 Box::pin(async { Ok(Config::Null) })
             }
             fn call_stream(
@@ -498,8 +498,8 @@ async fn t9a_same_name_duplicate_and_empty_tool_call_ids_preserved_on_wire() {
                 _ctx: CallContext,
                 _method: String,
                 _args: Config,
-                sink: cordis::core::StreamSink,
-            ) -> BoxFuture<cordis::core::Result<()>> {
+                sink: corin::core::StreamSink,
+            ) -> BoxFuture<corin::core::Result<()>> {
                 let n = self.turns.fetch_add(1, Ordering::SeqCst);
                 Box::pin(async move {
                     let msg = if n == 0 {
@@ -557,7 +557,7 @@ async fn t9a_same_name_duplicate_and_empty_tool_call_ids_preserved_on_wire() {
             fn provision(&self) -> Vec<String> {
                 vec!["provider@1".to_string()]
             }
-            fn apply(&self, ctx: Ctx, _: Config) -> BoxFuture<cordis::core::Result<()>> {
+            fn apply(&self, ctx: Ctx, _: Config) -> BoxFuture<corin::core::Result<()>> {
                 let svc = Arc::clone(&self.0);
                 Box::pin(async move {
                     ctx.provide(

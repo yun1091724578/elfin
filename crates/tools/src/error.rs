@@ -51,12 +51,12 @@ impl fmt::Display for ToolsError {
 
 impl std::error::Error for ToolsError {}
 
-impl From<cordis::core::BlockingError> for ToolsError {
-    fn from(err: cordis::core::BlockingError) -> Self {
+impl From<corin::core::BlockingError> for ToolsError {
+    fn from(err: corin::core::BlockingError) -> Self {
         match err {
-            cordis::core::BlockingError::CancelledBeforeStart(m)
-            | cordis::core::BlockingError::CancelledInFlight(m) => Self::Cancelled(m),
-            cordis::core::BlockingError::Failed(m) => Self::Io(m),
+            corin::core::BlockingError::CancelledBeforeStart(m)
+            | corin::core::BlockingError::CancelledInFlight(m) => Self::Cancelled(m),
+            corin::core::BlockingError::Failed(m) => Self::Io(m),
         }
     }
 }

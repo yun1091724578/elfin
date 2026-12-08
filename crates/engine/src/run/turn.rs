@@ -19,7 +19,7 @@ use crate::run::settle::TurnDirective;
 use crate::run::state::{run_with_correlation, FrozenRunPlan, RunState};
 use crate::run::tool_phase::{recover_truncated_tools, run_tool_phase, ToolPhaseContext};
 use crate::session::{Clock, SessionRunGuard};
-use cordis::core::{CallOptions, Ctx};
+use corin::core::{CallOptions, Ctx};
 use elfin_contracts::ProviderContractClient;
 use elfin_ir::{
     context_request_fingerprint, messages_prefix_fingerprint, AgentEvent, Api, AssistantMessage,
@@ -406,7 +406,7 @@ fn open_provider_stream(
     params: &TurnCallParams<'_>,
     context: &Context,
     state: &RunState,
-) -> std::result::Result<cordis::core::AsyncStream, Box<ProviderStreamOutcome>> {
+) -> std::result::Result<corin::core::AsyncStream, Box<ProviderStreamOutcome>> {
     if state.budget.is_cancelled() {
         return Err(Box::new(ProviderStreamOutcome::Cancelled { partial: None }));
     }
@@ -556,7 +556,7 @@ pub(crate) async fn call_provider_turn(
 }
 
 async fn handle_provider_stream_item(
-    item: cordis::core::Result<Option<serde_json::Value>>,
+    item: corin::core::Result<Option<serde_json::Value>>,
     turn: u32,
     acc: &mut PartialAccumulator,
     clock: &dyn Clock,
@@ -946,7 +946,7 @@ async fn project_context_step(
         ctx: env.ctx,
         cancel: &cancel,
     };
-    let fut: cordis::core::BoxFuture<crate::error::EngineResult<Option<PreparedContext>>> =
+    let fut: corin::core::BoxFuture<crate::error::EngineResult<Option<PreparedContext>>> =
         match overflow_attempt {
             None => {
                 let inner = env.policies.context.prepare_context(view);

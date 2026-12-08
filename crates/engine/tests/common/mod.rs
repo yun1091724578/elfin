@@ -1,6 +1,6 @@
 #![allow(dead_code)]
 
-use cordis::core::{
+use corin::core::{
     App, BoxFuture, CallContext, Config, Ctx, Dyn, ExternService, Plugin, TraceRecord, TraceSink,
 };
 use elfin_engine::{
@@ -154,7 +154,7 @@ pub fn tool_def(name: &str) -> ToolDefinition {
 }
 
 pub type ToolExecFn = Arc<
-    dyn Fn(ToolExecutionRequest) -> BoxFuture<cordis::core::Result<ToolExecutionOutput>>
+    dyn Fn(ToolExecutionRequest) -> BoxFuture<corin::core::Result<ToolExecutionOutput>>
         + Send
         + Sync,
 >;
@@ -186,24 +186,24 @@ impl ExternService for MockToolsService {
         _call_ctx: CallContext,
         method: String,
         args: Config,
-    ) -> BoxFuture<cordis::core::Result<Config>> {
+    ) -> BoxFuture<corin::core::Result<Config>> {
         match method.as_str() {
             "list" => {
                 self.list_calls.fetch_add(1, Ordering::SeqCst);
                 let specs = self.specs.clone();
                 Box::pin(async move {
                     serde_json::to_value(&specs)
-                        .map_err(|e| -> cordis::core::Error { e.to_string().into() })
+                        .map_err(|e| -> corin::core::Error { e.to_string().into() })
                 })
             }
             "execute" => {
                 let exec = Arc::clone(&self.exec);
                 Box::pin(async move {
                     let req: ToolExecutionRequest = serde_json::from_value(args)
-                        .map_err(|e| -> cordis::core::Error { e.to_string().into() })?;
+                        .map_err(|e| -> corin::core::Error { e.to_string().into() })?;
                     let out = exec(req).await?;
                     serde_json::to_value(&out)
-                        .map_err(|e| -> cordis::core::Error { e.to_string().into() })
+                        .map_err(|e| -> corin::core::Error { e.to_string().into() })
                 })
             }
             other => {
@@ -225,7 +225,7 @@ impl Plugin for MockToolsPlugin {
     fn provision(&self) -> Vec<String> {
         vec![TOOLS_SERVICE_KEY.to_string()]
     }
-    fn apply(&self, ctx: Ctx, _config: Config) -> BoxFuture<cordis::core::Result<()>> {
+    fn apply(&self, ctx: Ctx, _config: Config) -> BoxFuture<corin::core::Result<()>> {
         let svc = Arc::clone(&self.svc);
         Box::pin(async move {
             let dyn_svc = Dyn::shared(Arc::clone(&svc)).with_adapter(svc);

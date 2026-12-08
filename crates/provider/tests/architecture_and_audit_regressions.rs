@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use bytes::Bytes;
-use cordis::core::{
+use corin::core::{
     scope_correlation, App, CallContext, CallOptions, CancelToken, ErrorPayload, Outcome,
     TraceRecord, TraceSink,
 };
@@ -43,11 +43,11 @@ impl TraceSink for TraceCollector {
 }
 
 // ============================================================================
-// 1. rust-cordis D1–D6 + A5 + A7 Integration Regressions
+// 1. corin D1–D6 + A5 + A7 Integration Regressions
 // ============================================================================
 
 #[tokio::test]
-async fn d2_d3_d4_cordis_stream_window_precheck_and_t1_tracing() {
+async fn d2_d3_d4_corin_stream_window_precheck_and_t1_tracing() {
     struct MultiDeltaTransport {
         calls: Arc<AtomicUsize>,
         delta_count: usize,
@@ -170,18 +170,18 @@ async fn d2_d3_d4_cordis_stream_window_precheck_and_t1_tracing() {
     // D3: Disposed caller fiber must be rejected by `is_async_stream` pre-check BEFORE
     // `ProviderService::call_stream` starts an upstream HTTP request (0 extra transport calls).
     let calls_before = calls.load(Ordering::SeqCst);
-    let child_ctx_slot: Arc<Mutex<Option<cordis::core::Ctx>>> = Arc::new(Mutex::new(None));
+    let child_ctx_slot: Arc<Mutex<Option<corin::core::Ctx>>> = Arc::new(Mutex::new(None));
     let slot_in = Arc::clone(&child_ctx_slot);
     let child_fiber = app.root.plugin(
-        cordis::core::plugin_fn(
+        corin::core::plugin_fn(
             "caller-child",
-            cordis::core::Inject::default(),
+            corin::core::Inject::default(),
             move |ctx, _| {
                 *slot_in.lock().unwrap() = Some(ctx);
                 Box::pin(async { Ok(()) })
             },
         ),
-        cordis::core::Config::Null,
+        corin::core::Config::Null,
     );
     child_fiber.settle().await;
     let disposed_ctx = child_ctx_slot.lock().unwrap().take().unwrap();
@@ -358,7 +358,7 @@ async fn a1_s8_wire_schema_reserved_extra_body_headers_auth_precedence_and_unkno
     let plugin = Arc::new(ProviderPlugin::with_transport(Arc::new(
         CaptureHeadersTransport(Arc::clone(&seen_headers)),
     )));
-    app.plugin(Arc::clone(&plugin) as Arc<dyn cordis::core::Plugin>, cfg)
+    app.plugin(Arc::clone(&plugin) as Arc<dyn corin::core::Plugin>, cfg)
         .await
         .unwrap();
 
@@ -429,7 +429,7 @@ async fn a1_s8_wire_schema_reserved_extra_body_headers_auth_precedence_and_unkno
             .await
             .unwrap_err();
         let p = err
-            .downcast_ref::<cordis::core::ErrorPayload>()
+            .downcast_ref::<corin::core::ErrorPayload>()
             .expect("reserved extra_body error must carry ErrorPayload");
         assert_eq!(p.code, "provider.bad_request", "key={reserved}");
     }
@@ -458,7 +458,7 @@ async fn a1_s8_wire_schema_reserved_extra_body_headers_auth_precedence_and_unkno
             .await
             .unwrap_err();
         let p = err
-            .downcast_ref::<cordis::core::ErrorPayload>()
+            .downcast_ref::<corin::core::ErrorPayload>()
             .expect("reserved header error must carry ErrorPayload");
         assert_eq!(p.code, "provider.bad_request", "header={hdr}");
     }
@@ -504,7 +504,7 @@ async fn a1_s8_wire_schema_reserved_extra_body_headers_auth_precedence_and_unkno
         err_m1.to_string().contains("does_not_exist"),
         "unexpected error: {err_m1}"
     );
-    let (sink, _stream_rx) = cordis::core::StreamSink::new(4);
+    let (sink, _stream_rx) = corin::core::StreamSink::new(4);
     let err_m2 = adapter
         .call_stream(
             CallContext::detached(None),
@@ -537,7 +537,7 @@ async fn a1_s8_wire_schema_reserved_extra_body_headers_auth_precedence_and_unkno
 
 #[tokio::test]
 async fn a2_a6_s6_config_validation_hot_reload_limits_and_error_classification() {
-    use cordis::core::Plugin;
+    use corin::core::Plugin;
     let plugin = ProviderPlugin::new();
 
     // Plugin::validate catches default_model mismatch, bad ${VAR} syntax, negative cost,
@@ -1236,7 +1236,7 @@ fn s1_openai_responses_decoder_edge_cases() {
 
 #[tokio::test]
 async fn new_base_trace_preserves_provider_error_codes_and_call_options_cancels_upstream_http() {
-    use cordis::core::Plugin;
+    use corin::core::Plugin;
     use elfin_provider::{TapeEntry, TapeReplayTransport};
 
     assert_eq!(

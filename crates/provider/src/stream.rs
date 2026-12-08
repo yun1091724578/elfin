@@ -1,10 +1,10 @@
 use crate::error::{ProviderError, ProviderErrorKind, Result, TimeoutPhase};
 use crate::types::{AssistantMessage, AssistantMessageEvent, StopReason};
-use cordis::core::CancelToken;
+use corin::core::CancelToken;
 use std::time::Instant;
 use tokio::sync::{mpsc, oneshot};
 
-/// Combines caller cancellation, stream-drop cancellation, batch cancellation, and Cordis
+/// Combines caller cancellation, stream-drop cancellation, batch cancellation, and Corin
 /// fiber lifecycle cancellation into a single linked [`CancelToken`] with zero per-await
 /// allocations.
 #[derive(Clone)]

@@ -1,12 +1,12 @@
-use cordis::core::StreamSink;
-use cordis::{CallContext, ErrorPayload};
+use corin::core::StreamSink;
+use corin::{CallContext, ErrorPayload};
 use elfin_ir::{
     CancelOutcome, CancelRequest, RunRequest, RunResult, SessionDeleteRequest,
     SessionDeleteResponse, SessionForkRequest, SessionForkResponse, SessionListResponse,
     SessionRequest, SessionResetResponse, SessionSnapshot, SteerOutcome, SteerRequest,
 };
 
-#[cordis::service(name = "engine", version = 1, envelope = "object", stream_window = 64)]
+#[corin::service(name = "engine", version = 1, envelope = "object", stream_window = 64)]
 pub trait EngineContract {
     async fn run(
         &self,

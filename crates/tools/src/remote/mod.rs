@@ -1,7 +1,7 @@
 //! Out-of-process T3 `tools@1` adapter (`RemoteToolsPlugin` / `RemoteToolsService`) built atop
 //! the generic `wire` / `transport` / `supervisor` carrier layer (ADR 0003).
 
-pub use cordis_process::{supervisor, wire};
+pub use corin_process::{supervisor, wire};
 
 use crate::config::{
     apply_volatile_tools_config, tools_config_schema_properties, validate_config,
@@ -9,22 +9,22 @@ use crate::config::{
 };
 use crate::error::{ToolsError, ToolsResult};
 use crate::service::TOOLS_SERVICE_KEY;
-use crate::wire_dispatch::{cordis_error_to_payload, protocol_payload, TOOLS_STREAM_WINDOW};
-use cordis::core::{
+use crate::wire_dispatch::{corin_error_to_payload, protocol_payload, TOOLS_STREAM_WINDOW};
+use corin::core::{
     BoxFuture, CallContext, Config, Ctx, Disposable, ErrorPayload, Plugin, StreamSink,
     ValidationError,
 };
-use cordis_process::supervisor::{
+use corin_process::supervisor::{
     WorkerCallMeta, WorkerSpec, WorkerSupervisor, DEFAULT_BACKOFF_BASE_MS, DEFAULT_BACKOFF_MAX_MS,
     DEFAULT_CIRCUIT_COOLDOWN_MS, DEFAULT_HANDSHAKE_TIMEOUT_MS, DEFAULT_HEARTBEAT_INTERVAL_MS,
     DEFAULT_HEARTBEAT_TIMEOUT_MS, DEFAULT_MAX_RESTARTS_IN_WINDOW, DEFAULT_RESTART_WINDOW_MS,
     DEFAULT_SHUTDOWN_GRACE_MS,
 };
-use cordis_process::wire::{
+use corin_process::wire::{
     WireCallerIdentity, WireErrorCodes, WireErrorPayload, DEFAULT_MAX_FRAME_BYTES,
     MAX_ALLOWED_FRAME_BYTES,
 };
-use cordis_process::{
+use corin_process::{
     strip_windows_verbatim_prefix, JobLimits, ProcessLauncher, SandboxCapabilities,
     SandboxEnforcement, SandboxPolicy,
 };
@@ -46,7 +46,7 @@ pub const WORKER_BINARY_NAME: &str = if cfg!(windows) {
     "elfin-tools-worker"
 };
 pub const ENV_WORKER_BIN: &str = "ELFIN_TOOLS_WORKER_BIN";
-pub const LEGACY_ENV_WORKER_BIN: &str = "CORDIS_TOOLS_WORKER_BIN";
+pub const LEGACY_ENV_WORKER_BIN: &str = "CORIN_TOOLS_WORKER_BIN";
 
 pub fn tools_wire_error_codes() -> WireErrorCodes {
     WireErrorCodes {
@@ -95,7 +95,7 @@ pub struct RemoteToolsConfig {
     #[serde(flatten)]
     pub tools: ToolsPluginConfig,
     /// Explicit path to the `elfin-tools-worker` executable (optional; defaults to
-    /// `ELFIN_TOOLS_WORKER_BIN`, legacy `CORDIS_TOOLS_WORKER_BIN`, or sibling of current executable).
+    /// `ELFIN_TOOLS_WORKER_BIN`, legacy `CORIN_TOOLS_WORKER_BIN`, or sibling of current executable).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_path: Option<String>,
     /// Optional extra CLI arguments forwarded to the worker executable (primarily for testing).
@@ -314,7 +314,7 @@ fn absolutize_binary_path(path: PathBuf) -> PathBuf {
 
 /// Resolve and absolutize the worker executable path (safe across arbitrary `workspace_root` CWDs):
 /// 1. Explicit `configured` path;
-/// 2. `ELFIN_TOOLS_WORKER_BIN` environment variable (falling back to legacy `CORDIS_TOOLS_WORKER_BIN`);
+/// 2. `ELFIN_TOOLS_WORKER_BIN` environment variable (falling back to legacy `CORIN_TOOLS_WORKER_BIN`);
 /// 3. Sibling of current executable (or its parent directory for `target/debug/examples/`).
 pub fn resolve_worker_binary(configured: Option<&str>) -> ToolsResult<PathBuf> {
     if let Some(raw) = configured {
@@ -384,9 +384,9 @@ impl RemoteToolsService {
 
     /// Atomically read-modify-validate-commit `ToolsPluginConfig` and push a live `Configure`
     /// frame under `config_update_lock`, preventing lost updates on concurrent `apply_volatile`.
-    pub fn update_tools_config<F>(&self, mutate: F) -> cordis::core::Result<()>
+    pub fn update_tools_config<F>(&self, mutate: F) -> corin::core::Result<()>
     where
-        F: FnOnce(&mut ToolsPluginConfig) -> cordis::core::Result<()>,
+        F: FnOnce(&mut ToolsPluginConfig) -> corin::core::Result<()>,
     {
         let _guard = self
             .config_update_lock
@@ -394,10 +394,10 @@ impl RemoteToolsService {
             .unwrap_or_else(|e| e.into_inner());
         let mut next = self.config();
         mutate(&mut next)?;
-        validate_config(&next).map_err(|issues| -> cordis::core::Error {
+        validate_config(&next).map_err(|issues| -> corin::core::Error {
             Box::new(ToolsError::Config(issues.join("; ")))
         })?;
-        let next_val = serde_json::to_value(&next).map_err(|e| -> cordis::core::Error {
+        let next_val = serde_json::to_value(&next).map_err(|e| -> corin::core::Error {
             Box::new(ToolsError::Protocol(format!(
                 "failed to serialize tools config: {e}"
             )))
@@ -405,7 +405,7 @@ impl RemoteToolsService {
         *self.config.write().unwrap_or_else(|e| e.into_inner()) = next;
         self.supervisor
             .reconfigure(next_val)
-            .map_err(|e| -> cordis::core::Error { Box::new(ToolsError::Io(e.message)) })
+            .map_err(|e| -> corin::core::Error { Box::new(ToolsError::Io(e.message)) })
     }
 
     fn update_tools_config_inner<F>(&self, build_next: F) -> ToolsResult<()>
@@ -464,10 +464,10 @@ fn effective_deadline_ms(call_ctx: &CallContext, req_timeout_ms: Option<u64>) ->
 }
 
 fn wire_err_to_payload(err: WireErrorPayload) -> ErrorPayload {
-    cordis_error_to_payload(err.to_cordis_error().as_ref())
+    corin_error_to_payload(err.to_corin_error().as_ref())
 }
 
-#[cordis::service_impl]
+#[corin::service_impl]
 impl ToolsContract for RemoteToolsService {
     async fn list(
         &self,
@@ -572,7 +572,7 @@ impl ToolsContract for RemoteToolsService {
     }
 }
 
-/// Out-of-process T3 Cordis plugin mounting [`RemoteToolsService`] on service key `"tools@1"`.
+/// Out-of-process T3 Corin plugin mounting [`RemoteToolsService`] on service key `"tools@1"`.
 ///
 /// Provides fault-domain isolation, OS Job Object resource caps, and credential isolation (the
 /// worker starts with a cleared allowlisted environment so provider API keys never enter its
@@ -675,10 +675,10 @@ impl Plugin for RemoteToolsPlugin {
             .collect()
     }
 
-    fn apply_volatile(&self, _ctx: &Ctx, values: &[(String, Config)]) -> cordis::core::Result<()> {
+    fn apply_volatile(&self, _ctx: &Ctx, values: &[(String, Config)]) -> corin::core::Result<()> {
         let svc = self
             .service()
-            .ok_or_else(|| -> cordis::core::Error { "elfin-tools-remote is not mounted".into() })?;
+            .ok_or_else(|| -> corin::core::Error { "elfin-tools-remote is not mounted".into() })?;
         svc.update_tools_config(|cfg| apply_volatile_tools_config(cfg, values))
     }
 
@@ -691,14 +691,14 @@ impl Plugin for RemoteToolsPlugin {
         Ok(raw)
     }
 
-    fn apply(&self, ctx: Ctx, config: Config) -> BoxFuture<cordis::core::Result<()>> {
+    fn apply(&self, ctx: Ctx, config: Config) -> BoxFuture<corin::core::Result<()>> {
         let custom_launcher = self.launcher.clone();
         let mounted = Arc::clone(&self.mounted);
         Box::pin(async move {
             let parsed: RemoteToolsConfig = if config.is_null() {
                 RemoteToolsConfig::default()
             } else {
-                serde_json::from_value(config).map_err(|e| -> cordis::core::Error {
+                serde_json::from_value(config).map_err(|e| -> corin::core::Error {
                     format!("invalid elfin-tools-remote config: {e}").into()
                 })?
             };
@@ -711,9 +711,9 @@ impl Plugin for RemoteToolsPlugin {
             let root = parsed
                 .tools
                 .resolve_workspace_root()
-                .map_err(|e| -> cordis::core::Error { Box::new(e) })?;
+                .map_err(|e| -> corin::core::Error { Box::new(e) })?;
             let worker_bin = resolve_worker_binary(parsed.worker_path.as_deref())
-                .map_err(|e| -> cordis::core::Error { Box::new(e) })?;
+                .map_err(|e| -> corin::core::Error { Box::new(e) })?;
 
             let mut tools_cfg = parsed.tools.clone();
             // Pin resolved workspace_root so worker always uses the exact validated directory.
@@ -760,7 +760,7 @@ impl Plugin for RemoteToolsPlugin {
             }
 
             let initial_val =
-                serde_json::to_value(&tools_cfg).map_err(|e| -> cordis::core::Error {
+                serde_json::to_value(&tools_cfg).map_err(|e| -> corin::core::Error {
                     format!("serialize tools config: {e}").into()
                 })?;
             let supervisor = WorkerSupervisor::new(spec, initial_val);
@@ -771,7 +771,7 @@ impl Plugin for RemoteToolsPlugin {
                 supervisor
                     .ensure_ready(&cancel)
                     .await
-                    .map_err(|e| e.to_cordis_error())?;
+                    .map_err(|e| e.to_corin_error())?;
             }
 
             let service = Arc::new(RemoteToolsService {
@@ -802,6 +802,6 @@ mod tests {
     #[test]
     fn worker_env_constants_expose_elfin_and_legacy_fallback() {
         assert_eq!(ENV_WORKER_BIN, "ELFIN_TOOLS_WORKER_BIN");
-        assert_eq!(LEGACY_ENV_WORKER_BIN, "CORDIS_TOOLS_WORKER_BIN");
+        assert_eq!(LEGACY_ENV_WORKER_BIN, "CORIN_TOOLS_WORKER_BIN");
     }
 }

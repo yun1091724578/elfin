@@ -1,4 +1,4 @@
-use cordis::core::App;
+use corin::core::App;
 use elfin_ir::{ModelCost, ModelRef, Usage};
 use elfin_provider::config::validate_config_static;
 use elfin_provider::partial_json::parse_partial_json;
@@ -63,7 +63,7 @@ async fn p2_apply_config_refreshes_provider_base_url_query_on_surviving_models()
     let app = App::new();
     let plugin = Arc::new(ProviderPlugin::new());
     app.plugin(
-        Arc::clone(&plugin) as Arc<dyn cordis::core::Plugin>,
+        Arc::clone(&plugin) as Arc<dyn corin::core::Plugin>,
         json!({
             "providers": {
                 "azure": {

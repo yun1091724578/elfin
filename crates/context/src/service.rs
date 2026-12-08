@@ -1,4 +1,4 @@
-//! Cordis Tier-1 `"context@1"` service exposing `prepare`, `on_overflow`, and `estimate`.
+//! Corin Tier-1 `"context@1"` service exposing `prepare`, `on_overflow`, and `estimate`.
 
 use crate::config::{validate_config, ContextPluginConfig};
 use crate::error::{to_abi_error_payload, ContextError, ContextResult};
@@ -7,8 +7,8 @@ use crate::policy::{
     ContextPolicy, ContextSummarizer, ContextView, DefaultContextPolicy, PreparedContext,
     ProviderContextSummarizer,
 };
-use cordis::core::{CancelToken, Ctx, ErrorPayload};
-use cordis::CallContext;
+use corin::core::{CancelToken, Ctx, ErrorPayload};
+use corin::CallContext;
 use elfin_contracts::ContextContract;
 use elfin_ir::{
     ContextEstimateRequest, ContextEstimateResponse, ContextOverflowRequest,
@@ -16,7 +16,7 @@ use elfin_ir::{
 };
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
-/// Tier-1 Cordis service providing KV-cache-friendly context projection, compaction, and token
+/// Tier-1 Corin service providing KV-cache-friendly context projection, compaction, and token
 /// estimation on `"context@1"`.
 pub struct ContextService {
     config: RwLock<ContextPluginConfig>,
@@ -184,7 +184,7 @@ fn to_prepare_response(prepared: PreparedContext) -> ContextPrepareResponse {
     }
 }
 
-#[cordis::service_impl]
+#[corin::service_impl]
 impl ContextContract for ContextService {
     async fn prepare(
         &self,

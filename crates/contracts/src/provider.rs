@@ -1,8 +1,8 @@
-use cordis::core::StreamSink;
-use cordis::{CallContext, ErrorPayload};
+use corin::core::StreamSink;
+use corin::{CallContext, ErrorPayload};
 use elfin_ir::{AssistantMessage, ProviderCallRequest, WireModelSummary};
 
-#[cordis::service(
+#[corin::service(
     name = "provider",
     version = 1,
     envelope = "object",

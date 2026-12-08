@@ -1,7 +1,7 @@
 #![deny(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
-//! Tier-1 persistent JSONL Cordis session plugin (`session@1`) for `elfin`.
+//! Tier-1 persistent JSONL Corin session plugin (`session@1`) for `elfin`.
 //!
 //! Features:
 //! - Append-only O(delta) JSONL files (`sess_<slug>_<sha256_prefix>.jsonl`) with schema version

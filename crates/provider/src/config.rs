@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
 
-/// Configuration schema accepted by `ProviderPlugin` via Cordis `Config`.
+/// Configuration schema accepted by `ProviderPlugin` via Corin `Config`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ProviderPluginConfig {

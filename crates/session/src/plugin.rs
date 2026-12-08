@@ -1,12 +1,12 @@
 use crate::config::{validate_config, SessionPluginConfig, MIN_MAX_SESSION_FILE_BYTES};
 use crate::error::run_blocking_io;
 use crate::service::SessionService;
-use cordis::core::{BoxFuture, Config, Ctx, Disposable, Plugin, ValidationError};
+use corin::core::{BoxFuture, Config, Ctx, Disposable, Plugin, ValidationError};
 use elfin_contracts::SessionContractService;
 use elfin_ir::SESSION_SERVICE_KEY;
 use std::sync::{Arc, RwLock};
 
-/// Cordis Tier-1 plugin mounting persistent JSONL [`SessionService`] on `"session@1"`.
+/// Corin Tier-1 plugin mounting persistent JSONL [`SessionService`] on `"session@1"`.
 ///
 /// Explicitly requires `data_dir` in configuration and fails closed on missing/unwritable storage
 /// rather than silently falling back to in-memory storage.
@@ -71,11 +71,11 @@ impl Plugin for SessionPlugin {
         Ok(raw)
     }
 
-    fn apply(&self, ctx: Ctx, config: Config) -> BoxFuture<cordis::core::Result<()>> {
+    fn apply(&self, ctx: Ctx, config: Config) -> BoxFuture<corin::core::Result<()>> {
         let mounted = Arc::clone(&self.mounted);
         Box::pin(async move {
             let parsed: SessionPluginConfig =
-                serde_json::from_value(config).map_err(|e| -> cordis::core::Error {
+                serde_json::from_value(config).map_err(|e| -> corin::core::Error {
                     format!("invalid elfin-session config: {e}").into()
                 })?;
             let service = Arc::new(
@@ -83,7 +83,7 @@ impl Plugin for SessionPlugin {
                     SessionService::open(&parsed)
                 })
                 .await
-                .map_err(|e| -> cordis::core::Error { e.to_string().into() })?,
+                .map_err(|e| -> corin::core::Error { e.to_string().into() })?,
             );
             SessionContractService::provide(&ctx, Arc::clone(&service))?;
             *mounted.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&service));

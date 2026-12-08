@@ -112,6 +112,44 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f8f80099a98041a3d1622845c271458a2d73e688351bf3cb999266764b81d48"
 
 [[package]]
+name = "corin"
+version = "1.0.0"
+dependencies = [
+ "corin-core",
+ "corin-macros",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "corin-core"
+version = "1.0.0"
+dependencies = [
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "corin-macros"
+version = "1.0.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "serde_json",
+ "syn 3.0.10",
+]
+
+[[package]]
+name = "corin-process"
+version = "1.0.0"
+dependencies = [
+ "corin-core",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "crossterm"
 version = "0.28.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -153,6 +191,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "bytes",
+ "corin",
  "crossterm",
  "elfin-context",
  "elfin-contracts",
@@ -162,7 +201,6 @@ dependencies = [
  "elfin-session",
  "elfin-tools",
  "futures-util",
- "rust-cordis-sdk",
  "serde",
  "serde_json",
  "tokio",
@@ -172,12 +210,12 @@ dependencies = [
 name = "elfin-context"
 version = "0.1.0"
 dependencies = [
+ "corin",
  "elfin-contracts",
  "elfin-engine",
  "elfin-ir",
  "elfin-provider",
  "elfin-tools",
- "rust-cordis-sdk",
  "serde",
  "serde_json",
  "thiserror",
@@ -188,8 +226,8 @@ dependencies = [
 name = "elfin-contracts"
 version = "0.1.0"
 dependencies = [
+ "corin",
  "elfin-ir",
- "rust-cordis-sdk",
  "serde",
  "serde_json",
 ]
@@ -200,6 +238,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "bytes",
+ "corin",
  "elfin-context",
  "elfin-contracts",
  "elfin-ir",
@@ -207,7 +246,6 @@ dependencies = [
  "elfin-session",
  "elfin-tools",
  "futures-util",
- "rust-cordis-sdk",
  "serde",
  "serde_json",
  "tokio",
@@ -219,6 +257,8 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "bytes",
+ "corin",
+ "corin-process",
  "elfin-context",
  "elfin-contracts",
  "elfin-engine",
@@ -227,8 +267,6 @@ dependencies = [
  "elfin-session",
  "elfin-tools",
  "futures-util",
- "rust-cordis-process",
- "rust-cordis-sdk",
  "serde",
  "serde_json",
  "tokio",
@@ -249,11 +287,11 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "bytes",
+ "corin",
  "elfin-contracts",
  "elfin-ir",
  "futures-util",
  "reqwest",
- "rust-cordis-sdk",
  "serde",
  "serde_json",
  "thiserror",
@@ -264,12 +302,12 @@ dependencies = [
 name = "elfin-session"
 version = "0.1.0"
 dependencies = [
+ "corin",
  "elfin-contracts",
  "elfin-engine",
  "elfin-ir",
  "elfin-provider",
  "elfin-tools",
- "rust-cordis-sdk",
  "serde",
  "serde_json",
  "tokio",
@@ -279,12 +317,12 @@ dependencies = [
 name = "elfin-tools"
 version = "0.1.0"
 dependencies = [
+ "corin",
+ "corin-process",
  "elfin-contracts",
  "elfin-engine",
  "elfin-ir",
  "elfin-provider",
- "rust-cordis-process",
- "rust-cordis-sdk",
  "serde",
  "serde_json",
  "tokio",
@@ -1015,44 +1053,6 @@ dependencies = [
  "libc",
  "untrusted",
  "windows-sys 0.52.0",
-]
-
-[[package]]
-name = "rust-cordis-core"
-version = "0.4.0"
-dependencies = [
- "serde_json",
- "tokio",
-]
-
-[[package]]
-name = "rust-cordis-macros"
-version = "0.4.0"
-dependencies = [
- "proc-macro2",
- "quote",
- "serde_json",
- "syn 3.0.10",
-]
-
-[[package]]
-name = "rust-cordis-process"
-version = "0.4.0"
-dependencies = [
- "rust-cordis-core",
- "serde",
- "serde_json",
- "tokio",
-]
-
-[[package]]
-name = "rust-cordis-sdk"
-version = "0.4.0"
-dependencies = [
- "rust-cordis-core",
- "rust-cordis-macros",
- "serde",
- "serde_json",
 ]
 
 [[package]]

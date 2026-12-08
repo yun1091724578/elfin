@@ -1,4 +1,4 @@
-use cordis::core::CancelToken;
+use corin::core::CancelToken;
 use crossterm::cursor::{MoveToColumn, MoveUp};
 use crossterm::event::{
     poll, read, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent,

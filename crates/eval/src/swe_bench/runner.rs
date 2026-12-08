@@ -1,5 +1,5 @@
-use cordis::core::run_blocking_io;
-use cordis::core::{App, CallOptions, CancelToken};
+use corin::core::run_blocking_io;
+use corin::core::{App, CallOptions, CancelToken};
 use elfin_contracts::EngineContractClient;
 use elfin_engine::{
     AgentEvent, AgentEventEnvelope, AssistantMessage, AssistantMessageEvent, BudgetExceededReason,

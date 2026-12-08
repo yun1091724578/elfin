@@ -2,7 +2,7 @@
 //! tool-call budget checks (ADR 0002 §3 `BudgetGuard`).
 
 use crate::error::{EngineError, EngineResult};
-use cordis::core::CancelToken;
+use corin::core::CancelToken;
 use elfin_ir::{BudgetExceededReason, TurnBudget, Usage};
 use std::time::Duration;
 use tokio::time::Instant;

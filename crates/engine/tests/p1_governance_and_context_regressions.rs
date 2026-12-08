@@ -1,7 +1,7 @@
 mod common;
 
 use bytes::Bytes;
-use cordis::core::{
+use corin::core::{
     App, BoxFuture, CallContext, CancelToken, Config, Ctx, Dyn, ErrorPayload, ExternService, Plugin,
 };
 use elfin_context::{
@@ -10,7 +10,7 @@ use elfin_context::{
 };
 use elfin_engine::{
     build_default_tool_policy, ApprovalMode, AssistantMessage, AtomicRunIdGenerator,
-    CompactionCheckpoint, ContentBlock, CordisApprovalProvider, EngineErrorKind, EnginePlugin,
+    CompactionCheckpoint, ContentBlock, CorinApprovalProvider, EngineErrorKind, EnginePlugin,
     EnginePluginConfig, EngineService, GovernedToolPolicy, InMemorySessionStore, Message,
     RunRequest, RunStatus, StopReason, SystemClock, ToolCallContext, ToolDecision,
     ToolExecutionOutput, ToolPolicy, ToolResultMessage, ToolSpec, Usage, UserContent,
@@ -63,7 +63,7 @@ impl ExternService for MockToolsService {
         _ctx: CallContext,
         method: String,
         _args: Config,
-    ) -> BoxFuture<cordis::core::Result<Config>> {
+    ) -> BoxFuture<corin::core::Result<Config>> {
         let fail_unknown = self.fail_with_wrapped_unknown;
         Box::pin(async move {
             match method.as_str() {
@@ -82,7 +82,7 @@ impl ExternService for MockToolsService {
                             .with_code("transport_drop")
                             .with_category("transport")
                             .with_certainty("unknown");
-                        Err(Box::new(WrappedSourceError(payload)) as cordis::core::Error)
+                        Err(Box::new(WrappedSourceError(payload)) as corin::core::Error)
                     } else {
                         Ok(serde_json::to_value(ToolExecutionOutput::ok_text("ok"))
                             .expect("serialize ok"))
@@ -105,14 +105,14 @@ impl Plugin for MockToolsPlugin {
     fn provision(&self) -> Vec<String> {
         vec!["tools@1".into()]
     }
-    fn apply(&self, ctx: Ctx, _config: Config) -> BoxFuture<cordis::core::Result<()>> {
+    fn apply(&self, ctx: Ctx, _config: Config) -> BoxFuture<corin::core::Result<()>> {
         let fail_unknown = self.fail_with_wrapped_unknown;
         Box::pin(async move {
             let svc = Arc::new(MockToolsService {
                 fail_with_wrapped_unknown: fail_unknown,
             });
             ctx.provide("tools@1", Dyn::shared(Arc::clone(&svc)).with_adapter(svc))
-                .map_err(|e| -> cordis::core::Error { e.to_string().into() })?;
+                .map_err(|e| -> corin::core::Error { e.to_string().into() })?;
             Ok(())
         })
     }
@@ -251,8 +251,8 @@ async fn p1_dynamic_approval_probing_and_with_dependencies_approval_mode() {
     });
     assert!(has_denied, "expected fail-closed denial without approval@1");
 
-    // Cancel propagation through CordisApprovalProvider & GovernedToolPolicy.
-    let provider = CordisApprovalProvider::new(ctx.clone());
+    // Cancel propagation through CorinApprovalProvider & GovernedToolPolicy.
+    let provider = CorinApprovalProvider::new(ctx.clone());
     let governed = GovernedToolPolicy::new().with_approval_provider(Arc::new(provider));
     let cancel = CancelToken::new();
     cancel.cancel();
@@ -373,7 +373,7 @@ async fn p1_unified_deadline_before_tool_and_wrapped_error_source_and_spill_fall
     }));
 
     // Spill failure fallback when spill_dir is a regular file.
-    let blocker = std::env::temp_dir().join(format!("cordis_spill_blocker_{}", std::process::id()));
+    let blocker = std::env::temp_dir().join(format!("corin_spill_blocker_{}", std::process::id()));
     std::fs::write(&blocker, b"not a dir").expect("write blocker");
     let spill_policy = GovernedToolPolicy::new()
         .with_require_approval_for_writes(false)
@@ -702,7 +702,7 @@ async fn p1_engine_requires_context_service_fails_closed_when_unmounted() {
 
 #[tokio::test]
 async fn p1_async_spill_offload_writes_and_respects_cancel() {
-    let spill_dir = std::env::temp_dir().join(format!("cordis_spill_p1_{}", std::process::id()));
+    let spill_dir = std::env::temp_dir().join(format!("corin_spill_p1_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&spill_dir);
     let policy = GovernedToolPolicy::new().with_spill(spill_dir.clone(), 128);
 
@@ -745,7 +745,7 @@ async fn p1_async_spill_offload_writes_and_respects_cancel() {
 
 #[tokio::test]
 async fn phase2_session_approval_macro_service_fork_delete_and_streaming_tool_deltas() {
-    use cordis::core::{App, Outcome, TraceRecord, TraceSink};
+    use corin::core::{App, Outcome, TraceRecord, TraceSink};
     use elfin_engine::{AgentEvent, EnginePlugin, SessionApprovalPlugin, SessionApprovalService};
     use elfin_tools::ToolsPlugin;
     use std::collections::VecDeque;
@@ -778,11 +778,11 @@ async fn phase2_session_approval_macro_service_fork_delete_and_streaming_tool_de
         }
     }
 
-    let ws = std::env::temp_dir().join(format!("cordis_phase2_e2e_{}", std::process::id()));
+    let ws = std::env::temp_dir().join(format!("corin_phase2_e2e_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&ws);
     std::fs::create_dir_all(&ws).expect("create ws");
 
-    // 1. Mount SessionApprovalPlugin (`#[cordis::service] approval@1`), ToolsPlugin (`shell` enabled),
+    // 1. Mount SessionApprovalPlugin (`#[corin::service] approval@1`), ToolsPlugin (`shell` enabled),
     //    ProviderPlugin with scripted shell calls, and EnginePlugin.
     let approval_svc = Arc::new(SessionApprovalService::new());
     let app = App::new();
@@ -889,7 +889,7 @@ async fn phase2_session_approval_macro_service_fork_delete_and_streaming_tool_de
         "expected ToolCallOutputDelta with `stream_ok` over tools@1::call_stream"
     );
 
-    // 4. TraceSink recorded `approval@1.decide` from #[cordis::service(trace_native_calls = true)]
+    // 4. TraceSink recorded `approval@1.decide` from #[corin::service(trace_native_calls = true)]
     {
         let rec = traces.lock().unwrap();
         assert!(
@@ -915,7 +915,7 @@ async fn phase2_session_approval_macro_service_fork_delete_and_streaming_tool_de
     assert!(listed.contains(&"s-a".to_string()));
     assert!(listed.contains(&"s-fork".to_string()));
 
-    // Cordis ExternService RPC parity (`engine@1::list_sessions`, `fork_session`, `delete_session`)
+    // Corin ExternService RPC parity (`engine@1::list_sessions`, `fork_session`, `delete_session`)
     let rpc_list = app
         .root
         .call_iface_with(
@@ -923,7 +923,7 @@ async fn phase2_session_approval_macro_service_fork_delete_and_streaming_tool_de
             1,
             "list_sessions",
             json!({}),
-            cordis::core::CallOptions::new(),
+            corin::core::CallOptions::new(),
         )
         .await
         .expect("rpc list_sessions");
@@ -938,7 +938,7 @@ async fn phase2_session_approval_macro_service_fork_delete_and_streaming_tool_de
             1,
             "fork_session",
             json!({ "source_session_id": "s-fork", "target_session_id": "s-rpc-fork" }),
-            cordis::core::CallOptions::new(),
+            corin::core::CallOptions::new(),
         )
         .await
         .expect("rpc fork_session");
@@ -951,7 +951,7 @@ async fn phase2_session_approval_macro_service_fork_delete_and_streaming_tool_de
             1,
             "delete_session",
             json!({ "session_id": "s-rpc-fork" }),
-            cordis::core::CallOptions::new(),
+            corin::core::CallOptions::new(),
         )
         .await
         .expect("rpc delete_session");

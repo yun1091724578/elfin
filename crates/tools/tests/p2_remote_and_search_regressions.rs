@@ -1,4 +1,4 @@
-use cordis::core::{App, CallOptions, CancelToken, TraceRecord, TraceSink};
+use corin::core::{App, CallOptions, CancelToken, TraceRecord, TraceSink};
 use elfin_ir::ToolStreamFrame;
 use elfin_tools::remote::validate_remote_config;
 use elfin_tools::remote::wire::{read_bounded_line, BoundedLine};
@@ -21,7 +21,7 @@ impl TempWorkspace {
     fn new(tag: &str) -> Self {
         let id = P2_WS_SEQ.fetch_add(1, Ordering::Relaxed);
         let path =
-            std::env::temp_dir().join(format!("cordis_tools_p2_{tag}_{}_{id}", std::process::id()));
+            std::env::temp_dir().join(format!("corin_tools_p2_{tag}_{}_{id}", std::process::id()));
         let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir_all(&path).expect("create temp workspace");
         Self { path }
@@ -202,7 +202,7 @@ async fn remote_tools_sandbox_policy_reports_truthful_caps_and_strict_fails_clos
     let adv_plugin = Arc::new(RemoteToolsPlugin::new());
     app_adv
         .plugin(
-            Arc::clone(&adv_plugin) as Arc<dyn cordis::core::Plugin>,
+            Arc::clone(&adv_plugin) as Arc<dyn corin::core::Plugin>,
             json!({
                 "workspace_root": ws.path().to_string_lossy(),
                 "worker_path": env!("CARGO_BIN_EXE_elfin-tools-worker"),
@@ -254,7 +254,7 @@ async fn p2_remote_shell_inherit_all_env_does_not_disable_worker_env_isolation()
     let app = App::new();
     let plugin = Arc::new(RemoteToolsPlugin::new());
     app.plugin(
-        Arc::clone(&plugin) as Arc<dyn cordis::core::Plugin>,
+        Arc::clone(&plugin) as Arc<dyn corin::core::Plugin>,
         json!({
             "workspace_root": ws.path().to_string_lossy(),
             "worker_path": env!("CARGO_BIN_EXE_elfin-tools-worker"),

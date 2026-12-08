@@ -1,10 +1,10 @@
-use cordis::{CallContext, ErrorPayload};
+use corin::{CallContext, ErrorPayload};
 use elfin_ir::{
     ContextEstimateRequest, ContextEstimateResponse, ContextOverflowRequest,
     ContextOverflowResponse, ContextPrepareRequest, ContextPrepareResponse,
 };
 
-#[cordis::service(name = "context", version = 1, envelope = "object")]
+#[corin::service(name = "context", version = 1, envelope = "object")]
 pub trait ContextContract {
     async fn prepare(
         &self,

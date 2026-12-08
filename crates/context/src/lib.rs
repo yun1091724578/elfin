@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
-//! Tier-1 Cordis context management plugin (`context@1`).
+//! Tier-1 Corin context management plugin (`context@1`).
 //!
 //! Provides KV-cache-friendly [`CompactionCheckpoint`] prefix projection, deterministic
 //! `microCompact` tool-result pruning, head+tail summarization (`provider@1::complete`),

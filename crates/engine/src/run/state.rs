@@ -8,7 +8,7 @@ use crate::run::budget::{BudgetGuard, SoftBudgetConfig};
 use crate::run::journal::SessionJournal;
 use crate::run::settle::TurnDirective;
 use crate::session::Clock;
-use cordis::core::scope_correlation;
+use corin::core::scope_correlation;
 use elfin_ir::{AssistantMessage, ToolChoice, TurnBudget, Usage, UserContent, WireStreamOptions};
 use std::future::Future;
 use std::time::Duration;

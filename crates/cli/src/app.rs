@@ -1,7 +1,7 @@
 use crate::config::{build_dynamic_workspace_system_prompt, build_provider_config, CliArgs};
 use crate::io::{TerminalApprovalProvider, TerminalIo};
 use crate::plugin::CliPlugin;
-use cordis::core::{App, BoxFuture, CancelToken, Plugin};
+use corin::core::{App, BoxFuture, CancelToken, Plugin};
 use elfin_context::ContextPlugin;
 use elfin_contracts::SessionContractClient;
 use elfin_engine::{

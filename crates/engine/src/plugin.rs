@@ -7,22 +7,22 @@ use crate::policy::{
 };
 use crate::service::{EngineService, ENGINE_SERVICE_KEY};
 use crate::session::{
-    AtomicRunIdGenerator, Clock, CordisSessionStore, InMemorySessionStore, RunIdGenerator,
+    AtomicRunIdGenerator, Clock, CorinSessionStore, InMemorySessionStore, RunIdGenerator,
     SessionStore, SystemClock, SESSION_SERVICE_KEY,
 };
 use crate::tools::TOOLS_SERVICE_KEY;
-use cordis::core::{BoxFuture, Config, Ctx, Disposable, Inject, Plugin, ValidationError};
+use corin::core::{BoxFuture, Config, Ctx, Disposable, Inject, Plugin, ValidationError};
 use elfin_contracts::EngineContractService;
 use elfin_ir::{APPROVAL_SERVICE_KEY, MAX_SAFE_TIMEOUT_MS};
 use std::sync::{Arc, RwLock};
 
-/// Cordis T1 plugin mounting [`EngineService`] on service key `"engine@1"`.
+/// Corin T1 plugin mounting [`EngineService`] on service key `"engine@1"`.
 ///
 /// - Statically declares `"provider@1"` as a required dependency (`Plugin::inject`) and
 ///   `["tools@1", "session@1", "approval@1", "context@1"]` as optional dependencies (`Plugin::optional_inject`) so pre-mount capability reviews
 ///   (`Capabilities` / `inspect` / `loader.report` / `MethodAllowList`) see the complete dependency
 ///   surface before `apply()` runs, while allowing pure-chat activation when `"tools@1"` is absent.
-/// - Note on Cordis lifecycle: because `"provider@1"` is a required dependency, unloading or
+/// - Note on Corin lifecycle: because `"provider@1"` is a required dependency, unloading or
 ///   re-mounting `provider@1` restarts this plugin fiber and clears the default per-mount
 ///   [`InMemorySessionStore`]. Hosts that want sessions to survive plugin reloads may pass an
 ///   externally owned store via [`EnginePlugin::with_session_store`].
@@ -97,13 +97,13 @@ impl EnginePlugin {
         self
     }
 
-    /// Append an additional read-only [`RunObserver`] alongside the default `CordisEventObserver`.
+    /// Append an additional read-only [`RunObserver`] alongside the default `CorinEventObserver`.
     pub fn with_observer(mut self, observer: Arc<dyn RunObserver>) -> Self {
         self.policies.observers.push(observer);
         self
     }
 
-    /// Replace the full list of read-only [`RunObserver`]s (pass empty `Vec` to disable Cordis
+    /// Replace the full list of read-only [`RunObserver`]s (pass empty `Vec` to disable Corin
     /// `agent/*` event emissions).
     pub fn with_observers(mut self, observers: Vec<Arc<dyn RunObserver>>) -> Self {
         self.policies.observers = observers;
@@ -168,12 +168,12 @@ impl Plugin for EnginePlugin {
                     "max_concurrent_runs": { "type": "integer", "minimum": 1 },
                     "store_timeout_ms": { "type": "integer", "minimum": 1, "maximum": MAX_SAFE_TIMEOUT_MS },
                     "session_eviction": { "type": "string", "enum": ["reject", "lru_idle"] },
-                    "session_backend": { "type": "string", "enum": ["auto", "memory", "cordis_service"] },
+                    "session_backend": { "type": "string", "enum": ["auto", "memory", "corin_service"] },
                     "event_channel_capacity": { "type": "integer", "minimum": 1 },
                     "require_session_service": { "type": "boolean" },
                     "read_only_mode": { "type": "boolean" },
                     "approval_mode": { "type": "string", "enum": ["auto", "allow_all", "fail_closed_writes"] },
-                    "context_backend": { "type": "string", "enum": ["auto", "passthrough", "cordis_service"] },
+                    "context_backend": { "type": "string", "enum": ["auto", "passthrough", "corin_service"] },
                     "require_context_service": { "type": "boolean" },
                     "enable_soft_budget_notices": { "type": "boolean" },
                     "soft_budget_warn_pct": { "type": "integer", "minimum": 1, "maximum": 99 },
@@ -202,10 +202,10 @@ impl Plugin for EnginePlugin {
         ]
     }
 
-    fn apply_volatile(&self, _ctx: &Ctx, values: &[(String, Config)]) -> cordis::core::Result<()> {
+    fn apply_volatile(&self, _ctx: &Ctx, values: &[(String, Config)]) -> corin::core::Result<()> {
         let svc = self
             .service()
-            .ok_or_else(|| -> cordis::core::Error { "elfin-engine is not mounted".into() })?;
+            .ok_or_else(|| -> corin::core::Error { "elfin-engine is not mounted".into() })?;
         svc.update_config(|cfg| {
             for (path, val) in values {
                 match path.as_str() {
@@ -313,7 +313,7 @@ impl Plugin for EnginePlugin {
             }
             Ok(())
         })
-        .map_err(|e| -> cordis::core::Error { e.to_string().into() })
+        .map_err(|e| -> corin::core::Error { e.to_string().into() })
     }
 
     fn validate(&self, raw: Config) -> std::result::Result<Config, ValidationError> {
@@ -328,7 +328,7 @@ impl Plugin for EnginePlugin {
         Ok(raw)
     }
 
-    fn apply(&self, ctx: Ctx, config: Config) -> BoxFuture<cordis::core::Result<()>> {
+    fn apply(&self, ctx: Ctx, config: Config) -> BoxFuture<corin::core::Result<()>> {
         let external_store = self.session_store.clone();
         let clock = Arc::clone(&self.clock);
         let run_id_gen = Arc::clone(&self.run_id_gen);
@@ -340,7 +340,7 @@ impl Plugin for EnginePlugin {
             let parsed: EnginePluginConfig = if config.is_null() {
                 EnginePluginConfig::default()
             } else {
-                serde_json::from_value(config).map_err(|e| -> cordis::core::Error {
+                serde_json::from_value(config).map_err(|e| -> corin::core::Error {
                     format!("invalid elfin-engine config: {e}").into()
                 })?
             };
@@ -349,7 +349,7 @@ impl Plugin for EnginePlugin {
             }
             if !custom_context_policy {
                 policies.context = resolve_context_policy(&ctx, &parsed)
-                    .map_err(|e| -> cordis::core::Error { e.into() })?;
+                    .map_err(|e| -> corin::core::Error { e.into() })?;
             }
             if !custom_tool_policy {
                 policies.tool = crate::policy::build_default_tool_policy(
@@ -362,25 +362,25 @@ impl Plugin for EnginePlugin {
                 ext
             } else {
                 let effective_mode = if parsed.require_session_service {
-                    SessionBackendMode::CordisService
+                    SessionBackendMode::CorinService
                 } else {
                     parsed.session_backend
                 };
                 match effective_mode {
                     SessionBackendMode::Memory => Arc::new(InMemorySessionStore::new()),
-                    SessionBackendMode::CordisService => {
+                    SessionBackendMode::CorinService => {
                         if ctx.get(SESSION_SERVICE_KEY).is_some() {
-                            Arc::new(CordisSessionStore::new(ctx.clone()))
+                            Arc::new(CorinSessionStore::new(ctx.clone()))
                         } else {
                             return Err(
-                                "session_backend=cordis_service (or require_session_service=true), but Cordis `session@1` service is not mounted (fail-closed)"
+                                "session_backend=corin_service (or require_session_service=true), but Corin `session@1` service is not mounted (fail-closed)"
                                     .into(),
                             );
                         }
                     }
                     SessionBackendMode::Auto => {
                         if ctx.get(SESSION_SERVICE_KEY).is_some() {
-                            Arc::new(CordisSessionStore::new(ctx.clone()))
+                            Arc::new(CorinSessionStore::new(ctx.clone()))
                         } else {
                             Arc::new(InMemorySessionStore::new())
                         }
@@ -391,7 +391,7 @@ impl Plugin for EnginePlugin {
                 EngineService::with_dependencies_and_policies(
                     &ctx, parsed, store, clock, run_id_gen, policies,
                 )
-                .map_err(|e| -> cordis::core::Error { e.to_string().into() })?,
+                .map_err(|e| -> corin::core::Error { e.to_string().into() })?,
             );
             EngineContractService::provide(&ctx, Arc::clone(&service))?;
             *mounted.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&service));

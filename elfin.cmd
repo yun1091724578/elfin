@@ -1,13 +1,13 @@
 @echo off
 setlocal EnableDelayedExpansion
-if not defined CORDIS_CACHE_BASE (
+if not defined CORIN_CACHE_BASE (
   if exist "E:\" (
-    set "CORDIS_CACHE_BASE=E:\cordis-cache"
+    set "CORIN_CACHE_BASE=E:\corin-cache"
   ) else (
-    set "CORDIS_CACHE_BASE=%LOCALAPPDATA%\cordis-cache"
+    set "CORIN_CACHE_BASE=%LOCALAPPDATA%\corin-cache"
   )
 )
-if not defined CARGO_TARGET_DIR set "CARGO_TARGET_DIR=%CORDIS_CACHE_BASE%\elfin-target"
+if not defined CARGO_TARGET_DIR set "CARGO_TARGET_DIR=%CORIN_CACHE_BASE%\elfin-target"
 
 set "ELFIN_PROFILE=release"
 set "ELFIN_BIN=%CARGO_TARGET_DIR%\release\elfin.exe"

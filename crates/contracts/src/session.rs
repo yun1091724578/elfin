@@ -1,4 +1,4 @@
-use cordis::{CallContext, ErrorPayload};
+use corin::{CallContext, ErrorPayload};
 use elfin_ir::{
     SessionAppendRequest, SessionAppendResponse, SessionContainsRequest, SessionContainsResponse,
     SessionCountResponse, SessionDeleteRequest, SessionDeleteResponse, SessionEvictIdleRequest,
@@ -7,7 +7,7 @@ use elfin_ir::{
     SessionResetRequest, SessionResetResponse,
 };
 
-#[cordis::service(name = "session", version = 1, envelope = "object")]
+#[corin::service(name = "session", version = 1, envelope = "object")]
 pub trait SessionContract {
     async fn load(
         &self,

@@ -3,7 +3,7 @@
 ## Local Development Workflow
 
 - **Interactive dev launcher (Windows)**: run `.\dev` (`cargo run --locked --offline -p elfin-cli --bin elfin`) to build and launch the CLI without producing release artifacts.
-- **Toolchain & Cargo wrapper**: this workspace pins Rust `1.98.1` via `rust-toolchain.toml`. On Windows GNU, run Cargo commands through `.\cargo.cmd ... --locked --offline` (set `CORDIS_CACHE_BASE` to override the default cache directory).
+- **Toolchain & Cargo wrapper**: this workspace pins Rust `1.98.1` via `rust-toolchain.toml`. On Windows GNU, run Cargo commands through `.\cargo.cmd ... --locked --offline` (set `CORIN_CACHE_BASE` to override the default cache directory).
 - **Dependency lock hygiene**: never run an unfiltered `cargo update` against `Cargo.lock` (keep `windows-sys < 0.61` and `parking_lot_core 0.9.10` compatible with self-contained Windows GNU).
 
 ## Verification Gates

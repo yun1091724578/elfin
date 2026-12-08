@@ -9,8 +9,8 @@ description = "Tier-1 workspace-sandboxed tools@1 plugin (read_file, edit_file, 
 [dependencies]
 elfin-ir.workspace = true
 elfin-contracts.workspace = true
-cordis.workspace = true
-cordis-process = { workspace = true, features = ["tokio-worker"] }
+corin.workspace = true
+corin-process = { workspace = true, features = ["tokio-worker"] }
 tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true

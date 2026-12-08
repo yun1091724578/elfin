@@ -11,7 +11,7 @@ use crate::session::{
     AtomicRunIdGenerator, Clock, InMemorySessionStore, RunIdGenerator, SessionCoordinator,
     SessionStore, StoreCallCtx, SystemClock,
 };
-use cordis::core::{
+use corin::core::{
     current_correlation_id, CallContext, CallOptions, CancelToken, Ctx, ErrorPayload, Fiber,
     PushOutcome, SpawnScopedError, StreamSink,
 };
@@ -112,9 +112,9 @@ impl Drop for EngineEventStream {
     }
 }
 
-/// Unified T2 replaceable Agent Engine service exposed on Cordis key `"engine@1"`.
+/// Unified T2 replaceable Agent Engine service exposed on Corin key `"engine@1"`.
 ///
-/// Decoupled from concrete provider and tool crates: collaborates solely via Cordis
+/// Decoupled from concrete provider and tool crates: collaborates solely via Corin
 /// `"provider@1"` (required) and `"tools@1"` (optional) service contracts plus Tier-0
 /// `elfin-ir` DTOs.
 ///
@@ -125,10 +125,10 @@ impl Drop for EngineEventStream {
 /// - Once a `run` enters execution, all 4 terminal business outcomes (`Completed`,
 ///   `BudgetExceeded`, `Cancelled`, `Failed`) settle in-band via [`RunResult`] (including
 ///   `RunResult.error: Option<EngineError>`, cumulative `usage`, and `unconsumed_steers`).
-///   Accordingly, Cordis `TraceSink` records `engine@1.run` as `Outcome::Ok` whenever the
+///   Accordingly, Corin `TraceSink` records `engine@1.run` as `Outcome::Ok` whenever the
 ///   envelope settles cleanly; callers inspect `RunResult.status` for business outcome.
 pub struct EngineService {
-    /// Plugin-bound Cordis context (`Context.fiber` holds `Weak<Fiber>`, so storing `Ctx` never
+    /// Plugin-bound Corin context (`Context.fiber` holds `Weak<Fiber>`, so storing `Ctx` never
     /// creates a `Fiber <-> Service` cycle while preserving `Inject` & `caller_uid` identity).
     ctx: Ctx,
     owner_fiber: Weak<Fiber>,
@@ -165,7 +165,7 @@ impl EngineService {
     /// [`RunIdGenerator`] (used both for cross-reload session retention and deterministic Tape
     /// replay tests).
     ///
-    /// Note: Cordis seals fiber `inject` / `optional_inject` sets before `Plugin::apply()` runs;
+    /// Note: Corin seals fiber `inject` / `optional_inject` sets before `Plugin::apply()` runs;
     /// custom wrapper plugins hosting `EngineService::with_ctx` on a non-root fiber must declare
     /// `"provider@1"` in `Plugin::inject()` and `"tools@1"` in `Plugin::optional_inject()`.
     pub fn with_dependencies(
@@ -230,12 +230,12 @@ impl EngineService {
         self.config.write().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Generation-scoped lifecycle cancel token tied to the owning Cordis fiber.
+    /// Generation-scoped lifecycle cancel token tied to the owning Corin fiber.
     pub fn lifecycle_token(&self) -> CancelToken {
         self.lifecycle_cancel.clone()
     }
 
-    /// Returns `true` when this engine is backed by a persistent [`SessionStore`] (e.g. Cordis
+    /// Returns `true` when this engine is backed by a persistent [`SessionStore`] (e.g. Corin
     /// `"session@1"`).
     pub fn is_persistent_session_store(&self) -> bool {
         self.store.is_persistent()
@@ -314,7 +314,7 @@ impl EngineService {
         let cfg = self.read_cfg().clone();
         let owner_fiber = self.owner_fiber.upgrade().ok_or_else(|| {
             EngineError::lifecycle_unavailable(
-                "engine service has no active Cordis fiber to host scoped run tasks",
+                "engine service has no active Corin fiber to host scoped run tasks",
             )
         })?;
 
@@ -340,7 +340,7 @@ impl EngineService {
             .await?;
 
         // Two-level correlation ID precedence matching `provider@1`:
-        // 1. Active Cordis host scope (`current_correlation_id()`)
+        // 1. Active Corin host scope (`current_correlation_id()`)
         // 2. Explicit `req.provider_options.correlation_id`
         let correlation_id = current_correlation_id()
             .map(|cid| cid.to_string())
@@ -671,7 +671,7 @@ impl EngineService {
     }
 }
 
-#[cordis::service_impl]
+#[corin::service_impl]
 impl EngineContract for EngineService {
     async fn run(
         &self,
@@ -788,7 +788,7 @@ impl EngineContract for EngineService {
         };
         let Some(owner_fiber) = self.owner_fiber.upgrade() else {
             let payload = EngineError::lifecycle_unavailable(
-                "engine service has no active Cordis fiber to host the event stream",
+                "engine service has no active Corin fiber to host the event stream",
             )
             .to_abi_error_payload();
             sink.fail_error_payload(payload.clone());

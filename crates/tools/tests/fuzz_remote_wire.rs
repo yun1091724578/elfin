@@ -8,7 +8,7 @@ struct Rng(u64);
 
 impl Rng {
     fn from_env() -> (Self, u64) {
-        let seed = std::env::var("CORDIS_PROP_SEED")
+        let seed = std::env::var("CORIN_PROP_SEED")
             .ok()
             .and_then(|s| s.parse::<u64>().ok())
             .unwrap_or(0xCAFE_BABE_DEAD_BEEF);

@@ -11,7 +11,7 @@ use crate::prune::{
     apply_pruned_watermark, deterministic_prefix_digest, find_safe_compaction_cut,
     prune_old_tool_results, render_messages_for_summary, shrink_extreme_messages,
 };
-use cordis::core::{BoxFuture, CallOptions, CancelToken, Ctx};
+use corin::core::{BoxFuture, CallOptions, CancelToken, Ctx};
 use elfin_ir::{
     CompactionCheckpoint, CompactionDecision, CompactionStage, Context, Message, ModelRef,
     ProviderCallRequest, ToolChoice, ToolDefinition, Usage, UsageCheckpoint, WireStreamOptions,
@@ -84,7 +84,7 @@ pub trait ContextSummarizer: Send + Sync {
     }
 }
 
-/// Built-in summarizer delegating compaction summary generation to Cordis `"provider@1::complete"`.
+/// Built-in summarizer delegating compaction summary generation to Corin `"provider@1::complete"`.
 #[derive(Debug, Clone)]
 pub struct ProviderContextSummarizer {
     pub model_alias: Option<String>,

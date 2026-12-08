@@ -1,4 +1,4 @@
-use cordis::core::App;
+use corin::core::App;
 
 pub(crate) async fn close_on_error<T>(
     result: Result<T, String>,
@@ -16,7 +16,7 @@ pub(crate) async fn close_on_error<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cordis::core::Disposable;
+    use corin::core::Disposable;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 

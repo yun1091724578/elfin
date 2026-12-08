@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use bytes::Bytes;
-use cordis::core::{App, CancelToken, Plugin};
+use corin::core::{App, CancelToken, Plugin};
 use elfin_context::{
     ContextPolicy, ContextPolicyConfig, ContextView, DefaultContextPolicy,
     ProviderContextSummarizer,
@@ -629,7 +629,7 @@ async fn context_stage2_preserves_pruned_watermark_without_rebound_and_summarize
     });
 
     let app = App::new();
-    let cancel = cordis::core::CancelToken::new();
+    let cancel = corin::core::CancelToken::new();
     let prep1 = policy
         .prepare_context(ContextView {
             session_id: "s-h2",
@@ -801,7 +801,7 @@ async fn engine_recovers_from_anthropic_missing_thinking_block_when_reasoning_ef
 
 #[tokio::test]
 async fn approval_cancel_emits_not_started_and_post_policy_error_emits_outcome_unknown() {
-    use cordis::core::{BoxFuture, CancelToken, Dyn, ExternService, StreamSink};
+    use corin::core::{BoxFuture, CancelToken, Dyn, ExternService, StreamSink};
     use elfin_engine::policy::{ToolCallContext, ToolDecision, ToolPolicy};
     use elfin_ir::ToolExecutionOutput;
 
@@ -852,10 +852,10 @@ async fn approval_cancel_emits_not_started_and_post_policy_error_emits_outcome_u
 
         fn call(
             &self,
-            _ctx: cordis::core::CallContext,
+            _ctx: corin::core::CallContext,
             method: String,
             _args: Value,
-        ) -> BoxFuture<cordis::core::Result<Value>> {
+        ) -> BoxFuture<corin::core::Result<Value>> {
             Box::pin(async move {
                 match method.as_str() {
                     "list" => Ok(json!([{
@@ -878,11 +878,11 @@ async fn approval_cancel_emits_not_started_and_post_policy_error_emits_outcome_u
 
         fn call_stream(
             &self,
-            _ctx: cordis::core::CallContext,
+            _ctx: corin::core::CallContext,
             _method: String,
             _args: Value,
             _sink: StreamSink,
-        ) -> BoxFuture<cordis::core::Result<()>> {
+        ) -> BoxFuture<corin::core::Result<()>> {
             Box::pin(async { Err("unused".into()) })
         }
     }
@@ -1201,7 +1201,7 @@ async fn summarizer_usage_is_billed_to_run_result_and_enforces_max_cost_usd() {
             &app.root,
             EnginePluginConfig {
                 default_model: Some("m".into()),
-                context_backend: ContextBackendMode::CordisService,
+                context_backend: ContextBackendMode::CorinService,
                 require_context_service: true,
                 ..EnginePluginConfig::default()
             },
@@ -1209,7 +1209,7 @@ async fn summarizer_usage_is_billed_to_run_result_and_enforces_max_cost_usd() {
             Arc::new(SystemClock),
             Arc::new(AtomicRunIdGenerator::new()),
             EnginePolicies {
-                context: Arc::new(elfin_engine::CordisContextPolicy),
+                context: Arc::new(elfin_engine::CorinContextPolicy),
                 tool: Arc::new(AllowAllToolPolicy),
                 ..EnginePolicies::default()
             },
@@ -1256,7 +1256,7 @@ async fn summarizer_usage_is_billed_to_run_result_and_enforces_max_cost_usd() {
             &app.root,
             EnginePluginConfig {
                 default_model: Some("m".into()),
-                context_backend: ContextBackendMode::CordisService,
+                context_backend: ContextBackendMode::CorinService,
                 require_context_service: true,
                 ..EnginePluginConfig::default()
             },
@@ -1264,7 +1264,7 @@ async fn summarizer_usage_is_billed_to_run_result_and_enforces_max_cost_usd() {
             Arc::new(SystemClock),
             Arc::new(AtomicRunIdGenerator::new()),
             EnginePolicies {
-                context: Arc::new(elfin_engine::CordisContextPolicy),
+                context: Arc::new(elfin_engine::CorinContextPolicy),
                 tool: Arc::new(AllowAllToolPolicy),
                 ..EnginePolicies::default()
             },

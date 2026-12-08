@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use bytes::Bytes;
-use cordis::core::{
+use corin::core::{
     App, BoxFuture, CallContext, Config, Ctx, Dyn, ExternService, Plugin, StreamSink,
 };
 use elfin_engine::{
@@ -542,7 +542,7 @@ async fn t3_stop_reason_routing_and_length_truncated_tool_recovery() {
                 _: CallContext,
                 _: String,
                 _: Config,
-            ) -> BoxFuture<cordis::core::Result<Config>> {
+            ) -> BoxFuture<corin::core::Result<Config>> {
                 Box::pin(async { Ok(Config::Null) })
             }
             fn call_stream(
@@ -551,7 +551,7 @@ async fn t3_stop_reason_routing_and_length_truncated_tool_recovery() {
                 _: String,
                 _: Config,
                 sink: StreamSink,
-            ) -> BoxFuture<cordis::core::Result<()>> {
+            ) -> BoxFuture<corin::core::Result<()>> {
                 Box::pin(async move {
                     // Close immediately with zero Done/Error event!
                     sink.close();
@@ -567,7 +567,7 @@ async fn t3_stop_reason_routing_and_length_truncated_tool_recovery() {
             fn provision(&self) -> Vec<String> {
                 vec!["provider@1".to_string()]
             }
-            fn apply(&self, ctx: Ctx, _: Config) -> BoxFuture<cordis::core::Result<()>> {
+            fn apply(&self, ctx: Ctx, _: Config) -> BoxFuture<corin::core::Result<()>> {
                 Box::pin(async move {
                     let svc = Arc::new(PrematureEofProvider);
                     ctx.provide(
@@ -624,7 +624,7 @@ async fn provider_error_event_must_be_followed_by_structured_transport_failure()
             _: CallContext,
             _: String,
             _: Config,
-        ) -> BoxFuture<cordis::core::Result<Config>> {
+        ) -> BoxFuture<corin::core::Result<Config>> {
             Box::pin(async { Ok(Config::Null) })
         }
         fn call_stream(
@@ -633,7 +633,7 @@ async fn provider_error_event_must_be_followed_by_structured_transport_failure()
             _: String,
             _: Config,
             sink: StreamSink,
-        ) -> BoxFuture<cordis::core::Result<()>> {
+        ) -> BoxFuture<corin::core::Result<()>> {
             Box::pin(async move {
                 let partial = AssistantMessage {
                     content: Vec::new(),
@@ -669,7 +669,7 @@ async fn provider_error_event_must_be_followed_by_structured_transport_failure()
         fn provision(&self) -> Vec<String> {
             vec!["provider@1".to_string()]
         }
-        fn apply(&self, ctx: Ctx, _: Config) -> BoxFuture<cordis::core::Result<()>> {
+        fn apply(&self, ctx: Ctx, _: Config) -> BoxFuture<corin::core::Result<()>> {
             Box::pin(async move {
                 let svc = Arc::new(CleanEofAfterError);
                 ctx.provide(
@@ -924,7 +924,7 @@ async fn t4_cancel_turn_aborted_three_state_tools_turn1_vs_turn2_rollback_and_st
         app.close().await;
     }
 
-    // Case D: Consumer drops Cordis `AsyncStream` mid-run -> cancels upstream & releases session lock!
+    // Case D: Consumer drops Corin `AsyncStream` mid-run -> cancels upstream & releases session lock!
     {
         struct HangOnceThenOkTransport {
             first_started: Arc<tokio::sync::Notify>,

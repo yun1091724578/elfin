@@ -1,4 +1,4 @@
-use cordis::core::{App, ErrorPayload, Plugin};
+use corin::core::{App, ErrorPayload, Plugin};
 use elfin_engine::{
     EngineErrorKind, EnginePlugin, Message, RunRequest, RunStatus, SessionAppend,
     SESSION_SERVICE_KEY,
@@ -25,7 +25,7 @@ impl TempDir {
     fn new(tag: &str) -> Self {
         let id = DIR_SEQ.fetch_add(1, Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!(
-            "cordis_session_e2e_{tag}_{}_{id}",
+            "corin_session_e2e_{tag}_{}_{id}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&path);
@@ -278,7 +278,7 @@ async fn t2_fail_closed_config_corrupt_jsonl_and_opt_in_tail_salvage() {
             .unwrap();
     }
 
-    // Default strict mode MUST fail closed with Corrupt (both direct API and Cordis wire!).
+    // Default strict mode MUST fail closed with Corrupt (both direct API and Corin wire!).
     let direct_err = strict_svc.load("s-corrupt").unwrap_err();
     assert!(
         matches!(direct_err, SessionStoreError::Corrupt(_)),
@@ -339,7 +339,7 @@ async fn t2_fail_closed_config_corrupt_jsonl_and_opt_in_tail_salvage() {
 }
 
 #[tokio::test]
-async fn t3_four_plugin_cordis_app_cross_restart_persistence_resume_and_fail_closed_require() {
+async fn t3_four_plugin_corin_app_cross_restart_persistence_resume_and_fail_closed_require() {
     let session_dir = TempDir::new("four_plugin_sessions");
     let workspace_dir = TempDir::new("four_plugin_ws");
     std::fs::write(workspace_dir.path().join("hello.txt"), "state: v1\n").unwrap();
@@ -539,7 +539,7 @@ async fn t3_four_plugin_cordis_app_cross_restart_persistence_resume_and_fail_clo
         assert!(sess_svc.contains("persist-2").unwrap());
         assert!(sess_svc.contains("persist-3").unwrap());
 
-        // Unloading session@1 causes CordisSessionStore to fail closed (ZERO memory fallback!).
+        // Unloading session@1 causes CorinSessionStore to fail closed (ZERO memory fallback!).
         session_fiber.dispose().await;
         let err_unloaded = engine.get_session("persist-3").await.unwrap_err();
         assert_eq!(err_unloaded.kind, EngineErrorKind::LifecycleUnavailable);
@@ -550,7 +550,7 @@ async fn t3_four_plugin_cordis_app_cross_restart_persistence_resume_and_fail_clo
 
 #[tokio::test]
 async fn t4_concurrent_multi_instance_cas_never_corrupts_and_call_cancel_propagates() {
-    use cordis::core::{CallOptions, CancelToken};
+    use corin::core::{CallOptions, CancelToken};
 
     let dir = TempDir::new("concurrent_cas");
     let cfg = SessionPluginConfig::new(dir.path_str()).with_fsync(false);
@@ -764,7 +764,7 @@ fn t5_phase4_session_plugin_exposes_valid_config_schema() {
     assert_eq!(schema["additionalProperties"], false);
     assert_eq!(schema["required"], json!(["data_dir"]));
 
-    let full_cfg = SessionPluginConfig::new("/tmp/cordis-session-schema-test");
+    let full_cfg = SessionPluginConfig::new("/tmp/corin-session-schema-test");
     let serialized = serde_json::to_value(&full_cfg).expect("serialize SessionPluginConfig");
     let struct_keys: BTreeSet<String> = serialized
         .as_object()

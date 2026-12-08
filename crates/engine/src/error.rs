@@ -1,22 +1,22 @@
 pub use elfin_ir::engine::{EngineError, EngineErrorKind, EngineRemoteError, EngineResult};
 use elfin_ir::ProviderErrorKind;
 
-/// Extension trait adapting pure Tier-0 [`EngineError`] into Cordis ADR 0004
-/// [`cordis::core::ErrorPayload`].
+/// Extension trait adapting pure Tier-0 [`EngineError`] into Corin ADR 0004
+/// [`corin::core::ErrorPayload`].
 pub trait EngineErrorExt {
-    fn to_abi_error_payload(&self) -> cordis::core::ErrorPayload;
+    fn to_abi_error_payload(&self) -> corin::core::ErrorPayload;
 }
 
 impl EngineErrorExt for EngineError {
-    fn to_abi_error_payload(&self) -> cordis::core::ErrorPayload {
+    fn to_abi_error_payload(&self) -> corin::core::ErrorPayload {
         to_abi_error_payload(self)
     }
 }
 
-/// Convert an [`EngineError`] into a structured Cordis ADR 0004 [`cordis::core::ErrorPayload`].
-pub fn to_abi_error_payload(err: &EngineError) -> cordis::core::ErrorPayload {
+/// Convert an [`EngineError`] into a structured Corin ADR 0004 [`corin::core::ErrorPayload`].
+pub fn to_abi_error_payload(err: &EngineError) -> corin::core::ErrorPayload {
     if let Some(remote) = &err.remote {
-        return cordis::core::ErrorPayload::new(remote.error.clone())
+        return corin::core::ErrorPayload::new(remote.error.clone())
             .with_code(remote.code.clone())
             .with_category(remote.category.clone())
             .with_certainty(remote.certainty.clone())
@@ -47,7 +47,7 @@ pub fn to_abi_error_payload(err: &EngineError) -> cordis::core::ErrorPayload {
         | EngineErrorKind::ResourceExhausted
         | EngineErrorKind::ProviderError => "business",
     };
-    // Per Cordis ADR 0003, business rejections after entering the engine method carry `reported`,
+    // Per Corin ADR 0003, business rejections after entering the engine method carry `reported`,
     // while cancellation/protocol/lifecycle/provider errors carry `unknown`.
     let certainty = match err.kind {
         EngineErrorKind::BadRequest
@@ -77,7 +77,7 @@ pub fn to_abi_error_payload(err: &EngineError) -> cordis::core::ErrorPayload {
         "message": err.message,
         "provider_kind": err.provider_kind,
     });
-    cordis::core::ErrorPayload::new(err.message.clone())
+    corin::core::ErrorPayload::new(err.message.clone())
         .with_code(code)
         .with_category(category)
         .with_certainty(certainty)
@@ -89,7 +89,7 @@ pub fn to_abi_error_payload(err: &EngineError) -> cordis::core::ErrorPayload {
 /// `EngineErrorKind` for recovery and domain-level `RunResult` classification.
 pub(crate) fn preserve_remote_error(
     mut err: EngineError,
-    payload: &cordis::core::ErrorPayload,
+    payload: &corin::core::ErrorPayload,
 ) -> EngineError {
     if payload.code != "unknown" {
         err.remote = Some(Box::new(EngineRemoteError {
@@ -105,12 +105,12 @@ pub(crate) fn preserve_remote_error(
 }
 
 /// Extract a best-effort [`ProviderErrorKind`], human-readable message, optional HTTP status,
-/// and optional upstream `provider_code` from an opaque Cordis service call error returned by
+/// and optional upstream `provider_code` from an opaque Corin service call error returned by
 /// `provider@1`, walking the full `Error::source()` chain.
 pub(crate) fn classify_provider_call_error(
-    err: &cordis::core::Error,
+    err: &corin::core::Error,
 ) -> (ProviderErrorKind, String, Option<u16>, Option<String>) {
-    let payload = cordis::core::to_error_payload(err.as_ref());
+    let payload = corin::core::to_error_payload(err.as_ref());
     let status = payload
         .detail
         .get("status")
@@ -134,7 +134,7 @@ pub(crate) fn classify_provider_call_error(
         "provider.model_not_found" => ProviderErrorKind::ModelNotFound,
         "provider.config" => ProviderErrorKind::Config,
         "provider.upstream" => ProviderErrorKind::Upstream { status },
-        "provider.cancelled" | "host_cancel" | "cordis.stream.cancelled" => {
+        "provider.cancelled" | "host_cancel" | "corin.stream.cancelled" => {
             ProviderErrorKind::Cancelled
         }
         "provider.network" => ProviderErrorKind::Network,

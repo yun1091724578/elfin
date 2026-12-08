@@ -1,11 +1,11 @@
 use crate::config::{validate_config_complete, ProviderPluginConfig};
 use crate::service::{ProviderService, PROVIDER_SERVICE_KEY};
 use crate::transport::HttpTransport;
-use cordis::core::{BoxFuture, Config, Ctx, Disposable, Plugin, ValidationError};
+use corin::core::{BoxFuture, Config, Ctx, Disposable, Plugin, ValidationError};
 use elfin_contracts::ProviderContractService;
 use std::sync::{Arc, OnceLock, RwLock};
 
-/// T1 Cordis plugin that mounts [`ProviderService`] on key `"provider@1"` via
+/// T1 Corin plugin that mounts [`ProviderService`] on key `"provider@1"` via
 /// [`ProviderContractService`].
 ///
 /// Cross-service callers consume `"provider@1"` through [`elfin_contracts::ProviderContractClient`];
@@ -13,7 +13,7 @@ use std::sync::{Arc, OnceLock, RwLock};
 /// [`ProviderService`] handle via [`ProviderPlugin::service`].
 ///
 /// When using the default `ReqwestTransport`, the plugin retains a shared lazily initialized
-/// transport instance so Cordis `fiber.update()` restarts reuse the HTTP/2 and TLS connection pool.
+/// transport instance so Corin `fiber.update()` restarts reuse the HTTP/2 and TLS connection pool.
 #[derive(Clone, Default)]
 pub struct ProviderPlugin {
     transport: Option<Arc<dyn HttpTransport>>,
@@ -93,7 +93,7 @@ impl Plugin for ProviderPlugin {
         Ok(raw)
     }
 
-    fn apply(&self, ctx: Ctx, config: Config) -> BoxFuture<cordis::core::Result<()>> {
+    fn apply(&self, ctx: Ctx, config: Config) -> BoxFuture<corin::core::Result<()>> {
         let transport = self.transport.clone();
         let default_transport = Arc::clone(&self.default_transport);
         let mounted = Arc::clone(&self.mounted);
@@ -106,7 +106,7 @@ impl Plugin for ProviderPlugin {
                     } else {
                         let created: Arc<dyn HttpTransport> = Arc::new(
                             crate::transport::ReqwestTransport::new()
-                                .map_err(|e| -> cordis::core::Error { e.to_string().into() })?,
+                                .map_err(|e| -> corin::core::Error { e.to_string().into() })?,
                         );
                         Arc::clone(default_transport.get_or_init(|| created))
                     }
@@ -116,12 +116,12 @@ impl Plugin for ProviderPlugin {
 
             if !config.is_null() {
                 let parsed: ProviderPluginConfig =
-                    serde_json::from_value(config).map_err(|e| -> cordis::core::Error {
+                    serde_json::from_value(config).map_err(|e| -> corin::core::Error {
                         format!("invalid elfin-provider config: {e}").into()
                     })?;
                 service
                     .apply_config(&parsed)
-                    .map_err(|e| -> cordis::core::Error { e.to_string().into() })?;
+                    .map_err(|e| -> corin::core::Error { e.to_string().into() })?;
             }
 
             ProviderContractService::provide(&ctx, Arc::clone(&service))?;

@@ -1,4 +1,4 @@
-use cordis::core::{App, CancelToken, Config, Plugin};
+use corin::core::{App, CancelToken, Config, Plugin};
 use elfin_context::{
     ContextEstimateRequest, ContextEstimateResponse, ContextOverflowRequest,
     ContextOverflowResponse, ContextPlugin, ContextPolicy, ContextPolicyConfig,
@@ -336,7 +336,7 @@ async fn usage_checkpoint_matches_same_compaction_level_and_ignores_mismatch() {
 }
 
 #[tokio::test]
-async fn cordis_context_plugin_prepare_overflow_estimate_volatile_and_summarizer() {
+async fn corin_context_plugin_prepare_overflow_estimate_volatile_and_summarizer() {
     let mut headers = std::collections::BTreeMap::new();
     headers.insert("content-type".to_string(), "text/event-stream".to_string());
     let frames = [

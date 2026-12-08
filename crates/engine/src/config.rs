@@ -37,29 +37,29 @@ pub enum EvictionPolicy {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionBackendMode {
-    /// Use Cordis `"session@1"` if mounted at `apply()` time, otherwise fall back to
+    /// Use Corin `"session@1"` if mounted at `apply()` time, otherwise fall back to
     /// [`crate::InMemorySessionStore`] (unless `require_session_service` is `true`).
     #[default]
     Auto,
     /// Explicitly stay on [`crate::InMemorySessionStore`] even if `"session@1"` is mounted.
     Memory,
-    /// Require Cordis `"session@1"` (or an explicitly injected external `SessionStore`), failing
+    /// Require Corin `"session@1"` (or an explicitly injected external `SessionStore`), failing
     /// closed at `apply()` if unavailable.
-    CordisService,
+    CorinService,
 }
 
 /// Explicit selection of the context projection backend resolved during `EnginePlugin::apply()`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ContextBackendMode {
-    /// Use Cordis `"context@1"` if mounted at `apply()` time, otherwise fall back to
+    /// Use Corin `"context@1"` if mounted at `apply()` time, otherwise fall back to
     /// [`crate::PassThroughContextPolicy`] (unless `require_context_service` is `true`).
     #[default]
     Auto,
     /// Explicitly stay on [`crate::PassThroughContextPolicy`] even if `"context@1"` is mounted.
     Passthrough,
-    /// Require Cordis `"context@1"`, failing closed at `apply()` if unavailable.
-    CordisService,
+    /// Require Corin `"context@1"`, failing closed at `apply()` if unavailable.
+    CorinService,
 }
 
 /// Default write-tool approval governance mode assembled by [`crate::EnginePlugin`] when no
@@ -67,7 +67,7 @@ pub enum ContextBackendMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalMode {
-    /// Require approval for non-`read_only` tools whenever Cordis `"approval@1"` is mounted;
+    /// Require approval for non-`read_only` tools whenever Corin `"approval@1"` is mounted;
     /// allow direct execution when no approval service is mounted (explicit opt-in).
     Auto,
     /// Never require approval for tool calls (even if `"approval@1"` is mounted; explicit dev opt-in).
@@ -119,13 +119,13 @@ pub struct EnginePluginConfig {
     /// Admission policy when `max_sessions` is reached on ephemeral in-memory stores (`reject` by
     /// default; `lru_idle` evicts least-recently-used idle sessions).
     pub session_eviction: EvictionPolicy,
-    /// Explicit session backend selection (`auto` by default; `cordis_service` fails closed if
+    /// Explicit session backend selection (`auto` by default; `corin_service` fails closed if
     /// `"session@1"` is absent at `apply()`; `memory` forces in-memory storage).
     pub session_backend: SessionBackendMode,
     /// Bounded non-terminal event channel capacity between the scoped loop task and consumers.
     pub event_channel_capacity: usize,
     /// When `true`, `EnginePlugin::apply()` fails closed unless either an external `SessionStore`
-    /// was injected or Cordis `"session@1"` is mounted (never silently falling back to memory).
+    /// was injected or Corin `"session@1"` is mounted (never silently falling back to memory).
     pub require_session_service: bool,
     /// When `true`, hides all non-`read_only` tools from the model catalog and enforces read-only
     /// execution for every run on this engine (can also be enabled per-run via `RunRequest`).
@@ -134,11 +134,11 @@ pub struct EnginePluginConfig {
     /// (`fail_closed_writes` by default: denies non-`read_only` tools unless `"approval@1"`
     /// explicitly approves; `auto` and `allow_all` are explicit opt-ins).
     pub approval_mode: ApprovalMode,
-    /// Explicit context policy backend selection (`auto` by default; `cordis_service` fails
+    /// Explicit context policy backend selection (`auto` by default; `corin_service` fails
     /// closed if `"context@1"` is absent at `apply()`; `passthrough` skips compaction).
     pub context_backend: ContextBackendMode,
     /// When `true`, `EnginePlugin::apply()` fails closed unless either a custom `ContextPolicy`
-    /// was injected via `EnginePlugin::with_context_policy` or Cordis `"context@1"` is mounted.
+    /// was injected via `EnginePlugin::with_context_policy` or Corin `"context@1"` is mounted.
     pub require_context_service: bool,
     /// When `true`, injects one-shot synthetic user `<budget_notice>` wrap-up reminders at the
     /// tail of the prompt when turn, tool-call, wall-time, or cost usage crosses

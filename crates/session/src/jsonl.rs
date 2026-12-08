@@ -5,7 +5,7 @@
 use crate::config::{validate_config, SessionPluginConfig};
 pub use crate::error::{SessionStoreError, SessionStoreResult};
 use crate::lock::acquire_exclusive_lock;
-use cordis::core::CancelToken;
+use corin::core::CancelToken;
 use elfin_ir::{
     CompactionCheckpoint, Message, SessionAppend, SessionForkResponse, SessionRecord,
     SessionRepairResponse,
@@ -1267,7 +1267,7 @@ mod tests {
 
     #[test]
     fn lock_wait_honors_cooperative_cancellation() {
-        let dir = std::env::temp_dir().join(format!("cordis_lock_cancel_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("corin_lock_cancel_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let cfg = SessionPluginConfig::new(dir.to_string_lossy()).with_fsync(false);

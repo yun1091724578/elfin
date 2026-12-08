@@ -1,4 +1,4 @@
-use cordis::core::{App, CallOptions, CancelToken, ErrorPayload, Plugin};
+use corin::core::{App, CallOptions, CancelToken, ErrorPayload, Plugin};
 use elfin_ir::MAX_SAFE_TIMEOUT_MS;
 use elfin_tools::remote::supervisor::{WorkerSpec, WorkerSupervisor};
 use elfin_tools::remote::wire::WireErrorCodes;
@@ -23,10 +23,8 @@ struct TempWorkspace {
 impl TempWorkspace {
     fn new(tag: &str) -> Self {
         let id = P0_WS_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "cordis_remote_p0_{tag}_{}_{id}",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("corin_remote_p0_{tag}_{}_{id}", std::process::id()));
         let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir_all(&path).expect("create temp workspace");
         Self { path }

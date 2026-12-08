@@ -5,7 +5,7 @@ use super::common::{
 };
 use crate::config::ToolsPluginConfig;
 use crate::sandbox::WorkspaceSandbox;
-use cordis::core::CancelToken;
+use corin::core::CancelToken;
 use elfin_ir::{ToolDefinition, ToolExecutionOutput, ToolSpec};
 use serde::Deserialize;
 use serde_json::{json, Value};

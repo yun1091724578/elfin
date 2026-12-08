@@ -193,12 +193,12 @@ pub(crate) fn check_worktree_scope_sync(
 fn configure_cargo_env(cmd: &mut Command, target_dir: &Path, block_egress: bool) {
     cmd.env("CARGO_TARGET_DIR", target_dir);
     if block_egress {
-        cmd.env("CORDIS_TEST_BLOCK_EXTERNAL_EGRESS", "1");
+        cmd.env("CORIN_TEST_BLOCK_EXTERNAL_EGRESS", "1");
     }
     if cfg!(windows) {
         cmd.env("RUSTFLAGS", "-C prefer-dynamic=no");
-        if Path::new("E:\\cordis-cache\\cargo-home").is_dir() {
-            cmd.env("CARGO_HOME", "E:\\cordis-cache\\cargo-home");
+        if Path::new("E:\\corin-cache\\cargo-home").is_dir() {
+            cmd.env("CARGO_HOME", "E:\\corin-cache\\cargo-home");
         }
     }
 }

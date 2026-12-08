@@ -15,8 +15,8 @@ use crate::settings::{
     build_live_provider_config, load_settings_sync, redact_api_key, save_settings_sync,
     settings_match_target_scope, switch_settings_provider, CliSettings,
 };
-use cordis::core::run_blocking_io;
-use cordis::core::{to_error_payload, AsyncStream, CallOptions, CancelToken, Ctx, ResolveError};
+use corin::core::run_blocking_io;
+use corin::core::{to_error_payload, AsyncStream, CallOptions, CancelToken, Ctx, ResolveError};
 use elfin_contracts::EngineContractClient;
 use elfin_engine::{
     AgentEventEnvelope, EngineErrorKind, RunRequest, RunResult, RunStatus, UserContent,
@@ -28,7 +28,7 @@ use std::sync::Arc;
 
 pub const CLI_SERVICE_KEY: &str = "cli@1";
 
-fn engine_error_message(err: &cordis::core::Error) -> String {
+fn engine_error_message(err: &corin::core::Error) -> String {
     let payload = to_error_payload(err.as_ref());
     let kind = payload
         .detail

@@ -1,4 +1,4 @@
-use cordis::core::{
+use corin::core::{
     to_error_payload, App, BoxFuture, CallContext, Config, Ctx, Dyn, ErrorPayload, ExternService,
     Plugin,
 };
@@ -26,7 +26,7 @@ impl ExternService for CorruptSession {
         vec!["load".to_string()]
     }
 
-    fn call(&self, _: CallContext, _: String, _: Config) -> BoxFuture<cordis::core::Result<Value>> {
+    fn call(&self, _: CallContext, _: String, _: Config) -> BoxFuture<corin::core::Result<Value>> {
         Box::pin(async {
             Err(Box::new(
                 ErrorPayload::new("journal has an invalid header")
@@ -38,7 +38,7 @@ impl ExternService for CorruptSession {
                         "path": "session.jsonl",
                         "reason": "invalid header"
                     })),
-            ) as cordis::core::Error)
+            ) as corin::core::Error)
         })
     }
 }
@@ -54,7 +54,7 @@ impl Plugin for CorruptSessionPlugin {
         vec!["session@1".to_string()]
     }
 
-    fn apply(&self, ctx: Ctx, _: Config) -> BoxFuture<cordis::core::Result<()>> {
+    fn apply(&self, ctx: Ctx, _: Config) -> BoxFuture<corin::core::Result<()>> {
         Box::pin(async move {
             let service = Arc::new(CorruptSession);
             ctx.provide(
@@ -83,7 +83,7 @@ async fn engine_preserves_structured_session_error_across_rpc_hops() {
     app.plugin(
         Arc::new(EnginePlugin::new()),
         json!({
-            "session_backend": "cordis_service",
+            "session_backend": "corin_service",
             "require_session_service": true,
             "context_backend": "passthrough",
             "approval_mode": "allow_all"
@@ -142,7 +142,7 @@ async fn engine_plugin_exposes_only_governed_contract_key_on_bus() {
     assert!(engine_plugin.service().is_some());
     assert!(
         app.root.get("engine.control@1").is_none(),
-        "engine must not mount an ungoverned control backdoor on the Cordis bus"
+        "engine must not mount an ungoverned control backdoor on the Corin bus"
     );
 
     app.close().await;
@@ -154,7 +154,7 @@ async fn engine_plugin_exposes_only_governed_contract_key_on_bus() {
 
 #[tokio::test]
 async fn cancel_after_provider_error_event_does_not_double_bill_usage() {
-    use cordis::core::{CallOptions, CancelToken, StreamSink};
+    use corin::core::{CallOptions, CancelToken, StreamSink};
     use elfin_engine::{
         AssistantMessage, AssistantMessageEvent, ProviderErrorKind, RunRequest, RunStatus,
         StopReason, Usage,
@@ -187,7 +187,7 @@ async fn cancel_after_provider_error_event_does_not_double_bill_usage() {
             _ctx: CallContext,
             method: String,
             _args: Config,
-        ) -> BoxFuture<cordis::core::Result<Value>> {
+        ) -> BoxFuture<corin::core::Result<Value>> {
             Box::pin(async move {
                 if method == "list_models" {
                     Ok(json!([]))
@@ -202,7 +202,7 @@ async fn cancel_after_provider_error_event_does_not_double_bill_usage() {
             method: String,
             _args: Config,
             sink: StreamSink,
-        ) -> BoxFuture<cordis::core::Result<()>> {
+        ) -> BoxFuture<corin::core::Result<()>> {
             let error_sent = Arc::clone(&self.error_sent);
             Box::pin(async move {
                 assert_eq!(method, "stream");
@@ -256,7 +256,7 @@ async fn cancel_after_provider_error_event_does_not_double_bill_usage() {
         fn provision(&self) -> Vec<String> {
             vec!["provider@1".to_string()]
         }
-        fn apply(&self, ctx: Ctx, _cfg: Config) -> BoxFuture<cordis::core::Result<()>> {
+        fn apply(&self, ctx: Ctx, _cfg: Config) -> BoxFuture<corin::core::Result<()>> {
             let notify = Arc::clone(&self.0);
             Box::pin(async move {
                 let svc = Arc::new(StalledAfterErrorProvider { error_sent: notify });
@@ -319,7 +319,7 @@ async fn cancel_after_provider_error_event_does_not_double_bill_usage() {
 
 #[tokio::test(start_paused = true)]
 async fn stalled_provider_after_error_event_settles_without_cancel_or_wall_deadline() {
-    use cordis::core::StreamSink;
+    use corin::core::StreamSink;
     use elfin_engine::{
         AssistantMessage, AssistantMessageEvent, ProviderErrorKind, RunRequest, RunStatus,
         StopReason, Usage,
@@ -353,7 +353,7 @@ async fn stalled_provider_after_error_event_settles_without_cancel_or_wall_deadl
             _ctx: CallContext,
             method: String,
             _args: Config,
-        ) -> BoxFuture<cordis::core::Result<Value>> {
+        ) -> BoxFuture<corin::core::Result<Value>> {
             Box::pin(async move {
                 if method == "list_models" {
                     Ok(json!([]))
@@ -368,7 +368,7 @@ async fn stalled_provider_after_error_event_settles_without_cancel_or_wall_deadl
             method: String,
             _args: Config,
             sink: StreamSink,
-        ) -> BoxFuture<cordis::core::Result<()>> {
+        ) -> BoxFuture<corin::core::Result<()>> {
             let drop_cancelled = Arc::clone(&self.drop_cancelled);
             Box::pin(async move {
                 assert_eq!(method, "stream");
@@ -428,7 +428,7 @@ async fn stalled_provider_after_error_event_settles_without_cancel_or_wall_deadl
         fn provision(&self) -> Vec<String> {
             vec!["provider@1".to_string()]
         }
-        fn apply(&self, ctx: Ctx, _cfg: Config) -> BoxFuture<cordis::core::Result<()>> {
+        fn apply(&self, ctx: Ctx, _cfg: Config) -> BoxFuture<corin::core::Result<()>> {
             let flag = Arc::clone(&self.0);
             Box::pin(async move {
                 let svc = Arc::new(HangingAfterErrorProvider {
@@ -494,7 +494,7 @@ async fn stalled_provider_after_error_event_settles_without_cancel_or_wall_deadl
 
 #[tokio::test]
 async fn engine_run_stream_slow_consumer_does_not_hang_app_close() {
-    use cordis::core::{Outcome, PushOutcome, StreamSink, TraceRecord, TraceSink};
+    use corin::core::{Outcome, PushOutcome, StreamSink, TraceRecord, TraceSink};
     use elfin_engine::{AssistantMessageEvent, RunRequest};
     use std::sync::Mutex;
     use std::time::Duration;
@@ -535,7 +535,7 @@ async fn engine_run_stream_slow_consumer_does_not_hang_app_close() {
             _ctx: CallContext,
             method: String,
             _args: Config,
-        ) -> BoxFuture<cordis::core::Result<Value>> {
+        ) -> BoxFuture<corin::core::Result<Value>> {
             Box::pin(async move {
                 if method == "list_models" {
                     Ok(json!([]))
@@ -550,7 +550,7 @@ async fn engine_run_stream_slow_consumer_does_not_hang_app_close() {
             method: String,
             _args: Config,
             sink: StreamSink,
-        ) -> BoxFuture<cordis::core::Result<()>> {
+        ) -> BoxFuture<corin::core::Result<()>> {
             let saturated = Arc::clone(&self.saturated);
             Box::pin(async move {
                 assert_eq!(method, "stream");
@@ -616,7 +616,7 @@ async fn engine_run_stream_slow_consumer_does_not_hang_app_close() {
         fn provision(&self) -> Vec<String> {
             vec!["provider@1".to_string()]
         }
-        fn apply(&self, ctx: Ctx, _cfg: Config) -> BoxFuture<cordis::core::Result<()>> {
+        fn apply(&self, ctx: Ctx, _cfg: Config) -> BoxFuture<corin::core::Result<()>> {
             let notify = Arc::clone(&self.0);
             Box::pin(async move {
                 let svc = Arc::new(FloodingProvider { saturated: notify });
@@ -686,7 +686,7 @@ async fn engine_run_stream_slow_consumer_does_not_hang_app_close() {
 
 #[tokio::test]
 async fn engine_run_stream_pre_poll_cancel_and_empty_window_close_record_cancelled_trace() {
-    use cordis::core::{ErrorPayload, Outcome, StreamSink, TraceRecord, TraceSink};
+    use corin::core::{ErrorPayload, Outcome, StreamSink, TraceRecord, TraceSink};
     use elfin_engine::RunRequest;
     use std::sync::Mutex;
     use std::time::Duration;
@@ -723,7 +723,7 @@ async fn engine_run_stream_pre_poll_cancel_and_empty_window_close_record_cancell
             _ctx: CallContext,
             method: String,
             _args: Config,
-        ) -> BoxFuture<cordis::core::Result<Value>> {
+        ) -> BoxFuture<corin::core::Result<Value>> {
             Box::pin(async move {
                 if method == "list_models" {
                     Ok(json!([]))
@@ -738,7 +738,7 @@ async fn engine_run_stream_pre_poll_cancel_and_empty_window_close_record_cancell
             _method: String,
             _args: Config,
             _sink: StreamSink,
-        ) -> BoxFuture<cordis::core::Result<()>> {
+        ) -> BoxFuture<corin::core::Result<()>> {
             let entered = Arc::clone(&self.entered);
             Box::pin(async move {
                 entered.notify_waiters();
@@ -760,7 +760,7 @@ async fn engine_run_stream_pre_poll_cancel_and_empty_window_close_record_cancell
         fn provision(&self) -> Vec<String> {
             vec!["provider@1".to_string()]
         }
-        fn apply(&self, ctx: Ctx, _cfg: Config) -> BoxFuture<cordis::core::Result<()>> {
+        fn apply(&self, ctx: Ctx, _cfg: Config) -> BoxFuture<corin::core::Result<()>> {
             let entered = Arc::clone(&self.0);
             Box::pin(async move {
                 let svc = Arc::new(BlockingProvider { entered });

@@ -1,4 +1,4 @@
-use cordis::core::{App, CancelToken, Plugin};
+use corin::core::{App, CancelToken, Plugin};
 use elfin_engine::{
     AgentEvent, EnginePlugin, Message, RunRequest, RunStatus, UserContent,
     TOOL_OUTCOME_UNKNOWN_PREFIX,
@@ -23,10 +23,8 @@ struct TempWorkspace {
 impl TempWorkspace {
     fn new(tag: &str) -> Self {
         let id = WS_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "cordis_tools_e2e_{tag}_{}_{id}",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("corin_tools_e2e_{tag}_{}_{id}", std::process::id()));
         let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir_all(&path).expect("create temp workspace");
         Self { path }
@@ -138,7 +136,7 @@ async fn t1_tool_catalog_read_only_flags_and_config_toggles() {
     let ws = TempWorkspace::new("catalog");
     let plugin = ToolsPlugin::new();
     assert!(plugin
-        .validate(json!({ "workspace_root": "/nonexistent/cordis_missing_dir_xyz" }))
+        .validate(json!({ "workspace_root": "/nonexistent/corin_missing_dir_xyz" }))
         .is_err());
     assert!(plugin.validate(json!({ "max_read_lines": 0 })).is_err());
 
@@ -378,13 +376,13 @@ async fn t3_shell_execution_timeout_large_output_and_cancel_process_tree() {
     // 1. Basic success + non-zero exit code.
     let ok = svc
         .execute(
-            exec_req("shell", json!({ "command": "echo hello_cordis_tools" })),
+            exec_req("shell", json!({ "command": "echo hello_corin_tools" })),
             CancelToken::new(),
         )
         .await;
     assert!(!ok.is_error, "{}", text_of(&ok));
     assert!(text_of(&ok).contains("exit_code: 0"));
-    assert!(text_of(&ok).contains("hello_cordis_tools"));
+    assert!(text_of(&ok).contains("hello_corin_tools"));
 
     let fail = svc
         .execute(
@@ -468,11 +466,11 @@ async fn t3_shell_execution_timeout_large_output_and_cancel_process_tree() {
 }
 
 #[tokio::test]
-async fn t4_full_cordis_app_provider_tools_engine_end_to_end_and_cancel() {
+async fn t4_full_corin_app_provider_tools_engine_end_to_end_and_cancel() {
     let ws = TempWorkspace::new("full_app");
     std::fs::write(
         ws.path().join("README.md"),
-        "# Cordis Agent\nStatus: draft\n",
+        "# Corin Agent\nStatus: draft\n",
     )
     .unwrap();
 
@@ -559,7 +557,7 @@ async fn t4_full_cordis_app_provider_tools_engine_end_to_end_and_cancel() {
     assert_eq!(r1.tool_calls, 4);
     assert_eq!(
         std::fs::read_to_string(ws.path().join("README.md")).unwrap(),
-        "# Cordis Agent\nStatus: ready\n"
+        "# Corin Agent\nStatus: ready\n"
     );
 
     // Run 2: engine.cancel() propagates down to real OS shell subprocess and kills it cleanly!
@@ -613,11 +611,11 @@ async fn t5_phase3_shell_env_isolation_quoting_and_job_object_grandchild_kill() 
 
     // 1. Secret env vars in the parent process must NEVER leak into `shell` under default allowlist.
     // SAFETY: test-local unique env var name set before spawning subprocess.
-    std::env::set_var("CORDIS_TEST_DEEPSEEK_API_KEY", "sk-super-secret-value-999");
+    std::env::set_var("CORIN_TEST_DEEPSEEK_API_KEY", "sk-super-secret-value-999");
     let env_cmd = if cfg!(windows) {
-        "echo KEY=[%CORDIS_TEST_DEEPSEEK_API_KEY%]"
+        "echo KEY=[%CORIN_TEST_DEEPSEEK_API_KEY%]"
     } else {
-        "echo \"KEY=[$CORDIS_TEST_DEEPSEEK_API_KEY]\""
+        "echo \"KEY=[$CORIN_TEST_DEEPSEEK_API_KEY]\""
     };
     let env_out = svc
         .execute(
@@ -631,7 +629,7 @@ async fn t5_phase3_shell_env_isolation_quoting_and_job_object_grandchild_kill() 
         !env_txt.contains("sk-super-secret-value-999"),
         "parent API key leaked into shell child: {env_txt}"
     );
-    std::env::remove_var("CORDIS_TEST_DEEPSEEK_API_KEY");
+    std::env::remove_var("CORIN_TEST_DEEPSEEK_API_KEY");
 
     // 2. Quoted compound shell command with metacharacters executes cleanly (no MSVCRT quote bug).
     let quoted_cmd = r#"echo "alpha & beta" && echo "gamma | delta""#;
@@ -832,7 +830,7 @@ async fn t7_phase4_config_schema_and_volatile_hot_update() {
     let schema: Value =
         serde_json::from_str(&plugin.config_schema().expect("tools config_schema")).unwrap();
     assert_eq!(schema["type"], "object");
-    cordis::core::validate_volatile_paths(&plugin.volatile_paths())
+    corin::core::validate_volatile_paths(&plugin.volatile_paths())
         .expect("tools volatile paths must be valid and non-nested");
 
     let app = App::new();

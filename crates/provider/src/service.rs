@@ -12,11 +12,11 @@ use crate::types::{
     Api, AssistantMessage, Context, Model, ModelRef, OpenAiCompat, RetryConfig, StreamOptions,
     TimeoutConfig,
 };
-use cordis::core::{
-    App as CordisApp, CancelToken, Ctx, ErrorPayload, Fiber, PushOutcome, SpawnScopedError,
+use corin::core::{
+    App as CorinApp, CancelToken, Ctx, ErrorPayload, Fiber, PushOutcome, SpawnScopedError,
     StreamSink,
 };
-use cordis::CallContext;
+use corin::CallContext;
 use elfin_contracts::ProviderContract;
 use elfin_ir::{ProviderCallRequest, WireModelSummary};
 use std::collections::BTreeMap;
@@ -75,9 +75,9 @@ struct RegistryState {
     default_limits: StreamLimits,
 }
 
-/// Unified T1 Provider service exposed on Cordis key `"provider@1"` via `ProviderContract`.
+/// Unified T1 Provider service exposed on Corin key `"provider@1"` via `ProviderContract`.
 ///
-/// ## Invocation Matrix (`#[cordis::service(envelope = "object")]`)
+/// ## Invocation Matrix (`#[corin::service(envelope = "object")]`)
 /// - `list_models`:
 ///   - `call_iface`: returns `Vec<WireModelSummary>` (secrets and URL credentials redacted).
 ///   - `call_iface_stream`: emits a single JSON array item and closes the stream.
@@ -91,7 +91,7 @@ struct RegistryState {
 ///   - `call_iface`: rejected (use `complete` for value-face calls).
 ///
 /// ## Wire Error Contract (ADR 0004 / ADR 0013 / ADR 0015)
-/// On failure, `ProviderContract` returns [`cordis::core::ErrorPayload`] on both `call_iface` and
+/// On failure, `ProviderContract` returns [`corin::core::ErrorPayload`] on both `call_iface` and
 /// `call_iface_stream` (via [`StreamSink::fail_error_payload`] /
 /// [`StreamSink::fail_after_drain_payload`]), carrying plain human-readable text in
 /// `ErrorPayload.error` and structured `code`, `category`, `certainty`, `retry`, and `detail`
@@ -103,20 +103,20 @@ struct RegistryState {
 /// and cross-carrier cancellation directly to upstream HTTP requests.
 ///
 /// ## Correlation ID Precedence
-/// 1. Active Cordis host scope (`cordis::core::current_correlation_id()`)
+/// 1. Active Corin host scope (`corin::core::current_correlation_id()`)
 /// 2. Explicit `options.correlation_id`
 ///
 /// `caller_meta` is never consulted for correlation IDs.
 pub struct ProviderService {
     transport: Arc<dyn HttpTransport>,
     state: Arc<RwLock<RegistryState>>,
-    /// Weak reference to the owning Cordis `Fiber` so `stream()` spawns tasks via
+    /// Weak reference to the owning Corin `Fiber` so `stream()` spawns tasks via
     /// `Fiber::spawn_scoped` without pinning a `Fiber <-> Service` cycle and without breaking
     /// when a temporary derived `Ctx` (`extend`/`isolate`/`with_correlation`) is dropped.
     owner_fiber: Weak<Fiber>,
-    /// Retained only for standalone (`new` / `with_transport`) instances created outside a Cordis
+    /// Retained only for standalone (`new` / `with_transport`) instances created outside a Corin
     /// `App`; plugin-mounted instances (`with_ctx` / `ProviderPlugin`) set this to `None`.
-    owned_app: Option<Arc<Mutex<Option<CordisApp>>>>,
+    owned_app: Option<Arc<Mutex<Option<CorinApp>>>>,
     /// Generation-scoped cancel token obtained directly from [`Ctx::generation_cancel_token`]
     /// (zero effect registrations on long-lived fibers; fail-closed if the fiber is closed,
     /// unloading, disposed, or failed).
@@ -135,15 +135,15 @@ impl ProviderService {
     }
 
     /// Create a new standalone `ProviderService` with a custom `HttpTransport` (e.g. `TapeRecorder`,
-    /// `TapeReplayTransport`), owning a private Cordis fiber for scoped stream task execution.
+    /// `TapeReplayTransport`), owning a private Corin fiber for scoped stream task execution.
     pub fn with_transport(transport: Arc<dyn HttpTransport>) -> Self {
-        let app = CordisApp::new();
+        let app = CorinApp::new();
         let mut svc = Self::with_ctx(&app.root, transport);
         svc.owned_app = Some(Arc::new(Mutex::new(Some(app))));
         svc
     }
 
-    /// Create a `ProviderService` bound weakly to the Cordis [`Fiber`] of `ctx`.
+    /// Create a `ProviderService` bound weakly to the Corin [`Fiber`] of `ctx`.
     ///
     /// All streaming requests spawned by this service run via [`Fiber::spawn_scoped`] on that fiber,
     /// ensuring fiber unload / restart / `App::close()` cancels and awaits every in-flight stream
@@ -177,7 +177,7 @@ impl ProviderService {
         }
     }
 
-    /// Lifecycle cancel token tied to the owning Cordis fiber (`App::close()` / plugin unload).
+    /// Lifecycle cancel token tied to the owning Corin fiber (`App::close()` / plugin unload).
     pub fn lifecycle_token(&self) -> CancelToken {
         self.lifecycle_cancel.clone()
     }
@@ -185,7 +185,7 @@ impl ProviderService {
     /// Deterministically cancel and await all in-flight stream tasks owned by a standalone
     /// `ProviderService` (`new` / `with_transport`).
     ///
-    /// For plugin-mounted instances (`with_ctx` / `ProviderPlugin`), the host Cordis `Fiber`
+    /// For plugin-mounted instances (`with_ctx` / `ProviderPlugin`), the host Corin `Fiber`
     /// owns task drainage via `Fiber::dispose()` / `App::close()`, so this cancels only this
     /// handle's active request batch without tearing down the host `App`.
     pub async fn close(&self) {
@@ -682,9 +682,9 @@ impl ProviderService {
         })?;
 
         // Propagate correlation_id with strict 2-level precedence (ADR 0011):
-        // 1. Active Cordis host scope (`current_correlation_id()`, inherited by `Fiber::spawn_scoped`)
+        // 1. Active Corin host scope (`current_correlation_id()`, inherited by `Fiber::spawn_scoped`)
         // 2. Explicit `options.correlation_id` fallback (never reads `caller_meta` or mount-time `Ctx`)
-        let fallback_cid = if cordis::core::current_correlation_id().is_none() {
+        let fallback_cid = if corin::core::current_correlation_id().is_none() {
             options
                 .correlation_id
                 .as_deref()
@@ -700,7 +700,7 @@ impl ProviderService {
         let lifecycle_cancel = self.lifecycle_cancel.clone();
         let user_cancel = options.cancel.clone();
 
-        // Spawn onto the owning Cordis fiber via `Fiber::spawn_scoped` so unload / restart /
+        // Spawn onto the owning Corin fiber via `Fiber::spawn_scoped` so unload / restart /
         // `App::close()` cancels and awaits every in-flight stream task (zero detached raw spawns).
         owner_fiber
             .spawn_scoped(move |scope_cancel| {
@@ -727,7 +727,7 @@ impl ProviderService {
                 };
                 async move {
                     match fallback_cid {
-                        Some(cid) => cordis::core::scope_correlation(cid, fut).await,
+                        Some(cid) => corin::core::scope_correlation(cid, fut).await,
                         None => fut.await,
                     }
                 }
@@ -774,7 +774,7 @@ fn wire_model_summary_from_model(alias: String, model: Model) -> WireModelSummar
     }
 }
 
-#[cordis::service_impl]
+#[corin::service_impl]
 impl ProviderContract for ProviderService {
     async fn list_models(
         &self,

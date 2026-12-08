@@ -28,21 +28,21 @@ impl std::error::Error for SessionStoreError {}
 pub type SessionStoreResult<T> = std::result::Result<T, SessionStoreError>;
 
 /// Single audited blocking-I/O offload boundary for `elfin-session` backed by
-/// [`cordis::core::run_blocking_io`].
+/// [`corin::core::run_blocking_io`].
 pub(crate) async fn run_blocking_io<T, F>(
-    cancel: cordis::core::CancelToken,
+    cancel: corin::core::CancelToken,
     op: F,
 ) -> SessionStoreResult<T>
 where
     T: Send + 'static,
-    F: FnOnce(&cordis::core::CancelToken) -> SessionStoreResult<T> + Send + 'static,
+    F: FnOnce(&corin::core::CancelToken) -> SessionStoreResult<T> + Send + 'static,
 {
-    match cordis::core::run_blocking_io(cancel, op).await {
+    match corin::core::run_blocking_io(cancel, op).await {
         Ok(res) => res,
         Err(
-            cordis::core::BlockingError::CancelledBeforeStart(msg)
-            | cordis::core::BlockingError::CancelledInFlight(msg),
+            corin::core::BlockingError::CancelledBeforeStart(msg)
+            | corin::core::BlockingError::CancelledInFlight(msg),
         ) => Err(SessionStoreError::Cancelled(msg)),
-        Err(cordis::core::BlockingError::Failed(msg)) => Err(SessionStoreError::Io(msg)),
+        Err(corin::core::BlockingError::Failed(msg)) => Err(SessionStoreError::Io(msg)),
     }
 }

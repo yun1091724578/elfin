@@ -1,18 +1,18 @@
 //! High-concurrency T3 stress, backpressure isolation, cancel/reconfigure convergence, and
-//! rolling canary soak suite against published `rust-cordis 0.3.0`.
+//! rolling canary soak suite against published `corin 0.3.0`.
 //!
 //! Architecture & hygiene invariants:
 //! - All `std::fs`, SHA-256 hashing, and `rustc` calls run in top-level synchronous helpers offloaded
-//!   via `cordis::core::run_blocking_io`.
+//!   via `corin::core::run_blocking_io`.
 //! - Zero `.spawn()` / `tokio::spawn()` / `tokio::task::spawn_blocking()` calls; high-concurrency
 //!   fan-out uses `futures_util::future::join_all` and `futures_util::stream::StreamExt`.
 
 use crate::app::close_on_error;
-use cordis::core::{
+use corin::core::{
     run_blocking_io, App, CallOptions, CancelToken, ErrorPayload, TraceRecord, TraceSink,
 };
-use cordis_process::supervisor::WorkerSpec;
-use cordis_process::{
+use corin_process::supervisor::WorkerSpec;
+use corin_process::{
     sha256_file_hex, JobLimits, ProcessPlugin, ProcessService, ProcessServiceConfig, SandboxPolicy,
 };
 use futures_util::future::join_all;
@@ -40,7 +40,7 @@ fn main() {
     let mut out = stdout.lock();
     let _ = writeln!(
         out,
-        "{{\"type\":\"hello\",\"proto\":\"cordis-process/1\",\"worker_version\":\"0.1.0\",\"pid\":{pid},\"capabilities\":[]}}"
+        "{{\"type\":\"hello\",\"proto\":\"corin-process/1\",\"worker_version\":\"0.1.0\",\"pid\":{pid},\"capabilities\":[]}}"
     );
     let _ = out.flush();
 
@@ -242,7 +242,7 @@ impl TraceSink for TraceCollector {
 
 fn setup_soak_workspace_sync() -> std::io::Result<PathBuf> {
     let seq = SOAK_WS_SEQ.fetch_add(1, Ordering::Relaxed);
-    let root = std::env::temp_dir().join(format!("cordis_t3_soak_{}_{seq}", std::process::id()));
+    let root = std::env::temp_dir().join(format!("corin_t3_soak_{}_{seq}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root)?;
     Ok(root)

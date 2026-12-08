@@ -1,4 +1,4 @@
-use cordis::core::{App, CallOptions, CancelToken, Config, ErrorPayload, Plugin};
+use corin::core::{App, CallOptions, CancelToken, Config, ErrorPayload, Plugin};
 use elfin_engine::{
     AgentEvent, ApprovalMode, EnginePlugin, EnginePluginConfig, Message, RunRequest, RunStatus,
     UserContent, TOOL_DENIED_PREFIX, TOOL_NOT_STARTED_PREFIX,
@@ -26,7 +26,7 @@ impl TempWorkspace {
     fn new(tag: &str) -> Self {
         let id = WS_SEQ.fetch_add(1, Ordering::Relaxed);
         let path =
-            std::env::temp_dir().join(format!("cordis_tools_p0_{tag}_{}_{id}", std::process::id()));
+            std::env::temp_dir().join(format!("corin_tools_p0_{tag}_{}_{id}", std::process::id()));
         let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir_all(&path).expect("create temp workspace");
         Self { path }
@@ -247,7 +247,7 @@ async fn p0_tools_execute_preserves_completed_result_when_cancelled_during_grace
     .expect("mount provider@1");
     let engine_plugin = Arc::new(EnginePlugin::new());
     app.plugin(
-        Arc::clone(&engine_plugin) as Arc<dyn cordis::core::Plugin>,
+        Arc::clone(&engine_plugin) as Arc<dyn corin::core::Plugin>,
         json!({
             "cancel_grace_ms": 1000,
             "approval_mode": "allow_all"
@@ -389,7 +389,7 @@ async fn p0_default_security_posture_is_fail_closed() {
     .expect("mount provider@1");
     let engine_plugin = Arc::new(EnginePlugin::new());
     app.plugin(
-        Arc::clone(&engine_plugin) as Arc<dyn cordis::core::Plugin>,
+        Arc::clone(&engine_plugin) as Arc<dyn corin::core::Plugin>,
         Config::Null,
     )
     .await

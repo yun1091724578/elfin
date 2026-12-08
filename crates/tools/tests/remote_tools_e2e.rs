@@ -1,4 +1,4 @@
-use cordis::core::{App, CallOptions, CancelToken, ErrorPayload, Plugin, TraceRecord, TraceSink};
+use corin::core::{App, CallOptions, CancelToken, ErrorPayload, Plugin, TraceRecord, TraceSink};
 use elfin_engine::{
     AgentEvent, EnginePlugin, Message, RunRequest, RunStatus, UserContent, TOOL_NOT_STARTED_PREFIX,
     TOOL_OUTCOME_UNKNOWN_PREFIX,
@@ -30,7 +30,7 @@ impl TempWorkspace {
     fn new(tag: &str) -> Self {
         let id = REMOTE_WS_SEQ.fetch_add(1, Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!(
-            "cordis_remote_tools_{tag}_{}_{id}",
+            "corin_remote_tools_{tag}_{}_{id}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&path);
@@ -177,18 +177,18 @@ async fn r1_p0_remote_parity_full_engine_e2e_cancel_env_isolation_and_volatile()
     let ws = TempWorkspace::new("p0_parity");
     std::fs::write(
         ws.path().join("README.md"),
-        "\u{feff}# Cordis\r\nStatus: draft\r\nLine3\r\nLine4\r\n",
+        "\u{feff}# Corin\r\nStatus: draft\r\nLine3\r\nLine4\r\n",
     )
     .unwrap();
     std::fs::write(ws.path().join(".gitignore"), "*.secret\n").unwrap();
     std::fs::write(ws.path().join("ignored.secret"), "draft\n").unwrap();
 
     // Secret in host process must NEVER enter worker process or shell grandchildren.
-    std::env::set_var("CORDIS_TEST_REMOTE_SECRET_KEY", "sk-remote-secret-777");
+    std::env::set_var("CORIN_TEST_REMOTE_SECRET_KEY", "sk-remote-secret-777");
     let env_cmd = if cfg!(windows) {
-        "echo KEY=[%CORDIS_TEST_REMOTE_SECRET_KEY%]"
+        "echo KEY=[%CORIN_TEST_REMOTE_SECRET_KEY%]"
     } else {
-        "echo \"KEY=[$CORDIS_TEST_REMOTE_SECRET_KEY]\""
+        "echo \"KEY=[$CORIN_TEST_REMOTE_SECRET_KEY]\""
     };
 
     let replay = Arc::new(TapeReplayTransport::new(vec![
@@ -237,7 +237,7 @@ async fn r1_p0_remote_parity_full_engine_e2e_cancel_env_isolation_and_volatile()
         serde_json::from_str(&remote_plugin.config_schema().expect("remote config_schema"))
             .unwrap();
     assert_eq!(schema["type"], "object");
-    cordis::core::validate_volatile_paths(&remote_plugin.volatile_paths())
+    corin::core::validate_volatile_paths(&remote_plugin.volatile_paths())
         .expect("valid remote volatile paths");
 
     let app = App::new();
@@ -279,7 +279,7 @@ async fn r1_p0_remote_parity_full_engine_e2e_cancel_env_isolation_and_volatile()
         .run(RunRequest::user_text("rem-1", "update readme"), None)
         .await
         .unwrap();
-    std::env::remove_var("CORDIS_TEST_REMOTE_SECRET_KEY");
+    std::env::remove_var("CORIN_TEST_REMOTE_SECRET_KEY");
 
     assert_eq!(r1.status, RunStatus::Completed);
     assert_eq!(r1.turns, 2);
@@ -287,7 +287,7 @@ async fn r1_p0_remote_parity_full_engine_e2e_cancel_env_isolation_and_volatile()
     // CRLF + BOM preserved across remote read_file -> edit_file!
     assert_eq!(
         std::fs::read_to_string(ws.path().join("README.md")).unwrap(),
-        "\u{feff}# Cordis\r\nStatus: isolated\r\nLine3\r\nLine4\r\n"
+        "\u{feff}# Corin\r\nStatus: isolated\r\nLine3\r\nLine4\r\n"
     );
 
     // Check .gitignore honored and secret env var NOT leaked!

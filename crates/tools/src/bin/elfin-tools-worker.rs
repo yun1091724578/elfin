@@ -3,7 +3,7 @@
 
 //! Out-of-process T3 `tools@1` worker binary speaking `tools-wire/1` (NDJSON over stdin/stdout).
 //!
-//! Reuses `cordis_process::async_worker::ExternServiceWorkerAdapter` directly for all T3
+//! Reuses `corin_process::async_worker::ExternServiceWorkerAdapter` directly for all T3
 //! streaming, backpressure, cancellation-grace, and shutdown lifecycle mechanics, delegating
 //! every RPC to the exact same `ToolsContract` implementation used in-process
 //! (`ToolsContractService::adapter`). Only a thin `ToolsWireService` decorator remains to
@@ -12,11 +12,11 @@
 //! - structured `tools.bad_request / business / not_executed / never` for untyped adapter errors
 //!   (malformed JSON requests and unknown methods).
 
-use cordis::core::{CallContext, ErrorPayload, ExternService, StreamSink};
-use cordis_process::async_worker::{
+use corin::core::{CallContext, ErrorPayload, ExternService, StreamSink};
+use corin_process::async_worker::{
     run_async_stdio_worker_with_config, AsyncWorkerConfig, ExternServiceWorkerAdapter,
 };
-use cordis_process::wire::{WireErrorPayload, DEFAULT_MAX_FRAME_BYTES, MAX_ALLOWED_FRAME_BYTES};
+use corin_process::wire::{WireErrorPayload, DEFAULT_MAX_FRAME_BYTES, MAX_ALLOWED_FRAME_BYTES};
 use elfin_contracts::{ToolsContract, ToolsContractService};
 use elfin_tools::{
     tools_wire_error_codes, ToolExecutionOutput, ToolExecutionRequest, ToolSpec, ToolsError,
@@ -63,7 +63,7 @@ struct WorkerToolsService {
 }
 
 impl WorkerToolsService {
-    #[allow(clippy::result_large_err)] // Cordis contract errors intentionally retain full payloads.
+    #[allow(clippy::result_large_err)] // Corin contract errors intentionally retain full payloads.
     fn get_service(&self) -> Result<Arc<ToolsService>, ErrorPayload> {
         self.service
             .read()
@@ -100,7 +100,7 @@ impl WorkerToolsService {
     }
 }
 
-#[cordis::service_impl]
+#[corin::service_impl]
 impl ToolsContract for WorkerToolsService {
     async fn list(&self, call_ctx: CallContext) -> Result<Vec<ToolSpec>, ErrorPayload> {
         let service = self.get_service()?;
@@ -128,7 +128,7 @@ impl ToolsContract for WorkerToolsService {
 }
 
 /// Thin `ExternService` decorator preserving `tools-wire/1` protocol quirks while letting
-/// `cordis_process::ExternServiceWorkerAdapter` own all T3 streaming and cancellation mechanics.
+/// `corin_process::ExternServiceWorkerAdapter` own all T3 streaming and cancellation mechanics.
 struct ToolsWireService {
     inner: Arc<dyn ExternService>,
 }
@@ -138,8 +138,8 @@ impl ToolsWireService {
         Self { inner }
     }
 
-    fn normalize_error(err: cordis::core::Error, cancelled: bool) -> cordis::core::Error {
-        let payload = cordis::core::to_error_payload(err.as_ref());
+    fn normalize_error(err: corin::core::Error, cancelled: bool) -> corin::core::Error {
+        let payload = corin::core::to_error_payload(err.as_ref());
         if (!payload.code.is_empty() && payload.code != "unknown") || cancelled {
             return err;
         }
@@ -204,7 +204,7 @@ impl ExternService for ToolsWireService {
         ctx: CallContext,
         method: String,
         args: Value,
-    ) -> cordis::core::BoxFuture<cordis::core::Result<Value>> {
+    ) -> corin::core::BoxFuture<corin::core::Result<Value>> {
         let cancel = ctx.cancel().clone();
         let fut = self.inner.call(ctx, method, args);
         Box::pin(async move {
@@ -219,7 +219,7 @@ impl ExternService for ToolsWireService {
         method: String,
         args: Value,
         sink: StreamSink,
-    ) -> cordis::core::BoxFuture<cordis::core::Result<()>> {
+    ) -> corin::core::BoxFuture<corin::core::Result<()>> {
         let cancel = ctx.cancel().clone();
         // Preserve `tools-wire/1` streaming alias: `req_stream("execute")` streams
         // `ToolStreamFrame::{Delta, Final}` via `execute_stream`.
@@ -260,7 +260,7 @@ fn main() {
     let res = rt.block_on(worker_main());
     rt.shutdown_timeout(Duration::from_millis(250));
     if let Err(err) = res {
-        eprintln!("[cordis-tools-worker] exiting after worker io/shutdown error: {err}");
+        eprintln!("[corin-tools-worker] exiting after worker io/shutdown error: {err}");
         std::process::exit(1);
     }
 }
@@ -269,7 +269,7 @@ async fn worker_main() -> std::io::Result<()> {
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         default_hook(info);
-        eprintln!("[cordis-tools-worker] fatal panic in worker process; aborting fault domain");
+        eprintln!("[corin-tools-worker] fatal panic in worker process; aborting fault domain");
         std::process::abort();
     }));
 
@@ -292,8 +292,8 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn real_wire_loop_covers_short_deadline_and_pre_post_eof_cancel_matrix() {
-        use cordis_process::async_worker::run_async_stdio_worker_io;
-        use cordis_process::wire::{HostToWorker, WorkerToHost};
+        use corin_process::async_worker::run_async_stdio_worker_io;
+        use corin_process::wire::{HostToWorker, WorkerToHost};
         use std::io::{self, BufReader, Read, Write};
         use std::sync::mpsc;
         use tokio::sync::Notify;
@@ -363,7 +363,7 @@ mod tests {
                 _ctx: CallContext,
                 _method: String,
                 _args: Value,
-            ) -> cordis::core::BoxFuture<cordis::core::Result<Value>> {
+            ) -> corin::core::BoxFuture<corin::core::Result<Value>> {
                 Box::pin(async { Ok(Value::Null) })
             }
             fn call_stream(
@@ -372,7 +372,7 @@ mod tests {
                 method: String,
                 _args: Value,
                 sink: StreamSink,
-            ) -> cordis::core::BoxFuture<cordis::core::Result<()>> {
+            ) -> corin::core::BoxFuture<corin::core::Result<()>> {
                 let pre_eof = Arc::clone(&self.pre_eof_entered);
                 let post_eof = Arc::clone(&self.post_eof_entered);
                 let post_release = Arc::clone(&self.post_eof_release);
@@ -393,7 +393,7 @@ mod tests {
                                     .with_category("cancel")
                                     .with_certainty("unknown")
                                     .with_retry("never"),
-                            ) as cordis::core::Error)
+                            ) as corin::core::Error)
                         }
                         "post_eof_cancel" => {
                             // Close sink first so consumer observes Ok(None) (EOF), then wait on

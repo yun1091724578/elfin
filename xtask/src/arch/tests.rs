@@ -64,7 +64,7 @@ fn crate_dag_guard_rejects_tier0_pollution_upward_edges_and_unregistered_crate()
                 "manifest_path": "/repo/crates/provider/Cargo.toml",
                 "dependencies": [
                     { "name": "elfin-ir", "kind": null, "features": [] },
-                    { "name": "rust-cordis-host", "kind": null, "features": [] },
+                    { "name": "corin-host", "kind": null, "features": [] },
                     { "name": "tokio", "kind": null, "features": ["full"] }
                 ]
             },
@@ -98,7 +98,7 @@ fn crate_dag_guard_rejects_tier0_pollution_upward_edges_and_unregistered_crate()
     assert!(
         violations
             .iter()
-            .any(|v| v.contains("elfin-provider") && v.contains("rust-cordis-host")),
+            .any(|v| v.contains("elfin-provider") && v.contains("corin-host")),
         "{violations:?}"
     );
     assert!(
@@ -206,7 +206,7 @@ fn crate_dag_guard_enforces_engine_tier2_service_decoupling() {
                     { "name": "elfin-provider", "kind": null, "features": [] },
                     { "name": "elfin-tools", "kind": null, "features": [] },
                     { "name": "elfin-session", "kind": null, "features": [] },
-                    { "name": "rust-cordis-host", "kind": null, "features": [] },
+                    { "name": "corin-host", "kind": null, "features": [] },
                     { "name": "tokio", "kind": null, "features": ["full"] }
                 ]
             }
@@ -217,7 +217,7 @@ fn crate_dag_guard_enforces_engine_tier2_service_decoupling() {
         "elfin-provider",
         "elfin-tools",
         "elfin-session",
-        "rust-cordis-host",
+        "corin-host",
         "full",
     ] {
         assert!(
@@ -242,7 +242,7 @@ fn crate_dag_guard_enforces_engine_tier2_service_decoupling() {
                 "manifest_path": "/repo/crates/contracts/Cargo.toml",
                 "dependencies": [
                     { "name": "elfin-ir", "kind": null, "features": [] },
-                    { "name": "rust-cordis-sdk", "kind": null, "features": [] }
+                    { "name": "corin", "kind": null, "features": [] }
                 ]
             },
             {
@@ -278,7 +278,7 @@ fn crate_dag_guard_enforces_engine_tier2_service_decoupling() {
                 "manifest_path": "/repo/crates/engine/Cargo.toml",
                 "dependencies": [
                     { "name": "elfin-ir", "kind": null, "features": [] },
-                    { "name": "rust-cordis-sdk", "kind": null, "features": [] },
+                    { "name": "corin", "kind": null, "features": [] },
                     { "name": "elfin-provider", "kind": "dev", "features": [] },
                     { "name": "elfin-tools", "kind": "dev", "features": [] },
                     { "name": "elfin-session", "kind": "dev", "features": [] }
@@ -517,7 +517,7 @@ fn workflow_pin_permissions_and_toolchain_guards_catch_violations_and_stale_allo
     let stale_v = check_workflow_permissions(&wf_dir2, &stale_wf, &BTreeSet::new());
     assert!(stale_v.iter().any(|p| p.contains("已过期")), "{stale_v:?}");
 
-    // Missing CORDIS_TEST_BLOCK_EXTERNAL_EGRESS, top-level RUSTUP_TOOLCHAIN override,
+    // Missing CORIN_TEST_BLOCK_EXTERNAL_EGRESS, top-level RUSTUP_TOOLCHAIN override,
     // and missing rustc --version check in ci.yml must all fail.
     std::fs::write(
         tmp2.path.join("rust-toolchain.toml"),
@@ -533,7 +533,7 @@ fn workflow_pin_permissions_and_toolchain_guards_catch_violations_and_stale_allo
     assert!(
         egress_v
             .iter()
-            .any(|p| p.contains("CORDIS_TEST_BLOCK_EXTERNAL_EGRESS")),
+            .any(|p| p.contains("CORIN_TEST_BLOCK_EXTERNAL_EGRESS")),
         "{egress_v:?}"
     );
     assert!(
@@ -607,45 +607,45 @@ fn r5_canonical_ci_toolchain_and_test_contracts_replace_shell_heuristics() {
     }
 
     // 3. End-to-end: non-blocking steps, custom defaults.run.shell, lowercase Windows env
-    //    shadowing (`cordis_test_block_external_egress`, `rustup_toolchain`), duplicate case
+    //    shadowing (`corin_test_block_external_egress`, `rustup_toolchain`), duplicate case
     //    keys, non-string YAML scalars, direct `cargo test`, and inline egress manipulation
     //    MUST ALL fail closed.
     let bad_workflows = [
         (
             "step-if-false",
-            "jobs:\n  test:\n    runs-on: ubuntu-latest\n    env:\n      CORDIS_TEST_BLOCK_EXTERNAL_EGRESS: '1'\n    steps:\n      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1\n      - if: false\n        run: cargo run --locked -p xtask -- verify-toolchain 1.98.1\n      - run: cargo run --locked -p xtask -- test\n",
+            "jobs:\n  test:\n    runs-on: ubuntu-latest\n    env:\n      CORIN_TEST_BLOCK_EXTERNAL_EGRESS: '1'\n    steps:\n      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1\n      - if: false\n        run: cargo run --locked -p xtask -- verify-toolchain 1.98.1\n      - run: cargo run --locked -p xtask -- test\n",
         ),
         (
             "custom-defaults-shell",
-            "defaults:\n  run:\n    shell: true {0}\njobs:\n  test:\n    runs-on: ubuntu-latest\n    env:\n      CORDIS_TEST_BLOCK_EXTERNAL_EGRESS: '1'\n    steps:\n      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1\n      - run: cargo run --locked -p xtask -- verify-toolchain 1.98.1\n      - run: cargo run --locked -p xtask -- test\n",
+            "defaults:\n  run:\n    shell: true {0}\njobs:\n  test:\n    runs-on: ubuntu-latest\n    env:\n      CORIN_TEST_BLOCK_EXTERNAL_EGRESS: '1'\n    steps:\n      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1\n      - run: cargo run --locked -p xtask -- verify-toolchain 1.98.1\n      - run: cargo run --locked -p xtask -- test\n",
         ),
         (
             "lowercase-egress-override",
-            "env:\n  CORDIS_TEST_BLOCK_EXTERNAL_EGRESS: '1'\njobs:\n  test:\n    runs-on: windows-latest\n    env:\n      cordis_test_block_external_egress: '0'\n    steps:\n      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1\n      - run: cargo run --locked -p xtask -- verify-toolchain 1.98.1\n      - run: cargo run --locked -p xtask -- test\n",
+            "env:\n  CORIN_TEST_BLOCK_EXTERNAL_EGRESS: '1'\njobs:\n  test:\n    runs-on: windows-latest\n    env:\n      corin_test_block_external_egress: '0'\n    steps:\n      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1\n      - run: cargo run --locked -p xtask -- verify-toolchain 1.98.1\n      - run: cargo run --locked -p xtask -- test\n",
         ),
         (
             "duplicate-case-egress",
-            "jobs:\n  test:\n    runs-on: windows-latest\n    env:\n      CORDIS_TEST_BLOCK_EXTERNAL_EGRESS: '1'\n      cordis_test_block_external_egress: '0'\n    steps:\n      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1\n      - run: cargo run --locked -p xtask -- verify-toolchain 1.98.1\n      - run: cargo run --locked -p xtask -- test\n",
+            "jobs:\n  test:\n    runs-on: windows-latest\n    env:\n      CORIN_TEST_BLOCK_EXTERNAL_EGRESS: '1'\n      corin_test_block_external_egress: '0'\n    steps:\n      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1\n      - run: cargo run --locked -p xtask -- verify-toolchain 1.98.1\n      - run: cargo run --locked -p xtask -- test\n",
         ),
         (
             "step-egress-int-0",
-            "env:\n  CORDIS_TEST_BLOCK_EXTERNAL_EGRESS: '1'\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1\n      - run: cargo run --locked -p xtask -- verify-toolchain 1.98.1\n      - env:\n          CORDIS_TEST_BLOCK_EXTERNAL_EGRESS: 0\n        run: cargo run --locked -p xtask -- test\n",
+            "env:\n  CORIN_TEST_BLOCK_EXTERNAL_EGRESS: '1'\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1\n      - run: cargo run --locked -p xtask -- verify-toolchain 1.98.1\n      - env:\n          CORIN_TEST_BLOCK_EXTERNAL_EGRESS: 0\n        run: cargo run --locked -p xtask -- test\n",
         ),
         (
             "direct-cargo-test",
-            "env:\n  CORDIS_TEST_BLOCK_EXTERNAL_EGRESS: '1'\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1\n      - run: cargo run --locked -p xtask -- verify-toolchain 1.98.1\n      - run: cargo test --workspace --locked\n",
+            "env:\n  CORIN_TEST_BLOCK_EXTERNAL_EGRESS: '1'\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1\n      - run: cargo run --locked -p xtask -- verify-toolchain 1.98.1\n      - run: cargo test --workspace --locked\n",
         ),
         (
             "inline-egress-tamper",
-            "env:\n  CORDIS_TEST_BLOCK_EXTERNAL_EGRESS: '1'\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1\n      - run: echo 'CORDIS_TEST_BLOCK_EXTERNAL_EGRESS=0' >> \"$GITHUB_ENV\"\n      - run: cargo run --locked -p xtask -- test\n",
+            "env:\n  CORIN_TEST_BLOCK_EXTERNAL_EGRESS: '1'\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1\n      - run: echo 'CORIN_TEST_BLOCK_EXTERNAL_EGRESS=0' >> \"$GITHUB_ENV\"\n      - run: cargo run --locked -p xtask -- test\n",
         ),
         (
             "top-toolchain-float",
-            "env:\n  RUSTUP_TOOLCHAIN: 1.90\n  CORDIS_TEST_BLOCK_EXTERNAL_EGRESS: '1'\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1\n      - run: cargo run --locked -p xtask -- verify-toolchain 1.98.1\n      - run: cargo run --locked -p xtask -- test\n",
+            "env:\n  RUSTUP_TOOLCHAIN: 1.90\n  CORIN_TEST_BLOCK_EXTERNAL_EGRESS: '1'\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1\n      - run: cargo run --locked -p xtask -- verify-toolchain 1.98.1\n      - run: cargo run --locked -p xtask -- test\n",
         ),
         (
             "lowercase-rustup-toolchain",
-            "env:\n  rustup_toolchain: stable\n  CORDIS_TEST_BLOCK_EXTERNAL_EGRESS: '1'\njobs:\n  test:\n    runs-on: windows-latest\n    steps:\n      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1\n      - run: cargo run --locked -p xtask -- verify-toolchain 1.98.1\n      - run: cargo run --locked -p xtask -- test\n",
+            "env:\n  rustup_toolchain: stable\n  CORIN_TEST_BLOCK_EXTERNAL_EGRESS: '1'\njobs:\n  test:\n    runs-on: windows-latest\n    steps:\n      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1\n      - run: cargo run --locked -p xtask -- verify-toolchain 1.98.1\n      - run: cargo run --locked -p xtask -- test\n",
         ),
     ];
 
@@ -681,7 +681,7 @@ fn r5_canonical_ci_toolchain_and_test_contracts_replace_shell_heuristics() {
     .unwrap();
     std::fs::write(
         wf_ok.join("ci.yml"),
-        "on: [push, pull_request]\npermissions:\n  contents: read\njobs:\n  test:\n    runs-on: ubuntu-latest\n    env:\n      CORDIS_TEST_BLOCK_EXTERNAL_EGRESS: '1'\n    steps:\n      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1\n      - continue-on-error: false\n        run: cargo run --locked -p xtask -- verify-toolchain 1.98.1\n      - run: cargo run --locked -p xtask -- test\n",
+        "on: [push, pull_request]\npermissions:\n  contents: read\njobs:\n  test:\n    runs-on: ubuntu-latest\n    env:\n      CORIN_TEST_BLOCK_EXTERNAL_EGRESS: '1'\n    steps:\n      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1\n      - continue-on-error: false\n        run: cargo run --locked -p xtask -- verify-toolchain 1.98.1\n      - run: cargo run --locked -p xtask -- test\n",
     )
     .unwrap();
     let ok_problems = check_toolchain_and_ci_egress(&tmp_ok.path, &wf_ok);
@@ -984,7 +984,7 @@ fn fuzz_workflow_nightly_requires_non_ci_schedule_or_dispatch_triggers() {
     std::fs::create_dir_all(&wf_dir).unwrap();
     std::fs::write(
         wf_dir.join("ci.yml"),
-        "on: [push, pull_request]\npermissions:\n  contents: read\njobs:\n  test:\n    runs-on: ubuntu-latest\n    env:\n      CORDIS_TEST_BLOCK_EXTERNAL_EGRESS: '1'\n    steps:\n      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1\n      - run: cargo run --locked -p xtask -- verify-toolchain 1.98.1\n      - run: cargo run --locked -p xtask -- test\n",
+        "on: [push, pull_request]\npermissions:\n  contents: read\njobs:\n  test:\n    runs-on: ubuntu-latest\n    env:\n      CORIN_TEST_BLOCK_EXTERNAL_EGRESS: '1'\n    steps:\n      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1\n      - run: cargo run --locked -p xtask -- verify-toolchain 1.98.1\n      - run: cargo run --locked -p xtask -- test\n",
     )
     .unwrap();
 

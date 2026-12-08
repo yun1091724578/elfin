@@ -6,7 +6,7 @@
 //!   retention before kernel truncation so full outputs remain retrievable.
 
 use crate::error::{EngineErrorKind, EngineResult};
-use cordis::core::{BoxFuture, CancelToken};
+use corin::core::{BoxFuture, CancelToken};
 use elfin_ir::{ContentBlock, Message, ToolExecutionOutput, UserContent};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -66,7 +66,7 @@ pub trait ApprovalProvider: Send + Sync {
     ) -> BoxFuture<EngineResult<ApprovalDecision>>;
 }
 
-/// Cordis-service-backed [`ApprovalProvider`] calling `"approval@1"::decide` with cooperative
+/// Corin-service-backed [`ApprovalProvider`] calling `"approval@1"::decide` with cooperative
 /// Decision trait governing pre-dispatch validation/approval and post-dispatch output shaping.
 pub trait ToolPolicy: Send + Sync {
     fn before_tool(
@@ -253,7 +253,7 @@ impl ToolPolicy for GovernedToolPolicy {
             );
             let spill_path = spill_dir.join(file_name);
             let spill_path_for_task = spill_path.clone();
-            let write_ok = cordis::core::run_blocking_io(cancel, move |_| {
+            let write_ok = corin::core::run_blocking_io(cancel, move |_| {
                 let ok = std::fs::create_dir_all(&spill_dir).is_ok()
                     && std::fs::OpenOptions::new()
                         .write(true)

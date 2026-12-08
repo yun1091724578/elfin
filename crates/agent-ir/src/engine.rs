@@ -133,7 +133,7 @@ impl ToolExecutionOutput {
 // Approval Service Contract (`approval@1`)
 // ============================================================================
 
-/// Canonical Cordis service key for external/UI tool approval services (`approval@1`).
+/// Canonical Corin service key for external/UI tool approval services (`approval@1`).
 pub const APPROVAL_SERVICE_KEY: &str = "approval@1";
 
 /// Wire request sent to `approval@1::decide` before executing a governed tool call.
@@ -256,8 +256,8 @@ pub enum EngineErrorKind {
     LifecycleUnavailable,
 }
 
-/// Structured failure received from another Cordis service. Kept runtime-free so `EngineError`
-/// can carry it through persisted/streamed domain results without depending on Cordis types.
+/// Structured failure received from another Corin service. Kept runtime-free so `EngineError`
+/// can carry it through persisted/streamed domain results without depending on Corin types.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EngineRemoteError {
     pub code: String,
@@ -357,7 +357,7 @@ pub type EngineResult<T> = std::result::Result<T, EngineError>;
 // Session Store Service Contract (`session@1`)
 // ============================================================================
 
-/// Canonical Cordis service key for persistent/replaceable session storage (`session@1`).
+/// Canonical Corin service key for persistent/replaceable session storage (`session@1`).
 pub const SESSION_SERVICE_KEY: &str = "session@1";
 
 /// Persisted state of a single agent session, versioned for optimistic concurrency control (CAS).

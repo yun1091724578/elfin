@@ -1,10 +1,10 @@
-//! In-process decision policy plane & read-only Cordis observation plane (ADR 0002 D1 & Step C):
-//! - [`context`]: [`ContextPolicy`] ([`CordisContextPolicy`] bridging `"context@1"` +
+//! In-process decision policy plane & read-only Corin observation plane (ADR 0002 D1 & Step C):
+//! - [`context`]: [`ContextPolicy`] ([`CorinContextPolicy`] bridging `"context@1"` +
 //!   [`PassThroughContextPolicy`] fallback + `ContextLengthExceeded` recovery);
 //! - [`tool`]: [`ToolPolicy`] + fail-closed [`ApprovalProvider`] + [`GovernedToolPolicy`]
 //!   (approval gating by `ToolSpec.read_only`, doom-loop detection, large-output spill-to-disk);
-//! - [`observer`]: [`RunObserver`] + [`CordisEventObserver`] (emits read-only `agent/*`
-//!   lifecycle events onto Cordis `Ctx::emit` without blocking hot token streams).
+//! - [`observer`]: [`RunObserver`] + [`CorinEventObserver`] (emits read-only `agent/*`
+//!   lifecycle events onto Corin `Ctx::emit` without blocking hot token streams).
 
 pub mod approval;
 pub mod context;
@@ -13,16 +13,16 @@ pub mod tool;
 
 pub use approval::{
     build_default_tool_policy, ApprovalContract, ApprovalContractClient, ApprovalContractService,
-    CordisApprovalProvider, SessionApprovalPlugin, SessionApprovalService,
+    CorinApprovalProvider, SessionApprovalPlugin, SessionApprovalService,
 };
 
 pub(crate) use context::resolve_context_policy;
 pub use context::{
-    CompactionDecision, CompactionStage, ContextPolicy, ContextView, CordisContextPolicy,
+    CompactionDecision, CompactionStage, ContextPolicy, ContextView, CorinContextPolicy,
     PassThroughContextPolicy, PreparedContext, UsageCheckpoint, CONTEXT_SERVICE_KEY,
 };
 pub use observer::{
-    CordisEventObserver, RunObserver, EVENT_AGENT_ANY, EVENT_AGENT_CONTEXT_COMPACTED,
+    CorinEventObserver, RunObserver, EVENT_AGENT_ANY, EVENT_AGENT_CONTEXT_COMPACTED,
     EVENT_AGENT_CONTEXT_OVERFLOW_RETRY, EVENT_AGENT_MODEL_EVENT, EVENT_AGENT_RUN_FINISHED,
     EVENT_AGENT_RUN_STARTED, EVENT_AGENT_STEER_APPLIED, EVENT_AGENT_TOOL_DELTA,
     EVENT_AGENT_TOOL_FINISHED, EVENT_AGENT_TOOL_STARTED, EVENT_AGENT_TURN_STARTED,
@@ -48,7 +48,7 @@ impl Default for EnginePolicies {
         Self {
             context: Arc::new(PassThroughContextPolicy),
             tool: Arc::new(AllowAllToolPolicy),
-            observers: vec![Arc::new(CordisEventObserver::default())],
+            observers: vec![Arc::new(CorinEventObserver::default())],
         }
     }
 }

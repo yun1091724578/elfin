@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use bytes::Bytes;
-use cordis::core::{App, CallOptions, Ctx};
+use corin::core::{App, CallOptions, Ctx};
 use elfin_provider::{
     AnthropicAdapter, Api, ApiAdapter, AssistantMessage, AssistantMessageEvent, CacheRetention,
     ContentBlock, Context, HttpRequest, HttpResponse, HttpTransport, Message, Model, OpenAiCompat,

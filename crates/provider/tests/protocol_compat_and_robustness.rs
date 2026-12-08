@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use bytes::Bytes;
-use cordis::core::App;
+use corin::core::App;
 use elfin_provider::{
     parse_retry_after, transform_messages, AnthropicAdapter, Api, ApiAdapter, AssistantMessage,
     AssistantMessageEvent, CacheRetention, ContentBlock, Context, HttpRequest, HttpResponse,
@@ -716,7 +716,7 @@ async fn sse_cr_retry_after_tool_collision_and_usage_invariants() {
     #[async_trait]
     impl HttpTransport for CidTransport {
         async fn send(&self, _req: HttpRequest) -> elfin_provider::Result<HttpResponse> {
-            *self.0.lock().unwrap() = cordis::core::current_correlation_id().map(|s| s.to_string());
+            *self.0.lock().unwrap() = corin::core::current_correlation_id().map(|s| s.to_string());
             let mut h = BTreeMap::new();
             h.insert("content-type".to_string(), "text/event-stream".to_string());
             let sse = b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_vec();

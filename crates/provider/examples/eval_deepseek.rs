@@ -1,5 +1,5 @@
 //! End-to-end real DeepSeek API evaluation harness for `elfin-provider` (`provider@1`)
-//! verified against `rust-cordis` `0.1.8`.
+//! verified against `corin` `0.1.8`.
 //!
 //! Usage (Windows GNU):
 //!   .\cargo.cmd run --locked -p elfin-provider --example eval_deepseek
@@ -7,7 +7,7 @@
 //! Requires `DEEPSEEK_API_KEY` in the environment (automatically resolved by
 //! `official_env_var_for_base_url` for `https://api.deepseek.com/*`).
 
-use cordis::core::{scope_correlation, App, CancelToken, FiberState};
+use corin::core::{scope_correlation, App, CancelToken, FiberState};
 use elfin_provider::{
     Api, AssistantMessage, AssistantMessageEvent, CacheRetention, ContentBlock, Context,
     MaxTokensField, Message, Model, ModelCost, ModelEntryConfig, OpenAiCompat, ProviderEntryConfig,
@@ -311,7 +311,7 @@ fn extract_rust_code(text: &str) -> String {
 }
 
 fn compile_and_test_merge_intervals(code: &str) -> std::result::Result<String, String> {
-    let dir = std::env::temp_dir().join(format!("cordis-eval-rustc-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("corin-eval-rustc-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir failed: {e}"))?;
 
@@ -493,16 +493,16 @@ async fn run_eval_suite() -> Vec<EvalResult> {
     let provider_plugin = Arc::new(ProviderPlugin::with_transport(recorder.clone()));
     let fiber = app
         .plugin(
-            Arc::clone(&provider_plugin) as Arc<dyn cordis::core::Plugin>,
+            Arc::clone(&provider_plugin) as Arc<dyn corin::core::Plugin>,
             cfg_json,
         )
         .await
-        .expect("mount ProviderPlugin on rust-cordis 0.3.0");
+        .expect("mount ProviderPlugin on corin 0.3.0");
     assert_eq!(fiber.state(), FiberState::Active);
     let svc = provider_plugin.service().expect("resolve provider@1");
 
     // -------------------------------------------------------------------------
-    // E01: Cordis 0.1.8 Dual-Face (call_iface + call_iface_stream + list_models + correlation_id)
+    // E01: Corin 0.1.8 Dual-Face (call_iface + call_iface_stream + list_models + correlation_id)
     // -------------------------------------------------------------------------
     {
         let started = Instant::now();
@@ -526,7 +526,7 @@ async fn run_eval_suite() -> Vec<EvalResult> {
                 return Err("SECURITY: DEEPSEEK_API_KEY leaked in list_models!".to_string());
             }
 
-            // 1. Value face `complete` via Cordis `call_iface` with correlation scope
+            // 1. Value face `complete` via Corin `call_iface` with correlation scope
             let req = json!({
                 "context": {
                     "system_prompt": "Reply with one exact word only.",
@@ -548,7 +548,7 @@ async fn run_eval_suite() -> Vec<EvalResult> {
                 return Err(format!("complete reply mismatch: {:?}", msg1.text()));
             }
 
-            // 2. Stream face `stream` via Cordis `call_iface_stream`
+            // 2. Stream face `stream` via Corin `call_iface_stream`
             let s_start = Instant::now();
             let mut stream = app
                 .root
@@ -594,7 +594,7 @@ async fn run_eval_suite() -> Vec<EvalResult> {
         let total_ms = started.elapsed().as_millis() as u64;
         results.push(EvalResult {
             id: "E01_dual_face_and_config".to_string(),
-            category: "cordis-contract".to_string(),
+            category: "corin-contract".to_string(),
             model: "deepseek-flash".to_string(),
             api: "openai-completions".to_string(),
             passed: outcome.is_ok(),
@@ -1108,7 +1108,7 @@ fn drain_on_timeout(instance: &Instance) {
                             ctx.messages.push(Message::tool_result_text(
                                 id,
                                 name,
-                                "build_tag = \"cordis-017-verified\"\n",
+                                "build_tag = \"corin-017-verified\"\n",
                                 false,
                             ));
                         } else {
@@ -1132,7 +1132,7 @@ fn drain_on_timeout(instance: &Instance) {
         let passed = err_msg.is_none()
             && injected_error
             && recovered_call
-            && final_text.contains("cordis-017-verified");
+            && final_text.contains("corin-017-verified");
         results.push(EvalResult {
             id: "E07_tool_error_recovery".to_string(),
             category: "tool-calling".to_string(),
@@ -1410,7 +1410,7 @@ fn drain_on_timeout(instance: &Instance) {
     }
 
     // -------------------------------------------------------------------------
-    // E11: Mid-stream CancelToken cancellation + `rust-cordis 0.1.8` App::close()
+    // E11: Mid-stream CancelToken cancellation + `corin 0.1.8` App::close()
     // -------------------------------------------------------------------------
     {
         let cancel_app = App::new();
@@ -1418,7 +1418,7 @@ fn drain_on_timeout(instance: &Instance) {
         let cancel_plugin = Arc::new(ProviderPlugin::new());
         cancel_app
             .plugin(
-                Arc::clone(&cancel_plugin) as Arc<dyn cordis::core::Plugin>,
+                Arc::clone(&cancel_plugin) as Arc<dyn corin::core::Plugin>,
                 cfg_val,
             )
             .await
@@ -1532,7 +1532,7 @@ fn drain_on_timeout(instance: &Instance) {
         let rec_plugin = Arc::new(ProviderPlugin::with_transport(tap_rec.clone()));
         rec_app
             .plugin(
-                Arc::clone(&rec_plugin) as Arc<dyn cordis::core::Plugin>,
+                Arc::clone(&rec_plugin) as Arc<dyn corin::core::Plugin>,
                 cfg_val,
             )
             .await
@@ -1583,7 +1583,7 @@ fn drain_on_timeout(instance: &Instance) {
                 let replay_plugin = Arc::new(ProviderPlugin::with_transport(replay));
                 replay_app
                     .plugin(
-                        Arc::clone(&replay_plugin) as Arc<dyn cordis::core::Plugin>,
+                        Arc::clone(&replay_plugin) as Arc<dyn corin::core::Plugin>,
                         json!(null),
                     )
                     .await
@@ -1795,7 +1795,7 @@ fn drain_on_timeout(instance: &Instance) {
                 .err()
                 .ok_or("expected error for nonexistent model")?;
             let payload = err
-                .downcast_ref::<cordis::core::ErrorPayload>()
+                .downcast_ref::<corin::core::ErrorPayload>()
                 .ok_or_else(|| format!("error was not ErrorPayload: {err}"))?;
             let api_key_raw = std::env::var("DEEPSEEK_API_KEY").unwrap_or_default();
             if !api_key_raw.is_empty() && payload.error.contains(&api_key_raw) {
@@ -1828,7 +1828,7 @@ fn drain_on_timeout(instance: &Instance) {
                     }
                     Err(e) => {
                         let sp = e
-                            .downcast_ref::<cordis::core::ErrorPayload>()
+                            .downcast_ref::<corin::core::ErrorPayload>()
                             .ok_or_else(|| format!("stream err was not ErrorPayload: {e}"))?;
                         break sp.code.clone();
                     }
@@ -1994,7 +1994,7 @@ async fn main() {
     }
 
     println!("==========================================================================");
-    println!(" elfin provider@1 + rust-cordis 0.1.8 Real DeepSeek API Evaluation ");
+    println!(" elfin provider@1 + corin 0.1.8 Real DeepSeek API Evaluation ");
     println!("==========================================================================");
 
     let suite_start = Instant::now();

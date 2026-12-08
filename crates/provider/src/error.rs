@@ -1,24 +1,24 @@
 pub use elfin_ir::error::*;
 
-/// Extension trait adapting pure Tier-0 [`ProviderError`] into Cordis ADR 0004
-/// [`cordis::core::ErrorPayload`].
+/// Extension trait adapting pure Tier-0 [`ProviderError`] into Corin ADR 0004
+/// [`corin::core::ErrorPayload`].
 pub trait ProviderErrorExt {
-    /// Convert this error into a Cordis ADR 0004 [`cordis::core::ErrorPayload`] so
+    /// Convert this error into a Corin ADR 0004 [`corin::core::ErrorPayload`] so
     /// `call_iface`, `call_iface_stream` (via `StreamSink::fail_error_payload` /
     /// `fail_after_drain_payload`), and T1 `TraceSink` propagate structured `code`, `category`,
     /// `certainty`, `retry`, and `detail` fields with plain human-readable text in
     /// `ErrorPayload.error`.
-    fn to_abi_error_payload(&self) -> cordis::core::ErrorPayload;
+    fn to_abi_error_payload(&self) -> corin::core::ErrorPayload;
 }
 
 impl ProviderErrorExt for ProviderError {
-    fn to_abi_error_payload(&self) -> cordis::core::ErrorPayload {
+    fn to_abi_error_payload(&self) -> corin::core::ErrorPayload {
         to_abi_error_payload(self)
     }
 }
 
-/// Convert a [`ProviderError`] into a Cordis ADR 0004 [`cordis::core::ErrorPayload`].
-pub fn to_abi_error_payload(err: &ProviderError) -> cordis::core::ErrorPayload {
+/// Convert a [`ProviderError`] into a Corin ADR 0004 [`corin::core::ErrorPayload`].
+pub fn to_abi_error_payload(err: &ProviderError) -> corin::core::ErrorPayload {
     let code = match err.kind {
         ProviderErrorKind::Auth => "provider.auth",
         ProviderErrorKind::RateLimited => "provider.rate_limited",
@@ -60,7 +60,7 @@ pub fn to_abi_error_payload(err: &ProviderError) -> cordis::core::ErrorPayload {
         | ProviderErrorKind::Upstream { .. }
         | ProviderErrorKind::EmptyResponse { .. } => "business",
     };
-    // Per Cordis ADR 0003, `not_executed` is reserved exclusively for pre-dispatch
+    // Per Corin ADR 0003, `not_executed` is reserved exclusively for pre-dispatch
     // rejections before entering the target business method. Once ProviderService itself
     // returns an error, the method has been entered — report `reported` for explicit
     // provider/upstream errors and `unknown` for ambiguous transport/timeout failures.
@@ -101,7 +101,7 @@ pub fn to_abi_error_payload(err: &ProviderError) -> cordis::core::ErrorPayload {
             .retry_after
             .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
     });
-    cordis::core::ErrorPayload::new(err.message.clone())
+    corin::core::ErrorPayload::new(err.message.clone())
         .with_code(code)
         .with_category(category)
         .with_certainty(certainty)

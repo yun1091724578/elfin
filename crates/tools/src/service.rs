@@ -1,4 +1,4 @@
-//! Cordis Tier-1 `"tools@1"` service exposing workspace-confined filesystem & shell tools.
+//! Corin Tier-1 `"tools@1"` service exposing workspace-confined filesystem & shell tools.
 
 use crate::config::{validate_config, ToolsPluginConfig};
 use crate::error::{ToolExecOutcome, ToolsError, ToolsResult};
@@ -11,7 +11,7 @@ use crate::sandbox::WorkspaceSandbox;
 use crate::shell::{exec_shell_with_sink, shell_spec};
 use crate::wire_dispatch::{cancel_payload, send_final_stream_frame};
 use crate::write_tool::{delete_file_spec, exec_delete_file, exec_write_file, write_file_spec};
-use cordis::core::{
+use corin::core::{
     run_blocking_io, BlockingError, CallContext, CancelToken, ErrorPayload, StreamSink,
 };
 use elfin_contracts::ToolsContract;
@@ -51,7 +51,7 @@ impl ToolsService {
             .clone()
     }
 
-    /// Hot-update runtime configuration (used by Cordis `volatile_paths` / `apply_volatile`).
+    /// Hot-update runtime configuration (used by Corin `volatile_paths` / `apply_volatile`).
     pub fn apply_config(&self, next: ToolsPluginConfig) -> ToolsResult<()> {
         self.update_config(|cfg| {
             *cfg = next;
@@ -60,9 +60,9 @@ impl ToolsService {
         .map_err(|e| ToolsError::Config(e.to_string()))
     }
 
-    pub(crate) fn update_config<F>(&self, update: F) -> cordis::core::Result<()>
+    pub(crate) fn update_config<F>(&self, update: F) -> corin::core::Result<()>
     where
-        F: FnOnce(&mut ToolsPluginConfig) -> cordis::core::Result<()>,
+        F: FnOnce(&mut ToolsPluginConfig) -> corin::core::Result<()>,
     {
         let mut guard = self.config.write().unwrap_or_else(|e| e.into_inner());
         let mut next = guard.clone();
@@ -72,7 +72,7 @@ impl ToolsService {
                 "workspace_root is immutable at runtime".to_string(),
             )));
         }
-        validate_config(&next).map_err(|issues| -> cordis::core::Error {
+        validate_config(&next).map_err(|issues| -> corin::core::Error {
             Box::new(ToolsError::Config(issues.join("; ")))
         })?;
         *guard = next;
@@ -279,7 +279,7 @@ impl ToolsService {
     }
 }
 
-#[cordis::service_impl]
+#[corin::service_impl]
 impl ToolsContract for ToolsService {
     async fn list(
         &self,

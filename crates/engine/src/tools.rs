@@ -2,7 +2,7 @@ use crate::config::{ceil_char_boundary, floor_char_boundary};
 use crate::error::{EngineError, EngineResult};
 use crate::policy::{ToolCallContext, ToolDecision, ToolPolicy, TOOL_DENIED_PREFIX};
 use crate::session::Clock;
-use cordis::core::{CallOptions, CancelToken, Ctx};
+use corin::core::{CallOptions, CancelToken, Ctx};
 use elfin_contracts::ToolsContractClient;
 use elfin_ir::{
     ToolDefinition, ToolExecutionOutput, ToolExecutionRequest, ToolOutputStreamKind,
@@ -520,10 +520,10 @@ pub(crate) async fn execute_single_tool_with_deltas(
 
 fn find_error_payload<'a>(
     err: &'a (dyn std::error::Error + 'static),
-) -> Option<&'a cordis::core::ErrorPayload> {
+) -> Option<&'a corin::core::ErrorPayload> {
     let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
     while let Some(e) = cur {
-        if let Some(payload) = e.downcast_ref::<cordis::core::ErrorPayload>() {
+        if let Some(payload) = e.downcast_ref::<corin::core::ErrorPayload>() {
             return Some(payload);
         }
         cur = e.source();
@@ -626,7 +626,7 @@ async fn invoke_tools_service(
             } else if let Ok(out) = serde_json::from_value::<ToolExecutionOutput>(item) {
                 final_output = Some(out);
             } else {
-                return Ok::<_, cordis::core::Error>(Some(ToolExecutionOutput::err_text(
+                return Ok::<_, corin::core::Error>(Some(ToolExecutionOutput::err_text(
                     "tools@1::execute returned invalid stream item",
                 )));
             }
@@ -664,7 +664,7 @@ async fn invoke_tools_service(
 
 fn map_tools_rpc_error(
     call: &PendingCall,
-    err: cordis::core::Error,
+    err: corin::core::Error,
     clock: &dyn Clock,
 ) -> std::result::Result<ToolExecutionOutput, ToolResultMessage> {
     if let Some(payload) = find_error_payload(err.as_ref()) {

@@ -593,7 +593,7 @@ pub(crate) fn check_engine_boundaries(repo_root: &Path) -> Vec<String> {
 }
 
 /// Enforces ADR 0003 D11: generic T3 carrier modules (`os_job.rs`, `blocking.rs`, and
-/// `remote/{wire,transport,supervisor}.rs`) have been extracted upstream to `rust-cordis-process`
+/// `remote/{wire,transport,supervisor}.rs`) have been extracted upstream to `corin-process`
 /// and MUST NOT be re-duplicated locally inside `crates/tools/src/`.
 pub(crate) fn check_remote_carrier_boundaries(repo_root: &Path) -> Vec<String> {
     let src_root = repo_root.join("crates").join("tools").join("src");
@@ -609,7 +609,7 @@ pub(crate) fn check_remote_carrier_boundaries(repo_root: &Path) -> Vec<String> {
         let file = src_root.join(rel);
         if file.exists() {
             violations.push(format!(
-                "{}: 通用 T3 载体层已上提至 `rust-cordis-process`，禁止在 `crates/tools/src/` 重复拷贝",
+                "{}: 通用 T3 载体层已上提至 `corin-process`，禁止在 `crates/tools/src/` 重复拷贝",
                 rel_posix(&file, repo_root)
             ));
         }

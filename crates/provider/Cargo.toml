@@ -4,12 +4,12 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Unified multi-provider LLM plugin (OpenAI Chat Completions, OpenAI Responses, Anthropic Messages) for rust-cordis"
+description = "Unified multi-provider LLM plugin (OpenAI Chat Completions, OpenAI Responses, Anthropic Messages) for corin"
 
 [dependencies]
 elfin-ir.workspace = true
 elfin-contracts.workspace = true
-cordis.workspace = true
+corin.workspace = true
 tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true

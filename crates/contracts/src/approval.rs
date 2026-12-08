@@ -1,7 +1,7 @@
-use cordis::{CallContext, ErrorPayload};
+use corin::{CallContext, ErrorPayload};
 use elfin_ir::{ApprovalRequest, ApprovalResponse};
 
-#[cordis::service(name = "approval", version = 1, envelope = "object")]
+#[corin::service(name = "approval", version = 1, envelope = "object")]
 pub trait ApprovalContract {
     async fn decide(
         &self,

@@ -1,7 +1,7 @@
 use crate::app::close_on_error;
-use cordis::core::{App, TraceRecord, TraceSink};
-use cordis_process::supervisor::WorkerSpec;
-use cordis_process::{
+use corin::core::{App, TraceRecord, TraceSink};
+use corin_process::supervisor::WorkerSpec;
+use corin_process::{
     sha256_file_hex, JobLimits, MethodIoSchema, ProcessPlugin, ProcessServiceConfig, SandboxPolicy,
 };
 use serde_json::{json, Value};
@@ -22,7 +22,7 @@ fn main() {
     let mut out = stdout.lock();
     let _ = writeln!(
         out,
-        "{{\"type\":\"hello\",\"proto\":\"cordis-process/1\",\"worker_version\":\"0.1.0\",\"pid\":{pid},\"capabilities\":[]}}"
+        "{{\"type\":\"hello\",\"proto\":\"corin-process/1\",\"worker_version\":\"0.1.0\",\"pid\":{pid},\"capabilities\":[]}}"
     );
     let _ = out.flush();
 
@@ -157,8 +157,8 @@ pub(crate) const WORKLOAD: &[EvalWorkloadCase] = &[
     },
     EvalWorkloadCase {
         op: "upper",
-        text: "Cordis",
-        expected: "CORDIS",
+        text: "Corin",
+        expected: "CORIN",
         baseline_passing: true,
     },
     EvalWorkloadCase {
@@ -181,8 +181,8 @@ pub(crate) const WORKLOAD: &[EvalWorkloadCase] = &[
     },
     EvalWorkloadCase {
         op: "trim_upper",
-        text: "\t cordis \n",
-        expected: "CORDIS",
+        text: "\t corin \n",
+        expected: "CORIN",
         baseline_passing: false,
     },
 ];
@@ -200,7 +200,7 @@ impl TraceSink for TraceCollector {
 
 pub(crate) fn setup_rsi_workspace_sync() -> std::io::Result<PathBuf> {
     let seq = RSI_WS_SEQ.fetch_add(1, Ordering::Relaxed);
-    let root = std::env::temp_dir().join(format!("cordis_rsi_loop_{}_{seq}", std::process::id()));
+    let root = std::env::temp_dir().join(format!("corin_rsi_loop_{}_{seq}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root)?;
     std::fs::write(root.join("worker.rs"), BASELINE_WORKER_RS)?;

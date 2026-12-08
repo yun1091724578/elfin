@@ -291,7 +291,7 @@ impl Default for CliArgs {
 
 pub fn cli_help_text() -> String {
     concat!(
-        "elfin — modular AI agent CLI/TUI powered by rust-cordis\n\n",
+        "elfin — modular AI agent CLI/TUI powered by corin\n\n",
         "USAGE:\n",
         "  elfin [OPTIONS] [PROMPT...]\n\n",
         "UI OPTIONS:\n",

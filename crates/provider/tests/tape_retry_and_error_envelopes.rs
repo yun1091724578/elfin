@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use bytes::Bytes;
-use cordis::core::App;
+use corin::core::App;
 use elfin_provider::{
     parse_retry_after, AnthropicAdapter, ApiAdapter, Context, HttpRequest, HttpResponse,
     HttpTransport, Message, Model, OpenAiCompletionsAdapter, OpenAiResponsesAdapter, ProviderError,
@@ -84,7 +84,7 @@ async fn url_redaction_timeout_validation_http_date_http200_and_refusal_replay()
         .await
         .unwrap_err();
     let bad_payload = bad_timeout_err
-        .downcast_ref::<cordis::core::ErrorPayload>()
+        .downcast_ref::<corin::core::ErrorPayload>()
         .expect("complete timeout validation failure must carry ErrorPayload");
     assert_eq!(bad_payload.code, "provider.bad_request");
     assert_eq!(bad_payload.detail["kind"]["kind"], "bad_request");
@@ -99,7 +99,7 @@ async fn url_redaction_timeout_validation_http_date_http200_and_refusal_replay()
         .err()
         .expect("stream with out-of-range timeout must fail synchronously");
     let bad_stream_payload = bad_stream_err
-        .downcast_ref::<cordis::core::ErrorPayload>()
+        .downcast_ref::<corin::core::ErrorPayload>()
         .expect("stream timeout validation failure must carry ErrorPayload");
     assert_eq!(bad_stream_payload.code, "provider.bad_request");
     assert_eq!(bad_stream_payload.detail["kind"]["kind"], "bad_request");
@@ -706,7 +706,7 @@ async fn tape_records_post_header_timeout_and_replay_preserves_error_and_retry_b
 /// reclassifying the entry as retryable `Upstream { status: Some(500) }`.
 #[tokio::test]
 async fn tape_replay_preserves_cancelled_on_non_2xx_error_body() {
-    use cordis::core::CancelToken;
+    use corin::core::CancelToken;
     use tokio::sync::Notify;
 
     struct Stalled500Transport {

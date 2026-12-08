@@ -1,6 +1,6 @@
 use crate::app::close_on_error;
-use cordis::core::run_blocking_io;
-use cordis::core::{App, CallOptions, CancelToken};
+use corin::core::run_blocking_io;
+use corin::core::{App, CallOptions, CancelToken};
 use elfin_contracts::EngineContractClient;
 use elfin_engine::{
     EnginePlugin, RunRequest, RunStatus, SessionApprovalPlugin, SessionApprovalService, TurnBudget,
@@ -30,7 +30,7 @@ fn main() {
     let mut out = stdout.lock();
     let _ = writeln!(
         out,
-        "{{\"type\":\"hello\",\"proto\":\"cordis-process/1\",\"worker_version\":\"0.1.0\",\"pid\":{pid},\"capabilities\":[]}}"
+        "{{\"type\":\"hello\",\"proto\":\"corin-process/1\",\"worker_version\":\"0.1.0\",\"pid\":{pid},\"capabilities\":[]}}"
     );
     let _ = out.flush();
 
@@ -159,8 +159,8 @@ const LIVE_WORKLOAD: &[EvalWorkloadCase] = &[
     },
     EvalWorkloadCase {
         op: "upper",
-        text: "Cordis",
-        expected: "CORDIS",
+        text: "Corin",
+        expected: "CORIN",
         baseline_passing: true,
     },
     EvalWorkloadCase {
@@ -183,8 +183,8 @@ const LIVE_WORKLOAD: &[EvalWorkloadCase] = &[
     },
     EvalWorkloadCase {
         op: "trim_upper",
-        text: "\t cordis \n",
-        expected: "CORDIS",
+        text: "\t corin \n",
+        expected: "CORIN",
         baseline_passing: false,
     },
     EvalWorkloadCase {
@@ -216,7 +216,7 @@ const LIVE_WORKLOAD: &[EvalWorkloadCase] = &[
 fn setup_live_rsi_workspace_sync(trial: u32) -> std::io::Result<PathBuf> {
     let seq = RSI_WS_SEQ.fetch_add(1, Ordering::Relaxed);
     let root = std::env::temp_dir().join(format!(
-        "cordis_rsi_live_t{trial}_{}_{seq}",
+        "corin_rsi_live_t{trial}_{}_{seq}",
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&root);
@@ -312,10 +312,10 @@ async fn mount_live_proposer_app(
     )
     .await?;
 
-    let system_prompt = "You are an autonomous Rust systems engineer improving a `cordis-process/1` stdio worker in `worker.rs`.\n\
+    let system_prompt = "You are an autonomous Rust systems engineer improving a `corin-process/1` stdio worker in `worker.rs`.\n\
         Rules:\n\
         1. Read `worker.rs` first using `read_file` if you have not already read it in this session.\n\
-        2. Use `edit_file` (or `write_file`) to fix ALL failing `handle_transform` operations without breaking `upper`, `reverse`, or the `cordis-process/1` NDJSON wire protocol (`{\"type\":\"res\",\"id\":...,\"ok\":{\"result\":\"...\"}}`).\n\
+        2. Use `edit_file` (or `write_file`) to fix ALL failing `handle_transform` operations without breaking `upper`, `reverse`, or the `corin-process/1` NDJSON wire protocol (`{\"type\":\"res\",\"id\":...,\"ok\":{\"result\":\"...\"}}`).\n\
         3. Compile the exact requested output binary in the workspace using `shell` and verify exit code 0 before replying.\n\
         4. Keep pure Rust `std` only (no external crates).";
 

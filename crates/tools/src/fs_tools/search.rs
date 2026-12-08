@@ -2,7 +2,7 @@ use super::common::{default_true, is_binary_bytes, read_regular_file_bounded, tr
 use crate::config::ToolsPluginConfig;
 use crate::gitignore::{glob_matches_path, GitIgnoreStack};
 use crate::sandbox::WorkspaceSandbox;
-use cordis::core::CancelToken;
+use corin::core::CancelToken;
 use elfin_ir::{ToolDefinition, ToolExecutionOutput, ToolSpec};
 use serde::Deserialize;
 use serde_json::{json, Value};

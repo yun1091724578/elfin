@@ -263,7 +263,7 @@ fn build_loopback_hardened_client() -> Result<reqwest::Client> {
 /// Disables automatic HTTP redirects (`redirect::Policy::none()`) so custom auth headers
 /// (`x-api-key`, `authorization`, etc.) and POST bodies are never forwarded across origins.
 ///
-/// When `loopback_only` is enabled or `CORDIS_TEST_BLOCK_EXTERNAL_EGRESS` is truthy (`1`/`true`/`yes`),
+/// When `loopback_only` is enabled or `CORIN_TEST_BLOCK_EXTERNAL_EGRESS` is truthy (`1`/`true`/`yes`),
 /// requests are checked for loopback URLs AND routed through a dedicated hardened client that
 /// enforces `.no_proxy()`, `redirect::Policy::none()`, and `LoopbackOnlyResolver` — preventing
 /// system proxies, injected `with_client` proxy/redirect policies, or DNS rebinding from escaping.
@@ -321,7 +321,7 @@ impl ReqwestTransport {
 }
 
 fn env_blocks_external_egress() -> bool {
-    std::env::var("CORDIS_TEST_BLOCK_EXTERNAL_EGRESS")
+    std::env::var("CORIN_TEST_BLOCK_EXTERNAL_EGRESS")
         .map(|v| {
             let trimmed = v.trim();
             trimmed == "1"

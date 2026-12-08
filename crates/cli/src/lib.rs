@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
-//! Minimal Cordis CLI/TUI plugin (`cli@1`) and binary entry point for `elfin`.
+//! Minimal Corin CLI/TUI plugin (`cli@1`) and binary entry point for `elfin`.
 
 pub mod app;
 pub mod commands;

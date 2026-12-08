@@ -12,7 +12,7 @@
 use crate::policy::RunObserver;
 use crate::run::budget::BudgetGuard;
 use crate::session::Clock;
-use cordis::core::Ctx;
+use corin::core::Ctx;
 use elfin_ir::{
     AgentEvent, AgentEventEnvelope, AssistantMessageEvent, RunResult, AGENT_EVENT_SCHEMA_VERSION,
 };
@@ -23,11 +23,11 @@ use tokio::sync::{mpsc, oneshot};
 
 /// Upper bound on a single coalesced hot delta buffer (1 MiB) before applying backpressure.
 const MAX_COALESCED_DELTA_BYTES: usize = 1024 * 1024;
-/// Bounded per-event timeout for notifying non-terminal read-only observers so a slow Cordis
+/// Bounded per-event timeout for notifying non-terminal read-only observers so a slow Corin
 /// listener never backpressures the upstream provider stream.
 const NON_TERMINAL_OBSERVER_TIMEOUT: Duration = Duration::from_millis(100);
 /// Bounded timeout for notifying read-only observers on terminal run settlement so a slow/hung
-/// Cordis listener can never deadlock `App::close()` or `engine.cancel()`.
+/// Corin listener can never deadlock `App::close()` or `engine.cancel()`.
 const TERMINAL_OBSERVER_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// Non-blocking terminal delivery bundle carrying an optional final coalesced hot delta (when
@@ -462,7 +462,7 @@ fn extract_hot_delta(event: &AgentEvent) -> Option<(u32, usize, DeltaKind, Strin
 mod tests {
     use super::*;
     use crate::session::Clock;
-    use cordis::core::CancelToken;
+    use corin::core::CancelToken;
     use elfin_ir::{RunStatus, StopReason, TurnBudget, Usage};
     use std::sync::atomic::{AtomicU64, Ordering};
 

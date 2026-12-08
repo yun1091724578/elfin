@@ -1,4 +1,4 @@
-use cordis::core::{
+use corin::core::{
     App, BoxFuture, CallContext, CancelToken, Config, Ctx, Dyn, ExternService, Plugin,
 };
 use elfin_context::ContextPlugin;
@@ -329,7 +329,7 @@ async fn t12b_tool_policy_fail_closed_approval_doom_loop_and_spill() {
         }
 
         let spill_dir =
-            std::env::temp_dir().join(format!("cordis_spill_test_{}", std::process::id()));
+            std::env::temp_dir().join(format!("corin_spill_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&spill_dir);
 
         let replay = Arc::new(TapeReplayTransport::new(vec![
@@ -504,9 +504,9 @@ async fn t12b_tool_policy_fail_closed_approval_doom_loop_and_spill() {
 }
 
 #[tokio::test]
-async fn t12c_observer_cordis_ctx_emit_lifecycle_and_hung_listener_bound() {
-    // Subcase 1: Default `CordisEventObserver` emits read-only `agent/*` lifecycle events via
-    //            Cordis `ctx.emit`, excludes hot `ModelEvent`, and fires `agent/run_finished`
+async fn t12c_observer_corin_ctx_emit_lifecycle_and_hung_listener_bound() {
+    // Subcase 1: Default `CorinEventObserver` emits read-only `agent/*` lifecycle events via
+    //            Corin `ctx.emit`, excludes hot `ModelEvent`, and fires `agent/run_finished`
     //            after `SessionRunGuard` has already been released (`is_running == false`).
     {
         let replay = Arc::new(TapeReplayTransport::new(vec![
@@ -611,7 +611,7 @@ async fn t12c_observer_cordis_ctx_emit_lifecycle_and_hung_listener_bound() {
         );
         assert!(
             !saw_model_event.load(Ordering::SeqCst),
-            "default CordisEventObserver must skip hot ModelEvent deltas"
+            "default CorinEventObserver must skip hot ModelEvent deltas"
         );
         assert!(
             finished_saw_idle.load(Ordering::SeqCst),
@@ -623,7 +623,7 @@ async fn t12c_observer_cordis_ctx_emit_lifecycle_and_hung_listener_bound() {
         app.close().await;
     }
 
-    // Subcase 2: Permanently hung Cordis listener on `agent/run_finished` is bounded and NEVER
+    // Subcase 2: Permanently hung Corin listener on `agent/run_finished` is bounded and NEVER
     //            deadlocks `engine.run()` or `App::close()`.
     {
         let replay = Arc::new(TapeReplayTransport::new(vec![openai_text_tape(
@@ -820,7 +820,7 @@ async fn t13_phase1_orphan_repair_turn1_budget_flush_grace_retention_and_store_g
                 call_ctx: CallContext,
                 method: String,
                 _args: Config,
-            ) -> BoxFuture<cordis::core::Result<Config>> {
+            ) -> BoxFuture<corin::core::Result<Config>> {
                 let entered = Arc::clone(&self.entered);
                 match method.as_str() {
                     "list" => Box::pin(async move {
@@ -854,7 +854,7 @@ async fn t13_phase1_orphan_repair_turn1_budget_flush_grace_retention_and_store_g
             fn provision(&self) -> Vec<String> {
                 vec![TOOLS_SERVICE_KEY.to_string()]
             }
-            fn apply(&self, ctx: Ctx, _: Config) -> BoxFuture<cordis::core::Result<()>> {
+            fn apply(&self, ctx: Ctx, _: Config) -> BoxFuture<corin::core::Result<()>> {
                 let svc = Arc::clone(&self.0);
                 Box::pin(async move {
                     ctx.provide(
@@ -927,7 +927,7 @@ async fn t13_phase1_orphan_repair_turn1_budget_flush_grace_retention_and_store_g
     }
 
     // Subcase 4: Slow SessionStore call is bounded by `store_timeout_ms` AND explicit
-    //            `session_backend: "cordis_service"` fails closed when session@1 is missing.
+    //            `session_backend: "corin_service"` fails closed when session@1 is missing.
     {
         struct SlowStore;
         impl SessionStore for SlowStore {
@@ -953,7 +953,7 @@ async fn t13_phase1_orphan_repair_turn1_budget_flush_grace_retention_and_store_g
             }
         }
 
-        // 4a: Explicit `session_backend: "cordis_service"` without `session@1` MUST fail closed.
+        // 4a: Explicit `session_backend: "corin_service"` without `session@1` MUST fail closed.
         {
             let replay = Arc::new(TapeReplayTransport::new(vec![]));
             let fail_app = App::new();
@@ -967,7 +967,7 @@ async fn t13_phase1_orphan_repair_turn1_budget_flush_grace_retention_and_store_g
             let fail_res = fail_app
                 .plugin(
                     Arc::new(EnginePlugin::new()),
-                    json!({ "session_backend": "cordis_service" }),
+                    json!({ "session_backend": "corin_service" }),
                 )
                 .await;
             assert!(fail_res.is_err());

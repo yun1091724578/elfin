@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use bytes::Bytes;
-use cordis::core::{
+use corin::core::{
     scope_correlation, App, BoxFuture, CallContext, CallOptions, Config, Ctx, Dyn, ExternService,
     Inject, Outcome, Plugin,
 };
@@ -480,7 +480,7 @@ async fn t6_turn_budget_dual_face_trace_reload_and_app_close() {
         app.close().await;
     }
 
-    // Part D: Default InMemorySessionStore resets on provider@1 restart (verified Cordis contract)
+    // Part D: Default InMemorySessionStore resets on provider@1 restart (verified Corin contract)
     //         AND `App::close()` cancels & drains in-flight run cleanly.
     {
         struct SlowTransport(Arc<tokio::sync::Notify>, Arc<AtomicBool>);
@@ -789,7 +789,7 @@ async fn t7_hardening_slow_consumer_close_timeout_bounds_hanging_tools_store_err
                 _ctx: CallContext,
                 method: String,
                 _args: Config,
-            ) -> BoxFuture<cordis::core::Result<Config>> {
+            ) -> BoxFuture<corin::core::Result<Config>> {
                 let entered = Arc::clone(&self.entered);
                 Box::pin(async move {
                     if method == "list" {
@@ -810,7 +810,7 @@ async fn t7_hardening_slow_consumer_close_timeout_bounds_hanging_tools_store_err
             fn provision(&self) -> Vec<String> {
                 vec![TOOLS_SERVICE_KEY.to_string()]
             }
-            fn apply(&self, ctx: Ctx, _: Config) -> BoxFuture<cordis::core::Result<()>> {
+            fn apply(&self, ctx: Ctx, _: Config) -> BoxFuture<corin::core::Result<()>> {
                 let svc = Arc::clone(&self.svc);
                 Box::pin(async move {
                     ctx.provide(
@@ -1066,7 +1066,7 @@ async fn t7_hardening_slow_consumer_close_timeout_bounds_hanging_tools_store_err
             fn provision(&self) -> Vec<String> {
                 vec![ENGINE_SERVICE_KEY.to_string()]
             }
-            fn apply(&self, ctx: Ctx, _cfg: Config) -> BoxFuture<cordis::core::Result<()>> {
+            fn apply(&self, ctx: Ctx, _cfg: Config) -> BoxFuture<corin::core::Result<()>> {
                 Box::pin(async move {
                     let svc = Arc::new(
                         EngineService::with_ctx(
@@ -1076,7 +1076,7 @@ async fn t7_hardening_slow_consumer_close_timeout_bounds_hanging_tools_store_err
                                 ..EnginePluginConfig::default()
                             },
                         )
-                        .map_err(|e| -> cordis::core::Error { Box::new(e) })?,
+                        .map_err(|e| -> corin::core::Error { Box::new(e) })?,
                     );
                     EngineContractService::provide(&ctx, svc)?;
                     Ok(())

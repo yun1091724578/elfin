@@ -1,8 +1,8 @@
-use cordis::core::{
+use corin::core::{
     to_error_payload, App, BoxFuture, CallInterceptor, CallInvocation, CallOptions, CancelToken,
     Config, InterceptDecision, Plugin, TraceRecord, TraceSink,
 };
-use cordis::ErrorPayload;
+use corin::ErrorPayload;
 use elfin_cli::{
     editor::PromptOutcome, CliPlugin, CliService, TerminalApprovalProvider, TerminalIo,
     CLI_SERVICE_KEY,

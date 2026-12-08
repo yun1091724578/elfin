@@ -1,9 +1,9 @@
 #![deny(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
-//! Tier-1 workspace-confined Cordis tool plugin (`tools@1`) for `elfin`.
+//! Tier-1 workspace-confined Corin tool plugin (`tools@1`) for `elfin`.
 //!
-//! Provides foundational coding-agent tools over the `tools@1` Cordis service contract:
+//! Provides foundational coding-agent tools over the `tools@1` Corin service contract:
 //! - `read_file` (`read_only = true`, `parallel_safe = true`)
 //! - `read_image` (`read_only = true`, `parallel_safe = true`)
 //! - `search_files` (`read_only = true`, `parallel_safe = true`, honors `.gitignore`)
@@ -33,7 +33,7 @@ mod write_tool;
 
 pub use composite::{CompositeToolsPlugin, CompositeToolsService};
 pub use config::{default_shell_env_allowlist, validate_config, ToolsPluginConfig};
-pub use cordis_process::{
+pub use corin_process::{
     DefaultProcessLauncher, JobLimits, ProcessLauncher, SandboxCapabilities, SandboxEnforcement,
     SandboxPolicy,
 };

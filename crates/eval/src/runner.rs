@@ -1,6 +1,6 @@
 //! Deterministic offline eval & dispatch benchmark runner.
 //!
-//! All filesystem setup/teardown and assertion reads run via `cordis::core::run_blocking_io`
+//! All filesystem setup/teardown and assertion reads run via `corin::core::run_blocking_io`
 //! so zero blocking I/O occurs on Tokio worker threads.
 
 use crate::app::close_on_error;
@@ -9,8 +9,8 @@ use crate::types::{
     EvalReport, EVAL_REPORT_SCHEMA_VERSION,
 };
 use bytes::Bytes;
-use cordis::core::run_blocking_io;
-use cordis::core::{App, CallOptions, CancelToken, TraceRecord, TraceSink};
+use corin::core::run_blocking_io;
+use corin::core::{App, CallOptions, CancelToken, TraceRecord, TraceSink};
 use elfin_contracts::EngineContractClient;
 use elfin_engine::{
     ContentBlock, EnginePlugin, Message, RunRequest, RunStatus, SessionApprovalPlugin,
@@ -245,7 +245,7 @@ impl EvalRunner {
             "approval_mode": case.approval_mode
         });
         if session_dir.is_some() {
-            engine_cfg["session_backend"] = json!("cordis_service");
+            engine_cfg["session_backend"] = json!("corin_service");
         }
         if let Err(e) = app.plugin(Arc::new(EnginePlugin::new()), engine_cfg).await {
             failure_reasons.push(format!("mount engine@1 failed: {e}"));

@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use bytes::Bytes;
-use cordis::core::{App, Plugin};
+use corin::core::{App, Plugin};
 use elfin_provider::{
     Context, HttpRequest, HttpResponse, HttpTransport, Message, Model, ProviderError,
     ProviderErrorExt, ProviderErrorKind, ProviderPlugin, ProviderPluginConfig, ProviderService,
@@ -101,7 +101,7 @@ async fn batch3_method_dispatch_matrix_across_value_and_stream_faces() {
     assert!(events.iter().any(|e| e["type"] == "text_delta"));
     assert_eq!(events.last().unwrap()["type"], "done");
 
-    // `stream` is stream-only under `#[cordis::service] ProviderContract` (value calls use `complete`).
+    // `stream` is stream-only under `#[corin::service] ProviderContract` (value calls use `complete`).
     assert!(app
         .root
         .call_iface(PROVIDER_SERVICE_KEY, 1, "stream", req)
@@ -240,14 +240,14 @@ async fn batch3_slow_json_consumer_receives_deltas_and_terminal_error_partial() 
             })
         }
     }
-    struct TraceCollector(Arc<std::sync::Mutex<Vec<cordis::core::TraceRecord>>>);
-    impl cordis::core::TraceSink for TraceCollector {
-        fn record(&self, rec: cordis::core::TraceRecord) {
+    struct TraceCollector(Arc<std::sync::Mutex<Vec<corin::core::TraceRecord>>>);
+    impl corin::core::TraceSink for TraceCollector {
+        fn record(&self, rec: corin::core::TraceRecord) {
             self.0.lock().unwrap().push(rec);
         }
     }
 
-    let assert_network_payload = |payload: &cordis::core::ErrorPayload| {
+    let assert_network_payload = |payload: &corin::core::ErrorPayload| {
         assert!(
             payload.error.contains("upstream reset mid-stream"),
             "payload.error={}",
@@ -299,7 +299,7 @@ async fn batch3_slow_json_consumer_receives_deltas_and_terminal_error_partial() 
         .unwrap_err();
     assert_network_payload(
         complete_err
-            .downcast_ref::<cordis::core::ErrorPayload>()
+            .downcast_ref::<corin::core::ErrorPayload>()
             .expect("complete must preserve the structured mid-stream ErrorPayload"),
     );
 
@@ -334,14 +334,14 @@ async fn batch3_slow_json_consumer_receives_deltas_and_terminal_error_partial() 
         .await
         .expect_err("terminal Error event must be followed by Err, not clean EOF");
     let payload = transport_err
-        .downcast_ref::<cordis::core::ErrorPayload>()
+        .downcast_ref::<corin::core::ErrorPayload>()
         .expect("stream transport failure must preserve structured ErrorPayload");
     assert_network_payload(payload);
 
     for _ in 0..50 {
         let traced = traces.lock().unwrap().iter().any(|rec| {
             rec.name.as_ref() == "provider@1.stream"
-                && rec.outcome == cordis::core::Outcome::Err("provider.network".into())
+                && rec.outcome == corin::core::Outcome::Err("provider.network".into())
         });
         if traced {
             break;
@@ -357,7 +357,7 @@ async fn batch3_slow_json_consumer_receives_deltas_and_terminal_error_partial() 
     assert!(
         outcomes.contains(&(
             "provider@1.stream".to_string(),
-            cordis::core::Outcome::Err("provider.network".into())
+            corin::core::Outcome::Err("provider.network".into())
         )),
         "stream Trace must retain the provider error code: {outcomes:?}"
     );
@@ -365,7 +365,7 @@ async fn batch3_slow_json_consumer_receives_deltas_and_terminal_error_partial() 
     app.close().await;
 }
 
-/// Batch 3 · #3 / Stage 2: `ProviderService` conforms strictly to Cordis ADR 0004 on BOTH
+/// Batch 3 · #3 / Stage 2: `ProviderService` conforms strictly to Corin ADR 0004 on BOTH
 /// `call_iface` and `call_iface_stream` (via `StreamSink::fail_error`): `ErrorPayload.error`
 /// is plain human-readable text and all machine-readable classification lives in structured fields.
 #[tokio::test]
@@ -411,8 +411,8 @@ async fn batch3_structured_abi_error_payload_and_stream_fail_error_contract() {
         .await
         .unwrap_err();
     let payload = err_rl
-        .downcast_ref::<cordis::core::ErrorPayload>()
-        .expect("cordis::core::Error must carry structured abi::ErrorPayload");
+        .downcast_ref::<corin::core::ErrorPayload>()
+        .expect("corin::core::Error must carry structured abi::ErrorPayload");
     assert!(
         payload.error.contains("too many requests"),
         "payload.error={}",
@@ -442,7 +442,7 @@ async fn batch3_structured_abi_error_payload_and_stream_fail_error_contract() {
         .await
         .expect_err("async complete failure must settle stream with ErrorPayload");
     let stream_payload = stream_err
-        .downcast_ref::<cordis::core::ErrorPayload>()
+        .downcast_ref::<corin::core::ErrorPayload>()
         .expect("AsyncStream::next() must preserve structured abi::ErrorPayload");
     assert!(
         stream_payload.error.contains("too many requests"),
@@ -478,7 +478,7 @@ async fn batch3_structured_abi_error_payload_and_stream_fail_error_contract() {
         .await
         .unwrap_err();
     let bad_payload = err_bad
-        .downcast_ref::<cordis::core::ErrorPayload>()
+        .downcast_ref::<corin::core::ErrorPayload>()
         .expect("BadRequest must carry structured abi::ErrorPayload");
     assert_eq!(bad_payload.code, "provider.bad_request");
     assert_eq!(bad_payload.category, "business");
@@ -565,7 +565,7 @@ async fn atomic_config_structured_t2_error_and_header_dedup() {
         .await
         .unwrap_err();
     let payload = err
-        .downcast_ref::<cordis::core::ErrorPayload>()
+        .downcast_ref::<corin::core::ErrorPayload>()
         .expect("model_not_found must carry structured abi::ErrorPayload");
     assert_eq!(payload.code, "provider.model_not_found");
     assert_eq!(payload.detail["kind"]["kind"], "model_not_found");
@@ -624,7 +624,7 @@ async fn atomic_config_structured_t2_error_and_header_dedup() {
 
 #[test]
 fn provider_config_schema_matches_config_struct_fields_and_roundtrips() {
-    use cordis::core::Plugin;
+    use corin::core::Plugin;
     use elfin_provider::{
         ProviderPlugin, ProviderPluginConfig, RetryConfig, StreamLimits, TimeoutConfig,
     };

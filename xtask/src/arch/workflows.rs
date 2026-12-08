@@ -412,7 +412,7 @@ fn yaml_lookup_str_ci<'a>(map: &'a serde_yaml::Mapping, key: &str) -> YamlScalar
 }
 
 /// Case-insensitive YAML `env:` lookup (prevents Windows runner lowercase overrides such as
-/// `cordis_test_block_external_egress: '0'` or `rustup_toolchain: stable`). Fails closed if two
+/// `corin_test_block_external_egress: '0'` or `rustup_toolchain: stable`). Fails closed if two
 /// case-variant keys coexist in the same `env:` mapping.
 fn yaml_lookup_env_var<'a>(map: &'a serde_yaml::Mapping, var: &str) -> YamlScalarLookup<'a> {
     let Some(env_val) = map.get(YamlValue::String("env".to_string())) else {
@@ -544,7 +544,7 @@ pub(crate) fn step_is_canonical_toolchain_verify(
 }
 
 /// Canonical single-line CI test entrypoint contract: forces all CI test runs through `xtask test`,
-/// which unconditionally injects `CORDIS_TEST_BLOCK_EXTERNAL_EGRESS=1` at runtime.
+/// which unconditionally injects `CORIN_TEST_BLOCK_EXTERNAL_EGRESS=1` at runtime.
 pub(crate) fn step_is_canonical_test_run(step_map: &serde_yaml::Mapping) -> bool {
     if !step_is_unconditional_and_blocking(step_map) || !step_shell_is_safe(step_map) {
         return false;
@@ -559,12 +559,12 @@ pub(crate) fn step_is_canonical_test_run(step_map: &serde_yaml::Mapping) -> bool
     trimmed == "cargo run --locked -p xtask -- test" || trimmed == "cargo xtask test"
 }
 
-/// Any mention of `CORDIS_TEST_BLOCK_EXTERNAL_EGRESS` inside a CI `run:` script is forbidden:
+/// Any mention of `CORIN_TEST_BLOCK_EXTERNAL_EGRESS` inside a CI `run:` script is forbidden:
 /// the guard is owned exclusively by YAML `env:` and `xtask test`.
 fn script_touches_egress_var(run_script: &str) -> bool {
     run_script
         .to_ascii_uppercase()
-        .contains("CORDIS_TEST_BLOCK_EXTERNAL_EGRESS")
+        .contains("CORIN_TEST_BLOCK_EXTERNAL_EGRESS")
 }
 
 /// Reject non-canonical direct `cargo test` / `nextest` calls in CI workflows so tests cannot
@@ -735,16 +735,16 @@ pub(crate) fn check_toolchain_and_ci_egress(repo_root: &Path, workflows_dir: &Pa
             }
         }
         let is_ci_workflow = name == "ci.yml" || workflow_triggers_on_push_or_pr(root_map);
-        let top_egress = yaml_lookup_env_var(root_map, "CORDIS_TEST_BLOCK_EXTERNAL_EGRESS");
+        let top_egress = yaml_lookup_env_var(root_map, "CORIN_TEST_BLOCK_EXTERNAL_EGRESS");
         match top_egress {
             YamlScalarLookup::NonString(val) => {
                 problems.push(format!(
-                    "{name}: workflow 顶层 `env.CORDIS_TEST_BLOCK_EXTERNAL_EGRESS` 必须是字符串 `'1'`，实际为非字符串 YAML 值 `{val:?}`（fail closed）"
+                    "{name}: workflow 顶层 `env.CORIN_TEST_BLOCK_EXTERNAL_EGRESS` 必须是字符串 `'1'`，实际为非字符串 YAML 值 `{val:?}`（fail closed）"
                 ));
             }
             YamlScalarLookup::DuplicateCaseKeys => {
                 problems.push(format!(
-                    "{name}: workflow 顶层 `env` 中存在多个大小写不同的 `CORDIS_TEST_BLOCK_EXTERNAL_EGRESS` 键（fail closed）"
+                    "{name}: workflow 顶层 `env` 中存在多个大小写不同的 `CORIN_TEST_BLOCK_EXTERNAL_EGRESS` 键（fail closed）"
                 ));
             }
             _ => {}
@@ -781,16 +781,16 @@ pub(crate) fn check_toolchain_and_ci_egress(repo_root: &Path, workflows_dir: &Pa
                 }
             }
             // GitHub Actions `env` 遵循最内层覆盖外层：step > job > workflow（大小写不敏感，非字符串或重复键均 fail closed）。
-            let job_egress_raw = yaml_lookup_env_var(job_map, "CORDIS_TEST_BLOCK_EXTERNAL_EGRESS");
+            let job_egress_raw = yaml_lookup_env_var(job_map, "CORIN_TEST_BLOCK_EXTERNAL_EGRESS");
             match job_egress_raw {
                 YamlScalarLookup::NonString(val) => {
                     problems.push(format!(
-                        "{name}:{job_name}: job 级 `env.CORDIS_TEST_BLOCK_EXTERNAL_EGRESS` 必须是字符串 `'1'`，实际为非字符串 YAML 值 `{val:?}`（fail closed）"
+                        "{name}:{job_name}: job 级 `env.CORIN_TEST_BLOCK_EXTERNAL_EGRESS` 必须是字符串 `'1'`，实际为非字符串 YAML 值 `{val:?}`（fail closed）"
                     ));
                 }
                 YamlScalarLookup::DuplicateCaseKeys => {
                     problems.push(format!(
-                        "{name}:{job_name}: job 级 `env` 中存在多个大小写不同的 `CORDIS_TEST_BLOCK_EXTERNAL_EGRESS` 键（fail closed）"
+                        "{name}:{job_name}: job 级 `env` 中存在多个大小写不同的 `CORIN_TEST_BLOCK_EXTERNAL_EGRESS` 键（fail closed）"
                     ));
                 }
                 _ => {}
@@ -872,16 +872,16 @@ pub(crate) fn check_toolchain_and_ci_egress(repo_root: &Path, workflows_dir: &Pa
                     }
                 }
                 let step_egress_raw =
-                    yaml_lookup_env_var(step_map, "CORDIS_TEST_BLOCK_EXTERNAL_EGRESS");
+                    yaml_lookup_env_var(step_map, "CORIN_TEST_BLOCK_EXTERNAL_EGRESS");
                 match step_egress_raw {
                     YamlScalarLookup::NonString(val) => {
                         problems.push(format!(
-                            "{name}:{job_name}: step 级 `env.CORDIS_TEST_BLOCK_EXTERNAL_EGRESS` 必须是字符串 `'1'`，实际为非字符串 YAML 值 `{val:?}`（fail closed）"
+                            "{name}:{job_name}: step 级 `env.CORIN_TEST_BLOCK_EXTERNAL_EGRESS` 必须是字符串 `'1'`，实际为非字符串 YAML 值 `{val:?}`（fail closed）"
                         ));
                     }
                     YamlScalarLookup::DuplicateCaseKeys => {
                         problems.push(format!(
-                            "{name}:{job_name}: step 级 `env` 中存在多个大小写不同的 `CORDIS_TEST_BLOCK_EXTERNAL_EGRESS` 键（fail closed）"
+                            "{name}:{job_name}: step 级 `env` 中存在多个大小写不同的 `CORIN_TEST_BLOCK_EXTERNAL_EGRESS` 键（fail closed）"
                         ));
                     }
                     _ => {}
@@ -914,7 +914,7 @@ pub(crate) fn check_toolchain_and_ci_egress(repo_root: &Path, workflows_dir: &Pa
                 all_test_steps_block_egress = false;
                 if is_ci_workflow || (name == "ci.yml" && job_name == "test") {
                     problems.push(format!(
-                        "{name}:{job_name}: CI step 脚本禁止直接操作 `CORDIS_TEST_BLOCK_EXTERNAL_EGRESS`（必须仅由 YAML `env` 与 `xtask test` 管控，fail closed）"
+                        "{name}:{job_name}: CI step 脚本禁止直接操作 `CORIN_TEST_BLOCK_EXTERNAL_EGRESS`（必须仅由 YAML `env` 与 `xtask test` 管控，fail closed）"
                     ));
                 }
             }
@@ -942,14 +942,14 @@ pub(crate) fn check_toolchain_and_ci_egress(repo_root: &Path, workflows_dir: &Pa
             }
             if is_ci_workflow && has_canonical_test && !all_test_steps_block_egress {
                 problems.push(format!(
-                    "{name}:{job_name}: CI workflow 中运行测试的 job 必须设置 `env.CORDIS_TEST_BLOCK_EXTERNAL_EGRESS: '1'` 以阻断外网出站"
+                    "{name}:{job_name}: CI workflow 中运行测试的 job 必须设置 `env.CORIN_TEST_BLOCK_EXTERNAL_EGRESS: '1'` 以阻断外网出站"
                 ));
             }
         }
     }
     if !saw_ci_egress_guard {
         problems.push(
-            "ci.yml 的 `test` job 必须包含规范测试步骤 `cargo run --locked -p xtask -- test` 并设置 `env.CORDIS_TEST_BLOCK_EXTERNAL_EGRESS: '1'`".to_string(),
+            "ci.yml 的 `test` job 必须包含规范测试步骤 `cargo run --locked -p xtask -- test` 并设置 `env.CORIN_TEST_BLOCK_EXTERNAL_EGRESS: '1'`".to_string(),
         );
     }
     problems

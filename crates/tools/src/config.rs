@@ -250,11 +250,11 @@ pub(crate) fn tools_config_schema_properties() -> serde_json::Map<String, serde_
     .unwrap_or_default()
 }
 
-/// Apply Cordis `volatile_paths` updates onto a [`ToolsPluginConfig`] snapshot.
+/// Apply Corin `volatile_paths` updates onto a [`ToolsPluginConfig`] snapshot.
 pub(crate) fn apply_volatile_tools_config(
     cfg: &mut ToolsPluginConfig,
-    values: &[(String, cordis::core::Config)],
-) -> cordis::core::Result<()> {
+    values: &[(String, corin::core::Config)],
+) -> corin::core::Result<()> {
     for (path, val) in values {
         match path.as_str() {
             "default_shell_timeout_ms" => {

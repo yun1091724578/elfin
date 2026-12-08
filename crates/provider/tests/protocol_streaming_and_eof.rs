@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use bytes::Bytes;
-use cordis::core::{App, CancelToken};
+use corin::core::{App, CancelToken};
 use elfin_provider::{
     parse_retry_after, transform_messages, AnthropicAdapter, Api, ApiAdapter, AssistantMessage,
     AssistantMessageEvent, ContentBlock, Context, DecoderSink, HttpRequest, HttpResponse,
@@ -253,14 +253,14 @@ async fn backpressure_terminal_delivery_empty_retry_encrypted_thinking_and_strea
         None
     );
 
-    // 6. JSON call_iface_stream inherits correlation_id from host Cordis scope (`with_correlation`);
+    // 6. JSON call_iface_stream inherits correlation_id from host Corin scope (`with_correlation`);
     //    `caller_meta` (`ctx.intercept`) is ignored.
     let seen_stream_cid: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     struct StreamCidTransport(Arc<Mutex<Option<String>>>);
     #[async_trait]
     impl HttpTransport for StreamCidTransport {
         async fn send(&self, _req: HttpRequest) -> elfin_provider::Result<HttpResponse> {
-            *self.0.lock().unwrap() = cordis::core::current_correlation_id().map(|s| s.to_string());
+            *self.0.lock().unwrap() = corin::core::current_correlation_id().map(|s| s.to_string());
             let mut h = BTreeMap::new();
             h.insert("content-type".to_string(), "text/event-stream".to_string());
             let sse = b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_vec();
@@ -283,7 +283,7 @@ async fn backpressure_terminal_delivery_empty_retry_encrypted_thinking_and_strea
     )
     .await
     .unwrap();
-    // Direct Ctx::with_correlation("follow-up-review") -> call_iface_stream (root cause fixed in rust-cordis-core 0.1.4!).
+    // Direct Ctx::with_correlation("follow-up-review") -> call_iface_stream (root cause fixed in corin-core 0.1.4!).
     let mut direct_stream = app
         .root
         .with_correlation("follow-up-review")

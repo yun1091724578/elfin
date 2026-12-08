@@ -21,7 +21,7 @@ Commands:
                Verify that the active `rustc --version` matches exact version `<ver>`
   lock-check   Run only the Cargo.lock Windows-GNU hygiene guard
   fmt          cargo fmt --all -- --check
-  test         cargo test --workspace --locked (with CORDIS_TEST_BLOCK_EXTERNAL_EGRESS=1)
+  test         cargo test --workspace --locked (with CORIN_TEST_BLOCK_EXTERNAL_EGRESS=1)
   eval         cargo run --locked --offline -p elfin-eval -- [args]
   clippy       cargo clippy --workspace --all-targets --locked -- -D warnings
   ci           fmt + arch + test + clippy
@@ -247,7 +247,7 @@ fn run(args: &[&str], block_external_egress: bool) -> i32 {
     let mut cmd = Command::new(&cargo);
     cmd.args(args).current_dir(workspace_root());
     if block_external_egress {
-        cmd.env("CORDIS_TEST_BLOCK_EXTERNAL_EGRESS", "1");
+        cmd.env("CORIN_TEST_BLOCK_EXTERNAL_EGRESS", "1");
     }
     match cmd.status() {
         Ok(status) => status.code().unwrap_or(1),

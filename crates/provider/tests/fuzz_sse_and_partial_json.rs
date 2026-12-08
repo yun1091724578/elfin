@@ -8,7 +8,7 @@ struct Rng(u64);
 
 impl Rng {
     fn from_env() -> (Self, u64) {
-        let seed = std::env::var("CORDIS_PROP_SEED")
+        let seed = std::env::var("CORIN_PROP_SEED")
             .ok()
             .and_then(|s| s.parse::<u64>().ok())
             .unwrap_or(0xA5A5_5A5A_1234_5678);
@@ -75,7 +75,7 @@ impl Rng {
 }
 
 fn iters(default_iters: usize) -> usize {
-    std::env::var("CORDIS_PROP_ITERS")
+    std::env::var("CORIN_PROP_ITERS")
         .ok()
         .and_then(|s| s.parse::<usize>().ok())
         .filter(|&n| n > 0)

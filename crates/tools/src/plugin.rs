@@ -3,11 +3,11 @@ use crate::config::{
     ToolsPluginConfig, TOOLS_VOLATILE_PATHS,
 };
 use crate::service::{ToolsService, TOOLS_SERVICE_KEY};
-use cordis::core::{BoxFuture, Config, Ctx, Disposable, Plugin, ValidationError};
+use corin::core::{BoxFuture, Config, Ctx, Disposable, Plugin, ValidationError};
 use elfin_contracts::ToolsContractService;
 use std::sync::{Arc, RwLock};
 
-/// Cordis Tier-1 plugin mounting [`ToolsService`] on service key `"tools@1"`.
+/// Corin Tier-1 plugin mounting [`ToolsService`] on service key `"tools@1"`.
 pub struct ToolsPlugin {
     mounted: Arc<RwLock<Option<Arc<ToolsService>>>>,
 }
@@ -68,10 +68,10 @@ impl Plugin for ToolsPlugin {
             .collect()
     }
 
-    fn apply_volatile(&self, _ctx: &Ctx, values: &[(String, Config)]) -> cordis::core::Result<()> {
+    fn apply_volatile(&self, _ctx: &Ctx, values: &[(String, Config)]) -> corin::core::Result<()> {
         let svc = self
             .service()
-            .ok_or_else(|| -> cordis::core::Error { "elfin-tools is not mounted".into() })?;
+            .ok_or_else(|| -> corin::core::Error { "elfin-tools is not mounted".into() })?;
         svc.update_config(|cfg| apply_volatile_tools_config(cfg, values))
     }
 
@@ -84,18 +84,18 @@ impl Plugin for ToolsPlugin {
         Ok(raw)
     }
 
-    fn apply(&self, ctx: Ctx, config: Config) -> BoxFuture<cordis::core::Result<()>> {
+    fn apply(&self, ctx: Ctx, config: Config) -> BoxFuture<corin::core::Result<()>> {
         let mounted = Arc::clone(&self.mounted);
         Box::pin(async move {
             let parsed: ToolsPluginConfig = if config.is_null() {
                 ToolsPluginConfig::default()
             } else {
-                serde_json::from_value(config).map_err(|e| -> cordis::core::Error {
+                serde_json::from_value(config).map_err(|e| -> corin::core::Error {
                     format!("invalid elfin-tools config: {e}").into()
                 })?
             };
             let service = Arc::new(
-                ToolsService::new(parsed).map_err(|e| -> cordis::core::Error { Box::new(e) })?,
+                ToolsService::new(parsed).map_err(|e| -> corin::core::Error { Box::new(e) })?,
             );
             ToolsContractService::provide(&ctx, Arc::clone(&service))?;
             *mounted.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&service));

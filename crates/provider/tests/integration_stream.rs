@@ -1,4 +1,4 @@
-use cordis::core::{App, CancelToken};
+use corin::core::{App, CancelToken};
 use elfin_provider::{
     Api, AssistantMessage, AssistantMessageEvent, ContentBlock, Context, EmptyResponseReason,
     HttpTransport, Message, Model, ProviderErrorKind, ProviderPlugin, ProviderService,
@@ -572,8 +572,8 @@ async fn cancel_token_and_idle_timeout_with_heartbeat_reset() {
 }
 
 #[tokio::test]
-async fn cordis_plugin_dual_face_and_tape_record_replay() {
-    let sse = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello from cordis\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+async fn corin_plugin_dual_face_and_tape_record_replay() {
+    let sse = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello from corin\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
     let (base_url, _) =
         start_mock_server(vec![sse_reply(sse), sse_reply(sse), sse_reply(sse)]).await;
 
@@ -600,7 +600,7 @@ async fn cordis_plugin_dual_face_and_tape_record_replay() {
 
     let provider_plugin = Arc::new(ProviderPlugin::with_transport(recorder.clone()));
     app.plugin(
-        Arc::clone(&provider_plugin) as Arc<dyn cordis::core::Plugin>,
+        Arc::clone(&provider_plugin) as Arc<dyn corin::core::Plugin>,
         cfg,
     )
     .await
@@ -619,7 +619,7 @@ async fn cordis_plugin_dual_face_and_tape_record_replay() {
         )
         .await
         .unwrap();
-    assert_eq!(msg.text(), "hello from cordis");
+    assert_eq!(msg.text(), "hello from corin");
 
     // 2. JSON `call_iface` face (with correlation_id!)
     let session_ctx = app.root.with_correlation("sess-99");
@@ -637,7 +637,7 @@ async fn cordis_plugin_dual_face_and_tape_record_replay() {
         .await
         .unwrap();
     let wire_msg: AssistantMessage = serde_json::from_value(wire_val).unwrap();
-    assert_eq!(wire_msg.text(), "hello from cordis");
+    assert_eq!(wire_msg.text(), "hello from corin");
 
     // 3. Streaming `call_stream` face
     let mut async_stream = session_ctx
@@ -657,7 +657,7 @@ async fn cordis_plugin_dual_face_and_tape_record_replay() {
     while let Some(chunk) = async_stream.next().await.unwrap() {
         let ev: AssistantMessageEvent = serde_json::from_value(chunk).unwrap();
         if let AssistantMessageEvent::Done { message, .. } = ev {
-            assert_eq!(message.text(), "hello from cordis");
+            assert_eq!(message.text(), "hello from corin");
             saw_done = true;
         }
     }
@@ -679,7 +679,7 @@ async fn cordis_plugin_dual_face_and_tape_record_replay() {
     let replay_plugin = Arc::new(ProviderPlugin::with_transport(replay_transport));
     replay_app
         .plugin(
-            Arc::clone(&replay_plugin) as Arc<dyn cordis::core::Plugin>,
+            Arc::clone(&replay_plugin) as Arc<dyn corin::core::Plugin>,
             json!({
                 "providers": {
                     "local": {
@@ -706,7 +706,7 @@ async fn cordis_plugin_dual_face_and_tape_record_replay() {
         )
         .await
         .unwrap();
-    assert_eq!(replayed.text(), "hello from cordis");
+    assert_eq!(replayed.text(), "hello from corin");
     assert_eq!(replayed.api, Api::OpenAiCompletions);
 
     let _ = BTreeMap::<String, String>::new();

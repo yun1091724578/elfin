@@ -1,4 +1,4 @@
-use cordis::core::App;
+use corin::core::App;
 use elfin_provider::{
     AssistantMessageEvent, ContentBlock, Context, MaxTokensField, Message, Model, OpenAiCompat,
     ProviderPlugin, ReqwestTransport, SecretString, StreamOptions, TapeRecorder, ThinkingFormat,
@@ -22,7 +22,7 @@ async fn test_provider(label: &str, model: Model, api_key: String, with_tool: bo
     let app = App::new();
     let plugin = Arc::new(ProviderPlugin::with_transport(recorder.clone()));
     app.plugin(
-        Arc::clone(&plugin) as Arc<dyn cordis::core::Plugin>,
+        Arc::clone(&plugin) as Arc<dyn corin::core::Plugin>,
         json!(null),
     )
     .await

@@ -1,8 +1,8 @@
-//! Read-only observation plane ([`RunObserver`]) & built-in [`CordisEventObserver`] bridging
-//! engine lifecycle events onto Cordis `Ctx::emit` (ADR 0002 D1: observations use `ctx.emit`;
+//! Read-only observation plane ([`RunObserver`]) & built-in [`CorinEventObserver`] bridging
+//! engine lifecycle events onto Corin `Ctx::emit` (ADR 0002 D1: observations use `ctx.emit`;
 //! decisions stay on in-process traits).
 
-use cordis::core::{BoxFuture, Ctx, Dyn};
+use corin::core::{BoxFuture, Ctx, Dyn};
 use elfin_ir::{AgentEvent, AgentEventEnvelope};
 use std::sync::Arc;
 
@@ -38,20 +38,20 @@ pub trait RunObserver: Send + Sync {
     fn on_event<'a>(&'a self, ctx: &'a Ctx, envelope: &'a AgentEventEnvelope) -> BoxFuture<()>;
 }
 
-/// Built-in observer dispatching read-only `agent/*` lifecycle events onto Cordis `Ctx::emit`.
+/// Built-in observer dispatching read-only `agent/*` lifecycle events onto Corin `Ctx::emit`.
 ///
 /// - By default skips hot per-token `AgentEvent::ModelEvent` deltas (`include_model_events = false`)
-///   so the Cordis event bus is never flooded with token-level broadcasts.
+///   so the Corin event bus is never flooded with token-level broadcasts.
 /// - Emits both the specific lifecycle topic (e.g. `agent/tool_started`, `agent/run_finished`)
 ///   and optionally the catch-all `agent/event` topic, passing `Dyn::new(envelope.clone())`.
 #[derive(Debug, Clone)]
-pub struct CordisEventObserver {
+pub struct CorinEventObserver {
     pub include_model_events: bool,
     pub include_tool_deltas: bool,
     pub emit_wildcard_topic: bool,
 }
 
-impl Default for CordisEventObserver {
+impl Default for CorinEventObserver {
     fn default() -> Self {
         Self {
             include_model_events: false,
@@ -61,7 +61,7 @@ impl Default for CordisEventObserver {
     }
 }
 
-impl CordisEventObserver {
+impl CorinEventObserver {
     pub fn with_model_events(mut self, include: bool) -> Self {
         self.include_model_events = include;
         self
@@ -78,7 +78,7 @@ impl CordisEventObserver {
     }
 }
 
-impl RunObserver for CordisEventObserver {
+impl RunObserver for CorinEventObserver {
     fn wants_model_events(&self) -> bool {
         self.include_model_events
     }

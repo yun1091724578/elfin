@@ -57,7 +57,7 @@ fn default_max_summary_tokens() -> Option<u32> {
     Some(DEFAULT_MAX_SUMMARY_TOKENS)
 }
 
-/// Cordis plugin configuration for [`crate::ContextPlugin`] (`context@1`).
+/// Corin plugin configuration for [`crate::ContextPlugin`] (`context@1`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ContextPluginConfig {

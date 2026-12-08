@@ -1,13 +1,13 @@
-//! Session-scoped `"approval@1"` Cordis service built with `rust-cordis`'s
-//! `#[cordis::service]` / `#[cordis::service_impl]` macros (`CallContext` + `trace_native_calls`).
+//! Session-scoped `"approval@1"` Corin service built with `corin`'s
+//! `#[corin::service]` / `#[corin::service_impl]` macros (`CallContext` + `trace_native_calls`).
 
 use crate::config::ApprovalMode;
 use crate::error::{EngineError, EngineErrorKind, EngineResult};
 use crate::policy::tool::{
     ApprovalDecision, ApprovalProvider, GovernedToolPolicy, ToolCallContext, ToolPolicy,
 };
-use cordis::core::{BoxFuture, CallOptions, CancelToken, Config, Ctx, Plugin, Result};
-use cordis::{CallContext, ErrorPayload};
+use corin::core::{BoxFuture, CallOptions, CancelToken, Config, Ctx, Plugin, Result};
+use corin::{CallContext, ErrorPayload};
 pub use elfin_contracts::{ApprovalContract, ApprovalContractClient, ApprovalContractService};
 use elfin_ir::{ApprovalRequest, ApprovalResponse, APPROVAL_SERVICE_KEY};
 use std::collections::{HashMap, HashSet};
@@ -61,7 +61,7 @@ impl SessionApprovalService {
     }
 }
 
-#[cordis::service_impl]
+#[corin::service_impl]
 impl ApprovalContract for SessionApprovalService {
     async fn decide(
         &self,
@@ -137,7 +137,7 @@ impl ApprovalContract for SessionApprovalService {
     }
 }
 
-/// Cordis T1 plugin mounting [`SessionApprovalService`] on `"approval@1"`.
+/// Corin T1 plugin mounting [`SessionApprovalService`] on `"approval@1"`.
 pub struct SessionApprovalPlugin {
     service: Arc<SessionApprovalService>,
 }
@@ -176,14 +176,14 @@ impl Plugin for SessionApprovalPlugin {
     }
 }
 
-/// Fail-closed [`ApprovalProvider`] delegating to Cordis `"approval@1"` via [`ApprovalContractClient`].
+/// Fail-closed [`ApprovalProvider`] delegating to Corin `"approval@1"` via [`ApprovalContractClient`].
 #[derive(Clone)]
-pub struct CordisApprovalProvider {
+pub struct CorinApprovalProvider {
     ctx: Ctx,
     require_service: bool,
 }
 
-impl CordisApprovalProvider {
+impl CorinApprovalProvider {
     pub fn new(ctx: Ctx) -> Self {
         Self {
             ctx,
@@ -208,11 +208,11 @@ pub fn build_default_tool_policy(
         ApprovalMode::AllowAll => GovernedToolPolicy::new().with_require_approval_for_writes(false),
         ApprovalMode::FailClosedWrites => GovernedToolPolicy::new()
             .with_require_approval_for_writes(true)
-            .with_approval_provider(Arc::new(CordisApprovalProvider::new(ctx.clone()))),
+            .with_approval_provider(Arc::new(CorinApprovalProvider::new(ctx.clone()))),
         ApprovalMode::Auto => GovernedToolPolicy::new()
             .with_require_approval_for_writes(true)
             .with_approval_provider(Arc::new(
-                CordisApprovalProvider::with_auto_allow_when_unmounted(ctx.clone()),
+                CorinApprovalProvider::with_auto_allow_when_unmounted(ctx.clone()),
             )),
     };
     if let Some(dir) = spill_dir.map(str::trim).filter(|s| !s.is_empty()) {
@@ -224,7 +224,7 @@ pub fn build_default_tool_policy(
     Arc::new(governed)
 }
 
-impl ApprovalProvider for CordisApprovalProvider {
+impl ApprovalProvider for CorinApprovalProvider {
     fn approve(
         &self,
         req: ToolCallContext,
@@ -242,7 +242,7 @@ impl ApprovalProvider for CordisApprovalProvider {
                 }
                 return Ok(ApprovalDecision::Deny {
                     reason: format!(
-                        "Cordis `{APPROVAL_SERVICE_KEY}` service is not mounted (fail-closed)"
+                        "Corin `{APPROVAL_SERVICE_KEY}` service is not mounted (fail-closed)"
                     ),
                 });
             }
@@ -281,8 +281,8 @@ impl ApprovalProvider for CordisApprovalProvider {
     }
 }
 
-fn error_is_cancel(err: &cordis::core::Error) -> bool {
-    let payload = cordis::core::to_error_payload(err.as_ref());
+fn error_is_cancel(err: &corin::core::Error) -> bool {
+    let payload = corin::core::to_error_payload(err.as_ref());
     payload.category == "cancel" || payload.code == "host_cancel"
 }
 
@@ -291,8 +291,8 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn cordis_approval_provider_maps_server_host_cancel_payload_to_cancelled() {
-        use cordis::core::{
+    async fn corin_approval_provider_maps_server_host_cancel_payload_to_cancelled() {
+        use corin::core::{
             App, BoxFuture, CallContext, Config, Dyn, ErrorPayload, ExternService, Plugin,
         };
 
@@ -312,12 +312,12 @@ mod tests {
                 _call_ctx: CallContext,
                 _method: String,
                 _args: Config,
-            ) -> BoxFuture<cordis::core::Result<Config>> {
+            ) -> BoxFuture<corin::core::Result<Config>> {
                 Box::pin(async move {
                     let payload = ErrorPayload::new("approval cancelled on server")
                         .with_code("host_cancel")
                         .with_category("cancel");
-                    Err(Box::new(payload) as cordis::core::Error)
+                    Err(Box::new(payload) as corin::core::Error)
                 })
             }
         }
@@ -327,7 +327,7 @@ mod tests {
             fn name(&self) -> &str {
                 "test-cancel-approval"
             }
-            fn apply(&self, ctx: Ctx, _config: Config) -> BoxFuture<cordis::core::Result<()>> {
+            fn apply(&self, ctx: Ctx, _config: Config) -> BoxFuture<corin::core::Result<()>> {
                 Box::pin(async move {
                     let svc = Arc::new(CancelApprovalSvc);
                     let dyn_svc = Dyn::shared(Arc::clone(&svc)).with_adapter(svc);
@@ -342,7 +342,7 @@ mod tests {
             .await
             .expect("mount");
 
-        let provider = CordisApprovalProvider::new(app.root.clone());
+        let provider = CorinApprovalProvider::new(app.root.clone());
         let caller_cancel = CancelToken::new();
         let err = provider
             .approve(

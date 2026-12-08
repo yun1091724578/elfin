@@ -16,7 +16,7 @@ use crate::session::{
     Clock, SessionAppend, SessionCoordinator, SessionRecord, SessionStore, StoreCallCtx,
 };
 use crate::tools::{make_not_started_result, PendingCall, TOOL_OUTCOME_UNKNOWN_PREFIX};
-use cordis::core::CancelToken;
+use corin::core::CancelToken;
 use elfin_ir::{
     AssistantMessage, CompactionCheckpoint, ContentBlock, Message, ToolResultMessage, UserContent,
 };

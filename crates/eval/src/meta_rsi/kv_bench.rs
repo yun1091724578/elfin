@@ -1,7 +1,7 @@
 use crate::app::close_on_error;
 use bytes::Bytes;
-use cordis::core::run_blocking_io;
-use cordis::core::{App, CallOptions, CancelToken};
+use corin::core::run_blocking_io;
+use corin::core::{App, CallOptions, CancelToken};
 use elfin_context::ContextPlugin;
 use elfin_contracts::EngineContractClient;
 use elfin_engine::{
@@ -169,7 +169,7 @@ pub(crate) fn sse_text(content: &str, id: &str) -> String {
 
 fn setup_long_horizon_ws_sync() -> std::io::Result<PathBuf> {
     let seq = META_SEQ.fetch_add(1, Ordering::Relaxed);
-    let root = std::env::temp_dir().join(format!("cordis_lh_kv_{}_{seq}", std::process::id()));
+    let root = std::env::temp_dir().join(format!("corin_lh_kv_{}_{seq}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(root.join("src"))?;
     for i in 0..6 {

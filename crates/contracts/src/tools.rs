@@ -1,8 +1,8 @@
-use cordis::core::StreamSink;
-use cordis::{CallContext, ErrorPayload};
+use corin::core::StreamSink;
+use corin::{CallContext, ErrorPayload};
 use elfin_ir::{ToolExecutionOutput, ToolExecutionRequest, ToolSpec};
 
-#[cordis::service(name = "tools", version = 1, envelope = "object", stream_window = 32)]
+#[corin::service(name = "tools", version = 1, envelope = "object", stream_window = 32)]
 pub trait ToolsContract {
     async fn list(&self, ctx: CallContext) -> std::result::Result<Vec<ToolSpec>, ErrorPayload>;
 

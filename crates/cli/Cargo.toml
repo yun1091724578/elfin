@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish = false
-description = "Minimal Cordis CLI/TUI plugin and binary entry point for elfin"
+description = "Minimal Corin CLI/TUI plugin and binary entry point for elfin"
 
 [[bin]]
 name = "elfin"
@@ -19,7 +19,7 @@ elfin-provider.workspace = true
 elfin-tools.workspace = true
 elfin-session.workspace = true
 elfin-engine.workspace = true
-cordis.workspace = true
+corin.workspace = true
 tokio = { workspace = true, features = ["signal"] }
 serde.workspace = true
 serde_json.workspace = true

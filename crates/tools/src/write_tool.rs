@@ -11,7 +11,7 @@ use crate::fs_tools::{
     normalize_lf, read_regular_file_bounded, FileEol, ReadBoundedError, ReadLedger,
 };
 use crate::sandbox::WorkspaceSandbox;
-use cordis::core::CancelToken;
+use corin::core::CancelToken;
 use elfin_ir::{ToolDefinition, ToolExecutionOutput, ToolSpec};
 use serde::Deserialize;
 use serde_json::{json, Value};

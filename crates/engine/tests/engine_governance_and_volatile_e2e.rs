@@ -1,4 +1,4 @@
-use cordis::core::{
+use corin::core::{
     App, BoxFuture, CallContext, CancelToken, Config, Ctx, Dyn, ErrorPayload, ExternService,
     Plugin, StreamSink,
 };
@@ -20,9 +20,7 @@ use common::*;
 #[tokio::test]
 async fn t15_phase3_approval_service_read_only_mode_and_p2_fixes() {
     type ApprovalHandler = Arc<
-        dyn Fn(ApprovalRequest, CancelToken) -> BoxFuture<cordis::core::Result<Value>>
-            + Send
-            + Sync,
+        dyn Fn(ApprovalRequest, CancelToken) -> BoxFuture<corin::core::Result<Value>> + Send + Sync,
     >;
     struct MockApprovalService {
         handler: ApprovalHandler,
@@ -45,7 +43,7 @@ async fn t15_phase3_approval_service_read_only_mode_and_p2_fixes() {
             call_ctx: CallContext,
             method: String,
             args: Config,
-        ) -> BoxFuture<cordis::core::Result<Config>> {
+        ) -> BoxFuture<corin::core::Result<Config>> {
             assert_eq!(method, "decide");
             let unwrapped = match args {
                 Value::Array(mut arr) if arr.len() == 1 => arr.remove(0),
@@ -65,7 +63,7 @@ async fn t15_phase3_approval_service_read_only_mode_and_p2_fixes() {
         fn provision(&self) -> Vec<String> {
             vec![APPROVAL_SERVICE_KEY.to_string()]
         }
-        fn apply(&self, ctx: Ctx, _config: Config) -> BoxFuture<cordis::core::Result<()>> {
+        fn apply(&self, ctx: Ctx, _config: Config) -> BoxFuture<corin::core::Result<()>> {
             let svc = Arc::clone(&self.svc);
             Box::pin(async move {
                 ctx.provide(
@@ -77,7 +75,7 @@ async fn t15_phase3_approval_service_read_only_mode_and_p2_fixes() {
         }
     }
 
-    // Subcase 1: `approval@1` Cordis service auto-wired by EnginePlugin — approve, deny, error
+    // Subcase 1: `approval@1` Corin service auto-wired by EnginePlugin — approve, deny, error
     //            fail-closed, read_only bypass, and cooperative cancellation propagation.
     {
         let approval_calls = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -107,12 +105,12 @@ async fn t15_phase3_approval_service_read_only_mode_and_p2_fixes() {
                         })
                         .unwrap()),
                         "c_err" => Err(Box::new(ErrorPayload::new("approval UI crashed"))
-                            as cordis::core::Error),
+                            as corin::core::Error),
                         "c_hang" => {
                             ia.notify_one();
                             cancel.cancelled().await;
                             co.store(true, Ordering::SeqCst);
-                            Err(Box::new(ErrorPayload::new("cancelled")) as cordis::core::Error)
+                            Err(Box::new(ErrorPayload::new("cancelled")) as corin::core::Error)
                         }
                         _ => Ok(serde_json::to_value(ApprovalResponse {
                             approved: false,
@@ -342,7 +340,7 @@ async fn t15_phase3_approval_service_read_only_mode_and_p2_fixes() {
                 _call_ctx: CallContext,
                 method: String,
                 _args: Config,
-            ) -> BoxFuture<cordis::core::Result<Config>> {
+            ) -> BoxFuture<corin::core::Result<Config>> {
                 Box::pin(async move {
                     if method == "list_models" {
                         Ok(json!([]))
@@ -357,7 +355,7 @@ async fn t15_phase3_approval_service_read_only_mode_and_p2_fixes() {
                 _method: String,
                 _args: Config,
                 sink: StreamSink,
-            ) -> BoxFuture<cordis::core::Result<()>> {
+            ) -> BoxFuture<corin::core::Result<()>> {
                 Box::pin(async move {
                     let empty_msg = AssistantMessage {
                         content: Vec::new(),
@@ -388,7 +386,7 @@ async fn t15_phase3_approval_service_read_only_mode_and_p2_fixes() {
             fn provision(&self) -> Vec<String> {
                 vec!["provider@1".to_string()]
             }
-            fn apply(&self, ctx: Ctx, _config: Config) -> BoxFuture<cordis::core::Result<()>> {
+            fn apply(&self, ctx: Ctx, _config: Config) -> BoxFuture<corin::core::Result<()>> {
                 Box::pin(async move {
                     let svc = Arc::new(EmptyDoneProvider);
                     ctx.provide(
@@ -420,7 +418,7 @@ async fn t15_phase3_approval_service_read_only_mode_and_p2_fixes() {
 
         // 3b. Period-2 A→B→A→B→A→B oscillation blocked + AllowWithArgs trace + unique spill cap.
         let spill_dir =
-            std::env::temp_dir().join(format!("cordis_phase3_spill_cap_{}", std::process::id()));
+            std::env::temp_dir().join(format!("corin_phase3_spill_cap_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&spill_dir);
 
         struct RewriteAndSpillPolicy {
@@ -576,7 +574,7 @@ async fn t16_phase4_config_schema_volatile_hot_update_and_call_auth_hook() {
     }
     let vpaths = engine_plugin.volatile_paths();
     assert!(!vpaths.is_empty());
-    cordis::core::validate_volatile_paths(&vpaths).expect("valid non-nested volatile paths");
+    corin::core::validate_volatile_paths(&vpaths).expect("valid non-nested volatile paths");
 
     // 2. Live volatile hot-update modifies runtime config WITHOUT remounting fiber or clearing
     //    existing in-memory sessions; invalid volatile payloads fail closed without mutation.
@@ -638,7 +636,7 @@ async fn t16_phase4_config_schema_volatile_hot_update_and_call_auth_hook() {
         fn optional_inject(&self) -> Vec<String> {
             vec![TOOLS_SERVICE_KEY.to_string()]
         }
-        fn apply(&self, ctx: Ctx, _config: Config) -> BoxFuture<cordis::core::Result<()>> {
+        fn apply(&self, ctx: Ctx, _config: Config) -> BoxFuture<corin::core::Result<()>> {
             let err_out = Arc::clone(&self.err_out);
             Box::pin(async move {
                 let res = ctx

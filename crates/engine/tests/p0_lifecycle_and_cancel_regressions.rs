@@ -1,6 +1,6 @@
 mod common;
 
-use cordis::core::{
+use corin::core::{
     App, BoxFuture, CallContext, CancelToken, Config, Ctx, Dyn, ExternService, Plugin,
 };
 use elfin_engine::{
@@ -257,7 +257,7 @@ impl ExternService for SimpleTools {
         _call_ctx: CallContext,
         method: String,
         args: Config,
-    ) -> BoxFuture<cordis::core::Result<Config>> {
+    ) -> BoxFuture<corin::core::Result<Config>> {
         match method.as_str() {
             "list" => {
                 let specs = self.specs.clone();
@@ -288,7 +288,7 @@ impl Plugin for SimpleToolsPlugin {
     fn provision(&self) -> Vec<String> {
         vec![TOOLS_SERVICE_KEY.to_string()]
     }
-    fn apply(&self, ctx: Ctx, _: Config) -> BoxFuture<cordis::core::Result<()>> {
+    fn apply(&self, ctx: Ctx, _: Config) -> BoxFuture<corin::core::Result<()>> {
         let svc = Arc::clone(&self.0);
         Box::pin(async move {
             ctx.provide(

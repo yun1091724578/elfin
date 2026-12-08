@@ -1,7 +1,7 @@
 use crate::config::{cli_config_schema, validate_cli_config, CliPluginConfig};
 use crate::io::{StdTerminalIo, TerminalIo};
 use crate::service::{CliService, CLI_SERVICE_KEY};
-use cordis::core::{BoxFuture, Config, Ctx, Dyn, Inject, Plugin, Result, ValidationError};
+use corin::core::{BoxFuture, Config, Ctx, Dyn, Inject, Plugin, Result, ValidationError};
 use elfin_contracts::EngineContractClient;
 use elfin_engine::ENGINE_SERVICE_KEY;
 use elfin_provider::{ProviderService, PROVIDER_SERVICE_KEY};
@@ -110,7 +110,7 @@ impl Plugin for CliPlugin {
             let parsed: CliPluginConfig = if config.is_null() {
                 CliPluginConfig::default()
             } else {
-                serde_json::from_value(config).map_err(|e| -> cordis::core::Error {
+                serde_json::from_value(config).map_err(|e| -> corin::core::Error {
                     format!("invalid elfin-cli config: {e}").into()
                 })?
             };

@@ -1,6 +1,6 @@
-//! Typed error taxonomy and Cordis ABI error mapping for `elfin-context` (`context@1`).
+//! Typed error taxonomy and Corin ABI error mapping for `elfin-context` (`context@1`).
 
-use cordis::core::ErrorPayload;
+use corin::core::ErrorPayload;
 use thiserror::Error;
 
 pub const ERROR_CODE_CONFIG: &str = "context.config";
@@ -64,7 +64,7 @@ impl ContextError {
 
 pub type ContextResult<T> = std::result::Result<T, ContextError>;
 
-/// Map a [`ContextError`] onto a structured Cordis [`ErrorPayload`].
+/// Map a [`ContextError`] onto a structured Corin [`ErrorPayload`].
 pub fn to_abi_error_payload(err: ContextError) -> ErrorPayload {
     match err.kind {
         ContextErrorKind::Config => ErrorPayload::new(err.message)

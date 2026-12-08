@@ -1,7 +1,7 @@
 use crate::app::close_on_error;
 use bytes::Bytes;
-use cordis::core::run_blocking_io;
-use cordis::core::{App, CallOptions, CancelToken};
+use corin::core::run_blocking_io;
+use corin::core::{App, CallOptions, CancelToken};
 use elfin_contracts::EngineContractClient;
 use elfin_engine::{
     EnginePlugin, RunRequest, SessionApprovalPlugin, SessionApprovalService, TurnBudget,
@@ -34,7 +34,7 @@ use crate::worktree::{
 
 fn create_regressed_worktree_sync(repo_root: &Path) -> Result<PathBuf, String> {
     let seq = META_SEQ.fetch_add(1, Ordering::Relaxed);
-    let wt = std::env::temp_dir().join(format!("cordis_meta_wt_{}_{seq}", std::process::id()));
+    let wt = std::env::temp_dir().join(format!("corin_meta_wt_{}_{seq}", std::process::id()));
     create_detached_worktree_sync(repo_root, &wt)?;
 
     // Inject the historical sliding-window microCompact regression (disabled `pruned_until`).

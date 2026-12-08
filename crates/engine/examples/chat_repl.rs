@@ -1,7 +1,7 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 //! Interactive / scripted multi-turn DeepSeek chat REPL powered by `elfin-engine`
-//! (`engine@1`) + `elfin-provider` (`provider@1`) on `rust-cordis 0.3.0`.
+//! (`engine@1`) + `elfin-provider` (`provider@1`) on `corin 0.3.0`.
 //!
 //! Usage (Windows GNU):
 //!   $env:DEEPSEEK_API_KEY = "sk-..."
@@ -23,7 +23,7 @@
 //!   --resume               (resume the existing persisted session without sending a new user turn)
 //!   --prompt "<message>"   (repeatable; runs scripted multi-turn chat and exits)
 
-use cordis::core::{App, BoxFuture, CancelToken};
+use corin::core::{App, BoxFuture, CancelToken};
 use elfin_contracts::{EngineContractClient, SessionContractClient};
 use elfin_engine::{
     AgentEvent, ApprovalDecision, ApprovalProvider, AssistantMessageEvent, EnginePlugin,

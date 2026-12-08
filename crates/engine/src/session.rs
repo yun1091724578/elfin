@@ -1,6 +1,6 @@
 use crate::config::EvictionPolicy;
 use crate::error::{preserve_remote_error, EngineError, EngineErrorKind, EngineResult};
-use cordis::core::{BoxFuture, CallOptions, CancelToken, Ctx, ErrorPayload};
+use corin::core::{BoxFuture, CallOptions, CancelToken, Ctx, ErrorPayload};
 use elfin_ir::{
     now_ms, CancelOutcome, Message, SessionAppendRequest, SessionContainsRequest,
     SessionDeleteRequest, SessionEvictIdleRequest, SessionForkRequest, SessionForkResponse,
@@ -136,7 +136,7 @@ impl RunIdGenerator for AtomicRunIdGenerator {
 // ============================================================================
 
 /// Async, incremental, CAS-protected storage seam allowing `elfin-engine` to run with
-/// either [`InMemorySessionStore`] or a Cordis `"session@1"` service ([`CordisSessionStore`]).
+/// either [`InMemorySessionStore`] or a Corin `"session@1"` service ([`CorinSessionStore`]).
 ///
 /// Session admission capacity (`max_sessions`) and eviction mode (`session_eviction`) are
 /// enforced centrally by `SessionCoordinator` from the active
@@ -622,14 +622,14 @@ impl SessionStore for InMemorySessionStore {
     }
 }
 
-/// Fail-closed [`SessionStore`] adapter delegating every operation to Cordis `"session@1"` via
+/// Fail-closed [`SessionStore`] adapter delegating every operation to Corin `"session@1"` via
 /// [`elfin_contracts::SessionContractClient`] (zero silent fallback to in-memory storage).
 #[derive(Clone)]
-pub struct CordisSessionStore {
+pub struct CorinSessionStore {
     ctx: Ctx,
 }
 
-impl CordisSessionStore {
+impl CorinSessionStore {
     pub fn new(ctx: Ctx) -> Self {
         Self { ctx }
     }
@@ -642,7 +642,7 @@ impl CordisSessionStore {
     ) -> EngineResult<T>
     where
         F: FnOnce(elfin_contracts::SessionContractClient) -> Fut,
-        Fut: std::future::Future<Output = cordis::core::Result<T>>,
+        Fut: std::future::Future<Output = corin::core::Result<T>>,
     {
         if self.ctx.get(SESSION_SERVICE_KEY).is_none() {
             return Err(EngineError::lifecycle_unavailable(format!(
@@ -660,7 +660,7 @@ impl CordisSessionStore {
     }
 }
 
-fn classify_session_call_error(method: &str, err: &cordis::core::Error) -> EngineError {
+fn classify_session_call_error(method: &str, err: &corin::core::Error) -> EngineError {
     let mut current: Option<&(dyn std::error::Error + 'static)> = Some(err.as_ref());
     while let Some(node) = current {
         if let Some(payload) = node.downcast_ref::<ErrorPayload>() {
@@ -679,7 +679,7 @@ fn classify_session_call_error(method: &str, err: &cordis::core::Error) -> Engin
     EngineError::lifecycle_unavailable(format!("session@1::{method} failed: {err}"))
 }
 
-impl SessionStore for CordisSessionStore {
+impl SessionStore for CorinSessionStore {
     fn is_persistent(&self) -> bool {
         true
     }

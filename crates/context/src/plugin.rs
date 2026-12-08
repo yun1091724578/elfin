@@ -1,17 +1,17 @@
-//! Cordis Tier-1 [`ContextPlugin`] mounting [`ContextService`] on `"context@1"`.
+//! Corin Tier-1 [`ContextPlugin`] mounting [`ContextService`] on `"context@1"`.
 
 use crate::config::{validate_config, ContextPluginConfig, MAX_OVERFLOW_RETRIES_HARD_CAP};
 use crate::error::ContextError;
 use crate::policy::{ContextPolicy, ContextSummarizer};
 use crate::service::ContextService;
-use cordis::core::{BoxFuture, Config, Ctx, Disposable, Plugin, ValidationError};
+use corin::core::{BoxFuture, Config, Ctx, Disposable, Plugin, ValidationError};
 use elfin_contracts::ContextContractService;
 use elfin_ir::CONTEXT_SERVICE_KEY;
 use std::sync::{Arc, RwLock};
 
 const PROVIDER_SERVICE_KEY: &str = "provider@1";
 
-/// Cordis Tier-1 plugin mounting [`ContextService`] on `"context@1"`.
+/// Corin Tier-1 plugin mounting [`ContextService`] on `"context@1"`.
 ///
 /// Declares `"provider@1"` in `optional_inject()` so `ProviderContextSummarizer` can delegate
 /// compaction summary generation when `auto_summarize = true`, while still allowing standalone
@@ -101,8 +101,8 @@ impl Plugin for ContextPlugin {
         ]
     }
 
-    fn apply_volatile(&self, _ctx: &Ctx, values: &[(String, Config)]) -> cordis::core::Result<()> {
-        let svc = self.service().ok_or_else(|| -> cordis::core::Error {
+    fn apply_volatile(&self, _ctx: &Ctx, values: &[(String, Config)]) -> corin::core::Result<()> {
+        let svc = self.service().ok_or_else(|| -> corin::core::Error {
             "elfin-context plugin is not mounted".into()
         })?;
         svc.update_config(|cfg| {
@@ -186,7 +186,7 @@ impl Plugin for ContextPlugin {
             }
             Ok(())
         })
-        .map_err(|e| -> cordis::core::Error { e.to_string().into() })
+        .map_err(|e| -> corin::core::Error { e.to_string().into() })
     }
 
     fn validate(&self, raw: Config) -> std::result::Result<Config, ValidationError> {
@@ -201,7 +201,7 @@ impl Plugin for ContextPlugin {
         Ok(raw)
     }
 
-    fn apply(&self, ctx: Ctx, config: Config) -> BoxFuture<cordis::core::Result<()>> {
+    fn apply(&self, ctx: Ctx, config: Config) -> BoxFuture<corin::core::Result<()>> {
         let custom_policy = self.custom_policy.clone();
         let custom_summarizer = self.custom_summarizer.clone();
         let mounted = Arc::clone(&self.mounted);
@@ -209,7 +209,7 @@ impl Plugin for ContextPlugin {
             let parsed: ContextPluginConfig = if config.is_null() {
                 ContextPluginConfig::default()
             } else {
-                serde_json::from_value(config).map_err(|e| -> cordis::core::Error {
+                serde_json::from_value(config).map_err(|e| -> corin::core::Error {
                     format!("invalid elfin-context config: {e}").into()
                 })?
             };

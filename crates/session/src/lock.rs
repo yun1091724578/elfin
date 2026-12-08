@@ -5,7 +5,7 @@
 //! hitting Win32 sharing violations.
 
 use crate::error::{SessionStoreError, SessionStoreResult};
-use cordis::core::CancelToken;
+use corin::core::CancelToken;
 use std::fs::{File, OpenOptions};
 use std::path::Path;
 use std::time::Duration;

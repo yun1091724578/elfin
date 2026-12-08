@@ -1,9 +1,9 @@
-//! In-process [`ContextPolicy`] bridge, [`CordisContextPolicy`] (`context@1`),
+//! In-process [`ContextPolicy`] bridge, [`CorinContextPolicy`] (`context@1`),
 //! [`PassThroughContextPolicy`] fallback, and wire recovery sanitization helpers.
 
 use crate::config::{ContextBackendMode, EnginePluginConfig};
 use crate::error::{preserve_remote_error, EngineError, EngineResult};
-use cordis::core::{BoxFuture, CallOptions, CancelToken, Ctx};
+use corin::core::{BoxFuture, CallOptions, CancelToken, Ctx};
 use elfin_ir::{
     CompactionCheckpoint, ContentBlock, Context, ContextOverflowRequest, ContextPrepareRequest,
     ContextPrepareResponse, Message, ToolChoice, ToolDefinition, UserContent,
@@ -91,25 +91,25 @@ pub(crate) fn resolve_context_policy(
     config: &EnginePluginConfig,
 ) -> std::result::Result<Arc<dyn ContextPolicy>, String> {
     let effective_mode = if config.require_context_service {
-        ContextBackendMode::CordisService
+        ContextBackendMode::CorinService
     } else {
         config.context_backend
     };
     match effective_mode {
         ContextBackendMode::Passthrough => Ok(Arc::new(PassThroughContextPolicy)),
-        ContextBackendMode::CordisService => {
+        ContextBackendMode::CorinService => {
             if ctx.get(CONTEXT_SERVICE_KEY).is_some() {
-                Ok(Arc::new(CordisContextPolicy))
+                Ok(Arc::new(CorinContextPolicy))
             } else {
                 Err(
-                    "context_backend=cordis_service (or require_context_service=true), but Cordis `context@1` service is not mounted (fail-closed)"
+                    "context_backend=corin_service (or require_context_service=true), but Corin `context@1` service is not mounted (fail-closed)"
                         .to_string(),
                 )
             }
         }
         ContextBackendMode::Auto => {
             if ctx.get(CONTEXT_SERVICE_KEY).is_some() {
-                Ok(Arc::new(CordisContextPolicy))
+                Ok(Arc::new(CorinContextPolicy))
             } else {
                 Ok(Arc::new(PassThroughContextPolicy))
             }
@@ -117,9 +117,9 @@ pub(crate) fn resolve_context_policy(
     }
 }
 
-/// [`ContextPolicy`] delegating projection & overflow recovery to Cordis Tier-1 `"context@1"`.
+/// [`ContextPolicy`] delegating projection & overflow recovery to Corin Tier-1 `"context@1"`.
 #[derive(Debug, Clone, Copy, Default)]
-pub struct CordisContextPolicy;
+pub struct CorinContextPolicy;
 
 fn build_prepare_request(view: &ContextView<'_>) -> ContextPrepareRequest {
     ContextPrepareRequest {
@@ -148,8 +148,8 @@ fn from_prepare_response(resp: ContextPrepareResponse) -> PreparedContext {
     }
 }
 
-fn map_context_rpc_error(err: cordis::core::Error, cancel: &CancelToken) -> EngineError {
-    let payload = cordis::core::to_error_payload(err.as_ref());
+fn map_context_rpc_error(err: corin::core::Error, cancel: &CancelToken) -> EngineError {
+    let payload = corin::core::to_error_payload(err.as_ref());
     if payload.category == "cancel"
         || matches!(payload.code.as_str(), "context.cancelled" | "host_cancel")
     {
@@ -170,7 +170,7 @@ fn map_context_rpc_error(err: cordis::core::Error, cancel: &CancelToken) -> Engi
     EngineError::protocol(format!("context@1 call failed: {err}"))
 }
 
-impl ContextPolicy for CordisContextPolicy {
+impl ContextPolicy for CorinContextPolicy {
     fn prepare_context(&self, view: ContextView<'_>) -> BoxFuture<EngineResult<PreparedContext>> {
         let ctx = view.ctx.clone();
         let cancel = view.cancel.clone();
@@ -348,7 +348,7 @@ pub(crate) fn context_byte_size(ctx: &Context) -> usize {
 mod tests {
     use super::*;
     use crate::error::{EngineErrorExt, EngineErrorKind};
-    use cordis::core::ErrorPayload;
+    use corin::core::ErrorPayload;
 
     #[test]
     fn context_rpc_error_preserves_remote_payload() {
@@ -358,7 +358,7 @@ mod tests {
             .with_certainty("not_executed")
             .with_retry("safe")
             .with_detail(serde_json::json!({"operation": "prepare"}));
-        let err: cordis::core::Error = Box::new(remote);
+        let err: corin::core::Error = Box::new(remote);
         let mapped = map_context_rpc_error(err, &CancelToken::new());
         assert_eq!(mapped.kind, EngineErrorKind::Protocol);
         let payload = mapped.to_abi_error_payload();

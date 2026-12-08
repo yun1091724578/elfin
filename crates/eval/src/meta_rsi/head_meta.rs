@@ -1,6 +1,6 @@
 use crate::app::close_on_error;
-use cordis::core::run_blocking_io;
-use cordis::core::{App, CallOptions, CancelToken};
+use corin::core::run_blocking_io;
+use corin::core::{App, CallOptions, CancelToken};
 use elfin_context::{
     estimate_context_tokens, ContextPlugin, ContextPolicy, ContextPolicyConfig, ContextView,
     DefaultContextPolicy,
@@ -135,7 +135,7 @@ async fn verify_head_bench_semantics(
     messages: &[Message],
     tools: &[ToolDefinition],
     checkpoint: &CompactionCheckpoint,
-    ctx: &cordis::core::Ctx,
+    ctx: &corin::core::Ctx,
     cancel: &CancelToken,
 ) -> (usize, Result<(), String>) {
     let ascii_tok = estimate_context_tokens(None, &[Message::user_text("a".repeat(400))], &[]);
@@ -480,7 +480,7 @@ fn meta_worktree_base_dir() -> PathBuf {
 fn create_clean_head_worktree_sync(repo_root: &Path) -> Result<(PathBuf, String), String> {
     let seq = META_SEQ.fetch_add(1, Ordering::Relaxed);
     let branch = format!("meta-rsi/head-opt-{}-{seq}", std::process::id());
-    let wt = meta_worktree_base_dir().join(format!("cordis_head_wt_{}_{seq}", std::process::id()));
+    let wt = meta_worktree_base_dir().join(format!("corin_head_wt_{}_{seq}", std::process::id()));
     create_branch_worktree_sync(repo_root, &branch, &wt)?;
     Ok((wt, branch))
 }

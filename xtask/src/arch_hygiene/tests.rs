@@ -238,7 +238,7 @@ fn async_blocking_io_guard_catches_direct_and_bottom_imported_calls_and_allows_o
 #[test]
 fn test_file_size_ratchet_catches_oversized_growth_and_stale_exemptions() {
     let tmp = std::env::temp_dir().join(format!(
-        "cordis_arch_test_size_ratchet_{}",
+        "corin_arch_test_size_ratchet_{}",
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&tmp);

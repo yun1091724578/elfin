@@ -1,7 +1,7 @@
 pub use elfin_ir::types::*;
 
 use crate::secret::SecretString;
-use cordis::core::CancelToken;
+use corin::core::CancelToken;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -56,7 +56,7 @@ pub struct StreamOptions {
     pub limits: Option<StreamLimits>,
     pub cancel: Option<CancelToken>,
     pub on_payload: Option<PayloadHook>,
-    /// Optional fallback correlation_id used only when no active Cordis host scope
+    /// Optional fallback correlation_id used only when no active Corin host scope
     /// (`current_correlation_id()`) is present. Precedence: host scope > options.correlation_id.
     pub correlation_id: Option<String>,
     /// Optional prefix-cache routing key (e.g. session ID) forwarded as `prompt_cache_key` /

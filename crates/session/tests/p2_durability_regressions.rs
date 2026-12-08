@@ -1,4 +1,4 @@
-use cordis::core::CancelToken;
+use corin::core::CancelToken;
 use elfin_session::{
     encode_session_filename, JsonlSessionStore, SessionAppend, SessionPluginConfig,
     SessionStoreError,
@@ -16,7 +16,7 @@ impl TempDir {
     fn new(tag: &str) -> Self {
         let id = P2_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!(
-            "cordis_session_p2_{tag}_{}_{id}",
+            "corin_session_p2_{tag}_{}_{id}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&path);

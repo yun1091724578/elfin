@@ -1,4 +1,4 @@
-use cordis::core::{App, CallOptions, CancelToken, Plugin};
+use corin::core::{App, CallOptions, CancelToken, Plugin};
 use elfin_tools::{
     ToolExecutionRequest, ToolsPlugin, ToolsPluginConfig, ToolsService, TOOLS_SERVICE_KEY,
 };
@@ -17,7 +17,7 @@ impl TempWorkspace {
     fn new(tag: &str) -> Self {
         let id = P1_WS_SEQ.fetch_add(1, Ordering::Relaxed);
         let path =
-            std::env::temp_dir().join(format!("cordis_tools_p1_{tag}_{}_{id}", std::process::id()));
+            std::env::temp_dir().join(format!("corin_tools_p1_{tag}_{}_{id}", std::process::id()));
         let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir_all(&path).expect("create temp workspace");
         Self { path }
@@ -328,7 +328,7 @@ async fn p1_tools_service_immutable_root_strict_volatile_and_cancel_parity() {
         .await
         .expect_err("cancelled call must return ErrorPayload");
     let payload = err
-        .downcast_ref::<cordis::core::ErrorPayload>()
+        .downcast_ref::<corin::core::ErrorPayload>()
         .expect("ErrorPayload");
     assert_eq!(payload.code, "host_cancel");
     assert_eq!(payload.category, "cancel");

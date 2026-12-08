@@ -795,8 +795,8 @@ mod tests {
             fn flush(&self) {}
             fn read_line(
                 &self,
-                _cancel: cordis::core::CancelToken,
-            ) -> cordis::core::BoxFuture<Result<Option<String>, String>> {
+                _cancel: corin::core::CancelToken,
+            ) -> corin::core::BoxFuture<Result<Option<String>, String>> {
                 Box::pin(async { Ok(None) })
             }
         }
@@ -861,8 +861,8 @@ mod tests {
             fn flush(&self) {}
             fn read_line(
                 &self,
-                _cancel: cordis::core::CancelToken,
-            ) -> cordis::core::BoxFuture<Result<Option<String>, String>> {
+                _cancel: corin::core::CancelToken,
+            ) -> corin::core::BoxFuture<Result<Option<String>, String>> {
                 Box::pin(async { Ok(None) })
             }
         }
@@ -942,8 +942,8 @@ mod tests {
             fn flush(&self) {}
             fn read_line(
                 &self,
-                _cancel: cordis::core::CancelToken,
-            ) -> cordis::core::BoxFuture<Result<Option<String>, String>> {
+                _cancel: corin::core::CancelToken,
+            ) -> corin::core::BoxFuture<Result<Option<String>, String>> {
                 Box::pin(async { Ok(None) })
             }
         }

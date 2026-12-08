@@ -7,7 +7,7 @@ use crate::prune::{
     deterministic_prefix_digest, find_safe_compaction_cut, prune_old_tool_results,
     render_messages_for_summary,
 };
-use cordis::core::CancelToken;
+use corin::core::CancelToken;
 use elfin_ir::{
     context_request_fingerprint, messages_prefix_fingerprint, Api, AssistantMessage,
     CompactionCheckpoint, ContentBlock, ImageContent, Message, StopReason, ToolDefinition,
@@ -148,7 +148,7 @@ async fn pinned_pruned_until_watermark_prevents_sliding_window_prefix_churn() {
         folded_result_min_bytes: 256,
         ..ContextPolicyConfig::default()
     });
-    let app = cordis::core::App::new();
+    let app = corin::core::App::new();
     let cancel = CancelToken::new();
 
     let mut msgs = vec![Message::user_text("start")];
@@ -276,7 +276,7 @@ async fn soft_and_hard_thresholds_include_system_and_tools_with_pinned_watermark
         folded_result_min_bytes: 128,
         ..ContextPolicyConfig::default()
     });
-    let app = cordis::core::App::new();
+    let app = corin::core::App::new();
     let cancel = CancelToken::new();
 
     let msgs = vec![
@@ -345,7 +345,7 @@ async fn usage_checkpoint_positive_calibration_and_sanity_bounds() {
         folded_result_min_bytes: 128,
         ..ContextPolicyConfig::default()
     });
-    let app = cordis::core::App::new();
+    let app = corin::core::App::new();
     let cancel = CancelToken::new();
 
     let prefix = vec![
@@ -490,7 +490,7 @@ fn effective_token_thresholds_scale_down_on_small_windows_and_cap_on_1m_windows(
 #[tokio::test]
 async fn provider_context_summarizer_preserves_usage_and_cost() {
     use crate::policy::{ContextSummarizer, ProviderContextSummarizer, SummarizeRequest};
-    use cordis::core::{App, BoxFuture, CallContext, Config, Ctx, Dyn, ExternService, Plugin};
+    use corin::core::{App, BoxFuture, CallContext, Config, Ctx, Dyn, ExternService, Plugin};
     use elfin_ir::UsageCost;
     use std::sync::Arc;
 
@@ -510,7 +510,7 @@ async fn provider_context_summarizer_preserves_usage_and_cost() {
             _call_ctx: CallContext,
             _method: String,
             _args: Config,
-        ) -> BoxFuture<cordis::core::Result<Config>> {
+        ) -> BoxFuture<corin::core::Result<Config>> {
             Box::pin(async move {
                 let msg = AssistantMessage {
                     content: vec![ContentBlock::Text {
@@ -550,7 +550,7 @@ async fn provider_context_summarizer_preserves_usage_and_cost() {
         fn name(&self) -> &str {
             "fake-provider"
         }
-        fn apply(&self, ctx: Ctx, _config: Config) -> BoxFuture<cordis::core::Result<()>> {
+        fn apply(&self, ctx: Ctx, _config: Config) -> BoxFuture<corin::core::Result<()>> {
             Box::pin(async move {
                 let svc = Arc::new(FakeProviderSvc);
                 ctx.provide(

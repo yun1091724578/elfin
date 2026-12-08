@@ -19,7 +19,7 @@ impl TempDir {
     fn new(tag: &str) -> Self {
         let id = FUZZ_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!(
-            "cordis_session_fuzz_{tag}_{}_{id}",
+            "corin_session_fuzz_{tag}_{}_{id}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&path);
@@ -42,7 +42,7 @@ struct Rng(u64);
 
 impl Rng {
     fn from_env() -> (Self, u64) {
-        let seed = std::env::var("CORDIS_PROP_SEED")
+        let seed = std::env::var("CORIN_PROP_SEED")
             .ok()
             .and_then(|s| s.parse::<u64>().ok())
             .unwrap_or(0x517C_C1B7_2722_0A95);
