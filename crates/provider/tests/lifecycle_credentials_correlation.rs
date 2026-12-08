@@ -867,7 +867,7 @@ async fn host_credential_binding_blocks_inline_exfiltration() {
         .await
         .unwrap_err();
     let payload = err
-        .downcast_ref::<cordis::abi::ErrorPayload>()
+        .downcast_ref::<cordis::core::ErrorPayload>()
         .expect("inline model rejection must carry structured abi::ErrorPayload");
     assert_eq!(payload.code, "provider.bad_request");
     assert_eq!(payload.detail["kind"]["kind"], "bad_request");

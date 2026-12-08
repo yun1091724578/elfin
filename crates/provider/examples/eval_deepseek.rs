@@ -1795,7 +1795,7 @@ fn drain_on_timeout(instance: &Instance) {
                 .err()
                 .ok_or("expected error for nonexistent model")?;
             let payload = err
-                .downcast_ref::<cordis::abi::ErrorPayload>()
+                .downcast_ref::<cordis::core::ErrorPayload>()
                 .ok_or_else(|| format!("error was not ErrorPayload: {err}"))?;
             let api_key_raw = std::env::var("DEEPSEEK_API_KEY").unwrap_or_default();
             if !api_key_raw.is_empty() && payload.error.contains(&api_key_raw) {
@@ -1805,33 +1805,43 @@ fn drain_on_timeout(instance: &Instance) {
                 return Err(format!("unexpected ErrorPayload fields: {payload:?}"));
             }
 
-            // 2. Stream face `stream` -> terminal Error event (with partial) and clean close
+            // 2. Stream face `stream` -> terminal Error event (with partial) followed by
+            //    structured transport Err(ErrorPayload) after buffered events drain.
             let mut stream = app
                 .root
                 .call_iface_stream("provider@1", 1, "stream", req)
                 .map_err(|e| format!("call_iface_stream open failed: {e}"))?;
             let mut terminal_err_kind: Option<ProviderErrorKind> = None;
             let mut terminal_status: Option<u16> = None;
-            while let Some(item) = stream
-                .next()
-                .await
-                .map_err(|e| format!("unexpected stream fail: {e}"))?
-            {
-                let ev: AssistantMessageEvent = serde_json::from_value(item)
-                    .map_err(|e| format!("decode event: {e}"))?;
-                if let AssistantMessageEvent::Error { error, status, .. } = ev {
-                    terminal_err_kind = Some(error);
-                    terminal_status = status;
+            let transport_err_code = loop {
+                match stream.next().await {
+                    Ok(Some(item)) => {
+                        let ev: AssistantMessageEvent = serde_json::from_value(item)
+                            .map_err(|e| format!("decode event: {e}"))?;
+                        if let AssistantMessageEvent::Error { error, status, .. } = ev {
+                            terminal_err_kind = Some(error);
+                            terminal_status = status;
+                        }
+                    }
+                    Ok(None) => {
+                        return Err("stream closed cleanly after Error event; expected transport Err".to_string());
+                    }
+                    Err(e) => {
+                        let sp = e
+                            .downcast_ref::<cordis::core::ErrorPayload>()
+                            .ok_or_else(|| format!("stream err was not ErrorPayload: {e}"))?;
+                        break sp.code.clone();
+                    }
                 }
-            }
+            };
             if terminal_err_kind.is_none() || terminal_status.is_none() {
                 return Err(format!(
-                    "expected terminal Error event with HTTP status, got kind={terminal_err_kind:?} status={terminal_status:?}"
+                    "expected terminal Error event + transport ErrorPayload, got kind={terminal_err_kind:?} status={terminal_status:?} transport={transport_err_code}"
                 ));
             }
             Ok(format!(
-                "call_iface code={} category={} certainty={} | stream_ev kind={:?} status={:?}",
-                payload.code, payload.category, payload.certainty, terminal_err_kind, terminal_status
+                "call_iface code={} category={} certainty={} | stream_ev kind={:?} status={:?} transport={}",
+                payload.code, payload.category, payload.certainty, terminal_err_kind, terminal_status, transport_err_code
             ))
         }
         .await;

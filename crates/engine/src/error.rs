@@ -1,8 +1,8 @@
-pub use elfin_ir::engine::{EngineError, EngineErrorKind, EngineResult};
+pub use elfin_ir::engine::{EngineError, EngineErrorKind, EngineRemoteError, EngineResult};
 use elfin_ir::ProviderErrorKind;
 
 /// Extension trait adapting pure Tier-0 [`EngineError`] into Cordis ADR 0004
-/// [`cordis::core::ErrorPayload`] (identical `TypeId` to `cordis::abi::ErrorPayload`).
+/// [`cordis::core::ErrorPayload`].
 pub trait EngineErrorExt {
     fn to_abi_error_payload(&self) -> cordis::core::ErrorPayload;
 }
@@ -15,6 +15,14 @@ impl EngineErrorExt for EngineError {
 
 /// Convert an [`EngineError`] into a structured Cordis ADR 0004 [`cordis::core::ErrorPayload`].
 pub fn to_abi_error_payload(err: &EngineError) -> cordis::core::ErrorPayload {
+    if let Some(remote) = &err.remote {
+        return cordis::core::ErrorPayload::new(remote.error.clone())
+            .with_code(remote.code.clone())
+            .with_category(remote.category.clone())
+            .with_certainty(remote.certainty.clone())
+            .with_retry(remote.retry.clone())
+            .with_detail(remote.detail.clone());
+    }
     let code = match err.kind {
         EngineErrorKind::BadRequest => "engine.bad_request",
         EngineErrorKind::Config => "engine.config",
@@ -75,6 +83,25 @@ pub fn to_abi_error_payload(err: &EngineError) -> cordis::core::ErrorPayload {
         .with_certainty(certainty)
         .with_retry(retry)
         .with_detail(detail)
+}
+
+/// Preserve a downstream service's exact failure envelope while retaining the local
+/// `EngineErrorKind` for recovery and domain-level `RunResult` classification.
+pub(crate) fn preserve_remote_error(
+    mut err: EngineError,
+    payload: &cordis::core::ErrorPayload,
+) -> EngineError {
+    if payload.code != "unknown" {
+        err.remote = Some(Box::new(EngineRemoteError {
+            code: payload.code.clone(),
+            category: payload.category.clone(),
+            certainty: payload.certainty.clone(),
+            retry: payload.retry.clone(),
+            error: payload.error.clone(),
+            detail: payload.detail.clone(),
+        }));
+    }
+    err
 }
 
 /// Extract a best-effort [`ProviderErrorKind`], human-readable message, optional HTTP status,

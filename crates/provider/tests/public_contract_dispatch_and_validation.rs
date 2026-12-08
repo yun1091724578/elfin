@@ -209,7 +209,7 @@ async fn batch3_config_validation_rejects_unknown_keys_and_preserves_registry_on
 }
 
 /// Batch 3 · #8: Slow JSON stream consumer receives all preceding deltas AND the terminal `Error`
-/// event carrying `partial`, followed by clean stream close.
+/// event carrying `partial`, followed by a transport-level structured provider failure.
 #[tokio::test]
 async fn batch3_slow_json_consumer_receives_deltas_and_terminal_error_partial() {
     struct PartialThenErrorTransport;
@@ -240,8 +240,38 @@ async fn batch3_slow_json_consumer_receives_deltas_and_terminal_error_partial() 
             })
         }
     }
+    struct TraceCollector(Arc<std::sync::Mutex<Vec<cordis::core::TraceRecord>>>);
+    impl cordis::core::TraceSink for TraceCollector {
+        fn record(&self, rec: cordis::core::TraceRecord) {
+            self.0.lock().unwrap().push(rec);
+        }
+    }
+
+    let assert_network_payload = |payload: &cordis::core::ErrorPayload| {
+        assert!(
+            payload.error.contains("upstream reset mid-stream"),
+            "payload.error={}",
+            payload.error
+        );
+        assert_eq!(payload.code, "provider.network");
+        assert_eq!(payload.category, "unknown");
+        assert_eq!(payload.certainty, "unknown");
+        assert_eq!(payload.retry, "unknown");
+        assert_eq!(
+            payload.detail,
+            json!({
+                "kind": { "kind": "network" },
+                "message": "upstream reset mid-stream",
+                "status": null,
+                "provider_code": null,
+                "retry_after_ms": null
+            })
+        );
+    };
 
     let app = App::new();
+    let traces = Arc::new(std::sync::Mutex::new(Vec::new()));
+    assert!(app.set_trace_sink(Arc::new(TraceCollector(Arc::clone(&traces)))));
     app.plugin(
         Arc::new(ProviderPlugin::with_transport(Arc::new(
             PartialThenErrorTransport,
@@ -258,34 +288,79 @@ async fn batch3_slow_json_consumer_receives_deltas_and_terminal_error_partial() 
     .await
     .unwrap();
 
+    let req = json!({
+        "model": "m",
+        "context": { "messages": [{"role": "user", "content": [{"type": "text", "text": "go"}]}] }
+    });
+    let complete_err = app
+        .root
+        .call_iface(PROVIDER_SERVICE_KEY, 1, "complete", req.clone())
+        .await
+        .unwrap_err();
+    assert_network_payload(
+        complete_err
+            .downcast_ref::<cordis::core::ErrorPayload>()
+            .expect("complete must preserve the structured mid-stream ErrorPayload"),
+    );
+
     let mut st = app
         .root
-        .call_iface_stream(
-            PROVIDER_SERVICE_KEY,
-            1,
-            "stream",
-            json!({
-                "model": "m",
-                "context": { "messages": [{"role": "user", "content": [{"type": "text", "text": "go"}]}] }
-            }),
-        )
+        .call_iface_stream(PROVIDER_SERVICE_KEY, 1, "stream", req)
         .unwrap();
 
     let mut deltas = String::new();
-    let mut terminal_err: Option<Value> = None;
-    while let Some(ev) = st.next().await.unwrap() {
-        tokio::time::sleep(Duration::from_millis(15)).await;
-        if ev["type"] == "text_delta" {
-            deltas.push_str(ev["delta"].as_str().unwrap_or(""));
-        } else if ev["type"] == "error" {
-            terminal_err = Some(ev);
+    let err_ev = loop {
+        match st.next().await {
+            Ok(Some(ev)) => {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+                if ev["type"] == "text_delta" {
+                    deltas.push_str(ev["delta"].as_str().unwrap_or(""));
+                } else if ev["type"] == "error" {
+                    break ev;
+                }
+            }
+            Ok(None) => panic!("stream closed without its terminal Error event"),
+            Err(err) => panic!("Error event must be delivered before transport failure: {err}"),
         }
-    }
+    };
 
     assert_eq!(deltas, "ABC");
-    let err_ev = terminal_err.expect("must deliver terminal Error event to slow consumer");
     assert_eq!(err_ev["error"]["kind"], "network");
+    assert_eq!(err_ev["message"], "upstream reset mid-stream");
     assert_eq!(err_ev["partial"]["content"][0]["text"], "ABC");
+
+    let transport_err = st
+        .next()
+        .await
+        .expect_err("terminal Error event must be followed by Err, not clean EOF");
+    let payload = transport_err
+        .downcast_ref::<cordis::core::ErrorPayload>()
+        .expect("stream transport failure must preserve structured ErrorPayload");
+    assert_network_payload(payload);
+
+    for _ in 0..50 {
+        let traced = traces.lock().unwrap().iter().any(|rec| {
+            rec.name.as_ref() == "provider@1.stream"
+                && rec.outcome == cordis::core::Outcome::Err("provider.network".into())
+        });
+        if traced {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let outcomes: Vec<_> = traces
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|rec| (rec.name.to_string(), rec.outcome.clone()))
+        .collect();
+    assert!(
+        outcomes.contains(&(
+            "provider@1.stream".to_string(),
+            cordis::core::Outcome::Err("provider.network".into())
+        )),
+        "stream Trace must retain the provider error code: {outcomes:?}"
+    );
 
     app.close().await;
 }
@@ -336,7 +411,7 @@ async fn batch3_structured_abi_error_payload_and_stream_fail_error_contract() {
         .await
         .unwrap_err();
     let payload = err_rl
-        .downcast_ref::<cordis::abi::ErrorPayload>()
+        .downcast_ref::<cordis::core::ErrorPayload>()
         .expect("cordis::core::Error must carry structured abi::ErrorPayload");
     assert!(
         payload.error.contains("too many requests"),
@@ -367,7 +442,7 @@ async fn batch3_structured_abi_error_payload_and_stream_fail_error_contract() {
         .await
         .expect_err("async complete failure must settle stream with ErrorPayload");
     let stream_payload = stream_err
-        .downcast_ref::<cordis::abi::ErrorPayload>()
+        .downcast_ref::<cordis::core::ErrorPayload>()
         .expect("AsyncStream::next() must preserve structured abi::ErrorPayload");
     assert!(
         stream_payload.error.contains("too many requests"),
@@ -403,7 +478,7 @@ async fn batch3_structured_abi_error_payload_and_stream_fail_error_contract() {
         .await
         .unwrap_err();
     let bad_payload = err_bad
-        .downcast_ref::<cordis::abi::ErrorPayload>()
+        .downcast_ref::<cordis::core::ErrorPayload>()
         .expect("BadRequest must carry structured abi::ErrorPayload");
     assert_eq!(bad_payload.code, "provider.bad_request");
     assert_eq!(bad_payload.category, "business");
@@ -490,7 +565,7 @@ async fn atomic_config_structured_t2_error_and_header_dedup() {
         .await
         .unwrap_err();
     let payload = err
-        .downcast_ref::<cordis::abi::ErrorPayload>()
+        .downcast_ref::<cordis::core::ErrorPayload>()
         .expect("model_not_found must carry structured abi::ErrorPayload");
     assert_eq!(payload.code, "provider.model_not_found");
     assert_eq!(payload.detail["kind"]["kind"], "model_not_found");

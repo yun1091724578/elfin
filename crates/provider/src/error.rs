@@ -1,12 +1,13 @@
 pub use elfin_ir::error::*;
 
 /// Extension trait adapting pure Tier-0 [`ProviderError`] into Cordis ADR 0004
-/// [`cordis::core::ErrorPayload`] (identical `TypeId` to `cordis::abi::ErrorPayload`).
+/// [`cordis::core::ErrorPayload`].
 pub trait ProviderErrorExt {
     /// Convert this error into a Cordis ADR 0004 [`cordis::core::ErrorPayload`] so
-    /// `call_iface`, `call_iface_stream` (via `StreamSink::fail_error`), and T1 `TraceSink`
-    /// propagate structured `code`, `category`, `certainty`, `retry`, and `detail` fields with
-    /// plain human-readable text in `ErrorPayload.error`.
+    /// `call_iface`, `call_iface_stream` (via `StreamSink::fail_error_payload` /
+    /// `fail_after_drain_payload`), and T1 `TraceSink` propagate structured `code`, `category`,
+    /// `certainty`, `retry`, and `detail` fields with plain human-readable text in
+    /// `ErrorPayload.error`.
     fn to_abi_error_payload(&self) -> cordis::core::ErrorPayload;
 }
 

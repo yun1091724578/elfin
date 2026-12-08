@@ -429,7 +429,7 @@ async fn a1_s8_wire_schema_reserved_extra_body_headers_auth_precedence_and_unkno
             .await
             .unwrap_err();
         let p = err
-            .downcast_ref::<cordis::abi::ErrorPayload>()
+            .downcast_ref::<cordis::core::ErrorPayload>()
             .expect("reserved extra_body error must carry ErrorPayload");
         assert_eq!(p.code, "provider.bad_request", "key={reserved}");
     }
@@ -458,7 +458,7 @@ async fn a1_s8_wire_schema_reserved_extra_body_headers_auth_precedence_and_unkno
             .await
             .unwrap_err();
         let p = err
-            .downcast_ref::<cordis::abi::ErrorPayload>()
+            .downcast_ref::<cordis::core::ErrorPayload>()
             .expect("reserved header error must carry ErrorPayload");
         assert_eq!(p.code, "provider.bad_request", "header={hdr}");
     }
@@ -1238,13 +1238,7 @@ fn s1_openai_responses_decoder_edge_cases() {
 async fn new_base_trace_preserves_provider_error_codes_and_call_options_cancels_upstream_http() {
     use cordis::core::Plugin;
     use elfin_provider::{TapeEntry, TapeReplayTransport};
-    use std::any::TypeId;
 
-    assert_eq!(
-        TypeId::of::<ErrorPayload>(),
-        TypeId::of::<cordis::abi::ErrorPayload>(),
-        "cordis::core::ErrorPayload and cordis::abi::ErrorPayload must share identical TypeId"
-    );
     assert_eq!(
         ProviderPlugin::new().version(),
         Some(env!("CARGO_PKG_VERSION"))

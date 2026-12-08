@@ -84,7 +84,7 @@ async fn url_redaction_timeout_validation_http_date_http200_and_refusal_replay()
         .await
         .unwrap_err();
     let bad_payload = bad_timeout_err
-        .downcast_ref::<cordis::abi::ErrorPayload>()
+        .downcast_ref::<cordis::core::ErrorPayload>()
         .expect("complete timeout validation failure must carry ErrorPayload");
     assert_eq!(bad_payload.code, "provider.bad_request");
     assert_eq!(bad_payload.detail["kind"]["kind"], "bad_request");
@@ -99,7 +99,7 @@ async fn url_redaction_timeout_validation_http_date_http200_and_refusal_replay()
         .err()
         .expect("stream with out-of-range timeout must fail synchronously");
     let bad_stream_payload = bad_stream_err
-        .downcast_ref::<cordis::abi::ErrorPayload>()
+        .downcast_ref::<cordis::core::ErrorPayload>()
         .expect("stream timeout validation failure must carry ErrorPayload");
     assert_eq!(bad_stream_payload.code, "provider.bad_request");
     assert_eq!(bad_stream_payload.detail["kind"]["kind"], "bad_request");

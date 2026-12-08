@@ -75,34 +75,32 @@ struct RegistryState {
     default_limits: StreamLimits,
 }
 
-/// Unified T1 Provider service exposed on Cordis key `"provider@1"`.
+/// Unified T1 Provider service exposed on Cordis key `"provider@1"` via `ProviderContract`.
 ///
-/// ## Invocation Matrix (`ExternService`)
+/// ## Invocation Matrix (`#[cordis::service(envelope = "object")]`)
 /// - `list_models`:
 ///   - `call_iface`: returns `Vec<WireModelSummary>` (secrets and URL credentials redacted).
 ///   - `call_iface_stream`: emits a single JSON array item and closes the stream.
 /// - `complete`:
-///   - `call_iface`: returns final `AssistantMessage` JSON, or structured JSON error string.
+///   - `call_iface`: returns final `AssistantMessage` JSON, or structured `ErrorPayload`.
 ///   - `call_iface_stream`: emits a single final `AssistantMessage` item and closes the stream.
-/// - `stream`:
-///   - `call_iface_stream`: streams `AssistantMessageEvent` items, always settling with a single
-///     terminal `Done` or `Error` event (with `partial` preserved) before closing the stream.
-///     Callers determine business success/failure from `Done` vs `Error`; parameter/open errors
-///     are returned directly from the invocation entry point.
-///   - `call_iface`: delegates to `complete` and returns the final `AssistantMessage`.
+/// - `stream` (`#[stream]` — stream-only):
+///   - `call_iface_stream`: streams `AssistantMessageEvent` items. `Done` closes normally; `Error`
+///     carries `partial`, then the transport settles with structured `Err` after buffered events drain.
+///     Consumers must continue reading after `Error` to observe that transport terminal state.
+///   - `call_iface`: rejected (use `complete` for value-face calls).
 ///
-/// ## Wire Error Contract (ADR 0004 / ADR 0013)
-/// On failure, `ExternService` returns [`cordis::core::ErrorPayload`] (identical `TypeId` to
-/// `cordis::abi::ErrorPayload`) on both `call_iface` and `call_iface_stream` (via
-/// [`StreamSink::fail_error`]), carrying plain human-readable text in `ErrorPayload.error` and
-/// structured `code`, `category`, `certainty`, `retry`, and `detail` fields (recognized end-to-end
-/// by Cordis host `payload_of`, `AsyncStream::next`, and T1 `TraceSink`).
+/// ## Wire Error Contract (ADR 0004 / ADR 0013 / ADR 0015)
+/// On failure, `ProviderContract` returns [`cordis::core::ErrorPayload`] on both `call_iface` and
+/// `call_iface_stream` (via [`StreamSink::fail_error_payload`] /
+/// [`StreamSink::fail_after_drain_payload`]), carrying plain human-readable text in
+/// `ErrorPayload.error` and structured `code`, `category`, `certainty`, `retry`, and `detail`
+/// fields (recognized end-to-end by `to_error_payload`, `AsyncStream::next`, and `TraceSink`).
 ///
 /// ## Cooperative Cancellation (ADR 0013)
-/// Both `ExternService::call` (`complete`/`stream`) and `ExternService::call_stream` (`stream`)
-/// bind [`CallContext::cancel`] into `StreamOptions.cancel`, propagating explicit
-/// `CallOptions::with_cancel`, Drop-to-Cancel, and cross-ABI `OP_CANCEL` directly to upstream
-/// HTTP requests.
+/// Both `ProviderContract::complete` and `ProviderContract::stream` bind [`CallContext::cancel`]
+/// into `StreamOptions.cancel`, propagating explicit `CallOptions::with_cancel`, Drop-to-Cancel,
+/// and cross-carrier cancellation directly to upstream HTTP requests.
 ///
 /// ## Correlation ID Precedence
 /// 1. Active Cordis host scope (`cordis::core::current_correlation_id()`)
@@ -868,6 +866,18 @@ async fn drive_provider_stream(
             // Consumer dropped the stream; `stream` drops immediately and cancels upstream.
             return Ok(());
         }
+        if matches!(ev, crate::types::AssistantMessageEvent::Error { .. }) {
+            let payload = match stream.result().await {
+                Err(err) => err.to_abi_error_payload(),
+                Ok(_) => ProviderError::new(
+                    ProviderErrorKind::Protocol,
+                    "provider stream emitted Error with a successful final result",
+                )
+                .to_abi_error_payload(),
+            };
+            sink.fail_after_drain_payload(payload.clone());
+            return Err(Box::new(payload));
+        }
     }
     if !saw_terminal {
         emit_missing_terminal_fallback(fallback_model.as_ref(), &sink).await?;
@@ -894,13 +904,13 @@ async fn emit_missing_terminal_fallback(
             timestamp: crate::types::now_ms(),
         },
     };
+    let message = "provider stream ended without a terminal Done/Error event";
     partial.stop_reason = crate::types::StopReason::Error;
-    partial.error_message =
-        Some("provider stream ended without a terminal Done/Error event".to_string());
+    partial.error_message = Some(message.to_string());
     let fallback = crate::types::AssistantMessageEvent::Error {
         reason: crate::types::StopReason::Error,
         error: ProviderErrorKind::Protocol,
-        message: "provider stream ended without a terminal Done/Error event".to_string(),
+        message: message.to_string(),
         status: None,
         provider_code: None,
         retry_after_ms: None,
@@ -908,8 +918,13 @@ async fn emit_missing_terminal_fallback(
     };
     match serde_json::to_value(&fallback) {
         Ok(v) => {
-            let _ = sink.send(v).await;
-            Ok(())
+            if sink.send(v).await != PushOutcome::Sent {
+                return Ok(());
+            }
+            let payload =
+                ProviderError::new(ProviderErrorKind::Protocol, message).to_abi_error_payload();
+            sink.fail_after_drain_payload(payload.clone());
+            Err(Box::new(payload))
         }
         Err(err) => {
             let payload = ProviderError::new(
@@ -1005,5 +1020,39 @@ mod tests {
         assert_eq!(svc.resolve_model(&"m".into()).unwrap().id, "gpt-4o");
         svc.cancel_all();
         svc.close().await;
+    }
+
+    #[tokio::test]
+    async fn missing_terminal_fallback_delivers_error_then_structured_failure() {
+        let (sink, mut outbound) = StreamSink::new(1);
+        let returned = emit_missing_terminal_fallback(None, &sink)
+            .await
+            .expect_err("missing terminal must fail the provider stream");
+        assert_eq!(returned.code, "provider.protocol");
+        assert_eq!(returned.category, "protocol");
+        assert_eq!(returned.certainty, "unknown");
+        assert_eq!(returned.retry, "unknown");
+        assert_eq!(returned.detail["kind"]["kind"], "protocol");
+
+        let event = outbound
+            .next()
+            .await
+            .unwrap()
+            .expect("fallback Error event must drain before the transport failure");
+        assert_eq!(event["type"], "error");
+        assert_eq!(event["error"]["kind"], "protocol");
+        let terminal = outbound.next().await.unwrap_err();
+        let payload = terminal
+            .downcast_ref::<ErrorPayload>()
+            .expect("fallback transport failure must retain ErrorPayload");
+        assert_eq!(payload.code, returned.code);
+        assert_eq!(payload.detail, returned.detail);
+    }
+
+    #[tokio::test]
+    async fn missing_terminal_fallback_consumer_abandon_is_not_provider_failure() {
+        let (sink, outbound) = StreamSink::new(1);
+        drop(outbound);
+        assert!(emit_missing_terminal_fallback(None, &sink).await.is_ok());
     }
 }
