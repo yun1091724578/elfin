@@ -624,33 +624,20 @@ async fn invoke_tools_service(
     let mut final_output: Option<ToolExecutionOutput> = None;
     let stream_fut = async {
         while let Some(item) = stream.next().await? {
-            let is_stream_frame = matches!(
-                item.get("type").and_then(serde_json::Value::as_str),
-                Some("delta" | "final")
-            );
-            if is_stream_frame {
-                let Ok(frame) = serde_json::from_value::<ToolStreamFrame>(item) else {
+            match decode_tool_stream_item(item) {
+                Some(DecodedToolItem::Delta { stream, delta }) => {
+                    if let Some(tx) = delta_tx.as_ref() {
+                        let _ = tx.try_send((call.id.clone(), call.name.clone(), stream, delta));
+                    }
+                }
+                Some(DecodedToolItem::Final(output)) => {
+                    final_output = Some(output);
+                }
+                None => {
                     return Ok::<_, corin::core::Error>(Some(ToolExecutionOutput::err_text(
                         "tools@1::execute returned invalid stream item",
                     )));
-                };
-                match frame {
-                    ToolStreamFrame::Delta { stream, delta } => {
-                        if let Some(tx) = delta_tx.as_ref() {
-                            let _ =
-                                tx.try_send((call.id.clone(), call.name.clone(), stream, delta));
-                        }
-                    }
-                    ToolStreamFrame::Final { output } => {
-                        final_output = Some(output);
-                    }
                 }
-            } else if let Ok(out) = serde_json::from_value::<ToolExecutionOutput>(item) {
-                final_output = Some(out);
-            } else {
-                return Ok::<_, corin::core::Error>(Some(ToolExecutionOutput::err_text(
-                    "tools@1::execute returned invalid stream item",
-                )));
             }
         }
         Ok(final_output)
@@ -769,6 +756,33 @@ fn make_error_result(call: &PendingCall, message: String, clock: &dyn Clock) -> 
     }
 }
 
+enum DecodedToolItem {
+    Delta {
+        stream: ToolOutputStreamKind,
+        delta: String,
+    },
+    Final(ToolExecutionOutput),
+}
+
+fn decode_tool_stream_item(item: serde_json::Value) -> Option<DecodedToolItem> {
+    let is_stream_frame = matches!(
+        item.get("kind").and_then(serde_json::Value::as_str),
+        Some("delta" | "final")
+    );
+    if is_stream_frame {
+        match serde_json::from_value::<ToolStreamFrame>(item).ok()? {
+            ToolStreamFrame::Delta { stream, delta } => {
+                Some(DecodedToolItem::Delta { stream, delta })
+            }
+            ToolStreamFrame::Final { output } => Some(DecodedToolItem::Final(output)),
+        }
+    } else {
+        serde_json::from_value::<ToolExecutionOutput>(item)
+            .ok()
+            .map(DecodedToolItem::Final)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -868,5 +882,44 @@ mod tests {
         assert!(t(1).contains("[truncated:"));
         assert!(t(2).starts_with("HEAD2_") && t(2).ends_with("_TAIL2"));
         assert!(t(2).contains("[truncated:"));
+    }
+
+    #[test]
+    fn decode_tool_stream_item_handles_tagged_frames_and_bare_output_without_cloning() {
+        let delta_val = serde_json::to_value(ToolStreamFrame::Delta {
+            stream: ToolOutputStreamKind::Stdout,
+            delta: "chunk".to_string(),
+        })
+        .unwrap();
+        match decode_tool_stream_item(delta_val) {
+            Some(DecodedToolItem::Delta { stream, delta }) => {
+                assert_eq!(stream, ToolOutputStreamKind::Stdout);
+                assert_eq!(delta, "chunk");
+            }
+            _ => panic!("expected Delta"),
+        }
+
+        let final_val = serde_json::to_value(ToolStreamFrame::Final {
+            output: ToolExecutionOutput::ok_text("done"),
+        })
+        .unwrap();
+        match decode_tool_stream_item(final_val) {
+            Some(DecodedToolItem::Final(out)) => {
+                assert!(!out.is_error);
+                assert_eq!(out.content.len(), 1);
+            }
+            _ => panic!("expected Final"),
+        }
+
+        let bare_val = serde_json::to_value(ToolExecutionOutput::ok_text("legacy")).unwrap();
+        match decode_tool_stream_item(bare_val) {
+            Some(DecodedToolItem::Final(out)) => {
+                assert!(!out.is_error);
+                assert_eq!(out.content.len(), 1);
+            }
+            _ => panic!("expected bare Final"),
+        }
+
+        assert!(decode_tool_stream_item(serde_json::json!({"garbage": 1})).is_none());
     }
 }
