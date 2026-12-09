@@ -47,80 +47,9 @@ pub(crate) const UNSAFE_ALLOW_SITES: &[UnsafeAllowEntry] = &[
 ];
 
 /// Liveness-pinned high-water-mark ratchet for `#[allow(clippy::too_many_arguments)]` in
-/// production code (`crates/*/src/**`, excluding `#[cfg(test)]`). Counts may only shrink;
-/// adding a new exemption or increasing a file's count fails `xtask arch`.
-pub(crate) const TOO_MANY_ARGS_EXEMPTIONS: &[TooManyArgsExemption] = &[
-    TooManyArgsExemption {
-        file: "crates/cli/src/editor.rs",
-        count: 1,
-        reason: "Legacy editor render helper; consolidate into RenderContext struct when splitting editor.rs",
-    },
-    TooManyArgsExemption {
-        file: "crates/context/src/estimate.rs",
-        count: 1,
-        reason: "Legacy token estimation helper; consolidate into EstimateInput struct",
-    },
-    TooManyArgsExemption {
-        file: "crates/context/src/policy.rs",
-        count: 1,
-        reason: "Legacy compaction policy helper; consolidate into CompactionInput struct",
-    },
-    TooManyArgsExemption {
-        file: "crates/engine/src/run/recovery.rs",
-        count: 1,
-        reason: "Legacy recovery helper; consolidate into RecoveryContext struct",
-    },
-    TooManyArgsExemption {
-        file: "crates/engine/src/run/tool_phase.rs",
-        count: 1,
-        reason: "Legacy tool phase dispatch; consolidate into ToolPhaseContext struct",
-    },
-    TooManyArgsExemption {
-        file: "crates/engine/src/run/turn.rs",
-        count: 1,
-        reason: "Legacy turn execution helper; consolidate into TurnContext struct",
-    },
-    TooManyArgsExemption {
-        file: "crates/engine/src/session.rs",
-        count: 2,
-        reason: "Legacy session run helpers; consolidate into SessionRunParams struct",
-    },
-    TooManyArgsExemption {
-        file: "crates/engine/src/tools.rs",
-        count: 1,
-        reason: "Legacy tool dispatch helper; consolidate into ToolDispatchParams struct",
-    },
-    TooManyArgsExemption {
-        file: "crates/provider/src/adapters/openai_responses/decoder.rs",
-        count: 1,
-        reason: "Legacy SSE frame decoder helper; consolidate into DecoderState struct",
-    },
-    TooManyArgsExemption {
-        file: "crates/provider/src/executor.rs",
-        count: 3,
-        reason: "Legacy HTTP request/stream executor helpers; consolidate into RequestExecParams struct",
-    },
-    TooManyArgsExemption {
-        file: "crates/tools/src/fs_tools/edit.rs",
-        count: 1,
-        reason: "Legacy edit helper; consolidate into EditParams struct",
-    },
-    TooManyArgsExemption {
-        file: "crates/tools/src/fs_tools/read.rs",
-        count: 1,
-        reason: "Legacy read helper; consolidate into ReadParams struct",
-    },
-    TooManyArgsExemption {
-        file: "crates/tools/src/fs_tools/search.rs",
-        count: 1,
-        reason: "Legacy search helper; consolidate into SearchParams struct",
-    },
-    TooManyArgsExemption {
-        file: "crates/tools/src/shell.rs",
-        count: 1,
-        reason: "Legacy shell exec helper; consolidate into ShellExecParams struct",
-    },
-];
+/// production code (`crates/*/src/**`, excluding `#[cfg(test)]`). All legacy exemptions have been
+/// eliminated; any new `#[allow(clippy::too_many_arguments)]` fails `xtask arch` immediately.
+pub(crate) const TOO_MANY_ARGS_EXEMPTIONS: &[TooManyArgsExemption] = &[];
 
 // ============================================================================
 // 1. Unsafe Code Policy & Liveness-Pinned Allowlist Guard

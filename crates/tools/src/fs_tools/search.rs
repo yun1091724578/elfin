@@ -666,23 +666,27 @@ fn exec_search_files_inner(
     if start_path.is_file() {
         let _ = process_file(start_path);
     } else {
-        let mut visited_dirs: HashSet<PathBuf> = HashSet::new();
-        let mut visited_files: HashSet<PathBuf> = HashSet::new();
         let initial_gitignore = if cfg.respect_gitignore {
             preload_ancestor_gitignore(sandbox, &start_path)
         } else {
             GitIgnoreStack::default()
         };
-        walk_workspace_files_visit(
+        let walk_ctx = WalkWorkspaceCtx {
             sandbox,
-            &start_path,
-            &ignore_set,
-            cfg.respect_gitignore,
-            &initial_gitignore,
-            &mut visited_dirs,
-            &mut visited_files,
-            0,
+            ignore_dirs: &ignore_set,
+            respect_gitignore: cfg.respect_gitignore,
             cancel,
+        };
+        let mut visited = WalkVisited {
+            dirs: HashSet::new(),
+            files: HashSet::new(),
+        };
+        walk_workspace_files_visit(
+            &walk_ctx,
+            &start_path,
+            &initial_gitignore,
+            0,
+            &mut visited,
             &mut process_file,
         );
     }
@@ -745,19 +749,32 @@ fn preload_ancestor_gitignore(sandbox: &WorkspaceSandbox, start_dir: &Path) -> G
     stack
 }
 
-#[allow(clippy::too_many_arguments)]
-fn walk_workspace_files_visit(
-    sandbox: &WorkspaceSandbox,
-    dir: &Path,
-    ignore_dirs: &HashSet<&str>,
+struct WalkWorkspaceCtx<'a> {
+    sandbox: &'a WorkspaceSandbox,
+    ignore_dirs: &'a HashSet<&'a str>,
     respect_gitignore: bool,
+    cancel: &'a CancelToken,
+}
+
+struct WalkVisited {
+    dirs: HashSet<PathBuf>,
+    files: HashSet<PathBuf>,
+}
+
+fn walk_workspace_files_visit(
+    ctx: &WalkWorkspaceCtx<'_>,
+    dir: &Path,
     parent_gitignore: &GitIgnoreStack,
-    visited_dirs: &mut HashSet<PathBuf>,
-    visited_files: &mut HashSet<PathBuf>,
     depth: usize,
-    cancel: &CancelToken,
+    visited: &mut WalkVisited,
     on_file: &mut impl FnMut(PathBuf) -> bool,
 ) -> bool {
+    let WalkWorkspaceCtx {
+        sandbox,
+        ignore_dirs,
+        respect_gitignore,
+        cancel,
+    } = *ctx;
     const MAX_SEARCH_DEPTH: usize = 64;
     if cancel.is_cancelled() || depth > MAX_SEARCH_DEPTH {
         return false;
@@ -765,7 +782,7 @@ fn walk_workspace_files_visit(
     let Ok(canon_dir) = std::fs::canonicalize(dir) else {
         return true;
     };
-    if !canon_dir.starts_with(sandbox.root()) || !visited_dirs.insert(canon_dir.clone()) {
+    if !canon_dir.starts_with(sandbox.root()) || !visited.dirs.insert(canon_dir.clone()) {
         return true;
     }
     let dir_gitignore: std::borrow::Cow<'_, GitIgnoreStack> = if respect_gitignore {
@@ -808,15 +825,11 @@ fn walk_workspace_files_visit(
                 continue;
             }
             if !walk_workspace_files_visit(
-                sandbox,
+                ctx,
                 &canon_child,
-                ignore_dirs,
-                respect_gitignore,
                 dir_gitignore.as_ref(),
-                visited_dirs,
-                visited_files,
                 depth + 1,
-                cancel,
+                visited,
                 on_file,
             ) {
                 return false;
@@ -828,7 +841,7 @@ fn walk_workspace_files_visit(
             {
                 continue;
             }
-            if visited_files.insert(canon_child.clone()) && !on_file(canon_child) {
+            if visited.files.insert(canon_child.clone()) && !on_file(canon_child) {
                 return false;
             }
         }

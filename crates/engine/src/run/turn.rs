@@ -9,7 +9,7 @@ use crate::policy::context::{
 use crate::policy::UsageCheckpoint;
 use crate::run::budget::AbortReason;
 use crate::run::recovery::{
-    classify_provider_error_recovery, settle_overflow_retry, RecoveryDecision,
+    classify_provider_error_recovery, settle_overflow_retry, RecoveryDecision, RecoveryInput,
 };
 use crate::run::route::{
     canonicalize_and_extract_tool_calls, classify_tool_call_shape, route_done_message,
@@ -779,16 +779,18 @@ pub(crate) async fn run_one_turn(
                 ..
             }) => {
                 let decision = classify_provider_error_recovery(
-                    &kind,
-                    &message,
-                    status,
-                    provider_code.as_deref(),
-                    partial.as_ref(),
-                    state.budget.is_aborted(),
-                    overflow_attempt,
-                    state.strip_images,
-                    state.strip_reasoning,
-                    plan.provider_options.reasoning_effort.is_some(),
+                    &RecoveryInput {
+                        kind: &kind,
+                        message: &message,
+                        status,
+                        provider_code: provider_code.as_deref(),
+                        partial: partial.as_ref(),
+                        budget_aborted: state.budget.is_aborted(),
+                        overflow_attempt,
+                        strip_images: state.strip_images,
+                        strip_reasoning: state.strip_reasoning,
+                        has_reasoning_effort: plan.provider_options.reasoning_effort.is_some(),
+                    },
                     &mut context,
                 );
                 match decision {
@@ -1032,7 +1034,6 @@ async fn assemble_context(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn retry_context_after_overflow(
     plan: &FrozenRunPlan,
     env: &ToolPhaseContext<'_>,

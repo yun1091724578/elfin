@@ -4,7 +4,7 @@ use crate::adapters::openai_responses::OpenAiResponsesAdapter;
 use crate::adapters::ApiAdapter;
 use crate::config::{expand_env_vars, resolve_api_key, ProviderPluginConfig};
 use crate::error::{ProviderError, ProviderErrorExt, ProviderErrorKind, Result};
-use crate::executor::{run_stream, CancelGroup, StreamLimits};
+use crate::executor::{run_stream, CancelGroup, RunStreamParams, StreamLimits};
 use crate::secret::SecretString;
 use crate::stream::AssistantMessageEventStream;
 use crate::transport::{HttpTransport, ReqwestTransport};
@@ -710,7 +710,7 @@ impl ProviderService {
                 }
                 let cancel_group = CancelGroup::new(tokens);
                 let fut = async move {
-                    run_stream(
+                    run_stream(RunStreamParams {
                         transport,
                         adapter,
                         model,
@@ -722,7 +722,7 @@ impl ProviderService {
                         api_key,
                         cancel_group,
                         producer,
-                    )
+                    })
                     .await;
                 };
                 async move {

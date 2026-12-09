@@ -158,7 +158,6 @@ impl OpenAiResponsesDecoder {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn ensure_message_part_slot(
         &mut self,
         output_index: usize,

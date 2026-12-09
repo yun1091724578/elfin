@@ -169,18 +169,30 @@ pub(crate) fn estimate_message_tokens(msg: &Message) -> usize {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn resolve_calibrated_tokens(
-    heuristic_total: usize,
-    usage_checkpoint: Option<&UsageCheckpoint>,
-    covered_until: usize,
-    pruned_until: usize,
-    compaction_level: u32,
-    model_alias: Option<&str>,
-    system_prompt: Option<&str>,
-    tools: &[ToolDefinition],
-    authoritative_messages: &[Message],
-) -> usize {
+pub(crate) struct CalibrationInput<'a> {
+    pub heuristic_total: usize,
+    pub usage_checkpoint: Option<&'a UsageCheckpoint>,
+    pub covered_until: usize,
+    pub pruned_until: usize,
+    pub compaction_level: u32,
+    pub model_alias: Option<&'a str>,
+    pub system_prompt: Option<&'a str>,
+    pub tools: &'a [ToolDefinition],
+    pub authoritative_messages: &'a [Message],
+}
+
+pub(crate) fn resolve_calibrated_tokens(input: &CalibrationInput<'_>) -> usize {
+    let CalibrationInput {
+        heuristic_total,
+        usage_checkpoint,
+        covered_until,
+        pruned_until,
+        compaction_level,
+        model_alias,
+        system_prompt,
+        tools,
+        authoritative_messages,
+    } = *input;
     let Some(uc) = usage_checkpoint else {
         return heuristic_total;
     };

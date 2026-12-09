@@ -368,20 +368,33 @@ pub(crate) struct ToolInvocationMeta {
 pub(crate) type ToolDeltaTx =
     tokio::sync::mpsc::Sender<(String, String, ToolOutputStreamKind, String)>;
 
-#[allow(clippy::too_many_arguments)]
+pub(crate) struct ToolExecEnv<'a> {
+    pub ctx: &'a Ctx,
+    pub catalog: &'a FrozenToolCatalog,
+    pub tool_policy: &'a dyn ToolPolicy,
+    pub effective_timeout: Option<Duration>,
+    pub max_output_bytes: usize,
+    pub max_image_bytes: usize,
+    pub run_cancel: &'a CancelToken,
+    pub clock: &'a dyn Clock,
+}
+
 pub(crate) async fn execute_single_tool_with_deltas(
-    ctx: &Ctx,
+    env: &ToolExecEnv<'_>,
     call: &PendingCall,
     meta: ToolInvocationMeta,
-    catalog: &FrozenToolCatalog,
-    tool_policy: &dyn ToolPolicy,
-    effective_timeout: Option<Duration>,
-    max_output_bytes: usize,
-    max_image_bytes: usize,
-    run_cancel: &CancelToken,
-    clock: &dyn Clock,
     delta_tx: Option<ToolDeltaTx>,
 ) -> ToolResultMessage {
+    let ToolExecEnv {
+        ctx,
+        catalog,
+        tool_policy,
+        effective_timeout,
+        max_output_bytes,
+        max_image_bytes,
+        run_cancel,
+        clock,
+    } = *env;
     if let Some(rejected) = before_tool(call, catalog) {
         let output = after_tool(rejected, max_output_bytes, max_image_bytes);
         return build_tool_result(call, output, clock);

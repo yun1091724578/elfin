@@ -16,20 +16,35 @@ pub(crate) enum RecoveryDecision {
     Fail,
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(crate) struct RecoveryInput<'a> {
+    pub kind: &'a ProviderErrorKind,
+    pub message: &'a str,
+    pub status: Option<u16>,
+    pub provider_code: Option<&'a str>,
+    pub partial: Option<&'a AssistantMessage>,
+    pub budget_aborted: bool,
+    pub overflow_attempt: u32,
+    pub strip_images: bool,
+    pub strip_reasoning: bool,
+    pub has_reasoning_effort: bool,
+}
+
 pub(crate) fn classify_provider_error_recovery(
-    kind: &ProviderErrorKind,
-    message: &str,
-    status: Option<u16>,
-    provider_code: Option<&str>,
-    partial: Option<&AssistantMessage>,
-    budget_aborted: bool,
-    overflow_attempt: u32,
-    strip_images: bool,
-    strip_reasoning: bool,
-    has_reasoning_effort: bool,
+    input: &RecoveryInput<'_>,
     context: &mut Context,
 ) -> RecoveryDecision {
+    let RecoveryInput {
+        kind,
+        message,
+        status,
+        provider_code,
+        partial,
+        budget_aborted,
+        overflow_attempt,
+        strip_images,
+        strip_reasoning,
+        has_reasoning_effort,
+    } = *input;
     let empty_partial = partial.is_none_or(|p| p.content.is_empty());
     if !empty_partial || budget_aborted {
         return RecoveryDecision::Fail;
@@ -108,32 +123,36 @@ mod tests {
         let mut ctx = empty_ctx();
         assert_eq!(
             classify_provider_error_recovery(
-                &ProviderErrorKind::ContextLengthExceeded,
-                "too long",
-                Some(400),
-                None,
-                None,
-                false,
-                0,
-                false,
-                false,
-                false,
+                &RecoveryInput {
+                    kind: &ProviderErrorKind::ContextLengthExceeded,
+                    message: "too long",
+                    status: Some(400),
+                    provider_code: None,
+                    partial: None,
+                    budget_aborted: false,
+                    overflow_attempt: 0,
+                    strip_images: false,
+                    strip_reasoning: false,
+                    has_reasoning_effort: false,
+                },
                 &mut ctx,
             ),
             RecoveryDecision::RetryOverflow { next_attempt: 1 }
         );
         assert_eq!(
             classify_provider_error_recovery(
-                &ProviderErrorKind::ContextLengthExceeded,
-                "too long",
-                Some(400),
-                None,
-                None,
-                false,
-                MAX_OVERFLOW_RETRIES_HARD_CAP,
-                false,
-                false,
-                false,
+                &RecoveryInput {
+                    kind: &ProviderErrorKind::ContextLengthExceeded,
+                    message: "too long",
+                    status: Some(400),
+                    provider_code: None,
+                    partial: None,
+                    budget_aborted: false,
+                    overflow_attempt: MAX_OVERFLOW_RETRIES_HARD_CAP,
+                    strip_images: false,
+                    strip_reasoning: false,
+                    has_reasoning_effort: false,
+                },
                 &mut ctx,
             ),
             RecoveryDecision::Fail
@@ -156,16 +175,18 @@ mod tests {
         };
         assert_eq!(
             classify_provider_error_recovery(
-                &ProviderErrorKind::ContextLengthExceeded,
-                "too long",
-                Some(400),
-                None,
-                Some(&non_empty_partial),
-                false,
-                0,
-                false,
-                false,
-                false,
+                &RecoveryInput {
+                    kind: &ProviderErrorKind::ContextLengthExceeded,
+                    message: "too long",
+                    status: Some(400),
+                    provider_code: None,
+                    partial: Some(&non_empty_partial),
+                    budget_aborted: false,
+                    overflow_attempt: 0,
+                    strip_images: false,
+                    strip_reasoning: false,
+                    has_reasoning_effort: false,
+                },
                 &mut ctx,
             ),
             RecoveryDecision::Fail
@@ -190,16 +211,18 @@ mod tests {
         };
         assert_eq!(
             classify_provider_error_recovery(
-                &ProviderErrorKind::BadRequest,
-                "image input not supported by this model",
-                Some(400),
-                None,
-                None,
-                false,
-                0,
-                false,
-                false,
-                false,
+                &RecoveryInput {
+                    kind: &ProviderErrorKind::BadRequest,
+                    message: "image input not supported by this model",
+                    status: Some(400),
+                    provider_code: None,
+                    partial: None,
+                    budget_aborted: false,
+                    overflow_attempt: 0,
+                    strip_images: false,
+                    strip_reasoning: false,
+                    has_reasoning_effort: false,
+                },
                 &mut img_ctx,
             ),
             RecoveryDecision::StripImages {
@@ -229,16 +252,18 @@ mod tests {
         };
         assert_eq!(
             classify_provider_error_recovery(
-                &ProviderErrorKind::BadRequest,
-                "invalid signature in thinking block",
-                Some(400),
-                None,
-                None,
-                false,
-                0,
-                false,
-                false,
-                false,
+                &RecoveryInput {
+                    kind: &ProviderErrorKind::BadRequest,
+                    message: "invalid signature in thinking block",
+                    status: Some(400),
+                    provider_code: None,
+                    partial: None,
+                    budget_aborted: false,
+                    overflow_attempt: 0,
+                    strip_images: false,
+                    strip_reasoning: false,
+                    has_reasoning_effort: false,
+                },
                 &mut think_ctx,
             ),
             RecoveryDecision::StripReasoning

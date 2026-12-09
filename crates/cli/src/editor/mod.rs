@@ -1,0 +1,128 @@
+mod state;
+mod terminal;
+
+pub use state::{
+    append_history_sync, default_history_path, display_width, load_history_sync,
+    mask_sensitive_input, sanitize_terminal_text, scan_workspace_files_sync, should_record_history,
+    CompletionItem, EditorState, PromptOutcome,
+};
+pub use terminal::{
+    is_raw_mode_active, read_prompt_crossterm, read_single_approval_key_crossterm,
+    select_menu_crossterm, watch_interrupt_crossterm,
+};
+
+#[cfg(test)]
+mod tests {
+    use super::state::active_at_token;
+    use super::*;
+
+    #[test]
+    fn sanitize_terminal_text_strips_ansi_csi_and_osc_sequences() {
+        let dirty = "hello \x1b[2J\x1b]52;c;YWJj\x07\x1b]0;evil\x1b\\世界\x07!";
+        assert_eq!(sanitize_terminal_text(dirty), "hello 世界!");
+        assert_eq!(sanitize_terminal_text("clean\ttext\n"), "clean\ttext\n");
+
+        // 8-bit C1 CSI/OSC + bare CR spoofing must also be stripped without C0 bytes.
+        let c1_and_cr = "safe\u{9b}2J\u{9d}52;c;YWJj\u{9c}\rspoof\r\nok";
+        assert_eq!(sanitize_terminal_text(c1_and_cr), "safespoof\nok");
+    }
+
+    #[test]
+    fn editor_state_supports_cjk_multiline_word_delete_and_history_draft() {
+        let mut st = EditorState::new(vec!["first cmd".to_string(), "second cmd".to_string()]);
+        st.insert_str("你好");
+        st.insert_newline();
+        st.insert_str("hello world");
+        assert_eq!(st.text(), "你好\nhello world");
+
+        st.delete_word_backward();
+        assert_eq!(st.text(), "你好\nhello ");
+
+        st.history_prev();
+        assert_eq!(st.text(), "second cmd");
+        st.history_prev();
+        assert_eq!(st.text(), "first cmd");
+        st.history_next();
+        assert_eq!(st.text(), "second cmd");
+        st.history_next();
+        assert_eq!(st.text(), "你好\nhello ");
+
+        st.clear();
+        st.insert_char('a');
+        st.insert_char('b');
+        st.move_left();
+        st.backspace();
+        assert_eq!(st.text(), "b");
+    }
+
+    #[test]
+    fn editor_state_fuzzy_completes_slash_commands_and_at_files() {
+        let cmds = &[
+            ("/help", "Show help"),
+            ("/settings", "Open settings"),
+            ("/exit", "Exit"),
+        ];
+        let files = vec![
+            "crates/cli/src/service.rs".to_string(),
+            "README.md".to_string(),
+        ];
+
+        let mut st = EditorState::new(Vec::new());
+        st.insert_str("/set");
+        st.update_completions(cmds, &files);
+        assert_eq!(st.completions().len(), 1);
+        assert!(st.accept_completion());
+        assert_eq!(st.text(), "/settings");
+
+        st.clear();
+        st.insert_str("inspect @serv");
+        st.update_completions(cmds, &files);
+        assert_eq!(st.completions().len(), 1);
+        assert!(st.accept_completion());
+        assert_eq!(st.text(), "inspect @crates/cli/src/service.rs ");
+    }
+
+    #[test]
+    fn history_skips_secret_api_key_commands() {
+        assert!(!should_record_history("/settings api_key sk-secret"));
+        assert!(!should_record_history("/settings   api_key sk-secret"));
+        assert!(!should_record_history("/config  KEY sk-secret"));
+        assert!(should_record_history("/settings model deepseek-flash"));
+        assert!(should_record_history("summarize repo"));
+    }
+
+    #[test]
+    fn active_at_token_handles_multibyte_unicode_whitespace_without_panic() {
+        let mut st = EditorState::new(Vec::new());
+        st.insert_str("看看\u{3000}@serv");
+        let files = vec!["crates/cli/src/service.rs".to_string()];
+        st.update_completions(&[], &files);
+        assert_eq!(st.completions().len(), 1);
+        assert!(st.accept_completion());
+        assert_eq!(st.text(), "看看\u{3000}@crates/cli/src/service.rs ");
+        assert_eq!(
+            active_at_token("hi\u{00a0}@foo", "hi\u{00a0}@foo".len()),
+            Some((4, "foo"))
+        );
+    }
+
+    #[test]
+    fn mask_sensitive_input_masks_api_key_commands_and_preserves_env_placeholders() {
+        let (masked, cur) = mask_sensitive_input("/settings api_key sk-secret-1234", 32);
+        assert_eq!(masked, "/settings api_key **************");
+        assert_eq!(cur, 32);
+
+        let (masked_cfg, cur_cfg) = mask_sensitive_input("  /CONFIG key abc", 15);
+        assert_eq!(masked_cfg, "  /CONFIG key ***");
+        assert_eq!(cur_cfg, 15);
+
+        let (env_kept, _) = mask_sensitive_input("/settings api_key ${DEEPSEEK_API_KEY}", 25);
+        assert_eq!(env_kept, "/settings api_key ${DEEPSEEK_API_KEY}");
+
+        let (other, _) = mask_sensitive_input("/settings model gpt-4o", 10);
+        assert_eq!(other, "/settings model gpt-4o");
+
+        let (plain, _) = mask_sensitive_input("hello world", 5);
+        assert_eq!(plain, "hello world");
+    }
+}

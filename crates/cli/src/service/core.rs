@@ -1,0 +1,342 @@
+use crate::config::{resolve_ui_mode, CliPluginConfig, ResolvedUiMode};
+use crate::io::TerminalIo;
+use crate::render::{Renderer, TurnStats};
+use corin::core::{to_error_payload, AsyncStream, CallOptions, CancelToken, Ctx, ResolveError};
+use elfin_contracts::EngineContractClient;
+use elfin_engine::{AgentEventEnvelope, EngineErrorKind, RunRequest, RunResult, RunStatus};
+use elfin_provider::ProviderService;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+pub const CLI_SERVICE_KEY: &str = "cli@1";
+
+pub(crate) fn engine_error_message(err: &corin::core::Error) -> String {
+    let payload = to_error_payload(err.as_ref());
+    let kind = payload
+        .detail
+        .get("kind")
+        .cloned()
+        .and_then(|value| serde_json::from_value::<EngineErrorKind>(value).ok());
+    let message = payload
+        .detail
+        .get("message")
+        .and_then(|value| value.as_str())
+        .unwrap_or(&payload.error);
+    match kind {
+        Some(kind) => format!("{kind:?}: {message}"),
+        None => format!("{}: {message}", payload.code),
+    }
+}
+
+async fn consume_engine_stream(
+    stream: &mut AsyncStream,
+    mut on_event: impl FnMut(AgentEventEnvelope),
+) -> Result<RunResult, String> {
+    let mut terminal = None;
+    loop {
+        let value = match stream.next().await {
+            Ok(Some(value)) => value,
+            Ok(None) => break,
+            Err(err) => return Err(engine_error_message(&err)),
+        };
+        let envelope = serde_json::from_value::<AgentEventEnvelope>(value)
+            .map_err(|err| format!("Protocol: failed to decode engine agent event: {err}"))?;
+        if let Some(result) = envelope.terminal_result() {
+            if terminal.is_some() {
+                return Err("Protocol: engine run stream emitted multiple terminal results".into());
+            }
+            terminal = Some(result.clone());
+        }
+        on_event(envelope);
+    }
+    terminal.ok_or_else(|| "Protocol: engine run stream closed without a terminal result".into())
+}
+
+#[derive(Debug, Clone)]
+pub struct CliRunSummary {
+    pub status: Option<RunStatus>,
+    pub exit_code: u8,
+    pub assistant_text: String,
+    pub stats: TurnStats,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PermissionMode {
+    ApproveWrites,
+    AutoApprove,
+    ReadOnly,
+}
+
+impl PermissionMode {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::ApproveWrites => "approve-writes",
+            Self::AutoApprove => "auto-approve",
+            Self::ReadOnly => "read-only",
+        }
+    }
+
+    pub(crate) fn cycle(self) -> Self {
+        match self {
+            Self::ApproveWrites => Self::AutoApprove,
+            Self::AutoApprove => Self::ReadOnly,
+            Self::ReadOnly => Self::ApproveWrites,
+        }
+    }
+}
+
+pub struct CliService {
+    pub(crate) engine: EngineContractClient,
+    pub(crate) lifecycle_cancel: CancelToken,
+    pub(crate) provider: Option<Arc<ProviderService>>,
+    pub(crate) tools: Option<Arc<elfin_tools::ToolsService>>,
+    pub(crate) config: CliPluginConfig,
+    pub(crate) io: Arc<dyn TerminalIo>,
+    pub(crate) auto_approve: Arc<AtomicBool>,
+    pub(crate) runtime_api_key: Option<String>,
+}
+
+impl CliService {
+    pub fn new(
+        engine: EngineContractClient,
+        lifecycle_cancel: CancelToken,
+        config: CliPluginConfig,
+        io: Arc<dyn TerminalIo>,
+    ) -> Self {
+        Self::with_provider(engine, lifecycle_cancel, None, config, io)
+    }
+
+    pub fn with_provider(
+        engine: EngineContractClient,
+        lifecycle_cancel: CancelToken,
+        provider: Option<Arc<ProviderService>>,
+        config: CliPluginConfig,
+        io: Arc<dyn TerminalIo>,
+    ) -> Self {
+        Self {
+            engine,
+            lifecycle_cancel,
+            provider,
+            tools: None,
+            config,
+            io,
+            auto_approve: Arc::new(AtomicBool::new(false)),
+            runtime_api_key: None,
+        }
+    }
+
+    pub fn with_tools(mut self, tools: Option<Arc<elfin_tools::ToolsService>>) -> Self {
+        self.tools = tools;
+        self
+    }
+
+    pub fn with_auto_approve(mut self, flag: Arc<AtomicBool>) -> Self {
+        self.auto_approve = flag;
+        self
+    }
+
+    pub fn with_runtime_api_key(mut self, key: Option<String>) -> Self {
+        self.runtime_api_key = key.filter(|k| !k.trim().is_empty());
+        self
+    }
+
+    pub fn of(ctx: &Ctx) -> Result<Arc<Self>, ResolveError> {
+        ctx.require_as::<Self>(CLI_SERVICE_KEY)
+    }
+
+    pub fn config(&self) -> &CliPluginConfig {
+        &self.config
+    }
+
+    fn effective_color(&self, resolved_mode: ResolvedUiMode) -> bool {
+        if resolved_mode == ResolvedUiMode::Json || !self.config.color {
+            return false;
+        }
+        std::env::var_os("NO_COLOR")
+            .map(|v| v.is_empty())
+            .unwrap_or(true)
+    }
+
+    pub(crate) fn engine_call_opts(&self) -> CallOptions {
+        CallOptions::new().with_cancel(self.lifecycle_cancel.clone())
+    }
+
+    pub(crate) fn build_renderer(&self, has_prompts: bool) -> Renderer {
+        let mode = resolve_ui_mode(
+            self.config.mode,
+            self.io.is_tty(),
+            has_prompts,
+            self.config.json_output,
+        );
+        let color = self.effective_color(mode);
+        Renderer::new(
+            Arc::clone(&self.io),
+            mode,
+            color,
+            self.config.show_thinking,
+            self.config.show_metrics,
+        )
+    }
+
+    pub(crate) async fn run_with_renderer(
+        &self,
+        renderer: &Renderer,
+        model: Option<&str>,
+        mut req: RunRequest,
+        cancel: Option<CancelToken>,
+    ) -> CliRunSummary {
+        if req.model.is_none() {
+            req.model = model
+                .map(str::to_string)
+                .or_else(|| self.config.model.clone());
+        }
+
+        let effective_cancel = match cancel {
+            Some(ext) => CancelToken::link_all([&self.lifecycle_cancel, &ext]),
+            None => self.lifecycle_cancel.child(),
+        };
+        let mut stream = match self.engine.run_stream_with(
+            req,
+            CallOptions::new().with_cancel(effective_cancel.clone()),
+        ) {
+            Ok(stream) => stream,
+            Err(err) => {
+                let msg = engine_error_message(&err);
+                renderer.render_error(&msg);
+                return CliRunSummary {
+                    status: None,
+                    exit_code: 1,
+                    assistant_text: String::new(),
+                    stats: TurnStats::default(),
+                    error: Some(msg),
+                };
+            }
+        };
+
+        let mut turn_renderer = renderer.start_turn();
+        let result = if renderer.mode() != ResolvedUiMode::Json && self.io.is_tty() {
+            struct StopFlagGuard(Arc<AtomicBool>);
+            impl Drop for StopFlagGuard {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::Release);
+                }
+            }
+            let watch_stop = Arc::new(AtomicBool::new(false));
+            let _stop_guard = StopFlagGuard(Arc::clone(&watch_stop));
+            let stop_after = Arc::clone(&watch_stop);
+            let stream_fut = async {
+                let result = consume_engine_stream(&mut stream, |envelope| {
+                    turn_renderer.on_event(&envelope);
+                })
+                .await;
+                stop_after.store(true, Ordering::Release);
+                result
+            };
+            let watch_fut = self
+                .io
+                .watch_interrupt(effective_cancel.clone(), Arc::clone(&watch_stop));
+            let (result, _) = tokio::join!(stream_fut, watch_fut);
+            result
+        } else {
+            consume_engine_stream(&mut stream, |envelope| {
+                turn_renderer.on_event(&envelope);
+            })
+            .await
+        };
+        let (assistant_text, stats, last_error) = turn_renderer.finish();
+
+        match result {
+            Ok(res) => {
+                let exit_code = match res.status {
+                    RunStatus::Completed => 0,
+                    RunStatus::Cancelled => 130,
+                    RunStatus::Failed | RunStatus::BudgetExceeded => 1,
+                };
+                CliRunSummary {
+                    status: Some(res.status),
+                    exit_code,
+                    assistant_text,
+                    stats,
+                    error: last_error,
+                }
+            }
+            Err(msg) => {
+                renderer.render_error(&msg);
+                CliRunSummary {
+                    status: None,
+                    exit_code: 1,
+                    assistant_text,
+                    stats,
+                    error: Some(msg),
+                }
+            }
+        }
+    }
+
+    pub async fn run_once(&self, req: RunRequest, cancel: Option<CancelToken>) -> CliRunSummary {
+        let renderer = self.build_renderer(true);
+        self.run_with_renderer(&renderer, self.config.model.as_deref(), req, cancel)
+            .await
+    }
+
+    pub async fn run_scripted(&self, prompts: &[String], resume: bool) -> CliRunSummary {
+        self.run_scripted_with_cancel(prompts, resume, CancelToken::new())
+            .await
+    }
+
+    pub async fn run_scripted_with_cancel(
+        &self,
+        prompts: &[String],
+        resume: bool,
+        cancel: CancelToken,
+    ) -> CliRunSummary {
+        let renderer = self.build_renderer(true);
+        let mut last = CliRunSummary {
+            status: Some(RunStatus::Completed),
+            exit_code: 0,
+            assistant_text: String::new(),
+            stats: TurnStats::default(),
+            error: None,
+        };
+
+        if resume {
+            if renderer.mode() == ResolvedUiMode::Cli {
+                renderer.render_info(&format!("resuming session `{}`", self.config.session_id));
+            }
+            last = self
+                .run_with_renderer(
+                    &renderer,
+                    self.config.model.as_deref(),
+                    RunRequest::resume(&self.config.session_id),
+                    Some(cancel.clone()),
+                )
+                .await;
+            if last.exit_code != 0 {
+                return last;
+            }
+        }
+
+        for prompt in prompts {
+            if cancel.is_cancelled() {
+                break;
+            }
+            if renderer.mode() != ResolvedUiMode::Json {
+                self.io.write_out(&format!("user> {prompt}\n"));
+                self.io.flush();
+            }
+            last = self
+                .run_with_renderer(
+                    &renderer,
+                    self.config.model.as_deref(),
+                    RunRequest::user_text(&self.config.session_id, prompt),
+                    Some(cancel.clone()),
+                )
+                .await;
+            if last.exit_code != 0 {
+                return last;
+            }
+        }
+        last
+    }
+}

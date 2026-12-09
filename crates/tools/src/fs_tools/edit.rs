@@ -300,16 +300,16 @@ fn exec_edit_file_inner(
             )));
         }
         let new_lines = norm_updated.lines().count();
-        if let Some(err_out) = finalize_and_write_edit(
+        if let Some(err_out) = finalize_and_write_edit(WriteEditParams {
             target,
-            &rel,
+            rel: &rel,
             norm_updated,
             use_crlf,
             has_bom,
-            cfg.max_file_bytes,
+            max_file_bytes: cfg.max_file_bytes,
             read_ledger,
             cancel,
-        )? {
+        })? {
             return Ok(err_out);
         }
         return Ok(ToolExecutionOutput::ok_text(format!(
@@ -381,16 +381,16 @@ fn exec_edit_file_inner(
             Some(orig) => (orig, false),
             None => (working, use_crlf),
         };
-        if let Some(err_out) = finalize_and_write_edit(
+        if let Some(err_out) = finalize_and_write_edit(WriteEditParams {
             target,
-            &rel,
-            final_body,
-            convert_crlf,
+            rel: &rel,
+            norm_updated: final_body,
+            use_crlf: convert_crlf,
             has_bom,
-            cfg.max_file_bytes,
+            max_file_bytes: cfg.max_file_bytes,
             read_ledger,
             cancel,
-        )? {
+        })? {
             return Ok(err_out);
         }
         let range_note = if hunk_ranges.is_empty() {
@@ -465,16 +465,16 @@ fn exec_edit_file_inner(
         (norm_updated, use_crlf, lines)
     };
 
-    if let Some(err_out) = finalize_and_write_edit(
+    if let Some(err_out) = finalize_and_write_edit(WriteEditParams {
         target,
-        &rel,
-        final_body,
-        convert_crlf,
+        rel: &rel,
+        norm_updated: final_body,
+        use_crlf: convert_crlf,
         has_bom,
-        cfg.max_file_bytes,
+        max_file_bytes: cfg.max_file_bytes,
         read_ledger,
         cancel,
-    )? {
+    })? {
         return Ok(err_out);
     }
 
@@ -528,17 +528,30 @@ fn format_ambiguous_match(rel: &str, norm_body: &str, norm_old: &str, matches: u
     out
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(crate) struct WriteEditParams<'a> {
+    pub target: PathBuf,
+    pub rel: &'a str,
+    pub norm_updated: String,
+    pub use_crlf: bool,
+    pub has_bom: bool,
+    pub max_file_bytes: usize,
+    pub read_ledger: &'a ReadLedger,
+    pub cancel: &'a CancelToken,
+}
+
 pub(crate) fn finalize_and_write_edit(
-    target: PathBuf,
-    rel: &str,
-    norm_updated: String,
-    use_crlf: bool,
-    has_bom: bool,
-    max_file_bytes: usize,
-    read_ledger: &ReadLedger,
-    cancel: &CancelToken,
+    params: WriteEditParams<'_>,
 ) -> Result<Option<ToolExecutionOutput>, String> {
+    let WriteEditParams {
+        target,
+        rel,
+        norm_updated,
+        use_crlf,
+        has_bom,
+        max_file_bytes,
+        read_ledger,
+        cancel,
+    } = params;
     let mut final_text = if use_crlf {
         let lf_count = norm_updated.bytes().filter(|&b| b == b'\n').count();
         if norm_updated.len().saturating_add(lf_count) > max_file_bytes {

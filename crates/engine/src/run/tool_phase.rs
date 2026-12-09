@@ -10,7 +10,7 @@ use crate::session::{Clock, SessionCoordinator};
 use crate::tools::{
     enforce_turn_tool_output_budget, execute_single_tool_with_deltas, make_not_started_result,
     make_outcome_unknown_result, partition_barrier_segments, BarrierSegment, FrozenToolCatalog,
-    PendingCall, ToolDeltaTx, ToolInvocationMeta, TOOL_NOT_STARTED_PREFIX,
+    PendingCall, ToolDeltaTx, ToolExecEnv, ToolInvocationMeta, TOOL_NOT_STARTED_PREFIX,
     TOOL_OUTCOME_UNKNOWN_PREFIX,
 };
 use corin::core::{CancelToken, Ctx, SpawnScopedError};
@@ -391,10 +391,12 @@ async fn execute_barrier_segment(
             turn,
             seg,
             concurrency_limit,
-            &mut next_idx,
-            &mut in_flight,
-            started_at,
-            &mut interrupted,
+            &mut DispatchWindowState {
+                next_idx: &mut next_idx,
+                in_flight: &mut in_flight,
+                started_at,
+                interrupted: &mut interrupted,
+            },
             state,
             Some(&delta_tx),
         )
@@ -502,19 +504,26 @@ async fn execute_barrier_segment(
     interrupted
 }
 
-#[allow(clippy::too_many_arguments)]
+struct DispatchWindowState<'a> {
+    next_idx: &'a mut usize,
+    in_flight: &'a mut FuturesUnordered<InFlightTool>,
+    started_at: &'a mut [Option<Instant>],
+    interrupted: &'a mut Option<ToolInterrupt>,
+}
+
 async fn fill_dispatch_window(
     env: &ToolPhaseContext<'_>,
     turn: u32,
     seg: &BarrierSegment,
     concurrency_limit: usize,
-    next_idx: &mut usize,
-    in_flight: &mut FuturesUnordered<InFlightTool>,
-    started_at: &mut [Option<Instant>],
-    interrupted: &mut Option<ToolInterrupt>,
+    win: &mut DispatchWindowState<'_>,
     state: &mut RunState,
     delta_tx: Option<&ToolDeltaTx>,
 ) {
+    let next_idx = &mut *win.next_idx;
+    let in_flight = &mut *win.in_flight;
+    let started_at = &mut *win.started_at;
+    let interrupted = &mut *win.interrupted;
     while interrupted.is_none()
         && *next_idx < seg.calls.len()
         && in_flight.len() < concurrency_limit
@@ -693,21 +702,19 @@ fn spawn_tool_call(
     env.ctx.spawn_scoped(move |scoped_cancel| {
         let linked_tool_cancel = CancelToken::link_all([&task_tool_cancel, &scoped_cancel]);
         async move {
+            let tool_env = ToolExecEnv {
+                ctx: &ctx,
+                catalog: &catalog,
+                tool_policy: tool_policy.as_ref(),
+                effective_timeout: eff_timeout,
+                max_output_bytes: max_bytes,
+                max_image_bytes,
+                run_cancel: &linked_tool_cancel,
+                clock: clock.as_ref(),
+            };
             let fut = run_with_correlation(
                 corr.as_deref(),
-                execute_single_tool_with_deltas(
-                    &ctx,
-                    &call_owned,
-                    meta,
-                    &catalog,
-                    tool_policy.as_ref(),
-                    eff_timeout,
-                    max_bytes,
-                    max_image_bytes,
-                    &linked_tool_cancel,
-                    clock.as_ref(),
-                    delta_tx,
-                ),
+                execute_single_tool_with_deltas(&tool_env, &call_owned, meta, delta_tx),
             );
             tokio::pin!(fut);
             tokio::select! {

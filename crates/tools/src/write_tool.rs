@@ -9,6 +9,7 @@ use crate::error::ToolExecOutcome;
 use crate::fs_tools::{
     create_new_file_atomically, detect_file_eol, finalize_and_write_edit, fnv1a64, is_binary_bytes,
     normalize_lf, read_regular_file_bounded, FileEol, ReadBoundedError, ReadLedger,
+    WriteEditParams,
 };
 use crate::sandbox::WorkspaceSandbox;
 use corin::core::CancelToken;
@@ -213,16 +214,16 @@ fn exec_write_file_inner(
         )));
     }
     let new_lines = norm_updated.lines().count();
-    if let Some(err_out) = finalize_and_write_edit(
+    if let Some(err_out) = finalize_and_write_edit(WriteEditParams {
         target,
-        &rel,
+        rel: &rel,
         norm_updated,
         use_crlf,
         has_bom,
-        cfg.max_file_bytes,
+        max_file_bytes: cfg.max_file_bytes,
         read_ledger,
         cancel,
-    )? {
+    })? {
         return Ok(err_out);
     }
 

@@ -639,24 +639,23 @@ pub(crate) fn exec_list_dir(
         GitIgnoreStack::default()
     };
 
-    let mut lines = Vec::new();
-    let mut visited = HashSet::new();
-    let mut truncated = false;
-    collect_list_dir_entries(
+    let list_ctx = ListDirCtx {
         sandbox,
-        &start_dir,
-        &ignore_set,
-        cfg.respect_gitignore,
-        &initial_gitignore,
-        parsed.include_hidden,
-        0,
+        ignore_dirs: &ignore_set,
+        respect_gitignore: cfg.respect_gitignore,
+        include_hidden: parsed.include_hidden,
         max_depth,
         max_entries,
-        &mut visited,
-        &mut lines,
-        &mut truncated,
         cancel,
-    );
+    };
+    let mut state = ListDirState {
+        visited: HashSet::new(),
+        out_lines: Vec::new(),
+        truncated: false,
+    };
+    collect_list_dir_entries(&list_ctx, &start_dir, &initial_gitignore, 0, &mut state);
+    let lines = state.out_lines;
+    let truncated = state.truncated;
     if cancel.is_cancelled() {
         return ToolExecOutcome::Cancelled {
             certainty: "not_executed",
@@ -677,26 +676,42 @@ pub(crate) fn exec_list_dir(
     ToolExecOutcome::Completed(ToolExecutionOutput::ok_text(out))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn collect_list_dir_entries(
-    sandbox: &WorkspaceSandbox,
-    dir: &Path,
-    ignore_dirs: &HashSet<&str>,
+struct ListDirCtx<'a> {
+    sandbox: &'a WorkspaceSandbox,
+    ignore_dirs: &'a HashSet<&'a str>,
     respect_gitignore: bool,
-    parent_gitignore: &GitIgnoreStack,
     include_hidden: bool,
-    depth: usize,
     max_depth: usize,
     max_entries: usize,
-    visited: &mut HashSet<PathBuf>,
-    out_lines: &mut Vec<String>,
-    truncated: &mut bool,
-    cancel: &CancelToken,
+    cancel: &'a CancelToken,
+}
+
+struct ListDirState {
+    visited: HashSet<PathBuf>,
+    out_lines: Vec<String>,
+    truncated: bool,
+}
+
+fn collect_list_dir_entries(
+    ctx: &ListDirCtx<'_>,
+    dir: &Path,
+    parent_gitignore: &GitIgnoreStack,
+    depth: usize,
+    state: &mut ListDirState,
 ) {
-    if cancel.is_cancelled() || depth >= max_depth || *truncated {
+    let ListDirCtx {
+        sandbox,
+        ignore_dirs,
+        respect_gitignore,
+        include_hidden,
+        max_depth,
+        max_entries,
+        cancel,
+    } = *ctx;
+    if cancel.is_cancelled() || depth >= max_depth || state.truncated {
         return;
     }
-    if !visited.insert(dir.to_path_buf()) {
+    if !state.visited.insert(dir.to_path_buf()) {
         return;
     }
     let dir_gitignore: std::borrow::Cow<'_, GitIgnoreStack> = if respect_gitignore && depth > 0 {
@@ -739,29 +754,17 @@ fn collect_list_dir_entries(
         {
             continue;
         }
-        if out_lines.len() >= max_entries {
-            *truncated = true;
+        if state.out_lines.len() >= max_entries {
+            state.truncated = true;
             return;
         }
         if is_dir {
-            out_lines.push(format!("{indent}{name}/"));
-            collect_list_dir_entries(
-                sandbox,
-                &canon_child,
-                ignore_dirs,
-                respect_gitignore,
-                dir_gitignore.as_ref(),
-                include_hidden,
-                depth + 1,
-                max_depth,
-                max_entries,
-                visited,
-                out_lines,
-                truncated,
-                cancel,
-            );
+            state.out_lines.push(format!("{indent}{name}/"));
+            collect_list_dir_entries(ctx, &canon_child, dir_gitignore.as_ref(), depth + 1, state);
         } else if let Ok(meta) = std::fs::metadata(&canon_child) {
-            out_lines.push(format!("{indent}{name} ({} bytes)", meta.len()));
+            state
+                .out_lines
+                .push(format!("{indent}{name} ({} bytes)", meta.len()));
         }
     }
 }

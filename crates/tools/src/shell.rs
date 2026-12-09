@@ -374,18 +374,13 @@ pub(crate) async fn exec_shell_with_sink(
         }
     };
 
-    let mut stdout_offset = 0u64;
-    let mut stderr_offset = 0u64;
-    let mut streamed_bytes = 0usize;
+    let mut stream_cursor = ShellStreamCursor::new(max_output_bytes);
 
     loop {
         if let Some(stream_sink) = sink {
             let _ = stream_new_shell_deltas(
                 &temp_files,
-                &mut stdout_offset,
-                &mut stderr_offset,
-                &mut streamed_bytes,
-                max_output_bytes,
+                &mut stream_cursor,
                 stream_sink,
                 cancel,
                 deadline,
@@ -408,10 +403,7 @@ pub(crate) async fn exec_shell_with_sink(
                 if let Some(stream_sink) = sink {
                     while stream_new_shell_deltas(
                         &temp_files,
-                        &mut stdout_offset,
-                        &mut stderr_offset,
-                        &mut streamed_bytes,
-                        max_output_bytes,
+                        &mut stream_cursor,
                         stream_sink,
                         cancel,
                         deadline,
@@ -529,18 +521,36 @@ async fn check_disk_safety_cap(
     None
 }
 
-#[allow(clippy::too_many_arguments)]
+struct ShellStreamCursor {
+    stdout_offset: u64,
+    stderr_offset: u64,
+    streamed_bytes: usize,
+    max_output_bytes: usize,
+}
+
+impl ShellStreamCursor {
+    fn new(max_output_bytes: usize) -> Self {
+        Self {
+            stdout_offset: 0,
+            stderr_offset: 0,
+            streamed_bytes: 0,
+            max_output_bytes,
+        }
+    }
+}
+
 async fn stream_new_shell_deltas(
     temp_files: &TempOutputFiles,
-    stdout_offset: &mut u64,
-    stderr_offset: &mut u64,
-    streamed_bytes: &mut usize,
-    max_output_bytes: usize,
+    cursor: &mut ShellStreamCursor,
     sink: &StreamSink,
     cancel: &CancelToken,
     deadline: Instant,
     is_final: bool,
 ) -> bool {
+    let max_output_bytes = cursor.max_output_bytes;
+    let stdout_offset = &mut cursor.stdout_offset;
+    let stderr_offset = &mut cursor.stderr_offset;
+    let streamed_bytes = &mut cursor.streamed_bytes;
     if *streamed_bytes >= max_output_bytes {
         return false;
     }
@@ -1061,47 +1071,29 @@ mod tests {
             PushOutcome::Sent
         );
 
-        let mut stdout_offset = 0u64;
-        let mut stderr_offset = 0u64;
-        let mut streamed_bytes = 0usize;
+        let mut cursor = ShellStreamCursor::new(1024);
         let cancel = CancelToken::new();
         let deadline = Instant::now() + Duration::from_secs(5);
 
-        let progressed = stream_new_shell_deltas(
-            &temp_files,
-            &mut stdout_offset,
-            &mut stderr_offset,
-            &mut streamed_bytes,
-            1024,
-            &sink,
-            &cancel,
-            deadline,
-            false,
-        )
-        .await;
+        let progressed =
+            stream_new_shell_deltas(&temp_files, &mut cursor, &sink, &cancel, deadline, false)
+                .await;
         assert!(
             !progressed,
             "full sink must backpressure instead of dropping"
         );
-        assert_eq!(stdout_offset, 0, "offset must not advance on backpressure");
-        assert_eq!(streamed_bytes, 0);
+        assert_eq!(
+            cursor.stdout_offset, 0,
+            "offset must not advance on backpressure"
+        );
+        assert_eq!(cursor.streamed_bytes, 0);
 
         // Drain the sentinel and retry: chunk-1-payload must be delivered intact.
         let _ = stream.next().await.unwrap();
-        let progressed_after = stream_new_shell_deltas(
-            &temp_files,
-            &mut stdout_offset,
-            &mut stderr_offset,
-            &mut streamed_bytes,
-            1024,
-            &sink,
-            &cancel,
-            deadline,
-            true,
-        )
-        .await;
+        let progressed_after =
+            stream_new_shell_deltas(&temp_files, &mut cursor, &sink, &cancel, deadline, true).await;
         assert!(progressed_after);
-        assert_eq!(stdout_offset, b"chunk-1-payload".len() as u64);
+        assert_eq!(cursor.stdout_offset, b"chunk-1-payload".len() as u64);
         sink.close();
 
         let item = stream.next().await.unwrap().expect("delta frame");

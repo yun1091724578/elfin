@@ -8,8 +8,8 @@ use crate::policy::EnginePolicies;
 use crate::run::budget::SoftBudgetConfig;
 use crate::run::{execute_run, FrozenRunPlan, LoopRuntime};
 use crate::session::{
-    AtomicRunIdGenerator, Clock, InMemorySessionStore, RunIdGenerator, SessionCoordinator,
-    SessionStore, StoreCallCtx, SystemClock,
+    AcquireRunParams, AtomicRunIdGenerator, Clock, ForkSessionParams, InMemorySessionStore,
+    RunIdGenerator, SessionCoordinator, SessionStore, StoreCallCtx, SystemClock,
 };
 use corin::core::{
     current_correlation_id, CallContext, CallOptions, CancelToken, Ctx, ErrorPayload, Fiber,
@@ -327,16 +327,16 @@ impl EngineService {
         // `max_concurrent_runs` in O(1) without holding a global lock across storage RPCs.
         let guard = self
             .coordinator
-            .try_acquire_run(
-                &req.session_id,
-                run_cancel.clone(),
-                cfg.max_steer_queue,
-                self.store.as_ref(),
-                cfg.max_sessions,
-                cfg.max_concurrent_runs,
-                cfg.session_eviction,
-                &acquire_ctx,
-            )
+            .try_acquire_run(AcquireRunParams {
+                session_id: &req.session_id,
+                run_cancel: run_cancel.clone(),
+                max_steer_queue: cfg.max_steer_queue,
+                store: self.store.as_ref(),
+                max_sessions: cfg.max_sessions,
+                max_concurrent_runs: cfg.max_concurrent_runs,
+                eviction: cfg.session_eviction,
+                store_ctx: &acquire_ctx,
+            })
             .await?;
 
         // Two-level correlation ID precedence matching `provider@1`:
@@ -658,15 +658,15 @@ impl EngineService {
         };
         let store_ctx = self.store_call_ctx(external_cancel);
         self.coordinator
-            .fork_if_idle(
+            .fork_if_idle(ForkSessionParams {
                 source_session_id,
                 target_session_id,
                 up_to_message_count,
-                self.store.as_ref(),
+                store: self.store.as_ref(),
                 max_sessions,
                 eviction,
-                &store_ctx,
-            )
+                store_ctx: &store_ctx,
+            })
             .await
     }
 }

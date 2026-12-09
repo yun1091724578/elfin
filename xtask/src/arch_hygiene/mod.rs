@@ -37,7 +37,7 @@ pub(crate) use governance::{
 pub(crate) use tiers::check_intra_crate_module_dags;
 
 pub const MAX_TEST_FILE_LINES: usize = 2000;
-pub const MAX_SRC_FILE_LINES: usize = 1500;
+pub const MAX_SRC_FILE_LINES: usize = 1300;
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct WorkspaceCrateSpec {
@@ -340,7 +340,7 @@ const INTRA_CRATE_MODULE_TIERS: &[ModuleTierSpec] = &[
     ModuleTierSpec {
         crate_dir: "engine",
         module_prefix: "session",
-        subtree: false,
+        subtree: true,
         tier: 2,
     },
     ModuleTierSpec {
@@ -429,13 +429,23 @@ const INTRA_CRATE_MODULE_TIERS: &[ModuleTierSpec] = &[
     },
     // --- cli ---
     mod_tier("cli", "config", 0),
-    mod_tier("cli", "editor", 0),
+    ModuleTierSpec {
+        crate_dir: "cli",
+        module_prefix: "editor",
+        subtree: true,
+        tier: 0,
+    },
     mod_tier("cli", "commands", 1),
     mod_tier("cli", "settings", 1),
     mod_tier("cli", "io", 1),
     mod_tier("cli", "markdown", 1),
     mod_tier("cli", "render", 2),
-    mod_tier("cli", "service", 3),
+    ModuleTierSpec {
+        crate_dir: "cli",
+        module_prefix: "service",
+        subtree: true,
+        tier: 3,
+    },
     mod_tier("cli", "plugin", 4),
     mod_tier("cli", "app", 5),
     // --- eval ---

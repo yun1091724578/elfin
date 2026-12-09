@@ -150,20 +150,34 @@ fn check_decoder_limits(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-pub async fn run_stream(
-    transport: Arc<dyn HttpTransport>,
-    adapter: Arc<dyn ApiAdapter>,
-    model: Model,
-    context: Context,
-    options: StreamOptions,
-    timeouts: TimeoutConfig,
-    retry: RetryConfig,
-    limits: StreamLimits,
-    api_key: Option<SecretString>,
-    cancel_group: CancelGroup,
-    mut producer: EventStreamProducer,
-) {
+pub struct RunStreamParams {
+    pub transport: Arc<dyn HttpTransport>,
+    pub adapter: Arc<dyn ApiAdapter>,
+    pub model: Model,
+    pub context: Context,
+    pub options: StreamOptions,
+    pub timeouts: TimeoutConfig,
+    pub retry: RetryConfig,
+    pub limits: StreamLimits,
+    pub api_key: Option<SecretString>,
+    pub cancel_group: CancelGroup,
+    pub producer: EventStreamProducer,
+}
+
+pub async fn run_stream(params: RunStreamParams) {
+    let RunStreamParams {
+        transport,
+        adapter,
+        model,
+        context,
+        options,
+        timeouts,
+        retry,
+        limits,
+        api_key,
+        cancel_group,
+        mut producer,
+    } = params;
     if let Err(err) = validate_extra_body(&options.extra_body) {
         producer
             .finish_err(err, AssistantMessage::empty_for(&model))
@@ -230,13 +244,15 @@ pub async fn run_stream(
         }
 
         let outcome = run_single_attempt(
-            &transport,
-            &adapter,
-            &model,
-            &request,
-            timeouts,
-            limits,
-            &cancel_group,
+            AttemptParams {
+                transport: &transport,
+                adapter: &adapter,
+                model: &model,
+                request: &request,
+                timeouts,
+                limits,
+                cancel: &cancel_group,
+            },
             &mut producer,
         )
         .await;
@@ -403,17 +419,30 @@ fn validate_retry_with_kind(retry: RetryConfig, kind: ProviderErrorKind) -> Resu
     Ok(())
 }
 
-#[allow(clippy::result_large_err, clippy::too_many_arguments)]
-async fn run_single_attempt(
-    transport: &Arc<dyn HttpTransport>,
-    adapter: &Arc<dyn ApiAdapter>,
-    model: &Model,
-    request: &HttpRequest,
+struct AttemptParams<'a> {
+    transport: &'a Arc<dyn HttpTransport>,
+    adapter: &'a Arc<dyn ApiAdapter>,
+    model: &'a Model,
+    request: &'a HttpRequest,
     timeouts: TimeoutConfig,
     limits: StreamLimits,
-    cancel: &CancelGroup,
+    cancel: &'a CancelGroup,
+}
+
+#[allow(clippy::result_large_err)]
+async fn run_single_attempt(
+    params: AttemptParams<'_>,
     producer: &mut EventStreamProducer,
 ) -> std::result::Result<AssistantMessage, (ProviderError, AssistantMessage)> {
+    let AttemptParams {
+        transport,
+        adapter,
+        model,
+        request,
+        timeouts,
+        limits,
+        cancel,
+    } = params;
     let started = Instant::now();
     let total_deadline = started.checked_add(timeouts.total).ok_or_else(|| {
         (
@@ -676,15 +705,19 @@ async fn run_single_attempt(
                                 };
                                 if let Err(err) = flush_buffered_events(
                                     &mut sink,
-                                    &mut pending_events,
-                                    &mut pending_bytes,
-                                    limits,
-                                    &mut emitted_start,
-                                    new_has_substantive,
-                                    start_partial,
+                                    &mut FlushBufferState {
+                                        pending_events: &mut pending_events,
+                                        pending_bytes: &mut pending_bytes,
+                                        emitted_start: &mut emitted_start,
+                                    },
+                                    FlushEventMeta {
+                                        limits,
+                                        new_has_substantive,
+                                        start_partial,
+                                        total_deadline,
+                                    },
                                     producer,
                                     cancel,
-                                    total_deadline,
                                 )
                                 .await
                                 {
@@ -743,15 +776,19 @@ async fn run_single_attempt(
                     };
                     if let Err(err) = flush_buffered_events(
                         &mut sink,
-                        &mut pending_events,
-                        &mut pending_bytes,
-                        limits,
-                        &mut emitted_start,
-                        new_has_substantive,
-                        start_partial,
+                        &mut FlushBufferState {
+                            pending_events: &mut pending_events,
+                            pending_bytes: &mut pending_bytes,
+                            emitted_start: &mut emitted_start,
+                        },
+                        FlushEventMeta {
+                            limits,
+                            new_has_substantive,
+                            start_partial,
+                            total_deadline,
+                        },
                         producer,
                         cancel,
-                        total_deadline,
                     )
                     .await
                     {
@@ -840,19 +877,35 @@ async fn run_single_attempt(
     Ok(final_msg)
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn flush_buffered_events(
-    sink: &mut DecoderSink,
-    pending_events: &mut Vec<AssistantMessageEvent>,
-    pending_bytes: &mut usize,
+struct FlushBufferState<'a> {
+    pending_events: &'a mut Vec<AssistantMessageEvent>,
+    pending_bytes: &'a mut usize,
+    emitted_start: &'a mut bool,
+}
+
+struct FlushEventMeta {
     limits: StreamLimits,
-    emitted_start: &mut bool,
     new_has_substantive: bool,
     start_partial: Option<AssistantMessage>,
+    total_deadline: Instant,
+}
+
+async fn flush_buffered_events(
+    sink: &mut DecoderSink,
+    buf: &mut FlushBufferState<'_>,
+    meta: FlushEventMeta,
     producer: &mut EventStreamProducer,
     cancel: &CancelGroup,
-    total_deadline: Instant,
 ) -> Result<()> {
+    let pending_events = &mut *buf.pending_events;
+    let pending_bytes = &mut *buf.pending_bytes;
+    let emitted_start = &mut *buf.emitted_start;
+    let FlushEventMeta {
+        limits,
+        new_has_substantive,
+        start_partial,
+        total_deadline,
+    } = meta;
     if sink.events.is_empty() {
         return Ok(());
     }

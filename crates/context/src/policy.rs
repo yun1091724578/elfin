@@ -5,7 +5,7 @@ use crate::config::{effective_token_thresholds, ContextPolicyConfig, DEFAULT_MAX
 use crate::error::{ContextError, ContextResult};
 use crate::estimate::{
     estimate_message_tokens, estimate_text_tokens, measure_messages, message_timestamp,
-    resolve_calibrated_tokens, tools_tokens, SUMMARY_RENDER_MAX_BYTES,
+    resolve_calibrated_tokens, tools_tokens, CalibrationInput, SUMMARY_RENDER_MAX_BYTES,
 };
 use crate::prune::{
     apply_pruned_watermark, deterministic_prefix_digest, find_safe_compaction_cut,
@@ -238,17 +238,19 @@ impl DefaultContextPolicy {
             let projection = project_messages(
                 &cfg,
                 summarizer.as_deref(),
-                system_prompt.as_deref(),
-                &messages,
-                checkpoint.as_ref(),
-                &tools,
-                compaction_level,
-                model_context_window,
-                model_max_output_tokens,
-                usage_checkpoint.as_ref(),
-                &session_id,
-                &run_id,
-                model_alias.as_deref(),
+                ProjectMessagesInput {
+                    system_prompt: system_prompt.as_deref(),
+                    authoritative_messages: &messages,
+                    checkpoint: checkpoint.as_ref(),
+                    tools: &tools,
+                    compaction_level,
+                    model_context_window,
+                    model_max_output_tokens,
+                    usage_checkpoint: usage_checkpoint.as_ref(),
+                    session_id: &session_id,
+                    run_id: &run_id,
+                    model_alias: model_alias.as_deref(),
+                },
                 &ctx,
                 &cancel,
             )
@@ -302,24 +304,40 @@ fn format_checkpoint_message(cp: &CompactionCheckpoint) -> Message {
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn project_messages(
-    cfg: &ContextPolicyConfig,
-    summarizer: Option<&dyn ContextSummarizer>,
-    system_prompt: Option<&str>,
-    authoritative_messages: &[Message],
-    checkpoint: Option<&CompactionCheckpoint>,
-    tools: &[ToolDefinition],
+struct ProjectMessagesInput<'a> {
+    system_prompt: Option<&'a str>,
+    authoritative_messages: &'a [Message],
+    checkpoint: Option<&'a CompactionCheckpoint>,
+    tools: &'a [ToolDefinition],
     compaction_level: u32,
     model_context_window: Option<u32>,
     model_max_output_tokens: Option<u32>,
-    usage_checkpoint: Option<&UsageCheckpoint>,
-    session_id: &str,
-    run_id: &str,
-    model_alias: Option<&str>,
+    usage_checkpoint: Option<&'a UsageCheckpoint>,
+    session_id: &'a str,
+    run_id: &'a str,
+    model_alias: Option<&'a str>,
+}
+
+async fn project_messages(
+    cfg: &ContextPolicyConfig,
+    summarizer: Option<&dyn ContextSummarizer>,
+    input: ProjectMessagesInput<'_>,
     ctx: &Ctx,
     cancel: &CancelToken,
 ) -> ContextResult<ProjectedMessages> {
+    let ProjectMessagesInput {
+        system_prompt,
+        authoritative_messages,
+        checkpoint,
+        tools,
+        compaction_level,
+        model_context_window,
+        model_max_output_tokens,
+        usage_checkpoint,
+        session_id,
+        run_id,
+        model_alias,
+    } = input;
     // 0. Build the working view starting from any valid persisted summary checkpoint so earlier
     //    history stays frozen byte-for-byte without recomputing summaries on every turn.
     let valid_summary_cp = checkpoint.filter(|cp| {
@@ -348,17 +366,17 @@ async fn project_messages(
         for msg in authoritative_messages {
             tokens = tokens.saturating_add(estimate_message_tokens(msg));
         }
-        let calibrated = resolve_calibrated_tokens(
-            tokens,
+        let calibrated = resolve_calibrated_tokens(&CalibrationInput {
+            heuristic_total: tokens,
             usage_checkpoint,
-            base_offset,
-            existing_pruned_until,
+            covered_until: base_offset,
+            pruned_until: existing_pruned_until,
             compaction_level,
             model_alias,
             system_prompt,
             tools,
             authoritative_messages,
-        );
+        });
         if calibrated <= soft_tokens {
             return Ok(ProjectedMessages::Verbatim(CompactionDecision {
                 stage: CompactionStage::None,
@@ -393,17 +411,17 @@ async fn project_messages(
 
     let mut current = measure_messages(&working);
     let orig_bytes = current.bytes;
-    let tokens_before = resolve_calibrated_tokens(
-        current.tokens.saturating_add(overhead_tokens),
+    let tokens_before = resolve_calibrated_tokens(&CalibrationInput {
+        heuristic_total: current.tokens.saturating_add(overhead_tokens),
         usage_checkpoint,
-        base_offset,
-        existing_pruned_until,
+        covered_until: base_offset,
+        pruned_until: existing_pruned_until,
         compaction_level,
         model_alias,
         system_prompt,
         tools,
         authoritative_messages,
-    );
+    });
     if compaction_level == 0 && tokens_before <= soft_tokens {
         return Ok(ProjectedMessages::Owned(
             working,
