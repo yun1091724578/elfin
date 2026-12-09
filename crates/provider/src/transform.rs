@@ -3,7 +3,64 @@ use crate::types::{
 };
 use serde::ser::{Serialize, SerializeMap, SerializeSeq, Serializer};
 use serde_json::{Map, Value};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
+
+const SMALL_MAP_STACK_CAP: usize = 16;
+
+#[inline]
+fn is_map_sorted(map: &Map<String, Value>) -> bool {
+    let mut iter = map.keys();
+    let Some(mut prev) = iter.next() else {
+        return true;
+    };
+    for next in iter {
+        if prev.as_str() > next.as_str() {
+            return false;
+        }
+        prev = next;
+    }
+    true
+}
+
+/// Cheap bounded capacity hint (at most 2 levels deep) to avoid repeated `Vec` growth during
+/// canonical JSON serialization of large prompt payloads.
+fn json_capacity_hint(value: &Value, depth: u8) -> usize {
+    const MAX_HINT: usize = 512 * 1024;
+    match value {
+        Value::String(s) => s.len().saturating_add(2),
+        Value::Array(arr) => {
+            if depth == 0 {
+                arr.len().saturating_mul(64).min(MAX_HINT)
+            } else {
+                let mut total = 2usize;
+                for item in arr {
+                    total = total.saturating_add(json_capacity_hint(item, depth - 1));
+                    if total >= MAX_HINT {
+                        return MAX_HINT;
+                    }
+                }
+                total
+            }
+        }
+        Value::Object(map) => {
+            if depth == 0 {
+                map.len().saturating_mul(48).min(MAX_HINT)
+            } else {
+                let mut total = 2usize;
+                for (k, v) in map {
+                    total = total
+                        .saturating_add(k.len().saturating_add(4))
+                        .saturating_add(json_capacity_hint(v, depth - 1));
+                    if total >= MAX_HINT {
+                        return MAX_HINT;
+                    }
+                }
+                total
+            }
+        }
+        _ => 16,
+    }
+}
 
 /// Zero-copy streaming serializer wrapper that emits any `serde_json::Value` with all nested
 /// object keys sorted deterministically in lexicographical order, without cloning strings or
@@ -14,12 +71,30 @@ impl Serialize for CanonicalJson<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self.0 {
             Value::Object(map) => {
-                let mut entries: Vec<(&str, &Value)> =
-                    map.iter().map(|(k, v)| (k.as_str(), v)).collect();
-                entries.sort_unstable_by_key(|(k, _)| *k);
-                let mut m = serializer.serialize_map(Some(entries.len()))?;
-                for (k, v) in entries {
-                    m.serialize_entry(k, &CanonicalJson(v))?;
+                let len = map.len();
+                let mut m = serializer.serialize_map(Some(len))?;
+                if len <= 1 || is_map_sorted(map) {
+                    for (k, v) in map {
+                        m.serialize_entry(k.as_str(), &CanonicalJson(v))?;
+                    }
+                } else if len <= SMALL_MAP_STACK_CAP {
+                    let mut stack: [(&str, &Value); SMALL_MAP_STACK_CAP] =
+                        [("", &Value::Null); SMALL_MAP_STACK_CAP];
+                    for (slot, (k, v)) in stack.iter_mut().zip(map.iter()) {
+                        *slot = (k.as_str(), v);
+                    }
+                    let slice = &mut stack[..len];
+                    slice.sort_unstable_by_key(|(k, _)| *k);
+                    for (k, v) in slice {
+                        m.serialize_entry(*k, &CanonicalJson(v))?;
+                    }
+                } else {
+                    let mut entries: Vec<(&str, &Value)> = Vec::with_capacity(len);
+                    entries.extend(map.iter().map(|(k, v)| (k.as_str(), v)));
+                    entries.sort_unstable_by_key(|(k, _)| *k);
+                    for (k, v) in entries {
+                        m.serialize_entry(k, &CanonicalJson(v))?;
+                    }
                 }
                 m.end()
             }
@@ -38,17 +113,21 @@ impl Serialize for CanonicalJson<'_> {
 /// Serialize a `serde_json::Value` directly into canonical key-sorted JSON bytes without
 /// constructing an intermediate cloned `Value` tree.
 pub fn to_canonical_json_vec(value: &Value) -> serde_json::Result<Vec<u8>> {
-    serde_json::to_vec(&CanonicalJson(value))
+    let mut buf = Vec::with_capacity(json_capacity_hint(value, 2).max(128));
+    serde_json::to_writer(&mut buf, &CanonicalJson(value))?;
+    Ok(buf)
 }
 
 /// Serialize a `serde_json::Value` directly into a canonical key-sorted JSON string without
 /// constructing an intermediate cloned `Value` tree.
 pub fn to_canonical_json_string(value: &Value) -> serde_json::Result<String> {
-    serde_json::to_string(&CanonicalJson(value))
+    let bytes = to_canonical_json_vec(value)?;
+    // SAFETY-free: `serde_json` always emits valid UTF-8.
+    String::from_utf8(bytes).map_err(serde::ser::Error::custom)
 }
 
 /// Recursively canonicalize a `serde_json::Value` so that all JSON object keys
-/// are sorted deterministically (`BTreeMap` order). This prevents non-deterministic
+/// are sorted deterministically (lexicographical order). This prevents non-deterministic
 /// tool schema or payload serialization from invalidating KV prompt caches.
 ///
 /// For wire serialization hot paths, prefer [`to_canonical_json_vec`] or
@@ -56,11 +135,30 @@ pub fn to_canonical_json_string(value: &Value) -> serde_json::Result<String> {
 pub fn canonicalize_json(value: &Value) -> Value {
     match value {
         Value::Object(map) => {
-            let sorted: BTreeMap<&String, Value> =
-                map.iter().map(|(k, v)| (k, canonicalize_json(v))).collect();
-            let mut out = Map::with_capacity(sorted.len());
-            for (k, v) in sorted {
-                out.insert(k.clone(), v);
+            let len = map.len();
+            let mut out = Map::with_capacity(len);
+            if len <= 1 || is_map_sorted(map) {
+                for (k, v) in map {
+                    out.insert(k.clone(), canonicalize_json(v));
+                }
+            } else if len <= SMALL_MAP_STACK_CAP {
+                let mut stack: [(&str, &Value); SMALL_MAP_STACK_CAP] =
+                    [("", &Value::Null); SMALL_MAP_STACK_CAP];
+                for (slot, (k, v)) in stack.iter_mut().zip(map.iter()) {
+                    *slot = (k.as_str(), v);
+                }
+                let slice = &mut stack[..len];
+                slice.sort_unstable_by_key(|(k, _)| *k);
+                for (k, v) in slice {
+                    out.insert((*k).to_string(), canonicalize_json(v));
+                }
+            } else {
+                let mut entries: Vec<(&str, &Value)> = Vec::with_capacity(len);
+                entries.extend(map.iter().map(|(k, v)| (k.as_str(), v)));
+                entries.sort_unstable_by_key(|(k, _)| *k);
+                for (k, v) in entries {
+                    out.insert(k.to_string(), canonicalize_json(v));
+                }
             }
             Value::Object(out)
         }
@@ -416,5 +514,39 @@ fn allocate_unique_id(base: &str, max_len: usize, used: &mut HashSet<String>) ->
             return candidate;
         }
         counter += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonical_json_matches_across_sorted_small_and_large_unsorted_maps() {
+        let mut small = Map::new();
+        small.insert("z".to_string(), Value::from(1));
+        small.insert("a".to_string(), Value::from(2));
+        small.insert("m".to_string(), Value::from(3));
+        let small_val = Value::Object(small);
+        assert_eq!(
+            to_canonical_json_string(&small_val).expect("small canonical"),
+            r#"{"a":2,"m":3,"z":1}"#
+        );
+        let canon_small = canonicalize_json(&small_val);
+        assert_eq!(
+            serde_json::to_string(&canon_small).expect("small dom"),
+            r#"{"a":2,"m":3,"z":1}"#
+        );
+
+        let mut large = Map::new();
+        for i in (0..24usize).rev() {
+            large.insert(format!("k_{i:02}"), Value::from(i as u64));
+        }
+        let large_val = Value::Object(large);
+        let streamed = to_canonical_json_string(&large_val).expect("large canonical");
+        let dom = serde_json::to_string(&canonicalize_json(&large_val)).expect("large dom");
+        assert_eq!(streamed, dom);
+        assert!(streamed.starts_with(r#"{"k_00":0,"k_01":1,"#));
+        assert!(streamed.ends_with(r#""k_23":23}"#));
     }
 }

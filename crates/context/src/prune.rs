@@ -7,16 +7,6 @@ use crate::estimate::{
 };
 use elfin_ir::{ContentBlock, Message, ToolResultMessage, UserContent};
 
-/// Apply a previously pinned `microCompact` watermark deterministically to `slice[..count]`.
-pub(crate) fn apply_pruned_watermark(slice: &mut [Message], count: usize, min_fold_bytes: usize) {
-    let end = count.min(slice.len());
-    for msg in &mut slice[..end] {
-        if let Message::ToolResult(tr) = msg {
-            let _ = fold_tool_result(tr, min_fold_bytes, 160);
-        }
-    }
-}
-
 /// Result of [`prune_old_tool_results`]: the highest folded working index.
 pub(crate) struct PruneOutcome {
     pub(crate) last_folded_idx: usize,
@@ -70,33 +60,31 @@ pub(crate) fn prune_old_tool_results(
     last_folded.map(|last_folded_idx| PruneOutcome { last_folded_idx })
 }
 
-/// Folds an oversized `ToolResult` payload into the exact `[pruned old tool_result ...]` marker.
-/// Returns `true` when the content was mutated so callers can refresh running size totals.
-pub(crate) fn fold_tool_result(
-    tr: &mut ToolResultMessage,
+/// Compute folded `ToolResult` content if `tr` exceeds `min_fold_bytes` and is not already folded.
+fn try_fold_tool_result_content(
+    tr: &ToolResultMessage,
     min_fold_bytes: usize,
     preview_bytes: usize,
-) -> bool {
+) -> Option<Vec<UserContent>> {
     if tr.content.is_empty() {
-        return false;
+        return None;
     }
     let orig_bytes = user_content_bytes(&tr.content);
     if orig_bytes < min_fold_bytes {
-        return false;
+        return None;
     }
     if let [UserContent::Text { text }] = &tr.content[..] {
         if text.starts_with("[pruned old tool_result for ") {
-            return false;
+            return None;
         }
-        tr.content = vec![UserContent::text(pruned_marker(
+        return Some(vec![UserContent::text(pruned_marker(
             tr.tool_name.as_str(),
             tr.is_error,
             orig_bytes,
             0,
             text,
             preview_bytes,
-        ))];
-        return true;
+        ))]);
     }
     let mut text_buf = String::new();
     let mut image_count = 0usize;
@@ -111,15 +99,50 @@ pub(crate) fn fold_tool_result(
             UserContent::Image(_) => image_count += 1,
         }
     }
-    tr.content = vec![UserContent::text(pruned_marker(
+    Some(vec![UserContent::text(pruned_marker(
         tr.tool_name.as_str(),
         tr.is_error,
         orig_bytes,
         image_count,
         text_buf.as_str(),
         preview_bytes,
-    ))];
-    true
+    ))])
+}
+
+/// Clone `msg`, folding eligible oversized `ToolResult` payloads on the fly so callers never
+/// allocate a throwaway copy of already-pruned multi-KB tool outputs.
+pub(crate) fn clone_with_fold(
+    msg: &Message,
+    min_fold_bytes: usize,
+    preview_bytes: usize,
+) -> Message {
+    if let Message::ToolResult(tr) = msg {
+        if let Some(folded) = try_fold_tool_result_content(tr, min_fold_bytes, preview_bytes) {
+            return Message::ToolResult(ToolResultMessage {
+                tool_call_id: tr.tool_call_id.clone(),
+                tool_name: tr.tool_name.clone(),
+                content: folded,
+                is_error: tr.is_error,
+                timestamp: tr.timestamp,
+            });
+        }
+    }
+    msg.clone()
+}
+
+/// Folds an oversized `ToolResult` payload into the exact `[pruned old tool_result ...]` marker.
+/// Returns `true` when the content was mutated so callers can refresh running size totals.
+pub(crate) fn fold_tool_result(
+    tr: &mut ToolResultMessage,
+    min_fold_bytes: usize,
+    preview_bytes: usize,
+) -> bool {
+    if let Some(folded) = try_fold_tool_result_content(tr, min_fold_bytes, preview_bytes) {
+        tr.content = folded;
+        true
+    } else {
+        false
+    }
 }
 
 fn pruned_marker(

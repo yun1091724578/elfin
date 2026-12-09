@@ -4,17 +4,19 @@
 use crate::config::{effective_token_thresholds, ContextPolicyConfig, DEFAULT_MAX_SUMMARY_TOKENS};
 use crate::error::{ContextError, ContextResult};
 use crate::estimate::{
-    estimate_text_tokens, measure_messages, message_timestamp, resolve_calibrated_tokens,
-    tools_tokens, CalibrationInput, SUMMARY_RENDER_MAX_BYTES,
+    estimate_text_tokens, measure_messages, message_len_and_tokens, message_timestamp,
+    resolve_calibrated_tokens, tools_tokens, CalibrationInput, HistoryScan,
+    SUMMARY_RENDER_MAX_BYTES,
 };
 use crate::prune::{
-    apply_pruned_watermark, deterministic_prefix_digest, find_safe_compaction_cut,
-    prune_old_tool_results, render_messages_for_summary, shrink_extreme_messages,
+    clone_with_fold, deterministic_prefix_digest, find_safe_compaction_cut, prune_old_tool_results,
+    render_messages_for_summary, shrink_extreme_messages,
 };
 use corin::core::{BoxFuture, CallOptions, CancelToken, Ctx};
 use elfin_ir::{
-    CompactionCheckpoint, CompactionDecision, CompactionStage, Context, Message, ModelRef,
-    ProviderCallRequest, ToolChoice, ToolDefinition, Usage, UsageCheckpoint, WireStreamOptions,
+    CompactionCheckpoint, CompactionDecision, CompactionStage, Context, ContextPrepareRequest,
+    Message, ModelRef, ProviderCallRequest, ToolChoice, ToolDefinition, Usage, UsageCheckpoint,
+    WireStreamOptions,
 };
 use std::sync::Arc;
 
@@ -218,59 +220,172 @@ impl DefaultContextPolicy {
         view: ContextView<'_>,
         compaction_level: u32,
     ) -> BoxFuture<ContextResult<PreparedContext>> {
-        let cfg = self.config.clone();
-        let summarizer = self.summarizer.clone();
-        let system_prompt = view.system_prompt.map(str::to_string);
-        let messages = view.messages.to_vec();
-        let checkpoint = view.compaction_checkpoint.cloned();
-        let tools = view.tools.to_vec();
-        let tool_choice = view.tool_choice.cloned();
-        let session_id = view.session_id.to_string();
-        let run_id = view.run_id.to_string();
-        let model_alias = view.model_alias.map(str::to_string);
-        let model_context_window = view.model_context_window;
-        let model_max_output_tokens = view.model_max_output_tokens;
-        let usage_checkpoint = view.usage_checkpoint.cloned();
-        let ctx = view.ctx.clone();
-        let cancel = view.cancel.clone();
+        let sync_res = sync_project_stage0_and_1(
+            &self.config,
+            SyncProjectInput {
+                system_prompt: view.system_prompt,
+                authoritative_messages: view.messages,
+                checkpoint: view.compaction_checkpoint,
+                tools: view.tools,
+                compaction_level,
+                model_context_window: view.model_context_window,
+                model_max_output_tokens: view.model_max_output_tokens,
+                usage_checkpoint: view.usage_checkpoint,
+                model_alias: view.model_alias,
+            },
+        );
+        match sync_res {
+            SyncProjectionOutcome::Ready(projection) => {
+                let (projected, new_checkpoint, decision) = match projection {
+                    SyncProjected::Verbatim(decision) => (view.messages.to_vec(), None, decision),
+                    SyncProjected::Owned(msgs, cp, decision) => (msgs, cp, decision),
+                };
+                let prepared = PreparedContext {
+                    context: Context {
+                        system_prompt: view.system_prompt.map(str::to_string),
+                        messages: projected,
+                        tools: view.tools.to_vec(),
+                        tool_choice: view.tool_choice.cloned(),
+                    },
+                    new_checkpoint,
+                    decision,
+                    summarizer_usage: None,
+                };
+                Box::pin(std::future::ready(Ok(prepared)))
+            }
+            SyncProjectionOutcome::NeedsHardCompact(plan) => {
+                let cfg = self.config.clone();
+                let summarizer = self.summarizer.clone();
+                let system_prompt = view.system_prompt.map(str::to_string);
+                let tools = view.tools.to_vec();
+                let tool_choice = view.tool_choice.cloned();
+                let session_id = view.session_id.to_string();
+                let run_id = view.run_id.to_string();
+                let model_alias = view.model_alias.map(str::to_string);
+                let ctx = view.ctx.clone();
+                let cancel = view.cancel.clone();
+                Box::pin(async move {
+                    let (projected, new_checkpoint, decision, summarizer_usage) =
+                        finish_hard_compact(
+                            &cfg,
+                            summarizer.as_deref(),
+                            *plan,
+                            HardCompactEnv {
+                                session_id: &session_id,
+                                run_id: &run_id,
+                                model_alias: model_alias.as_deref(),
+                                ctx: &ctx,
+                                cancel: &cancel,
+                            },
+                        )
+                        .await?;
+                    Ok(PreparedContext {
+                        context: Context {
+                            system_prompt,
+                            messages: projected,
+                            tools,
+                            tool_choice,
+                        },
+                        new_checkpoint,
+                        decision,
+                        summarizer_usage,
+                    })
+                })
+            }
+        }
+    }
 
-        Box::pin(async move {
-            let projection = project_messages(
-                &cfg,
-                summarizer.as_deref(),
-                ProjectMessagesInput {
-                    system_prompt: system_prompt.as_deref(),
-                    authoritative_messages: &messages,
-                    checkpoint: checkpoint.as_ref(),
-                    tools: &tools,
-                    compaction_level,
-                    model_context_window,
-                    model_max_output_tokens,
-                    usage_checkpoint: usage_checkpoint.as_ref(),
-                    session_id: &session_id,
-                    run_id: &run_id,
-                    model_alias: model_alias.as_deref(),
-                },
-                &ctx,
-                &cancel,
-            )
-            .await?;
-            let (projected, new_checkpoint, decision, summarizer_usage) = match projection {
-                ProjectedMessages::Verbatim(decision) => (messages, None, decision, None),
-                ProjectedMessages::Owned(msgs, cp, decision, usage) => (msgs, cp, decision, usage),
-            };
-            Ok(PreparedContext {
-                context: Context {
-                    system_prompt,
-                    messages: projected,
-                    tools,
-                    tool_choice,
-                },
-                new_checkpoint,
-                decision,
-                summarizer_usage,
-            })
-        })
+    /// Owned-request fast path for [`crate::ContextService`]: moves `req.messages` and
+    /// `req.tools` directly without cloning when Verbatim or Stage 0/1 resolves synchronously.
+    pub(crate) fn prepare_owned(
+        &self,
+        req: ContextPrepareRequest,
+        compaction_level: u32,
+        plugin_ctx: &Ctx,
+        cancel: &CancelToken,
+    ) -> BoxFuture<ContextResult<PreparedContext>> {
+        let sync_res = sync_project_stage0_and_1(
+            &self.config,
+            SyncProjectInput {
+                system_prompt: req.system_prompt.as_deref(),
+                authoritative_messages: &req.messages,
+                checkpoint: req.compaction_checkpoint.as_ref(),
+                tools: &req.tools,
+                compaction_level,
+                model_context_window: req.model_context_window,
+                model_max_output_tokens: req.model_max_output_tokens,
+                usage_checkpoint: req.usage_checkpoint.as_ref(),
+                model_alias: req.model_alias.as_deref(),
+            },
+        );
+        match sync_res {
+            SyncProjectionOutcome::Ready(projection) => {
+                let (projected, new_checkpoint, decision) = match projection {
+                    SyncProjected::Verbatim(decision) => (req.messages, None, decision),
+                    SyncProjected::Owned(msgs, cp, decision) => (msgs, cp, decision),
+                };
+                let prepared = PreparedContext {
+                    context: Context {
+                        system_prompt: req.system_prompt,
+                        messages: projected,
+                        tools: req.tools,
+                        tool_choice: req.tool_choice,
+                    },
+                    new_checkpoint,
+                    decision,
+                    summarizer_usage: None,
+                };
+                Box::pin(std::future::ready(Ok(prepared)))
+            }
+            SyncProjectionOutcome::NeedsHardCompact(plan) => {
+                let cfg = self.config.clone();
+                let summarizer = self.summarizer.clone();
+                let ctx = plugin_ctx.clone();
+                let cancel = cancel.clone();
+                Box::pin(async move {
+                    let (projected, new_checkpoint, decision, summarizer_usage) =
+                        finish_hard_compact(
+                            &cfg,
+                            summarizer.as_deref(),
+                            *plan,
+                            HardCompactEnv {
+                                session_id: &req.session_id,
+                                run_id: &req.run_id,
+                                model_alias: req.model_alias.as_deref(),
+                                ctx: &ctx,
+                                cancel: &cancel,
+                            },
+                        )
+                        .await?;
+                    Ok(PreparedContext {
+                        context: Context {
+                            system_prompt: req.system_prompt,
+                            messages: projected,
+                            tools: req.tools,
+                            tool_choice: req.tool_choice,
+                        },
+                        new_checkpoint,
+                        decision,
+                        summarizer_usage,
+                    })
+                })
+            }
+        }
+    }
+
+    pub(crate) fn on_overflow_owned(
+        &self,
+        req: ContextPrepareRequest,
+        attempt: u32,
+        plugin_ctx: &Ctx,
+        cancel: &CancelToken,
+    ) -> BoxFuture<ContextResult<Option<PreparedContext>>> {
+        if attempt > self.config.max_overflow_retries {
+            return Box::pin(std::future::ready(Ok(None)));
+        }
+        let escalated = req.compaction_level.saturating_add(attempt);
+        let fut = self.prepare_owned(req, escalated, plugin_ctx, cancel);
+        Box::pin(async move { fut.await.map(Some) })
     }
 }
 
@@ -304,7 +419,7 @@ fn format_checkpoint_message(cp: &CompactionCheckpoint) -> Message {
     )
 }
 
-struct ProjectMessagesInput<'a> {
+struct SyncProjectInput<'a> {
     system_prompt: Option<&'a str>,
     authoritative_messages: &'a [Message],
     checkpoint: Option<&'a CompactionCheckpoint>,
@@ -313,19 +428,86 @@ struct ProjectMessagesInput<'a> {
     model_context_window: Option<u32>,
     model_max_output_tokens: Option<u32>,
     usage_checkpoint: Option<&'a UsageCheckpoint>,
-    session_id: &'a str,
-    run_id: &'a str,
     model_alias: Option<&'a str>,
 }
 
-async fn project_messages(
+enum SyncProjected {
+    Verbatim(CompactionDecision),
+    Owned(
+        Vec<Message>,
+        Option<CompactionCheckpoint>,
+        CompactionDecision,
+    ),
+}
+
+struct HardCompactPlan {
+    working: Vec<Message>,
+    auth_tail: Vec<Message>,
+    cut_idx: usize,
+    new_covered_until: usize,
+    existing_pruned_until: usize,
+    new_pruned_until: usize,
+    orig_bytes: usize,
+    tokens_before: usize,
+    overhead_tokens: usize,
+    hard_tokens: usize,
+    compaction_level: u32,
+}
+
+enum SyncProjectionOutcome {
+    Ready(SyncProjected),
+    NeedsHardCompact(Box<HardCompactPlan>),
+}
+
+/// Build the working message slice from `authoritative_messages[base_offset..]` in a single pass,
+/// folding any eligible `ToolResult` inside `base_offset..existing_pruned_until` on the fly so
+/// already-pruned multi-KB payloads are never cloned, while accumulating [`HistoryScan`] totals.
+fn build_working_and_scan(
+    authoritative_messages: &[Message],
+    valid_summary_cp: Option<&CompactionCheckpoint>,
+    base_offset: usize,
+    existing_pruned_until: usize,
+    min_fold_bytes: usize,
+) -> (Vec<Message>, HistoryScan) {
+    let tail = &authoritative_messages[base_offset..];
+    let has_cp = valid_summary_cp.is_some();
+    let mut working = Vec::with_capacity(usize::from(has_cp) + tail.len());
+    let mut scan = HistoryScan::default();
+
+    if let Some(cp) = valid_summary_cp {
+        let cp_msg = format_checkpoint_message(cp);
+        let (bytes, tokens) = message_len_and_tokens(&cp_msg);
+        scan.bytes = scan.bytes.saturating_add(bytes);
+        scan.tokens = scan.tokens.saturating_add(tokens);
+        working.push(cp_msg);
+    }
+
+    let fold_count = existing_pruned_until
+        .saturating_sub(base_offset)
+        .min(tail.len());
+    for (idx, msg) in tail.iter().enumerate() {
+        let out_msg = if idx < fold_count {
+            clone_with_fold(msg, min_fold_bytes, 160)
+        } else {
+            msg.clone()
+        };
+        let (bytes, tokens) = message_len_and_tokens(&out_msg);
+        scan.bytes = scan.bytes.saturating_add(bytes);
+        scan.tokens = scan.tokens.saturating_add(tokens);
+        if matches!(out_msg, Message::ToolResult(_)) {
+            scan.tool_results += 1;
+        }
+        working.push(out_msg);
+    }
+
+    (working, scan)
+}
+
+fn sync_project_stage0_and_1(
     cfg: &ContextPolicyConfig,
-    summarizer: Option<&dyn ContextSummarizer>,
-    input: ProjectMessagesInput<'_>,
-    ctx: &Ctx,
-    cancel: &CancelToken,
-) -> ContextResult<ProjectedMessages> {
-    let ProjectMessagesInput {
+    input: SyncProjectInput<'_>,
+) -> SyncProjectionOutcome {
+    let SyncProjectInput {
         system_prompt,
         authoritative_messages,
         checkpoint,
@@ -334,10 +516,9 @@ async fn project_messages(
         model_context_window,
         model_max_output_tokens,
         usage_checkpoint,
-        session_id,
-        run_id,
         model_alias,
     } = input;
+
     // 0. Build the working view starting from any valid persisted summary checkpoint so earlier
     //    history stays frozen byte-for-byte without recomputing summaries on every turn.
     let valid_summary_cp = checkpoint.filter(|cp| {
@@ -376,7 +557,7 @@ async fn project_messages(
                 authoritative_messages,
             });
             if calibrated <= soft_tokens {
-                return Ok(ProjectedMessages::Verbatim(CompactionDecision {
+                return SyncProjectionOutcome::Ready(SyncProjected::Verbatim(CompactionDecision {
                     stage: CompactionStage::None,
                     cut_at: None,
                     tokens_before: calibrated,
@@ -389,31 +570,16 @@ async fn project_messages(
             None
         };
 
-    let mut working: Vec<Message> = match valid_summary_cp {
-        Some(cp) => {
-            let tail = &authoritative_messages[cp.covered_until..];
-            let mut v = Vec::with_capacity(1 + tail.len());
-            v.push(format_checkpoint_message(cp));
-            v.extend_from_slice(tail);
-            v
-        }
-        None => authoritative_messages.to_vec(),
-    };
-
-    if existing_pruned_until > base_offset {
-        let count = existing_pruned_until - base_offset;
-        let start_working = usize::from(has_cp_prefix);
-        apply_pruned_watermark(
-            &mut working[start_working..],
-            count,
-            cfg.folded_result_min_bytes,
-        );
-    }
-
-    let (mut current, tokens_before) = match precomputed {
-        Some(pair) => pair,
+    let (mut working, mut current, tokens_before) = match precomputed {
+        Some((measured, calibrated)) => (authoritative_messages.to_vec(), measured, calibrated),
         None => {
-            let measured = measure_messages(&working);
+            let (working, measured) = build_working_and_scan(
+                authoritative_messages,
+                valid_summary_cp,
+                base_offset,
+                existing_pruned_until,
+                cfg.folded_result_min_bytes,
+            );
             let calibrated = resolve_calibrated_tokens(&CalibrationInput {
                 heuristic_total: measured.tokens.saturating_add(overhead_tokens),
                 usage_checkpoint,
@@ -425,12 +591,13 @@ async fn project_messages(
                 tools,
                 authoritative_messages,
             });
-            (measured, calibrated)
+            (working, measured, calibrated)
         }
     };
+
     let orig_bytes = current.bytes;
     if compaction_level == 0 && tokens_before <= soft_tokens {
-        return Ok(ProjectedMessages::Owned(
+        return SyncProjectionOutcome::Ready(SyncProjected::Owned(
             working,
             None,
             CompactionDecision {
@@ -440,7 +607,6 @@ async fn project_messages(
                 tokens_after: tokens_before,
                 compaction_level,
             },
-            None,
         ));
     }
 
@@ -486,7 +652,7 @@ async fn project_messages(
 
     let est_after_prune = current.tokens.saturating_add(overhead_tokens);
     if compaction_level == 0 && est_after_prune <= hard_tokens {
-        return Ok(ProjectedMessages::Owned(
+        return SyncProjectionOutcome::Ready(SyncProjected::Owned(
             working,
             maybe_build_prune_cp(new_pruned_until),
             CompactionDecision {
@@ -500,7 +666,6 @@ async fn project_messages(
                 tokens_after: est_after_prune,
                 compaction_level,
             },
-            None,
         ));
     }
 
@@ -516,7 +681,7 @@ async fn project_messages(
         }
         let est_after_aggressive_prune = current.tokens.saturating_add(overhead_tokens);
         if est_after_aggressive_prune <= hard_tokens {
-            return Ok(ProjectedMessages::Owned(
+            return SyncProjectionOutcome::Ready(SyncProjected::Owned(
                 working,
                 maybe_build_prune_cp(new_pruned_until),
                 CompactionDecision {
@@ -530,7 +695,6 @@ async fn project_messages(
                     tokens_after: est_after_aggressive_prune,
                     compaction_level,
                 },
-                None,
             ));
         }
     }
@@ -545,103 +709,25 @@ async fn project_messages(
     let min_cut = if has_cp_prefix { 2 } else { 1 };
     let allow_short_cut = compaction_level >= 1 || est_after_prune > hard_tokens;
     if let Some(cut_idx) = find_safe_compaction_cut(&working, keep_tail, allow_short_cut, min_cut) {
-        let prefix = &working[..cut_idx];
-        let (summary_text, summarizer_usage) = match summarizer {
-            Some(s) if !cancel.is_cancelled() => {
-                match s
-                    .summarize_with_usage(SummarizeRequest {
-                        session_id,
-                        run_id,
-                        model_alias,
-                        messages: prefix,
-                        ctx,
-                        cancel,
-                    })
-                    .await
-                {
-                    Ok(out) if !out.text.trim().is_empty() => (out.text, out.usage),
-                    Err(e) if e.kind == crate::error::ContextErrorKind::Cancelled => return Err(e),
-                    _ => (deterministic_prefix_digest(prefix), None),
-                }
-            }
-            _ => (deterministic_prefix_digest(prefix), None),
-        };
-        let summary_ts = working.get(cut_idx).map(message_timestamp).unwrap_or(0);
         let new_covered_until = if has_cp_prefix {
             base_offset.saturating_add(cut_idx - 1)
         } else {
             cut_idx
         };
-        let mut effective_pruned_until = if compaction_level == 0 {
-            new_pruned_until.max(new_covered_until)
-        } else {
-            existing_pruned_until.max(new_covered_until)
-        };
-        let new_cp = CompactionCheckpoint {
-            covered_until: new_covered_until,
-            pruned_until: effective_pruned_until,
-            summary: summary_text,
-            created_at_ms: summary_ts,
-        };
-        let auth_tail = &authoritative_messages[new_covered_until..];
-        let mut compacted = Vec::with_capacity(1 + auth_tail.len());
-        compacted.push(format_checkpoint_message(&new_cp));
-        compacted.extend_from_slice(auth_tail);
-        apply_pruned_watermark(
-            &mut compacted[1..],
-            effective_pruned_until.saturating_sub(new_covered_until),
-            cfg.folded_result_min_bytes,
-        );
-        let mut tail_scan = measure_messages(&compacted[1..]);
-        let cp_scan = measure_messages(&compacted[..1]);
-        let compacted_bytes = cp_scan.bytes.saturating_add(tail_scan.bytes);
-        let mut compacted_tokens = cp_scan
-            .tokens
-            .saturating_add(tail_scan.tokens)
-            .saturating_add(overhead_tokens);
-        let mut persist_cp = Some(new_cp);
-        if compaction_level == 0
-            && (compacted_tokens > hard_tokens || compacted_bytes >= orig_bytes)
-        {
-            if let Some(pruned) = prune_old_tool_results(
-                &mut compacted[1..],
-                &mut tail_scan,
-                1,
-                cfg.folded_result_min_bytes,
-                160,
-            ) {
-                let candidate_until = new_covered_until.saturating_add(pruned.last_folded_idx + 1);
-                effective_pruned_until = effective_pruned_until.max(candidate_until);
-                if let Some(cp) = persist_cp.as_mut() {
-                    cp.pruned_until = effective_pruned_until;
-                    compacted[0] = format_checkpoint_message(cp);
-                }
-                let cp_scan_after = measure_messages(&compacted[..1]);
-                compacted_tokens = cp_scan_after
-                    .tokens
-                    .saturating_add(tail_scan.tokens)
-                    .saturating_add(overhead_tokens);
-            }
-        } else if compaction_level >= 1 && compacted_bytes >= orig_bytes {
-            persist_cp = None;
-            compacted.truncate(1);
-            compacted.extend_from_slice(&working[cut_idx..]);
-            compacted_tokens = measure_messages(&compacted)
-                .tokens
-                .saturating_add(overhead_tokens);
-        }
-        return Ok(ProjectedMessages::Owned(
-            compacted,
-            persist_cp,
-            CompactionDecision {
-                stage: CompactionStage::HardCompact,
-                cut_at: Some(new_covered_until),
-                tokens_before,
-                tokens_after: compacted_tokens,
-                compaction_level,
-            },
-            summarizer_usage,
-        ));
+        let auth_tail = authoritative_messages[new_covered_until..].to_vec();
+        return SyncProjectionOutcome::NeedsHardCompact(Box::new(HardCompactPlan {
+            working,
+            auth_tail,
+            cut_idx,
+            new_covered_until,
+            existing_pruned_until,
+            new_pruned_until,
+            orig_bytes,
+            tokens_before,
+            overhead_tokens,
+            hard_tokens,
+            compaction_level,
+        }));
     }
 
     // Stage 3 (extreme fallback on overflow when a single huge exchange didn't shrink):
@@ -667,7 +753,7 @@ async fn project_messages(
     let tokens_after = measure_messages(&working)
         .tokens
         .saturating_add(overhead_tokens);
-    Ok(ProjectedMessages::Owned(
+    SyncProjectionOutcome::Ready(SyncProjected::Owned(
         working,
         None,
         CompactionDecision {
@@ -677,16 +763,145 @@ async fn project_messages(
             tokens_after,
             compaction_level,
         },
-        None,
     ))
 }
 
-enum ProjectedMessages {
-    Verbatim(CompactionDecision),
-    Owned(
-        Vec<Message>,
-        Option<CompactionCheckpoint>,
-        CompactionDecision,
-        Option<Usage>,
-    ),
+struct HardCompactEnv<'a> {
+    session_id: &'a str,
+    run_id: &'a str,
+    model_alias: Option<&'a str>,
+    ctx: &'a Ctx,
+    cancel: &'a CancelToken,
+}
+
+async fn finish_hard_compact(
+    cfg: &ContextPolicyConfig,
+    summarizer: Option<&dyn ContextSummarizer>,
+    plan: HardCompactPlan,
+    env: HardCompactEnv<'_>,
+) -> ContextResult<(
+    Vec<Message>,
+    Option<CompactionCheckpoint>,
+    CompactionDecision,
+    Option<Usage>,
+)> {
+    let HardCompactEnv {
+        session_id,
+        run_id,
+        model_alias,
+        ctx,
+        cancel,
+    } = env;
+    let HardCompactPlan {
+        working,
+        auth_tail,
+        cut_idx,
+        new_covered_until,
+        existing_pruned_until,
+        new_pruned_until,
+        orig_bytes,
+        tokens_before,
+        overhead_tokens,
+        hard_tokens,
+        compaction_level,
+    } = plan;
+    let prefix = &working[..cut_idx];
+    let (summary_text, summarizer_usage) = match summarizer {
+        Some(s) if !cancel.is_cancelled() => {
+            match s
+                .summarize_with_usage(SummarizeRequest {
+                    session_id,
+                    run_id,
+                    model_alias,
+                    messages: prefix,
+                    ctx,
+                    cancel,
+                })
+                .await
+            {
+                Ok(out) if !out.text.trim().is_empty() => (out.text, out.usage),
+                Err(e) if e.kind == crate::error::ContextErrorKind::Cancelled => return Err(e),
+                _ => (deterministic_prefix_digest(prefix), None),
+            }
+        }
+        _ => (deterministic_prefix_digest(prefix), None),
+    };
+    let summary_ts = working.get(cut_idx).map(message_timestamp).unwrap_or(0);
+    let mut effective_pruned_until = if compaction_level == 0 {
+        new_pruned_until.max(new_covered_until)
+    } else {
+        existing_pruned_until.max(new_covered_until)
+    };
+    let new_cp = CompactionCheckpoint {
+        covered_until: new_covered_until,
+        pruned_until: effective_pruned_until,
+        summary: summary_text,
+        created_at_ms: summary_ts,
+    };
+    let fold_count = effective_pruned_until
+        .saturating_sub(new_covered_until)
+        .min(auth_tail.len());
+    let mut compacted = Vec::with_capacity(1 + auth_tail.len());
+    let cp_msg = format_checkpoint_message(&new_cp);
+    let (cp_bytes, cp_tokens) = message_len_and_tokens(&cp_msg);
+    compacted.push(cp_msg);
+    let mut tail_scan = HistoryScan::default();
+    for (idx, msg) in auth_tail.into_iter().enumerate() {
+        let out_msg = if idx < fold_count {
+            clone_with_fold(&msg, cfg.folded_result_min_bytes, 160)
+        } else {
+            msg
+        };
+        let (bytes, tokens) = message_len_and_tokens(&out_msg);
+        tail_scan.bytes = tail_scan.bytes.saturating_add(bytes);
+        tail_scan.tokens = tail_scan.tokens.saturating_add(tokens);
+        if matches!(out_msg, Message::ToolResult(_)) {
+            tail_scan.tool_results += 1;
+        }
+        compacted.push(out_msg);
+    }
+    let compacted_bytes = cp_bytes.saturating_add(tail_scan.bytes);
+    let mut compacted_tokens = cp_tokens
+        .saturating_add(tail_scan.tokens)
+        .saturating_add(overhead_tokens);
+    let mut persist_cp = Some(new_cp);
+    if compaction_level == 0 && (compacted_tokens > hard_tokens || compacted_bytes >= orig_bytes) {
+        if let Some(pruned) = prune_old_tool_results(
+            &mut compacted[1..],
+            &mut tail_scan,
+            1,
+            cfg.folded_result_min_bytes,
+            160,
+        ) {
+            let candidate_until = new_covered_until.saturating_add(pruned.last_folded_idx + 1);
+            effective_pruned_until = effective_pruned_until.max(candidate_until);
+            if let Some(cp) = persist_cp.as_mut() {
+                cp.pruned_until = effective_pruned_until;
+                compacted[0] = format_checkpoint_message(cp);
+            }
+            let (_, cp_tokens_after) = message_len_and_tokens(&compacted[0]);
+            compacted_tokens = cp_tokens_after
+                .saturating_add(tail_scan.tokens)
+                .saturating_add(overhead_tokens);
+        }
+    } else if compaction_level >= 1 && compacted_bytes >= orig_bytes {
+        persist_cp = None;
+        compacted.truncate(1);
+        compacted.extend_from_slice(&working[cut_idx..]);
+        compacted_tokens = measure_messages(&compacted)
+            .tokens
+            .saturating_add(overhead_tokens);
+    }
+    Ok((
+        compacted,
+        persist_cp,
+        CompactionDecision {
+            stage: CompactionStage::HardCompact,
+            cut_at: Some(new_covered_until),
+            tokens_before,
+            tokens_after: compacted_tokens,
+            compaction_level,
+        },
+        summarizer_usage,
+    ))
 }

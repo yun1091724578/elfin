@@ -17,10 +17,31 @@ use elfin_ir::{
 };
 use std::sync::Arc;
 
+struct ServiceState {
+    config: ContextPluginConfig,
+    default_policy: Arc<DefaultContextPolicy>,
+}
+
+fn build_default_policy(
+    cfg: &ContextPluginConfig,
+    custom_summarizer: Option<&Arc<dyn ContextSummarizer>>,
+) -> Arc<DefaultContextPolicy> {
+    let mut policy = DefaultContextPolicy::new(cfg.to_policy_config());
+    if let Some(summarizer) = custom_summarizer {
+        policy = policy.with_summarizer(Arc::clone(summarizer));
+    } else if cfg.auto_summarize {
+        policy = policy.with_summarizer(Arc::new(
+            ProviderContextSummarizer::new(cfg.summary_model_alias.clone())
+                .with_max_summary_tokens(cfg.max_summary_tokens),
+        ));
+    }
+    Arc::new(policy)
+}
+
 /// Tier-1 Corin service providing KV-cache-friendly context projection, compaction, and token
 /// estimation on `"context@1"`.
 pub struct ContextService {
-    config: RwLock<ContextPluginConfig>,
+    state: RwLock<ServiceState>,
     custom_policy: Option<Arc<dyn ContextPolicy>>,
     custom_summarizer: Option<Arc<dyn ContextSummarizer>>,
     plugin_ctx: Ctx,
@@ -33,24 +54,28 @@ impl ContextService {
         custom_summarizer: Option<Arc<dyn ContextSummarizer>>,
         plugin_ctx: Ctx,
     ) -> Self {
+        let default_policy = build_default_policy(&config, custom_summarizer.as_ref());
         Self {
-            config: RwLock::new(config),
+            state: RwLock::new(ServiceState {
+                config,
+                default_policy,
+            }),
             custom_policy,
             custom_summarizer,
             plugin_ctx,
         }
     }
 
-    fn read_config(&self) -> RwLockReadGuard<'_, ContextPluginConfig> {
-        self.config.read()
+    fn read_state(&self) -> RwLockReadGuard<'_, ServiceState> {
+        self.state.read()
     }
 
-    fn write_config(&self) -> RwLockWriteGuard<'_, ContextPluginConfig> {
-        self.config.write()
+    fn write_state(&self) -> RwLockWriteGuard<'_, ServiceState> {
+        self.state.write()
     }
 
     pub fn config(&self) -> ContextPluginConfig {
-        self.read_config().clone()
+        self.read_state().config.clone()
     }
 
     /// Atomically update `ContextPluginConfig` after running full schema/domain validation.
@@ -58,8 +83,8 @@ impl ContextService {
         &self,
         f: impl FnOnce(&mut ContextPluginConfig) -> ContextResult<()>,
     ) -> ContextResult<()> {
-        let mut guard = self.write_config();
-        let mut candidate = guard.clone();
+        let mut guard = self.write_state();
+        let mut candidate = guard.config.clone();
         f(&mut candidate)?;
         if let Err(issues) = validate_config(&candidate) {
             return Err(ContextError::config(format!(
@@ -67,25 +92,14 @@ impl ContextService {
                 issues.join("; ")
             )));
         }
-        *guard = candidate;
+        let next_policy = build_default_policy(&candidate, self.custom_summarizer.as_ref());
+        guard.config = candidate;
+        guard.default_policy = next_policy;
         Ok(())
     }
 
-    fn active_policy(&self) -> Arc<dyn ContextPolicy> {
-        if let Some(custom) = &self.custom_policy {
-            return Arc::clone(custom);
-        }
-        let cfg = self.read_config().clone();
-        let mut policy = DefaultContextPolicy::new(cfg.to_policy_config());
-        if let Some(summarizer) = &self.custom_summarizer {
-            policy = policy.with_summarizer(Arc::clone(summarizer));
-        } else if cfg.auto_summarize {
-            policy = policy.with_summarizer(Arc::new(
-                ProviderContextSummarizer::new(cfg.summary_model_alias)
-                    .with_max_summary_tokens(cfg.max_summary_tokens),
-            ));
-        }
-        Arc::new(policy)
+    fn default_policy(&self) -> Arc<DefaultContextPolicy> {
+        Arc::clone(&self.read_state().default_policy)
     }
 
     pub async fn prepare(
@@ -93,7 +107,16 @@ impl ContextService {
         req: ContextPrepareRequest,
         cancel: &CancelToken,
     ) -> ContextResult<ContextPrepareResponse> {
-        prepare_with_policy(&*self.active_policy(), &self.plugin_ctx, req, cancel).await
+        if let Some(custom) = &self.custom_policy {
+            prepare_with_policy(&**custom, &self.plugin_ctx, req, cancel).await
+        } else {
+            let policy = self.default_policy();
+            let level = req.compaction_level;
+            let prepared = policy
+                .prepare_owned(req, level, &self.plugin_ctx, cancel)
+                .await?;
+            Ok(to_prepare_response(prepared))
+        }
     }
 
     pub async fn on_overflow(
@@ -101,7 +124,17 @@ impl ContextService {
         req: ContextOverflowRequest,
         cancel: &CancelToken,
     ) -> ContextResult<ContextOverflowResponse> {
-        on_overflow_with_policy(&*self.active_policy(), &self.plugin_ctx, req, cancel).await
+        if let Some(custom) = &self.custom_policy {
+            on_overflow_with_policy(&**custom, &self.plugin_ctx, req, cancel).await
+        } else {
+            let policy = self.default_policy();
+            let prepared = policy
+                .on_overflow_owned(req.prepare, req.attempt, &self.plugin_ctx, cancel)
+                .await?;
+            Ok(ContextOverflowResponse {
+                prepared: prepared.map(to_prepare_response),
+            })
+        }
     }
 
     pub fn estimate(&self, req: &ContextEstimateRequest) -> ContextEstimateResponse {
@@ -189,9 +222,7 @@ impl ContextContract for ContextService {
         req: ContextPrepareRequest,
     ) -> std::result::Result<ContextPrepareResponse, ErrorPayload> {
         let cancel = call_ctx.cancel().clone();
-        let policy = self.active_policy();
-        let plugin_ctx = self.plugin_ctx.clone();
-        prepare_with_policy(&*policy, &plugin_ctx, req, &cancel)
+        self.prepare(req, &cancel)
             .await
             .map_err(to_abi_error_payload)
     }
@@ -202,9 +233,7 @@ impl ContextContract for ContextService {
         req: ContextOverflowRequest,
     ) -> std::result::Result<ContextOverflowResponse, ErrorPayload> {
         let cancel = call_ctx.cancel().clone();
-        let policy = self.active_policy();
-        let plugin_ctx = self.plugin_ctx.clone();
-        on_overflow_with_policy(&*policy, &plugin_ctx, req, &cancel)
+        self.on_overflow(req, &cancel)
             .await
             .map_err(to_abi_error_payload)
     }
