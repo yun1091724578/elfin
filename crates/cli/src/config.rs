@@ -270,7 +270,7 @@ impl Default for CliArgs {
             system_explicit: false,
             workspace: Some(".".to_string()),
             isolate_tools: false,
-            enable_shell: false,
+            enable_shell: true,
             read_only: false,
             approve_writes: true,
             session_dir: None,
@@ -314,8 +314,8 @@ pub fn cli_help_text() -> String {
         "  --workspace <dir>          Mount tools@1 confined to <dir> (default: current directory '.')\n",
         "  --no-tools, --chat-only    Disable workspace tools (pure chat mode)\n",
         "  --isolate-tools            Run tools@1 in an isolated worker subprocess (fault-domain isolation)\n",
-        "  --enable-shell             Allow shell tool execution when --workspace is set\n",
-        "  --no-shell                 Disable shell tool (default)\n",
+        "  --enable-shell             Allow shell tool execution when --workspace is set (default)\n",
+        "  --no-shell                 Disable shell tool\n",
         "  --read-only                Read-only inspection mode (hide write/shell tools)\n",
         "  --approve-writes           Prompt before non-read_only tools (default)\n",
         "  --dangerously-allow-all    Skip write/shell approval prompts\n\n",
@@ -774,6 +774,8 @@ mod tests {
     #[test]
     fn parse_cli_args_presets_and_validation() {
         assert_eq!(CliArgs::default().workspace, Some(".".to_string()));
+        assert!(CliArgs::default().enable_shell);
+        assert!(CliArgs::default().approve_writes);
 
         let parsed = CliArgs::parse_from([
             "--provider".into(),

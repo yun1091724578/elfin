@@ -8,12 +8,12 @@
 
 ## Quickstart
 
-默认安全姿态为 **fail-closed**（`EnginePluginConfig` 默认 `ApprovalMode::FailClosedWrites`，`ToolsPluginConfig` 默认 `enable_shell: false`），默认 DeepSeek 模型预设为 `deepseek-flash`。通过独立二进制 `elfin`（`elfin-cli` / `cli@1`）交互运行（TTY 自动启用 ANSI TUI，管道/脚本自动切换纯文本 CLI 或 `--json` NDJSON）：
+默认安全姿态为 **写/命令需人工审批**（`EnginePluginConfig` 默认 `ApprovalMode::FailClosedWrites`，底层 `ToolsPluginConfig` 默认 `enable_shell: false`，交互式 `elfin` CLI 默认开启 `shell` 并在每次写文件或执行命令前弹人工审批确认）。通过独立二进制 `elfin`（`elfin-cli` / `cli@1`）交互运行（TTY 自动启用 ANSI TUI，管道/脚本自动切换纯文本 CLI 或 `--json` NDJSON）：
 
 ```powershell
 $env:DEEPSEEK_API_KEY = "sk-..."
 
-# 1. 默认挂载当前目录工具（只读/搜索直接可用，写操作人工审批，shell 默认关闭）
+# 1. 默认挂载当前目录工具（只读/搜索直接可用，写操作与 shell 命令均需人工审批确认）
 .\elfin
 # 或通过 cargo 运行：.\cargo.cmd run --locked --offline -p elfin-cli
 
@@ -29,7 +29,7 @@ $env:DEEPSEEK_API_KEY = "sk-..."
 .\cargo.cmd run --locked --offline -p elfin-cli -- --json -p "总结当前仓库结构"
 ```
 
-> 如需启用 `shell` 工具、持久化会话、切换 OpenAI/Anthropic 预设、指定模型或只读巡检，可加 `--enable-shell`、`--session-dir <dir>`、`--provider <deepseek|openai|anthropic>`、`--model <alias>`、`--read-only`，或运行 `.\cargo.cmd run --locked --offline -p elfin-cli -- --help`。可通过 `~/.elfin/settings.json`（`--settings <path>`）或在交互式 CLI 中随时执行 `/settings`（如 `/settings setup`、`/settings base_url <url>`、`/settings api_key <key>`、`/settings model <id>`）持久化配置 `base_url`、`api_key` 与 `model`。
+> 如需关闭 `shell` 工具、持久化会话、切换 OpenAI/Anthropic 预设、指定模型或只读巡检，可加 `--no-shell`、`--session-dir <dir>`、`--provider <deepseek|openai|anthropic>`、`--model <alias>`、`--read-only`，或运行 `cargo run --locked -p elfin-cli -- --help`。可通过 `~/.elfin/settings.json`（`--settings <path>`）或在交互式 CLI 中随时执行 `/settings`（如 `/settings setup`、`/settings base_url <url>`、`/settings api_key <key>`、`/settings model <id>`）持久化配置 `base_url`、`api_key` 与 `model`。
 
 ## 核心模块
 

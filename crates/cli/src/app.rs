@@ -83,7 +83,7 @@ async fn bootstrap_app_inner(
         if let Some(ws) = args.workspace.as_deref() {
             let local_cfg = ToolsPluginConfig {
                 workspace_root: Some(ws.to_string()),
-                enable_shell: args.enable_shell,
+                enable_shell: args.enable_shell && !args.read_only,
                 ..Default::default()
             };
             let local = Arc::new(
@@ -110,7 +110,7 @@ async fn bootstrap_app_inner(
     } else if let Some(ws) = args.workspace.as_deref() {
         let tools_cfg = json!({
             "workspace_root": ws,
-            "enable_shell": args.enable_shell,
+            "enable_shell": args.enable_shell && !args.read_only,
         });
         if args.isolate_tools {
             app.plugin(Arc::new(RemoteToolsPlugin::new()), tools_cfg)
