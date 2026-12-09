@@ -698,6 +698,36 @@ async fn search_files_global_max_results_and_cancel_contract() {
 }
 
 #[tokio::test]
+async fn search_files_skips_large_binary_and_preserves_nested_walk_order() {
+    let ws = TempWorkspace::new("walk_bin");
+    // 128 KiB binary file with NUL inside the 8 KiB probe window and a decoy match afterwards.
+    let mut big_bin = vec![b'a'; 128 * 1024];
+    big_bin[100] = 0;
+    big_bin[64 * 1024..64 * 1024 + 12].copy_from_slice(b"TARGET_MATCH");
+    ws.write("assets/blob.bin", &big_bin);
+
+    // Text files in nested directories + .gitignore filtering.
+    ws.write(".gitignore", b"ignored_dir/\n*.log\n");
+    ws.write("ignored_dir/secret.txt", b"TARGET_MATCH\n");
+    ws.write("debug.log", b"TARGET_MATCH\n");
+    ws.write("a/first.rs", b"fn first() { /* TARGET_MATCH */ }\n");
+    ws.write("b/sub/second.rs", b"fn second() { /* TARGET_MATCH */ }\n");
+
+    let svc = make_tools_service(ws.path(), 2 * 1024 * 1024, 50);
+    let (is_err, out) = run_search(
+        &svc,
+        json!({ "query": "TARGET_MATCH", "max_results": 50 }),
+        CancelToken::new(),
+    )
+    .await;
+    assert!(!is_err, "unexpected error: {out}");
+    assert_eq!(
+        out,
+        "a/first.rs:1: fn first() { /* TARGET_MATCH */ }\nb/sub/second.rs:1: fn second() { /* TARGET_MATCH */ }"
+    );
+}
+
+#[tokio::test]
 #[ignore = "Release microbenchmark; run with --release -- --ignored --nocapture"]
 async fn bench_search_files_release_matrix() {
     let ws = TempWorkspace::new("bench");
@@ -728,6 +758,17 @@ async fn bench_search_files_release_matrix() {
             }
         }
         ws.write(&format!("multi/file_{i:03}.rs"), s.as_bytes());
+    }
+
+    // 3. Mixed binary + text directory (20 large 512 KiB binaries + 20 text files).
+    let mut bin_blob = vec![b'x'; 512 * 1024];
+    bin_blob[64] = 0;
+    for i in 0..20usize {
+        ws.write(&format!("mixed/blob_{i:02}.bin"), &bin_blob);
+        ws.write(
+            &format!("mixed/src_{i:02}.rs"),
+            format!("fn item_{i}() {{ /* mixed_needle_{i} */ }}\n").as_bytes(),
+        );
     }
 
     let svc = make_tools_service(ws.path(), 4 * 1024 * 1024, 200);
@@ -782,6 +823,16 @@ async fn bench_search_files_release_matrix() {
             "multi_file_max_results",
             json!({ "path": "multi", "query": "target_symbol_", "regex": false, "max_results": 20 }),
             30,
+        ),
+        (
+            "multi_file_full_walk",
+            json!({ "path": "multi", "query": "nonexistent_needle_xyz", "regex": false, "max_results": 20 }),
+            20,
+        ),
+        (
+            "mixed_large_binaries",
+            json!({ "path": "mixed", "query": "mixed_needle_19", "regex": false, "max_results": 20 }),
+            20,
         ),
     ];
 

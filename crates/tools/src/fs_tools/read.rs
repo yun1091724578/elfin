@@ -1,6 +1,7 @@
 use super::common::{
-    encode_base64, is_binary_bytes, read_regular_file_bounded, truncate_line, ReadBoundedError,
-    ReadLedger, DEFAULT_READ_WINDOW_BYTES, DEFAULT_READ_WINDOW_LINES, MAX_READ_LINE_BYTES,
+    encode_base64, read_regular_file_bounded, read_text_file_bounded, truncate_line,
+    ReadBoundedError, ReadLedger, ReadTextError, DEFAULT_READ_WINDOW_BYTES,
+    DEFAULT_READ_WINDOW_LINES, MAX_READ_LINE_BYTES,
 };
 use crate::config::ToolsPluginConfig;
 use crate::error::ToolExecOutcome;
@@ -98,37 +99,34 @@ pub(crate) fn exec_read_file(
             sandbox.display_rel(&path)
         ));
     }
-    let (meta, bytes) = match read_regular_file_bounded(&path, cfg.max_file_bytes) {
+    let (meta, text) = match read_text_file_bounded(&path, cfg.max_file_bytes) {
         Ok(res) => res,
-        Err(ReadBoundedError::NotRegularFile) => {
+        Err(ReadTextError::NotRegularFile) => {
             return ToolExecutionOutput::err_text(format!(
                 "`{}` is not a regular file",
                 sandbox.display_rel(&path)
             ));
         }
-        Err(ReadBoundedError::TooLarge { len, limit }) => {
+        Err(ReadTextError::TooLarge { len, limit }) => {
             return ToolExecutionOutput::err_text(format!(
                 "file `{}` is {len} bytes, exceeding max_file_bytes ({limit})",
                 sandbox.display_rel(&path)
             ));
         }
-        Err(ReadBoundedError::Io(e)) => {
-            return ToolExecutionOutput::err_text(format!("failed to read file: {e}"));
+        Err(ReadTextError::Binary) => {
+            return ToolExecutionOutput::err_text(format!(
+                "file `{}` appears to be binary (contains NUL byte) and cannot be read as UTF-8 text",
+                sandbox.display_rel(&path)
+            ));
         }
-    };
-    if is_binary_bytes(&bytes) {
-        return ToolExecutionOutput::err_text(format!(
-            "file `{}` appears to be binary (contains NUL byte) and cannot be read as UTF-8 text",
-            sandbox.display_rel(&path)
-        ));
-    }
-    let text = match String::from_utf8(bytes) {
-        Ok(s) => s,
-        Err(_) => {
+        Err(ReadTextError::InvalidUtf8) => {
             return ToolExecutionOutput::err_text(format!(
                 "file `{}` is not valid UTF-8 text",
                 sandbox.display_rel(&path)
             ));
+        }
+        Err(ReadTextError::Io(e)) => {
+            return ToolExecutionOutput::err_text(format!("failed to read file: {e}"));
         }
     };
 

@@ -156,10 +156,10 @@ impl LitSummary {
             String::new()
         };
         let mut best = a.best;
-        if b.best.len() > best.len() {
+        if literal_score(&b.best) > literal_score(&best) {
             best = b.best;
         }
-        if bridged.len() > best.len() {
+        if literal_score(&bridged) > literal_score(&best) {
             best = bridged;
         }
         let prefix = if a.is_pure {
@@ -188,6 +188,36 @@ impl LitSummary {
         self.is_pure = false;
         self
     }
+}
+
+/// Heuristic byte rarity for breaking ties among equal-length mandatory literals.
+///
+/// Higher score means rarer in typical source code and text, so `memchr` prefiltering skips more
+/// non-matching lines (e.g. `@` beats `_` and space).
+#[inline]
+fn byte_rarity(b: u8) -> u32 {
+    if b >= 0x80 {
+        return 100;
+    }
+    match b {
+        b'@' | b'$' | b'#' | b'%' | b'^' | b'~' | b'`' | b'?' | b'!' | b'|' | b'\\' | b'&' => 90,
+        b':' | b';' | b'=' | b'+' | b'*' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' => 70,
+        b'.' | b'/' | b'-' | b',' | b'\'' | b'"' | b'(' | b')' => 50,
+        b'0'..=b'9' => 40,
+        b'_' | b' ' | b'\t' | b'\r' | b'\n' => 5,
+        _ => match b.to_ascii_lowercase() {
+            b'a' | b'e' | b'i' | b'o' | b'u' | b'r' | b's' | b't' | b'n' | b'l' | b'c' | b'd' => 20,
+            b'a'..=b'z' => 30,
+            _ => 60,
+        },
+    }
+}
+
+/// Rank candidate mandatory literals: longer literals win first; ties break by aggregate byte rarity.
+#[inline]
+fn literal_score(s: &str) -> (usize, u32) {
+    let rarity: u32 = s.bytes().map(byte_rarity).sum();
+    (s.len(), rarity)
 }
 
 struct NfaFrag {
@@ -907,6 +937,25 @@ mod tests {
         assert!(
             tiny_exec.dfa.overflowed,
             "tiny DFA cap=2 must overflow and exercise deterministic NFA fallback"
+        );
+    }
+
+    #[test]
+    fn required_literal_tie_breaker_prefers_rarer_byte_over_common_separators() {
+        let re = SimpleRegex::compile(
+            r"([a-z0-9_]+|alpha|beta|gamma|delta)+_[0-9]+@[a-z]+\.(rs|toml|md)",
+            true,
+        )
+        .expect("compile");
+        assert!(
+            matches!(re.prefilter, Prefilter::SingleByte(b'@')),
+            "expected `@` to win over `_` and `.` among 1-byte mandatory literals"
+        );
+
+        let longer = SimpleRegex::compile(r"[a-z]+@[0-9]+_token", true).expect("compile");
+        assert!(
+            matches!(longer.prefilter, Prefilter::Bytes(_)),
+            "longer mandatory literal `_token` must still beat shorter rare byte `@`"
         );
     }
 }

@@ -1,4 +1,4 @@
-use super::common::{default_true, is_binary_bytes, read_regular_file_bounded, truncate_line};
+use super::common::{default_true, read_text_file_bounded, truncate_line};
 use super::regex_engine::{contains_ascii_ci, SimpleRegex};
 use crate::config::ToolsPluginConfig;
 use crate::gitignore::{glob_matches_path, GitIgnoreStack};
@@ -183,13 +183,7 @@ fn exec_search_files_inner(
             return true;
         };
 
-        let Ok((_, bytes)) = read_regular_file_bounded(&file, cfg.max_file_bytes) else {
-            return true;
-        };
-        if is_binary_bytes(&bytes) {
-            return true;
-        }
-        let Ok(text) = String::from_utf8(bytes) else {
+        let Ok((_, text)) = read_text_file_bounded(&file, cfg.max_file_bytes) else {
             return true;
         };
         let body = text.strip_prefix('\u{feff}').unwrap_or(&text);
@@ -361,9 +355,27 @@ struct WalkVisited {
     files: HashSet<PathBuf>,
 }
 
+fn is_symlink_or_reparse(ft: &std::fs::FileType) -> bool {
+    if ft.is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileTypeExt;
+        if ft.is_symlink_dir() || ft.is_symlink_file() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Walk workspace files starting from an already-canonicalized directory inside `sandbox.root()`.
+///
+/// Only symlinks (and Windows reparse points) call `std::fs::canonicalize`; regular directory
+/// entries under a canonical parent are already canonical and bounded inside `sandbox.root()`.
 fn walk_workspace_files_visit(
     ctx: &WalkWorkspaceCtx<'_>,
-    dir: &Path,
+    canon_dir: &Path,
     parent_gitignore: &GitIgnoreStack,
     depth: usize,
     visited: &mut WalkVisited,
@@ -379,54 +391,89 @@ fn walk_workspace_files_visit(
     if cancel.is_cancelled() || depth > MAX_SEARCH_DEPTH {
         return false;
     }
-    let Ok(canon_dir) = std::fs::canonicalize(dir) else {
-        return true;
-    };
-    if !canon_dir.starts_with(sandbox.root()) || !visited.dirs.insert(canon_dir.clone()) {
+    if !canon_dir.starts_with(sandbox.root()) || !visited.dirs.insert(canon_dir.to_path_buf()) {
         return true;
     }
     let dir_gitignore: std::borrow::Cow<'_, GitIgnoreStack> = if respect_gitignore {
         let base_rel = if canon_dir == sandbox.root() {
             String::new()
         } else {
-            sandbox.display_rel(&canon_dir)
+            sandbox.display_rel(canon_dir)
         };
-        parent_gitignore.extend_from_dir(&canon_dir, &base_rel)
+        parent_gitignore.extend_from_dir(canon_dir, &base_rel)
     } else {
         std::borrow::Cow::Borrowed(parent_gitignore)
     };
 
-    let Ok(entries) = std::fs::read_dir(&canon_dir) else {
+    let Ok(entries) = std::fs::read_dir(canon_dir) else {
         return true;
     };
-    let mut children: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|d| d.path())).collect();
-    children.sort();
-    for child in children {
+    let mut children: Vec<(PathBuf, std::fs::FileType)> = entries
+        .filter_map(|e| {
+            let entry = e.ok()?;
+            let ft = entry.file_type().ok()?;
+            Some((entry.path(), ft))
+        })
+        .collect();
+    children.sort_by(|a, b| a.0.cmp(&b.0));
+    for (child, ft) in children {
         if cancel.is_cancelled() {
             return false;
         }
         let Some(name) = child.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        let Ok(canon_child) = std::fs::canonicalize(&child) else {
-            continue;
-        };
-        if !canon_child.starts_with(sandbox.root()) {
-            continue;
-        }
-        let raw_rel = sandbox.display_rel(&child);
-        let child_rel = sandbox.display_rel(&canon_child);
-        if canon_child.is_dir() {
-            if ignore_dirs.contains(name)
-                || (respect_gitignore
-                    && (dir_gitignore.is_ignored(&raw_rel, true)
-                        || dir_gitignore.is_ignored(&child_rel, true)))
-            {
+        if is_symlink_or_reparse(&ft) {
+            let Ok(canon_child) = std::fs::canonicalize(&child) else {
                 continue;
+            };
+            if !canon_child.starts_with(sandbox.root()) {
+                continue;
+            }
+            let raw_rel = sandbox.display_rel(&child);
+            let child_rel = sandbox.display_rel(&canon_child);
+            if canon_child.is_dir() {
+                if ignore_dirs.contains(name)
+                    || (respect_gitignore
+                        && (dir_gitignore.is_ignored(&raw_rel, true)
+                            || dir_gitignore.is_ignored(&child_rel, true)))
+                {
+                    continue;
+                }
+                if !walk_workspace_files_visit(
+                    ctx,
+                    &canon_child,
+                    dir_gitignore.as_ref(),
+                    depth + 1,
+                    visited,
+                    on_file,
+                ) {
+                    return false;
+                }
+            } else if canon_child.is_file() {
+                if respect_gitignore
+                    && (dir_gitignore.is_ignored(&raw_rel, false)
+                        || dir_gitignore.is_ignored(&child_rel, false))
+                {
+                    continue;
+                }
+                if visited.files.insert(canon_child.clone()) && !on_file(canon_child) {
+                    return false;
+                }
+            }
+        } else if ft.is_dir() {
+            if ignore_dirs.contains(name) {
+                continue;
+            }
+            if respect_gitignore {
+                let child_rel = sandbox.display_rel(&child);
+                if dir_gitignore.is_ignored(&child_rel, true) {
+                    continue;
+                }
             }
             if !walk_workspace_files_visit(
                 ctx,
-                &canon_child,
+                &child,
                 dir_gitignore.as_ref(),
                 depth + 1,
                 visited,
@@ -434,14 +481,14 @@ fn walk_workspace_files_visit(
             ) {
                 return false;
             }
-        } else if canon_child.is_file() {
-            if respect_gitignore
-                && (dir_gitignore.is_ignored(&raw_rel, false)
-                    || dir_gitignore.is_ignored(&child_rel, false))
-            {
-                continue;
+        } else if ft.is_file() {
+            if respect_gitignore {
+                let child_rel = sandbox.display_rel(&child);
+                if dir_gitignore.is_ignored(&child_rel, false) {
+                    continue;
+                }
             }
-            if visited.files.insert(canon_child.clone()) && !on_file(canon_child) {
+            if visited.files.insert(child.clone()) && !on_file(child) {
                 return false;
             }
         }

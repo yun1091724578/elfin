@@ -82,6 +82,14 @@ pub(crate) enum ReadBoundedError {
     Io(std::io::Error),
 }
 
+pub(crate) enum ReadTextError {
+    NotRegularFile,
+    TooLarge { len: u64, limit: usize },
+    Binary,
+    InvalidUtf8,
+    Io(std::io::Error),
+}
+
 pub(crate) fn read_regular_file_bounded(
     path: &Path,
     max_bytes: usize,
@@ -112,6 +120,68 @@ pub(crate) fn read_regular_file_bounded(
         });
     }
     Ok((meta, buf))
+}
+
+/// Read a bounded UTF-8 text file, rejecting binary files after probing at most
+/// [`BINARY_PROBE_BYTES`] so large binary files are never read into memory in full.
+pub(crate) fn read_text_file_bounded(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<(std::fs::Metadata, String), ReadTextError> {
+    use std::io::Read;
+
+    let mut file = std::fs::File::open(path).map_err(ReadTextError::Io)?;
+    let meta = file.metadata().map_err(ReadTextError::Io)?;
+    if !meta.is_file() {
+        return Err(ReadTextError::NotRegularFile);
+    }
+    if meta.len() > max_bytes as u64 {
+        return Err(ReadTextError::TooLarge {
+            len: meta.len(),
+            limit: max_bytes,
+        });
+    }
+
+    let max_read = max_bytes.saturating_add(1);
+    let probe_limit = BINARY_PROBE_BYTES.min(max_read);
+    let probe_cap = (meta.len() as usize).min(probe_limit);
+    let mut buf = Vec::with_capacity(probe_cap);
+    std::io::Read::by_ref(&mut file)
+        .take(probe_limit as u64)
+        .read_to_end(&mut buf)
+        .map_err(ReadTextError::Io)?;
+    if buf.len() > max_bytes {
+        return Err(ReadTextError::TooLarge {
+            len: buf.len() as u64,
+            limit: max_bytes,
+        });
+    }
+    if is_binary_bytes(&buf) {
+        return Err(ReadTextError::Binary);
+    }
+
+    if buf.len() == probe_limit {
+        let remaining = max_read.saturating_sub(buf.len());
+        if remaining > 0 {
+            let expected_rest = (meta.len() as usize)
+                .min(max_bytes)
+                .saturating_sub(buf.len());
+            buf.reserve(expected_rest);
+            std::io::Read::by_ref(&mut file)
+                .take(remaining as u64)
+                .read_to_end(&mut buf)
+                .map_err(ReadTextError::Io)?;
+        }
+        if buf.len() > max_bytes {
+            return Err(ReadTextError::TooLarge {
+                len: buf.len() as u64,
+                limit: max_bytes,
+            });
+        }
+    }
+
+    let text = String::from_utf8(buf).map_err(|_| ReadTextError::InvalidUtf8)?;
+    Ok((meta, text))
 }
 
 pub(crate) fn fnv1a64(bytes: &[u8]) -> u64 {
@@ -317,7 +387,7 @@ fn replace_file_atomically(src: &Path, dst: &Path) -> std::io::Result<()> {
 
 pub(crate) fn is_binary_bytes(bytes: &[u8]) -> bool {
     let probe_len = bytes.len().min(BINARY_PROBE_BYTES);
-    bytes[..probe_len].contains(&0)
+    memchr::memchr(0, &bytes[..probe_len]).is_some()
 }
 
 pub(crate) fn truncate_line(line: &str, max_bytes: usize) -> &str {
