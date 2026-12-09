@@ -624,7 +624,13 @@ async fn run_single_attempt(
     'stream_loop: loop {
         let rem_total = remaining_until(total_deadline);
         if rem_total.is_zero() {
-            let err = ProviderError::timeout(TimeoutPhase::Total, "total stream timeout exceeded");
+            let err = ProviderError::timeout(
+                TimeoutPhase::Total,
+                format!(
+                    "provider timeout during Total (total limit {:?} exceeded)",
+                    timeouts.total
+                ),
+            );
             set_abort_reason(&abort_reason, err.clone());
             return Err((err, decoder.partial_message()));
         }
@@ -652,7 +658,18 @@ async fn run_single_attempt(
 
         let next_item = race_timeout_cancel(body.next(), step_budget, phase, cancel)
             .await
-            .map_err(|e| {
+            .map_err(|mut e| {
+                if matches!(
+                    e.kind,
+                    ProviderErrorKind::Timeout {
+                        phase: TimeoutPhase::Total
+                    }
+                ) {
+                    e.message = format!(
+                        "provider timeout during Total (total limit {:?} exceeded)",
+                        timeouts.total
+                    );
+                }
                 set_abort_reason(&abort_reason, e.clone());
                 (e, decoder.partial_message())
             })?;

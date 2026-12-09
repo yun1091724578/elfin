@@ -771,7 +771,12 @@ pub fn build_provider_config_value(
     json!({
         "providers": providers,
         "models": models,
-        "default_model": model
+        "default_model": model,
+        "default_timeouts": {
+            "first_chunk": { "secs": 60, "nanos": 0 },
+            "idle": { "secs": 60, "nanos": 0 },
+            "total": { "secs": 1800, "nanos": 0 }
+        }
     })
 }
 
