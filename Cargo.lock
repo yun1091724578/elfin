@@ -331,6 +331,7 @@ dependencies = [
  "elfin-engine",
  "elfin-ir",
  "elfin-provider",
+ "memchr",
  "serde",
  "serde_json",
  "tokio",

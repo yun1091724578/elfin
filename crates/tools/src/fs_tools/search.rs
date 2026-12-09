@@ -157,6 +157,37 @@ struct NfaFrag {
     out: Vec<usize>,
 }
 
+struct NfaScratch {
+    curr: Vec<usize>,
+    next: Vec<usize>,
+    stack: Vec<usize>,
+    seen: Vec<u32>,
+    epoch: u32,
+}
+
+impl NfaScratch {
+    fn new(num_states: usize) -> Self {
+        Self {
+            curr: Vec::with_capacity(num_states.min(32)),
+            next: Vec::with_capacity(num_states.min(32)),
+            stack: Vec::with_capacity(num_states.min(32)),
+            seen: vec![0; num_states],
+            epoch: 0,
+        }
+    }
+
+    #[inline]
+    fn next_epoch(&mut self) -> u32 {
+        if self.epoch == u32::MAX {
+            self.seen.fill(0);
+            self.epoch = 1;
+        } else {
+            self.epoch += 1;
+        }
+        self.epoch
+    }
+}
+
 struct SimpleRegex {
     states: Vec<NfaState>,
     start: usize,
@@ -186,64 +217,122 @@ impl SimpleRegex {
         })
     }
 
-    fn epsilon_closure(&self, active: &mut [bool], pos: usize, text_len: usize) {
-        let mut stack: Vec<usize> = active
-            .iter()
-            .enumerate()
-            .filter_map(|(i, &on)| on.then_some(i))
-            .collect();
-        while let Some(idx) = stack.pop() {
+    fn new_scratch(&self) -> NfaScratch {
+        NfaScratch::new(self.states.len())
+    }
+
+    #[inline]
+    fn epsilon_closure_into_curr(
+        &self,
+        scratch: &mut NfaScratch,
+        at_start: bool,
+        at_end: bool,
+    ) -> bool {
+        let ep = scratch.next_epoch();
+        scratch.stack.clear();
+        // Seed stack with states already in `curr` plus `self.start` (unanchored match).
+        let mut write_idx = 0usize;
+        for i in 0..scratch.curr.len() {
+            let st = scratch.curr[i];
+            if scratch.seen[st] != ep {
+                scratch.seen[st] = ep;
+                scratch.curr[write_idx] = st;
+                write_idx += 1;
+                scratch.stack.push(st);
+            }
+        }
+        scratch.curr.truncate(write_idx);
+        if scratch.seen[self.start] != ep {
+            scratch.seen[self.start] = ep;
+            scratch.curr.push(self.start);
+            scratch.stack.push(self.start);
+        }
+
+        while let Some(idx) = scratch.stack.pop() {
+            if idx == self.match_state {
+                return true;
+            }
             match self.states[idx] {
                 NfaState::Split(a, b) => {
                     for target in [a, b] {
-                        if !active[target] {
-                            active[target] = true;
-                            stack.push(target);
+                        if scratch.seen[target] != ep {
+                            scratch.seen[target] = ep;
+                            scratch.curr.push(target);
+                            scratch.stack.push(target);
                         }
                     }
                 }
-                NfaState::AnchorStart(target) if pos == 0 && !active[target] => {
-                    active[target] = true;
-                    stack.push(target);
+                NfaState::AnchorStart(target) if at_start => {
+                    if scratch.seen[target] != ep {
+                        scratch.seen[target] = ep;
+                        scratch.curr.push(target);
+                        scratch.stack.push(target);
+                    }
                 }
-                NfaState::AnchorEnd(target) if pos == text_len && !active[target] => {
-                    active[target] = true;
-                    stack.push(target);
+                NfaState::AnchorEnd(target) if at_end => {
+                    if scratch.seen[target] != ep {
+                        scratch.seen[target] = ep;
+                        scratch.curr.push(target);
+                        scratch.stack.push(target);
+                    }
                 }
                 _ => {}
             }
         }
+        false
     }
 
-    fn is_match(&self, text: &str) -> bool {
-        let chars: Vec<char> = text.chars().collect();
-        let n = self.states.len();
-        let mut curr = vec![false; n];
-        let mut next = vec![false; n];
-        for pos in 0..=chars.len() {
-            curr[self.start] = true;
-            self.epsilon_closure(&mut curr, pos, chars.len());
-            if curr[self.match_state] {
+    fn is_match_with(&self, text: &str, scratch: &mut NfaScratch) -> bool {
+        scratch.curr.clear();
+        let mut iter = text.chars();
+        let mut at_start = true;
+        loop {
+            let next_ch = iter.next();
+            let at_end = next_ch.is_none();
+            if self.epsilon_closure_into_curr(scratch, at_start, at_end) {
                 return true;
             }
-            if pos == chars.len() {
+            let Some(ch) = next_ch else {
                 break;
-            }
-            let ch = chars[pos];
-            next.fill(false);
-            for (idx, &on) in curr.iter().enumerate() {
-                if on {
-                    if let NfaState::Step(ref matcher, target) = self.states[idx] {
-                        if matcher.matches(ch, self.case_sensitive) {
-                            next[target] = true;
-                        }
+            };
+            let ep = scratch.next_epoch();
+            scratch.next.clear();
+            for &idx in &scratch.curr {
+                if let NfaState::Step(ref matcher, target) = self.states[idx] {
+                    if matcher.matches(ch, self.case_sensitive) && scratch.seen[target] != ep {
+                        scratch.seen[target] = ep;
+                        scratch.next.push(target);
                     }
                 }
             }
-            std::mem::swap(&mut curr, &mut next);
+            std::mem::swap(&mut scratch.curr, &mut scratch.next);
+            at_start = false;
         }
         false
     }
+}
+
+#[inline]
+fn contains_ascii_ci(haystack: &[u8], needle_lower: &[u8], first_lo: u8, first_hi: u8) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if haystack.len() < needle_lower.len() {
+        return false;
+    }
+    let last_start = haystack.len() - needle_lower.len();
+    let mut pos = 0usize;
+    while pos <= last_start {
+        let Some(rel) = memchr::memchr2(first_lo, first_hi, &haystack[pos..=last_start]) else {
+            return false;
+        };
+        let idx = pos + rel;
+        if haystack[idx..idx + needle_lower.len()].eq_ignore_ascii_case(needle_lower) {
+            return true;
+        }
+        pos = idx + 1;
+    }
+    false
 }
 
 struct NfaBuilder<'a> {
@@ -549,7 +638,21 @@ fn exec_search_files_inner(
     } else {
         None
     };
-    let needle_lower = (!parsed.regex)
+    let mut nfa_scratch = compiled_regex.as_ref().map(SimpleRegex::new_scratch);
+    let literal_cs_finder = (!parsed.regex && parsed.case_sensitive)
+        .then(|| query.map(|q| memchr::memmem::Finder::new(q.as_bytes())))
+        .flatten();
+    let literal_ci_ascii: Option<(Vec<u8>, u8, u8)> = (!parsed.regex && !parsed.case_sensitive)
+        .then(|| {
+            query.filter(|q| q.is_ascii()).map(|q| {
+                let lower: Vec<u8> = q.bytes().map(|b| b.to_ascii_lowercase()).collect();
+                let first_lo = lower.first().copied().unwrap_or(0);
+                let first_hi = first_lo.to_ascii_uppercase();
+                (lower, first_lo, first_hi)
+            })
+        })
+        .flatten();
+    let needle_lower = (!parsed.regex && !parsed.case_sensitive && literal_ci_ascii.is_none())
         .then(|| query.map(|q| q.to_lowercase()))
         .flatten();
     let glob = parsed
@@ -597,9 +700,13 @@ fn exec_search_files_inner(
             return true;
         };
         let body = text.strip_prefix('\u{feff}').unwrap_or(&text);
-        let line_matches = |line: &str| -> bool {
-            if let Some(re) = &compiled_regex {
-                re.is_match(line)
+        let mut line_matches = |line: &str| -> bool {
+            if let (Some(re), Some(scratch)) = (&compiled_regex, &mut nfa_scratch) {
+                re.is_match_with(line, scratch)
+            } else if let Some(finder) = &literal_cs_finder {
+                finder.find(line.as_bytes()).is_some()
+            } else if let Some((ref lower, first_lo, first_hi)) = literal_ci_ascii {
+                contains_ascii_ci(line.as_bytes(), lower, first_lo, first_hi)
             } else if parsed.case_sensitive {
                 line.contains(q)
             } else {
