@@ -4,7 +4,7 @@
 
 # Elfin
 
-基于 [`corin`](https://crates.io/crates/corin) `1.1.0` 与 `corin-process` `1.1.0` 的模块化 AI Agent 运行时。
+基于 [`corin`](https://crates.io/crates/corin) `1.2.0` 与 `corin-process` `1.2.0` 的模块化 AI Agent 运行时。
 
 ## Quickstart
 

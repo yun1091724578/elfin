@@ -113,9 +113,9 @@ checksum = "7f8f80099a98041a3d1622845c271458a2d73e688351bf3cb999266764b81d48"
 
 [[package]]
 name = "corin"
-version = "1.1.0"
+version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "377942abb2b9ea0de4f5f42f7baea42b9343ce4644840ca3c64d774e352ac434"
+checksum = "e9f79689d7d34fa65596a20f010d3409c51c06e03dab2a7b399c75c3a6e211ed"
 dependencies = [
  "corin-core",
  "corin-macros",
@@ -125,9 +125,9 @@ dependencies = [
 
 [[package]]
 name = "corin-core"
-version = "1.1.0"
+version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c5d91a14b111544010d2e47d0b07df2eeed4135cf7b030151529c3d93fb76529"
+checksum = "6037afbfe4724624fa34825b05b28bb0ed9b1b38dc989140048d0b8bef3117ef"
 dependencies = [
  "serde_json",
  "tokio",
@@ -135,9 +135,9 @@ dependencies = [
 
 [[package]]
 name = "corin-macros"
-version = "1.1.0"
+version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4470e97cb8988a3bcf685b803ef26fce78d08a176e1801cf077e6fbc18bd4335"
+checksum = "4abf9e5d214c2d722c00ae7e45b27931e9284208b6bfff11efd71f6306e20a72"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -147,9 +147,9 @@ dependencies = [
 
 [[package]]
 name = "corin-process"
-version = "1.1.0"
+version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "74db55b0c69c039ddc23c6fa55f21a922575726dca41f671a822e5395112b592"
+checksum = "fa7ba5b2f2231cc6f46d795d163ce08f45a6f2d46ee073277abbcf9cdf1bded4"
 dependencies = [
  "corin-core",
  "serde",

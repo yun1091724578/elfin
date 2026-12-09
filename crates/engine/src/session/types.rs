@@ -129,7 +129,8 @@ impl RunIdGenerator for AtomicRunIdGenerator {
 // ============================================================================
 
 /// Async, incremental, CAS-protected storage seam allowing `elfin-engine` to run with
-/// either [`InMemorySessionStore`] or a Corin `"session@1"` service ([`CorinSessionStore`]).
+/// either [`crate::session::InMemorySessionStore`] or a Corin `"session@1"` service
+/// ([`crate::session::CorinSessionStore`]).
 ///
 /// Session admission capacity (`max_sessions`) and eviction mode (`session_eviction`) are
 /// enforced centrally by `SessionCoordinator` from the active
@@ -142,7 +143,7 @@ pub trait SessionStore: Send + Sync + 'static {
     /// Atomically append `delta` to `session_id` if and only if the stored revision matches
     /// `expected_version` (`0` for a not-yet-created session), returning the new version.
     ///
-    /// Must fail closed with [`EngineErrorKind::SessionBusy`] on version mismatch so concurrent
+    /// Must fail closed with [`crate::EngineErrorKind::SessionBusy`] on version mismatch so concurrent
     /// writers sharing a store never silently overwrite each other.
     fn append(
         &self,
