@@ -266,6 +266,12 @@ pub fn check_repo(repo_root: &Path) -> Vec<String> {
         repo_root,
         &parsed_src,
     ));
+    violations.extend(crate::arch_hygiene::check_corin_service_contracts(
+        &parsed_src,
+    ));
+    violations.extend(crate::arch_hygiene::check_corin_mental_model_bypasses(
+        &parsed_src,
+    ));
     violations.extend(crate::arch_hygiene::check_too_many_arguments_ratchet(
         &parsed_src,
     ));

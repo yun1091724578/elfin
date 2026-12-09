@@ -425,9 +425,9 @@ const FORBIDDEN_STD_SYNC_ITEMS: &[&str] = &[
     "RwLockWriteGuard",
 ];
 
-/// Unified test-context classifier shared by ADR 0016 guards so production-only and test-only
-/// rules partition every AST node cleanly without blind spots.
-fn is_test_context_attrs(attrs: &[Attribute]) -> bool {
+/// Unified test-context classifier shared by ADR 0015 / ADR 0016 guards so production-only and
+/// test-only rules partition every AST node cleanly without blind spots.
+pub(super) fn is_test_context_attrs(attrs: &[Attribute]) -> bool {
     if has_cfg_test(attrs) {
         return true;
     }
@@ -439,7 +439,7 @@ fn is_test_context_attrs(attrs: &[Attribute]) -> bool {
     })
 }
 
-fn item_attrs(node: &syn::Item) -> Option<&[Attribute]> {
+pub(super) fn item_attrs(node: &syn::Item) -> Option<&[Attribute]> {
     match node {
         syn::Item::Fn(i) => Some(&i.attrs),
         syn::Item::Mod(i) => Some(&i.attrs),

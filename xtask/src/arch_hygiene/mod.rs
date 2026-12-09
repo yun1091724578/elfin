@@ -23,6 +23,7 @@ use crate::arch::{collect_rs_files, module_parts_for_src_file, rel_posix};
 use std::path::{Path, PathBuf};
 mod async_io;
 mod governance;
+mod mental_model;
 #[cfg(test)]
 mod tests;
 mod tiers;
@@ -36,6 +37,7 @@ pub(crate) use governance::{
     check_test_level_triggered_handshakes, check_too_many_arguments_ratchet,
     check_unsafe_code_policy,
 };
+pub(crate) use mental_model::{check_corin_mental_model_bypasses, check_corin_service_contracts};
 pub(crate) use tiers::check_intra_crate_module_dags;
 
 pub const MAX_TEST_FILE_LINES: usize = 2000;
