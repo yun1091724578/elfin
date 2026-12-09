@@ -64,7 +64,7 @@ fn crate_dag_guard_rejects_tier0_pollution_upward_edges_and_unregistered_crate()
                 "manifest_path": "/repo/crates/provider/Cargo.toml",
                 "dependencies": [
                     { "name": "elfin-ir", "kind": null, "features": [] },
-                    { "name": "corin-host", "kind": null, "features": [] },
+                    { "name": "elfin-tools", "kind": null, "features": [] },
                     { "name": "tokio", "kind": null, "features": ["full"] }
                 ]
             },
@@ -98,7 +98,7 @@ fn crate_dag_guard_rejects_tier0_pollution_upward_edges_and_unregistered_crate()
     assert!(
         violations
             .iter()
-            .any(|v| v.contains("elfin-provider") && v.contains("corin-host")),
+            .any(|v| v.contains("elfin-provider") && v.contains("elfin-tools")),
         "{violations:?}"
     );
     assert!(
@@ -206,7 +206,7 @@ fn crate_dag_guard_enforces_engine_tier2_service_decoupling() {
                     { "name": "elfin-provider", "kind": null, "features": [] },
                     { "name": "elfin-tools", "kind": null, "features": [] },
                     { "name": "elfin-session", "kind": null, "features": [] },
-                    { "name": "corin-host", "kind": null, "features": [] },
+                    { "name": "elfin-context", "kind": null, "features": [] },
                     { "name": "tokio", "kind": null, "features": ["full"] }
                 ]
             }
@@ -217,7 +217,7 @@ fn crate_dag_guard_enforces_engine_tier2_service_decoupling() {
         "elfin-provider",
         "elfin-tools",
         "elfin-session",
-        "corin-host",
+        "elfin-context",
         "full",
     ] {
         assert!(
@@ -1085,5 +1085,40 @@ fn spawn_scoped_guard_rejects_discarded_cancel_token() {
             "bad_stream".to_string(),
             "bad_stream".to_string(),
         ]
+    );
+}
+
+#[test]
+fn crate_dag_guard_rejects_zombie_and_duplicate_forbidden_deps() {
+    let repo = Path::new("repo");
+    let rules = [CrateRule {
+        name: "elfin-alpha",
+        dir_name: "alpha",
+        crate_ident: "elfin_alpha",
+        tier: 1,
+        allowed_deps_only: None,
+        forbidden_deps: &["elfin-ghost", "tokio", "tokio"],
+        forbidden_tokio_features: &["full"],
+    }];
+    let metadata = serde_json::json!({
+        "packages": [
+            {
+                "name": "elfin-alpha",
+                "manifest_path": "repo/crates/alpha/Cargo.toml",
+                "dependencies": [],
+                "features": {}
+            }
+        ]
+    });
+    let v = check_metadata_dag(&metadata, repo, &rules);
+    assert!(
+        v.iter()
+            .any(|m| m.contains("elfin-ghost") && m.contains("僵尸条目")),
+        "zombie elfin-* entry in forbidden_deps must fail: {v:?}"
+    );
+    assert!(
+        v.iter()
+            .any(|m| m.contains("tokio") && m.contains("重复条目")),
+        "duplicate entry in forbidden_deps must fail: {v:?}"
     );
 }

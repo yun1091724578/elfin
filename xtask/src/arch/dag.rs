@@ -203,6 +203,26 @@ pub(crate) fn check_metadata_dag(
         }
     }
 
+    // Liveness-pin `forbidden_deps` so deleted workspace crates (`elfin-*`) and duplicates cannot
+    // silently rot inside `CRATE_RULES`.
+    for rule in rules {
+        let mut seen_forbidden = BTreeSet::new();
+        for &dep in rule.forbidden_deps {
+            if !seen_forbidden.insert(dep) {
+                violations.push(format!(
+                    "CRATE_RULES[{}].forbidden_deps 存在重复条目 `{dep}`",
+                    rule.name
+                ));
+            }
+            if dep.starts_with("elfin-") && !rule_map.contains_key(dep) {
+                violations.push(format!(
+                    "CRATE_RULES[{}].forbidden_deps 引用了不存在的 workspace crate `{dep}`（请清理僵尸条目）",
+                    rule.name
+                ));
+            }
+        }
+    }
+
     let mut visiting = BTreeSet::new();
     let mut visited = BTreeSet::new();
     for node in adj.keys() {
@@ -236,6 +256,13 @@ fn detect_cycle(
 
 // ============================================================================
 // 4. Cargo.lock Hygiene Guard (`windows-sys < 0.61`)
+//
+// Sunset criteria & review trigger:
+// - Why: `windows-sys >= 0.61` relies on `raw-dylib` import stubs incompatible with
+//   self-contained Windows GNU linking (no external MinGW required).
+// - Sunset: remove this guard once Rust's `x86_64-pc-windows-gnu` self-contained import
+//   libraries support `windows-sys >= 0.61`, or the project drops Windows GNU support.
+// - Review trigger: re-evaluate on every `rust-toolchain.toml` channel upgrade.
 // ============================================================================
 
 pub fn check_lockfile(lock_path: &Path) -> Vec<String> {

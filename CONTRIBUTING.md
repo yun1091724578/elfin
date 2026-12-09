@@ -2,23 +2,24 @@
 
 ## Local Development Workflow
 
-- **Interactive dev launcher (Windows)**: run `.\dev` (`cargo run --locked --offline -p elfin-cli --bin elfin`) to build and launch the CLI without producing release artifacts.
-- **Toolchain & Cargo wrapper**: this workspace pins Rust `1.98.1` via `rust-toolchain.toml`. On Windows GNU, run Cargo commands through `.\cargo.cmd ... --locked --offline` (set `CORIN_CACHE_BASE` to override the default cache directory).
-- **Dependency lock hygiene**: never run an unfiltered `cargo update` against `Cargo.lock` (keep `windows-sys < 0.61` and `parking_lot_core 0.9.10` compatible with self-contained Windows GNU).
+- **Interactive dev launcher (Windows)**: run `.\dev` (`cargo run --locked -p elfin-cli --bin elfin`) to build and launch the CLI without producing release artifacts.
+- **Toolchain & Cargo wrapper**: this workspace pins Rust `1.98.1` via `rust-toolchain.toml`. Standard environments run `cargo ... --locked` directly; on Windows GNU with non-ASCII workspace paths, `.\cargo.cmd` is provided as an optional wrapper (override cache root via `CORIN_CACHE_BASE`, add `--offline` when using a pre-warmed cache).
+- **Dependency lock hygiene (`windows-sys < 0.61` sunset policy)**: never run an unfiltered `cargo update` against `Cargo.lock` (keep `windows-sys <= 0.59` and `parking_lot_core 0.9.10` compatible with self-contained Windows GNU linking). **Sunset criteria**: drop this pin once `x86_64-pc-windows-gnu` self-contained import libraries support `windows-sys >= 0.61` or Windows GNU is retired; **review trigger**: every `rust-toolchain.toml` channel bump.
 
 ## Verification Gates
 
-Before opening a PR, all of the following checks must pass:
+Before opening a PR, all of the following checks must pass (on Windows GNU with non-ASCII paths, substitute `.\cargo.cmd` for `cargo`):
 
-```powershell
-.\cargo.cmd fmt --all -- --check
-.\cargo.cmd run --locked --offline -p xtask -- arch
-.\cargo.cmd clippy --workspace --all-targets --locked --offline -- -D warnings
-$env:RUSTDOCFLAGS = "-D warnings"; .\cargo.cmd doc --workspace --no-deps --locked --offline
-.\cargo.cmd run --locked --offline -p xtask -- test
+```sh
+cargo fmt --all -- --check
+cargo run --locked -p xtask -- arch
+cargo clippy --workspace --all-targets --locked -- -D warnings
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
+cargo run --locked -p xtask -- test
 ```
 
 ## Coding & Architecture Rules
 
-- All crates enforce `#![forbid(unsafe_code)]` (except explicitly audited OS lock FFI in `crates/session/src/lock.rs`) and `#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]`.
-- Keep new source files concise and obey the crate-tier DAG and ratchet limits enforced by `xtask arch`.
+- **Unsafe code policy (enforced by `xtask arch`)**: all workspace crates enforce `#![forbid(unsafe_code)]`, except `elfin-session` and `elfin-tools` which use `#![deny(unsafe_code)]` solely for 3 audited OS FFI files (`crates/session/src/lock.rs`, `crates/tools/src/shell.rs`, `crates/tools/src/fs_tools/common.rs`). Every `#[allow(unsafe_code)]` site is liveness-pinned in `xtask/src/arch_hygiene/governance.rs::UNSAFE_ALLOW_SITES`.
+- **Lint & file-size discipline**: all crates enforce `#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]`. Keep source/example files under the `xtask arch` size cap (`1500` lines), do not add new `#[allow(clippy::too_many_arguments)]` exemptions (use parameter structs), and obey the crate-tier & intra-crate DAGs enforced by `xtask arch`.
+- **Test naming**: name new integration tests after the domain contract they verify (e.g., `t3_contract_equivalence.rs`), not audit batch labels (`p0_`/`p1_`). Existing historical regression filenames are kept stable to preserve `git log` history.

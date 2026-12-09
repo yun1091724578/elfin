@@ -22,6 +22,7 @@
 use crate::arch::{collect_rs_files, module_parts_for_src_file, rel_posix};
 use std::path::{Path, PathBuf};
 mod async_io;
+mod governance;
 #[cfg(test)]
 mod tests;
 mod tiers;
@@ -29,6 +30,9 @@ mod tiers;
 pub(crate) use async_io::{
     check_allowlist_hygiene, check_async_blocking_io, check_src_file_size_cap,
     check_test_file_size_cap,
+};
+pub(crate) use governance::{
+    check_readme_corin_version_sync, check_too_many_arguments_ratchet, check_unsafe_code_policy,
 };
 pub(crate) use tiers::check_intra_crate_module_dags;
 
@@ -519,9 +523,13 @@ pub(crate) struct OversizedTestExemption {
 /// - New test files over `MAX_TEST_FILE_LINES` are rejected unconditionally.
 pub(crate) const OVERSIZED_TEST_EXEMPTIONS: &[OversizedTestExemption] = &[];
 
-/// Liveness-pinned ratchet exemptions for legacy production source files currently above
-/// `MAX_SRC_FILE_LINES` (`crates/*/src/**` and `xtask/src/**`).
-pub(crate) const OVERSIZED_SRC_EXEMPTIONS: &[OversizedTestExemption] = &[];
+/// Liveness-pinned ratchet exemptions for legacy production/example source files currently above
+/// `MAX_SRC_FILE_LINES` (`crates/*/src/**`, `crates/*/examples/**`, and `xtask/src/**`).
+pub(crate) const OVERSIZED_SRC_EXEMPTIONS: &[OversizedTestExemption] = &[OversizedTestExemption {
+    file: "crates/provider/examples/eval_deepseek.rs",
+    max_lines: 2069,
+    reason: "Legacy standalone DeepSeek eval example; freeze at high-water mark until superseded or split into crates/eval",
+}];
 
 /// Audited blocking-offload / OS-thread launcher function names whose closure arguments run off
 /// the Tokio async executor (so blocking I/O inside those closures is intentional and safe).

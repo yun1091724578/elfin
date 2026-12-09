@@ -482,6 +482,10 @@ pub(crate) fn check_src_file_size_cap_with(
             if src_dir.is_dir() {
                 collect_rs_files(&src_dir, &mut src_files);
             }
+            let examples_dir = crate_dir.join("examples");
+            if examples_dir.is_dir() {
+                collect_rs_files(&examples_dir, &mut src_files);
+            }
         }
     }
     let xtask_src = repo_root.join("xtask").join("src");

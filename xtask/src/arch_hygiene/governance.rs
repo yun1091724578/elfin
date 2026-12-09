@@ -1,0 +1,487 @@
+use super::ParsedCrateSources;
+use crate::arch::has_cfg_test;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use syn::visit::{self, Visit};
+use syn::Attribute;
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct UnsafeAllowEntry {
+    pub file: &'static str,
+    pub count: usize,
+    pub reason: &'static str,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TooManyArgsExemption {
+    pub file: &'static str,
+    pub count: usize,
+    pub reason: &'static str,
+}
+
+/// Crates allowed to use `#![deny(unsafe_code)]` instead of `#![forbid(unsafe_code)]` solely
+/// because they contain explicitly audited OS FFI in `UNSAFE_ALLOW_SITES`.
+pub(crate) const UNSAFE_DENY_CRATES: &[&str] = &["elfin-session", "elfin-tools"];
+
+/// Liveness-pinned allowlist for every `#[allow(unsafe_code)]` attribute in production code
+/// (`crates/*/src/**`, excluding `#[cfg(test)]`). Adding a new site or leaving a stale entry
+/// fails `xtask arch` immediately.
+pub(crate) const UNSAFE_ALLOW_SITES: &[UnsafeAllowEntry] = &[
+    UnsafeAllowEntry {
+        file: "crates/session/src/lock.rs",
+        count: 2,
+        reason:
+            "Audited OS exclusive file lock FFI (Windows LockFileEx/UnlockFileEx and Unix flock)",
+    },
+    UnsafeAllowEntry {
+        file: "crates/tools/src/shell.rs",
+        count: 1,
+        reason:
+            "Audited Windows console codepage FFI (GetConsoleOutputCP/GetACP/MultiByteToWideChar)",
+    },
+    UnsafeAllowEntry {
+        file: "crates/tools/src/fs_tools/common.rs",
+        count: 1,
+        reason: "Audited Windows atomic file replace FFI (MoveFileExW)",
+    },
+];
+
+/// Liveness-pinned high-water-mark ratchet for `#[allow(clippy::too_many_arguments)]` in
+/// production code (`crates/*/src/**`, excluding `#[cfg(test)]`). Counts may only shrink;
+/// adding a new exemption or increasing a file's count fails `xtask arch`.
+pub(crate) const TOO_MANY_ARGS_EXEMPTIONS: &[TooManyArgsExemption] = &[
+    TooManyArgsExemption {
+        file: "crates/cli/src/editor.rs",
+        count: 1,
+        reason: "Legacy editor render helper; consolidate into RenderContext struct when splitting editor.rs",
+    },
+    TooManyArgsExemption {
+        file: "crates/context/src/estimate.rs",
+        count: 1,
+        reason: "Legacy token estimation helper; consolidate into EstimateInput struct",
+    },
+    TooManyArgsExemption {
+        file: "crates/context/src/policy.rs",
+        count: 1,
+        reason: "Legacy compaction policy helper; consolidate into CompactionInput struct",
+    },
+    TooManyArgsExemption {
+        file: "crates/engine/src/run/recovery.rs",
+        count: 1,
+        reason: "Legacy recovery helper; consolidate into RecoveryContext struct",
+    },
+    TooManyArgsExemption {
+        file: "crates/engine/src/run/tool_phase.rs",
+        count: 1,
+        reason: "Legacy tool phase dispatch; consolidate into ToolPhaseContext struct",
+    },
+    TooManyArgsExemption {
+        file: "crates/engine/src/run/turn.rs",
+        count: 1,
+        reason: "Legacy turn execution helper; consolidate into TurnContext struct",
+    },
+    TooManyArgsExemption {
+        file: "crates/engine/src/session.rs",
+        count: 2,
+        reason: "Legacy session run helpers; consolidate into SessionRunParams struct",
+    },
+    TooManyArgsExemption {
+        file: "crates/engine/src/tools.rs",
+        count: 1,
+        reason: "Legacy tool dispatch helper; consolidate into ToolDispatchParams struct",
+    },
+    TooManyArgsExemption {
+        file: "crates/provider/src/adapters/openai_responses/decoder.rs",
+        count: 1,
+        reason: "Legacy SSE frame decoder helper; consolidate into DecoderState struct",
+    },
+    TooManyArgsExemption {
+        file: "crates/provider/src/executor.rs",
+        count: 3,
+        reason: "Legacy HTTP request/stream executor helpers; consolidate into RequestExecParams struct",
+    },
+    TooManyArgsExemption {
+        file: "crates/tools/src/fs_tools/edit.rs",
+        count: 1,
+        reason: "Legacy edit helper; consolidate into EditParams struct",
+    },
+    TooManyArgsExemption {
+        file: "crates/tools/src/fs_tools/read.rs",
+        count: 1,
+        reason: "Legacy read helper; consolidate into ReadParams struct",
+    },
+    TooManyArgsExemption {
+        file: "crates/tools/src/fs_tools/search.rs",
+        count: 1,
+        reason: "Legacy search helper; consolidate into SearchParams struct",
+    },
+    TooManyArgsExemption {
+        file: "crates/tools/src/shell.rs",
+        count: 1,
+        reason: "Legacy shell exec helper; consolidate into ShellExecParams struct",
+    },
+];
+
+// ============================================================================
+// 1. Unsafe Code Policy & Liveness-Pinned Allowlist Guard
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RootUnsafeLint {
+    Forbid,
+    Deny,
+    None,
+}
+
+fn attr_mentions_lint(attr: &Attribute, kind: &str, target: &str) -> bool {
+    if !attr.path().is_ident(kind) {
+        return false;
+    }
+    let mut found = false;
+    let _ = attr.parse_nested_meta(|meta| {
+        let path_str = meta
+            .path
+            .segments
+            .iter()
+            .map(|s| s.ident.to_string())
+            .collect::<Vec<_>>()
+            .join("::");
+        if path_str == target {
+            found = true;
+        }
+        Ok(())
+    });
+    found
+}
+
+fn root_unsafe_lint(attrs: &[Attribute]) -> RootUnsafeLint {
+    for attr in attrs {
+        if matches!(attr.style, syn::AttrStyle::Inner(_)) {
+            if attr_mentions_lint(attr, "forbid", "unsafe_code") {
+                return RootUnsafeLint::Forbid;
+            }
+            if attr_mentions_lint(attr, "deny", "unsafe_code") {
+                return RootUnsafeLint::Deny;
+            }
+        }
+    }
+    RootUnsafeLint::None
+}
+
+struct AttrLintCounter {
+    target_lint: &'static str,
+    count: usize,
+}
+
+impl AttrLintCounter {
+    fn check_attrs(&mut self, attrs: &[Attribute]) {
+        for attr in attrs {
+            if attr_mentions_lint(attr, "allow", self.target_lint) {
+                self.count += 1;
+            }
+        }
+    }
+}
+
+impl<'ast> Visit<'ast> for AttrLintCounter {
+    fn visit_item(&mut self, node: &'ast syn::Item) {
+        let attrs = match node {
+            syn::Item::Fn(i) => Some(&i.attrs),
+            syn::Item::Mod(i) => Some(&i.attrs),
+            syn::Item::Impl(i) => Some(&i.attrs),
+            syn::Item::Struct(i) => Some(&i.attrs),
+            syn::Item::Enum(i) => Some(&i.attrs),
+            syn::Item::Trait(i) => Some(&i.attrs),
+            syn::Item::ForeignMod(i) => Some(&i.attrs),
+            syn::Item::Static(i) => Some(&i.attrs),
+            syn::Item::Const(i) => Some(&i.attrs),
+            syn::Item::Type(i) => Some(&i.attrs),
+            syn::Item::Use(i) => Some(&i.attrs),
+            _ => None,
+        };
+        if let Some(a) = attrs {
+            if has_cfg_test(a) {
+                return;
+            }
+            self.check_attrs(a);
+        }
+        visit::visit_item(self, node);
+    }
+
+    fn visit_impl_item_fn(&mut self, node: &'ast syn::ImplItemFn) {
+        if has_cfg_test(&node.attrs) {
+            return;
+        }
+        self.check_attrs(&node.attrs);
+        visit::visit_impl_item_fn(self, node);
+    }
+
+    fn visit_trait_item_fn(&mut self, node: &'ast syn::TraitItemFn) {
+        if has_cfg_test(&node.attrs) {
+            return;
+        }
+        self.check_attrs(&node.attrs);
+        visit::visit_trait_item_fn(self, node);
+    }
+
+    fn visit_expr_unsafe(&mut self, node: &'ast syn::ExprUnsafe) {
+        self.check_attrs(&node.attrs);
+        visit::visit_expr_unsafe(self, node);
+    }
+
+    fn visit_stmt(&mut self, node: &'ast syn::Stmt) {
+        match node {
+            syn::Stmt::Local(l) => self.check_attrs(&l.attrs),
+            syn::Stmt::Expr(e, _) => {
+                if let syn::Expr::Block(b) = e {
+                    self.check_attrs(&b.attrs);
+                }
+            }
+            _ => {}
+        }
+        visit::visit_stmt(self, node);
+    }
+}
+
+fn count_allow_lint_in_file(ast: &syn::File, target_lint: &'static str) -> usize {
+    let mut visitor = AttrLintCounter {
+        target_lint,
+        count: 0,
+    };
+    for attr in &ast.attrs {
+        if attr_mentions_lint(attr, "allow", target_lint) {
+            visitor.count += 1;
+        }
+    }
+    visitor.visit_file(ast);
+    visitor.count
+}
+
+pub(crate) fn check_unsafe_code_policy_with(
+    parsed_crates: &[ParsedCrateSources],
+    deny_crates: &[&str],
+    allow_sites: &[UnsafeAllowEntry],
+) -> Vec<String> {
+    let mut violations = Vec::new();
+    let deny_set: BTreeSet<&str> = deny_crates.iter().copied().collect();
+    let mut allow_map: BTreeMap<&str, UnsafeAllowEntry> = BTreeMap::new();
+    for &entry in allow_sites {
+        if allow_map.insert(entry.file, entry).is_some() {
+            violations.push(format!(
+                "UNSAFE_ALLOW_SITES 存在重复条目 `{}`。Fix: 合并重复条目",
+                entry.file
+            ));
+        }
+        if entry.reason.trim().is_empty() || entry.count == 0 {
+            violations.push(format!(
+                "UNSAFE_ALLOW_SITES 条目 `{}` 必须包含非空 reason 且 count > 0",
+                entry.file
+            ));
+        }
+    }
+
+    let mut actual_sites: BTreeMap<String, usize> = BTreeMap::new();
+    let mut crate_unsafe_totals: BTreeMap<String, usize> = BTreeMap::new();
+
+    for krate in parsed_crates {
+        let crate_name = krate.spec.crate_ident.replace('_', "-");
+        let is_deny_allowed = deny_set.contains(crate_name.as_str());
+        let mut crate_sites = 0usize;
+
+        for file in &krate.files {
+            if file.is_lib_rs || file.is_bin {
+                let lint = root_unsafe_lint(&file.ast.attrs);
+                if file.is_lib_rs && is_deny_allowed {
+                    if lint != RootUnsafeLint::Deny && lint != RootUnsafeLint::Forbid {
+                        violations.push(format!(
+                            "{}: crate 根文件缺少 `#![deny(unsafe_code)]` 或 `#![forbid(unsafe_code)]`（fail closed）",
+                            file.rel_posix
+                        ));
+                    }
+                } else if lint != RootUnsafeLint::Forbid {
+                    violations.push(format!(
+                        "{}: crate 根文件必须声明 `#![forbid(unsafe_code)]`（当前为 {:?}）；如需审计后的 OS FFI，请显式登记 UNSAFE_DENY_CRATES 与 UNSAFE_ALLOW_SITES",
+                        file.rel_posix, lint
+                    ));
+                }
+            }
+
+            let count = count_allow_lint_in_file(&file.ast, "unsafe_code");
+            if count > 0 {
+                actual_sites.insert(file.rel_posix.clone(), count);
+                crate_sites += count;
+            }
+        }
+        crate_unsafe_totals.insert(crate_name, crate_sites);
+    }
+
+    for (file, &count) in &actual_sites {
+        match allow_map.get(file.as_str()) {
+            None => violations.push(format!(
+                "{file}: 发现 {count} 处未登记的 `#[allow(unsafe_code)]`。Fix: 移除 unsafe，或经审计后登记到 xtask/src/arch_hygiene/governance.rs::UNSAFE_ALLOW_SITES 与 CONTRIBUTING.md"
+            )),
+            Some(entry) if count != entry.count => violations.push(format!(
+                "{file}: `#[allow(unsafe_code)]` 实际数量为 {count}，与 UNSAFE_ALLOW_SITES 登记值 {} 不一致。Fix: 同步更新审计白名单",
+                entry.count
+            )),
+            Some(_) => {}
+        }
+    }
+
+    for entry in allow_sites {
+        if !actual_sites.contains_key(entry.file) {
+            violations.push(format!(
+                "{}: UNSAFE_ALLOW_SITES 条目已过期（未发现 `#[allow(unsafe_code)]`）。Fix: 删除过期豁免",
+                entry.file
+            ));
+        }
+    }
+
+    for &deny_crate in deny_crates {
+        let live = crate_unsafe_totals.get(deny_crate).copied().unwrap_or(0);
+        if live == 0 {
+            violations.push(format!(
+                "UNSAFE_DENY_CRATES 中的 `{deny_crate}` 已无任何 `#[allow(unsafe_code)]`，请升级回 `#![forbid(unsafe_code)]` 并移除豁免"
+            ));
+        }
+    }
+
+    violations
+}
+
+pub(crate) fn check_unsafe_code_policy(parsed_crates: &[ParsedCrateSources]) -> Vec<String> {
+    check_unsafe_code_policy_with(parsed_crates, UNSAFE_DENY_CRATES, UNSAFE_ALLOW_SITES)
+}
+
+// ============================================================================
+// 2. `#[allow(clippy::too_many_arguments)]` High-Water-Mark Ratchet
+// ============================================================================
+
+pub(crate) fn check_too_many_arguments_ratchet_with(
+    parsed_crates: &[ParsedCrateSources],
+    exemptions: &[TooManyArgsExemption],
+) -> Vec<String> {
+    let mut violations = Vec::new();
+    let mut allow_map: BTreeMap<&str, TooManyArgsExemption> = BTreeMap::new();
+    for &ex in exemptions {
+        if allow_map.insert(ex.file, ex).is_some() {
+            violations.push(format!(
+                "TOO_MANY_ARGS_EXEMPTIONS 存在重复条目 `{}`。Fix: 合并重复条目",
+                ex.file
+            ));
+        }
+        if ex.reason.trim().is_empty() || ex.count == 0 {
+            violations.push(format!(
+                "TOO_MANY_ARGS_EXEMPTIONS 条目 `{}` 必须包含非空 reason 且 count > 0",
+                ex.file
+            ));
+        }
+    }
+
+    let mut actual: BTreeMap<String, usize> = BTreeMap::new();
+    for krate in parsed_crates {
+        for file in &krate.files {
+            let count = count_allow_lint_in_file(&file.ast, "clippy::too_many_arguments");
+            if count > 0 {
+                actual.insert(file.rel_posix.clone(), count);
+            }
+        }
+    }
+
+    for (file, &count) in &actual {
+        match allow_map.get(file.as_str()) {
+            None => violations.push(format!(
+                "{file}: 新增了 {count} 处 `#[allow(clippy::too_many_arguments)]`。Fix: 用参数结构体收口函数签名，禁止新增豁免"
+            )),
+            Some(ex) if count > ex.count => violations.push(format!(
+                "{file}: `#[allow(clippy::too_many_arguments)]` 增至 {count} 处，突破棘轮上限 {}。Fix: 用参数结构体收口新增函数参数",
+                ex.count
+            )),
+            Some(ex) if count < ex.count => violations.push(format!(
+                "{file}: `#[allow(clippy::too_many_arguments)]` 已降至 {count} 处（< 棘轮上限 {}）。Fix: 下调 TOO_MANY_ARGS_EXEMPTIONS 以收紧棘轮",
+                ex.count
+            )),
+            Some(_) => {}
+        }
+    }
+
+    for ex in exemptions {
+        if !actual.contains_key(ex.file) {
+            violations.push(format!(
+                "{}: `#[allow(clippy::too_many_arguments)]` 已清零，TOO_MANY_ARGS_EXEMPTIONS 条目已过期。Fix: 删除该条目以收紧棘轮",
+                ex.file
+            ));
+        }
+    }
+
+    violations
+}
+
+pub(crate) fn check_too_many_arguments_ratchet(
+    parsed_crates: &[ParsedCrateSources],
+) -> Vec<String> {
+    check_too_many_arguments_ratchet_with(parsed_crates, TOO_MANY_ARGS_EXEMPTIONS)
+}
+
+// ============================================================================
+// 3. README <-> Cargo.toml `corin` Version Sync Guard
+// ============================================================================
+
+pub(crate) fn check_readme_corin_version_sync_str(
+    root_cargo_toml: &str,
+    readme_md: &str,
+) -> Vec<String> {
+    let mut violations = Vec::new();
+    let expected_ver = root_cargo_toml.lines().find_map(|line| {
+        let trimmed = line.trim();
+        let rest = trimmed.strip_prefix("corin = ")?;
+        let unquoted = rest.trim().strip_prefix('"')?.strip_suffix('"')?;
+        Some(unquoted.to_string())
+    });
+
+    let Some(expected) = expected_ver else {
+        return violations;
+    };
+
+    // Detect stale `corin` version references in README.md such as ``[`corin`](...) `0.3.0` `` or
+    // `` `corin-process` `0.3.0` ``.
+    for (idx, line) in readme_md.lines().enumerate() {
+        let line_no = idx + 1;
+        for marker in ["[`corin`](", "`corin-process` `"] {
+            if let Some(pos) = line.find(marker) {
+                let tail = &line[pos + marker.len()..];
+                // Find the next backtick-wrapped version token `X.Y.Z` on the same line.
+                let search = if marker.ends_with('`') {
+                    tail
+                } else if let Some(after_link) = tail.find(") `") {
+                    &tail[after_link + 3..]
+                } else {
+                    continue;
+                };
+                if let Some(end_bt) = search.find('`') {
+                    let cited = &search[..end_bt];
+                    if cited != expected && cited.chars().next().is_some_and(|c| c.is_ascii_digit())
+                    {
+                        violations.push(format!(
+                            "README.md:{line_no}: 文档引用 corin 版本 `{cited}`，与根 Cargo.toml 锁定的 `{expected}` 不一致。Fix: 同步更新 README.md 版本号"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    violations
+}
+
+pub(crate) fn check_readme_corin_version_sync(repo_root: &Path) -> Vec<String> {
+    let cargo_toml = match std::fs::read_to_string(repo_root.join("Cargo.toml")) {
+        Ok(s) => s,
+        Err(err) => return vec![format!("读取根 Cargo.toml 失败: {err}")],
+    };
+    let readme_md = match std::fs::read_to_string(repo_root.join("README.md")) {
+        Ok(s) => s,
+        Err(err) => return vec![format!("读取 README.md 失败: {err}")],
+    };
+    check_readme_corin_version_sync_str(&cargo_toml, &readme_md)
+}

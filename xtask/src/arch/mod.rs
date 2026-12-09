@@ -83,14 +83,7 @@ pub(crate) const CRATE_RULES: &[CrateRule] = &[
         crate_ident: "elfin_ir",
         tier: 0,
         allowed_deps_only: Some(&["serde", "serde_json", "thiserror"]),
-        forbidden_deps: &[
-            "tokio",
-            "reqwest",
-            "corin",
-            "corin-core",
-            "corin-abi",
-            "corin-host",
-        ],
+        forbidden_deps: &["tokio", "reqwest", "corin", "corin-core"],
         forbidden_tokio_features: &["full"],
     },
     CrateRule {
@@ -102,7 +95,6 @@ pub(crate) const CRATE_RULES: &[CrateRule] = &[
         forbidden_deps: &[
             "tokio",
             "reqwest",
-            "corin-host",
             "corin-process",
             "elfin-context",
             "elfin-provider",
@@ -111,7 +103,6 @@ pub(crate) const CRATE_RULES: &[CrateRule] = &[
             "elfin-engine",
             "elfin-cli",
             "elfin-eval",
-            "elfin-tui",
         ],
         forbidden_tokio_features: &["full"],
     },
@@ -122,14 +113,11 @@ pub(crate) const CRATE_RULES: &[CrateRule] = &[
         tier: 1,
         allowed_deps_only: None,
         forbidden_deps: &[
-            "corin-host",
-            "elfin-invoker",
             "elfin-provider",
             "elfin-tools",
             "elfin-session",
             "elfin-engine",
             "elfin-cli",
-            "elfin-tui",
         ],
         forbidden_tokio_features: &["full"],
     },
@@ -140,14 +128,11 @@ pub(crate) const CRATE_RULES: &[CrateRule] = &[
         tier: 1,
         allowed_deps_only: None,
         forbidden_deps: &[
-            "corin-host",
-            "elfin-invoker",
             "elfin-context",
             "elfin-engine",
             "elfin-tools",
             "elfin-session",
             "elfin-cli",
-            "elfin-tui",
         ],
         forbidden_tokio_features: &["full"],
     },
@@ -158,14 +143,11 @@ pub(crate) const CRATE_RULES: &[CrateRule] = &[
         tier: 1,
         allowed_deps_only: None,
         forbidden_deps: &[
-            "corin-host",
-            "elfin-invoker",
             "elfin-context",
             "elfin-provider",
             "elfin-engine",
             "elfin-session",
             "elfin-cli",
-            "elfin-tui",
         ],
         forbidden_tokio_features: &["full"],
     },
@@ -176,14 +158,11 @@ pub(crate) const CRATE_RULES: &[CrateRule] = &[
         tier: 1,
         allowed_deps_only: None,
         forbidden_deps: &[
-            "corin-host",
-            "elfin-invoker",
             "elfin-context",
             "elfin-provider",
             "elfin-tools",
             "elfin-engine",
             "elfin-cli",
-            "elfin-tui",
         ],
         forbidden_tokio_features: &["full"],
     },
@@ -194,13 +173,11 @@ pub(crate) const CRATE_RULES: &[CrateRule] = &[
         tier: 2,
         allowed_deps_only: None,
         forbidden_deps: &[
-            "corin-host",
             "elfin-context",
             "elfin-provider",
             "elfin-tools",
             "elfin-session",
             "elfin-cli",
-            "elfin-tui",
         ],
         forbidden_tokio_features: &["full"],
     },
@@ -210,7 +187,7 @@ pub(crate) const CRATE_RULES: &[CrateRule] = &[
         crate_ident: "elfin_cli",
         tier: 3,
         allowed_deps_only: None,
-        forbidden_deps: &["corin-host", "elfin-eval", "elfin-tui"],
+        forbidden_deps: &["elfin-eval"],
         forbidden_tokio_features: &["full"],
     },
     CrateRule {
@@ -219,7 +196,7 @@ pub(crate) const CRATE_RULES: &[CrateRule] = &[
         crate_ident: "elfin_eval",
         tier: 3,
         allowed_deps_only: None,
-        forbidden_deps: &["corin-host", "elfin-cli", "elfin-tui"],
+        forbidden_deps: &["elfin-cli"],
         forbidden_tokio_features: &["full"],
     },
 ];
@@ -280,6 +257,13 @@ pub fn check_repo(repo_root: &Path) -> Vec<String> {
     violations.extend(crate::arch_hygiene::check_async_blocking_io(
         &parsed_src,
         crate::arch_hygiene::ASYNC_BLOCKING_IO_ALLOWLIST,
+    ));
+    violations.extend(crate::arch_hygiene::check_unsafe_code_policy(&parsed_src));
+    violations.extend(crate::arch_hygiene::check_too_many_arguments_ratchet(
+        &parsed_src,
+    ));
+    violations.extend(crate::arch_hygiene::check_readme_corin_version_sync(
+        repo_root,
     ));
     violations.extend(crate::arch_hygiene::check_test_file_size_cap(repo_root));
     violations.extend(crate::arch_hygiene::check_src_file_size_cap(repo_root));

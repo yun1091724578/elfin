@@ -369,3 +369,172 @@ fn src_file_size_ratchet_catches_unexempted_growth_and_stale_exemptions() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn src_file_size_ratchet_covers_examples_dir() {
+    let tmp = std::env::temp_dir().join(format!("elfin_ex_size_ratchet_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let ex_dir = tmp.join("crates").join("demo").join("examples");
+    std::fs::create_dir_all(&ex_dir).unwrap();
+    std::fs::write(ex_dir.join("huge_example.rs"), "fn main() {}\n".repeat(20)).unwrap();
+
+    let v = check_src_file_size_cap_with(&tmp, 10, &[]);
+    assert!(
+        v.iter()
+            .any(|m| m.contains("huge_example.rs") && m.contains("超过单文件红线")),
+        "examples/ blind spot must be covered: {v:?}"
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn unsafe_code_policy_guard_catches_unregistered_allow_missing_forbid_and_stale_allowlist() {
+    use super::governance::{check_unsafe_code_policy_with, UnsafeAllowEntry};
+
+    let make_crate = |dir: &'static str, ident: &'static str, lib_src: &str, extra_src: &str| {
+        ParsedCrateSources {
+            spec: WorkspaceCrateSpec {
+                dir_name: dir,
+                crate_ident: ident,
+            },
+            files: vec![
+                ParsedSrcFile {
+                    rel_posix: format!("crates/{dir}/src/lib.rs"),
+                    module_id: "lib".to_string(),
+                    module_parts: vec!["lib".to_string()],
+                    is_bin: false,
+                    is_lib_rs: true,
+                    ast: syn::parse_file(lib_src).unwrap(),
+                },
+                ParsedSrcFile {
+                    rel_posix: format!("crates/{dir}/src/ffi.rs"),
+                    module_id: "ffi".to_string(),
+                    module_parts: vec!["ffi".to_string()],
+                    is_bin: false,
+                    is_lib_rs: false,
+                    ast: syn::parse_file(extra_src).unwrap(),
+                },
+            ],
+        }
+    };
+
+    let bad = vec![
+        make_crate("alpha", "elfin_alpha", "pub fn ok() {}", "pub fn f() {}"),
+        make_crate(
+            "beta",
+            "elfin_beta",
+            "#![deny(unsafe_code)]\npub fn ok() {}",
+            "#[allow(unsafe_code)]\npub fn f() {}",
+        ),
+    ];
+    let v = check_unsafe_code_policy_with(
+        &bad,
+        &["elfin-beta", "elfin-stale"],
+        &[UnsafeAllowEntry {
+            file: "crates/ghost/src/ffi.rs",
+            count: 1,
+            reason: "stale",
+        }],
+    );
+    assert!(
+        v.iter()
+            .any(|m| m.contains("crates/alpha/src/lib.rs") && m.contains("#![forbid(unsafe_code)]")),
+        "missing forbid must fail: {v:?}"
+    );
+    assert!(
+        v.iter()
+            .any(|m| m.contains("crates/beta/src/ffi.rs") && m.contains("未登记")),
+        "unregistered allow(unsafe_code) must fail: {v:?}"
+    );
+    assert!(
+        v.iter()
+            .any(|m| m.contains("crates/ghost/src/ffi.rs") && m.contains("已过期")),
+        "stale allowlist entry must fail: {v:?}"
+    );
+    assert!(
+        v.iter()
+            .any(|m| m.contains("elfin-stale") && m.contains("升级回")),
+        "stale deny crate must fail: {v:?}"
+    );
+}
+
+#[test]
+fn too_many_arguments_ratchet_catches_new_growth_and_stale_exemptions() {
+    use super::governance::{check_too_many_arguments_ratchet_with, TooManyArgsExemption};
+
+    let crates = vec![ParsedCrateSources {
+        spec: WorkspaceCrateSpec {
+            dir_name: "demo",
+            crate_ident: "elfin_demo",
+        },
+        files: vec![
+            ParsedSrcFile {
+                rel_posix: "crates/demo/src/a.rs".to_string(),
+                module_id: "a".to_string(),
+                module_parts: vec!["a".to_string()],
+                is_bin: false,
+                is_lib_rs: false,
+                ast: syn::parse_file(
+                    "#[allow(clippy::too_many_arguments)]\nfn f1() {}\n\
+                     #[allow(clippy::too_many_arguments)]\nfn f2() {}\n",
+                )
+                .unwrap(),
+            },
+            ParsedSrcFile {
+                rel_posix: "crates/demo/src/b.rs".to_string(),
+                module_id: "b".to_string(),
+                module_parts: vec!["b".to_string()],
+                is_bin: false,
+                is_lib_rs: false,
+                ast: syn::parse_file("#[allow(clippy::too_many_arguments)]\nfn g() {}\n").unwrap(),
+            },
+        ],
+    }];
+
+    let v = check_too_many_arguments_ratchet_with(
+        &crates,
+        &[
+            TooManyArgsExemption {
+                file: "crates/demo/src/a.rs",
+                count: 1,
+                reason: "legacy",
+            },
+            TooManyArgsExemption {
+                file: "crates/demo/src/gone.rs",
+                count: 1,
+                reason: "cleaned",
+            },
+        ],
+    );
+    assert!(
+        v.iter()
+            .any(|m| m.contains("crates/demo/src/a.rs") && m.contains("突破棘轮上限")),
+        "growth must fail: {v:?}"
+    );
+    assert!(
+        v.iter()
+            .any(|m| m.contains("crates/demo/src/b.rs") && m.contains("新增")),
+        "new file exemption must fail: {v:?}"
+    );
+    assert!(
+        v.iter()
+            .any(|m| m.contains("crates/demo/src/gone.rs") && m.contains("已过期")),
+        "stale exemption must fail: {v:?}"
+    );
+}
+
+#[test]
+fn readme_corin_version_sync_guard_catches_stale_version_drift() {
+    use super::governance::check_readme_corin_version_sync_str;
+
+    let cargo = "[workspace.dependencies]\ncorin = \"1.0.0\"\ncorin-process = \"1.0.0\"\n";
+    let stale_readme =
+        "基于 [`corin`](https://crates.io/crates/corin) `0.3.0` 与 `corin-process` `0.3.0`。\n";
+    let v = check_readme_corin_version_sync_str(cargo, stale_readme);
+    assert_eq!(v.len(), 2, "both stale versions must fail: {v:?}");
+
+    let fresh_readme =
+        "基于 [`corin`](https://crates.io/crates/corin) `1.0.0` 与 `corin-process` `1.0.0`。\n";
+    let ok = check_readme_corin_version_sync_str(cargo, fresh_readme);
+    assert!(ok.is_empty(), "matching versions must pass: {ok:?}");
+}
