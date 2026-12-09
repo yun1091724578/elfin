@@ -1,5 +1,6 @@
 use super::state::{
-    display_width, mask_sensitive_input, sanitize_terminal_text, EditorState, PromptOutcome,
+    char_display_width, display_width, mask_sensitive_input, sanitize_terminal_text, EditorState,
+    PromptOutcome,
 };
 use corin::core::CancelToken;
 use crossterm::cursor::{MoveToColumn, MoveUp};
@@ -12,7 +13,7 @@ use crossterm::terminal::{disable_raw_mode, enable_raw_mode, size, Clear, ClearT
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 static RAW_MODE_DEPTH: AtomicUsize = AtomicUsize::new(0);
 
@@ -67,6 +68,45 @@ fn clear_rendered_block(out: &mut impl Write, prev: &RenderedBlock) {
     let _ = execute!(out, MoveToColumn(0), Clear(ClearType::FromCursorDown));
 }
 
+/// Compute exact terminal visual rows and ending column for a single logical line with
+/// `prefix_w` leading columns, accounting for wide CJK characters that wrap to column 0 of the
+/// next row when they do not fit in the remaining 1 column at the right edge.
+pub(crate) fn measure_wrapped_line(prefix_w: usize, text: &str, term_w: usize) -> (u16, u16) {
+    let w = term_w.max(1);
+    let mut rows: usize = 1;
+    let mut col: usize = 0;
+    if prefix_w > 0 {
+        rows = (prefix_w - 1) / w + 1;
+        col = (prefix_w - 1) % w + 1;
+    }
+    for ch in text.chars() {
+        let cw = char_display_width(ch);
+        if cw == 0 {
+            continue;
+        }
+        if col + cw > w {
+            rows += 1;
+            col = cw.min(w);
+        } else {
+            col += cw;
+        }
+    }
+    (rows as u16, col.min(w.saturating_sub(1)) as u16)
+}
+
+/// Decide whether an unmodified `Enter` key event is part of a Windows/ConPTY clipboard paste
+/// burst rather than an intentional human submit.
+pub(crate) fn should_treat_enter_as_paste_newline(
+    has_queued_followup: bool,
+    burst_chars: usize,
+    since_last_char: Option<Duration>,
+) -> bool {
+    if has_queued_followup {
+        return true;
+    }
+    burst_chars >= 4 && since_last_char.is_some_and(|d| d <= Duration::from_millis(25))
+}
+
 fn redraw_editor(
     out: &mut impl Write,
     prev: &RenderedBlock,
@@ -84,9 +124,10 @@ fn redraw_editor(
     let before_cursor = &text[..masked_cursor];
     let cursor_line_idx = before_cursor.bytes().filter(|&b| b == b'\n').count();
     let line_start_byte = before_cursor.rfind('\n').map(|i| i + 1).unwrap_or(0);
-    let col_in_line = display_width(&before_cursor[line_start_byte..]) as u16;
+    let clean_before_cursor = sanitize_terminal_text(&before_cursor[line_start_byte..]);
     let term_w = size().map(|(w, _)| usize::from(w).max(20)).unwrap_or(80);
     let mut visual_rows_before_cursor = 0u16;
+    let mut cursor_col = 0u16;
     let mut total_text_rows = 0u16;
     for (idx, line) in lines.iter().enumerate() {
         let prefix_w = if idx == 0 {
@@ -95,14 +136,14 @@ fn redraw_editor(
             4
         };
         let clean_line = sanitize_terminal_text(line);
-        let line_w = prefix_w.saturating_add(display_width(&clean_line));
-        let wrapped = line_w.max(1).div_ceil(term_w) as u16;
+        let (wrapped, _) = measure_wrapped_line(prefix_w, &clean_line, term_w);
         if idx < cursor_line_idx {
             visual_rows_before_cursor = visual_rows_before_cursor.saturating_add(wrapped);
         } else if idx == cursor_line_idx {
-            let cur_w = prefix_w.saturating_add(usize::from(col_in_line));
-            let cur_row_in_line = (cur_w / term_w) as u16;
-            visual_rows_before_cursor = visual_rows_before_cursor.saturating_add(cur_row_in_line);
+            let (cur_rows, cur_c) = measure_wrapped_line(prefix_w, &clean_before_cursor, term_w);
+            visual_rows_before_cursor =
+                visual_rows_before_cursor.saturating_add(cur_rows.saturating_sub(1));
+            cursor_col = cur_c;
         }
         total_text_rows = total_text_rows.saturating_add(wrapped);
         if idx == 0 {
@@ -111,11 +152,6 @@ fn redraw_editor(
             let _ = write!(out, "  · {clean_line}\r\n");
         }
     }
-    let cursor_col = if cursor_line_idx == 0 {
-        (usize::from(prompt_cols).saturating_add(usize::from(col_in_line)) % term_w) as u16
-    } else {
-        (4usize.saturating_add(usize::from(col_in_line)) % term_w) as u16
-    };
 
     let mut comp_rows = 0u16;
     for (idx, item) in state.completions().iter().enumerate() {
@@ -125,16 +161,13 @@ fn redraw_editor(
             " "
         };
         let clean_label = sanitize_terminal_text(&item.label);
-        let label_w = 4usize.saturating_add(display_width(&clean_label));
-        comp_rows = comp_rows.saturating_add(label_w.max(1).div_ceil(term_w) as u16);
+        let (wrapped, _) = measure_wrapped_line(4, &clean_label, term_w);
+        comp_rows = comp_rows.saturating_add(wrapped);
         let _ = write!(out, "  \x1b[36m{marker} {clean_label}\x1b[0m\r\n");
     }
 
     let clean_hint = sanitize_terminal_text(mode_hint);
-    let hint_rows = 2usize
-        .saturating_add(display_width(&clean_hint))
-        .max(1)
-        .div_ceil(term_w) as u16;
+    let (hint_rows, _) = measure_wrapped_line(2, &clean_hint, term_w);
     let _ = write!(out, "  \x1b[2m{clean_hint}\x1b[0m");
     let total_rows = total_text_rows
         .saturating_add(comp_rows)
@@ -148,7 +181,7 @@ fn redraw_editor(
 
     RenderedBlock {
         total_rows,
-        cursor_row_from_top: cursor_line_idx as u16,
+        cursor_row_from_top: visual_rows_before_cursor,
     }
 }
 
@@ -177,6 +210,9 @@ pub fn read_prompt_crossterm(
         &state,
     );
 
+    let mut last_char_at: Option<Instant> = None;
+    let mut burst_chars: usize = 0;
+
     loop {
         if cancel.is_cancelled() {
             clear_rendered_block(&mut out, &rendered);
@@ -186,159 +222,232 @@ pub fn read_prompt_crossterm(
         if !has_event {
             continue;
         }
-        let ev = read().map_err(|e| format!("read event: {e}"))?;
-        match ev {
-            Event::Paste(pasted) => {
-                let clean = sanitize_terminal_text(&pasted);
-                state.insert_str(&clean);
-                state.update_completions(slash_cmds, workspace_files);
-                rendered = redraw_editor(
-                    &mut out,
-                    &rendered,
-                    prompt_prefix,
-                    prompt_cols,
-                    mode_hint,
-                    &state,
-                );
-            }
-            Event::Key(KeyEvent {
-                code,
-                modifiers,
-                kind: KeyEventKind::Press | KeyEventKind::Repeat,
-                ..
-            }) => {
-                let ctrl = modifiers.contains(KeyModifiers::CONTROL);
-                let shift = modifiers.contains(KeyModifiers::SHIFT);
-                let alt = modifiers.contains(KeyModifiers::ALT);
+        let mut dirty = false;
+        // Coalesce rapid pasted events (Windows ConPTY delivers pastes as bursts of Key events)
+        // into a single redraw instead of redrawing on every single character.
+        loop {
+            let ev = read().map_err(|e| format!("read event: {e}"))?;
+            let now = Instant::now();
+            match ev {
+                Event::Resize(_, _) => {
+                    dirty = true;
+                }
+                Event::Paste(pasted) => {
+                    let clean = sanitize_terminal_text(&pasted);
+                    state.insert_str(&clean);
+                    last_char_at = Some(now);
+                    burst_chars = burst_chars.saturating_add(clean.chars().count().max(4));
+                    dirty = true;
+                }
+                Event::Key(KeyEvent {
+                    code,
+                    modifiers,
+                    kind: KeyEventKind::Press | KeyEventKind::Repeat,
+                    ..
+                }) => {
+                    let ctrl = modifiers.contains(KeyModifiers::CONTROL);
+                    let shift = modifiers.contains(KeyModifiers::SHIFT);
+                    let alt = modifiers.contains(KeyModifiers::ALT);
 
-                match code {
-                    KeyCode::BackTab => {
-                        clear_rendered_block(&mut out, &rendered);
-                        let _ = out.flush();
-                        return Ok(PromptOutcome::CyclePermissionMode);
-                    }
-                    KeyCode::Enter if shift || alt => {
-                        state.insert_newline();
-                        state.update_completions(slash_cmds, workspace_files);
-                    }
-                    KeyCode::Char('j') if ctrl => {
-                        state.insert_newline();
-                        state.update_completions(slash_cmds, workspace_files);
-                    }
-                    KeyCode::Enter => {
-                        let submitted = state.text().to_string();
-                        state.close_completions();
-                        rendered = redraw_editor(
-                            &mut out,
-                            &rendered,
-                            prompt_prefix,
-                            prompt_cols,
-                            mode_hint,
-                            &state,
-                        );
-                        clear_rendered_block(&mut out, &rendered);
-                        let (display_submitted, _) =
-                            mask_sensitive_input(&submitted, submitted.len());
-                        for (idx, line) in display_submitted.split('\n').enumerate() {
-                            let clean = sanitize_terminal_text(line);
-                            if idx == 0 {
-                                let _ = write!(out, "{prompt_prefix}{clean}\r\n");
+                    match code {
+                        KeyCode::BackTab => {
+                            clear_rendered_block(&mut out, &rendered);
+                            let _ = out.flush();
+                            return Ok(PromptOutcome::CyclePermissionMode);
+                        }
+                        KeyCode::Enter if shift || alt => {
+                            state.insert_newline();
+                            dirty = true;
+                        }
+                        KeyCode::Char('j') if ctrl => {
+                            state.insert_newline();
+                            dirty = true;
+                        }
+                        KeyCode::Enter => {
+                            let since_last = last_char_at.map(|t| now.saturating_duration_since(t));
+                            let has_queued = poll(Duration::from_millis(10)).unwrap_or(false);
+                            if should_treat_enter_as_paste_newline(
+                                has_queued,
+                                burst_chars,
+                                since_last,
+                            ) {
+                                state.insert_newline();
+                                last_char_at = Some(now);
+                                dirty = true;
                             } else {
-                                let _ = write!(out, "  · {clean}\r\n");
+                                let submitted = state.text().to_string();
+                                state.close_completions();
+                                rendered = redraw_editor(
+                                    &mut out,
+                                    &rendered,
+                                    prompt_prefix,
+                                    prompt_cols,
+                                    mode_hint,
+                                    &state,
+                                );
+                                clear_rendered_block(&mut out, &rendered);
+                                let (display_submitted, _) =
+                                    mask_sensitive_input(&submitted, submitted.len());
+                                for (idx, line) in display_submitted.split('\n').enumerate() {
+                                    let clean = sanitize_terminal_text(line);
+                                    if idx == 0 {
+                                        let _ = write!(out, "{prompt_prefix}{clean}\r\n");
+                                    } else {
+                                        let _ = write!(out, "  · {clean}\r\n");
+                                    }
+                                }
+                                let _ = out.flush();
+                                return Ok(PromptOutcome::Submit(submitted));
                             }
                         }
-                        let _ = out.flush();
-                        return Ok(PromptOutcome::Submit(submitted));
-                    }
-                    KeyCode::Tab => {
-                        if !state.completions().is_empty() {
-                            let _ = state.accept_completion();
-                            state.update_completions(slash_cmds, workspace_files);
-                        } else {
-                            state.update_completions(slash_cmds, workspace_files);
+                        KeyCode::Tab => {
+                            burst_chars = 0;
+                            if !state.completions().is_empty() {
+                                let _ = state.accept_completion();
+                            }
+                            dirty = true;
                         }
-                    }
-                    KeyCode::Up => {
-                        if !state.completions().is_empty() {
-                            state.prev_completion();
-                        } else {
-                            state.history_prev();
-                            state.update_completions(slash_cmds, workspace_files);
+                        KeyCode::Up => {
+                            burst_chars = 0;
+                            if !state.completions().is_empty() {
+                                state.prev_completion();
+                            } else {
+                                state.history_prev();
+                            }
+                            dirty = true;
                         }
-                    }
-                    KeyCode::Down => {
-                        if !state.completions().is_empty() {
-                            state.next_completion();
-                        } else {
-                            state.history_next();
-                            state.update_completions(slash_cmds, workspace_files);
+                        KeyCode::Down => {
+                            burst_chars = 0;
+                            if !state.completions().is_empty() {
+                                state.next_completion();
+                            } else {
+                                state.history_next();
+                            }
+                            dirty = true;
                         }
-                    }
-                    KeyCode::Left if ctrl || alt => state.move_word_left(),
-                    KeyCode::Right if ctrl || alt => state.move_word_right(),
-                    KeyCode::Left => state.move_left(),
-                    KeyCode::Right => state.move_right(),
-                    KeyCode::Home => state.move_line_start(),
-                    KeyCode::End => state.move_line_end(),
-                    KeyCode::Char('a') if ctrl => state.move_line_start(),
-                    KeyCode::Char('e') if ctrl => state.move_line_end(),
-                    KeyCode::Char('w') if ctrl => {
-                        state.delete_word_backward();
-                        state.update_completions(slash_cmds, workspace_files);
-                    }
-                    KeyCode::Char('u') if ctrl => {
-                        state.clear_to_line_start();
-                        state.update_completions(slash_cmds, workspace_files);
-                    }
-                    KeyCode::Char('k') if ctrl => {
-                        state.kill_to_line_end();
-                        state.update_completions(slash_cmds, workspace_files);
-                    }
-                    KeyCode::Char('c') if ctrl => {
-                        if state.text().is_empty() {
-                            clear_rendered_block(&mut out, &rendered);
-                            let _ = write!(out, "{prompt_prefix}^C\r\n");
-                            let _ = out.flush();
-                            return Ok(PromptOutcome::Interrupt);
+                        KeyCode::Left if ctrl || alt => {
+                            burst_chars = 0;
+                            state.move_word_left();
+                            dirty = true;
                         }
-                        state.clear();
-                    }
-                    KeyCode::Char('d') if ctrl && state.text().is_empty() => {
-                        clear_rendered_block(&mut out, &rendered);
-                        let _ = out.flush();
-                        return Ok(PromptOutcome::Eof);
-                    }
-                    KeyCode::Esc => {
-                        if !state.completions().is_empty() {
-                            state.close_completions();
-                        } else {
+                        KeyCode::Right if ctrl || alt => {
+                            burst_chars = 0;
+                            state.move_word_right();
+                            dirty = true;
+                        }
+                        KeyCode::Left => {
+                            burst_chars = 0;
+                            state.move_left();
+                            dirty = true;
+                        }
+                        KeyCode::Right => {
+                            burst_chars = 0;
+                            state.move_right();
+                            dirty = true;
+                        }
+                        KeyCode::Home => {
+                            burst_chars = 0;
+                            state.move_line_start();
+                            dirty = true;
+                        }
+                        KeyCode::End => {
+                            burst_chars = 0;
+                            state.move_line_end();
+                            dirty = true;
+                        }
+                        KeyCode::Char('a') if ctrl => {
+                            burst_chars = 0;
+                            state.move_line_start();
+                            dirty = true;
+                        }
+                        KeyCode::Char('e') if ctrl => {
+                            burst_chars = 0;
+                            state.move_line_end();
+                            dirty = true;
+                        }
+                        KeyCode::Char('w') if ctrl => {
+                            burst_chars = 0;
+                            state.delete_word_backward();
+                            dirty = true;
+                        }
+                        KeyCode::Char('u') if ctrl => {
+                            burst_chars = 0;
+                            state.clear_to_line_start();
+                            dirty = true;
+                        }
+                        KeyCode::Char('k') if ctrl => {
+                            burst_chars = 0;
+                            state.kill_to_line_end();
+                            dirty = true;
+                        }
+                        KeyCode::Char('c') if ctrl => {
+                            if state.text().is_empty() {
+                                clear_rendered_block(&mut out, &rendered);
+                                let _ = write!(out, "{prompt_prefix}^C\r\n");
+                                let _ = out.flush();
+                                return Ok(PromptOutcome::Interrupt);
+                            }
+                            burst_chars = 0;
                             state.clear();
+                            dirty = true;
                         }
+                        KeyCode::Char('d') if ctrl && state.text().is_empty() => {
+                            clear_rendered_block(&mut out, &rendered);
+                            let _ = out.flush();
+                            return Ok(PromptOutcome::Eof);
+                        }
+                        KeyCode::Esc => {
+                            burst_chars = 0;
+                            if !state.completions().is_empty() {
+                                state.close_completions();
+                            } else {
+                                state.clear();
+                            }
+                            dirty = true;
+                        }
+                        KeyCode::Backspace => {
+                            burst_chars = 0;
+                            state.backspace();
+                            dirty = true;
+                        }
+                        KeyCode::Delete => {
+                            burst_chars = 0;
+                            state.delete_forward();
+                            dirty = true;
+                        }
+                        KeyCode::Char(ch) if !ctrl && !alt => {
+                            let rapid = last_char_at.is_some_and(|t| {
+                                now.saturating_duration_since(t) <= Duration::from_millis(20)
+                            });
+                            burst_chars = if rapid {
+                                burst_chars.saturating_add(1)
+                            } else {
+                                1
+                            };
+                            last_char_at = Some(now);
+                            state.insert_char(ch);
+                            dirty = true;
+                        }
+                        _ => {}
                     }
-                    KeyCode::Backspace => {
-                        state.backspace();
-                        state.update_completions(slash_cmds, workspace_files);
-                    }
-                    KeyCode::Delete => {
-                        state.delete_forward();
-                        state.update_completions(slash_cmds, workspace_files);
-                    }
-                    KeyCode::Char(ch) if !ctrl && !alt => {
-                        state.insert_char(ch);
-                        state.update_completions(slash_cmds, workspace_files);
-                    }
-                    _ => {}
                 }
-                rendered = redraw_editor(
-                    &mut out,
-                    &rendered,
-                    prompt_prefix,
-                    prompt_cols,
-                    mode_hint,
-                    &state,
-                );
+                _ => {}
             }
-            _ => {}
+
+            if !poll(Duration::ZERO).unwrap_or(false) {
+                break;
+            }
+        }
+        if dirty {
+            state.update_completions(slash_cmds, workspace_files);
+            rendered = redraw_editor(
+                &mut out,
+                &rendered,
+                prompt_prefix,
+                prompt_cols,
+                mode_hint,
+                &state,
+            );
         }
     }
 }

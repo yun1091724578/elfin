@@ -125,4 +125,44 @@ mod tests {
         let (plain, _) = mask_sensitive_input("hello world", 5);
         assert_eq!(plain, "hello world");
     }
+
+    #[test]
+    fn wrapped_line_layout_handles_exact_width_and_cjk_right_edge() {
+        use super::terminal::measure_wrapped_line;
+
+        // Exact terminal width stays on 1 visual row (VT100 deferred wrap).
+        assert_eq!(measure_wrapped_line(0, "0123456789", 10), (1, 9));
+        // 11th ASCII char wraps to row 2, column 1.
+        assert_eq!(measure_wrapped_line(0, "0123456789a", 10), (2, 1));
+        // Wide CJK char at column 9 (only 1 cell left) wraps whole glyph to row 2, column 2.
+        assert_eq!(measure_wrapped_line(0, "012345678中", 10), (2, 2));
+        // Prefix + long CJK sentence wraps cleanly to 2 visual rows.
+        assert_eq!(measure_wrapped_line(18, "已逐条对照源码核实", 24), (2, 12));
+    }
+
+    #[test]
+    fn paste_burst_enter_detection_inserts_newline_while_human_enter_submits() {
+        use super::terminal::should_treat_enter_as_paste_newline;
+        use std::time::Duration;
+
+        // Queued follow-up input right after Enter (multi-line Windows paste) never submits.
+        assert!(should_treat_enter_as_paste_newline(true, 1, None));
+        // Trailing newline at end of rapid clipboard paste burst never submits.
+        assert!(should_treat_enter_as_paste_newline(
+            false,
+            12,
+            Some(Duration::from_millis(2))
+        ));
+        // Normal human typing + Enter submits immediately.
+        assert!(!should_treat_enter_as_paste_newline(
+            false,
+            1,
+            Some(Duration::from_millis(80))
+        ));
+        assert!(!should_treat_enter_as_paste_newline(
+            false,
+            10,
+            Some(Duration::from_millis(120))
+        ));
+    }
 }
