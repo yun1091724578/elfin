@@ -12,6 +12,7 @@
 //! - structured `tools.bad_request / business / not_executed / never` for untyped adapter errors
 //!   (malformed JSON requests and unknown methods).
 
+use corin::core::sync::RwLock;
 use corin::core::{CallContext, ErrorPayload, ExternService, StreamSink};
 use corin_process::async_worker::{
     run_async_stdio_worker_with_config, AsyncWorkerConfig, ExternServiceWorkerAdapter,
@@ -23,7 +24,7 @@ use elfin_tools::{
     ToolsPluginConfig, ToolsService, WIRE_PROTOCOL_VERSION,
 };
 use serde_json::Value;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 const STREAM_CANCEL_GRACE: Duration = Duration::from_secs(2);
@@ -65,17 +66,13 @@ struct WorkerToolsService {
 impl WorkerToolsService {
     #[allow(clippy::result_large_err)] // Corin contract errors intentionally retain full payloads.
     fn get_service(&self) -> Result<Arc<ToolsService>, ErrorPayload> {
-        self.service
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-            .ok_or_else(|| {
-                WireErrorPayload::unavailable(
-                    &tools_wire_error_codes(),
-                    "tools worker not configured yet",
-                )
-                .into()
-            })
+        self.service.read().clone().ok_or_else(|| {
+            WireErrorPayload::unavailable(
+                &tools_wire_error_codes(),
+                "tools worker not configured yet",
+            )
+            .into()
+        })
     }
 
     #[allow(clippy::result_large_err)] // The standard worker configure hook requires this payload.
@@ -89,7 +86,7 @@ impl WorkerToolsService {
                 format!("invalid ToolsPluginConfig: {e}"),
             )
         })?;
-        let mut slot = self.service.write().unwrap_or_else(|e| e.into_inner());
+        let mut slot = self.service.write();
         if let Some(existing) = slot.as_ref() {
             existing.apply_config(parsed).map_err(config_error)?;
         } else {
@@ -296,7 +293,6 @@ mod tests {
         use corin_process::wire::{HostToWorker, WorkerToHost};
         use std::io::{self, BufReader, Read, Write};
         use std::sync::mpsc;
-        use tokio::sync::Notify;
 
         struct PipeReader {
             rx: mpsc::Receiver<Vec<u8>>,
@@ -336,10 +332,24 @@ mod tests {
             }
         }
 
+        struct Latch(tokio::sync::watch::Sender<bool>);
+        impl Latch {
+            fn new() -> Self {
+                Self(tokio::sync::watch::channel(false).0)
+            }
+            fn open(&self) {
+                let _ = self.0.send(true);
+            }
+            async fn wait(&self) {
+                let mut rx = self.0.subscribe();
+                let _ = rx.wait_for(|opened| *opened).await;
+            }
+        }
+
         struct ControllableProducer {
-            pre_eof_entered: Arc<Notify>,
-            post_eof_entered: Arc<Notify>,
-            post_eof_release: Arc<Notify>,
+            pre_eof_entered: Arc<Latch>,
+            post_eof_entered: Arc<Latch>,
+            post_eof_release: Arc<Latch>,
         }
         impl ExternService for ControllableProducer {
             fn service(&self) -> &str {
@@ -385,7 +395,7 @@ mod tests {
                         }
                         "pre_eof_cancel" => {
                             let _ = sink.send(serde_json::json!({"phase": "partial"})).await;
-                            pre_eof.notify_waiters();
+                            pre_eof.open();
                             ctx.cancel().cancelled().await;
                             Err(Box::new(
                                 ErrorPayload::new("domain cancel before eof")
@@ -400,8 +410,8 @@ mod tests {
                             // `post_release` inside the `!prod_done` post-EOF join window while
                             // Cancel arrives, and finally return `Ok(())`.
                             sink.close();
-                            post_eof.notify_waiters();
-                            post_release.notified().await;
+                            post_eof.open();
+                            post_release.wait().await;
                             Ok(())
                         }
                         other => Err(format!("unknown method {other}").into()),
@@ -410,9 +420,9 @@ mod tests {
             }
         }
 
-        let pre_eof_entered = Arc::new(Notify::new());
-        let post_eof_entered = Arc::new(Notify::new());
-        let post_eof_release = Arc::new(Notify::new());
+        let pre_eof_entered = Arc::new(Latch::new());
+        let post_eof_entered = Arc::new(Latch::new());
+        let post_eof_release = Arc::new(Latch::new());
         let adapter = ExternServiceWorkerAdapter::new(Arc::new(ToolsWireService::new(Arc::new(
             ControllableProducer {
                 pre_eof_entered: Arc::clone(&pre_eof_entered),
@@ -499,9 +509,6 @@ mod tests {
         );
 
         // 2. Pre-EOF cancel -> unique StreamEnd preserving domain `tools.cancelled`.
-        let pre_wait = pre_eof_entered.notified();
-        tokio::pin!(pre_wait);
-        pre_wait.as_mut().enable();
         send(&HostToWorker::ReqStream {
             id: 102,
             method: "pre_eof_cancel".into(),
@@ -513,7 +520,7 @@ mod tests {
             call_id: None,
             parent_call_id: None,
         });
-        tokio::time::timeout(Duration::from_secs(2), pre_wait)
+        tokio::time::timeout(Duration::from_secs(2), pre_eof_entered.wait())
             .await
             .expect("pre-EOF producer must start");
         send(&HostToWorker::Cancel {
@@ -541,9 +548,6 @@ mod tests {
 
         // 3. Post-EOF cancel (Cancel arrives after sink.close() EOF while producer is still
         //    finishing and returns Ok(())) -> unique StreamEnd(host_cancel), NEVER clean EOF!
-        let post_wait = post_eof_entered.notified();
-        tokio::pin!(post_wait);
-        post_wait.as_mut().enable();
         send(&HostToWorker::ReqStream {
             id: 103,
             method: "post_eof_cancel".into(),
@@ -555,7 +559,7 @@ mod tests {
             call_id: None,
             parent_call_id: None,
         });
-        tokio::time::timeout(Duration::from_secs(2), post_wait)
+        tokio::time::timeout(Duration::from_secs(2), post_eof_entered.wait())
             .await
             .expect("post-EOF producer must close sink and enter join window");
         tokio::time::sleep(Duration::from_millis(15)).await;
@@ -564,7 +568,7 @@ mod tests {
             reason: "host_cancel".into(),
         });
         tokio::time::sleep(Duration::from_millis(15)).await;
-        post_eof_release.notify_waiters();
+        post_eof_release.open();
 
         let f103 = recv_until("StreamEnd(103)", &|f| {
             f.iter()

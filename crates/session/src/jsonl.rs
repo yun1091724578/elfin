@@ -5,6 +5,7 @@
 use crate::config::{validate_config, SessionPluginConfig};
 pub use crate::error::{SessionStoreError, SessionStoreResult};
 use crate::lock::acquire_exclusive_lock;
+use corin::core::sync::Mutex;
 use corin::core::CancelToken;
 use elfin_ir::{
     CompactionCheckpoint, Message, SessionAppend, SessionForkResponse, SessionRecord,
@@ -15,7 +16,6 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{File, Metadata, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::time::SystemTime;
 
 pub const JSONL_SCHEMA_VERSION: u16 = 1;
@@ -755,7 +755,7 @@ impl JsonlSessionStore {
         session_id: &str,
         fp: &FileFingerprint,
     ) -> Option<CachedSessionMeta> {
-        let guard = self.meta_cache.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self.meta_cache.lock();
         guard
             .get(session_id)
             .filter(|entry| entry.fingerprint == *fp)
@@ -764,7 +764,7 @@ impl JsonlSessionStore {
 
     fn put_cache(&self, session_id: &str, entry: CachedSessionMeta) {
         const MAX_META_CACHE_ENTRIES: usize = 4096;
-        let mut guard = self.meta_cache.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.meta_cache.lock();
         if guard.len() >= MAX_META_CACHE_ENTRIES && !guard.contains_key(session_id) {
             if let Some(victim) = guard.keys().next().cloned() {
                 guard.remove(&victim);
@@ -774,7 +774,7 @@ impl JsonlSessionStore {
     }
 
     fn drop_cache(&self, session_id: &str) {
-        let mut guard = self.meta_cache.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.meta_cache.lock();
         guard.remove(session_id);
     }
 

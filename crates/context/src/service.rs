@@ -7,6 +7,7 @@ use crate::policy::{
     ContextPolicy, ContextSummarizer, ContextView, DefaultContextPolicy, PreparedContext,
     ProviderContextSummarizer,
 };
+use corin::core::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use corin::core::{CancelToken, Ctx, ErrorPayload};
 use corin::CallContext;
 use elfin_contracts::ContextContract;
@@ -14,7 +15,7 @@ use elfin_ir::{
     ContextEstimateRequest, ContextEstimateResponse, ContextOverflowRequest,
     ContextOverflowResponse, ContextPrepareRequest, ContextPrepareResponse,
 };
-use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::Arc;
 
 /// Tier-1 Corin service providing KV-cache-friendly context projection, compaction, and token
 /// estimation on `"context@1"`.
@@ -41,15 +42,11 @@ impl ContextService {
     }
 
     fn read_config(&self) -> RwLockReadGuard<'_, ContextPluginConfig> {
-        self.config
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        self.config.read()
     }
 
     fn write_config(&self) -> RwLockWriteGuard<'_, ContextPluginConfig> {
-        self.config
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        self.config.write()
     }
 
     pub fn config(&self) -> ContextPluginConfig {

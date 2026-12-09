@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
-//! Tier-2 replaceable Corin agent main-loop plugin (`engine@1`) for `corin` (`0.3.0`).
+//! Tier-2 replaceable Corin agent main-loop plugin (`engine@1`) for `corin`.
 //!
 //! Strictly decoupled from concrete provider, tool, and persistence crates:
 //! collaborates exclusively via Corin `"provider@1"` (required) and `"tools@1"` (optional)

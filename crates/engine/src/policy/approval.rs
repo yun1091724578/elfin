@@ -6,12 +6,13 @@ use crate::error::{EngineError, EngineErrorKind, EngineResult};
 use crate::policy::tool::{
     ApprovalDecision, ApprovalProvider, GovernedToolPolicy, ToolCallContext, ToolPolicy,
 };
+use corin::core::sync::RwLock;
 use corin::core::{BoxFuture, CallOptions, CancelToken, Config, Ctx, Plugin, Result};
 use corin::{CallContext, ErrorPayload};
 pub use elfin_contracts::{ApprovalContract, ApprovalContractClient, ApprovalContractService};
 use elfin_ir::{ApprovalRequest, ApprovalResponse, APPROVAL_SERVICE_KEY};
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 
 const DEFAULT_MAX_APPROVAL_SESSIONS: usize = 4096;
 
@@ -36,7 +37,7 @@ impl SessionApprovalService {
     }
 
     pub fn allow_session_tool_sync(&self, session_id: &str, tool_name: &str) -> bool {
-        let mut guard = self.rules.write().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.rules.write();
         if !guard.contains_key(session_id) && guard.len() >= DEFAULT_MAX_APPROVAL_SESSIONS {
             if let Some(evict_key) = guard.keys().next().cloned() {
                 guard.remove(&evict_key);
@@ -49,12 +50,12 @@ impl SessionApprovalService {
     }
 
     pub fn clear_session_rules_sync(&self, session_id: &str) -> bool {
-        let mut guard = self.rules.write().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.rules.write();
         guard.remove(session_id).is_some()
     }
 
     pub fn is_allowed_for_session(&self, session_id: &str, tool_name: &str) -> bool {
-        let guard = self.rules.read().unwrap_or_else(|e| e.into_inner());
+        let guard = self.rules.read();
         guard
             .get(session_id)
             .is_some_and(|set| set.contains(tool_name) || set.contains("*"))

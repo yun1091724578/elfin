@@ -4,10 +4,11 @@ use crate::config::{validate_config, ContextPluginConfig, MAX_OVERFLOW_RETRIES_H
 use crate::error::ContextError;
 use crate::policy::{ContextPolicy, ContextSummarizer};
 use crate::service::ContextService;
+use corin::core::sync::RwLock;
 use corin::core::{BoxFuture, Config, Ctx, Disposable, Plugin, ValidationError};
 use elfin_contracts::ContextContractService;
 use elfin_ir::CONTEXT_SERVICE_KEY;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 
 const PROVIDER_SERVICE_KEY: &str = "provider@1";
 
@@ -40,10 +41,7 @@ impl ContextPlugin {
 
     /// Host-side control-plane handle to the currently mounted [`ContextService`].
     pub fn service(&self) -> Option<Arc<ContextService>> {
-        self.mounted
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.mounted.read().clone()
     }
 }
 
@@ -223,11 +221,11 @@ impl Plugin for ContextPlugin {
                 ctx.clone(),
             ));
             ContextContractService::provide(&ctx, Arc::clone(&service))?;
-            *mounted.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&service));
+            *mounted.write() = Some(Arc::clone(&service));
             let mounted_clear = Arc::clone(&mounted);
             ctx.effect(move |_| {
                 Disposable::sync(move || {
-                    let mut slot = mounted_clear.write().unwrap_or_else(|e| e.into_inner());
+                    let mut slot = mounted_clear.write();
                     if slot.as_ref().is_some_and(|s| Arc::ptr_eq(s, &service)) {
                         *slot = None;
                     }

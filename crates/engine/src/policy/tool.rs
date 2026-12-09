@@ -6,6 +6,7 @@
 //!   retention before kernel truncation so full outputs remain retrievable.
 
 use crate::error::{EngineErrorKind, EngineResult};
+use corin::core::sync::Mutex;
 use corin::core::{BoxFuture, CancelToken};
 use elfin_ir::{ContentBlock, Message, ToolExecutionOutput, UserContent};
 use serde_json::Value;
@@ -13,13 +14,13 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 pub const TOOL_DENIED_PREFIX: &str = "[TOOL_DENIED]";
 const DOOM_LOOP_WINDOW: usize = 24;
 const DEFAULT_MAX_SPILL_FILES: usize = 64;
 static SPILL_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
-static SPILL_PRUNE_LOCK: Mutex<()> = Mutex::new(());
+static SPILL_PRUNE_LOCK: Mutex<()> = Mutex::const_new(());
 
 /// Context describing an impending or finished tool execution for policy evaluation.
 #[derive(Debug, Clone)]
@@ -287,7 +288,7 @@ impl ToolPolicy for GovernedToolPolicy {
 }
 
 fn prune_old_spill_files(dir: &Path, max_files: usize, keep_path: &Path) {
-    let _guard = SPILL_PRUNE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = SPILL_PRUNE_LOCK.lock();
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };

@@ -690,7 +690,6 @@ async fn engine_run_stream_pre_poll_cancel_and_empty_window_close_record_cancell
     use elfin_engine::RunRequest;
     use std::sync::Mutex;
     use std::time::Duration;
-    use tokio::sync::Notify;
 
     struct TraceCollector(Arc<Mutex<Vec<TraceRecord>>>);
     impl TraceSink for TraceCollector {
@@ -699,8 +698,10 @@ async fn engine_run_stream_pre_poll_cancel_and_empty_window_close_record_cancell
         }
     }
 
+    use common::Latch;
+
     struct BlockingProvider {
-        entered: Arc<Notify>,
+        entered: Arc<Latch>,
     }
     impl ExternService for BlockingProvider {
         fn service(&self) -> &str {
@@ -741,7 +742,7 @@ async fn engine_run_stream_pre_poll_cancel_and_empty_window_close_record_cancell
         ) -> BoxFuture<corin::core::Result<()>> {
             let entered = Arc::clone(&self.entered);
             Box::pin(async move {
-                entered.notify_waiters();
+                entered.open();
                 ctx.cancel().cancelled().await;
                 // Delay briefly after cancel so `engine` fiber's `dispose_native_tasks`
                 // cancels `T_driver`'s `scoped_cancel` before `execute_run` can emit
@@ -752,7 +753,7 @@ async fn engine_run_stream_pre_poll_cancel_and_empty_window_close_record_cancell
         }
     }
 
-    struct BlockingProviderPlugin(Arc<Notify>);
+    struct BlockingProviderPlugin(Arc<Latch>);
     impl Plugin for BlockingProviderPlugin {
         fn name(&self) -> &str {
             "blocking-provider"
@@ -782,7 +783,7 @@ async fn engine_run_stream_pre_poll_cancel_and_empty_window_close_record_cancell
         let app = App::new();
         let traces = Arc::new(Mutex::new(Vec::new()));
         assert!(app.set_trace_sink(Arc::new(TraceCollector(Arc::clone(&traces)))));
-        let entered = Arc::new(Notify::new());
+        let entered = Arc::new(Latch::new());
         app.plugin(Arc::new(BlockingProviderPlugin(entered)), Config::Null)
             .await
             .expect("mount blocking provider");
@@ -834,7 +835,7 @@ async fn engine_run_stream_pre_poll_cancel_and_empty_window_close_record_cancell
         let app = App::new();
         let traces = Arc::new(Mutex::new(Vec::new()));
         assert!(app.set_trace_sink(Arc::new(TraceCollector(Arc::clone(&traces)))));
-        let entered = Arc::new(Notify::new());
+        let entered = Arc::new(Latch::new());
         app.plugin(
             Arc::new(BlockingProviderPlugin(Arc::clone(&entered))),
             Config::Null,
@@ -848,13 +849,10 @@ async fn engine_run_stream_pre_poll_cancel_and_empty_window_close_record_cancell
         .await
         .expect("mount engine");
 
-        let entered_fut = entered.notified();
-        tokio::pin!(entered_fut);
-        entered_fut.as_mut().enable();
         let mut retained_stream = EngineContractClient::new(&app.root)
             .run_stream(RunRequest::user_text("s-close-inflight", "hi"))
             .expect("open run_stream");
-        tokio::time::timeout(Duration::from_secs(3), entered_fut)
+        tokio::time::timeout(Duration::from_secs(3), entered.wait())
             .await
             .expect("blocking provider must be entered");
 
@@ -862,11 +860,15 @@ async fn engine_run_stream_pre_poll_cancel_and_empty_window_close_record_cancell
             .await
             .expect("App::close() must complete promptly");
 
-        let recorded = traces.lock().unwrap();
-        let run_stream_trace = recorded
-            .iter()
-            .find(|r| r.name.as_ref() == "engine@1.run_stream")
-            .expect("engine@1.run_stream trace must settle on App::close()");
+        let run_stream_outcome = {
+            let recorded = traces.lock().unwrap();
+            recorded
+                .iter()
+                .find(|r| r.name.as_ref() == "engine@1.run_stream")
+                .expect("engine@1.run_stream trace must settle on App::close()")
+                .outcome
+                .clone()
+        };
 
         let mut saw_terminal_event = false;
         let mut saw_cancelled_err = false;
@@ -888,7 +890,7 @@ async fn engine_run_stream_pre_poll_cancel_and_empty_window_close_record_cancell
                 }
             }
         }
-        match &run_stream_trace.outcome {
+        match &run_stream_outcome {
             Outcome::Ok => assert!(
                 saw_terminal_event,
                 "Outcome::Ok must only occur when a terminal AgentEvent was delivered"

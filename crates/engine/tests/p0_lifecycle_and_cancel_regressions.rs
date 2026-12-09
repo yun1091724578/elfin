@@ -156,17 +156,19 @@ fn assert_authoritative_history_invariants(messages: &[Message]) {
     }
 }
 
+use common::Latch;
+
 #[derive(Default)]
 struct ControllableStore {
     inner: InMemorySessionStore,
     persistent: bool,
     append_count: AtomicUsize,
     block_on_append_n: AtomicUsize,
-    append_entered: Arc<Notify>,
-    append_release: Arc<Notify>,
+    append_entered: Arc<Latch>,
+    append_release: Arc<Latch>,
     block_reset: AtomicBool,
-    reset_entered: Arc<Notify>,
-    reset_release: Arc<Notify>,
+    reset_entered: Arc<Latch>,
+    reset_release: Arc<Latch>,
 }
 
 impl ControllableStore {
@@ -201,8 +203,8 @@ impl SessionStore for ControllableStore {
         let fut = self.inner.append(session_id, expected_version, delta);
         Box::pin(async move {
             if block {
-                entered.notify_waiters();
-                release.notified().await;
+                entered.open();
+                release.wait().await;
             }
             fut.await
         })
@@ -215,8 +217,8 @@ impl SessionStore for ControllableStore {
         let fut = self.inner.reset(session_id);
         Box::pin(async move {
             if block {
-                entered.notify_waiters();
-                release.notified().await;
+                entered.open();
+                release.wait().await;
             }
             fut.await
         })
@@ -360,9 +362,9 @@ async fn p0_cancel_during_apply_steers_flushes_completed_tools_without_dangling_
         .unwrap();
     tool_release.notify_one();
 
-    store.append_entered.notified().await;
+    store.append_entered.wait().await;
     engine.cancel("s-apply-cancel").unwrap();
-    store.append_release.notify_waiters();
+    store.append_release.open();
 
     let res = st.result().await.unwrap();
     assert_eq!(res.status, RunStatus::Cancelled);
@@ -487,7 +489,7 @@ async fn p0_slow_store_hitting_wall_time_budget_settles_as_budget_exceeded() {
         .await
         .expect("wall_time must bound slow store")
         .unwrap();
-    store.append_release.notify_waiters();
+    store.append_release.open();
 
     assert_eq!(res.status, RunStatus::BudgetExceeded);
     assert_eq!(res.budget_reason, Some(BudgetExceededReason::WallTime));
@@ -544,7 +546,7 @@ async fn p0_persistent_reset_slot_rejects_steer_and_pre_cancelled_external_token
         let eng = Arc::clone(&engine);
         async move { eng.reset_session("s-resetting").await }
     });
-    store.reset_entered.notified().await;
+    store.reset_entered.wait().await;
 
     // Concurrent steer during reset must fail with SessionNotFound (never accepted & dropped).
     let steer_err = engine
@@ -555,7 +557,7 @@ async fn p0_persistent_reset_slot_rejects_steer_and_pre_cancelled_external_token
     assert!(!engine.get_session("s-resetting").await.unwrap().is_running);
 
     store.block_reset.store(false, Ordering::SeqCst);
-    store.reset_release.notify_waiters();
+    store.reset_release.open();
     reset_fut.await.unwrap().unwrap();
 
     // Pre-cancelled external token must fail fast on persistent store too.

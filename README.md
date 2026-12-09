@@ -4,7 +4,7 @@
 
 # Elfin
 
-基于 [`corin`](https://crates.io/crates/corin) `1.0.0` 与 `corin-process` `1.0.0` 的模块化 AI Agent 运行时。
+基于 [`corin`](https://crates.io/crates/corin) `1.1.0` 与 `corin-process` `1.1.0` 的模块化 AI Agent 运行时。
 
 ## Quickstart
 
@@ -62,6 +62,7 @@ $env:DEEPSEEK_API_KEY = "sk-..."
 - **声明式能力、超时与协作取消**：`EnginePlugin` 静态声明 `optional_inject`；主循环通过 `CallOptions::with_cancel` 与 `CallOptions::with_timeout` 跨 T1/T3 传播运行取消与单工具截止时间；阻塞 I/O 统一经 `corin::core::run_blocking_io` 卸载。
 - **受管并发**：异步任务全部经 `Ctx::spawn_scoped` 绑定到所属 fiber 生命周期，生产源码裸 `spawn` 受 `xtask arch` 白名单守卫。
 - **流式终态**：Provider 流以唯一 `Done` 或 `Error`（含 `partial`）领域事件结算；`Error` 后还必须以结构化传输 `Err` 关闭，不得将错误事件后的 EOF 当作成功。Engine 的 `RunFailed` / `RunCancelled` 仍是领域终态，传输错误单独通过流 `Err` 传播。
+- **同步原语纪律与锁序审计（`corin` ADR 0016）**：所有 T1 插件与宿主生产代码统一使用 `corin::core::sync::{Mutex, RwLock, Condvar}`（毒化不传播，调试构建与 `--release --features corin/lock-audit` 自动检测跨锁类反转与同锁类无序嵌套）；测试跨任务握手禁止边沿触发的 `notify_waiters()`，统一采用电平触发 `Latch`；两条规则均由 `xtask arch` 硬门禁守护。
 - **T3 进程隔离边界**：`RemoteToolsPlugin` 提供故障域、资源上限与凭据隔离，**不是** OS 安全沙箱，不得宣称为沙箱。
 
 ## 构建与门禁

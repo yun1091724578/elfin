@@ -1,9 +1,9 @@
+use corin::core::sync::Mutex;
 use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
 use std::time::SystemTime;
 
 pub(crate) fn default_true() -> bool {
@@ -47,7 +47,7 @@ impl ReadLedger {
             modified: meta.modified().ok(),
             content_hash: fnv1a64(bytes),
         };
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.state.lock();
         let (next_seq, entries) = &mut *guard;
         *next_seq = next_seq.wrapping_add(1);
         let seq = *next_seq;
@@ -66,18 +66,13 @@ impl ReadLedger {
     pub(crate) fn get(&self, canonical_path: &Path) -> Option<FileReadStamp> {
         self.state
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .1
             .get(canonical_path)
             .map(|entry| entry.stamp.clone())
     }
 
     pub(crate) fn remove(&self, canonical_path: &Path) {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .1
-            .remove(canonical_path);
+        self.state.lock().1.remove(canonical_path);
     }
 }
 

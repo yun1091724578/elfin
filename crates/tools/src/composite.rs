@@ -4,6 +4,7 @@
 use crate::mcp::McpToolsService;
 use crate::service::TOOLS_SERVICE_KEY;
 use crate::wire_dispatch::{corin_error_to_payload, protocol_payload, send_final_stream_frame};
+use corin::core::sync::RwLock;
 use corin::core::{
     BoxFuture, CallContext, Config, Ctx, Disposable, ErrorPayload, ExternService, Plugin,
     StreamSink,
@@ -13,7 +14,7 @@ use elfin_ir::{ToolExecutionOutput, ToolExecutionRequest, ToolSpec};
 use serde_json::json;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 
 /// Aggregates multiple `tools@1` [`ExternService`] delegates under a single `"tools@1"` surface,
 /// failing closed on duplicate tool names and preserving streaming deltas for streaming delegates.
@@ -72,7 +73,7 @@ impl CompositeToolsService {
             }
         }
         merged.sort_by(|a, b| a.definition.name.cmp(&b.definition.name));
-        *self.routes.write().unwrap_or_else(|e| e.into_inner()) = new_routes;
+        *self.routes.write() = new_routes;
         self.populated.store(true, Ordering::Release);
         Ok(merged)
     }
@@ -82,12 +83,7 @@ impl CompositeToolsService {
         call_ctx: &CallContext,
         tool_name: &str,
     ) -> std::result::Result<Option<Arc<dyn ExternService>>, Box<ErrorPayload>> {
-        if let Some(&idx) = self
-            .routes
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(tool_name)
-        {
+        if let Some(&idx) = self.routes.read().get(tool_name) {
             return Ok(self.delegates.get(idx).cloned());
         }
         if !self.populated.load(Ordering::Acquire) {
@@ -96,7 +92,6 @@ impl CompositeToolsService {
         Ok(self
             .routes
             .read()
-            .unwrap_or_else(|e| e.into_inner())
             .get(tool_name)
             .and_then(|&idx| self.delegates.get(idx).cloned()))
     }

@@ -5,6 +5,7 @@ use crate::editor::{
     select_menu_crossterm, watch_interrupt_crossterm, PromptOutcome,
 };
 use crate::markdown::sanitize_terminal_text;
+use corin::core::sync::{Condvar, Mutex};
 use corin::core::{run_blocking_io, BlockingError};
 use corin::core::{BoxFuture, CancelToken};
 use elfin_engine::{
@@ -13,7 +14,7 @@ use elfin_engine::{
 };
 use std::io::{self, IsTerminal, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub trait TerminalIo: Send + Sync {
@@ -287,20 +288,12 @@ impl TerminalIo for StdTerminalIo {
 
     fn wait_interrupt_watch_not_in_raw(&self) {
         let deadline = Instant::now() + Duration::from_millis(250);
-        let mut guard = self
-            .watcher_in_raw
-            .0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.watcher_in_raw.0.lock();
         while *guard {
             let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
                 break;
             };
-            let (g, wait_res) = self
-                .watcher_in_raw
-                .1
-                .wait_timeout(guard, rem)
-                .unwrap_or_else(|e| e.into_inner());
+            let (g, wait_res) = self.watcher_in_raw.1.wait_timeout(guard, rem);
             guard = g;
             if wait_res.timed_out() {
                 break;

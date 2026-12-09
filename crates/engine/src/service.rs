@@ -11,6 +11,7 @@ use crate::session::{
     AcquireRunParams, AtomicRunIdGenerator, Clock, ForkSessionParams, InMemorySessionStore,
     RunIdGenerator, SessionCoordinator, SessionStore, StoreCallCtx, SystemClock,
 };
+use corin::core::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use corin::core::{
     current_correlation_id, CallContext, CallOptions, CancelToken, Ctx, ErrorPayload, Fiber,
     PushOutcome, SpawnScopedError, StreamSink,
@@ -22,7 +23,7 @@ use elfin_ir::{
     SessionRequest, SessionResetResponse, SessionSnapshot, SteerOutcome, SteerRequest, Usage,
     AGENT_EVENT_SCHEMA_VERSION, APPROVAL_SERVICE_KEY,
 };
-use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 
@@ -223,11 +224,11 @@ impl EngineService {
     }
 
     fn read_cfg(&self) -> RwLockReadGuard<'_, EnginePluginConfig> {
-        self.config.read().unwrap_or_else(|e| e.into_inner())
+        self.config.read()
     }
 
     fn write_cfg(&self) -> RwLockWriteGuard<'_, EnginePluginConfig> {
-        self.config.write().unwrap_or_else(|e| e.into_inner())
+        self.config.write()
     }
 
     /// Generation-scoped lifecycle cancel token tied to the owning Corin fiber.

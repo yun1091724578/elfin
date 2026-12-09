@@ -1,10 +1,11 @@
 use super::types::{run_store_op, SessionStore, StoreCallCtx};
 use crate::config::EvictionPolicy;
 use crate::error::{EngineError, EngineErrorKind, EngineResult};
+use corin::core::sync::{Mutex, MutexGuard};
 use corin::core::CancelToken;
 use elfin_ir::{CancelOutcome, SessionForkResponse, SessionSnapshot, SteerOutcome, UserContent};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::Arc;
 
 // ============================================================================
 // Per-Session Concurrency, Atomic Steer Queue & RAII Run Guard
@@ -65,7 +66,7 @@ impl SessionCoordinator {
     }
 
     fn lock_active(&self) -> MutexGuard<'_, HashMap<String, SessionSlot>> {
-        self.active.lock().unwrap_or_else(|e| e.into_inner())
+        self.active.lock()
     }
 
     fn active_run_count(active: &HashMap<String, SessionSlot>) -> usize {

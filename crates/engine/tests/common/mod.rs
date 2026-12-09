@@ -52,6 +52,31 @@ impl TraceSink for TraceCollector {
     }
 }
 
+/// Level-triggered test handshake latch (Corin ADR 0016 §2.3): once opened, all current and
+/// future waiters observe the open state immediately without edge-triggered lost wakeups.
+pub struct Latch(tokio::sync::watch::Sender<bool>);
+
+impl Default for Latch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Latch {
+    pub fn new() -> Self {
+        Self(tokio::sync::watch::channel(false).0)
+    }
+
+    pub fn open(&self) {
+        let _ = self.0.send(true);
+    }
+
+    pub async fn wait(&self) {
+        let mut rx = self.0.subscribe();
+        let _ = rx.wait_for(|opened| *opened).await;
+    }
+}
+
 pub fn sse_tape_entry(frames: &[String]) -> TapeEntry {
     let mut headers = BTreeMap::new();
     headers.insert("content-type".to_string(), "text/event-stream".to_string());

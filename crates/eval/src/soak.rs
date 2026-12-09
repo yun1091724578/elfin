@@ -8,6 +8,7 @@
 //!   fan-out uses `futures_util::future::join_all` and `futures_util::stream::StreamExt`.
 
 use crate::app::close_on_error;
+use corin::core::sync::Mutex;
 use corin::core::{
     run_blocking_io, App, CallOptions, CancelToken, ErrorPayload, TraceRecord, TraceSink,
 };
@@ -23,7 +24,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 static SOAK_WS_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -233,10 +234,7 @@ struct TraceCollector(Arc<Mutex<Vec<TraceRecord>>>);
 
 impl TraceSink for TraceCollector {
     fn record(&self, record: TraceRecord) {
-        self.0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(record);
+        self.0.lock().push(record);
     }
 }
 
@@ -265,6 +263,8 @@ fn compile_soak_worker_sync(
         .map_err(|e| format!("write `{}` failed: {e}", src_path.display()))?;
     let mut cmd = Command::new(&rustc);
     cmd.current_dir(ws).arg(&src_path).arg("-o").arg(&bin_path);
+    #[cfg(all(windows, target_env = "gnu"))]
+    cmd.args(["-C", "link-self-contained=yes"]);
     let output = crate::proc_exec::run_command_with_timeout(
         &mut cmd,
         std::time::Duration::from_secs(120),
@@ -434,7 +434,6 @@ async fn run_soak_in_workspace(
     let traced_sha_match_count = sustained_app
         .traces
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .iter()
         .filter(|r| r.variant_sha256.as_deref() == Some(v1_sha.as_str()))
         .count();
@@ -770,12 +769,8 @@ async fn run_soak_in_workspace(
             }
         };
 
-        let base_start = active
-            .traces
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .len();
-        let cand_start = cand.traces.lock().unwrap_or_else(|e| e.into_inner()).len();
+        let base_start = active.traces.lock().len();
+        let cand_start = cand.traces.lock().len();
         let mut regressions = 0usize;
         let mut errors = 0usize;
         for seq in 0..16u64 {
@@ -798,12 +793,12 @@ async fn run_soak_in_workspace(
             }
         }
         let mut shas = BTreeSet::new();
-        for tr in &active.traces.lock().unwrap_or_else(|e| e.into_inner())[base_start..] {
+        for tr in &active.traces.lock()[base_start..] {
             if let Some(s) = tr.variant_sha256.as_deref() {
                 shas.insert(s.to_string());
             }
         }
-        for tr in &cand.traces.lock().unwrap_or_else(|e| e.into_inner())[cand_start..] {
+        for tr in &cand.traces.lock()[cand_start..] {
             if let Some(s) = tr.variant_sha256.as_deref() {
                 shas.insert(s.to_string());
             }

@@ -161,11 +161,7 @@ impl<'ast> Visit<'ast> for AttrLintCounter {
     fn visit_stmt(&mut self, node: &'ast syn::Stmt) {
         match node {
             syn::Stmt::Local(l) => self.check_attrs(&l.attrs),
-            syn::Stmt::Expr(e, _) => {
-                if let syn::Expr::Block(b) = e {
-                    self.check_attrs(&b.attrs);
-                }
-            }
+            syn::Stmt::Expr(syn::Expr::Block(b), _) => self.check_attrs(&b.attrs),
             _ => {}
         }
         visit::visit_stmt(self, node);
@@ -413,4 +409,350 @@ pub(crate) fn check_readme_corin_version_sync(repo_root: &Path) -> Vec<String> {
         Err(err) => return vec![format!("读取 README.md 失败: {err}")],
     };
     check_readme_corin_version_sync_str(&cargo_toml, &readme_md)
+}
+
+// ============================================================================
+// 4. Corin ADR 0016 Sync Primitive Discipline Guard (Two-Pass Alias-Aware)
+// ============================================================================
+
+const FORBIDDEN_STD_SYNC_ITEMS: &[&str] = &[
+    "Mutex",
+    "RwLock",
+    "Condvar",
+    "PoisonError",
+    "MutexGuard",
+    "RwLockReadGuard",
+    "RwLockWriteGuard",
+];
+
+/// Unified test-context classifier shared by ADR 0016 guards so production-only and test-only
+/// rules partition every AST node cleanly without blind spots.
+fn is_test_context_attrs(attrs: &[Attribute]) -> bool {
+    if has_cfg_test(attrs) {
+        return true;
+    }
+    attrs.iter().any(|attr| {
+        attr.path()
+            .segments
+            .last()
+            .is_some_and(|seg| seg.ident == "test")
+    })
+}
+
+fn item_attrs(node: &syn::Item) -> Option<&[Attribute]> {
+    match node {
+        syn::Item::Fn(i) => Some(&i.attrs),
+        syn::Item::Mod(i) => Some(&i.attrs),
+        syn::Item::Impl(i) => Some(&i.attrs),
+        syn::Item::Struct(i) => Some(&i.attrs),
+        syn::Item::Enum(i) => Some(&i.attrs),
+        syn::Item::Trait(i) => Some(&i.attrs),
+        syn::Item::Use(i) => Some(&i.attrs),
+        syn::Item::Static(i) => Some(&i.attrs),
+        syn::Item::Const(i) => Some(&i.attrs),
+        syn::Item::Type(i) => Some(&i.attrs),
+        syn::Item::ExternCrate(i) => Some(&i.attrs),
+        _ => None,
+    }
+}
+
+struct StdSyncUsePass {
+    std_aliases: BTreeSet<String>,
+    std_sync_aliases: BTreeSet<String>,
+    hits: Vec<String>,
+}
+
+impl StdSyncUsePass {
+    fn visit_use_tree(&mut self, prefix: &[String], tree: &syn::UseTree) {
+        match tree {
+            syn::UseTree::Path(p) => {
+                let mut next = prefix.to_vec();
+                next.push(p.ident.to_string());
+                self.visit_use_tree(&next, &p.tree);
+            }
+            syn::UseTree::Group(g) => {
+                for item in &g.items {
+                    self.visit_use_tree(prefix, item);
+                }
+            }
+            syn::UseTree::Name(n) => {
+                let name = n.ident.to_string();
+                let mut full = prefix.to_vec();
+                if name != "self" {
+                    full.push(name);
+                }
+                self.record_use_binding(&full, None);
+            }
+            syn::UseTree::Rename(r) => {
+                let orig = r.ident.to_string();
+                let alias = r.rename.to_string();
+                let mut full = prefix.to_vec();
+                if orig != "self" {
+                    full.push(orig);
+                }
+                self.record_use_binding(&full, Some(alias));
+            }
+            syn::UseTree::Glob(_) => {
+                if self.is_std_sync_path(prefix) {
+                    self.hits.push("std::sync::*".to_string());
+                }
+            }
+        }
+    }
+
+    fn is_std_sync_path(&self, segs: &[String]) -> bool {
+        (segs.len() == 2 && self.std_aliases.contains(&segs[0]) && segs[1] == "sync")
+            || (segs.len() == 1 && self.std_sync_aliases.contains(&segs[0]))
+    }
+
+    fn record_use_binding(&mut self, full: &[String], alias: Option<String>) {
+        if full.is_empty() {
+            return;
+        }
+        let bound_name = alias.unwrap_or_else(|| full[full.len() - 1].clone());
+        if full.len() == 1 && self.std_aliases.contains(&full[0]) {
+            self.std_aliases.insert(bound_name);
+            return;
+        }
+        if self.is_std_sync_path(full) {
+            self.std_sync_aliases.insert(bound_name);
+            return;
+        }
+        if let Some(item) = self.match_forbidden_path(full) {
+            self.hits.push(format!("std::sync::{item}"));
+        }
+    }
+
+    fn match_forbidden_path<'a>(&self, segs: &'a [String]) -> Option<&'a str> {
+        if segs.len() >= 3 && self.std_aliases.contains(&segs[0]) && segs[1] == "sync" {
+            let item = segs[2].as_str();
+            if FORBIDDEN_STD_SYNC_ITEMS.contains(&item) {
+                return Some(item);
+            }
+        }
+        if segs.len() >= 2 && self.std_sync_aliases.contains(&segs[0]) {
+            let item = segs[1].as_str();
+            if FORBIDDEN_STD_SYNC_ITEMS.contains(&item) {
+                return Some(item);
+            }
+        }
+        None
+    }
+}
+
+impl<'ast> Visit<'ast> for StdSyncUsePass {
+    fn visit_item(&mut self, node: &'ast syn::Item) {
+        if item_attrs(node).is_some_and(is_test_context_attrs) {
+            return;
+        }
+        visit::visit_item(self, node);
+    }
+
+    fn visit_impl_item_fn(&mut self, node: &'ast syn::ImplItemFn) {
+        if is_test_context_attrs(&node.attrs) {
+            return;
+        }
+        visit::visit_impl_item_fn(self, node);
+    }
+
+    fn visit_trait_item_fn(&mut self, node: &'ast syn::TraitItemFn) {
+        if is_test_context_attrs(&node.attrs) {
+            return;
+        }
+        visit::visit_trait_item_fn(self, node);
+    }
+
+    fn visit_item_extern_crate(&mut self, node: &'ast syn::ItemExternCrate) {
+        if node.ident == "std" {
+            if let Some((_, alias)) = &node.rename {
+                self.std_aliases.insert(alias.to_string());
+            }
+        }
+    }
+
+    fn visit_item_use(&mut self, node: &'ast syn::ItemUse) {
+        self.visit_use_tree(&[], &node.tree);
+    }
+}
+
+struct StdSyncPathScanner<'a> {
+    use_pass: &'a StdSyncUsePass,
+    hits: Vec<String>,
+}
+
+impl<'ast> Visit<'ast> for StdSyncPathScanner<'_> {
+    fn visit_item(&mut self, node: &'ast syn::Item) {
+        if item_attrs(node).is_some_and(is_test_context_attrs) {
+            return;
+        }
+        visit::visit_item(self, node);
+    }
+
+    fn visit_impl_item_fn(&mut self, node: &'ast syn::ImplItemFn) {
+        if is_test_context_attrs(&node.attrs) {
+            return;
+        }
+        visit::visit_impl_item_fn(self, node);
+    }
+
+    fn visit_trait_item_fn(&mut self, node: &'ast syn::TraitItemFn) {
+        if is_test_context_attrs(&node.attrs) {
+            return;
+        }
+        visit::visit_trait_item_fn(self, node);
+    }
+
+    fn visit_path(&mut self, node: &'ast syn::Path) {
+        let segs: Vec<String> = node.segments.iter().map(|s| s.ident.to_string()).collect();
+        if let Some(item) = self.use_pass.match_forbidden_path(&segs) {
+            self.hits.push(format!("std::sync::{item}"));
+        }
+        visit::visit_path(self, node);
+    }
+}
+
+pub(crate) fn check_sync_primitive_discipline_in_ast(
+    rel_path: &str,
+    ast: &syn::File,
+) -> Vec<String> {
+    let mut use_pass = StdSyncUsePass {
+        std_aliases: BTreeSet::from(["std".to_string()]),
+        std_sync_aliases: BTreeSet::new(),
+        hits: Vec::new(),
+    };
+    // Fixed-point alias collection handles chained aliases and bottom-of-file `use` items.
+    loop {
+        let before = (use_pass.std_aliases.len(), use_pass.std_sync_aliases.len());
+        use_pass.visit_file(ast);
+        let after = (use_pass.std_aliases.len(), use_pass.std_sync_aliases.len());
+        if after == before {
+            break;
+        }
+    }
+
+    let mut scanner = StdSyncPathScanner {
+        use_pass: &use_pass,
+        hits: Vec::new(),
+    };
+    scanner.visit_file(ast);
+
+    let path_hits = scanner.hits;
+    let unique: BTreeSet<String> = use_pass.hits.into_iter().chain(path_hits).collect();
+    if unique.is_empty() {
+        return Vec::new();
+    }
+    let list = unique.into_iter().collect::<Vec<_>>().join(", ");
+    vec![format!(
+        "{rel_path}: 生产代码禁止直接使用 `{list}`（Corin ADR 0016）。Fix: 改用 `corin::core::sync::{{Mutex, RwLock, Condvar}}`"
+    )]
+}
+
+pub(crate) fn check_sync_primitive_discipline(parsed_crates: &[ParsedCrateSources]) -> Vec<String> {
+    let mut violations = Vec::new();
+    for krate in parsed_crates {
+        // Tier-0 `agent-ir` has zero `corin` dependency by design.
+        if krate.spec.dir_name == "agent-ir" {
+            continue;
+        }
+        for file in &krate.files {
+            violations.extend(check_sync_primitive_discipline_in_ast(
+                &file.rel_posix,
+                &file.ast,
+            ));
+        }
+    }
+    violations
+}
+
+// ============================================================================
+// 5. Corin ADR 0016 Level-Triggered Test Handshake Guard
+// ============================================================================
+
+struct NotifyWaitersVisitor {
+    in_test_context: bool,
+    count: usize,
+}
+
+impl<'ast> Visit<'ast> for NotifyWaitersVisitor {
+    fn visit_item(&mut self, node: &'ast syn::Item) {
+        let prev = self.in_test_context;
+        if item_attrs(node).is_some_and(is_test_context_attrs) {
+            self.in_test_context = true;
+        }
+        visit::visit_item(self, node);
+        self.in_test_context = prev;
+    }
+
+    fn visit_impl_item_fn(&mut self, node: &'ast syn::ImplItemFn) {
+        let prev = self.in_test_context;
+        if is_test_context_attrs(&node.attrs) {
+            self.in_test_context = true;
+        }
+        visit::visit_impl_item_fn(self, node);
+        self.in_test_context = prev;
+    }
+
+    fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
+        if self.in_test_context && node.method == "notify_waiters" {
+            self.count += 1;
+        }
+        visit::visit_expr_method_call(self, node);
+    }
+}
+
+pub(crate) fn check_test_notify_waiters_in_ast(
+    rel_path: &str,
+    ast: &syn::File,
+    whole_file_is_test: bool,
+) -> Vec<String> {
+    let mut visitor = NotifyWaitersVisitor {
+        in_test_context: whole_file_is_test,
+        count: 0,
+    };
+    visitor.visit_file(ast);
+    if visitor.count == 0 {
+        return Vec::new();
+    }
+    vec![format!(
+        "{rel_path}: 测试代码发现 {} 处边沿触发 `notify_waiters()`（Corin ADR 0016 §2.3）。Fix: 改用电平触发 `Latch`（`tokio::sync::watch`）或单等待者 `notify_one()`",
+        visitor.count
+    )]
+}
+
+pub(crate) fn check_test_level_triggered_handshakes(
+    repo_root: &Path,
+    parsed_crates: &[ParsedCrateSources],
+) -> Vec<String> {
+    let mut violations = Vec::new();
+    for krate in parsed_crates {
+        for file in &krate.files {
+            violations.extend(check_test_notify_waiters_in_ast(
+                &file.rel_posix,
+                &file.ast,
+                false,
+            ));
+        }
+        let tests_dir = repo_root
+            .join("crates")
+            .join(krate.spec.dir_name)
+            .join("tests");
+        if tests_dir.is_dir() {
+            let mut test_files = Vec::new();
+            crate::arch::collect_rs_files(&tests_dir, &mut test_files);
+            for path in test_files {
+                let label = crate::arch::rel_posix(&path, repo_root);
+                match std::fs::read_to_string(&path)
+                    .map_err(|e| format!("{label}: 读取失败: {e}"))
+                    .and_then(|src| {
+                        syn::parse_file(&src).map_err(|e| format!("{label}: syn 解析失败: {e}"))
+                    }) {
+                    Ok(ast) => {
+                        violations.extend(check_test_notify_waiters_in_ast(&label, &ast, true));
+                    }
+                    Err(err) => violations.push(err),
+                }
+            }
+        }
+    }
+    violations
 }

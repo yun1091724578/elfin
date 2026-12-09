@@ -2,6 +2,7 @@ use super::state::{
     char_display_width, display_width, mask_sensitive_input, sanitize_terminal_text, EditorState,
     PromptOutcome,
 };
+use corin::core::sync::{Condvar, Mutex};
 use corin::core::CancelToken;
 use crossterm::cursor::{MoveToColumn, MoveUp};
 use crossterm::event::{
@@ -12,7 +13,6 @@ use crossterm::execute;
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode, size, Clear, ClearType};
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 static RAW_MODE_DEPTH: AtomicUsize = AtomicUsize::new(0);
@@ -631,7 +631,7 @@ pub fn watch_interrupt_crossterm(
     watcher_in_raw: &(Mutex<bool>, Condvar),
 ) {
     let set_raw_flag = |val: bool| {
-        let mut g = watcher_in_raw.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = watcher_in_raw.0.lock();
         *g = val;
         watcher_in_raw.1.notify_all();
     };

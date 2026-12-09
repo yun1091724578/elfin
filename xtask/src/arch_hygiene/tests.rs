@@ -538,3 +538,98 @@ fn readme_corin_version_sync_guard_catches_stale_version_drift() {
     let ok = check_readme_corin_version_sync_str(cargo, fresh_readme);
     assert!(ok.is_empty(), "matching versions must pass: {ok:?}");
 }
+
+#[test]
+fn sync_primitive_discipline_guard_rejects_std_locks_and_allows_corin_sync() {
+    use super::governance::check_sync_primitive_discipline_in_ast;
+
+    let bad_import =
+        syn::parse_file("use std::sync::{Arc, Mutex};\npub fn f() { let _ = Mutex::new(1); }\n")
+            .expect("parse");
+    let v1 = check_sync_primitive_discipline_in_ast("crates/demo/src/a.rs", &bad_import);
+    assert!(
+        v1.iter().any(|m| m.contains("std::sync::Mutex")),
+        "std::sync::Mutex import must fail: {v1:?}"
+    );
+
+    let bad_inline =
+        syn::parse_file("pub fn f() { let _ = std::sync::RwLock::new(1); }\n").expect("parse");
+    let v2 = check_sync_primitive_discipline_in_ast("crates/demo/src/b.rs", &bad_inline);
+    assert!(
+        v2.iter().any(|m| m.contains("std::sync::RwLock")),
+        "inline std::sync::RwLock path must fail: {v2:?}"
+    );
+
+    // Module-level import, alias, chained alias, and bottom-of-file import must all be caught.
+    let bad_mod_alias = syn::parse_file(
+        "pub fn f() { let _ = s::Mutex::new(1); let _ = rust_std::sync::Condvar::new(); }\n\
+         use std::sync as s;\n\
+         use std as rust_std;\n",
+    )
+    .expect("parse");
+    let v3 = check_sync_primitive_discipline_in_ast("crates/demo/src/alias.rs", &bad_mod_alias);
+    assert!(
+        v3.iter()
+            .any(|m| m.contains("std::sync::Mutex") && m.contains("std::sync::Condvar")),
+        "module-alias and bottom-import std::sync locks must fail: {v3:?}"
+    );
+
+    let bad_self_group = syn::parse_file(
+        "use std::sync::{self, Arc};\npub fn f() { let _ = sync::RwLock::new(1); }\n",
+    )
+    .expect("parse");
+    let v4 = check_sync_primitive_discipline_in_ast("crates/demo/src/group.rs", &bad_self_group);
+    assert!(
+        v4.iter().any(|m| m.contains("std::sync::RwLock")),
+        "self-group std::sync import must fail: {v4:?}"
+    );
+
+    let good = syn::parse_file(
+        "use corin::core::sync::{Mutex, RwLock};\n\
+         use std::sync::Arc;\n\
+         #[cfg(test)]\n\
+         mod tests { use std::sync::Mutex; }\n\
+         #[tokio::test]\n\
+         async fn standalone_test() { let _ = std::sync::Mutex::new(1); }\n",
+    )
+    .expect("parse");
+    let ok = check_sync_primitive_discipline_in_ast("crates/demo/src/c.rs", &good);
+    assert!(
+        ok.is_empty(),
+        "corin::core::sync, #[cfg(test)], and #[tokio::test] must pass: {ok:?}"
+    );
+}
+
+#[test]
+fn level_triggered_test_handshake_guard_rejects_notify_waiters_in_tests() {
+    use super::governance::check_test_notify_waiters_in_ast;
+
+    let bad_integration =
+        syn::parse_file("async fn t(n: &tokio::sync::Notify) { n.notify_waiters(); }\n")
+            .expect("parse");
+    let v1 = check_test_notify_waiters_in_ast("crates/demo/tests/t.rs", &bad_integration, true);
+    assert!(
+        v1.iter().any(|m| m.contains("notify_waiters")),
+        "integration test notify_waiters must fail: {v1:?}"
+    );
+
+    let bad_unit = syn::parse_file(
+        "pub fn prod(n: &tokio::sync::Notify) { n.notify_waiters(); }\n\
+         #[cfg(test)]\n\
+         mod tests { fn t(n: &tokio::sync::Notify) { n.notify_waiters(); } }\n\
+         #[tokio::test]\n\
+         async fn standalone(n: &tokio::sync::Notify) { n.notify_waiters(); }\n",
+    )
+    .expect("parse");
+    let v2 = check_test_notify_waiters_in_ast("crates/demo/src/lib.rs", &bad_unit, false);
+    assert!(
+        v2.iter().any(|m| m.contains("2 处")),
+        "both #[cfg(test)] and standalone #[tokio::test] notify_waiters must fail: {v2:?}"
+    );
+
+    let prod_only =
+        syn::parse_file("pub fn prod(n: &tokio::sync::Notify) { n.notify_waiters(); }\n")
+            .expect("parse");
+    let ok = check_test_notify_waiters_in_ast("crates/demo/src/lib.rs", &prod_only, false);
+    assert!(ok.is_empty(), "production notify_waiters must pass: {ok:?}");
+}

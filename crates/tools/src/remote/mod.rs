@@ -10,6 +10,7 @@ use crate::config::{
 use crate::error::{ToolsError, ToolsResult};
 use crate::service::TOOLS_SERVICE_KEY;
 use crate::wire_dispatch::{corin_error_to_payload, protocol_payload, TOOLS_STREAM_WINDOW};
+use corin::core::sync::{Mutex, RwLock};
 use corin::core::{
     BoxFuture, CallContext, Config, Ctx, Disposable, ErrorPayload, Plugin, StreamSink,
     ValidationError,
@@ -32,7 +33,7 @@ use elfin_contracts::{ToolsContract, ToolsContractService};
 use elfin_ir::{ToolExecutionOutput, ToolExecutionRequest, ToolSpec, MAX_SAFE_TIMEOUT_MS};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 pub const WIRE_PROTOCOL_VERSION: &str = "tools-wire/1";
@@ -363,16 +364,13 @@ pub fn resolve_worker_binary(configured: Option<&str>) -> ToolsResult<PathBuf> {
 /// subprocess (`engine@1` sees zero wire difference vs in-process [`crate::ToolsService`]).
 pub struct RemoteToolsService {
     config: Arc<RwLock<ToolsPluginConfig>>,
-    config_update_lock: std::sync::Mutex<()>,
+    config_update_lock: Mutex<()>,
     supervisor: Arc<WorkerSupervisor>,
 }
 
 impl RemoteToolsService {
     pub fn config(&self) -> ToolsPluginConfig {
-        self.config
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.config.read().clone()
     }
 
     /// Hot-update the worker's `ToolsPluginConfig` via a live `Configure` frame (no restart).
@@ -388,10 +386,7 @@ impl RemoteToolsService {
     where
         F: FnOnce(&mut ToolsPluginConfig) -> corin::core::Result<()>,
     {
-        let _guard = self
-            .config_update_lock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _guard = self.config_update_lock.lock();
         let mut next = self.config();
         mutate(&mut next)?;
         validate_config(&next).map_err(|issues| -> corin::core::Error {
@@ -402,7 +397,7 @@ impl RemoteToolsService {
                 "failed to serialize tools config: {e}"
             )))
         })?;
-        *self.config.write().unwrap_or_else(|e| e.into_inner()) = next;
+        *self.config.write() = next;
         self.supervisor
             .reconfigure(next_val)
             .map_err(|e| -> corin::core::Error { Box::new(ToolsError::Io(e.message)) })
@@ -412,16 +407,13 @@ impl RemoteToolsService {
     where
         F: FnOnce(&ToolsPluginConfig) -> ToolsResult<ToolsPluginConfig>,
     {
-        let _guard = self
-            .config_update_lock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _guard = self.config_update_lock.lock();
         let current = self.config();
         let next = build_next(&current)?;
         validate_config(&next).map_err(|issues| ToolsError::Config(issues.join("; ")))?;
         let next_val = serde_json::to_value(&next)
             .map_err(|e| ToolsError::Protocol(format!("failed to serialize tools config: {e}")))?;
-        *self.config.write().unwrap_or_else(|e| e.into_inner()) = next;
+        *self.config.write() = next;
         self.supervisor
             .reconfigure(next_val)
             .map_err(|e| ToolsError::Io(e.message))
@@ -604,10 +596,7 @@ impl RemoteToolsPlugin {
 
     /// Host-side control-plane handle to the currently mounted [`RemoteToolsService`].
     pub fn service(&self) -> Option<Arc<RemoteToolsService>> {
-        self.mounted
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.mounted.read().clone()
     }
 }
 
@@ -776,15 +765,15 @@ impl Plugin for RemoteToolsPlugin {
 
             let service = Arc::new(RemoteToolsService {
                 config: Arc::new(RwLock::new(tools_cfg)),
-                config_update_lock: std::sync::Mutex::new(()),
+                config_update_lock: Mutex::new(()),
                 supervisor,
             });
             ToolsContractService::provide(&ctx, Arc::clone(&service))?;
-            *mounted.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&service));
+            *mounted.write() = Some(Arc::clone(&service));
             let cleanup_mounted = Arc::clone(&mounted);
             ctx.effect(move |_| {
                 Disposable::sync(move || {
-                    let mut guard = cleanup_mounted.write().unwrap_or_else(|e| e.into_inner());
+                    let mut guard = cleanup_mounted.write();
                     if guard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &service)) {
                         *guard = None;
                     }

@@ -1,6 +1,7 @@
 use crate::app::close_on_error;
 use bytes::Bytes;
 use corin::core::run_blocking_io;
+use corin::core::sync::Mutex;
 use corin::core::{App, CallOptions, CancelToken};
 use elfin_context::ContextPlugin;
 use elfin_contracts::EngineContractClient;
@@ -16,7 +17,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Instant;
 
 use super::types::{LongHorizonReport, META_SEQ};
@@ -62,7 +63,7 @@ impl HttpTransport for KvCacheAccountingTransport {
             ));
         }
 
-        let mut st = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = self.0.lock();
         let now = Instant::now();
         if let Some(prev_t) = st.last_req_at.replace(now) {
             st.turn_latencies_us
@@ -352,7 +353,7 @@ async fn run_long_horizon_in_ws(ws: &Path) -> Result<LongHorizonReport, String> 
     let run_res = engine.run_with(req, CallOptions::new()).await;
     app.close().await;
 
-    let st = state.lock().unwrap_or_else(|e| e.into_inner());
+    let st = state.lock();
     let total_tokens = st
         .total_cached_tokens
         .saturating_add(st.total_uncached_tokens);

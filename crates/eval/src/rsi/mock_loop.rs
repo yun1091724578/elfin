@@ -1,6 +1,7 @@
 use crate::app::close_on_error;
 use bytes::Bytes;
 use corin::core::run_blocking_io;
+use corin::core::sync::Mutex;
 use corin::core::{App, CallOptions, CancelToken};
 use elfin_contracts::EngineContractClient;
 use elfin_engine::{
@@ -15,7 +16,7 @@ use futures_util::stream;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Instant;
 
 use super::harness::{
@@ -35,21 +36,13 @@ struct ScriptedRsiTransport {
 impl HttpTransport for ScriptedRsiTransport {
     async fn send(&self, req: HttpRequest) -> elfin_provider::Result<HttpResponse> {
         let body = String::from_utf8_lossy(&req.body).into_owned();
-        self.captured_requests
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(body);
-        let sse = self
-            .responses
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .pop_front()
-            .ok_or_else(|| {
-                ProviderError::new(
-                    ProviderErrorKind::Protocol,
-                    "scripted RSI SSE queue exhausted",
-                )
-            })?;
+        self.captured_requests.lock().push(body);
+        let sse = self.responses.lock().pop_front().ok_or_else(|| {
+            ProviderError::new(
+                ProviderErrorKind::Protocol,
+                "scripted RSI SSE queue exhausted",
+            )
+        })?;
         let bytes = Bytes::from(sse);
         Ok(HttpResponse {
             status: 200,
@@ -274,7 +267,6 @@ async fn run_proposer_round(
     }
     let saw_prompt = captured_requests
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .first()
         .map(|req_body| req_body.contains(round_id))
         .unwrap_or(false);

@@ -1,5 +1,6 @@
 use super::types::{run_store_op, SessionStore, StoreCallCtx};
 use crate::error::{preserve_remote_error, EngineError, EngineErrorKind, EngineResult};
+use corin::core::sync::RwLock;
 use corin::core::{BoxFuture, CallOptions, Ctx, ErrorPayload};
 use elfin_ir::{
     Message, SessionAppend, SessionAppendRequest, SessionContainsRequest, SessionDeleteRequest,
@@ -9,7 +10,7 @@ use elfin_ir::{
 };
 use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 
 struct StoredSession {
     version: u64,
@@ -43,7 +44,7 @@ impl SessionStore for InMemorySessionStore {
         let access_seq = Arc::clone(&self.access_seq);
         let session_id = session_id.to_string();
         Box::pin(async move {
-            let map = sessions.read().unwrap_or_else(|e| e.into_inner());
+            let map = sessions.read();
             let rec = map.get(&session_id).map(|entry| {
                 entry
                     .last_access_seq
@@ -69,7 +70,7 @@ impl SessionStore for InMemorySessionStore {
         let access_seq = Arc::clone(&self.access_seq);
         let session_id = session_id.to_string();
         Box::pin(async move {
-            let mut map = sessions.write().unwrap_or_else(|e| e.into_inner());
+            let mut map = sessions.write();
             let seq = Self::next_access_seq(&access_seq);
             match map.get_mut(&session_id) {
                 Some(entry) => {
@@ -126,35 +127,27 @@ impl SessionStore for InMemorySessionStore {
         let sessions = Arc::clone(&self.sessions);
         let session_id = session_id.to_string();
         Box::pin(async move {
-            sessions
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&session_id);
+            sessions.write().remove(&session_id);
             Ok(())
         })
     }
 
     fn session_count(&self) -> BoxFuture<EngineResult<usize>> {
         let sessions = Arc::clone(&self.sessions);
-        Box::pin(async move { Ok(sessions.read().unwrap_or_else(|e| e.into_inner()).len()) })
+        Box::pin(async move { Ok(sessions.read().len()) })
     }
 
     fn contains(&self, session_id: &str) -> BoxFuture<EngineResult<bool>> {
         let sessions = Arc::clone(&self.sessions);
         let session_id = session_id.to_string();
-        Box::pin(async move {
-            Ok(sessions
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .contains_key(&session_id))
-        })
+        Box::pin(async move { Ok(sessions.read().contains_key(&session_id)) })
     }
 
     fn evict_idle(&self, protected_ids: &HashSet<String>) -> BoxFuture<EngineResult<bool>> {
         let sessions = Arc::clone(&self.sessions);
         let protected = protected_ids.clone();
         Box::pin(async move {
-            let mut map = sessions.write().unwrap_or_else(|e| e.into_inner());
+            let mut map = sessions.write();
             let victim = map
                 .iter()
                 .filter(|(id, _)| !protected.contains(*id))
@@ -180,14 +173,7 @@ impl SessionStore for InMemorySessionStore {
             });
         }
         let sessions = Arc::clone(&self.sessions);
-        Box::pin(async move {
-            Ok(sessions
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .keys()
-                .cloned()
-                .collect())
-        })
+        Box::pin(async move { Ok(sessions.read().keys().cloned().collect()) })
     }
 
     fn fork_with_ctx(
@@ -216,7 +202,7 @@ impl SessionStore for InMemorySessionStore {
         let src_id = source_session_id.to_string();
         let target_id = target_session_id.to_string();
         Box::pin(async move {
-            let mut map = sessions.write().unwrap_or_else(|e| e.into_inner());
+            let mut map = sessions.write();
             if map.contains_key(&target_id) {
                 return Err(EngineError::new(
                     EngineErrorKind::SessionBusy,

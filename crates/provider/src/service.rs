@@ -12,6 +12,7 @@ use crate::types::{
     Api, AssistantMessage, Context, Model, ModelRef, OpenAiCompat, RetryConfig, StreamOptions,
     TimeoutConfig,
 };
+use corin::core::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use corin::core::{
     App as CorinApp, CancelToken, Ctx, ErrorPayload, Fiber, PushOutcome, SpawnScopedError,
     StreamSink,
@@ -20,20 +21,20 @@ use corin::CallContext;
 use elfin_contracts::ProviderContract;
 use elfin_ir::{ProviderCallRequest, WireModelSummary};
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
+use std::sync::{Arc, Weak};
 
 pub const PROVIDER_SERVICE_KEY: &str = "provider@1";
 
 fn read_state(lock: &RwLock<RegistryState>) -> RwLockReadGuard<'_, RegistryState> {
-    lock.read().unwrap_or_else(|e| e.into_inner())
+    lock.read()
 }
 
 fn write_state(lock: &RwLock<RegistryState>) -> RwLockWriteGuard<'_, RegistryState> {
-    lock.write().unwrap_or_else(|e| e.into_inner())
+    lock.write()
 }
 
 fn lock_batch(lock: &Mutex<CancelToken>) -> MutexGuard<'_, CancelToken> {
-    lock.lock().unwrap_or_else(|e| e.into_inner())
+    lock.lock()
 }
 
 #[derive(Clone)]
@@ -191,7 +192,7 @@ impl ProviderService {
     pub async fn close(&self) {
         self.cancel_all();
         if let Some(slot) = &self.owned_app {
-            let app = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+            let app = slot.lock().take();
             if let Some(app) = app {
                 app.close().await;
             }
@@ -985,32 +986,32 @@ mod tests {
     async fn s7_provider_service_recovers_from_poisoned_locks() {
         let svc = ProviderService::with_transport(Arc::new(NoopTransport));
 
-        // Poison `state` RwLock, `inflight_batch_cancel` Mutex, and `owned_app` Mutex.
+        // Panic while holding `state` RwLock, `inflight_batch_cancel` Mutex, and `owned_app` Mutex.
         let state_arc = Arc::clone(&svc.state);
-        let _ = std::thread::spawn(move || {
-            let _g = state_arc.write().unwrap();
+        assert!(std::thread::spawn(move || {
+            let _g = state_arc.write();
             panic!("poison state lock");
         })
-        .join();
-        assert!(svc.state.read().is_err());
+        .join()
+        .is_err());
 
         let batch_arc = Arc::clone(&svc.inflight_batch_cancel);
-        let _ = std::thread::spawn(move || {
-            let _g = batch_arc.lock().unwrap();
+        assert!(std::thread::spawn(move || {
+            let _g = batch_arc.lock();
             panic!("poison batch cancel lock");
         })
-        .join();
-        assert!(svc.inflight_batch_cancel.lock().is_err());
+        .join()
+        .is_err());
 
         let app_arc = Arc::clone(svc.owned_app.as_ref().expect("standalone owns app"));
-        let _ = std::thread::spawn(move || {
-            let _g = app_arc.lock().unwrap();
+        assert!(std::thread::spawn(move || {
+            let _g = app_arc.lock();
             panic!("poison owned_app lock");
         })
-        .join();
-        assert!(svc.owned_app.as_ref().unwrap().lock().is_err());
+        .join()
+        .is_err());
 
-        // Operations must recover via `into_inner()` without panicking.
+        // `corin::core::sync` locks never propagate poison (ADR 0016).
         assert!(svc.list_models().is_empty());
         svc.register_model(
             "m",

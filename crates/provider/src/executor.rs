@@ -11,11 +11,12 @@ use crate::types::{
     AssistantMessage, AssistantMessageEvent, Context, Model, RetryConfig, StopReason,
     StreamOptions, TimeoutConfig,
 };
+use corin::core::sync::Mutex;
 use futures_util::StreamExt;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const ERROR_BODY_READ_CAP: Duration = Duration::from_secs(5);
@@ -77,7 +78,7 @@ fn validate_limits_with_kind(limits: StreamLimits, kind: ProviderErrorKind) -> R
 }
 
 fn set_abort_reason(slot: &Mutex<Option<ProviderError>>, err: ProviderError) {
-    *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(err);
+    *slot.lock() = Some(err);
 }
 
 fn event_approx_bytes(ev: &AssistantMessageEvent) -> usize {

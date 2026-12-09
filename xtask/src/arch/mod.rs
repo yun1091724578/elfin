@@ -259,6 +259,13 @@ pub fn check_repo(repo_root: &Path) -> Vec<String> {
         crate::arch_hygiene::ASYNC_BLOCKING_IO_ALLOWLIST,
     ));
     violations.extend(crate::arch_hygiene::check_unsafe_code_policy(&parsed_src));
+    violations.extend(crate::arch_hygiene::check_sync_primitive_discipline(
+        &parsed_src,
+    ));
+    violations.extend(crate::arch_hygiene::check_test_level_triggered_handshakes(
+        repo_root,
+        &parsed_src,
+    ));
     violations.extend(crate::arch_hygiene::check_too_many_arguments_ratchet(
         &parsed_src,
     ));

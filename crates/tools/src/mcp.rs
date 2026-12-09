@@ -9,6 +9,7 @@
 
 use crate::error::{ToolsError, ToolsResult};
 use crate::wire_dispatch::{cancel_payload, protocol_payload, send_final_stream_frame};
+use corin::core::sync::{Mutex as SyncMutex, RwLock};
 use corin::core::{
     run_blocking_io, BlockingError, BoxFuture, CallContext, CancelToken, Config, Ctx, Disposable,
     Dyn, ErrorPayload, Plugin, StreamSink, ValidationError,
@@ -28,7 +29,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufReader, BufWriter};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, RwLock};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex as AsyncMutex;
 
@@ -153,7 +154,7 @@ pub fn validate_mcp_server_config(cfg: &McpServerConfig) -> std::result::Result<
 }
 
 struct McpSession {
-    child: Arc<StdMutex<ManagedChild>>,
+    child: Arc<SyncMutex<ManagedChild>>,
     stdin: BufWriter<ChildStdin>,
     stdout: BufReader<ChildStdout>,
 }
@@ -189,10 +190,10 @@ fn spawn_mcp_child(cfg: &McpServerConfig) -> std::io::Result<Child> {
 fn connect_mcp_session_sync(
     cfg: &McpServerConfig,
     next_id: &AtomicU64,
-    slot: &StdMutex<ChildSlotState>,
+    slot: &SyncMutex<ChildSlotState>,
     task_cancel: &CancelToken,
 ) -> ToolsResult<McpSession> {
-    if task_cancel.is_cancelled() || slot.lock().unwrap_or_else(|e| e.into_inner()).closed {
+    if task_cancel.is_cancelled() || slot.lock().closed {
         return Err(ToolsError::Io(format!(
             "MCP server `{}` client is closed or cancelled",
             cfg.name
@@ -223,7 +224,7 @@ fn connect_mcp_session_sync(
         ))
     })?;
     let child_arc = {
-        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = slot.lock();
         if guard.closed || task_cancel.is_cancelled() {
             drop(guard);
             managed.terminate_and_reap();
@@ -232,7 +233,7 @@ fn connect_mcp_session_sync(
                 cfg.name
             )));
         }
-        let arc = Arc::new(StdMutex::new(managed));
+        let arc = Arc::new(SyncMutex::new(managed));
         guard.active = Some(Arc::clone(&arc));
         arc
     };
@@ -275,10 +276,8 @@ fn connect_mcp_session_sync(
         Ok(())
     })();
     if let Err(err) = handshake_res {
-        slot.lock().unwrap_or_else(|e| e.into_inner()).active = None;
-        if let Ok(mut child_guard) = child_arc.lock() {
-            child_guard.terminate_and_reap();
-        }
+        slot.lock().active = None;
+        child_arc.lock().terminate_and_reap();
         return Err(err);
     }
     Ok(session)
@@ -393,7 +392,7 @@ fn read_jsonrpc_response<R: std::io::BufRead, W: std::io::Write>(
 
 struct ChildSlotState {
     closed: bool,
-    active: Option<Arc<StdMutex<ManagedChild>>>,
+    active: Option<Arc<SyncMutex<ManagedChild>>>,
 }
 
 /// Supervised stdio MCP client with lazy handshake, bounded NDJSON reads, and cooperative
@@ -401,7 +400,7 @@ struct ChildSlotState {
 pub struct McpClient {
     config: McpServerConfig,
     session: Arc<AsyncMutex<Option<McpSession>>>,
-    slot: Arc<StdMutex<ChildSlotState>>,
+    slot: Arc<SyncMutex<ChildSlotState>>,
     next_id: Arc<AtomicU64>,
 }
 
@@ -412,7 +411,7 @@ impl McpClient {
         Ok(Self {
             config,
             session: Arc::new(AsyncMutex::new(None)),
-            slot: Arc::new(StdMutex::new(ChildSlotState {
+            slot: Arc::new(SyncMutex::new(ChildSlotState {
                 closed: false,
                 active: None,
             })),
@@ -425,36 +424,25 @@ impl McpClient {
     }
 
     fn terminate_active_child_fast(&self) {
-        let child = self
-            .slot
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .active
-            .take();
+        let child = self.slot.lock().active.take();
         if let Some(child_arc) = child {
-            if let Ok(mut guard) = child_arc.lock() {
-                guard.terminate_fast();
-            }
+            child_arc.lock().terminate_fast();
         }
     }
 
     /// Terminate the active MCP server subprocess tree cleanly and prevent future respawns.
     pub fn close(&self) {
         let active = {
-            let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = self.slot.lock();
             guard.closed = true;
             guard.active.take()
         };
         if let Some(child_arc) = active {
-            if let Ok(mut guard) = child_arc.lock() {
-                guard.terminate_fast();
-            }
+            child_arc.lock().terminate_fast();
         }
         if let Ok(mut guard) = self.session.try_lock() {
             if let Some(sess) = guard.take() {
-                if let Ok(mut child) = sess.child.lock() {
-                    child.terminate_and_reap();
-                }
+                sess.child.lock().terminate_and_reap();
             }
         }
     }
@@ -466,7 +454,7 @@ impl McpClient {
         cancel: &CancelToken,
         timeout_override_ms: Option<u64>,
     ) -> std::result::Result<Value, (bool, ToolsError)> {
-        if self.slot.lock().unwrap_or_else(|e| e.into_inner()).closed {
+        if self.slot.lock().closed {
             return Err((
                 false,
                 ToolsError::Io(format!(
@@ -482,11 +470,9 @@ impl McpClient {
             }
             g = self.session.lock() => g,
         };
-        if self.slot.lock().unwrap_or_else(|e| e.into_inner()).closed {
+        if self.slot.lock().closed {
             if let Some(sess) = guard.take() {
-                if let Ok(mut child) = sess.child.lock() {
-                    child.terminate_and_reap();
-                }
+                sess.child.lock().terminate_and_reap();
             }
             return Err((
                 false,
@@ -519,12 +505,10 @@ impl McpClient {
         let io_fut = run_blocking_io(rpc_cancel_for_blocking, move |task_cancel| {
             let mut session = match existing {
                 Some(s) => {
-                    let mut st = slot.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut st = slot.lock();
                     if st.closed || task_cancel.is_cancelled() {
                         drop(st);
-                        if let Ok(mut child) = s.child.lock() {
-                            child.terminate_and_reap();
-                        }
+                        s.child.lock().terminate_and_reap();
                         return Err(ToolsError::Io(
                             "MCP call cancelled before write".to_string(),
                         ));
@@ -534,11 +518,9 @@ impl McpClient {
                 }
                 None => connect_mcp_session_sync(&cfg, &next_id, &slot, task_cancel)?,
             };
-            if task_cancel.is_cancelled() || slot.lock().unwrap_or_else(|e| e.into_inner()).closed {
-                slot.lock().unwrap_or_else(|e| e.into_inner()).active = None;
-                if let Ok(mut child) = session.child.lock() {
-                    child.terminate_and_reap();
-                }
+            if task_cancel.is_cancelled() || slot.lock().closed {
+                slot.lock().active = None;
+                session.child.lock().terminate_and_reap();
                 return Err(ToolsError::Io(
                     "MCP call cancelled before write".to_string(),
                 ));
@@ -552,10 +534,8 @@ impl McpClient {
             });
             request_sent_blocking.store(true, Ordering::Release);
             if let Err(err) = send_jsonrpc_line(&mut session.stdin, &req, &cfg.name) {
-                slot.lock().unwrap_or_else(|e| e.into_inner()).active = None;
-                if let Ok(mut child) = session.child.lock() {
-                    child.terminate_and_reap();
-                }
+                slot.lock().active = None;
+                session.child.lock().terminate_and_reap();
                 return Err(err);
             }
             match read_jsonrpc_response(
@@ -567,10 +547,8 @@ impl McpClient {
             ) {
                 Ok(res) => Ok((session, res)),
                 Err(err) => {
-                    slot.lock().unwrap_or_else(|e| e.into_inner()).active = None;
-                    if let Ok(mut child) = session.child.lock() {
-                        child.terminate_and_reap();
-                    }
+                    slot.lock().active = None;
+                    session.child.lock().terminate_and_reap();
                     Err(err)
                 }
             }
@@ -603,14 +581,12 @@ impl McpClient {
             res = &mut io_fut => res,
         };
 
-        self.slot.lock().unwrap_or_else(|e| e.into_inner()).active = None;
+        self.slot.lock().active = None;
 
         match outcome {
             Ok(Ok((sess, val))) => {
-                if self.slot.lock().unwrap_or_else(|e| e.into_inner()).closed {
-                    if let Ok(mut child) = sess.child.lock() {
-                        child.terminate_and_reap();
-                    }
+                if self.slot.lock().closed {
+                    sess.child.lock().terminate_and_reap();
                     return Err((
                         true,
                         ToolsError::Io(format!(
@@ -955,10 +931,7 @@ impl McpToolsPlugin {
 
     /// Host-side control-plane handle to the currently mounted [`McpToolsService`].
     pub fn service(&self) -> Option<Arc<McpToolsService>> {
-        self.mounted
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.mounted.read().clone()
     }
 }
 
@@ -1014,15 +987,14 @@ impl Plugin for McpToolsPlugin {
                 );
                 ctx.provide(&service_key, dyn_service)?;
             }
-            *mounted.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&svc));
+            *mounted.write() = Some(Arc::clone(&svc));
             let cleanup_mounted = Arc::clone(&mounted);
             let close_svc = Arc::clone(&svc);
             ctx.effect(move |_| {
                 Disposable::new(move || {
                     Box::pin(async move {
                         {
-                            let mut guard =
-                                cleanup_mounted.write().unwrap_or_else(|e| e.into_inner());
+                            let mut guard = cleanup_mounted.write();
                             if guard
                                 .as_ref()
                                 .is_some_and(|cur| Arc::ptr_eq(cur, &close_svc))

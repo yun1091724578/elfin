@@ -1,6 +1,7 @@
 use crate::app::close_on_error;
 use bytes::Bytes;
 use corin::core::run_blocking_io;
+use corin::core::sync::Mutex;
 use corin::core::{App, CallOptions, CancelToken};
 use elfin_contracts::EngineContractClient;
 use elfin_engine::{
@@ -15,7 +16,7 @@ use serde_json::json;
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Instant;
 
 use crate::rsi::LiveRsiConfig;
@@ -229,14 +230,9 @@ struct ScriptedMetaTransport(Arc<Mutex<VecDeque<String>>>);
 #[async_trait::async_trait]
 impl HttpTransport for ScriptedMetaTransport {
     async fn send(&self, _req: HttpRequest) -> elfin_provider::Result<HttpResponse> {
-        let sse = self
-            .0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .pop_front()
-            .ok_or_else(|| {
-                ProviderError::new(ProviderErrorKind::Protocol, "scripted meta SSE exhausted")
-            })?;
+        let sse = self.0.lock().pop_front().ok_or_else(|| {
+            ProviderError::new(ProviderErrorKind::Protocol, "scripted meta SSE exhausted")
+        })?;
         let bytes = Bytes::from(sse);
         Ok(HttpResponse {
             status: 200,

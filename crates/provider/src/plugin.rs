@@ -1,9 +1,10 @@
 use crate::config::{validate_config_complete, ProviderPluginConfig};
 use crate::service::{ProviderService, PROVIDER_SERVICE_KEY};
 use crate::transport::HttpTransport;
+use corin::core::sync::RwLock;
 use corin::core::{BoxFuture, Config, Ctx, Disposable, Plugin, ValidationError};
 use elfin_contracts::ProviderContractService;
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, OnceLock};
 
 /// T1 Corin plugin that mounts [`ProviderService`] on key `"provider@1"` via
 /// [`ProviderContractService`].
@@ -41,10 +42,7 @@ impl ProviderPlugin {
 
     /// Host-side control-plane handle to the currently mounted [`ProviderService`].
     pub fn service(&self) -> Option<Arc<ProviderService>> {
-        self.mounted
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.mounted.read().clone()
     }
 }
 
@@ -125,11 +123,11 @@ impl Plugin for ProviderPlugin {
             }
 
             ProviderContractService::provide(&ctx, Arc::clone(&service))?;
-            *mounted.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&service));
+            *mounted.write() = Some(Arc::clone(&service));
             let mounted_clear = Arc::clone(&mounted);
             ctx.effect(move |_| {
                 Disposable::sync(move || {
-                    let mut slot = mounted_clear.write().unwrap_or_else(|e| e.into_inner());
+                    let mut slot = mounted_clear.write();
                     if slot.as_ref().is_some_and(|s| Arc::ptr_eq(s, &service)) {
                         *slot = None;
                     }

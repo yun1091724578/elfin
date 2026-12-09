@@ -11,12 +11,13 @@ use crate::sandbox::WorkspaceSandbox;
 use crate::shell::{exec_shell_with_sink, shell_spec};
 use crate::wire_dispatch::{cancel_payload, send_final_stream_frame};
 use crate::write_tool::{delete_file_spec, exec_delete_file, exec_write_file, write_file_spec};
+use corin::core::sync::RwLock;
 use corin::core::{
     run_blocking_io, BlockingError, CallContext, CancelToken, ErrorPayload, StreamSink,
 };
 use elfin_contracts::ToolsContract;
 use elfin_ir::{ToolExecutionOutput, ToolExecutionRequest, ToolSpec};
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 
 pub const TOOLS_SERVICE_KEY: &str = "tools@1";
 
@@ -45,10 +46,7 @@ impl ToolsService {
     }
 
     pub fn config(&self) -> ToolsPluginConfig {
-        self.config
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.config.read().clone()
     }
 
     /// Hot-update runtime configuration (used by Corin `volatile_paths` / `apply_volatile`).
@@ -64,7 +62,7 @@ impl ToolsService {
     where
         F: FnOnce(&mut ToolsPluginConfig) -> corin::core::Result<()>,
     {
-        let mut guard = self.config.write().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.config.write();
         let mut next = guard.clone();
         update(&mut next)?;
         if next.workspace_root != guard.workspace_root {

@@ -1,10 +1,11 @@
 use crate::config::{validate_config, SessionPluginConfig, MIN_MAX_SESSION_FILE_BYTES};
 use crate::error::run_blocking_io;
 use crate::service::SessionService;
+use corin::core::sync::RwLock;
 use corin::core::{BoxFuture, Config, Ctx, Disposable, Plugin, ValidationError};
 use elfin_contracts::SessionContractService;
 use elfin_ir::SESSION_SERVICE_KEY;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 
 /// Corin Tier-1 plugin mounting persistent JSONL [`SessionService`] on `"session@1"`.
 ///
@@ -22,10 +23,7 @@ impl SessionPlugin {
 
     /// Host-side control-plane handle to the currently mounted [`SessionService`].
     pub fn service(&self) -> Option<Arc<SessionService>> {
-        self.mounted
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.mounted.read().clone()
     }
 }
 
@@ -86,11 +84,11 @@ impl Plugin for SessionPlugin {
                 .map_err(|e| -> corin::core::Error { e.to_string().into() })?,
             );
             SessionContractService::provide(&ctx, Arc::clone(&service))?;
-            *mounted.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&service));
+            *mounted.write() = Some(Arc::clone(&service));
             let mounted_clear = Arc::clone(&mounted);
             ctx.effect(move |_| {
                 Disposable::sync(move || {
-                    let mut slot = mounted_clear.write().unwrap_or_else(|e| e.into_inner());
+                    let mut slot = mounted_clear.write();
                     if slot.as_ref().is_some_and(|s| Arc::ptr_eq(s, &service)) {
                         *slot = None;
                     }

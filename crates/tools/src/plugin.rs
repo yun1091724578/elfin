@@ -3,9 +3,10 @@ use crate::config::{
     ToolsPluginConfig, TOOLS_VOLATILE_PATHS,
 };
 use crate::service::{ToolsService, TOOLS_SERVICE_KEY};
+use corin::core::sync::RwLock;
 use corin::core::{BoxFuture, Config, Ctx, Disposable, Plugin, ValidationError};
 use elfin_contracts::ToolsContractService;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 
 /// Corin Tier-1 plugin mounting [`ToolsService`] on service key `"tools@1"`.
 pub struct ToolsPlugin {
@@ -27,10 +28,7 @@ impl ToolsPlugin {
 
     /// Host-side control-plane handle to the currently mounted [`ToolsService`].
     pub fn service(&self) -> Option<Arc<ToolsService>> {
-        self.mounted
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.mounted.read().clone()
     }
 }
 
@@ -98,11 +96,11 @@ impl Plugin for ToolsPlugin {
                 ToolsService::new(parsed).map_err(|e| -> corin::core::Error { Box::new(e) })?,
             );
             ToolsContractService::provide(&ctx, Arc::clone(&service))?;
-            *mounted.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&service));
+            *mounted.write() = Some(Arc::clone(&service));
             let cleanup_mounted = Arc::clone(&mounted);
             ctx.effect(move |_| {
                 Disposable::sync(move || {
-                    let mut guard = cleanup_mounted.write().unwrap_or_else(|e| e.into_inner());
+                    let mut guard = cleanup_mounted.write();
                     if guard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &service)) {
                         *guard = None;
                     }

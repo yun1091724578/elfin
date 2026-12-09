@@ -973,10 +973,7 @@ impl CliService {
             let user_prompt = if pending_shell_context.is_empty() {
                 trimmed.to_string()
             } else {
-                let prefix = pending_shell_context
-                    .drain(..)
-                    .collect::<Vec<_>>()
-                    .join("\n\n");
+                let prefix = std::mem::take(&mut pending_shell_context).join("\n\n");
                 format!("[Local shell output]\n{prefix}\n\n{trimmed}")
             };
             let mut req = RunRequest::user_text(&session_id, user_prompt);

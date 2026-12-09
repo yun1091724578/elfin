@@ -11,10 +11,11 @@ use crate::session::{
     SessionStore, SystemClock, SESSION_SERVICE_KEY,
 };
 use crate::tools::TOOLS_SERVICE_KEY;
+use corin::core::sync::RwLock;
 use corin::core::{BoxFuture, Config, Ctx, Disposable, Inject, Plugin, ValidationError};
 use elfin_contracts::EngineContractService;
 use elfin_ir::{APPROVAL_SERVICE_KEY, MAX_SAFE_TIMEOUT_MS};
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 
 /// Corin T1 plugin mounting [`EngineService`] on service key `"engine@1"`.
 ///
@@ -58,10 +59,7 @@ impl EnginePlugin {
     /// Host-side control-plane handle to the currently mounted [`EngineService`].
     /// Cross-service callers must use [`elfin_contracts::EngineContractClient`].
     pub fn service(&self) -> Option<Arc<EngineService>> {
-        self.mounted
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.mounted.read().clone()
     }
 
     /// Inject an externally owned [`SessionStore`] (for cross-reload retention or custom
@@ -394,11 +392,11 @@ impl Plugin for EnginePlugin {
                 .map_err(|e| -> corin::core::Error { e.to_string().into() })?,
             );
             EngineContractService::provide(&ctx, Arc::clone(&service))?;
-            *mounted.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&service));
+            *mounted.write() = Some(Arc::clone(&service));
             let cleanup_mounted = Arc::clone(&mounted);
             ctx.effect(move |_| {
                 Disposable::sync(move || {
-                    let mut guard = cleanup_mounted.write().unwrap_or_else(|e| e.into_inner());
+                    let mut guard = cleanup_mounted.write();
                     if guard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &service)) {
                         *guard = None;
                     }

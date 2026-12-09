@@ -10,6 +10,7 @@ use crate::types::{
 };
 use bytes::Bytes;
 use corin::core::run_blocking_io;
+use corin::core::sync::Mutex;
 use corin::core::{App, CallOptions, CancelToken, TraceRecord, TraceSink};
 use elfin_contracts::EngineContractClient;
 use elfin_engine::{
@@ -26,7 +27,7 @@ use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Instant;
 
 static EVAL_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -37,17 +38,12 @@ struct ScriptedEvalTransport(Arc<Mutex<VecDeque<String>>>);
 #[async_trait::async_trait]
 impl HttpTransport for ScriptedEvalTransport {
     async fn send(&self, _req: HttpRequest) -> elfin_provider::Result<HttpResponse> {
-        let sse = self
-            .0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .pop_front()
-            .ok_or_else(|| {
-                ProviderError::new(
-                    ProviderErrorKind::Protocol,
-                    "scripted eval SSE queue exhausted",
-                )
-            })?;
+        let sse = self.0.lock().pop_front().ok_or_else(|| {
+            ProviderError::new(
+                ProviderErrorKind::Protocol,
+                "scripted eval SSE queue exhausted",
+            )
+        })?;
         let bytes = Bytes::from(sse);
         Ok(HttpResponse {
             status: 200,
@@ -61,10 +57,7 @@ struct TraceCollector(Arc<Mutex<Vec<TraceRecord>>>);
 
 impl TraceSink for TraceCollector {
     fn record(&self, record: TraceRecord) {
-        self.0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(record);
+        self.0.lock().push(record);
     }
 }
 
@@ -307,7 +300,7 @@ impl EvalRunner {
                         CallOptions::new(),
                     )
                     .await;
-                let trace_snapshot = traces.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let trace_snapshot = traces.lock().clone();
                 for tr in &trace_snapshot {
                     if let Some(sha) = tr.variant_sha256.as_deref() {
                         if !sha.is_empty() {
@@ -449,7 +442,7 @@ impl EvalRunner {
             }
         }
 
-        let trace_spans = traces.lock().unwrap_or_else(|e| e.into_inner()).len();
+        let trace_spans = traces.lock().len();
         app.close().await;
         let _ = run_blocking_io(CancelToken::new(), move |_| cleanup_dir_sync(&root_dir)).await;
 

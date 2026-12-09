@@ -1,4 +1,5 @@
 use crate::app::close_on_error;
+use corin::core::sync::Mutex;
 use corin::core::{App, TraceRecord, TraceSink};
 use corin_process::supervisor::WorkerSpec;
 use corin_process::{
@@ -9,7 +10,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Instant;
 
 pub(crate) static RSI_WS_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -191,10 +192,7 @@ pub(crate) struct TraceCollector(Arc<Mutex<Vec<TraceRecord>>>);
 
 impl TraceSink for TraceCollector {
     fn record(&self, record: TraceRecord) {
-        self.0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(record);
+        self.0.lock().push(record);
     }
 }
 
@@ -216,6 +214,8 @@ pub(crate) fn compile_worker_sync(
     let out = ws.join(output_name);
     let mut cmd = Command::new(&rustc);
     cmd.current_dir(ws).arg(&src).arg("-o").arg(&out);
+    #[cfg(all(windows, target_env = "gnu"))]
+    cmd.args(["-C", "link-self-contained=yes"]);
     let output = crate::proc_exec::run_command_with_timeout(
         &mut cmd,
         std::time::Duration::from_secs(120),
@@ -253,7 +253,14 @@ pub fn rustc_shell_command(output_name: &str) -> String {
     } else {
         rustc
     };
-    format!("{quoted_rustc} worker.rs -o {output_name}")
+    #[cfg(all(windows, target_env = "gnu"))]
+    {
+        format!("{quoted_rustc} -C link-self-contained=yes worker.rs -o {output_name}")
+    }
+    #[cfg(not(all(windows, target_env = "gnu")))]
+    {
+        format!("{quoted_rustc} worker.rs -o {output_name}")
+    }
 }
 
 pub fn build_text_transform_schema() -> MethodIoSchema {
@@ -338,11 +345,7 @@ pub(crate) async fn evaluate_worker_cases(
     worker: &MountedWorker,
     cases: &[EvalWorkloadCase],
 ) -> WorkerEvalStats {
-    let start_idx = worker
-        .traces
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .len();
+    let start_idx = worker.traces.lock().len();
     let mut passed = 0usize;
     let mut errors = 0usize;
     let mut latencies_us = Vec::with_capacity(cases.len());
@@ -396,8 +399,7 @@ pub(crate) async fn evaluate_worker_cases(
         latencies_us[idx]
     };
 
-    let observed_shas: BTreeSet<String> = worker.traces.lock().unwrap_or_else(|e| e.into_inner())
-        [start_idx..]
+    let observed_shas: BTreeSet<String> = worker.traces.lock()[start_idx..]
         .iter()
         .filter_map(|r| r.variant_sha256.as_deref().map(str::to_string))
         .collect();
@@ -425,16 +427,8 @@ pub(crate) async fn run_canary_shadow_diff(
     candidate: &MountedWorker,
     cases: &[EvalWorkloadCase],
 ) -> ShadowDiffResult {
-    let base_start = baseline
-        .traces
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .len();
-    let cand_start = candidate
-        .traces
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .len();
+    let base_start = baseline.traces.lock().len();
+    let cand_start = candidate.traces.lock().len();
 
     let mut baseline_errors = 0usize;
     let mut candidate_errors = 0usize;
@@ -494,12 +488,12 @@ pub(crate) async fn run_canary_shadow_diff(
     };
 
     let mut observed_shas = BTreeSet::new();
-    for tr in &baseline.traces.lock().unwrap_or_else(|e| e.into_inner())[base_start..] {
+    for tr in &baseline.traces.lock()[base_start..] {
         if let Some(sha) = tr.variant_sha256.as_deref() {
             observed_shas.insert(sha.to_string());
         }
     }
-    for tr in &candidate.traces.lock().unwrap_or_else(|e| e.into_inner())[cand_start..] {
+    for tr in &candidate.traces.lock()[cand_start..] {
         if let Some(sha) = tr.variant_sha256.as_deref() {
             observed_shas.insert(sha.to_string());
         }
