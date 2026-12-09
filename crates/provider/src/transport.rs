@@ -17,7 +17,7 @@ pub type ByteStream = Pin<Box<dyn Stream<Item = Result<Bytes>> + Send>>;
 pub struct HttpRequest {
     pub url: String,
     pub headers: BTreeMap<String, String>,
-    pub body: Vec<u8>,
+    pub body: Bytes,
 }
 
 impl fmt::Debug for HttpRequest {
@@ -849,7 +849,7 @@ mod tests {
             .send(HttpRequest {
                 url: "https://user:secret@203.0.113.1/v1?api_key=sk-123".to_string(),
                 headers: BTreeMap::new(),
-                body: Vec::new(),
+                body: Bytes::new(),
             })
             .await
             .err()
@@ -903,7 +903,7 @@ mod tests {
                 HttpRequest {
                     url: "http://127.0.0.1/v1".to_string(),
                     headers: BTreeMap::new(),
-                    body: b"{}".to_vec(),
+                    body: Bytes::from_static(b"{}"),
                 },
                 abort_reason,
             )
@@ -935,7 +935,7 @@ mod tests {
             .send(HttpRequest {
                 url: "http://127.0.0.1/v1".to_string(),
                 headers: BTreeMap::new(),
-                body: b"{}".to_vec(),
+                body: Bytes::from_static(b"{}"),
             })
             .await
             .unwrap();

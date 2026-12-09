@@ -624,7 +624,16 @@ async fn invoke_tools_service(
     let mut final_output: Option<ToolExecutionOutput> = None;
     let stream_fut = async {
         while let Some(item) = stream.next().await? {
-            if let Ok(frame) = serde_json::from_value::<ToolStreamFrame>(item.clone()) {
+            let is_stream_frame = matches!(
+                item.get("type").and_then(serde_json::Value::as_str),
+                Some("delta" | "final")
+            );
+            if is_stream_frame {
+                let Ok(frame) = serde_json::from_value::<ToolStreamFrame>(item) else {
+                    return Ok::<_, corin::core::Error>(Some(ToolExecutionOutput::err_text(
+                        "tools@1::execute returned invalid stream item",
+                    )));
+                };
                 match frame {
                     ToolStreamFrame::Delta { stream, delta } => {
                         if let Some(tx) = delta_tx.as_ref() {

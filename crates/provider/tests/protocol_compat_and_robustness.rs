@@ -348,7 +348,7 @@ async fn batch2_invalid_header_is_non_retryable_bad_request_while_network_error_
         .send(HttpRequest {
             url: model.base_url.clone(),
             headers: BTreeMap::from([("x-bad".into(), "line1\r\nline2".into())]),
-            body: Vec::new(),
+            body: bytes::Bytes::new(),
         })
         .await
         .err()
@@ -876,7 +876,7 @@ async fn sse_cr_retry_after_tool_collision_and_usage_invariants() {
         .send(HttpRequest {
             url: "http://x.local".to_string(),
             headers: BTreeMap::from([("authorization".to_string(), "Bearer sk-1".to_string())]),
-            body: vec![],
+            body: bytes::Bytes::new(),
         })
         .await;
     let entries = rec.entries();
@@ -886,7 +886,7 @@ async fn sse_cr_retry_after_tool_collision_and_usage_invariants() {
         .send(HttpRequest {
             url: "http://x.local".to_string(),
             headers: BTreeMap::new(),
-            body: vec![],
+            body: bytes::Bytes::new(),
         })
         .await
         .err()

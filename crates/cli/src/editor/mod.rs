@@ -2,9 +2,9 @@ mod state;
 mod terminal;
 
 pub use state::{
-    append_history_sync, default_history_path, display_width, load_history_sync,
-    mask_sensitive_input, sanitize_terminal_text, scan_workspace_files_sync, should_record_history,
-    CompletionItem, EditorState, PromptOutcome,
+    append_history_sync, char_display_width, default_history_path, display_width,
+    load_history_sync, mask_sensitive_input, sanitize_terminal_text, scan_workspace_files_sync,
+    should_record_history, CompletionItem, EditorState, PromptOutcome,
 };
 pub use terminal::{
     is_raw_mode_active, read_prompt_crossterm, read_single_approval_key_crossterm,

@@ -1,5 +1,5 @@
-use crate::editor::display_width;
 pub use crate::editor::sanitize_terminal_text;
+use crate::editor::{char_display_width, display_width};
 
 pub struct MarkdownStreamRenderer {
     color: bool,
@@ -348,8 +348,9 @@ fn wrap_markdown_cell(raw: &str, max_col_width: usize) -> Vec<String> {
             cur_plain_w = 0;
             continue;
         }
-        let cw = display_width(&ch.to_string());
-        if cur_plain_w + cw > max_w && !cur.is_empty() {
+        let cw = char_display_width(ch);
+        let is_marker = matches!(ch, '`' | '*' | '_' | '[' | ']' | '~');
+        if !is_marker && cur_plain_w + cw > max_w && !cur.is_empty() {
             // Avoid breaking inside inline ASCII word when a space exists nearby.
             if let Some(space_pos) = cur.rfind(' ') {
                 let tail = cur[space_pos + 1..].to_string();
@@ -366,11 +367,17 @@ fn wrap_markdown_cell(raw: &str, max_col_width: usize) -> Vec<String> {
             cur.clear();
             if ch != ' ' {
                 cur.push(ch);
+                cur_plain_w = cw;
+            } else {
+                cur_plain_w = 0;
             }
-            cur_plain_w = display_width(&strip_inline_markers(&cur));
         } else {
             cur.push(ch);
-            cur_plain_w = display_width(&strip_inline_markers(&cur));
+            if is_marker {
+                cur_plain_w = display_width(&strip_inline_markers(&cur));
+            } else {
+                cur_plain_w += cw;
+            }
         }
     }
     if !cur.is_empty() || lines.is_empty() {

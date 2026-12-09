@@ -542,8 +542,18 @@ fn is_wide_char(c: char) -> bool {
     )
 }
 
+pub fn char_display_width(c: char) -> usize {
+    if c.is_control() {
+        0
+    } else if is_wide_char(c) {
+        2
+    } else {
+        1
+    }
+}
+
 pub fn display_width(s: &str) -> usize {
-    s.chars().map(|c| if is_wide_char(c) { 2 } else { 1 }).sum()
+    s.chars().map(char_display_width).sum()
 }
 
 pub fn mask_sensitive_input(text: &str, cursor_byte: usize) -> (String, usize) {

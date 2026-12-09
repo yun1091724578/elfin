@@ -1194,7 +1194,7 @@ async fn loopback_guard_bypasses_injected_proxy_and_blocks_injected_redirects() 
         .send(HttpRequest {
             url: format!("http://{target_addr}/v1/chat/completions"),
             headers: BTreeMap::new(),
-            body: Vec::new(),
+            body: bytes::Bytes::new(),
         })
         .await
         .expect("loopback target must succeed directly without following 302 or hitting proxy");

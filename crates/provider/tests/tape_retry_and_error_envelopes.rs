@@ -23,7 +23,7 @@ async fn url_redaction_timeout_validation_http_date_http200_and_refusal_replay()
         HttpRequest {
             url: "https://user:secret_pass@api.example.com/v1?api_key=SECRET_QTOKEN#frag".into(),
             headers: BTreeMap::new(),
-            body: vec![],
+            body: bytes::Bytes::new(),
         }
     );
     assert!(!req_dbg.contains("secret_pass"));
@@ -351,7 +351,7 @@ async fn built_request_reqwest_url_redaction_tape_retry_and_error_candidates() {
                 "http://127.0.0.1:{closed_port}/v1/chat/completions?api_key=SYNTH_NET_TOKEN"
             ),
             headers: BTreeMap::new(),
-            body: b"{}".to_vec(),
+            body: bytes::Bytes::from_static(b"{}"),
         })
         .await
         .err()

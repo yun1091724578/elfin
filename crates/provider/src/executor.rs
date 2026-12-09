@@ -224,7 +224,7 @@ pub async fn run_stream(params: RunStreamParams) {
     let mut request = HttpRequest {
         url: built.url,
         headers: built.headers,
-        body: body_bytes,
+        body: bytes::Bytes::from(body_bytes),
     };
 
     let max_retries = retry.max_retries;
@@ -274,7 +274,7 @@ pub async fn run_stream(params: RunStreamParams) {
                     stripped_stream_options = true;
                     match to_canonical_json_vec(&payload) {
                         Ok(b) => {
-                            request.body = b;
+                            request.body = bytes::Bytes::from(b);
                             continue;
                         }
                         Err(e) => {
