@@ -769,6 +769,16 @@ async fn bench_search_files_release_matrix() {
             5,
         ),
         (
+            "regex_complex_no_literal",
+            json!({
+                "path": "big.txt",
+                "query": "([a-z0-9_]+|alpha|beta|gamma|delta)+[0-9]+[a-z]+(rs|toml|md)",
+                "regex": true,
+                "case_sensitive": true
+            }),
+            10,
+        ),
+        (
             "multi_file_max_results",
             json!({ "path": "multi", "query": "target_symbol_", "regex": false, "max_results": 20 }),
             30,

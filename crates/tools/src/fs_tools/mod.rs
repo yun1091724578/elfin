@@ -13,6 +13,7 @@
 mod common;
 mod edit;
 mod read;
+mod regex_engine;
 mod search;
 #[cfg(test)]
 mod tests;
