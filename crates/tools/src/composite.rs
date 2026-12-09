@@ -1,8 +1,10 @@
 //! Composite `"tools@1"` aggregator merging multiple `ExternService` delegates
 //! (e.g. local [`crate::ToolsService`] + [`crate::McpToolsService`]) under a single `"tools@1"` contract.
 
+use crate::config::{apply_volatile_tools_config, TOOLS_VOLATILE_PATHS};
 use crate::mcp::McpToolsService;
-use crate::service::TOOLS_SERVICE_KEY;
+use crate::remote::{build_remote_tools_service, RemoteToolsConfig, RemoteToolsService};
+use crate::service::{ToolsService, TOOLS_SERVICE_KEY};
 use crate::wire_dispatch::{corin_error_to_payload, protocol_payload, send_final_stream_frame};
 use corin::core::sync::RwLock;
 use corin::core::{
@@ -201,6 +203,9 @@ impl ToolsContract for CompositeToolsService {
 pub struct CompositeToolsPlugin {
     delegates: Vec<Arc<dyn ExternService>>,
     mcp_services: Vec<Arc<McpToolsService>>,
+    local_service: Option<Arc<ToolsService>>,
+    remote_config: Option<RemoteToolsConfig>,
+    mounted_remote: Arc<RwLock<Option<Arc<RemoteToolsService>>>>,
 }
 
 impl CompositeToolsPlugin {
@@ -208,11 +213,28 @@ impl CompositeToolsPlugin {
         Self {
             delegates,
             mcp_services: Vec::new(),
+            local_service: None,
+            remote_config: None,
+            mounted_remote: Arc::new(RwLock::new(None)),
         }
     }
 
     pub fn with_tools_contract<T: ToolsContract + 'static>(mut self, svc: Arc<T>) -> Self {
         self.delegates.push(ToolsContractService::adapter(svc));
+        self
+    }
+
+    /// Attach a local in-process [`ToolsService`] delegate and enable `apply_volatile` forwarding.
+    pub fn with_local_service(mut self, svc: Arc<ToolsService>) -> Self {
+        self.local_service = Some(Arc::clone(&svc));
+        self.delegates.push(ToolsContractService::adapter(svc));
+        self
+    }
+
+    /// Attach a process-isolated [`RemoteToolsService`] delegate built and fiber-attached inside
+    /// `Plugin::apply`, enabling `--isolate-tools` + MCP composition and `apply_volatile` forwarding.
+    pub fn with_remote_tools_config(mut self, cfg: RemoteToolsConfig) -> Self {
+        self.remote_config = Some(cfg);
         self
     }
 
@@ -238,10 +260,58 @@ impl Plugin for CompositeToolsPlugin {
         vec![TOOLS_SERVICE_KEY.to_string()]
     }
 
+    fn volatile_paths(&self) -> Vec<String> {
+        if self.local_service.is_some() || self.remote_config.is_some() {
+            TOOLS_VOLATILE_PATHS
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect()
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn apply_volatile(&self, _ctx: &Ctx, values: &[(String, Config)]) -> corin::core::Result<()> {
+        if let Some(local) = &self.local_service {
+            local.update_config(|cfg| apply_volatile_tools_config(cfg, values))?;
+            return Ok(());
+        }
+        if let Some(remote) = self.mounted_remote.read().as_ref() {
+            remote.update_tools_config(|cfg| apply_volatile_tools_config(cfg, values))?;
+            return Ok(());
+        }
+        Err("elfin-composite-tools has no volatile-configurable tools delegate".into())
+    }
+
     fn apply(&self, ctx: Ctx, _config: Config) -> BoxFuture<corin::core::Result<()>> {
-        let svc = Arc::new(CompositeToolsService::new(self.delegates.clone()));
+        let mut delegates = self.delegates.clone();
         let mcp_services = self.mcp_services.clone();
+        let remote_config = self.remote_config.clone();
+        let mounted_remote = Arc::clone(&self.mounted_remote);
         Box::pin(async move {
+            if let Some(rcfg) = remote_config {
+                let remote_svc = build_remote_tools_service(&ctx, rcfg, None).await?;
+                delegates.insert(
+                    0,
+                    ToolsContractService::adapter(
+                        Arc::clone(&remote_svc) as Arc<dyn ToolsContract>
+                    ),
+                );
+                *mounted_remote.write() = Some(Arc::clone(&remote_svc));
+                let cleanup_remote = Arc::clone(&mounted_remote);
+                ctx.effect(move |_| {
+                    Disposable::sync(move || {
+                        let mut guard = cleanup_remote.write();
+                        if guard
+                            .as_ref()
+                            .is_some_and(|cur| Arc::ptr_eq(cur, &remote_svc))
+                        {
+                            *guard = None;
+                        }
+                    })
+                });
+            }
+            let svc = Arc::new(CompositeToolsService::new(delegates));
             for mcp in mcp_services {
                 ctx.effect(move |_| {
                     Disposable::new(move || {

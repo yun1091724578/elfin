@@ -46,6 +46,8 @@ pub(crate) fn write_file_spec() -> ToolSpec {
         }),
         strict: None,
     })
+    .with_idempotent(true)
+    .with_source("builtin")
 }
 
 /// Execute `write_file` inside the workspace sandbox with cooperative cancellation.
@@ -249,6 +251,8 @@ pub(crate) fn delete_file_spec() -> ToolSpec {
         }),
         strict: None,
     })
+    .with_destructive(true)
+    .with_source("builtin")
 }
 
 #[derive(Deserialize)]

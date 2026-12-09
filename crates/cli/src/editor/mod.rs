@@ -8,7 +8,7 @@ pub use state::{
 };
 pub use terminal::{
     is_raw_mode_active, read_prompt_crossterm, read_single_approval_key_crossterm,
-    select_menu_crossterm, watch_interrupt_crossterm,
+    select_menu_crossterm, watch_interrupt_crossterm, watch_interrupt_or_steer_crossterm,
 };
 
 #[cfg(test)]

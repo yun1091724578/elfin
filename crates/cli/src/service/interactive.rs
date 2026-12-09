@@ -101,7 +101,7 @@ impl CliService {
         if self.config.continue_latest && session_id != self.config.session_id {
             renderer.render_info(&format!("continued latest session -> `{session_id}`"));
         }
-        if self.provider.is_some()
+        if self.provider_client.is_some()
             && !self.settings_have_key(&Self::effective_settings(
                 &active_settings,
                 runtime_api_key.as_deref(),
@@ -278,22 +278,17 @@ impl CliService {
                         Err(err) => renderer.render_error(&engine_error_message(&err)),
                     },
                     SlashCommand::Shell => {
-                        if let Some(tools) = &self.tools {
-                            let mut next = tools.config();
-                            next.enable_shell = !next.enable_shell;
-                            match tools.apply_config(next.clone()) {
-                                Ok(()) => renderer.render_info(&format!(
+                        if let Some(toggle) = &self.shell_toggle {
+                            match toggle() {
+                                Ok(enabled) => renderer.render_info(&format!(
                                     "shell tool {}",
-                                    if next.enable_shell {
-                                        "enabled"
-                                    } else {
-                                        "disabled"
-                                    }
+                                    if enabled { "enabled" } else { "disabled" }
                                 )),
-                                Err(e) => renderer.render_error(&e.to_string()),
+                                Err(e) => renderer.render_error(&e),
                             }
                         } else {
-                            renderer.render_error("shell toggle requires local in-process tools@1");
+                            renderer
+                                .render_error("shell toggle requires a workspace tools@1 plugin");
                         }
                     }
                     SlashCommand::Reasoning(None) => {

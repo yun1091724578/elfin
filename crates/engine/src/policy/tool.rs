@@ -35,6 +35,12 @@ pub struct ToolCallContext {
     pub read_only: bool,
     /// `true` when `tools@1::list` declared `ToolSpec.parallel_safe == true`.
     pub parallel_safe: bool,
+    /// `true` when `tools@1::list` declared `ToolSpec.destructive == true`.
+    pub destructive: bool,
+    /// `true` when `tools@1::list` declared `ToolSpec.open_world == true`.
+    pub open_world: bool,
+    /// Optional logical origin from `ToolSpec.source` (e.g. `"builtin"`, `"mcp:<server>"`).
+    pub source: Option<String>,
     /// Trailing identical or period-2 oscillating call streak immediately preceding this call.
     pub consecutive_identical_calls: u32,
 }

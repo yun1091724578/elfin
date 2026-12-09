@@ -62,6 +62,8 @@ fn exec_req(name: &str, arguments: Value) -> ToolExecutionRequest {
         name: name.to_string(),
         arguments,
         timeout_ms: None,
+        session_id: None,
+        run_id: None,
     }
 }
 

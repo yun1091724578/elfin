@@ -410,6 +410,9 @@ pub(crate) async fn execute_single_tool_with_deltas(
         arguments: call.arguments.clone(),
         read_only: spec.is_some_and(|s| s.read_only),
         parallel_safe: spec.is_some_and(|s| s.parallel_safe),
+        destructive: spec.is_some_and(|s| s.destructive),
+        open_world: spec.is_some_and(|s| s.open_world),
+        source: spec.and_then(|s| s.source.clone()),
         consecutive_identical_calls: meta.consecutive_identical_calls,
     };
 
@@ -481,7 +484,7 @@ pub(crate) async fn execute_single_tool_with_deltas(
     let output = match invoke_tools_service(
         ctx,
         call,
-        tool_ctx.arguments.clone(),
+        &tool_ctx,
         deadline,
         &tool_cancel,
         clock,
@@ -547,7 +550,7 @@ fn find_error_payload<'a>(
 async fn invoke_tools_service(
     ctx: &Ctx,
     call: &PendingCall,
-    arguments: Value,
+    tool_ctx: &ToolCallContext,
     deadline: Option<tokio::time::Instant>,
     tool_cancel: &CancelToken,
     clock: &dyn Clock,
@@ -570,8 +573,10 @@ async fn invoke_tools_service(
     let req = ToolExecutionRequest {
         tool_call_id: call.id.clone(),
         name: call.name.clone(),
-        arguments,
+        arguments: tool_ctx.arguments.clone(),
         timeout_ms,
+        session_id: Some(tool_ctx.session_id.clone()),
+        run_id: Some(tool_ctx.run_id.clone()),
     };
 
     let started = tokio::time::Instant::now();
@@ -829,6 +834,7 @@ mod tests {
                 }),
             ],
             is_error: false,
+            metadata: None,
         };
         truncate_tool_output_with_limits(&mut out, 1024, 1024);
         assert!(out

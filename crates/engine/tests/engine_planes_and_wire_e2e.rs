@@ -1405,6 +1405,7 @@ async fn t9f_head_tail_truncation_turn_cap_and_image_cap() {
                             }),
                         ],
                         is_error: false,
+                        metadata: None,
                     }),
                     _ => unreachable!(),
                 }

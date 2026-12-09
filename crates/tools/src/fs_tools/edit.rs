@@ -70,6 +70,7 @@ pub(crate) fn edit_file_spec() -> ToolSpec {
         }),
         strict: None,
     })
+    .with_source("builtin")
 }
 
 #[derive(Deserialize)]

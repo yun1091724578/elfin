@@ -2,11 +2,16 @@ use crate::config::{resolve_ui_mode, CliPluginConfig, ResolvedUiMode};
 use crate::io::TerminalIo;
 use crate::render::{Renderer, TurnStats};
 use corin::core::{to_error_payload, AsyncStream, CallOptions, CancelToken, Ctx, ResolveError};
-use elfin_contracts::EngineContractClient;
+use elfin_contracts::{EngineContractClient, ProviderContractClient};
 use elfin_engine::{AgentEventEnvelope, EngineErrorKind, RunRequest, RunResult, RunStatus};
-use elfin_provider::ProviderService;
+use elfin_ir::{SteerRequest, UserContent};
+use elfin_provider::ProviderPluginConfig;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+
+pub type ProviderConfigUpdater =
+    Arc<dyn Fn(&ProviderPluginConfig) -> Result<(), String> + Send + Sync>;
+pub type ShellToggleFn = Arc<dyn Fn() -> Result<bool, String> + Send + Sync>;
 
 pub const CLI_SERVICE_KEY: &str = "cli@1";
 
@@ -89,8 +94,9 @@ impl PermissionMode {
 pub struct CliService {
     pub(crate) engine: EngineContractClient,
     pub(crate) lifecycle_cancel: CancelToken,
-    pub(crate) provider: Option<Arc<ProviderService>>,
-    pub(crate) tools: Option<Arc<elfin_tools::ToolsService>>,
+    pub(crate) provider_client: Option<ProviderContractClient>,
+    pub(crate) provider_config_updater: Option<ProviderConfigUpdater>,
+    pub(crate) shell_toggle: Option<ShellToggleFn>,
     pub(crate) config: CliPluginConfig,
     pub(crate) io: Arc<dyn TerminalIo>,
     pub(crate) auto_approve: Arc<AtomicBool>,
@@ -104,21 +110,12 @@ impl CliService {
         config: CliPluginConfig,
         io: Arc<dyn TerminalIo>,
     ) -> Self {
-        Self::with_provider(engine, lifecycle_cancel, None, config, io)
-    }
-
-    pub fn with_provider(
-        engine: EngineContractClient,
-        lifecycle_cancel: CancelToken,
-        provider: Option<Arc<ProviderService>>,
-        config: CliPluginConfig,
-        io: Arc<dyn TerminalIo>,
-    ) -> Self {
         Self {
             engine,
             lifecycle_cancel,
-            provider,
-            tools: None,
+            provider_client: None,
+            provider_config_updater: None,
+            shell_toggle: None,
             config,
             io,
             auto_approve: Arc::new(AtomicBool::new(false)),
@@ -126,8 +123,18 @@ impl CliService {
         }
     }
 
-    pub fn with_tools(mut self, tools: Option<Arc<elfin_tools::ToolsService>>) -> Self {
-        self.tools = tools;
+    pub fn with_provider_client(mut self, client: Option<ProviderContractClient>) -> Self {
+        self.provider_client = client;
+        self
+    }
+
+    pub fn with_provider_config_updater(mut self, updater: Option<ProviderConfigUpdater>) -> Self {
+        self.provider_config_updater = updater;
+        self
+    }
+
+    pub fn with_shell_toggle(mut self, toggle: Option<ShellToggleFn>) -> Self {
+        self.shell_toggle = toggle;
         self
     }
 
@@ -139,6 +146,26 @@ impl CliService {
     pub fn with_runtime_api_key(mut self, key: Option<String>) -> Self {
         self.runtime_api_key = key.filter(|k| !k.trim().is_empty());
         self
+    }
+
+    /// Enqueue a live mid-run steer message on `engine@1::steer` for `session_id`.
+    pub async fn steer(&self, session_id: &str, text: &str) -> Result<bool, String> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Ok(false);
+        }
+        let resp = self
+            .engine
+            .steer_with(
+                SteerRequest {
+                    session_id: session_id.to_string(),
+                    content: vec![UserContent::text(trimmed)],
+                },
+                self.engine_call_opts(),
+            )
+            .await
+            .map_err(|e| engine_error_message(&e))?;
+        Ok(resp.queued > 0)
     }
 
     pub fn of(ctx: &Ctx) -> Result<Arc<Self>, ResolveError> {
@@ -196,6 +223,7 @@ impl CliService {
             Some(ext) => CancelToken::link_all([&self.lifecycle_cancel, &ext]),
             None => self.lifecycle_cancel.child(),
         };
+        let steer_session_id = req.session_id.clone();
         let mut stream = match self.engine.run_stream_with(
             req,
             CallOptions::new().with_cancel(effective_cancel.clone()),
@@ -225,6 +253,7 @@ impl CliService {
             let watch_stop = Arc::new(AtomicBool::new(false));
             let _stop_guard = StopFlagGuard(Arc::clone(&watch_stop));
             let stop_after = Arc::clone(&watch_stop);
+            let (steer_tx, mut steer_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
             let stream_fut = async {
                 let result = consume_engine_stream(&mut stream, |envelope| {
                     turn_renderer.on_event(&envelope);
@@ -233,10 +262,21 @@ impl CliService {
                 stop_after.store(true, Ordering::Release);
                 result
             };
-            let watch_fut = self
-                .io
-                .watch_interrupt(effective_cancel.clone(), Arc::clone(&watch_stop));
-            let (result, _) = tokio::join!(stream_fut, watch_fut);
+            let watch_fut = self.io.watch_live_control(
+                effective_cancel.clone(),
+                Arc::clone(&watch_stop),
+                steer_tx,
+            );
+            let steer_fut = async {
+                while let Some(msg) = steer_rx.recv().await {
+                    match self.steer(&steer_session_id, &msg).await {
+                        Ok(true) => renderer.render_info("steer queued for active run"),
+                        Ok(false) => renderer.render_info("no active run to steer"),
+                        Err(err) => renderer.render_error(&format!("steer failed: {err}")),
+                    }
+                }
+            };
+            let (result, _, _) = tokio::join!(stream_fut, watch_fut, steer_fut);
             result
         } else {
             consume_engine_stream(&mut stream, |envelope| {

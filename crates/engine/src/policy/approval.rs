@@ -97,6 +97,9 @@ impl ApprovalContract for SessionApprovalService {
             arguments: req.arguments,
             read_only: req.read_only,
             parallel_safe: req.parallel_safe,
+            destructive: req.destructive,
+            open_world: req.open_world,
+            source: req.source,
             consecutive_identical_calls: req.consecutive_identical_calls,
         };
         match fallback.approve(tool_ctx, ctx.cancel().clone()).await {
@@ -124,16 +127,32 @@ impl ApprovalContract for SessionApprovalService {
 
     async fn allow_session_tool(
         &self,
+        ctx: CallContext,
         session_id: String,
         tool_name: String,
     ) -> std::result::Result<bool, ErrorPayload> {
+        if ctx.is_cancelled() {
+            return Err(ErrorPayload::new("approval allow_session_tool cancelled")
+                .with_code("host_cancel")
+                .with_category("cancel")
+                .with_certainty("not_executed")
+                .with_retry("safe"));
+        }
         Ok(self.allow_session_tool_sync(&session_id, &tool_name))
     }
 
     async fn clear_session_rules(
         &self,
+        ctx: CallContext,
         session_id: String,
     ) -> std::result::Result<bool, ErrorPayload> {
+        if ctx.is_cancelled() {
+            return Err(ErrorPayload::new("approval clear_session_rules cancelled")
+                .with_code("host_cancel")
+                .with_category("cancel")
+                .with_certainty("not_executed")
+                .with_retry("safe"));
+        }
         Ok(self.clear_session_rules_sync(&session_id))
     }
 }
@@ -256,6 +275,9 @@ impl ApprovalProvider for CorinApprovalProvider {
                 arguments: req.arguments,
                 read_only: req.read_only,
                 parallel_safe: req.parallel_safe,
+                destructive: req.destructive,
+                open_world: req.open_world,
+                source: req.source,
                 consecutive_identical_calls: req.consecutive_identical_calls,
             };
             let resp = ApprovalContractClient::new(&ctx)
@@ -356,6 +378,9 @@ mod tests {
                     arguments: serde_json::json!({ "command": "echo hi" }),
                     read_only: false,
                     parallel_safe: false,
+                    destructive: true,
+                    open_world: true,
+                    source: Some("builtin".to_string()),
                     consecutive_identical_calls: 0,
                 },
                 caller_cancel,

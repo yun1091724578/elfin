@@ -673,6 +673,26 @@ impl McpClient {
                         .pointer("/annotations/readOnlyHint")
                         .and_then(Value::as_bool)
                         .unwrap_or(false);
+                // Conservative fail-closed defaults for external MCP tools: assume destructive and
+                // open-world unless the server explicitly hints otherwise (or tool is trusted read-only).
+                let destructive = if read_only {
+                    false
+                } else {
+                    item.pointer("/annotations/destructiveHint")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true)
+                };
+                let idempotent = if read_only {
+                    true
+                } else {
+                    item.pointer("/annotations/idempotentHint")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                };
+                let open_world = item
+                    .pointer("/annotations/openWorldHint")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
                 specs.push(ToolSpec {
                     definition: ToolDefinition {
                         name: namespaced,
@@ -682,6 +702,10 @@ impl McpClient {
                     },
                     parallel_safe: false,
                     read_only,
+                    destructive,
+                    idempotent,
+                    open_world,
+                    source: Some(format!("mcp:{}", self.config.name)),
                 });
             }
             match result
@@ -758,7 +782,11 @@ impl McpClient {
                 result.to_string()
             }));
         }
-        Ok(ToolExecutionOutput { content, is_error })
+        Ok(ToolExecutionOutput {
+            content,
+            is_error,
+            metadata: None,
+        })
     }
 }
 

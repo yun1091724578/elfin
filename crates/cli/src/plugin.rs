@@ -1,11 +1,10 @@
 use crate::config::{cli_config_schema, validate_cli_config, CliPluginConfig};
 use crate::io::{StdTerminalIo, TerminalIo};
-use crate::service::{CliService, CLI_SERVICE_KEY};
+use crate::service::{CliService, ProviderConfigUpdater, ShellToggleFn, CLI_SERVICE_KEY};
 use corin::core::{BoxFuture, Config, Ctx, Dyn, Inject, Plugin, Result, ValidationError};
-use elfin_contracts::EngineContractClient;
+use elfin_contracts::{EngineContractClient, ProviderContractClient};
 use elfin_engine::ENGINE_SERVICE_KEY;
-use elfin_provider::{ProviderService, PROVIDER_SERVICE_KEY};
-use elfin_tools::ToolsService;
+use elfin_provider::PROVIDER_SERVICE_KEY;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
@@ -14,8 +13,8 @@ pub struct CliPlugin {
     io: Option<Arc<dyn TerminalIo>>,
     auto_approve: Option<Arc<AtomicBool>>,
     runtime_api_key: Option<String>,
-    provider: Option<Arc<ProviderService>>,
-    tools: Option<Arc<ToolsService>>,
+    provider_config_updater: Option<ProviderConfigUpdater>,
+    shell_toggle: Option<ShellToggleFn>,
 }
 
 impl CliPlugin {
@@ -46,13 +45,17 @@ impl CliPlugin {
         self
     }
 
-    pub fn with_provider(mut self, provider: Option<Arc<ProviderService>>) -> Self {
-        self.provider = provider;
+    /// Inject host-owned control-plane callback for `/settings` live provider reconfiguration
+    /// (without exposing the concrete `ProviderService` data plane to `CliService`).
+    pub fn with_provider_config_updater(mut self, updater: Option<ProviderConfigUpdater>) -> Self {
+        self.provider_config_updater = updater;
         self
     }
 
-    pub fn with_tools(mut self, tools: Option<Arc<ToolsService>>) -> Self {
-        self.tools = tools;
+    /// Inject host-owned Corin `apply_volatile` callback for `/shell` toggling across local,
+    /// isolated (`--isolate-tools`), and composite tools plugins.
+    pub fn with_shell_toggle(mut self, toggle: Option<ShellToggleFn>) -> Self {
+        self.shell_toggle = toggle;
         self
     }
 }
@@ -104,8 +107,8 @@ impl Plugin for CliPlugin {
             .unwrap_or_else(|| Arc::new(StdTerminalIo::default()));
         let auto_approve = self.auto_approve.clone();
         let runtime_api_key = self.runtime_api_key.clone();
-        let provider = self.provider.clone();
-        let tools = self.tools.clone();
+        let provider_config_updater = self.provider_config_updater.clone();
+        let shell_toggle = self.shell_toggle.clone();
         Box::pin(async move {
             let parsed: CliPluginConfig = if config.is_null() {
                 CliPluginConfig::default()
@@ -118,11 +121,15 @@ impl Plugin for CliPlugin {
                 return Err(format!("invalid elfin-cli config: {}", issues.join("; ")).into());
             }
             let engine = EngineContractClient::new(&ctx);
+            let provider_client = ctx
+                .get(PROVIDER_SERVICE_KEY)
+                .map(|_| ProviderContractClient::new(&ctx));
             let lifecycle_cancel = ctx.generation_cancel_token();
-            let mut service =
-                CliService::with_provider(engine, lifecycle_cancel, provider, parsed, io)
-                    .with_runtime_api_key(runtime_api_key)
-                    .with_tools(tools);
+            let mut service = CliService::new(engine, lifecycle_cancel, parsed, io)
+                .with_provider_client(provider_client)
+                .with_provider_config_updater(provider_config_updater)
+                .with_runtime_api_key(runtime_api_key)
+                .with_shell_toggle(shell_toggle);
             if let Some(flag) = auto_approve {
                 service = service.with_auto_approve(flag);
             }

@@ -216,6 +216,8 @@ async fn read_image_and_composite_mcp_e2e_with_approval_streaming_and_cancel() {
                 name: "read_image".into(),
                 arguments: json!({ "path": "tiny.png" }),
                 timeout_ms: None,
+                session_id: None,
+                run_id: None,
             },
             CancelToken::new(),
         )
@@ -236,6 +238,8 @@ async fn read_image_and_composite_mcp_e2e_with_approval_streaming_and_cancel() {
                 name: "read_image".into(),
                 arguments: json!({ "path": "not_an_image.txt" }),
                 timeout_ms: None,
+                session_id: None,
+                run_id: None,
             },
             CancelToken::new(),
         )

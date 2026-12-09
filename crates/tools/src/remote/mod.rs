@@ -681,8 +681,106 @@ impl Plugin for RemoteToolsPlugin {
     }
 
     fn apply(&self, ctx: Ctx, config: Config) -> BoxFuture<corin::core::Result<()>> {
-        let custom_launcher = self.launcher.clone();
-        let mounted = Arc::clone(&self.mounted);
+        Self::apply_inner(
+            ctx,
+            config,
+            self.launcher.clone(),
+            Arc::clone(&self.mounted),
+        )
+    }
+}
+
+/// Build and fiber-attach a [`RemoteToolsService`] from a validated [`RemoteToolsConfig`].
+///
+/// Shared by [`RemoteToolsPlugin`] and [`crate::CompositeToolsPlugin`] so `--isolate-tools` can
+/// compose cleanly with MCP delegates while preserving identical worker supervision and disposal.
+pub(crate) async fn build_remote_tools_service(
+    ctx: &Ctx,
+    parsed: RemoteToolsConfig,
+    custom_launcher: Option<Arc<dyn ProcessLauncher>>,
+) -> corin::core::Result<Arc<RemoteToolsService>> {
+    if let Err(issues) = validate_remote_config(&parsed) {
+        return Err(format!("invalid elfin-tools-remote config: {}", issues.join("; ")).into());
+    }
+
+    let root = parsed
+        .tools
+        .resolve_workspace_root()
+        .map_err(|e| -> corin::core::Error { Box::new(e) })?;
+    let worker_bin = resolve_worker_binary(parsed.worker_path.as_deref())
+        .map_err(|e| -> corin::core::Error { Box::new(e) })?;
+
+    let mut tools_cfg = parsed.tools.clone();
+    // Pin resolved workspace_root so worker always uses the exact validated directory.
+    tools_cfg.workspace_root = Some(
+        strip_windows_verbatim_prefix(&root)
+            .to_string_lossy()
+            .into_owned(),
+    );
+
+    let sandbox_policy = parsed.sandbox_policy();
+    let mut spec = WorkerSpec::new(worker_bin, root, tools_cfg.shell_env_allowlist.clone());
+    spec.protocol_version = WIRE_PROTOCOL_VERSION.to_string();
+    spec.error_codes = tools_wire_error_codes();
+    let has_max_frame_flag = parsed
+        .worker_args
+        .iter()
+        .any(|a| a == "--max-frame-bytes" || a.starts_with("--max-frame-bytes="));
+    spec.args = parsed.worker_args;
+    if !has_max_frame_flag
+        && (spec.args.is_empty() || parsed.max_frame_bytes != DEFAULT_MAX_FRAME_BYTES)
+    {
+        spec.args.push("--max-frame-bytes".to_string());
+        spec.args.push(parsed.max_frame_bytes.to_string());
+    }
+    spec.inherit_all_env = parsed.worker_inherit_all_env;
+    spec.expected_sha256 = parsed.worker_sha256;
+    spec.max_frame_bytes = parsed.max_frame_bytes;
+    spec.handshake_timeout = Duration::from_millis(parsed.handshake_timeout_ms);
+    spec.heartbeat_interval = Duration::from_millis(parsed.heartbeat_interval_ms);
+    spec.heartbeat_timeout = Duration::from_millis(parsed.heartbeat_timeout_ms);
+    spec.shutdown_grace = Duration::from_millis(parsed.shutdown_grace_ms);
+    spec.backoff_base = Duration::from_millis(parsed.backoff_base_ms);
+    spec.backoff_max = Duration::from_millis(parsed.backoff_max_ms);
+    spec.max_restarts_in_window = parsed.max_restarts_in_window;
+    spec.restart_window = Duration::from_millis(parsed.restart_window_ms);
+    spec.circuit_cooldown = Duration::from_millis(parsed.circuit_cooldown_ms);
+    spec.job_limits = JobLimits {
+        job_memory_limit_bytes: parsed.job_memory_limit_bytes,
+        active_process_limit: parsed.active_process_limit,
+    };
+    spec.sandbox = sandbox_policy;
+    if let Some(launcher) = custom_launcher {
+        spec.launcher = Some(launcher);
+    }
+
+    let initial_val = serde_json::to_value(&tools_cfg)
+        .map_err(|e| -> corin::core::Error { format!("serialize tools config: {e}").into() })?;
+    let supervisor = WorkerSupervisor::new(spec, initial_val);
+    supervisor.attach_to_fiber(ctx)?;
+
+    if parsed.eager_start {
+        let cancel = ctx.generation_cancel_token();
+        supervisor
+            .ensure_ready(&cancel)
+            .await
+            .map_err(|e| e.to_corin_error())?;
+    }
+
+    Ok(Arc::new(RemoteToolsService {
+        config: Arc::new(RwLock::new(tools_cfg)),
+        config_update_lock: Mutex::new(()),
+        supervisor,
+    }))
+}
+
+impl RemoteToolsPlugin {
+    fn apply_inner(
+        ctx: Ctx,
+        config: Config,
+        custom_launcher: Option<Arc<dyn ProcessLauncher>>,
+        mounted: Arc<RwLock<Option<Arc<RemoteToolsService>>>>,
+    ) -> BoxFuture<corin::core::Result<()>> {
         Box::pin(async move {
             let parsed: RemoteToolsConfig = if config.is_null() {
                 RemoteToolsConfig::default()
@@ -691,83 +789,7 @@ impl Plugin for RemoteToolsPlugin {
                     format!("invalid elfin-tools-remote config: {e}").into()
                 })?
             };
-            if let Err(issues) = validate_remote_config(&parsed) {
-                return Err(
-                    format!("invalid elfin-tools-remote config: {}", issues.join("; ")).into(),
-                );
-            }
-
-            let root = parsed
-                .tools
-                .resolve_workspace_root()
-                .map_err(|e| -> corin::core::Error { Box::new(e) })?;
-            let worker_bin = resolve_worker_binary(parsed.worker_path.as_deref())
-                .map_err(|e| -> corin::core::Error { Box::new(e) })?;
-
-            let mut tools_cfg = parsed.tools.clone();
-            // Pin resolved workspace_root so worker always uses the exact validated directory.
-            tools_cfg.workspace_root = Some(
-                strip_windows_verbatim_prefix(&root)
-                    .to_string_lossy()
-                    .into_owned(),
-            );
-
-            let sandbox_policy = parsed.sandbox_policy();
-            let mut spec = WorkerSpec::new(worker_bin, root, tools_cfg.shell_env_allowlist.clone());
-            spec.protocol_version = WIRE_PROTOCOL_VERSION.to_string();
-            spec.error_codes = tools_wire_error_codes();
-            let has_max_frame_flag = parsed
-                .worker_args
-                .iter()
-                .any(|a| a == "--max-frame-bytes" || a.starts_with("--max-frame-bytes="));
-            spec.args = parsed.worker_args;
-            if !has_max_frame_flag
-                && (spec.args.is_empty() || parsed.max_frame_bytes != DEFAULT_MAX_FRAME_BYTES)
-            {
-                spec.args.push("--max-frame-bytes".to_string());
-                spec.args.push(parsed.max_frame_bytes.to_string());
-            }
-            spec.inherit_all_env = parsed.worker_inherit_all_env;
-            spec.expected_sha256 = parsed.worker_sha256;
-            spec.max_frame_bytes = parsed.max_frame_bytes;
-            spec.handshake_timeout = Duration::from_millis(parsed.handshake_timeout_ms);
-            spec.heartbeat_interval = Duration::from_millis(parsed.heartbeat_interval_ms);
-            spec.heartbeat_timeout = Duration::from_millis(parsed.heartbeat_timeout_ms);
-            spec.shutdown_grace = Duration::from_millis(parsed.shutdown_grace_ms);
-            spec.backoff_base = Duration::from_millis(parsed.backoff_base_ms);
-            spec.backoff_max = Duration::from_millis(parsed.backoff_max_ms);
-            spec.max_restarts_in_window = parsed.max_restarts_in_window;
-            spec.restart_window = Duration::from_millis(parsed.restart_window_ms);
-            spec.circuit_cooldown = Duration::from_millis(parsed.circuit_cooldown_ms);
-            spec.job_limits = JobLimits {
-                job_memory_limit_bytes: parsed.job_memory_limit_bytes,
-                active_process_limit: parsed.active_process_limit,
-            };
-            spec.sandbox = sandbox_policy;
-            if let Some(launcher) = custom_launcher {
-                spec.launcher = Some(launcher);
-            }
-
-            let initial_val =
-                serde_json::to_value(&tools_cfg).map_err(|e| -> corin::core::Error {
-                    format!("serialize tools config: {e}").into()
-                })?;
-            let supervisor = WorkerSupervisor::new(spec, initial_val);
-            supervisor.attach_to_fiber(&ctx)?;
-
-            if parsed.eager_start {
-                let cancel = ctx.generation_cancel_token();
-                supervisor
-                    .ensure_ready(&cancel)
-                    .await
-                    .map_err(|e| e.to_corin_error())?;
-            }
-
-            let service = Arc::new(RemoteToolsService {
-                config: Arc::new(RwLock::new(tools_cfg)),
-                config_update_lock: Mutex::new(()),
-                supervisor,
-            });
+            let service = build_remote_tools_service(&ctx, parsed, custom_launcher).await?;
             ToolsContractService::provide(&ctx, Arc::clone(&service))?;
             *mounted.write() = Some(Arc::clone(&service));
             let cleanup_mounted = Arc::clone(&mounted);

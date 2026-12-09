@@ -21,7 +21,7 @@ impl CliService {
         effective
     }
 
-    pub(crate) fn collect_provider_aliases(
+    pub(crate) async fn collect_provider_aliases(
         &self,
         settings: &CliSettings,
         current_model: &str,
@@ -37,13 +37,14 @@ impl CliService {
         };
         let provider_name = preset.name();
         let mut existing_aliases: Vec<String> = Vec::new();
-        if let Some(provider) = &self.provider {
-            existing_aliases = provider
-                .list_models()
-                .into_iter()
-                .filter(|(_, m)| m.provider == provider_name)
-                .map(|(alias, _)| alias)
-                .collect();
+        if let Some(provider) = &self.provider_client {
+            if let Ok(models) = provider.list_models_with(self.engine_call_opts()).await {
+                existing_aliases = models
+                    .into_iter()
+                    .filter(|m| m.provider == provider_name)
+                    .map(|m| m.alias)
+                    .collect();
+            }
         }
         if current_model != "default" && !existing_aliases.iter().any(|a| a == current_model) {
             existing_aliases.push(current_model.to_string());
@@ -138,9 +139,12 @@ impl CliService {
     ) -> Result<String, String> {
         let prev_effective = Self::effective_settings(prev, prev_runtime_key);
         let next_effective = Self::effective_settings(next, next_runtime_key);
-        let (_, prev_aliases) = self.collect_provider_aliases(&prev_effective, current_model)?;
-        let (preset, next_aliases) =
-            self.collect_provider_aliases(&next_effective, current_model)?;
+        let (_, prev_aliases) = self
+            .collect_provider_aliases(&prev_effective, current_model)
+            .await?;
+        let (preset, next_aliases) = self
+            .collect_provider_aliases(&next_effective, current_model)
+            .await?;
 
         let prev_provider_cfg = build_live_provider_config(&prev_effective, &prev_aliases).ok();
         let provider_cfg = build_live_provider_config(&next_effective, &next_aliases)?;
@@ -149,10 +153,8 @@ impl CliService {
             .clone()
             .unwrap_or_else(|| preset.default_model().to_string());
 
-        if let Some(provider) = &self.provider {
-            provider
-                .apply_config(&provider_cfg)
-                .map_err(|e| e.to_string())?;
+        if let Some(updater) = &self.provider_config_updater {
+            updater(&provider_cfg)?;
         }
 
         if let Some(path) = self.config.settings_path.as_deref() {
@@ -168,10 +170,10 @@ impl CliService {
                 Err(e) => Some(format!("save settings failed: {e:?}")),
             };
             if let Some(e) = err_msg {
-                if let (Some(provider), Some(rollback_cfg)) =
-                    (&self.provider, prev_provider_cfg.as_ref())
+                if let (Some(updater), Some(rollback_cfg)) =
+                    (&self.provider_config_updater, prev_provider_cfg.as_ref())
                 {
-                    let _ = provider.apply_config(rollback_cfg);
+                    let _ = updater(rollback_cfg);
                 }
                 return Err(e);
             }

@@ -87,6 +87,8 @@ async fn run_search(
         name: "search_files".to_string(),
         arguments: args,
         timeout_ms: None,
+        session_id: None,
+        run_id: None,
     };
     let out = svc.execute(req, cancel).await;
     let text = out

@@ -1,7 +1,9 @@
 use crate::config::{build_dynamic_workspace_system_prompt, build_provider_config, CliArgs};
 use crate::io::{TerminalApprovalProvider, TerminalIo};
 use crate::plugin::CliPlugin;
-use corin::core::{App, BoxFuture, CancelToken, Plugin};
+use crate::service::{ProviderConfigUpdater, ShellToggleFn};
+use corin::core::sync::Mutex as SyncMutex;
+use corin::core::{App, BoxFuture, CancelToken, Outcome, Plugin, TraceRecord, TraceSink};
 use elfin_context::ContextPlugin;
 use elfin_contracts::SessionContractClient;
 use elfin_engine::{
@@ -13,11 +15,67 @@ use elfin_provider::ProviderPlugin;
 use elfin_session::SessionPlugin;
 use elfin_tools::{
     validate_mcp_plugin_config, CompositeToolsPlugin, McpToolsPlugin, McpToolsPluginConfig,
-    McpToolsService, RemoteToolsPlugin, ToolsPlugin, ToolsPluginConfig, ToolsService,
+    McpToolsService, RemoteToolsConfig, RemoteToolsPlugin, ToolsPlugin, ToolsPluginConfig,
+    ToolsService,
 };
 use serde_json::json;
-use std::sync::atomic::AtomicBool;
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
+
+/// Production JSONL [`TraceSink`] recording every governed Corin RPC hop when `--trace-jsonl` is set.
+struct JsonlTraceSink {
+    writer: SyncMutex<std::io::BufWriter<std::fs::File>>,
+}
+
+impl JsonlTraceSink {
+    fn open(path: &str) -> Result<Self, String> {
+        let p = PathBuf::from(path);
+        if let Some(parent) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                format!("create trace-jsonl parent dir `{}`: {e}", parent.display())
+            })?;
+        }
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&p)
+            .map_err(|e| format!("open trace-jsonl `{}`: {e}", p.display()))?;
+        Ok(Self {
+            writer: SyncMutex::new(std::io::BufWriter::new(file)),
+        })
+    }
+}
+
+impl TraceSink for JsonlTraceSink {
+    fn record(&self, record: TraceRecord) {
+        let (outcome_kind, error_code) = match &record.outcome {
+            Outcome::Ok => ("ok", None),
+            Outcome::Err(code) => ("err", Some(code.as_ref())),
+        };
+        let line = json!({
+            "ts_ms": record.ts_ms,
+            "name": record.name.as_ref(),
+            "call_id": record.call_id,
+            "parent_call_id": record.parent_call_id,
+            "caller_uid": record.caller_uid,
+            "callee_uid": record.callee_uid,
+            "callee_plugin": record.callee_plugin.as_ref(),
+            "correlation_id": record.correlation_id.as_deref(),
+            "variant_sha256": record.variant_sha256.as_deref(),
+            "elapsed_us": u64::try_from(record.elapsed.as_micros()).unwrap_or(u64::MAX),
+            "outcome": outcome_kind,
+            "error_code": error_code,
+        });
+        if let Ok(raw) = serde_json::to_string(&line) {
+            let mut w = self.writer.lock();
+            let _ = writeln!(w, "{raw}");
+            let _ = w.flush();
+        }
+    }
+}
 
 pub async fn bootstrap_app(args: &CliArgs, io: Arc<dyn TerminalIo>) -> Result<App, String> {
     bootstrap_app_with_provider(args, io, Arc::new(ProviderPlugin::new())).await
@@ -44,6 +102,11 @@ async fn bootstrap_app_inner(
     provider_plugin: Arc<ProviderPlugin>,
     app: &App,
 ) -> Result<(), String> {
+    if let Some(trace_path) = args.trace_jsonl.as_deref() {
+        let sink = JsonlTraceSink::open(trace_path)?;
+        app.set_trace_sink(Arc::new(sink));
+    }
+
     let _ = app.add_call_auth_hook(Arc::new(|caller, service, method| {
         if service == "tools@1"
             && matches!(method, "execute" | "execute_stream")
@@ -64,16 +127,16 @@ async fn bootstrap_app_inner(
     )
     .await
     .map_err(|e| format!("mount provider@1: {e}"))?;
-    let provider_svc = provider_plugin.service();
+    let provider_config_updater: Option<ProviderConfigUpdater> =
+        provider_plugin.service().map(|svc| {
+            let updater: ProviderConfigUpdater =
+                Arc::new(move |cfg| svc.apply_config(cfg).map_err(|e| e.to_string()));
+            updater
+        });
 
-    let mut local_tools_svc: Option<Arc<ToolsService>> = None;
+    let initial_shell_enabled = args.enable_shell && !args.read_only;
+    let mut volatile_tools_plugin: Option<Arc<dyn Plugin>> = None;
     if !args.mcp_servers.is_empty() {
-        if args.workspace.is_some() && args.isolate_tools {
-            return Err(
-                "--isolate-tools cannot currently be combined with mcp_servers; omit --isolate-tools to compose local + MCP tools"
-                    .to_string(),
-            );
-        }
         let mcp_cfg = McpToolsPluginConfig {
             servers: args.mcp_servers.clone(),
         };
@@ -83,23 +146,37 @@ async fn bootstrap_app_inner(
         if let Some(ws) = args.workspace.as_deref() {
             let local_cfg = ToolsPluginConfig {
                 workspace_root: Some(ws.to_string()),
-                enable_shell: args.enable_shell && !args.read_only,
+                enable_shell: initial_shell_enabled,
                 ..Default::default()
             };
-            let local = Arc::new(
-                ToolsService::new(local_cfg).map_err(|e| format!("init local tools@1: {e}"))?,
-            );
-            local_tools_svc = Some(Arc::clone(&local));
             let mcp = Arc::new(
                 McpToolsService::new(args.mcp_servers.clone())
                     .map_err(|e| format!("init mcp tools@1: {e}"))?,
             );
-            let composite = CompositeToolsPlugin::new(vec![])
-                .with_tools_contract(local)
-                .with_mcp_service(mcp);
-            app.plugin(Arc::new(composite), json!(null))
+            let composite = if args.isolate_tools {
+                let remote_cfg = RemoteToolsConfig {
+                    tools: local_cfg,
+                    ..Default::default()
+                };
+                Arc::new(
+                    CompositeToolsPlugin::new(vec![])
+                        .with_remote_tools_config(remote_cfg)
+                        .with_mcp_service(mcp),
+                )
+            } else {
+                let local = Arc::new(
+                    ToolsService::new(local_cfg).map_err(|e| format!("init local tools@1: {e}"))?,
+                );
+                Arc::new(
+                    CompositeToolsPlugin::new(vec![])
+                        .with_local_service(local)
+                        .with_mcp_service(mcp),
+                )
+            };
+            app.plugin(Arc::clone(&composite) as Arc<dyn Plugin>, json!(null))
                 .await
                 .map_err(|e| format!("mount composite tools@1: {e}"))?;
+            volatile_tools_plugin = Some(composite);
         } else {
             let mcp_val = serde_json::to_value(&mcp_cfg)
                 .map_err(|e| format!("serialize mcp_servers config: {e}"))?;
@@ -110,20 +187,35 @@ async fn bootstrap_app_inner(
     } else if let Some(ws) = args.workspace.as_deref() {
         let tools_cfg = json!({
             "workspace_root": ws,
-            "enable_shell": args.enable_shell && !args.read_only,
+            "enable_shell": initial_shell_enabled,
         });
         if args.isolate_tools {
-            app.plugin(Arc::new(RemoteToolsPlugin::new()), tools_cfg)
+            let remote_plugin = Arc::new(RemoteToolsPlugin::new());
+            app.plugin(Arc::clone(&remote_plugin) as Arc<dyn Plugin>, tools_cfg)
                 .await
                 .map_err(|e| format!("mount remote tools@1 (process-isolated): {e}"))?;
+            volatile_tools_plugin = Some(remote_plugin);
         } else {
             let tools_plugin = Arc::new(ToolsPlugin::new());
             app.plugin(Arc::clone(&tools_plugin) as Arc<dyn Plugin>, tools_cfg)
                 .await
                 .map_err(|e| format!("mount tools@1: {e}"))?;
-            local_tools_svc = tools_plugin.service();
+            volatile_tools_plugin = Some(tools_plugin);
         }
     }
+    let shell_toggle: Option<ShellToggleFn> = volatile_tools_plugin.map(|plugin| {
+        let root_ctx = app.root.clone();
+        let enabled = Arc::new(AtomicBool::new(initial_shell_enabled));
+        let toggle: ShellToggleFn = Arc::new(move || {
+            let next = !enabled.load(Ordering::Acquire);
+            plugin
+                .apply_volatile(&root_ctx, &[("enable_shell".to_string(), json!(next))])
+                .map_err(|e| e.to_string())?;
+            enabled.store(next, Ordering::Release);
+            Ok(next)
+        });
+        toggle
+    });
 
     if let Some(sdir) = args.session_dir.as_deref() {
         app.plugin(Arc::new(SessionPlugin::new()), json!({ "data_dir": sdir }))
@@ -242,8 +334,8 @@ async fn bootstrap_app_inner(
         Arc::new(
             CliPlugin::with_io_and_auto_approve(io, auto_approve)
                 .with_runtime_api_key(runtime_api_key)
-                .with_provider(provider_svc)
-                .with_tools(local_tools_svc),
+                .with_provider_config_updater(provider_config_updater)
+                .with_shell_toggle(shell_toggle),
         ),
         cli_cfg,
     )
@@ -288,9 +380,8 @@ mod tests {
         let provider = provider_plugin();
         let args = CliArgs {
             workspace: Some(".".to_string()),
-            isolate_tools: true,
             mcp_servers: vec![McpServerConfig {
-                name: "test".to_string(),
+                name: "bad__name".to_string(),
                 command: "unused".to_string(),
                 ..McpServerConfig::default()
             }],
@@ -302,18 +393,55 @@ mod tests {
         {
             Ok(app) => {
                 app.close().await;
-                panic!("conflicting MCP and isolate options must fail");
+                panic!("invalid MCP config must fail bootstrap");
             }
             Err(err) => err,
         };
 
-        assert_eq!(
-            err,
-            "--isolate-tools cannot currently be combined with mcp_servers; omit --isolate-tools to compose local + MCP tools"
+        assert!(
+            err.contains("invalid mcp_servers config"),
+            "unexpected error: {err}"
         );
         assert!(
             provider.service().is_none(),
             "provider disposer must clear the mounted service before bootstrap returns the error"
+        );
+    }
+
+    #[tokio::test]
+    async fn bootstrap_trace_jsonl_records_governed_rpc_and_cli_steer_routes_through_engine() {
+        let trace_path = std::env::temp_dir().join(format!(
+            "elfin_cli_trace_phase1_{}.jsonl",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&trace_path);
+
+        let provider = provider_plugin();
+        let args = CliArgs {
+            workspace: None,
+            trace_jsonl: Some(trace_path.to_string_lossy().into_owned()),
+            ..CliArgs::default()
+        };
+
+        let app = bootstrap_app_with_provider(&args, Arc::new(TestIo), Arc::clone(&provider))
+            .await
+            .expect("bootstrap with trace_jsonl must succeed");
+        let cli = crate::service::CliService::of(&app.root).expect("cli@1 mounted");
+
+        // Invoke a governed RPC through CliService::steer (no active run -> SessionNotFound).
+        let err = cli
+            .steer("s_trace", "pivot to tests")
+            .await
+            .expect_err("steer with no active run must return SessionNotFound");
+        assert!(err.contains("SessionNotFound"), "unexpected error: {err}");
+
+        app.close().await;
+
+        let raw = std::fs::read_to_string(&trace_path).expect("trace jsonl written");
+        let _ = std::fs::remove_file(&trace_path);
+        assert!(
+            raw.contains("\"name\":\"engine@1.steer\""),
+            "expected engine@1.steer in trace JSONL, got: {raw}"
         );
     }
 

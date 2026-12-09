@@ -10,7 +10,7 @@ const MAX_QUICK_SHELL_BYTES: usize = 32 * 1024;
 
 impl CliService {
     /// Collect deduplicated candidate model IDs for the interactive `/model` picker.
-    pub(crate) fn collect_model_picker_candidates(
+    pub(crate) async fn collect_model_picker_candidates(
         &self,
         current_model: &str,
         settings: &CliSettings,
@@ -28,9 +28,11 @@ impl CliService {
         if let Some(m) = settings.model.as_deref() {
             push(m);
         }
-        if let Some(provider) = &self.provider {
-            for (alias, _) in provider.list_models() {
-                push(&alias);
+        if let Some(provider) = &self.provider_client {
+            if let Ok(models) = provider.list_models_with(self.engine_call_opts()).await {
+                for m in models {
+                    push(&m.alias);
+                }
             }
         }
         let preset = settings
@@ -63,7 +65,9 @@ impl CliService {
         current_model: &str,
         settings: &CliSettings,
     ) -> Result<Option<String>, String> {
-        let candidates = self.collect_model_picker_candidates(current_model, settings);
+        let candidates = self
+            .collect_model_picker_candidates(current_model, settings)
+            .await;
         let mut labels: Vec<String> = candidates
             .iter()
             .map(|id| {

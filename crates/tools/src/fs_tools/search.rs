@@ -54,6 +54,7 @@ pub(crate) fn search_files_spec() -> ToolSpec {
         }),
         strict: None,
     })
+    .with_source("builtin")
 }
 
 #[derive(Deserialize)]

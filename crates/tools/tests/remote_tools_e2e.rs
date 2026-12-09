@@ -507,6 +507,8 @@ async fn r3_p1_host_close_reaps_worker_and_detached_grandchildren() {
         name: "shell".to_string(),
         arguments: json!({ "command": detached_cmd }),
         timeout_ms: None,
+        session_id: None,
+        run_id: None,
     };
 
     let call_root = app.root.clone();
@@ -804,6 +806,8 @@ async fn r4_p1_fake_worker_fault_matrix_protocol_oversized_heartbeat_circuit_and
                     name: "shell".to_string(),
                     arguments: json!({ "command": "echo sha_ok" }),
                     timeout_ms: None,
+                    session_id: None,
+                    run_id: None,
                 })
                 .unwrap(),
             )
@@ -867,6 +871,8 @@ async fn r5_p0_wedged_worker_with_large_payload_never_deadlocks_heartbeat_or_can
                 "create_if_missing": true
             }),
             timeout_ms: None,
+            session_id: None,
+            run_id: None,
         };
         let cancel = CancelToken::new();
         let cancel_trigger = cancel.clone();
@@ -925,6 +931,8 @@ async fn r5_p0_wedged_worker_with_large_payload_never_deadlocks_heartbeat_or_can
                 "create_if_missing": true
             }),
             timeout_ms: None,
+            session_id: None,
+            run_id: None,
         };
         let t0 = Instant::now();
         let err = tokio::time::timeout(
@@ -1022,12 +1030,16 @@ async fn r6_multiplexing_cancel_isolation_reconfigure_race_certainty_and_config_
             name: "shell".to_string(),
             arguments: json!({ "command": slow_sleep_cmd() }),
             timeout_ms: None,
+            session_id: None,
+            run_id: None,
         };
         let fast_req = ToolExecutionRequest {
             tool_call_id: "c_fast".to_string(),
             name: "read_file".to_string(),
             arguments: json!({ "path": "notes.txt", "limit": 10 }),
             timeout_ms: None,
+            session_id: None,
+            run_id: None,
         };
         let slow_root = app.root.clone();
         let slow_tok = slow_cancel.clone();

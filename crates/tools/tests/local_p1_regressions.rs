@@ -70,6 +70,8 @@ async fn p1_edit_file_rejects_oversized_new_file_and_replace_all_expansion() {
                     "new_text": "a".repeat(2000),
                 }),
                 timeout_ms: None,
+                session_id: None,
+                run_id: None,
             },
             CancelToken::new(),
         )
@@ -90,6 +92,8 @@ async fn p1_edit_file_rejects_oversized_new_file_and_replace_all_expansion() {
                     "replace_all": true,
                 }),
                 timeout_ms: None,
+                session_id: None,
+                run_id: None,
             },
             CancelToken::new(),
         )
@@ -125,6 +129,8 @@ async fn p1_sandbox_rejects_reserved_device_names_and_slash_device_paths() {
                     name: "read_file".into(),
                     arguments: json!({ "path": bad }),
                     timeout_ms: None,
+                    session_id: None,
+                    run_id: None,
                 },
                 CancelToken::new(),
             )
@@ -162,6 +168,8 @@ async fn p1_search_files_respects_gitignore_bom_escapes_and_globstar() {
                 name: "search_files".into(),
                 arguments: json!({}),
                 timeout_ms: None,
+                session_id: None,
+                run_id: None,
             },
             CancelToken::new(),
         )
@@ -207,6 +215,8 @@ async fn p1_shell_rejects_zero_timeout_and_bounds_arg_timeout_and_preserves_utf8
                 name: "shell".into(),
                 arguments: json!({ "command": "echo hi", "timeout_ms": 0 }),
                 timeout_ms: None,
+                session_id: None,
+                run_id: None,
             },
             CancelToken::new(),
         )
@@ -227,6 +237,8 @@ async fn p1_shell_rejects_zero_timeout_and_bounds_arg_timeout_and_preserves_utf8
                 name: "shell".into(),
                 arguments: json!({ "command": sleep_cmd, "timeout_ms": 10_000 }),
                 timeout_ms: None,
+                session_id: None,
+                run_id: None,
             },
             CancelToken::new(),
         )
@@ -261,6 +273,8 @@ async fn p1_shell_rejects_zero_timeout_and_bounds_arg_timeout_and_preserves_utf8
                 name: "shell".into(),
                 arguments: json!({ "command": print_cmd, "timeout_ms": 5_000 }),
                 timeout_ms: None,
+                session_id: None,
+                run_id: None,
             },
             CancelToken::new(),
         )
@@ -356,6 +370,8 @@ async fn p1_edit_file_accepts_create_missing_alias_and_benign_mtime_jitter() {
                     "create_missing": true
                 }),
                 timeout_ms: None,
+                session_id: None,
+                run_id: None,
             },
             CancelToken::new(),
         )
@@ -376,6 +392,8 @@ async fn p1_edit_file_accepts_create_missing_alias_and_benign_mtime_jitter() {
                     "new_text": "elfin"
                 }),
                 timeout_ms: None,
+                session_id: None,
+                run_id: None,
             },
             CancelToken::new(),
         )

@@ -70,6 +70,9 @@ pub(crate) fn shell_spec() -> ToolSpec {
         }),
         strict: None,
     })
+    .with_destructive(true)
+    .with_open_world(true)
+    .with_source("builtin")
 }
 
 #[derive(Deserialize)]
@@ -420,7 +423,8 @@ pub(crate) async fn exec_shell_with_sink(
                     ToolExecutionOutput::ok_text(formatted)
                 } else {
                     ToolExecutionOutput::err_text(formatted)
-                };
+                }
+                .with_metadata(json!({ "exit_code": code, "timed_out": false }));
                 return ToolExecOutcome::Completed(out);
             }
             Ok(None) => {
@@ -466,7 +470,8 @@ pub(crate) async fn exec_shell_with_sink(
                         ToolExecutionOutput::ok_text(formatted)
                     } else {
                         ToolExecutionOutput::err_text(formatted)
-                    };
+                    }
+                    .with_metadata(json!({ "exit_code": code, "timed_out": false }));
                     return ToolExecOutcome::Completed(out);
                 }
                 let (stdout, stderr) =
@@ -488,12 +493,18 @@ pub(crate) async fn exec_shell_with_sink(
                 } else {
                     String::new()
                 };
-                return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(format!(
-                    "[shell timed out after {effective_timeout_ms}ms]\n{}\n[hint: avoid running the entire test suite at once; \
-                     run targeted test files with `-x --maxfail=5`{retry_hint}; \
-                     the command was killed and its partial output is shown above]",
-                    format_partial_streams(&stdout, &stderr)
-                )));
+                return ToolExecOutcome::Completed(
+                    ToolExecutionOutput::err_text(format!(
+                        "[shell timed out after {effective_timeout_ms}ms]\n{}\n[hint: avoid running the entire test suite at once; \
+                         run targeted test files with `-x --maxfail=5`{retry_hint}; \
+                         the command was killed and its partial output is shown above]",
+                        format_partial_streams(&stdout, &stderr)
+                    ))
+                    .with_metadata(json!({
+                        "timed_out": true,
+                        "timeout_ms": effective_timeout_ms
+                    })),
+                );
             }
             _ = tokio::time::sleep(POLL_INTERVAL) => {}
         }

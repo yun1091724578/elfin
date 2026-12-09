@@ -44,6 +44,7 @@ pub(crate) fn read_file_spec() -> ToolSpec {
         }),
         strict: None,
     })
+    .with_source("builtin")
 }
 
 pub(crate) fn read_image_spec() -> ToolSpec {
@@ -63,6 +64,7 @@ pub(crate) fn read_image_spec() -> ToolSpec {
         }),
         strict: None,
     })
+    .with_source("builtin")
 }
 
 #[derive(Deserialize)]
@@ -540,6 +542,7 @@ pub(crate) fn exec_read_image(
             }),
         ],
         is_error: false,
+        metadata: Some(json!({ "mime_type": mime, "bytes": byte_len })),
     }
 }
 
@@ -575,6 +578,7 @@ pub(crate) fn list_dir_spec() -> ToolSpec {
         }),
         strict: None,
     })
+    .with_source("builtin")
 }
 
 #[derive(Deserialize)]

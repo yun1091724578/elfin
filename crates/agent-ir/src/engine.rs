@@ -37,9 +37,21 @@ pub struct ToolSpec {
     #[serde(default)]
     pub parallel_safe: bool,
     /// Whether this tool has no external/workspace write side effects (e.g. file read/search).
-    /// Defaults to `false` (conservative side-effecting tool for future approval/policy gating).
+    /// Defaults to `false` (conservative side-effecting tool for approval/policy gating).
     #[serde(default)]
     pub read_only: bool,
+    /// Whether this tool may perform destructive mutations (e.g. `delete_file`, `shell`).
+    #[serde(default)]
+    pub destructive: bool,
+    /// Whether repeating the exact same invocation produces no additional side effects.
+    #[serde(default)]
+    pub idempotent: bool,
+    /// Whether this tool interacts with external systems/network outside the local workspace.
+    #[serde(default)]
+    pub open_world: bool,
+    /// Logical origin of this tool (e.g. `"builtin"`, `"mcp:<server>"`, `"subagent"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 impl ToolSpec {
@@ -48,6 +60,10 @@ impl ToolSpec {
             definition,
             parallel_safe: false,
             read_only: false,
+            destructive: false,
+            idempotent: false,
+            open_world: false,
+            source: None,
         }
     }
 
@@ -56,6 +72,10 @@ impl ToolSpec {
             definition,
             parallel_safe: true,
             read_only: false,
+            destructive: false,
+            idempotent: false,
+            open_world: false,
+            source: None,
         }
     }
 
@@ -64,11 +84,35 @@ impl ToolSpec {
             definition,
             parallel_safe: true,
             read_only: true,
+            destructive: false,
+            idempotent: true,
+            open_world: false,
+            source: None,
         }
     }
 
     pub fn with_read_only(mut self, read_only: bool) -> Self {
         self.read_only = read_only;
+        self
+    }
+
+    pub fn with_destructive(mut self, destructive: bool) -> Self {
+        self.destructive = destructive;
+        self
+    }
+
+    pub fn with_idempotent(mut self, idempotent: bool) -> Self {
+        self.idempotent = idempotent;
+        self
+    }
+
+    pub fn with_open_world(mut self, open_world: bool) -> Self {
+        self.open_world = open_world;
+        self
+    }
+
+    pub fn with_source(mut self, source: impl Into<String>) -> Self {
+        self.source = Some(source.into());
         self
     }
 }
@@ -84,6 +128,12 @@ pub struct ToolExecutionRequest {
     /// run wall-time budget), enabling T1/T2 tool providers to bound subprocesses cleanly.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
+    /// Optional owning session ID for per-session state isolation in stateful tool services.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    /// Optional owning run ID for correlation and scoped resource tracking.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
 }
 
 /// Response payload returned by `tools@1::execute`.
@@ -92,6 +142,9 @@ pub struct ToolExecutionOutput {
     pub content: Vec<UserContent>,
     #[serde(default)]
     pub is_error: bool,
+    /// Optional structured tool metadata (e.g. `exit_code`, `duration_ms`, `timed_out`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<Value>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -118,6 +171,7 @@ impl ToolExecutionOutput {
         Self {
             content: vec![UserContent::text(text)],
             is_error: false,
+            metadata: None,
         }
     }
 
@@ -125,7 +179,13 @@ impl ToolExecutionOutput {
         Self {
             content: vec![UserContent::text(text)],
             is_error: true,
+            metadata: None,
         }
+    }
+
+    pub fn with_metadata(mut self, metadata: Value) -> Self {
+        self.metadata = Some(metadata);
+        self
     }
 }
 
@@ -149,6 +209,12 @@ pub struct ApprovalRequest {
     pub read_only: bool,
     #[serde(default)]
     pub parallel_safe: bool,
+    #[serde(default)]
+    pub destructive: bool,
+    #[serde(default)]
+    pub open_world: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
     #[serde(default)]
     pub consecutive_identical_calls: u32,
 }

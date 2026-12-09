@@ -218,6 +218,7 @@ pub fn validate_config(cfg: &ToolsPluginConfig) -> Result<(), Vec<String>> {
 /// Canonical list of hot-reloadable (`volatile_paths`) fields shared by both in-process
 /// [`crate::ToolsPlugin`] and out-of-process [`crate::RemoteToolsPlugin`].
 pub(crate) const TOOLS_VOLATILE_PATHS: &[&str] = &[
+    "enable_shell",
     "default_shell_timeout_ms",
     "max_shell_timeout_ms",
     "max_read_lines",
@@ -257,6 +258,10 @@ pub(crate) fn apply_volatile_tools_config(
 ) -> corin::core::Result<()> {
     for (path, val) in values {
         match path.as_str() {
+            "enable_shell" => {
+                cfg.enable_shell = serde_json::from_value(val.clone())
+                    .map_err(|e| format!("invalid volatile enable_shell: {e}"))?;
+            }
             "default_shell_timeout_ms" => {
                 cfg.default_shell_timeout_ms = serde_json::from_value(val.clone())
                     .map_err(|e| format!("invalid volatile default_shell_timeout_ms: {e}"))?;

@@ -210,6 +210,8 @@ fn shell_request(command: String) -> ToolExecutionRequest {
         name: "shell".into(),
         arguments: json!({"command": command}),
         timeout_ms: None,
+        session_id: None,
+        run_id: None,
     }
 }
 

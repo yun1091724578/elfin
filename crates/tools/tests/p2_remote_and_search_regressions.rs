@@ -93,6 +93,8 @@ async fn p2_search_files_respects_early_stop_and_depth() {
                 name: "search_files".into(),
                 arguments: json!({ "max_results": 3 }),
                 timeout_ms: None,
+                session_id: None,
+                run_id: None,
             },
             CancelToken::new(),
         )
@@ -144,6 +146,8 @@ async fn remote_tools_t3_streams_live_shell_deltas_and_records_variant_sha256() 
             name: "shell".to_string(),
             arguments: json!({ "command": "echo hello-t3-stream" }),
             timeout_ms: None,
+            session_id: None,
+            run_id: None,
         })
         .expect("execute_stream");
 

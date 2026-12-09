@@ -4,9 +4,35 @@ use corin::core::{
 };
 use corin::ErrorPayload;
 use elfin_cli::{
-    editor::PromptOutcome, CliPlugin, CliService, TerminalApprovalProvider, TerminalIo,
-    CLI_SERVICE_KEY,
+    editor::PromptOutcome, CliPlugin, CliService, ProviderConfigUpdater, ShellToggleFn,
+    TerminalApprovalProvider, TerminalIo, CLI_SERVICE_KEY,
 };
+
+fn provider_updater(provider: &ProviderPlugin) -> Option<ProviderConfigUpdater> {
+    provider.service().map(|svc| {
+        let f: ProviderConfigUpdater =
+            Arc::new(move |cfg| svc.apply_config(cfg).map_err(|e| e.to_string()));
+        f
+    })
+}
+
+fn shell_toggle_for(
+    root_ctx: &corin::core::Ctx,
+    plugin: Arc<dyn Plugin>,
+    initial_enabled: bool,
+) -> Option<ShellToggleFn> {
+    let ctx = root_ctx.clone();
+    let enabled = Arc::new(AtomicBool::new(initial_enabled));
+    let f: ShellToggleFn = Arc::new(move || {
+        let next = !enabled.load(Ordering::Acquire);
+        plugin
+            .apply_volatile(&ctx, &[("enable_shell".to_string(), json!(next))])
+            .map_err(|e| e.to_string())?;
+        enabled.store(next, Ordering::Release);
+        Ok(next)
+    });
+    Some(f)
+}
 use elfin_contracts::EngineContractClient;
 use elfin_engine::{
     ApprovalDecision, ApprovalProvider, EnginePlugin, EngineResult, RunStatus,
@@ -400,7 +426,7 @@ async fn cli_service_settings_hot_updates_provider_and_persists_settings_json() 
     app.plugin(
         Arc::new(
             CliPlugin::with_io(Arc::clone(&io) as Arc<dyn TerminalIo>)
-                .with_provider(provider_plugin.service()),
+                .with_provider_config_updater(provider_updater(&provider_plugin)),
         ),
         json!({
             "mode": "tui",
@@ -859,7 +885,7 @@ async fn cli_explicit_runtime_api_key_survives_model_switch_without_persisting()
         Arc::new(
             CliPlugin::with_io(Arc::clone(&io) as Arc<dyn TerminalIo>)
                 .with_runtime_api_key(Some("sk-cli-only".to_string()))
-                .with_provider(provider_plugin.service()),
+                .with_provider_config_updater(provider_updater(&provider_plugin)),
         ),
         json!({
             "mode": "cli",
@@ -934,7 +960,7 @@ async fn cli_settings_persist_failure_rolls_back_provider_config() {
     app.plugin(
         Arc::new(
             CliPlugin::with_io(Arc::clone(&io) as Arc<dyn TerminalIo>)
-                .with_provider(provider_plugin.service()),
+                .with_provider_config_updater(provider_updater(&provider_plugin)),
         ),
         json!({
             "mode": "cli",
@@ -1091,7 +1117,7 @@ async fn cli_settings_provider_switch_clears_credentials_and_redacts_base_url() 
     app.plugin(
         Arc::new(
             CliPlugin::with_io(Arc::clone(&io) as Arc<dyn TerminalIo>)
-                .with_provider(provider_plugin.service()),
+                .with_provider_config_updater(provider_updater(&provider_plugin)),
         ),
         json!({
             "mode": "cli",
@@ -1170,8 +1196,12 @@ async fn cli_slash_switch_compact_shell_and_reasoning_work_end_to_end() {
     app.plugin(
         Arc::new(
             CliPlugin::with_io(Arc::clone(&io) as Arc<dyn TerminalIo>)
-                .with_provider(provider_plugin.service())
-                .with_tools(tools_plugin.service()),
+                .with_provider_config_updater(provider_updater(&provider_plugin))
+                .with_shell_toggle(shell_toggle_for(
+                    &app.root,
+                    Arc::clone(&tools_plugin) as Arc<dyn Plugin>,
+                    false,
+                )),
         ),
         json!({
             "mode": "cli",

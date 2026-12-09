@@ -2,7 +2,8 @@
 use crate::editor::is_raw_mode_active;
 use crate::editor::{
     display_width, read_prompt_crossterm, read_single_approval_key_crossterm,
-    select_menu_crossterm, watch_interrupt_crossterm, PromptOutcome,
+    select_menu_crossterm, watch_interrupt_crossterm, watch_interrupt_or_steer_crossterm,
+    PromptOutcome,
 };
 use crate::markdown::sanitize_terminal_text;
 use corin::core::sync::{Condvar, Mutex};
@@ -65,6 +66,15 @@ pub trait TerminalIo: Send + Sync {
 
     fn watch_interrupt(&self, _cancel: CancelToken, _stop: Arc<AtomicBool>) -> BoxFuture<()> {
         Box::pin(async {})
+    }
+
+    fn watch_live_control(
+        &self,
+        cancel: CancelToken,
+        stop: Arc<AtomicBool>,
+        _steer_tx: tokio::sync::mpsc::UnboundedSender<String>,
+    ) -> BoxFuture<()> {
+        self.watch_interrupt(cancel, stop)
     }
 
     fn set_interrupt_watch_paused(&self, _paused: bool) {}
@@ -307,6 +317,28 @@ impl TerminalIo for StdTerminalIo {
         Box::pin(async move {
             let _ = run_blocking_io(CancelToken::new(), move |_| {
                 watch_interrupt_crossterm(&cancel, &stop, &paused, &watcher_in_raw);
+            })
+            .await;
+        })
+    }
+
+    fn watch_live_control(
+        &self,
+        cancel: CancelToken,
+        stop: Arc<AtomicBool>,
+        steer_tx: tokio::sync::mpsc::UnboundedSender<String>,
+    ) -> BoxFuture<()> {
+        let paused = Arc::clone(&self.interrupt_paused);
+        let watcher_in_raw = Arc::clone(&self.watcher_in_raw);
+        Box::pin(async move {
+            let _ = run_blocking_io(CancelToken::new(), move |_| {
+                watch_interrupt_or_steer_crossterm(
+                    &cancel,
+                    &stop,
+                    &paused,
+                    &watcher_in_raw,
+                    Some(&steer_tx),
+                );
             })
             .await;
         })

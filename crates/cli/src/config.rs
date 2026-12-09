@@ -241,6 +241,7 @@ pub struct CliArgs {
     pub max_wall_time_ms: Option<u64>,
     pub max_cost_usd: Option<f64>,
     pub spill_dir: Option<String>,
+    pub trace_jsonl: Option<String>,
     pub mcp_servers: Vec<elfin_tools::McpServerConfig>,
     pub prompts: Vec<String>,
 }
@@ -288,6 +289,7 @@ impl Default for CliArgs {
             max_wall_time_ms: None,
             max_cost_usd: None,
             spill_dir: None,
+            trace_jsonl: None,
             mcp_servers: Vec::new(),
             prompts: Vec::new(),
         }
@@ -305,7 +307,8 @@ pub fn cli_help_text() -> String {
         "  --json                     Emit NDJSON AgentEventEnvelope stream (headless)\n",
         "  --no-color                 Disable ANSI colors (also honors NO_COLOR)\n",
         "  --no-thinking              Hide model thinking deltas\n",
-        "  --no-metrics               Hide per-turn latency/token summary\n\n",
+        "  --no-metrics               Hide per-turn latency/token summary\n",
+        "  --trace-jsonl <path>       Append Corin TraceRecord JSONL for every governed RPC\n\n",
         "PROVIDER & MODEL OPTIONS:\n",
         "  --settings <path>          Settings JSON path (default: ~/.elfin/settings.json)\n",
         "  --provider <name>          deepseek (default) | openai | anthropic\n",
@@ -500,6 +503,13 @@ impl CliArgs {
                         return Err("--max-cost-usd must be finite and > 0".to_string());
                     }
                     args.max_cost_usd = Some(v);
+                }
+                "--trace-jsonl" => {
+                    let path = next_flag_value(&mut it, "--trace-jsonl")?;
+                    if path.trim().is_empty() {
+                        return Err("--trace-jsonl path must not be empty".to_string());
+                    }
+                    args.trace_jsonl = Some(path);
                 }
                 "-p" | "--prompt" => args.prompts.push(next_flag_value(&mut it, &arg)?),
                 other => {

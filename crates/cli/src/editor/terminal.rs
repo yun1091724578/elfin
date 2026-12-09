@@ -630,6 +630,18 @@ pub fn watch_interrupt_crossterm(
     paused: &AtomicBool,
     watcher_in_raw: &(Mutex<bool>, Condvar),
 ) {
+    watch_interrupt_or_steer_crossterm(cancel, stop, paused, watcher_in_raw, None);
+}
+
+/// Watch for `Esc` / `Ctrl+C` cancellation and (when `steer_tx` is provided) `Ctrl+S` mid-run
+/// steer prompts while the model is streaming in TTY mode.
+pub fn watch_interrupt_or_steer_crossterm(
+    cancel: &CancelToken,
+    stop: &AtomicBool,
+    paused: &AtomicBool,
+    watcher_in_raw: &(Mutex<bool>, Condvar),
+    steer_tx: Option<&tokio::sync::mpsc::UnboundedSender<String>>,
+) {
     let set_raw_flag = |val: bool| {
         let mut g = watcher_in_raw.0.lock();
         *g = val;
@@ -666,6 +678,23 @@ pub fn watch_interrupt_crossterm(
                     if code == KeyCode::Esc || (ctrl && code == KeyCode::Char('c')) {
                         cancel.cancel();
                         break;
+                    }
+                    if ctrl && code == KeyCode::Char('s') {
+                        if let Some(tx) = steer_tx {
+                            if raw_guard.take().is_some() {
+                                set_raw_flag(false);
+                            }
+                            let mut out = io::stdout();
+                            let _ = write!(out, "\n[steer]> ");
+                            let _ = out.flush();
+                            let mut line = String::new();
+                            if io::stdin().read_line(&mut line).is_ok() {
+                                let trimmed = line.trim();
+                                if !trimmed.is_empty() {
+                                    let _ = tx.send(trimmed.to_string());
+                                }
+                            }
+                        }
                     }
                 }
             }

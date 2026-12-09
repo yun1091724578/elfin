@@ -11,12 +11,14 @@ pub trait ApprovalContract {
 
     async fn allow_session_tool(
         &self,
+        ctx: CallContext,
         session_id: String,
         tool_name: String,
     ) -> std::result::Result<bool, ErrorPayload>;
 
     async fn clear_session_rules(
         &self,
+        ctx: CallContext,
         session_id: String,
     ) -> std::result::Result<bool, ErrorPayload>;
 }
