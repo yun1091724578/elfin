@@ -165,4 +165,25 @@ mod tests {
             Some(Duration::from_millis(120))
         ));
     }
+
+    #[test]
+    fn large_paste_folds_into_atomic_marker_and_expands_losslessly() {
+        let mut st = EditorState::new(vec![]);
+        st.insert_str("分析下面报错: ");
+        let big = "line1\nline2\nline3\nline4\nline5";
+        st.insert_pasted(big);
+        assert_eq!(st.text(), "分析下面报错: [paste #1 +5 lines]");
+        assert_eq!(st.expand_pastes(), format!("分析下面报错: {big}"));
+
+        // Moving left steps over the entire atomic paste marker in one keystroke.
+        st.move_left();
+        st.insert_str("[prefix] ");
+        assert_eq!(st.text(), "分析下面报错: [prefix] [paste #1 +5 lines]");
+
+        // Moving right steps over the entire marker; backspace deletes it atomically.
+        st.move_right();
+        st.backspace();
+        assert_eq!(st.text(), "分析下面报错: [prefix] ");
+        assert_eq!(st.expand_pastes(), "分析下面报错: [prefix] ");
+    }
 }

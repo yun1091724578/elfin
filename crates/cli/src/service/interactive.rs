@@ -21,6 +21,7 @@ impl CliService {
         current_model: &str,
         req: RunRequest,
         header: &mut HeaderState,
+        last_assistant_reply: &mut String,
     ) -> u8 {
         let summary = self
             .run_with_renderer(renderer, Some(current_model), req, None)
@@ -29,12 +30,20 @@ impl CliService {
         header.total_in += summary.stats.input_tokens;
         header.total_out += summary.stats.output_tokens;
         header.total_cache_read += summary.stats.cache_read_tokens;
+        if !summary.assistant_text.trim().is_empty() {
+            *last_assistant_reply = summary.assistant_text;
+        }
         summary.exit_code
     }
 
     pub async fn run_interactive(&self, resume: bool) -> u8 {
         let mut renderer = self.build_renderer(false);
         let mut session_id = self.config.session_id.clone();
+        if self.config.continue_latest {
+            if let Some(latest) = self.resolve_latest_session_id().await {
+                session_id = latest;
+            }
+        }
         let mut current_model = self
             .config
             .model
@@ -86,7 +95,12 @@ impl CliService {
         let mut active_settings = self.load_initial_settings(&current_model).await;
         let mut runtime_api_key = self.runtime_api_key.clone();
         let mut reasoning_effort: Option<elfin_ir::ReasoningEffort> = None;
+        let mut last_assistant_reply = String::new();
+        let mut pending_shell_context: Vec<String> = Vec::new();
         renderer.render_banner(&header);
+        if self.config.continue_latest && session_id != self.config.session_id {
+            renderer.render_info(&format!("continued latest session -> `{session_id}`"));
+        }
         if self.provider.is_some()
             && !self.settings_have_key(&Self::effective_settings(
                 &active_settings,
@@ -102,8 +116,14 @@ impl CliService {
             renderer.render_info(&format!("resuming session `{session_id}`"));
             let mut req = RunRequest::resume(&session_id);
             req.read_only_mode = perm_mode == PermissionMode::ReadOnly;
-            self.run_interactive_turn(&renderer, &current_model, req, &mut header)
-                .await;
+            self.run_interactive_turn(
+                &renderer,
+                &current_model,
+                req,
+                &mut header,
+                &mut last_assistant_reply,
+            )
+            .await;
         }
 
         let mut last_exit_code = 0u8;
@@ -205,6 +225,36 @@ impl CliService {
                             Err(err) => renderer.render_error(&engine_error_message(&err)),
                         }
                     }
+                    SlashCommand::Resume(opt_id) => {
+                        let chosen = match opt_id {
+                            Some(id) => Some(id),
+                            None => {
+                                if renderer.mode() == ResolvedUiMode::Json {
+                                    renderer.render_error(
+                                        "/resume selector requires interactive mode (use /resume <id> with --json)",
+                                    );
+                                    None
+                                } else {
+                                    match self.pick_session_interactive(&session_id).await {
+                                        Ok(sel) => sel,
+                                        Err(e) => {
+                                            renderer.render_error(&e);
+                                            None
+                                        }
+                                    }
+                                }
+                            }
+                        };
+                        if let Some(target_id) = chosen {
+                            session_id = target_id;
+                            header.session_id = session_id.clone();
+                            header.total_turns = 0;
+                            header.total_in = 0;
+                            header.total_out = 0;
+                            header.total_cache_read = 0;
+                            renderer.render_info(&format!("resumed session -> `{session_id}`"));
+                        }
+                    }
                     SlashCommand::Switch(target_id) => {
                         session_id = target_id;
                         header.session_id = session_id.clone();
@@ -301,26 +351,89 @@ impl CliService {
                             Err(err) => renderer.render_error(&engine_error_message(&err)),
                         }
                     }
-                    SlashCommand::Model(next_model) => {
-                        let mut next = active_settings.clone();
-                        next.model = Some(next_model.clone());
-                        match self
-                            .apply_and_persist_settings(
-                                &active_settings,
-                                &next,
-                                runtime_api_key.as_deref(),
-                                runtime_api_key.as_deref(),
-                                &mut current_model,
-                                &mut header,
-                            )
-                            .await
-                        {
-                            Ok(_) => {
-                                active_settings = next;
-                                renderer
-                                    .render_info(&format!("switched model to `{current_model}`"));
+                    SlashCommand::Copy => {
+                        if last_assistant_reply.trim().is_empty() {
+                            renderer.render_error(
+                                "nothing to copy yet (no assistant reply in this session)",
+                            );
+                        } else {
+                            match self.copy_to_clipboard(last_assistant_reply.clone()).await {
+                                Ok(()) => renderer.render_info(&format!(
+                                    "copied last reply ({} chars) to clipboard",
+                                    last_assistant_reply.chars().count()
+                                )),
+                                Err(e) => renderer.render_error(&e),
                             }
-                            Err(e) => renderer.render_error(&e),
+                        }
+                    }
+                    SlashCommand::LocalShell {
+                        cmd,
+                        inject_context,
+                    } => match self.run_local_quick_shell(cmd.clone()).await {
+                        Ok((code, output)) => {
+                            let body = if output.trim().is_empty() {
+                                format!("$ {cmd}\n(exit {code}, no output)")
+                            } else {
+                                format!("$ {cmd}\n{output}\n(exit {code})")
+                            };
+                            if renderer.mode() != ResolvedUiMode::Json {
+                                self.io.write_out(&format!("{body}\n"));
+                                self.io.flush();
+                            }
+                            if inject_context {
+                                pending_shell_context.push(body);
+                                renderer.render_info(
+                                    "attached command output to next prompt (use `!!cmd` for local-only)",
+                                );
+                            }
+                        }
+                        Err(e) => renderer.render_error(&e),
+                    },
+                    SlashCommand::Model(opt_model) => {
+                        let chosen = match opt_model {
+                            Some(id) => Some(id),
+                            None => {
+                                if renderer.mode() == ResolvedUiMode::Json {
+                                    renderer.render_error(
+                                        "/model selector requires interactive mode (use /model <id> with --json)",
+                                    );
+                                    None
+                                } else {
+                                    match self
+                                        .pick_model_interactive(&current_model, &active_settings)
+                                        .await
+                                    {
+                                        Ok(sel) => sel,
+                                        Err(e) => {
+                                            renderer.render_error(&e);
+                                            None
+                                        }
+                                    }
+                                }
+                            }
+                        };
+                        if let Some(next_model) = chosen {
+                            let mut next = active_settings.clone();
+                            next.model = Some(next_model.clone());
+                            match self
+                                .apply_and_persist_settings(
+                                    &active_settings,
+                                    &next,
+                                    runtime_api_key.as_deref(),
+                                    runtime_api_key.as_deref(),
+                                    &mut current_model,
+                                    &mut header,
+                                )
+                                .await
+                            {
+                                Ok(_) => {
+                                    active_settings = next;
+                                    renderer.render_info(&format!(
+                                        "switched model to `{current_model}`"
+                                    ));
+                                }
+                                Err(e) => renderer.render_error(&e),
+                            }
                         }
                     }
                     SlashCommand::Settings(cmd) => match cmd {
@@ -842,6 +955,7 @@ impl CliService {
                                     &current_model,
                                     req,
                                     &mut header,
+                                    &mut last_assistant_reply,
                                 )
                                 .await;
                             }
@@ -856,11 +970,26 @@ impl CliService {
                 continue;
             }
 
-            let mut req = RunRequest::user_text(&session_id, trimmed);
+            let user_prompt = if pending_shell_context.is_empty() {
+                trimmed.to_string()
+            } else {
+                let prefix = pending_shell_context
+                    .drain(..)
+                    .collect::<Vec<_>>()
+                    .join("\n\n");
+                format!("[Local shell output]\n{prefix}\n\n{trimmed}")
+            };
+            let mut req = RunRequest::user_text(&session_id, user_prompt);
             req.read_only_mode = perm_mode == PermissionMode::ReadOnly;
             req.provider_options.reasoning_effort = reasoning_effort;
             last_exit_code = self
-                .run_interactive_turn(&renderer, &current_model, req, &mut header)
+                .run_interactive_turn(
+                    &renderer,
+                    &current_model,
+                    req,
+                    &mut header,
+                    &mut last_assistant_reply,
+                )
                 .await;
         }
         last_exit_code

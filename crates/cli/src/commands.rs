@@ -19,13 +19,16 @@ pub enum SlashCommand {
     Exit,
     Reset,
     Sessions,
+    Resume(Option<String>),
     Switch(String),
     Fork(String),
     Delete(String),
     Compact,
     Shell,
+    Copy,
+    LocalShell { cmd: String, inject_context: bool },
     Reasoning(Option<String>),
-    Model(String),
+    Model(Option<String>),
     Settings(SettingsCommand),
     ToggleThinking,
     SwitchMode(UiMode),
@@ -39,7 +42,9 @@ pub const SLASH_COMMAND_CATALOG: &[(&str, &str)] = &[
     ("/settings", "Interactive settings menu"),
     ("/settings show", "Print current settings"),
     ("/settings setup", "Setup base_url, api_key, model"),
-    ("/model ", "Switch active model"),
+    ("/model", "Interactive model picker (or /model <id>)"),
+    ("/resume", "Interactive session picker (or /resume <id>)"),
+    ("/copy", "Copy last assistant reply to clipboard"),
     ("/thinking", "Toggle thinking output"),
     ("/mode ", "Switch UI mode (tui|cli|auto)"),
     ("/clear", "Clear screen and redraw header"),
@@ -59,7 +64,7 @@ pub fn help_text() -> &'static str {
     concat!(
         "Slash commands:\n",
         "  /help                           Show this help\n",
-        "  /settings                       Show active settings.json values\n",
+        "  /settings                       Interactive settings menu\n",
         "  /settings setup                 Interactive wizard (base_url, api_key, model)\n",
         "  /settings base_url <url>        Set and persist base_url\n",
         "  /settings api_key <key>         Set and persist api_key (or ${ENV_VAR})\n",
@@ -67,7 +72,11 @@ pub fn help_text() -> &'static str {
         "  /settings provider <name>       Set provider (deepseek|openai|anthropic)\n",
         "  /settings api <wire>            Set wire api\n",
         "  /settings clear_key             Clear saved api_key\n",
-        "  /model <id>                     Switch active model\n",
+        "  /model [id]                     Open model selector or switch to <id>\n",
+        "  /resume [id]                    Open session selector or switch to <id>\n",
+        "  /copy                           Copy last assistant reply to clipboard\n",
+        "  !<cmd>                          Run local shell command & attach output to next turn\n",
+        "  !!<cmd>                         Run local shell command (local output only)\n",
         "  /thinking                       Toggle thinking output\n",
         "  /mode <tui|cli|auto>            Switch UI mode\n",
         "  /clear                          Clear screen and redraw header\n",
@@ -86,6 +95,26 @@ pub fn help_text() -> &'static str {
 
 pub fn parse_slash_command(line: &str) -> Option<SlashCommand> {
     let trimmed = line.trim();
+    if let Some(rest) = trimmed.strip_prefix("!!") {
+        let cmd = rest.trim();
+        if !cmd.is_empty() {
+            return Some(SlashCommand::LocalShell {
+                cmd: cmd.to_string(),
+                inject_context: false,
+            });
+        }
+        return Some(SlashCommand::Unknown("usage: !!<command>".to_string()));
+    }
+    if let Some(rest) = trimmed.strip_prefix('!') {
+        let cmd = rest.trim();
+        if !cmd.is_empty() {
+            return Some(SlashCommand::LocalShell {
+                cmd: cmd.to_string(),
+                inject_context: true,
+            });
+        }
+        return Some(SlashCommand::Unknown("usage: !<command>".to_string()));
+    }
     if !trimmed.starts_with('/') {
         return None;
     }
@@ -100,6 +129,19 @@ pub fn parse_slash_command(line: &str) -> Option<SlashCommand> {
     }
     if trimmed == "/sessions" {
         return Some(SlashCommand::Sessions);
+    }
+    if trimmed == "/resume" {
+        return Some(SlashCommand::Resume(None));
+    }
+    if let Some(target_id) = trimmed.strip_prefix("/resume ") {
+        let target_id = target_id.trim();
+        if !target_id.is_empty() {
+            return Some(SlashCommand::Resume(Some(target_id.to_string())));
+        }
+        return Some(SlashCommand::Resume(None));
+    }
+    if trimmed == "/copy" {
+        return Some(SlashCommand::Copy);
     }
     if trimmed == "/compact" {
         return Some(SlashCommand::Compact);
@@ -153,12 +195,15 @@ pub fn parse_slash_command(line: &str) -> Option<SlashCommand> {
         }
         return Some(SlashCommand::Unknown("usage: /delete <id>".to_string()));
     }
+    if trimmed == "/model" {
+        return Some(SlashCommand::Model(None));
+    }
     if let Some(next_model) = trimmed.strip_prefix("/model ") {
         let next_model = next_model.trim();
         if !next_model.is_empty() {
-            return Some(SlashCommand::Model(next_model.to_string()));
+            return Some(SlashCommand::Model(Some(next_model.to_string())));
         }
-        return Some(SlashCommand::Unknown("usage: /model <id>".to_string()));
+        return Some(SlashCommand::Model(None));
     }
     if let Some(mode_raw) = trimmed.strip_prefix("/mode ") {
         let mode_raw = mode_raw.trim().to_ascii_lowercase();
@@ -282,6 +327,37 @@ mod tests {
     fn parses_slash_commands_and_quoted_image_paths() {
         assert_eq!(parse_slash_command("hello"), None);
         assert_eq!(parse_slash_command("/help"), Some(SlashCommand::Help));
+        assert_eq!(
+            parse_slash_command("/model"),
+            Some(SlashCommand::Model(None))
+        );
+        assert_eq!(
+            parse_slash_command("/model deepseek-chat"),
+            Some(SlashCommand::Model(Some("deepseek-chat".into())))
+        );
+        assert_eq!(
+            parse_slash_command("/resume"),
+            Some(SlashCommand::Resume(None))
+        );
+        assert_eq!(
+            parse_slash_command("/resume sess-1"),
+            Some(SlashCommand::Resume(Some("sess-1".into())))
+        );
+        assert_eq!(parse_slash_command("/copy"), Some(SlashCommand::Copy));
+        assert_eq!(
+            parse_slash_command("!git status"),
+            Some(SlashCommand::LocalShell {
+                cmd: "git status".into(),
+                inject_context: true,
+            })
+        );
+        assert_eq!(
+            parse_slash_command("!!git diff"),
+            Some(SlashCommand::LocalShell {
+                cmd: "git diff".into(),
+                inject_context: false,
+            })
+        );
         assert_eq!(
             parse_slash_command("/mode tui"),
             Some(SlashCommand::SwitchMode(UiMode::Tui))

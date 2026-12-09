@@ -71,6 +71,7 @@ pub struct CliPluginConfig {
     pub api: Option<String>,
     pub base_url: Option<String>,
     pub api_key_env: Option<String>,
+    pub continue_latest: bool,
 }
 
 impl Default for CliPluginConfig {
@@ -91,6 +92,7 @@ impl Default for CliPluginConfig {
             api: None,
             base_url: None,
             api_key_env: None,
+            continue_latest: false,
         }
     }
 }
@@ -136,7 +138,8 @@ pub fn cli_config_schema() -> String {
             "provider": { "type": ["string", "null"] },
             "api": { "type": ["string", "null"] },
             "base_url": { "type": ["string", "null"] },
-            "api_key_env": { "type": ["string", "null"] }
+            "api_key_env": { "type": ["string", "null"] },
+            "continue_latest": { "type": "boolean" }
         }
     })
     .to_string()
@@ -232,6 +235,7 @@ pub struct CliArgs {
     pub session_id: String,
     pub repair_session: bool,
     pub resume: bool,
+    pub continue_latest: bool,
     pub max_turns: Option<u32>,
     pub max_tool_calls: Option<u32>,
     pub max_wall_time_ms: Option<u64>,
@@ -278,6 +282,7 @@ impl Default for CliArgs {
             session_id: DEFAULT_SESSION_ID.to_string(),
             repair_session: false,
             resume: false,
+            continue_latest: false,
             max_turns: None,
             max_tool_calls: None,
             max_wall_time_ms: None,
@@ -325,6 +330,7 @@ pub fn cli_help_text() -> String {
         "  --session-id <id>          Session ID (default: default)\n",
         "  --repair-session           Repair torn trailing JSONL line before running\n",
         "  --resume                   Resume persisted session before prompting\n",
+        "  -c, --continue             Automatically continue the most recent saved session\n",
         "  --spill-dir <dir>          Spill oversized tool outputs to <dir>\n",
         "  --max-turns <N>            Optional hard limit on LLM turns per run (default: unlimited)\n",
         "  --max-tool-calls <N>       Optional hard limit on tool calls per run (default: unlimited)\n",
@@ -454,6 +460,7 @@ impl CliArgs {
                 }
                 "--repair-session" => args.repair_session = true,
                 "--resume" => args.resume = true,
+                "--continue" | "-c" => args.continue_latest = true,
                 "--max-turns" => {
                     let raw = next_flag_value(&mut it, "--max-turns")?;
                     let n = raw
@@ -542,6 +549,7 @@ impl CliArgs {
             api: self.api.clone(),
             base_url: self.base_url.clone(),
             api_key_env: self.api_key_env.clone(),
+            continue_latest: self.continue_latest,
         }
     }
 }

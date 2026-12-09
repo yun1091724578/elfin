@@ -223,8 +223,9 @@ pub fn read_prompt_crossterm(
             continue;
         }
         let mut dirty = false;
+        let mut burst_buf = String::new();
         // Coalesce rapid pasted events (Windows ConPTY delivers pastes as bursts of Key events)
-        // into a single redraw instead of redrawing on every single character.
+        // into a single paste insertion & single redraw.
         loop {
             let ev = read().map_err(|e| format!("read event: {e}"))?;
             let now = Instant::now();
@@ -233,8 +234,12 @@ pub fn read_prompt_crossterm(
                     dirty = true;
                 }
                 Event::Paste(pasted) => {
+                    if !burst_buf.is_empty() {
+                        state.insert_pasted(&burst_buf);
+                        burst_buf.clear();
+                    }
                     let clean = sanitize_terminal_text(&pasted);
-                    state.insert_str(&clean);
+                    state.insert_pasted(&clean);
                     last_char_at = Some(now);
                     burst_chars = burst_chars.saturating_add(clean.chars().count().max(4));
                     dirty = true;
@@ -248,6 +253,13 @@ pub fn read_prompt_crossterm(
                     let ctrl = modifiers.contains(KeyModifiers::CONTROL);
                     let shift = modifiers.contains(KeyModifiers::SHIFT);
                     let alt = modifiers.contains(KeyModifiers::ALT);
+
+                    let is_burst_text_key = matches!(code, KeyCode::Char(_) if !ctrl && !alt)
+                        || (matches!(code, KeyCode::Enter) && !shift && !alt && !ctrl);
+                    if !is_burst_text_key && !burst_buf.is_empty() {
+                        state.insert_pasted(&burst_buf);
+                        burst_buf.clear();
+                    }
 
                     match code {
                         KeyCode::BackTab => {
@@ -271,11 +283,16 @@ pub fn read_prompt_crossterm(
                                 burst_chars,
                                 since_last,
                             ) {
-                                state.insert_newline();
+                                burst_buf.push('\n');
                                 last_char_at = Some(now);
                                 dirty = true;
                             } else {
-                                let submitted = state.text().to_string();
+                                if !burst_buf.is_empty() {
+                                    state.insert_pasted(&burst_buf);
+                                    burst_buf.clear();
+                                }
+                                let display_raw = state.text().to_string();
+                                let submitted = state.expand_pastes();
                                 state.close_completions();
                                 rendered = redraw_editor(
                                     &mut out,
@@ -287,7 +304,7 @@ pub fn read_prompt_crossterm(
                                 );
                                 clear_rendered_block(&mut out, &rendered);
                                 let (display_submitted, _) =
-                                    mask_sensitive_input(&submitted, submitted.len());
+                                    mask_sensitive_input(&display_raw, display_raw.len());
                                 for (idx, line) in display_submitted.split('\n').enumerate() {
                                     let clean = sanitize_terminal_text(line);
                                     if idx == 0 {
@@ -425,7 +442,7 @@ pub fn read_prompt_crossterm(
                                 1
                             };
                             last_char_at = Some(now);
-                            state.insert_char(ch);
+                            burst_buf.push(ch);
                             dirty = true;
                         }
                         _ => {}
@@ -437,6 +454,10 @@ pub fn read_prompt_crossterm(
             if !poll(Duration::ZERO).unwrap_or(false) {
                 break;
             }
+        }
+        if !burst_buf.is_empty() {
+            state.insert_pasted(&burst_buf);
+            burst_buf.clear();
         }
         if dirty {
             state.update_completions(slash_cmds, workspace_files);

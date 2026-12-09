@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 
 const MAX_HISTORY_ENTRIES: usize = 500;
 const MAX_COMPLETIONS: usize = 6;
+const PASTE_FOLD_MIN_LINES: usize = 4;
+const PASTE_FOLD_MIN_CHARS: usize = 300;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PromptOutcome {
@@ -28,6 +30,8 @@ pub struct EditorState {
     draft_before_history: String,
     completions: Vec<CompletionItem>,
     completion_idx: usize,
+    pastes: Vec<(usize, String)>,
+    next_paste_id: usize,
 }
 
 impl EditorState {
@@ -40,6 +44,8 @@ impl EditorState {
             draft_before_history: String::new(),
             completions: Vec::new(),
             completion_idx: 0,
+            pastes: Vec::new(),
+            next_paste_id: 1,
         }
     }
 
@@ -66,6 +72,8 @@ impl EditorState {
         self.draft_before_history.clear();
         self.completions.clear();
         self.completion_idx = 0;
+        self.pastes.clear();
+        self.next_paste_id = 1;
     }
 
     pub fn insert_char(&mut self, ch: char) {
@@ -81,12 +89,90 @@ impl EditorState {
         self.history_idx = None;
     }
 
+    /// Insert pasted text, collapsing large multi-line or long single-line pastes into an atomic
+    /// `[paste #N +L lines]` / `[paste #N C chars]` marker while retaining the full payload for
+    /// lossless expansion on submit (`expand_pastes`).
+    pub fn insert_pasted(&mut self, s: &str) {
+        let normalized = s.replace("\r\n", "\n").replace('\r', "\n");
+        let line_count = normalized.split('\n').count();
+        let char_count = normalized.chars().count();
+        if line_count >= PASTE_FOLD_MIN_LINES || char_count >= PASTE_FOLD_MIN_CHARS {
+            let id = self.next_paste_id;
+            self.next_paste_id = self.next_paste_id.saturating_add(1);
+            let marker = if line_count >= PASTE_FOLD_MIN_LINES {
+                format!("[paste #{id} +{line_count} lines]")
+            } else {
+                format!("[paste #{id} {char_count} chars]")
+            };
+            self.pastes.push((id, normalized));
+            self.buf.insert_str(self.cursor_byte, &marker);
+            self.cursor_byte += marker.len();
+            self.history_idx = None;
+        } else {
+            self.buf.insert_str(self.cursor_byte, &normalized);
+            self.cursor_byte += normalized.len();
+            self.history_idx = None;
+        }
+    }
+
+    /// Expand all active `[paste #N ...]` markers back to their original pasted content.
+    pub fn expand_pastes(&self) -> String {
+        if self.pastes.is_empty() || !self.buf.contains("[paste #") {
+            return self.buf.clone();
+        }
+        let mut out = String::with_capacity(self.buf.len());
+        let mut pos = 0usize;
+        while pos < self.buf.len() {
+            if let Some((end, id)) = self.parse_paste_marker_at(pos) {
+                if let Some((_, body)) = self.pastes.iter().find(|(pid, _)| *pid == id) {
+                    out.push_str(body);
+                    pos = end;
+                    continue;
+                }
+            }
+            if let Some(ch) = self.buf[pos..].chars().next() {
+                out.push(ch);
+                pos += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        out
+    }
+
+    fn parse_paste_marker_at(&self, start: usize) -> Option<(usize, usize)> {
+        let rest = self.buf.get(start..)?.strip_prefix("[paste #")?;
+        let close = rest.find(']')?;
+        let inside = &rest[..close];
+        let id_str = inside.split(' ').next()?;
+        let id: usize = id_str.parse().ok()?;
+        if !self.pastes.iter().any(|(pid, _)| *pid == id) {
+            return None;
+        }
+        Some((start + "[paste #".len() + close + 1, id))
+    }
+
+    fn paste_marker_ending_at(&self, end: usize) -> Option<usize> {
+        if self.pastes.is_empty() || end == 0 || !self.buf[..end].ends_with(']') {
+            return None;
+        }
+        let open = self.buf[..end].rfind("[paste #")?;
+        let (parsed_end, _) = self.parse_paste_marker_at(open)?;
+        (parsed_end == end).then_some(open)
+    }
+
     pub fn insert_newline(&mut self) {
         self.insert_char('\n');
     }
 
     pub fn backspace(&mut self) {
         if self.cursor_byte == 0 {
+            return;
+        }
+        if let Some(start) = self.paste_marker_ending_at(self.cursor_byte) {
+            self.buf.drain(start..self.cursor_byte);
+            self.cursor_byte = start;
+            self.history_idx = None;
             return;
         }
         if let Some((prev_idx, _)) = self.buf[..self.cursor_byte].char_indices().next_back() {
@@ -98,6 +184,11 @@ impl EditorState {
 
     pub fn delete_forward(&mut self) {
         if self.cursor_byte >= self.buf.len() {
+            return;
+        }
+        if let Some((end, _)) = self.parse_paste_marker_at(self.cursor_byte) {
+            self.buf.drain(self.cursor_byte..end);
+            self.history_idx = None;
             return;
         }
         if let Some(ch) = self.buf[self.cursor_byte..].chars().next() {
@@ -147,6 +238,10 @@ impl EditorState {
         if self.cursor_byte == 0 {
             return;
         }
+        if let Some(start) = self.paste_marker_ending_at(self.cursor_byte) {
+            self.cursor_byte = start;
+            return;
+        }
         if let Some((prev_idx, _)) = self.buf[..self.cursor_byte].char_indices().next_back() {
             self.cursor_byte = prev_idx;
         }
@@ -154,6 +249,10 @@ impl EditorState {
 
     pub fn move_right(&mut self) {
         if self.cursor_byte >= self.buf.len() {
+            return;
+        }
+        if let Some((end, _)) = self.parse_paste_marker_at(self.cursor_byte) {
+            self.cursor_byte = end;
             return;
         }
         if let Some(ch) = self.buf[self.cursor_byte..].chars().next() {
