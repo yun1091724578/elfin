@@ -173,7 +173,6 @@ pub(crate) fn atomic_write_file(target: &Path, data: &[u8]) -> std::io::Result<(
 
     let write_res = (|| -> std::io::Result<()> {
         tmp_file.write_all(data)?;
-        tmp_file.flush()?;
         tmp_file.sync_data()?;
         Ok(())
     })();
@@ -234,7 +233,6 @@ pub(crate) fn create_new_file_atomically(target: &Path, data: &[u8]) -> std::io:
 
     let write_res = (|| -> std::io::Result<()> {
         tmp_file.write_all(data)?;
-        tmp_file.flush()?;
         tmp_file.sync_data()?;
         Ok(())
     })();
@@ -261,11 +259,7 @@ pub(crate) fn create_new_file_atomically(target: &Path, data: &[u8]) -> std::io:
                 .write(true)
                 .create_new(true)
                 .open(target)?;
-            if let Err(io_err) = file
-                .write_all(data)
-                .and_then(|_| file.flush())
-                .and_then(|_| file.sync_data())
-            {
+            if let Err(io_err) = file.write_all(data).and_then(|_| file.sync_data()) {
                 drop(file);
                 let _ = std::fs::remove_file(target);
                 return Err(io_err);

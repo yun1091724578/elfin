@@ -4,8 +4,8 @@
 use crate::config::{effective_token_thresholds, ContextPolicyConfig, DEFAULT_MAX_SUMMARY_TOKENS};
 use crate::error::{ContextError, ContextResult};
 use crate::estimate::{
-    estimate_message_tokens, estimate_text_tokens, measure_messages, message_timestamp,
-    resolve_calibrated_tokens, tools_tokens, CalibrationInput, SUMMARY_RENDER_MAX_BYTES,
+    estimate_text_tokens, measure_messages, message_timestamp, resolve_calibrated_tokens,
+    tools_tokens, CalibrationInput, SUMMARY_RENDER_MAX_BYTES,
 };
 use crate::prune::{
     apply_pruned_watermark, deterministic_prefix_digest, find_safe_compaction_cut,
@@ -361,32 +361,33 @@ async fn project_messages(
         .map_or(0, estimate_text_tokens)
         .saturating_add(tools_tokens(tools));
 
-    if compaction_level == 0 && !has_cp_prefix && existing_pruned_until <= base_offset {
-        let mut tokens = overhead_tokens;
-        for msg in authoritative_messages {
-            tokens = tokens.saturating_add(estimate_message_tokens(msg));
-        }
-        let calibrated = resolve_calibrated_tokens(&CalibrationInput {
-            heuristic_total: tokens,
-            usage_checkpoint,
-            covered_until: base_offset,
-            pruned_until: existing_pruned_until,
-            compaction_level,
-            model_alias,
-            system_prompt,
-            tools,
-            authoritative_messages,
-        });
-        if calibrated <= soft_tokens {
-            return Ok(ProjectedMessages::Verbatim(CompactionDecision {
-                stage: CompactionStage::None,
-                cut_at: None,
-                tokens_before: calibrated,
-                tokens_after: calibrated,
+    let precomputed =
+        if compaction_level == 0 && !has_cp_prefix && existing_pruned_until <= base_offset {
+            let measured = measure_messages(authoritative_messages);
+            let calibrated = resolve_calibrated_tokens(&CalibrationInput {
+                heuristic_total: measured.tokens.saturating_add(overhead_tokens),
+                usage_checkpoint,
+                covered_until: base_offset,
+                pruned_until: existing_pruned_until,
                 compaction_level,
-            }));
-        }
-    }
+                model_alias,
+                system_prompt,
+                tools,
+                authoritative_messages,
+            });
+            if calibrated <= soft_tokens {
+                return Ok(ProjectedMessages::Verbatim(CompactionDecision {
+                    stage: CompactionStage::None,
+                    cut_at: None,
+                    tokens_before: calibrated,
+                    tokens_after: calibrated,
+                    compaction_level,
+                }));
+            }
+            Some((measured, calibrated))
+        } else {
+            None
+        };
 
     let mut working: Vec<Message> = match valid_summary_cp {
         Some(cp) => {
@@ -409,19 +410,25 @@ async fn project_messages(
         );
     }
 
-    let mut current = measure_messages(&working);
+    let (mut current, tokens_before) = match precomputed {
+        Some(pair) => pair,
+        None => {
+            let measured = measure_messages(&working);
+            let calibrated = resolve_calibrated_tokens(&CalibrationInput {
+                heuristic_total: measured.tokens.saturating_add(overhead_tokens),
+                usage_checkpoint,
+                covered_until: base_offset,
+                pruned_until: existing_pruned_until,
+                compaction_level,
+                model_alias,
+                system_prompt,
+                tools,
+                authoritative_messages,
+            });
+            (measured, calibrated)
+        }
+    };
     let orig_bytes = current.bytes;
-    let tokens_before = resolve_calibrated_tokens(&CalibrationInput {
-        heuristic_total: current.tokens.saturating_add(overhead_tokens),
-        usage_checkpoint,
-        covered_until: base_offset,
-        pruned_until: existing_pruned_until,
-        compaction_level,
-        model_alias,
-        system_prompt,
-        tools,
-        authoritative_messages,
-    });
     if compaction_level == 0 && tokens_before <= soft_tokens {
         return Ok(ProjectedMessages::Owned(
             working,

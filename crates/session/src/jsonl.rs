@@ -245,14 +245,12 @@ impl JsonlSessionStore {
                 }
 
                 let truncated_bytes = fp.len.saturating_sub(parsed.valid_prefix_bytes as u64);
-                let mut file = OpenOptions::new()
+                let file = OpenOptions::new()
                     .write(true)
                     .open(&path)
                     .map_err(|e| map_io_err("open session file for repair", &path, e))?;
                 file.set_len(parsed.valid_prefix_bytes as u64)
                     .map_err(|e| map_io_err("truncate torn session tail", &path, e))?;
-                file.flush()
-                    .map_err(|e| map_io_err("flush repaired session file", &path, e))?;
                 if self.fsync {
                     file.sync_data()
                         .map_err(|e| map_io_err("fsync repaired session file", &path, e))?;
@@ -402,7 +400,6 @@ impl JsonlSessionStore {
                 .map_err(|e| map_io_err("open for append", &path, e))?;
             let write_res = (|| -> std::io::Result<()> {
                 file.write_all(append_json.as_bytes())?;
-                file.flush()?;
                 if self.fsync {
                     file.sync_data()?;
                 }
@@ -476,7 +473,7 @@ impl JsonlSessionStore {
             let mut buf = Vec::with_capacity(total);
             buf.extend_from_slice(header_json.as_bytes());
             buf.extend_from_slice(append_json.as_bytes());
-            if let Err(e) = file.write_all(&buf).and_then(|_| file.flush()) {
+            if let Err(e) = file.write_all(&buf) {
                 drop(file);
                 let _ = std::fs::remove_file(&tmp_path);
                 return Err(map_io_err("write initial session file", &tmp_path, e));
@@ -519,7 +516,7 @@ impl JsonlSessionStore {
                                 map_io_err("commit initial session file", &path, err)
                             }
                         })?;
-                    if let Err(io_err) = direct.write_all(&buf).and_then(|_| direct.flush()) {
+                    if let Err(io_err) = direct.write_all(&buf) {
                         drop(direct);
                         let _ = std::fs::remove_file(&path);
                         return Err(map_io_err("commit initial session file", &path, io_err));

@@ -1,12 +1,58 @@
 use crate::types::{
     Api, AssistantMessage, ContentBlock, Message, Model, StopReason, ToolResultMessage, UserContent,
 };
+use serde::ser::{Serialize, SerializeMap, SerializeSeq, Serializer};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
+
+/// Zero-copy streaming serializer wrapper that emits any `serde_json::Value` with all nested
+/// object keys sorted deterministically in lexicographical order, without cloning strings or
+/// building a second `Value` DOM.
+pub struct CanonicalJson<'a>(pub &'a Value);
+
+impl Serialize for CanonicalJson<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self.0 {
+            Value::Object(map) => {
+                let mut entries: Vec<(&str, &Value)> =
+                    map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+                entries.sort_unstable_by_key(|(k, _)| *k);
+                let mut m = serializer.serialize_map(Some(entries.len()))?;
+                for (k, v) in entries {
+                    m.serialize_entry(k, &CanonicalJson(v))?;
+                }
+                m.end()
+            }
+            Value::Array(arr) => {
+                let mut seq = serializer.serialize_seq(Some(arr.len()))?;
+                for item in arr {
+                    seq.serialize_element(&CanonicalJson(item))?;
+                }
+                seq.end()
+            }
+            other => other.serialize(serializer),
+        }
+    }
+}
+
+/// Serialize a `serde_json::Value` directly into canonical key-sorted JSON bytes without
+/// constructing an intermediate cloned `Value` tree.
+pub fn to_canonical_json_vec(value: &Value) -> serde_json::Result<Vec<u8>> {
+    serde_json::to_vec(&CanonicalJson(value))
+}
+
+/// Serialize a `serde_json::Value` directly into a canonical key-sorted JSON string without
+/// constructing an intermediate cloned `Value` tree.
+pub fn to_canonical_json_string(value: &Value) -> serde_json::Result<String> {
+    serde_json::to_string(&CanonicalJson(value))
+}
 
 /// Recursively canonicalize a `serde_json::Value` so that all JSON object keys
 /// are sorted deterministically (`BTreeMap` order). This prevents non-deterministic
 /// tool schema or payload serialization from invalidating KV prompt caches.
+///
+/// For wire serialization hot paths, prefer [`to_canonical_json_vec`] or
+/// [`to_canonical_json_string`] to avoid allocating a second DOM tree.
 pub fn canonicalize_json(value: &Value) -> Value {
     match value {
         Value::Object(map) => {

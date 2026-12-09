@@ -4,7 +4,7 @@ use crate::secret::SecretString;
 use crate::sse::{SseItem, SseParser};
 pub use crate::stream::CancelGroup;
 use crate::stream::EventStreamProducer;
-use crate::transform::canonicalize_json;
+use crate::transform::to_canonical_json_vec;
 use crate::transport::{HttpRequest, HttpTransport};
 pub use crate::types::StreamLimits;
 use crate::types::{
@@ -205,8 +205,7 @@ pub async fn run_stream(params: RunStreamParams) {
     if let Some(hook) = &options.on_payload {
         hook(&model, &mut payload);
     }
-    let canonical = canonicalize_json(&payload);
-    let body_bytes = match serde_json::to_vec(&canonical) {
+    let body_bytes = match to_canonical_json_vec(&payload) {
         Ok(b) => b,
         Err(e) => {
             producer
@@ -273,8 +272,7 @@ pub async fn run_stream(params: RunStreamParams) {
                         .is_some()
                 {
                     stripped_stream_options = true;
-                    let canonical = canonicalize_json(&payload);
-                    match serde_json::to_vec(&canonical) {
+                    match to_canonical_json_vec(&payload) {
                         Ok(b) => {
                             request.body = b;
                             continue;

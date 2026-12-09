@@ -411,11 +411,33 @@ fn anthropic_cache_control_merging_and_deterministic_serialization() {
         json!({"type": "ephemeral", "ttl": "1h"})
     );
 
-    // Canonicalization stability check
+    // Canonicalization stability check + zero-DOM streaming equivalence
     let s1 = serde_json::to_string(&canonicalize_json(&built.payload)).unwrap();
-    let s2 = serde_json::to_string(&canonicalize_json(&built.payload)).unwrap();
+    let s2 = elfin_provider::to_canonical_json_string(&built.payload).unwrap();
+    let b1 = serde_json::to_vec(&canonicalize_json(&built.payload)).unwrap();
+    let b2 = elfin_provider::to_canonical_json_vec(&built.payload).unwrap();
     assert_eq!(s1, s2);
+    assert_eq!(b1, b2);
     assert!(s1.find("\"a\"").unwrap() < s1.find("\"z\"").unwrap());
+}
+
+#[test]
+fn streaming_canonical_json_matches_dom_canonicalize_byte_for_byte() {
+    let payload = json!({
+        "z_outer": [
+            {"b": 2, "a": 1, "nested": {"d": true, "c": null, "unicode_键": "值\n\"escaped\""}},
+            {"image_b64": "A".repeat(8192), "alt": "photo"}
+        ],
+        "a_first": 42,
+        "m_mid": {"y": -3.5, "x": [], "w": {}}
+    });
+    let dom_bytes = serde_json::to_vec(&canonicalize_json(&payload)).unwrap();
+    let stream_bytes = elfin_provider::to_canonical_json_vec(&payload).unwrap();
+    assert_eq!(stream_bytes, dom_bytes);
+
+    let dom_str = serde_json::to_string(&canonicalize_json(&payload)).unwrap();
+    let stream_str = elfin_provider::to_canonical_json_string(&payload).unwrap();
+    assert_eq!(stream_str, dom_str);
 }
 
 // ============================================================================

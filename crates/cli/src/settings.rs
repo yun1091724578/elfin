@@ -63,7 +63,6 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     }
     let mut f = opts.open(path)?;
     f.write_all(bytes)?;
-    f.flush()?;
     f.sync_all()
 }
 

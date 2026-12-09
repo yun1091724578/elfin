@@ -38,7 +38,10 @@ pub use plugin::ProviderPlugin;
 pub use secret::SecretString;
 pub use service::{ProviderService, PROVIDER_SERVICE_KEY};
 pub use stream::AssistantMessageEventStream;
-pub use transform::{canonicalize_json, normalize_tool_call_id, transform_messages};
+pub use transform::{
+    canonicalize_json, normalize_tool_call_id, to_canonical_json_string, to_canonical_json_vec,
+    transform_messages, CanonicalJson,
+};
 pub use transport::{
     parse_retry_after, HttpRequest, HttpResponse, HttpTransport, RecordedError, ReqwestTransport,
     TapeEntry, TapeRecorder, TapeReplayTransport,

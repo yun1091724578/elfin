@@ -9,7 +9,7 @@ use crate::adapters::{
 };
 use crate::error::Result;
 use crate::secret::SecretString;
-use crate::transform::{canonicalize_json, transform_messages};
+use crate::transform::{canonicalize_json, to_canonical_json_string, transform_messages};
 use crate::types::{
     Api, ContentBlock, Context, Message, Model, StreamOptions, ToolChoice, UserContent,
 };
@@ -231,7 +231,7 @@ impl ApiAdapter for OpenAiResponsesAdapter {
                                 {
                                     raw_arguments.clone()
                                 } else if arguments.is_object() {
-                                    serde_json::to_string(&canonicalize_json(arguments))
+                                    to_canonical_json_string(arguments)
                                         .unwrap_or_else(|_| "{}".to_string())
                                 } else {
                                     "{}".to_string()

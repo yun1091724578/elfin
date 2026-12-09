@@ -51,6 +51,8 @@ pub struct HeadBenchReport {
     pub semantic_checks_passed: bool,
     pub projection_p50_us: u64,
     pub estimate_p50_us: u64,
+    #[serde(default)]
+    pub provider_canonical_json_p50_us: u64,
     pub fixture_tokens: usize,
     pub long_horizon: LongHorizonReport,
     #[serde(default, skip_serializing_if = "Option::is_none")]

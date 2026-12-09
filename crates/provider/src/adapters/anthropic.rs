@@ -6,7 +6,7 @@ use crate::error::{ProviderError, ProviderErrorKind, Result};
 use crate::partial_json::{maybe_parse_partial_json, parse_final_tool_args};
 use crate::secret::SecretString;
 use crate::sse::SseEvent;
-use crate::transform::{canonicalize_json, transform_messages};
+use crate::transform::{canonicalize_json, to_canonical_json_string, transform_messages};
 use crate::types::{
     Api, AssistantMessage, AssistantMessageEvent, CacheRetention, ContentBlock, Context, Message,
     Model, StopReason, StreamOptions, ToolChoice, UserContent,
@@ -678,9 +678,7 @@ impl SseDecoder for AnthropicDecoder {
                             .get("input")
                             .and_then(|v| v.as_object())
                             .filter(|map| !map.is_empty())
-                            .and_then(|_| {
-                                serde_json::to_string(&canonicalize_json(cb.get("input")?)).ok()
-                            })
+                            .and_then(|_| to_canonical_json_string(cb.get("input")?).ok())
                             .unwrap_or_default();
                         self.message.content.push(ContentBlock::ToolCall {
                             id: id.clone(),

@@ -6,7 +6,7 @@ use crate::error::{ProviderError, ProviderErrorKind, Result};
 use crate::partial_json::{maybe_parse_partial_json, parse_final_tool_args};
 use crate::secret::SecretString;
 use crate::sse::SseEvent;
-use crate::transform::{canonicalize_json, transform_messages};
+use crate::transform::{canonicalize_json, to_canonical_json_string, transform_messages};
 use crate::types::{
     Api, AssistantMessage, AssistantMessageEvent, ContentBlock, Context, MaxTokensField, Message,
     Model, OpenAiCompat, StopReason, StreamOptions, ToolChoice, UserContent,
@@ -261,8 +261,7 @@ fn encode_assistant_message(
                 let args_str = if parse_error.is_none() && !raw_arguments.is_empty() {
                     raw_arguments.clone()
                 } else if arguments.is_object() {
-                    serde_json::to_string(&canonicalize_json(arguments))
-                        .unwrap_or_else(|_| "{}".to_string())
+                    to_canonical_json_string(arguments).unwrap_or_else(|_| "{}".to_string())
                 } else {
                     "{}".to_string()
                 };

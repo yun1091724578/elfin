@@ -12,7 +12,7 @@ use elfin_engine::{
     TurnBudget, Usage, UserContent,
 };
 use elfin_ir::{Api, ImageContent};
-use elfin_provider::ProviderPlugin;
+use elfin_provider::{to_canonical_json_vec, ProviderPlugin};
 use elfin_tools::ToolsPlugin;
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -457,6 +457,27 @@ pub async fn run_head_benchmark() -> Result<HeadBenchReport, String> {
 
     app.close().await;
 
+    // Benchmark provider canonical wire serialization (including tool schemas & base64 payload)
+    // so provider request serialization stays inside the measured performance boundary.
+    let provider_payload = json!({
+        "model": "bench-model",
+        "stream": true,
+        "tools": tools,
+        "messages": messages,
+    });
+    let mut canon_samples: Vec<u64> = Vec::with_capacity(7);
+    for _ in 0..7 {
+        let t0 = Instant::now();
+        for _ in 0..10 {
+            let bytes = to_canonical_json_vec(&provider_payload)
+                .map_err(|e| format!("bench to_canonical_json_vec: {e}"))?;
+            std::hint::black_box(bytes);
+        }
+        canon_samples.push((t0.elapsed().as_micros() as u64) / 10);
+    }
+    canon_samples.sort_unstable();
+    let provider_canonical_json_p50_us = canon_samples[3];
+
     let long_horizon = run_long_horizon_kv_benchmark().await?;
     let (semantic_checks_passed, failure_reason) = match sem_res {
         Ok(()) => (true, None),
@@ -467,6 +488,7 @@ pub async fn run_head_benchmark() -> Result<HeadBenchReport, String> {
         semantic_checks_passed,
         projection_p50_us,
         estimate_p50_us,
+        provider_canonical_json_p50_us,
         fixture_tokens,
         long_horizon,
         failure_reason,
