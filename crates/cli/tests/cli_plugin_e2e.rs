@@ -627,7 +627,8 @@ async fn cli_service_shift_tab_cycles_permission_mode_and_auto_approves() {
 
     let io = Arc::new(CycleMockIo {
         outcomes: Mutex::new(VecDeque::from([
-            PromptOutcome::CyclePermissionMode, // approve-writes -> auto-approve
+            PromptOutcome::CyclePermissionMode, // approve-writes -> accept-edits
+            PromptOutcome::CyclePermissionMode, // accept-edits -> auto-approve
             PromptOutcome::CyclePermissionMode, // auto-approve -> read-only
             PromptOutcome::CyclePermissionMode, // read-only -> approve-writes
             PromptOutcome::Submit("/exit".to_string()),
@@ -685,6 +686,7 @@ async fn cli_service_shift_tab_cycles_permission_mode_and_auto_approves() {
     assert_eq!(perm_plugin.mode(), Some(PermissionMode::ApproveWrites));
 
     let out = io.out.lock().unwrap().clone();
+    assert!(out.contains("permission mode -> accept-edits"), "{out}");
     assert!(out.contains("permission mode -> auto-approve"), "{out}");
     assert!(out.contains("permission mode -> read-only"), "{out}");
     assert!(out.contains("permission mode -> approve-writes"), "{out}");

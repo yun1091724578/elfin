@@ -178,6 +178,8 @@ async fn permission_hard_deny_volatile_mode_rules_and_audit_jsonl() {
                 tool_pattern: "edit_file".to_string(),
                 path_glob: Some("src/*".to_string()),
                 command_prefix: None,
+                source_pattern: None,
+                domain_glob: None,
                 reason: None,
             },
         })
@@ -324,6 +326,8 @@ async fn l1_allow_list_and_l2_interceptor_enforce_identity_hard_deny_and_single_
                 tool_pattern: "edit_file".to_string(),
                 path_glob: Some("src/a.rs".to_string()),
                 command_prefix: None,
+                source_pattern: None,
+                domain_glob: None,
                 reason: None,
             },
         })
@@ -422,6 +426,8 @@ async fn once_scoped_rule_is_consumed_after_first_allow() {
                 tool_pattern: "edit_file".to_string(),
                 path_glob: Some("src/*".to_string()),
                 command_prefix: None,
+                source_pattern: None,
+                domain_glob: None,
                 reason: None,
             },
         })
@@ -441,6 +447,107 @@ async fn once_scoped_rule_is_consumed_after_first_allow() {
     assert!(
         matches!(second, PermissionDecision::Deny { .. }),
         "second call must be denied after Once rule is consumed, got {second:?}"
+    );
+
+    app.close().await;
+}
+
+#[tokio::test]
+async fn phase_ab_accept_edits_readonly_shell_dont_ask_and_doom_loop() {
+    let app = App::new();
+    let perm_plugin = Arc::new(PermissionPlugin::new());
+    app.plugin(
+        Arc::clone(&perm_plugin) as Arc<dyn Plugin>,
+        json!({ "mode": "accept_edits", "doom_loop_threshold": 3 }),
+    )
+    .await
+    .expect("mount permission@1");
+
+    let client = PermissionContractClient::new(&app.root);
+
+    // 1. AcceptEdits auto-allows normal builtin workspace edits without prompting.
+    let mut edit_req = check_req("edit_file", json!({ "path": "src/lib.rs" }), false);
+    edit_req.annotations = ToolAnnotations {
+        source: Some("builtin".to_string()),
+        ..Default::default()
+    };
+    let d_edit = client.evaluate(edit_req).await.expect("eval edit");
+    assert!(
+        matches!(
+            d_edit,
+            PermissionDecision::Allow {
+                rule_id: Some(ref id),
+                ..
+            } if id == "mode.accept_edits"
+        ),
+        "{d_edit:?}"
+    );
+
+    // 2. Safe read-only shell (`git status`) is auto-allowed without prompting.
+    let d_git = client
+        .evaluate(check_req(
+            "shell",
+            json!({ "command": "git status --short" }),
+            false,
+        ))
+        .await
+        .expect("eval git status");
+    assert!(
+        matches!(
+            d_git,
+            PermissionDecision::Allow {
+                rule_id: Some(ref id),
+                ..
+            } if id == "builtin.readonly_shell"
+        ),
+        "{d_git:?}"
+    );
+
+    // 3. Non-readonly shell (`cargo test`) still requires approval (unmounted -> fail-closed).
+    let d_cargo = client
+        .evaluate(check_req(
+            "shell",
+            json!({ "command": "cargo test" }),
+            false,
+        ))
+        .await
+        .expect("eval cargo test");
+    assert!(
+        matches!(d_cargo, PermissionDecision::Deny { .. }),
+        "{d_cargo:?}"
+    );
+
+    // 4. Doom-loop circuit breaker forces approval (fail-closed here) even for AcceptEdits!
+    let mut loop_req = check_req("edit_file", json!({ "path": "src/lib.rs" }), false);
+    loop_req.annotations = ToolAnnotations {
+        source: Some("builtin".to_string()),
+        ..Default::default()
+    };
+    loop_req.consecutive_identical_calls = 3;
+    let d_loop = client.evaluate(loop_req).await.expect("eval doom loop");
+    assert!(
+        matches!(d_loop, PermissionDecision::Deny { .. }),
+        "doom loop must break auto-approval, got {d_loop:?}"
+    );
+
+    // 5. DontAsk mode fails closed with `permission.dont_ask` instead of consulting approval@1.
+    perm_plugin
+        .apply_volatile(&app.root, &[("mode".to_string(), json!("dont_ask"))])
+        .expect("volatile dont_ask");
+    let d_dont_ask = client
+        .evaluate(check_req(
+            "edit_file",
+            json!({ "path": "src/lib.rs" }),
+            false,
+        ))
+        .await
+        .expect("eval dont_ask");
+    assert!(
+        matches!(
+            d_dont_ask,
+            PermissionDecision::Deny { ref code, .. } if code == "permission.dont_ask"
+        ),
+        "{d_dont_ask:?}"
     );
 
     app.close().await;

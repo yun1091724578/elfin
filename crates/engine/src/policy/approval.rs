@@ -280,6 +280,7 @@ impl ApprovalProvider for CorinApprovalProvider {
                 parallel_safe: req.parallel_safe,
                 annotations: req.annotations,
                 consecutive_identical_calls: req.consecutive_identical_calls,
+                suggested_rules: Vec::new(),
             };
             let resp = ApprovalContractClient::new(&ctx)
                 .with_options(CallOptions::new().with_cancel(cancel.clone()))

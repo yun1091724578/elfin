@@ -207,41 +207,6 @@ impl ToolExecutionOutput {
 }
 
 // ============================================================================
-// Approval Service Contract (`approval@1`)
-// ============================================================================
-
-/// Canonical Corin service key for external/UI tool approval services (`approval@1`).
-pub const APPROVAL_SERVICE_KEY: &str = "approval@1";
-
-/// Wire request sent to `approval@1::decide` before executing a governed tool call.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ApprovalRequest {
-    pub session_id: String,
-    pub run_id: String,
-    pub turn: u32,
-    pub tool_call_id: String,
-    pub tool_name: String,
-    pub arguments: Value,
-    #[serde(default)]
-    pub read_only: bool,
-    #[serde(default)]
-    pub parallel_safe: bool,
-    #[serde(default, flatten)]
-    pub annotations: ToolAnnotations,
-    #[serde(default)]
-    pub consecutive_identical_calls: u32,
-}
-
-/// Wire response returned by `approval@1::decide` (engine treats missing/invalid/errored replies
-/// strictly fail-closed as denied).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ApprovalResponse {
-    pub approved: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
-}
-
-// ============================================================================
 // Turn Budget & Error Taxonomy
 // ============================================================================
 

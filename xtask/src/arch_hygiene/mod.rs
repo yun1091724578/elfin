@@ -128,7 +128,12 @@ const INTRA_CRATE_MODULE_TIERS: &[ModuleTierSpec] = &[
     mod_tier("contracts", "tools", 0),
     // --- permission ---
     mod_tier("permission", "config", 0),
-    mod_tier("permission", "rules", 0),
+    ModuleTierSpec {
+        crate_dir: "permission",
+        module_prefix: "rules",
+        subtree: true,
+        tier: 0,
+    },
     mod_tier("permission", "service", 1),
     mod_tier("permission", "plugin", 2),
     mod_tier("permission", "interceptor", 2),

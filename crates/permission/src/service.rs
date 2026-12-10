@@ -2,7 +2,10 @@
 //! fail-closed `approval@1` delegation, and optional non-blocking audit JSONL logging.
 
 use crate::config::{validate_config, PermissionPluginConfig};
-use crate::rules::{check_hard_deny, hash_canonical_json, rule_matches};
+use crate::rules::{
+    check_hard_deny, hash_canonical_json, is_safe_readonly_shell_command, is_workspace_edit_only,
+    rule_matches_with_context, suggest_least_privilege_rules,
+};
 use corin::core::sync::{Mutex, RwLock};
 use corin::core::{CallOptions, CancelToken, Ctx, ErrorPayload};
 use corin::CallContext;
@@ -10,7 +13,7 @@ use elfin_contracts::{ApprovalContractClient, PermissionContract};
 use elfin_ir::{
     ApprovalRequest, ClearSessionRulesRequest, GrantRuleRequest, PermissionCheckRequest,
     PermissionDecision, PermissionMode, PermissionRule, PermissionRuleEffect,
-    PermissionRuleSummary, PermissionScope, APPROVAL_SERVICE_KEY,
+    PermissionRuleSummary, PermissionScope, ToolAnnotations, APPROVAL_SERVICE_KEY,
 };
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -109,6 +112,8 @@ impl SessionRuleStore {
                     session_id: Some(sid.clone()),
                     path_glob: r.path_glob.clone(),
                     command_prefix: r.command_prefix.clone(),
+                    source_pattern: r.source_pattern.clone(),
+                    domain_glob: r.domain_glob.clone(),
                 });
             }
         }
@@ -197,6 +202,173 @@ impl DecisionTokenStore {
 
 pub(crate) type AuditSender = Arc<Mutex<Option<tokio::sync::mpsc::Sender<String>>>>;
 
+struct PolicyInput<'a> {
+    tool_name: &'a str,
+    arguments: &'a Value,
+    read_only: bool,
+    annotations: &'a ToolAnnotations,
+    consecutive_identical_calls: u32,
+}
+
+enum PolicyVerdict {
+    Allow {
+        rule_id: String,
+        consume_once_rule: Option<String>,
+    },
+    Deny {
+        code: &'static str,
+        reason: String,
+        rule_id: String,
+    },
+    NeedsApproval {
+        suggested_rules: Vec<PermissionRule>,
+    },
+}
+
+/// Single pure policy kernel shared by `permission@1::evaluate` and L2 `evaluate_non_interactive`
+/// so both enforcement layers obey identical precedence with zero drift.
+fn evaluate_policy(
+    cfg: &PermissionPluginConfig,
+    session_rules: &[PermissionRule],
+    input: &PolicyInput<'_>,
+) -> PolicyVerdict {
+    // 1. Hard Deny (non-bypassable by mode or session rules).
+    if let Some((rule_id, reason)) =
+        check_hard_deny(input.tool_name, input.arguments, &cfg.hard_deny_paths)
+    {
+        return PolicyVerdict::Deny {
+            code: "permission.hard_deny",
+            reason,
+            rule_id,
+        };
+    }
+
+    // 2. ReadOnly mode blocks all non-read-only tools unconditionally.
+    if cfg.mode == PermissionMode::ReadOnly && !input.read_only {
+        return PolicyVerdict::Deny {
+            code: "permission.read_only",
+            reason: format!(
+                "tool `{}` blocked because permission mode is `read_only`",
+                input.tool_name
+            ),
+            rule_id: "mode.read_only".to_string(),
+        };
+    }
+
+    // 3. Explicit Deny rules always take precedence over Allow rules & modes.
+    for rule in session_rules.iter().chain(cfg.rules.iter()) {
+        if rule.effect == PermissionRuleEffect::Deny
+            && rule_matches_with_context(rule, input.tool_name, input.arguments, input.annotations)
+        {
+            let reason = rule
+                .reason
+                .clone()
+                .unwrap_or_else(|| format!("denied by permission rule `{}`", rule.id));
+            return PolicyVerdict::Deny {
+                code: "permission.rule_denied",
+                reason,
+                rule_id: rule.id.clone(),
+            };
+        }
+    }
+
+    // 4. Built-in read-only tools are allowed (after Hard Deny & explicit Deny checks).
+    if input.read_only {
+        return PolicyVerdict::Allow {
+            rule_id: "builtin.read_only".to_string(),
+            consume_once_rule: None,
+        };
+    }
+
+    // 5. Doom-loop circuit breaker: repeated identical mutating calls force interactive review
+    //    (or fail-closed Deny in `dont_ask` mode) even under `AutoApprove`/`AcceptEdits`.
+    if cfg.doom_loop_threshold > 0 && input.consecutive_identical_calls >= cfg.doom_loop_threshold {
+        if cfg.mode == PermissionMode::DontAsk {
+            return PolicyVerdict::Deny {
+                code: "permission.doom_loop",
+                reason: format!(
+                    "tool `{}` repeated {} identical times (doom-loop threshold {}); blocked in `dont_ask` mode",
+                    input.tool_name, input.consecutive_identical_calls, cfg.doom_loop_threshold
+                ),
+                rule_id: "builtin.doom_loop".to_string(),
+            };
+        }
+        return PolicyVerdict::NeedsApproval {
+            suggested_rules: Vec::new(),
+        };
+    }
+
+    // 6. Verified read-only shell commands are auto-allowed (unless in `Custom` mode or disabled)
+    //    so routine diagnostic commands (`git status`, `git diff`, `rg`, `ls`) never prompt.
+    if cfg.auto_allow_readonly_shell
+        && cfg.mode != PermissionMode::Custom
+        && input.tool_name == "shell"
+        && is_safe_readonly_shell_command(input.arguments, &cfg.hard_deny_paths)
+    {
+        return PolicyVerdict::Allow {
+            rule_id: "builtin.readonly_shell".to_string(),
+            consume_once_rule: None,
+        };
+    }
+
+    // 7. AutoApprove mode allows non-hard-denied writes.
+    if cfg.mode == PermissionMode::AutoApprove {
+        return PolicyVerdict::Allow {
+            rule_id: "mode.auto_approve".to_string(),
+            consume_once_rule: None,
+        };
+    }
+
+    // 8. AcceptEdits mode auto-allows non-destructive builtin workspace edits while still
+    //    gating shell, deletions, and open-world/MCP calls behind rules & approval.
+    if cfg.mode == PermissionMode::AcceptEdits
+        && is_workspace_edit_only(input.tool_name, input.arguments, input.annotations)
+    {
+        return PolicyVerdict::Allow {
+            rule_id: "mode.accept_edits".to_string(),
+            consume_once_rule: None,
+        };
+    }
+
+    // 9. Matching session / static Allow rules (unless an explicit Ask rule matches first).
+    for rule in session_rules.iter().chain(cfg.rules.iter()) {
+        if rule_matches_with_context(rule, input.tool_name, input.arguments, input.annotations) {
+            match rule.effect {
+                PermissionRuleEffect::Allow => {
+                    let consume_once_rule =
+                        (rule.scope == PermissionScope::Once).then(|| rule.id.clone());
+                    return PolicyVerdict::Allow {
+                        rule_id: rule.id.clone(),
+                        consume_once_rule,
+                    };
+                }
+                PermissionRuleEffect::Ask => break,
+                PermissionRuleEffect::Deny => {}
+            }
+        }
+    }
+
+    // 10. DontAsk mode fails closed without interactive prompting.
+    if cfg.mode == PermissionMode::DontAsk {
+        return PolicyVerdict::Deny {
+            code: "permission.dont_ask",
+            reason: format!(
+                "tool `{}` has no matching allow rule and permission mode is `dont_ask` (fail-closed)",
+                input.tool_name
+            ),
+            rule_id: "mode.dont_ask".to_string(),
+        };
+    }
+
+    PolicyVerdict::NeedsApproval {
+        suggested_rules: suggest_least_privilege_rules(
+            input.tool_name,
+            input.arguments,
+            input.annotations,
+        ),
+    }
+}
+
 /// Tier-1 `"permission@1"` service evaluating Hard Deny, mode posture, explicit rules, and
 /// fail-closed `approval@1` delegation.
 pub struct PermissionService {
@@ -282,47 +454,34 @@ impl PermissionService {
         args: &Value,
     ) -> Result<(), (String, String)> {
         let cfg = self.config.read().clone();
-        if let Some((rule_id, reason)) = check_hard_deny(tool_name, args, &cfg.hard_deny_paths) {
-            return Err((rule_id, reason));
-        }
-        if cfg.mode == PermissionMode::ReadOnly {
-            return Err((
-                "permission.read_only".to_string(),
-                format!("tool `{tool_name}` blocked: permission mode is read_only"),
-            ));
-        }
         let session_rules = session_id
             .map(|sid| self.session_rules.lock().rules_for(sid))
             .unwrap_or_default();
-        for r in session_rules.iter().chain(cfg.rules.iter()) {
-            if r.effect == PermissionRuleEffect::Deny && rule_matches(r, tool_name, args) {
-                return Err((
-                    r.id.clone(),
-                    r.reason
-                        .clone()
-                        .unwrap_or_else(|| format!("denied by rule `{}`", r.id)),
-                ));
-            }
-        }
-        if cfg.mode == PermissionMode::AutoApprove {
-            return Ok(());
-        }
-        for r in session_rules.iter().chain(cfg.rules.iter()) {
-            if r.effect == PermissionRuleEffect::Allow && rule_matches(r, tool_name, args) {
-                if r.scope == PermissionScope::Once {
-                    if let Some(sid) = session_id {
-                        self.session_rules.lock().consume_rule(sid, &r.id);
-                    }
+        let default_annotations = ToolAnnotations::default();
+        let input = PolicyInput {
+            tool_name,
+            arguments: args,
+            read_only: false,
+            annotations: &default_annotations,
+            consecutive_identical_calls: 0,
+        };
+        match evaluate_policy(&cfg, &session_rules, &input) {
+            PolicyVerdict::Allow {
+                consume_once_rule, ..
+            } => {
+                if let (Some(sid), Some(rid)) = (session_id, consume_once_rule.as_deref()) {
+                    self.session_rules.lock().consume_rule(sid, rid);
                 }
-                return Ok(());
+                Ok(())
             }
+            PolicyVerdict::Deny { code, reason, .. } => Err((code.to_string(), reason)),
+            PolicyVerdict::NeedsApproval { .. } => Err((
+                "permission.missing_decision_token".to_string(),
+                format!(
+                    "tool `{tool_name}` requires permission@1::evaluate approval before tools@1 execution (fail-closed)"
+                ),
+            )),
         }
-        Err((
-            "permission.missing_decision_token".to_string(),
-            format!(
-                "tool `{tool_name}` requires permission@1::evaluate approval before tools@1 execution (fail-closed)"
-            ),
-        ))
     }
 
     fn emit_audit(
@@ -368,139 +527,59 @@ impl PermissionService {
             return Err(Box::new(cancel_payload("permission evaluation cancelled")));
         }
         let cfg = self.config.read().clone();
-
-        // 1. Hard Deny (non-bypassable by mode or session rules).
-        if let Some((rule_id, reason)) =
-            check_hard_deny(&req.tool_name, &req.arguments, &cfg.hard_deny_paths)
-        {
-            self.emit_audit(
-                &req.session_id,
-                &req.tool_name,
-                "deny",
-                Some(&rule_id),
-                correlation_id,
-            );
-            return Ok(PermissionDecision::Deny {
-                code: "permission.hard_deny".to_string(),
-                reason,
-                rule_id: Some(rule_id),
-            });
-        }
-
-        // 2. ReadOnly mode blocks all non-read-only tools.
-        if cfg.mode == PermissionMode::ReadOnly && !req.read_only {
-            self.emit_audit(
-                &req.session_id,
-                &req.tool_name,
-                "deny",
-                Some("mode.read_only"),
-                correlation_id,
-            );
-            return Ok(PermissionDecision::Deny {
-                code: "permission.read_only".to_string(),
-                reason: format!(
-                    "tool `{}` blocked because permission mode is `read_only`",
-                    req.tool_name
-                ),
-                rule_id: Some("mode.read_only".to_string()),
-            });
-        }
-
-        // 3. Explicit Deny rules always take precedence over Allow rules & modes.
         let session_rules = self.session_rules.lock().rules_for(&req.session_id);
-        for rule in session_rules.iter().chain(cfg.rules.iter()) {
-            if rule.effect == PermissionRuleEffect::Deny
-                && rule_matches(rule, &req.tool_name, &req.arguments)
-            {
-                let reason = rule
-                    .reason
-                    .clone()
-                    .unwrap_or_else(|| format!("denied by permission rule `{}`", rule.id));
+        let input = PolicyInput {
+            tool_name: &req.tool_name,
+            arguments: &req.arguments,
+            read_only: req.read_only,
+            annotations: &req.annotations,
+            consecutive_identical_calls: req.consecutive_identical_calls,
+        };
+        let suggested_rules = match evaluate_policy(&cfg, &session_rules, &input) {
+            PolicyVerdict::Allow {
+                rule_id,
+                consume_once_rule,
+            } => {
+                if let Some(rid) = consume_once_rule.as_deref() {
+                    self.session_rules.lock().consume_rule(&req.session_id, rid);
+                }
+                let tok =
+                    self.tokens
+                        .issue(Some(req.session_id.clone()), &req.tool_name, &req.arguments);
+                self.emit_audit(
+                    &req.session_id,
+                    &req.tool_name,
+                    "allow",
+                    Some(&rule_id),
+                    correlation_id,
+                );
+                return Ok(PermissionDecision::Allow {
+                    rule_id: Some(rule_id),
+                    decision_token: Some(tok),
+                });
+            }
+            PolicyVerdict::Deny {
+                code,
+                reason,
+                rule_id,
+            } => {
                 self.emit_audit(
                     &req.session_id,
                     &req.tool_name,
                     "deny",
-                    Some(&rule.id),
+                    Some(&rule_id),
                     correlation_id,
                 );
                 return Ok(PermissionDecision::Deny {
-                    code: "permission.rule_denied".to_string(),
+                    code: code.to_string(),
                     reason,
-                    rule_id: Some(rule.id.clone()),
+                    rule_id: Some(rule_id),
                 });
             }
-        }
+            PolicyVerdict::NeedsApproval { suggested_rules } => suggested_rules,
+        };
 
-        // 4. Read-only tools are allowed (after Hard Deny & explicit Deny checks).
-        if req.read_only {
-            let tok =
-                self.tokens
-                    .issue(Some(req.session_id.clone()), &req.tool_name, &req.arguments);
-            self.emit_audit(
-                &req.session_id,
-                &req.tool_name,
-                "allow",
-                Some("builtin.read_only"),
-                correlation_id,
-            );
-            return Ok(PermissionDecision::Allow {
-                rule_id: Some("builtin.read_only".to_string()),
-                decision_token: Some(tok),
-            });
-        }
-
-        // 5. AutoApprove mode allows non-hard-denied writes.
-        if cfg.mode == PermissionMode::AutoApprove {
-            let tok =
-                self.tokens
-                    .issue(Some(req.session_id.clone()), &req.tool_name, &req.arguments);
-            self.emit_audit(
-                &req.session_id,
-                &req.tool_name,
-                "allow",
-                Some("mode.auto_approve"),
-                correlation_id,
-            );
-            return Ok(PermissionDecision::Allow {
-                rule_id: Some("mode.auto_approve".to_string()),
-                decision_token: Some(tok),
-            });
-        }
-
-        // 6. Matching session / static Allow rules (unless an explicit Ask rule matches first).
-        for rule in session_rules.iter().chain(cfg.rules.iter()) {
-            if rule_matches(rule, &req.tool_name, &req.arguments) {
-                match rule.effect {
-                    PermissionRuleEffect::Allow => {
-                        if rule.scope == PermissionScope::Once {
-                            self.session_rules
-                                .lock()
-                                .consume_rule(&req.session_id, &rule.id);
-                        }
-                        let tok = self.tokens.issue(
-                            Some(req.session_id.clone()),
-                            &req.tool_name,
-                            &req.arguments,
-                        );
-                        self.emit_audit(
-                            &req.session_id,
-                            &req.tool_name,
-                            "allow",
-                            Some(&rule.id),
-                            correlation_id,
-                        );
-                        return Ok(PermissionDecision::Allow {
-                            rule_id: Some(rule.id.clone()),
-                            decision_token: Some(tok),
-                        });
-                    }
-                    PermissionRuleEffect::Ask => break,
-                    PermissionRuleEffect::Deny => {}
-                }
-            }
-        }
-
-        // 7. Interactive confirmation via optional `approval@1` (strict fail-closed when unmounted).
+        // Interactive confirmation via optional `approval@1` (strict fail-closed when unmounted).
         if self.plugin_ctx.get(APPROVAL_SERVICE_KEY).is_none() {
             self.emit_audit(
                 &req.session_id,
@@ -529,6 +608,7 @@ impl PermissionService {
             parallel_safe: req.parallel_safe,
             annotations: req.annotations,
             consecutive_identical_calls: req.consecutive_identical_calls,
+            suggested_rules,
         };
         let mut opts = CallOptions::new().with_cancel(cancel.clone());
         if let Some(cid) = correlation_id {
@@ -687,6 +767,8 @@ impl PermissionContract for PermissionService {
                 session_id: None,
                 path_glob: r.path_glob.clone(),
                 command_prefix: r.command_prefix.clone(),
+                source_pattern: r.source_pattern.clone(),
+                domain_glob: r.domain_glob.clone(),
             })
             .collect();
         out.extend(self.session_rules.lock().summaries());

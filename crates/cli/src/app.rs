@@ -370,12 +370,14 @@ async fn bootstrap_app_inner(
     .map_err(|e| format!("mount approval@1: {e}"))?;
 
     // Tier-1 permission@1 policy plugin + L2 PermissionCallInterceptor (ADR 0005).
+    // Default interactive posture uses `AcceptEdits` (workspace edits + safe read-only shell run
+    // smoothly without interrupting prompts, while destructive/shell/MCP calls still ask).
     let initial_perm_mode = if args.read_only {
         PermissionMode::ReadOnly
     } else if !args.approve_writes {
         PermissionMode::AutoApprove
     } else {
-        PermissionMode::ApproveWrites
+        PermissionMode::AcceptEdits
     };
     let perm_plugin = Arc::new(PermissionPlugin::new());
     app.plugin(

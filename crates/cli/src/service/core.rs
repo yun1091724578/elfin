@@ -95,7 +95,10 @@ pub use elfin_ir::PermissionMode;
 
 pub(crate) fn cycle_permission_mode(mode: PermissionMode) -> PermissionMode {
     match mode {
-        PermissionMode::ApproveWrites | PermissionMode::Custom => PermissionMode::AutoApprove,
+        PermissionMode::ApproveWrites | PermissionMode::Custom | PermissionMode::DontAsk => {
+            PermissionMode::AcceptEdits
+        }
+        PermissionMode::AcceptEdits => PermissionMode::AutoApprove,
         PermissionMode::AutoApprove => PermissionMode::ReadOnly,
         PermissionMode::ReadOnly => PermissionMode::ApproveWrites,
     }
