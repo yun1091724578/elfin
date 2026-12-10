@@ -1,7 +1,7 @@
 use super::common::{
-    atomic_write_file, detect_file_eol, fnv1a64, is_binary_bytes, normalize_lf,
-    read_regular_file_bounded, splice_mixed_eol, truncate_line, FileEol, ReadBoundedError,
-    ScopedReadLedger,
+    atomic_write_file, create_new_file_atomically, detect_file_eol, fnv1a64, is_binary_bytes,
+    normalize_lf, read_regular_file_bounded, splice_mixed_eol, truncate_line, FileEol,
+    ReadBoundedError, ScopedReadLedger,
 };
 use crate::config::ToolsPluginConfig;
 use crate::sandbox::WorkspaceSandbox;
@@ -181,10 +181,15 @@ fn exec_edit_file_inner(
                 )));
             }
         }
-        if let Err(e) = atomic_write_file(&target, new_text.as_bytes()) {
-            return Ok(ToolExecutionOutput::err_text(format!(
-                "failed to create `{rel}`: {e}"
-            )));
+        if let Err(e) = create_new_file_atomically(&target, new_text.as_bytes()) {
+            let msg = if e.kind() == std::io::ErrorKind::AlreadyExists {
+                format!(
+                    "`{rel}` was created by someone else before it could be written; nothing was overwritten. Call read_file on `{rel}` and edit it instead"
+                )
+            } else {
+                format!("failed to create `{rel}`: {e}")
+            };
+            return Ok(ToolExecutionOutput::err_text(msg));
         }
         if let Ok(meta) = std::fs::metadata(&target) {
             let canon = std::fs::canonicalize(&target).unwrap_or_else(|_| target.clone());
@@ -621,10 +626,7 @@ fn format_ambiguous_match(rel: &str, norm_body: &str, norm_old: &str, matches: u
     let mut out = format!(
         "old_text matched {matches} locations in `{rel}`; provide more surrounding context or set replace_all: true"
     );
-    for (line_no, first_line) in occurrence_line_numbers(norm_body, norm_old)
-        .into_iter()
-        .take(8)
-    {
+    for (line_no, first_line) in occurrence_line_numbers(norm_body, norm_old, 8, 480) {
         out.push_str(&format!(
             "\n- line {line_no}: {}",
             truncate_line(&first_line, 120)
@@ -647,25 +649,22 @@ pub(crate) struct WriteEditParams<'a> {
     pub cancel: &'a CancelToken,
 }
 
-pub(crate) fn finalize_and_write_edit(
-    params: WriteEditParams<'_>,
-) -> Result<Option<ToolExecutionOutput>, String> {
-    let WriteEditParams {
-        target,
-        rel,
-        norm_updated,
-        use_crlf,
-        has_bom,
-        max_file_bytes,
-        read_ledger,
-        cancel,
-    } = params;
+/// Encode normalized LF text into the exact bytes that will be written (CRLF and BOM restored)
+/// and enforce `max_file_bytes` on **those final bytes**. Multi-file callers (`apply_patch`) run
+/// this during precheck so no file is touched when any final encoding would exceed the limit.
+pub(crate) fn encode_edit_text(
+    rel: &str,
+    norm_updated: String,
+    use_crlf: bool,
+    has_bom: bool,
+    max_file_bytes: usize,
+) -> Result<String, String> {
+    let too_big =
+        || format!("edited content for `{rel}` would exceed max_file_bytes ({max_file_bytes})");
     let mut final_text = if use_crlf {
         let lf_count = norm_updated.bytes().filter(|&b| b == b'\n').count();
         if norm_updated.len().saturating_add(lf_count) > max_file_bytes {
-            return Ok(Some(ToolExecutionOutput::err_text(format!(
-                "edited content for `{rel}` would exceed max_file_bytes ({max_file_bytes})"
-            ))));
+            return Err(too_big());
         }
         norm_updated.replace('\n', "\r\n")
     } else {
@@ -673,18 +672,27 @@ pub(crate) fn finalize_and_write_edit(
     };
     if has_bom && !final_text.starts_with('\u{feff}') {
         if final_text.len().saturating_add(3) > max_file_bytes {
-            return Ok(Some(ToolExecutionOutput::err_text(format!(
-                "edited content for `{rel}` would exceed max_file_bytes ({max_file_bytes})"
-            ))));
+            return Err(too_big());
         }
         final_text.insert(0, '\u{feff}');
     }
     if final_text.len() > max_file_bytes {
-        return Ok(Some(ToolExecutionOutput::err_text(format!(
+        return Err(format!(
             "edited content for `{rel}` is {} bytes, exceeding max_file_bytes ({max_file_bytes})",
             final_text.len()
-        ))));
+        ));
     }
+    Ok(final_text)
+}
+
+/// Atomically replace `target` with already-encoded `final_text` and refresh the read ledger.
+pub(crate) fn commit_encoded_edit(
+    target: PathBuf,
+    rel: &str,
+    final_text: &str,
+    read_ledger: ScopedReadLedger<'_>,
+    cancel: &CancelToken,
+) -> Result<Option<ToolExecutionOutput>, String> {
     if cancel.is_cancelled() {
         return Err("edit_file cancelled".to_string());
     }
@@ -699,25 +707,53 @@ pub(crate) fn finalize_and_write_edit(
     Ok(None)
 }
 
-fn occurrence_line_numbers(haystack: &str, needle: &str) -> Vec<(usize, String)> {
+pub(crate) fn finalize_and_write_edit(
+    params: WriteEditParams<'_>,
+) -> Result<Option<ToolExecutionOutput>, String> {
+    let WriteEditParams {
+        target,
+        rel,
+        norm_updated,
+        use_crlf,
+        has_bom,
+        max_file_bytes,
+        read_ledger,
+        cancel,
+    } = params;
+    match encode_edit_text(rel, norm_updated, use_crlf, has_bom, max_file_bytes) {
+        Ok(final_text) => commit_encoded_edit(target, rel, &final_text, read_ledger, cancel),
+        Err(msg) => Ok(Some(ToolExecutionOutput::err_text(msg))),
+    }
+}
+
+/// Collect at most `limit` `(line_no, excerpt)` pairs for occurrences of `needle`. Line numbers are
+/// computed incrementally and each excerpt is bounded to `max_excerpt_bytes`, so diagnosing an
+/// ambiguous match inside a huge single-line file stays `O(len)` time and `O(limit)` memory.
+fn occurrence_line_numbers(
+    haystack: &str,
+    needle: &str,
+    limit: usize,
+    max_excerpt_bytes: usize,
+) -> Vec<(usize, String)> {
     let mut out = Vec::new();
     if needle.is_empty() {
         return out;
     }
-    let mut from = 0usize;
-    while let Some(pos) = haystack[from..].find(needle) {
-        let abs = from + pos;
-        let line_no = haystack[..abs].bytes().filter(|&b| b == b'\n').count() + 1;
-        let first_line = haystack[abs..]
-            .split('\n')
-            .next()
-            .unwrap_or_default()
-            .to_string();
-        out.push((line_no, first_line));
-        from = abs + needle.len().max(1);
-        if from >= haystack.len() {
-            break;
+    let mut line_no = 1usize;
+    let mut counted_until = 0usize;
+    for (abs, _) in haystack.match_indices(needle).take(limit) {
+        line_no += haystack.as_bytes()[counted_until..abs]
+            .iter()
+            .filter(|&&b| b == b'\n')
+            .count();
+        counted_until = abs;
+        let tail = &haystack[abs..];
+        let line_end = tail.find('\n').unwrap_or(tail.len());
+        let mut cut = line_end.min(max_excerpt_bytes);
+        while !tail.is_char_boundary(cut) {
+            cut -= 1;
         }
+        out.push((line_no, tail[..cut].to_string()));
     }
     out
 }

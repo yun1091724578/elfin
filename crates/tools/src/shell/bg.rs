@@ -50,6 +50,8 @@ struct BgProcessEntry {
     temp_files: TempOutputFiles,
     stdout_offset: u64,
     stderr_offset: u64,
+    /// Set when the output supervisor killed this process for exceeding the disk safety cap.
+    disk_cap_exceeded: bool,
 }
 
 impl BgProcessEntry {
@@ -231,6 +233,76 @@ impl BackgroundProcessRegistry {
 
     fn next_seq(&self) -> u64 {
         self.next_id.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    /// Enforce the per-process output disk cap for every running background process, regardless of
+    /// whether anyone is polling it. Offending processes are terminated (whole tree) and marked so
+    /// the next `proc_poll` reports `disk_cap_exceeded`. Returns the number of processes killed.
+    ///
+    /// Performs blocking file `stat` and process-tree termination; async callers must invoke this
+    /// inside `corin::core::run_blocking_io`. Never holds the registry lock across I/O.
+    pub(crate) fn enforce_output_caps(&self, max_disk_bytes: u64) -> usize {
+        let candidates: Vec<(String, PathBuf, PathBuf)> = {
+            let mut guard = self.state.lock();
+            guard
+                .procs
+                .iter_mut()
+                .filter_map(|(id, entry)| {
+                    entry.refresh_status();
+                    (entry.is_running() && entry.child.is_some()).then(|| {
+                        (
+                            id.clone(),
+                            entry.temp_files.stdout_path.clone(),
+                            entry.temp_files.stderr_path.clone(),
+                        )
+                    })
+                })
+                .collect()
+        };
+        let mut killed = 0usize;
+        for (id, out_path, err_path) in candidates {
+            if temp_files_total_bytes(&out_path, &err_path) <= max_disk_bytes {
+                continue;
+            }
+            let child = {
+                let mut guard = self.state.lock();
+                guard.procs.get_mut(&id).and_then(|entry| {
+                    entry.disk_cap_exceeded = true;
+                    entry.child.take()
+                })
+            };
+            if let Some(mut child) = child {
+                child.terminate_and_reap();
+                killed += 1;
+            }
+            let mut guard = self.state.lock();
+            if let Some(entry) = guard.procs.get_mut(&id) {
+                if entry.exit_code.is_none() {
+                    entry.exit_code = Some(-1);
+                    entry.exited_at = Some(Instant::now());
+                }
+            }
+        }
+        killed
+    }
+}
+
+/// Interval at which background output caps are enforced independently of `proc_poll`.
+pub(crate) const OUTPUT_SUPERVISOR_INTERVAL: Duration = Duration::from_millis(250);
+
+impl BackgroundProcessRegistry {
+    /// Cheap lock-only check so the supervisor skips blocking I/O when nothing is running.
+    pub(crate) fn has_running(&self) -> bool {
+        self.state
+            .lock()
+            .procs
+            .values()
+            .any(|entry| entry.exit_code.is_none() && entry.child.is_some())
+    }
+
+    /// [`Self::enforce_output_caps`] using the same disk cap `proc_poll` reports.
+    pub(crate) fn enforce_output_caps_for(&self, max_shell_output_bytes: usize) -> usize {
+        self.enforce_output_caps(disk_safety_cap_bytes(max_shell_output_bytes))
     }
 }
 
@@ -449,6 +521,7 @@ pub(crate) async fn exec_proc_start(
         temp_files,
         stdout_offset: 0,
         stderr_offset: 0,
+        disk_cap_exceeded: false,
     };
     let proc_id = reservation.commit(entry);
 
@@ -483,6 +556,7 @@ struct PollSnapshot {
     out_off: u64,
     err_path: PathBuf,
     err_off: u64,
+    disk_cap_exceeded: bool,
 }
 
 pub(crate) async fn exec_proc_poll(
@@ -537,6 +611,7 @@ pub(crate) async fn exec_proc_poll(
                         out_off: entry.stdout_offset,
                         err_path: entry.temp_files.stderr_path.clone(),
                         err_off: entry.stderr_offset,
+                        disk_cap_exceeded: entry.disk_cap_exceeded,
                     })
                 }
                 _ => Err(format!("background process `{}` not found", parsed.proc_id)),
@@ -553,6 +628,7 @@ pub(crate) async fn exec_proc_poll(
             out_off,
             err_path,
             err_off,
+            disk_cap_exceeded: killed_by_supervisor,
         } = match snapshot {
             Ok(s) => s,
             Err(msg) => return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(msg)),
@@ -578,7 +654,7 @@ pub(crate) async fn exec_proc_poll(
                     e_off,
                     e_bytes,
                     more,
-                    total_disk > max_disk_bytes,
+                    killed_by_supervisor || total_disk > max_disk_bytes,
                 )
             })
             .await

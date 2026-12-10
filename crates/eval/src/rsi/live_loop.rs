@@ -225,22 +225,6 @@ fn setup_live_rsi_workspace_sync(trial: u32) -> std::io::Result<PathBuf> {
     Ok(root)
 }
 
-fn resolve_live_api_key_placeholder() -> Result<&'static str, String> {
-    if std::env::var("DEEPSEEK_API_KEY")
-        .map(|v| !v.trim().is_empty())
-        .unwrap_or(false)
-    {
-        return Ok("${DEEPSEEK_API_KEY}");
-    }
-    if std::env::var("OPENAI_API_KEY")
-        .map(|v| !v.trim().is_empty())
-        .unwrap_or(false)
-    {
-        return Ok("${OPENAI_API_KEY}");
-    }
-    Err("missing live API key: set DEEPSEEK_API_KEY or OPENAI_API_KEY in environment".to_string())
-}
-
 struct LiveAgentOutcome {
     turns: u32,
     tool_calls: u32,
@@ -762,7 +746,7 @@ async fn run_live_trial_in_workspace(
 
 /// Run real-LLM multi-trial RSI benchmark against an OpenAI-compatible endpoint.
 pub async fn run_live_rsi_closed_loop(cfg: LiveRsiConfig) -> Result<LiveRsiSuiteReport, String> {
-    let api_key_ref = resolve_live_api_key_placeholder()?;
+    let api_key_ref = crate::runner::resolve_live_api_key_ref(&cfg.base_url, &cfg.model)?;
     let total_trials = cfg.trials.max(1);
     let mut trials = Vec::with_capacity(total_trials as usize);
 

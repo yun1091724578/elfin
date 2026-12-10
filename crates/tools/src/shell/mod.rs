@@ -24,7 +24,7 @@ use crate::error::ToolExecOutcome;
 use crate::sandbox::WorkspaceSandbox;
 pub(crate) use bg::{
     exec_proc_kill, exec_proc_poll, exec_proc_start, proc_kill_spec, proc_poll_spec,
-    proc_start_spec, BackgroundProcessRegistry,
+    proc_start_spec, BackgroundProcessRegistry, OUTPUT_SUPERVISOR_INTERVAL,
 };
 use corin::core::{run_blocking_io, BlockingError, CancelToken, PushOutcome, StreamSink};
 use corin_process::ManagedChild;

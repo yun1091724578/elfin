@@ -307,7 +307,11 @@ impl Plugin for CompositeToolsPlugin {
             .local_service
             .as_ref()
             .is_some_and(|s| s.has_plugin_ctx());
+        let local_service = self.local_service.clone();
         Box::pin(async move {
+            if let Some(local) = local_service.as_ref() {
+                ToolsService::spawn_background_output_supervisor(local, &ctx)?;
+            }
             if let Some(rcfg) = remote_config {
                 let remote_svc = build_remote_tools_service(&ctx, rcfg, None).await?;
                 delegates.insert(

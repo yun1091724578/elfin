@@ -113,6 +113,7 @@ impl Plugin for ToolsPlugin {
                     .with_ctx(ctx.clone()),
             );
             ToolsContractService::provide(&ctx, Arc::clone(&service))?;
+            ToolsService::spawn_background_output_supervisor(&service, &ctx)?;
             *mounted.write() = Some(Arc::clone(&service));
             let cleanup_mounted = Arc::clone(&mounted);
             ctx.effect(move |_| {

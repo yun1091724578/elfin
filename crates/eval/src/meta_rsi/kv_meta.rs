@@ -568,26 +568,10 @@ async fn run_meta_rsi_demo_in_wt(
     })
 }
 
-pub(crate) fn resolve_live_api_key_ref() -> Result<&'static str, String> {
-    if std::env::var("DEEPSEEK_API_KEY")
-        .map(|v| !v.trim().is_empty())
-        .unwrap_or(false)
-    {
-        return Ok("${DEEPSEEK_API_KEY}");
-    }
-    if std::env::var("OPENAI_API_KEY")
-        .map(|v| !v.trim().is_empty())
-        .unwrap_or(false)
-    {
-        return Ok("${OPENAI_API_KEY}");
-    }
-    Err("missing DEEPSEEK_API_KEY or OPENAI_API_KEY".to_string())
-}
-
 /// Live Second-Order Meta-RSI: real LLM diagnoses and fixes `crates/context/src/policy.rs`
 /// in an isolated git worktree under 5-gate Pareto governance.
 pub async fn run_meta_rsi_live(cfg: LiveRsiConfig) -> Result<MetaRsiReport, String> {
-    let api_key_ref = resolve_live_api_key_ref()?;
+    let api_key_ref = crate::runner::resolve_live_api_key_ref(&cfg.base_url, &cfg.model)?;
     let started = Instant::now();
     let repo_root = run_blocking_io(CancelToken::new(), |_| find_repo_root_sync())
         .await

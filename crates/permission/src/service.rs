@@ -285,9 +285,6 @@ impl PermissionService {
         args: &Value,
     ) -> Result<(), (String, String)> {
         let cfg = self.config.read().clone();
-        let session_rules = session_id
-            .map(|sid| self.session_rules.lock().rules_for(sid))
-            .unwrap_or_default();
         let default_annotations = ToolAnnotations::default();
         let input = PolicyInput {
             tool_name,
@@ -296,15 +293,8 @@ impl PermissionService {
             annotations: &default_annotations,
             consecutive_identical_calls: 0,
         };
-        match evaluate_policy(&cfg, &session_rules, &input) {
-            PolicyVerdict::Allow {
-                consume_once_rule, ..
-            } => {
-                if let (Some(sid), Some(rid)) = (session_id, consume_once_rule.as_deref()) {
-                    self.session_rules.lock().consume_rule(sid, rid);
-                }
-                Ok(())
-            }
+        match self.evaluate_and_consume(&cfg, session_id, &input) {
+            PolicyVerdict::Allow { .. } => Ok(()),
             PolicyVerdict::Deny { code, reason, .. } => Err((code.to_string(), reason)),
             PolicyVerdict::NeedsApproval { .. } | PolicyVerdict::NeedsAutoClassify { .. } => Err((
                 "permission.missing_decision_token".to_string(),
@@ -313,6 +303,39 @@ impl PermissionService {
                 ),
             )),
         }
+    }
+
+    /// Evaluate the policy kernel against a session's rules and, for a matching `Once` rule,
+    /// consume it **under the same lock**. Concurrent evaluations can therefore never both be
+    /// authorized by one single-use grant: an `Allow` that relies on a `Once` rule is only returned
+    /// when this call actually removed that rule.
+    fn evaluate_and_consume(
+        &self,
+        cfg: &PermissionPluginConfig,
+        session_id: Option<&str>,
+        input: &PolicyInput<'_>,
+    ) -> PolicyVerdict {
+        let mut store = self.session_rules.lock();
+        let session_rules = session_id
+            .map(|sid| store.rules_for(sid))
+            .unwrap_or_default();
+        let verdict = evaluate_policy(cfg, &session_rules, input);
+        if let PolicyVerdict::Allow {
+            consume_once_rule: Some(rid),
+            ..
+        } = &verdict
+        {
+            let consumed = session_id.is_some_and(|sid| store.consume_rule(sid, rid));
+            if !consumed {
+                return PolicyVerdict::NeedsApproval {
+                    suggested_rules: Vec::new(),
+                    risk_reason: Some(format!(
+                        "single-use permission rule `{rid}` could not be consumed (fail-closed)"
+                    )),
+                };
+            }
+        }
+        verdict
     }
 
     fn emit_audit(
@@ -358,7 +381,6 @@ impl PermissionService {
             return Err(Box::new(cancel_payload("permission evaluation cancelled")));
         }
         let cfg = self.config.read().clone();
-        let session_rules = self.session_rules.lock().rules_for(&req.session_id);
         let input = PolicyInput {
             tool_name: &req.tool_name,
             arguments: &req.arguments,
@@ -366,56 +388,9 @@ impl PermissionService {
             annotations: &req.annotations,
             consecutive_identical_calls: req.consecutive_identical_calls,
         };
-        let (suggested_rules, risk_reason) = match evaluate_policy(&cfg, &session_rules, &input) {
-            PolicyVerdict::Allow {
-                rule_id,
-                consume_once_rule,
-            } => {
-                if let Some(rid) = consume_once_rule.as_deref() {
-                    self.session_rules.lock().consume_rule(&req.session_id, rid);
-                }
-                let tok =
-                    self.tokens
-                        .issue(Some(req.session_id.clone()), &req.tool_name, &req.arguments);
-                self.emit_audit(
-                    &req.session_id,
-                    &req.tool_name,
-                    "allow",
-                    Some(&rule_id),
-                    correlation_id,
-                );
-                return Ok(PermissionDecision::Allow {
-                    rule_id: Some(rule_id),
-                    decision_token: Some(tok),
-                });
-            }
-            PolicyVerdict::Deny {
-                code,
-                reason,
-                rule_id,
-            } => {
-                self.emit_audit(
-                    &req.session_id,
-                    &req.tool_name,
-                    "deny",
-                    Some(&rule_id),
-                    correlation_id,
-                );
-                return Ok(PermissionDecision::Deny {
-                    code: code.to_string(),
-                    reason,
-                    rule_id: Some(rule_id),
-                });
-            }
-            PolicyVerdict::NeedsApproval {
-                suggested_rules,
-                risk_reason,
-            } => (suggested_rules, risk_reason),
-            PolicyVerdict::NeedsAutoClassify { suggested_rules } => {
-                // L1 Auto Mode: check session classifier cache first (0ms), then ask provider@1.
-                let cache_key =
-                    AutoClassifierCache::cache_key(&req.session_id, &req.tool_name, &req.arguments);
-                if self.classifier_cache.lock().get(&cache_key).is_some() {
+        let (suggested_rules, risk_reason) =
+            match self.evaluate_and_consume(&cfg, Some(&req.session_id), &input) {
+                PolicyVerdict::Allow { rule_id, .. } => {
                     let tok = self.tokens.issue(
                         Some(req.session_id.clone()),
                         &req.tool_name,
@@ -425,19 +400,44 @@ impl PermissionService {
                         &req.session_id,
                         &req.tool_name,
                         "allow",
-                        Some("auto.classifier.cached"),
+                        Some(&rule_id),
                         correlation_id,
                     );
                     return Ok(PermissionDecision::Allow {
-                        rule_id: Some("auto.classifier.cached".to_string()),
+                        rule_id: Some(rule_id),
                         decision_token: Some(tok),
                     });
                 }
-                match classify_tool_call(&self.plugin_ctx, &cfg, &req, &cancel, correlation_id)
-                    .await
-                {
-                    ClassifierVerdict::Safe { reason } => {
-                        self.classifier_cache.lock().insert(cache_key, reason);
+                PolicyVerdict::Deny {
+                    code,
+                    reason,
+                    rule_id,
+                } => {
+                    self.emit_audit(
+                        &req.session_id,
+                        &req.tool_name,
+                        "deny",
+                        Some(&rule_id),
+                        correlation_id,
+                    );
+                    return Ok(PermissionDecision::Deny {
+                        code: code.to_string(),
+                        reason,
+                        rule_id: Some(rule_id),
+                    });
+                }
+                PolicyVerdict::NeedsApproval {
+                    suggested_rules,
+                    risk_reason,
+                } => (suggested_rules, risk_reason),
+                PolicyVerdict::NeedsAutoClassify { suggested_rules } => {
+                    // L1 Auto Mode: check session classifier cache first (0ms), then ask provider@1.
+                    let cache_key = AutoClassifierCache::cache_key(
+                        &req.session_id,
+                        &req.tool_name,
+                        &req.arguments,
+                    );
+                    if self.classifier_cache.lock().get(&cache_key).is_some() {
                         let tok = self.tokens.issue(
                             Some(req.session_id.clone()),
                             &req.tool_name,
@@ -447,44 +447,66 @@ impl PermissionService {
                             &req.session_id,
                             &req.tool_name,
                             "allow",
-                            Some("auto.classifier.safe"),
+                            Some("auto.classifier.cached"),
                             correlation_id,
                         );
                         return Ok(PermissionDecision::Allow {
-                            rule_id: Some("auto.classifier.safe".to_string()),
+                            rule_id: Some("auto.classifier.cached".to_string()),
                             decision_token: Some(tok),
                         });
                     }
-                    ClassifierVerdict::Deny { reason } => {
-                        self.emit_audit(
-                            &req.session_id,
-                            &req.tool_name,
-                            "deny",
-                            Some("auto.classifier.deny"),
-                            correlation_id,
-                        );
-                        return Ok(PermissionDecision::Deny {
-                            code: "permission.auto_denied".to_string(),
-                            reason,
-                            rule_id: Some("auto.classifier.deny".to_string()),
-                        });
+                    match classify_tool_call(&self.plugin_ctx, &cfg, &req, &cancel, correlation_id)
+                        .await
+                    {
+                        ClassifierVerdict::Safe { reason } => {
+                            self.classifier_cache.lock().insert(cache_key, reason);
+                            let tok = self.tokens.issue(
+                                Some(req.session_id.clone()),
+                                &req.tool_name,
+                                &req.arguments,
+                            );
+                            self.emit_audit(
+                                &req.session_id,
+                                &req.tool_name,
+                                "allow",
+                                Some("auto.classifier.safe"),
+                                correlation_id,
+                            );
+                            return Ok(PermissionDecision::Allow {
+                                rule_id: Some("auto.classifier.safe".to_string()),
+                                decision_token: Some(tok),
+                            });
+                        }
+                        ClassifierVerdict::Deny { reason } => {
+                            self.emit_audit(
+                                &req.session_id,
+                                &req.tool_name,
+                                "deny",
+                                Some("auto.classifier.deny"),
+                                correlation_id,
+                            );
+                            return Ok(PermissionDecision::Deny {
+                                code: "permission.auto_denied".to_string(),
+                                reason,
+                                rule_id: Some("auto.classifier.deny".to_string()),
+                            });
+                        }
+                        ClassifierVerdict::Cancelled => {
+                            return Err(Box::new(cancel_payload(
+                                "permission auto classifier cancelled",
+                            )));
+                        }
+                        ClassifierVerdict::Ask { risk, reason } => (
+                            suggested_rules,
+                            Some(format!("[auto-classifier:{risk}] {reason}")),
+                        ),
+                        ClassifierVerdict::Unavailable { reason } => (
+                            suggested_rules,
+                            Some(format!("[auto-classifier fallback] {reason}")),
+                        ),
                     }
-                    ClassifierVerdict::Cancelled => {
-                        return Err(Box::new(cancel_payload(
-                            "permission auto classifier cancelled",
-                        )));
-                    }
-                    ClassifierVerdict::Ask { risk, reason } => (
-                        suggested_rules,
-                        Some(format!("[auto-classifier:{risk}] {reason}")),
-                    ),
-                    ClassifierVerdict::Unavailable { reason } => (
-                        suggested_rules,
-                        Some(format!("[auto-classifier fallback] {reason}")),
-                    ),
                 }
-            }
-        };
+            };
 
         // Interactive confirmation via optional `approval@1` (strict fail-closed when unmounted).
         if self.plugin_ctx.get(APPROVAL_SERVICE_KEY).is_none() {
@@ -543,21 +565,26 @@ impl PermissionService {
                 }
                 if resp.approved {
                     let mut granted_rule_id = None;
-                    if let Some(mut rule) = resp.granted_rule {
+                    if let Some(rule) = resp.granted_rule {
                         if !rule.id.trim().is_empty()
                             && !rule.tool_pattern.trim().is_empty()
-                            && matches!(
-                                rule.scope,
-                                PermissionScope::Session | PermissionScope::Once
-                            )
                             && rule.effect == PermissionRuleEffect::Allow
                         {
-                            // Interactive approval grants are always scoped to the active session.
-                            rule.scope = PermissionScope::Session;
-                            granted_rule_id = Some(rule.id.clone());
-                            self.session_rules
-                                .lock()
-                                .insert(req.session_id.clone(), rule);
+                            match rule.scope {
+                                // The decision token issued below already authorizes exactly this
+                                // operation; a `Once` grant is consumed by it and never persisted.
+                                PermissionScope::Once => {
+                                    granted_rule_id = Some(rule.id.clone());
+                                }
+                                PermissionScope::Session => {
+                                    granted_rule_id = Some(rule.id.clone());
+                                    self.session_rules
+                                        .lock()
+                                        .insert(req.session_id.clone(), rule);
+                                }
+                                // Interactive approvals never widen to workspace/user scope.
+                                PermissionScope::Workspace | PermissionScope::User => {}
+                            }
                         }
                     }
                     let tok = self.tokens.issue(
@@ -728,11 +755,20 @@ impl PermissionContract for PermissionService {
             }
             PermissionScope::Workspace | PermissionScope::User => {
                 let mut guard = self.config.write();
-                if let Some(existing) = guard.rules.iter_mut().find(|r| r.id == req.rule.id) {
+                let mut candidate = guard.clone();
+                if let Some(existing) = candidate.rules.iter_mut().find(|r| r.id == req.rule.id) {
                     *existing = req.rule;
                 } else {
-                    guard.rules.push(req.rule);
+                    candidate.rules.push(req.rule);
                 }
+                validate_config(&candidate).map_err(|issues| {
+                    ErrorPayload::new(issues.join("; "))
+                        .with_code("permission.invalid_rule")
+                        .with_category("bad_request")
+                        .with_certainty("not_executed")
+                        .with_retry("never")
+                })?;
+                *guard = candidate;
             }
         }
         Ok(id)

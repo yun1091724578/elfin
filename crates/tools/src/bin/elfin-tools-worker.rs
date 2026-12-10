@@ -13,7 +13,7 @@
 //!   (malformed JSON requests and unknown methods).
 
 use corin::core::sync::RwLock;
-use corin::core::{CallContext, ErrorPayload, ExternService, StreamSink};
+use corin::core::{CallContext, CancelToken, ErrorPayload, ExternService, StreamSink};
 use corin_process::async_worker::{
     run_async_stdio_worker_with_config, AsyncWorkerConfig, ExternServiceWorkerAdapter,
 };
@@ -272,7 +272,7 @@ async fn worker_main() -> std::io::Result<()> {
 
     let max_frame_bytes = parse_max_frame_bytes();
     let service = Arc::new(WorkerToolsService::default());
-    let adapter = build_worker_adapter(service);
+    let adapter = build_worker_adapter(Arc::clone(&service));
     let cfg = AsyncWorkerConfig {
         protocol_version: WIRE_PROTOCOL_VERSION.to_string(),
         worker_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -280,7 +280,24 @@ async fn worker_main() -> std::io::Result<()> {
         error_codes: tools_wire_error_codes(),
         ..AsyncWorkerConfig::default()
     };
-    run_async_stdio_worker_with_config(adapter, cfg).await
+    // Structured concurrency (no detached spawn): the background-output supervisor is polled
+    // alongside the worker loop and is dropped the moment the worker exits.
+    tokio::select! {
+        res = run_async_stdio_worker_with_config(adapter, cfg) => res,
+        () = supervise_worker_background_output(service) => Ok(()),
+    }
+}
+
+/// Enforce background-process output caps inside the T3 worker, independent of `proc_poll`.
+async fn supervise_worker_background_output(service: Arc<WorkerToolsService>) {
+    let svc = loop {
+        if let Some(svc) = service.service.read().clone() {
+            break svc;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    };
+    ToolsService::supervise_background_output(Arc::downgrade(&svc), CancelToken::new()).await;
+    std::future::pending::<()>().await;
 }
 
 #[cfg(test)]

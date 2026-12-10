@@ -17,7 +17,6 @@ use crate::meta_rsi::LongHorizonReport;
 use crate::rsi::LiveRsiConfig;
 
 use super::types::{SweEvalReport, SweMetaRsiReport, SweMetaRsiRoundSummary, SWE_SEQ};
-use super::verify::resolve_live_api_key_ref;
 // ============================================================================
 // Task-Success-Rate Second-Order Meta-RSI (--swe-meta-rsi)
 // ============================================================================
@@ -388,7 +387,7 @@ fn evaluate_swe_gates_sync(
 /// Live Second-Order Meta-RSI optimizing `elfin`'s coding-agent harness
 /// (`crates/tools/src/**` and `crates/engine/src/**`) directly for DeepSWE task success rate.
 pub async fn run_swe_meta_rsi_live(cfg: LiveRsiConfig) -> Result<SweMetaRsiReport, String> {
-    let api_key_ref = resolve_live_api_key_ref()?;
+    let api_key_ref = crate::runner::resolve_live_api_key_ref(&cfg.base_url, &cfg.model)?;
     let started = Instant::now();
     let repo_root = run_blocking_io(CancelToken::new(), |_| find_repo_root_sync())
         .await

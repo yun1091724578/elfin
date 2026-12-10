@@ -1,6 +1,6 @@
 //! Configuration, schema, and Corin `volatile_paths` handling for `elfin-permission`.
 
-use elfin_ir::{PermissionMode, PermissionRule};
+use elfin_ir::{PermissionMode, PermissionRule, PermissionScope};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -84,6 +84,15 @@ pub fn validate_config(cfg: &PermissionPluginConfig) -> Result<(), Vec<String>> 
             issues.push(format!(
                 "permission rule `{}` `tool_pattern` must not be empty",
                 rule.id
+            ));
+        }
+        // Static rules apply to every session. Single-use (`once`) and per-session (`session`)
+        // grants need a session owner and are only accepted via `permission@1::grant_rule` with a
+        // `session_id`, where they are stored and consumed in that session's scope.
+        if matches!(rule.scope, PermissionScope::Once | PermissionScope::Session) {
+            issues.push(format!(
+                "permission rule `{}` uses session-owned scope `{:?}`; static rules must use `workspace` or `user` scope",
+                rule.id, rule.scope
             ));
         }
     }

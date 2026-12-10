@@ -78,13 +78,19 @@ impl SessionRuleStore {
         self.sessions.remove(session_id).is_some()
     }
 
-    pub(crate) fn consume_rule(&mut self, session_id: &str, rule_id: &str) {
-        if let Some(bucket) = self.sessions.get_mut(session_id) {
-            bucket.rules.retain(|r| r.id != rule_id);
-            if bucket.rules.is_empty() {
-                self.sessions.remove(session_id);
-            }
+    /// Remove a rule from a session bucket. Returns `true` only if this call removed it, so callers
+    /// can make single-use authorization conditional on a successful consume.
+    pub(crate) fn consume_rule(&mut self, session_id: &str, rule_id: &str) -> bool {
+        let Some(bucket) = self.sessions.get_mut(session_id) else {
+            return false;
+        };
+        let before = bucket.rules.len();
+        bucket.rules.retain(|r| r.id != rule_id);
+        let removed = bucket.rules.len() < before;
+        if bucket.rules.is_empty() {
+            self.sessions.remove(session_id);
         }
+        removed
     }
 
     pub(crate) fn summaries(&self) -> Vec<PermissionRuleSummary> {

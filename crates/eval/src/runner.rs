@@ -602,6 +602,96 @@ impl EvalRunner {
     }
 }
 
+fn extract_url_host(base_url: &str) -> String {
+    let trimmed = base_url.trim();
+    let without_scheme = trimmed
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(trimmed);
+    let authority = without_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, rest)| rest)
+        .unwrap_or(authority);
+    let host = if let Some(rest) = host_port.strip_prefix('[') {
+        rest.split(']').next().unwrap_or(rest)
+    } else {
+        host_port.split(':').next().unwrap_or(host_port)
+    };
+    host.trim_end_matches('.').to_ascii_lowercase()
+}
+
+fn host_matches(host: &str, domain: &str) -> bool {
+    host == domain
+        || (host.len() > domain.len()
+            && host.ends_with(domain)
+            && host.as_bytes()[host.len() - domain.len() - 1] == b'.')
+}
+
+/// Resolve the live API key placeholder bound strictly to the target service (`base_url`).
+///
+/// Known vendor endpoints fail closed if their own credential is missing — an OpenAI key is
+/// never sent to DeepSeek, and a DeepSeek key is never sent to OpenAI even when both are set.
+pub(crate) fn resolve_live_api_key_ref(
+    base_url: &str,
+    model: &str,
+) -> Result<&'static str, String> {
+    resolve_live_api_key_ref_with(base_url, model, |name| std::env::var(name).ok())
+}
+
+fn resolve_live_api_key_ref_with<F>(
+    base_url: &str,
+    model: &str,
+    lookup: F,
+) -> Result<&'static str, String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let has_var = |name: &str| lookup(name).map(|v| !v.trim().is_empty()).unwrap_or(false);
+    let host = extract_url_host(base_url);
+    let strict_target: Option<(&'static str, &'static str, &'static str)> =
+        if host_matches(&host, "deepseek.com") {
+            Some(("DEEPSEEK_API_KEY", "${DEEPSEEK_API_KEY}", "DeepSeek"))
+        } else if host_matches(&host, "openai.com") {
+            Some(("OPENAI_API_KEY", "${OPENAI_API_KEY}", "OpenAI"))
+        } else if host_matches(&host, "anthropic.com") {
+            Some(("ANTHROPIC_API_KEY", "${ANTHROPIC_API_KEY}", "Anthropic"))
+        } else if host_matches(&host, "moonshot.cn") || host_matches(&host, "moonshot.ai") {
+            Some(("MOONSHOT_API_KEY", "${MOONSHOT_API_KEY}", "Moonshot"))
+        } else if host_matches(&host, "openrouter.ai") {
+            Some(("OPENROUTER_API_KEY", "${OPENROUTER_API_KEY}", "OpenRouter"))
+        } else {
+            None
+        };
+
+    if let Some((env_name, placeholder, service)) = strict_target {
+        return if has_var(env_name) {
+            Ok(placeholder)
+        } else {
+            Err(format!(
+                "missing {env_name} for {service} endpoint `{base_url}`"
+            ))
+        };
+    }
+
+    // Custom OpenAI-compatible gateway/proxy: bind to model-specific key when clearly targeted,
+    // otherwise use OPENAI_API_KEY.
+    let model_lower = model.trim().to_ascii_lowercase();
+    if model_lower.starts_with("deepseek-") && has_var("DEEPSEEK_API_KEY") {
+        return Ok("${DEEPSEEK_API_KEY}");
+    }
+    if has_var("OPENAI_API_KEY") {
+        return Ok("${OPENAI_API_KEY}");
+    }
+    Err(format!(
+        "missing OPENAI_API_KEY for custom endpoint `{base_url}` (model `{model}`)"
+    ))
+}
+
 pub(crate) fn build_live_provider_config(
     base_url: &str,
     model: &str,
@@ -703,5 +793,54 @@ mod tests {
         assert!(generic["providers"]["live"].get("compat").is_none());
         assert!(generic["models"]["coder"].get("reasoning").is_none());
         assert_eq!(generic["models"]["coder"]["context_window"], 128_000);
+    }
+
+    #[test]
+    fn resolve_live_api_key_binds_strictly_to_target_service() {
+        let only_openai = |name: &str| (name == "OPENAI_API_KEY").then(|| "sk-openai".to_string());
+        let only_deepseek =
+            |name: &str| (name == "DEEPSEEK_API_KEY").then(|| "sk-deepseek".to_string());
+        let both = |name: &str| match name {
+            "OPENAI_API_KEY" => Some("sk-openai".to_string()),
+            "DEEPSEEK_API_KEY" => Some("sk-deepseek".to_string()),
+            _ => None,
+        };
+        let none = |_: &str| None;
+
+        // Default DeepSeek endpoint must reject when only OPENAI_API_KEY is set.
+        let err = resolve_live_api_key_ref_with(
+            "https://api.deepseek.com/v1",
+            "deepseek-chat",
+            only_openai,
+        )
+        .unwrap_err();
+        assert!(err.contains("DEEPSEEK_API_KEY"), "{err}");
+
+        // Explicit OpenAI endpoint must choose OPENAI_API_KEY even when DEEPSEEK_API_KEY is set.
+        assert_eq!(
+            resolve_live_api_key_ref_with("https://api.openai.com/v1", "gpt-4o", both).unwrap(),
+            "${OPENAI_API_KEY}"
+        );
+
+        // Explicit OpenAI endpoint must reject when only DEEPSEEK_API_KEY is set.
+        let err =
+            resolve_live_api_key_ref_with("https://api.openai.com/v1", "gpt-4o", only_deepseek)
+                .unwrap_err();
+        assert!(err.contains("OPENAI_API_KEY"), "{err}");
+
+        // DeepSeek endpoint with both keys chooses DEEPSEEK_API_KEY.
+        assert_eq!(
+            resolve_live_api_key_ref_with("https://api.deepseek.com/v1", "deepseek-chat", both)
+                .unwrap(),
+            "${DEEPSEEK_API_KEY}"
+        );
+
+        // Missing credentials always fail closed.
+        assert!(resolve_live_api_key_ref_with(
+            "https://api.deepseek.com/v1",
+            "deepseek-chat",
+            none
+        )
+        .is_err());
     }
 }

@@ -21,8 +21,7 @@ use super::types::{
 };
 use super::verify::{
     cleanup_dir_sync, ensure_task_cache_sync, extract_agent_patch_sync, prepare_isolated_ws_sync,
-    read_instruction_sync, resolve_live_api_key_ref, swe_run_root_dir, venv_python_path,
-    verify_patch_in_pristine_ws_sync,
+    read_instruction_sync, swe_run_root_dir, venv_python_path, verify_patch_in_pristine_ws_sync,
 };
 fn select_swe_tasks(cfg: &SweEvalConfig) -> Result<Vec<&'static SweTaskSpec>, String> {
     let mut selected: Vec<&'static SweTaskSpec> = VERIFIED_DEEPSWE_TASKS
@@ -658,7 +657,7 @@ use std::sync::Arc;
 
 /// Run live DeepSWE task-success-rate evaluation across selected verified tasks.
 pub async fn run_swe_eval(cfg: SweEvalConfig) -> Result<SweEvalReport, String> {
-    let api_key_ref = resolve_live_api_key_ref()?;
+    let api_key_ref = crate::runner::resolve_live_api_key_ref(&cfg.base_url, &cfg.model)?;
     let started = Instant::now();
     let specs = select_swe_tasks(&cfg)?;
 

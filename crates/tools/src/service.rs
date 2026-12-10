@@ -8,14 +8,14 @@ use crate::error::{ToolExecOutcome, ToolsError, ToolsResult};
 use crate::fs_tools::ReadLedger;
 use crate::registry::{ToolHandler, ToolHandlerContext, ToolRegistry};
 use crate::sandbox::WorkspaceSandbox;
-use crate::shell::BackgroundProcessRegistry;
+use crate::shell::{BackgroundProcessRegistry, OUTPUT_SUPERVISOR_INTERVAL};
 use crate::wire_dispatch::{cancel_payload, send_final_stream_frame};
 use corin::core::sync::RwLock;
-use corin::core::{CallContext, CancelToken, Ctx, ErrorPayload, StreamSink};
+use corin::core::{run_blocking_io, CallContext, CancelToken, Ctx, ErrorPayload, StreamSink};
 use elfin_contracts::ToolsContract;
 pub use elfin_ir::TOOLS_SERVICE_KEY;
 use elfin_ir::{ToolExecutionOutput, ToolExecutionRequest, ToolSpec, SESSION_SERVICE_KEY};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 /// Concrete Tier-1 `tools@1` service backed by a canonical [`WorkspaceSandbox`], a shared
 /// `ReadLedger`, and a unified `ToolRegistry` covering both built-in and custom tools.
@@ -67,6 +67,50 @@ impl ToolsService {
     /// `corin::core::run_blocking_io`.
     pub(crate) fn shutdown_background_processes(&self) {
         self.bg_procs.shutdown_all();
+    }
+
+    /// Enforce the background-process output disk cap once (blocking `stat` + process-tree kill).
+    /// Async callers must run this inside `corin::core::run_blocking_io`.
+    pub fn enforce_background_output_caps(&self) -> usize {
+        let max_output = self.config.read().max_shell_output_bytes;
+        self.bg_procs.enforce_output_caps_for(max_output)
+    }
+
+    /// Long-running supervisor that enforces background output caps on a fixed interval,
+    /// independent of whether anyone calls `proc_poll`. Holds only a [`Weak`] handle, so it never
+    /// extends the service lifetime, and exits when `cancel` fires or the service is dropped.
+    pub async fn supervise_background_output(service: Weak<ToolsService>, cancel: CancelToken) {
+        loop {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return,
+                _ = tokio::time::sleep(OUTPUT_SUPERVISOR_INTERVAL) => {}
+            }
+            let Some(svc) = service.upgrade() else {
+                return;
+            };
+            if !svc.bg_procs.has_running() {
+                continue;
+            }
+            let _ = run_blocking_io(cancel.clone(), move |_| {
+                svc.enforce_background_output_caps();
+            })
+            .await;
+        }
+    }
+
+    /// Bind the output supervisor to `ctx`'s fiber lifecycle (`Ctx::spawn_scoped`).
+    pub(crate) fn spawn_background_output_supervisor(
+        service: &Arc<ToolsService>,
+        ctx: &Ctx,
+    ) -> corin::core::Result<()> {
+        let weak = Arc::downgrade(service);
+        ctx.fiber()
+            .spawn_scoped(move |cancel| Self::supervise_background_output(weak, cancel))
+            .map(|_| ())
+            .map_err(|e| -> corin::core::Error {
+                format!("spawn tools background output supervisor: {e}").into()
+            })
     }
 
     pub(crate) fn with_ctx(self, ctx: Ctx) -> Self {
@@ -287,5 +331,86 @@ impl ToolsContract for ToolsService {
                 Err(payload)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn req(name: &str, args: serde_json::Value) -> ToolExecutionRequest {
+        ToolExecutionRequest {
+            tool_call_id: format!("call_{name}"),
+            name: name.to_string(),
+            arguments: args,
+            timeout_ms: None,
+            session_id: None,
+            run_id: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn output_cap_is_enforced_without_any_proc_poll() {
+        let ws = std::env::temp_dir().join(format!("elfin_bg_cap_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(&ws).expect("create ws");
+        let svc = ToolsService::new(
+            ToolsPluginConfig::default()
+                .with_workspace_root(ws.to_string_lossy())
+                .with_shell(true),
+        )
+        .expect("tools service");
+        #[cfg(windows)]
+        let cmd = "echo BG_OUTPUT & ping -n 30 127.0.0.1 >nul";
+        #[cfg(unix)]
+        let cmd = "echo BG_OUTPUT; sleep 30";
+        let started = svc
+            .execute(
+                req("proc_start", json!({ "command": cmd })),
+                CancelToken::new(),
+            )
+            .await;
+        assert!(!started.is_error);
+        let proc_id = started
+            .metadata
+            .as_ref()
+            .and_then(|m| m["proc_id"].as_str())
+            .map(str::to_string)
+            .expect("proc_id");
+
+        // Wait for the first byte of output to land on disk, then enforce a 1-byte cap with no poll.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let killed = loop {
+            let killed = svc.bg_procs.enforce_output_caps(1);
+            if killed > 0 || std::time::Instant::now() > deadline {
+                break killed;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        };
+        assert_eq!(
+            killed, 1,
+            "supervisor must kill the over-cap process without polling"
+        );
+        assert!(
+            !svc.bg_procs.has_running(),
+            "killed process must no longer count as running"
+        );
+
+        let polled = svc
+            .execute(
+                req("proc_poll", json!({ "proc_id": proc_id })),
+                CancelToken::new(),
+            )
+            .await;
+        assert!(polled.is_error);
+        assert_eq!(
+            polled
+                .metadata
+                .as_ref()
+                .and_then(|m| m["disk_cap_exceeded"].as_bool()),
+            Some(true)
+        );
+        let _ = std::fs::remove_dir_all(&ws);
     }
 }

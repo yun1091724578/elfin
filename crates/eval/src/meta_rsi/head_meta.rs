@@ -23,7 +23,6 @@ use std::time::Instant;
 use crate::rsi::LiveRsiConfig;
 
 use super::kv_bench::run_long_horizon_kv_benchmark;
-use super::kv_meta::resolve_live_api_key_ref;
 use super::types::{HeadBenchReport, HeadMetaRsiReport, HeadMetaRsiRoundSummary, META_SEQ};
 use crate::worktree::{
     check_worktree_scope_sync, cleanup_worktree_sync, commit_worktree_paths_sync,
@@ -774,7 +773,7 @@ fn check_head_pareto_improvement(
 /// Live Second-Order Meta-RSI starting directly from clean `HEAD` (zero synthetic regressions)
 /// under 5-gate Pareto governance, retaining the verified winning patch on a local git branch.
 pub async fn run_meta_rsi_head_live(cfg: LiveRsiConfig) -> Result<HeadMetaRsiReport, String> {
-    let api_key_ref = resolve_live_api_key_ref()?;
+    let api_key_ref = crate::runner::resolve_live_api_key_ref(&cfg.base_url, &cfg.model)?;
     let started = Instant::now();
     let repo_root = run_blocking_io(CancelToken::new(), |_| find_repo_root_sync())
         .await

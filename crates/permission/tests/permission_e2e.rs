@@ -454,6 +454,214 @@ async fn once_scoped_rule_is_consumed_after_first_allow() {
 }
 
 #[tokio::test]
+async fn concurrent_evaluations_cannot_both_spend_one_once_rule() {
+    let app = App::new();
+    app.plugin(
+        Arc::new(PermissionPlugin::new()),
+        json!({ "mode": "accept_edits" }),
+    )
+    .await
+    .expect("mount permission@1");
+    let client = PermissionContractClient::new(&app.root);
+    client
+        .grant_rule(GrantRuleRequest {
+            session_id: Some("s-race".to_string()),
+            rule: PermissionRule {
+                id: "once-shell".to_string(),
+                effect: PermissionRuleEffect::Allow,
+                scope: PermissionScope::Once,
+                tool_pattern: "shell".to_string(),
+                path_glob: None,
+                command_prefix: Some("make deploy".to_string()),
+                source_pattern: None,
+                domain_glob: None,
+                reason: None,
+            },
+        })
+        .await
+        .expect("grant once rule");
+
+    let mut req = check_req("shell", json!({ "command": "make deploy" }), false);
+    req.session_id = "s-race".to_string();
+    let calls = (0..16).map(|_| {
+        let client = client.clone();
+        let req = req.clone();
+        tokio::spawn(async move { client.evaluate(req).await })
+    });
+    let mut allowed = 0usize;
+    for handle in calls {
+        if matches!(
+            handle.await.expect("join").expect("evaluate"),
+            PermissionDecision::Allow {
+                decision_token: Some(_),
+                ..
+            }
+        ) {
+            allowed += 1;
+        }
+    }
+    assert_eq!(
+        allowed, 1,
+        "a single Once grant must authorize exactly one call"
+    );
+    app.close().await;
+}
+
+#[tokio::test]
+async fn static_config_rejects_session_owned_scopes() {
+    let plugin = PermissionPlugin::new();
+    for scope in ["once", "session"] {
+        let cfg = json!({
+            "rules": [{
+                "id": "static-once",
+                "effect": "allow",
+                "scope": scope,
+                "tool_pattern": "shell"
+            }]
+        });
+        let err = plugin
+            .validate(cfg)
+            .expect_err("static once/session rules must be rejected");
+        assert!(
+            err.issues.iter().any(|i| i.contains("session-owned scope")),
+            "{err:?}"
+        );
+    }
+
+    let app = App::new();
+    app.plugin(Arc::new(PermissionPlugin::new()), json!({}))
+        .await
+        .expect("mount permission@1");
+    let client = PermissionContractClient::new(&app.root);
+    let ok = client
+        .grant_rule(GrantRuleRequest {
+            session_id: None,
+            rule: PermissionRule {
+                id: "ws-allow".to_string(),
+                effect: PermissionRuleEffect::Allow,
+                scope: PermissionScope::Workspace,
+                tool_pattern: "shell".to_string(),
+                path_glob: None,
+                command_prefix: Some("make lint".to_string()),
+                source_pattern: None,
+                domain_glob: None,
+                reason: None,
+            },
+        })
+        .await;
+    assert!(
+        ok.is_ok(),
+        "workspace-scoped static grant must still work: {ok:?}"
+    );
+    app.close().await;
+}
+
+#[tokio::test]
+async fn interactive_once_approval_is_spent_by_its_own_token_and_not_persisted() {
+    use corin::core::sync::Mutex as CorinMutex;
+    use elfin_contracts::{ApprovalContract, ApprovalContractService};
+    use elfin_ir::{ApprovalRequest, ApprovalResponse, APPROVAL_SERVICE_KEY};
+
+    struct OnceApprovalService {
+        calls: Arc<CorinMutex<usize>>,
+    }
+
+    #[corin::service_impl]
+    impl ApprovalContract for OnceApprovalService {
+        async fn decide(
+            &self,
+            _ctx: corin::CallContext,
+            req: ApprovalRequest,
+        ) -> std::result::Result<ApprovalResponse, corin::ErrorPayload> {
+            *self.calls.lock() += 1;
+            let granted_rule = req.suggested_rules.first().cloned().map(|mut r| {
+                r.scope = PermissionScope::Once;
+                r
+            });
+            Ok(ApprovalResponse {
+                approved: true,
+                reason: None,
+                granted_rule,
+                switch_mode: None,
+            })
+        }
+
+        async fn allow_session_tool(
+            &self,
+            _ctx: corin::CallContext,
+            _session_id: String,
+            _tool_name: String,
+        ) -> std::result::Result<bool, corin::ErrorPayload> {
+            Ok(true)
+        }
+
+        async fn clear_session_rules(
+            &self,
+            _ctx: corin::CallContext,
+            _session_id: String,
+        ) -> std::result::Result<bool, corin::ErrorPayload> {
+            Ok(true)
+        }
+    }
+
+    struct OnceApprovalPlugin(Arc<OnceApprovalService>);
+    impl Plugin for OnceApprovalPlugin {
+        fn name(&self) -> &str {
+            "test-once-approval"
+        }
+        fn provision(&self) -> Vec<String> {
+            vec![APPROVAL_SERVICE_KEY.to_string()]
+        }
+        fn apply(&self, ctx: Ctx, _cfg: Config) -> BoxFuture<corin::core::Result<()>> {
+            let svc = Arc::clone(&self.0);
+            Box::pin(async move {
+                ApprovalContractService::provide(&ctx, svc)?;
+                Ok(())
+            })
+        }
+    }
+
+    let calls = Arc::new(CorinMutex::new(0usize));
+    let app = App::new();
+    app.plugin(
+        Arc::new(OnceApprovalPlugin(Arc::new(OnceApprovalService {
+            calls: Arc::clone(&calls),
+        }))),
+        json!({}),
+    )
+    .await
+    .expect("mount approval@1");
+    app.plugin(
+        Arc::new(PermissionPlugin::new()),
+        json!({ "mode": "accept_edits" }),
+    )
+    .await
+    .expect("mount permission@1");
+    let client = PermissionContractClient::new(&app.root);
+
+    let req = check_req("shell", json!({ "command": "cargo test -p a" }), false);
+    let first = client.evaluate(req.clone()).await.expect("eval 1");
+    assert!(matches!(
+        first,
+        PermissionDecision::Allow {
+            decision_token: Some(_),
+            ..
+        }
+    ));
+    assert!(
+        client.list_rules().await.expect("list").is_empty(),
+        "an interactive Once grant must not be persisted as a session rule"
+    );
+    let _ = client.evaluate(req).await.expect("eval 2");
+    assert_eq!(
+        *calls.lock(),
+        2,
+        "the next matching call must prompt again after a Once approval"
+    );
+    app.close().await;
+}
+
+#[tokio::test]
 async fn phase_ab_accept_edits_readonly_shell_dont_ask_and_doom_loop() {
     let app = App::new();
     let perm_plugin = Arc::new(PermissionPlugin::new());

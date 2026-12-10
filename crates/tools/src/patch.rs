@@ -11,9 +11,9 @@
 use crate::config::ToolsPluginConfig;
 use crate::error::ToolExecOutcome;
 use crate::fs_tools::{
-    create_new_file_atomically, detect_file_eol, finalize_and_write_edit, fnv1a64, is_binary_bytes,
-    normalize_lf, read_regular_file_bounded, FileEol, ReadBoundedError, ScopedReadLedger,
-    WriteEditParams,
+    commit_encoded_edit, create_new_file_atomically, detect_file_eol, encode_edit_text, fnv1a64,
+    is_binary_bytes, normalize_lf, read_regular_file_bounded, FileEol, ReadBoundedError,
+    ScopedReadLedger,
 };
 use crate::sandbox::WorkspaceSandbox;
 use corin::core::CancelToken;
@@ -75,21 +75,45 @@ enum PlannedOp {
         rel: String,
         content: String,
     },
+    /// `final_text` is the exact encoded output (CRLF/BOM restored, size-checked) and
+    /// `expected_hash` the content fingerprint the hunks were applied against.
     Update {
         target: PathBuf,
         rel: String,
-        norm_updated: String,
-        use_crlf: bool,
-        has_bom: bool,
+        final_text: String,
+        expected_hash: u64,
         hunks_applied: usize,
         old_lines: usize,
         new_lines: usize,
     },
+    /// `expected_hash` is `None` only for symlinks (the link itself is removed, never its target).
     Delete {
         target: PathBuf,
         ledger_key: PathBuf,
         rel: String,
+        expected_hash: Option<u64>,
     },
+}
+
+/// Re-read `target` and confirm it still has the content fingerprint the plan was built from.
+/// Shared by update and delete so neither can clobber a concurrent user edit.
+fn verify_unchanged(
+    target: &std::path::Path,
+    rel: &str,
+    expected_hash: u64,
+    max_bytes: usize,
+) -> Result<(), String> {
+    match read_regular_file_bounded(target, max_bytes) {
+        Ok((_, bytes)) if fnv1a64(&bytes) == expected_hash => Ok(()),
+        Ok(_) => Err(format!(
+            "file `{rel}` was modified externally since last read; call read_file again before patching"
+        )),
+        Err(ReadBoundedError::TooLarge { len, limit }) => Err(format!(
+            "file `{rel}` is {len} bytes, exceeding max_file_bytes ({limit}); cannot verify it is unchanged"
+        )),
+        Err(ReadBoundedError::NotRegularFile) => Err(format!("`{rel}` is not a regular file")),
+        Err(ReadBoundedError::Io(e)) => Err(format!("failed to read `{rel}`: {e}")),
+    }
 }
 
 enum PatchCancel {
@@ -412,18 +436,47 @@ fn exec_apply_patch_inner(
                 } else {
                     std::fs::canonicalize(&target).unwrap_or_else(|_| target.clone())
                 };
-                if !is_symlink
-                    && cfg.require_read_before_edit
-                    && read_ledger.get(&ledger_key).is_none()
-                {
-                    return Ok(ToolExecutionOutput::err_text(format!(
-                        "file `{rel}` has not been read yet; call read_file on `{rel}` before deleting (zero files modified)"
-                    )));
-                }
+                let expected_hash = if is_symlink {
+                    None
+                } else {
+                    let (_, bytes) = match read_regular_file_bounded(&target, cfg.max_file_bytes) {
+                        Ok(res) => res,
+                        Err(ReadBoundedError::TooLarge { len, limit }) => {
+                            return Ok(ToolExecutionOutput::err_text(format!(
+                                "file `{rel}` is {len} bytes, exceeding max_file_bytes ({limit}); cannot verify it is unchanged before deleting (zero files modified)"
+                            )));
+                        }
+                        Err(ReadBoundedError::NotRegularFile) => {
+                            return Ok(ToolExecutionOutput::err_text(format!(
+                                "`{rel}` is not a regular file; zero files modified"
+                            )));
+                        }
+                        Err(ReadBoundedError::Io(e)) => {
+                            return Ok(ToolExecutionOutput::err_text(format!(
+                                "failed to read `{rel}`: {e}; zero files modified"
+                            )));
+                        }
+                    };
+                    let current = fnv1a64(&bytes);
+                    if cfg.require_read_before_edit {
+                        let Some(stamp) = read_ledger.get(&ledger_key) else {
+                            return Ok(ToolExecutionOutput::err_text(format!(
+                                "file `{rel}` has not been read yet; call read_file on `{rel}` before deleting (zero files modified)"
+                            )));
+                        };
+                        if stamp.content_hash != current {
+                            return Ok(ToolExecutionOutput::err_text(format!(
+                                "file `{rel}` was modified externally since last read; call read_file again before deleting (zero files modified)"
+                            )));
+                        }
+                    }
+                    Some(current)
+                };
                 planned.push(PlannedOp::Delete {
                     target,
                     ledger_key,
                     rel,
+                    expected_hash,
                 });
             }
             PatchOp::Update { path, hunks } => {
@@ -458,13 +511,14 @@ fn exec_apply_patch_inner(
                         )));
                     }
                 };
+                let expected_hash = fnv1a64(&raw_bytes);
                 if cfg.require_read_before_edit {
                     let Some(stamp) = read_ledger.get(&target) else {
                         return Ok(ToolExecutionOutput::err_text(format!(
                             "file `{rel}` has not been read yet; call read_file on `{rel}` before patching (zero files modified)"
                         )));
                     };
-                    if stamp.content_hash != fnv1a64(&raw_bytes) {
+                    if stamp.content_hash != expected_hash {
                         return Ok(ToolExecutionOutput::err_text(format!(
                             "file `{rel}` was modified externally since last read; call read_file again before patching (zero files modified)"
                         )));
@@ -517,18 +571,27 @@ fn exec_apply_patch_inner(
                 if had_trailing_nl && !file_lines.is_empty() {
                     norm_updated.push('\n');
                 }
-                if norm_updated.len() > cfg.max_file_bytes {
-                    return Ok(ToolExecutionOutput::err_text(format!(
-                        "patched content for `{rel}` exceeds max_file_bytes ({}); zero files modified",
-                        cfg.max_file_bytes
-                    )));
-                }
-                planned.push(PlannedOp::Update {
-                    target,
-                    rel,
+                // Size-check the exact bytes that will hit disk (after CRLF/BOM restoration) during
+                // precheck, so a later item can never fail after earlier items were committed.
+                let final_text = match encode_edit_text(
+                    &rel,
                     norm_updated,
                     use_crlf,
                     has_bom,
+                    cfg.max_file_bytes,
+                ) {
+                    Ok(text) => text,
+                    Err(msg) => {
+                        return Ok(ToolExecutionOutput::err_text(format!(
+                            "{msg}; zero files modified"
+                        )));
+                    }
+                };
+                planned.push(PlannedOp::Update {
+                    target,
+                    rel,
+                    final_text,
+                    expected_hash,
                     hunks_applied: total_hunks,
                     old_lines,
                     new_lines,
@@ -584,23 +647,19 @@ fn exec_apply_patch_inner(
             PlannedOp::Update {
                 target,
                 rel,
-                norm_updated,
-                use_crlf,
-                has_bom,
+                final_text,
+                expected_hash,
                 hunks_applied,
                 old_lines,
                 new_lines,
             } => {
-                match finalize_and_write_edit(WriteEditParams {
-                    target,
-                    rel: &rel,
-                    norm_updated,
-                    use_crlf,
-                    has_bom,
-                    max_file_bytes: cfg.max_file_bytes,
-                    read_ledger,
-                    cancel,
-                }) {
+                if let Err(msg) = verify_unchanged(&target, &rel, expected_hash, cfg.max_file_bytes)
+                {
+                    return Ok(ToolExecutionOutput::err_text(format!(
+                        "{msg} (committed so far: {affected_paths:?})"
+                    )));
+                }
+                match commit_encoded_edit(target, &rel, &final_text, read_ledger, cancel) {
                     Ok(Some(err_out)) => return Ok(err_out),
                     Ok(None) => {}
                     Err(msg) => {
@@ -624,7 +683,15 @@ fn exec_apply_patch_inner(
                 target,
                 ledger_key,
                 rel,
+                expected_hash,
             } => {
+                if let Some(hash) = expected_hash {
+                    if let Err(msg) = verify_unchanged(&target, &rel, hash, cfg.max_file_bytes) {
+                        return Ok(ToolExecutionOutput::err_text(format!(
+                            "{msg} (committed so far: {affected_paths:?})"
+                        )));
+                    }
+                }
                 if let Err(e) = std::fs::remove_file(&target) {
                     return Ok(ToolExecutionOutput::err_text(format!(
                         "failed to delete `{rel}`: {e} (committed so far: {affected_paths:?})"

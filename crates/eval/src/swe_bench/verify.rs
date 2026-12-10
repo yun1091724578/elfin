@@ -55,22 +55,6 @@ pub(crate) fn venv_python_path(venv_dir: &Path) -> PathBuf {
     }
 }
 
-pub(crate) fn resolve_live_api_key_ref() -> Result<&'static str, String> {
-    if std::env::var("DEEPSEEK_API_KEY")
-        .map(|v| !v.trim().is_empty())
-        .unwrap_or(false)
-    {
-        return Ok("${DEEPSEEK_API_KEY}");
-    }
-    if std::env::var("OPENAI_API_KEY")
-        .map(|v| !v.trim().is_empty())
-        .unwrap_or(false)
-    {
-        return Ok("${OPENAI_API_KEY}");
-    }
-    Err("missing DEEPSEEK_API_KEY or OPENAI_API_KEY".to_string())
-}
-
 pub(crate) fn ensure_task_cache_sync(spec: &SweTaskSpec) -> Result<(PathBuf, PathBuf), String> {
     let cache_base = swe_cache_base_dir();
     let repo_dir = cache_base.join("repos").join(spec.task_id);
