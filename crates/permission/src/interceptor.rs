@@ -16,7 +16,8 @@ pub const PERMISSION_TOKEN_META_KEY: &str = "permission_token";
 ///
 /// Default-deny for all plugin-to-plugin calls while allowing surviving root host contexts:
 /// - `elfin-engine` → `provider@1`, `tools@1`, `session@1`, `context@1`, `permission@1`, `approval@1`
-/// - `elfin-context` → `provider@1::complete` only
+/// - `elfin-context` → `provider@1::complete`, `session@1::put_artifact`
+/// - `elfin-tools` → `session@1::read_artifact`
 /// - `elfin-permission` → `approval@1` only
 /// - `elfin-cli` → `engine@1`, `provider@1::list_models`, `permission@1::{list_rules, grant_rule, clear_session_rules}`,
 ///   `approval@1::{allow_session_tool, clear_session_rules}` (never `tools@1::execute`)
@@ -29,6 +30,8 @@ pub fn build_default_method_allow_list() -> MethodAllowList {
         .allow_plugin_service("elfin-engine", "permission@1")
         .allow_plugin_service("elfin-engine", "approval@1")
         .allow_plugin_method("elfin-context", "provider@1", "complete")
+        .allow_plugin_method("elfin-context", "session@1", "put_artifact")
+        .allow_plugin_method("elfin-tools", "session@1", "read_artifact")
         .allow_plugin_service("elfin-permission", "approval@1")
         .allow_plugin_service("elfin-cli", "engine@1")
         .allow_plugin_method("elfin-cli", "provider@1", "list_models")

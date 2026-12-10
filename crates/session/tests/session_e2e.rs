@@ -131,6 +131,7 @@ async fn t1_jsonl_incremental_append_cas_conflict_tri_state_prompt_and_listing()
                 set_system_prompt: Some(Some("initial sys".to_string())),
                 messages: vec![Message::user_text("msg 1")],
                 set_compaction: None,
+                set_usage_checkpoint: None,
             },
         )
         .unwrap();
@@ -142,6 +143,7 @@ async fn t1_jsonl_incremental_append_cas_conflict_tri_state_prompt_and_listing()
         pruned_until: 0,
         summary: "earlier summary".to_string(),
         created_at_ms: 42,
+        folded_min_bytes: None,
     };
     let v2 = svc1
         .append(
@@ -151,6 +153,7 @@ async fn t1_jsonl_incremental_append_cas_conflict_tri_state_prompt_and_listing()
                 set_system_prompt: None,
                 messages: vec![Message::user_text("msg 2")],
                 set_compaction: Some(Some(cp.clone())),
+                set_usage_checkpoint: None,
             },
         )
         .unwrap();
@@ -170,6 +173,7 @@ async fn t1_jsonl_incremental_append_cas_conflict_tri_state_prompt_and_listing()
                 set_system_prompt: Some(None),
                 messages: vec![Message::user_text("msg 3")],
                 set_compaction: Some(None),
+                set_usage_checkpoint: None,
             },
         )
         .unwrap();
@@ -193,6 +197,7 @@ async fn t1_jsonl_incremental_append_cas_conflict_tri_state_prompt_and_listing()
                 set_system_prompt: None,
                 messages: vec![Message::user_text("stale write")],
                 set_compaction: None,
+                set_usage_checkpoint: None,
             },
         )
         .unwrap_err();
@@ -206,6 +211,7 @@ async fn t1_jsonl_incremental_append_cas_conflict_tri_state_prompt_and_listing()
             set_system_prompt: None,
             messages: vec![Message::user_text("lowercase")],
             set_compaction: None,
+            set_usage_checkpoint: None,
         },
     )
     .unwrap();
@@ -216,6 +222,7 @@ async fn t1_jsonl_incremental_append_cas_conflict_tri_state_prompt_and_listing()
             set_system_prompt: None,
             messages: vec![Message::user_text("safe")],
             set_compaction: None,
+            set_usage_checkpoint: None,
         },
     )
     .unwrap();
@@ -263,6 +270,7 @@ async fn t2_fail_closed_config_corrupt_jsonl_and_opt_in_tail_salvage() {
                 set_system_prompt: Some(Some("sys".to_string())),
                 messages: vec![Message::user_text("valid turn 1")],
                 set_compaction: None,
+                set_usage_checkpoint: None,
             },
         )
         .unwrap();
@@ -327,6 +335,7 @@ async fn t2_fail_closed_config_corrupt_jsonl_and_opt_in_tail_salvage() {
                 set_system_prompt: None,
                 messages: vec![Message::user_text("recovered turn 2")],
                 set_compaction: None,
+                set_usage_checkpoint: None,
             },
         )
         .unwrap();
@@ -567,6 +576,7 @@ async fn t4_concurrent_multi_instance_cas_never_corrupts_and_call_cancel_propaga
                 set_system_prompt: Some(Some("seed".to_string())),
                 messages: vec![Message::user_text("init")],
                 set_compaction: None,
+                set_usage_checkpoint: None,
             },
         )
         .unwrap();
@@ -589,6 +599,7 @@ async fn t4_concurrent_multi_instance_cas_never_corrupts_and_call_cancel_propaga
                             set_system_prompt: None,
                             messages: vec![Message::user_text(format!("w{worker_id}-s{step}"))],
                             set_compaction: None,
+                            set_usage_checkpoint: None,
                         },
                     ) {
                         Ok(_) => break,
@@ -815,6 +826,7 @@ async fn t6_p0_jsonl_framing_concurrent_scan_and_oversized_header() {
                 set_system_prompt: None,
                 messages: vec![Message::user_text("hello")],
                 set_compaction: None,
+                set_usage_checkpoint: None,
             },
         )
         .unwrap();
@@ -839,6 +851,7 @@ async fn t6_p0_jsonl_framing_concurrent_scan_and_oversized_header() {
                 set_system_prompt: None,
                 messages: vec![Message::user_text("recovered")],
                 set_compaction: None,
+                set_usage_checkpoint: None,
             },
         )
         .unwrap();
@@ -856,6 +869,7 @@ async fn t6_p0_jsonl_framing_concurrent_scan_and_oversized_header() {
                 set_system_prompt: None,
                 messages: vec![Message::user_text("one")],
                 set_compaction: None,
+                set_usage_checkpoint: None,
             },
         )
         .unwrap();
@@ -881,6 +895,7 @@ async fn t6_p0_jsonl_framing_concurrent_scan_and_oversized_header() {
                 set_system_prompt: None,
                 messages: vec![Message::user_text("two")],
                 set_compaction: None,
+                set_usage_checkpoint: None,
             },
         )
         .unwrap();
@@ -926,6 +941,7 @@ async fn t6_p0_jsonl_framing_concurrent_scan_and_oversized_header() {
                         set_system_prompt: None,
                         messages: vec![Message::user_text("x")],
                         set_compaction: None,
+                        set_usage_checkpoint: None,
                     },
                 )
                 .unwrap();
@@ -946,4 +962,132 @@ async fn t6_p0_jsonl_framing_concurrent_scan_and_oversized_header() {
     });
     w1.await.unwrap();
     w2.await.unwrap();
+}
+
+#[tokio::test]
+async fn artifact_put_read_dedup_pagination_cleanup_and_usage_checkpoint_persist() {
+    let dir = TempDir::new("phase3_artifacts_and_uc");
+    let cfg = SessionPluginConfig::new(dir.path().to_string_lossy()).with_fsync(false);
+    let app = App::new();
+    app.plugin(
+        Arc::new(SessionPlugin::new()),
+        serde_json::to_value(&cfg).expect("cfg json"),
+    )
+    .await
+    .expect("mount session plugin");
+
+    let client = elfin_contracts::SessionContractClient::new(&app.root);
+    let payload = "alpha-beta-gamma-0123456789".repeat(40);
+    let put1 = client
+        .put_artifact(elfin_ir::SessionPutArtifactRequest {
+            session_id: "art-sess".to_string(),
+            tool_name: "read_file".to_string(),
+            content: payload.clone(),
+        })
+        .await
+        .expect("put_artifact 1");
+    assert!(put1.artifact_id.starts_with("art_"));
+    assert_eq!(put1.artifact_id.len(), 20);
+    assert_eq!(put1.bytes, payload.len());
+
+    // Content-addressed deduplication produces the exact same ID.
+    let put2 = client
+        .put_artifact(elfin_ir::SessionPutArtifactRequest {
+            session_id: "art-sess".to_string(),
+            tool_name: "read_file".to_string(),
+            content: payload.clone(),
+        })
+        .await
+        .expect("put_artifact 2");
+    assert_eq!(put1, put2);
+
+    // Paginated read recovers exact slices and reports total_bytes + truncated.
+    let page1 = client
+        .read_artifact(elfin_ir::SessionReadArtifactRequest {
+            session_id: "art-sess".to_string(),
+            artifact_id: put1.artifact_id.clone(),
+            offset_bytes: 0,
+            max_bytes: Some(50),
+        })
+        .await
+        .expect("read page 1");
+    assert!(page1.found);
+    assert!(page1.truncated);
+    assert_eq!(page1.total_bytes, payload.len());
+    assert_eq!(page1.content, &payload[..50]);
+
+    let page2 = client
+        .read_artifact(elfin_ir::SessionReadArtifactRequest {
+            session_id: "art-sess".to_string(),
+            artifact_id: put1.artifact_id.clone(),
+            offset_bytes: 50,
+            max_bytes: Some(payload.len()),
+        })
+        .await
+        .expect("read page 2");
+    assert!(page2.found);
+    assert!(!page2.truncated);
+    assert_eq!(format!("{}{}", page1.content, page2.content), payload);
+
+    // Invalid artifact_id is rejected fail-closed.
+    assert!(client
+        .read_artifact(elfin_ir::SessionReadArtifactRequest {
+            session_id: "art-sess".to_string(),
+            artifact_id: "../escape".to_string(),
+            offset_bytes: 0,
+            max_bytes: None,
+        })
+        .await
+        .is_err());
+
+    // UsageCheckpoint persists across append -> load -> reopen.
+    let uc = elfin_ir::UsageCheckpoint {
+        measured_prompt_tokens: 1234,
+        authoritative_len: 1,
+        covered_until: 0,
+        pruned_until: 0,
+        compaction_level: 0,
+        request_fingerprint: 0x1111,
+        prefix_fingerprint: 0x2222,
+    };
+    client
+        .append(elfin_ir::SessionAppendRequest {
+            session_id: "art-sess".to_string(),
+            expected_version: 0,
+            delta: SessionAppend {
+                set_system_prompt: None,
+                messages: vec![Message::user_text("hello")],
+                set_compaction: None,
+                set_usage_checkpoint: Some(Some(uc.clone())),
+            },
+        })
+        .await
+        .expect("append with usage_checkpoint");
+
+    let reopened = SessionService::open(&cfg).expect("reopen");
+    let loaded = reopened
+        .load("art-sess")
+        .expect("load")
+        .expect("record exists");
+    assert_eq!(loaded.usage_checkpoint, Some(uc));
+
+    // Reset removes both the session journal and its externalized artifacts.
+    client
+        .reset(elfin_ir::SessionResetRequest {
+            session_id: "art-sess".to_string(),
+        })
+        .await
+        .expect("reset");
+    let after_reset = client
+        .read_artifact(elfin_ir::SessionReadArtifactRequest {
+            session_id: "art-sess".to_string(),
+            artifact_id: put1.artifact_id,
+            offset_bytes: 0,
+            max_bytes: None,
+        })
+        .await
+        .expect("read after reset");
+    assert!(!after_reset.found);
+
+    app.close().await;
 }

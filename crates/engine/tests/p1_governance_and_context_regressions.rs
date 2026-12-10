@@ -490,6 +490,7 @@ async fn p1_context_policy_rejects_tool_result_checkpoint() {
         pruned_until: 0,
         summary: "bad".into(),
         created_at_ms: 1,
+        folded_min_bytes: None,
     };
     let prepared = policy
         .prepare_context(PolicyContextView {

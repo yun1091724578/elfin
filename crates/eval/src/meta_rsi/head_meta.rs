@@ -353,6 +353,7 @@ pub async fn run_head_benchmark() -> Result<HeadBenchReport, String> {
         pruned_until: 49,
         summary: String::new(),
         created_at_ms: 0,
+        folded_min_bytes: None,
     };
     let policy = DefaultContextPolicy::new(ContextPolicyConfig {
         soft_prune_tokens: 25_000,

@@ -372,6 +372,7 @@ fn initial_session_create_rejects_preexisting_file_without_overwriting() {
                 messages: vec![elfin_ir::Message::user_text("winner")],
                 set_system_prompt: None,
                 set_compaction: None,
+                set_usage_checkpoint: None,
             },
         )
         .expect("initial create by store A");
@@ -389,6 +390,7 @@ fn initial_session_create_rejects_preexisting_file_without_overwriting() {
                 messages: vec![elfin_ir::Message::user_text("loser")],
                 set_system_prompt: None,
                 set_compaction: None,
+                set_usage_checkpoint: None,
             },
         )
         .expect_err("expected Busy conflict when target file already exists");

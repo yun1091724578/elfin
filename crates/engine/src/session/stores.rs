@@ -17,6 +17,7 @@ struct StoredSession {
     system_prompt: Option<String>,
     messages: Vec<Message>,
     compaction: Option<elfin_ir::CompactionCheckpoint>,
+    usage_checkpoint: Option<elfin_ir::UsageCheckpoint>,
     last_access_seq: AtomicU64,
 }
 
@@ -54,6 +55,7 @@ impl SessionStore for InMemorySessionStore {
                     system_prompt: entry.system_prompt.clone(),
                     messages: entry.messages.clone(),
                     compaction: entry.compaction.clone(),
+                    usage_checkpoint: entry.usage_checkpoint.clone(),
                 }
             });
             Ok(rec)
@@ -89,6 +91,9 @@ impl SessionStore for InMemorySessionStore {
                         if let Some(compaction) = delta.set_compaction {
                             entry.compaction = compaction;
                         }
+                        if let Some(usage_checkpoint) = delta.set_usage_checkpoint {
+                            entry.usage_checkpoint = usage_checkpoint;
+                        }
                         entry.messages.extend(delta.messages);
                         entry.version = entry.version.saturating_add(1);
                         entry.last_access_seq.store(seq, Ordering::Relaxed);
@@ -106,6 +111,7 @@ impl SessionStore for InMemorySessionStore {
                     } else {
                         let system_prompt = delta.set_system_prompt.flatten();
                         let compaction = delta.set_compaction.flatten();
+                        let usage_checkpoint = delta.set_usage_checkpoint.flatten();
                         map.insert(
                             session_id,
                             StoredSession {
@@ -113,6 +119,7 @@ impl SessionStore for InMemorySessionStore {
                                 system_prompt,
                                 messages: delta.messages,
                                 compaction,
+                                usage_checkpoint,
                                 last_access_seq: AtomicU64::new(seq),
                             },
                         );
@@ -238,6 +245,7 @@ impl SessionStore for InMemorySessionStore {
                     system_prompt,
                     messages,
                     compaction,
+                    usage_checkpoint: None,
                     last_access_seq: AtomicU64::new(seq),
                 },
             );

@@ -6,6 +6,7 @@ use crate::service::{ToolsService, TOOLS_SERVICE_KEY};
 use corin::core::sync::RwLock;
 use corin::core::{BoxFuture, Config, Ctx, Disposable, Plugin, ValidationError};
 use elfin_contracts::ToolsContractService;
+use elfin_ir::SESSION_SERVICE_KEY;
 use std::sync::Arc;
 
 /// Corin Tier-1 plugin mounting [`ToolsService`] on service key `"tools@1"`.
@@ -47,6 +48,10 @@ impl Plugin for ToolsPlugin {
 
     fn version(&self) -> Option<&str> {
         Some(env!("CARGO_PKG_VERSION"))
+    }
+
+    fn optional_inject(&self) -> Vec<String> {
+        vec![SESSION_SERVICE_KEY.to_string()]
     }
 
     fn provision(&self) -> Vec<String> {
@@ -101,7 +106,9 @@ impl Plugin for ToolsPlugin {
                 })?
             };
             let service = Arc::new(
-                ToolsService::new(parsed).map_err(|e| -> corin::core::Error { Box::new(e) })?,
+                ToolsService::new(parsed)
+                    .map_err(|e| -> corin::core::Error { Box::new(e) })?
+                    .with_ctx(ctx.clone()),
             );
             ToolsContractService::provide(&ctx, Arc::clone(&service))?;
             *mounted.write() = Some(Arc::clone(&service));

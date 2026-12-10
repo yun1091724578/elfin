@@ -215,6 +215,7 @@ async fn t10a_session_store_incremental_append_and_cas_conflict_detection() {
                     set_system_prompt: None,
                     messages: vec![Message::user_text("external concurrent write")],
                     set_compaction: None,
+                    set_usage_checkpoint: None,
                 },
             )
             .await

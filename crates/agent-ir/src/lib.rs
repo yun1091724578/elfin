@@ -20,10 +20,10 @@ pub mod secret;
 pub mod types;
 
 pub use context::{
-    context_request_fingerprint, messages_prefix_fingerprint, CompactionDecision, CompactionStage,
-    ContextEstimateRequest, ContextEstimateResponse, ContextOverflowRequest,
-    ContextOverflowResponse, ContextPrepareRequest, ContextPrepareResponse, UsageCheckpoint,
-    CONTEXT_SERVICE_KEY,
+    compute_artifact_id, context_request_fingerprint, messages_prefix_fingerprint,
+    CompactionDecision, CompactionStage, ContextEstimateRequest, ContextEstimateResponse,
+    ContextOverflowRequest, ContextOverflowResponse, ContextPrepareRequest, ContextPrepareResponse,
+    UsageCheckpoint, CONTEXT_SERVICE_KEY,
 };
 pub use engine::{
     validate_safe_session_prefix, AgentEvent, AgentEventEnvelope, ApprovalRequest,
@@ -32,12 +32,13 @@ pub use engine::{
     RunResult, RunStatus, SessionAppend, SessionAppendRequest, SessionAppendResponse,
     SessionContainsRequest, SessionContainsResponse, SessionCountResponse, SessionDeleteRequest,
     SessionDeleteResponse, SessionEvictIdleRequest, SessionEvictIdleResponse, SessionForkRequest,
-    SessionForkResponse, SessionListResponse, SessionLoadRequest, SessionRecord,
-    SessionRepairRequest, SessionRepairResponse, SessionRequest, SessionResetRequest,
-    SessionResetResponse, SessionSnapshot, SteerOutcome, SteerRequest, ToolAnnotations,
-    ToolExecutionOutput, ToolExecutionRequest, ToolOutputStreamKind, ToolSpec, ToolStreamFrame,
-    TurnBudget, AGENT_EVENT_SCHEMA_VERSION, APPROVAL_SERVICE_KEY, MAX_SAFE_TIMEOUT_MS,
-    SESSION_SERVICE_KEY,
+    SessionForkResponse, SessionListResponse, SessionLoadRequest, SessionPutArtifactRequest,
+    SessionPutArtifactResponse, SessionReadArtifactRequest, SessionReadArtifactResponse,
+    SessionRecord, SessionRepairRequest, SessionRepairResponse, SessionRequest,
+    SessionResetRequest, SessionResetResponse, SessionSnapshot, SteerOutcome, SteerRequest,
+    ToolAnnotations, ToolExecutionOutput, ToolExecutionRequest, ToolOutputStreamKind, ToolSpec,
+    ToolStreamFrame, TurnBudget, AGENT_EVENT_SCHEMA_VERSION, APPROVAL_SERVICE_KEY,
+    MAX_SAFE_TIMEOUT_MS, SESSION_SERVICE_KEY,
 };
 pub use error::{EmptyResponseReason, ProviderError, ProviderErrorKind, Result, TimeoutPhase};
 pub use permission::{
@@ -128,11 +129,13 @@ mod tests {
                 set_system_prompt: None,
                 messages: Vec::new(),
                 set_compaction: None,
+                set_usage_checkpoint: None,
             },
             SessionAppend {
                 set_system_prompt: Some(None),
                 messages: Vec::new(),
                 set_compaction: Some(None),
+                set_usage_checkpoint: Some(None),
             },
             SessionAppend {
                 set_system_prompt: Some(Some("sys".to_string())),
@@ -142,7 +145,9 @@ mod tests {
                     pruned_until: 0,
                     summary: "compact summary".to_string(),
                     created_at_ms: 123,
+                    folded_min_bytes: None,
                 })),
+                set_usage_checkpoint: None,
             },
         ] {
             let json = serde_json::to_string(&case).unwrap();

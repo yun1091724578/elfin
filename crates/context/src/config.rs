@@ -76,6 +76,8 @@ pub struct ContextPluginConfig {
         skip_serializing_if = "Option::is_none"
     )]
     pub max_summary_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary_prompt: Option<String>,
 }
 
 impl Default for ContextPluginConfig {
@@ -91,6 +93,7 @@ impl Default for ContextPluginConfig {
             auto_summarize: true,
             summary_model_alias: None,
             max_summary_tokens: Some(DEFAULT_MAX_SUMMARY_TOKENS),
+            summary_prompt: None,
         }
     }
 }
@@ -138,6 +141,11 @@ pub fn validate_config(cfg: &ContextPluginConfig) -> Result<(), Vec<String>> {
     }
     if cfg.max_summary_tokens == Some(0) {
         issues.push("max_summary_tokens must be >= 1 when set".to_string());
+    }
+    if let Some(prompt) = &cfg.summary_prompt {
+        if prompt.trim().is_empty() {
+            issues.push("summary_prompt must not be empty when set".to_string());
+        }
     }
     if issues.is_empty() {
         Ok(())

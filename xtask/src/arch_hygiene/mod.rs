@@ -321,7 +321,7 @@ const INTRA_CRATE_MODULE_TIERS: &[ModuleTierSpec] = &[
     ModuleTierSpec {
         crate_dir: "session",
         module_prefix: "jsonl",
-        subtree: false,
+        subtree: true,
         tier: 2,
     },
     ModuleTierSpec {

@@ -299,6 +299,7 @@ async fn engine_recovers_from_cross_model_reasoning_signature_rejection() {
                 set_system_prompt: None,
                 messages: vec![Message::user_text("old"), seed_msg],
                 set_compaction: None,
+                set_usage_checkpoint: None,
             },
         )
         .await
@@ -771,6 +772,7 @@ async fn engine_recovers_from_anthropic_missing_thinking_block_when_reasoning_ef
                 set_system_prompt: None,
                 messages: vec![Message::user_text("old"), plain_asst],
                 set_compaction: None,
+                set_usage_checkpoint: None,
             },
         )
         .await
@@ -1193,6 +1195,7 @@ async fn summarizer_usage_is_billed_to_run_result_and_enforces_max_cost_usd() {
                     messages: seed_messages.clone(),
                     set_system_prompt: None,
                     set_compaction: None,
+                    set_usage_checkpoint: None,
                 },
             )
             .await
@@ -1248,6 +1251,7 @@ async fn summarizer_usage_is_billed_to_run_result_and_enforces_max_cost_usd() {
                     messages: seed_messages,
                     set_system_prompt: None,
                     set_compaction: None,
+                    set_usage_checkpoint: None,
                 },
             )
             .await

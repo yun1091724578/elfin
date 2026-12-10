@@ -18,7 +18,8 @@ use crate::session::{
 use crate::tools::{make_not_started_result, PendingCall, TOOL_OUTCOME_UNKNOWN_PREFIX};
 use corin::core::CancelToken;
 use elfin_ir::{
-    AssistantMessage, CompactionCheckpoint, ContentBlock, Message, ToolResultMessage, UserContent,
+    AssistantMessage, CompactionCheckpoint, ContentBlock, Message, ToolResultMessage,
+    UsageCheckpoint, UserContent,
 };
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -36,6 +37,7 @@ pub(crate) struct SessionJournal {
     persisted_len: usize,
     system_prompt_dirty: bool,
     compaction_dirty: bool,
+    usage_checkpoint_dirty: bool,
     last_committed_assistant: Option<AssistantMessage>,
     failed_steers: Vec<Vec<UserContent>>,
 }
@@ -60,6 +62,7 @@ impl SessionJournal {
             persisted_len: 0,
             system_prompt_dirty: false,
             compaction_dirty: false,
+            usage_checkpoint_dirty: false,
             last_committed_assistant: None,
             failed_steers: Vec::new(),
         }
@@ -343,7 +346,18 @@ impl SessionJournal {
         let _ = self.flush_delta_with_ctx(&store_ctx).await;
     }
 
-    /// Flush uncommitted delta `[persisted_len..]` + optional `system_prompt`/`compaction` via CAS.
+    pub(crate) fn usage_checkpoint(&self) -> Option<&UsageCheckpoint> {
+        self.record.usage_checkpoint.as_ref()
+    }
+
+    pub(crate) fn set_usage_checkpoint(&mut self, uc: Option<UsageCheckpoint>) {
+        if self.record.usage_checkpoint != uc {
+            self.record.usage_checkpoint = uc;
+            self.usage_checkpoint_dirty = true;
+        }
+    }
+
+    /// Flush uncommitted delta `[persisted_len..]` + optional `system_prompt`/`compaction`/`usage_checkpoint` via CAS.
     pub(crate) async fn flush_delta(&mut self, budget: &BudgetGuard) -> EngineResult<()> {
         let store_ctx = self.call_ctx_for_budget(budget)?;
         self.flush_delta_with_ctx(&store_ctx).await
@@ -361,13 +375,23 @@ impl SessionJournal {
         } else {
             None
         };
-        if new_msgs.is_empty() && set_system_prompt.is_none() && set_compaction.is_none() {
+        let set_usage_checkpoint = if self.usage_checkpoint_dirty {
+            Some(self.record.usage_checkpoint.clone())
+        } else {
+            None
+        };
+        if new_msgs.is_empty()
+            && set_system_prompt.is_none()
+            && set_compaction.is_none()
+            && set_usage_checkpoint.is_none()
+        {
             return Ok(());
         }
         let delta = SessionAppend {
             set_system_prompt,
             messages: new_msgs,
             set_compaction,
+            set_usage_checkpoint,
         };
         let new_version = self
             .store
@@ -383,6 +407,7 @@ impl SessionJournal {
         self.persisted_len = self.record.messages.len();
         self.system_prompt_dirty = false;
         self.compaction_dirty = false;
+        self.usage_checkpoint_dirty = false;
         self.coordinator.mark_session_persisted(&self.session_id);
         Ok(())
     }

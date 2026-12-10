@@ -13,13 +13,48 @@ use crate::wire_dispatch::{cancel_payload, send_final_stream_frame};
 use crate::write_tool::{delete_file_spec, exec_delete_file, exec_write_file, write_file_spec};
 use corin::core::sync::RwLock;
 use corin::core::{
-    run_blocking_io, BlockingError, CallContext, CancelToken, ErrorPayload, StreamSink,
+    run_blocking_io, BlockingError, CallContext, CallOptions, CancelToken, Ctx, ErrorPayload,
+    StreamSink,
 };
-use elfin_contracts::ToolsContract;
-use elfin_ir::{ToolExecutionOutput, ToolExecutionRequest, ToolSpec};
+use elfin_contracts::{SessionContractClient, ToolsContract};
+use elfin_ir::{
+    SessionReadArtifactRequest, ToolDefinition, ToolExecutionOutput, ToolExecutionRequest,
+    ToolSpec, SESSION_SERVICE_KEY,
+};
+use serde_json::json;
 use std::sync::Arc;
 
 pub const TOOLS_SERVICE_KEY: &str = "tools@1";
+
+fn read_artifact_spec() -> ToolSpec {
+    ToolSpec::read_only_parallel(ToolDefinition {
+        name: "read_artifact".to_string(),
+        description: "Read a bounded UTF-8 slice of an externalized session artifact (referenced by `-> artifact: art_<hex>` in pruned tool outputs).".to_string(),
+        parameters: json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["artifact_id"],
+            "properties": {
+                "artifact_id": {
+                    "type": "string",
+                    "description": "Content-addressed artifact ID (`art_<16hex>`)."
+                },
+                "offset_bytes": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Byte offset to start reading from (default: 0)."
+                },
+                "max_bytes": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Maximum UTF-8 bytes to return in this page (default: 24576, capped at 262144)."
+                }
+            }
+        }),
+        strict: None,
+    })
+    .with_source("builtin")
+}
 
 /// Concrete Tier-1 `tools@1` service backed by a canonical [`WorkspaceSandbox`] and a shared
 /// `ReadLedger` for read-before-edit and external-modification conflict checks.
@@ -27,6 +62,7 @@ pub struct ToolsService {
     config: Arc<RwLock<ToolsPluginConfig>>,
     sandbox: Arc<WorkspaceSandbox>,
     read_ledger: Arc<ReadLedger>,
+    plugin_ctx: Option<Ctx>,
 }
 
 impl ToolsService {
@@ -38,7 +74,19 @@ impl ToolsService {
             config: Arc::new(RwLock::new(config)),
             sandbox: Arc::new(sandbox),
             read_ledger: Arc::new(ReadLedger::default()),
+            plugin_ctx: None,
         })
+    }
+
+    pub(crate) fn with_ctx(mut self, ctx: Ctx) -> Self {
+        self.plugin_ctx = Some(ctx);
+        self
+    }
+
+    fn has_session_store(&self) -> bool {
+        self.plugin_ctx
+            .as_ref()
+            .is_some_and(|ctx| ctx.get(SESSION_SERVICE_KEY).is_some())
     }
 
     pub fn sandbox(&self) -> &WorkspaceSandbox {
@@ -93,6 +141,9 @@ impl ToolsService {
         }
         if cfg.enable_shell {
             specs.push(shell_spec());
+        }
+        if self.has_session_store() {
+            specs.push(read_artifact_spec());
         }
         specs.sort_by(|a, b| a.definition.name.cmp(&b.definition.name));
         specs
@@ -270,8 +321,109 @@ impl ToolsService {
                 exec_shell_with_sink(&sandbox, &cfg, req.arguments, req.timeout_ms, &cancel, sink)
                     .await
             }
+            "read_artifact" => self.exec_read_artifact(req, cancel).await,
             other => ToolExecOutcome::Completed(ToolExecutionOutput::err_text(format!(
                 "unknown tool `{other}`"
+            ))),
+        }
+    }
+
+    async fn exec_read_artifact(
+        &self,
+        req: ToolExecutionRequest,
+        cancel: CancelToken,
+    ) -> ToolExecOutcome {
+        if cancel.is_cancelled() {
+            return ToolExecOutcome::Cancelled {
+                certainty: "not_executed",
+                message: "read_artifact cancelled".to_string(),
+            };
+        }
+        let Some(ctx) = self.plugin_ctx.as_ref() else {
+            return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(
+                "read_artifact unavailable: ToolsService is not mounted with a Corin context",
+            ));
+        };
+        if ctx.get(SESSION_SERVICE_KEY).is_none() {
+            return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(
+                "read_artifact unavailable: `session@1` service is not mounted",
+            ));
+        }
+        let Some(session_id) = req.session_id.filter(|s| !s.trim().is_empty()) else {
+            return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(
+                "read_artifact requires an active `session_id` in ToolExecutionRequest",
+            ));
+        };
+        let Some(artifact_id) = req
+            .arguments
+            .get("artifact_id")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+        else {
+            return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(
+                "missing required string argument `artifact_id`",
+            ));
+        };
+        let offset_bytes = match req.arguments.get("offset_bytes") {
+            None => 0usize,
+            Some(v) => match v.as_u64().and_then(|n| usize::try_from(n).ok()) {
+                Some(n) => n,
+                None => {
+                    return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(
+                        "`offset_bytes` must be a non-negative integer",
+                    ));
+                }
+            },
+        };
+        let max_bytes = match req.arguments.get("max_bytes") {
+            None => None,
+            Some(v) => match v.as_u64().and_then(|n| usize::try_from(n).ok()) {
+                Some(n) if n > 0 => Some(n),
+                _ => {
+                    return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(
+                        "`max_bytes` must be a positive integer",
+                    ));
+                }
+            },
+        };
+        match SessionContractClient::new(ctx)
+            .with_options(CallOptions::new().with_cancel(cancel.clone()))
+            .read_artifact(SessionReadArtifactRequest {
+                session_id,
+                artifact_id: artifact_id.clone(),
+                offset_bytes,
+                max_bytes,
+            })
+            .await
+        {
+            Ok(resp) if resp.found => ToolExecOutcome::Completed(
+                ToolExecutionOutput::ok_text(resp.content).with_metadata(json!({
+                    "artifact_id": artifact_id,
+                    "found": true,
+                    "offset_bytes": offset_bytes,
+                    "total_bytes": resp.total_bytes,
+                    "truncated": resp.truncated,
+                })),
+            ),
+            Ok(resp) => ToolExecOutcome::Completed(
+                ToolExecutionOutput::err_text(format!("artifact `{artifact_id}` not found"))
+                    .with_metadata(json!({
+                        "artifact_id": artifact_id,
+                        "found": false,
+                        "offset_bytes": offset_bytes,
+                        "total_bytes": resp.total_bytes,
+                        "truncated": false,
+                    })),
+            ),
+            Err(e) if cancel.is_cancelled() || e.to_string().contains("session.cancelled") => {
+                ToolExecOutcome::Cancelled {
+                    certainty: "not_executed",
+                    message: format!("read_artifact cancelled: {e}"),
+                }
+            }
+            Err(e) => ToolExecOutcome::Completed(ToolExecutionOutput::err_text(format!(
+                "read_artifact failed: {e}"
             ))),
         }
     }

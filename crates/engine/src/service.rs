@@ -558,6 +558,7 @@ impl EngineService {
                     set_system_prompt: None,
                     messages: Vec::new(),
                     set_compaction: Some(Some(cp.clone())),
+                    set_usage_checkpoint: Some(None),
                 };
                 let _ = self
                     .store

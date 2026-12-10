@@ -32,7 +32,8 @@ fn build_default_policy(
     } else if cfg.auto_summarize {
         policy = policy.with_summarizer(Arc::new(
             ProviderContextSummarizer::new(cfg.summary_model_alias.clone())
-                .with_max_summary_tokens(cfg.max_summary_tokens),
+                .with_max_summary_tokens(cfg.max_summary_tokens)
+                .with_custom_prompt(cfg.summary_prompt.clone()),
         ));
     }
     Arc::new(policy)

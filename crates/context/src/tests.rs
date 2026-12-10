@@ -70,7 +70,7 @@ fn deterministic_pruning_keeps_recent_and_folds_older_tool_results() {
         make_tr("c2", "search_files", "B".repeat(4000)),
     ];
     let mut totals = measure_messages(&msgs);
-    prune_old_tool_results(&mut msgs, &mut totals, 1, 512, 64);
+    prune_old_tool_results(&mut msgs, &mut totals, 1, 512, 64, false);
     let Message::ToolResult(old_tr) = &msgs[2] else {
         panic!("expected tool result");
     };
@@ -291,6 +291,7 @@ async fn soft_and_hard_thresholds_include_system_and_tools_with_pinned_watermark
         pruned_until: 1,
         summary: String::new(),
         created_at_ms: 0,
+        folded_min_bytes: None,
     };
     let sys_prompt = "S".repeat(400);
     let tools = vec![ToolDefinition {
@@ -445,9 +446,9 @@ fn fold_tool_result_is_idempotent_on_already_pruned_marker() {
         is_error: false,
         timestamp: 1,
     };
-    assert!(crate::prune::fold_tool_result(&mut tr, 128, 64));
+    assert!(crate::prune::fold_tool_result_with_artifact(&mut tr, 128, 64, false).is_some());
     let folded_once = tr.content.clone();
-    assert!(!crate::prune::fold_tool_result(&mut tr, 32, 64));
+    assert!(crate::prune::fold_tool_result_with_artifact(&mut tr, 32, 64, false).is_none());
     assert_eq!(tr.content, folded_once);
 }
 

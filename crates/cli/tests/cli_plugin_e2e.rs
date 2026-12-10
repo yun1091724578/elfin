@@ -1386,3 +1386,190 @@ async fn typed_client_governs_cli_run_stream_compact_and_pre_cancel() {
 
     app.close().await;
 }
+
+#[tokio::test]
+async fn recoverable_micro_compact_spills_to_session_and_recovers_via_read_artifact_under_rbac() {
+    let dir = std::env::temp_dir().join(format!(
+        "elfin_phase3_artifact_e2e_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let sess_dir = dir.join("sessions");
+
+    let app = App::new();
+    corin::core::set_method_allow_list_for(
+        &app,
+        Some(elfin_permission::build_default_method_allow_list()),
+    );
+    app.plugin(
+        Arc::new(elfin_session::SessionPlugin::new()),
+        json!({
+            "data_dir": sess_dir.to_string_lossy(),
+            "fsync": false
+        }),
+    )
+    .await
+    .expect("mount session@1");
+    app.plugin(
+        Arc::new(elfin_context::ContextPlugin::new()),
+        json!({
+            "soft_prune_tokens": 200,
+            "hard_compact_tokens": 50_000,
+            "keep_recent_tool_results": 1,
+            "keep_recent_messages": 4,
+            "folded_result_min_bytes": 256,
+            "auto_summarize": false
+        }),
+    )
+    .await
+    .expect("mount context@1");
+    app.plugin(
+        Arc::new(elfin_tools::ToolsPlugin::new()),
+        json!({
+            "workspace_root": dir.to_string_lossy(),
+            "enable_write": false,
+            "enable_shell": false
+        }),
+    )
+    .await
+    .expect("mount tools@1");
+
+    // 1. tools@1::list exposes read_artifact automatically when session@1 is mounted.
+    let tools = elfin_contracts::ToolsContractClient::new(&app.root)
+        .list()
+        .await
+        .expect("tools list");
+    assert!(
+        tools
+            .iter()
+            .any(|t| t.definition.name == "read_artifact" && t.read_only && t.parallel_safe),
+        "expected read_only parallel_safe read_artifact tool"
+    );
+
+    // 2. context@1::prepare folds the old ToolResult, spills it to session@1::put_artifact
+    //    under L1 MethodAllowList, and embeds `-> artifact: art_<16hex>` in the marker.
+    let original_payload = "SENSITIVE_DIAGNOSTIC_LOG_LINE_".repeat(30);
+    let make_asst_tc = |id: &str, name: &str, args: serde_json::Value, ts: u64| {
+        elfin_ir::Message::Assistant(elfin_ir::AssistantMessage {
+            content: vec![elfin_ir::ContentBlock::ToolCall {
+                id: id.to_string(),
+                name: name.to_string(),
+                arguments: args,
+                raw_arguments: String::new(),
+                parse_error: None,
+                incomplete: false,
+            }],
+            api: elfin_ir::Api::OpenAiCompletions,
+            provider: "mock".to_string(),
+            model: "mock-chat".to_string(),
+            response_id: None,
+            usage: elfin_ir::Usage::default(),
+            stop_reason: elfin_ir::StopReason::ToolUse,
+            error_message: None,
+            timestamp: ts,
+        })
+    };
+    let msgs = vec![
+        elfin_ir::Message::user_text("inspect logs"),
+        make_asst_tc("tc_1", "read_file", json!({"path": "a.log"}), 1),
+        elfin_ir::Message::ToolResult(elfin_ir::ToolResultMessage {
+            tool_call_id: "tc_1".to_string(),
+            tool_name: "read_file".to_string(),
+            content: vec![elfin_ir::UserContent::text(original_payload.clone())],
+            is_error: false,
+            timestamp: 1,
+        }),
+        make_asst_tc("tc_2", "read_file", json!({"path": "b.log"}), 2),
+        elfin_ir::Message::ToolResult(elfin_ir::ToolResultMessage {
+            tool_call_id: "tc_2".to_string(),
+            tool_name: "read_file".to_string(),
+            content: vec![elfin_ir::UserContent::text("RECENT_LOG_".repeat(30))],
+            is_error: false,
+            timestamp: 2,
+        }),
+    ];
+
+    let prep = elfin_contracts::ContextContractClient::new(&app.root)
+        .prepare(elfin_ir::ContextPrepareRequest {
+            session_id: "e2e-art-sess".to_string(),
+            run_id: "r1".to_string(),
+            turn: 1,
+            model_alias: None,
+            model_context_window: None,
+            model_max_output_tokens: None,
+            system_prompt: None,
+            messages: msgs.clone(),
+            compaction_checkpoint: None,
+            tools: Vec::new(),
+            tool_choice: None,
+            compaction_level: 0,
+            usage_checkpoint: None,
+        })
+        .await
+        .expect("context prepare");
+    let folded_text = match &prep.context.messages[2] {
+        elfin_ir::Message::ToolResult(tr) => match &tr.content[0] {
+            elfin_ir::UserContent::Text { text } => text.clone(),
+            other => panic!("expected text, got {other:?}"),
+        },
+        other => panic!("expected ToolResult, got {other:?}"),
+    };
+    let expected_id = elfin_ir::compute_artifact_id("read_file", &original_payload);
+    assert!(
+        folded_text.contains(&format!("-> artifact: {expected_id}")),
+        "folded marker must contain artifact pointer `{expected_id}`, got: {folded_text}"
+    );
+
+    // 3. Subsequent turn with saved checkpoint produces byte-identical frozen prefix!
+    let mut msgs_turn2 = msgs;
+    msgs_turn2.push(elfin_ir::Message::user_text("read the artifact"));
+    let prep2 = elfin_contracts::ContextContractClient::new(&app.root)
+        .prepare(elfin_ir::ContextPrepareRequest {
+            session_id: "e2e-art-sess".to_string(),
+            run_id: "r1".to_string(),
+            turn: 2,
+            model_alias: None,
+            model_context_window: None,
+            model_max_output_tokens: None,
+            system_prompt: None,
+            messages: msgs_turn2,
+            compaction_checkpoint: prep.new_checkpoint.clone(),
+            tools: Vec::new(),
+            tool_choice: None,
+            compaction_level: 0,
+            usage_checkpoint: None,
+        })
+        .await
+        .expect("context prepare turn 2");
+    assert_eq!(
+        prep2.context.messages[..prep.context.messages.len()],
+        prep.context.messages[..],
+        "folded artifact pointer prefix must stay byte-identical across turns"
+    );
+
+    // 4. tools@1::execute("read_artifact") recovers the exact original payload under L1 RBAC!
+    let out = elfin_contracts::ToolsContractClient::new(&app.root)
+        .execute(elfin_ir::ToolExecutionRequest {
+            tool_call_id: "tc_read_art".to_string(),
+            name: "read_artifact".to_string(),
+            arguments: json!({ "artifact_id": expected_id }),
+            timeout_ms: None,
+            session_id: Some("e2e-art-sess".to_string()),
+            run_id: Some("r1".to_string()),
+        })
+        .await
+        .expect("read_artifact execute");
+    assert!(!out.is_error, "read_artifact returned error: {out:?}");
+    let recovered = match &out.content[0] {
+        elfin_ir::UserContent::Text { text } => text.as_str(),
+        other => panic!("expected text, got {other:?}"),
+    };
+    assert_eq!(recovered, original_payload);
+
+    app.close().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -7,9 +7,18 @@ use crate::estimate::{
 };
 use elfin_ir::{ContentBlock, Message, ToolResultMessage, UserContent};
 
-/// Result of [`prune_old_tool_results`]: the highest folded working index.
+/// Raw tool-result payload captured when Stage 1 folds a `ToolResult` with artifact pointers
+/// enabled, so `DefaultContextPolicy` can best-effort persist it to `session@1::put_artifact`.
+pub(crate) struct FoldedArtifact {
+    pub(crate) tool_name: String,
+    pub(crate) content: String,
+}
+
+/// Result of [`prune_old_tool_results`]: the highest folded working index plus any newly folded
+/// artifact payloads to externalize.
 pub(crate) struct PruneOutcome {
     pub(crate) last_folded_idx: usize,
+    pub(crate) artifacts: Vec<FoldedArtifact>,
 }
 
 pub(crate) fn prune_old_tool_results(
@@ -18,6 +27,7 @@ pub(crate) fn prune_old_tool_results(
     keep_recent: usize,
     min_fold_bytes: usize,
     preview_bytes: usize,
+    emit_artifact_pointers: bool,
 ) -> Option<PruneOutcome> {
     let tr_count = totals.tool_results;
     if tr_count <= keep_recent {
@@ -26,6 +36,7 @@ pub(crate) fn prune_old_tool_results(
     let fold_count = tr_count - keep_recent;
     let mut seen = 0usize;
     let mut last_folded = None;
+    let mut artifacts = Vec::new();
     for (idx, msg) in messages.iter_mut().enumerate() {
         if seen == fold_count {
             break;
@@ -38,7 +49,15 @@ pub(crate) fn prune_old_tool_results(
                 .tool_name
                 .len()
                 .saturating_add(user_content_bytes(&tr.content));
-            if fold_tool_result(tr, min_fold_bytes, preview_bytes) {
+            if let Some(maybe_art) = fold_tool_result_with_artifact(
+                tr,
+                min_fold_bytes,
+                preview_bytes,
+                emit_artifact_pointers,
+            ) {
+                if let Some(art) = maybe_art {
+                    artifacts.push(art);
+                }
                 let after_tokens = estimate_text_tokens(&tr.tool_name)
                     .saturating_add(estimate_user_content_tokens(&tr.content));
                 let after_bytes = tr
@@ -57,15 +76,22 @@ pub(crate) fn prune_old_tool_results(
             }
         }
     }
-    last_folded.map(|last_folded_idx| PruneOutcome { last_folded_idx })
+    last_folded.map(|last_folded_idx| PruneOutcome {
+        last_folded_idx,
+        artifacts,
+    })
 }
 
 /// Compute folded `ToolResult` content if `tr` exceeds `min_fold_bytes` and is not already folded.
+/// When `capture_artifact` is true and `emit_artifact_pointers` is true, also returns the raw
+/// text payload so the caller can persist it to `session@1::put_artifact`.
 fn try_fold_tool_result_content(
     tr: &ToolResultMessage,
     min_fold_bytes: usize,
     preview_bytes: usize,
-) -> Option<Vec<UserContent>> {
+    emit_artifact_pointers: bool,
+    capture_artifact: bool,
+) -> Option<(Vec<UserContent>, Option<FoldedArtifact>)> {
     if tr.content.is_empty() {
         return None;
     }
@@ -77,14 +103,22 @@ fn try_fold_tool_result_content(
         if text.starts_with("[pruned old tool_result for ") {
             return None;
         }
-        return Some(vec![UserContent::text(pruned_marker(
+        let artifact_id = (emit_artifact_pointers && !text.is_empty())
+            .then(|| elfin_ir::compute_artifact_id(tr.tool_name.as_str(), text));
+        let marker = pruned_marker(
             tr.tool_name.as_str(),
             tr.is_error,
             orig_bytes,
             0,
             text,
             preview_bytes,
-        ))]);
+            artifact_id.as_deref(),
+        );
+        let captured = (capture_artifact && artifact_id.is_some()).then(|| FoldedArtifact {
+            tool_name: tr.tool_name.clone(),
+            content: text.clone(),
+        });
+        return Some((vec![UserContent::text(marker)], captured));
     }
     let mut text_buf = String::new();
     let mut image_count = 0usize;
@@ -99,14 +133,22 @@ fn try_fold_tool_result_content(
             UserContent::Image(_) => image_count += 1,
         }
     }
-    Some(vec![UserContent::text(pruned_marker(
+    let artifact_id = (emit_artifact_pointers && !text_buf.is_empty())
+        .then(|| elfin_ir::compute_artifact_id(tr.tool_name.as_str(), text_buf.as_str()));
+    let marker = pruned_marker(
         tr.tool_name.as_str(),
         tr.is_error,
         orig_bytes,
         image_count,
         text_buf.as_str(),
         preview_bytes,
-    ))])
+        artifact_id.as_deref(),
+    );
+    let captured = (capture_artifact && artifact_id.is_some()).then(|| FoldedArtifact {
+        tool_name: tr.tool_name.clone(),
+        content: text_buf,
+    });
+    Some((vec![UserContent::text(marker)], captured))
 }
 
 /// Clone `msg`, folding eligible oversized `ToolResult` payloads on the fly so callers never
@@ -115,9 +157,16 @@ pub(crate) fn clone_with_fold(
     msg: &Message,
     min_fold_bytes: usize,
     preview_bytes: usize,
+    emit_artifact_pointers: bool,
 ) -> Message {
     if let Message::ToolResult(tr) = msg {
-        if let Some(folded) = try_fold_tool_result_content(tr, min_fold_bytes, preview_bytes) {
+        if let Some((folded, _)) = try_fold_tool_result_content(
+            tr,
+            min_fold_bytes,
+            preview_bytes,
+            emit_artifact_pointers,
+            false,
+        ) {
             return Message::ToolResult(ToolResultMessage {
                 tool_call_id: tr.tool_call_id.clone(),
                 tool_name: tr.tool_name.clone(),
@@ -131,17 +180,25 @@ pub(crate) fn clone_with_fold(
 }
 
 /// Folds an oversized `ToolResult` payload into the exact `[pruned old tool_result ...]` marker.
-/// Returns `true` when the content was mutated so callers can refresh running size totals.
-pub(crate) fn fold_tool_result(
+/// Returns `Some(maybe_artifact)` when the content was mutated so callers can refresh running size
+/// totals and optionally persist newly folded payloads to `session@1::put_artifact`.
+pub(crate) fn fold_tool_result_with_artifact(
     tr: &mut ToolResultMessage,
     min_fold_bytes: usize,
     preview_bytes: usize,
-) -> bool {
-    if let Some(folded) = try_fold_tool_result_content(tr, min_fold_bytes, preview_bytes) {
+    emit_artifact_pointers: bool,
+) -> Option<Option<FoldedArtifact>> {
+    if let Some((folded, art)) = try_fold_tool_result_content(
+        tr,
+        min_fold_bytes,
+        preview_bytes,
+        emit_artifact_pointers,
+        emit_artifact_pointers,
+    ) {
         tr.content = folded;
-        true
+        Some(art)
     } else {
-        false
+        None
     }
 }
 
@@ -152,6 +209,7 @@ fn pruned_marker(
     image_count: usize,
     text: &str,
     preview_bytes: usize,
+    artifact_id: Option<&str>,
 ) -> String {
     let preview = utf8_prefix(text.trim(), preview_bytes).replace('\n', " ");
     let img_note = if image_count > 0 {
@@ -160,9 +218,14 @@ fn pruned_marker(
         String::new()
     };
     let status = if is_error { "error" } else { "ok" };
-    format!(
-        "[pruned old tool_result for `{tool_name}` ({status}, {orig_bytes} bytes{img_note}): {preview}...]"
-    )
+    match artifact_id {
+        Some(id) => format!(
+            "[pruned old tool_result for `{tool_name}` ({status}, {orig_bytes} bytes{img_note}) -> artifact: {id}; preview: {preview}...]"
+        ),
+        None => format!(
+            "[pruned old tool_result for `{tool_name}` ({status}, {orig_bytes} bytes{img_note}): {preview}...]"
+        ),
+    }
 }
 
 /// Partition `messages` into indivisible atomic exchange groups so compaction NEVER splits an
@@ -420,7 +483,8 @@ pub(crate) fn shrink_extreme_messages(messages: &mut [Message], max_block_bytes:
                 }
             }
             Message::ToolResult(tr) => {
-                let _ = fold_tool_result(tr, (max_block_bytes / 4).max(32), 128);
+                let _ =
+                    fold_tool_result_with_artifact(tr, (max_block_bytes / 4).max(32), 128, false);
                 if drop_images {
                     for item in &mut tr.content {
                         if matches!(item, UserContent::Image(_)) {

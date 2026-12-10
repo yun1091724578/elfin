@@ -695,6 +695,7 @@ async fn t13_phase1_orphan_repair_turn1_budget_flush_grace_retention_and_store_g
                         Message::Assistant(crashed_assistant),
                     ],
                     set_compaction: None,
+                    set_usage_checkpoint: None,
                 },
             )
             .await

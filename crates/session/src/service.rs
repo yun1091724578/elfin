@@ -10,7 +10,8 @@ use elfin_ir::{
     SessionAppend, SessionAppendRequest, SessionAppendResponse, SessionContainsRequest,
     SessionContainsResponse, SessionCountResponse, SessionDeleteRequest, SessionDeleteResponse,
     SessionEvictIdleRequest, SessionEvictIdleResponse, SessionForkRequest, SessionForkResponse,
-    SessionListResponse, SessionLoadRequest, SessionRecord, SessionRepairRequest,
+    SessionListResponse, SessionLoadRequest, SessionPutArtifactRequest, SessionPutArtifactResponse,
+    SessionReadArtifactRequest, SessionReadArtifactResponse, SessionRecord, SessionRepairRequest,
     SessionRepairResponse, SessionResetRequest, SessionResetResponse,
 };
 use std::collections::HashSet;
@@ -110,6 +111,26 @@ impl SessionService {
     ) -> SessionStoreResult<elfin_ir::SessionForkResponse> {
         self.store
             .fork(source_session_id, target_session_id, up_to_message_count)
+    }
+
+    pub fn put_artifact(
+        &self,
+        session_id: &str,
+        tool_name: &str,
+        content: &str,
+    ) -> SessionStoreResult<SessionPutArtifactResponse> {
+        self.store.put_artifact(session_id, tool_name, content)
+    }
+
+    pub fn read_artifact(
+        &self,
+        session_id: &str,
+        artifact_id: &str,
+        offset_bytes: usize,
+        max_bytes: Option<usize>,
+    ) -> SessionStoreResult<SessionReadArtifactResponse> {
+        self.store
+            .read_artifact(session_id, artifact_id, offset_bytes, max_bytes)
     }
 }
 
@@ -294,5 +315,40 @@ impl SessionContract for SessionService {
         })
         .await
         .map_err(|e| to_abi_error_payload_mutating(e, pre_cancelled))
+    }
+
+    async fn put_artifact(
+        &self,
+        call_ctx: CallContext,
+        req: SessionPutArtifactRequest,
+    ) -> std::result::Result<SessionPutArtifactResponse, ErrorPayload> {
+        let store = Arc::clone(&self.store);
+        let cancel = call_ctx.cancel().clone();
+        let pre_cancelled = cancel.is_cancelled();
+        run_blocking_io(cancel, move |c| {
+            store.put_artifact_with_cancel(&req.session_id, &req.tool_name, &req.content, c)
+        })
+        .await
+        .map_err(|e| to_abi_error_payload_mutating(e, pre_cancelled))
+    }
+
+    async fn read_artifact(
+        &self,
+        call_ctx: CallContext,
+        req: SessionReadArtifactRequest,
+    ) -> std::result::Result<SessionReadArtifactResponse, ErrorPayload> {
+        let store = Arc::clone(&self.store);
+        let cancel = call_ctx.cancel().clone();
+        run_blocking_io(cancel, move |c| {
+            store.read_artifact_with_cancel(
+                &req.session_id,
+                &req.artifact_id,
+                req.offset_bytes,
+                req.max_bytes,
+                c,
+            )
+        })
+        .await
+        .map_err(to_abi_error_payload)
     }
 }

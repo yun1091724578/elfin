@@ -3,8 +3,9 @@ use elfin_ir::{
     SessionAppendRequest, SessionAppendResponse, SessionContainsRequest, SessionContainsResponse,
     SessionCountResponse, SessionDeleteRequest, SessionDeleteResponse, SessionEvictIdleRequest,
     SessionEvictIdleResponse, SessionForkRequest, SessionForkResponse, SessionListResponse,
-    SessionLoadRequest, SessionRecord, SessionRepairRequest, SessionRepairResponse,
-    SessionResetRequest, SessionResetResponse,
+    SessionLoadRequest, SessionPutArtifactRequest, SessionPutArtifactResponse,
+    SessionReadArtifactRequest, SessionReadArtifactResponse, SessionRecord, SessionRepairRequest,
+    SessionRepairResponse, SessionResetRequest, SessionResetResponse,
 };
 
 #[corin::service(name = "session", version = 1, envelope = "object")]
@@ -66,4 +67,16 @@ pub trait SessionContract {
         ctx: CallContext,
         #[flatten] req: SessionForkRequest,
     ) -> std::result::Result<SessionForkResponse, ErrorPayload>;
+
+    async fn put_artifact(
+        &self,
+        ctx: CallContext,
+        #[flatten] req: SessionPutArtifactRequest,
+    ) -> std::result::Result<SessionPutArtifactResponse, ErrorPayload>;
+
+    async fn read_artifact(
+        &self,
+        ctx: CallContext,
+        #[flatten] req: SessionReadArtifactRequest,
+    ) -> std::result::Result<SessionReadArtifactResponse, ErrorPayload>;
 }

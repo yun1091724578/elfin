@@ -27,6 +27,11 @@ pub struct CompactionCheckpoint {
     pub summary: String,
     #[serde(default)]
     pub created_at_ms: u64,
+    /// Pinned `folded_result_min_bytes` threshold in effect when `pruned_until` was frozen,
+    /// ensuring hot-reloading `folded_result_min_bytes` never mutates an already-frozen prefix
+    /// and breaks provider KV-cache alignment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folded_min_bytes: Option<usize>,
 }
 
 /// Calibrated prompt-token checkpoint anchored by an actual upstream `Usage` report.
@@ -63,6 +68,10 @@ pub struct CompactionDecision {
     pub tokens_before: usize,
     pub tokens_after: usize,
     pub compaction_level: u32,
+    /// Set to `true` when Stage 2 hard compaction fell back from an LLM summarizer to the
+    /// deterministic prefix digest due to a non-cancellation error or empty summary.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub summarizer_degraded: bool,
 }
 
 /// Wire request for `"context@1::prepare"`.
@@ -195,6 +204,18 @@ impl FnvHasher {
             }
         }
     }
+}
+
+/// Compute a deterministic content-addressed artifact ID (`art_<16hex>`) from `(tool_name, content)`.
+///
+/// Shared across Tier-1 `session@1` and `context@1` so folded `ToolResult` markers reference the
+/// exact same stable pointer across turns without breaking provider KV-cache prefixes.
+pub fn compute_artifact_id(tool_name: &str, content: &str) -> String {
+    let mut h = FnvHasher::new();
+    h.write_str(tool_name);
+    h.write_bytes(&[0]);
+    h.write_str(content);
+    format!("art_{:016x}", h.0)
 }
 
 /// Compute a deterministic FNV-1a 64-bit fingerprint over the non-message request envelope.

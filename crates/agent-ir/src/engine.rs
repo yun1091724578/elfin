@@ -438,6 +438,10 @@ pub struct SessionRecord {
     /// Optional persisted compaction checkpoint freezing the summarized prefix across turns & runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compaction: Option<CompactionCheckpoint>,
+    /// Optional persisted token-calibration checkpoint anchored by the latest upstream `Usage`,
+    /// preserving calibrated context estimates immediately on Turn 1 of a resumed session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_checkpoint: Option<crate::context::UsageCheckpoint>,
 }
 
 fn deserialize_explicit_option<'de, D, T>(
@@ -472,6 +476,14 @@ pub struct SessionAppend {
         deserialize_with = "deserialize_explicit_option"
     )]
     pub set_compaction: Option<Option<CompactionCheckpoint>>,
+    /// When `Some(uc)`, updates the persisted usage calibration checkpoint (`Some(None)` clears
+    /// it, `Some(Some(uc))` persists it); `None` leaves the existing value untouched.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_explicit_option"
+    )]
+    pub set_usage_checkpoint: Option<Option<crate::context::UsageCheckpoint>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -575,6 +587,43 @@ pub struct SessionForkRequest {
 pub struct SessionForkResponse {
     pub version: u64,
     pub message_count: usize,
+}
+
+/// Request payload for `session@1::put_artifact` (content-addressed per-session artifact spill).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionPutArtifactRequest {
+    pub session_id: String,
+    pub tool_name: String,
+    pub content: String,
+}
+
+/// Response payload for `session@1::put_artifact`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionPutArtifactResponse {
+    pub artifact_id: String,
+    pub bytes: usize,
+}
+
+/// Request payload for `session@1::read_artifact` (UTF-8 bounded paginated read).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionReadArtifactRequest {
+    pub session_id: String,
+    pub artifact_id: String,
+    #[serde(default)]
+    pub offset_bytes: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<usize>,
+}
+
+/// Response payload for `session@1::read_artifact`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionReadArtifactResponse {
+    pub found: bool,
+    pub content: String,
+    pub total_bytes: usize,
+    pub truncated: bool,
 }
 
 // ============================================================================

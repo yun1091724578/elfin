@@ -10,13 +10,13 @@ use crate::estimate::{
 };
 use crate::prune::{
     clone_with_fold, deterministic_prefix_digest, find_safe_compaction_cut, prune_old_tool_results,
-    render_messages_for_summary, shrink_extreme_messages,
+    render_messages_for_summary, shrink_extreme_messages, FoldedArtifact,
 };
 use corin::core::{BoxFuture, CallOptions, CancelToken, Ctx};
 use elfin_ir::{
     CompactionCheckpoint, CompactionDecision, CompactionStage, Context, ContextPrepareRequest,
-    Message, ModelRef, ProviderCallRequest, ToolChoice, ToolDefinition, Usage, UsageCheckpoint,
-    WireStreamOptions,
+    Message, ModelRef, ProviderCallRequest, SessionPutArtifactRequest, ToolChoice, ToolDefinition,
+    Usage, UsageCheckpoint, WireStreamOptions, SESSION_SERVICE_KEY,
 };
 use std::sync::Arc;
 
@@ -86,11 +86,41 @@ pub trait ContextSummarizer: Send + Sync {
     }
 }
 
+/// Structured default prompt for first-time hard compaction summaries.
+pub const DEFAULT_SUMMARY_PROMPT: &str = "Summarize the earlier agent conversation concisely for continuation using these exact sections:\n\
+1. Goals: user objective and non-negotiable constraints.\n\
+2. Modified Files & State: exact file paths changed, created, or inspected and their current status.\n\
+3. Key Decisions: architectural/implementation choices and why.\n\
+4. Pending Work: remaining steps, open questions, or unresolved errors.\n\
+5. Verified Facts: commands/tests run and exact observed outcomes.\n\
+Do not invent facts or drop concrete identifiers, file paths, or error messages.";
+
+/// Structured incremental merge prompt when compacting a prefix that already begins with `<context_summary>`.
+pub const DEFAULT_INCREMENTAL_MERGE_PROMPT: &str = "Merge the existing <context_summary> with the subsequent conversation turns into a single updated summary using these exact sections:\n\
+1. Goals\n\
+2. Modified Files & State\n\
+3. Key Decisions\n\
+4. Pending Work\n\
+5. Verified Facts\n\
+Preserve all still-relevant constraints, decisions, and file paths from the prior summary while incorporating newer progress and removing superseded items. Do not invent facts.";
+
+fn prefix_has_prior_summary(messages: &[Message]) -> bool {
+    matches!(
+        messages.first(),
+        Some(Message::User {
+            synthetic: true,
+            content,
+            ..
+        }) if content.iter().any(|c| matches!(c, elfin_ir::UserContent::Text { text } if text.starts_with("<context_summary")))
+    )
+}
+
 /// Built-in summarizer delegating compaction summary generation to Corin `"provider@1::complete"`.
 #[derive(Debug, Clone)]
 pub struct ProviderContextSummarizer {
     pub model_alias: Option<String>,
     pub max_summary_tokens: Option<u32>,
+    pub custom_prompt: Option<String>,
 }
 
 impl Default for ProviderContextSummarizer {
@@ -104,11 +134,17 @@ impl ProviderContextSummarizer {
         Self {
             model_alias,
             max_summary_tokens: Some(DEFAULT_MAX_SUMMARY_TOKENS),
+            custom_prompt: None,
         }
     }
 
     pub fn with_max_summary_tokens(mut self, max_summary_tokens: Option<u32>) -> Self {
         self.max_summary_tokens = max_summary_tokens;
+        self
+    }
+
+    pub fn with_custom_prompt(mut self, custom_prompt: Option<String>) -> Self {
+        self.custom_prompt = custom_prompt;
         self
     }
 }
@@ -132,6 +168,13 @@ impl ContextSummarizer for ProviderContextSummarizer {
             .map(ModelRef::Alias);
         let digest_input = render_messages_for_summary(req.messages, SUMMARY_RENDER_MAX_BYTES);
         let max_tokens = self.max_summary_tokens;
+        let system_prompt = self.custom_prompt.clone().unwrap_or_else(|| {
+            if prefix_has_prior_summary(req.messages) {
+                DEFAULT_INCREMENTAL_MERGE_PROMPT.to_string()
+            } else {
+                DEFAULT_SUMMARY_PROMPT.to_string()
+            }
+        });
 
         Box::pin(async move {
             if cancel.is_cancelled() {
@@ -140,10 +183,7 @@ impl ContextSummarizer for ProviderContextSummarizer {
             let call_req = ProviderCallRequest {
                 model,
                 context: Context {
-                    system_prompt: Some(
-                        "Summarize the earlier agent conversation concisely for continuation. Preserve initial user goals, key file paths, decisions, completed tool effects, most recent context, and unresolved errors. Do not invent facts."
-                            .to_string(),
-                    ),
+                    system_prompt: Some(system_prompt),
                     messages: vec![Message::user_text(digest_input)],
                     tools: Vec::new(),
                     tool_choice: None,
@@ -220,6 +260,7 @@ impl DefaultContextPolicy {
         view: ContextView<'_>,
         compaction_level: u32,
     ) -> BoxFuture<ContextResult<PreparedContext>> {
+        let emit_artifact_pointers = view.ctx.get(SESSION_SERVICE_KEY).is_some();
         let sync_res = sync_project_stage0_and_1(
             &self.config,
             SyncProjectInput {
@@ -232,13 +273,16 @@ impl DefaultContextPolicy {
                 model_max_output_tokens: view.model_max_output_tokens,
                 usage_checkpoint: view.usage_checkpoint,
                 model_alias: view.model_alias,
+                emit_artifact_pointers,
             },
         );
         match sync_res {
             SyncProjectionOutcome::Ready(projection) => {
-                let (projected, new_checkpoint, decision) = match projection {
-                    SyncProjected::Verbatim(decision) => (view.messages.to_vec(), None, decision),
-                    SyncProjected::Owned(msgs, cp, decision) => (msgs, cp, decision),
+                let (projected, new_checkpoint, decision, artifacts) = match projection {
+                    SyncProjected::Verbatim(decision) => {
+                        (view.messages.to_vec(), None, decision, Vec::new())
+                    }
+                    SyncProjected::Owned(msgs, cp, decision, arts) => (msgs, cp, decision, arts),
                 };
                 let prepared = PreparedContext {
                     context: Context {
@@ -251,7 +295,18 @@ impl DefaultContextPolicy {
                     decision,
                     summarizer_usage: None,
                 };
-                Box::pin(std::future::ready(Ok(prepared)))
+                if artifacts.is_empty() {
+                    Box::pin(std::future::ready(Ok(prepared)))
+                } else {
+                    let ctx = view.ctx.clone();
+                    let cancel = view.cancel.clone();
+                    let session_id = view.session_id.to_string();
+                    Box::pin(async move {
+                        persist_folded_artifacts_best_effort(&ctx, &cancel, &session_id, artifacts)
+                            .await;
+                        Ok(prepared)
+                    })
+                }
             }
             SyncProjectionOutcome::NeedsHardCompact(plan) => {
                 let cfg = self.config.clone();
@@ -276,6 +331,7 @@ impl DefaultContextPolicy {
                                 model_alias: model_alias.as_deref(),
                                 ctx: &ctx,
                                 cancel: &cancel,
+                                emit_artifact_pointers,
                             },
                         )
                         .await?;
@@ -304,6 +360,7 @@ impl DefaultContextPolicy {
         plugin_ctx: &Ctx,
         cancel: &CancelToken,
     ) -> BoxFuture<ContextResult<PreparedContext>> {
+        let emit_artifact_pointers = plugin_ctx.get(SESSION_SERVICE_KEY).is_some();
         let sync_res = sync_project_stage0_and_1(
             &self.config,
             SyncProjectInput {
@@ -316,13 +373,14 @@ impl DefaultContextPolicy {
                 model_max_output_tokens: req.model_max_output_tokens,
                 usage_checkpoint: req.usage_checkpoint.as_ref(),
                 model_alias: req.model_alias.as_deref(),
+                emit_artifact_pointers,
             },
         );
         match sync_res {
             SyncProjectionOutcome::Ready(projection) => {
-                let (projected, new_checkpoint, decision) = match projection {
-                    SyncProjected::Verbatim(decision) => (req.messages, None, decision),
-                    SyncProjected::Owned(msgs, cp, decision) => (msgs, cp, decision),
+                let (projected, new_checkpoint, decision, artifacts) = match projection {
+                    SyncProjected::Verbatim(decision) => (req.messages, None, decision, Vec::new()),
+                    SyncProjected::Owned(msgs, cp, decision, arts) => (msgs, cp, decision, arts),
                 };
                 let prepared = PreparedContext {
                     context: Context {
@@ -335,7 +393,18 @@ impl DefaultContextPolicy {
                     decision,
                     summarizer_usage: None,
                 };
-                Box::pin(std::future::ready(Ok(prepared)))
+                if artifacts.is_empty() {
+                    Box::pin(std::future::ready(Ok(prepared)))
+                } else {
+                    let ctx = plugin_ctx.clone();
+                    let cancel = cancel.clone();
+                    let session_id = req.session_id;
+                    Box::pin(async move {
+                        persist_folded_artifacts_best_effort(&ctx, &cancel, &session_id, artifacts)
+                            .await;
+                        Ok(prepared)
+                    })
+                }
             }
             SyncProjectionOutcome::NeedsHardCompact(plan) => {
                 let cfg = self.config.clone();
@@ -354,6 +423,7 @@ impl DefaultContextPolicy {
                                 model_alias: req.model_alias.as_deref(),
                                 ctx: &ctx,
                                 cancel: &cancel,
+                                emit_artifact_pointers,
                             },
                         )
                         .await?;
@@ -429,6 +499,7 @@ struct SyncProjectInput<'a> {
     model_max_output_tokens: Option<u32>,
     usage_checkpoint: Option<&'a UsageCheckpoint>,
     model_alias: Option<&'a str>,
+    emit_artifact_pointers: bool,
 }
 
 enum SyncProjected {
@@ -437,6 +508,7 @@ enum SyncProjected {
         Vec<Message>,
         Option<CompactionCheckpoint>,
         CompactionDecision,
+        Vec<FoldedArtifact>,
     ),
 }
 
@@ -447,16 +519,44 @@ struct HardCompactPlan {
     new_covered_until: usize,
     existing_pruned_until: usize,
     new_pruned_until: usize,
+    frozen_fold_min_bytes: usize,
     orig_bytes: usize,
     tokens_before: usize,
     overhead_tokens: usize,
     hard_tokens: usize,
     compaction_level: u32,
+    pending_artifacts: Vec<FoldedArtifact>,
 }
 
 enum SyncProjectionOutcome {
     Ready(SyncProjected),
     NeedsHardCompact(Box<HardCompactPlan>),
+}
+
+async fn persist_folded_artifacts_best_effort(
+    ctx: &Ctx,
+    cancel: &CancelToken,
+    session_id: &str,
+    artifacts: Vec<FoldedArtifact>,
+) {
+    if artifacts.is_empty() || cancel.is_cancelled() || ctx.get(SESSION_SERVICE_KEY).is_none() {
+        return;
+    }
+    let client = elfin_contracts::SessionContractClient::new(ctx);
+    for art in artifacts {
+        if cancel.is_cancelled() {
+            break;
+        }
+        let _ = client
+            .clone()
+            .with_options(CallOptions::new().with_cancel(cancel.clone()))
+            .put_artifact(SessionPutArtifactRequest {
+                session_id: session_id.to_string(),
+                tool_name: art.tool_name,
+                content: art.content,
+            })
+            .await;
+    }
 }
 
 /// Build the working message slice from `authoritative_messages[base_offset..]` in a single pass,
@@ -468,6 +568,7 @@ fn build_working_and_scan(
     base_offset: usize,
     existing_pruned_until: usize,
     min_fold_bytes: usize,
+    emit_artifact_pointers: bool,
 ) -> (Vec<Message>, HistoryScan) {
     let tail = &authoritative_messages[base_offset..];
     let has_cp = valid_summary_cp.is_some();
@@ -487,7 +588,7 @@ fn build_working_and_scan(
         .min(tail.len());
     for (idx, msg) in tail.iter().enumerate() {
         let out_msg = if idx < fold_count {
-            clone_with_fold(msg, min_fold_bytes, 160)
+            clone_with_fold(msg, min_fold_bytes, 160, emit_artifact_pointers)
         } else {
             msg.clone()
         };
@@ -517,6 +618,7 @@ fn sync_project_stage0_and_1(
         model_max_output_tokens,
         usage_checkpoint,
         model_alias,
+        emit_artifact_pointers,
     } = input;
 
     // 0. Build the working view starting from any valid persisted summary checkpoint so earlier
@@ -535,6 +637,11 @@ fn sync_project_stage0_and_1(
         .filter(|cp| cp.pruned_until <= authoritative_messages.len())
         .map_or(0, |cp| cp.pruned_until)
         .max(base_offset);
+    // Pin the folding threshold used for already-pruned prefixes so hot-reloading
+    // `folded_result_min_bytes` never silently rewrites frozen prefixes and breaks KV-cache.
+    let frozen_fold_min_bytes = checkpoint
+        .and_then(|cp| cp.folded_min_bytes)
+        .unwrap_or(cfg.folded_result_min_bytes);
 
     let (soft_tokens, hard_tokens) =
         effective_token_thresholds(cfg, model_context_window, model_max_output_tokens);
@@ -563,6 +670,7 @@ fn sync_project_stage0_and_1(
                     tokens_before: calibrated,
                     tokens_after: calibrated,
                     compaction_level,
+                    summarizer_degraded: false,
                 }));
             }
             Some((measured, calibrated))
@@ -578,7 +686,8 @@ fn sync_project_stage0_and_1(
                 valid_summary_cp,
                 base_offset,
                 existing_pruned_until,
-                cfg.folded_result_min_bytes,
+                frozen_fold_min_bytes,
+                emit_artifact_pointers,
             );
             let calibrated = resolve_calibrated_tokens(&CalibrationInput {
                 heuristic_total: measured.tokens.saturating_add(overhead_tokens),
@@ -606,7 +715,9 @@ fn sync_project_stage0_and_1(
                 tokens_before,
                 tokens_after: tokens_before,
                 compaction_level,
+                summarizer_degraded: false,
             },
+            Vec::new(),
         ));
     }
 
@@ -619,20 +730,25 @@ fn sync_project_stage0_and_1(
     };
     let min_fold_bytes = if compaction_level >= 1 {
         cfg.folded_result_min_bytes.min(128)
+    } else if existing_pruned_until > base_offset {
+        frozen_fold_min_bytes
     } else {
         cfg.folded_result_min_bytes
     };
     let preview_bytes = if compaction_level >= 2 { 64 } else { 160 };
     let mut new_pruned_until = existing_pruned_until;
     let mut did_prune = false;
+    let mut pending_artifacts = Vec::new();
     if let Some(pruned) = prune_old_tool_results(
         &mut working,
         &mut current,
         keep_recent_tr,
         min_fold_bytes,
         preview_bytes,
+        emit_artifact_pointers,
     ) {
         did_prune = true;
+        pending_artifacts.extend(pruned.artifacts);
         let candidate_until = base_offset + pruned.last_folded_idx + 1 - usize::from(has_cp_prefix);
         new_pruned_until = new_pruned_until.max(candidate_until.min(authoritative_messages.len()));
     }
@@ -644,6 +760,7 @@ fn sync_project_stage0_and_1(
                 pruned_until: target_pruned_until,
                 summary: valid_summary_cp.map_or_else(String::new, |cp| cp.summary.clone()),
                 created_at_ms: valid_summary_cp.map_or(0, |cp| cp.created_at_ms),
+                folded_min_bytes: Some(min_fold_bytes),
             })
         } else {
             None
@@ -665,15 +782,23 @@ fn sync_project_stage0_and_1(
                 tokens_before,
                 tokens_after: est_after_prune,
                 compaction_level,
+                summarizer_degraded: false,
             },
+            pending_artifacts,
         ));
     }
 
     if compaction_level == 0 && tr_count > 1 && keep_recent_tr > 1 {
-        if let Some(pruned) =
-            prune_old_tool_results(&mut working, &mut current, 1, min_fold_bytes, preview_bytes)
-        {
+        if let Some(pruned) = prune_old_tool_results(
+            &mut working,
+            &mut current,
+            1,
+            min_fold_bytes,
+            preview_bytes,
+            emit_artifact_pointers,
+        ) {
             did_prune = true;
+            pending_artifacts.extend(pruned.artifacts);
             let candidate_until =
                 base_offset + pruned.last_folded_idx + 1 - usize::from(has_cp_prefix);
             new_pruned_until =
@@ -694,7 +819,9 @@ fn sync_project_stage0_and_1(
                     tokens_before,
                     tokens_after: est_after_aggressive_prune,
                     compaction_level,
+                    summarizer_degraded: false,
                 },
+                pending_artifacts,
             ));
         }
     }
@@ -722,11 +849,13 @@ fn sync_project_stage0_and_1(
             new_covered_until,
             existing_pruned_until,
             new_pruned_until,
+            frozen_fold_min_bytes: min_fold_bytes,
             orig_bytes,
             tokens_before,
             overhead_tokens,
             hard_tokens,
             compaction_level,
+            pending_artifacts,
         }));
     }
 
@@ -762,7 +891,9 @@ fn sync_project_stage0_and_1(
             tokens_before,
             tokens_after,
             compaction_level,
+            summarizer_degraded: false,
         },
+        pending_artifacts,
     ))
 }
 
@@ -772,6 +903,7 @@ struct HardCompactEnv<'a> {
     model_alias: Option<&'a str>,
     ctx: &'a Ctx,
     cancel: &'a CancelToken,
+    emit_artifact_pointers: bool,
 }
 
 async fn finish_hard_compact(
@@ -791,6 +923,7 @@ async fn finish_hard_compact(
         model_alias,
         ctx,
         cancel,
+        emit_artifact_pointers,
     } = env;
     let HardCompactPlan {
         working,
@@ -799,14 +932,16 @@ async fn finish_hard_compact(
         new_covered_until,
         existing_pruned_until,
         new_pruned_until,
+        frozen_fold_min_bytes,
         orig_bytes,
         tokens_before,
         overhead_tokens,
         hard_tokens,
         compaction_level,
+        mut pending_artifacts,
     } = plan;
     let prefix = &working[..cut_idx];
-    let (summary_text, summarizer_usage) = match summarizer {
+    let (summary_text, summarizer_usage, summarizer_degraded) = match summarizer {
         Some(s) if !cancel.is_cancelled() => {
             match s
                 .summarize_with_usage(SummarizeRequest {
@@ -819,12 +954,12 @@ async fn finish_hard_compact(
                 })
                 .await
             {
-                Ok(out) if !out.text.trim().is_empty() => (out.text, out.usage),
+                Ok(out) if !out.text.trim().is_empty() => (out.text, out.usage, false),
                 Err(e) if e.kind == crate::error::ContextErrorKind::Cancelled => return Err(e),
-                _ => (deterministic_prefix_digest(prefix), None),
+                _ => (deterministic_prefix_digest(prefix), None, true),
             }
         }
-        _ => (deterministic_prefix_digest(prefix), None),
+        _ => (deterministic_prefix_digest(prefix), None, false),
     };
     let summary_ts = working.get(cut_idx).map(message_timestamp).unwrap_or(0);
     let mut effective_pruned_until = if compaction_level == 0 {
@@ -832,11 +967,18 @@ async fn finish_hard_compact(
     } else {
         existing_pruned_until.max(new_covered_until)
     };
+    let tail_fold_min_bytes = if effective_pruned_until > new_covered_until {
+        frozen_fold_min_bytes
+    } else {
+        cfg.folded_result_min_bytes
+    };
     let new_cp = CompactionCheckpoint {
         covered_until: new_covered_until,
         pruned_until: effective_pruned_until,
         summary: summary_text,
         created_at_ms: summary_ts,
+        folded_min_bytes: (effective_pruned_until > new_covered_until)
+            .then_some(tail_fold_min_bytes),
     };
     let fold_count = effective_pruned_until
         .saturating_sub(new_covered_until)
@@ -848,7 +990,7 @@ async fn finish_hard_compact(
     let mut tail_scan = HistoryScan::default();
     for (idx, msg) in auth_tail.into_iter().enumerate() {
         let out_msg = if idx < fold_count {
-            clone_with_fold(&msg, cfg.folded_result_min_bytes, 160)
+            clone_with_fold(&msg, tail_fold_min_bytes, 160, emit_artifact_pointers)
         } else {
             msg
         };
@@ -870,13 +1012,16 @@ async fn finish_hard_compact(
             &mut compacted[1..],
             &mut tail_scan,
             1,
-            cfg.folded_result_min_bytes,
+            tail_fold_min_bytes,
             160,
+            emit_artifact_pointers,
         ) {
+            pending_artifacts.extend(pruned.artifacts);
             let candidate_until = new_covered_until.saturating_add(pruned.last_folded_idx + 1);
             effective_pruned_until = effective_pruned_until.max(candidate_until);
             if let Some(cp) = persist_cp.as_mut() {
                 cp.pruned_until = effective_pruned_until;
+                cp.folded_min_bytes = Some(tail_fold_min_bytes);
                 compacted[0] = format_checkpoint_message(cp);
             }
             let (_, cp_tokens_after) = message_len_and_tokens(&compacted[0]);
@@ -892,6 +1037,7 @@ async fn finish_hard_compact(
             .tokens
             .saturating_add(overhead_tokens);
     }
+    persist_folded_artifacts_best_effort(ctx, cancel, session_id, pending_artifacts).await;
     Ok((
         compacted,
         persist_cp,
@@ -901,6 +1047,7 @@ async fn finish_hard_compact(
             tokens_before,
             tokens_after: compacted_tokens,
             compaction_level,
+            summarizer_degraded,
         },
         summarizer_usage,
     ))

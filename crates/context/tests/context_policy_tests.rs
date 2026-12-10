@@ -488,3 +488,148 @@ async fn corin_context_plugin_prepare_overflow_estimate_volatile_and_summarizer(
 
     app.close().await;
 }
+
+#[tokio::test]
+async fn folded_min_bytes_pinned_across_hot_reload_preserves_frozen_prefix() {
+    let app = App::new();
+    let plugin = Arc::new(ContextPlugin::new());
+    app.plugin(
+        Arc::clone(&plugin) as Arc<dyn corin::core::Plugin>,
+        json!({
+            "soft_prune_tokens": 200,
+            "hard_compact_tokens": 50_000,
+            "keep_recent_tool_results": 1,
+            "keep_recent_messages": 4,
+            "folded_result_min_bytes": 256,
+            "auto_summarize": false
+        }),
+    )
+    .await
+    .expect("mount context");
+
+    let msgs = vec![
+        Message::user_text("inspect"),
+        make_tool_asst("tc_1", "read_file"),
+        make_tr("tc_1", "read_file", "X".repeat(600)),
+        make_tool_asst("tc_2", "read_file"),
+        make_tr("tc_2", "read_file", "Y".repeat(600)),
+    ];
+    let client = elfin_contracts::ContextContractClient::new(&app.root);
+    let r1 = client
+        .prepare(ContextPrepareRequest {
+            session_id: "s-pin".to_string(),
+            run_id: "r1".to_string(),
+            turn: 1,
+            model_alias: None,
+            model_context_window: None,
+            model_max_output_tokens: None,
+            system_prompt: None,
+            messages: msgs.clone(),
+            compaction_checkpoint: None,
+            tools: Vec::new(),
+            tool_choice: None,
+            compaction_level: 0,
+            usage_checkpoint: None,
+        })
+        .await
+        .expect("prepare 1");
+    let cp = r1
+        .new_checkpoint
+        .expect("microCompact should emit CompactionCheckpoint");
+    assert_eq!(cp.folded_min_bytes, Some(256));
+
+    // Hot-reload folded_result_min_bytes to 4096 (> 600 bytes): the already-frozen prefix
+    // MUST remain byte-identical so provider KV-cache is never broken!
+    plugin
+        .apply_volatile(
+            &app.root,
+            &[("folded_result_min_bytes".to_string(), json!(4096))],
+        )
+        .expect("hot reload folded_result_min_bytes");
+
+    let mut msgs2 = msgs;
+    msgs2.push(Message::user_text("follow up"));
+    let r2 = client
+        .prepare(ContextPrepareRequest {
+            session_id: "s-pin".to_string(),
+            run_id: "r1".to_string(),
+            turn: 2,
+            model_alias: None,
+            model_context_window: None,
+            model_max_output_tokens: None,
+            system_prompt: None,
+            messages: msgs2,
+            compaction_checkpoint: Some(cp),
+            tools: Vec::new(),
+            tool_choice: None,
+            compaction_level: 0,
+            usage_checkpoint: None,
+        })
+        .await
+        .expect("prepare 2");
+    assert_eq!(
+        r2.context.messages[..r1.context.messages.len()],
+        r1.context.messages[..],
+        "frozen prefix must stay byte-identical after hot-reloading folded_result_min_bytes"
+    );
+    app.close().await;
+}
+
+#[tokio::test]
+async fn hard_compact_marks_summarizer_degraded_when_summarizer_fails() {
+    use corin::core::BoxFuture;
+    use elfin_context::{ContextError, ContextResult, ContextSummarizer, SummarizeRequest};
+
+    struct FailingSummarizer;
+    impl ContextSummarizer for FailingSummarizer {
+        fn summarize(&self, _req: SummarizeRequest<'_>) -> BoxFuture<ContextResult<String>> {
+            Box::pin(async { Err(ContextError::summarize_failed("upstream 503")) })
+        }
+    }
+
+    let policy = DefaultContextPolicy::new(ContextPolicyConfig {
+        soft_prune_tokens: 50,
+        hard_compact_tokens: 100,
+        keep_recent_tool_results: 1,
+        keep_recent_messages: 2,
+        folded_result_min_bytes: 256,
+        max_overflow_retries: 2,
+    })
+    .with_summarizer(Arc::new(FailingSummarizer));
+
+    let app = App::new();
+    let cancel = CancelToken::new();
+    let msgs = vec![
+        Message::user_text("u1 ".repeat(100)),
+        Message::user_text("u2 ".repeat(100)),
+        Message::user_text("u3 ".repeat(100)),
+        Message::user_text("u4"),
+        Message::user_text("u5"),
+    ];
+    let prepared = policy
+        .prepare_context(ContextView {
+            session_id: "s-deg",
+            run_id: "r1",
+            turn: 1,
+            model_alias: None,
+            model_context_window: None,
+            model_max_output_tokens: None,
+            system_prompt: None,
+            messages: &msgs,
+            compaction_checkpoint: None,
+            tools: &[],
+            tool_choice: None,
+            compaction_level: 0,
+            usage_checkpoint: None,
+            ctx: &app.root,
+            cancel: &cancel,
+        })
+        .await
+        .expect("hard compact fallback should succeed");
+    assert_eq!(prepared.decision.stage, CompactionStage::HardCompact);
+    assert!(
+        prepared.decision.summarizer_degraded,
+        "expected summarizer_degraded = true on fallback to deterministic digest"
+    );
+    app.close().await;
+}

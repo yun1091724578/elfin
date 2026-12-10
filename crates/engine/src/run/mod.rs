@@ -135,6 +135,7 @@ impl RunExecution {
             }
             return self.fail(err).await;
         }
+        self.state.usage_checkpoint = self.state.journal.usage_checkpoint().cloned();
 
         if self.plan.resume
             && self.plan.initial_input.is_empty()

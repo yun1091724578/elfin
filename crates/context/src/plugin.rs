@@ -7,7 +7,7 @@ use crate::service::ContextService;
 use corin::core::sync::RwLock;
 use corin::core::{BoxFuture, Config, Ctx, Disposable, Plugin, ValidationError};
 use elfin_contracts::ContextContractService;
-use elfin_ir::CONTEXT_SERVICE_KEY;
+use elfin_ir::{CONTEXT_SERVICE_KEY, SESSION_SERVICE_KEY};
 use std::sync::Arc;
 
 const PROVIDER_SERVICE_KEY: &str = "provider@1";
@@ -55,7 +55,10 @@ impl Plugin for ContextPlugin {
     }
 
     fn optional_inject(&self) -> Vec<String> {
-        vec![PROVIDER_SERVICE_KEY.to_string()]
+        vec![
+            PROVIDER_SERVICE_KEY.to_string(),
+            SESSION_SERVICE_KEY.to_string(),
+        ]
     }
 
     fn provision(&self) -> Vec<String> {
@@ -78,7 +81,8 @@ impl Plugin for ContextPlugin {
                     "max_overflow_retries": { "type": "integer", "minimum": 0, "maximum": MAX_OVERFLOW_RETRIES_HARD_CAP },
                     "auto_summarize": { "type": "boolean" },
                     "summary_model_alias": { "type": ["string", "null"], "minLength": 1 },
-                    "max_summary_tokens": { "type": ["integer", "null"], "minimum": 1 }
+                    "max_summary_tokens": { "type": ["integer", "null"], "minimum": 1 },
+                    "summary_prompt": { "type": ["string", "null"], "minLength": 1 }
                 }
             })
             .to_string(),
@@ -96,6 +100,7 @@ impl Plugin for ContextPlugin {
             "max_summary_tokens".to_string(),
             "soft_prune_tokens".to_string(),
             "summary_model_alias".to_string(),
+            "summary_prompt".to_string(),
         ]
     }
 
@@ -174,6 +179,11 @@ impl Plugin for ContextPlugin {
                                     "invalid volatile summary_model_alias: {e}"
                                 ))
                             })?;
+                    }
+                    "summary_prompt" => {
+                        cfg.summary_prompt = serde_json::from_value(val.clone()).map_err(|e| {
+                            ContextError::config(format!("invalid volatile summary_prompt: {e}"))
+                        })?;
                     }
                     other => {
                         return Err(ContextError::config(format!(

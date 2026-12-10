@@ -284,6 +284,7 @@ mod tests {
                 pruned_until: 2,
                 summary: "sum".into(),
                 created_at_ms: 1,
+                folded_min_bytes: None,
             }),
             decision: CompactionDecision {
                 stage: CompactionStage::HardCompact,
@@ -291,6 +292,7 @@ mod tests {
                 tokens_before: 100,
                 tokens_after: 10,
                 compaction_level: 1,
+                summarizer_degraded: false,
             },
             summarizer_usage: None,
         };

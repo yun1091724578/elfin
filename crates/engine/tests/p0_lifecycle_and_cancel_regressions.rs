@@ -511,6 +511,7 @@ async fn p0_in_memory_store_cancelled_with_ctx_has_zero_side_effects() {
                 set_system_prompt: Some(Some("sys".to_string())),
                 messages: vec![Message::user_text("hi")],
                 set_compaction: None,
+                set_usage_checkpoint: None,
             },
             &ctx,
         )

@@ -860,6 +860,7 @@ pub(crate) async fn run_one_turn(
                     RecoveryDecision::StripImages { notice } => {
                         state.strip_images = true;
                         state.usage_checkpoint = None;
+                        state.journal.set_usage_checkpoint(None);
                         let now_ms = env.clock.now_ms();
                         state
                             .journal
@@ -873,6 +874,7 @@ pub(crate) async fn run_one_turn(
                     RecoveryDecision::StripReasoning => {
                         state.strip_reasoning = true;
                         state.usage_checkpoint = None;
+                        state.journal.set_usage_checkpoint(None);
                         sent_bytes = context_byte_size(&context);
                         continue;
                     }
@@ -887,7 +889,7 @@ pub(crate) async fn run_one_turn(
             ProviderStreamOutcome::Done(assistant_msg) => {
                 let prompt_toks = assistant_msg.usage.prompt_tokens();
                 if prompt_toks > 0 && !state.strip_images && !state.strip_reasoning {
-                    state.usage_checkpoint = Some(UsageCheckpoint {
+                    let uc = UsageCheckpoint {
                         measured_prompt_tokens: usize::try_from(prompt_toks).unwrap_or(usize::MAX),
                         authoritative_len: sent_auth_len,
                         covered_until: sent_covered_until,
@@ -895,7 +897,9 @@ pub(crate) async fn run_one_turn(
                         compaction_level: state.compaction_level,
                         request_fingerprint: sent_req_fp,
                         prefix_fingerprint: sent_prefix_fp,
-                    });
+                    };
+                    state.journal.set_usage_checkpoint(Some(uc.clone()));
+                    state.usage_checkpoint = Some(uc);
                 }
                 state.budget.record_turn_completed();
                 return complete_turn(env, guard, turn, assistant_msg, state).await;
