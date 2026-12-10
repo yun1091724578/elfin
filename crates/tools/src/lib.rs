@@ -50,7 +50,7 @@ pub use mcp::{
     McpToolsPlugin, McpToolsPluginConfig, McpToolsService,
 };
 pub use plugin::ToolsPlugin;
-pub use registry::{ToolHandler, ToolHandlerContext};
+pub use registry::{typed_tool, ToolHandler, ToolHandlerContext, TypedTool, TypedToolAdapter};
 pub use remote::supervisor::{WorkerSpec, WorkerSupervisor};
 pub use remote::wire::{
     WireErrorCodes, DEFAULT_MAX_FRAME_BYTES, DEFAULT_WIRE_PROTOCOL_VERSION, MAX_ALLOWED_FRAME_BYTES,

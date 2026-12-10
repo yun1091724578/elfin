@@ -19,8 +19,8 @@ use crate::wire_dispatch::{cancel_payload, send_final_stream_frame};
 use crate::write_tool::{delete_file_spec, exec_delete_file, exec_write_file, write_file_spec};
 use corin::core::sync::RwLock;
 use corin::core::{
-    run_blocking_io, BlockingError, CallContext, CallOptions, CancelToken, Ctx, ErrorPayload,
-    StreamSink,
+    run_blocking_io, BlockingError, BoxFuture, CallContext, CallOptions, CancelToken, Ctx,
+    ErrorPayload, StreamSink,
 };
 use elfin_contracts::{SessionContractClient, ToolsContract};
 pub use elfin_ir::TOOLS_SERVICE_KEY;
@@ -64,6 +64,74 @@ pub(crate) fn read_artifact_spec() -> ToolSpec {
     )
 }
 
+/// Built-in `read_file` handler registered through [`ToolRegistry`].
+struct ReadFileBuiltin {
+    read_ledger: Arc<ReadLedger>,
+}
+
+impl ToolHandler for ReadFileBuiltin {
+    fn spec(&self, _cfg: &ToolsPluginConfig) -> ToolSpec {
+        read_file_spec()
+    }
+
+    fn execute(
+        &self,
+        ctx: ToolHandlerContext,
+        arguments: serde_json::Value,
+        cancel: CancelToken,
+    ) -> BoxFuture<ToolExecOutcome> {
+        let ledger = Arc::clone(&self.read_ledger);
+        Box::pin(async move {
+            run_blocking_read_tool(cancel, move |task_cancel| {
+                exec_read_file(
+                    &ctx.sandbox,
+                    &ctx.config,
+                    ledger.for_session(ctx.session_id.as_deref()),
+                    arguments,
+                    task_cancel,
+                )
+            })
+            .await
+        })
+    }
+}
+
+/// Built-in `write_file` handler registered through [`ToolRegistry`].
+struct WriteFileBuiltin {
+    read_ledger: Arc<ReadLedger>,
+}
+
+impl ToolHandler for WriteFileBuiltin {
+    fn spec(&self, _cfg: &ToolsPluginConfig) -> ToolSpec {
+        write_file_spec()
+    }
+
+    fn is_enabled(&self, cfg: &ToolsPluginConfig) -> bool {
+        cfg.enable_write
+    }
+
+    fn execute(
+        &self,
+        ctx: ToolHandlerContext,
+        arguments: serde_json::Value,
+        cancel: CancelToken,
+    ) -> BoxFuture<ToolExecOutcome> {
+        let ledger = Arc::clone(&self.read_ledger);
+        Box::pin(async move {
+            run_blocking_write_tool(cancel, move |task_cancel| {
+                exec_write_file(
+                    &ctx.sandbox,
+                    &ctx.config,
+                    ledger.for_session(ctx.session_id.as_deref()),
+                    arguments,
+                    task_cancel,
+                )
+            })
+            .await
+        })
+    }
+}
+
 /// Concrete Tier-1 `tools@1` service backed by a canonical [`WorkspaceSandbox`] and a shared
 /// `ReadLedger` for read-before-edit and external-modification conflict checks.
 pub struct ToolsService {
@@ -71,7 +139,7 @@ pub struct ToolsService {
     sandbox: Arc<WorkspaceSandbox>,
     read_ledger: Arc<ReadLedger>,
     bg_procs: Arc<BackgroundProcessRegistry>,
-    custom_tools: Arc<ToolRegistry>,
+    registry: Arc<ToolRegistry>,
     plugin_ctx: Option<Ctx>,
 }
 
@@ -80,12 +148,26 @@ impl ToolsService {
         validate_config(&config).map_err(|issues| ToolsError::Config(issues.join("; ")))?;
         let root = config.resolve_workspace_root()?;
         let sandbox = WorkspaceSandbox::with_extra_read_roots(root, &config.extra_read_roots)?;
+        let read_ledger = Arc::new(ReadLedger::default());
+        let mut registry = ToolRegistry::default();
+        registry.register_builtin(
+            &config,
+            Arc::new(ReadFileBuiltin {
+                read_ledger: Arc::clone(&read_ledger),
+            }),
+        );
+        registry.register_builtin(
+            &config,
+            Arc::new(WriteFileBuiltin {
+                read_ledger: Arc::clone(&read_ledger),
+            }),
+        );
         Ok(Self {
             config: Arc::new(RwLock::new(config)),
             sandbox: Arc::new(sandbox),
-            read_ledger: Arc::new(ReadLedger::default()),
+            read_ledger,
             bg_procs: Arc::new(BackgroundProcessRegistry::default()),
-            custom_tools: Arc::new(ToolRegistry::default()),
+            registry: Arc::new(registry),
             plugin_ctx: None,
         })
     }
@@ -96,7 +178,7 @@ impl ToolsService {
     /// built-in tool.
     pub fn register_tool(&self, handler: Arc<dyn ToolHandler>) -> ToolsResult<String> {
         let cfg = self.config();
-        self.custom_tools.register(&cfg, handler)
+        self.registry.register_custom(&cfg, handler)
     }
 
     /// Builder-style helper to register a custom [`ToolHandler`] during construction.
@@ -167,17 +249,11 @@ impl ToolsService {
     /// Return the deterministic, canonically ordered tool catalog for `tools@1::list`.
     pub fn list(&self) -> Vec<ToolSpec> {
         let cfg = self.config();
-        let mut specs = vec![
-            list_dir_spec(),
-            read_file_spec(),
-            read_image_spec(),
-            search_files_spec(),
-        ];
+        let mut specs = vec![list_dir_spec(), read_image_spec(), search_files_spec()];
         if cfg.enable_write {
             specs.push(apply_patch_spec());
             specs.push(delete_file_spec());
             specs.push(edit_file_spec());
-            specs.push(write_file_spec());
         }
         if cfg.enable_shell {
             specs.push(proc_kill_spec());
@@ -188,12 +264,15 @@ impl ToolsService {
         if self.has_session_store() {
             specs.push(read_artifact_spec());
         }
-        specs.extend(self.custom_tools.specs(&cfg));
+        specs.extend(self.registry.specs(&cfg));
         specs.sort_by(|a, b| a.definition.name.cmp(&b.definition.name));
         specs
     }
 
     fn schema_for_tool(&self, cfg: &ToolsPluginConfig, name: &str) -> Option<serde_json::Value> {
+        if let Some(handler) = self.registry.get(name) {
+            return Some(handler.spec(cfg).definition.parameters);
+        }
         let spec = match name {
             "apply_patch" => apply_patch_spec(),
             "delete_file" => delete_file_spec(),
@@ -203,12 +282,10 @@ impl ToolsService {
             "proc_poll" => proc_poll_spec(),
             "proc_start" => proc_start_spec(cfg),
             "read_artifact" => read_artifact_spec(),
-            "read_file" => read_file_spec(),
             "read_image" => read_image_spec(),
             "search_files" => search_files_spec(),
             "shell" => shell_spec(cfg),
-            "write_file" => write_file_spec(),
-            other => self.custom_tools.get(other)?.spec(cfg),
+            _ => return None,
         };
         Some(spec.definition.parameters)
     }
@@ -249,6 +326,22 @@ impl ToolsService {
         let ledger = Arc::clone(&self.read_ledger);
         let bg_procs = Arc::clone(&self.bg_procs);
         let session_id = req.session_id.clone();
+        if let Some(handler) = self.registry.get(&req.name) {
+            if !handler.is_enabled(&cfg) {
+                return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(format!(
+                    "{} is disabled by workspace configuration",
+                    req.name
+                )));
+            }
+            let hctx = ToolHandlerContext {
+                sandbox,
+                config: cfg,
+                session_id,
+                run_id: req.run_id,
+                timeout_ms: req.timeout_ms,
+            };
+            return handler.execute(hctx, req.arguments, cancel).await;
+        }
         match req.name.as_str() {
             "apply_patch" => {
                 run_blocking_write_tool(cancel, move |task_cancel| {
@@ -280,18 +373,6 @@ impl ToolsService {
                 })
                 .await
             }
-            "read_file" => {
-                run_blocking_read_tool(cancel, move |task_cancel| {
-                    exec_read_file(
-                        &sandbox,
-                        &cfg,
-                        ledger.for_session(session_id.as_deref()),
-                        req.arguments,
-                        task_cancel,
-                    )
-                })
-                .await
-            }
             "read_image" => {
                 run_blocking_read_tool(cancel, move |_| {
                     ToolExecOutcome::Completed(exec_read_image(&sandbox, &cfg, req.arguments))
@@ -301,18 +382,6 @@ impl ToolsService {
             "edit_file" => {
                 run_blocking_write_tool(cancel, move |task_cancel| {
                     exec_edit_file(
-                        &sandbox,
-                        &cfg,
-                        ledger.for_session(session_id.as_deref()),
-                        req.arguments,
-                        task_cancel,
-                    )
-                })
-                .await
-            }
-            "write_file" => {
-                run_blocking_write_tool(cancel, move |task_cancel| {
-                    exec_write_file(
                         &sandbox,
                         &cfg,
                         ledger.for_session(session_id.as_deref()),
@@ -364,22 +433,9 @@ impl ToolsService {
                 .await
             }
             "read_artifact" => self.exec_read_artifact(req, cancel).await,
-            other => {
-                if let Some(handler) = self.custom_tools.get(other) {
-                    let hctx = ToolHandlerContext {
-                        sandbox,
-                        config: cfg,
-                        session_id,
-                        run_id: req.run_id,
-                        timeout_ms: req.timeout_ms,
-                    };
-                    handler.execute(hctx, req.arguments, cancel).await
-                } else {
-                    ToolExecOutcome::Completed(ToolExecutionOutput::err_text(format!(
-                        "unknown tool `{other}`"
-                    )))
-                }
-            }
+            other => ToolExecOutcome::Completed(ToolExecutionOutput::err_text(format!(
+                "unknown tool `{other}`"
+            ))),
         }
     }
 

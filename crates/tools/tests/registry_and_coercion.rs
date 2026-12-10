@@ -1,8 +1,10 @@
 use corin::core::{BoxFuture, CancelToken};
 use elfin_ir::{ToolDefinition, ToolExecutionOutput, ToolExecutionRequest, ToolSpec};
 use elfin_tools::{
-    ToolExecOutcome, ToolHandler, ToolHandlerContext, ToolsPluginConfig, ToolsService,
+    typed_tool, ToolExecOutcome, ToolHandler, ToolHandlerContext, ToolsPluginConfig, ToolsService,
+    TypedTool,
 };
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -183,5 +185,134 @@ async fn unified_schema_coercion_and_custom_tool_handler_registration() {
     assert_eq!(
         std::fs::read_to_string(ws.0.join("sample.txt")).unwrap(),
         "L1\nL2_MOD\nL3\nL4\n"
+    );
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BudgetArgs {
+    min_lines: u64,
+    #[serde(default)]
+    strict: bool,
+}
+
+struct TypedBudgetTool;
+
+impl TypedTool for TypedBudgetTool {
+    type Args = BudgetArgs;
+
+    fn spec(&self, _cfg: &ToolsPluginConfig) -> ToolSpec {
+        ToolSpec::read_only_parallel(ToolDefinition {
+            name: "typed_budget".to_string(),
+            description: "Typed test tool gated on enable_write.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "min_lines": { "type": "integer" },
+                    "strict": { "type": "boolean" }
+                },
+                "required": ["min_lines"],
+                "additionalProperties": false
+            }),
+            strict: None,
+        })
+        .with_source("custom:test")
+    }
+
+    fn is_enabled(&self, cfg: &ToolsPluginConfig) -> bool {
+        cfg.enable_write
+    }
+
+    fn execute(
+        &self,
+        _ctx: ToolHandlerContext,
+        args: Self::Args,
+        _cancel: CancelToken,
+    ) -> BoxFuture<ToolExecOutcome> {
+        Box::pin(async move {
+            ToolExecOutcome::Completed(ToolExecutionOutput::ok_text(format!(
+                "min_lines={} strict={}",
+                args.min_lines, args.strict
+            )))
+        })
+    }
+}
+
+#[tokio::test]
+async fn typed_tool_adapter_auto_coerces_deserializes_and_gates_enablement() {
+    let ws = TempWs::new("typed_tool");
+    let svc = ToolsService::new(
+        ToolsPluginConfig::default()
+            .with_workspace_root(ws.path_str())
+            .with_write(true),
+    )
+    .unwrap()
+    .with_tool(typed_tool(TypedBudgetTool))
+    .expect("register typed_budget");
+
+    // 1. Coercion ("42" -> 42, "true" -> true) + typed deserialization.
+    let ok = svc
+        .execute(
+            exec_req(
+                "typed_budget",
+                json!({ "min_lines": "42", "strict": "true" }),
+            ),
+            CancelToken::new(),
+        )
+        .await;
+    assert!(!ok.is_error, "{}", text_of(&ok));
+    assert_eq!(text_of(&ok), "min_lines=42 strict=true");
+
+    // 2. Invalid arguments produce uniform typed deserialization error.
+    let bad = svc
+        .execute(
+            exec_req("typed_budget", json!({ "min_lines": "nan" })),
+            CancelToken::new(),
+        )
+        .await;
+    assert!(bad.is_error);
+    assert!(
+        text_of(&bad).contains("invalid `typed_budget` arguments"),
+        "unexpected error: {}",
+        text_of(&bad)
+    );
+
+    // 3. Hot-updating enable_write=false dynamically gates both built-in write_file and custom
+    //    typed_budget in list() and fails closed on direct execute(), while keeping read_file.
+    svc.apply_config(
+        ToolsPluginConfig::default()
+            .with_workspace_root(ws.path_str())
+            .with_write(false),
+    )
+    .expect("apply_config");
+    let names: Vec<String> = svc.list().into_iter().map(|s| s.definition.name).collect();
+    assert!(names.iter().any(|n| n == "read_file"));
+    assert!(!names.iter().any(|n| n == "write_file"));
+    assert!(!names.iter().any(|n| n == "typed_budget"));
+
+    let disabled_custom = svc
+        .execute(
+            exec_req("typed_budget", json!({ "min_lines": 1 })),
+            CancelToken::new(),
+        )
+        .await;
+    assert!(disabled_custom.is_error);
+    assert!(
+        text_of(&disabled_custom).contains("disabled by workspace configuration"),
+        "unexpected error: {}",
+        text_of(&disabled_custom)
+    );
+
+    let disabled_write = svc
+        .execute(
+            exec_req("write_file", json!({ "path": "a.txt", "content": "hi" })),
+            CancelToken::new(),
+        )
+        .await;
+    assert!(disabled_write.is_error);
+    assert!(
+        text_of(&disabled_write).contains("write_file is disabled by workspace configuration"),
+        "unexpected error: {}",
+        text_of(&disabled_write)
     );
 }
