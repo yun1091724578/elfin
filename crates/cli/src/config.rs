@@ -230,7 +230,6 @@ pub struct CliArgs {
     pub isolate_tools: bool,
     pub enable_shell: bool,
     pub read_only: bool,
-    pub approve_writes: bool,
     pub permission_mode: elfin_ir::PermissionMode,
     pub session_dir: Option<String>,
     pub ephemeral_session: bool,
@@ -280,7 +279,6 @@ impl Default for CliArgs {
             isolate_tools: false,
             enable_shell: true,
             read_only: false,
-            approve_writes: true,
             permission_mode: elfin_ir::PermissionMode::Auto,
             session_dir: None,
             ephemeral_session: false,
@@ -460,14 +458,11 @@ impl CliArgs {
                         )
                     })?;
                     args.permission_mode = mode;
-                    args.approve_writes = mode != elfin_ir::PermissionMode::BypassPermissions;
                 }
                 "--approve-writes" => {
-                    args.approve_writes = true;
                     args.permission_mode = elfin_ir::PermissionMode::AcceptEdits;
                 }
                 "--dangerously-skip-permissions" | "--dangerously-allow-all" => {
-                    args.approve_writes = false;
                     args.permission_mode = elfin_ir::PermissionMode::BypassPermissions;
                 }
                 "--session-dir" => {
@@ -921,7 +916,31 @@ mod tests {
     fn parse_cli_args_presets_and_validation() {
         assert_eq!(CliArgs::default().workspace, Some(".".to_string()));
         assert!(CliArgs::default().enable_shell);
-        assert!(CliArgs::default().approve_writes);
+        assert_eq!(
+            CliArgs::default().permission_mode,
+            elfin_ir::PermissionMode::Auto
+        );
+
+        let CliParseOutcome::Run(bypass_args) =
+            CliArgs::parse_from(["--dangerously-skip-permissions".into()]).expect("parse bypass")
+        else {
+            panic!("expected Run outcome");
+        };
+        assert_eq!(
+            bypass_args.permission_mode,
+            elfin_ir::PermissionMode::BypassPermissions
+        );
+
+        let CliParseOutcome::Run(edits_args) =
+            CliArgs::parse_from(["--permission-mode".into(), "accept-edits".into()])
+                .expect("parse accept-edits")
+        else {
+            panic!("expected Run outcome");
+        };
+        assert_eq!(
+            edits_args.permission_mode,
+            elfin_ir::PermissionMode::AcceptEdits
+        );
 
         let parsed = CliArgs::parse_from([
             "--provider".into(),

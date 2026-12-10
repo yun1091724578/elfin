@@ -6,16 +6,13 @@ use crate::plugin::CliPlugin;
 use crate::service::{ProviderConfigUpdater, ShellToggleFn};
 use corin::core::sync::Mutex as SyncMutex;
 use corin::core::{
-    run_blocking_io, set_method_allow_list_for, App, BoxFuture, CancelToken, Disposable, Outcome,
-    Plugin, TraceRecord, TraceSink,
+    run_blocking_io, set_method_allow_list_for, App, CancelToken, Disposable, Outcome, Plugin,
+    TraceRecord, TraceSink,
 };
 use elfin_context::ContextPlugin;
 use elfin_contracts::SessionContractClient;
-use elfin_engine::{
-    ApprovalDecision, ApprovalProvider, EnginePlugin, EngineResult, SessionApprovalPlugin,
-    SessionApprovalService, ToolCallContext,
-};
-use elfin_ir::{PermissionMode, SessionRepairRequest};
+use elfin_engine::{EnginePlugin, SessionApprovalPlugin, SessionApprovalService};
+use elfin_ir::SessionRepairRequest;
 use elfin_permission::{
     build_default_method_allow_list, PermissionCallInterceptor, PermissionPlugin,
 };
@@ -31,7 +28,7 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 
 const TRACE_CHANNEL_CAPACITY: usize = 2048;
 
@@ -329,43 +326,9 @@ async fn bootstrap_app_inner(
         toggle
     });
 
-    let json_mode = args.json_output;
-    let io_clone = Arc::clone(&io);
-    let approval_svc = Arc::new_cyclic(|weak: &Weak<SessionApprovalService>| {
-        let weak_clone = weak.clone();
-        struct DeferredTerminalApproval {
-            svc: Weak<SessionApprovalService>,
-            io: Arc<dyn TerminalIo>,
-            json_mode: bool,
-        }
-        impl ApprovalProvider for DeferredTerminalApproval {
-            fn approve(
-                &self,
-                req: ToolCallContext,
-                cancel: CancelToken,
-            ) -> BoxFuture<EngineResult<ApprovalDecision>> {
-                if let Some(svc) = self.svc.upgrade() {
-                    TerminalApprovalProvider::new_with_json(
-                        svc,
-                        Arc::clone(&self.io),
-                        self.json_mode,
-                    )
-                    .approve(req, cancel)
-                } else {
-                    Box::pin(async {
-                        Ok(ApprovalDecision::Deny {
-                            reason: "approval service dropped".to_string(),
-                        })
-                    })
-                }
-            }
-        }
-        SessionApprovalService::with_fallback(Arc::new(DeferredTerminalApproval {
-            svc: weak_clone,
-            io: io_clone,
-            json_mode,
-        }))
-    });
+    let approval_svc = Arc::new(SessionApprovalService::with_fallback(Arc::new(
+        TerminalApprovalProvider::new_with_json(Arc::clone(&io), args.json_output),
+    )));
     app.plugin(
         Arc::new(SessionApprovalPlugin::new(approval_svc)),
         json!({}),
@@ -377,16 +340,11 @@ async fn bootstrap_app_inner(
     // Permission state, 3-mode posture (`auto` default / `accept_edits` / `bypass_permissions`),
     // Auto Mode LLM risk classification, and mode switching all live exclusively inside
     // `permission@1`; `cli@1` communicates with it strictly via `PermissionContractClient` RPCs.
-    let initial_perm_mode = if !args.approve_writes {
-        PermissionMode::BypassPermissions
-    } else {
-        args.permission_mode
-    };
     let perm_plugin = Arc::new(PermissionPlugin::new());
     app.plugin(
         Arc::clone(&perm_plugin) as Arc<dyn Plugin>,
         json!({
-            "mode": initial_perm_mode,
+            "mode": args.permission_mode,
             "workspace_root": args.workspace,
         }),
     )
@@ -475,6 +433,7 @@ async fn bootstrap_app_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use corin::core::BoxFuture;
     use elfin_provider::TapeReplayTransport;
     use elfin_tools::McpServerConfig;
 

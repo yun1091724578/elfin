@@ -719,6 +719,25 @@ async fn approval_granted_suggested_rule_registers_least_privilege_session_rule(
         "unrelated command must still consult approval@1"
     );
 
+    // 4. Adopted rules are visible in `permission@1::list_rules` and revoked cleanly by
+    //    `permission@1::clear_session_rules` (single authoritative rule store).
+    let rules = client.list_rules().await.expect("list_rules");
+    assert!(
+        rules.iter().any(|r| r.id == "suggest.shell.prefix"),
+        "adopted rule must be visible in permission@1::list_rules: {rules:?}"
+    );
+    assert!(client
+        .clear_session_rules(ClearSessionRulesRequest {
+            session_id: "s1".to_string(),
+        })
+        .await
+        .expect("clear_session_rules"));
+    let after_clear = client.list_rules().await.expect("list_rules after clear");
+    assert!(
+        !after_clear.iter().any(|r| r.id == "suggest.shell.prefix"),
+        "cleared session rules must disappear from permission@1::list_rules: {after_clear:?}"
+    );
+
     app.close().await;
 }
 

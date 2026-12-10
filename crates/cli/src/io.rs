@@ -10,8 +10,7 @@ use corin::core::sync::{Condvar, Mutex};
 use corin::core::{run_blocking_io, BlockingError};
 use corin::core::{BoxFuture, CancelToken};
 use elfin_engine::{
-    ApprovalDecision, ApprovalProvider, EngineError, EngineResult, SessionApprovalService,
-    ToolCallContext,
+    ApprovalDecision, ApprovalProvider, EngineError, EngineResult, ToolCallContext,
 };
 use std::io::{self, IsTerminal, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -417,27 +416,23 @@ pub fn format_approval_preview(tool_name: &str, args: &serde_json::Value) -> Opt
     (!out.is_empty()).then(|| out.join("\n"))
 }
 
+/// Pure stateless terminal `approval@1` interaction adapter.
+///
+/// Never mutates permission state locally: scoped approvals (`p=prefix`, `a=session`) return a
+/// [`elfin_ir::PermissionRule`] and mode switches (`m`/`e`/`b`) return `ApproveAndSwitchMode`,
+/// keeping `permission@1` the single authoritative owner of all rules, modes, and audit records.
 pub struct TerminalApprovalProvider {
-    approval_svc: Arc<SessionApprovalService>,
     io: Arc<dyn TerminalIo>,
     json_mode: bool,
 }
 
 impl TerminalApprovalProvider {
-    pub fn new(approval_svc: Arc<SessionApprovalService>, io: Arc<dyn TerminalIo>) -> Self {
-        Self::new_with_json(approval_svc, io, false)
+    pub fn new(io: Arc<dyn TerminalIo>) -> Self {
+        Self::new_with_json(io, false)
     }
 
-    pub fn new_with_json(
-        approval_svc: Arc<SessionApprovalService>,
-        io: Arc<dyn TerminalIo>,
-        json_mode: bool,
-    ) -> Self {
-        Self {
-            approval_svc,
-            io,
-            json_mode,
-        }
+    pub fn new_with_json(io: Arc<dyn TerminalIo>, json_mode: bool) -> Self {
+        Self { io, json_mode }
     }
 }
 
@@ -447,7 +442,6 @@ impl ApprovalProvider for TerminalApprovalProvider {
         req: ToolCallContext,
         cancel: CancelToken,
     ) -> BoxFuture<EngineResult<ApprovalDecision>> {
-        let approval_svc = Arc::clone(&self.approval_svc);
         let io = Arc::clone(&self.io);
         let json_mode = self.json_mode;
         Box::pin(async move {
@@ -513,10 +507,19 @@ impl ApprovalProvider for TerminalApprovalProvider {
                             Ok(ApprovalDecision::Approve)
                         }
                     }
-                    'a' => {
-                        approval_svc.allow_session_tool_sync(&req.session_id, &req.tool_name);
-                        Ok(ApprovalDecision::Approve)
-                    }
+                    'a' => Ok(ApprovalDecision::ApproveWithRule(
+                        elfin_ir::PermissionRule {
+                            id: format!("session.tool.{}", req.tool_name),
+                            effect: elfin_ir::PermissionRuleEffect::Allow,
+                            scope: elfin_ir::PermissionScope::Session,
+                            tool_pattern: req.tool_name,
+                            path_glob: None,
+                            command_prefix: None,
+                            source_pattern: None,
+                            domain_glob: None,
+                            reason: Some("approved for session in CLI prompt".to_string()),
+                        },
+                    )),
                     'm' if can_switch_auto => Ok(ApprovalDecision::ApproveAndSwitchMode(
                         elfin_ir::PermissionMode::Auto,
                     )),
@@ -621,5 +624,95 @@ mod tests {
             reason: None,
         };
         assert_eq!(format_suggested_rule_label(&glob_rule), "`crates/tools/*`");
+    }
+
+    #[tokio::test]
+    async fn terminal_approval_a_session_and_b_bypass_return_typed_decisions_without_local_state() {
+        struct KeyIo {
+            key: char,
+            out: Mutex<String>,
+        }
+        impl TerminalIo for KeyIo {
+            fn is_tty(&self) -> bool {
+                false
+            }
+            fn write_out(&self, text: &str) {
+                self.out.lock().push_str(text);
+            }
+            fn write_err(&self, _text: &str) {}
+            fn flush(&self) {}
+            fn read_line(&self, _cancel: CancelToken) -> BoxFuture<Result<Option<String>, String>> {
+                Box::pin(async { Ok(None) })
+            }
+            fn read_approval_key(
+                &self,
+                _cancel: CancelToken,
+            ) -> BoxFuture<Result<Option<char>, String>> {
+                let k = self.key;
+                Box::pin(async move { Ok(Some(k)) })
+            }
+        }
+
+        let mk_ctx = || ToolCallContext {
+            session_id: "s1".to_string(),
+            run_id: "r1".to_string(),
+            turn: 1,
+            tool_call_id: "tc1".to_string(),
+            tool_name: "shell".to_string(),
+            arguments: json!({ "command": "git push" }),
+            read_only: false,
+            parallel_safe: false,
+            annotations: elfin_ir::ToolAnnotations::default(),
+            consecutive_identical_calls: 0,
+            suggested_rules: Vec::new(),
+            current_mode: Some(elfin_ir::PermissionMode::Auto),
+            risk_reason: Some("[auto-classifier:high] pushes to remote".to_string()),
+            switchable_modes: vec![
+                elfin_ir::PermissionMode::AcceptEdits,
+                elfin_ir::PermissionMode::BypassPermissions,
+            ],
+        };
+
+        // 1. Pressing `a` emits a typed Session PermissionRule for permission@1 instead of
+        //    mutating any private state inside approval@1.
+        let io_a = Arc::new(KeyIo {
+            key: 'a',
+            out: Mutex::new(String::new()),
+        });
+        let provider_a = TerminalApprovalProvider::new(Arc::clone(&io_a) as Arc<dyn TerminalIo>);
+        let dec_a = provider_a
+            .approve(mk_ctx(), CancelToken::new())
+            .await
+            .expect("approve a");
+        match dec_a {
+            ApprovalDecision::ApproveWithRule(rule) => {
+                assert_eq!(rule.id, "session.tool.shell");
+                assert_eq!(rule.scope, elfin_ir::PermissionScope::Session);
+                assert_eq!(rule.effect, elfin_ir::PermissionRuleEffect::Allow);
+                assert_eq!(rule.tool_pattern, "shell");
+            }
+            other => panic!("expected ApproveWithRule, got {other:?}"),
+        }
+        let rendered = io_a.out.lock().clone();
+        assert!(
+            rendered.contains("[reason] [auto-classifier:high] pushes to remote"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("b=bypass"), "{rendered}");
+
+        // 2. Pressing `b` emits ApproveAndSwitchMode(BypassPermissions).
+        let io_b = Arc::new(KeyIo {
+            key: 'b',
+            out: Mutex::new(String::new()),
+        });
+        let provider_b = TerminalApprovalProvider::new(Arc::clone(&io_b) as Arc<dyn TerminalIo>);
+        let dec_b = provider_b
+            .approve(mk_ctx(), CancelToken::new())
+            .await
+            .expect("approve b");
+        assert_eq!(
+            dec_b,
+            ApprovalDecision::ApproveAndSwitchMode(elfin_ir::PermissionMode::BypassPermissions)
+        );
     }
 }

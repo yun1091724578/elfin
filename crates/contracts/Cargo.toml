@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish = false
-description = "Pure corin 0.3.0 #[corin::service] contracts and typed Clients for elfin"
+description = "Pure corin #[corin::service] contracts and typed Clients for elfin"
 
 [dependencies]
 elfin-ir.workspace = true

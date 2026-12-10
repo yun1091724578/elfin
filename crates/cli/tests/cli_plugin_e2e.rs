@@ -35,8 +35,7 @@ fn shell_toggle_for(
 }
 use elfin_contracts::EngineContractClient;
 use elfin_engine::{
-    ApprovalDecision, ApprovalProvider, EnginePlugin, EngineResult, RunStatus,
-    SessionApprovalPlugin, SessionApprovalService, ToolCallContext, ENGINE_SERVICE_KEY,
+    EnginePlugin, RunStatus, SessionApprovalPlugin, SessionApprovalService, ENGINE_SERVICE_KEY,
 };
 use elfin_provider::{
     HttpRequest, HttpResponse, HttpTransport, ProviderPlugin, TapeEntry, TapeReplayTransport,
@@ -45,7 +44,7 @@ use elfin_tools::ToolsPlugin;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex};
 
 struct MockTerminalIo {
     tty: bool,
@@ -310,34 +309,9 @@ async fn cli_service_interactive_repl_commands_and_approval_flow() {
     .unwrap();
 
     let io_for_approval: Arc<dyn TerminalIo> = Arc::clone(&io) as Arc<dyn TerminalIo>;
-    let approval_svc = Arc::new_cyclic(|weak: &Weak<SessionApprovalService>| {
-        let weak_clone = weak.clone();
-        struct TestApproval {
-            svc: Weak<SessionApprovalService>,
-            io: Arc<dyn TerminalIo>,
-        }
-        impl ApprovalProvider for TestApproval {
-            fn approve(
-                &self,
-                req: ToolCallContext,
-                cancel: CancelToken,
-            ) -> BoxFuture<EngineResult<ApprovalDecision>> {
-                if let Some(svc) = self.svc.upgrade() {
-                    TerminalApprovalProvider::new(svc, Arc::clone(&self.io)).approve(req, cancel)
-                } else {
-                    Box::pin(async {
-                        Ok(ApprovalDecision::Deny {
-                            reason: "dropped".to_string(),
-                        })
-                    })
-                }
-            }
-        }
-        SessionApprovalService::with_fallback(Arc::new(TestApproval {
-            svc: weak_clone,
-            io: io_for_approval,
-        }))
-    });
+    let approval_svc = Arc::new(SessionApprovalService::with_fallback(Arc::new(
+        TerminalApprovalProvider::new(io_for_approval),
+    )));
     app.plugin(
         Arc::new(SessionApprovalPlugin::new(approval_svc)),
         json!({}),

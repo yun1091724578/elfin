@@ -136,9 +136,9 @@ const INTRA_CRATE_MODULE_TIERS: &[ModuleTierSpec] = &[
         tier: 0,
     },
     mod_tier("permission", "classifier", 1),
-    mod_tier("permission", "service", 1),
-    mod_tier("permission", "plugin", 2),
-    mod_tier("permission", "interceptor", 2),
+    mod_tier("permission", "service", 2),
+    mod_tier("permission", "plugin", 3),
+    mod_tier("permission", "interceptor", 3),
     // --- context ---
     mod_tier("context", "error", 0),
     mod_tier("context", "config", 1),
@@ -305,25 +305,25 @@ const INTRA_CRATE_MODULE_TIERS: &[ModuleTierSpec] = &[
         crate_dir: "tools",
         module_prefix: "service",
         subtree: false,
-        tier: 4,
+        tier: 5,
     },
     ModuleTierSpec {
         crate_dir: "tools",
         module_prefix: "composite",
         subtree: false,
-        tier: 5,
+        tier: 6,
     },
     ModuleTierSpec {
         crate_dir: "tools",
         module_prefix: "plugin",
         subtree: false,
-        tier: 5,
+        tier: 6,
     },
     ModuleTierSpec {
         crate_dir: "tools",
         module_prefix: "remote",
         subtree: false,
-        tier: 5,
+        tier: 6,
     },
     // --- session ---
     ModuleTierSpec {
