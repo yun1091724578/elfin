@@ -154,7 +154,7 @@ impl CliService {
             .unwrap_or_else(|| preset.default_model().to_string());
 
         if let Some(updater) = &self.provider_config_updater {
-            updater(&provider_cfg)?;
+            updater(provider_cfg).await?;
         }
 
         if let Some(path) = self.config.settings_path.as_deref() {
@@ -171,9 +171,9 @@ impl CliService {
             };
             if let Some(e) = err_msg {
                 if let (Some(updater), Some(rollback_cfg)) =
-                    (&self.provider_config_updater, prev_provider_cfg.as_ref())
+                    (&self.provider_config_updater, prev_provider_cfg)
                 {
-                    let _ = updater(rollback_cfg);
+                    let _ = updater(rollback_cfg).await;
                 }
                 return Err(e);
             }

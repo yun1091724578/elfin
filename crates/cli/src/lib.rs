@@ -10,6 +10,7 @@ pub mod editor;
 pub mod io;
 pub mod markdown;
 pub mod plugin;
+pub mod prompt;
 pub mod render;
 pub mod service;
 pub mod settings;
@@ -17,12 +18,16 @@ pub mod tool_display;
 
 pub use app::bootstrap_app;
 pub use config::{
-    build_dynamic_workspace_system_prompt, build_provider_config, build_provider_config_value,
-    cli_help_text, has_configured_api_key, required_api_key_env, CliArgs, CliParseOutcome,
-    CliPluginConfig, ProviderPreset, ResolvedUiMode, UiMode,
+    build_provider_config, build_provider_config_value, cli_help_text, has_configured_api_key,
+    required_api_key_env, CliArgs, CliParseOutcome, CliPluginConfig, ProviderPreset,
+    ResolvedUiMode, UiMode,
 };
 pub use io::{StdTerminalIo, TerminalApprovalProvider, TerminalIo};
 pub use plugin::CliPlugin;
+pub use prompt::{
+    build_dynamic_workspace_system_prompt, build_dynamic_workspace_system_prompt_with_hints,
+    build_dynamic_workspace_system_prompt_with_read_dirs,
+};
 pub use render::{HeaderState, TurnStats};
 pub use service::{
     CliRunSummary, CliService, PermissionMode, ProviderConfigUpdater, ShellToggleFn,

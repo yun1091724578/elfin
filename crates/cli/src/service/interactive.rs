@@ -282,7 +282,7 @@ impl CliService {
                     },
                     SlashCommand::Shell => {
                         if let Some(toggle) = &self.shell_toggle {
-                            match toggle() {
+                            match toggle().await {
                                 Ok(enabled) => renderer.render_info(&format!(
                                     "shell tool {}",
                                     if enabled { "enabled" } else { "disabled" }

@@ -8,28 +8,36 @@ use elfin_cli::{
     ShellToggleFn, TerminalApprovalProvider, TerminalIo, CLI_SERVICE_KEY,
 };
 
-fn provider_updater(provider: &ProviderPlugin) -> Option<ProviderConfigUpdater> {
-    provider.service().map(|svc| {
-        let f: ProviderConfigUpdater =
-            Arc::new(move |cfg| svc.apply_config(cfg).map_err(|e| e.to_string()));
-        f
-    })
+fn provider_updater(fiber: Arc<corin::core::Fiber>) -> Option<ProviderConfigUpdater> {
+    let f: ProviderConfigUpdater = Arc::new(move |cfg| {
+        let fiber = Arc::clone(&fiber);
+        Box::pin(async move {
+            let raw = serde_json::to_value(&cfg)
+                .map_err(|e| format!("serialize provider config: {e}"))?;
+            fiber.update(raw).await.map_err(|e| e.to_string())
+        })
+    });
+    Some(f)
 }
 
-fn shell_toggle_for(
-    root_ctx: &corin::core::Ctx,
-    plugin: Arc<dyn Plugin>,
-    initial_enabled: bool,
-) -> Option<ShellToggleFn> {
-    let ctx = root_ctx.clone();
-    let enabled = Arc::new(AtomicBool::new(initial_enabled));
+fn shell_toggle_for(fiber: Arc<corin::core::Fiber>) -> Option<ShellToggleFn> {
     let f: ShellToggleFn = Arc::new(move || {
-        let next = !enabled.load(Ordering::Acquire);
-        plugin
-            .apply_volatile(&ctx, &[("enable_shell".to_string(), json!(next))])
-            .map_err(|e| e.to_string())?;
-        enabled.store(next, Ordering::Release);
-        Ok(next)
+        let fiber = Arc::clone(&fiber);
+        Box::pin(async move {
+            let mut cfg = fiber.config();
+            let current = cfg
+                .get("enable_shell")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let next = !current;
+            if let Some(obj) = cfg.as_object_mut() {
+                obj.insert("enable_shell".to_string(), json!(next));
+            } else {
+                cfg = json!({ "enable_shell": next });
+            }
+            fiber.update(cfg).await.map_err(|e| e.to_string())?;
+            Ok(next)
+        })
     });
     Some(f)
 }
@@ -385,12 +393,13 @@ async fn cli_service_settings_hot_updates_provider_and_persists_settings_json() 
 
     let app = App::new();
     let provider_plugin = Arc::new(ProviderPlugin::with_transport(transport));
-    app.plugin(
-        Arc::clone(&provider_plugin) as Arc<dyn Plugin>,
-        mock_provider_cfg(),
-    )
-    .await
-    .unwrap();
+    let provider_fiber = app
+        .plugin(
+            Arc::clone(&provider_plugin) as Arc<dyn Plugin>,
+            mock_provider_cfg(),
+        )
+        .await
+        .unwrap();
     app.plugin(
         Arc::new(EnginePlugin::new()),
         json!({ "default_model": "mock-chat", "approval_mode": "allow_all" }),
@@ -400,7 +409,7 @@ async fn cli_service_settings_hot_updates_provider_and_persists_settings_json() 
     app.plugin(
         Arc::new(
             CliPlugin::with_io(Arc::clone(&io) as Arc<dyn TerminalIo>)
-                .with_provider_config_updater(provider_updater(&provider_plugin)),
+                .with_provider_config_updater(provider_updater(provider_fiber)),
         ),
         json!({
             "mode": "tui",
@@ -838,25 +847,26 @@ async fn cli_explicit_runtime_api_key_survives_model_switch_without_persisting()
 
     let app = App::new();
     let provider_plugin = Arc::new(ProviderPlugin::with_transport(transport.clone()));
-    app.plugin(
-        Arc::clone(&provider_plugin) as Arc<dyn Plugin>,
-        json!({
-            "providers": {
-                "deepseek": {
-                    "api": "openai-completions",
-                    "base_url": "http://mock.local/v1",
-                    "api_key": "sk-cli-only"
-                }
-            },
-            "models": {
-                "deepseek-flash": { "id": "deepseek-flash", "provider": "deepseek" },
-                "deepseek-reasoner": { "id": "deepseek-reasoner", "provider": "deepseek" }
-            },
-            "default_model": "deepseek-flash"
-        }),
-    )
-    .await
-    .unwrap();
+    let provider_fiber = app
+        .plugin(
+            Arc::clone(&provider_plugin) as Arc<dyn Plugin>,
+            json!({
+                "providers": {
+                    "deepseek": {
+                        "api": "openai-completions",
+                        "base_url": "http://mock.local/v1",
+                        "api_key": "sk-cli-only"
+                    }
+                },
+                "models": {
+                    "deepseek-flash": { "id": "deepseek-flash", "provider": "deepseek" },
+                    "deepseek-reasoner": { "id": "deepseek-reasoner", "provider": "deepseek" }
+                },
+                "default_model": "deepseek-flash"
+            }),
+        )
+        .await
+        .unwrap();
     app.plugin(
         Arc::new(EnginePlugin::new()),
         json!({ "default_model": "deepseek-flash" }),
@@ -867,7 +877,7 @@ async fn cli_explicit_runtime_api_key_survives_model_switch_without_persisting()
         Arc::new(
             CliPlugin::with_io(Arc::clone(&io) as Arc<dyn TerminalIo>)
                 .with_runtime_api_key(Some("sk-cli-only".to_string()))
-                .with_provider_config_updater(provider_updater(&provider_plugin)),
+                .with_provider_config_updater(provider_updater(provider_fiber)),
         ),
         json!({
             "mode": "cli",
@@ -915,24 +925,25 @@ async fn cli_settings_persist_failure_rolls_back_provider_config() {
     let provider_plugin = Arc::new(ProviderPlugin::with_transport(Arc::new(
         TapeReplayTransport::new(vec![]),
     )));
-    app.plugin(
-        Arc::clone(&provider_plugin) as Arc<dyn Plugin>,
-        json!({
-            "providers": {
-                "deepseek": {
-                    "api": "openai-completions",
-                    "base_url": "http://mock.local/v1",
-                    "api_key": "sk-mock"
-                }
-            },
-            "models": {
-                "deepseek-flash": { "id": "deepseek-flash", "provider": "deepseek" }
-            },
-            "default_model": "deepseek-flash"
-        }),
-    )
-    .await
-    .unwrap();
+    let provider_fiber = app
+        .plugin(
+            Arc::clone(&provider_plugin) as Arc<dyn Plugin>,
+            json!({
+                "providers": {
+                    "deepseek": {
+                        "api": "openai-completions",
+                        "base_url": "http://mock.local/v1",
+                        "api_key": "sk-mock"
+                    }
+                },
+                "models": {
+                    "deepseek-flash": { "id": "deepseek-flash", "provider": "deepseek" }
+                },
+                "default_model": "deepseek-flash"
+            }),
+        )
+        .await
+        .unwrap();
     app.plugin(
         Arc::new(EnginePlugin::new()),
         json!({ "default_model": "deepseek-flash" }),
@@ -942,7 +953,7 @@ async fn cli_settings_persist_failure_rolls_back_provider_config() {
     app.plugin(
         Arc::new(
             CliPlugin::with_io(Arc::clone(&io) as Arc<dyn TerminalIo>)
-                .with_provider_config_updater(provider_updater(&provider_plugin)),
+                .with_provider_config_updater(provider_updater(provider_fiber)),
         ),
         json!({
             "mode": "cli",
@@ -1072,24 +1083,25 @@ async fn cli_settings_provider_switch_clears_credentials_and_redacts_base_url() 
     let provider_plugin = Arc::new(ProviderPlugin::with_transport(Arc::new(
         TapeReplayTransport::new(vec![]),
     )));
-    app.plugin(
-        Arc::clone(&provider_plugin) as Arc<dyn Plugin>,
-        json!({
-            "providers": {
-                "deepseek": {
-                    "api": "openai-completions",
-                    "base_url": "http://mock.local/v1",
-                    "api_key": "sk-mock"
-                }
-            },
-            "models": {
-                "deepseek-flash": { "id": "deepseek-flash", "provider": "deepseek" }
-            },
-            "default_model": "deepseek-flash"
-        }),
-    )
-    .await
-    .unwrap();
+    let provider_fiber = app
+        .plugin(
+            Arc::clone(&provider_plugin) as Arc<dyn Plugin>,
+            json!({
+                "providers": {
+                    "deepseek": {
+                        "api": "openai-completions",
+                        "base_url": "http://mock.local/v1",
+                        "api_key": "sk-mock"
+                    }
+                },
+                "models": {
+                    "deepseek-flash": { "id": "deepseek-flash", "provider": "deepseek" }
+                },
+                "default_model": "deepseek-flash"
+            }),
+        )
+        .await
+        .unwrap();
     app.plugin(
         Arc::new(EnginePlugin::new()),
         json!({ "default_model": "deepseek-flash" }),
@@ -1099,7 +1111,7 @@ async fn cli_settings_provider_switch_clears_credentials_and_redacts_base_url() 
     app.plugin(
         Arc::new(
             CliPlugin::with_io(Arc::clone(&io) as Arc<dyn TerminalIo>)
-                .with_provider_config_updater(provider_updater(&provider_plugin)),
+                .with_provider_config_updater(provider_updater(provider_fiber)),
         ),
         json!({
             "mode": "cli",
@@ -1156,19 +1168,21 @@ async fn cli_slash_switch_compact_shell_and_reasoning_work_end_to_end() {
     let provider_plugin = Arc::new(ProviderPlugin::with_transport(Arc::new(
         TapeReplayTransport::new(vec![]),
     )));
-    app.plugin(
-        Arc::clone(&provider_plugin) as Arc<dyn Plugin>,
-        mock_provider_cfg(),
-    )
-    .await
-    .unwrap();
+    let provider_fiber = app
+        .plugin(
+            Arc::clone(&provider_plugin) as Arc<dyn Plugin>,
+            mock_provider_cfg(),
+        )
+        .await
+        .unwrap();
     let tools_plugin = Arc::new(ToolsPlugin::new());
-    app.plugin(
-        Arc::clone(&tools_plugin) as Arc<dyn Plugin>,
-        json!({ "workspace_root": dir.to_string_lossy(), "enable_shell": false }),
-    )
-    .await
-    .unwrap();
+    let tools_fiber = app
+        .plugin(
+            Arc::clone(&tools_plugin) as Arc<dyn Plugin>,
+            json!({ "workspace_root": dir.to_string_lossy(), "enable_shell": false }),
+        )
+        .await
+        .unwrap();
     app.plugin(
         Arc::new(EnginePlugin::new()),
         json!({ "default_model": "mock-chat" }),
@@ -1178,12 +1192,8 @@ async fn cli_slash_switch_compact_shell_and_reasoning_work_end_to_end() {
     app.plugin(
         Arc::new(
             CliPlugin::with_io(Arc::clone(&io) as Arc<dyn TerminalIo>)
-                .with_provider_config_updater(provider_updater(&provider_plugin))
-                .with_shell_toggle(shell_toggle_for(
-                    &app.root,
-                    Arc::clone(&tools_plugin) as Arc<dyn Plugin>,
-                    false,
-                )),
+                .with_provider_config_updater(provider_updater(provider_fiber))
+                .with_shell_toggle(shell_toggle_for(tools_fiber)),
         ),
         json!({
             "mode": "cli",

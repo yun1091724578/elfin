@@ -1,8 +1,7 @@
-use crate::config::{
-    build_dynamic_workspace_system_prompt_with_hints, build_provider_config, CliArgs,
-};
+use crate::config::{build_provider_config, CliArgs};
 use crate::io::{TerminalApprovalProvider, TerminalIo};
 use crate::plugin::CliPlugin;
+use crate::prompt::build_dynamic_workspace_system_prompt_with_hints;
 use crate::service::{ProviderConfigUpdater, ShellToggleFn};
 use corin::core::sync::Mutex as SyncMutex;
 use corin::core::{
@@ -191,18 +190,21 @@ async fn bootstrap_app_inner(
     set_method_allow_list_for(app, Some(build_default_method_allow_list()));
 
     let provider_cfg = build_provider_config(args);
-    app.plugin(
-        Arc::clone(&provider_plugin) as Arc<dyn Plugin>,
-        provider_cfg,
-    )
-    .await
-    .map_err(|e| format!("mount provider@1: {e}"))?;
-    let provider_config_updater: Option<ProviderConfigUpdater> =
-        provider_plugin.service().map(|svc| {
-            let updater: ProviderConfigUpdater =
-                Arc::new(move |cfg| svc.apply_config(cfg).map_err(|e| e.to_string()));
-            updater
-        });
+    let provider_fiber = app
+        .plugin(
+            Arc::clone(&provider_plugin) as Arc<dyn Plugin>,
+            provider_cfg,
+        )
+        .await
+        .map_err(|e| format!("mount provider@1: {e}"))?;
+    let provider_config_updater: Option<ProviderConfigUpdater> = Some(Arc::new(move |cfg| {
+        let fiber = Arc::clone(&provider_fiber);
+        Box::pin(async move {
+            let raw = serde_json::to_value(&cfg)
+                .map_err(|e| format!("serialize provider config: {e}"))?;
+            fiber.update(raw).await.map_err(|e| e.to_string())
+        })
+    }));
 
     if let Some(sdir) = args.session_dir.as_deref() {
         app.plugin(Arc::new(SessionPlugin::new()), json!({ "data_dir": sdir }))
@@ -229,8 +231,7 @@ async fn bootstrap_app_inner(
     }
 
     let initial_shell_enabled = args.enable_shell && !args.read_only;
-    type ShellStateReader = Arc<dyn Fn() -> Option<bool> + Send + Sync>;
-    let mut volatile_tools_plugin: Option<(Arc<dyn Plugin>, ShellStateReader)> = None;
+    let mut tools_fiber: Option<Arc<corin::core::Fiber>> = None;
     if !args.mcp_servers.is_empty() {
         let mcp_cfg = McpToolsPluginConfig {
             servers: args.mcp_servers.clone(),
@@ -269,14 +270,14 @@ async fn bootstrap_app_inner(
                         .with_mcp_service(mcp),
                 )
             };
-            app.plugin(Arc::clone(&composite) as Arc<dyn Plugin>, json!(null))
+            let fiber = app
+                .plugin(
+                    Arc::clone(&composite) as Arc<dyn Plugin>,
+                    json!({ "enable_shell": initial_shell_enabled }),
+                )
                 .await
                 .map_err(|e| format!("mount composite tools@1: {e}"))?;
-            let read_shell: ShellStateReader = {
-                let p = Arc::clone(&composite);
-                Arc::new(move || p.enable_shell())
-            };
-            volatile_tools_plugin = Some((composite, read_shell));
+            tools_fiber = Some(fiber);
         } else {
             let mcp_val = serde_json::to_value(&mcp_cfg)
                 .map_err(|e| format!("serialize mcp_servers config: {e}"))?;
@@ -290,38 +291,35 @@ async fn bootstrap_app_inner(
             "extra_read_roots": args.extra_read_dirs,
             "enable_shell": initial_shell_enabled,
         });
-        if args.isolate_tools {
-            let remote_plugin = Arc::new(RemoteToolsPlugin::new());
-            app.plugin(Arc::clone(&remote_plugin) as Arc<dyn Plugin>, tools_cfg)
+        let fiber = if args.isolate_tools {
+            app.plugin(Arc::new(RemoteToolsPlugin::new()), tools_cfg)
                 .await
-                .map_err(|e| format!("mount remote tools@1 (process-isolated): {e}"))?;
-            let read_shell: ShellStateReader = {
-                let p = Arc::clone(&remote_plugin);
-                Arc::new(move || p.enable_shell())
-            };
-            volatile_tools_plugin = Some((remote_plugin, read_shell));
+                .map_err(|e| format!("mount remote tools@1 (process-isolated): {e}"))?
         } else {
-            let tools_plugin = Arc::new(ToolsPlugin::new());
-            app.plugin(Arc::clone(&tools_plugin) as Arc<dyn Plugin>, tools_cfg)
+            app.plugin(Arc::new(ToolsPlugin::new()), tools_cfg)
                 .await
-                .map_err(|e| format!("mount tools@1: {e}"))?;
-            let read_shell: ShellStateReader = {
-                let p = Arc::clone(&tools_plugin);
-                Arc::new(move || p.enable_shell())
-            };
-            volatile_tools_plugin = Some((tools_plugin, read_shell));
-        }
+                .map_err(|e| format!("mount tools@1: {e}"))?
+        };
+        tools_fiber = Some(fiber);
     }
-    let shell_toggle: Option<ShellToggleFn> = volatile_tools_plugin.map(|(plugin, read_shell)| {
-        let root_ctx = app.root.clone();
+    let shell_toggle: Option<ShellToggleFn> = tools_fiber.map(|fiber| {
         let toggle: ShellToggleFn = Arc::new(move || {
-            let current =
-                read_shell().ok_or_else(|| "tools@1 plugin is no longer mounted".to_string())?;
-            let next = !current;
-            plugin
-                .apply_volatile(&root_ctx, &[("enable_shell".to_string(), json!(next))])
-                .map_err(|e| e.to_string())?;
-            Ok(next)
+            let fiber = Arc::clone(&fiber);
+            Box::pin(async move {
+                let mut cfg = fiber.config();
+                let current = cfg
+                    .get("enable_shell")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let next = !current;
+                if let Some(obj) = cfg.as_object_mut() {
+                    obj.insert("enable_shell".to_string(), json!(next));
+                } else {
+                    cfg = json!({ "enable_shell": next });
+                }
+                fiber.update(cfg).await.map_err(|e| e.to_string())?;
+                Ok(next)
+            })
         });
         toggle
     });

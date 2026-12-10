@@ -10,16 +10,26 @@ use std::sync::{Arc, OnceLock};
 /// [`ProviderContractService`].
 ///
 /// Cross-service callers consume `"provider@1"` through [`elfin_contracts::ProviderContractClient`];
-/// host-side control-plane code (model/credential hot updates) obtains the concrete
-/// [`ProviderService`] handle via [`ProviderPlugin::service`].
-///
-/// When using the default `ReqwestTransport`, the plugin retains a shared lazily initialized
-/// transport instance so Corin `fiber.update()` restarts reuse the HTTP/2 and TLS connection pool.
+/// host-side model/credential hot updates flow through Corin's [`corin::core::Fiber::update`]
+/// volatile hot-reload lifecycle (`PROVIDER_VOLATILE_PATHS`), reusing the live [`ProviderService`]
+/// and HTTP/2 + TLS connection pool without restarting the fiber.
+/// Hot-reloadable top-level config paths supported by [`ProviderPlugin::apply_volatile`]
+/// (enabling zero-restart `fiber.update(...)` with HTTP/2 & TLS connection pool reuse).
+pub const PROVIDER_VOLATILE_PATHS: &[&str] = &[
+    "providers",
+    "models",
+    "default_model",
+    "default_timeouts",
+    "default_retry",
+    "default_limits",
+];
+
 #[derive(Clone, Default)]
 pub struct ProviderPlugin {
     transport: Option<Arc<dyn HttpTransport>>,
     default_transport: Arc<OnceLock<Arc<dyn HttpTransport>>>,
     mounted: Arc<RwLock<Option<Arc<ProviderService>>>>,
+    last_config: Arc<RwLock<ProviderPluginConfig>>,
 }
 
 impl ProviderPlugin {
@@ -28,6 +38,7 @@ impl ProviderPlugin {
             transport: None,
             default_transport: Arc::new(OnceLock::new()),
             mounted: Arc::new(RwLock::new(None)),
+            last_config: Arc::new(RwLock::new(ProviderPluginConfig::default())),
         }
     }
 
@@ -37,6 +48,7 @@ impl ProviderPlugin {
             transport: Some(transport),
             default_transport: Arc::new(OnceLock::new()),
             mounted: Arc::new(RwLock::new(None)),
+            last_config: Arc::new(RwLock::new(ProviderPluginConfig::default())),
         }
     }
 
@@ -91,10 +103,93 @@ impl Plugin for ProviderPlugin {
         Ok(raw)
     }
 
+    fn volatile_paths(&self) -> Vec<String> {
+        PROVIDER_VOLATILE_PATHS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect()
+    }
+
+    fn apply_volatile(&self, _ctx: &Ctx, values: &[(String, Config)]) -> corin::core::Result<()> {
+        let svc = self
+            .service()
+            .ok_or_else(|| -> corin::core::Error { "elfin-provider is not mounted".into() })?;
+        let mut candidate = self.last_config.read().clone();
+        for (path, val) in values {
+            match path.as_str() {
+                "providers" => {
+                    candidate.providers = if val.is_null() {
+                        Default::default()
+                    } else {
+                        serde_json::from_value(val.clone()).map_err(|e| {
+                            format!("invalid volatile provider config `providers`: {e}")
+                        })?
+                    };
+                }
+                "models" => {
+                    candidate.models = if val.is_null() {
+                        Default::default()
+                    } else {
+                        serde_json::from_value(val.clone()).map_err(|e| {
+                            format!("invalid volatile provider config `models`: {e}")
+                        })?
+                    };
+                }
+                "default_model" => {
+                    candidate.default_model = if val.is_null() {
+                        None
+                    } else {
+                        serde_json::from_value(val.clone()).map_err(|e| {
+                            format!("invalid volatile provider config `default_model`: {e}")
+                        })?
+                    };
+                }
+                "default_timeouts" => {
+                    candidate.default_timeouts = if val.is_null() {
+                        Default::default()
+                    } else {
+                        serde_json::from_value(val.clone()).map_err(|e| {
+                            format!("invalid volatile provider config `default_timeouts`: {e}")
+                        })?
+                    };
+                }
+                "default_retry" => {
+                    candidate.default_retry = if val.is_null() {
+                        Default::default()
+                    } else {
+                        serde_json::from_value(val.clone()).map_err(|e| {
+                            format!("invalid volatile provider config `default_retry`: {e}")
+                        })?
+                    };
+                }
+                "default_limits" => {
+                    candidate.default_limits = if val.is_null() {
+                        Default::default()
+                    } else {
+                        serde_json::from_value(val.clone()).map_err(|e| {
+                            format!("invalid volatile provider config `default_limits`: {e}")
+                        })?
+                    };
+                }
+                other => {
+                    return Err(format!("unknown volatile provider config path `{other}`").into());
+                }
+            }
+        }
+        if let Err(issues) = validate_config_complete(&candidate) {
+            return Err(format!("invalid elfin-provider config: {}", issues.join("; ")).into());
+        }
+        svc.apply_config(&candidate)
+            .map_err(|e| -> corin::core::Error { e.to_string().into() })?;
+        *self.last_config.write() = candidate;
+        Ok(())
+    }
+
     fn apply(&self, ctx: Ctx, config: Config) -> BoxFuture<corin::core::Result<()>> {
         let transport = self.transport.clone();
         let default_transport = Arc::clone(&self.default_transport);
         let mounted = Arc::clone(&self.mounted);
+        let last_config = Arc::clone(&self.last_config);
         Box::pin(async move {
             let transport = match transport {
                 Some(t) => t,
@@ -112,6 +207,7 @@ impl Plugin for ProviderPlugin {
             };
             let service = Arc::new(ProviderService::with_ctx(&ctx, transport));
 
+            let mut active_cfg = ProviderPluginConfig::default();
             if !config.is_null() {
                 let parsed: ProviderPluginConfig =
                     serde_json::from_value(config).map_err(|e| -> corin::core::Error {
@@ -120,9 +216,11 @@ impl Plugin for ProviderPlugin {
                 service
                     .apply_config(&parsed)
                     .map_err(|e| -> corin::core::Error { e.to_string().into() })?;
+                active_cfg = parsed;
             }
 
             ProviderContractService::provide(&ctx, Arc::clone(&service))?;
+            *last_config.write() = active_cfg;
             *mounted.write() = Some(Arc::clone(&service));
             let mounted_clear = Arc::clone(&mounted);
             ctx.effect(move |_| {
@@ -135,5 +233,98 @@ impl Plugin for ProviderPlugin {
             });
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use corin::core::App;
+    use elfin_contracts::ProviderContractClient;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn fiber_update_hot_reloads_provider_without_restarting_service() {
+        let app = App::new();
+        let plugin = ProviderPlugin::new();
+        let initial = json!({
+            "providers": {
+                "openai": {
+                    "api": "openai-completions",
+                    "base_url": "https://api.openai.com/v1"
+                }
+            },
+            "models": {
+                "openai/gpt-4o": {
+                    "provider": "openai",
+                    "id": "gpt-4o"
+                }
+            },
+            "default_model": "openai/gpt-4o"
+        });
+        let fiber = app
+            .plugin(Arc::new(plugin.clone()), initial)
+            .await
+            .expect("mount");
+        let service_before = plugin.service().expect("mounted service");
+
+        let updated = json!({
+            "providers": {
+                "openai": {
+                    "api": "openai-completions",
+                    "base_url": "https://api.openai.com/v1"
+                }
+            },
+            "models": {
+                "openai/gpt-4o": {
+                    "provider": "openai",
+                    "id": "gpt-4o"
+                },
+                "openai/gpt-4o-mini": {
+                    "provider": "openai",
+                    "id": "gpt-4o-mini"
+                }
+            },
+            "default_model": "openai/gpt-4o-mini"
+        });
+        fiber.update(updated).await.expect("volatile fiber.update");
+
+        let service_after = plugin.service().expect("mounted service after update");
+        assert!(
+            Arc::ptr_eq(&service_before, &service_after),
+            "volatile fiber.update should hot-reload in place without restarting ProviderService"
+        );
+
+        let client = ProviderContractClient::new(&app.root);
+        let models = client.list_models().await.expect("list_models");
+        assert_eq!(models.len(), 2);
+        assert!(models.iter().any(|m| m.id == "gpt-4o-mini"));
+
+        // Invalid volatile update must fail closed and leave prior valid config intact.
+        let invalid = json!({
+            "providers": {
+                "openai": {
+                    "api": "openai-completions",
+                    "base_url": "https://api.openai.com/v1"
+                }
+            },
+            "models": {
+                "bad/model": {
+                    "provider": "missing-provider",
+                    "id": "x"
+                }
+            }
+        });
+        assert!(
+            fiber.update(invalid).await.is_err(),
+            "invalid volatile config must fail closed"
+        );
+        let models_after_err = client
+            .list_models()
+            .await
+            .expect("list_models after failed update");
+        assert_eq!(models_after_err.len(), 2);
+
+        app.close().await;
     }
 }

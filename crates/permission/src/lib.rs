@@ -13,6 +13,7 @@ pub mod interceptor;
 pub mod plugin;
 pub mod rules;
 pub mod service;
+mod store;
 
 pub use config::{
     permission_config_schema, validate_config, PermissionPluginConfig, PERMISSION_VOLATILE_PATHS,

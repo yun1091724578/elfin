@@ -136,6 +136,7 @@ const INTRA_CRATE_MODULE_TIERS: &[ModuleTierSpec] = &[
         tier: 0,
     },
     mod_tier("permission", "classifier", 1),
+    mod_tier("permission", "store", 1),
     mod_tier("permission", "service", 2),
     mod_tier("permission", "plugin", 3),
     mod_tier("permission", "interceptor", 3),
@@ -467,6 +468,7 @@ const INTRA_CRATE_MODULE_TIERS: &[ModuleTierSpec] = &[
     },
     // --- cli ---
     mod_tier("cli", "config", 0),
+    mod_tier("cli", "prompt", 0),
     ModuleTierSpec {
         crate_dir: "cli",
         module_prefix: "editor",

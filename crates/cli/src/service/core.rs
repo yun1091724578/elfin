@@ -1,7 +1,9 @@
 use crate::config::{resolve_ui_mode, CliPluginConfig, ResolvedUiMode};
 use crate::io::TerminalIo;
 use crate::render::{Renderer, TurnStats};
-use corin::core::{to_error_payload, AsyncStream, CallOptions, CancelToken, Ctx, ResolveError};
+use corin::core::{
+    to_error_payload, AsyncStream, BoxFuture, CallOptions, CancelToken, Ctx, ResolveError,
+};
 use elfin_contracts::{EngineContractClient, PermissionContractClient, ProviderContractClient};
 use elfin_engine::{AgentEventEnvelope, EngineErrorKind, RunRequest, RunResult, RunStatus};
 use elfin_ir::{SteerRequest, UserContent};
@@ -10,8 +12,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 pub type ProviderConfigUpdater =
-    Arc<dyn Fn(&ProviderPluginConfig) -> Result<(), String> + Send + Sync>;
-pub type ShellToggleFn = Arc<dyn Fn() -> Result<bool, String> + Send + Sync>;
+    Arc<dyn Fn(ProviderPluginConfig) -> BoxFuture<Result<(), String>> + Send + Sync>;
+pub type ShellToggleFn = Arc<dyn Fn() -> BoxFuture<Result<bool, String>> + Send + Sync>;
 
 pub const CLI_SERVICE_KEY: &str = "cli@1";
 
