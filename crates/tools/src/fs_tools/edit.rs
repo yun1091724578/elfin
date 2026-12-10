@@ -13,31 +13,24 @@ use std::path::PathBuf;
 pub(crate) fn edit_file_spec() -> ToolSpec {
     ToolSpec::serial(ToolDefinition {
         name: "edit_file".to_string(),
-        description: "Replace exact text in a workspace file (preserves BOM/CRLF), apply atomic multi-hunk edits, overwrite, or create a file.".to_string(),
+        description: "Make precise targeted text replacements in a workspace file (preserves BOM/CRLF). Batch multiple changes to one file in a single call via edits[]. Use write_file to create or overwrite whole files, and apply_patch for multi-file edits.".to_string(),
         parameters: json!({
             "type": "object",
             "properties": {
                 "path": {
                     "type": "string",
-                    "description": "Workspace file path."
-                },
-                "old_text": {
-                    "type": "string",
-                    "description": "Exact text to replace (unique unless replace_all)."
-                },
-                "new_text": {
-                    "type": "string",
-                    "description": "Replacement or full file text."
+                    "description": "Workspace-relative file path."
                 },
                 "edits": {
                     "type": "array",
-                    "description": "Atomic sequential [{old_text, new_text, replace_all?}] hunks.",
+                    "minItems": 1,
+                    "description": "One or more atomic sequential exact replacements [{old_text, new_text, replace_all?}]. Keep old_text exact, concise, and unique in the file.",
                     "items": {
                         "type": "object",
                         "properties": {
                             "old_text": {
                                 "type": "string",
-                                "description": "Exact text to replace."
+                                "description": "Exact text to replace (must be unique unless replace_all is true)."
                             },
                             "new_text": {
                                 "type": "string",
@@ -45,27 +38,15 @@ pub(crate) fn edit_file_spec() -> ToolSpec {
                             },
                             "replace_all": {
                                 "type": "boolean",
-                                "description": "Replace all matches."
+                                "description": "Replace all occurrences (default: false)."
                             }
                         },
                         "required": ["old_text", "new_text"],
                         "additionalProperties": false
                     }
-                },
-                "replace_all": {
-                    "type": "boolean",
-                    "description": "Replace all matches (default: false)."
-                },
-                "create_if_missing": {
-                    "type": "boolean",
-                    "description": "Create file if missing (default: false)."
-                },
-                "overwrite": {
-                    "type": "boolean",
-                    "description": "Replace full existing file with new_text (default: false)."
                 }
             },
-            "required": ["path"],
+            "required": ["path", "edits"],
             "additionalProperties": false
         }),
         strict: None,
@@ -116,6 +97,34 @@ pub(crate) fn exec_edit_file(
     }
 }
 
+/// Normalize common model argument quirks (stringified `edits` JSON or single-object `edits`)
+/// while keeping the advertised schema minimal (`path` + `edits[]`).
+fn normalize_edit_args(mut args: Value) -> Value {
+    if let Some(obj) = args.as_object_mut() {
+        if let Some(raw_edits) = obj.get("edits").cloned() {
+            match raw_edits {
+                Value::String(s) => {
+                    if let Ok(parsed) = serde_json::from_str::<Value>(&s) {
+                        if parsed.is_array() {
+                            obj.insert("edits".to_string(), parsed);
+                        } else if parsed.is_object() {
+                            obj.insert("edits".to_string(), Value::Array(vec![parsed]));
+                        }
+                    }
+                }
+                Value::Object(single) => {
+                    obj.insert(
+                        "edits".to_string(),
+                        Value::Array(vec![Value::Object(single)]),
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+    args
+}
+
 fn exec_edit_file_inner(
     sandbox: &WorkspaceSandbox,
     cfg: &ToolsPluginConfig,
@@ -131,7 +140,7 @@ fn exec_edit_file_inner(
     if cancel.is_cancelled() {
         return Err("edit_file cancelled".to_string());
     }
-    let parsed: EditFileArgs = match serde_json::from_value(args) {
+    let parsed: EditFileArgs = match serde_json::from_value(normalize_edit_args(args)) {
         Ok(a) => a,
         Err(e) => {
             return Ok(ToolExecutionOutput::err_text(format!(
@@ -822,4 +831,50 @@ fn explain_old_text_mismatch(rel: &str, body: &str, old: &str) -> String {
         ));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edit_file_schema_exposes_only_canonical_path_and_edits_while_runtime_normalizes() {
+        let spec = edit_file_spec();
+        let props = spec.definition.parameters["properties"]
+            .as_object()
+            .expect("properties object");
+        let mut keys: Vec<&str> = props.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, vec!["edits", "path"]);
+        assert_eq!(
+            spec.definition.parameters["required"],
+            json!(["path", "edits"])
+        );
+
+        // Stringified JSON edits array normalizes cleanly.
+        let stringified = normalize_edit_args(json!({
+            "path": "a.rs",
+            "edits": r#"[{"old_text":"a","new_text":"b"}]"#
+        }));
+        let parsed: EditFileArgs = serde_json::from_value(stringified).expect("parse stringified");
+        assert_eq!(parsed.edits.as_ref().map(Vec::len), Some(1));
+
+        // Single-object edits normalizes into a 1-element array.
+        let single_obj = normalize_edit_args(json!({
+            "path": "a.rs",
+            "edits": { "old_text": "a", "new_text": "b" }
+        }));
+        let parsed2: EditFileArgs = serde_json::from_value(single_obj).expect("parse single obj");
+        assert_eq!(parsed2.edits.as_ref().map(Vec::len), Some(1));
+
+        // Legacy top-level old_text/new_text still parses at runtime for model fault-tolerance.
+        let legacy: EditFileArgs = serde_json::from_value(normalize_edit_args(json!({
+            "path": "a.rs",
+            "old_text": "a",
+            "new_text": "b"
+        })))
+        .expect("parse legacy");
+        assert_eq!(legacy.old_text.as_deref(), Some("a"));
+        assert_eq!(legacy.new_text.as_deref(), Some("b"));
+    }
 }

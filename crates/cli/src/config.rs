@@ -603,6 +603,18 @@ pub fn has_configured_api_key(args: &CliArgs) -> bool {
     }
 }
 
+fn format_clean_workspace_path(path: &std::path::Path) -> String {
+    let raw = path.to_string_lossy();
+    let stripped = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        raw.into_owned()
+    };
+    stripped.replace('\\', "/")
+}
+
 pub fn build_dynamic_workspace_system_prompt(
     workspace: &str,
     enable_shell: bool,
@@ -610,48 +622,72 @@ pub fn build_dynamic_workspace_system_prompt(
 ) -> String {
     let root =
         std::fs::canonicalize(workspace).unwrap_or_else(|_| std::path::PathBuf::from(workspace));
+    let clean_ws = format_clean_workspace_path(&root);
     let os = std::env::consts::OS;
     let arch = std::env::consts::ARCH;
     let shell_note = if cfg!(windows) {
         if enable_shell {
             "cmd.exe (enabled)"
         } else {
-            "cmd.exe (disabled; use file/search tools)"
+            "disabled (use file/search tools)"
         }
     } else if enable_shell {
         "sh (enabled)"
     } else {
-        "sh (disabled; use file/search tools)"
+        "disabled (use file/search tools)"
     };
     let mode_note = if read_only { "read-only" } else { "read-write" };
-    let mut prompt = format!(
-        "You are elfin, a concise AI coding agent.\n\
-         Environment: os={os}/{arch}, shell={shell_note}, mode={mode_note}, workspace={}",
-        root.display()
-    );
-    if let Some(branch) = read_git_branch(&root) {
-        prompt.push_str(&format!("\nGit HEAD: {branch}"));
+
+    let mut rules = vec![
+        "Inspect relevant files with search_files, read_file, or list_dir before answering or editing; never guess file contents.",
+        "Prefer dedicated file/search tools over shell for listing, searching, and reading files.",
+        "Use workspace-relative paths for all tool calls and cite file paths clearly in responses.",
+    ];
+    if !read_only {
+        rules.push(
+            "Choose the right edit tool: use edit_file (batching multiple changes to one file in edits[]) for targeted edits, apply_patch for atomic multi-file changes, and write_file for creating or replacing a whole file.",
+        );
+        rules.push(
+            "Keep each edits[].old_text exact, concise, and unique in the file; keep edits minimal and scoped to the user's request without touching unrelated code.",
+        );
+        if enable_shell {
+            rules.push(
+                "After making code changes, run the narrowest relevant check or test to verify your edits before concluding.",
+            );
+        }
     }
-    for name in ["AGENTS.md", "CLAUDE.md"] {
+    rules.push("Be concise and factual; report blockers or verification failures directly.");
+
+    let rules_block = rules
+        .into_iter()
+        .map(|r| format!("- {r}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let mut prompt = format!(
+        "You are elfin, a concise, high-precision AI coding agent.\n\n\
+         <environment>\n\
+         os={os}/{arch}\n\
+         shell={shell_note}\n\
+         mode={mode_note}\n\
+         workspace={clean_ws}\n\
+         </environment>\n\n\
+         <rules>\n\
+         {rules_block}\n\
+         </rules>"
+    );
+
+    // Load at most ONE project instruction file per workspace root in strict priority order
+    // (`AGENTS.override.md > AGENTS.md > CLAUDE.md`) to avoid duplicating mirrored instructions.
+    for name in ["AGENTS.override.md", "AGENTS.md", "CLAUDE.md"] {
         if let Some(doc) = read_bounded_instruction_file(&root.join(name), 4096) {
-            prompt.push_str(&format!("\n\n[{name}]\n{doc}"));
+            prompt.push_str(&format!(
+                "\n\n<project_context>\n<project_instructions path=\"{name}\">\n{doc}\n</project_instructions>\n</project_context>"
+            ));
+            break;
         }
     }
     prompt
-        .push_str("\n\nUse the mounted workspace tools to inspect files before answering questions or making changes.");
-    prompt
-}
-
-fn read_git_branch(root: &std::path::Path) -> Option<String> {
-    let raw = std::fs::read_to_string(root.join(".git").join("HEAD")).ok()?;
-    let trimmed = raw.trim();
-    if let Some(branch) = trimmed.strip_prefix("ref: refs/heads/") {
-        Some(branch.to_string())
-    } else if trimmed.len() >= 8 {
-        Some(trimmed[..8].to_string())
-    } else {
-        None
-    }
 }
 
 fn read_bounded_instruction_file(path: &std::path::Path, max_bytes: usize) -> Option<String> {
@@ -925,7 +961,7 @@ mod tests {
     }
 
     #[test]
-    fn dynamic_workspace_system_prompt_discovers_git_and_instruction_files() {
+    fn dynamic_workspace_system_prompt_is_structured_cache_stable_and_deduplicates_instructions() {
         let dir = std::env::temp_dir().join(format!("elfin_cli_dyn_prompt_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join(".git")).expect("create .git");
@@ -933,17 +969,34 @@ mod tests {
         std::fs::write(dir.join("AGENTS.md"), "Always run xtask test.").expect("write AGENTS");
         std::fs::write(dir.join("CLAUDE.md"), "Keep edits minimal.").expect("write CLAUDE");
 
-        let prompt = build_dynamic_workspace_system_prompt(&dir.to_string_lossy(), false, true);
-        assert!(prompt.contains("mode=read-only"), "{prompt}");
-        assert!(prompt.contains("Git HEAD: feat/batch4"), "{prompt}");
+        let prompt = build_dynamic_workspace_system_prompt(&dir.to_string_lossy(), true, false);
+        assert!(prompt.contains("<environment>"), "{prompt}");
+        assert!(prompt.contains("mode=read-write"), "{prompt}");
+        assert!(prompt.contains("<rules>"), "{prompt}");
+        assert!(prompt.contains("apply_patch"), "{prompt}");
+        // Prefix cache stability: never embed volatile Git HEAD or Windows `\\?\` verbatim prefix.
+        assert!(!prompt.contains("Git HEAD"), "{prompt}");
+        assert!(!prompt.contains(r"\\?\"), "{prompt}");
+        // Priority deduplication: AGENTS.md shadows CLAUDE.md (never inject both).
         assert!(
-            prompt.contains("[AGENTS.md]\nAlways run xtask test."),
+            prompt.contains("<project_instructions path=\"AGENTS.md\">\nAlways run xtask test."),
             "{prompt}"
         );
+        assert!(!prompt.contains("CLAUDE.md"), "{prompt}");
+
+        // AGENTS.override.md shadows AGENTS.md.
+        std::fs::write(dir.join("AGENTS.override.md"), "Local override rule.")
+            .expect("write override");
+        let overridden = build_dynamic_workspace_system_prompt(&dir.to_string_lossy(), false, true);
+        assert!(overridden.contains("mode=read-only"), "{overridden}");
         assert!(
-            prompt.contains("[CLAUDE.md]\nKeep edits minimal."),
-            "{prompt}"
+            overridden.contains(
+                "<project_instructions path=\"AGENTS.override.md\">\nLocal override rule."
+            ),
+            "{overridden}"
         );
+        assert!(!overridden.contains("AGENTS.md"), "{overridden}");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
