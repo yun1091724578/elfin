@@ -52,6 +52,9 @@ pub(crate) fn edit_file_spec() -> ToolSpec {
         strict: None,
     })
     .with_source("builtin")
+    .with_usage_hint(
+        "Use edit_file (batching multiple changes to one file in edits[]) for targeted edits; keep each old_text exact, concise, and unique.",
+    )
 }
 
 #[derive(Deserialize)]

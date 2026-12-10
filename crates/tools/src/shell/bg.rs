@@ -272,6 +272,9 @@ pub(crate) fn proc_start_spec(cfg: &ToolsPluginConfig) -> ToolSpec {
     .with_destructive(true)
     .with_open_world(true)
     .with_source("builtin")
+    .with_usage_hint(
+        "Use proc_start / proc_poll / proc_kill for long-running dev servers or watchers instead of blocking shell.",
+    )
 }
 
 pub(crate) fn proc_poll_spec() -> ToolSpec {

@@ -59,6 +59,9 @@ pub(crate) fn read_artifact_spec() -> ToolSpec {
         strict: None,
     })
     .with_source("builtin")
+    .with_usage_hint(
+        "Use read_artifact(artifact_id, offset_bytes, max_bytes) to inspect pruned tool outputs referenced by `-> artifact: art_*`.",
+    )
 }
 
 /// Concrete Tier-1 `tools@1` service backed by a canonical [`WorkspaceSandbox`] and a shared

@@ -45,6 +45,9 @@ pub(crate) fn apply_patch_spec() -> ToolSpec {
     })
     .with_destructive(true)
     .with_source("builtin")
+    .with_usage_hint(
+        "Use apply_patch for atomic multi-file additions, updates, and deletions in a single call.",
+    )
 }
 
 #[derive(Deserialize)]

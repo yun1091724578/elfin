@@ -48,6 +48,9 @@ pub(crate) fn write_file_spec() -> ToolSpec {
     })
     .with_idempotent(true)
     .with_source("builtin")
+    .with_usage_hint(
+        "Use write_file for creating new files or replacing an entire existing file.",
+    )
 }
 
 /// Execute `write_file` inside the workspace sandbox with cooperative cancellation.

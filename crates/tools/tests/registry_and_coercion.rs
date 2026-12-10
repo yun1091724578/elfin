@@ -71,6 +71,7 @@ async fn unified_schema_coercion_and_custom_tool_handler_registration() {
                 strict: None,
             })
             .with_source("custom")
+            .with_usage_hint("Use count_lines to verify line budgets without reading full files.")
         }
 
         fn execute(
@@ -122,11 +123,24 @@ async fn unified_schema_coercion_and_custom_tool_handler_registration() {
     assert!(svc.register_tool(Arc::new(ShadowBuiltinTool)).is_err());
     assert!(svc.register_tool(Arc::new(CountLinesTool)).is_err());
 
-    // 2. Custom tool appears in canonical list() and receives coerced arguments.
-    assert!(svc
-        .list()
+    // 2. Custom tool appears in canonical list() with its usage_hint and receives coerced arguments.
+    let listed = svc.list();
+    let custom_spec = listed
         .iter()
-        .any(|s| s.definition.name == "count_lines"));
+        .find(|s| s.definition.name == "count_lines")
+        .expect("count_lines in list()");
+    assert_eq!(
+        custom_spec.usage_hint.as_deref(),
+        Some("Use count_lines to verify line budgets without reading full files.")
+    );
+    assert!(
+        listed
+            .iter()
+            .find(|s| s.definition.name == "edit_file")
+            .and_then(|s| s.usage_hint.as_deref())
+            .is_some(),
+        "built-in edit_file should expose usage_hint"
+    );
     let custom_out = svc
         .execute(
             exec_req(

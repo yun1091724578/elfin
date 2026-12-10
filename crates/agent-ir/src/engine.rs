@@ -75,6 +75,10 @@ pub struct ToolSpec {
     /// Extended governance annotations flattened on the wire for backward-compatible JSON.
     #[serde(default, flatten)]
     pub annotations: ToolAnnotations,
+    /// Optional concise usage guideline contributed by this tool for host system-prompt `<rules>`
+    /// aggregation (never serialized inside `ToolDefinition`, keeping provider tool schemas minimal).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_hint: Option<String>,
 }
 
 impl ToolSpec {
@@ -84,6 +88,7 @@ impl ToolSpec {
             parallel_safe: false,
             read_only: false,
             annotations: ToolAnnotations::default(),
+            usage_hint: None,
         }
     }
 
@@ -93,6 +98,7 @@ impl ToolSpec {
             parallel_safe: true,
             read_only: false,
             annotations: ToolAnnotations::default(),
+            usage_hint: None,
         }
     }
 
@@ -105,6 +111,7 @@ impl ToolSpec {
                 idempotent: true,
                 ..ToolAnnotations::default()
             },
+            usage_hint: None,
         }
     }
 
@@ -120,6 +127,11 @@ impl ToolSpec {
 
     pub fn with_idempotent(mut self, idempotent: bool) -> Self {
         self.annotations.idempotent = idempotent;
+        self
+    }
+
+    pub fn with_usage_hint(mut self, hint: impl Into<String>) -> Self {
+        self.usage_hint = Some(hint.into());
         self
     }
 

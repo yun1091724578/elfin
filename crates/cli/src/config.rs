@@ -635,6 +635,22 @@ pub fn build_dynamic_workspace_system_prompt_with_read_dirs(
     enable_shell: bool,
     read_only: bool,
 ) -> String {
+    build_dynamic_workspace_system_prompt_with_hints(
+        workspace,
+        extra_read_dirs,
+        &[],
+        enable_shell,
+        read_only,
+    )
+}
+
+pub fn build_dynamic_workspace_system_prompt_with_hints(
+    workspace: &str,
+    extra_read_dirs: &[String],
+    tool_hints: &[String],
+    enable_shell: bool,
+    read_only: bool,
+) -> String {
     let root =
         std::fs::canonicalize(workspace).unwrap_or_else(|_| std::path::PathBuf::from(workspace));
     let clean_ws = format_clean_workspace_path(&root);
@@ -665,25 +681,42 @@ pub fn build_dynamic_workspace_system_prompt_with_read_dirs(
     };
     let mode_note = if read_only { "read-only" } else { "read-write" };
 
-    let mut rules = vec![
+    let mut rules: Vec<String> = Vec::new();
+    let mut push_unique = |rule: &str| {
+        let trimmed = rule.trim();
+        if !trimmed.is_empty() && !rules.iter().any(|r| r == trimmed) {
+            rules.push(trimmed.to_string());
+        }
+    };
+    push_unique(
         "Inspect relevant files with search_files, read_file, or list_dir before answering or editing; never guess file contents.",
+    );
+    push_unique(
         "Prefer dedicated file/search tools over shell for listing, searching, and reading files.",
+    );
+    push_unique(
         "Use workspace-relative paths for all tool calls and cite file paths clearly in responses.",
-    ];
-    if !read_only {
-        rules.push(
+    );
+    if !tool_hints.is_empty() {
+        for hint in tool_hints {
+            push_unique(hint);
+        }
+    } else if !read_only {
+        push_unique(
             "Choose the right edit tool: use edit_file (batching multiple changes to one file in edits[]) for targeted edits, apply_patch for atomic multi-file changes, and write_file for creating or replacing a whole file.",
         );
-        rules.push(
-            "Keep each edits[].old_text exact, concise, and unique in the file; keep edits minimal and scoped to the user's request without touching unrelated code.",
+    }
+    if !read_only {
+        push_unique(
+            "Keep edits minimal and scoped to the user's request without touching unrelated code.",
         );
         if enable_shell {
-            rules.push(
+            push_unique(
                 "After making code changes, run the narrowest relevant check or test to verify your edits before concluding.",
             );
         }
     }
-    rules.push("Be concise and factual; report blockers or verification failures directly.");
+    push_unique("Be concise and factual; report blockers or verification failures directly.");
 
     let rules_block = rules
         .into_iter()
@@ -1029,6 +1062,31 @@ mod tests {
             "{overridden}"
         );
         assert!(!overridden.contains("AGENTS.md"), "{overridden}");
+
+        // Dynamic tool hints aggregate and deduplicate cleanly into `<rules>`.
+        let hints = vec![
+            "Use custom_lint before committing.".to_string(),
+            "Use custom_lint before committing.".to_string(),
+            "Use apply_patch for multi-file edits.".to_string(),
+        ];
+        let with_hints = build_dynamic_workspace_system_prompt_with_hints(
+            &dir.to_string_lossy(),
+            &[],
+            &hints,
+            true,
+            false,
+        );
+        assert_eq!(
+            with_hints
+                .matches("Use custom_lint before committing.")
+                .count(),
+            1,
+            "{with_hints}"
+        );
+        assert!(
+            with_hints.contains("- Use apply_patch for multi-file edits."),
+            "{with_hints}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

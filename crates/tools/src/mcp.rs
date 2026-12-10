@@ -708,6 +708,7 @@ impl McpClient {
                         open_world,
                         source: Some(format!("mcp:{}", self.config.name)),
                     },
+                    usage_hint: None,
                 });
             }
             match result

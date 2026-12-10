@@ -1,5 +1,5 @@
 use crate::config::{
-    build_dynamic_workspace_system_prompt_with_read_dirs, build_provider_config, CliArgs,
+    build_dynamic_workspace_system_prompt_with_hints, build_provider_config, CliArgs,
 };
 use crate::io::{TerminalApprovalProvider, TerminalIo};
 use crate::plugin::CliPlugin;
@@ -416,14 +416,23 @@ async fn bootstrap_app_inner(
 
     let effective_system_prompt = match (args.workspace.as_deref(), args.system_explicit) {
         (Some(ws), false) => {
+            let tool_hints: Vec<String> = elfin_contracts::ToolsContractClient::new(&app.root)
+                .list()
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|spec| !args.read_only || spec.read_only)
+                .filter_map(|spec| spec.usage_hint)
+                .collect();
             let ws_owned = ws.to_string();
             let extra_read_dirs = args.extra_read_dirs.clone();
             let enable_shell = args.enable_shell;
             let read_only = args.read_only;
             corin::core::run_blocking_io(CancelToken::new(), move |_| {
-                build_dynamic_workspace_system_prompt_with_read_dirs(
+                build_dynamic_workspace_system_prompt_with_hints(
                     &ws_owned,
                     &extra_read_dirs,
+                    &tool_hints,
                     enable_shell,
                     read_only,
                 )
