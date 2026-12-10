@@ -101,19 +101,19 @@ pub fn validate_config_static(cfg: &ProviderPluginConfig) -> std::result::Result
     let mut issues = Vec::new();
 
     if let Some(timeouts) = cfg.default_timeouts {
-        if let Err(err) = crate::executor::validate_timeouts(timeouts) {
+        if let Err(err) = crate::executor_policy::validate_timeouts(timeouts) {
             issues.push(format!("default_timeouts: {}", err.message));
         }
     }
 
     if let Some(retry) = cfg.default_retry {
-        if let Err(err) = crate::executor::validate_retry(retry) {
+        if let Err(err) = crate::executor_policy::validate_retry(retry) {
             issues.push(format!("default_retry.{}", err.message));
         }
     }
 
     if let Some(limits) = cfg.default_limits {
-        if let Err(err) = crate::executor::validate_limits(limits) {
+        if let Err(err) = crate::executor_policy::validate_limits(limits) {
             issues.push(format!("default_limits: {}", err.message));
         }
     }

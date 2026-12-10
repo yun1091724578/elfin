@@ -16,6 +16,7 @@ pub mod plugin;
 pub mod policy;
 mod prune;
 pub mod service;
+pub mod summarizer;
 #[cfg(test)]
 mod tests;
 
@@ -32,11 +33,11 @@ pub use error::{
 };
 pub use estimate::estimate_context_tokens;
 pub use plugin::ContextPlugin;
-pub use policy::{
-    ContextPolicy, ContextSummarizer, ContextView, DefaultContextPolicy, PreparedContext,
-    ProviderContextSummarizer, SummarizeRequest, SummaryOutput,
-};
+pub use policy::{ContextPolicy, ContextView, DefaultContextPolicy, PreparedContext};
 pub use service::ContextService;
+pub use summarizer::{
+    ContextSummarizer, ProviderContextSummarizer, SummarizeRequest, SummaryOutput,
+};
 
 pub use elfin_ir::{
     CompactionCheckpoint, CompactionDecision, CompactionStage, ContextEstimateRequest,

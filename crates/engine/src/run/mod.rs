@@ -1,6 +1,7 @@
 //! Core ReAct run state machine decomposed by single responsibility (ADR 0002 §3):
 //! `budget`, `route`, `journal`, `settle`, `state`, `tool_phase`, `turn`.
 
+mod accumulator;
 pub(crate) mod budget;
 mod journal;
 mod recovery;

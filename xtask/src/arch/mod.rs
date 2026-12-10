@@ -228,6 +228,8 @@ mod dag;
 mod spawns;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod workflow_tests;
 mod workflows;
 
 pub(crate) use boundaries::{collect_rs_files, module_parts_for_src_file, rel_posix};

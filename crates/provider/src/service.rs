@@ -649,12 +649,12 @@ impl ProviderService {
         };
 
         let timeouts = options.timeouts.unwrap_or(default_timeouts);
-        crate::executor::validate_timeouts(timeouts)?;
+        crate::executor_policy::validate_timeouts(timeouts)?;
         let retry = options.retry.unwrap_or(default_retry);
-        crate::executor::validate_retry_for_request(retry)?;
+        crate::executor_policy::validate_retry_for_request(retry)?;
         let limits = options.limits.unwrap_or(default_limits);
-        crate::executor::validate_limits_for_request(limits)?;
-        crate::executor::validate_extra_body(&options.extra_body)?;
+        crate::executor_policy::validate_limits_for_request(limits)?;
+        crate::executor_policy::validate_extra_body(&options.extra_body)?;
         for (k, v) in &options.headers {
             crate::adapters::validate_custom_header(k, v)?;
         }

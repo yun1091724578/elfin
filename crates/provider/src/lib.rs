@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
-//! Unified multi-provider LLM plugin for `corin` (`0.2.2`).
+//! Unified multi-provider LLM plugin for `corin`.
 //!
 //! Supports:
 //! - OpenAI Chat Completions (`openai-completions`) + OpenAI-compatible third-party endpoints
@@ -12,6 +12,7 @@ pub mod adapters;
 pub mod config;
 pub mod error;
 pub mod executor;
+mod executor_policy;
 pub mod partial_json;
 pub mod plugin;
 pub mod secret;
