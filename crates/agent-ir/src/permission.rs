@@ -40,6 +40,10 @@ pub struct ApprovalResponse {
     pub approved: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// Optional least-privilege session rule selected by the user during interactive approval
+    /// (e.g. from `ApprovalRequest::suggested_rules`), registered by `permission@1` when approved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub granted_rule: Option<PermissionRule>,
 }
 
 /// Runtime permission posture controlling how non-read-only tool calls are handled.

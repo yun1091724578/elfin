@@ -39,6 +39,8 @@ pub struct ToolCallContext {
     pub annotations: elfin_ir::ToolAnnotations,
     /// Trailing identical or period-2 oscillating call streak immediately preceding this call.
     pub consecutive_identical_calls: u32,
+    /// Optional least-privilege rule suggestions propagated from `permission@1` to `approval@1`.
+    pub suggested_rules: Vec<elfin_ir::PermissionRule>,
 }
 
 /// Decision returned by [`ToolPolicy::before_tool`].
@@ -57,7 +59,11 @@ pub enum ToolDecision {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ApprovalDecision {
     Approve,
-    Deny { reason: String },
+    /// Approve this invocation and register a least-privilege session rule with `permission@1`.
+    ApproveWithRule(elfin_ir::PermissionRule),
+    Deny {
+        reason: String,
+    },
 }
 
 /// Async approval callback for tools requiring explicit confirmation (e.g. write/shell).
@@ -198,7 +204,9 @@ impl ToolPolicy for GovernedToolPolicy {
 
         Box::pin(async move {
             match provider.approve(ctx, cancel).await {
-                Ok(ApprovalDecision::Approve) => Ok(ToolDecision::Allow),
+                Ok(ApprovalDecision::Approve | ApprovalDecision::ApproveWithRule(_)) => {
+                    Ok(ToolDecision::Allow)
+                }
                 Ok(ApprovalDecision::Deny { reason }) => Ok(ToolDecision::Deny { reason }),
                 Err(err) if err.kind == EngineErrorKind::Cancelled => Err(err),
                 Err(err) => Ok(ToolDecision::Deny {

@@ -465,12 +465,27 @@ impl ApprovalProvider for TerminalApprovalProvider {
             }
             let clean_name = sanitize_terminal_text(&req.tool_name);
             let clean_args = sanitize_terminal_text(&req.arguments.to_string());
+            let primary_suggestion = req.suggested_rules.first().cloned();
+            let prompt_choices = match primary_suggestion.as_ref() {
+                Some(rule) => {
+                    let scope_label = format_suggested_rule_label(rule);
+                    format!("[y=once / p=allow {scope_label} / a=session / n=deny]")
+                }
+                None => "[y=once / a=session / n=deny]".to_string(),
+            };
             io.write_out(&format!(
-                "\n  [approve?] tool=`{clean_name}` args={clean_args} [y=once / a=session / n=deny]: "
+                "\n  [approve?] tool=`{clean_name}` args={clean_args} {prompt_choices}: "
             ));
             io.flush();
             match io.read_approval_key(cancel.clone()).await {
                 Ok(Some(ch)) => match ch.to_ascii_lowercase() {
+                    'p' => {
+                        if let Some(rule) = primary_suggestion {
+                            Ok(ApprovalDecision::ApproveWithRule(rule))
+                        } else {
+                            Ok(ApprovalDecision::Approve)
+                        }
+                    }
                     'a' => {
                         approval_svc.allow_session_tool_sync(&req.session_id, &req.tool_name);
                         Ok(ApprovalDecision::Approve)
@@ -495,6 +510,19 @@ impl ApprovalProvider for TerminalApprovalProvider {
             }
         })
     }
+}
+
+fn format_suggested_rule_label(rule: &elfin_ir::PermissionRule) -> String {
+    if let Some(prefix) = rule.command_prefix.as_deref() {
+        return format!("`{}`*", sanitize_terminal_text(prefix));
+    }
+    if let Some(glob) = rule.path_glob.as_deref() {
+        return format!("`{}`", sanitize_terminal_text(glob));
+    }
+    if let Some(src) = rule.source_pattern.as_deref() {
+        return format!("`{}`", sanitize_terminal_text(src));
+    }
+    format!("`{}`", sanitize_terminal_text(&rule.tool_pattern))
 }
 
 #[cfg(test)]
@@ -528,5 +556,34 @@ mod tests {
         let sh_preview = format_approval_preview("shell", &json!({ "command": "cargo test" }))
             .expect("shell preview");
         assert!(sh_preview.contains("$ cargo test"), "{sh_preview}");
+    }
+
+    #[test]
+    fn format_suggested_rule_label_formats_prefix_glob_and_source() {
+        let prefix_rule = elfin_ir::PermissionRule {
+            id: "r1".to_string(),
+            effect: elfin_ir::PermissionRuleEffect::Allow,
+            scope: elfin_ir::PermissionScope::Session,
+            tool_pattern: "shell".to_string(),
+            path_glob: None,
+            command_prefix: Some("cargo test".to_string()),
+            source_pattern: None,
+            domain_glob: None,
+            reason: None,
+        };
+        assert_eq!(format_suggested_rule_label(&prefix_rule), "`cargo test`*");
+
+        let glob_rule = elfin_ir::PermissionRule {
+            id: "r2".to_string(),
+            effect: elfin_ir::PermissionRuleEffect::Allow,
+            scope: elfin_ir::PermissionScope::Session,
+            tool_pattern: "edit_file".to_string(),
+            path_glob: Some("crates/tools/*".to_string()),
+            command_prefix: None,
+            source_pattern: None,
+            domain_glob: None,
+            reason: None,
+        };
+        assert_eq!(format_suggested_rule_label(&glob_rule), "`crates/tools/*`");
     }
 }

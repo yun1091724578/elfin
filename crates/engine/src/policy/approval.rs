@@ -80,12 +80,14 @@ impl ApprovalContract for SessionApprovalService {
             return Ok(ApprovalResponse {
                 approved: true,
                 reason: Some("allowed by session rule".to_string()),
+                granted_rule: None,
             });
         }
         let Some(fallback) = self.fallback.as_ref().map(Arc::clone) else {
             return Ok(ApprovalResponse {
                 approved: false,
                 reason: Some("no approval rule or fallback provider (fail-closed)".to_string()),
+                granted_rule: None,
             });
         };
         let tool_ctx = ToolCallContext {
@@ -99,15 +101,23 @@ impl ApprovalContract for SessionApprovalService {
             parallel_safe: req.parallel_safe,
             annotations: req.annotations,
             consecutive_identical_calls: req.consecutive_identical_calls,
+            suggested_rules: req.suggested_rules,
         };
         match fallback.approve(tool_ctx, ctx.cancel().clone()).await {
             Ok(ApprovalDecision::Approve) => Ok(ApprovalResponse {
                 approved: true,
                 reason: None,
+                granted_rule: None,
+            }),
+            Ok(ApprovalDecision::ApproveWithRule(rule)) => Ok(ApprovalResponse {
+                approved: true,
+                reason: None,
+                granted_rule: Some(rule),
             }),
             Ok(ApprovalDecision::Deny { reason }) => Ok(ApprovalResponse {
                 approved: false,
                 reason: Some(reason),
+                granted_rule: None,
             }),
             Err(err) if err.kind == EngineErrorKind::Cancelled => {
                 Err(ErrorPayload::new(err.message)
@@ -119,6 +129,7 @@ impl ApprovalContract for SessionApprovalService {
             Err(err) => Ok(ApprovalResponse {
                 approved: false,
                 reason: Some(format!("approval fallback error (fail-closed): {err}")),
+                granted_rule: None,
             }),
         }
     }
@@ -387,6 +398,7 @@ mod tests {
                         source: Some("builtin".to_string()),
                     },
                     consecutive_identical_calls: 0,
+                    suggested_rules: Vec::new(),
                 },
                 caller_cancel,
             )

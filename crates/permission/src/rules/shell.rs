@@ -471,7 +471,13 @@ pub fn is_safe_readonly_shell_command(arguments: &Value, extra_deny_paths: &[Str
     if trimmed.is_empty() || trimmed.contains('\0') {
         return false;
     }
-    if has_unquoted_redirect_or_substitution(trimmed) {
+    // Fail-closed on any redirection operator (`>` / `<`) anywhere in the command (even inside
+    // single quotes, because Windows `cmd.exe` does not treat `'` as a quoting delimiter), as well
+    // as any command substitution (`$(...)` or backticks).
+    if trimmed.contains('>')
+        || trimmed.contains('<')
+        || has_unquoted_redirect_or_substitution(trimmed)
+    {
         return false;
     }
     let subcmds = split_shell_subcommands(trimmed);
@@ -504,6 +510,27 @@ fn is_single_readonly_subcommand(seg: &str, extra_deny_paths: &[String]) -> bool
         .to_ascii_lowercase();
     let base = base.strip_suffix(".exe").unwrap_or(&base);
 
+    if base == "sort" {
+        // `sort -o <file>` / `sort --output=<file>` writes to disk.
+        let writes_output = rest.iter().any(|t| {
+            let l = t.to_ascii_lowercase();
+            l == "-o" || l.starts_with("-o") || l == "--output" || l.starts_with("--output=")
+        });
+        return !writes_output;
+    }
+
+    if base == "rg" {
+        // `rg --pre <cmd>` executes an arbitrary preprocessor command per file.
+        let runs_pre = rest.iter().any(|t| {
+            let l = t.to_ascii_lowercase();
+            l == "--pre"
+                || l.starts_with("--pre=")
+                || l == "--pre-glob"
+                || l.starts_with("--pre-glob=")
+        });
+        return !runs_pre;
+    }
+
     if matches!(
         base,
         "ls" | "dir"
@@ -516,12 +543,10 @@ fn is_single_readonly_subcommand(seg: &str, extra_deny_paths: &[String]) -> bool
             | "head"
             | "tail"
             | "wc"
-            | "sort"
             | "uniq"
             | "cut"
             | "tr"
             | "grep"
-            | "rg"
             | "findstr"
             | "which"
             | "where"
@@ -602,6 +627,17 @@ fn is_readonly_git_invocation(args: &[&str]) -> bool {
         return false;
     };
     let sub_args = &args[idx + 1..];
+    // Reject git flags that execute external helpers or write output files.
+    if sub_args.iter().any(|a| {
+        matches!(
+            *a,
+            "--ext-diff" | "--textconv" | "--output" | "--upload-pack" | "--receive-pack"
+        ) || a.starts_with("--output=")
+            || a.starts_with("--upload-pack=")
+            || a.starts_with("--receive-pack=")
+    }) {
+        return false;
+    }
     match sub {
         "status" | "diff" | "log" | "show" | "rev-parse" | "ls-files" | "ls-tree" | "describe"
         | "blame" | "shortlog" | "grep" | "--version" | "version" => true,

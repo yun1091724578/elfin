@@ -298,7 +298,33 @@ fn evaluate_policy(
         };
     }
 
-    // 6. Verified read-only shell commands are auto-allowed (unless in `Custom` mode or disabled)
+    // 6. Explicit Ask rules take precedence over mode postures (`readonly_shell`, `AutoApprove`,
+    //    `AcceptEdits`) and `Allow` rules, guaranteeing `Deny > Ask > Mode / Allow`.
+    for rule in session_rules.iter().chain(cfg.rules.iter()) {
+        if rule.effect == PermissionRuleEffect::Ask
+            && rule_matches_with_context(rule, input.tool_name, input.arguments, input.annotations)
+        {
+            if cfg.mode == PermissionMode::DontAsk {
+                return PolicyVerdict::Deny {
+                    code: "permission.dont_ask",
+                    reason: format!(
+                        "tool `{}` matched explicit ask rule `{}` in `dont_ask` mode (fail-closed)",
+                        input.tool_name, rule.id
+                    ),
+                    rule_id: rule.id.clone(),
+                };
+            }
+            return PolicyVerdict::NeedsApproval {
+                suggested_rules: suggest_least_privilege_rules(
+                    input.tool_name,
+                    input.arguments,
+                    input.annotations,
+                ),
+            };
+        }
+    }
+
+    // 7. Verified read-only shell commands are auto-allowed (unless in `Custom` mode or disabled)
     //    so routine diagnostic commands (`git status`, `git diff`, `rg`, `ls`) never prompt.
     if cfg.auto_allow_readonly_shell
         && cfg.mode != PermissionMode::Custom
@@ -311,7 +337,7 @@ fn evaluate_policy(
         };
     }
 
-    // 7. AutoApprove mode allows non-hard-denied writes.
+    // 8. AutoApprove mode allows non-hard-denied writes.
     if cfg.mode == PermissionMode::AutoApprove {
         return PolicyVerdict::Allow {
             rule_id: "mode.auto_approve".to_string(),
@@ -319,7 +345,7 @@ fn evaluate_policy(
         };
     }
 
-    // 8. AcceptEdits mode auto-allows non-destructive builtin workspace edits while still
+    // 9. AcceptEdits mode auto-allows non-destructive builtin workspace edits while still
     //    gating shell, deletions, and open-world/MCP calls behind rules & approval.
     if cfg.mode == PermissionMode::AcceptEdits
         && is_workspace_edit_only(input.tool_name, input.arguments, input.annotations)
@@ -330,25 +356,20 @@ fn evaluate_policy(
         };
     }
 
-    // 9. Matching session / static Allow rules (unless an explicit Ask rule matches first).
+    // 10. Matching session / static Allow rules.
     for rule in session_rules.iter().chain(cfg.rules.iter()) {
-        if rule_matches_with_context(rule, input.tool_name, input.arguments, input.annotations) {
-            match rule.effect {
-                PermissionRuleEffect::Allow => {
-                    let consume_once_rule =
-                        (rule.scope == PermissionScope::Once).then(|| rule.id.clone());
-                    return PolicyVerdict::Allow {
-                        rule_id: rule.id.clone(),
-                        consume_once_rule,
-                    };
-                }
-                PermissionRuleEffect::Ask => break,
-                PermissionRuleEffect::Deny => {}
-            }
+        if rule.effect == PermissionRuleEffect::Allow
+            && rule_matches_with_context(rule, input.tool_name, input.arguments, input.annotations)
+        {
+            let consume_once_rule = (rule.scope == PermissionScope::Once).then(|| rule.id.clone());
+            return PolicyVerdict::Allow {
+                rule_id: rule.id.clone(),
+                consume_once_rule,
+            };
         }
     }
 
-    // 10. DontAsk mode fails closed without interactive prompting.
+    // 11. DontAsk mode fails closed without interactive prompting.
     if cfg.mode == PermissionMode::DontAsk {
         return PolicyVerdict::Deny {
             code: "permission.dont_ask",
@@ -617,18 +638,34 @@ impl PermissionService {
         let client = ApprovalContractClient::new(&self.plugin_ctx).with_options(opts);
         match client.decide(approval_req).await {
             Ok(resp) if resp.approved => {
+                let mut granted_rule_id = None;
+                if let Some(mut rule) = resp.granted_rule {
+                    if !rule.id.trim().is_empty()
+                        && !rule.tool_pattern.trim().is_empty()
+                        && matches!(rule.scope, PermissionScope::Session | PermissionScope::Once)
+                        && rule.effect == PermissionRuleEffect::Allow
+                    {
+                        // Interactive approval grants are always scoped to the active session.
+                        rule.scope = PermissionScope::Session;
+                        granted_rule_id = Some(rule.id.clone());
+                        self.session_rules
+                            .lock()
+                            .insert(req.session_id.clone(), rule);
+                    }
+                }
                 let tok =
                     self.tokens
                         .issue(Some(req.session_id.clone()), &req.tool_name, &req.arguments);
+                let audit_rule = granted_rule_id.as_deref().unwrap_or("approval.granted");
                 self.emit_audit(
                     &req.session_id,
                     &req.tool_name,
                     "allow",
-                    Some("approval.granted"),
+                    Some(audit_rule),
                     correlation_id,
                 );
                 Ok(PermissionDecision::Allow {
-                    rule_id: Some("approval.granted".to_string()),
+                    rule_id: Some(audit_rule.to_string()),
                     decision_token: Some(tok),
                 })
             }

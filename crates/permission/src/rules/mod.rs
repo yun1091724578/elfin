@@ -53,13 +53,10 @@ pub fn is_workspace_edit_only(
     arguments: &Value,
     annotations: &ToolAnnotations,
 ) -> bool {
-    if annotations.open_world {
+    // Strictly fail-closed: only verified builtin tools (never `source: None` or MCP tools)
+    // qualify for automatic workspace edit approval.
+    if annotations.open_world || annotations.source.as_deref() != Some("builtin") {
         return false;
-    }
-    if let Some(src) = annotations.source.as_deref() {
-        if src != "builtin" {
-            return false;
-        }
     }
     match tool_name {
         "edit_file" | "write_file" => !annotations.destructive,
@@ -579,6 +576,12 @@ mod tests {
             "echo $(whoami)",
             "cargo test",
             "rm foo.txt",
+            "sort -o out.txt a.txt",
+            "sort --output=Cargo.toml a.txt",
+            "rg --pre sh foo crates/",
+            "git diff --ext-diff",
+            "git log --output=out.txt",
+            "echo 'pwn > out.txt'",
         ] {
             assert!(
                 !is_safe_readonly_shell_command(&json!({ "command": unsafe_cmd }), &[]),
@@ -629,6 +632,14 @@ mod tests {
             &json!({ "path": "src/lib.rs" }),
             &mcp
         ));
+        assert!(
+            !is_workspace_edit_only(
+                "edit_file",
+                &json!({ "path": "src/lib.rs" }),
+                &ToolAnnotations::default()
+            ),
+            "missing source annotation must fail closed under AcceptEdits"
+        );
 
         let shell_sugg = suggest_least_privilege_rules(
             "shell",

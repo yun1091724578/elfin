@@ -413,6 +413,7 @@ pub(crate) async fn execute_single_tool_with_deltas(
         parallel_safe: spec.is_some_and(|s| s.parallel_safe),
         annotations: spec.map(|s| s.annotations.clone()).unwrap_or_default(),
         consecutive_identical_calls: meta.consecutive_identical_calls,
+        suggested_rules: Vec::new(),
     };
 
     // Derive a child token from `run_cancel` so either run cancellation OR this tool's own

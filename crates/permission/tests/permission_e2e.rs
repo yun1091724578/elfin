@@ -550,5 +550,181 @@ async fn phase_ab_accept_edits_readonly_shell_dont_ask_and_doom_loop() {
         "{d_dont_ask:?}"
     );
 
+    // 6. Explicit Ask rule takes precedence over AcceptEdits mode (`Deny > Ask > Mode / Allow`).
+    perm_plugin
+        .apply_volatile(&app.root, &[("mode".to_string(), json!("accept_edits"))])
+        .expect("volatile accept_edits");
+    client
+        .grant_rule(GrantRuleRequest {
+            session_id: Some("s1".to_string()),
+            rule: PermissionRule {
+                id: "ask-cargo-toml".to_string(),
+                effect: PermissionRuleEffect::Ask,
+                scope: PermissionScope::Session,
+                tool_pattern: "edit_file".to_string(),
+                path_glob: Some("Cargo.toml".to_string()),
+                command_prefix: None,
+                source_pattern: None,
+                domain_glob: None,
+                reason: Some("require review for manifest edits".to_string()),
+            },
+        })
+        .await
+        .expect("grant ask rule");
+    let mut cargo_edit = check_req("edit_file", json!({ "path": "Cargo.toml" }), false);
+    cargo_edit.annotations = ToolAnnotations {
+        source: Some("builtin".to_string()),
+        ..Default::default()
+    };
+    let d_cargo_edit = client.evaluate(cargo_edit).await.expect("eval cargo edit");
+    assert!(
+        matches!(
+            d_cargo_edit,
+            PermissionDecision::Deny { ref code, .. } if code == "permission.approval_unavailable"
+        ),
+        "explicit Ask rule must override AcceptEdits, got {d_cargo_edit:?}"
+    );
+
+    app.close().await;
+}
+
+#[tokio::test]
+async fn approval_granted_suggested_rule_registers_least_privilege_session_rule() {
+    use corin::core::sync::Mutex as CorinMutex;
+    use elfin_contracts::{ApprovalContract, ApprovalContractService};
+    use elfin_ir::{ApprovalRequest, ApprovalResponse, APPROVAL_SERVICE_KEY};
+
+    struct AdoptingApprovalService {
+        calls: Arc<CorinMutex<Vec<String>>>,
+    }
+
+    #[corin::service_impl]
+    impl ApprovalContract for AdoptingApprovalService {
+        async fn decide(
+            &self,
+            _ctx: corin::CallContext,
+            req: ApprovalRequest,
+        ) -> std::result::Result<ApprovalResponse, corin::ErrorPayload> {
+            self.calls.lock().push(req.tool_call_id);
+            let adopted = req.suggested_rules.first().cloned();
+            Ok(ApprovalResponse {
+                approved: true,
+                reason: None,
+                granted_rule: adopted,
+            })
+        }
+
+        async fn allow_session_tool(
+            &self,
+            _ctx: corin::CallContext,
+            _session_id: String,
+            _tool_name: String,
+        ) -> std::result::Result<bool, corin::ErrorPayload> {
+            Ok(true)
+        }
+
+        async fn clear_session_rules(
+            &self,
+            _ctx: corin::CallContext,
+            _session_id: String,
+        ) -> std::result::Result<bool, corin::ErrorPayload> {
+            Ok(true)
+        }
+    }
+
+    struct AdoptingApprovalPlugin(Arc<AdoptingApprovalService>);
+    impl Plugin for AdoptingApprovalPlugin {
+        fn name(&self) -> &str {
+            "test-adopting-approval"
+        }
+        fn provision(&self) -> Vec<String> {
+            vec![APPROVAL_SERVICE_KEY.to_string()]
+        }
+        fn apply(
+            &self,
+            ctx: corin::core::Ctx,
+            _cfg: corin::core::Config,
+        ) -> corin::core::BoxFuture<corin::core::Result<()>> {
+            let svc = Arc::clone(&self.0);
+            Box::pin(async move {
+                ApprovalContractService::provide(&ctx, svc)?;
+                Ok(())
+            })
+        }
+    }
+
+    let calls = Arc::new(CorinMutex::new(Vec::new()));
+    let app = App::new();
+    app.plugin(
+        Arc::new(AdoptingApprovalPlugin(Arc::new(AdoptingApprovalService {
+            calls: Arc::clone(&calls),
+        }))),
+        json!({}),
+    )
+    .await
+    .expect("mount approval@1");
+    app.plugin(
+        Arc::new(PermissionPlugin::new()),
+        json!({ "mode": "accept_edits" }),
+    )
+    .await
+    .expect("mount permission@1");
+
+    let client = PermissionContractClient::new(&app.root);
+
+    // 1. First `cargo test` call prompts approval@1, which adopts `suggest.shell.prefix` (`cargo test`).
+    let mut req1 = check_req(
+        "shell",
+        json!({ "command": "cargo test -p elfin-tools" }),
+        false,
+    );
+    req1.tool_call_id = "c1".to_string();
+    let d1 = client.evaluate(req1).await.expect("eval 1");
+    assert!(
+        matches!(
+            d1,
+            PermissionDecision::Allow {
+                rule_id: Some(ref id),
+                ..
+            } if id == "suggest.shell.prefix"
+        ),
+        "{d1:?}"
+    );
+    assert_eq!(calls.lock().len(), 1);
+
+    // 2. Second `cargo test` call is auto-allowed by the adopted session prefix rule without prompting!
+    let mut req2 = check_req(
+        "shell",
+        json!({ "command": "cargo test -p elfin-permission" }),
+        false,
+    );
+    req2.tool_call_id = "c2".to_string();
+    let d2 = client.evaluate(req2).await.expect("eval 2");
+    assert!(
+        matches!(
+            d2,
+            PermissionDecision::Allow {
+                rule_id: Some(ref id),
+                ..
+            } if id == "suggest.shell.prefix"
+        ),
+        "{d2:?}"
+    );
+    assert_eq!(
+        calls.lock().len(),
+        1,
+        "adopted prefix rule must avoid re-prompting approval@1"
+    );
+
+    // 3. Unrelated `cargo publish` is NOT covered by `cargo test` prefix -> still prompts approval@1!
+    let mut req3 = check_req("shell", json!({ "command": "cargo publish" }), false);
+    req3.tool_call_id = "c3".to_string();
+    let _ = client.evaluate(req3).await.expect("eval 3");
+    assert_eq!(
+        calls.lock().len(),
+        2,
+        "unrelated command must still consult approval@1"
+    );
+
     app.close().await;
 }

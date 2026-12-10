@@ -215,6 +215,7 @@ async fn p1_dynamic_approval_probing_and_with_dependencies_approval_mode() {
         parallel_safe: false,
         annotations: elfin_ir::ToolAnnotations::default(),
         consecutive_identical_calls: 0,
+        suggested_rules: Vec::new(),
     };
     assert_eq!(
         auto_policy
@@ -392,6 +393,7 @@ async fn p1_unified_deadline_before_tool_and_wrapped_error_source_and_spill_fall
                 parallel_safe: true,
                 annotations: elfin_ir::ToolAnnotations::default(),
                 consecutive_identical_calls: 0,
+                suggested_rules: Vec::new(),
             },
             ToolExecutionOutput::ok_text("z".repeat(4000)),
             CancelToken::new(),
@@ -720,6 +722,7 @@ async fn p1_async_spill_offload_writes_and_respects_cancel() {
         parallel_safe: true,
         annotations: elfin_ir::ToolAnnotations::default(),
         consecutive_identical_calls: 0,
+        suggested_rules: Vec::new(),
     };
     let big = ToolExecutionOutput {
         content: vec![elfin_engine::UserContent::text("x".repeat(4096))],
