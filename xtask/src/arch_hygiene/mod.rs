@@ -260,7 +260,7 @@ const INTRA_CRATE_MODULE_TIERS: &[ModuleTierSpec] = &[
     ModuleTierSpec {
         crate_dir: "tools",
         module_prefix: "shell",
-        subtree: false,
+        subtree: true,
         tier: 2,
     },
     ModuleTierSpec {

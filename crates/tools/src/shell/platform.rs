@@ -1,0 +1,408 @@
+//! Platform-specific shell invocation (`cmd.exe` / `pwsh` / `sh` / `bash`), controlled
+//! per-call environment overlays, Windows ANSI/OEM codepage decoding, and exit hints.
+
+use crate::config::ToolsPluginConfig;
+use corin_process::{apply_filtered_env, strip_windows_verbatim_prefix};
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+pub(crate) fn resolve_shell_program(cfg: &ToolsPluginConfig) -> &'static str {
+    match cfg
+        .shell_program
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("pwsh") => "pwsh",
+        Some("powershell") => "powershell",
+        Some("bash") => "bash",
+        Some("sh") => "sh",
+        Some("cmd") => "cmd",
+        _ if cfg!(windows) => "cmd",
+        _ => "sh",
+    }
+}
+
+/// Validate per-call `shell` environment overrides, rejecting malformed keys and dangerous
+/// loader/interpreter hijack variables (`PATH`, `COMSPEC`, `LD_PRELOAD`, `DYLD_*`, etc.).
+pub(crate) fn validate_shell_env_overrides(env: &BTreeMap<String, String>) -> Result<(), String> {
+    for (k, v) in env {
+        let key = k.trim();
+        if key.is_empty() || key.contains('=') || key.contains('\0') {
+            return Err(format!("invalid shell env key `{k}`"));
+        }
+        if v.contains('\0') {
+            return Err(format!(
+                "shell env value for `{k}` must not contain NUL bytes"
+            ));
+        }
+        let upper = key.to_ascii_uppercase();
+        if matches!(
+            upper.as_str(),
+            "PATH"
+                | "PATHEXT"
+                | "COMSPEC"
+                | "SYSTEMROOT"
+                | "WINDIR"
+                | "LD_PRELOAD"
+                | "LD_LIBRARY_PATH"
+                | "LD_AUDIT"
+                | "IFS"
+                | "ENV"
+                | "BASH_ENV"
+                | "PROMPT_COMMAND"
+                | "PS4"
+        ) || upper.starts_with("DYLD_")
+        {
+            return Err(format!(
+                "overriding protected environment variable `{k}` is not permitted"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn apply_shell_env(
+    cmd: &mut Command,
+    cfg: &ToolsPluginConfig,
+    extra_env: &BTreeMap<String, String>,
+) {
+    apply_filtered_env(cmd, cfg.shell_inherit_all_env, &cfg.shell_env_allowlist);
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn build_shell_command(
+    command: &str,
+    cwd: &Path,
+    cfg: &ToolsPluginConfig,
+    extra_env: &BTreeMap<String, String>,
+    stdout: File,
+    stderr: File,
+) -> Command {
+    use std::os::windows::process::CommandExt;
+    let clean_cwd = strip_windows_verbatim_prefix(cwd);
+    let prog = resolve_shell_program(cfg);
+    let mut cmd = match prog {
+        "pwsh" | "powershell" => {
+            let mut c = Command::new(prog);
+            c.args(["-NoProfile", "-NonInteractive", "-Command", command]);
+            c
+        }
+        "bash" | "sh" => {
+            let mut c = Command::new(prog);
+            c.args(["-c", command]);
+            c
+        }
+        _ => {
+            let comspec = std::env::var_os("COMSPEC")
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| std::ffi::OsString::from("cmd"));
+            let mut c = Command::new(comspec);
+            c.args(["/D", "/S", "/C"]).raw_arg(format!("\"{command}\""));
+            c
+        }
+    };
+    cmd.current_dir(clean_cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(stdout))
+        .stderr(Stdio::from(stderr));
+    apply_shell_env(&mut cmd, cfg, extra_env);
+    cmd
+}
+
+#[cfg(unix)]
+pub(crate) fn build_shell_command(
+    command: &str,
+    cwd: &Path,
+    cfg: &ToolsPluginConfig,
+    extra_env: &BTreeMap<String, String>,
+    stdout: File,
+    stderr: File,
+) -> Command {
+    use std::os::unix::process::CommandExt;
+    let prog = resolve_shell_program(cfg);
+    let mut cmd = match prog {
+        "pwsh" | "powershell" => {
+            let mut c = Command::new(prog);
+            c.args(["-NoProfile", "-NonInteractive", "-Command", command]);
+            c
+        }
+        "bash" => {
+            let mut c = Command::new("bash");
+            c.args(["-c", command]);
+            c
+        }
+        _ => {
+            let mut c = Command::new("sh");
+            c.args(["-c", command]);
+            c
+        }
+    };
+    cmd.current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(stdout))
+        .stderr(Stdio::from(stderr))
+        .process_group(0);
+    apply_shell_env(&mut cmd, cfg, extra_env);
+    cmd
+}
+
+pub(crate) fn decode_shell_bytes(bytes: &[u8]) -> String {
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return s.to_owned();
+    }
+    #[cfg(windows)]
+    if let Some(decoded) = win_os::decode_windows_non_utf8(bytes) {
+        return decoded;
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+pub(crate) mod win_os {
+    const CP_UTF8: u32 = 65001;
+    const MB_ERR_INVALID_CHARS: u32 = 0x0000_0008;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetConsoleOutputCP() -> u32;
+        fn GetACP() -> u32;
+        fn MultiByteToWideChar(
+            code_page: u32,
+            dw_flags: u32,
+            lp_multi_byte_str: *const u8,
+            cb_multi_byte: i32,
+            lp_wide_char_str: *mut u16,
+            cch_wide_char: i32,
+        ) -> i32;
+    }
+
+    pub(crate) fn decode_codepage(bytes: &[u8], codepage: u32, strict: bool) -> Option<String> {
+        if bytes.is_empty() || codepage == 0 || codepage == CP_UTF8 {
+            return None;
+        }
+        let len = i32::try_from(bytes.len()).ok()?;
+        let flags = if strict { MB_ERR_INVALID_CHARS } else { 0 };
+        // SAFETY: First call queries required UTF-16 length without writing output.
+        let wide_len = unsafe {
+            MultiByteToWideChar(
+                codepage,
+                flags,
+                bytes.as_ptr(),
+                len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if wide_len <= 0 {
+            return None;
+        }
+        let mut wide = vec![0u16; wide_len as usize];
+        // SAFETY: `wide` has exact capacity returned by the query call above.
+        let written = unsafe {
+            MultiByteToWideChar(
+                codepage,
+                flags,
+                bytes.as_ptr(),
+                len,
+                wide.as_mut_ptr(),
+                wide_len,
+            )
+        };
+        if written <= 0 {
+            return None;
+        }
+        String::from_utf16(&wide[..written as usize]).ok()
+    }
+
+    pub(crate) fn decode_windows_non_utf8(bytes: &[u8]) -> Option<String> {
+        // SAFETY: Querying process console/ANSI codepages has no preconditions.
+        let console_cp = unsafe { GetConsoleOutputCP() };
+        let acp = unsafe { GetACP() };
+        for strict in [true, false] {
+            if let Some(s) = decode_codepage(bytes, console_cp, strict) {
+                return Some(s);
+            }
+            if acp != console_cp {
+                if let Some(s) = decode_codepage(bytes, acp, strict) {
+                    return Some(s);
+                }
+            }
+        }
+        None
+    }
+}
+
+pub(crate) fn read_up_to(file: &mut File, max_bytes: usize) -> Vec<u8> {
+    if max_bytes == 0 {
+        return Vec::new();
+    }
+    let mut buf = Vec::with_capacity(max_bytes.min(64 * 1024));
+    let _ = file.by_ref().take(max_bytes as u64).read_to_end(&mut buf);
+    buf
+}
+
+fn trim_incomplete_utf8_tail(bytes: &[u8]) -> &[u8] {
+    match std::str::from_utf8(bytes) {
+        Ok(_) => bytes,
+        Err(e) if e.error_len().is_none() && e.valid_up_to() > 0 => &bytes[..e.valid_up_to()],
+        Err(_) => bytes,
+    }
+}
+
+fn trim_leading_utf8_continuations(bytes: &[u8]) -> &[u8] {
+    let mut skip = 0;
+    while skip < 3 && skip < bytes.len() && (bytes[skip] & 0xC0) == 0x80 {
+        skip += 1;
+    }
+    if skip > 0 && std::str::from_utf8(&bytes[skip..]).is_ok() {
+        &bytes[skip..]
+    } else {
+        bytes
+    }
+}
+
+/// Read up to `max_bytes` from a temporary output file, keeping head + tail when oversized.
+pub(crate) fn read_bounded_file(path: &Path, max_bytes: usize) -> String {
+    let Ok(mut file) = File::open(path) else {
+        return String::new();
+    };
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    if len == 0 || max_bytes == 0 {
+        return String::new();
+    }
+    if len <= max_bytes as u64 {
+        let buf = read_up_to(&mut file, max_bytes);
+        return decode_shell_bytes(&buf);
+    }
+    let head_len = max_bytes / 5;
+    let tail_len = max_bytes.saturating_sub(head_len);
+    let head = read_up_to(&mut file, head_len);
+    let tail = if tail_len > 0
+        && file
+            .seek(SeekFrom::Start(len.saturating_sub(tail_len as u64)))
+            .is_ok()
+    {
+        read_up_to(&mut file, tail_len)
+    } else {
+        Vec::new()
+    };
+    let head_trimmed = trim_incomplete_utf8_tail(&head);
+    let tail_trimmed = trim_leading_utf8_continuations(&tail);
+    let omitted = len.saturating_sub((head_trimmed.len() + tail_trimmed.len()) as u64);
+    format!(
+        "{}\n[... {omitted} bytes omitted (total {len} bytes) ...]\n{}",
+        decode_shell_bytes(head_trimmed),
+        decode_shell_bytes(tail_trimmed)
+    )
+}
+
+pub(crate) fn format_shell_output(exit_code: i32, stdout: &str, stderr: &str) -> String {
+    let mut out = format!("exit_code: {exit_code}");
+    if !stdout.is_empty() {
+        out.push_str("\n--- stdout ---\n");
+        out.push_str(stdout.trim_end_matches(['\r', '\n']));
+    }
+    if !stderr.is_empty() {
+        out.push_str("\n--- stderr ---\n");
+        out.push_str(stderr.trim_end_matches(['\r', '\n']));
+    }
+    out.push_str(&shell_exit_hint(exit_code, stdout, stderr));
+    out
+}
+
+fn is_missing_optional_linter(combined_lower: &str) -> bool {
+    const LINTERS: &[&str] = &["ruff", "mypy", "flake8", "pylint", "black", "isort"];
+    if combined_lower.contains("no module named") {
+        return LINTERS.iter().any(|name| {
+            combined_lower.contains(&format!("no module named '{name}'"))
+                || combined_lower.contains(&format!("no module named \"{name}\""))
+                || combined_lower.contains(&format!("no module named {name}"))
+        });
+    }
+    if combined_lower.contains("command not found")
+        || combined_lower.contains("is not recognized as an internal or external command")
+        || combined_lower.contains("不是内部或外部命令")
+    {
+        return LINTERS.iter().any(|name| {
+            combined_lower.contains(&format!("'{name}'"))
+                || combined_lower.contains(&format!("\"{name}\""))
+                || combined_lower.contains(&format!("{name}:"))
+        });
+    }
+    false
+}
+
+/// Append a short, actionable hint for common non-zero exits so the model can self-correct instead
+/// of burning further turns on blind retries.
+pub(crate) fn shell_exit_hint(exit_code: i32, stdout: &str, stderr: &str) -> String {
+    if exit_code == 0 {
+        return String::new();
+    }
+    let combined_lower = format!("{stdout}\n{stderr}").to_lowercase();
+    if is_missing_optional_linter(&combined_lower) {
+        return "\n[hint: optional linter/formatter is not installed in this environment; skip it and rely on the project's test suite]"
+            .to_string();
+    }
+    if combined_lower.contains("no module named") {
+        return "\n[hint: missing Python module — check that the interpreter path is correct and the \
+                package name refers to the installed distribution name, not the import name]"
+            .to_string();
+    }
+    if exit_code == 9009
+        || combined_lower.contains("command not found")
+        || combined_lower.contains("is not recognized as an internal or external command")
+        || stderr.contains("不是内部或外部命令")
+        || stdout.contains("不是内部或外部命令")
+    {
+        return "\n[hint: command not found — on Windows cmd.exe, use search_files/read_file/edit_file/write_file instead of Unix ls/grep/cat/sed/head, and quote full executable paths]"
+            .to_string();
+    }
+    if combined_lower.contains("syntaxerror") && combined_lower.contains("file \"<string>\"") {
+        return "\n[hint: inline `python -c` syntax error — avoid stuffing multi-line Python or `\\n` into a single-line cmd.exe command; write a temporary `.py` file with `write_file` and run it instead]"
+            .to_string();
+    }
+    if combined_lower.contains("the syntax of the command is incorrect")
+        || combined_lower.contains("was unexpected at this time")
+        || stderr.contains("命令语法不正确")
+        || stderr.contains("此时不应有")
+    {
+        return "\n[hint: Windows cmd.exe syntax error — use double quotes (not single quotes), chain commands with &&, and avoid bash/heredoc syntax]"
+            .to_string();
+    }
+    if exit_code == 2 && combined_lower.contains("usage") {
+        return "\n[hint: exit code 2 usually indicates a usage/argument error]".to_string();
+    }
+    if combined_lower.contains("error: ") && exit_code != 0 {
+        return "\n[hint: inspect the preceding stderr lines for the first `error:` cause]"
+            .to_string();
+    }
+    String::new()
+}
+
+pub(crate) fn format_partial_streams(stdout: &str, stderr: &str) -> String {
+    let mut out = String::new();
+    if !stdout.is_empty() {
+        out.push_str("--- stdout ---\n");
+        out.push_str(stdout.trim_end_matches(['\r', '\n']));
+    }
+    if !stderr.is_empty() {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str("--- stderr ---\n");
+        out.push_str(stderr.trim_end_matches(['\r', '\n']));
+    }
+    if out.is_empty() {
+        "(no output captured)".to_string()
+    } else {
+        out
+    }
+}

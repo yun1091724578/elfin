@@ -33,46 +33,87 @@ struct ReadLedgerEntry {
     seq: u64,
 }
 
-/// Tracks files read or created within a [`crate::ToolsService`] instance so `edit_file` can
-/// enforce read-before-edit and detect concurrent external modifications.
+type ReadLedgerMap = HashMap<(String, PathBuf), ReadLedgerEntry>;
+
+/// Tracks files read or created within a [`crate::ToolsService`] instance, partitioned by
+/// `session_id` so concurrent sessions sharing one `ToolsService` never bleed read-before-edit
+/// state across sessions.
 #[derive(Debug, Default)]
 pub(crate) struct ReadLedger {
-    state: Mutex<(u64, HashMap<PathBuf, ReadLedgerEntry>)>,
+    state: Mutex<(u64, ReadLedgerMap)>,
+}
+
+/// Per-session borrowed view over [`ReadLedger`].
+#[derive(Clone, Copy)]
+pub(crate) struct ScopedReadLedger<'a> {
+    ledger: &'a ReadLedger,
+    session: &'a str,
 }
 
 impl ReadLedger {
-    pub(crate) fn record(&self, canonical_path: PathBuf, meta: &std::fs::Metadata, bytes: &[u8]) {
+    pub(crate) fn for_session<'a>(&'a self, session_id: Option<&'a str>) -> ScopedReadLedger<'a> {
+        ScopedReadLedger {
+            ledger: self,
+            session: session_id.unwrap_or(""),
+        }
+    }
+
+    pub(crate) fn record_for(
+        &self,
+        session: &str,
+        canonical_path: PathBuf,
+        meta: &std::fs::Metadata,
+        bytes: &[u8],
+    ) {
         let stamp = FileReadStamp {
             len: meta.len(),
             modified: meta.modified().ok(),
             content_hash: fnv1a64(bytes),
         };
+        let key = (session.to_string(), canonical_path);
         let mut guard = self.state.lock();
         let (next_seq, entries) = &mut *guard;
         *next_seq = next_seq.wrapping_add(1);
         let seq = *next_seq;
-        if entries.len() >= MAX_READ_LEDGER_ENTRIES && !entries.contains_key(&canonical_path) {
+        if entries.len() >= MAX_READ_LEDGER_ENTRIES && !entries.contains_key(&key) {
             if let Some(oldest_key) = entries
                 .iter()
                 .min_by_key(|(_, entry)| entry.seq)
-                .map(|(path, _)| path.clone())
+                .map(|(k, _)| k.clone())
             {
                 entries.remove(&oldest_key);
             }
         }
-        entries.insert(canonical_path, ReadLedgerEntry { stamp, seq });
+        entries.insert(key, ReadLedgerEntry { stamp, seq });
     }
 
-    pub(crate) fn get(&self, canonical_path: &Path) -> Option<FileReadStamp> {
+    pub(crate) fn get_for(&self, session: &str, canonical_path: &Path) -> Option<FileReadStamp> {
+        let key = (session.to_string(), canonical_path.to_path_buf());
         self.state
             .lock()
             .1
-            .get(canonical_path)
+            .get(&key)
             .map(|entry| entry.stamp.clone())
     }
 
+    pub(crate) fn remove_for(&self, session: &str, canonical_path: &Path) {
+        let key = (session.to_string(), canonical_path.to_path_buf());
+        self.state.lock().1.remove(&key);
+    }
+}
+
+impl ScopedReadLedger<'_> {
+    pub(crate) fn record(&self, canonical_path: PathBuf, meta: &std::fs::Metadata, bytes: &[u8]) {
+        self.ledger
+            .record_for(self.session, canonical_path, meta, bytes);
+    }
+
+    pub(crate) fn get(&self, canonical_path: &Path) -> Option<FileReadStamp> {
+        self.ledger.get_for(self.session, canonical_path)
+    }
+
     pub(crate) fn remove(&self, canonical_path: &Path) {
-        self.state.lock().1.remove(canonical_path);
+        self.ledger.remove_for(self.session, canonical_path);
     }
 }
 

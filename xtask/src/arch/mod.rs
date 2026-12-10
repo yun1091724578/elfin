@@ -42,7 +42,7 @@ pub(crate) struct SpawnAllowEntry {
 /// `elfin-tools` (reaped via RAII `ChildGuard` + process-tree termination on cancel/timeout).
 pub(crate) const PRODUCTION_SPAWN_ALLOWLIST: &[SpawnAllowEntry] = &[
     SpawnAllowEntry {
-        file: "crates/tools/src/shell.rs",
+        file: "crates/tools/src/shell/mod.rs",
         enclosing_fn: "spawn_shell_child",
         call_kind: ".spawn()",
         count: 1,

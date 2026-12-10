@@ -90,6 +90,10 @@ pub struct ToolsPluginConfig {
     pub max_shell_output_bytes: usize,
     /// Directory names skipped during recursive `search_files` walks.
     pub ignore_dirs: Vec<String>,
+    /// Optional explicit shell executable (`"cmd"`, `"pwsh"`, `"powershell"`, `"sh"`, `"bash"`).
+    /// When `None` (default), uses `cmd.exe` on Windows and `sh` on Unix.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell_program: Option<String>,
 }
 
 impl Default for ToolsPluginConfig {
@@ -113,6 +117,7 @@ impl Default for ToolsPluginConfig {
                 "target".to_string(),
                 "node_modules".to_string(),
             ],
+            shell_program: None,
         }
     }
 }
@@ -208,6 +213,17 @@ pub fn validate_config(cfg: &ToolsPluginConfig) -> Result<(), Vec<String>> {
     if cfg.max_shell_output_bytes < 1024 {
         issues.push("max_shell_output_bytes must be >= 1024".to_string());
     }
+    if let Some(prog) = cfg.shell_program.as_deref() {
+        let lower = prog.trim().to_ascii_lowercase();
+        if !matches!(
+            lower.as_str(),
+            "cmd" | "pwsh" | "powershell" | "sh" | "bash"
+        ) {
+            issues.push(format!(
+                "shell_program `{prog}` must be one of `cmd`, `pwsh`, `powershell`, `sh`, `bash`"
+            ));
+        }
+    }
     if issues.is_empty() {
         Ok(())
     } else {
@@ -225,6 +241,7 @@ pub(crate) const TOOLS_VOLATILE_PATHS: &[&str] = &[
     "max_search_results",
     "require_read_before_edit",
     "respect_gitignore",
+    "shell_program",
 ];
 
 /// Single source of truth for the JSON Schema `properties` map of [`ToolsPluginConfig`], reused by
@@ -244,7 +261,8 @@ pub(crate) fn tools_config_schema_properties() -> serde_json::Map<String, serde_
         "default_shell_timeout_ms": { "type": "integer", "minimum": 1, "maximum": MAX_SAFE_TIMEOUT_MS },
         "max_shell_timeout_ms": { "type": "integer", "minimum": 1, "maximum": MAX_SAFE_TIMEOUT_MS },
         "max_shell_output_bytes": { "type": "integer", "minimum": 1024 },
-        "ignore_dirs": { "type": "array", "items": { "type": "string" } }
+        "ignore_dirs": { "type": "array", "items": { "type": "string" } },
+        "shell_program": { "type": ["string", "null"], "enum": ["cmd", "pwsh", "powershell", "sh", "bash", null] }
     })
     .as_object()
     .cloned()
@@ -285,6 +303,10 @@ pub(crate) fn apply_volatile_tools_config(
             "respect_gitignore" => {
                 cfg.respect_gitignore = serde_json::from_value(val.clone())
                     .map_err(|e| format!("invalid volatile respect_gitignore: {e}"))?;
+            }
+            "shell_program" => {
+                cfg.shell_program = serde_json::from_value(val.clone())
+                    .map_err(|e| format!("invalid volatile shell_program: {e}"))?;
             }
             other => {
                 return Err(format!("unknown volatile config path `{other}`").into());

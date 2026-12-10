@@ -258,6 +258,7 @@ fn exec_search_files_inner(
         !truncated
     };
 
+    let start_rel = sandbox.display_rel(&start_path);
     if start_path.is_file() {
         let _ = process_file(start_path);
     } else {
@@ -306,18 +307,30 @@ fn exec_search_files_inner(
         if let Some(pat) = glob {
             msg.push_str(&format!(" (glob filter `{pat}` was applied)"));
         }
-        return Ok(ToolExecutionOutput::ok_text(msg));
+        return Ok(ToolExecutionOutput::ok_text(msg).with_metadata(json!({
+            "path": start_rel,
+            "hits": 0,
+            "truncated": false,
+        })));
     }
+    let hit_count = hits.len();
     let mut out = hits.join("\n");
     if truncated {
         out.push_str(&format!("\n[truncated at max_results={max_results}]"));
     }
-    Ok(ToolExecutionOutput::ok_text(out))
+    Ok(ToolExecutionOutput::ok_text(out).with_metadata(json!({
+        "path": start_rel,
+        "hits": hit_count,
+        "truncated": truncated,
+    })))
 }
 
 /// Load `.gitignore` files from `sandbox.root()` strictly down to `start_dir.parent()` so searches
 /// scoped to a subdirectory still respect root and parent `.gitignore` rules.
-fn preload_ancestor_gitignore(sandbox: &WorkspaceSandbox, start_dir: &Path) -> GitIgnoreStack {
+pub(crate) fn preload_ancestor_gitignore(
+    sandbox: &WorkspaceSandbox,
+    start_dir: &Path,
+) -> GitIgnoreStack {
     let mut stack = GitIgnoreStack::default();
     let Ok(rel) = start_dir.strip_prefix(sandbox.root()) else {
         return stack;

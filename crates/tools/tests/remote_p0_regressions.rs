@@ -348,6 +348,7 @@ fn p0_tools_and_remote_tools_config_schema_match_structs_and_bounds() {
         serde_json::from_str(&tools_plugin.config_schema().unwrap()).expect("tools schema");
     let tools_cfg = ToolsPluginConfig {
         workspace_root: Some(ws.path_str()),
+        shell_program: Some("cmd".to_string()),
         ..Default::default()
     };
     let tools_json = serde_json::to_value(&tools_cfg).unwrap();
@@ -375,6 +376,7 @@ fn p0_tools_and_remote_tools_config_schema_match_structs_and_bounds() {
     let remote_cfg = RemoteToolsConfig {
         tools: ToolsPluginConfig {
             workspace_root: Some(ws.path_str()),
+            shell_program: Some("cmd".to_string()),
             ..Default::default()
         },
         worker_path: Some(WORKER_BIN.to_string()),

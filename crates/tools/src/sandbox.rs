@@ -110,6 +110,42 @@ impl WorkspaceSandbox {
         }
     }
 
+    /// Resolve a path intended for deletion WITHOUT following a final symlink:
+    /// canonicalizes the parent directory, verifies it stays inside `workspace_root`, and requires
+    /// the final component to be a plain `Component::Normal` segment so symlinks are unlinked
+    /// directly without ever deleting their targets.
+    pub fn resolve_for_delete(&self, raw: &str) -> ToolsResult<PathBuf> {
+        let candidate = self.prepare_candidate(raw)?;
+        let Some(file_name) = candidate.file_name() else {
+            return Err(ToolsError::BadRequest(
+                "cannot delete workspace root".to_string(),
+            ));
+        };
+        if !matches!(
+            candidate.components().next_back(),
+            Some(Component::Normal(_))
+        ) {
+            return Err(ToolsError::SandboxViolation(format!(
+                "path `{raw}` cannot be deleted safely"
+            )));
+        }
+        let parent = candidate.parent().ok_or_else(|| {
+            ToolsError::SandboxViolation(format!(
+                "path `{raw}` escapes workspace sandbox `{}`",
+                self.canonical_root.display()
+            ))
+        })?;
+        let parent_canon = std::fs::canonicalize(parent)
+            .map_err(|e| ToolsError::Io(format!("cannot access parent of `{raw}`: {e}")))?;
+        if !parent_canon.starts_with(&self.canonical_root) {
+            return Err(ToolsError::SandboxViolation(format!(
+                "path `{raw}` escapes workspace sandbox `{}`",
+                self.canonical_root.display()
+            )));
+        }
+        Ok(parent_canon.join(file_name))
+    }
+
     /// Format a canonical in-sandbox path as a clean `/` relative path for model consumption.
     pub fn display_rel(&self, canonical_path: &Path) -> String {
         match canonical_path.strip_prefix(&self.canonical_root) {

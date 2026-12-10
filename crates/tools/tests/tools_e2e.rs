@@ -1337,3 +1337,156 @@ async fn t11_search_regex_glob_list_dir_and_delete_file() {
     assert!(!del_ok.is_error, "{}", text_of(&del_ok));
     assert!(!ws.path().join("temp.txt").exists());
 }
+
+#[tokio::test]
+async fn step1_session_ledger_streaming_read_ancestor_gitignore_diff_and_shell_env() {
+    let ws = TempWorkspace::new("step1_tools_hardening");
+    std::fs::write(ws.path().join(".gitignore"), "*.ignored\n").unwrap();
+    std::fs::create_dir_all(ws.path().join("sub")).unwrap();
+    std::fs::write(ws.path().join("sub/keep.txt"), "hello\nworld\n").unwrap();
+    std::fs::write(ws.path().join("sub/skip.ignored"), "secret\n").unwrap();
+    // Create an oversized file (> max_file_bytes = 2048) for streaming read_file verification.
+    let big_log: String = (1..=150)
+        .map(|i| format!("log-entry-{i:04}: payload-xxxxxxxxxxxxxxxxxxxxxxxx\n"))
+        .collect();
+    assert!(big_log.len() > 2048);
+    std::fs::write(ws.path().join("big.log"), &big_log).unwrap();
+
+    let cfg = ToolsPluginConfig {
+        workspace_root: Some(ws.path().to_string_lossy().into_owned()),
+        enable_shell: true,
+        enable_write: true,
+        max_file_bytes: 2048,
+        ..Default::default()
+    };
+    let svc = ToolsService::new(cfg).unwrap();
+
+    // 1. Per-session ReadLedger isolation: Session A reads `sub/keep.txt`, Session B cannot edit it.
+    let mut read_a = exec_req("read_file", json!({ "path": "sub/keep.txt" }));
+    read_a.session_id = Some("sess-A".to_string());
+    let read_a_out = svc.execute(read_a, CancelToken::new()).await;
+    assert!(!read_a_out.is_error, "{}", text_of(&read_a_out));
+    assert_eq!(
+        read_a_out
+            .metadata
+            .as_ref()
+            .and_then(|m| m["total_lines"].as_u64()),
+        Some(2)
+    );
+
+    let mut edit_b = exec_req(
+        "edit_file",
+        json!({ "path": "sub/keep.txt", "old_text": "hello", "new_text": "hi" }),
+    );
+    edit_b.session_id = Some("sess-B".to_string());
+    let edit_b_out = svc.execute(edit_b, CancelToken::new()).await;
+    assert!(
+        edit_b_out.is_error && text_of(&edit_b_out).contains("read_file"),
+        "Session B must not inherit Session A's ReadLedger: {}",
+        text_of(&edit_b_out)
+    );
+
+    // Session A edits cleanly and receives compact diff + structured metadata.
+    let mut edit_a = exec_req(
+        "edit_file",
+        json!({ "path": "sub/keep.txt", "old_text": "hello", "new_text": "hi" }),
+    );
+    edit_a.session_id = Some("sess-A".to_string());
+    let edit_a_out = svc.execute(edit_a, CancelToken::new()).await;
+    assert!(!edit_a_out.is_error, "{}", text_of(&edit_a_out));
+    let edit_txt = text_of(&edit_a_out);
+    assert!(edit_txt.contains("```diff"), "{edit_txt}");
+    assert!(edit_txt.contains("-hello"), "{edit_txt}");
+    assert!(edit_txt.contains("+hi"), "{edit_txt}");
+    assert_eq!(
+        edit_a_out
+            .metadata
+            .as_ref()
+            .and_then(|m| m["hunks_applied"].as_u64()),
+        Some(1)
+    );
+
+    // 2. Streaming read_file reads a window from an oversized file (> max_file_bytes).
+    let stream_read = svc
+        .execute(
+            exec_req(
+                "read_file",
+                json!({ "path": "big.log", "offset": 100, "limit": 3 }),
+            ),
+            CancelToken::new(),
+        )
+        .await;
+    assert!(!stream_read.is_error, "{}", text_of(&stream_read));
+    let stream_txt = text_of(&stream_read);
+    assert!(stream_txt.contains("100: log-entry-0100:"), "{stream_txt}");
+    assert!(stream_txt.contains("102: log-entry-0102:"), "{stream_txt}");
+    assert_eq!(
+        stream_read
+            .metadata
+            .as_ref()
+            .and_then(|m| m["streamed"].as_bool()),
+        Some(true)
+    );
+
+    // 3. list_dir on subdirectory honors ancestor root `.gitignore`.
+    let list_sub = svc
+        .execute(
+            exec_req("list_dir", json!({ "path": "sub" })),
+            CancelToken::new(),
+        )
+        .await;
+    assert!(!list_sub.is_error, "{}", text_of(&list_sub));
+    let list_txt = text_of(&list_sub);
+    assert!(list_txt.contains("keep.txt"), "{list_txt}");
+    assert!(!list_txt.contains("skip.ignored"), "{list_txt}");
+    assert_eq!(
+        list_sub
+            .metadata
+            .as_ref()
+            .and_then(|m| m["entries_returned"].as_u64()),
+        Some(1)
+    );
+
+    // 4. shell controlled per-call env + protected env rejection + structured metadata.
+    let bad_env = svc
+        .execute(
+            exec_req(
+                "shell",
+                json!({ "command": "echo hi", "env": { "PATH": "/evil" } }),
+            ),
+            CancelToken::new(),
+        )
+        .await;
+    assert!(bad_env.is_error, "{}", text_of(&bad_env));
+    assert!(
+        text_of(&bad_env).contains("protected"),
+        "{}",
+        text_of(&bad_env)
+    );
+
+    let env_cmd = if cfg!(windows) {
+        "echo %ELFIN_STEP1_TEST%"
+    } else {
+        "echo $ELFIN_STEP1_TEST"
+    };
+    let ok_env = svc
+        .execute(
+            exec_req(
+                "shell",
+                json!({ "command": env_cmd, "env": { "ELFIN_STEP1_TEST": "ok_value_42" } }),
+            ),
+            CancelToken::new(),
+        )
+        .await;
+    assert!(!ok_env.is_error, "{}", text_of(&ok_env));
+    assert!(
+        text_of(&ok_env).contains("ok_value_42"),
+        "{}",
+        text_of(&ok_env)
+    );
+    let meta = ok_env.metadata.as_ref().expect("shell metadata");
+    assert_eq!(meta["exit_code"].as_i64(), Some(0));
+    assert_eq!(meta["timed_out"].as_bool(), Some(false));
+    assert!(meta["duration_ms"].as_u64().is_some());
+    assert!(meta["shell_program"].as_str().is_some());
+}

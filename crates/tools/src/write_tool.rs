@@ -8,7 +8,7 @@ use crate::config::ToolsPluginConfig;
 use crate::error::ToolExecOutcome;
 use crate::fs_tools::{
     create_new_file_atomically, detect_file_eol, finalize_and_write_edit, fnv1a64, is_binary_bytes,
-    normalize_lf, read_regular_file_bounded, FileEol, ReadBoundedError, ReadLedger,
+    normalize_lf, read_regular_file_bounded, FileEol, ReadBoundedError, ScopedReadLedger,
     WriteEditParams,
 };
 use crate::sandbox::WorkspaceSandbox;
@@ -54,7 +54,7 @@ pub(crate) fn write_file_spec() -> ToolSpec {
 pub(crate) fn exec_write_file(
     sandbox: &WorkspaceSandbox,
     cfg: &ToolsPluginConfig,
-    read_ledger: &ReadLedger,
+    read_ledger: ScopedReadLedger<'_>,
     args: Value,
     cancel: &CancelToken,
 ) -> crate::error::ToolExecOutcome {
@@ -70,7 +70,7 @@ pub(crate) fn exec_write_file(
 fn exec_write_file_inner(
     sandbox: &WorkspaceSandbox,
     cfg: &ToolsPluginConfig,
-    read_ledger: &ReadLedger,
+    read_ledger: ScopedReadLedger<'_>,
     args: Value,
     cancel: &CancelToken,
 ) -> Result<ToolExecutionOutput, String> {
@@ -134,7 +134,13 @@ fn exec_write_file_inner(
         return Ok(ToolExecutionOutput::ok_text(format!(
             "[created: {rel} ({} bytes, {line_count} lines)]",
             parsed.content.len()
-        )));
+        ))
+        .with_metadata(json!({
+            "path": rel,
+            "created": true,
+            "bytes": parsed.content.len(),
+            "lines": line_count,
+        })));
     }
 
     if target.is_dir() {
@@ -231,7 +237,13 @@ fn exec_write_file_inner(
 
     Ok(ToolExecutionOutput::ok_text(format!(
         "[overwrote: {rel} | {old_lines} -> {new_lines} lines]"
-    )))
+    ))
+    .with_metadata(json!({
+        "path": rel,
+        "created": false,
+        "bytes": parsed.content.len(),
+        "lines": new_lines,
+    })))
 }
 
 pub(crate) fn delete_file_spec() -> ToolSpec {
@@ -264,7 +276,7 @@ struct DeleteFileArgs {
 pub(crate) fn exec_delete_file(
     sandbox: &WorkspaceSandbox,
     cfg: &ToolsPluginConfig,
-    read_ledger: &ReadLedger,
+    read_ledger: ScopedReadLedger<'_>,
     args: Value,
     cancel: &CancelToken,
 ) -> ToolExecOutcome {
@@ -287,7 +299,7 @@ pub(crate) fn exec_delete_file(
             )));
         }
     };
-    let target = match sandbox.resolve_for_write(&parsed.path) {
+    let target = match sandbox.resolve_for_delete(&parsed.path) {
         Ok(p) => p,
         Err(e) => return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(e.to_string())),
     };
@@ -310,7 +322,8 @@ pub(crate) fn exec_delete_file(
             )));
         }
     };
-    if meta.is_dir() {
+    let is_symlink = meta.file_type().is_symlink();
+    if !is_symlink && meta.is_dir() {
         return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(format!(
             "delete_file only deletes files, not directory `{rel}`"
         )));
@@ -327,5 +340,10 @@ pub(crate) fn exec_delete_file(
         )));
     }
     read_ledger.remove(&target);
-    ToolExecOutcome::Completed(ToolExecutionOutput::ok_text(format!("deleted `{rel}`")))
+    ToolExecOutcome::Completed(
+        ToolExecutionOutput::ok_text(format!("deleted `{rel}`")).with_metadata(json!({
+            "path": rel,
+            "deleted_symlink": is_symlink,
+        })),
+    )
 }

@@ -17,21 +17,29 @@
 //! **Security scope note**: this tool enforces workspace `cwd`, environment allowlisting, and
 //! process-tree cleanup; it is **not** an OS kernel sandbox (Seatbelt/Landlock/AppContainer).
 
+mod platform;
 use crate::config::ToolsPluginConfig;
 use crate::error::ToolExecOutcome;
 use crate::sandbox::WorkspaceSandbox;
 use corin::core::{run_blocking_io, BlockingError, CancelToken, PushOutcome, StreamSink};
-use corin_process::{apply_filtered_env, strip_windows_verbatim_prefix, JobLimits, ManagedChild};
+use corin_process::{JobLimits, ManagedChild};
 use elfin_ir::{
     ToolDefinition, ToolExecutionOutput, ToolOutputStreamKind, ToolSpec, ToolStreamFrame,
     MAX_SAFE_TIMEOUT_MS,
 };
+#[cfg(test)]
+use platform::shell_exit_hint;
+use platform::{
+    build_shell_command, decode_shell_bytes, format_partial_streams, format_shell_output,
+    read_bounded_file, read_up_to, resolve_shell_program, validate_shell_env_overrides,
+};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::time::Instant;
@@ -63,6 +71,11 @@ pub(crate) fn shell_spec() -> ToolSpec {
                     "type": "integer",
                     "minimum": 1,
                     "description": "Optional timeout in milliseconds (bounded by engine/config limits)."
+                },
+                "env": {
+                    "type": "object",
+                    "additionalProperties": { "type": "string" },
+                    "description": "Optional controlled per-call environment variable overrides (protected system/loader vars are rejected)."
                 }
             },
             "required": ["command"],
@@ -83,6 +96,8 @@ struct ShellArgs {
     cwd: Option<String>,
     #[serde(default)]
     timeout_ms: Option<u64>,
+    #[serde(default)]
+    env: BTreeMap<String, String>,
 }
 
 struct TempOutputFiles {
@@ -148,82 +163,6 @@ impl Drop for TempOutputFiles {
     }
 }
 
-#[cfg(windows)]
-#[allow(unsafe_code)]
-mod win_os {
-    const CP_UTF8: u32 = 65001;
-    const MB_ERR_INVALID_CHARS: u32 = 0x0000_0008;
-
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GetConsoleOutputCP() -> u32;
-        fn GetACP() -> u32;
-        fn MultiByteToWideChar(
-            code_page: u32,
-            dw_flags: u32,
-            lp_multi_byte_str: *const u8,
-            cb_multi_byte: i32,
-            lp_wide_char_str: *mut u16,
-            cch_wide_char: i32,
-        ) -> i32;
-    }
-
-    pub(super) fn decode_codepage(bytes: &[u8], codepage: u32, strict: bool) -> Option<String> {
-        if bytes.is_empty() || codepage == 0 || codepage == CP_UTF8 {
-            return None;
-        }
-        let len = i32::try_from(bytes.len()).ok()?;
-        let flags = if strict { MB_ERR_INVALID_CHARS } else { 0 };
-        // SAFETY: First call queries required UTF-16 length without writing output.
-        let wide_len = unsafe {
-            MultiByteToWideChar(
-                codepage,
-                flags,
-                bytes.as_ptr(),
-                len,
-                std::ptr::null_mut(),
-                0,
-            )
-        };
-        if wide_len <= 0 {
-            return None;
-        }
-        let mut wide = vec![0u16; wide_len as usize];
-        // SAFETY: `wide` has exact capacity returned by the query call above.
-        let written = unsafe {
-            MultiByteToWideChar(
-                codepage,
-                flags,
-                bytes.as_ptr(),
-                len,
-                wide.as_mut_ptr(),
-                wide_len,
-            )
-        };
-        if written <= 0 {
-            return None;
-        }
-        String::from_utf16(&wide[..written as usize]).ok()
-    }
-
-    pub(super) fn decode_windows_non_utf8(bytes: &[u8]) -> Option<String> {
-        // SAFETY: Querying process console/ANSI codepages has no preconditions.
-        let console_cp = unsafe { GetConsoleOutputCP() };
-        let acp = unsafe { GetACP() };
-        for strict in [true, false] {
-            if let Some(s) = decode_codepage(bytes, console_cp, strict) {
-                return Some(s);
-            }
-            if acp != console_cp {
-                if let Some(s) = decode_codepage(bytes, acp, strict) {
-                    return Some(s);
-                }
-            }
-        }
-        None
-    }
-}
-
 /// Single pinned production `std::process::Command::spawn()` call site (tracked by `xtask arch`).
 fn spawn_shell_child(cmd: &mut Command) -> std::io::Result<Child> {
     cmd.spawn()
@@ -266,11 +205,14 @@ pub(crate) async fn exec_shell_with_sink(
             "shell command must not contain NUL bytes",
         ));
     }
-    #[cfg(windows)]
-    if command_text.contains('\r') || command_text.contains('\n') {
+    let shell_prog = resolve_shell_program(cfg);
+    if shell_prog == "cmd" && (command_text.contains('\r') || command_text.contains('\n')) {
         return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(
-            "Windows cmd.exe shell commands must be single-line; chain commands with `&&`. For multi-line Python snippets, write a short temporary `.py` script with `write_file`, run it via python, and delete it afterwards.",
+            "Windows cmd.exe shell commands must be single-line; chain commands with `&&` or configure `shell_program: \"pwsh\"` for multi-line commands.",
         ));
+    }
+    if let Err(msg) = validate_shell_env_overrides(&parsed.env) {
+        return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(msg));
     }
     if parsed.timeout_ms == Some(0) {
         return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(
@@ -285,21 +227,23 @@ pub(crate) async fn exec_shell_with_sink(
         };
     }
 
+    let started = Instant::now();
     let effective_timeout_ms = compute_effective_timeout_ms(
         cfg.default_shell_timeout_ms,
         cfg.max_shell_timeout_ms,
         parsed.timeout_ms,
         request_timeout_ms,
     );
-    let deadline = Instant::now() + Duration::from_millis(effective_timeout_ms);
+    let deadline = started + Duration::from_millis(effective_timeout_ms);
     let max_output_bytes = cfg.max_shell_output_bytes;
 
     let cmd_owned = command_text.to_string();
     let cfg_owned = cfg.clone();
     let sandbox_owned = sandbox.clone();
     let cwd_arg = parsed.cwd;
+    let extra_env = parsed.env;
     enum SpawnOutcome {
-        Spawned(ManagedChild, TempOutputFiles),
+        Spawned(ManagedChild, TempOutputFiles, String),
         Cancelled {
             certainty: &'static str,
             message: String,
@@ -326,6 +270,7 @@ pub(crate) async fn exec_shell_with_sink(
             },
             None => sandbox_owned.root().to_path_buf(),
         };
+        let cwd_rel = sandbox_owned.display_rel(&cwd);
         let (temp_files, stdout_file, stderr_file) = match TempOutputFiles::create() {
             Ok(v) => v,
             Err(e) => {
@@ -334,7 +279,14 @@ pub(crate) async fn exec_shell_with_sink(
                 ));
             }
         };
-        let mut cmd = build_shell_command(&cmd_owned, &cwd, &cfg_owned, stdout_file, stderr_file);
+        let mut cmd = build_shell_command(
+            &cmd_owned,
+            &cwd,
+            &cfg_owned,
+            &extra_env,
+            stdout_file,
+            stderr_file,
+        );
         let mut guard = match launch_managed_shell(&mut cmd) {
             Ok(g) => g,
             Err(e) => return SpawnOutcome::Failed(format!("failed to spawn shell command: {e}")),
@@ -348,12 +300,12 @@ pub(crate) async fn exec_shell_with_sink(
             };
         }
         // Return `guard` before `temp_files` so any future drop terminates the child before unlinking.
-        SpawnOutcome::Spawned(guard, temp_files)
+        SpawnOutcome::Spawned(guard, temp_files, cwd_rel)
     })
     .await;
 
-    let (mut guard, temp_files) = match spawned {
-        Ok(SpawnOutcome::Spawned(guard, temp_files)) => (guard, temp_files),
+    let (mut guard, temp_files, cwd_rel) = match spawned {
+        Ok(SpawnOutcome::Spawned(guard, temp_files, cwd_rel)) => (guard, temp_files, cwd_rel),
         Ok(SpawnOutcome::Cancelled { certainty, message }) => {
             return ToolExecOutcome::Cancelled { certainty, message };
         }
@@ -424,7 +376,13 @@ pub(crate) async fn exec_shell_with_sink(
                 } else {
                     ToolExecutionOutput::err_text(formatted)
                 }
-                .with_metadata(json!({ "exit_code": code, "timed_out": false }));
+                .with_metadata(json!({
+                    "exit_code": code,
+                    "timed_out": false,
+                    "duration_ms": started.elapsed().as_millis() as u64,
+                    "cwd": cwd_rel,
+                    "shell_program": shell_prog,
+                }));
                 return ToolExecOutcome::Completed(out);
             }
             Ok(None) => {
@@ -471,7 +429,13 @@ pub(crate) async fn exec_shell_with_sink(
                     } else {
                         ToolExecutionOutput::err_text(formatted)
                     }
-                    .with_metadata(json!({ "exit_code": code, "timed_out": false }));
+                    .with_metadata(json!({
+                    "exit_code": code,
+                    "timed_out": false,
+                    "duration_ms": started.elapsed().as_millis() as u64,
+                    "cwd": cwd_rel,
+                    "shell_program": shell_prog,
+                }));
                     return ToolExecOutcome::Completed(out);
                 }
                 let (stdout, stderr) =
@@ -502,7 +466,10 @@ pub(crate) async fn exec_shell_with_sink(
                     ))
                     .with_metadata(json!({
                         "timed_out": true,
-                        "timeout_ms": effective_timeout_ms
+                        "timeout_ms": effective_timeout_ms,
+                        "duration_ms": started.elapsed().as_millis() as u64,
+                        "cwd": cwd_rel,
+                        "shell_program": shell_prog,
                     })),
                 );
             }
@@ -719,236 +686,6 @@ fn compute_effective_timeout_ms(
     ms.clamp(1, MAX_SAFE_TIMEOUT_MS)
 }
 
-fn apply_shell_env(cmd: &mut Command, cfg: &ToolsPluginConfig) {
-    apply_filtered_env(cmd, cfg.shell_inherit_all_env, &cfg.shell_env_allowlist);
-}
-
-#[cfg(windows)]
-fn build_shell_command(
-    command: &str,
-    cwd: &Path,
-    cfg: &ToolsPluginConfig,
-    stdout: File,
-    stderr: File,
-) -> Command {
-    use std::os::windows::process::CommandExt;
-    let comspec = std::env::var_os("COMSPEC")
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| std::ffi::OsString::from("cmd"));
-    let mut cmd = Command::new(comspec);
-    // Strip Windows extended-length prefix `\\?\` when passing cwd to `cmd.exe`, which rejects
-    // `\\?\` paths as current directories in some shells/subcommands.
-    let clean_cwd = strip_windows_verbatim_prefix(cwd);
-    // `/D` disables AutoRun registry commands; `/S` guarantees `cmd /C` strips ONLY the single
-    // outer quote pair we supply via `raw_arg`, preserving all internal quotes and metacharacters.
-    cmd.args(["/D", "/S", "/C"])
-        .raw_arg(format!("\"{command}\""))
-        .current_dir(clean_cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(stdout))
-        .stderr(Stdio::from(stderr));
-    apply_shell_env(&mut cmd, cfg);
-    cmd
-}
-
-#[cfg(unix)]
-fn build_shell_command(
-    command: &str,
-    cwd: &Path,
-    cfg: &ToolsPluginConfig,
-    stdout: File,
-    stderr: File,
-) -> Command {
-    use std::os::unix::process::CommandExt;
-    let mut cmd = Command::new("sh");
-    cmd.args(["-c", command])
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(stdout))
-        .stderr(Stdio::from(stderr))
-        .process_group(0);
-    apply_shell_env(&mut cmd, cfg);
-    cmd
-}
-
-fn decode_shell_bytes(bytes: &[u8]) -> String {
-    if let Ok(s) = std::str::from_utf8(bytes) {
-        return s.to_owned();
-    }
-    #[cfg(windows)]
-    if let Some(decoded) = win_os::decode_windows_non_utf8(bytes) {
-        return decoded;
-    }
-    String::from_utf8_lossy(bytes).into_owned()
-}
-
-fn read_up_to(file: &mut File, max_bytes: usize) -> Vec<u8> {
-    if max_bytes == 0 {
-        return Vec::new();
-    }
-    let mut buf = Vec::with_capacity(max_bytes.min(64 * 1024));
-    let _ = file.by_ref().take(max_bytes as u64).read_to_end(&mut buf);
-    buf
-}
-
-fn trim_incomplete_utf8_tail(bytes: &[u8]) -> &[u8] {
-    match std::str::from_utf8(bytes) {
-        Ok(_) => bytes,
-        Err(e) if e.error_len().is_none() && e.valid_up_to() > 0 => &bytes[..e.valid_up_to()],
-        Err(_) => bytes,
-    }
-}
-
-fn trim_leading_utf8_continuations(bytes: &[u8]) -> &[u8] {
-    let mut skip = 0;
-    while skip < 3 && skip < bytes.len() && (bytes[skip] & 0xC0) == 0x80 {
-        skip += 1;
-    }
-    if skip > 0 && std::str::from_utf8(&bytes[skip..]).is_ok() {
-        &bytes[skip..]
-    } else {
-        bytes
-    }
-}
-
-/// Read up to `max_bytes` from a temporary output file, keeping head + tail when oversized.
-fn read_bounded_file(path: &Path, max_bytes: usize) -> String {
-    let Ok(mut file) = File::open(path) else {
-        return String::new();
-    };
-    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
-    if len == 0 || max_bytes == 0 {
-        return String::new();
-    }
-    if len <= max_bytes as u64 {
-        let buf = read_up_to(&mut file, max_bytes);
-        return decode_shell_bytes(&buf);
-    }
-    let head_len = max_bytes / 5;
-    let tail_len = max_bytes.saturating_sub(head_len);
-    let head = read_up_to(&mut file, head_len);
-    let tail = if tail_len > 0
-        && file
-            .seek(SeekFrom::Start(len.saturating_sub(tail_len as u64)))
-            .is_ok()
-    {
-        read_up_to(&mut file, tail_len)
-    } else {
-        Vec::new()
-    };
-    let head_trimmed = trim_incomplete_utf8_tail(&head);
-    let tail_trimmed = trim_leading_utf8_continuations(&tail);
-    let omitted = len.saturating_sub((head_trimmed.len() + tail_trimmed.len()) as u64);
-    format!(
-        "{}\n[... {omitted} bytes omitted (total {len} bytes) ...]\n{}",
-        decode_shell_bytes(head_trimmed),
-        decode_shell_bytes(tail_trimmed)
-    )
-}
-
-fn format_shell_output(exit_code: i32, stdout: &str, stderr: &str) -> String {
-    let mut out = format!("exit_code: {exit_code}");
-    if !stdout.is_empty() {
-        out.push_str("\n--- stdout ---\n");
-        out.push_str(stdout.trim_end_matches(['\r', '\n']));
-    }
-    if !stderr.is_empty() {
-        out.push_str("\n--- stderr ---\n");
-        out.push_str(stderr.trim_end_matches(['\r', '\n']));
-    }
-    out.push_str(&shell_exit_hint(exit_code, stdout, stderr));
-    out
-}
-
-fn is_missing_optional_linter(combined_lower: &str) -> bool {
-    const LINTERS: &[&str] = &["ruff", "mypy", "flake8", "pylint", "black", "isort"];
-    if combined_lower.contains("no module named") {
-        return LINTERS.iter().any(|name| {
-            combined_lower.contains(&format!("no module named '{name}'"))
-                || combined_lower.contains(&format!("no module named \"{name}\""))
-                || combined_lower.contains(&format!("no module named {name}"))
-        });
-    }
-    if combined_lower.contains("command not found")
-        || combined_lower.contains("is not recognized as an internal or external command")
-        || combined_lower.contains("不是内部或外部命令")
-    {
-        return LINTERS.iter().any(|name| {
-            combined_lower.contains(&format!("'{name}'"))
-                || combined_lower.contains(&format!("\"{name}\""))
-                || combined_lower.contains(&format!("{name}:"))
-        });
-    }
-    false
-}
-
-/// Append a short, actionable hint for common non-zero exits so the model can self-correct instead
-/// of burning further turns on blind retries.
-fn shell_exit_hint(exit_code: i32, stdout: &str, stderr: &str) -> String {
-    if exit_code == 0 {
-        return String::new();
-    }
-    let combined_lower = format!("{stdout}\n{stderr}").to_lowercase();
-    if is_missing_optional_linter(&combined_lower) {
-        return "\n[hint: optional linter/formatter is not installed in this environment; skip it and rely on the project's test suite]"
-            .to_string();
-    }
-    if combined_lower.contains("no module named") {
-        return "\n[hint: missing Python module — check that the interpreter path is correct and the \
-                package name refers to the installed distribution name, not the import name]"
-            .to_string();
-    }
-    if exit_code == 9009
-        || combined_lower.contains("command not found")
-        || combined_lower.contains("is not recognized as an internal or external command")
-        || stderr.contains("不是内部或外部命令")
-        || stdout.contains("不是内部或外部命令")
-    {
-        return "\n[hint: command not found — on Windows cmd.exe, use search_files/read_file/edit_file/write_file instead of Unix ls/grep/cat/sed/head, and quote full executable paths]"
-            .to_string();
-    }
-    if combined_lower.contains("syntaxerror") && combined_lower.contains("file \"<string>\"") {
-        return "\n[hint: inline `python -c` syntax error — avoid stuffing multi-line Python or `\\n` into a single-line cmd.exe command; write a temporary `.py` file with `write_file` and run it instead]"
-            .to_string();
-    }
-    if combined_lower.contains("the syntax of the command is incorrect")
-        || combined_lower.contains("was unexpected at this time")
-        || stderr.contains("命令语法不正确")
-        || stderr.contains("此时不应有")
-    {
-        return "\n[hint: Windows cmd.exe syntax error — use double quotes (not single quotes), chain commands with &&, and avoid bash/heredoc syntax]"
-            .to_string();
-    }
-    if exit_code == 2 && combined_lower.contains("usage") {
-        return "\n[hint: exit code 2 usually indicates a usage/argument error]".to_string();
-    }
-    if combined_lower.contains("error: ") && exit_code != 0 {
-        return "\n[hint: inspect the preceding stderr lines for the first `error:` cause]"
-            .to_string();
-    }
-    String::new()
-}
-
-fn format_partial_streams(stdout: &str, stderr: &str) -> String {
-    let mut out = String::new();
-    if !stdout.is_empty() {
-        out.push_str("--- stdout ---\n");
-        out.push_str(stdout.trim_end_matches(['\r', '\n']));
-    }
-    if !stderr.is_empty() {
-        if !out.is_empty() {
-            out.push('\n');
-        }
-        out.push_str("--- stderr ---\n");
-        out.push_str(stderr.trim_end_matches(['\r', '\n']));
-    }
-    if out.is_empty() {
-        "(no output captured)".to_string()
-    } else {
-        out
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -985,7 +722,7 @@ mod tests {
     fn win32_gbk_codepage_decoding() {
         // Verify GBK (CP936) bytes for "你好世界" decode losslessly via MultiByteToWideChar.
         let gbk_bytes = b"\xc4\xe3\xba\xc3\xca\xc0\xbd\xe7";
-        if let Some(decoded) = win_os::decode_codepage(gbk_bytes, 936, true) {
+        if let Some(decoded) = platform::win_os::decode_codepage(gbk_bytes, 936, true) {
             assert_eq!(decoded, "你好世界");
         }
     }

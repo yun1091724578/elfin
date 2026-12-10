@@ -1,7 +1,7 @@
 use super::common::{
-    encode_base64, read_regular_file_bounded, read_text_file_bounded, truncate_line,
-    ReadBoundedError, ReadLedger, ReadTextError, DEFAULT_READ_WINDOW_BYTES,
-    DEFAULT_READ_WINDOW_LINES, MAX_READ_LINE_BYTES,
+    encode_base64, is_binary_bytes, read_regular_file_bounded, read_text_file_bounded,
+    truncate_line, ReadBoundedError, ReadTextError, ScopedReadLedger, BINARY_PROBE_BYTES,
+    DEFAULT_READ_WINDOW_BYTES, DEFAULT_READ_WINDOW_LINES, MAX_READ_LINE_BYTES,
 };
 use crate::config::ToolsPluginConfig;
 use crate::error::ToolExecOutcome;
@@ -82,7 +82,7 @@ struct ReadFileArgs {
 pub(crate) fn exec_read_file(
     sandbox: &WorkspaceSandbox,
     cfg: &ToolsPluginConfig,
-    read_ledger: &ReadLedger,
+    read_ledger: ScopedReadLedger<'_>,
     args: Value,
 ) -> ToolExecutionOutput {
     let parsed: ReadFileArgs = match serde_json::from_value(args) {
@@ -101,31 +101,33 @@ pub(crate) fn exec_read_file(
             sandbox.display_rel(&path)
         ));
     }
+    let offset = parsed.offset.unwrap_or(1).max(1);
+    let limit = parsed
+        .limit
+        .unwrap_or(DEFAULT_READ_WINDOW_LINES)
+        .clamp(1, cfg.max_read_lines.max(1));
+    let rel = sandbox.display_rel(&path);
+
     let (meta, text) = match read_text_file_bounded(&path, cfg.max_file_bytes) {
         Ok(res) => res,
         Err(ReadTextError::NotRegularFile) => {
-            return ToolExecutionOutput::err_text(format!(
-                "`{}` is not a regular file",
-                sandbox.display_rel(&path)
-            ));
+            return ToolExecutionOutput::err_text(format!("`{rel}` is not a regular file"));
         }
-        Err(ReadTextError::TooLarge { len, limit }) => {
+        Err(ReadTextError::TooLarge { len, limit: max_b }) => {
+            if !parsed.outline {
+                return read_file_streaming_window(&path, &rel, len, offset, limit);
+            }
             return ToolExecutionOutput::err_text(format!(
-                "file `{}` is {len} bytes, exceeding max_file_bytes ({limit})",
-                sandbox.display_rel(&path)
+                "file `{rel}` is {len} bytes, exceeding max_file_bytes ({max_b})"
             ));
         }
         Err(ReadTextError::Binary) => {
             return ToolExecutionOutput::err_text(format!(
-                "file `{}` appears to be binary (contains NUL byte) and cannot be read as UTF-8 text",
-                sandbox.display_rel(&path)
+                "file `{rel}` appears to be binary (contains NUL byte) and cannot be read as UTF-8 text"
             ));
         }
         Err(ReadTextError::InvalidUtf8) => {
-            return ToolExecutionOutput::err_text(format!(
-                "file `{}` is not valid UTF-8 text",
-                sandbox.display_rel(&path)
-            ));
+            return ToolExecutionOutput::err_text(format!("file `{rel}` is not valid UTF-8 text"));
         }
         Err(ReadTextError::Io(e)) => {
             return ToolExecutionOutput::err_text(format!("failed to read file: {e}"));
@@ -138,18 +140,19 @@ pub(crate) fn exec_read_file(
     };
     let has_crlf = body.contains("\r\n");
 
-    let rel = sandbox.display_rel(&path);
     let lines: Vec<&str> = body.lines().collect();
-
-    let offset = parsed.offset.unwrap_or(1).max(1);
-    let limit = parsed
-        .limit
-        .unwrap_or(DEFAULT_READ_WINDOW_LINES)
-        .clamp(1, cfg.max_read_lines.max(1));
 
     if parsed.outline {
         if lines.is_empty() {
-            return ToolExecutionOutput::ok_text(format!("[outline: {rel} | empty (0 lines)]"));
+            return ToolExecutionOutput::ok_text(format!("[outline: {rel} | empty (0 lines)]"))
+                .with_metadata(json!({
+                    "path": rel,
+                    "offset": offset,
+                    "lines_returned": 0,
+                    "total_lines": 0,
+                    "truncated": false,
+                    "outline": true,
+                }));
         }
         if offset > lines.len() {
             return ToolExecutionOutput::err_text(format!(
@@ -157,13 +160,26 @@ pub(crate) fn exec_read_file(
                 lines.len()
             ));
         }
-        return render_file_outline(&rel, &path, &lines, offset, limit);
+        return render_file_outline(&rel, &path, &lines, offset, limit).with_metadata(json!({
+            "path": rel,
+            "offset": offset,
+            "total_lines": lines.len(),
+            "outline": true,
+        }));
     }
 
     if lines.is_empty() {
         read_ledger.record(path.clone(), &meta, text.as_bytes());
         let bom_tag = if has_bom { " | BOM" } else { "" };
-        return ToolExecutionOutput::ok_text(format!("[file: {rel} | empty (0 lines){bom_tag}]"));
+        return ToolExecutionOutput::ok_text(format!("[file: {rel} | empty (0 lines){bom_tag}]"))
+            .with_metadata(json!({
+                "path": rel,
+                "offset": offset,
+                "lines_returned": 0,
+                "total_lines": 0,
+                "truncated": false,
+                "outline": false,
+            }));
     }
 
     let total = lines.len();
@@ -212,7 +228,121 @@ pub(crate) fn exec_read_file(
             end_idx + 1
         ));
     }
-    ToolExecutionOutput::ok_text(out)
+    ToolExecutionOutput::ok_text(out).with_metadata(json!({
+        "path": rel,
+        "offset": offset,
+        "lines_returned": end_idx - start_idx,
+        "total_lines": total,
+        "truncated": end_idx < total,
+        "outline": false,
+    }))
+}
+
+/// Stream a bounded line window directly from an oversized UTF-8 file (> `max_file_bytes`)
+/// without loading the entire file into memory.
+fn read_file_streaming_window(
+    path: &Path,
+    rel: &str,
+    file_bytes: u64,
+    offset: usize,
+    limit: usize,
+) -> ToolExecutionOutput {
+    use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+
+    let mut file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) => return ToolExecutionOutput::err_text(format!("failed to read file: {e}")),
+    };
+    let mut probe = Vec::with_capacity(BINARY_PROBE_BYTES);
+    if let Err(e) = Read::by_ref(&mut file)
+        .take(BINARY_PROBE_BYTES as u64)
+        .read_to_end(&mut probe)
+    {
+        return ToolExecutionOutput::err_text(format!("failed to probe file: {e}"));
+    }
+    if is_binary_bytes(&probe) {
+        return ToolExecutionOutput::err_text(format!(
+            "file `{rel}` appears to be binary (contains NUL byte) and cannot be read as UTF-8 text"
+        ));
+    }
+    if let Err(e) = file.seek(SeekFrom::Start(0)) {
+        return ToolExecutionOutput::err_text(format!("failed to seek file: {e}"));
+    }
+
+    let mut reader = BufReader::new(file);
+    let mut line_buf = String::new();
+    let mut cur_line = 0usize;
+    let mut collected: Vec<(usize, String)> = Vec::new();
+    let mut page_bytes = 0usize;
+    let mut has_more = false;
+
+    loop {
+        line_buf.clear();
+        let n = match reader.read_line(&mut line_buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                return ToolExecutionOutput::err_text(format!(
+                    "file `{rel}` is not valid UTF-8 text"
+                ));
+            }
+            Err(e) => {
+                return ToolExecutionOutput::err_text(format!("failed to read file: {e}"));
+            }
+        };
+        let _ = n;
+        cur_line += 1;
+        if cur_line < offset {
+            continue;
+        }
+        let mut trimmed = line_buf.trim_end_matches(['\r', '\n']);
+        if cur_line == 1 {
+            if let Some(stripped) = trimmed.strip_prefix('\u{feff}') {
+                trimmed = stripped;
+            }
+        }
+        let next_bytes = page_bytes.saturating_add(trimmed.len().min(MAX_READ_LINE_BYTES) + 8);
+        if collected.len() >= limit
+            || (next_bytes > DEFAULT_READ_WINDOW_BYTES && !collected.is_empty())
+        {
+            has_more = true;
+            break;
+        }
+        page_bytes = next_bytes;
+        collected.push((
+            cur_line,
+            truncate_line(trimmed, MAX_READ_LINE_BYTES).to_owned(),
+        ));
+    }
+
+    if collected.is_empty() {
+        return ToolExecutionOutput::err_text(format!(
+            "offset {offset} exceeds total line count ({cur_line}) of `{rel}`"
+        ));
+    }
+
+    let end_line = collected.last().map_or(offset, |(n, _)| *n);
+    let mut out =
+        format!("[file: {rel} | lines {offset}-{end_line} (streamed, {file_bytes} bytes)]\n");
+    for (line_no, text) in &collected {
+        out.push_str(&format!("{line_no}: {text}\n"));
+    }
+    if has_more {
+        out.push_str(&format!(
+            "[... more lines follow; pass offset={} to continue]",
+            end_line + 1
+        ));
+    }
+    ToolExecutionOutput::ok_text(out).with_metadata(json!({
+        "path": rel,
+        "offset": offset,
+        "lines_returned": collected.len(),
+        "total_lines": Value::Null,
+        "truncated": has_more,
+        "streamed": true,
+        "file_bytes": file_bytes,
+        "outline": false,
+    }))
 }
 
 #[derive(Clone, Copy)]
@@ -634,7 +764,7 @@ pub(crate) fn exec_list_dir(
         } else {
             sandbox.display_rel(&start_dir)
         };
-        GitIgnoreStack::default()
+        super::search::preload_ancestor_gitignore(sandbox, &start_dir)
             .extend_from_dir(&start_dir, &base_rel)
             .into_owned()
     } else {
@@ -667,15 +797,26 @@ pub(crate) fn exec_list_dir(
     let rel = sandbox.display_rel(&start_dir);
     let header = if rel.is_empty() { ".".to_string() } else { rel };
     if lines.is_empty() {
-        return ToolExecOutcome::Completed(ToolExecutionOutput::ok_text(format!(
-            "[{header}: empty directory]"
-        )));
+        return ToolExecOutcome::Completed(
+            ToolExecutionOutput::ok_text(format!("[{header}: empty directory]")).with_metadata(
+                json!({
+                    "path": header,
+                    "entries_returned": 0,
+                    "truncated": false,
+                }),
+            ),
+        );
     }
+    let count = lines.len();
     let mut out = format!("[{header}]\n{}", lines.join("\n"));
     if truncated {
         out.push_str(&format!("\n[truncated at max_entries={max_entries}]"));
     }
-    ToolExecOutcome::Completed(ToolExecutionOutput::ok_text(out))
+    ToolExecOutcome::Completed(ToolExecutionOutput::ok_text(out).with_metadata(json!({
+        "path": header,
+        "entries_returned": count,
+        "truncated": truncated,
+    })))
 }
 
 struct ListDirCtx<'a> {

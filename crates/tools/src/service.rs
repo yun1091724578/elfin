@@ -183,142 +183,72 @@ impl ToolsService {
         let cfg = self.config();
         let sandbox = Arc::clone(&self.sandbox);
         let ledger = Arc::clone(&self.read_ledger);
+        let session_id = req.session_id.clone();
         match req.name.as_str() {
             "list_dir" => {
-                match run_blocking_io(cancel, move |task_cancel| {
+                run_blocking_read_tool(cancel, move |task_cancel| {
                     exec_list_dir(&sandbox, &cfg, req.arguments, task_cancel)
                 })
                 .await
-                {
-                    Ok(outcome) => outcome,
-                    Err(
-                        BlockingError::CancelledBeforeStart(m)
-                        | BlockingError::CancelledInFlight(m),
-                    ) => ToolExecOutcome::Cancelled {
-                        certainty: "not_executed",
-                        message: m,
-                    },
-                    Err(BlockingError::Failed(m)) => {
-                        ToolExecOutcome::Completed(ToolExecutionOutput::err_text(m))
-                    }
-                }
             }
             "delete_file" => {
-                match run_blocking_io(cancel, move |task_cancel| {
-                    exec_delete_file(&sandbox, &cfg, &ledger, req.arguments, task_cancel)
+                run_blocking_write_tool(cancel, move |task_cancel| {
+                    exec_delete_file(
+                        &sandbox,
+                        &cfg,
+                        ledger.for_session(session_id.as_deref()),
+                        req.arguments,
+                        task_cancel,
+                    )
                 })
                 .await
-                {
-                    Ok(outcome) => outcome,
-                    Err(BlockingError::CancelledBeforeStart(m)) => ToolExecOutcome::Cancelled {
-                        certainty: "not_executed",
-                        message: m,
-                    },
-                    Err(BlockingError::CancelledInFlight(m)) => ToolExecOutcome::Cancelled {
-                        certainty: "unknown",
-                        message: m,
-                    },
-                    Err(BlockingError::Failed(m)) => {
-                        ToolExecOutcome::Completed(ToolExecutionOutput::err_text(m))
-                    }
-                }
             }
             "read_file" => {
-                match run_blocking_io(cancel, move |_| {
-                    exec_read_file(&sandbox, &cfg, &ledger, req.arguments)
+                run_blocking_read_tool(cancel, move |_| {
+                    ToolExecOutcome::Completed(exec_read_file(
+                        &sandbox,
+                        &cfg,
+                        ledger.for_session(session_id.as_deref()),
+                        req.arguments,
+                    ))
                 })
                 .await
-                {
-                    Ok(out) => ToolExecOutcome::Completed(out),
-                    Err(
-                        BlockingError::CancelledBeforeStart(m)
-                        | BlockingError::CancelledInFlight(m),
-                    ) => ToolExecOutcome::Cancelled {
-                        certainty: "not_executed",
-                        message: m,
-                    },
-                    Err(BlockingError::Failed(m)) => {
-                        ToolExecOutcome::Completed(ToolExecutionOutput::err_text(m))
-                    }
-                }
             }
             "read_image" => {
-                match run_blocking_io(cancel, move |_| {
-                    exec_read_image(&sandbox, &cfg, req.arguments)
+                run_blocking_read_tool(cancel, move |_| {
+                    ToolExecOutcome::Completed(exec_read_image(&sandbox, &cfg, req.arguments))
                 })
                 .await
-                {
-                    Ok(out) => ToolExecOutcome::Completed(out),
-                    Err(
-                        BlockingError::CancelledBeforeStart(m)
-                        | BlockingError::CancelledInFlight(m),
-                    ) => ToolExecOutcome::Cancelled {
-                        certainty: "not_executed",
-                        message: m,
-                    },
-                    Err(BlockingError::Failed(m)) => {
-                        ToolExecOutcome::Completed(ToolExecutionOutput::err_text(m))
-                    }
-                }
             }
             "edit_file" => {
-                match run_blocking_io(cancel, move |task_cancel| {
-                    exec_edit_file(&sandbox, &cfg, &ledger, req.arguments, task_cancel)
+                run_blocking_write_tool(cancel, move |task_cancel| {
+                    exec_edit_file(
+                        &sandbox,
+                        &cfg,
+                        ledger.for_session(session_id.as_deref()),
+                        req.arguments,
+                        task_cancel,
+                    )
                 })
                 .await
-                {
-                    Ok(outcome) => outcome,
-                    Err(BlockingError::CancelledBeforeStart(m)) => ToolExecOutcome::Cancelled {
-                        certainty: "not_executed",
-                        message: m,
-                    },
-                    Err(BlockingError::CancelledInFlight(m)) => ToolExecOutcome::Cancelled {
-                        certainty: "unknown",
-                        message: m,
-                    },
-                    Err(BlockingError::Failed(m)) => {
-                        ToolExecOutcome::Completed(ToolExecutionOutput::err_text(m))
-                    }
-                }
             }
             "write_file" => {
-                match run_blocking_io(cancel, move |task_cancel| {
-                    exec_write_file(&sandbox, &cfg, &ledger, req.arguments, task_cancel)
+                run_blocking_write_tool(cancel, move |task_cancel| {
+                    exec_write_file(
+                        &sandbox,
+                        &cfg,
+                        ledger.for_session(session_id.as_deref()),
+                        req.arguments,
+                        task_cancel,
+                    )
                 })
                 .await
-                {
-                    Ok(outcome) => outcome,
-                    Err(BlockingError::CancelledBeforeStart(m)) => ToolExecOutcome::Cancelled {
-                        certainty: "not_executed",
-                        message: m,
-                    },
-                    Err(BlockingError::CancelledInFlight(m)) => ToolExecOutcome::Cancelled {
-                        certainty: "unknown",
-                        message: m,
-                    },
-                    Err(BlockingError::Failed(m)) => {
-                        ToolExecOutcome::Completed(ToolExecutionOutput::err_text(m))
-                    }
-                }
             }
             "search_files" => {
-                match run_blocking_io(cancel, move |task_cancel| {
+                run_blocking_read_tool(cancel, move |task_cancel| {
                     exec_search_files(&sandbox, &cfg, req.arguments, task_cancel)
                 })
                 .await
-                {
-                    Ok(outcome) => outcome,
-                    Err(
-                        BlockingError::CancelledBeforeStart(m)
-                        | BlockingError::CancelledInFlight(m),
-                    ) => ToolExecOutcome::Cancelled {
-                        certainty: "not_executed",
-                        message: m,
-                    },
-                    Err(BlockingError::Failed(m)) => {
-                        ToolExecOutcome::Completed(ToolExecutionOutput::err_text(m))
-                    }
-                }
             }
             "shell" => {
                 exec_shell_with_sink(&sandbox, &cfg, req.arguments, req.timeout_ms, &cancel, sink)
@@ -342,6 +272,44 @@ impl ToolsService {
             ));
         };
         exec_read_artifact_with_ctx(ctx, req, cancel).await
+    }
+}
+
+async fn run_blocking_read_tool<F>(cancel: CancelToken, f: F) -> ToolExecOutcome
+where
+    F: FnOnce(&CancelToken) -> ToolExecOutcome + Send + 'static,
+{
+    match run_blocking_io(cancel, f).await {
+        Ok(outcome) => outcome,
+        Err(BlockingError::CancelledBeforeStart(m) | BlockingError::CancelledInFlight(m)) => {
+            ToolExecOutcome::Cancelled {
+                certainty: "not_executed",
+                message: m,
+            }
+        }
+        Err(BlockingError::Failed(m)) => {
+            ToolExecOutcome::Completed(ToolExecutionOutput::err_text(m))
+        }
+    }
+}
+
+async fn run_blocking_write_tool<F>(cancel: CancelToken, f: F) -> ToolExecOutcome
+where
+    F: FnOnce(&CancelToken) -> ToolExecOutcome + Send + 'static,
+{
+    match run_blocking_io(cancel, f).await {
+        Ok(outcome) => outcome,
+        Err(BlockingError::CancelledBeforeStart(m)) => ToolExecOutcome::Cancelled {
+            certainty: "not_executed",
+            message: m,
+        },
+        Err(BlockingError::CancelledInFlight(m)) => ToolExecOutcome::Cancelled {
+            certainty: "unknown",
+            message: m,
+        },
+        Err(BlockingError::Failed(m)) => {
+            ToolExecOutcome::Completed(ToolExecutionOutput::err_text(m))
+        }
     }
 }
 

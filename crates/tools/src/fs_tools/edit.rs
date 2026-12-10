@@ -1,7 +1,7 @@
 use super::common::{
     atomic_write_file, detect_file_eol, fnv1a64, is_binary_bytes, normalize_lf,
     read_regular_file_bounded, splice_mixed_eol, truncate_line, FileEol, ReadBoundedError,
-    ReadLedger,
+    ScopedReadLedger,
 };
 use crate::config::ToolsPluginConfig;
 use crate::sandbox::WorkspaceSandbox;
@@ -103,7 +103,7 @@ struct EditFileArgs {
 pub(crate) fn exec_edit_file(
     sandbox: &WorkspaceSandbox,
     cfg: &ToolsPluginConfig,
-    read_ledger: &ReadLedger,
+    read_ledger: ScopedReadLedger<'_>,
     args: Value,
     cancel: &CancelToken,
 ) -> crate::error::ToolExecOutcome {
@@ -119,7 +119,7 @@ pub(crate) fn exec_edit_file(
 fn exec_edit_file_inner(
     sandbox: &WorkspaceSandbox,
     cfg: &ToolsPluginConfig,
-    read_ledger: &ReadLedger,
+    read_ledger: ScopedReadLedger<'_>,
     args: Value,
     cancel: &CancelToken,
 ) -> Result<ToolExecutionOutput, String> {
@@ -479,9 +479,48 @@ fn exec_edit_file_inner(
         return Ok(err_out);
     }
 
+    let diff_preview = format_compact_diff(&norm_old, &norm_new);
     Ok(ToolExecutionOutput::ok_text(format!(
-        "[edited: {rel} | replaced {matches} occurrence(s), {old_lines} -> {new_lines} lines{range_note}]"
-    )))
+        "[edited: {rel} | replaced {matches} occurrence(s), {old_lines} -> {new_lines} lines{range_note}]{diff_preview}"
+    ))
+    .with_metadata(json!({
+        "path": rel,
+        "hunks_applied": replaced_count,
+        "created": false,
+        "overwrote": false,
+        "old_lines": old_lines,
+        "new_lines": new_lines,
+    })))
+}
+
+fn format_compact_diff(old: &str, new: &str) -> String {
+    const MAX_DIFF_LINES: usize = 24;
+    let mut out = String::from("\n```diff");
+    let mut count = 0usize;
+    let mut omitted = 0usize;
+    for line in old.split('\n') {
+        if count < MAX_DIFF_LINES {
+            out.push_str("\n-");
+            out.push_str(truncate_line(line, 200));
+            count += 1;
+        } else {
+            omitted += 1;
+        }
+    }
+    for line in new.split('\n') {
+        if count < MAX_DIFF_LINES {
+            out.push_str("\n+");
+            out.push_str(truncate_line(line, 200));
+            count += 1;
+        } else {
+            omitted += 1;
+        }
+    }
+    if omitted > 0 {
+        out.push_str(&format!("\n... ({omitted} more diff line(s) omitted)"));
+    }
+    out.push_str("\n```");
+    out
 }
 
 fn within_max_file_bytes(
@@ -536,7 +575,7 @@ pub(crate) struct WriteEditParams<'a> {
     pub use_crlf: bool,
     pub has_bom: bool,
     pub max_file_bytes: usize,
-    pub read_ledger: &'a ReadLedger,
+    pub read_ledger: ScopedReadLedger<'a>,
     pub cancel: &'a CancelToken,
 }
 

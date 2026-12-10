@@ -34,7 +34,7 @@ pub(crate) const UNSAFE_ALLOW_SITES: &[UnsafeAllowEntry] = &[
             "Audited OS exclusive file lock FFI (Windows LockFileEx/UnlockFileEx and Unix flock)",
     },
     UnsafeAllowEntry {
-        file: "crates/tools/src/shell.rs",
+        file: "crates/tools/src/shell/platform.rs",
         count: 1,
         reason:
             "Audited Windows console codepage FFI (GetConsoleOutputCP/GetACP/MultiByteToWideChar)",
