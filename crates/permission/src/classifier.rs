@@ -8,8 +8,9 @@
 //! - Calls `provider@1::complete` through `optional_inject("provider@1")` and `MethodAllowList`
 //!   (same pattern as `elfin-context`'s compaction summarizer — zero new crate dependencies);
 //! - Passes `tools: []` so the classifier structurally cannot trigger recursive tool calls;
-//! - Disables slow reasoning (`ReasoningEffort::None`), bounds output (`max_tokens = 160`), and
-//!   enforces a hard timeout linked to `CancelToken`;
+//! - Leaves `temperature` unset (`None`, compatible with fixed-temperature reasoning models such as
+//!   Moonshot Kimi K2.5/K3 and OpenAI o1/o3), gives reasoning models output headroom
+//!   (`max_tokens = 2048`), and enforces a hard timeout linked to `CancelToken`;
 //! - Strictly **fail-closed**: provider errors, timeouts, or malformed JSON always degrade to
 //!   `Unavailable` -> interactive `approval@1` confirmation, never silent `Allow`.
 
@@ -140,8 +141,11 @@ pub(crate) async fn classify_tool_call(
             tool_choice: None,
         },
         options: WireStreamOptions {
-            max_tokens: Some(160),
-            temperature: Some(0.0),
+            // Leave `temperature` unset (`None`) so fixed-temperature reasoning models
+            // (e.g. Moonshot Kimi K2.5/K3, OpenAI o1/o3) never reject the classifier call,
+            // and provide enough completion headroom for brief reasoning + short JSON verdict.
+            max_tokens: Some(2048),
+            temperature: None,
             reasoning_effort: None,
             ..WireStreamOptions::default()
         },

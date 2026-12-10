@@ -65,6 +65,11 @@ pub struct OpenAiCompat {
     /// Whether this OpenAI-compatible endpoint accepts `image_url` content parts.
     #[serde(default = "default_true")]
     pub supports_image_input: bool,
+    /// Whether this OpenAI-compatible endpoint accepts an explicit `temperature` parameter
+    /// (set `false` for fixed-temperature reasoning endpoints such as Moonshot Kimi K2.5/K3 or
+    /// OpenAI reasoning models that reject `temperature != 1`).
+    #[serde(default = "default_true")]
+    pub supports_temperature: bool,
 }
 
 fn default_true() -> bool {
@@ -82,6 +87,7 @@ impl Default for OpenAiCompat {
             thinking_format: ThinkingFormat::OpenAi,
             supports_strict_tools: true,
             supports_image_input: true,
+            supports_temperature: true,
         }
     }
 }

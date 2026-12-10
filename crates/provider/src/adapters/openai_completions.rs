@@ -130,8 +130,14 @@ impl ApiAdapter for OpenAiCompletionsAdapter {
             body.insert("store".to_string(), Value::Bool(false));
         }
 
+        let reasoning_active = model.reasoning
+            || (options.reasoning_effort.is_some() && compat.supports_reasoning_effort);
         if let Some(temp) = options.temperature {
-            body.insert("temperature".to_string(), json!(temp));
+            // Fixed-temperature endpoints (`compat.supports_temperature == false`) and reasoning
+            // models (e.g. OpenAI o1/o3/gpt-5, Moonshot kimi-k2.5/k3) reject explicit `temperature`.
+            if compat.supports_temperature && !reasoning_active {
+                body.insert("temperature".to_string(), json!(temp));
+            }
         }
         if let Some(max_tokens) = options.max_tokens {
             let field = match compat.max_tokens_field {

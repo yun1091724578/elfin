@@ -22,7 +22,7 @@ fn default_doom_loop_threshold() -> u32 {
 }
 
 fn default_classifier_timeout_ms() -> u64 {
-    5_000
+    15_000
 }
 
 /// Configuration for [`crate::PermissionPlugin`] / [`crate::PermissionService`].
@@ -53,7 +53,7 @@ pub struct PermissionPluginConfig {
     /// active default model on `provider@1`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub classifier_model: Option<String>,
-    /// Hard wall-clock timeout in milliseconds for each Auto Mode L1 classifier call (default 5000ms).
+    /// Hard wall-clock timeout in milliseconds for each Auto Mode L1 classifier call (default 15000ms).
     #[serde(default = "default_classifier_timeout_ms")]
     pub classifier_timeout_ms: u64,
 }

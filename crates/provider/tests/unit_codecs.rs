@@ -223,6 +223,7 @@ fn openai_completions_compat_flags_affect_wire_payload() {
         thinking_format: ThinkingFormat::ReasoningContent,
         supports_strict_tools: false,
         supports_image_input: false,
+        ..OpenAiCompat::default()
     });
 
     let ctx = Context {
@@ -1354,6 +1355,7 @@ fn a8_deepseek_reasoning_content_scoped_to_current_user_turn() {
         thinking_format: ThinkingFormat::ReasoningContent,
         supports_strict_tools: false,
         supports_image_input: false,
+        ..OpenAiCompat::default()
     });
 
     let make_asst = |content: Vec<ContentBlock>| {
@@ -1493,6 +1495,7 @@ fn a8b_deepseek_synthetic_user_marker_preserves_same_turn_reasoning_content() {
         thinking_format: ThinkingFormat::ReasoningContent,
         supports_strict_tools: false,
         supports_image_input: false,
+        ..OpenAiCompat::default()
     });
 
     let make_asst = |thought: &str, call_id: &str| {
@@ -1720,4 +1723,50 @@ fn openai_completions_preserves_tool_result_images_when_supported_and_marks_omit
         tool_text.contains("does not support image_url input"),
         "{tool_text}"
     );
+}
+
+#[test]
+fn openai_completions_suppresses_temperature_for_reasoning_and_fixed_temp_compat() {
+    let ctx = Context {
+        system_prompt: None,
+        messages: vec![Message::user_text("ping")],
+        tools: Vec::new(),
+        tool_choice: None,
+    };
+    let opts = StreamOptions {
+        temperature: Some(0.0),
+        ..Default::default()
+    };
+
+    // 1. Normal non-reasoning model with default compat preserves explicit temperature.
+    let normal = Model::openai_completions("gpt-4.1", "https://api.openai.com/v1");
+    let built_normal = OpenAiCompletionsAdapter
+        .build_request(&normal, &ctx, &opts, Some(&SecretString::new("sk-test")))
+        .unwrap();
+    assert_eq!(built_normal.payload["temperature"], 0.0);
+
+    // 2. Endpoint with `supports_temperature = false` (e.g. Moonshot Kimi K2.5/K3) omits temperature.
+    let mut fixed_temp =
+        Model::openai_completions("moonshot/kimi-k3.1-pro", "https://api.moonshot.cn/v1");
+    fixed_temp.compat = Some(OpenAiCompat {
+        supports_temperature: false,
+        ..OpenAiCompat::default()
+    });
+    let built_fixed = OpenAiCompletionsAdapter
+        .build_request(
+            &fixed_temp,
+            &ctx,
+            &opts,
+            Some(&SecretString::new("sk-test")),
+        )
+        .unwrap();
+    assert!(built_fixed.payload.get("temperature").is_none());
+
+    // 3. Reasoning model (`reasoning = true`) omits temperature even when default compat is used.
+    let mut reasoning = Model::openai_completions("o3-mini", "https://api.openai.com/v1");
+    reasoning.reasoning = true;
+    let built_reasoning = OpenAiCompletionsAdapter
+        .build_request(&reasoning, &ctx, &opts, Some(&SecretString::new("sk-test")))
+        .unwrap();
+    assert!(built_reasoning.payload.get("temperature").is_none());
 }

@@ -772,8 +772,22 @@ async fn auto_mode_llm_classifier_caches_safe_escalates_risky_with_reason_and_ha
             _ctx: corin::CallContext,
             req: ProviderCallRequest,
         ) -> std::result::Result<AssistantMessage, corin::ErrorPayload> {
-            // Structural invariant: classifier MUST NEVER expose tools to the model.
+            // Structural invariants:
+            // - classifier MUST NEVER expose tools to the model;
+            // - classifier MUST NOT force explicit `temperature` (breaks fixed-temperature
+            //   reasoning models such as Moonshot Kimi K2.5/K3 and OpenAI o1/o3);
+            // - classifier MUST leave enough completion headroom for reasoning models.
             assert!(req.context.tools.is_empty());
+            assert!(
+                req.options.temperature.is_none(),
+                "L1 classifier must not force explicit temperature, got {:?}",
+                req.options.temperature
+            );
+            assert!(
+                req.options.max_tokens.unwrap_or(0) >= 1024,
+                "L1 classifier must leave headroom for reasoning models, got {:?}",
+                req.options.max_tokens
+            );
             let prompt = format!("{:?}", req.context.messages);
             self.calls.lock().push(prompt);
             let reply = self.replies.lock().pop_front().unwrap_or_else(|| {

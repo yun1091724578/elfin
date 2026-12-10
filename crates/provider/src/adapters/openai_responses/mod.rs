@@ -314,8 +314,8 @@ impl ApiAdapter for OpenAiResponsesAdapter {
         }
         let reasoning_active = model.reasoning || options.reasoning_effort.is_some();
         if let Some(temp) = options.temperature {
-            // OpenAI reasoning models reject explicit `temperature` parameter.
-            if !reasoning_active {
+            // Fixed-temperature endpoints and OpenAI reasoning models reject explicit `temperature`.
+            if compat.supports_temperature && !reasoning_active {
                 body.insert("temperature".to_string(), json!(temp));
             }
         }

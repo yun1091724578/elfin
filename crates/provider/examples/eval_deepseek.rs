@@ -62,11 +62,11 @@ fn deepseek_compat() -> OpenAiCompat {
         supports_store: false,
         supports_developer_role: false,
         supports_reasoning_effort: false,
-        supports_usage_in_streaming: true,
         max_tokens_field: MaxTokensField::MaxTokens,
         thinking_format: ThinkingFormat::ReasoningContent,
         supports_strict_tools: false,
         supports_image_input: false,
+        ..OpenAiCompat::default()
     }
 }
 
