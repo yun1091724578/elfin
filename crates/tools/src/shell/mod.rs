@@ -17,34 +17,35 @@
 //! **Security scope note**: this tool enforces workspace `cwd`, environment allowlisting, and
 //! process-tree cleanup; it is **not** an OS kernel sandbox (Seatbelt/Landlock/AppContainer).
 
+mod bg;
 mod platform;
 use crate::config::ToolsPluginConfig;
 use crate::error::ToolExecOutcome;
 use crate::sandbox::WorkspaceSandbox;
+pub(crate) use bg::{
+    exec_proc_kill, exec_proc_poll, exec_proc_start, proc_kill_spec, proc_poll_spec,
+    proc_start_spec, BackgroundProcessRegistry,
+};
 use corin::core::{run_blocking_io, BlockingError, CancelToken, PushOutcome, StreamSink};
-use corin_process::{JobLimits, ManagedChild};
+use corin_process::ManagedChild;
 use elfin_ir::{
     ToolDefinition, ToolExecutionOutput, ToolOutputStreamKind, ToolSpec, ToolStreamFrame,
     MAX_SAFE_TIMEOUT_MS,
 };
-#[cfg(test)]
-use platform::shell_exit_hint;
 use platform::{
     build_shell_command, decode_shell_bytes, format_partial_streams, format_shell_output,
-    read_bounded_file, read_up_to, resolve_shell_program, validate_shell_env_overrides,
+    launch_managed_shell, read_bounded_file, read_delta_chunk, resolve_shell_program,
+    validate_shell_env_overrides, TempOutputFiles,
 };
+#[cfg(test)]
+use platform::{shell_exit_hint, split_streamable_chunk};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use std::fs::{File, OpenOptions};
-use std::io::{Seek, SeekFrom};
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::Path;
 use std::time::Duration;
 use tokio::time::Instant;
 
-static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 const POLL_INTERVAL: Duration = Duration::from_millis(15);
 
 pub(crate) fn shell_spec(cfg: &ToolsPluginConfig) -> ToolSpec {
@@ -99,79 +100,6 @@ struct ShellArgs {
     timeout_ms: Option<u64>,
     #[serde(default)]
     env: BTreeMap<String, String>,
-}
-
-struct TempOutputFiles {
-    stdout_path: PathBuf,
-    stderr_path: PathBuf,
-}
-
-impl TempOutputFiles {
-    fn create() -> std::io::Result<(Self, File, File)> {
-        let pid = std::process::id();
-        let dir = std::env::temp_dir();
-        for _ in 0..32 {
-            let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-            let stdout_path = dir.join(format!("elfin_shell_{pid}_{seq}_out.tmp"));
-            let stderr_path = dir.join(format!("elfin_shell_{pid}_{seq}_err.tmp"));
-            let out_file = match open_temp_output_file(&stdout_path) {
-                Ok(f) => f,
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(e),
-            };
-            let err_file = match open_temp_output_file(&stderr_path) {
-                Ok(f) => f,
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let _ = std::fs::remove_file(&stdout_path);
-                    continue;
-                }
-                Err(e) => {
-                    let _ = std::fs::remove_file(&stdout_path);
-                    return Err(e);
-                }
-            };
-            return Ok((
-                Self {
-                    stdout_path,
-                    stderr_path,
-                },
-                out_file,
-                err_file,
-            ));
-        }
-        Err(std::io::Error::new(
-            std::io::ErrorKind::AlreadyExists,
-            "failed to allocate unique shell temp output files",
-        ))
-    }
-}
-
-fn open_temp_output_file(path: &Path) -> std::io::Result<File> {
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    opts.open(path)
-}
-
-impl Drop for TempOutputFiles {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.stdout_path);
-        let _ = std::fs::remove_file(&self.stderr_path);
-    }
-}
-
-/// Single pinned production `std::process::Command::spawn()` call site (tracked by `xtask arch`).
-fn spawn_shell_child(cmd: &mut Command) -> std::io::Result<Child> {
-    cmd.spawn()
-}
-
-fn launch_managed_shell(cmd: &mut Command) -> std::io::Result<ManagedChild> {
-    let child = spawn_shell_child(cmd)?;
-    ManagedChild::attach(child, JobLimits::default())
 }
 
 pub(crate) async fn exec_shell_with_sink(
@@ -613,42 +541,6 @@ fn temp_files_total_bytes(out_path: &Path, err_path: &Path) -> u64 {
     let out_len = std::fs::metadata(out_path).map(|m| m.len()).unwrap_or(0);
     let err_len = std::fs::metadata(err_path).map(|m| m.len()).unwrap_or(0);
     out_len.saturating_add(err_len)
-}
-
-fn read_delta_chunk(path: &Path, offset: u64, max_bytes: usize) -> (u64, Vec<u8>) {
-    if max_bytes == 0 {
-        return (offset, Vec::new());
-    }
-    let Ok(mut file) = File::open(path) else {
-        return (offset, Vec::new());
-    };
-    let Ok(meta) = file.metadata() else {
-        return (offset, Vec::new());
-    };
-    if meta.len() <= offset {
-        return (offset, Vec::new());
-    }
-    if file.seek(SeekFrom::Start(offset)).is_err() {
-        return (offset, Vec::new());
-    }
-    let buf = read_up_to(&mut file, max_bytes);
-    let usable = split_streamable_chunk(&buf);
-    (offset.saturating_add(usable as u64), buf[..usable].to_vec())
-}
-
-fn split_streamable_chunk(buf: &[u8]) -> usize {
-    match std::str::from_utf8(buf) {
-        Ok(_) => buf.len(),
-        Err(e) if e.error_len().is_none() => {
-            let valid = e.valid_up_to();
-            if valid > 0 || buf.len() < 4 {
-                valid
-            } else {
-                buf.len()
-            }
-        }
-        Err(_) => buf.len(),
-    }
 }
 
 async fn collect_outputs_offloaded(

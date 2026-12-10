@@ -1,4 +1,5 @@
 use corin::core::{App, CancelToken, Plugin};
+use elfin_contracts::ToolsContractClient;
 use elfin_engine::{
     AgentEvent, EnginePlugin, Message, RunRequest, RunStatus, UserContent,
     TOOL_OUTCOME_UNKNOWN_PREFIX,
@@ -153,9 +154,13 @@ async fn t1_tool_catalog_read_only_flags_and_config_toggles() {
     assert_eq!(
         names,
         vec![
+            "apply_patch",
             "delete_file",
             "edit_file",
             "list_dir",
+            "proc_kill",
+            "proc_poll",
+            "proc_start",
             "read_file",
             "read_image",
             "search_files",
@@ -166,10 +171,11 @@ async fn t1_tool_catalog_read_only_flags_and_config_toggles() {
 
     for spec in &specs {
         match spec.definition.name.as_str() {
-            "list_dir" | "read_file" | "read_image" | "search_files" => {
+            "list_dir" | "proc_poll" | "read_file" | "read_image" | "search_files" => {
                 assert!(spec.read_only && spec.parallel_safe, "{spec:?}");
             }
-            "delete_file" | "edit_file" | "shell" | "write_file" => {
+            "apply_patch" | "delete_file" | "edit_file" | "proc_kill" | "proc_start" | "shell"
+            | "write_file" => {
                 assert!(!spec.read_only && !spec.parallel_safe, "{spec:?}");
             }
             other => panic!("unexpected tool `{other}`"),
@@ -1552,4 +1558,200 @@ async fn step1_session_ledger_streaming_read_ancestor_gitignore_diff_and_shell_e
         "{}",
         shell_tool.definition.description
     );
+}
+
+#[tokio::test]
+async fn step2a_apply_patch_atomic_multi_file_and_rollback() {
+    let ws = TempWorkspace::new("step2a_apply_patch");
+    std::fs::write(
+        ws.path().join("keep.txt"),
+        "\u{feff}alpha\r\nbeta\r\ngamma\r\n",
+    )
+    .unwrap();
+    std::fs::write(ws.path().join("remove_me.txt"), "obsolete\n").unwrap();
+
+    let svc = ToolsService::new(ToolsPluginConfig::default().with_workspace_root(ws.path_str()))
+        .expect("create tools service");
+
+    // 1. Atomic rollback: first op adds a new file, second op fails ReadLedger -> ZERO files touched.
+    let unread_patch = "\
+*** Begin Patch
+*** Add File: created_should_not_exist.txt
++hello
+*** Update File: keep.txt
+@@
+ alpha
+-beta
++BETA
+ gamma
+*** End Patch";
+    let failed = svc
+        .execute(
+            exec_req("apply_patch", json!({ "patch": unread_patch })),
+            CancelToken::new(),
+        )
+        .await;
+    assert!(failed.is_error, "{}", text_of(&failed));
+    assert!(text_of(&failed).contains("has not been read yet"));
+    assert!(
+        !ws.path().join("created_should_not_exist.txt").exists(),
+        "atomic validation must not create partial files on failure"
+    );
+
+    // 2. Read existing files into session ReadLedger, then test bad hunk rollback.
+    for path in ["keep.txt", "remove_me.txt"] {
+        let r = svc
+            .execute(
+                exec_req("read_file", json!({ "path": path })),
+                CancelToken::new(),
+            )
+            .await;
+        assert!(!r.is_error, "{}", text_of(&r));
+    }
+
+    let bad_hunk_patch = "\
+*** Begin Patch
+*** Add File: created_should_not_exist.txt
++hello
+*** Update File: keep.txt
+@@
+-nonexistent_line
++replacement
+*** End Patch";
+    let bad_hunk = svc
+        .execute(
+            exec_req("apply_patch", json!({ "patch": bad_hunk_patch })),
+            CancelToken::new(),
+        )
+        .await;
+    assert!(bad_hunk.is_error, "{}", text_of(&bad_hunk));
+    assert!(!ws.path().join("created_should_not_exist.txt").exists());
+
+    // 3. Valid multi-file atomic patch: Add + Update (BOM+CRLF preserved) + Delete.
+    let good_patch = "\
+*** Begin Patch
+*** Add File: nested/added.rs
++pub fn answer() -> u32 {
++    42
++}
+*** Update File: keep.txt
+@@
+ alpha
+-beta
++BETA
+ gamma
+*** Delete File: remove_me.txt
+*** End Patch";
+    let applied = svc
+        .execute(
+            exec_req("apply_patch", json!({ "patch": good_patch })),
+            CancelToken::new(),
+        )
+        .await;
+    assert!(!applied.is_error, "{}", text_of(&applied));
+    assert_eq!(
+        std::fs::read_to_string(ws.path().join("nested/added.rs")).unwrap(),
+        "pub fn answer() -> u32 {\n    42\n}\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(ws.path().join("keep.txt")).unwrap(),
+        "\u{feff}alpha\r\nBETA\r\ngamma\r\n"
+    );
+    assert!(!ws.path().join("remove_me.txt").exists());
+
+    let meta = applied.metadata.as_ref().expect("apply_patch metadata");
+    assert_eq!(meta["files_added"].as_u64(), Some(1));
+    assert_eq!(meta["files_updated"].as_u64(), Some(1));
+    assert_eq!(meta["files_deleted"].as_u64(), Some(1));
+    assert_eq!(meta["total_hunks"].as_u64(), Some(1));
+    assert_eq!(meta["affected_paths"].as_array().map(|a| a.len()), Some(3));
+}
+
+#[tokio::test]
+async fn step2a_bg_process_start_poll_kill_session_isolation_and_close_reap() {
+    let ws = TempWorkspace::new("step2a_bg_proc");
+    let app = App::new();
+    let plugin = Arc::new(ToolsPlugin::new());
+    app.plugin(
+        plugin,
+        json!({
+            "workspace_root": ws.path_str(),
+            "enable_shell": true
+        }),
+    )
+    .await
+    .expect("mount ToolsPlugin");
+
+    let client = ToolsContractClient::new(&app.root);
+    #[cfg(windows)]
+    let bg_cmd = "echo BG_READY_LINE & ping -n 30 127.0.0.1 >nul";
+    #[cfg(unix)]
+    let bg_cmd = "echo BG_READY_LINE; sleep 30";
+
+    // 1. Start background process in session A.
+    let mut start_req = exec_req("proc_start", json!({ "command": bg_cmd }));
+    start_req.session_id = Some("sess-a".to_string());
+    let started = client.execute(start_req).await.expect("proc_start rpc");
+    assert!(!started.is_error, "{}", text_of(&started));
+    let proc_id = started
+        .metadata
+        .as_ref()
+        .and_then(|m| m["proc_id"].as_str())
+        .expect("proc_id in metadata")
+        .to_string();
+
+    // 2. Poll from session A with wait_ms -> receives incremental stdout and sees running=true.
+    let mut poll_req = exec_req("proc_poll", json!({ "proc_id": proc_id, "wait_ms": 3_000 }));
+    poll_req.session_id = Some("sess-a".to_string());
+    let polled = client.execute(poll_req).await.expect("proc_poll rpc");
+    assert!(!polled.is_error, "{}", text_of(&polled));
+    assert!(
+        text_of(&polled).contains("BG_READY_LINE"),
+        "{}",
+        text_of(&polled)
+    );
+    assert_eq!(
+        polled
+            .metadata
+            .as_ref()
+            .and_then(|m| m["running"].as_bool()),
+        Some(true)
+    );
+
+    // Second immediate poll returns no duplicate output.
+    let mut poll2_req = exec_req("proc_poll", json!({ "proc_id": proc_id, "wait_ms": 0 }));
+    poll2_req.session_id = Some("sess-a".to_string());
+    let polled2 = client.execute(poll2_req).await.expect("proc_poll 2 rpc");
+    assert!(!polled2.is_error, "{}", text_of(&polled2));
+    assert!(text_of(&polled2).contains("(no new output)"));
+
+    // 3. Cross-session isolation: session B cannot poll or kill session A's process.
+    let mut cross_poll = exec_req("proc_poll", json!({ "proc_id": proc_id }));
+    cross_poll.session_id = Some("sess-b".to_string());
+    let cross_res = client
+        .execute(cross_poll)
+        .await
+        .expect("cross-session poll rpc");
+    assert!(cross_res.is_error);
+    assert!(text_of(&cross_res).contains("not found"));
+
+    // 4. Kill from session A terminates and reaps the process.
+    let mut kill_req = exec_req("proc_kill", json!({ "proc_id": proc_id }));
+    kill_req.session_id = Some("sess-a".to_string());
+    let killed = client.execute(kill_req).await.expect("proc_kill rpc");
+    assert!(!killed.is_error, "{}", text_of(&killed));
+    assert_eq!(
+        killed.metadata.as_ref().and_then(|m| m["killed"].as_bool()),
+        Some(true)
+    );
+
+    // 5. Start a second background process and verify App::close() reaps it cleanly without hang.
+    let mut start2_req = exec_req("proc_start", json!({ "command": bg_cmd }));
+    start2_req.session_id = Some("sess-a".to_string());
+    let started2 = client.execute(start2_req).await.expect("proc_start 2 rpc");
+    assert!(!started2.is_error, "{}", text_of(&started2));
+
+    tokio::time::timeout(Duration::from_secs(5), app.close())
+        .await
+        .expect("App::close must reap background processes without hanging");
 }

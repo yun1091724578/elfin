@@ -23,6 +23,7 @@ pub mod error;
 mod fs_tools;
 mod gitignore;
 pub mod mcp;
+mod patch;
 pub mod plugin;
 pub mod remote;
 pub mod sandbox;

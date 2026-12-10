@@ -247,6 +247,32 @@ pub fn extract_target_path(args: &Value) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// Extract all candidate target paths from tool JSON arguments (`path`, `cwd`, and for
+/// `apply_patch` every `*** Add File:` / `*** Update File:` / `*** Delete File:` target).
+pub fn extract_target_paths(tool_name: &str, args: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(p) = extract_target_path(args) {
+        out.push(p);
+    }
+    if tool_name == "apply_patch" {
+        if let Some(patch) = args.get("patch").and_then(Value::as_str) {
+            for line in patch.lines() {
+                let raw = line
+                    .strip_prefix("*** Add File:")
+                    .or_else(|| line.strip_prefix("*** Update File:"))
+                    .or_else(|| line.strip_prefix("*** Delete File:"));
+                if let Some(p) = raw {
+                    let norm = normalize_path_for_match(p);
+                    if !norm.is_empty() {
+                        out.push(norm);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Check non-bypassable Hard Deny rules (sensitive paths + destructive/privilege-escalating shell
 /// commands). Returns `Some((rule_id, reason))` if hard-denied.
 pub fn check_hard_deny(
@@ -254,7 +280,7 @@ pub fn check_hard_deny(
     arguments: &Value,
     extra_deny_paths: &[String],
 ) -> Option<(String, String)> {
-    if let Some(norm_path) = extract_target_path(arguments) {
+    for norm_path in extract_target_paths(tool_name, arguments) {
         let lower_path = norm_path.to_ascii_lowercase();
         for pat in BUILTIN_HARD_DENY_PATH_PATTERNS {
             if wildcard_match(pat, &lower_path) {
@@ -277,7 +303,7 @@ pub fn check_hard_deny(
         }
     }
 
-    if tool_name == "shell" {
+    if matches!(tool_name, "shell" | "proc_start") {
         if let Some(cmd) = arguments.get("command").and_then(Value::as_str) {
             if let Some(reason) = check_hard_deny_shell_command(cmd) {
                 return Some(("hard_deny.shell".to_string(), reason));
@@ -395,16 +421,21 @@ pub fn rule_matches(rule: &PermissionRule, tool_name: &str, arguments: &Value) -
         return false;
     }
     if let Some(glob) = rule.path_glob.as_deref() {
-        let Some(target) = extract_target_path(arguments) else {
-            return false;
-        };
-        if rule.effect == elfin_ir::PermissionRuleEffect::Allow
-            && target.split('/').any(|seg| seg == "..")
-        {
+        let targets = extract_target_paths(tool_name, arguments);
+        if targets.is_empty() {
             return false;
         }
         let norm_glob = normalize_path_for_match(glob);
-        if !wildcard_match(&norm_glob, &target) {
+        if rule.effect == elfin_ir::PermissionRuleEffect::Allow {
+            if !targets.iter().all(|target| {
+                !target.split('/').any(|seg| seg == "..") && wildcard_match(&norm_glob, target)
+            }) {
+                return false;
+            }
+        } else if !targets
+            .iter()
+            .any(|target| wildcard_match(&norm_glob, target))
+        {
             return false;
         }
     }
@@ -623,5 +654,83 @@ mod tests {
                 "hard_deny must block `{dangerous}`"
             );
         }
+    }
+
+    #[test]
+    fn step2a_apply_patch_and_proc_start_governance() {
+        let evil_patch = "\
+*** Begin Patch
+*** Update File: src/lib.rs
+@@
+-a
++b
+*** Add File: .env
++SECRET=1
+*** End Patch";
+        assert!(
+            check_hard_deny("apply_patch", &json!({ "patch": evil_patch }), &[]).is_some(),
+            "hard_deny must inspect every file header inside apply_patch"
+        );
+
+        let hook_patch = "\
+*** Begin Patch
+*** Update File: .git/hooks/pre-commit
+@@
+-old
++new
+*** End Patch";
+        assert!(
+            check_hard_deny("apply_patch", &json!({ "patch": hook_patch }), &[]).is_some(),
+            "hard_deny must block .git/hooks inside apply_patch"
+        );
+
+        assert!(
+            check_hard_deny("proc_start", &json!({ "command": "sudo id" }), &[]).is_some(),
+            "hard_deny must apply shell command rules to proc_start"
+        );
+        assert!(
+            check_hard_deny("proc_start", &json!({ "command": "rm -rf /" }), &[]).is_some(),
+            "hard_deny must block destructive rm inside proc_start"
+        );
+
+        let allow_src = PermissionRule {
+            id: "allow-src".to_string(),
+            effect: PermissionRuleEffect::Allow,
+            scope: PermissionScope::Session,
+            tool_pattern: "apply_patch".to_string(),
+            path_glob: Some("src/*".to_string()),
+            command_prefix: None,
+            reason: None,
+        };
+        let all_in_src = "\
+*** Begin Patch
+*** Update File: src/a.rs
+@@
+-a
++b
+*** Add File: src/b.rs
++fn b() {}
+*** End Patch";
+        assert!(rule_matches(
+            &allow_src,
+            "apply_patch",
+            &json!({ "patch": all_in_src })
+        ));
+
+        let mixed_paths = "\
+*** Begin Patch
+*** Update File: src/a.rs
+@@
+-a
++b
+*** Update File: Cargo.toml
+@@
+-0.1.0
++0.2.0
+*** End Patch";
+        assert!(
+            !rule_matches(&allow_src, "apply_patch", &json!({ "patch": mixed_paths })),
+            "Allow path_glob must require EVERY path in apply_patch to match"
+        );
     }
 }

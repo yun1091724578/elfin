@@ -42,11 +42,11 @@ pub(crate) struct SpawnAllowEntry {
 /// `elfin-tools` (reaped via RAII `ChildGuard` + process-tree termination on cancel/timeout).
 pub(crate) const PRODUCTION_SPAWN_ALLOWLIST: &[SpawnAllowEntry] = &[
     SpawnAllowEntry {
-        file: "crates/tools/src/shell/mod.rs",
+        file: "crates/tools/src/shell/platform.rs",
         enclosing_fn: "spawn_shell_child",
         call_kind: ".spawn()",
         count: 1,
-        boundary: "std::process::Command::spawn for workspace shell tool; reaped by RAII ChildGuard + Job Object / process-tree kill on cancel/timeout",
+        boundary: "std::process::Command::spawn for workspace shell & background process tools; reaped by ManagedChild Job Object / process-tree kill on cancel, timeout, or App::close",
     },
     SpawnAllowEntry {
         file: "crates/tools/src/mcp.rs",

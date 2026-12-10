@@ -4,7 +4,9 @@ use crate::config::{
 };
 use crate::service::{ToolsService, TOOLS_SERVICE_KEY};
 use corin::core::sync::RwLock;
-use corin::core::{BoxFuture, Config, Ctx, Disposable, Plugin, ValidationError};
+use corin::core::{
+    run_blocking_io, BoxFuture, CancelToken, Config, Ctx, Disposable, Plugin, ValidationError,
+};
 use elfin_contracts::ToolsContractService;
 use elfin_ir::SESSION_SERVICE_KEY;
 use std::sync::Arc;
@@ -114,11 +116,19 @@ impl Plugin for ToolsPlugin {
             *mounted.write() = Some(Arc::clone(&service));
             let cleanup_mounted = Arc::clone(&mounted);
             ctx.effect(move |_| {
-                Disposable::sync(move || {
-                    let mut guard = cleanup_mounted.write();
-                    if guard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &service)) {
-                        *guard = None;
-                    }
+                Disposable::new(move || {
+                    Box::pin(async move {
+                        {
+                            let mut guard = cleanup_mounted.write();
+                            if guard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &service)) {
+                                *guard = None;
+                            }
+                        }
+                        let _ = run_blocking_io(CancelToken::new(), move |_| {
+                            service.shutdown_background_processes();
+                        })
+                        .await;
+                    })
                 })
             });
             Ok(())

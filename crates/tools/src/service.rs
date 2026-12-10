@@ -7,8 +7,12 @@ use crate::fs_tools::{
     exec_search_files, list_dir_spec, read_file_spec, read_image_spec, search_files_spec,
     ReadLedger,
 };
+use crate::patch::{apply_patch_spec, exec_apply_patch};
 use crate::sandbox::WorkspaceSandbox;
-use crate::shell::{exec_shell_with_sink, shell_spec};
+use crate::shell::{
+    exec_proc_kill, exec_proc_poll, exec_proc_start, exec_shell_with_sink, proc_kill_spec,
+    proc_poll_spec, proc_start_spec, shell_spec, BackgroundProcessRegistry,
+};
 use crate::wire_dispatch::{cancel_payload, send_final_stream_frame};
 use crate::write_tool::{delete_file_spec, exec_delete_file, exec_write_file, write_file_spec};
 use corin::core::sync::RwLock;
@@ -61,6 +65,7 @@ pub struct ToolsService {
     config: Arc<RwLock<ToolsPluginConfig>>,
     sandbox: Arc<WorkspaceSandbox>,
     read_ledger: Arc<ReadLedger>,
+    bg_procs: Arc<BackgroundProcessRegistry>,
     plugin_ctx: Option<Ctx>,
 }
 
@@ -73,8 +78,17 @@ impl ToolsService {
             config: Arc::new(RwLock::new(config)),
             sandbox: Arc::new(sandbox),
             read_ledger: Arc::new(ReadLedger::default()),
+            bg_procs: Arc::new(BackgroundProcessRegistry::default()),
             plugin_ctx: None,
         })
+    }
+
+    /// Terminate and reap all managed background processes owned by this service.
+    ///
+    /// Performs blocking OS process-tree termination; async callers should invoke this inside
+    /// `corin::core::run_blocking_io`.
+    pub(crate) fn shutdown_background_processes(&self) {
+        self.bg_procs.shutdown_all();
     }
 
     pub(crate) fn with_ctx(mut self, ctx: Ctx) -> Self {
@@ -138,11 +152,15 @@ impl ToolsService {
             search_files_spec(),
         ];
         if cfg.enable_write {
+            specs.push(apply_patch_spec());
             specs.push(delete_file_spec());
             specs.push(edit_file_spec());
             specs.push(write_file_spec());
         }
         if cfg.enable_shell {
+            specs.push(proc_kill_spec());
+            specs.push(proc_poll_spec());
+            specs.push(proc_start_spec(&cfg));
             specs.push(shell_spec(&cfg));
         }
         if self.has_session_store() {
@@ -183,8 +201,21 @@ impl ToolsService {
         let cfg = self.config();
         let sandbox = Arc::clone(&self.sandbox);
         let ledger = Arc::clone(&self.read_ledger);
+        let bg_procs = Arc::clone(&self.bg_procs);
         let session_id = req.session_id.clone();
         match req.name.as_str() {
+            "apply_patch" => {
+                run_blocking_write_tool(cancel, move |task_cancel| {
+                    exec_apply_patch(
+                        &sandbox,
+                        &cfg,
+                        ledger.for_session(session_id.as_deref()),
+                        req.arguments,
+                        task_cancel,
+                    )
+                })
+                .await
+            }
             "list_dir" => {
                 run_blocking_read_tool(cancel, move |task_cancel| {
                     exec_list_dir(&sandbox, &cfg, req.arguments, task_cancel)
@@ -254,6 +285,37 @@ impl ToolsService {
             "shell" => {
                 exec_shell_with_sink(&sandbox, &cfg, req.arguments, req.timeout_ms, &cancel, sink)
                     .await
+            }
+            "proc_start" => {
+                exec_proc_start(
+                    &sandbox,
+                    &cfg,
+                    &bg_procs,
+                    session_id.as_deref(),
+                    req.arguments,
+                    &cancel,
+                )
+                .await
+            }
+            "proc_poll" => {
+                exec_proc_poll(
+                    &cfg,
+                    &bg_procs,
+                    session_id.as_deref(),
+                    req.arguments,
+                    &cancel,
+                )
+                .await
+            }
+            "proc_kill" => {
+                exec_proc_kill(
+                    &cfg,
+                    &bg_procs,
+                    session_id.as_deref(),
+                    req.arguments,
+                    &cancel,
+                )
+                .await
             }
             "read_artifact" => self.exec_read_artifact(req, cancel).await,
             other => ToolExecOutcome::Completed(ToolExecutionOutput::err_text(format!(
