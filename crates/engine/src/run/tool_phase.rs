@@ -9,9 +9,9 @@ use crate::run::state::{run_with_correlation, FrozenRunPlan, RunState};
 use crate::session::{Clock, SessionCoordinator};
 use crate::tools::{
     enforce_turn_tool_output_budget, execute_single_tool_with_deltas, make_not_started_result,
-    make_outcome_unknown_result, partition_barrier_segments, BarrierSegment, FrozenToolCatalog,
-    PendingCall, ToolDeltaTx, ToolExecEnv, ToolInvocationMeta, TOOL_NOT_STARTED_PREFIX,
-    TOOL_OUTCOME_UNKNOWN_PREFIX,
+    make_outcome_unknown_result, partition_barrier_segments, BarrierSegment, ExecutedToolResult,
+    FrozenToolCatalog, PendingCall, ToolDeltaTx, ToolExecEnv, ToolInvocationMeta,
+    TOOL_NOT_STARTED_PREFIX, TOOL_OUTCOME_UNKNOWN_PREFIX,
 };
 use corin::core::{CancelToken, Ctx, SpawnScopedError};
 use elfin_ir::{
@@ -91,12 +91,12 @@ struct ToolPhaseOutcome {
 struct InFlightTool {
     idx: usize,
     cancel: CancelToken,
-    rx: oneshot::Receiver<(usize, Option<ToolResultMessage>)>,
+    rx: oneshot::Receiver<(usize, Option<ExecutedToolResult>)>,
     completed: bool,
 }
 
 impl Future for InFlightTool {
-    type Output = (usize, Option<ToolResultMessage>);
+    type Output = (usize, Option<ExecutedToolResult>);
 
     fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
@@ -172,7 +172,14 @@ pub(crate) async fn recover_truncated_tools(
     for result in synthetic_results {
         state
             .sink
-            .emit(AgentEvent::ToolCallFinished { turn, result }, &state.budget)
+            .emit(
+                AgentEvent::ToolCallFinished {
+                    turn,
+                    result,
+                    metadata: None,
+                },
+                &state.budget,
+            )
             .await;
     }
     if !appended_steers.is_empty() {
@@ -343,6 +350,7 @@ async fn execute_tool_phase(
                     AgentEvent::ToolCallFinished {
                         turn,
                         result: synthetic.clone(),
+                        metadata: None,
                     },
                     &state.budget,
                 )
@@ -439,7 +447,7 @@ async fn execute_barrier_segment(
         enum SegmentSelect {
             Abort(ToolInterrupt),
             Delta(Option<(String, String, ToolOutputStreamKind, String)>),
-            Done(Option<(usize, Option<ToolResultMessage>)>),
+            Done(Option<(usize, Option<ExecutedToolResult>)>),
         }
         let selected = tokio::select! {
             biased;
@@ -583,7 +591,7 @@ async fn fill_dispatch_window(
 async fn handle_segment_selection(
     env: &ToolPhaseContext<'_>,
     turn: u32,
-    selected: std::result::Result<Option<(usize, Option<ToolResultMessage>)>, ToolInterrupt>,
+    selected: std::result::Result<Option<(usize, Option<ExecutedToolResult>)>, ToolInterrupt>,
     complete_calls: &[PendingCall],
     in_flight: &mut FuturesUnordered<InFlightTool>,
     results: &mut [Option<ToolResultMessage>],
@@ -594,18 +602,19 @@ async fn handle_segment_selection(
             drain_in_flight_on_abort(in_flight, env.cfg.cancel_grace, turn, results, state).await;
             Some(reason)
         }
-        Ok(Some((idx, Some(res)))) => {
+        Ok(Some((idx, Some(exec)))) => {
             state
                 .sink
                 .emit(
                     AgentEvent::ToolCallFinished {
                         turn,
-                        result: res.clone(),
+                        result: exec.message.clone(),
+                        metadata: exec.metadata,
                     },
                     &state.budget,
                 )
                 .await;
-            results[idx] = Some(res);
+            results[idx] = Some(exec.message);
             None
         }
         Ok(Some((idx, None))) => {
@@ -631,6 +640,7 @@ async fn handle_segment_selection(
                     AgentEvent::ToolCallFinished {
                         turn,
                         result: fallback.clone(),
+                        metadata: None,
                     },
                     &state.budget,
                 )
@@ -727,7 +737,7 @@ fn spawn_tool_call(
                     // so finished side effects are never misreported as TOOL_OUTCOME_UNKNOWN.
                     let grace_res = if !cancel_grace.is_zero() {
                         match tokio::time::timeout(cancel_grace, &mut fut).await {
-                            Ok(res) if retain_grace_result(&res) => Some(res),
+                            Ok(exec) if retain_grace_result(&exec.message) => Some(exec),
                             _ => None,
                         }
                     } else {
@@ -764,13 +774,17 @@ async fn drain_in_flight_on_abort(
         tool.cancel.cancel();
     }
     if grace.is_zero() {
-        while let Some(Some((idx, maybe_res))) = in_flight.next().now_or_never() {
-            if let Some(res) = maybe_res.filter(retain_grace_result) {
-                results[idx] = Some(res.clone());
+        while let Some(Some((idx, maybe_exec))) = in_flight.next().now_or_never() {
+            if let Some(exec) = maybe_exec.filter(|e| retain_grace_result(&e.message)) {
+                results[idx] = Some(exec.message.clone());
                 state
                     .sink
                     .emit(
-                        AgentEvent::ToolCallFinished { turn, result: res },
+                        AgentEvent::ToolCallFinished {
+                            turn,
+                            result: exec.message,
+                            metadata: exec.metadata,
+                        },
                         &state.budget,
                     )
                     .await;
@@ -778,13 +792,17 @@ async fn drain_in_flight_on_abort(
         }
     } else {
         let _ = tokio::time::timeout(grace, async {
-            while let Some((idx, maybe_res)) = in_flight.next().await {
-                if let Some(res) = maybe_res.filter(retain_grace_result) {
-                    results[idx] = Some(res.clone());
+            while let Some((idx, maybe_exec)) = in_flight.next().await {
+                if let Some(exec) = maybe_exec.filter(|e| retain_grace_result(&e.message)) {
+                    results[idx] = Some(exec.message.clone());
                     state
                         .sink
                         .emit(
-                            AgentEvent::ToolCallFinished { turn, result: res },
+                            AgentEvent::ToolCallFinished {
+                                turn,
+                                result: exec.message,
+                                metadata: exec.metadata,
+                            },
                             &state.budget,
                         )
                         .await;

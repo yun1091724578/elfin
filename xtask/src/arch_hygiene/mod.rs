@@ -111,6 +111,7 @@ const INTRA_CRATE_MODULE_TIERS: &[ModuleTierSpec] = &[
         subtree: false,
         tier: 2,
     },
+    mod_tier("agent-ir", "tool_result", 2),
     ModuleTierSpec {
         crate_dir: "agent-ir",
         module_prefix: "engine",
@@ -475,6 +476,7 @@ const INTRA_CRATE_MODULE_TIERS: &[ModuleTierSpec] = &[
     mod_tier("cli", "settings", 1),
     mod_tier("cli", "io", 1),
     mod_tier("cli", "markdown", 1),
+    mod_tier("cli", "tool_display", 1),
     mod_tier("cli", "render", 2),
     ModuleTierSpec {
         crate_dir: "cli",

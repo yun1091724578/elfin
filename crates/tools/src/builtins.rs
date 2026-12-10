@@ -23,7 +23,7 @@ use corin::core::{run_blocking_io, BlockingError, BoxFuture, CallOptions, Cancel
 use elfin_contracts::SessionContractClient;
 use elfin_ir::{
     SessionReadArtifactRequest, ToolDefinition, ToolExecutionOutput, ToolExecutionRequest,
-    ToolSpec, SESSION_SERVICE_KEY,
+    ToolResultDetails, ToolSpec, SESSION_SERVICE_KEY,
 };
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -416,24 +416,26 @@ pub(crate) async fn exec_read_artifact_with_ctx(
         })
         .await
     {
-        Ok(resp) if resp.found => ToolExecOutcome::Completed(
-            ToolExecutionOutput::ok_text(resp.content).with_metadata(json!({
-                "artifact_id": artifact_id,
-                "found": true,
-                "offset_bytes": offset_bytes,
-                "total_bytes": resp.total_bytes,
-                "truncated": resp.truncated,
-            })),
-        ),
+        Ok(resp) if resp.found => {
+            ToolExecOutcome::Completed(ToolExecutionOutput::ok_text(resp.content).with_details(
+                &ToolResultDetails::ReadArtifact {
+                    artifact_id,
+                    found: true,
+                    offset_bytes,
+                    total_bytes: resp.total_bytes,
+                    truncated: resp.truncated,
+                },
+            ))
+        }
         Ok(resp) => ToolExecOutcome::Completed(
             ToolExecutionOutput::err_text(format!("artifact `{artifact_id}` not found"))
-                .with_metadata(json!({
-                    "artifact_id": artifact_id,
-                    "found": false,
-                    "offset_bytes": offset_bytes,
-                    "total_bytes": resp.total_bytes,
-                    "truncated": false,
-                })),
+                .with_details(&ToolResultDetails::ReadArtifact {
+                    artifact_id,
+                    found: false,
+                    offset_bytes,
+                    total_bytes: resp.total_bytes,
+                    truncated: false,
+                }),
         ),
         Err(e) => {
             let payload = corin::core::to_error_payload(e.as_ref());

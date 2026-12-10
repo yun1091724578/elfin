@@ -322,7 +322,7 @@ async fn run_single_swe_task_inner(
                     }
                 }
                 match env.event {
-                    AgentEvent::ToolCallFinished { turn, result } => {
+                    AgentEvent::ToolCallFinished { turn, result, .. } => {
                         *tool_calls_by_name
                             .entry(result.tool_name.clone())
                             .or_insert(0) += 1;

@@ -29,8 +29,8 @@ pub(crate) use bg::{
 use corin::core::{run_blocking_io, BlockingError, CancelToken, PushOutcome, StreamSink};
 use corin_process::ManagedChild;
 use elfin_ir::{
-    ToolDefinition, ToolExecutionOutput, ToolOutputStreamKind, ToolSpec, ToolStreamFrame,
-    MAX_SAFE_TIMEOUT_MS,
+    ToolDefinition, ToolExecutionOutput, ToolOutputStreamKind, ToolResultDetails, ToolSpec,
+    ToolStreamFrame, MAX_SAFE_TIMEOUT_MS,
 };
 use platform::{
     build_shell_command, decode_shell_bytes, disk_safety_cap_bytes, format_partial_streams,
@@ -279,13 +279,14 @@ pub(crate) async fn exec_shell_with_sink(
                 } else {
                     ToolExecutionOutput::err_text(formatted)
                 }
-                .with_metadata(json!({
-                    "exit_code": code,
-                    "timed_out": false,
-                    "duration_ms": started.elapsed().as_millis() as u64,
-                    "cwd": cwd_rel,
-                    "shell_program": shell_prog,
-                }));
+                .with_details(&ToolResultDetails::Shell {
+                    exit_code: Some(code),
+                    timed_out: false,
+                    timeout_ms: None,
+                    duration_ms: started.elapsed().as_millis() as u64,
+                    cwd: Some(cwd_rel),
+                    shell_program: Some(shell_prog.to_string()),
+                });
                 return ToolExecOutcome::Completed(out);
             }
             Ok(None) => {
@@ -332,13 +333,14 @@ pub(crate) async fn exec_shell_with_sink(
                     } else {
                         ToolExecutionOutput::err_text(formatted)
                     }
-                    .with_metadata(json!({
-                    "exit_code": code,
-                    "timed_out": false,
-                    "duration_ms": started.elapsed().as_millis() as u64,
-                    "cwd": cwd_rel,
-                    "shell_program": shell_prog,
-                }));
+                    .with_details(&ToolResultDetails::Shell {
+                        exit_code: Some(code),
+                        timed_out: false,
+                        timeout_ms: None,
+                        duration_ms: started.elapsed().as_millis() as u64,
+                        cwd: Some(cwd_rel),
+                        shell_program: Some(shell_prog.to_string()),
+                    });
                     return ToolExecOutcome::Completed(out);
                 }
                 let (stdout, stderr) =
@@ -367,13 +369,14 @@ pub(crate) async fn exec_shell_with_sink(
                          the command was killed and its partial output is shown above]",
                         format_partial_streams(&stdout, &stderr)
                     ))
-                    .with_metadata(json!({
-                        "timed_out": true,
-                        "timeout_ms": effective_timeout_ms,
-                        "duration_ms": started.elapsed().as_millis() as u64,
-                        "cwd": cwd_rel,
-                        "shell_program": shell_prog,
-                    })),
+                    .with_details(&ToolResultDetails::Shell {
+                        exit_code: None,
+                        timed_out: true,
+                        timeout_ms: Some(effective_timeout_ms),
+                        duration_ms: started.elapsed().as_millis() as u64,
+                        cwd: Some(cwd_rel),
+                        shell_program: Some(shell_prog.to_string()),
+                    }),
                 );
             }
             _ = tokio::time::sleep(POLL_INTERVAL) => {}

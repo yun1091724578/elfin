@@ -8,7 +8,9 @@ use crate::error::ToolExecOutcome;
 use crate::gitignore::GitIgnoreStack;
 use crate::sandbox::WorkspaceSandbox;
 use corin::core::CancelToken;
-use elfin_ir::{ImageContent, ToolDefinition, ToolExecutionOutput, ToolSpec, UserContent};
+use elfin_ir::{
+    ImageContent, ToolDefinition, ToolExecutionOutput, ToolResultDetails, ToolSpec, UserContent,
+};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -171,14 +173,16 @@ fn exec_read_file_inner(
         if lines.is_empty() {
             return ToolExecOutcome::Completed(
                 ToolExecutionOutput::ok_text(format!("[outline: {rel} | empty (0 lines)]"))
-                    .with_metadata(json!({
-                        "path": rel,
-                        "offset": offset,
-                        "lines_returned": 0,
-                        "total_lines": 0,
-                        "truncated": false,
-                        "outline": true,
-                    })),
+                    .with_details(&ToolResultDetails::ReadFile {
+                        path: rel,
+                        offset,
+                        lines_returned: 0,
+                        total_lines: Some(0),
+                        truncated: false,
+                        outline: true,
+                        streamed: false,
+                        file_bytes: None,
+                    }),
             );
         }
         if offset > lines.len() {
@@ -188,12 +192,18 @@ fn exec_read_file_inner(
             )));
         }
         return ToolExecOutcome::Completed(
-            render_file_outline(&rel, &path, &lines, offset, limit).with_metadata(json!({
-                "path": rel,
-                "offset": offset,
-                "total_lines": lines.len(),
-                "outline": true,
-            })),
+            render_file_outline(&rel, &path, &lines, offset, limit).with_details(
+                &ToolResultDetails::ReadFile {
+                    path: rel,
+                    offset,
+                    lines_returned: 0,
+                    total_lines: Some(lines.len()),
+                    truncated: false,
+                    outline: true,
+                    streamed: false,
+                    file_bytes: None,
+                },
+            ),
         );
     }
 
@@ -202,14 +212,16 @@ fn exec_read_file_inner(
         let bom_tag = if has_bom { " | BOM" } else { "" };
         return ToolExecOutcome::Completed(
             ToolExecutionOutput::ok_text(format!("[file: {rel} | empty (0 lines){bom_tag}]"))
-                .with_metadata(json!({
-                    "path": rel,
-                    "offset": offset,
-                    "lines_returned": 0,
-                    "total_lines": 0,
-                    "truncated": false,
-                    "outline": false,
-                })),
+                .with_details(&ToolResultDetails::ReadFile {
+                    path: rel,
+                    offset,
+                    lines_returned: 0,
+                    total_lines: Some(0),
+                    truncated: false,
+                    outline: false,
+                    streamed: false,
+                    file_bytes: None,
+                }),
         );
     }
 
@@ -259,14 +271,18 @@ fn exec_read_file_inner(
             end_idx + 1
         ));
     }
-    ToolExecOutcome::Completed(ToolExecutionOutput::ok_text(out).with_metadata(json!({
-        "path": rel,
-        "offset": offset,
-        "lines_returned": end_idx - start_idx,
-        "total_lines": total,
-        "truncated": end_idx < total,
-        "outline": false,
-    })))
+    ToolExecOutcome::Completed(ToolExecutionOutput::ok_text(out).with_details(
+        &ToolResultDetails::ReadFile {
+            path: rel,
+            offset,
+            lines_returned: end_idx - start_idx,
+            total_lines: Some(total),
+            truncated: end_idx < total,
+            outline: false,
+            streamed: false,
+            file_bytes: None,
+        },
+    ))
 }
 
 /// Read one line from `reader` in strictly bounded O(1) memory, retaining at most `keep_max_bytes`
@@ -420,16 +436,18 @@ fn read_file_streaming_window(
             end_line + 1
         ));
     }
-    ToolExecOutcome::Completed(ToolExecutionOutput::ok_text(out).with_metadata(json!({
-        "path": rel,
-        "offset": offset,
-        "lines_returned": collected.len(),
-        "total_lines": Value::Null,
-        "truncated": has_more,
-        "streamed": true,
-        "file_bytes": file_bytes,
-        "outline": false,
-    })))
+    ToolExecOutcome::Completed(ToolExecutionOutput::ok_text(out).with_details(
+        &ToolResultDetails::ReadFile {
+            path: rel.to_string(),
+            offset,
+            lines_returned: collected.len(),
+            total_lines: None,
+            truncated: has_more,
+            outline: false,
+            streamed: true,
+            file_bytes: Some(file_bytes),
+        },
+    ))
 }
 
 #[derive(Clone, Copy)]
@@ -881,12 +899,12 @@ pub(crate) fn exec_list_dir(
     let header = if rel.is_empty() { ".".to_string() } else { rel };
     if lines.is_empty() {
         return ToolExecOutcome::Completed(
-            ToolExecutionOutput::ok_text(format!("[{header}: empty directory]")).with_metadata(
-                json!({
-                    "path": header,
-                    "entries_returned": 0,
-                    "truncated": false,
-                }),
+            ToolExecutionOutput::ok_text(format!("[{header}: empty directory]")).with_details(
+                &ToolResultDetails::ListDir {
+                    path: header,
+                    entries_returned: 0,
+                    truncated: false,
+                },
             ),
         );
     }
@@ -895,11 +913,13 @@ pub(crate) fn exec_list_dir(
     if truncated {
         out.push_str(&format!("\n[truncated at max_entries={max_entries}]"));
     }
-    ToolExecOutcome::Completed(ToolExecutionOutput::ok_text(out).with_metadata(json!({
-        "path": header,
-        "entries_returned": count,
-        "truncated": truncated,
-    })))
+    ToolExecOutcome::Completed(ToolExecutionOutput::ok_text(out).with_details(
+        &ToolResultDetails::ListDir {
+            path: header,
+            entries_returned: count,
+            truncated,
+        },
+    ))
 }
 
 struct ListDirCtx<'a> {

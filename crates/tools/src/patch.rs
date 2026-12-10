@@ -17,7 +17,7 @@ use crate::fs_tools::{
 };
 use crate::sandbox::WorkspaceSandbox;
 use corin::core::CancelToken;
-use elfin_ir::{ToolDefinition, ToolExecutionOutput, ToolSpec};
+use elfin_ir::{ToolDefinition, ToolExecutionOutput, ToolResultDetails, ToolSpec};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -642,11 +642,13 @@ fn exec_apply_patch_inner(
         "[apply_patch: +{added} ~{updated} -{deleted} ({total_hunks} hunk(s))]\n{}",
         summary_lines.join("\n")
     );
-    Ok(ToolExecutionOutput::ok_text(out).with_metadata(json!({
-        "files_added": added,
-        "files_updated": updated,
-        "files_deleted": deleted,
-        "total_hunks": total_hunks,
-        "affected_paths": affected_paths,
-    })))
+    Ok(
+        ToolExecutionOutput::ok_text(out).with_details(&ToolResultDetails::ApplyPatch {
+            files_added: added,
+            files_updated: updated,
+            files_deleted: deleted,
+            total_hunks,
+            affected_paths,
+        }),
+    )
 }

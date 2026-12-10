@@ -4,7 +4,7 @@ use crate::config::ToolsPluginConfig;
 use crate::gitignore::{glob_matches_path, GitIgnoreStack};
 use crate::sandbox::WorkspaceSandbox;
 use corin::core::CancelToken;
-use elfin_ir::{ToolDefinition, ToolExecutionOutput, ToolSpec};
+use elfin_ir::{ToolDefinition, ToolExecutionOutput, ToolResultDetails, ToolSpec};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -307,22 +307,26 @@ fn exec_search_files_inner(
         if let Some(pat) = glob {
             msg.push_str(&format!(" (glob filter `{pat}` was applied)"));
         }
-        return Ok(ToolExecutionOutput::ok_text(msg).with_metadata(json!({
-            "path": start_rel,
-            "hits": 0,
-            "truncated": false,
-        })));
+        return Ok(ToolExecutionOutput::ok_text(msg).with_details(
+            &ToolResultDetails::SearchFiles {
+                path: start_rel,
+                hits: 0,
+                truncated: false,
+            },
+        ));
     }
     let hit_count = hits.len();
     let mut out = hits.join("\n");
     if truncated {
         out.push_str(&format!("\n[truncated at max_results={max_results}]"));
     }
-    Ok(ToolExecutionOutput::ok_text(out).with_metadata(json!({
-        "path": start_rel,
-        "hits": hit_count,
-        "truncated": truncated,
-    })))
+    Ok(
+        ToolExecutionOutput::ok_text(out).with_details(&ToolResultDetails::SearchFiles {
+            path: start_rel,
+            hits: hit_count,
+            truncated,
+        }),
+    )
 }
 
 /// Load `.gitignore` files from the owning sandbox root strictly down to `start_dir.parent()` so

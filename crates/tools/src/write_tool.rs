@@ -13,7 +13,7 @@ use crate::fs_tools::{
 };
 use crate::sandbox::WorkspaceSandbox;
 use corin::core::CancelToken;
-use elfin_ir::{ToolDefinition, ToolExecutionOutput, ToolSpec};
+use elfin_ir::{ToolDefinition, ToolExecutionOutput, ToolResultDetails, ToolSpec};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -138,12 +138,12 @@ fn exec_write_file_inner(
             "[created: {rel} ({} bytes, {line_count} lines)]",
             parsed.content.len()
         ))
-        .with_metadata(json!({
-            "path": rel,
-            "created": true,
-            "bytes": parsed.content.len(),
-            "lines": line_count,
-        })));
+        .with_details(&ToolResultDetails::WriteFile {
+            path: rel,
+            created: true,
+            bytes: parsed.content.len(),
+            lines: Some(line_count),
+        }));
     }
 
     if target.is_dir() {
@@ -241,12 +241,12 @@ fn exec_write_file_inner(
     Ok(ToolExecutionOutput::ok_text(format!(
         "[overwrote: {rel} | {old_lines} -> {new_lines} lines]"
     ))
-    .with_metadata(json!({
-        "path": rel,
-        "created": false,
-        "bytes": parsed.content.len(),
-        "lines": new_lines,
-    })))
+    .with_details(&ToolResultDetails::WriteFile {
+        path: rel,
+        created: false,
+        bytes: parsed.content.len(),
+        lines: Some(new_lines),
+    }))
 }
 
 pub(crate) fn delete_file_spec() -> ToolSpec {
@@ -354,9 +354,11 @@ pub(crate) fn exec_delete_file(
     }
     read_ledger.remove(&ledger_key);
     ToolExecOutcome::Completed(
-        ToolExecutionOutput::ok_text(format!("deleted `{rel}`")).with_metadata(json!({
-            "path": rel,
-            "deleted_symlink": is_symlink,
-        })),
+        ToolExecutionOutput::ok_text(format!("deleted `{rel}`")).with_details(
+            &ToolResultDetails::DeleteFile {
+                path: rel,
+                deleted_symlink: is_symlink,
+            },
+        ),
     )
 }

@@ -13,6 +13,7 @@ pub mod plugin;
 pub mod render;
 pub mod service;
 pub mod settings;
+pub mod tool_display;
 
 pub use app::bootstrap_app;
 pub use config::{

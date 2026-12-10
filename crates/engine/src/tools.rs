@@ -380,12 +380,29 @@ pub(crate) struct ToolExecEnv<'a> {
     pub clock: &'a dyn Clock,
 }
 
+/// Outcome of a single tool invocation: the canonical [`ToolResultMessage`] persisted to session
+/// history and sent to the LLM, paired with optional structured UI/observer `metadata` forwarded
+/// solely on [`elfin_ir::AgentEvent::ToolCallFinished`].
+pub(crate) struct ExecutedToolResult {
+    pub message: ToolResultMessage,
+    pub metadata: Option<serde_json::Value>,
+}
+
+impl ExecutedToolResult {
+    pub(crate) fn without_metadata(message: ToolResultMessage) -> Self {
+        Self {
+            message,
+            metadata: None,
+        }
+    }
+}
+
 pub(crate) async fn execute_single_tool_with_deltas(
     env: &ToolExecEnv<'_>,
     call: &PendingCall,
     meta: ToolInvocationMeta,
     delta_tx: Option<ToolDeltaTx>,
-) -> ToolResultMessage {
+) -> ExecutedToolResult {
     let ToolExecEnv {
         ctx,
         catalog,
@@ -432,14 +449,14 @@ pub(crate) async fn execute_single_tool_with_deltas(
                 Ok(res) => res,
                 Err(_) => {
                     tool_cancel.cancel();
-                    return make_not_started_result(
+                    return ExecutedToolResult::without_metadata(make_not_started_result(
                         call,
                         &format!(
                             "tool `{}` approval/policy timed out before execution",
                             call.name
                         ),
                         clock,
-                    );
+                    ));
                 }
             }
         }
@@ -463,14 +480,14 @@ pub(crate) async fn execute_single_tool_with_deltas(
             return build_tool_result(call, output, clock);
         }
         Err(err) if err.kind == crate::error::EngineErrorKind::Cancelled => {
-            return make_not_started_result(
+            return ExecutedToolResult::without_metadata(make_not_started_result(
                 call,
                 &format!(
                     "tool `{}` approval/policy cancelled before execution: {err}",
                     call.name
                 ),
                 clock,
-            );
+            ));
         }
         Err(err) => {
             let denied = ToolExecutionOutput::err_text(format!(
@@ -499,14 +516,14 @@ pub(crate) async fn execute_single_tool_with_deltas(
             deadline.map(|dl| dl.saturating_duration_since(tokio::time::Instant::now()));
         if remaining.is_some_and(|d| d.is_zero()) {
             tool_cancel.cancel();
-            return make_not_started_result(
+            return ExecutedToolResult::without_metadata(make_not_started_result(
                 call,
                 &format!(
                     "tool `{}` deadline expired before permission check",
                     call.name
                 ),
                 clock,
-            );
+            ));
         }
         let mut perm_opts = CallOptions::new().with_cancel(tool_cancel.clone());
         if let Some(rem) = remaining {
@@ -519,11 +536,11 @@ pub(crate) async fn execute_single_tool_with_deltas(
                 Ok(res) => res,
                 Err(_) => {
                     tool_cancel.cancel();
-                    return make_not_started_result(
+                    return ExecutedToolResult::without_metadata(make_not_started_result(
                         call,
                         &format!("tool `{}` permission check timed out", call.name),
                         clock,
-                    );
+                    ));
                 }
             },
             None => eval_fut.await,
@@ -555,14 +572,14 @@ pub(crate) async fn execute_single_tool_with_deltas(
                     || payload.category == "cancel"
                     || payload.code == "host_cancel"
                 {
-                    return make_not_started_result(
+                    return ExecutedToolResult::without_metadata(make_not_started_result(
                         call,
                         &format!(
                             "tool `{}` permission check cancelled before execution: {}",
                             call.name, payload.error
                         ),
                         clock,
-                    );
+                    ));
                 }
                 let denied = ToolExecutionOutput::err_text(format!(
                     "{TOOL_DENIED_PREFIX} permission@1 error (fail-closed): {}",
@@ -598,7 +615,7 @@ pub(crate) async fn execute_single_tool_with_deltas(
     .await
     {
         Ok(out) => out,
-        Err(terminal_result) => return terminal_result,
+        Err(terminal_result) => return ExecutedToolResult::without_metadata(terminal_result),
     };
 
     let after_res = match deadline {
@@ -818,13 +835,16 @@ fn build_tool_result(
     call: &PendingCall,
     output: ToolExecutionOutput,
     clock: &dyn Clock,
-) -> ToolResultMessage {
-    ToolResultMessage {
-        tool_call_id: call.id.clone(),
-        tool_name: call.name.clone(),
-        content: output.content,
-        is_error: output.is_error,
-        timestamp: clock.now_ms(),
+) -> ExecutedToolResult {
+    ExecutedToolResult {
+        message: ToolResultMessage {
+            tool_call_id: call.id.clone(),
+            tool_name: call.name.clone(),
+            content: output.content,
+            is_error: output.is_error,
+            timestamp: clock.now_ms(),
+        },
+        metadata: output.metadata,
     }
 }
 

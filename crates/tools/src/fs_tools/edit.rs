@@ -6,7 +6,7 @@ use super::common::{
 use crate::config::ToolsPluginConfig;
 use crate::sandbox::WorkspaceSandbox;
 use corin::core::CancelToken;
-use elfin_ir::{ToolDefinition, ToolExecutionOutput, ToolSpec};
+use elfin_ir::{ToolDefinition, ToolExecutionOutput, ToolResultDetails, ToolSpec};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -203,6 +203,7 @@ fn exec_edit_file_inner(
                 overwrote: false,
                 old_lines: 0,
                 new_lines: line_count,
+                diff_lines: Vec::new(),
             },
         ));
     }
@@ -316,6 +317,7 @@ fn exec_edit_file_inner(
                 overwrote: true,
                 old_lines,
                 new_lines,
+                diff_lines: Vec::new(),
             },
         ));
     }
@@ -325,6 +327,7 @@ fn exec_edit_file_inner(
         let mut working_orig = matches!(eol, FileEol::Mixed { .. }).then(|| body.to_string());
         let mut total_replaced = 0usize;
         let mut hunk_ranges: Vec<String> = Vec::with_capacity(hunks.len());
+        let mut diff_lines: Vec<String> = Vec::new();
         let total_hunks = hunks.len();
         for (idx, hunk) in hunks.into_iter().enumerate() {
             if hunk.old_text.is_empty() {
@@ -372,6 +375,9 @@ fn exec_edit_file_inner(
             if let (Some(orig), FileEol::Mixed { majority_crlf }) = (working_orig.as_mut(), eol) {
                 splice_mixed_eol(orig, &norm_old, &norm_new, hunk.replace_all, majority_crlf);
             }
+            if diff_lines.len() < 24 {
+                append_compact_diff_lines(&mut diff_lines, &norm_old, &norm_new, 24);
+            }
             working = if hunk.replace_all {
                 working.replace(&norm_old, &norm_new)
             } else {
@@ -412,6 +418,7 @@ fn exec_edit_file_inner(
                 overwrote: false,
                 old_lines,
                 new_lines,
+                diff_lines,
             },
         ));
     }
@@ -491,6 +498,8 @@ fn exec_edit_file_inner(
         return Ok(err_out);
     }
 
+    let mut diff_lines = Vec::new();
+    append_compact_diff_lines(&mut diff_lines, &norm_old, &norm_new, 24);
     let diff_preview = format_compact_diff(&norm_old, &norm_new);
     Ok(edit_ok_output(
         format!(
@@ -503,6 +512,7 @@ fn exec_edit_file_inner(
             overwrote: false,
             old_lines,
             new_lines,
+            diff_lines,
         },
     ))
 }
@@ -514,17 +524,40 @@ struct EditOkMeta<'a> {
     overwrote: bool,
     old_lines: usize,
     new_lines: usize,
+    diff_lines: Vec<String>,
 }
 
 fn edit_ok_output(text: String, meta: EditOkMeta<'_>) -> ToolExecutionOutput {
-    ToolExecutionOutput::ok_text(text).with_metadata(json!({
-        "path": meta.path,
-        "hunks_applied": meta.hunks_applied,
-        "created": meta.created,
-        "overwrote": meta.overwrote,
-        "old_lines": meta.old_lines,
-        "new_lines": meta.new_lines,
-    }))
+    ToolExecutionOutput::ok_text(text).with_details(&ToolResultDetails::EditFile {
+        path: meta.path.to_string(),
+        hunks_applied: meta.hunks_applied,
+        created: meta.created,
+        overwrote: meta.overwrote,
+        old_lines: meta.old_lines,
+        new_lines: meta.new_lines,
+        diff_lines: meta.diff_lines,
+    })
+}
+
+fn append_compact_diff_lines(out: &mut Vec<String>, old: &str, new: &str, max_lines: usize) {
+    let mut omitted = 0usize;
+    for line in old.split('\n') {
+        if out.len() < max_lines {
+            out.push(format!("-{}", truncate_line(line, 200)));
+        } else {
+            omitted += 1;
+        }
+    }
+    for line in new.split('\n') {
+        if out.len() < max_lines {
+            out.push(format!("+{}", truncate_line(line, 200)));
+        } else {
+            omitted += 1;
+        }
+    }
+    if omitted > 0 && out.len() <= max_lines {
+        out.push(format!("... ({omitted} more diff line(s) omitted)"));
+    }
 }
 
 fn format_compact_diff(old: &str, new: &str) -> String {

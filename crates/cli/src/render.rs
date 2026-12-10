@@ -351,18 +351,6 @@ fn format_tool_arg_preview(args: &serde_json::Value) -> String {
     }
 }
 
-fn format_tool_error_preview(result: &elfin_ir::ToolResultMessage) -> String {
-    for part in &result.content {
-        if let elfin_ir::UserContent::Text { text } = part {
-            let line = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
-            if !line.is_empty() {
-                return truncate_chars_clean(line, 120);
-            }
-        }
-    }
-    String::new()
-}
-
 pub struct TurnRenderer<'a> {
     renderer: &'a Renderer,
     started: Instant,
@@ -549,33 +537,16 @@ impl<'a> TurnRenderer<'a> {
                     self.renderer.io.flush();
                 }
             }
-            AgentEvent::ToolCallFinished { result, .. } => {
+            AgentEvent::ToolCallFinished {
+                result, metadata, ..
+            } => {
                 if self.renderer.mode != ResolvedUiMode::Json {
-                    let status = if result.is_error { "err" } else { "ok" };
-                    let clean_name = sanitize_terminal_text(&result.tool_name);
-                    let clean_id = sanitize_terminal_text(&result.tool_call_id);
-                    let err_suffix = if result.is_error {
-                        let preview = format_tool_error_preview(result);
-                        if preview.is_empty() {
-                            String::new()
-                        } else {
-                            format!(": {preview}")
-                        }
-                    } else {
-                        String::new()
-                    };
-                    let msg = match self.renderer.mode {
-                        ResolvedUiMode::Tui => {
-                            let code = if result.is_error { "31" } else { "32" };
-                            self.renderer.style(
-                                code,
-                                &format!(
-                                    "  └ tool {status}: {clean_name} ({clean_id}){err_suffix}\n"
-                                ),
-                            )
-                        }
-                        _ => format!("  [tool {status}] {clean_name} ({clean_id}){err_suffix}\n"),
-                    };
+                    let msg = crate::tool_display::format_tool_finished(
+                        self.renderer.mode,
+                        result,
+                        metadata.as_ref(),
+                        |code, text| self.renderer.style(code, text),
+                    );
                     self.renderer.io.write_out(&msg);
                     self.renderer.io.flush();
                 }
@@ -996,6 +967,7 @@ mod tests {
                     is_error: true,
                     timestamp: 101,
                 },
+                metadata: None,
             },
         });
         let out = io.0.lock().expect("lock").clone();

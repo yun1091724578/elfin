@@ -17,6 +17,7 @@ pub mod error;
 pub mod permission;
 pub mod redact;
 pub mod secret;
+pub mod tool_result;
 pub mod types;
 
 pub use context::{
@@ -49,6 +50,7 @@ pub use permission::{
 };
 pub use redact::{redact_headers, redact_secrets_in_text, redact_url};
 pub use secret::{serialize_wire_opt, SecretString};
+pub use tool_result::ToolResultDetails;
 pub use types::{
     default_max_tokens_for_model, lookup_known_model, now_ms, Api, AssistantMessage,
     AssistantMessageEvent, CacheRetention, ContentBlock, Context, ImageContent, KnownModelSpec,

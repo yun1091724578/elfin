@@ -20,7 +20,7 @@ use crate::sandbox::WorkspaceSandbox;
 use corin::core::sync::Mutex;
 use corin::core::{run_blocking_io, BlockingError, CancelToken};
 use corin_process::ManagedChild;
-use elfin_ir::{ToolDefinition, ToolExecutionOutput, ToolSpec};
+use elfin_ir::{ToolDefinition, ToolExecutionOutput, ToolResultDetails, ToolSpec};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
@@ -456,12 +456,20 @@ pub(crate) async fn exec_proc_start(
         ToolExecutionOutput::ok_text(format!(
             "started background process `{proc_id}` (shell={shell_prog}, cwd={cwd_rel})"
         ))
-        .with_metadata(json!({
-            "proc_id": proc_id,
-            "running": true,
-            "cwd": cwd_rel,
-            "shell_program": shell_prog,
-        })),
+        .with_details(&ToolResultDetails::BackgroundProcess {
+            proc_id,
+            running: true,
+            killed: false,
+            was_running: None,
+            exit_code: None,
+            duration_ms: None,
+            cwd: Some(cwd_rel),
+            shell_program: Some(shell_prog.to_string()),
+            stdout_bytes: None,
+            stderr_bytes: None,
+            has_more_output: false,
+            disk_cap_exceeded: false,
+        }),
     )
 }
 
@@ -619,13 +627,20 @@ pub(crate) async fn exec_proc_poll(
                     parsed.proc_id,
                     format_partial_streams(&stdout_str, &stderr_str)
                 ))
-                .with_metadata(json!({
-                    "proc_id": parsed.proc_id,
-                    "running": false,
-                    "killed": true,
-                    "disk_cap_exceeded": true,
-                    "duration_ms": duration_ms,
-                })),
+                .with_details(&ToolResultDetails::BackgroundProcess {
+                    proc_id: parsed.proc_id,
+                    running: false,
+                    killed: true,
+                    was_running: None,
+                    exit_code: None,
+                    duration_ms: Some(duration_ms),
+                    cwd: None,
+                    shell_program: None,
+                    stdout_bytes: None,
+                    stderr_bytes: None,
+                    has_more_output: false,
+                    disk_cap_exceeded: true,
+                }),
             );
         }
 
@@ -660,18 +675,21 @@ pub(crate) async fn exec_proc_poll(
                     format_partial_streams(&stdout_str, &stderr_str)
                 )
             };
-            return ToolExecOutcome::Completed(ToolExecutionOutput::ok_text(body).with_metadata(
-                json!({
-                    "proc_id": parsed.proc_id,
-                    "running": running,
-                    "exit_code": exit_code,
-                    "duration_ms": duration_ms,
-                    "cwd": cwd_rel,
-                    "shell_program": shell_prog,
-                    "stdout_bytes": out_bytes.len(),
-                    "stderr_bytes": err_bytes.len(),
-                    "has_more_output": has_more,
-                }),
+            return ToolExecOutcome::Completed(ToolExecutionOutput::ok_text(body).with_details(
+                &ToolResultDetails::BackgroundProcess {
+                    proc_id: parsed.proc_id,
+                    running,
+                    killed: false,
+                    was_running: None,
+                    exit_code,
+                    duration_ms: Some(duration_ms),
+                    cwd: Some(cwd_rel),
+                    shell_program: Some(shell_prog.to_string()),
+                    stdout_bytes: Some(out_bytes.len()),
+                    stderr_bytes: Some(err_bytes.len()),
+                    has_more_output: has_more,
+                    disk_cap_exceeded: false,
+                },
             ));
         }
 
@@ -797,11 +815,20 @@ pub(crate) async fn exec_proc_kill(
         )
     };
 
-    ToolExecOutcome::Completed(ToolExecutionOutput::ok_text(body).with_metadata(json!({
-        "proc_id": parsed.proc_id,
-        "killed": was_running,
-        "was_running": was_running,
-        "exit_code": exit_code,
-        "duration_ms": duration_ms,
-    })))
+    ToolExecOutcome::Completed(ToolExecutionOutput::ok_text(body).with_details(
+        &ToolResultDetails::BackgroundProcess {
+            proc_id: parsed.proc_id,
+            running: false,
+            killed: was_running,
+            was_running: Some(was_running),
+            exit_code,
+            duration_ms: Some(duration_ms),
+            cwd: None,
+            shell_program: None,
+            stdout_bytes: None,
+            stderr_bytes: None,
+            has_more_output: false,
+            disk_cap_exceeded: false,
+        },
+    ))
 }

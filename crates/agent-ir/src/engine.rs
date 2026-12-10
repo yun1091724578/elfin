@@ -216,6 +216,11 @@ impl ToolExecutionOutput {
         self.metadata = Some(metadata);
         self
     }
+
+    pub fn with_details(mut self, details: &crate::tool_result::ToolResultDetails) -> Self {
+        self.metadata = Some(details.to_value());
+        self
+    }
 }
 
 // ============================================================================
@@ -854,6 +859,8 @@ pub enum AgentEvent {
     ToolCallFinished {
         turn: u32,
         result: ToolResultMessage,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metadata: Option<Value>,
     },
     SteerApplied {
         turn: u32,
