@@ -412,7 +412,14 @@ async fn bootstrap_app_inner(
 
     let effective_system_prompt = match (args.workspace.as_deref(), args.system_explicit) {
         (Some(ws), false) => {
-            build_dynamic_workspace_system_prompt(ws, args.enable_shell, args.read_only)
+            let ws_owned = ws.to_string();
+            let enable_shell = args.enable_shell;
+            let read_only = args.read_only;
+            corin::core::run_blocking_io(CancelToken::new(), move |_| {
+                build_dynamic_workspace_system_prompt(&ws_owned, enable_shell, read_only)
+            })
+            .await
+            .map_err(|e| format!("build dynamic system prompt: {e}"))?
         }
         _ => args.system_prompt.clone(),
     };

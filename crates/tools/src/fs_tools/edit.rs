@@ -98,27 +98,22 @@ pub(crate) fn exec_edit_file(
 }
 
 /// Normalize common model argument quirks (stringified `edits` JSON or single-object `edits`)
-/// while keeping the advertised schema minimal (`path` + `edits[]`).
+/// while keeping the advertised schema minimal (`path` + `edits[]`) and zero-copy on normal arrays.
 fn normalize_edit_args(mut args: Value) -> Value {
     if let Some(obj) = args.as_object_mut() {
-        if let Some(raw_edits) = obj.get("edits").cloned() {
-            match raw_edits {
-                Value::String(s) => {
-                    if let Ok(parsed) = serde_json::from_str::<Value>(&s) {
-                        if parsed.is_array() {
-                            obj.insert("edits".to_string(), parsed);
-                        } else if parsed.is_object() {
-                            obj.insert("edits".to_string(), Value::Array(vec![parsed]));
-                        }
-                    }
-                }
-                Value::Object(single) => {
-                    obj.insert(
-                        "edits".to_string(),
-                        Value::Array(vec![Value::Object(single)]),
-                    );
-                }
-                _ => {}
+        let needs_normalize = matches!(obj.get("edits"), Some(Value::String(_) | Value::Object(_)));
+        if needs_normalize {
+            if let Some(raw_edits) = obj.remove("edits") {
+                let normalized = match raw_edits {
+                    Value::String(s) => match serde_json::from_str::<Value>(&s) {
+                        Ok(parsed) if parsed.is_array() => parsed,
+                        Ok(parsed) if parsed.is_object() => Value::Array(vec![parsed]),
+                        _ => Value::String(s),
+                    },
+                    Value::Object(single) => Value::Array(vec![Value::Object(single)]),
+                    other => other,
+                };
+                obj.insert("edits".to_string(), normalized);
             }
         }
     }
@@ -166,7 +161,7 @@ fn exec_edit_file_inner(
         }
     } else if parsed.new_text.is_none() {
         return Ok(ToolExecutionOutput::err_text(
-            "missing required field `new_text` (or provide `edits`)",
+            "missing required field `edits` (non-empty array of {old_text, new_text})",
         ));
     }
 
