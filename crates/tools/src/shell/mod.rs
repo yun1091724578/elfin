@@ -33,16 +33,16 @@ use elfin_ir::{
     MAX_SAFE_TIMEOUT_MS,
 };
 use platform::{
-    build_shell_command, decode_shell_bytes, format_partial_streams, format_shell_output,
-    launch_managed_shell, read_bounded_file, read_delta_chunk, resolve_shell_program,
-    validate_shell_env_overrides, TempOutputFiles,
+    build_shell_command, decode_shell_bytes, disk_safety_cap_bytes, format_partial_streams,
+    format_shell_output, launch_managed_shell, read_bounded_file, read_delta_chunk,
+    resolve_shell_cwd, resolve_shell_program, temp_files_total_bytes,
+    validate_shell_command_and_env, TempOutputFiles,
 };
 #[cfg(test)]
 use platform::{shell_exit_hint, split_streamable_chunk};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use std::path::Path;
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -123,26 +123,11 @@ pub(crate) async fn exec_shell_with_sink(
             )));
         }
     };
-    let command_text = parsed.command.trim_matches(['\r', '\n']);
-    if command_text.trim().is_empty() {
-        return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(
-            "shell command must be non-empty",
-        ));
-    }
-    if command_text.contains('\0') {
-        return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(
-            "shell command must not contain NUL bytes",
-        ));
-    }
-    let shell_prog = resolve_shell_program(cfg);
-    if shell_prog == "cmd" && (command_text.contains('\r') || command_text.contains('\n')) {
-        return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(
-            "Windows cmd.exe shell commands must be single-line; chain commands with `&&` or configure `shell_program: \"pwsh\"` for multi-line commands.",
-        ));
-    }
-    if let Err(msg) = validate_shell_env_overrides(&parsed.env) {
-        return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(msg));
-    }
+    let (cmd_owned, shell_prog) =
+        match validate_shell_command_and_env("shell", cfg, &parsed.command, &parsed.env) {
+            Ok(v) => v,
+            Err(msg) => return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(msg)),
+        };
     if parsed.timeout_ms == Some(0) {
         return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(
             "shell timeout_ms must be >= 1",
@@ -166,7 +151,6 @@ pub(crate) async fn exec_shell_with_sink(
     let deadline = started + Duration::from_millis(effective_timeout_ms);
     let max_output_bytes = cfg.max_shell_output_bytes;
 
-    let cmd_owned = command_text.to_string();
     let cfg_owned = cfg.clone();
     let sandbox_owned = sandbox.clone();
     let cwd_arg = parsed.cwd;
@@ -186,20 +170,10 @@ pub(crate) async fn exec_shell_with_sink(
                 message: "shell command cancelled before start".to_string(),
             };
         }
-        let cwd = match cwd_arg.as_deref() {
-            Some(dir) => match sandbox_owned.resolve_existing(dir) {
-                Ok(p) if p.is_dir() => p,
-                Ok(p) => {
-                    return SpawnOutcome::Failed(format!(
-                        "cwd `{}` is not a directory",
-                        sandbox_owned.display_rel(&p)
-                    ));
-                }
-                Err(e) => return SpawnOutcome::Failed(e.to_string()),
-            },
-            None => sandbox_owned.root().to_path_buf(),
+        let (cwd, cwd_rel) = match resolve_shell_cwd(&sandbox_owned, cwd_arg.as_deref()) {
+            Ok(v) => v,
+            Err(msg) => return SpawnOutcome::Failed(msg),
         };
-        let cwd_rel = sandbox_owned.display_rel(&cwd);
         let (temp_files, stdout_file, stderr_file) = match TempOutputFiles::create() {
             Ok(v) => v,
             Err(e) => {
@@ -411,9 +385,7 @@ async fn check_disk_safety_cap(
     temp_files: &TempOutputFiles,
     max_output_bytes: usize,
 ) -> Option<u64> {
-    let max_temp_bytes: u64 = (max_output_bytes as u64)
-        .saturating_mul(16)
-        .max(16 * 1024 * 1024);
+    let max_temp_bytes = disk_safety_cap_bytes(max_output_bytes);
     let out_p = temp_files.stdout_path.clone();
     let err_p = temp_files.stderr_path.clone();
     if let Ok(total_disk_bytes) = run_blocking_io(CancelToken::new(), move |_| {
@@ -535,12 +507,6 @@ async fn stream_new_shell_deltas(
         }
     }
     sent_any
-}
-
-fn temp_files_total_bytes(out_path: &Path, err_path: &Path) -> u64 {
-    let out_len = std::fs::metadata(out_path).map(|m| m.len()).unwrap_or(0);
-    let err_len = std::fs::metadata(err_path).map(|m| m.len()).unwrap_or(0);
-    out_len.saturating_add(err_len)
 }
 
 async fn collect_outputs_offloaded(

@@ -43,6 +43,7 @@ pub(crate) fn apply_patch_spec() -> ToolSpec {
         }),
         strict: None,
     })
+    .with_destructive(true)
     .with_source("builtin")
 }
 
@@ -83,8 +84,14 @@ enum PlannedOp {
     },
     Delete {
         target: PathBuf,
+        ledger_key: PathBuf,
         rel: String,
     },
+}
+
+enum PatchCancel {
+    NotExecuted(String),
+    Unknown(String),
 }
 
 fn parse_patch(raw: &str) -> Result<Vec<PatchOp>, String> {
@@ -274,8 +281,12 @@ pub(crate) fn exec_apply_patch(
 ) -> ToolExecOutcome {
     match exec_apply_patch_inner(sandbox, cfg, read_ledger, args, cancel) {
         Ok(out) => ToolExecOutcome::Completed(out),
-        Err(message) => ToolExecOutcome::Cancelled {
+        Err(PatchCancel::NotExecuted(message)) => ToolExecOutcome::Cancelled {
             certainty: "not_executed",
+            message,
+        },
+        Err(PatchCancel::Unknown(message)) => ToolExecOutcome::Cancelled {
+            certainty: "unknown",
             message,
         },
     }
@@ -287,14 +298,16 @@ fn exec_apply_patch_inner(
     read_ledger: ScopedReadLedger<'_>,
     args: Value,
     cancel: &CancelToken,
-) -> Result<ToolExecutionOutput, String> {
+) -> Result<ToolExecutionOutput, PatchCancel> {
     if !cfg.enable_write {
         return Ok(ToolExecutionOutput::err_text(
             "apply_patch is disabled (enable_write=false)",
         ));
     }
     if cancel.is_cancelled() {
-        return Err("apply_patch cancelled".to_string());
+        return Err(PatchCancel::NotExecuted(
+            "apply_patch cancelled".to_string(),
+        ));
     }
     let parsed: ApplyPatchArgs = match serde_json::from_value(args) {
         Ok(a) => a,
@@ -320,7 +333,9 @@ fn exec_apply_patch_inner(
     let mut planned = Vec::with_capacity(ops.len());
     for op in ops {
         if cancel.is_cancelled() {
-            return Err("apply_patch cancelled".to_string());
+            return Err(PatchCancel::NotExecuted(
+                "apply_patch cancelled".to_string(),
+            ));
         }
         match op {
             PatchOp::Add { path, content } => {
@@ -389,13 +404,24 @@ fn exec_apply_patch_inner(
                         "cannot delete directory `{rel}`; zero files modified"
                     )));
                 }
-                if !is_symlink && cfg.require_read_before_edit && read_ledger.get(&target).is_none()
+                let ledger_key = if is_symlink {
+                    target.clone()
+                } else {
+                    std::fs::canonicalize(&target).unwrap_or_else(|_| target.clone())
+                };
+                if !is_symlink
+                    && cfg.require_read_before_edit
+                    && read_ledger.get(&ledger_key).is_none()
                 {
                     return Ok(ToolExecutionOutput::err_text(format!(
                         "file `{rel}` has not been read yet; call read_file on `{rel}` before deleting (zero files modified)"
                     )));
                 }
-                planned.push(PlannedOp::Delete { target, rel });
+                planned.push(PlannedOp::Delete {
+                    target,
+                    ledger_key,
+                    rel,
+                });
             }
             PatchOp::Update { path, hunks } => {
                 let target = match sandbox.resolve_existing(&path) {
@@ -517,6 +543,15 @@ fn exec_apply_patch_inner(
     let mut affected_paths = Vec::with_capacity(planned.len());
 
     for op in planned {
+        if cancel.is_cancelled() {
+            return Err(if affected_paths.is_empty() {
+                PatchCancel::NotExecuted("apply_patch cancelled before commit".to_string())
+            } else {
+                PatchCancel::Unknown(format!(
+                    "apply_patch cancelled mid-commit (committed so far: {affected_paths:?})"
+                ))
+            });
+        }
         match op {
             PlannedOp::Add {
                 target,
@@ -553,7 +588,7 @@ fn exec_apply_patch_inner(
                 old_lines,
                 new_lines,
             } => {
-                if let Some(err_out) = finalize_and_write_edit(WriteEditParams {
+                match finalize_and_write_edit(WriteEditParams {
                     target,
                     rel: &rel,
                     norm_updated,
@@ -562,8 +597,18 @@ fn exec_apply_patch_inner(
                     max_file_bytes: cfg.max_file_bytes,
                     read_ledger,
                     cancel,
-                })? {
-                    return Ok(err_out);
+                }) {
+                    Ok(Some(err_out)) => return Ok(err_out),
+                    Ok(None) => {}
+                    Err(msg) => {
+                        return Err(if affected_paths.is_empty() {
+                            PatchCancel::NotExecuted(msg)
+                        } else {
+                            PatchCancel::Unknown(format!(
+                                "{msg} (committed so far: {affected_paths:?})"
+                            ))
+                        });
+                    }
                 }
                 updated += 1;
                 total_hunks += hunks_applied;
@@ -572,13 +617,17 @@ fn exec_apply_patch_inner(
                 ));
                 affected_paths.push(rel);
             }
-            PlannedOp::Delete { target, rel } => {
+            PlannedOp::Delete {
+                target,
+                ledger_key,
+                rel,
+            } => {
                 if let Err(e) = std::fs::remove_file(&target) {
                     return Ok(ToolExecutionOutput::err_text(format!(
                         "failed to delete `{rel}`: {e} (committed so far: {affected_paths:?})"
                     )));
                 }
-                read_ledger.remove(&target);
+                read_ledger.remove(&ledger_key);
                 deleted += 1;
                 summary_lines.push(format!("D {rel}"));
                 affected_paths.push(rel);

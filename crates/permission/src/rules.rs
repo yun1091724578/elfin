@@ -256,7 +256,10 @@ pub fn extract_target_paths(tool_name: &str, args: &Value) -> Vec<String> {
     }
     if tool_name == "apply_patch" {
         if let Some(patch) = args.get("patch").and_then(Value::as_str) {
-            for line in patch.lines() {
+            // Normalize CRLF and bare CR to LF to match `elfin-tools`'s `normalize_lf` parser
+            // so a bare `\r` cannot create a parser-differential bypass of Hard Deny / path_glob.
+            let norm_patch = patch.replace("\r\n", "\n").replace('\r', "\n");
+            for line in norm_patch.split('\n') {
                 let raw = line
                     .strip_prefix("*** Add File:")
                     .or_else(|| line.strip_prefix("*** Update File:"))
@@ -682,6 +685,12 @@ mod tests {
         assert!(
             check_hard_deny("apply_patch", &json!({ "patch": hook_patch }), &[]).is_some(),
             "hard_deny must block .git/hooks inside apply_patch"
+        );
+
+        let bare_cr_patch = "*** Begin Patch\r*** Add File: .env\r+SECRET=1\r*** End Patch";
+        assert!(
+            check_hard_deny("apply_patch", &json!({ "patch": bare_cr_patch }), &[]).is_some(),
+            "hard_deny must normalize bare CR line endings in apply_patch"
         );
 
         assert!(

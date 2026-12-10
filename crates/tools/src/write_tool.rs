@@ -339,12 +339,17 @@ pub(crate) fn exec_delete_file(
             message: "delete_file cancelled".to_string(),
         };
     }
+    let ledger_key = if is_symlink {
+        target.clone()
+    } else {
+        std::fs::canonicalize(&target).unwrap_or_else(|_| target.clone())
+    };
     if let Err(e) = std::fs::remove_file(&target) {
         return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(format!(
             "failed to delete `{rel}`: {e}"
         )));
     }
-    read_ledger.remove(&target);
+    read_ledger.remove(&ledger_key);
     ToolExecOutcome::Completed(
         ToolExecutionOutput::ok_text(format!("deleted `{rel}`")).with_metadata(json!({
             "path": rel,

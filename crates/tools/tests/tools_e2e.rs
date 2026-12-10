@@ -1665,6 +1665,14 @@ async fn step2a_apply_patch_atomic_multi_file_and_rollback() {
     assert_eq!(meta["files_deleted"].as_u64(), Some(1));
     assert_eq!(meta["total_hunks"].as_u64(), Some(1));
     assert_eq!(meta["affected_paths"].as_array().map(|a| a.len()), Some(3));
+
+    // 4. apply_patch spec honestly declares destructive=true.
+    let patch_spec = svc
+        .list()
+        .into_iter()
+        .find(|s| s.definition.name == "apply_patch")
+        .expect("apply_patch spec");
+    assert!(patch_spec.annotations.destructive);
 }
 
 #[tokio::test]

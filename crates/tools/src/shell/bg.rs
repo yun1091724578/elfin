@@ -10,8 +10,9 @@
 //!   incremental output reads with cooperative `CancelToken` support during `proc_poll(wait_ms)`.
 
 use super::platform::{
-    build_shell_command, decode_shell_bytes, format_partial_streams, launch_managed_shell,
-    read_delta_chunk, resolve_shell_program, validate_shell_env_overrides, TempOutputFiles,
+    build_shell_command, decode_shell_bytes, disk_safety_cap_bytes, format_partial_streams,
+    launch_managed_shell, read_delta_chunk, resolve_shell_cwd, resolve_shell_program,
+    temp_files_total_bytes, validate_shell_command_and_env, TempOutputFiles,
 };
 use crate::config::ToolsPluginConfig;
 use crate::error::ToolExecOutcome;
@@ -75,11 +76,59 @@ impl BgProcessEntry {
     }
 }
 
+#[derive(Default)]
+struct BgRegistryState {
+    procs: HashMap<String, BgProcessEntry>,
+    pending_by_session: HashMap<String, usize>,
+    pending_total: usize,
+}
+
 /// Session-scoped registry of managed background processes owned by [`crate::service::ToolsService`].
 #[derive(Default)]
 pub(crate) struct BackgroundProcessRegistry {
     next_id: AtomicU64,
-    procs: Mutex<HashMap<String, BgProcessEntry>>,
+    state: Mutex<BgRegistryState>,
+}
+
+/// RAII reservation holding a pending capacity slot across an offloaded subprocess spawn.
+///
+/// If dropped without calling [`SlotReservation::commit`], the pending slot is automatically
+/// released so concurrent `proc_start` calls can neither exceed caps nor leak capacity.
+struct SlotReservation {
+    registry: Arc<BackgroundProcessRegistry>,
+    session_key: String,
+    committed: bool,
+}
+
+impl SlotReservation {
+    fn commit(mut self, entry: BgProcessEntry) -> String {
+        let id = format!("proc_{}", entry.seq);
+        let mut guard = self.registry.state.lock();
+        release_pending_locked(&mut guard, &self.session_key);
+        guard.procs.insert(id.clone(), entry);
+        self.committed = true;
+        id
+    }
+}
+
+impl Drop for SlotReservation {
+    fn drop(&mut self) {
+        if !self.committed {
+            let mut guard = self.registry.state.lock();
+            release_pending_locked(&mut guard, &self.session_key);
+        }
+    }
+}
+
+fn release_pending_locked(state: &mut BgRegistryState, sess: &str) {
+    state.pending_total = state.pending_total.saturating_sub(1);
+    if let Some(cnt) = state.pending_by_session.get_mut(sess) {
+        if *cnt <= 1 {
+            state.pending_by_session.remove(sess);
+        } else {
+            *cnt -= 1;
+        }
+    }
 }
 
 impl BackgroundProcessRegistry {
@@ -89,8 +138,8 @@ impl BackgroundProcessRegistry {
     /// `corin::core::run_blocking_io`.
     pub(crate) fn shutdown_all(&self) {
         let entries: Vec<BgProcessEntry> = {
-            let mut guard = self.procs.lock();
-            guard.drain().map(|(_, entry)| entry).collect()
+            let mut guard = self.state.lock();
+            guard.procs.drain().map(|(_, entry)| entry).collect()
         };
         for mut entry in entries {
             if let Some(mut child) = entry.child.take() {
@@ -100,30 +149,40 @@ impl BackgroundProcessRegistry {
         }
     }
 
-    #[cfg(test)]
-    #[allow(dead_code)]
-    pub(crate) fn active_count(&self) -> usize {
-        self.procs.lock().len()
-    }
-
-    /// Check capacity limits for `sess`, opportunistically evicting already-exited entries if
-    /// needed to make room. Returns `Ok(())` when a new background process may be started.
-    fn reserve_slot(&self, sess: &str) -> Result<(), String> {
-        let mut guard = self.procs.lock();
-        for entry in guard.values_mut() {
+    /// Atomically reserve a capacity slot for `sess`, moving any evicted already-exited entries
+    /// out of the registry so the caller can drop their temp files inside `run_blocking_io`
+    /// (never while holding the mutex or on an async Tokio worker thread).
+    fn reserve_slot(
+        self: &Arc<Self>,
+        sess: &str,
+    ) -> Result<(SlotReservation, Vec<BgProcessEntry>), String> {
+        let mut evicted = Vec::new();
+        let mut guard = self.state.lock();
+        for entry in guard.procs.values_mut() {
             entry.refresh_status();
         }
 
+        let session_pending = guard.pending_by_session.get(sess).copied().unwrap_or(0);
         // First evict oldest exited entries if the session is at cap.
-        while guard.values().filter(|e| e.session_key == sess).count() >= MAX_BG_PROCS_PER_SESSION {
+        while guard
+            .procs
+            .values()
+            .filter(|e| e.session_key == sess)
+            .count()
+            + session_pending
+            >= MAX_BG_PROCS_PER_SESSION
+        {
             let oldest_exited = guard
+                .procs
                 .iter()
                 .filter(|(_, e)| e.session_key == sess && !e.is_running())
                 .min_by_key(|(_, e)| e.seq)
                 .map(|(k, _)| k.clone());
             match oldest_exited {
                 Some(k) => {
-                    guard.remove(&k);
+                    if let Some(entry) = guard.procs.remove(&k) {
+                        evicted.push(entry);
+                    }
                 }
                 None => {
                     return Err(format!(
@@ -134,15 +193,18 @@ impl BackgroundProcessRegistry {
         }
 
         // Next evict oldest exited entries globally if total cap is reached.
-        while guard.len() >= MAX_BG_PROCS_TOTAL {
+        while guard.procs.len() + guard.pending_total >= MAX_BG_PROCS_TOTAL {
             let oldest_exited = guard
+                .procs
                 .iter()
                 .filter(|(_, e)| !e.is_running())
                 .min_by_key(|(_, e)| e.seq)
                 .map(|(k, _)| k.clone());
             match oldest_exited {
                 Some(k) => {
-                    guard.remove(&k);
+                    if let Some(entry) = guard.procs.remove(&k) {
+                        evicted.push(entry);
+                    }
                 }
                 None => {
                     return Err(format!(
@@ -152,13 +214,19 @@ impl BackgroundProcessRegistry {
             }
         }
 
-        Ok(())
-    }
-
-    fn insert(&self, entry: BgProcessEntry) -> String {
-        let id = format!("proc_{}", entry.seq);
-        self.procs.lock().insert(id.clone(), entry);
-        id
+        guard.pending_total += 1;
+        *guard
+            .pending_by_session
+            .entry(sess.to_string())
+            .or_insert(0) += 1;
+        Ok((
+            SlotReservation {
+                registry: Arc::clone(self),
+                session_key: sess.to_string(),
+                committed: false,
+            },
+            evicted,
+        ))
     }
 
     fn next_seq(&self) -> u64 {
@@ -305,47 +373,13 @@ pub(crate) async fn exec_proc_start(
             )));
         }
     };
-    let command_text = parsed.command.trim_matches(['\r', '\n']);
-    if command_text.trim().is_empty() {
-        return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(
-            "proc_start command must not be empty",
-        ));
-    }
-    if command_text.contains('\0') {
-        return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(
-            "proc_start command must not contain NUL bytes",
-        ));
-    }
-    let shell_prog = resolve_shell_program(cfg);
-    if shell_prog == "cmd" && (command_text.contains('\n') || command_text.contains('\r')) {
-        return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(
-            "cmd.exe proc_start command must be single-line (switch shell_program to `pwsh` or `bash` for multi-line scripts)",
-        ));
-    }
-    if let Err(msg) = validate_shell_env_overrides(&parsed.env) {
-        return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(msg));
-    }
+    let (spawn_cmd, shell_prog) =
+        match validate_shell_command_and_env("proc_start", cfg, &parsed.command, &parsed.env) {
+            Ok(v) => v,
+            Err(msg) => return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(msg)),
+        };
 
-    let cwd = match parsed.cwd.as_deref() {
-        Some(rel) if !rel.trim().is_empty() => match sandbox.resolve_existing(rel) {
-            Ok(p) if p.is_dir() => p,
-            Ok(_) => {
-                return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(format!(
-                    "cwd `{rel}` is not a directory"
-                )));
-            }
-            Err(e) => {
-                return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(e.to_string()));
-            }
-        },
-        _ => sandbox.root().to_path_buf(),
-    };
-    let cwd_rel = sandbox.display_rel(&cwd);
     let sess = session_key(session_id);
-
-    if let Err(msg) = registry.reserve_slot(&sess) {
-        return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(msg));
-    }
     if cancel.is_cancelled() {
         return ToolExecOutcome::Cancelled {
             certainty: "not_executed",
@@ -353,12 +387,22 @@ pub(crate) async fn exec_proc_start(
         };
     }
 
-    let spawn_cmd = command_text.to_string();
-    let spawn_cwd = cwd.clone();
+    let (reservation, evicted) = match registry.reserve_slot(&sess) {
+        Ok(pair) => pair,
+        Err(msg) => return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(msg)),
+    };
+    if !evicted.is_empty() {
+        // Always drop evicted temp files on the blocking I/O pool even if `cancel` fires before spawn.
+        let _ = run_blocking_io(CancelToken::new(), move |_| drop(evicted)).await;
+    }
+
+    let sandbox_owned = sandbox.clone();
+    let cwd_arg = parsed.cwd;
     let spawn_cfg = cfg.clone();
     let spawn_env = parsed.env;
 
-    let (temp_files, child) = match run_blocking_io(cancel.clone(), move |_| {
+    let (temp_files, child, cwd_rel) = match run_blocking_io(cancel.clone(), move |_| {
+        let (spawn_cwd, cwd_rel) = resolve_shell_cwd(&sandbox_owned, cwd_arg.as_deref())?;
         let (temp_files, out_file, err_file) = TempOutputFiles::create()
             .map_err(|e| format!("failed creating background process temp files: {e}"))?;
         let mut cmd = build_shell_command(
@@ -366,11 +410,11 @@ pub(crate) async fn exec_proc_start(
         );
         let child = launch_managed_shell(&mut cmd)
             .map_err(|e| format!("failed to spawn background process: {e}"))?;
-        Ok::<_, String>((temp_files, child))
+        Ok::<_, String>((temp_files, child, cwd_rel))
     })
     .await
     {
-        Ok(Ok(pair)) => pair,
+        Ok(Ok(triple)) => triple,
         Ok(Err(msg)) => return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(msg)),
         Err(BlockingError::CancelledBeforeStart(msg)) => {
             return ToolExecOutcome::Cancelled {
@@ -403,7 +447,7 @@ pub(crate) async fn exec_proc_start(
         stdout_offset: 0,
         stderr_offset: 0,
     };
-    let proc_id = registry.insert(entry);
+    let proc_id = reservation.commit(entry);
 
     ToolExecOutcome::Completed(
         ToolExecutionOutput::ok_text(format!(
@@ -468,8 +512,8 @@ pub(crate) async fn exec_proc_poll(
 
         // Snapshot status and file paths/offsets under the lock without doing file I/O while locked.
         let snapshot: Result<PollSnapshot, String> = {
-            let mut guard = registry.procs.lock();
-            match guard.get_mut(&parsed.proc_id) {
+            let mut guard = registry.state.lock();
+            match guard.procs.get_mut(&parsed.proc_id) {
                 Some(entry) if entry.session_key == sess => {
                     entry.refresh_status();
                     Ok(PollSnapshot {
@@ -503,8 +547,10 @@ pub(crate) async fn exec_proc_poll(
             Err(msg) => return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(msg)),
         };
 
-        let (new_out_off, out_bytes, new_err_off, err_bytes, has_more) =
+        let max_disk_bytes = disk_safety_cap_bytes(cfg.max_shell_output_bytes);
+        let (new_out_off, out_bytes, new_err_off, err_bytes, has_more, exceeded_disk_cap) =
             match run_blocking_io(cancel.clone(), move |_| {
+                let total_disk = temp_files_total_bytes(&out_path, &err_path);
                 let (o_off, o_bytes) = read_delta_chunk(&out_path, out_off, max_bytes);
                 let rem = max_bytes.saturating_sub(o_bytes.len());
                 let (e_off, e_bytes) = read_delta_chunk(&err_path, err_off, rem);
@@ -515,7 +561,14 @@ pub(crate) async fn exec_proc_poll(
                     .map(|m| m.len())
                     .unwrap_or(e_off);
                 let more = out_len > o_off || err_len > e_off;
-                (o_off, o_bytes, e_off, e_bytes, more)
+                (
+                    o_off,
+                    o_bytes,
+                    e_off,
+                    e_bytes,
+                    more,
+                    total_disk > max_disk_bytes,
+                )
             })
             .await
             {
@@ -533,11 +586,51 @@ pub(crate) async fn exec_proc_poll(
                 }
             };
 
+        if exceeded_disk_cap {
+            let removed = {
+                let mut guard = registry.state.lock();
+                if guard
+                    .procs
+                    .get(&parsed.proc_id)
+                    .is_some_and(|e| e.session_key == sess)
+                {
+                    guard.procs.remove(&parsed.proc_id)
+                } else {
+                    None
+                }
+            };
+            if let Some(mut entry) = removed {
+                let _ = run_blocking_io(CancelToken::new(), move |_| {
+                    if let Some(mut child) = entry.child.take() {
+                        child.terminate_and_reap();
+                    }
+                    drop(entry);
+                })
+                .await;
+            }
+            let stdout_str = decode_shell_bytes(&out_bytes);
+            let stderr_str = decode_shell_bytes(&err_bytes);
+            return ToolExecOutcome::Completed(
+                ToolExecutionOutput::err_text(format!(
+                    "[background process `{}` output exceeded disk safety cap ({max_disk_bytes} bytes); process killed]\n{}",
+                    parsed.proc_id,
+                    format_partial_streams(&stdout_str, &stderr_str)
+                ))
+                .with_metadata(json!({
+                    "proc_id": parsed.proc_id,
+                    "running": false,
+                    "killed": true,
+                    "disk_cap_exceeded": true,
+                    "duration_ms": duration_ms,
+                })),
+            );
+        }
+
         let got_output = !out_bytes.is_empty() || !err_bytes.is_empty();
         if got_output || !running || Instant::now() >= deadline {
             if got_output {
-                let mut guard = registry.procs.lock();
-                if let Some(entry) = guard.get_mut(&parsed.proc_id) {
+                let mut guard = registry.state.lock();
+                if let Some(entry) = guard.procs.get_mut(&parsed.proc_id) {
                     if entry.session_key == sess {
                         entry.stdout_offset = entry.stdout_offset.max(new_out_off);
                         entry.stderr_offset = entry.stderr_offset.max(new_err_off);
@@ -623,8 +716,9 @@ pub(crate) async fn exec_proc_kill(
 
     let sess = session_key(session_id);
     let mut entry = {
-        let mut guard = registry.procs.lock();
+        let mut guard = registry.state.lock();
         let owned = guard
+            .procs
             .get(&parsed.proc_id)
             .is_some_and(|e| e.session_key == sess);
         if !owned {
@@ -633,7 +727,7 @@ pub(crate) async fn exec_proc_kill(
                 parsed.proc_id
             )));
         }
-        let Some(entry) = guard.remove(&parsed.proc_id) else {
+        let Some(entry) = guard.procs.remove(&parsed.proc_id) else {
             return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(format!(
                 "background process `{}` not found",
                 parsed.proc_id

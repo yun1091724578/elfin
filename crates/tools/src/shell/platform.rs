@@ -2,6 +2,7 @@
 //! per-call environment overlays, Windows ANSI/OEM codepage decoding, and exit hints.
 
 use crate::config::ToolsPluginConfig;
+use crate::sandbox::WorkspaceSandbox;
 use corin_process::{apply_filtered_env, strip_windows_verbatim_prefix, JobLimits, ManagedChild};
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
@@ -83,6 +84,67 @@ fn spawn_shell_child(cmd: &mut Command) -> std::io::Result<Child> {
 pub(crate) fn launch_managed_shell(cmd: &mut Command) -> std::io::Result<ManagedChild> {
     let child = spawn_shell_child(cmd)?;
     ManagedChild::attach(child, JobLimits::default())
+}
+
+pub(crate) fn disk_safety_cap_bytes(max_output_bytes: usize) -> u64 {
+    (max_output_bytes as u64)
+        .saturating_mul(16)
+        .max(16 * 1024 * 1024)
+}
+
+pub(crate) fn temp_files_total_bytes(out_path: &Path, err_path: &Path) -> u64 {
+    let out_len = std::fs::metadata(out_path).map(|m| m.len()).unwrap_or(0);
+    let err_len = std::fs::metadata(err_path).map(|m| m.len()).unwrap_or(0);
+    out_len.saturating_add(err_len)
+}
+
+/// Shared pure validation for `shell` and `proc_start` arguments (command syntax, NUL bytes,
+/// `cmd.exe` single-line constraint, and controlled `env` allowlist).
+pub(crate) fn validate_shell_command_and_env(
+    tool_name: &str,
+    cfg: &ToolsPluginConfig,
+    raw_command: &str,
+    env: &BTreeMap<String, String>,
+) -> Result<(String, &'static str), String> {
+    let command_text = raw_command.trim_matches(['\r', '\n']);
+    if command_text.trim().is_empty() {
+        return Err(format!("{tool_name} command must be non-empty"));
+    }
+    if command_text.contains('\0') {
+        return Err(format!("{tool_name} command must not contain NUL bytes"));
+    }
+    let shell_prog = resolve_shell_program(cfg);
+    if shell_prog == "cmd" && (command_text.contains('\r') || command_text.contains('\n')) {
+        return Err(format!(
+            "Windows cmd.exe {tool_name} commands must be single-line; chain commands with `&&` or configure `shell_program: \"pwsh\"` for multi-line commands."
+        ));
+    }
+    validate_shell_env_overrides(env)?;
+    Ok((command_text.to_string(), shell_prog))
+}
+
+/// Resolve and validate an optional shell `cwd` inside the workspace sandbox.
+///
+/// Performs filesystem canonicalization; call inside `corin::core::run_blocking_io`.
+pub(crate) fn resolve_shell_cwd(
+    sandbox: &WorkspaceSandbox,
+    cwd_arg: Option<&str>,
+) -> Result<(PathBuf, String), String> {
+    let cwd = match cwd_arg {
+        Some(dir) if !dir.trim().is_empty() => match sandbox.resolve_existing(dir) {
+            Ok(p) if p.is_dir() => p,
+            Ok(p) => {
+                return Err(format!(
+                    "cwd `{}` is not a directory",
+                    sandbox.display_rel(&p)
+                ));
+            }
+            Err(e) => return Err(e.to_string()),
+        },
+        _ => sandbox.root().to_path_buf(),
+    };
+    let cwd_rel = sandbox.display_rel(&cwd);
+    Ok((cwd, cwd_rel))
 }
 
 pub(crate) fn read_delta_chunk(path: &Path, offset: u64, max_bytes: usize) -> (u64, Vec<u8>) {
