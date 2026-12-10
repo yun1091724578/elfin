@@ -359,15 +359,23 @@ impl SessionCoordinator {
         extra_protected: &[&str],
         store_ctx: &StoreCallCtx,
     ) -> EngineResult<()> {
-        let count_active_unpersisted = || -> usize {
-            self.lock_active()
-                .values()
-                .filter(|slot| matches!(slot, SessionSlot::Running(s) if s.unpersisted))
-                .count()
+        let count_total_sessions = || async {
+            // Snapshot active IDs first, then union with persisted store IDs while holding
+            // `admission_gate`. Any session transitioning from unpersisted -> persisted in
+            // between appears in both sets and is counted exactly once (no under- or double-count).
+            let mut ids: HashSet<String> = self
+                .lock_active()
+                .iter()
+                .filter(|(_, slot)| matches!(slot, SessionSlot::Running(_) | SessionSlot::Closing))
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in store.list_sessions_with_ctx(store_ctx).await? {
+                ids.insert(id);
+            }
+            Ok::<usize, EngineError>(ids.len())
         };
-        let mut stored_count = store.session_count_with_ctx(store_ctx).await?;
-        let mut active_unpersisted = count_active_unpersisted();
-        if stored_count.saturating_add(active_unpersisted) < max_sessions {
+        let mut total_sessions = count_total_sessions().await?;
+        if total_sessions < max_sessions {
             return Ok(());
         }
         if eviction != EvictionPolicy::LruIdle {
@@ -375,7 +383,7 @@ impl SessionCoordinator {
                 "session capacity reached (max_sessions={max_sessions})"
             )));
         }
-        while stored_count.saturating_add(active_unpersisted) >= max_sessions {
+        while total_sessions >= max_sessions {
             let mut protected: HashSet<String> = self.lock_active().keys().cloned().collect();
             for id in extra_protected {
                 protected.insert((*id).to_string());
@@ -385,8 +393,7 @@ impl SessionCoordinator {
                     "session capacity reached (max_sessions={max_sessions})"
                 )));
             }
-            stored_count = store.session_count_with_ctx(store_ctx).await?;
-            active_unpersisted = count_active_unpersisted();
+            total_sessions = count_total_sessions().await?;
         }
         Ok(())
     }

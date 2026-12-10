@@ -64,23 +64,43 @@ pub(crate) fn ensure_task_cache_sync(spec: &SweTaskSpec) -> Result<(PathBuf, Pat
     std::fs::create_dir_all(cache_base.join("venvs"))
         .map_err(|e| format!("create swe venvs dir: {e}"))?;
 
-    if !repo_dir.join(".git").exists() {
-        let _ = std::fs::remove_dir_all(&repo_dir);
-        let mut clone_cmd = Command::new("git");
-        clone_cmd
-            .args(["clone", "--quiet", spec.repo_url])
-            .arg(&repo_dir);
-        let out = crate::proc_exec::run_command_with_timeout(
-            &mut clone_cmd,
-            std::time::Duration::from_secs(300),
-            &format!("git clone {}", spec.task_id),
-        )?;
-        if !out.status.success() {
-            return Err(format!(
-                "git clone {} failed: {}",
-                spec.task_id,
-                String::from_utf8_lossy(&out.stderr)
-            ));
+    let head_matches_base = |dir: &Path| -> bool {
+        if !dir.join(".git").exists() {
+            return false;
+        }
+        let mut rev_cmd = Command::new("git");
+        rev_cmd.current_dir(dir).args(["rev-parse", "HEAD"]);
+        crate::proc_exec::run_command_with_timeout(
+            &mut rev_cmd,
+            std::time::Duration::from_secs(30),
+            &format!("git rev-parse {}", spec.task_id),
+        )
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+        .is_some_and(|sha| sha.eq_ignore_ascii_case(spec.base_commit))
+    };
+
+    if !head_matches_base(&repo_dir) {
+        if !repo_dir.join(".git").exists() {
+            let _ = std::fs::remove_dir_all(&repo_dir);
+            let mut clone_cmd = Command::new("git");
+            clone_cmd
+                .args(["clone", "--quiet", spec.repo_url])
+                .arg(&repo_dir);
+            let out = crate::proc_exec::run_command_with_timeout(
+                &mut clone_cmd,
+                std::time::Duration::from_secs(300),
+                &format!("git clone {}", spec.task_id),
+            )?;
+            if !out.status.success() {
+                let _ = std::fs::remove_dir_all(&repo_dir);
+                return Err(format!(
+                    "git clone {} failed: {}",
+                    spec.task_id,
+                    String::from_utf8_lossy(&out.stderr)
+                ));
+            }
         }
         let mut co_cmd = Command::new("git");
         co_cmd
@@ -91,7 +111,8 @@ pub(crate) fn ensure_task_cache_sync(spec: &SweTaskSpec) -> Result<(PathBuf, Pat
             std::time::Duration::from_secs(120),
             &format!("git checkout {}", spec.task_id),
         )?;
-        if !co.status.success() {
+        if !co.status.success() || !head_matches_base(&repo_dir) {
+            let _ = std::fs::remove_dir_all(&repo_dir);
             return Err(format!(
                 "git checkout {} failed: {}",
                 spec.task_id,
@@ -136,7 +157,8 @@ pub(crate) fn ensure_task_cache_sync(spec: &SweTaskSpec) -> Result<(PathBuf, Pat
     }
 
     let py = venv_python_path(&venv_dir);
-    if !py.exists() {
+    let ready_marker = venv_dir.join(".elfin-deps-ready");
+    if !(py.exists() && ready_marker.exists()) {
         let _ = std::fs::remove_dir_all(&venv_dir);
         let mut venv_cmd = Command::new("uv");
         venv_cmd.args(["venv", "--quiet"]).arg(&venv_dir);
@@ -146,6 +168,7 @@ pub(crate) fn ensure_task_cache_sync(spec: &SweTaskSpec) -> Result<(PathBuf, Pat
             &format!("uv venv {}", spec.task_id),
         )?;
         if !venv_out.status.success() {
+            let _ = std::fs::remove_dir_all(&venv_dir);
             return Err(format!(
                 "uv venv {} failed: {}",
                 spec.task_id,
@@ -164,12 +187,15 @@ pub(crate) fn ensure_task_cache_sync(spec: &SweTaskSpec) -> Result<(PathBuf, Pat
             &format!("uv pip install {}", spec.task_id),
         )?;
         if !pip_out.status.success() {
+            let _ = std::fs::remove_dir_all(&venv_dir);
             return Err(format!(
                 "uv pip install {} failed: {}",
                 spec.task_id,
                 String::from_utf8_lossy(&pip_out.stderr)
             ));
         }
+        std::fs::write(&ready_marker, spec.pip_packages.join("\n"))
+            .map_err(|e| format!("write venv ready marker {}: {e}", spec.task_id))?;
     }
 
     Ok((repo_dir, venv_dir))
@@ -374,7 +400,7 @@ pub(crate) fn parse_cargo_test_output(stdout: &str, stderr: &str, exit_ok: bool)
             }
         }
     }
-    if total == 0 && !exit_ok {
+    if !exit_ok && failed == 0 {
         let err_tail = tail_lines(
             if stderr.trim().is_empty() {
                 stdout
@@ -383,15 +409,12 @@ pub(crate) fn parse_cargo_test_output(stdout: &str, stderr: &str, exit_ok: bool)
             },
             8,
         );
-        return JunitSummary {
-            total: 1,
-            passed: 0,
-            failed: 1,
-            failures: vec![format!(
-                "cargo test failed: {}",
-                compact_excerpt(&err_tail, 200)
-            )],
-        };
+        total += 1;
+        failed += 1;
+        failures.push(format!(
+            "cargo test failed: {}",
+            compact_excerpt(&err_tail, 200)
+        ));
     }
     JunitSummary {
         total,
@@ -642,4 +665,23 @@ pub(crate) fn verify_patch_in_pristine_ws_sync(
 
 pub(crate) fn cleanup_dir_sync(path: &Path) {
     let _ = std::fs::remove_dir_all(path);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_cargo_test_output_counts_nonzero_exit_as_failure_even_after_passing_tests() {
+        let stdout = "test alpha ... ok\ntest beta ... ok\n";
+        let stderr = "error: test process aborted with signal 11\n";
+        let summary = parse_cargo_test_output(stdout, stderr, false);
+        assert_eq!(summary.passed, 2);
+        assert_eq!(summary.failed, 1);
+        assert_eq!(summary.total, 3);
+        assert!(summary
+            .failures
+            .iter()
+            .any(|f| f.contains("cargo test failed")));
+    }
 }

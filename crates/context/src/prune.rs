@@ -10,6 +10,7 @@ use elfin_ir::{ContentBlock, Message, ToolResultMessage, UserContent};
 /// Raw tool-result payload captured when Stage 1 folds a `ToolResult` with artifact pointers
 /// enabled, so `DefaultContextPolicy` can best-effort persist it to `session@1::put_artifact`.
 pub(crate) struct FoldedArtifact {
+    pub(crate) message_idx: usize,
     pub(crate) tool_name: String,
     pub(crate) content: String,
 }
@@ -96,7 +97,8 @@ pub(crate) fn prune_old_tool_results(
                 preview_bytes,
                 emit_artifact_pointers,
             ) {
-                if let Some(art) = maybe_art {
+                if let Some(mut art) = maybe_art {
+                    art.message_idx = idx;
                     artifacts.push(art);
                 }
                 let after_tokens = estimate_text_tokens(&tr.tool_name)
@@ -158,6 +160,7 @@ fn try_fold_tool_result_content(
             artifact_id.as_deref(),
         );
         let captured = (capture_artifact && artifact_id.is_some()).then(|| FoldedArtifact {
+            message_idx: 0,
             tool_name: tr.tool_name.clone(),
             content: text.clone(),
         });
@@ -190,6 +193,7 @@ fn try_fold_tool_result_content(
         artifact_id.as_deref(),
     );
     let captured = (capture_artifact && artifact_id.is_some()).then(|| FoldedArtifact {
+        message_idx: 0,
         tool_name: tr.tool_name.clone(),
         content: text_buf,
     });

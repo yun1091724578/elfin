@@ -156,6 +156,55 @@ pub(crate) fn read_session_artifact(
     })
 }
 
+/// Copy all persisted artifact files from `source_session_id` to `target_session_id` (used when
+/// forking a session so archived tool-result pointers remain readable under the forked ID).
+pub(crate) fn copy_session_artifacts(
+    data_dir: &Path,
+    source_session_id: &str,
+    target_session_id: &str,
+) -> SessionStoreResult<()> {
+    let src_dir = data_dir
+        .join("artifacts")
+        .join(encode_session_stem(source_session_id));
+    let entries = match fs::read_dir(&src_dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(map_io_err("read source artifact dir", &src_dir, e)),
+    };
+    let dst_dir = data_dir
+        .join("artifacts")
+        .join(encode_session_stem(target_session_id));
+    let mut created_dst = false;
+    for entry in entries {
+        let entry = entry.map_err(|e| map_io_err("iterate source artifact dir", &src_dir, e))?;
+        let file_type = entry
+            .file_type()
+            .map_err(|e| map_io_err("stat source artifact entry", &entry.path(), e))?;
+        if !file_type.is_file() {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.ends_with(".txt") {
+            continue;
+        }
+        if !created_dst {
+            fs::create_dir_all(&dst_dir)
+                .map_err(|e| map_io_err("create target artifact dir", &dst_dir, e))?;
+            created_dst = true;
+        }
+        let dst_path = dst_dir.join(name_str);
+        if dst_path.exists() {
+            continue;
+        }
+        fs::copy(entry.path(), &dst_path)
+            .map_err(|e| map_io_err("copy session artifact", &dst_path, e))?;
+    }
+    Ok(())
+}
+
 /// Best-effort cleanup of a session's artifacts directory (invoked on `delete` / `reset`).
 pub(crate) fn remove_session_artifacts(data_dir: &Path, session_id: &str) {
     let dir = data_dir

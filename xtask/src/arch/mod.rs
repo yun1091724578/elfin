@@ -49,7 +49,7 @@ pub(crate) const PRODUCTION_SPAWN_ALLOWLIST: &[SpawnAllowEntry] = &[
         boundary: "std::process::Command::spawn for workspace shell & background process tools; reaped by ManagedChild Job Object / process-tree kill on cancel, timeout, or App::close",
     },
     SpawnAllowEntry {
-        file: "crates/tools/src/mcp.rs",
+        file: "crates/tools/src/mcp/mod.rs",
         enclosing_fn: "spawn_mcp_child",
         call_kind: ".spawn()",
         count: 1,

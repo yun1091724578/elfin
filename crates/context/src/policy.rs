@@ -104,12 +104,15 @@ impl DefaultContextPolicy {
     ) -> BoxFuture<ContextResult<PreparedContext>> {
         match sync_res {
             SyncProjectionOutcome::Ready(projection) => {
-                let (projected, new_checkpoint, decision, artifacts) = match projection {
-                    SyncProjected::Verbatim(decision) => {
-                        (envelope.verbatim_messages, None, decision, Vec::new())
-                    }
-                    SyncProjected::Owned(msgs, cp, decision, arts) => (msgs, cp, decision, arts),
-                };
+                let (projected, new_checkpoint, decision, artifacts, prior_pruned_until) =
+                    match projection {
+                        SyncProjected::Verbatim(decision) => {
+                            (envelope.verbatim_messages, None, decision, Vec::new(), 0)
+                        }
+                        SyncProjected::Owned(msgs, cp, decision, arts, prior_pruned) => {
+                            (msgs, cp, decision, arts, prior_pruned)
+                        }
+                    };
                 let prepared = PreparedContext {
                     context: Context {
                         system_prompt: envelope.system_prompt,
@@ -129,18 +132,26 @@ impl DefaultContextPolicy {
                     let session_id = envelope.session_id;
                     Box::pin(async move {
                         let mut prepared = prepared;
-                        let failed_ids = persist_folded_artifacts_best_effort(
+                        let failed = persist_folded_artifacts_best_effort(
                             &ctx,
                             &cancel,
                             &session_id,
                             artifacts,
                         )
                         .await;
-                        if !failed_ids.is_empty() {
+                        if !failed.ids.is_empty() {
                             strip_failed_artifact_pointers(
                                 &mut prepared.context.messages,
-                                &failed_ids,
+                                &failed.ids,
                             );
+                            if let Some(earliest_failed) = failed.earliest_authoritative_idx {
+                                if let Some(cp) = prepared.new_checkpoint.as_mut() {
+                                    cp.pruned_until = cp.pruned_until.min(earliest_failed);
+                                    if cp.pruned_until <= prior_pruned_until {
+                                        prepared.new_checkpoint = None;
+                                    }
+                                }
+                            }
                         }
                         Ok(prepared)
                     })
@@ -347,6 +358,7 @@ enum SyncProjected {
         Option<CompactionCheckpoint>,
         CompactionDecision,
         Vec<FoldedArtifact>,
+        usize,
     ),
 }
 
@@ -371,29 +383,44 @@ enum SyncProjectionOutcome {
     NeedsHardCompact(Box<HardCompactPlan>),
 }
 
+struct FailedArtifacts {
+    ids: Vec<String>,
+    earliest_authoritative_idx: Option<usize>,
+}
+
 /// Persist newly folded artifacts to `session@1::put_artifact`, returning the deterministic
-/// `artifact_id`s of any entries that failed to persist so callers can strip dangling pointers.
+/// `artifact_id`s and earliest authoritative message index of any entries that failed to persist
+/// so callers can strip dangling pointers and preserve retry opportunities on transient I/O errors.
 async fn persist_folded_artifacts_best_effort(
     ctx: &Ctx,
     cancel: &CancelToken,
     session_id: &str,
     artifacts: Vec<FoldedArtifact>,
-) -> Vec<String> {
+) -> FailedArtifacts {
     if artifacts.is_empty() {
-        return Vec::new();
+        return FailedArtifacts {
+            ids: Vec::new(),
+            earliest_authoritative_idx: None,
+        };
     }
     if cancel.is_cancelled() || ctx.get(SESSION_SERVICE_KEY).is_none() {
-        return artifacts
-            .iter()
-            .map(|a| elfin_ir::compute_artifact_id(&a.tool_name, &a.content))
-            .collect();
+        let earliest = artifacts.iter().map(|a| a.message_idx).min();
+        return FailedArtifacts {
+            ids: artifacts
+                .iter()
+                .map(|a| elfin_ir::compute_artifact_id(&a.tool_name, &a.content))
+                .collect(),
+            earliest_authoritative_idx: earliest,
+        };
     }
     let client = elfin_contracts::SessionContractClient::new(ctx);
-    let mut failed = Vec::new();
+    let mut ids = Vec::new();
+    let mut earliest: Option<usize> = None;
     for art in artifacts {
         let expected_id = elfin_ir::compute_artifact_id(&art.tool_name, &art.content);
         if cancel.is_cancelled() {
-            failed.push(expected_id);
+            ids.push(expected_id);
+            earliest = Some(earliest.map_or(art.message_idx, |cur| cur.min(art.message_idx)));
             continue;
         }
         let res = client
@@ -406,10 +433,14 @@ async fn persist_folded_artifacts_best_effort(
             })
             .await;
         if res.is_err() {
-            failed.push(expected_id);
+            ids.push(expected_id);
+            earliest = Some(earliest.map_or(art.message_idx, |cur| cur.min(art.message_idx)));
         }
     }
-    failed
+    FailedArtifacts {
+        ids,
+        earliest_authoritative_idx: earliest,
+    }
 }
 
 fn strip_failed_artifact_pointers(messages: &mut [Message], failed_ids: &[String]) {
@@ -591,6 +622,7 @@ fn sync_project_stage0_and_1(
                 summarizer_degraded: false,
             },
             Vec::new(),
+            existing_pruned_until,
         ));
     }
 
@@ -645,7 +677,10 @@ fn sync_project_stage0_and_1(
             emit_artifact_pointers,
         ) {
             did_prune = true;
-            pending_artifacts.extend(pruned.artifacts);
+            pending_artifacts.extend(pruned.artifacts.into_iter().map(|mut art| {
+                art.message_idx = base_offset + art.message_idx - usize::from(has_cp_prefix);
+                art
+            }));
             let candidate_until =
                 base_offset + pruned.last_folded_idx + 1 - usize::from(has_cp_prefix);
             new_pruned_until =
@@ -685,6 +720,7 @@ fn sync_project_stage0_and_1(
                 summarizer_degraded: false,
             },
             pending_artifacts,
+            existing_pruned_until,
         ));
     }
 
@@ -698,7 +734,10 @@ fn sync_project_stage0_and_1(
             emit_artifact_pointers,
         ) {
             did_prune = true;
-            pending_artifacts.extend(pruned.artifacts);
+            pending_artifacts.extend(pruned.artifacts.into_iter().map(|mut art| {
+                art.message_idx = base_offset + art.message_idx - usize::from(has_cp_prefix);
+                art
+            }));
             let candidate_until =
                 base_offset + pruned.last_folded_idx + 1 - usize::from(has_cp_prefix);
             new_pruned_until =
@@ -722,6 +761,7 @@ fn sync_project_stage0_and_1(
                     summarizer_degraded: false,
                 },
                 pending_artifacts,
+                existing_pruned_until,
             ));
         }
     }
@@ -794,6 +834,7 @@ fn sync_project_stage0_and_1(
             summarizer_degraded: false,
         },
         pending_artifacts,
+        existing_pruned_until,
     ))
 }
 
@@ -916,7 +957,10 @@ async fn finish_hard_compact(
             160,
             emit_artifact_pointers,
         ) {
-            pending_artifacts.extend(pruned.artifacts);
+            pending_artifacts.extend(pruned.artifacts.into_iter().map(|mut art| {
+                art.message_idx = new_covered_until.saturating_add(art.message_idx);
+                art
+            }));
             let candidate_until = new_covered_until.saturating_add(pruned.last_folded_idx + 1);
             effective_pruned_until = effective_pruned_until.max(candidate_until);
             if let Some(cp) = persist_cp.as_mut() {
@@ -937,10 +981,15 @@ async fn finish_hard_compact(
             .tokens
             .saturating_add(overhead_tokens);
     }
-    let failed_ids =
+    let failed =
         persist_folded_artifacts_best_effort(ctx, cancel, session_id, pending_artifacts).await;
-    if !failed_ids.is_empty() {
-        strip_failed_artifact_pointers(&mut compacted, &failed_ids);
+    if !failed.ids.is_empty() {
+        strip_failed_artifact_pointers(&mut compacted, &failed.ids);
+        if let Some(earliest_failed) = failed.earliest_authoritative_idx {
+            if let Some(cp) = persist_cp.as_mut() {
+                cp.pruned_until = cp.pruned_until.min(earliest_failed).max(cp.covered_until);
+            }
+        }
     }
     Ok((
         compacted,

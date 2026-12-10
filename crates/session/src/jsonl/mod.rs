@@ -512,13 +512,14 @@ impl JsonlSessionStore {
         validate_session_id(session_id)?;
         let _lock = acquire_exclusive_lock(&self.session_lock_path(session_id), cancel)?;
         self.drop_cache(session_id);
-        artifacts::remove_session_artifacts(&self.data_dir, session_id);
         let path = self.session_path(session_id);
-        match std::fs::remove_file(&path) {
-            Ok(()) => Ok(true),
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
-            Err(e) => Err(map_io_err("remove session file", &path, e)),
-        }
+        let removed = match std::fs::remove_file(&path) {
+            Ok(()) => true,
+            Err(e) if e.kind() == ErrorKind::NotFound => false,
+            Err(e) => return Err(map_io_err("remove session file", &path, e)),
+        };
+        artifacts::remove_session_artifacts(&self.data_dir, session_id);
+        Ok(removed)
     }
 
     pub fn delete(&self, session_id: &str) -> SessionStoreResult<bool> {
@@ -589,6 +590,12 @@ impl JsonlSessionStore {
             set_usage_checkpoint: None,
         };
         let version = self.append_with_cancel(target_session_id, 0, delta, cancel)?;
+        if let Err(err) =
+            artifacts::copy_session_artifacts(&self.data_dir, source_session_id, target_session_id)
+        {
+            let _ = self.reset_with_cancel(target_session_id, cancel);
+            return Err(err);
+        }
         Ok(SessionForkResponse {
             version,
             message_count,

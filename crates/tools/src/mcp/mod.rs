@@ -7,6 +7,8 @@
 //! - Bounded NDJSON frame reads preventing unbounded memory growth;
 //! - Conservative `read_only = false` / `parallel_safe = false` defaults unless explicitly opted in.
 
+mod wire;
+
 use crate::error::{ToolsError, ToolsResult};
 use crate::wire_dispatch::{cancel_payload, protocol_payload, send_final_stream_frame};
 use corin::core::sync::{Mutex as SyncMutex, RwLock};
@@ -15,8 +17,8 @@ use corin::core::{
     Dyn, ErrorPayload, Plugin, StreamSink, ValidationError,
 };
 use corin_process::{
-    apply_filtered_env, default_safe_env_allowlist, read_bounded_line, BoundedLine, JobLimits,
-    ManagedChild, DEFAULT_MAX_FRAME_BYTES, MAX_ALLOWED_FRAME_BYTES,
+    apply_filtered_env, default_safe_env_allowlist, JobLimits, ManagedChild,
+    DEFAULT_MAX_FRAME_BYTES, MAX_ALLOWED_FRAME_BYTES,
 };
 use elfin_contracts::{ToolsContract, ToolsContractService};
 use elfin_ir::{
@@ -32,6 +34,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex as AsyncMutex;
+use wire::{read_jsonrpc_response, send_jsonrpc_line};
 
 pub const DEFAULT_MCP_STARTUP_TIMEOUT_MS: u64 = 10_000;
 pub const DEFAULT_MCP_REQUEST_TIMEOUT_MS: u64 = 30_000;
@@ -291,113 +294,6 @@ fn connect_mcp_session_sync(
     Ok(session)
 }
 
-fn send_jsonrpc_line<W: std::io::Write>(
-    stdin: &mut W,
-    msg: &Value,
-    server_name: &str,
-) -> ToolsResult<()> {
-    let encoded = serde_json::to_string(msg).map_err(|e| {
-        ToolsError::Protocol(format!(
-            "failed to encode JSON-RPC message for MCP `{server_name}`: {e}"
-        ))
-    })?;
-    stdin
-        .write_all(encoded.as_bytes())
-        .and_then(|_| stdin.write_all(b"\n"))
-        .and_then(|_| stdin.flush())
-        .map_err(|e| {
-            ToolsError::Io(format!(
-                "failed to write to MCP server `{server_name}` stdin: {e}"
-            ))
-        })
-}
-
-fn read_jsonrpc_response<R: std::io::BufRead, W: std::io::Write>(
-    stdout: &mut R,
-    stdin: &mut W,
-    expected_id: u64,
-    max_frame_bytes: usize,
-    server_name: &str,
-) -> ToolsResult<Value> {
-    loop {
-        let line_bytes = match read_bounded_line(stdout, max_frame_bytes).map_err(|e| {
-            ToolsError::Io(format!(
-                "failed reading from MCP server `{server_name}` stdout: {e}"
-            ))
-        })? {
-            BoundedLine::Line(bytes) => bytes,
-            BoundedLine::TruncatedEof(_) | BoundedLine::Eof => {
-                return Err(ToolsError::Io(format!(
-                    "MCP server `{server_name}` closed stdout before responding to id={expected_id}"
-                )));
-            }
-            BoundedLine::TooLong(limit) => {
-                return Err(ToolsError::Protocol(format!(
-                    "MCP server `{server_name}` exceeded max_frame_bytes ({limit})"
-                )));
-            }
-        };
-        let text = String::from_utf8(line_bytes).map_err(|e| {
-            ToolsError::Protocol(format!(
-                "MCP server `{server_name}` emitted non-UTF-8 JSON-RPC frame: {e}"
-            ))
-        })?;
-        let trimmed = text.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let val: Value = serde_json::from_str(trimmed).map_err(|e| {
-            ToolsError::Protocol(format!(
-                "MCP server `{server_name}` emitted invalid JSON-RPC frame: {e}"
-            ))
-        })?;
-        if let (Some(req_method), Some(req_id)) = (
-            val.get("method").and_then(Value::as_str),
-            val.get("id").filter(|id| !id.is_null()),
-        ) {
-            let reply = if req_method == "ping" {
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {}
-                })
-            } else {
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "error": {
-                        "code": -32601,
-                        "message": format!("client does not support server request `{req_method}`")
-                    }
-                })
-            };
-            send_jsonrpc_line(stdin, &reply, server_name)?;
-            continue;
-        }
-        let Some(resp_id) = val.get("id").and_then(Value::as_u64) else {
-            // Skip JSON-RPC notifications / logs without an `id`.
-            continue;
-        };
-        if resp_id != expected_id {
-            continue;
-        }
-        if let Some(err_obj) = val.get("error") {
-            let msg = err_obj
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown MCP JSON-RPC error");
-            let code = err_obj
-                .get("code")
-                .and_then(Value::as_i64)
-                .unwrap_or(-32000);
-            return Err(ToolsError::Protocol(format!(
-                "MCP server `{server_name}` error ({code}): {msg}"
-            )));
-        }
-        return Ok(val.get("result").cloned().unwrap_or(Value::Null));
-    }
-}
-
 struct ChildSlotState {
     closed: bool,
     active: Option<Arc<SyncMutex<ManagedChild>>>,
@@ -455,6 +351,71 @@ impl McpClient {
         }
     }
 
+    async fn run_guarded_io<T, F>(
+        &self,
+        cancel: &CancelToken,
+        timeout: Duration,
+        cancel_msg: String,
+        timeout_msg: String,
+        f: F,
+    ) -> std::result::Result<T, ToolsError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&CancelToken) -> std::result::Result<T, ToolsError> + Send + 'static,
+    {
+        struct CancelOnDrop {
+            cancel: CancelToken,
+            slot: Arc<SyncMutex<ChildSlotState>>,
+            armed: bool,
+        }
+        impl Drop for CancelOnDrop {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.cancel.cancel();
+                    if let Some(child_arc) = self.slot.lock().active.take() {
+                        child_arc.lock().terminate_fast();
+                    }
+                }
+            }
+        }
+
+        let op_cancel = cancel.child();
+        let io_fut = run_blocking_io(op_cancel.clone(), f);
+        let mut guard = CancelOnDrop {
+            cancel: op_cancel.clone(),
+            slot: Arc::clone(&self.slot),
+            armed: true,
+        };
+        tokio::pin!(io_fut);
+        let outcome = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                op_cancel.cancel();
+                self.terminate_active_child_fast();
+                let _ = io_fut.await;
+                guard.armed = false;
+                return Err(ToolsError::Io(cancel_msg));
+            }
+            _ = tokio::time::sleep(timeout) => {
+                op_cancel.cancel();
+                self.terminate_active_child_fast();
+                let _ = io_fut.await;
+                guard.armed = false;
+                return Err(ToolsError::Io(timeout_msg));
+            }
+            res = &mut io_fut => res,
+        };
+        guard.armed = false;
+        self.slot.lock().active = None;
+        match outcome {
+            Ok(Ok(val)) => Ok(val),
+            Ok(Err(err)) => Err(err),
+            Err(BlockingError::CancelledBeforeStart(m))
+            | Err(BlockingError::CancelledInFlight(m))
+            | Err(BlockingError::Failed(m)) => Err(ToolsError::Io(m)),
+        }
+    }
+
     async fn call_jsonrpc(
         &self,
         method: &str,
@@ -471,13 +432,39 @@ impl McpClient {
                 )),
             ));
         }
+        let request_timeout_ms = match timeout_override_ms {
+            Some(ms) => self.config.request_timeout_ms.min(ms.max(1)),
+            None => self.config.request_timeout_ms,
+        };
+        let queue_deadline =
+            tokio::time::Instant::now() + Duration::from_millis(request_timeout_ms);
         let mut guard = tokio::select! {
             biased;
             _ = cancel.cancelled() => {
                 return Err((false, ToolsError::Io("MCP call cancelled before acquiring session".to_string())));
             }
+            _ = tokio::time::sleep_until(queue_deadline) => {
+                return Err((
+                    false,
+                    ToolsError::Io(format!(
+                        "MCP server `{}` call `{method}` timed out after {request_timeout_ms}ms while waiting for session lock",
+                        self.config.name
+                    )),
+                ));
+            }
             g = self.session.lock() => g,
         };
+        let remaining_request_budget =
+            queue_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining_request_budget.is_zero() {
+            return Err((
+                false,
+                ToolsError::Io(format!(
+                    "MCP server `{}` call `{method}` timed out after {request_timeout_ms}ms while waiting for session lock",
+                    self.config.name
+                )),
+            ));
+        }
         if self.slot.lock().closed {
             if let Some(sess) = guard.take() {
                 sess.child.lock().terminate_and_reap();
@@ -491,127 +478,103 @@ impl McpClient {
             ));
         }
 
-        let existing = guard.take();
+        let session = match guard.take() {
+            Some(s) => s,
+            None => {
+                let cfg_conn = self.config.clone();
+                let next_id_conn = Arc::clone(&self.next_id);
+                let slot_conn = Arc::clone(&self.slot);
+                let startup_timeout_ms = self.config.startup_timeout_ms;
+                self.run_guarded_io(
+                    cancel,
+                    Duration::from_millis(startup_timeout_ms),
+                    format!("MCP server `{}` startup cancelled", self.config.name),
+                    format!(
+                        "MCP server `{}` startup timed out after {startup_timeout_ms}ms",
+                        self.config.name
+                    ),
+                    move |task_cancel| {
+                        connect_mcp_session_sync(&cfg_conn, &next_id_conn, &slot_conn, task_cancel)
+                    },
+                )
+                .await
+                .map_err(|err| (false, err))?
+            }
+        };
+
         let cfg = self.config.clone();
         let next_id = Arc::clone(&self.next_id);
         let slot = Arc::clone(&self.slot);
         let method_owned = method.to_string();
-        let base_timeout_ms = if existing.is_none() {
-            cfg.startup_timeout_ms.max(cfg.request_timeout_ms)
-        } else {
-            cfg.request_timeout_ms
-        };
-        let timeout_ms = match timeout_override_ms {
-            Some(ms) => base_timeout_ms.min(ms.max(1)),
-            None => base_timeout_ms,
-        };
         let request_sent = Arc::new(AtomicBool::new(false));
         let request_sent_blocking = Arc::clone(&request_sent);
 
-        let rpc_cancel = cancel.child();
-        let rpc_cancel_for_blocking = rpc_cancel.clone();
-        let io_fut = run_blocking_io(rpc_cancel_for_blocking, move |task_cancel| {
-            let mut session = match existing {
-                Some(s) => {
-                    let mut st = slot.lock();
-                    if st.closed || task_cancel.is_cancelled() {
-                        drop(st);
-                        s.child.lock().terminate_and_reap();
-                        return Err(ToolsError::Io(
-                            "MCP call cancelled before write".to_string(),
-                        ));
+        let (sess, val) = self
+            .run_guarded_io(
+                cancel,
+                remaining_request_budget,
+                format!("MCP server `{}` call cancelled", self.config.name),
+                format!(
+                    "MCP server `{}` call `{method}` timed out after {request_timeout_ms}ms",
+                    self.config.name
+                ),
+                move |task_cancel| {
+                    let mut session = session;
+                    {
+                        let mut st = slot.lock();
+                        if st.closed || task_cancel.is_cancelled() {
+                            drop(st);
+                            session.child.lock().terminate_and_reap();
+                            return Err(ToolsError::Io(
+                                "MCP call cancelled before write".to_string(),
+                            ));
+                        }
+                        st.active = Some(Arc::clone(&session.child));
                     }
-                    st.active = Some(Arc::clone(&s.child));
-                    s
-                }
-                None => connect_mcp_session_sync(&cfg, &next_id, &slot, task_cancel)?,
-            };
-            if task_cancel.is_cancelled() || slot.lock().closed {
-                slot.lock().active = None;
-                session.child.lock().terminate_and_reap();
-                return Err(ToolsError::Io(
-                    "MCP call cancelled before write".to_string(),
-                ));
-            }
-            let req_id = next_id.fetch_add(1, Ordering::Relaxed);
-            let req = json!({
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "method": method_owned,
-                "params": params,
-            });
-            request_sent_blocking.store(true, Ordering::Release);
-            if let Err(err) = send_jsonrpc_line(&mut session.stdin, &req, &cfg.name) {
-                slot.lock().active = None;
-                session.child.lock().terminate_and_reap();
-                return Err(err);
-            }
-            match read_jsonrpc_response(
-                &mut session.stdout,
-                &mut session.stdin,
-                req_id,
-                cfg.max_frame_bytes,
-                &cfg.name,
-            ) {
-                Ok(res) => Ok((session, res)),
-                Err(err) => {
-                    slot.lock().active = None;
-                    session.child.lock().terminate_and_reap();
-                    Err(err)
-                }
-            }
-        });
+                    let req_id = next_id.fetch_add(1, Ordering::Relaxed);
+                    let req = json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "method": method_owned,
+                        "params": params,
+                    });
+                    request_sent_blocking.store(true, Ordering::Release);
+                    if let Err(err) = send_jsonrpc_line(&mut session.stdin, &req, &cfg.name) {
+                        slot.lock().active = None;
+                        session.child.lock().terminate_and_reap();
+                        return Err(err);
+                    }
+                    match read_jsonrpc_response(
+                        &mut session.stdout,
+                        &mut session.stdin,
+                        req_id,
+                        cfg.max_frame_bytes,
+                        &cfg.name,
+                    ) {
+                        Ok(res) => Ok((session, res)),
+                        Err(err) => {
+                            slot.lock().active = None;
+                            session.child.lock().terminate_and_reap();
+                            Err(err)
+                        }
+                    }
+                },
+            )
+            .await
+            .map_err(|err| (request_sent.load(Ordering::Acquire), err))?;
 
-        struct CancelOnDrop(CancelToken);
-        impl Drop for CancelOnDrop {
-            fn drop(&mut self) {
-                self.0.cancel();
-            }
+        if self.slot.lock().closed {
+            sess.child.lock().terminate_and_reap();
+            return Err((
+                true,
+                ToolsError::Io(format!(
+                    "MCP server `{}` client closed during call",
+                    self.config.name
+                )),
+            ));
         }
-        let _cancel_guard = CancelOnDrop(rpc_cancel.clone());
-
-        tokio::pin!(io_fut);
-        let timeout_dur = Duration::from_millis(timeout_ms);
-        let outcome = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => {
-                rpc_cancel.cancel();
-                self.terminate_active_child_fast();
-                let _ = io_fut.await;
-                return Err((request_sent.load(Ordering::Acquire), ToolsError::Io(format!("MCP server `{}` call cancelled", self.config.name))));
-            }
-            _ = tokio::time::sleep(timeout_dur) => {
-                rpc_cancel.cancel();
-                self.terminate_active_child_fast();
-                let _ = io_fut.await;
-                return Err((request_sent.load(Ordering::Acquire), ToolsError::Io(format!("MCP server `{}` call `{method}` timed out after {timeout_ms}ms", self.config.name))));
-            }
-            res = &mut io_fut => res,
-        };
-
-        self.slot.lock().active = None;
-
-        match outcome {
-            Ok(Ok((sess, val))) => {
-                if self.slot.lock().closed {
-                    sess.child.lock().terminate_and_reap();
-                    return Err((
-                        true,
-                        ToolsError::Io(format!(
-                            "MCP server `{}` client closed during call",
-                            self.config.name
-                        )),
-                    ));
-                }
-                *guard = Some(sess);
-                Ok(val)
-            }
-            Ok(Err(err)) => Err((request_sent.load(Ordering::Acquire), err)),
-            Err(BlockingError::CancelledBeforeStart(m)) => Err((false, ToolsError::Io(m))),
-            Err(BlockingError::CancelledInFlight(m) | BlockingError::Failed(m)) => {
-                Err((request_sent.load(Ordering::Acquire), ToolsError::Io(m)))
-            }
-        }
+        *guard = Some(sess);
+        Ok(val)
     }
 
     /// List tools exposed by this MCP server, prefixed as `<server>__<tool>`.

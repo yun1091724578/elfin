@@ -273,11 +273,20 @@ fn fork_and_delete_preserve_history_enforce_target_uniqueness_and_support_prefix
         )
         .expect("append src");
 
+    let put = store
+        .put_artifact(src, "read_file", "archived tool output for fork")
+        .expect("put artifact on src");
+
     let forked = store
         .fork(src, "fork-full", None)
         .expect("full fork succeeds");
     assert_eq!(forked.version, 1);
     assert_eq!(forked.message_count, 2);
+    let forked_art = store
+        .read_artifact("fork-full", &put.artifact_id, 0, None)
+        .expect("read artifact on forked session");
+    assert!(forked_art.found, "fork must preserve archived artifacts");
+    assert_eq!(forked_art.content, "archived tool output for fork");
 
     let cut = store
         .fork(src, "fork-cut", Some(1))

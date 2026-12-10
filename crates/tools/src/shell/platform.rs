@@ -148,6 +148,15 @@ pub(crate) fn resolve_shell_cwd(
 }
 
 pub(crate) fn read_delta_chunk(path: &Path, offset: u64, max_bytes: usize) -> (u64, Vec<u8>) {
+    read_delta_chunk_with_eof(path, offset, max_bytes, false)
+}
+
+pub(crate) fn read_delta_chunk_with_eof(
+    path: &Path,
+    offset: u64,
+    max_bytes: usize,
+    at_eof: bool,
+) -> (u64, Vec<u8>) {
     if max_bytes == 0 {
         return (offset, Vec::new());
     }
@@ -163,8 +172,28 @@ pub(crate) fn read_delta_chunk(path: &Path, offset: u64, max_bytes: usize) -> (u
     if file.seek(SeekFrom::Start(offset)).is_err() {
         return (offset, Vec::new());
     }
-    let buf = read_up_to(&mut file, max_bytes);
-    let usable = split_streamable_chunk(&buf);
+    let mut buf = read_up_to(&mut file, max_bytes);
+    let mut usable = split_streamable_chunk(&buf);
+    if usable == 0 && !buf.is_empty() && buf.len() < 4 {
+        // When `max_bytes < 4` splits a leading multi-byte UTF-8 scalar, expand the window up to
+        // 4 bytes (max UTF-8 character width) so polling always makes forward progress.
+        if max_bytes < 4 && meta.len() > offset.saturating_add(buf.len() as u64) {
+            let extra = read_up_to(&mut file, 4 - buf.len());
+            buf.extend_from_slice(&extra);
+            usable = split_streamable_chunk(&buf);
+            if usable > max_bytes {
+                if let Some(ch) = std::str::from_utf8(&buf[..usable])
+                    .ok()
+                    .and_then(|s| s.chars().next())
+                {
+                    usable = ch.len_utf8();
+                }
+            }
+        }
+        if usable == 0 && at_eof {
+            usable = buf.len();
+        }
+    }
     (offset.saturating_add(usable as u64), buf[..usable].to_vec())
 }
 
@@ -595,5 +624,37 @@ pub(crate) fn format_partial_streams(stdout: &str, stderr: &str) -> String {
         "(no output captured)".to_string()
     } else {
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_delta_chunk_advances_over_multibyte_utf8_with_one_byte_budget() {
+        let dir =
+            std::env::temp_dir().join(format!("elfin_shell_delta_utf8_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("out.txt");
+        std::fs::write(&path, "中文ok").unwrap();
+
+        let (off1, b1) = read_delta_chunk_with_eof(&path, 0, 1, true);
+        assert_eq!(std::str::from_utf8(&b1).unwrap(), "中");
+        assert_eq!(off1, 3);
+
+        let (off2, b2) = read_delta_chunk_with_eof(&path, off1, 1, true);
+        assert_eq!(std::str::from_utf8(&b2).unwrap(), "文");
+        assert_eq!(off2, 6);
+
+        let (off3, b3) = read_delta_chunk_with_eof(&path, off2, 1, true);
+        assert_eq!(std::str::from_utf8(&b3).unwrap(), "o");
+        assert_eq!(off3, 7);
+
+        let (off4, b4) = read_delta_chunk_with_eof(&path, off3, 1, true);
+        assert_eq!(std::str::from_utf8(&b4).unwrap(), "k");
+        assert_eq!(off4, 8);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

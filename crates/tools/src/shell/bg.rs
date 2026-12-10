@@ -11,7 +11,7 @@
 
 use super::platform::{
     build_shell_command, decode_shell_bytes, disk_safety_cap_bytes, format_partial_streams,
-    launch_managed_shell, read_delta_chunk, resolve_shell_cwd, resolve_shell_program,
+    launch_managed_shell, read_delta_chunk_with_eof, resolve_shell_cwd, resolve_shell_program,
     temp_files_total_bytes, validate_shell_command_and_env, TempOutputFiles,
 };
 use crate::config::ToolsPluginConfig;
@@ -638,9 +638,11 @@ pub(crate) async fn exec_proc_poll(
         let (new_out_off, out_bytes, new_err_off, err_bytes, has_more, exceeded_disk_cap) =
             match run_blocking_io(cancel.clone(), move |_| {
                 let total_disk = temp_files_total_bytes(&out_path, &err_path);
-                let (o_off, o_bytes) = read_delta_chunk(&out_path, out_off, max_bytes);
+                let at_eof = !running;
+                let (o_off, o_bytes) =
+                    read_delta_chunk_with_eof(&out_path, out_off, max_bytes, at_eof);
                 let rem = max_bytes.saturating_sub(o_bytes.len());
-                let (e_off, e_bytes) = read_delta_chunk(&err_path, err_off, rem);
+                let (e_off, e_bytes) = read_delta_chunk_with_eof(&err_path, err_off, rem, at_eof);
                 let out_len = std::fs::metadata(&out_path)
                     .map(|m| m.len())
                     .unwrap_or(o_off);
@@ -846,14 +848,19 @@ pub(crate) async fn exec_proc_kill(
                 child.terminate_and_reap();
             }
         }
-        let (o_off, o_bytes) = read_delta_chunk(
+        let (o_off, o_bytes) = read_delta_chunk_with_eof(
             &entry.temp_files.stdout_path,
             entry.stdout_offset,
             max_bytes,
+            true,
         );
         let rem = max_bytes.saturating_sub(o_bytes.len());
-        let (_e_off, e_bytes) =
-            read_delta_chunk(&entry.temp_files.stderr_path, entry.stderr_offset, rem);
+        let (_e_off, e_bytes) = read_delta_chunk_with_eof(
+            &entry.temp_files.stderr_path,
+            entry.stderr_offset,
+            rem,
+            true,
+        );
         let _ = o_off;
         // `entry.temp_files` drops here after the child is reaped and output is read.
         (decode_shell_bytes(&o_bytes), decode_shell_bytes(&e_bytes))
