@@ -3,7 +3,10 @@ use crate::io::{TerminalApprovalProvider, TerminalIo};
 use crate::plugin::CliPlugin;
 use crate::service::{ProviderConfigUpdater, ShellToggleFn};
 use corin::core::sync::Mutex as SyncMutex;
-use corin::core::{App, BoxFuture, CancelToken, Outcome, Plugin, TraceRecord, TraceSink};
+use corin::core::{
+    run_blocking_io, App, BoxFuture, CancelToken, Disposable, Outcome, Plugin, TraceRecord,
+    TraceSink,
+};
 use elfin_context::ContextPlugin;
 use elfin_contracts::SessionContractClient;
 use elfin_engine::{
@@ -22,16 +25,25 @@ use serde_json::json;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
-/// Production JSONL [`TraceSink`] recording every governed Corin RPC hop when `--trace-jsonl` is set.
+const TRACE_CHANNEL_CAPACITY: usize = 2048;
+
+/// Non-blocking, bounded JSONL [`TraceSink`] recording every governed Corin RPC hop when
+/// `--trace-jsonl` is set.
+///
+/// `TraceSink::record` runs synchronously on Tokio worker threads, so it never performs disk I/O
+/// inline: it enqueues serialized lines into a bounded channel (`try_send`, fail-bounded drop count
+/// on saturation) drained by a fiber-scoped writer task via `run_blocking_io`, and flushes cleanly
+/// when `App::close()` drops the sender in its root disposer.
 struct JsonlTraceSink {
-    writer: SyncMutex<std::io::BufWriter<std::fs::File>>,
+    tx: SyncMutex<Option<tokio::sync::mpsc::Sender<String>>>,
+    dropped: AtomicU64,
 }
 
 impl JsonlTraceSink {
-    fn open(path: &str) -> Result<Self, String> {
+    fn attach(app: &App, path: &str) -> Result<Arc<Self>, String> {
         let p = PathBuf::from(path);
         if let Some(parent) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent).map_err(|e| {
@@ -43,9 +55,71 @@ impl JsonlTraceSink {
             .append(true)
             .open(&p)
             .map_err(|e| format!("open trace-jsonl `{}`: {e}", p.display()))?;
-        Ok(Self {
-            writer: SyncMutex::new(std::io::BufWriter::new(file)),
-        })
+        let writer = Arc::new(SyncMutex::new(std::io::BufWriter::new(file)));
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(TRACE_CHANNEL_CAPACITY);
+        let sink = Arc::new(Self {
+            tx: SyncMutex::new(Some(tx)),
+            dropped: AtomicU64::new(0),
+        });
+
+        let sink_for_dispose = Arc::clone(&sink);
+        app.root.effect(move |_| {
+            Disposable::sync(move || {
+                let _ = sink_for_dispose.tx.lock().take();
+            })
+        });
+
+        let writer_task = Arc::clone(&writer);
+        app.root_fiber()
+            .spawn_scoped(|cancel| async move {
+                loop {
+                    let first = tokio::select! {
+                        biased;
+                        msg = rx.recv() => match msg {
+                            Some(line) => line,
+                            None => break,
+                        },
+                        _ = cancel.cancelled() => {
+                            let mut tail = Vec::new();
+                            while let Ok(line) = rx.try_recv() {
+                                tail.push(line);
+                            }
+                            if !tail.is_empty() {
+                                let w = Arc::clone(&writer_task);
+                                let _ = run_blocking_io(CancelToken::new(), move |_| {
+                                    let mut guard = w.lock();
+                                    for line in tail {
+                                        let _ = writeln!(guard, "{line}");
+                                    }
+                                    let _ = guard.flush();
+                                })
+                                .await;
+                            }
+                            break;
+                        }
+                    };
+                    let mut batch = Vec::with_capacity(32);
+                    batch.push(first);
+                    while batch.len() < 128 {
+                        match rx.try_recv() {
+                            Ok(line) => batch.push(line),
+                            Err(_) => break,
+                        }
+                    }
+                    let w = Arc::clone(&writer_task);
+                    let _ = run_blocking_io(CancelToken::new(), move |_| {
+                        let mut guard = w.lock();
+                        for line in batch {
+                            let _ = writeln!(guard, "{line}");
+                        }
+                        let _ = guard.flush();
+                    })
+                    .await;
+                }
+            })
+            .map_err(|e| format!("spawn trace-jsonl writer task: {e}"))?;
+
+        Ok(sink)
     }
 }
 
@@ -69,10 +143,14 @@ impl TraceSink for JsonlTraceSink {
             "outcome": outcome_kind,
             "error_code": error_code,
         });
-        if let Ok(raw) = serde_json::to_string(&line) {
-            let mut w = self.writer.lock();
-            let _ = writeln!(w, "{raw}");
-            let _ = w.flush();
+        let Ok(raw) = serde_json::to_string(&line) else {
+            return;
+        };
+        let guard = self.tx.lock();
+        if let Some(tx) = guard.as_ref() {
+            if tx.try_send(raw).is_err() {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 }
@@ -103,8 +181,8 @@ async fn bootstrap_app_inner(
     app: &App,
 ) -> Result<(), String> {
     if let Some(trace_path) = args.trace_jsonl.as_deref() {
-        let sink = JsonlTraceSink::open(trace_path)?;
-        app.set_trace_sink(Arc::new(sink));
+        let sink = JsonlTraceSink::attach(app, trace_path)?;
+        app.set_trace_sink(sink);
     }
 
     let _ = app.add_call_auth_hook(Arc::new(|caller, service, method| {
@@ -135,7 +213,8 @@ async fn bootstrap_app_inner(
         });
 
     let initial_shell_enabled = args.enable_shell && !args.read_only;
-    let mut volatile_tools_plugin: Option<Arc<dyn Plugin>> = None;
+    type ShellStateReader = Arc<dyn Fn() -> Option<bool> + Send + Sync>;
+    let mut volatile_tools_plugin: Option<(Arc<dyn Plugin>, ShellStateReader)> = None;
     if !args.mcp_servers.is_empty() {
         let mcp_cfg = McpToolsPluginConfig {
             servers: args.mcp_servers.clone(),
@@ -176,7 +255,11 @@ async fn bootstrap_app_inner(
             app.plugin(Arc::clone(&composite) as Arc<dyn Plugin>, json!(null))
                 .await
                 .map_err(|e| format!("mount composite tools@1: {e}"))?;
-            volatile_tools_plugin = Some(composite);
+            let read_shell: ShellStateReader = {
+                let p = Arc::clone(&composite);
+                Arc::new(move || p.enable_shell())
+            };
+            volatile_tools_plugin = Some((composite, read_shell));
         } else {
             let mcp_val = serde_json::to_value(&mcp_cfg)
                 .map_err(|e| format!("serialize mcp_servers config: {e}"))?;
@@ -194,24 +277,32 @@ async fn bootstrap_app_inner(
             app.plugin(Arc::clone(&remote_plugin) as Arc<dyn Plugin>, tools_cfg)
                 .await
                 .map_err(|e| format!("mount remote tools@1 (process-isolated): {e}"))?;
-            volatile_tools_plugin = Some(remote_plugin);
+            let read_shell: ShellStateReader = {
+                let p = Arc::clone(&remote_plugin);
+                Arc::new(move || p.enable_shell())
+            };
+            volatile_tools_plugin = Some((remote_plugin, read_shell));
         } else {
             let tools_plugin = Arc::new(ToolsPlugin::new());
             app.plugin(Arc::clone(&tools_plugin) as Arc<dyn Plugin>, tools_cfg)
                 .await
                 .map_err(|e| format!("mount tools@1: {e}"))?;
-            volatile_tools_plugin = Some(tools_plugin);
+            let read_shell: ShellStateReader = {
+                let p = Arc::clone(&tools_plugin);
+                Arc::new(move || p.enable_shell())
+            };
+            volatile_tools_plugin = Some((tools_plugin, read_shell));
         }
     }
-    let shell_toggle: Option<ShellToggleFn> = volatile_tools_plugin.map(|plugin| {
+    let shell_toggle: Option<ShellToggleFn> = volatile_tools_plugin.map(|(plugin, read_shell)| {
         let root_ctx = app.root.clone();
-        let enabled = Arc::new(AtomicBool::new(initial_shell_enabled));
         let toggle: ShellToggleFn = Arc::new(move || {
-            let next = !enabled.load(Ordering::Acquire);
+            let current =
+                read_shell().ok_or_else(|| "tools@1 plugin is no longer mounted".to_string())?;
+            let next = !current;
             plugin
                 .apply_volatile(&root_ctx, &[("enable_shell".to_string(), json!(next))])
                 .map_err(|e| e.to_string())?;
-            enabled.store(next, Ordering::Release);
             Ok(next)
         });
         toggle

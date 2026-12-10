@@ -681,18 +681,8 @@ pub fn watch_interrupt_or_steer_crossterm(
                     }
                     if ctrl && code == KeyCode::Char('s') {
                         if let Some(tx) = steer_tx {
-                            if raw_guard.take().is_some() {
-                                set_raw_flag(false);
-                            }
-                            let mut out = io::stdout();
-                            let _ = write!(out, "\n[steer]> ");
-                            let _ = out.flush();
-                            let mut line = String::new();
-                            if io::stdin().read_line(&mut line).is_ok() {
-                                let trimmed = line.trim();
-                                if !trimmed.is_empty() {
-                                    let _ = tx.send(trimmed.to_string());
-                                }
+                            if let Some(msg) = read_steer_line_crossterm(cancel, stop, paused) {
+                                let _ = tx.send(msg);
                             }
                         }
                     }
@@ -705,4 +695,69 @@ pub fn watch_interrupt_or_steer_crossterm(
     if raw_guard.take().is_some() {
         set_raw_flag(false);
     }
+}
+
+/// Cooperatively cancellable single-line steer prompt running inside raw mode with 40ms poll
+/// intervals so stream completion, approval pauses, or cancellation never hang waiting on stdin.
+fn read_steer_line_crossterm(
+    cancel: &CancelToken,
+    stop: &AtomicBool,
+    paused: &AtomicBool,
+) -> Option<String> {
+    let mut out = io::stdout();
+    let _ = write!(out, "\r\n[steer]> ");
+    let _ = out.flush();
+    let mut buf = String::new();
+    while !stop.load(Ordering::Acquire) && !cancel.is_cancelled() && !paused.load(Ordering::Acquire)
+    {
+        match poll(Duration::from_millis(40)) {
+            Ok(true) => {
+                if let Ok(Event::Key(KeyEvent {
+                    code,
+                    modifiers,
+                    kind: KeyEventKind::Press | KeyEventKind::Repeat,
+                    ..
+                })) = read()
+                {
+                    let ctrl = modifiers.contains(KeyModifiers::CONTROL);
+                    match code {
+                        KeyCode::Char('c') if ctrl => {
+                            let _ = write!(out, "\r\n");
+                            let _ = out.flush();
+                            cancel.cancel();
+                            return None;
+                        }
+                        KeyCode::Esc => {
+                            let _ = write!(out, "\r\n");
+                            let _ = out.flush();
+                            return None;
+                        }
+                        KeyCode::Enter => {
+                            let _ = write!(out, "\r\n");
+                            let _ = out.flush();
+                            let trimmed = buf.trim();
+                            return (!trimmed.is_empty()).then(|| trimmed.to_string());
+                        }
+                        KeyCode::Backspace => {
+                            if buf.pop().is_some() {
+                                let _ = write!(out, "\x08 \x08");
+                                let _ = out.flush();
+                            }
+                        }
+                        KeyCode::Char(ch) if !ctrl && !modifiers.contains(KeyModifiers::ALT) => {
+                            buf.push(ch);
+                            let _ = write!(out, "{ch}");
+                            let _ = out.flush();
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Ok(false) => {}
+            Err(_) => return None,
+        }
+    }
+    let _ = write!(out, "\r\n");
+    let _ = out.flush();
+    None
 }

@@ -410,9 +410,7 @@ pub(crate) async fn execute_single_tool_with_deltas(
         arguments: call.arguments.clone(),
         read_only: spec.is_some_and(|s| s.read_only),
         parallel_safe: spec.is_some_and(|s| s.parallel_safe),
-        destructive: spec.is_some_and(|s| s.destructive),
-        open_world: spec.is_some_and(|s| s.open_world),
-        source: spec.and_then(|s| s.source.clone()),
+        annotations: spec.map(|s| s.annotations.clone()).unwrap_or_default(),
         consecutive_identical_calls: meta.consecutive_identical_calls,
     };
 

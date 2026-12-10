@@ -30,6 +30,14 @@ impl ToolsPlugin {
     pub fn service(&self) -> Option<Arc<ToolsService>> {
         self.mounted.read().clone()
     }
+
+    /// Read the live `enable_shell` setting of the currently mounted [`ToolsService`].
+    pub fn enable_shell(&self) -> Option<bool> {
+        self.mounted
+            .read()
+            .as_ref()
+            .map(|s| s.config().enable_shell)
+    }
 }
 
 impl Plugin for ToolsPlugin {

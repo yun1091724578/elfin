@@ -598,6 +598,14 @@ impl RemoteToolsPlugin {
     pub fn service(&self) -> Option<Arc<RemoteToolsService>> {
         self.mounted.read().clone()
     }
+
+    /// Read the live `enable_shell` setting of the currently mounted [`RemoteToolsService`].
+    pub fn enable_shell(&self) -> Option<bool> {
+        self.mounted
+            .read()
+            .as_ref()
+            .map(|s| s.config().enable_shell)
+    }
 }
 
 impl Plugin for RemoteToolsPlugin {

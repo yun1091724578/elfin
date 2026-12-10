@@ -97,9 +97,7 @@ impl ApprovalContract for SessionApprovalService {
             arguments: req.arguments,
             read_only: req.read_only,
             parallel_safe: req.parallel_safe,
-            destructive: req.destructive,
-            open_world: req.open_world,
-            source: req.source,
+            annotations: req.annotations,
             consecutive_identical_calls: req.consecutive_identical_calls,
         };
         match fallback.approve(tool_ctx, ctx.cancel().clone()).await {
@@ -275,9 +273,7 @@ impl ApprovalProvider for CorinApprovalProvider {
                 arguments: req.arguments,
                 read_only: req.read_only,
                 parallel_safe: req.parallel_safe,
-                destructive: req.destructive,
-                open_world: req.open_world,
-                source: req.source,
+                annotations: req.annotations,
                 consecutive_identical_calls: req.consecutive_identical_calls,
             };
             let resp = ApprovalContractClient::new(&ctx)
@@ -378,9 +374,12 @@ mod tests {
                     arguments: serde_json::json!({ "command": "echo hi" }),
                     read_only: false,
                     parallel_safe: false,
-                    destructive: true,
-                    open_world: true,
-                    source: Some("builtin".to_string()),
+                    annotations: elfin_ir::ToolAnnotations {
+                        destructive: true,
+                        idempotent: false,
+                        open_world: true,
+                        source: Some("builtin".to_string()),
+                    },
                     consecutive_identical_calls: 0,
                 },
                 caller_cancel,

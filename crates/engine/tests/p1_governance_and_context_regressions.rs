@@ -213,9 +213,7 @@ async fn p1_dynamic_approval_probing_and_with_dependencies_approval_mode() {
         arguments: json!({}),
         read_only: false,
         parallel_safe: false,
-        destructive: false,
-        open_world: false,
-        source: None,
+        annotations: elfin_ir::ToolAnnotations::default(),
         consecutive_identical_calls: 0,
     };
     assert_eq!(
@@ -392,9 +390,7 @@ async fn p1_unified_deadline_before_tool_and_wrapped_error_source_and_spill_fall
                 arguments: json!({}),
                 read_only: true,
                 parallel_safe: true,
-                destructive: false,
-                open_world: false,
-                source: None,
+                annotations: elfin_ir::ToolAnnotations::default(),
                 consecutive_identical_calls: 0,
             },
             ToolExecutionOutput::ok_text("z".repeat(4000)),
@@ -721,9 +717,7 @@ async fn p1_async_spill_offload_writes_and_respects_cancel() {
         arguments: json!({}),
         read_only: true,
         parallel_safe: true,
-        destructive: false,
-        open_world: false,
-        source: None,
+        annotations: elfin_ir::ToolAnnotations::default(),
         consecutive_identical_calls: 0,
     };
     let big = ToolExecutionOutput {

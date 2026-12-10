@@ -702,10 +702,12 @@ impl McpClient {
                     },
                     parallel_safe: false,
                     read_only,
-                    destructive,
-                    idempotent,
-                    open_world,
-                    source: Some(format!("mcp:{}", self.config.name)),
+                    annotations: elfin_ir::ToolAnnotations {
+                        destructive,
+                        idempotent,
+                        open_world,
+                        source: Some(format!("mcp:{}", self.config.name)),
+                    },
                 });
             }
             match result

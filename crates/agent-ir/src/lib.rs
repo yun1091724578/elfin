@@ -33,9 +33,10 @@ pub use engine::{
     SessionDeleteResponse, SessionEvictIdleRequest, SessionEvictIdleResponse, SessionForkRequest,
     SessionForkResponse, SessionListResponse, SessionLoadRequest, SessionRecord,
     SessionRepairRequest, SessionRepairResponse, SessionRequest, SessionResetRequest,
-    SessionResetResponse, SessionSnapshot, SteerOutcome, SteerRequest, ToolExecutionOutput,
-    ToolExecutionRequest, ToolOutputStreamKind, ToolSpec, ToolStreamFrame, TurnBudget,
-    AGENT_EVENT_SCHEMA_VERSION, APPROVAL_SERVICE_KEY, MAX_SAFE_TIMEOUT_MS, SESSION_SERVICE_KEY,
+    SessionResetResponse, SessionSnapshot, SteerOutcome, SteerRequest, ToolAnnotations,
+    ToolExecutionOutput, ToolExecutionRequest, ToolOutputStreamKind, ToolSpec, ToolStreamFrame,
+    TurnBudget, AGENT_EVENT_SCHEMA_VERSION, APPROVAL_SERVICE_KEY, MAX_SAFE_TIMEOUT_MS,
+    SESSION_SERVICE_KEY,
 };
 pub use error::{EmptyResponseReason, ProviderError, ProviderErrorKind, Result, TimeoutPhase};
 pub use redact::{redact_headers, redact_secrets_in_text, redact_url};

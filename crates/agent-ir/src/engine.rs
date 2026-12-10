@@ -28,18 +28,10 @@ pub struct ProviderCallRequest {
 // Tool Service Contract (`tools@1`)
 // ============================================================================
 
-/// Tool descriptor returned by `tools@1::list`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ToolSpec {
-    pub definition: ToolDefinition,
-    /// Whether consecutive calls to this tool may run concurrently with other `parallel_safe`
-    /// tools inside the same barrier segment. Defaults to `false` (conservative serial barrier).
-    #[serde(default)]
-    pub parallel_safe: bool,
-    /// Whether this tool has no external/workspace write side effects (e.g. file read/search).
-    /// Defaults to `false` (conservative side-effecting tool for approval/policy gating).
-    #[serde(default)]
-    pub read_only: bool,
+/// Extended governance & provenance annotations shared across `ToolSpec`, `ToolCallContext`,
+/// `ApprovalRequest`, and future `permission@1` checks without field-mirroring duplication.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolAnnotations {
     /// Whether this tool may perform destructive mutations (e.g. `delete_file`, `shell`).
     #[serde(default)]
     pub destructive: bool,
@@ -54,16 +46,30 @@ pub struct ToolSpec {
     pub source: Option<String>,
 }
 
+/// Tool descriptor returned by `tools@1::list`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolSpec {
+    pub definition: ToolDefinition,
+    /// Whether consecutive calls to this tool may run concurrently with other `parallel_safe`
+    /// tools inside the same barrier segment. Defaults to `false` (conservative serial barrier).
+    #[serde(default)]
+    pub parallel_safe: bool,
+    /// Whether this tool has no external/workspace write side effects (e.g. file read/search).
+    /// Defaults to `false` (conservative side-effecting tool for approval/policy gating).
+    #[serde(default)]
+    pub read_only: bool,
+    /// Extended governance annotations flattened on the wire for backward-compatible JSON.
+    #[serde(default, flatten)]
+    pub annotations: ToolAnnotations,
+}
+
 impl ToolSpec {
     pub fn serial(definition: ToolDefinition) -> Self {
         Self {
             definition,
             parallel_safe: false,
             read_only: false,
-            destructive: false,
-            idempotent: false,
-            open_world: false,
-            source: None,
+            annotations: ToolAnnotations::default(),
         }
     }
 
@@ -72,10 +78,7 @@ impl ToolSpec {
             definition,
             parallel_safe: true,
             read_only: false,
-            destructive: false,
-            idempotent: false,
-            open_world: false,
-            source: None,
+            annotations: ToolAnnotations::default(),
         }
     }
 
@@ -84,10 +87,10 @@ impl ToolSpec {
             definition,
             parallel_safe: true,
             read_only: true,
-            destructive: false,
-            idempotent: true,
-            open_world: false,
-            source: None,
+            annotations: ToolAnnotations {
+                idempotent: true,
+                ..ToolAnnotations::default()
+            },
         }
     }
 
@@ -97,22 +100,22 @@ impl ToolSpec {
     }
 
     pub fn with_destructive(mut self, destructive: bool) -> Self {
-        self.destructive = destructive;
+        self.annotations.destructive = destructive;
         self
     }
 
     pub fn with_idempotent(mut self, idempotent: bool) -> Self {
-        self.idempotent = idempotent;
+        self.annotations.idempotent = idempotent;
         self
     }
 
     pub fn with_open_world(mut self, open_world: bool) -> Self {
-        self.open_world = open_world;
+        self.annotations.open_world = open_world;
         self
     }
 
     pub fn with_source(mut self, source: impl Into<String>) -> Self {
-        self.source = Some(source.into());
+        self.annotations.source = Some(source.into());
         self
     }
 }
@@ -209,12 +212,8 @@ pub struct ApprovalRequest {
     pub read_only: bool,
     #[serde(default)]
     pub parallel_safe: bool,
-    #[serde(default)]
-    pub destructive: bool,
-    #[serde(default)]
-    pub open_world: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source: Option<String>,
+    #[serde(default, flatten)]
+    pub annotations: ToolAnnotations,
     #[serde(default)]
     pub consecutive_identical_calls: u32,
 }

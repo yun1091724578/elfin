@@ -245,6 +245,17 @@ impl CompositeToolsPlugin {
         self.mcp_services.push(mcp);
         self
     }
+
+    /// Read the live `enable_shell` setting from the active local or isolated tools delegate.
+    pub fn enable_shell(&self) -> Option<bool> {
+        if let Some(local) = &self.local_service {
+            return Some(local.config().enable_shell);
+        }
+        self.mounted_remote
+            .read()
+            .as_ref()
+            .map(|r| r.config().enable_shell)
+    }
 }
 
 impl Plugin for CompositeToolsPlugin {
