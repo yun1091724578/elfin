@@ -298,6 +298,7 @@ const INTRA_CRATE_MODULE_TIERS: &[ModuleTierSpec] = &[
         subtree: false,
         tier: 3,
     },
+    mod_tier("tools", "builtins", 4),
     ModuleTierSpec {
         crate_dir: "tools",
         module_prefix: "service",

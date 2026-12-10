@@ -17,6 +17,7 @@
 //!   resource-limit, and credential isolation via a supervised `elfin-tools-worker` subprocess)
 //! - Stdio MCP client [`McpToolsPlugin`] / [`McpToolsService`] + [`CompositeToolsPlugin`]
 
+mod builtins;
 pub mod coerce;
 pub mod composite;
 pub mod config;

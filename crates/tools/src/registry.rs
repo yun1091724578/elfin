@@ -13,29 +13,12 @@ use crate::config::ToolsPluginConfig;
 use crate::error::{ToolExecOutcome, ToolsError, ToolsResult};
 use crate::sandbox::WorkspaceSandbox;
 use corin::core::sync::RwLock;
-use corin::core::{BoxFuture, CancelToken};
+use corin::core::{BoxFuture, CancelToken, StreamSink};
 use elfin_ir::{ToolExecutionOutput, ToolSpec};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::sync::Arc;
-
-/// Canonical set of built-in tool names that custom [`ToolHandler`] registrations may never shadow.
-pub(crate) const BUILTIN_TOOL_NAMES: &[&str] = &[
-    "apply_patch",
-    "delete_file",
-    "edit_file",
-    "list_dir",
-    "proc_kill",
-    "proc_poll",
-    "proc_start",
-    "read_artifact",
-    "read_file",
-    "read_image",
-    "search_files",
-    "shell",
-    "write_file",
-];
 
 /// Execution context supplied to a registered [`ToolHandler`] or [`TypedTool`].
 #[derive(Clone)]
@@ -45,6 +28,14 @@ pub struct ToolHandlerContext {
     pub session_id: Option<String>,
     pub run_id: Option<String>,
     pub timeout_ms: Option<u64>,
+    pub sink: Option<Arc<StreamSink>>,
+}
+
+impl ToolHandlerContext {
+    /// Borrow the active Corin [`StreamSink`] when invoked through `tools@1::execute_stream`.
+    pub fn sink(&self) -> Option<&StreamSink> {
+        self.sink.as_deref()
+    }
 }
 
 /// Low-level single-tool extension trait accepting already-coerced JSON arguments.
@@ -149,6 +140,10 @@ impl ToolRegistry {
         handler: Arc<dyn ToolHandler>,
     ) {
         let name = handler.spec(cfg).definition.name;
+        debug_assert!(
+            !self.builtins.contains_key(&name),
+            "duplicate built-in tool registration: `{name}`"
+        );
         self.builtins.insert(name, handler);
     }
 
@@ -164,7 +159,7 @@ impl ToolRegistry {
                 "custom tool name must be non-empty".to_string(),
             ));
         }
-        if BUILTIN_TOOL_NAMES.contains(&name.as_str()) || self.builtins.contains_key(&name) {
+        if self.builtins.contains_key(&name) {
             return Err(ToolsError::Config(format!(
                 "custom tool `{name}` cannot shadow built-in tool"
             )));
@@ -200,6 +195,7 @@ impl ToolRegistry {
                 .filter(|h| h.is_enabled(cfg))
                 .map(|h| h.spec(cfg)),
         );
+        out.sort_by(|a, b| a.definition.name.cmp(&b.definition.name));
         out
     }
 }

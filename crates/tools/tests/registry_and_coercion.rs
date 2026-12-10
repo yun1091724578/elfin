@@ -1,5 +1,9 @@
-use corin::core::{BoxFuture, CancelToken};
-use elfin_ir::{ToolDefinition, ToolExecutionOutput, ToolExecutionRequest, ToolSpec};
+use corin::core::{BoxFuture, CallContext, CancelToken, StreamSink};
+use elfin_contracts::ToolsContract;
+use elfin_ir::{
+    ToolDefinition, ToolExecutionOutput, ToolExecutionRequest, ToolOutputStreamKind, ToolSpec,
+    ToolStreamFrame,
+};
 use elfin_tools::{
     typed_tool, ToolExecOutcome, ToolHandler, ToolHandlerContext, ToolsPluginConfig, ToolsService,
     TypedTool,
@@ -315,4 +319,126 @@ async fn typed_tool_adapter_auto_coerces_deserializes_and_gates_enablement() {
         "unexpected error: {}",
         text_of(&disabled_write)
     );
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StreamEchoArgs {
+    chunks: Vec<String>,
+}
+
+struct StreamingTypedTool;
+
+impl TypedTool for StreamingTypedTool {
+    type Args = StreamEchoArgs;
+
+    fn spec(&self, _cfg: &ToolsPluginConfig) -> ToolSpec {
+        ToolSpec::read_only_parallel(ToolDefinition {
+            name: "stream_echo".to_string(),
+            description: "Streams coerced string chunks via ToolHandlerContext::sink.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "chunks": { "type": "array", "items": { "type": "string" } }
+                },
+                "required": ["chunks"],
+                "additionalProperties": false
+            }),
+            strict: None,
+        })
+        .with_source("custom:stream")
+    }
+
+    fn execute(
+        &self,
+        ctx: ToolHandlerContext,
+        args: Self::Args,
+        _cancel: CancelToken,
+    ) -> BoxFuture<ToolExecOutcome> {
+        Box::pin(async move {
+            if let Some(sink) = ctx.sink() {
+                for chunk in &args.chunks {
+                    let frame = ToolStreamFrame::Delta {
+                        stream: ToolOutputStreamKind::Stdout,
+                        delta: chunk.clone(),
+                    };
+                    let _ = sink.send(serde_json::to_value(frame).unwrap()).await;
+                }
+            }
+            ToolExecOutcome::Completed(ToolExecutionOutput::ok_text(args.chunks.join("|")))
+        })
+    }
+}
+
+#[tokio::test]
+async fn custom_typed_tool_streams_via_ctx_sink_and_all_builtins_reject_shadowing() {
+    let ws = TempWs::new("stream_and_shadow");
+    let svc = ToolsService::new(ToolsPluginConfig::default().with_workspace_root(ws.path_str()))
+        .unwrap()
+        .with_tool(typed_tool(StreamingTypedTool))
+        .expect("register stream_echo");
+
+    // 1. Every built-in tool (even disabled ones like read_artifact/shell/write_file) is protected
+    //    from custom shadowing directly by ToolRegistry::builtins without a hardcoded name list.
+    for builtin in [
+        "apply_patch",
+        "delete_file",
+        "edit_file",
+        "list_dir",
+        "proc_kill",
+        "proc_poll",
+        "proc_start",
+        "read_artifact",
+        "read_file",
+        "read_image",
+        "search_files",
+        "shell",
+        "write_file",
+    ] {
+        struct NamedShadow(String);
+        impl ToolHandler for NamedShadow {
+            fn spec(&self, _cfg: &ToolsPluginConfig) -> ToolSpec {
+                ToolSpec::read_only_parallel(ToolDefinition {
+                    name: self.0.clone(),
+                    description: "shadow attempt".to_string(),
+                    parameters: json!({ "type": "object" }),
+                    strict: None,
+                })
+            }
+            fn execute(
+                &self,
+                _ctx: ToolHandlerContext,
+                _args: Value,
+                _cancel: CancelToken,
+            ) -> BoxFuture<ToolExecOutcome> {
+                Box::pin(async { ToolExecOutcome::Completed(ToolExecutionOutput::ok_text("no")) })
+            }
+        }
+        assert!(
+            svc.register_tool(Arc::new(NamedShadow(builtin.to_string())))
+                .is_err(),
+            "built-in `{builtin}` must not be shadowable"
+        );
+    }
+
+    // 2. Custom TypedTool emits streaming frames via ctx.sink() under ToolsContract::execute_stream.
+    let (sink, mut stream) = StreamSink::new(8);
+    let call_ctx = CallContext::detached(None);
+    let req = exec_req("stream_echo", json!({ "chunks": r#"["alpha","beta"]"# }));
+    let svc_ref = Arc::new(svc);
+    let exec_svc = Arc::clone(&svc_ref);
+    let producer = tokio::spawn(async move { exec_svc.execute_stream(call_ctx, req, sink).await });
+
+    let mut streamed = Vec::new();
+    let mut final_text = None;
+    while let Some(raw) = stream.next().await.expect("stream frame") {
+        let frame: ToolStreamFrame = serde_json::from_value(raw).expect("decode ToolStreamFrame");
+        match frame {
+            ToolStreamFrame::Delta { delta, .. } => streamed.push(delta),
+            ToolStreamFrame::Final { output, .. } => final_text = Some(text_of(&output)),
+        }
+    }
+    producer.await.unwrap().expect("execute_stream ok");
+    assert_eq!(streamed, vec!["alpha", "beta"]);
+    assert_eq!(final_text.as_deref(), Some("alpha|beta"));
 }
