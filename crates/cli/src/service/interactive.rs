@@ -1,4 +1,4 @@
-use super::core::{engine_error_message, CliService, PermissionMode};
+use super::core::{cycle_permission_mode, engine_error_message, CliService, PermissionMode};
 use crate::commands::{
     help_text, parse_reasoning_level, parse_slash_command, SettingsCommand, SlashCommand,
     SLASH_COMMAND_CATALOG,
@@ -12,7 +12,6 @@ use crate::render::{HeaderState, Renderer};
 use crate::settings::{redact_api_key, switch_settings_provider};
 use corin::core::{run_blocking_io, CancelToken};
 use elfin_engine::{RunRequest, UserContent};
-use std::sync::atomic::Ordering;
 
 impl CliService {
     async fn run_interactive_turn(
@@ -64,8 +63,12 @@ impl CliService {
 
         let mut perm_mode = if self.config.read_only {
             PermissionMode::ReadOnly
-        } else if self.auto_approve.load(Ordering::Acquire) {
-            PermissionMode::AutoApprove
+        } else if let Some(live) = self
+            .permission_mode_control
+            .as_ref()
+            .and_then(crate::service::PermissionModeControl::current)
+        {
+            live
         } else {
             PermissionMode::ApproveWrites
         };
@@ -157,11 +160,31 @@ impl CliService {
                     if self.config.read_only {
                         renderer.render_info("mode locked to `read-only` by --read-only");
                     } else {
-                        perm_mode = perm_mode.cycle();
-                        self.auto_approve
-                            .store(perm_mode == PermissionMode::AutoApprove, Ordering::Release);
-                        header.read_only = perm_mode == PermissionMode::ReadOnly;
-                        renderer.render_info(&format!("permission mode -> {}", perm_mode.label()));
+                        let base = self
+                            .permission_mode_control
+                            .as_ref()
+                            .and_then(crate::service::PermissionModeControl::current)
+                            .unwrap_or(perm_mode);
+                        let next_mode = cycle_permission_mode(base);
+                        let apply_res = match &self.permission_mode_control {
+                            Some(ctrl) => ctrl.set(next_mode),
+                            None => Ok(()),
+                        };
+                        match apply_res {
+                            Ok(()) => {
+                                perm_mode = next_mode;
+                                header.read_only = perm_mode == PermissionMode::ReadOnly;
+                                renderer.render_info(&format!(
+                                    "permission mode -> {}",
+                                    perm_mode.label()
+                                ));
+                            }
+                            Err(err) => {
+                                renderer.render_error(&format!(
+                                    "failed switching permission mode: {err}"
+                                ));
+                            }
+                        }
                     }
                     continue;
                 }

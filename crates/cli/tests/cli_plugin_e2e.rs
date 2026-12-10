@@ -4,8 +4,8 @@ use corin::core::{
 };
 use corin::ErrorPayload;
 use elfin_cli::{
-    editor::PromptOutcome, CliPlugin, CliService, ProviderConfigUpdater, ShellToggleFn,
-    TerminalApprovalProvider, TerminalIo, CLI_SERVICE_KEY,
+    editor::PromptOutcome, CliPlugin, CliService, PermissionMode, PermissionModeControl,
+    ProviderConfigUpdater, ShellToggleFn, TerminalApprovalProvider, TerminalIo, CLI_SERVICE_KEY,
 };
 
 fn provider_updater(provider: &ProviderPlugin) -> Option<ProviderConfigUpdater> {
@@ -635,7 +635,6 @@ async fn cli_service_shift_tab_cycles_permission_mode_and_auto_approves() {
         out: Mutex::new(String::new()),
         err: Mutex::new(String::new()),
     });
-    let auto_approve = Arc::new(AtomicBool::new(false));
     let transport = Arc::new(TapeReplayTransport::new(Vec::new()));
 
     let app = App::new();
@@ -645,6 +644,25 @@ async fn cli_service_shift_tab_cycles_permission_mode_and_auto_approves() {
     )
     .await
     .unwrap();
+    let perm_plugin = Arc::new(elfin_permission::PermissionPlugin::new());
+    app.plugin(
+        Arc::clone(&perm_plugin) as Arc<dyn Plugin>,
+        json!({ "mode": "approve_writes" }),
+    )
+    .await
+    .unwrap();
+    let perm_ctrl = {
+        let rp = Arc::clone(&perm_plugin);
+        let wp = Arc::clone(&perm_plugin);
+        let root_ctx = app.root.clone();
+        PermissionModeControl::new(
+            Arc::new(move || rp.mode()),
+            Arc::new(move |m| {
+                wp.apply_volatile(&root_ctx, &[("mode".to_string(), json!(m))])
+                    .map_err(|e| e.to_string())
+            }),
+        )
+    };
     app.plugin(
         Arc::new(EnginePlugin::new()),
         json!({ "default_model": "mock-chat", "approval_mode": "fail_closed_writes" }),
@@ -652,10 +670,10 @@ async fn cli_service_shift_tab_cycles_permission_mode_and_auto_approves() {
     .await
     .unwrap();
     app.plugin(
-        Arc::new(CliPlugin::with_io_and_auto_approve(
-            Arc::clone(&io) as Arc<dyn TerminalIo>,
-            Arc::clone(&auto_approve),
-        )),
+        Arc::new(
+            CliPlugin::with_io(Arc::clone(&io) as Arc<dyn TerminalIo>)
+                .with_permission_mode_control(Some(perm_ctrl)),
+        ),
         json!({ "mode": "tui", "model": "mock-chat", "color": false }),
     )
     .await
@@ -664,7 +682,7 @@ async fn cli_service_shift_tab_cycles_permission_mode_and_auto_approves() {
     let cli = CliService::of(&app.root).unwrap();
     let code = cli.run_interactive(false).await;
     assert_eq!(code, 0);
-    assert!(!auto_approve.load(Ordering::Acquire));
+    assert_eq!(perm_plugin.mode(), Some(PermissionMode::ApproveWrites));
 
     let out = io.out.lock().unwrap().clone();
     assert!(out.contains("permission mode -> auto-approve"), "{out}");

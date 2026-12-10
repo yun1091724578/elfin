@@ -3,10 +3,11 @@ use crate::error::{EngineError, EngineResult};
 use crate::policy::{ToolCallContext, ToolDecision, ToolPolicy, TOOL_DENIED_PREFIX};
 use crate::session::Clock;
 use corin::core::{CallOptions, CancelToken, Ctx};
-use elfin_contracts::ToolsContractClient;
+use elfin_contracts::{PermissionContractClient, ToolsContractClient};
 use elfin_ir::{
-    ToolDefinition, ToolExecutionOutput, ToolExecutionRequest, ToolOutputStreamKind,
-    ToolResultMessage, ToolSpec, ToolStreamFrame, UserContent,
+    PermissionCheckRequest, PermissionDecision, ToolDefinition, ToolExecutionOutput,
+    ToolExecutionRequest, ToolOutputStreamKind, ToolResultMessage, ToolSpec, ToolStreamFrame,
+    UserContent, PERMISSION_SERVICE_KEY,
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -479,8 +480,113 @@ pub(crate) async fn execute_single_tool_with_deltas(
         }
     }
 
+    let mut permission_token: Option<String> = None;
+    if ctx.get(PERMISSION_SERVICE_KEY).is_some() {
+        let perm_req = PermissionCheckRequest {
+            session_id: tool_ctx.session_id.clone(),
+            run_id: tool_ctx.run_id.clone(),
+            turn: tool_ctx.turn,
+            tool_call_id: tool_ctx.tool_call_id.clone(),
+            tool_name: tool_ctx.tool_name.clone(),
+            arguments: tool_ctx.arguments.clone(),
+            read_only: tool_ctx.read_only,
+            parallel_safe: tool_ctx.parallel_safe,
+            annotations: tool_ctx.annotations.clone(),
+            consecutive_identical_calls: tool_ctx.consecutive_identical_calls,
+        };
+        let remaining =
+            deadline.map(|dl| dl.saturating_duration_since(tokio::time::Instant::now()));
+        if remaining.is_some_and(|d| d.is_zero()) {
+            tool_cancel.cancel();
+            return make_not_started_result(
+                call,
+                &format!(
+                    "tool `{}` deadline expired before permission check",
+                    call.name
+                ),
+                clock,
+            );
+        }
+        let mut perm_opts = CallOptions::new().with_cancel(tool_cancel.clone());
+        if let Some(rem) = remaining {
+            perm_opts = perm_opts.with_timeout(rem);
+        }
+        let client = PermissionContractClient::new(ctx).with_options(perm_opts);
+        let eval_fut = client.evaluate(perm_req);
+        let perm_res = match deadline {
+            Some(dl) => match tokio::time::timeout_at(dl, eval_fut).await {
+                Ok(res) => res,
+                Err(_) => {
+                    tool_cancel.cancel();
+                    return make_not_started_result(
+                        call,
+                        &format!("tool `{}` permission check timed out", call.name),
+                        clock,
+                    );
+                }
+            },
+            None => eval_fut.await,
+        };
+        match perm_res {
+            Ok(PermissionDecision::Allow { decision_token, .. }) => {
+                permission_token = decision_token;
+            }
+            Ok(PermissionDecision::AllowWithArgs {
+                rewritten_args,
+                decision_token,
+                ..
+            }) => {
+                if rewritten_args != tool_ctx.arguments {
+                    args_rewritten = true;
+                }
+                tool_ctx.arguments = rewritten_args;
+                permission_token = decision_token;
+            }
+            Ok(PermissionDecision::Deny { reason, .. }) => {
+                let denied =
+                    ToolExecutionOutput::err_text(format!("{TOOL_DENIED_PREFIX} {reason}"));
+                let output = after_tool(denied, max_output_bytes, max_image_bytes);
+                return build_tool_result(call, output, clock);
+            }
+            Err(err) => {
+                let payload = corin::core::to_error_payload(err.as_ref());
+                if tool_cancel.is_cancelled()
+                    || payload.category == "cancel"
+                    || payload.code == "host_cancel"
+                {
+                    return make_not_started_result(
+                        call,
+                        &format!(
+                            "tool `{}` permission check cancelled before execution: {}",
+                            call.name, payload.error
+                        ),
+                        clock,
+                    );
+                }
+                let denied = ToolExecutionOutput::err_text(format!(
+                    "{TOOL_DENIED_PREFIX} permission@1 error (fail-closed): {}",
+                    payload.error
+                ));
+                let output = after_tool(denied, max_output_bytes, max_image_bytes);
+                return build_tool_result(call, output, clock);
+            }
+        }
+    }
+
+    let scoped_ctx;
+    let invoke_ctx = match permission_token {
+        Some(tok) => {
+            scoped_ctx = ctx.intercept(
+                TOOLS_SERVICE_KEY,
+                serde_json::json!({ "permission_token": tok }),
+            );
+            &scoped_ctx
+        }
+        None => ctx,
+    };
+
     let output = match invoke_tools_service(
-        ctx,
+        invoke_ctx,
         call,
         &tool_ctx,
         deadline,

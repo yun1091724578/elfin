@@ -13,6 +13,31 @@ pub type ProviderConfigUpdater =
     Arc<dyn Fn(&ProviderPluginConfig) -> Result<(), String> + Send + Sync>;
 pub type ShellToggleFn = Arc<dyn Fn() -> Result<bool, String> + Send + Sync>;
 
+/// Host-owned control-plane adapter for reading and hot-updating `permission@1::mode` via Corin
+/// `Plugin::apply_volatile` (replaces the legacy `auto_approve: Arc<AtomicBool>` side channel).
+#[derive(Clone)]
+pub struct PermissionModeControl {
+    read: Arc<dyn Fn() -> Option<PermissionMode> + Send + Sync>,
+    set: Arc<dyn Fn(PermissionMode) -> Result<(), String> + Send + Sync>,
+}
+
+impl PermissionModeControl {
+    pub fn new(
+        read: Arc<dyn Fn() -> Option<PermissionMode> + Send + Sync>,
+        set: Arc<dyn Fn(PermissionMode) -> Result<(), String> + Send + Sync>,
+    ) -> Self {
+        Self { read, set }
+    }
+
+    pub fn current(&self) -> Option<PermissionMode> {
+        (self.read)()
+    }
+
+    pub fn set(&self, mode: PermissionMode) -> Result<(), String> {
+        (self.set)(mode)
+    }
+}
+
 pub const CLI_SERVICE_KEY: &str = "cli@1";
 
 pub(crate) fn engine_error_message(err: &corin::core::Error) -> String {
@@ -66,28 +91,13 @@ pub struct CliRunSummary {
     pub error: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PermissionMode {
-    ApproveWrites,
-    AutoApprove,
-    ReadOnly,
-}
+pub use elfin_ir::PermissionMode;
 
-impl PermissionMode {
-    pub(crate) fn label(self) -> &'static str {
-        match self {
-            Self::ApproveWrites => "approve-writes",
-            Self::AutoApprove => "auto-approve",
-            Self::ReadOnly => "read-only",
-        }
-    }
-
-    pub(crate) fn cycle(self) -> Self {
-        match self {
-            Self::ApproveWrites => Self::AutoApprove,
-            Self::AutoApprove => Self::ReadOnly,
-            Self::ReadOnly => Self::ApproveWrites,
-        }
+pub(crate) fn cycle_permission_mode(mode: PermissionMode) -> PermissionMode {
+    match mode {
+        PermissionMode::ApproveWrites | PermissionMode::Custom => PermissionMode::AutoApprove,
+        PermissionMode::AutoApprove => PermissionMode::ReadOnly,
+        PermissionMode::ReadOnly => PermissionMode::ApproveWrites,
     }
 }
 
@@ -97,9 +107,9 @@ pub struct CliService {
     pub(crate) provider_client: Option<ProviderContractClient>,
     pub(crate) provider_config_updater: Option<ProviderConfigUpdater>,
     pub(crate) shell_toggle: Option<ShellToggleFn>,
+    pub(crate) permission_mode_control: Option<PermissionModeControl>,
     pub(crate) config: CliPluginConfig,
     pub(crate) io: Arc<dyn TerminalIo>,
-    pub(crate) auto_approve: Arc<AtomicBool>,
     pub(crate) runtime_api_key: Option<String>,
 }
 
@@ -116,9 +126,9 @@ impl CliService {
             provider_client: None,
             provider_config_updater: None,
             shell_toggle: None,
+            permission_mode_control: None,
             config,
             io,
-            auto_approve: Arc::new(AtomicBool::new(false)),
             runtime_api_key: None,
         }
     }
@@ -138,8 +148,8 @@ impl CliService {
         self
     }
 
-    pub fn with_auto_approve(mut self, flag: Arc<AtomicBool>) -> Self {
-        self.auto_approve = flag;
+    pub fn with_permission_mode_control(mut self, control: Option<PermissionModeControl>) -> Self {
+        self.permission_mode_control = control;
         self
     }
 

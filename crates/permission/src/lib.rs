@@ -1,0 +1,28 @@
+#![forbid(unsafe_code)]
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+
+//! Tier-1 Corin `"permission@1"` service, rule engine, and L1/L2 host enforcement adapters
+//! (ADR 0005).
+//!
+//! Strictly Tier-1: depends only on `elfin-ir`, `elfin-contracts`, and `corin` — zero dependency
+//! on `elfin-engine`, `elfin-tools`, `elfin-provider`, `elfin-context`, or `elfin-session`.
+
+pub mod config;
+pub mod interceptor;
+pub mod plugin;
+pub mod rules;
+pub mod service;
+
+pub use config::{
+    permission_config_schema, validate_config, PermissionPluginConfig, PERMISSION_VOLATILE_PATHS,
+};
+pub use elfin_ir::{
+    ClearSessionRulesRequest, GrantRuleRequest, PermissionCheckRequest, PermissionDecision,
+    PermissionMode, PermissionRule, PermissionRuleEffect, PermissionRuleSummary, PermissionScope,
+    PERMISSION_SERVICE_KEY,
+};
+pub use interceptor::{
+    build_default_method_allow_list, PermissionCallInterceptor, PERMISSION_TOKEN_META_KEY,
+};
+pub use plugin::PermissionPlugin;
+pub use service::PermissionService;

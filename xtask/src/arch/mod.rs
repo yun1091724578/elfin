@@ -97,6 +97,7 @@ pub(crate) const CRATE_RULES: &[CrateRule] = &[
             "reqwest",
             "corin-process",
             "elfin-context",
+            "elfin-permission",
             "elfin-provider",
             "elfin-tools",
             "elfin-session",
@@ -113,6 +114,23 @@ pub(crate) const CRATE_RULES: &[CrateRule] = &[
         tier: 1,
         allowed_deps_only: None,
         forbidden_deps: &[
+            "elfin-permission",
+            "elfin-provider",
+            "elfin-tools",
+            "elfin-session",
+            "elfin-engine",
+            "elfin-cli",
+        ],
+        forbidden_tokio_features: &["full"],
+    },
+    CrateRule {
+        name: "elfin-permission",
+        dir_name: "permission",
+        crate_ident: "elfin_permission",
+        tier: 1,
+        allowed_deps_only: None,
+        forbidden_deps: &[
+            "elfin-context",
             "elfin-provider",
             "elfin-tools",
             "elfin-session",
@@ -129,6 +147,7 @@ pub(crate) const CRATE_RULES: &[CrateRule] = &[
         allowed_deps_only: None,
         forbidden_deps: &[
             "elfin-context",
+            "elfin-permission",
             "elfin-engine",
             "elfin-tools",
             "elfin-session",
@@ -144,6 +163,7 @@ pub(crate) const CRATE_RULES: &[CrateRule] = &[
         allowed_deps_only: None,
         forbidden_deps: &[
             "elfin-context",
+            "elfin-permission",
             "elfin-provider",
             "elfin-engine",
             "elfin-session",
@@ -159,6 +179,7 @@ pub(crate) const CRATE_RULES: &[CrateRule] = &[
         allowed_deps_only: None,
         forbidden_deps: &[
             "elfin-context",
+            "elfin-permission",
             "elfin-provider",
             "elfin-tools",
             "elfin-engine",
@@ -174,6 +195,7 @@ pub(crate) const CRATE_RULES: &[CrateRule] = &[
         allowed_deps_only: None,
         forbidden_deps: &[
             "elfin-context",
+            "elfin-permission",
             "elfin-provider",
             "elfin-tools",
             "elfin-session",

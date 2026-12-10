@@ -1,0 +1,208 @@
+//! Corin Tier-1 [`PermissionPlugin`] mounting `"permission@1"` with `volatile_paths` (`mode`)
+//! and fiber-scoped non-blocking audit writer disposal.
+
+use crate::config::{
+    apply_volatile_permission_config, permission_config_schema, validate_config,
+    PermissionPluginConfig, PERMISSION_VOLATILE_PATHS,
+};
+use crate::service::{AuditSender, PermissionService};
+use corin::core::sync::{Mutex, RwLock};
+use corin::core::{
+    run_blocking_io, BoxFuture, CancelToken, Config, Ctx, Disposable, Plugin, ValidationError,
+};
+use elfin_contracts::PermissionContractService;
+use elfin_ir::{PermissionMode, APPROVAL_SERVICE_KEY, PERMISSION_SERVICE_KEY};
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+const AUDIT_CHANNEL_CAPACITY: usize = 2048;
+
+/// Corin Tier-1 plugin mounting [`PermissionService`] on `"permission@1"`.
+#[derive(Default)]
+pub struct PermissionPlugin {
+    mounted: Arc<RwLock<Option<Arc<PermissionService>>>>,
+}
+
+impl PermissionPlugin {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Host-side control-plane handle to the currently mounted [`PermissionService`] (for
+    /// constructing [`crate::PermissionCallInterceptor`]).
+    pub fn service(&self) -> Option<Arc<PermissionService>> {
+        self.mounted.read().clone()
+    }
+
+    /// Read the live [`PermissionMode`] of the currently mounted service.
+    pub fn mode(&self) -> Option<PermissionMode> {
+        self.mounted.read().as_ref().map(|s| s.mode())
+    }
+}
+
+fn spawn_audit_writer(ctx: &Ctx, path: &str) -> corin::core::Result<AuditSender> {
+    let p = PathBuf::from(path);
+    if let Some(parent) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(|e| {
+            format!(
+                "create audit_jsonl_path parent dir `{}`: {e}",
+                parent.display()
+            )
+        })?;
+    }
+    let file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&p)
+        .map_err(|e| format!("open audit_jsonl_path `{}`: {e}", p.display()))?;
+    let writer = Arc::new(Mutex::new(std::io::BufWriter::new(file)));
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(AUDIT_CHANNEL_CAPACITY);
+    let tx_slot: AuditSender = Arc::new(Mutex::new(Some(tx)));
+
+    let tx_dispose = Arc::clone(&tx_slot);
+    ctx.effect(move |_| {
+        Disposable::sync(move || {
+            let _ = tx_dispose.lock().take();
+        })
+    });
+
+    ctx.fiber()
+        .spawn_scoped(|cancel| async move {
+            loop {
+                let first = tokio::select! {
+                    biased;
+                    msg = rx.recv() => match msg {
+                        Some(line) => line,
+                        None => break,
+                    },
+                    _ = cancel.cancelled() => {
+                        let mut tail = Vec::new();
+                        while let Ok(line) = rx.try_recv() {
+                            tail.push(line);
+                        }
+                        if !tail.is_empty() {
+                            let w = Arc::clone(&writer);
+                            let _ = run_blocking_io(CancelToken::new(), move |_| {
+                                let mut guard = w.lock();
+                                for line in tail {
+                                    let _ = writeln!(guard, "{line}");
+                                }
+                                let _ = guard.flush();
+                            })
+                            .await;
+                        }
+                        break;
+                    }
+                };
+                let mut batch = Vec::with_capacity(32);
+                batch.push(first);
+                while batch.len() < 128 {
+                    match rx.try_recv() {
+                        Ok(line) => batch.push(line),
+                        Err(_) => break,
+                    }
+                }
+                let w = Arc::clone(&writer);
+                let _ = run_blocking_io(CancelToken::new(), move |_| {
+                    let mut guard = w.lock();
+                    for line in batch {
+                        let _ = writeln!(guard, "{line}");
+                    }
+                    let _ = guard.flush();
+                })
+                .await;
+            }
+        })
+        .map_err(|e| -> corin::core::Error {
+            format!("spawn permission audit writer: {e}").into()
+        })?;
+
+    Ok(tx_slot)
+}
+
+impl Plugin for PermissionPlugin {
+    fn name(&self) -> &str {
+        "elfin-permission"
+    }
+
+    fn version(&self) -> Option<&str> {
+        Some(env!("CARGO_PKG_VERSION"))
+    }
+
+    fn optional_inject(&self) -> Vec<String> {
+        vec![APPROVAL_SERVICE_KEY.to_string()]
+    }
+
+    fn provision(&self) -> Vec<String> {
+        vec![PERMISSION_SERVICE_KEY.to_string()]
+    }
+
+    fn config_schema(&self) -> Option<String> {
+        Some(permission_config_schema())
+    }
+
+    fn volatile_paths(&self) -> Vec<String> {
+        PERMISSION_VOLATILE_PATHS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect()
+    }
+
+    fn apply_volatile(&self, _ctx: &Ctx, values: &[(String, Config)]) -> corin::core::Result<()> {
+        let svc = self
+            .mounted
+            .read()
+            .clone()
+            .ok_or_else(|| "elfin-permission is not mounted".to_string())?;
+        svc.update_config(|cfg| apply_volatile_permission_config(cfg, values))
+    }
+
+    fn validate(&self, raw: Config) -> std::result::Result<Config, ValidationError> {
+        if raw.is_null() {
+            return Ok(raw);
+        }
+        let parsed: PermissionPluginConfig =
+            serde_json::from_value(raw.clone()).map_err(|e| ValidationError {
+                issues: vec![format!("invalid elfin-permission config: {e}")],
+            })?;
+        validate_config(&parsed).map_err(|issues| ValidationError { issues })?;
+        Ok(raw)
+    }
+
+    fn apply(&self, ctx: Ctx, config: Config) -> BoxFuture<corin::core::Result<()>> {
+        let mounted = Arc::clone(&self.mounted);
+        Box::pin(async move {
+            let parsed: PermissionPluginConfig = if config.is_null() {
+                PermissionPluginConfig::default()
+            } else {
+                serde_json::from_value(config).map_err(|e| -> corin::core::Error {
+                    format!("invalid elfin-permission config: {e}").into()
+                })?
+            };
+            if let Err(issues) = validate_config(&parsed) {
+                return Err(
+                    format!("invalid elfin-permission config: {}", issues.join("; ")).into(),
+                );
+            }
+            let audit_tx = match parsed.audit_jsonl_path.as_deref() {
+                Some(path) => Some(spawn_audit_writer(&ctx, path)?),
+                None => None,
+            };
+            let service = Arc::new(PermissionService::new(parsed, ctx.clone(), audit_tx));
+            PermissionContractService::provide(&ctx, Arc::clone(&service))?;
+            *mounted.write() = Some(Arc::clone(&service));
+            let cleanup = Arc::clone(&mounted);
+            ctx.effect(move |_| {
+                Disposable::sync(move || {
+                    let mut guard = cleanup.write();
+                    if guard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &service)) {
+                        *guard = None;
+                    }
+                })
+            });
+            Ok(())
+        })
+    }
+}

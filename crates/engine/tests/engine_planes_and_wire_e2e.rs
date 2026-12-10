@@ -37,9 +37,10 @@ async fn t8_new_base_three_planes_optional_inject_trace_codes_and_cooperative_ca
             TOOLS_SERVICE_KEY.to_string(),
             elfin_engine::SESSION_SERVICE_KEY.to_string(),
             APPROVAL_SERVICE_KEY.to_string(),
+            elfin_ir::PERMISSION_SERVICE_KEY.to_string(),
             elfin_engine::CONTEXT_SERVICE_KEY.to_string(),
         ],
-        "EnginePlugin must statically declare tools@1, session@1, approval@1, and context@1 in Plugin::optional_inject()"
+        "EnginePlugin must statically declare tools@1, session@1, approval@1, permission@1, and context@1 in Plugin::optional_inject()"
     );
     assert_eq!(eng_plugin.version(), Some(env!("CARGO_PKG_VERSION")));
     assert_eq!(

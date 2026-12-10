@@ -1,0 +1,402 @@
+use corin::core::{
+    set_method_allow_list_for, App, BoxFuture, CallContext, Config, Ctx, ErrorPayload, Plugin,
+    StreamSink,
+};
+use elfin_contracts::{
+    PermissionContractClient, ToolsContract, ToolsContractClient, ToolsContractService,
+};
+use elfin_ir::{
+    ClearSessionRulesRequest, GrantRuleRequest, PermissionCheckRequest, PermissionDecision,
+    PermissionMode, PermissionRule, PermissionRuleEffect, PermissionScope, ToolAnnotations,
+    ToolDefinition, ToolExecutionOutput, ToolExecutionRequest, ToolSpec,
+};
+use elfin_permission::{
+    build_default_method_allow_list, PermissionCallInterceptor, PermissionPlugin,
+    PERMISSION_TOKEN_META_KEY,
+};
+use serde_json::json;
+use std::sync::Arc;
+
+struct EchoToolsService;
+
+#[corin::service_impl]
+impl ToolsContract for EchoToolsService {
+    async fn list(&self, _ctx: CallContext) -> Result<Vec<ToolSpec>, ErrorPayload> {
+        Ok(vec![ToolSpec::serial(ToolDefinition {
+            name: "edit_file".to_string(),
+            description: "edit".to_string(),
+            parameters: json!({ "type": "object" }),
+            strict: None,
+        })])
+    }
+
+    async fn execute(
+        &self,
+        _ctx: CallContext,
+        req: ToolExecutionRequest,
+    ) -> Result<ToolExecutionOutput, ErrorPayload> {
+        Ok(ToolExecutionOutput::ok_text(format!("ran:{}", req.name)))
+    }
+
+    async fn execute_stream(
+        &self,
+        _ctx: CallContext,
+        req: ToolExecutionRequest,
+        sink: StreamSink,
+    ) -> Result<(), ErrorPayload> {
+        let frame = serde_json::to_value(elfin_ir::ToolStreamFrame::Final {
+            output: ToolExecutionOutput::ok_text(format!("ran:{}", req.name)),
+        })
+        .expect("serialize");
+        let _ = sink.send(frame).await;
+        Ok(())
+    }
+}
+
+struct EchoToolsPlugin;
+
+impl Plugin for EchoToolsPlugin {
+    fn name(&self) -> &str {
+        "elfin-tools"
+    }
+    fn provision(&self) -> Vec<String> {
+        vec!["tools@1".to_string()]
+    }
+    fn apply(&self, ctx: Ctx, _config: Config) -> BoxFuture<corin::core::Result<()>> {
+        Box::pin(async move {
+            ToolsContractService::provide(&ctx, Arc::new(EchoToolsService))?;
+            Ok(())
+        })
+    }
+}
+
+struct MockEngineCaller {
+    captured_ctx: Arc<corin::core::sync::Mutex<Option<Ctx>>>,
+}
+
+impl Plugin for MockEngineCaller {
+    fn name(&self) -> &str {
+        "elfin-engine"
+    }
+    fn optional_inject(&self) -> Vec<String> {
+        vec!["tools@1".to_string(), "permission@1".to_string()]
+    }
+    fn apply(&self, ctx: Ctx, _config: Config) -> BoxFuture<corin::core::Result<()>> {
+        let slot = Arc::clone(&self.captured_ctx);
+        Box::pin(async move {
+            *slot.lock() = Some(ctx);
+            Ok(())
+        })
+    }
+}
+
+struct RogueCaller {
+    captured_ctx: Arc<corin::core::sync::Mutex<Option<Ctx>>>,
+}
+
+impl Plugin for RogueCaller {
+    fn name(&self) -> &str {
+        "rogue-plugin"
+    }
+    fn optional_inject(&self) -> Vec<String> {
+        vec!["tools@1".to_string()]
+    }
+    fn apply(&self, ctx: Ctx, _config: Config) -> BoxFuture<corin::core::Result<()>> {
+        let slot = Arc::clone(&self.captured_ctx);
+        Box::pin(async move {
+            *slot.lock() = Some(ctx);
+            Ok(())
+        })
+    }
+}
+
+fn check_req(tool: &str, args: serde_json::Value, read_only: bool) -> PermissionCheckRequest {
+    PermissionCheckRequest {
+        session_id: "s1".to_string(),
+        run_id: "r1".to_string(),
+        turn: 1,
+        tool_call_id: "tc1".to_string(),
+        tool_name: tool.to_string(),
+        arguments: args,
+        read_only,
+        parallel_safe: read_only,
+        annotations: ToolAnnotations::default(),
+        consecutive_identical_calls: 0,
+    }
+}
+
+#[tokio::test]
+async fn permission_hard_deny_volatile_mode_rules_and_audit_jsonl() {
+    let audit_path =
+        std::env::temp_dir().join(format!("elfin_perm_audit_{}.jsonl", std::process::id()));
+    let _ = std::fs::remove_file(&audit_path);
+
+    let app = App::new();
+    let perm_plugin = Arc::new(PermissionPlugin::new());
+    app.plugin(
+        Arc::clone(&perm_plugin) as Arc<dyn Plugin>,
+        json!({
+            "mode": "approve_writes",
+            "audit_jsonl_path": audit_path.to_string_lossy(),
+        }),
+    )
+    .await
+    .expect("mount permission@1");
+
+    let client = PermissionContractClient::new(&app.root);
+
+    // 1. Read-only tool allowed.
+    let d1 = client
+        .evaluate(check_req(
+            "read_file",
+            json!({ "path": "src/lib.rs" }),
+            true,
+        ))
+        .await
+        .expect("eval read_file");
+    assert!(matches!(d1, PermissionDecision::Allow { .. }), "{d1:?}");
+
+    // 2. Write tool without approval@1 mounted fails closed.
+    let d2 = client
+        .evaluate(check_req(
+            "edit_file",
+            json!({ "path": "src/lib.rs" }),
+            false,
+        ))
+        .await
+        .expect("eval edit_file");
+    assert!(matches!(d2, PermissionDecision::Deny { .. }), "{d2:?}");
+
+    // 3. Session grant_rule allows matching path; explicit Deny overrides Allow.
+    client
+        .grant_rule(GrantRuleRequest {
+            session_id: Some("s1".to_string()),
+            rule: PermissionRule {
+                id: "allow-src".to_string(),
+                effect: PermissionRuleEffect::Allow,
+                scope: PermissionScope::Session,
+                tool_pattern: "edit_file".to_string(),
+                path_glob: Some("src/*".to_string()),
+                command_prefix: None,
+                reason: None,
+            },
+        })
+        .await
+        .expect("grant allow");
+    let d3 = client
+        .evaluate(check_req(
+            "edit_file",
+            json!({ "path": "src/lib.rs" }),
+            false,
+        ))
+        .await
+        .expect("eval allowed");
+    assert!(matches!(d3, PermissionDecision::Allow { .. }), "{d3:?}");
+
+    // 4. apply_volatile switches mode to auto_approve, yet Hard Deny STILL blocks `.env` & `sudo`!
+    perm_plugin
+        .apply_volatile(&app.root, &[("mode".to_string(), json!("auto_approve"))])
+        .expect("volatile auto_approve");
+    assert_eq!(perm_plugin.mode(), Some(PermissionMode::AutoApprove));
+
+    let env_deny = client
+        .evaluate(check_req("edit_file", json!({ "path": ".env" }), false))
+        .await
+        .expect("eval .env");
+    assert!(
+        matches!(env_deny, PermissionDecision::Deny { ref code, .. } if code == "permission.hard_deny"),
+        "{env_deny:?}"
+    );
+    let sudo_deny = client
+        .evaluate(check_req(
+            "shell",
+            json!({ "command": "echo hi && sudo id" }),
+            false,
+        ))
+        .await
+        .expect("eval sudo");
+    assert!(
+        matches!(sudo_deny, PermissionDecision::Deny { ref code, .. } if code == "permission.hard_deny"),
+        "{sudo_deny:?}"
+    );
+
+    // 5. Clear session rules works.
+    let cleared = client
+        .clear_session_rules(ClearSessionRulesRequest {
+            session_id: "s1".to_string(),
+        })
+        .await
+        .expect("clear");
+    assert!(cleared);
+
+    app.close().await;
+
+    let audit_raw = std::fs::read_to_string(&audit_path).expect("audit jsonl flushed");
+    let _ = std::fs::remove_file(&audit_path);
+    assert!(
+        audit_raw.contains("hard_deny.sensitive_path"),
+        "{audit_raw}"
+    );
+}
+
+#[tokio::test]
+async fn l1_allow_list_and_l2_interceptor_enforce_identity_hard_deny_and_single_use_tokens() {
+    let app = App::new();
+    set_method_allow_list_for(&app, Some(build_default_method_allow_list()));
+
+    let perm_plugin = Arc::new(PermissionPlugin::new());
+    app.plugin(
+        Arc::clone(&perm_plugin) as Arc<dyn Plugin>,
+        json!({ "mode": "approve_writes" }),
+    )
+    .await
+    .expect("mount permission");
+    let perm_svc = perm_plugin.service().expect("perm service");
+    let _ = app.add_call_interceptor(Arc::new(PermissionCallInterceptor::new(perm_svc)));
+
+    app.plugin(Arc::new(EchoToolsPlugin), json!(null))
+        .await
+        .expect("mount tools");
+
+    let engine_ctx_slot = Arc::new(corin::core::sync::Mutex::new(None));
+    app.plugin(
+        Arc::new(MockEngineCaller {
+            captured_ctx: Arc::clone(&engine_ctx_slot),
+        }),
+        json!(null),
+    )
+    .await
+    .expect("mount mock engine");
+
+    let rogue_ctx_slot = Arc::new(corin::core::sync::Mutex::new(None));
+    app.plugin(
+        Arc::new(RogueCaller {
+            captured_ctx: Arc::clone(&rogue_ctx_slot),
+        }),
+        json!(null),
+    )
+    .await
+    .expect("mount rogue");
+
+    let engine_ctx = engine_ctx_slot.lock().clone().expect("engine ctx");
+    let rogue_ctx = rogue_ctx_slot.lock().clone().expect("rogue ctx");
+
+    // 1. Rogue plugin blocked by L1 MethodAllowList even before L2 runs.
+    let rogue_err = ToolsContractClient::new(&rogue_ctx)
+        .execute(ToolExecutionRequest {
+            tool_call_id: "r1".to_string(),
+            name: "edit_file".to_string(),
+            arguments: json!({ "path": "src/a.rs" }),
+            timeout_ms: None,
+            session_id: Some("s1".to_string()),
+            run_id: Some("run1".to_string()),
+        })
+        .await
+        .expect_err("rogue must be denied");
+    assert!(!rogue_err.to_string().is_empty());
+
+    // 2. Engine calling tools@1 without a decision token in approve_writes fails closed at L2.
+    let no_tok_err = ToolsContractClient::new(&engine_ctx)
+        .execute(ToolExecutionRequest {
+            tool_call_id: "e1".to_string(),
+            name: "edit_file".to_string(),
+            arguments: json!({ "path": "src/a.rs" }),
+            timeout_ms: None,
+            session_id: Some("s1".to_string()),
+            run_id: Some("run1".to_string()),
+        })
+        .await
+        .expect_err("missing token must be denied by L2");
+    assert!(
+        no_tok_err.to_string().contains("permission"),
+        "{no_tok_err}"
+    );
+
+    // 3. Grant session rule -> permission@1::evaluate issues single-use token -> L2 allows ONCE.
+    let perm_client = PermissionContractClient::new(&engine_ctx);
+    perm_client
+        .grant_rule(GrantRuleRequest {
+            session_id: Some("s1".to_string()),
+            rule: PermissionRule {
+                id: "allow-a".to_string(),
+                effect: PermissionRuleEffect::Allow,
+                scope: PermissionScope::Session,
+                tool_pattern: "edit_file".to_string(),
+                path_glob: Some("src/a.rs".to_string()),
+                command_prefix: None,
+                reason: None,
+            },
+        })
+        .await
+        .expect("grant");
+    let decision = perm_client
+        .evaluate(check_req("edit_file", json!({ "path": "src/a.rs" }), false))
+        .await
+        .expect("eval");
+    let token = match decision {
+        PermissionDecision::Allow {
+            decision_token: Some(tok),
+            ..
+        } => tok,
+        other => panic!("expected Allow with token, got {other:?}"),
+    };
+
+    // 3a. Tampered arguments with the same token MUST be rejected by L2!
+    let scoped = engine_ctx.intercept("tools@1", json!({ PERMISSION_TOKEN_META_KEY: token }));
+    let tampered = ToolsContractClient::new(&scoped)
+        .execute(ToolExecutionRequest {
+            tool_call_id: "e2".to_string(),
+            name: "edit_file".to_string(),
+            arguments: json!({ "path": "src/other.rs" }),
+            timeout_ms: None,
+            session_id: Some("s1".to_string()),
+            run_id: Some("run1".to_string()),
+        })
+        .await
+        .expect_err("tampered args must reject token");
+    assert!(
+        tampered.to_string().contains("mismatch") || tampered.to_string().contains("invalid"),
+        "{tampered}"
+    );
+
+    // 3b. Fresh token with matching arguments succeeds ONCE, and replay of the same token fails!
+    let decision2 = perm_client
+        .evaluate(check_req("edit_file", json!({ "path": "src/a.rs" }), false))
+        .await
+        .expect("eval2");
+    let token2 = match decision2 {
+        PermissionDecision::Allow {
+            decision_token: Some(tok),
+            ..
+        } => tok,
+        other => panic!("expected Allow with token, got {other:?}"),
+    };
+    let scoped2 = engine_ctx.intercept("tools@1", json!({ PERMISSION_TOKEN_META_KEY: token2 }));
+    let ok = ToolsContractClient::new(&scoped2)
+        .execute(ToolExecutionRequest {
+            tool_call_id: "e3".to_string(),
+            name: "edit_file".to_string(),
+            arguments: json!({ "path": "src/a.rs" }),
+            timeout_ms: None,
+            session_id: Some("s1".to_string()),
+            run_id: Some("run1".to_string()),
+        })
+        .await
+        .expect("valid single-use token must succeed");
+    assert!(!ok.is_error);
+
+    let replay_err = ToolsContractClient::new(&scoped2)
+        .execute(ToolExecutionRequest {
+            tool_call_id: "e4".to_string(),
+            name: "edit_file".to_string(),
+            arguments: json!({ "path": "src/a.rs" }),
+            timeout_ms: None,
+            session_id: Some("s1".to_string()),
+            run_id: Some("run1".to_string()),
+        })
+        .await
+        .expect_err("replayed single-use token must fail");
+    assert!(replay_err.to_string().contains("invalid"), "{replay_err}");
+
+    app.close().await;
+}

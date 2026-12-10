@@ -117,13 +117,21 @@ const INTRA_CRATE_MODULE_TIERS: &[ModuleTierSpec] = &[
         subtree: false,
         tier: 3,
     },
+    mod_tier("agent-ir", "permission", 4),
     // --- contracts ---
     mod_tier("contracts", "approval", 0),
     mod_tier("contracts", "context", 0),
     mod_tier("contracts", "engine", 0),
+    mod_tier("contracts", "permission", 0),
     mod_tier("contracts", "provider", 0),
     mod_tier("contracts", "session", 0),
     mod_tier("contracts", "tools", 0),
+    // --- permission ---
+    mod_tier("permission", "config", 0),
+    mod_tier("permission", "rules", 0),
+    mod_tier("permission", "service", 1),
+    mod_tier("permission", "plugin", 2),
+    mod_tier("permission", "interceptor", 2),
     // --- context ---
     mod_tier("context", "error", 0),
     mod_tier("context", "config", 1),

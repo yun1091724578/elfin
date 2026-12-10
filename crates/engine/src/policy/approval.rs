@@ -254,6 +254,11 @@ impl ApprovalProvider for CorinApprovalProvider {
             if cancel.is_cancelled() {
                 return Err(EngineError::cancelled("tool approval cancelled"));
             }
+            // When Tier-1 `permission@1` is mounted, `permission@1::evaluate` owns the single
+            // interactive `approval@1::decide` delegation so callers never double-prompt.
+            if ctx.get(elfin_ir::PERMISSION_SERVICE_KEY).is_some() {
+                return Ok(ApprovalDecision::Approve);
+            }
             if ctx.get(APPROVAL_SERVICE_KEY).is_none() {
                 if !require_service {
                     return Ok(ApprovalDecision::Approve);

@@ -14,6 +14,7 @@
 pub mod context;
 pub mod engine;
 pub mod error;
+pub mod permission;
 pub mod redact;
 pub mod secret;
 pub mod types;
@@ -39,6 +40,11 @@ pub use engine::{
     SESSION_SERVICE_KEY,
 };
 pub use error::{EmptyResponseReason, ProviderError, ProviderErrorKind, Result, TimeoutPhase};
+pub use permission::{
+    ClearSessionRulesRequest, GrantRuleRequest, PermissionCheckRequest, PermissionDecision,
+    PermissionMode, PermissionRule, PermissionRuleEffect, PermissionRuleSummary, PermissionScope,
+    PERMISSION_SERVICE_KEY,
+};
 pub use redact::{redact_headers, redact_secrets_in_text, redact_url};
 pub use secret::{serialize_wire_opt, SecretString};
 pub use types::{

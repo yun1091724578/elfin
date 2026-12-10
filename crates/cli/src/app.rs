@@ -1,11 +1,11 @@
 use crate::config::{build_dynamic_workspace_system_prompt, build_provider_config, CliArgs};
 use crate::io::{TerminalApprovalProvider, TerminalIo};
 use crate::plugin::CliPlugin;
-use crate::service::{ProviderConfigUpdater, ShellToggleFn};
+use crate::service::{PermissionModeControl, ProviderConfigUpdater, ShellToggleFn};
 use corin::core::sync::Mutex as SyncMutex;
 use corin::core::{
-    run_blocking_io, App, BoxFuture, CancelToken, Disposable, Outcome, Plugin, TraceRecord,
-    TraceSink,
+    run_blocking_io, set_method_allow_list_for, App, BoxFuture, CancelToken, Disposable, Outcome,
+    Plugin, TraceRecord, TraceSink,
 };
 use elfin_context::ContextPlugin;
 use elfin_contracts::SessionContractClient;
@@ -13,7 +13,10 @@ use elfin_engine::{
     ApprovalDecision, ApprovalProvider, EnginePlugin, EngineResult, SessionApprovalPlugin,
     SessionApprovalService, ToolCallContext,
 };
-use elfin_ir::SessionRepairRequest;
+use elfin_ir::{PermissionMode, SessionRepairRequest};
+use elfin_permission::{
+    build_default_method_allow_list, PermissionCallInterceptor, PermissionPlugin,
+};
 use elfin_provider::ProviderPlugin;
 use elfin_session::SessionPlugin;
 use elfin_tools::{
@@ -25,7 +28,7 @@ use serde_json::json;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
 const TRACE_CHANNEL_CAPACITY: usize = 2048;
@@ -185,18 +188,8 @@ async fn bootstrap_app_inner(
         app.set_trace_sink(sink);
     }
 
-    let _ = app.add_call_auth_hook(Arc::new(|caller, service, method| {
-        if service == "tools@1"
-            && matches!(method, "execute" | "execute_stream")
-            && !(caller.is_root || caller.plugin == "elfin-engine")
-        {
-            return Err(format!(
-                "caller `{}` is not authorized to invoke tools@1::{method}",
-                caller.plugin
-            ));
-        }
-        Ok(())
-    }));
+    // L1: Default-deny service/method RBAC keyed on unforgeable CallerIdentity (ADR 0005).
+    set_method_allow_list_for(app, Some(build_default_method_allow_list()));
 
     let provider_cfg = build_provider_config(args);
     app.plugin(
@@ -332,17 +325,13 @@ async fn bootstrap_app_inner(
         }
     }
 
-    let auto_approve = Arc::new(AtomicBool::new(!args.approve_writes));
     let json_mode = args.json_output;
-
     let io_clone = Arc::clone(&io);
-    let auto_clone = Arc::clone(&auto_approve);
     let approval_svc = Arc::new_cyclic(|weak: &Weak<SessionApprovalService>| {
         let weak_clone = weak.clone();
         struct DeferredTerminalApproval {
             svc: Weak<SessionApprovalService>,
             io: Arc<dyn TerminalIo>,
-            auto_approve: Arc<AtomicBool>,
             json_mode: bool,
         }
         impl ApprovalProvider for DeferredTerminalApproval {
@@ -352,10 +341,9 @@ async fn bootstrap_app_inner(
                 cancel: CancelToken,
             ) -> BoxFuture<EngineResult<ApprovalDecision>> {
                 if let Some(svc) = self.svc.upgrade() {
-                    TerminalApprovalProvider::new_with_auto_approve_and_json(
+                    TerminalApprovalProvider::new_with_json(
                         svc,
                         Arc::clone(&self.io),
-                        Arc::clone(&self.auto_approve),
                         self.json_mode,
                     )
                     .approve(req, cancel)
@@ -371,7 +359,6 @@ async fn bootstrap_app_inner(
         SessionApprovalService::with_fallback(Arc::new(DeferredTerminalApproval {
             svc: weak_clone,
             io: io_clone,
-            auto_approve: auto_clone,
             json_mode,
         }))
     });
@@ -381,6 +368,41 @@ async fn bootstrap_app_inner(
     )
     .await
     .map_err(|e| format!("mount approval@1: {e}"))?;
+
+    // Tier-1 permission@1 policy plugin + L2 PermissionCallInterceptor (ADR 0005).
+    let initial_perm_mode = if args.read_only {
+        PermissionMode::ReadOnly
+    } else if !args.approve_writes {
+        PermissionMode::AutoApprove
+    } else {
+        PermissionMode::ApproveWrites
+    };
+    let perm_plugin = Arc::new(PermissionPlugin::new());
+    app.plugin(
+        Arc::clone(&perm_plugin) as Arc<dyn Plugin>,
+        json!({
+            "mode": initial_perm_mode,
+            "workspace_root": args.workspace,
+        }),
+    )
+    .await
+    .map_err(|e| format!("mount permission@1: {e}"))?;
+    if let Some(perm_svc) = perm_plugin.service() {
+        let _ = app.add_call_interceptor(Arc::new(PermissionCallInterceptor::new(perm_svc)));
+    }
+    let perm_mode_control = {
+        let read_plugin = Arc::clone(&perm_plugin);
+        let write_plugin = Arc::clone(&perm_plugin);
+        let root_ctx = app.root.clone();
+        PermissionModeControl::new(
+            Arc::new(move || read_plugin.mode()),
+            Arc::new(move |next_mode| {
+                write_plugin
+                    .apply_volatile(&root_ctx, &[("mode".to_string(), json!(next_mode))])
+                    .map_err(|e| e.to_string())
+            }),
+        )
+    };
 
     app.plugin(Arc::new(ContextPlugin::new()), json!({}))
         .await
@@ -423,10 +445,11 @@ async fn bootstrap_app_inner(
         .flatten();
     app.plugin(
         Arc::new(
-            CliPlugin::with_io_and_auto_approve(io, auto_approve)
+            CliPlugin::with_io(io)
                 .with_runtime_api_key(runtime_api_key)
                 .with_provider_config_updater(provider_config_updater)
-                .with_shell_toggle(shell_toggle),
+                .with_shell_toggle(shell_toggle)
+                .with_permission_mode_control(Some(perm_mode_control)),
         ),
         cli_cfg,
     )

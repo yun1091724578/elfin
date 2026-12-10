@@ -12,6 +12,7 @@
 pub mod approval;
 pub mod context;
 pub mod engine;
+pub mod permission;
 pub mod provider;
 pub mod session;
 pub mod tools;
@@ -19,6 +20,7 @@ pub mod tools;
 pub use approval::{ApprovalContract, ApprovalContractClient, ApprovalContractService};
 pub use context::{ContextContract, ContextContractClient, ContextContractService};
 pub use engine::{EngineContract, EngineContractClient, EngineContractService};
+pub use permission::{PermissionContract, PermissionContractClient, PermissionContractService};
 pub use provider::{ProviderContract, ProviderContractClient, ProviderContractService};
 pub use session::{SessionContract, SessionContractClient, SessionContractService};
 pub use tools::{ToolsContract, ToolsContractClient, ToolsContractService};

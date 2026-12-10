@@ -15,6 +15,7 @@ path = "src/main.rs"
 elfin-ir.workspace = true
 elfin-contracts.workspace = true
 elfin-context.workspace = true
+elfin-permission.workspace = true
 elfin-provider.workspace = true
 elfin-tools.workspace = true
 elfin-session.workspace = true

@@ -1,20 +1,22 @@
 use crate::config::{cli_config_schema, validate_cli_config, CliPluginConfig};
 use crate::io::{StdTerminalIo, TerminalIo};
-use crate::service::{CliService, ProviderConfigUpdater, ShellToggleFn, CLI_SERVICE_KEY};
+use crate::service::{
+    CliService, PermissionModeControl, ProviderConfigUpdater, ShellToggleFn, CLI_SERVICE_KEY,
+};
 use corin::core::{BoxFuture, Config, Ctx, Dyn, Inject, Plugin, Result, ValidationError};
 use elfin_contracts::{EngineContractClient, ProviderContractClient};
 use elfin_engine::ENGINE_SERVICE_KEY;
+use elfin_ir::PERMISSION_SERVICE_KEY;
 use elfin_provider::PROVIDER_SERVICE_KEY;
-use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 #[derive(Default)]
 pub struct CliPlugin {
     io: Option<Arc<dyn TerminalIo>>,
-    auto_approve: Option<Arc<AtomicBool>>,
     runtime_api_key: Option<String>,
     provider_config_updater: Option<ProviderConfigUpdater>,
     shell_toggle: Option<ShellToggleFn>,
+    permission_mode_control: Option<PermissionModeControl>,
 }
 
 impl CliPlugin {
@@ -25,17 +27,6 @@ impl CliPlugin {
     pub fn with_io(io: Arc<dyn TerminalIo>) -> Self {
         Self {
             io: Some(io),
-            ..Self::default()
-        }
-    }
-
-    pub fn with_io_and_auto_approve(
-        io: Arc<dyn TerminalIo>,
-        auto_approve: Arc<AtomicBool>,
-    ) -> Self {
-        Self {
-            io: Some(io),
-            auto_approve: Some(auto_approve),
             ..Self::default()
         }
     }
@@ -58,6 +49,13 @@ impl CliPlugin {
         self.shell_toggle = toggle;
         self
     }
+
+    /// Inject host-owned Corin `apply_volatile` control for `permission@1::mode` (replaces the
+    /// legacy `auto_approve: Arc<AtomicBool>` side channel).
+    pub fn with_permission_mode_control(mut self, control: Option<PermissionModeControl>) -> Self {
+        self.permission_mode_control = control;
+        self
+    }
 }
 
 impl Plugin for CliPlugin {
@@ -77,6 +75,7 @@ impl Plugin for CliPlugin {
         vec![
             PROVIDER_SERVICE_KEY.to_string(),
             elfin_tools::TOOLS_SERVICE_KEY.to_string(),
+            PERMISSION_SERVICE_KEY.to_string(),
         ]
     }
 
@@ -105,10 +104,10 @@ impl Plugin for CliPlugin {
             .io
             .clone()
             .unwrap_or_else(|| Arc::new(StdTerminalIo::default()));
-        let auto_approve = self.auto_approve.clone();
         let runtime_api_key = self.runtime_api_key.clone();
         let provider_config_updater = self.provider_config_updater.clone();
         let shell_toggle = self.shell_toggle.clone();
+        let permission_mode_control = self.permission_mode_control.clone();
         Box::pin(async move {
             let parsed: CliPluginConfig = if config.is_null() {
                 CliPluginConfig::default()
@@ -125,14 +124,12 @@ impl Plugin for CliPlugin {
                 .get(PROVIDER_SERVICE_KEY)
                 .map(|_| ProviderContractClient::new(&ctx));
             let lifecycle_cancel = ctx.generation_cancel_token();
-            let mut service = CliService::new(engine, lifecycle_cancel, parsed, io)
+            let service = CliService::new(engine, lifecycle_cancel, parsed, io)
                 .with_provider_client(provider_client)
                 .with_provider_config_updater(provider_config_updater)
                 .with_runtime_api_key(runtime_api_key)
-                .with_shell_toggle(shell_toggle);
-            if let Some(flag) = auto_approve {
-                service = service.with_auto_approve(flag);
-            }
+                .with_shell_toggle(shell_toggle)
+                .with_permission_mode_control(permission_mode_control);
             ctx.provide(CLI_SERVICE_KEY, Dyn::shared(Arc::new(service)))?;
             Ok(())
         })

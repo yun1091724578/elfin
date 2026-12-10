@@ -14,7 +14,7 @@ use crate::tools::TOOLS_SERVICE_KEY;
 use corin::core::sync::RwLock;
 use corin::core::{BoxFuture, Config, Ctx, Disposable, Inject, Plugin, ValidationError};
 use elfin_contracts::EngineContractService;
-use elfin_ir::{APPROVAL_SERVICE_KEY, MAX_SAFE_TIMEOUT_MS};
+use elfin_ir::{APPROVAL_SERVICE_KEY, MAX_SAFE_TIMEOUT_MS, PERMISSION_SERVICE_KEY};
 use std::sync::Arc;
 
 /// Corin T1 plugin mounting [`EngineService`] on service key `"engine@1"`.
@@ -127,6 +127,7 @@ impl Plugin for EnginePlugin {
             TOOLS_SERVICE_KEY.to_string(),
             SESSION_SERVICE_KEY.to_string(),
             APPROVAL_SERVICE_KEY.to_string(),
+            PERMISSION_SERVICE_KEY.to_string(),
             CONTEXT_SERVICE_KEY.to_string(),
         ]
     }

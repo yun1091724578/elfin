@@ -1,0 +1,18 @@
+[package]
+name = "elfin-permission"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Tier-1 Corin permission@1 policy service, rule engine, and L1/L2 host enforcement for elfin"
+
+[dependencies]
+elfin-ir = { workspace = true }
+elfin-contracts = { workspace = true }
+corin = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { version = "1", default-features = false, features = ["sync", "time"] }
+
+[dev-dependencies]
+tokio = { version = "1", default-features = false, features = ["rt", "rt-multi-thread", "macros", "sync", "time"] }

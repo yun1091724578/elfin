@@ -420,38 +420,22 @@ pub fn format_approval_preview(tool_name: &str, args: &serde_json::Value) -> Opt
 pub struct TerminalApprovalProvider {
     approval_svc: Arc<SessionApprovalService>,
     io: Arc<dyn TerminalIo>,
-    auto_approve: Arc<AtomicBool>,
     json_mode: bool,
 }
 
 impl TerminalApprovalProvider {
     pub fn new(approval_svc: Arc<SessionApprovalService>, io: Arc<dyn TerminalIo>) -> Self {
-        Self::new_with_auto_approve_and_json(
-            approval_svc,
-            io,
-            Arc::new(AtomicBool::new(false)),
-            false,
-        )
+        Self::new_with_json(approval_svc, io, false)
     }
 
-    pub fn new_with_auto_approve(
+    pub fn new_with_json(
         approval_svc: Arc<SessionApprovalService>,
         io: Arc<dyn TerminalIo>,
-        auto_approve: Arc<AtomicBool>,
-    ) -> Self {
-        Self::new_with_auto_approve_and_json(approval_svc, io, auto_approve, false)
-    }
-
-    pub fn new_with_auto_approve_and_json(
-        approval_svc: Arc<SessionApprovalService>,
-        io: Arc<dyn TerminalIo>,
-        auto_approve: Arc<AtomicBool>,
         json_mode: bool,
     ) -> Self {
         Self {
             approval_svc,
             io,
-            auto_approve,
             json_mode,
         }
     }
@@ -465,14 +449,10 @@ impl ApprovalProvider for TerminalApprovalProvider {
     ) -> BoxFuture<EngineResult<ApprovalDecision>> {
         let approval_svc = Arc::clone(&self.approval_svc);
         let io = Arc::clone(&self.io);
-        let auto_approve = Arc::clone(&self.auto_approve);
         let json_mode = self.json_mode;
         Box::pin(async move {
             if cancel.is_cancelled() {
                 return Err(EngineError::cancelled("approval prompt cancelled"));
-            }
-            if auto_approve.load(Ordering::Acquire) {
-                return Ok(ApprovalDecision::Approve);
             }
             if json_mode {
                 return Ok(ApprovalDecision::Deny {
