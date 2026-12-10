@@ -302,6 +302,9 @@ pub fn check_repo(repo_root: &Path) -> Vec<String> {
     violations.extend(crate::arch_hygiene::check_readme_corin_version_sync(
         repo_root,
     ));
+    violations.extend(crate::arch_hygiene::check_contributing_governance_sync(
+        repo_root,
+    ));
     violations.extend(crate::arch_hygiene::check_test_file_size_cap(repo_root));
     violations.extend(crate::arch_hygiene::check_src_file_size_cap(repo_root));
     violations.extend(workflows::check_workspace_rust_version_matches_toolchain(

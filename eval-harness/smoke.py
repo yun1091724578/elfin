@@ -10,7 +10,11 @@ import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 HARNESS = os.path.join(ROOT, "eval-harness")
-ELFIN = os.environ.get("ELFIN_BIN", r"E:\corin-cache\elfin-target\debug\elfin.exe")
+if HARNESS not in sys.path:
+    sys.path.insert(0, HARNESS)
+from _common import resolve_elfin_bin  # noqa: E402
+
+ELFIN = resolve_elfin_bin(ROOT)
 PY = sys.executable
 
 

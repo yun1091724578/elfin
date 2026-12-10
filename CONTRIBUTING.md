@@ -13,15 +13,17 @@ Before opening a PR, all of the following checks must pass (on Windows GNU with 
 ```sh
 cargo fmt --all -- --check
 cargo run --locked -p xtask -- arch
+cargo run --locked -p xtask -- doc
 cargo clippy --workspace --all-targets --locked -- -D warnings
-RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
 cargo run --locked -p xtask -- test
+# Or run all five gates in one command:
+cargo run --locked -p xtask -- ci
 ```
 
 ## Coding & Architecture Rules
 
-- **Unsafe code policy (enforced by `xtask arch`)**: all workspace crates enforce `#![forbid(unsafe_code)]`, except `elfin-session` and `elfin-tools` which use `#![deny(unsafe_code)]` solely for 3 audited OS FFI files (`crates/session/src/lock.rs`, `crates/tools/src/shell.rs`, `crates/tools/src/fs_tools/common.rs`). Every `#[allow(unsafe_code)]` site is liveness-pinned in `xtask/src/arch_hygiene/governance.rs::UNSAFE_ALLOW_SITES`.
+- **Unsafe code policy (enforced by `xtask arch`)**: all workspace crates enforce `#![forbid(unsafe_code)]`, except `elfin-session` and `elfin-tools` which use `#![deny(unsafe_code)]` solely for 3 audited OS FFI files (`crates/session/src/lock.rs`, `crates/tools/src/shell/platform.rs`, `crates/tools/src/fs_tools/common.rs`). Every `#[allow(unsafe_code)]` site is liveness-pinned in `xtask/src/arch_hygiene/governance.rs::UNSAFE_ALLOW_SITES`.
 - **Sync discipline & test handshakes (Corin ADR 0016, enforced by `xtask arch`)**: production code in T1/host crates must use `corin::core::sync::{Mutex, RwLock, Condvar}` (poison-free with debug/`corin/lock-audit` lock-order detection) instead of `std::sync::{Mutex, RwLock, Condvar, PoisonError}`. Test code (`tests/` and `#[cfg(test)]`) must use level-triggered handshakes (`Latch` / `tokio::sync::watch` or `notify_one()`) instead of edge-triggered `notify_waiters()`.
 - **Corin mental model (ADR 0015, enforced by `xtask arch`)**: every `#[corin::service]` contract must declare `envelope = "object"` and return structured `ErrorPayload`; cross-service calls in production code must use `<Trait>Client` (raw `call_iface*`/`require_as`/`local_direct` and advanced weak-event/`hook_*` APIs are liveness-pinned in `xtask/src/arch_hygiene/mental_model.rs`).
-- **Lint & file-size discipline**: all crates enforce `#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]`. Keep source/example files under the `xtask arch` size cap (`1300` lines), do not add `#[allow(clippy::too_many_arguments)]` exemptions (0 allowed; use parameter structs), and obey the crate-tier & intra-crate DAGs enforced by `xtask arch`.
+- **Lint & file-size discipline**: all crates enforce `#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]`. Keep source/example files under the `xtask arch` size cap (`1100` lines), do not add `#[allow(clippy::too_many_arguments)]` exemptions (0 allowed; use parameter structs), and obey the crate-tier & intra-crate DAGs enforced by `xtask arch`.
 - **Test naming**: name new integration tests after the domain contract they verify (e.g., `t3_contract_equivalence.rs`), not audit batch labels (`p0_`/`p1_`). Existing historical regression filenames are kept stable to preserve `git log` history.

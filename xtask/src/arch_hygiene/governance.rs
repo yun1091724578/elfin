@@ -411,6 +411,41 @@ pub(crate) fn check_readme_corin_version_sync(repo_root: &Path) -> Vec<String> {
     check_readme_corin_version_sync_str(&cargo_toml, &readme_md)
 }
 
+pub(crate) fn check_contributing_governance_sync_str(
+    contributing_md: &str,
+    unsafe_allow_sites: &[UnsafeAllowEntry],
+    max_src_file_lines: usize,
+) -> Vec<String> {
+    let mut violations = Vec::new();
+    for entry in unsafe_allow_sites {
+        let needle = format!("`{}`", entry.file);
+        if !contributing_md.contains(&needle) {
+            violations.push(format!(
+                "CONTRIBUTING.md: 未同步登记审计后的 unsafe FFI 文件 {needle}（对应 UNSAFE_ALLOW_SITES）。Fix: 更新 CONTRIBUTING.md 中的 unsafe FFI 文件列表"
+            ));
+        }
+    }
+    let cap_needle = format!("`{max_src_file_lines}`");
+    if !contributing_md.contains(&cap_needle) {
+        violations.push(format!(
+            "CONTRIBUTING.md: 未同步单文件行数红线 {cap_needle}（对应 MAX_SRC_FILE_LINES）。Fix: 更新 CONTRIBUTING.md 中的文件行数上限"
+        ));
+    }
+    violations
+}
+
+pub(crate) fn check_contributing_governance_sync(repo_root: &Path) -> Vec<String> {
+    let contributing_md = match std::fs::read_to_string(repo_root.join("CONTRIBUTING.md")) {
+        Ok(s) => s,
+        Err(err) => return vec![format!("读取 CONTRIBUTING.md 失败: {err}")],
+    };
+    check_contributing_governance_sync_str(
+        &contributing_md,
+        UNSAFE_ALLOW_SITES,
+        super::MAX_SRC_FILE_LINES,
+    )
+}
+
 // ============================================================================
 // 4. Corin ADR 0016 Sync Primitive Discipline Guard (Two-Pass Alias-Aware)
 // ============================================================================

@@ -87,7 +87,7 @@ flowchart LR
 | H→W | `shutdown` | `deadline_ms` | 优雅退出；超时后由 Job 强杀 |
 
 > [!NOTE]
-> `tools@1` 的远程代理同时支持一元调用（`list` / `execute`）与基于 `corin-process 0.3.0`（`run_async_stdio_worker`）信用窗口背压的流式转发（`req_stream` / `stream_credit` / `stream_chunk` / `stream_end`）。
+> `tools@1` 的远程代理同时支持一元调用（`list` / `execute`）与基于 `corin-process`（`run_async_stdio_worker`）信用窗口背压的流式转发（`req_stream` / `stream_credit` / `stream_chunk` / `stream_end`）。
 
 ---
 

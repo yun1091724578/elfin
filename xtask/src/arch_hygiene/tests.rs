@@ -747,3 +747,31 @@ fn corin_mental_model_bypass_guard_catches_unregistered_and_stale_bypasses() {
         "exact liveness-pinned counts must pass: {ok:?}"
     );
 }
+
+#[test]
+fn contributing_governance_sync_guard_catches_stale_ffi_path_and_line_cap() {
+    use super::governance::{check_contributing_governance_sync_str, UnsafeAllowEntry};
+
+    let sites = &[UnsafeAllowEntry {
+        file: "crates/tools/src/shell/platform.rs",
+        count: 1,
+        reason: "OS FFI",
+    }];
+    let stale_md = "FFI files: `crates/tools/src/shell.rs`. Size cap: `1300` lines.";
+    let bad = check_contributing_governance_sync_str(stale_md, sites, 1100);
+    assert!(
+        bad.iter()
+            .any(|m| m.contains("crates/tools/src/shell/platform.rs")),
+        "missing FFI path must fail: {bad:?}"
+    );
+    assert!(
+        bad.iter().any(|m| m.contains("`1100`")),
+        "stale line cap must fail: {bad:?}"
+    );
+
+    let synced_md = "FFI files: `crates/tools/src/shell/platform.rs`. Size cap: `1100` lines.";
+    assert!(
+        check_contributing_governance_sync_str(synced_md, sites, 1100).is_empty(),
+        "synced CONTRIBUTING.md must pass"
+    );
+}

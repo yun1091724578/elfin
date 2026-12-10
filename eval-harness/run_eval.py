@@ -27,7 +27,11 @@ import traceback
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 HARNESS = os.path.join(ROOT, "eval-harness")
-ELFIN = os.environ.get("ELFIN_BIN", r"E:\corin-cache\elfin-target\debug\elfin.exe")
+if HARNESS not in sys.path:
+    sys.path.insert(0, HARNESS)
+from _common import resolve_elfin_bin  # noqa: E402
+
+ELFIN = resolve_elfin_bin(ROOT)
 MOCK = os.path.join(HARNESS, "mock_provider.py")
 LIVE_PROXY = os.path.join(HARNESS, "live_proxy.py")
 PY = sys.executable
@@ -1375,26 +1379,31 @@ def case_live_tool_read():
 
 
 def case_live_edit():
-    c = CaseRunner("live_edit_approval", "live")
+    c = CaseRunner("live_delete_approval", "live")
     ws = os.path.join(c.dir, "ws")
     os.makedirs(ws, exist_ok=True)
     target = os.path.join(ws, "note.txt")
-    prompt = ("Use the edit_file tool to replace the exact text 'before' with 'after' "
-              "in the file note.txt. Read the file first if needed. Then reply with DONE.")
+    prompt = ("Use the read_file tool to inspect note.txt, then use the delete_file tool to "
+              "delete note.txt. Then reply with DONE.")
     r = None
+    deleted = False
     for attempt in range(2):
         with open(target, "w", encoding="utf-8") as f:
             f.write("before\n")
-        r = c.run_live(["--workspace", ws, "--no-color", "--no-thinking", "-p", prompt],
-                       stdin_text="y\n", timeout=300)
-        content = open(target, encoding="utf-8").read()
-        if "after" in content:
+        r = c.run_live(
+            ["--workspace", ws, "--permission-mode", "accept-edits", "--no-color",
+             "--no-thinking", "-p", prompt],
+            stdin_text="y\n", timeout=300,
+        )
+        deleted = not os.path.exists(target)
+        if deleted:
             break
     c.checks.eq(r["exit"], 0, "exit code 0")
-    c.checks.contains(r["stdout"], "[approve?] tool=`edit_file`", "approval prompt shown")
-    c.checks.eq(content, "after\n", "file changed by real model tool call")
+    c.checks.contains(r["stdout"], "[approve?", "approval prompt shown")
+    c.checks.contains(r["stdout"], "tool=`delete_file`", "delete_file approval requested")
+    c.checks.ok(deleted, "file deleted by real model tool call after approval")
     c.checks.contains(r["stdout"], "DONE", "model reported DONE")
-    m, exp = _check_live_usage(c, r, "edit")
+    m, exp = _check_live_usage(c, r, "delete")
     return c.save(c.status(), wall_ms=r["wall_ms"], attempts=attempt + 1,
                   upstream=exp)
 

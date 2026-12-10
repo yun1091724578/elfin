@@ -33,9 +33,9 @@ pub(crate) use async_io::{
     check_test_file_size_cap,
 };
 pub(crate) use governance::{
-    check_readme_corin_version_sync, check_sync_primitive_discipline,
-    check_test_level_triggered_handshakes, check_too_many_arguments_ratchet,
-    check_unsafe_code_policy,
+    check_contributing_governance_sync, check_readme_corin_version_sync,
+    check_sync_primitive_discipline, check_test_level_triggered_handshakes,
+    check_too_many_arguments_ratchet, check_unsafe_code_policy,
 };
 pub(crate) use mental_model::{check_corin_mental_model_bypasses, check_corin_service_contracts};
 pub(crate) use tiers::check_intra_crate_module_dags;

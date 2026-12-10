@@ -50,7 +50,7 @@ $env:DEEPSEEK_API_KEY = "sk-..."
 - **`cli@1`（`elfin-cli`）**：独立 `elfin` 入口插件（基于 `crossterm` 实现跨平台 raw-mode 终端输入），支持 TTY 自适应 ANSI TUI、纯文本 CLI、无头 `--json` NDJSON 流、强类型工具结果展示与无状态交互式审批。
 - **`elfin-eval`**：黄金评测集、T3 高并发压测与 soak、一阶 RSI 闭环、二阶性能/KV 优化与零 Docker DeepSWE Meta-RSI 闭环。
 
-详细架构决策见 [`docs/adr/0002-agent-loop-evolution.md`](docs/adr/0002-agent-loop-evolution.md)、[`docs/adr/0003-tools-process-isolation.md`](docs/adr/0003-tools-process-isolation.md) 与 [`docs/adr/0004-context-plugin-extraction.md`](docs/adr/0004-context-plugin-extraction.md)。
+详细架构决策见 [`docs/adr/0002-agent-loop-evolution.md`](docs/adr/0002-agent-loop-evolution.md)、[`docs/adr/0003-tools-process-isolation.md`](docs/adr/0003-tools-process-isolation.md)、[`docs/adr/0004-context-plugin-extraction.md`](docs/adr/0004-context-plugin-extraction.md) 与 [`docs/adr/0005-permission-plugin.md`](docs/adr/0005-permission-plugin.md)。
 
 ## 本地实测快照（DeepSWE 12 题）
 
