@@ -1,5 +1,6 @@
 //! Corin Tier-1 `"tools@1"` service exposing workspace-confined filesystem & shell tools.
 
+use crate::coerce::coerce_arguments_against_schema;
 use crate::config::{validate_config, ToolsPluginConfig};
 use crate::error::{ToolExecOutcome, ToolsError, ToolsResult};
 use crate::fs_tools::{
@@ -8,6 +9,7 @@ use crate::fs_tools::{
     ReadLedger,
 };
 use crate::patch::{apply_patch_spec, exec_apply_patch};
+use crate::registry::{ToolHandler, ToolHandlerContext, ToolRegistry};
 use crate::sandbox::WorkspaceSandbox;
 use crate::shell::{
     exec_proc_kill, exec_proc_poll, exec_proc_start, exec_shell_with_sink, proc_kill_spec,
@@ -66,6 +68,7 @@ pub struct ToolsService {
     sandbox: Arc<WorkspaceSandbox>,
     read_ledger: Arc<ReadLedger>,
     bg_procs: Arc<BackgroundProcessRegistry>,
+    custom_tools: Arc<ToolRegistry>,
     plugin_ctx: Option<Ctx>,
 }
 
@@ -79,8 +82,24 @@ impl ToolsService {
             sandbox: Arc::new(sandbox),
             read_ledger: Arc::new(ReadLedger::default()),
             bg_procs: Arc::new(BackgroundProcessRegistry::default()),
+            custom_tools: Arc::new(ToolRegistry::default()),
             plugin_ctx: None,
         })
+    }
+
+    /// Register a lightweight custom [`ToolHandler`] on this service.
+    ///
+    /// Fails closed if the tool name is empty, already registered, or attempts to shadow a
+    /// built-in tool.
+    pub fn register_tool(&self, handler: Arc<dyn ToolHandler>) -> ToolsResult<String> {
+        let cfg = self.config();
+        self.custom_tools.register(&cfg, handler)
+    }
+
+    /// Builder-style helper to register a custom [`ToolHandler`] during construction.
+    pub fn with_tool(self, handler: Arc<dyn ToolHandler>) -> ToolsResult<Self> {
+        self.register_tool(handler)?;
+        Ok(self)
     }
 
     /// Terminate and reap all managed background processes owned by this service.
@@ -166,8 +185,29 @@ impl ToolsService {
         if self.has_session_store() {
             specs.push(read_artifact_spec());
         }
+        specs.extend(self.custom_tools.specs(&cfg));
         specs.sort_by(|a, b| a.definition.name.cmp(&b.definition.name));
         specs
+    }
+
+    fn schema_for_tool(&self, cfg: &ToolsPluginConfig, name: &str) -> Option<serde_json::Value> {
+        let spec = match name {
+            "apply_patch" => apply_patch_spec(),
+            "delete_file" => delete_file_spec(),
+            "edit_file" => edit_file_spec(),
+            "list_dir" => list_dir_spec(),
+            "proc_kill" => proc_kill_spec(),
+            "proc_poll" => proc_poll_spec(),
+            "proc_start" => proc_start_spec(cfg),
+            "read_artifact" => read_artifact_spec(),
+            "read_file" => read_file_spec(),
+            "read_image" => read_image_spec(),
+            "search_files" => search_files_spec(),
+            "shell" => shell_spec(cfg),
+            "write_file" => write_file_spec(),
+            other => self.custom_tools.get(other)?.spec(cfg),
+        };
+        Some(spec.definition.parameters)
     }
 
     /// Execute a single tool invocation with cooperative cancellation, offloading blocking
@@ -194,11 +234,14 @@ impl ToolsService {
 
     pub(crate) async fn execute_checked_with_sink(
         &self,
-        req: ToolExecutionRequest,
+        mut req: ToolExecutionRequest,
         cancel: CancelToken,
         sink: Option<&StreamSink>,
     ) -> ToolExecOutcome {
         let cfg = self.config();
+        if let Some(schema) = self.schema_for_tool(&cfg, &req.name) {
+            req.arguments = coerce_arguments_against_schema(&schema, req.arguments);
+        }
         let sandbox = Arc::clone(&self.sandbox);
         let ledger = Arc::clone(&self.read_ledger);
         let bg_procs = Arc::clone(&self.bg_procs);
@@ -318,9 +361,22 @@ impl ToolsService {
                 .await
             }
             "read_artifact" => self.exec_read_artifact(req, cancel).await,
-            other => ToolExecOutcome::Completed(ToolExecutionOutput::err_text(format!(
-                "unknown tool `{other}`"
-            ))),
+            other => {
+                if let Some(handler) = self.custom_tools.get(other) {
+                    let hctx = ToolHandlerContext {
+                        sandbox,
+                        config: cfg,
+                        session_id,
+                        run_id: req.run_id,
+                        timeout_ms: req.timeout_ms,
+                    };
+                    handler.execute(hctx, req.arguments, cancel).await
+                } else {
+                    ToolExecOutcome::Completed(ToolExecutionOutput::err_text(format!(
+                        "unknown tool `{other}`"
+                    )))
+                }
+            }
         }
     }
 

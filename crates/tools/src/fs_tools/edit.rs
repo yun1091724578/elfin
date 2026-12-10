@@ -97,29 +97,6 @@ pub(crate) fn exec_edit_file(
     }
 }
 
-/// Normalize common model argument quirks (stringified `edits` JSON or single-object `edits`)
-/// while keeping the advertised schema minimal (`path` + `edits[]`) and zero-copy on normal arrays.
-fn normalize_edit_args(mut args: Value) -> Value {
-    if let Some(obj) = args.as_object_mut() {
-        let needs_normalize = matches!(obj.get("edits"), Some(Value::String(_) | Value::Object(_)));
-        if needs_normalize {
-            if let Some(raw_edits) = obj.remove("edits") {
-                let normalized = match raw_edits {
-                    Value::String(s) => match serde_json::from_str::<Value>(&s) {
-                        Ok(parsed) if parsed.is_array() => parsed,
-                        Ok(parsed) if parsed.is_object() => Value::Array(vec![parsed]),
-                        _ => Value::String(s),
-                    },
-                    Value::Object(single) => Value::Array(vec![Value::Object(single)]),
-                    other => other,
-                };
-                obj.insert("edits".to_string(), normalized);
-            }
-        }
-    }
-    args
-}
-
 fn exec_edit_file_inner(
     sandbox: &WorkspaceSandbox,
     cfg: &ToolsPluginConfig,
@@ -135,7 +112,7 @@ fn exec_edit_file_inner(
     if cancel.is_cancelled() {
         return Err("edit_file cancelled".to_string());
     }
-    let parsed: EditFileArgs = match serde_json::from_value(normalize_edit_args(args)) {
+    let parsed: EditFileArgs = match serde_json::from_value(args) {
         Ok(a) => a,
         Err(e) => {
             return Ok(ToolExecutionOutput::err_text(format!(
@@ -833,7 +810,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn edit_file_schema_exposes_only_canonical_path_and_edits_while_runtime_normalizes() {
+    fn edit_file_schema_exposes_only_canonical_path_and_edits_while_coercion_handles_quirks() {
         let spec = edit_file_spec();
         let props = spec.definition.parameters["properties"]
             .as_object()
@@ -846,29 +823,39 @@ mod tests {
             json!(["path", "edits"])
         );
 
-        // Stringified JSON edits array normalizes cleanly.
-        let stringified = normalize_edit_args(json!({
-            "path": "a.rs",
-            "edits": r#"[{"old_text":"a","new_text":"b"}]"#
-        }));
+        let schema = &spec.definition.parameters;
+        let stringified = crate::coerce::coerce_arguments_against_schema(
+            schema,
+            json!({
+                "path": "a.rs",
+                "edits": r#"[{"old_text":"a","new_text":"b","replace_all":"true"}]"#
+            }),
+        );
         let parsed: EditFileArgs = serde_json::from_value(stringified).expect("parse stringified");
         assert_eq!(parsed.edits.as_ref().map(Vec::len), Some(1));
+        assert!(parsed.edits.as_ref().unwrap()[0].replace_all);
 
-        // Single-object edits normalizes into a 1-element array.
-        let single_obj = normalize_edit_args(json!({
-            "path": "a.rs",
-            "edits": { "old_text": "a", "new_text": "b" }
-        }));
+        let single_obj = crate::coerce::coerce_arguments_against_schema(
+            schema,
+            json!({
+                "path": "a.rs",
+                "edits": { "old_text": "a", "new_text": "b" }
+            }),
+        );
         let parsed2: EditFileArgs = serde_json::from_value(single_obj).expect("parse single obj");
         assert_eq!(parsed2.edits.as_ref().map(Vec::len), Some(1));
 
         // Legacy top-level old_text/new_text still parses at runtime for model fault-tolerance.
-        let legacy: EditFileArgs = serde_json::from_value(normalize_edit_args(json!({
-            "path": "a.rs",
-            "old_text": "a",
-            "new_text": "b"
-        })))
-        .expect("parse legacy");
+        let legacy: EditFileArgs =
+            serde_json::from_value(crate::coerce::coerce_arguments_against_schema(
+                schema,
+                json!({
+                    "path": "a.rs",
+                    "old_text": "a",
+                    "new_text": "b"
+                }),
+            ))
+            .expect("parse legacy");
         assert_eq!(legacy.old_text.as_deref(), Some("a"));
         assert_eq!(legacy.new_text.as_deref(), Some("b"));
     }

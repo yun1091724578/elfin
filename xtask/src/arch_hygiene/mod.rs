@@ -228,6 +228,12 @@ const INTRA_CRATE_MODULE_TIERS: &[ModuleTierSpec] = &[
     // --- tools ---
     ModuleTierSpec {
         crate_dir: "tools",
+        module_prefix: "coerce",
+        subtree: false,
+        tier: 0,
+    },
+    ModuleTierSpec {
+        crate_dir: "tools",
         module_prefix: "error",
         subtree: false,
         tier: 0,
@@ -260,6 +266,12 @@ const INTRA_CRATE_MODULE_TIERS: &[ModuleTierSpec] = &[
         crate_dir: "tools",
         module_prefix: "fs_tools",
         subtree: true,
+        tier: 2,
+    },
+    ModuleTierSpec {
+        crate_dir: "tools",
+        module_prefix: "registry",
+        subtree: false,
         tier: 2,
     },
     ModuleTierSpec {

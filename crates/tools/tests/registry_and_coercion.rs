@@ -1,0 +1,173 @@
+use corin::core::{BoxFuture, CancelToken};
+use elfin_ir::{ToolDefinition, ToolExecutionOutput, ToolExecutionRequest, ToolSpec};
+use elfin_tools::{
+    ToolExecOutcome, ToolHandler, ToolHandlerContext, ToolsPluginConfig, ToolsService,
+};
+use serde_json::{json, Value};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+struct TempWs(PathBuf);
+
+impl TempWs {
+    fn new(tag: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("elfin_reg_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).expect("create temp workspace");
+        Self(path)
+    }
+
+    fn path_str(&self) -> String {
+        self.0.to_string_lossy().into_owned()
+    }
+}
+
+impl Drop for TempWs {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn text_of(out: &ToolExecutionOutput) -> String {
+    out.content
+        .iter()
+        .filter_map(|c| match c {
+            elfin_ir::UserContent::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn exec_req(name: &str, arguments: Value) -> ToolExecutionRequest {
+    ToolExecutionRequest {
+        tool_call_id: format!("tc_{name}"),
+        name: name.to_string(),
+        arguments,
+        timeout_ms: None,
+        session_id: Some("sess-reg".to_string()),
+        run_id: Some("run-reg".to_string()),
+    }
+}
+
+#[tokio::test]
+async fn unified_schema_coercion_and_custom_tool_handler_registration() {
+    struct CountLinesTool;
+    impl ToolHandler for CountLinesTool {
+        fn spec(&self, _cfg: &ToolsPluginConfig) -> ToolSpec {
+            ToolSpec::read_only_parallel(ToolDefinition {
+                name: "count_lines".to_string(),
+                description: "Count lines with an optional minimum threshold.".to_string(),
+                parameters: json!({
+                    "type": "object",
+                    "required": ["path"],
+                    "properties": {
+                        "path": { "type": "string" },
+                        "min_lines": { "type": "integer" },
+                        "verbose": { "type": "boolean" }
+                    },
+                    "additionalProperties": false
+                }),
+                strict: None,
+            })
+            .with_source("custom")
+        }
+
+        fn execute(
+            &self,
+            _ctx: ToolHandlerContext,
+            args: Value,
+            _cancel: CancelToken,
+        ) -> BoxFuture<ToolExecOutcome> {
+            Box::pin(async move {
+                let min = args["min_lines"].as_i64().unwrap_or(0);
+                let verbose = args["verbose"].as_bool().unwrap_or(false);
+                ToolExecOutcome::Completed(ToolExecutionOutput::ok_text(format!(
+                    "path={} min={min} verbose={verbose}",
+                    args["path"].as_str().unwrap_or("")
+                )))
+            })
+        }
+    }
+
+    struct ShadowBuiltinTool;
+    impl ToolHandler for ShadowBuiltinTool {
+        fn spec(&self, _cfg: &ToolsPluginConfig) -> ToolSpec {
+            ToolSpec::read_only_parallel(ToolDefinition {
+                name: "read_file".to_string(),
+                description: "illegal shadow".to_string(),
+                parameters: json!({ "type": "object" }),
+                strict: None,
+            })
+        }
+        fn execute(
+            &self,
+            _ctx: ToolHandlerContext,
+            _args: Value,
+            _cancel: CancelToken,
+        ) -> BoxFuture<ToolExecOutcome> {
+            Box::pin(async { ToolExecOutcome::Completed(ToolExecutionOutput::ok_text("bad")) })
+        }
+    }
+
+    let ws = TempWs::new("coercion_and_registry");
+    std::fs::write(ws.0.join("sample.txt"), "L1\nL2\nL3\nL4\n").unwrap();
+
+    let svc = ToolsService::new(ToolsPluginConfig::default().with_workspace_root(ws.path_str()))
+        .expect("create tools service")
+        .with_tool(Arc::new(CountLinesTool))
+        .expect("register custom tool");
+
+    // 1. Built-in shadowing and duplicate registration both fail closed.
+    assert!(svc.register_tool(Arc::new(ShadowBuiltinTool)).is_err());
+    assert!(svc.register_tool(Arc::new(CountLinesTool)).is_err());
+
+    // 2. Custom tool appears in canonical list() and receives coerced arguments.
+    assert!(svc
+        .list()
+        .iter()
+        .any(|s| s.definition.name == "count_lines"));
+    let custom_out = svc
+        .execute(
+            exec_req(
+                "count_lines",
+                json!({ "path": "sample.txt", "min_lines": "5", "verbose": "true" }),
+            ),
+            CancelToken::new(),
+        )
+        .await;
+    assert!(!custom_out.is_error, "{}", text_of(&custom_out));
+    assert_eq!(text_of(&custom_out), "path=sample.txt min=5 verbose=true");
+
+    // 3. Built-in read_file & edit_file both inherit unified schema-aware coercion.
+    let read_coerced = svc
+        .execute(
+            exec_req(
+                "read_file",
+                json!({ "path": "sample.txt", "offset": "2", "limit": "2", "outline": "false" }),
+            ),
+            CancelToken::new(),
+        )
+        .await;
+    assert!(!read_coerced.is_error, "{}", text_of(&read_coerced));
+    assert!(text_of(&read_coerced).contains("2: L2"));
+    assert!(text_of(&read_coerced).contains("3: L3"));
+
+    let edit_coerced = svc
+        .execute(
+            exec_req(
+                "edit_file",
+                json!({
+                    "path": "sample.txt",
+                    "edits": r#"{"old_text":"L2","new_text":"L2_MOD","replace_all":"false"}"#
+                }),
+            ),
+            CancelToken::new(),
+        )
+        .await;
+    assert!(!edit_coerced.is_error, "{}", text_of(&edit_coerced));
+    assert_eq!(
+        std::fs::read_to_string(ws.0.join("sample.txt")).unwrap(),
+        "L1\nL2_MOD\nL3\nL4\n"
+    );
+}

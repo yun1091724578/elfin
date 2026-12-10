@@ -17,6 +17,7 @@
 //!   resource-limit, and credential isolation via a supervised `elfin-tools-worker` subprocess)
 //! - Stdio MCP client [`McpToolsPlugin`] / [`McpToolsService`] + [`CompositeToolsPlugin`]
 
+pub mod coerce;
 pub mod composite;
 pub mod config;
 pub mod error;
@@ -25,6 +26,7 @@ mod gitignore;
 pub mod mcp;
 mod patch;
 pub mod plugin;
+pub mod registry;
 pub mod remote;
 pub mod sandbox;
 pub mod service;
@@ -32,6 +34,7 @@ mod shell;
 pub(crate) mod wire_dispatch;
 mod write_tool;
 
+pub use coerce::coerce_arguments_against_schema;
 pub use composite::{CompositeToolsPlugin, CompositeToolsService};
 pub use config::{default_shell_env_allowlist, validate_config, ToolsPluginConfig};
 pub use corin_process::{
@@ -47,6 +50,7 @@ pub use mcp::{
     McpToolsPlugin, McpToolsPluginConfig, McpToolsService,
 };
 pub use plugin::ToolsPlugin;
+pub use registry::{ToolHandler, ToolHandlerContext};
 pub use remote::supervisor::{WorkerSpec, WorkerSupervisor};
 pub use remote::wire::{
     WireErrorCodes, DEFAULT_MAX_FRAME_BYTES, DEFAULT_WIRE_PROTOCOL_VERSION, MAX_ALLOWED_FRAME_BYTES,
