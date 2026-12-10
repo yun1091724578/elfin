@@ -1489,4 +1489,67 @@ async fn step1_session_ledger_streaming_read_ancestor_gitignore_diff_and_shell_e
     assert_eq!(meta["timed_out"].as_bool(), Some(false));
     assert!(meta["duration_ms"].as_u64().is_some());
     assert!(meta["shell_program"].as_str().is_some());
+
+    // 5. Toolchain hijack env vars (e.g. RUSTC_WRAPPER) are blocked.
+    let hijack_env = svc
+        .execute(
+            exec_req(
+                "shell",
+                json!({ "command": "echo hi", "env": { "RUSTC_WRAPPER": "evil" } }),
+            ),
+            CancelToken::new(),
+        )
+        .await;
+    assert!(hijack_env.is_error, "{}", text_of(&hijack_env));
+
+    // 6. Streaming read_file handles an oversized single-line file in O(1) memory & honors cancel.
+    let huge_one_liner = format!("START_{}_END", "A".repeat(4096));
+    std::fs::write(ws.path().join("oneline.json"), &huge_one_liner).unwrap();
+    let one_line_read = svc
+        .execute(
+            exec_req(
+                "read_file",
+                json!({ "path": "oneline.json", "offset": 1, "limit": 5 }),
+            ),
+            CancelToken::new(),
+        )
+        .await;
+    assert!(!one_line_read.is_error, "{}", text_of(&one_line_read));
+    assert!(text_of(&one_line_read).contains("1: START_"));
+    assert_eq!(
+        one_line_read
+            .metadata
+            .as_ref()
+            .and_then(|m| m["streamed"].as_bool()),
+        Some(true)
+    );
+    let pre_cancelled = svc
+        .execute_checked(
+            exec_req("read_file", json!({ "path": "oneline.json" })),
+            CancelToken::already_cancelled(),
+        )
+        .await;
+    assert!(matches!(
+        pre_cancelled,
+        elfin_tools::ToolExecOutcome::Cancelled { .. }
+    ));
+
+    // 7. shell_spec dynamically reflects configured shell_program (pwsh).
+    let pwsh_svc = ToolsService::new(ToolsPluginConfig {
+        workspace_root: Some(ws.path().to_string_lossy().into_owned()),
+        enable_shell: true,
+        shell_program: Some("pwsh".to_string()),
+        ..Default::default()
+    })
+    .unwrap();
+    let shell_tool = pwsh_svc
+        .list()
+        .into_iter()
+        .find(|t| t.definition.name == "shell")
+        .expect("shell tool");
+    assert!(
+        shell_tool.definition.description.contains("PowerShell"),
+        "{}",
+        shell_tool.definition.description
+    );
 }

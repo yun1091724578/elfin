@@ -409,6 +409,16 @@ pub fn rule_matches(rule: &PermissionRule, tool_name: &str, arguments: &Value) -
         }
     }
     if let Some(prefix) = rule.command_prefix.as_deref() {
+        // Fail-closed: an Allow rule scoped only to `command_prefix` must not auto-approve calls
+        // that also inject arbitrary per-call `env` overrides (which can hijack toolchains/interpreters).
+        if rule.effect == elfin_ir::PermissionRuleEffect::Allow
+            && arguments
+                .get("env")
+                .and_then(Value::as_object)
+                .is_some_and(|m| !m.is_empty())
+        {
+            return false;
+        }
         let Some(cmd) = arguments.get("command").and_then(Value::as_str) else {
             return false;
         };
@@ -549,6 +559,12 @@ mod tests {
             &rule,
             "shell",
             &json!({ "command": "git status 2>&1" })
+        ));
+        // Non-empty `env` overrides cannot piggyback on a `command_prefix` Allow rule.
+        assert!(!rule_matches(
+            &rule,
+            "shell",
+            &json!({ "command": "git status", "env": { "GIT_EXTERNAL_DIFF": "evil" } })
         ));
     }
 

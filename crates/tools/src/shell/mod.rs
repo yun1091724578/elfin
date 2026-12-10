@@ -47,11 +47,12 @@ use tokio::time::Instant;
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 const POLL_INTERVAL: Duration = Duration::from_millis(15);
 
-pub(crate) fn shell_spec() -> ToolSpec {
-    let description = if cfg!(windows) {
-        "Run a single-line Windows cmd.exe command in workspace (use search_files/read_file/edit_file instead of Unix grep/ls/cat/sed/head)."
-    } else {
-        "Run a sh -c command in workspace with timeout and cancellation."
+pub(crate) fn shell_spec(cfg: &ToolsPluginConfig) -> ToolSpec {
+    let description = match resolve_shell_program(cfg) {
+        "cmd" => "Run a single-line Windows cmd.exe command in workspace (use search_files/read_file/edit_file instead of Unix grep/ls/cat/sed/head).",
+        "pwsh" | "powershell" => "Run a PowerShell command (single-line or multi-line) in workspace with timeout and cancellation.",
+        "bash" => "Run a bash -c command in workspace with timeout and cancellation.",
+        _ => "Run a sh -c command in workspace with timeout and cancellation.",
     };
     ToolSpec::serial(ToolDefinition {
         name: "shell".to_string(),

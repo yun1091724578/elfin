@@ -84,22 +84,41 @@ pub(crate) fn exec_read_file(
     cfg: &ToolsPluginConfig,
     read_ledger: ScopedReadLedger<'_>,
     args: Value,
-) -> ToolExecutionOutput {
+    cancel: &CancelToken,
+) -> ToolExecOutcome {
+    if cancel.is_cancelled() {
+        return ToolExecOutcome::Cancelled {
+            certainty: "not_executed",
+            message: "read_file cancelled".to_string(),
+        };
+    }
+    exec_read_file_inner(sandbox, cfg, read_ledger, args, cancel)
+}
+
+fn exec_read_file_inner(
+    sandbox: &WorkspaceSandbox,
+    cfg: &ToolsPluginConfig,
+    read_ledger: ScopedReadLedger<'_>,
+    args: Value,
+    cancel: &CancelToken,
+) -> ToolExecOutcome {
     let parsed: ReadFileArgs = match serde_json::from_value(args) {
         Ok(a) => a,
         Err(e) => {
-            return ToolExecutionOutput::err_text(format!("invalid read_file arguments: {e}"))
+            return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(format!(
+                "invalid read_file arguments: {e}"
+            )));
         }
     };
     let path = match sandbox.resolve_existing(&parsed.path) {
         Ok(p) => p,
-        Err(e) => return ToolExecutionOutput::err_text(e.to_string()),
+        Err(e) => return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(e.to_string())),
     };
     if path.is_dir() {
-        return ToolExecutionOutput::err_text(format!(
+        return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(format!(
             "`{}` is a directory; use `search_files` to inspect directory contents",
             sandbox.display_rel(&path)
-        ));
+        )));
     }
     let offset = parsed.offset.unwrap_or(1).max(1);
     let limit = parsed
@@ -111,26 +130,32 @@ pub(crate) fn exec_read_file(
     let (meta, text) = match read_text_file_bounded(&path, cfg.max_file_bytes) {
         Ok(res) => res,
         Err(ReadTextError::NotRegularFile) => {
-            return ToolExecutionOutput::err_text(format!("`{rel}` is not a regular file"));
+            return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(format!(
+                "`{rel}` is not a regular file"
+            )));
         }
         Err(ReadTextError::TooLarge { len, limit: max_b }) => {
             if !parsed.outline {
-                return read_file_streaming_window(&path, &rel, len, offset, limit);
+                return read_file_streaming_window(&path, &rel, len, offset, limit, cancel);
             }
-            return ToolExecutionOutput::err_text(format!(
+            return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(format!(
                 "file `{rel}` is {len} bytes, exceeding max_file_bytes ({max_b})"
-            ));
+            )));
         }
         Err(ReadTextError::Binary) => {
-            return ToolExecutionOutput::err_text(format!(
+            return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(format!(
                 "file `{rel}` appears to be binary (contains NUL byte) and cannot be read as UTF-8 text"
-            ));
+            )));
         }
         Err(ReadTextError::InvalidUtf8) => {
-            return ToolExecutionOutput::err_text(format!("file `{rel}` is not valid UTF-8 text"));
+            return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(format!(
+                "file `{rel}` is not valid UTF-8 text"
+            )));
         }
         Err(ReadTextError::Io(e)) => {
-            return ToolExecutionOutput::err_text(format!("failed to read file: {e}"));
+            return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(format!(
+                "failed to read file: {e}"
+            )));
         }
     };
 
@@ -144,49 +169,55 @@ pub(crate) fn exec_read_file(
 
     if parsed.outline {
         if lines.is_empty() {
-            return ToolExecutionOutput::ok_text(format!("[outline: {rel} | empty (0 lines)]"))
+            return ToolExecOutcome::Completed(
+                ToolExecutionOutput::ok_text(format!("[outline: {rel} | empty (0 lines)]"))
+                    .with_metadata(json!({
+                        "path": rel,
+                        "offset": offset,
+                        "lines_returned": 0,
+                        "total_lines": 0,
+                        "truncated": false,
+                        "outline": true,
+                    })),
+            );
+        }
+        if offset > lines.len() {
+            return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(format!(
+                "offset {offset} exceeds total line count ({}) of `{rel}`",
+                lines.len()
+            )));
+        }
+        return ToolExecOutcome::Completed(
+            render_file_outline(&rel, &path, &lines, offset, limit).with_metadata(json!({
+                "path": rel,
+                "offset": offset,
+                "total_lines": lines.len(),
+                "outline": true,
+            })),
+        );
+    }
+
+    if lines.is_empty() {
+        read_ledger.record(path.clone(), &meta, text.as_bytes());
+        let bom_tag = if has_bom { " | BOM" } else { "" };
+        return ToolExecOutcome::Completed(
+            ToolExecutionOutput::ok_text(format!("[file: {rel} | empty (0 lines){bom_tag}]"))
                 .with_metadata(json!({
                     "path": rel,
                     "offset": offset,
                     "lines_returned": 0,
                     "total_lines": 0,
                     "truncated": false,
-                    "outline": true,
-                }));
-        }
-        if offset > lines.len() {
-            return ToolExecutionOutput::err_text(format!(
-                "offset {offset} exceeds total line count ({}) of `{rel}`",
-                lines.len()
-            ));
-        }
-        return render_file_outline(&rel, &path, &lines, offset, limit).with_metadata(json!({
-            "path": rel,
-            "offset": offset,
-            "total_lines": lines.len(),
-            "outline": true,
-        }));
-    }
-
-    if lines.is_empty() {
-        read_ledger.record(path.clone(), &meta, text.as_bytes());
-        let bom_tag = if has_bom { " | BOM" } else { "" };
-        return ToolExecutionOutput::ok_text(format!("[file: {rel} | empty (0 lines){bom_tag}]"))
-            .with_metadata(json!({
-                "path": rel,
-                "offset": offset,
-                "lines_returned": 0,
-                "total_lines": 0,
-                "truncated": false,
-                "outline": false,
-            }));
+                    "outline": false,
+                })),
+        );
     }
 
     let total = lines.len();
     if offset > total {
-        return ToolExecutionOutput::err_text(format!(
+        return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(format!(
             "offset {offset} exceeds total line count ({total}) of `{rel}`"
-        ));
+        )));
     }
 
     read_ledger.record(path.clone(), &meta, text.as_bytes());
@@ -228,74 +259,130 @@ pub(crate) fn exec_read_file(
             end_idx + 1
         ));
     }
-    ToolExecutionOutput::ok_text(out).with_metadata(json!({
+    ToolExecOutcome::Completed(ToolExecutionOutput::ok_text(out).with_metadata(json!({
         "path": rel,
         "offset": offset,
         "lines_returned": end_idx - start_idx,
         "total_lines": total,
         "truncated": end_idx < total,
         "outline": false,
-    }))
+    })))
+}
+
+/// Read one line from `reader` in strictly bounded O(1) memory, retaining at most `keep_max_bytes`
+/// into `out` and streaming/discarding any excess tail bytes up to `\n` or EOF.
+fn read_bounded_line_bytes<R: std::io::BufRead>(
+    reader: &mut R,
+    keep_max_bytes: usize,
+    out: &mut Vec<u8>,
+) -> std::io::Result<bool> {
+    out.clear();
+    let mut saw_any = false;
+    loop {
+        let buf = reader.fill_buf()?;
+        if buf.is_empty() {
+            return Ok(saw_any);
+        }
+        saw_any = true;
+        let (chunk, done) = match buf.iter().position(|&b| b == b'\n') {
+            Some(pos) => (&buf[..=pos], true),
+            None => (buf, false),
+        };
+        let remaining_cap = keep_max_bytes.saturating_sub(out.len());
+        if remaining_cap > 0 {
+            let take = chunk.len().min(remaining_cap);
+            out.extend_from_slice(&chunk[..take]);
+        }
+        let consume_len = chunk.len();
+        reader.consume(consume_len);
+        if done {
+            return Ok(true);
+        }
+    }
 }
 
 /// Stream a bounded line window directly from an oversized UTF-8 file (> `max_file_bytes`)
-/// without loading the entire file into memory.
+/// in strictly O(1) line memory with cooperative cancellation.
 fn read_file_streaming_window(
     path: &Path,
     rel: &str,
     file_bytes: u64,
     offset: usize,
     limit: usize,
-) -> ToolExecutionOutput {
-    use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+    cancel: &CancelToken,
+) -> ToolExecOutcome {
+    use std::io::{BufReader, Read, Seek, SeekFrom};
 
     let mut file = match std::fs::File::open(path) {
         Ok(f) => f,
-        Err(e) => return ToolExecutionOutput::err_text(format!("failed to read file: {e}")),
+        Err(e) => {
+            return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(format!(
+                "failed to read file: {e}"
+            )));
+        }
     };
     let mut probe = Vec::with_capacity(BINARY_PROBE_BYTES);
     if let Err(e) = Read::by_ref(&mut file)
         .take(BINARY_PROBE_BYTES as u64)
         .read_to_end(&mut probe)
     {
-        return ToolExecutionOutput::err_text(format!("failed to probe file: {e}"));
+        return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(format!(
+            "failed to probe file: {e}"
+        )));
     }
     if is_binary_bytes(&probe) {
-        return ToolExecutionOutput::err_text(format!(
+        return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(format!(
             "file `{rel}` appears to be binary (contains NUL byte) and cannot be read as UTF-8 text"
-        ));
+        )));
     }
     if let Err(e) = file.seek(SeekFrom::Start(0)) {
-        return ToolExecutionOutput::err_text(format!("failed to seek file: {e}"));
+        return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(format!(
+            "failed to seek file: {e}"
+        )));
     }
 
+    let keep_line_cap = MAX_READ_LINE_BYTES.saturating_add(64);
     let mut reader = BufReader::new(file);
-    let mut line_buf = String::new();
+    let mut raw_line = Vec::with_capacity(keep_line_cap.min(4096));
     let mut cur_line = 0usize;
     let mut collected: Vec<(usize, String)> = Vec::new();
     let mut page_bytes = 0usize;
     let mut has_more = false;
 
     loop {
-        line_buf.clear();
-        let n = match reader.read_line(&mut line_buf) {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
-                return ToolExecutionOutput::err_text(format!(
-                    "file `{rel}` is not valid UTF-8 text"
-                ));
-            }
+        if cur_line.is_multiple_of(256) && cancel.is_cancelled() {
+            return ToolExecOutcome::Cancelled {
+                certainty: "not_executed",
+                message: "read_file cancelled".to_string(),
+            };
+        }
+        let read_ok = match read_bounded_line_bytes(&mut reader, keep_line_cap, &mut raw_line) {
+            Ok(has_line) => has_line,
             Err(e) => {
-                return ToolExecutionOutput::err_text(format!("failed to read file: {e}"));
+                return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(format!(
+                    "failed to read file: {e}"
+                )));
             }
         };
-        let _ = n;
+        if !read_ok {
+            break;
+        }
         cur_line += 1;
         if cur_line < offset {
             continue;
         }
-        let mut trimmed = line_buf.trim_end_matches(['\r', '\n']);
+        let valid_bytes = match std::str::from_utf8(&raw_line) {
+            Ok(s) => s,
+            Err(err) if err.error_len().is_none() => {
+                std::str::from_utf8(&raw_line[..err.valid_up_to()]).unwrap_or("")
+            }
+            Err(_) => {
+                return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(format!(
+                    "file `{rel}` is not valid UTF-8 text"
+                )));
+            }
+        };
+        let mut trimmed = valid_bytes.trim_end_matches(['\r', '\n']);
         if cur_line == 1 {
             if let Some(stripped) = trimmed.strip_prefix('\u{feff}') {
                 trimmed = stripped;
@@ -316,9 +403,9 @@ fn read_file_streaming_window(
     }
 
     if collected.is_empty() {
-        return ToolExecutionOutput::err_text(format!(
+        return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(format!(
             "offset {offset} exceeds total line count ({cur_line}) of `{rel}`"
-        ));
+        )));
     }
 
     let end_line = collected.last().map_or(offset, |(n, _)| *n);
@@ -333,7 +420,7 @@ fn read_file_streaming_window(
             end_line + 1
         ));
     }
-    ToolExecutionOutput::ok_text(out).with_metadata(json!({
+    ToolExecOutcome::Completed(ToolExecutionOutput::ok_text(out).with_metadata(json!({
         "path": rel,
         "offset": offset,
         "lines_returned": collected.len(),
@@ -342,7 +429,7 @@ fn read_file_streaming_window(
         "streamed": true,
         "file_bytes": file_bytes,
         "outline": false,
-    }))
+    })))
 }
 
 #[derive(Clone, Copy)]

@@ -55,7 +55,24 @@ pub(crate) fn validate_shell_env_overrides(env: &BTreeMap<String, String>) -> Re
                 | "BASH_ENV"
                 | "PROMPT_COMMAND"
                 | "PS4"
+                | "ZDOTDIR"
+                | "SHELLOPTS"
+                | "RUSTC_WRAPPER"
+                | "CARGO_BUILD_RUSTC_WRAPPER"
+                | "NODE_OPTIONS"
+                | "PYTHONPATH"
+                | "PYTHONSTARTUP"
+                | "RUBYOPT"
+                | "PERL5OPT"
+                | "GIT_SSH_COMMAND"
+                | "GIT_EXTERNAL_DIFF"
+                | "GIT_PAGER"
+                | "PAGER"
+                | "EDITOR"
+                | "VISUAL"
+                | "BROWSER"
         ) || upper.starts_with("DYLD_")
+            || upper.starts_with("BASH_FUNC_")
         {
             return Err(format!(
                 "overriding protected environment variable `{k}` is not permitted"

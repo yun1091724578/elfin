@@ -143,7 +143,7 @@ impl ToolsService {
             specs.push(write_file_spec());
         }
         if cfg.enable_shell {
-            specs.push(shell_spec());
+            specs.push(shell_spec(&cfg));
         }
         if self.has_session_store() {
             specs.push(read_artifact_spec());
@@ -204,13 +204,14 @@ impl ToolsService {
                 .await
             }
             "read_file" => {
-                run_blocking_read_tool(cancel, move |_| {
-                    ToolExecOutcome::Completed(exec_read_file(
+                run_blocking_read_tool(cancel, move |task_cancel| {
+                    exec_read_file(
                         &sandbox,
                         &cfg,
                         ledger.for_session(session_id.as_deref()),
                         req.arguments,
-                    ))
+                        task_cancel,
+                    )
                 })
                 .await
             }

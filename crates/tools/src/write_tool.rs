@@ -323,9 +323,14 @@ pub(crate) fn exec_delete_file(
         }
     };
     let is_symlink = meta.file_type().is_symlink();
-    if !is_symlink && meta.is_dir() {
+    if meta.is_dir() {
+        let kind = if is_symlink {
+            "directory symlink"
+        } else {
+            "directory"
+        };
         return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(format!(
-            "delete_file only deletes files, not directory `{rel}`"
+            "delete_file only deletes files or file symlinks, not {kind} `{rel}`"
         )));
     }
     if cancel.is_cancelled() {

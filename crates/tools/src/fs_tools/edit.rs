@@ -207,10 +207,20 @@ fn exec_edit_file_inner(
             read_ledger.record(canon, &meta, new_text.as_bytes());
         }
         let line_count = new_text.lines().count();
-        return Ok(ToolExecutionOutput::ok_text(format!(
-            "[created: {rel} ({} bytes, {line_count} lines)]",
-            new_text.len()
-        )));
+        return Ok(edit_ok_output(
+            format!(
+                "[created: {rel} ({} bytes, {line_count} lines)]",
+                new_text.len()
+            ),
+            EditOkMeta {
+                path: &rel,
+                hunks_applied: 0,
+                created: true,
+                overwrote: false,
+                old_lines: 0,
+                new_lines: line_count,
+            },
+        ));
     }
 
     if target.is_dir() {
@@ -313,9 +323,17 @@ fn exec_edit_file_inner(
         })? {
             return Ok(err_out);
         }
-        return Ok(ToolExecutionOutput::ok_text(format!(
-            "[overwrote: {rel} | {old_lines} -> {new_lines} lines]"
-        )));
+        return Ok(edit_ok_output(
+            format!("[overwrote: {rel} | {old_lines} -> {new_lines} lines]"),
+            EditOkMeta {
+                path: &rel,
+                hunks_applied: 0,
+                created: false,
+                overwrote: true,
+                old_lines,
+                new_lines,
+            },
+        ));
     }
 
     if let Some(hunks) = parsed.edits {
@@ -399,9 +417,19 @@ fn exec_edit_file_inner(
         } else {
             format!(" ({})", hunk_ranges.join(", "))
         };
-        return Ok(ToolExecutionOutput::ok_text(format!(
-            "[edited: {rel} | applied {total_hunks} hunk(s), replaced {total_replaced} occurrence(s), {old_lines} -> {new_lines} lines{range_note}]"
-        )));
+        return Ok(edit_ok_output(
+            format!(
+                "[edited: {rel} | applied {total_hunks} hunk(s), replaced {total_replaced} occurrence(s), {old_lines} -> {new_lines} lines{range_note}]"
+            ),
+            EditOkMeta {
+                path: &rel,
+                hunks_applied: total_hunks,
+                created: false,
+                overwrote: false,
+                old_lines,
+                new_lines,
+            },
+        ));
     }
 
     let old_text = match parsed.old_text.as_deref() {
@@ -480,17 +508,39 @@ fn exec_edit_file_inner(
     }
 
     let diff_preview = format_compact_diff(&norm_old, &norm_new);
-    Ok(ToolExecutionOutput::ok_text(format!(
-        "[edited: {rel} | replaced {matches} occurrence(s), {old_lines} -> {new_lines} lines{range_note}]{diff_preview}"
+    Ok(edit_ok_output(
+        format!(
+            "[edited: {rel} | replaced {matches} occurrence(s), {old_lines} -> {new_lines} lines{range_note}]{diff_preview}"
+        ),
+        EditOkMeta {
+            path: &rel,
+            hunks_applied: replaced_count,
+            created: false,
+            overwrote: false,
+            old_lines,
+            new_lines,
+        },
     ))
-    .with_metadata(json!({
-        "path": rel,
-        "hunks_applied": replaced_count,
-        "created": false,
-        "overwrote": false,
-        "old_lines": old_lines,
-        "new_lines": new_lines,
-    })))
+}
+
+struct EditOkMeta<'a> {
+    path: &'a str,
+    hunks_applied: usize,
+    created: bool,
+    overwrote: bool,
+    old_lines: usize,
+    new_lines: usize,
+}
+
+fn edit_ok_output(text: String, meta: EditOkMeta<'_>) -> ToolExecutionOutput {
+    ToolExecutionOutput::ok_text(text).with_metadata(json!({
+        "path": meta.path,
+        "hunks_applied": meta.hunks_applied,
+        "created": meta.created,
+        "overwrote": meta.overwrote,
+        "old_lines": meta.old_lines,
+        "new_lines": meta.new_lines,
+    }))
 }
 
 fn format_compact_diff(old: &str, new: &str) -> String {
