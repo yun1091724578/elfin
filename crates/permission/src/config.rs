@@ -4,7 +4,7 @@ use elfin_ir::{PermissionMode, PermissionRule};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-/// Hot-reloadable fields supported by [`crate::PermissionPlugin::apply_volatile`].
+/// Hot-reloadable fields supported by `PermissionPlugin` via [`corin::core::Plugin::apply_volatile`].
 pub const PERMISSION_VOLATILE_PATHS: &[&str] = &[
     "mode",
     "auto_allow_readonly_shell",

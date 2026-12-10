@@ -505,7 +505,8 @@ def case_tui():
     c.checks.eq(r["exit"], 0, "exit code 0")
     for glyph in ["╭", "╰", "│"]:
         c.checks.contains(out, glyph, f"TUI frame contains {glyph}")
-    c.checks.contains(out, "elfin v0.1.0", "TUI title/version")
+    c.checks.contains(out, "╭─ elfin ─", "TUI title header")
+    c.checks.contains(out, "perm: auto", "TUI permission mode badge")
     c.checks.contains(out, "tokens: in=", "TUI header token counters")
     c.checks.contains(out, "elfin [", "TUI prompt prefix")
     c.checks.contains(out, "assistant › tui answer", "TUI assistant prefix")
@@ -795,11 +796,52 @@ def _edit_case(name, stdin_text, args_extra, expect_change, expect_prompt):
     return c.save("PASS" if c.checks.passed else "FAIL", wall_ms=r["wall_ms"])
 
 
+def _delete_approval_case(name, stdin_text, args_extra, expect_deleted, expect_prompt):
+    c = CaseRunner(name, "tools")
+    ws = os.path.join(c.dir, "ws")
+    os.makedirs(ws, exist_ok=True)
+    target = os.path.join(ws, "note.txt")
+    with open(target, "w", encoding="utf-8") as f:
+        f.write("before\n")
+    steps = [
+        tool_step("read_file", {"path": "note.txt"}, call_id="call_0",
+                  prompt_tokens=300, completion_tokens=6),
+        tool_step("delete_file", {"path": "note.txt"}, call_id="call_1",
+                  prompt_tokens=400, completion_tokens=8),
+        text_steps(1, content=("done",))[0],
+    ]
+    r = c.run(["--workspace", ws] + args_extra + ["-p", "delete"], steps=steps,
+              stdin_text=stdin_text)
+    exists = os.path.exists(target)
+    c.checks.eq(r["exit"], 0, "exit code 0")
+    if expect_prompt:
+        c.checks.contains(r["stdout"], "tool=`delete_file`", "approval prompt shown")
+        c.checks.contains(r["stdout"], "[approve?", "approval banner shown")
+    else:
+        c.checks.not_contains(r["stdout"], "[approve?]", "no approval prompt")
+    if expect_deleted:
+        c.checks.ok(not exists, "file deleted after approval")
+        c.checks.contains(r["stdout"], "[tool ok] delete_file", "tool ok")
+    else:
+        c.checks.ok(exists, "file preserved (fail-closed)")
+        c.checks.contains(r["stdout"], "[tool err] delete_file", "tool error surfaced")
+    return c.save("PASS" if c.checks.passed else "FAIL", wall_ms=r["wall_ms"])
+
+
 def case_tools_edit():
     out = []
-    out.append(_edit_case("tool_edit_denied_eof", None, ["--no-color"], False, True))
-    out.append(_edit_case("tool_edit_denied_n", "n\n", ["--no-color"], False, True))
-    out.append(_edit_case("tool_edit_approved_y", "y\n", ["--no-color"], True, True))
+    # Under PermissionMode::AcceptEdits, destructive delete_file requires explicit interactive approval.
+    out.append(_delete_approval_case(
+        "tool_delete_denied_eof", None, ["--permission-mode", "accept-edits", "--no-color"],
+        False, True))
+    out.append(_delete_approval_case(
+        "tool_delete_denied_n", "n\n", ["--permission-mode", "accept-edits", "--no-color"],
+        False, True))
+    out.append(_delete_approval_case(
+        "tool_delete_approved_y", "y\n", ["--permission-mode", "accept-edits", "--no-color"],
+        True, True))
+    # Default PermissionMode::Auto auto-approves workspace edit_file without prompting.
+    out.append(_edit_case("tool_edit_auto_default", None, ["--no-color"], True, False))
     out.append(_edit_case("tool_edit_allow_all", None, ["--dangerously-allow-all", "--no-color"],
                           True, False))
     return out
@@ -886,14 +928,14 @@ def case_read_only():
 
 def case_shell():
     out = []
-    c = CaseRunner("tool_shell_default_off", "tools")
+    c = CaseRunner("tool_shell_disabled_via_no_shell", "tools")
     ws = os.path.join(c.dir, "ws")
     os.makedirs(ws, exist_ok=True)
     steps = [tool_step("shell", {"command": "echo hi"}), text_steps(1)[0]]
-    r = c.run(["--workspace", ws, "-p", "shell"], steps=steps)
+    r = c.run(["--workspace", ws, "--no-shell", "-p", "shell"], steps=steps)
     tools = r["requests"][0]["tool_names"] if r["requests"] else []
     c.checks.eq(r["exit"], 0, "exit code 0")
-    c.checks.ok("shell" not in tools, "shell tool not exposed by default", tools)
+    c.checks.ok("shell" not in tools, "shell tool not exposed with --no-shell", tools)
     c.checks.contains(r["stdout"], "[tool err] shell", "shell call rejected")
     out.append(c.save("PASS" if c.checks.passed else "FAIL", wall_ms=r["wall_ms"]))
 
@@ -902,12 +944,12 @@ def case_shell():
     os.makedirs(ws, exist_ok=True)
     steps = [tool_step("shell", {"command": "echo elfin-shell-ok"}),
              text_steps(1, content=("ran",))[0]]
-    r = c.run(["--workspace", ws, "--enable-shell", "-p", "shell"], steps=steps,
+    r = c.run(["--workspace", ws, "--permission-mode", "accept-edits", "-p", "shell"], steps=steps,
               stdin_text="y\n")
     tools = r["requests"][0]["tool_names"] if r["requests"] else []
     second = json.dumps(r["requests"][1]["body"]["messages"]) if len(r["requests"]) > 1 else ""
     c.checks.eq(r["exit"], 0, "exit code 0")
-    c.checks.ok("shell" in tools, "shell tool exposed with --enable-shell", tools)
+    c.checks.ok("shell" in tools, "shell tool exposed by default in CLI", tools)
     c.checks.contains(r["stdout"], "[tool ok] shell", "shell executed ok")
     c.checks.contains(second, "elfin-shell-ok", "stdout captured into tool result")
     out.append(c.save("PASS" if c.checks.passed else "FAIL", wall_ms=r["wall_ms"]))

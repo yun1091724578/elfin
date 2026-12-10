@@ -3,11 +3,12 @@ use bytes::Bytes;
 use corin::core::run_blocking_io;
 use corin::core::sync::Mutex;
 use corin::core::{App, CallOptions, CancelToken};
-use elfin_context::ContextPlugin;
-use elfin_contracts::EngineContractClient;
+use elfin_context::{estimate_context_tokens, ContextPlugin};
+use elfin_contracts::{EngineContractClient, ToolsContractClient};
 use elfin_engine::{
     EnginePlugin, RunRequest, RunStatus, SessionApprovalPlugin, SessionApprovalService, TurnBudget,
 };
+use elfin_ir::ToolDefinition;
 use elfin_provider::{
     HttpRequest, HttpResponse, HttpTransport, ProviderError, ProviderErrorKind, ProviderPlugin,
 };
@@ -308,12 +309,29 @@ async fn run_long_horizon_in_ws(ws: &Path) -> Result<LongHorizonReport, String> 
     )
     .await?;
 
+    let mounted_tools: Vec<ToolDefinition> = ToolsContractClient::new(&app.root)
+        .list()
+        .await
+        .map_err(|e| format!("list lh tools: {e}"))?
+        .into_iter()
+        .map(|spec| spec.definition)
+        .collect();
+    let tools_overhead_tokens = estimate_context_tokens(None, &[], &mounted_tools);
+    // Calibrate soft/hard thresholds against a fixed message-history budget (`3,200` / `5,750`
+    // tokens, matching the original 3,950 / 6,500 baseline when tool schemas were ~750 tokens) so
+    // adding new built-in tools to `elfin-tools` does not artificially shrink the history window
+    // under test.
+    const HISTORY_SOFT_PRUNE_BUDGET: usize = 3_200;
+    const HISTORY_HARD_COMPACT_BUDGET: usize = 5_750;
+    let soft_prune_tokens = tools_overhead_tokens.saturating_add(HISTORY_SOFT_PRUNE_BUDGET);
+    let hard_compact_tokens = tools_overhead_tokens.saturating_add(HISTORY_HARD_COMPACT_BUDGET);
+
     let (app, _) = close_on_error(
         app.plugin(
             Arc::new(ContextPlugin::new()),
             json!({
-                "soft_prune_tokens": 3_950,
-                "hard_compact_tokens": 6_500,
+                "soft_prune_tokens": soft_prune_tokens,
+                "hard_compact_tokens": hard_compact_tokens,
                 "keep_recent_tool_results": 3,
                 "keep_recent_messages": 6,
                 "folded_result_min_bytes": 256,

@@ -18,6 +18,7 @@ pub fn default_shell_env_allowlist() -> Vec<String> {
     [
         "PATH",
         "PATHEXT",
+        "SystemDrive",
         "SystemRoot",
         "WINDIR",
         "COMSPEC",

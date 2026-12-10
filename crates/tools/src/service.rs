@@ -18,7 +18,7 @@ use elfin_ir::{ToolExecutionOutput, ToolExecutionRequest, ToolSpec, SESSION_SERV
 use std::sync::Arc;
 
 /// Concrete Tier-1 `tools@1` service backed by a canonical [`WorkspaceSandbox`], a shared
-/// [`ReadLedger`], and a unified [`ToolRegistry`] covering both built-in and custom tools.
+/// `ReadLedger`, and a unified `ToolRegistry` covering both built-in and custom tools.
 pub struct ToolsService {
     config: Arc<RwLock<ToolsPluginConfig>>,
     sandbox: Arc<WorkspaceSandbox>,

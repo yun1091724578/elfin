@@ -50,6 +50,14 @@ fn default_max_frame_bytes() -> usize {
     DEFAULT_MAX_FRAME_BYTES
 }
 
+fn default_mcp_env_allowlist() -> Vec<String> {
+    let mut list = default_safe_env_allowlist();
+    if !list.iter().any(|v| v.eq_ignore_ascii_case("SystemDrive")) {
+        list.push("SystemDrive".to_string());
+    }
+    list
+}
+
 /// Configuration for a single stdio MCP server subprocess.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -65,7 +73,7 @@ pub struct McpServerConfig {
     pub env: BTreeMap<String, String>,
     #[serde(default)]
     pub inherit_all_env: bool,
-    #[serde(default = "default_safe_env_allowlist")]
+    #[serde(default = "default_mcp_env_allowlist")]
     pub env_allowlist: Vec<String>,
     #[serde(default = "default_startup_timeout_ms")]
     pub startup_timeout_ms: u64,
@@ -92,7 +100,7 @@ impl Default for McpServerConfig {
             cwd: None,
             env: BTreeMap::new(),
             inherit_all_env: false,
-            env_allowlist: default_safe_env_allowlist(),
+            env_allowlist: default_mcp_env_allowlist(),
             startup_timeout_ms: DEFAULT_MCP_STARTUP_TIMEOUT_MS,
             request_timeout_ms: DEFAULT_MCP_REQUEST_TIMEOUT_MS,
             max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,

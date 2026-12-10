@@ -273,6 +273,7 @@ pub struct ReqwestTransport {
     client: reqwest::Client,
     loopback_client: Arc<OnceLock<reqwest::Client>>,
     loopback_only: bool,
+    uses_custom_client: bool,
 }
 
 impl ReqwestTransport {
@@ -291,6 +292,7 @@ impl ReqwestTransport {
             client,
             loopback_client: Arc::new(OnceLock::new()),
             loopback_only: false,
+            uses_custom_client: false,
         })
     }
 
@@ -299,6 +301,7 @@ impl ReqwestTransport {
             client,
             loopback_client: Arc::new(OnceLock::new()),
             loopback_only: false,
+            uses_custom_client: true,
         }
     }
 
@@ -359,8 +362,29 @@ impl HttpTransport for ReqwestTransport {
     async fn send(&self, request: HttpRequest) -> Result<HttpResponse> {
         let safe_url = redact_url(&request.url);
         let enforce_loopback = self.loopback_only || env_blocks_external_egress();
-        let active_client = self.effective_client(enforce_loopback)?;
-        let mut builder = active_client.post(&request.url);
+        let parsed_url = reqwest::Url::parse(&request.url).map_err(|e| {
+            ProviderError::new(
+                ProviderErrorKind::BadRequest,
+                format!("invalid HTTP request for {safe_url}: {e}"),
+            )
+        })?;
+        let target_is_loopback = is_loopback_url(&parsed_url);
+        if enforce_loopback && !target_is_loopback {
+            return Err(ProviderError::new(
+                ProviderErrorKind::Network,
+                format!(
+                    "network egress blocked by loopback-only guard for non-loopback host in {safe_url}"
+                ),
+            ));
+        }
+        // Always route loopback destinations through the `.no_proxy()` hardened client when using
+        // the default transport so system HTTP proxies (e.g. Windows Clash/VPN) never hijack
+        // local mock servers or local inference runtimes (Ollama/vLLM), even when
+        // `CORIN_TEST_BLOCK_EXTERNAL_EGRESS` is unset.
+        let use_loopback_client =
+            enforce_loopback || (!self.uses_custom_client && target_is_loopback);
+        let active_client = self.effective_client(use_loopback_client)?;
+        let mut builder = active_client.post(parsed_url);
         for (k, v) in &request.headers {
             builder = builder.header(k, v);
         }
@@ -370,14 +394,6 @@ impl HttpTransport for ReqwestTransport {
                 format!("invalid HTTP request for {safe_url}: {}", e.without_url()),
             )
         })?;
-        if enforce_loopback && !is_loopback_url(built_req.url()) {
-            return Err(ProviderError::new(
-                ProviderErrorKind::Network,
-                format!(
-                    "network egress blocked by loopback-only guard for non-loopback host in {safe_url}"
-                ),
-            ));
-        }
         let resp = active_client.execute(built_req).await.map_err(|e| {
             ProviderError::new(
                 ProviderErrorKind::Network,
@@ -919,5 +935,39 @@ mod tests {
             .unwrap();
         assert_eq!(replayed.status, 200);
         assert_eq!(replay.captured_requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn default_reqwest_transport_routes_loopback_via_no_proxy_client() {
+        let transport = ReqwestTransport::new().expect("default transport");
+        assert!(transport.loopback_client.get().is_none());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let server = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                    .await;
+            }
+        });
+        let resp = transport
+            .send(HttpRequest {
+                url: format!("http://{addr}/v1"),
+                headers: BTreeMap::new(),
+                body: Bytes::from_static(b"{}"),
+            })
+            .await
+            .expect("loopback request should bypass proxy via loopback_client");
+        assert_eq!(resp.status, 200);
+        assert!(
+            transport.loopback_client.get().is_some(),
+            "loopback request must initialize and route through the no-proxy loopback_client"
+        );
+        let _ = server.await;
     }
 }

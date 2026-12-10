@@ -21,10 +21,11 @@ Commands:
                Verify that the active `rustc --version` matches exact version `<ver>`
   lock-check   Run only the Cargo.lock Windows-GNU hygiene guard
   fmt          cargo fmt --all -- --check
+  doc          RUSTDOCFLAGS=\"-D warnings\" cargo doc --workspace --no-deps --locked
   test         cargo test --workspace --locked (with CORIN_TEST_BLOCK_EXTERNAL_EGRESS=1)
   eval         cargo run --locked --offline -p elfin-eval -- [args]
   clippy       cargo clippy --workspace --all-targets --locked -- -D warnings
-  ci           fmt + arch + test + clippy
+  ci           fmt + arch + doc + test + clippy
 ";
 
 fn main() -> ExitCode {
@@ -36,6 +37,7 @@ fn main() -> ExitCode {
         "verify-toolchain" => verify_toolchain_command(std::env::args().skip(2).collect()),
         "lock-check" => lock_check(),
         "fmt" => run(&["fmt", "--all", "--", "--check"], false),
+        "doc" => run_doc(),
         "test" => run(&["test", "--workspace", "--locked"], true),
         "eval" => {
             let mut eval_args: Vec<String> = vec![
@@ -93,6 +95,7 @@ fn ci() -> i32 {
     for step in [
         || run(&["fmt", "--all", "--", "--check"], false),
         || arch_check(Vec::new()),
+        run_doc,
         || run(&["test", "--workspace", "--locked"], true),
         || {
             run(
@@ -241,13 +244,28 @@ fn lock_check() -> i32 {
     }
 }
 
+fn run_doc() -> i32 {
+    run_with_env(
+        &["doc", "--workspace", "--no-deps", "--locked"],
+        false,
+        &[("RUSTDOCFLAGS", "-D warnings")],
+    )
+}
+
 fn run(args: &[&str], block_external_egress: bool) -> i32 {
+    run_with_env(args, block_external_egress, &[])
+}
+
+fn run_with_env(args: &[&str], block_external_egress: bool, extra_env: &[(&str, &str)]) -> i32 {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
     println!("+ {cargo} {}", args.join(" "));
     let mut cmd = Command::new(&cargo);
     cmd.args(args).current_dir(workspace_root());
     if block_external_egress {
         cmd.env("CORIN_TEST_BLOCK_EXTERNAL_EGRESS", "1");
+    }
+    for (k, v) in extra_env {
+        cmd.env(k, v);
     }
     match cmd.status() {
         Ok(status) => status.code().unwrap_or(1),
