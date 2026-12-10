@@ -9,8 +9,9 @@ use crate::estimate::{
     SUMMARY_RENDER_MAX_BYTES,
 };
 use crate::prune::{
-    clone_with_fold, deterministic_prefix_digest, find_safe_compaction_cut, prune_old_tool_results,
-    render_messages_for_summary, shrink_extreme_messages, FoldedArtifact,
+    clone_with_fold, deterministic_prefix_digest, estimate_prunable_token_savings,
+    find_safe_compaction_cut, prune_old_tool_results, render_messages_for_summary,
+    shrink_extreme_messages, FoldedArtifact,
 };
 use corin::core::{BoxFuture, CallOptions, CancelToken, Ctx};
 use elfin_ir::{
@@ -773,18 +774,45 @@ fn sync_project_stage0_and_1(
     let mut new_pruned_until = existing_pruned_until;
     let mut did_prune = false;
     let mut pending_artifacts = Vec::new();
-    if let Some(pruned) = prune_old_tool_results(
-        &mut working,
-        &mut current,
-        keep_recent_tr,
-        min_fold_bytes,
-        preview_bytes,
-        emit_artifact_pointers,
-    ) {
-        did_prune = true;
-        pending_artifacts.extend(pruned.artifacts);
-        let candidate_until = base_offset + pruned.last_folded_idx + 1 - usize::from(has_cp_prefix);
-        new_pruned_until = new_pruned_until.max(candidate_until.min(authoritative_messages.len()));
+
+    // Hysteresis / batch-advance gate: once a pruned prefix is already established and we are
+    // still safely below `hard_tokens`, defer advancing `pruned_until` until accumulated foldable
+    // tool outputs yield meaningful savings (>= 10% of `soft_tokens`, capped at 6k tokens). This
+    // prevents per-turn 1-message prefix rewrites that thrash provider KV-Cache near `soft_tokens`.
+    let should_run_soft_prune = if compaction_level == 0
+        && existing_pruned_until > base_offset
+        && tokens_before <= hard_tokens
+    {
+        let min_reclaim_tokens = (soft_tokens / 10).clamp(1, 6_000);
+        let reclaimable = estimate_prunable_token_savings(
+            &working,
+            tr_count,
+            keep_recent_tr,
+            min_fold_bytes,
+            preview_bytes,
+            emit_artifact_pointers,
+        );
+        reclaimable >= min_reclaim_tokens
+    } else {
+        true
+    };
+
+    if should_run_soft_prune {
+        if let Some(pruned) = prune_old_tool_results(
+            &mut working,
+            &mut current,
+            keep_recent_tr,
+            min_fold_bytes,
+            preview_bytes,
+            emit_artifact_pointers,
+        ) {
+            did_prune = true;
+            pending_artifacts.extend(pruned.artifacts);
+            let candidate_until =
+                base_offset + pruned.last_folded_idx + 1 - usize::from(has_cp_prefix);
+            new_pruned_until =
+                new_pruned_until.max(candidate_until.min(authoritative_messages.len()));
+        }
     }
 
     let maybe_build_prune_cp = |target_pruned_until: usize| -> Option<CompactionCheckpoint> {

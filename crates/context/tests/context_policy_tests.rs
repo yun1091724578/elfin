@@ -633,3 +633,102 @@ async fn hard_compact_marks_summarizer_degraded_when_summarizer_fails() {
     );
     app.close().await;
 }
+
+#[tokio::test]
+async fn micro_compact_hysteresis_batches_prefix_advances_without_per_turn_thrashing() {
+    // Reproduce the real-session failure mode: context sits just above `soft_prune_tokens`
+    // (6,000 tokens -> min_reclaim_tokens = 600 tokens) while 12 consecutive turns each append
+    // a ~900-byte (~225-token) tool result. Without hysteresis, `pruned_until` advances on every
+    // single turn (12 prefix breaks). With hysteresis, advances batch into <= 4 coarse jumps.
+    let policy = DefaultContextPolicy::new(ContextPolicyConfig {
+        soft_prune_tokens: 6_000,
+        hard_compact_tokens: 24_000,
+        keep_recent_tool_results: 3,
+        keep_recent_messages: 4,
+        folded_result_min_bytes: 256,
+        max_overflow_retries: 2,
+    });
+    let app = App::new();
+    let cancel = CancelToken::new();
+
+    // Seed baseline above soft_prune_tokens with non-prunable user text + 4 tool exchanges.
+    let mut msgs = vec![Message::user_text("baseline context ".repeat(1_600))];
+    for i in 0..4 {
+        let id = format!("seed_{i}");
+        msgs.push(make_tool_asst(&id, "read_file"));
+        msgs.push(make_tr(&id, "read_file", "x".repeat(1_200)));
+    }
+
+    let mut cp: Option<elfin_ir::CompactionCheckpoint> = None;
+    let first = policy
+        .prepare_context(ContextView {
+            session_id: "s-hyst",
+            run_id: "r1",
+            turn: 1,
+            model_alias: None,
+            model_context_window: None,
+            model_max_output_tokens: None,
+            system_prompt: Some("sys"),
+            messages: &msgs,
+            compaction_checkpoint: cp.as_ref(),
+            tools: &[],
+            tool_choice: None,
+            compaction_level: 0,
+            usage_checkpoint: None,
+            ctx: &app.root,
+            cancel: &cancel,
+        })
+        .await
+        .expect("initial micro prune");
+    assert_eq!(first.decision.stage, CompactionStage::MicroPrune);
+    cp = first.new_checkpoint.or(cp);
+    assert!(cp.as_ref().is_some_and(|c| c.pruned_until > 0));
+
+    // Now append 12 small (~900B) tool exchanges one turn at a time.
+    let mut advance_count = 0usize;
+    let mut prev_pruned_until = cp.as_ref().map_or(0, |c| c.pruned_until);
+    for turn in 0..12 {
+        let id = format!("t_{turn}");
+        msgs.push(make_tool_asst(&id, "shell"));
+        msgs.push(make_tr(
+            &id,
+            "shell",
+            format!("output line {turn}: ") + &"a".repeat(900),
+        ));
+
+        let out = policy
+            .prepare_context(ContextView {
+                session_id: "s-hyst",
+                run_id: "r1",
+                turn: (turn + 2) as u32,
+                model_alias: None,
+                model_context_window: None,
+                model_max_output_tokens: None,
+                system_prompt: Some("sys"),
+                messages: &msgs,
+                compaction_checkpoint: cp.as_ref(),
+                tools: &[],
+                tool_choice: None,
+                compaction_level: 0,
+                usage_checkpoint: None,
+                ctx: &app.root,
+                cancel: &cancel,
+            })
+            .await
+            .expect("turn prepare");
+
+        if let Some(next_cp) = out.new_checkpoint {
+            if next_cp.pruned_until > prev_pruned_until {
+                advance_count += 1;
+                prev_pruned_until = next_cp.pruned_until;
+            }
+            cp = Some(next_cp);
+        }
+    }
+
+    assert!(
+        (1..=4).contains(&advance_count),
+        "expected coarse batched advances (1..=4 across 12 turns), got {advance_count}"
+    );
+    app.close().await;
+}

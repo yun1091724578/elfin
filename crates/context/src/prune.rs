@@ -21,6 +21,47 @@ pub(crate) struct PruneOutcome {
     pub(crate) artifacts: Vec<FoldedArtifact>,
 }
 
+/// Dry-run estimate of net tokens that [`prune_old_tool_results`] would reclaim without mutating
+/// `messages`. Used by Stage 1 hysteresis to avoid advancing `pruned_until` (and breaking
+/// provider KV-Cache) for tiny incremental savings on every turn.
+pub(crate) fn estimate_prunable_token_savings(
+    messages: &[Message],
+    total_tool_results: usize,
+    keep_recent: usize,
+    min_fold_bytes: usize,
+    preview_bytes: usize,
+    emit_artifact_pointers: bool,
+) -> usize {
+    if total_tool_results <= keep_recent {
+        return 0;
+    }
+    let fold_count = total_tool_results - keep_recent;
+    let mut seen = 0usize;
+    let mut saved_tokens = 0usize;
+    for msg in messages {
+        if seen == fold_count {
+            break;
+        }
+        if let Message::ToolResult(tr) = msg {
+            seen += 1;
+            if let Some((folded, _)) = try_fold_tool_result_content(
+                tr,
+                min_fold_bytes,
+                preview_bytes,
+                emit_artifact_pointers,
+                false,
+            ) {
+                let before = estimate_text_tokens(&tr.tool_name)
+                    .saturating_add(estimate_user_content_tokens(&tr.content));
+                let after = estimate_text_tokens(&tr.tool_name)
+                    .saturating_add(estimate_user_content_tokens(&folded));
+                saved_tokens = saved_tokens.saturating_add(before.saturating_sub(after));
+            }
+        }
+    }
+    saved_tokens
+}
+
 pub(crate) fn prune_old_tool_results(
     messages: &mut [Message],
     totals: &mut HistoryScan,
