@@ -1763,3 +1763,114 @@ async fn step2a_bg_process_start_poll_kill_session_isolation_and_close_reap() {
         .await
         .expect("App::close must reap background processes without hanging");
 }
+
+#[tokio::test]
+async fn extra_read_roots_allow_readonly_inspection_and_block_all_mutations() {
+    let ws = TempWorkspace::new("extra_read_primary");
+    let ref_repo = TempWorkspace::new("extra_read_ref_repo");
+    let forbidden_dir = TempWorkspace::new("extra_read_forbidden");
+
+    std::fs::write(ws.path().join("local.rs"), "fn local() {}\n").unwrap();
+    std::fs::create_dir_all(ref_repo.path().join("src")).unwrap();
+    std::fs::write(ref_repo.path().join(".gitignore"), "ignored.log\n").unwrap();
+    std::fs::write(
+        ref_repo.path().join("src/ref_lib.rs"),
+        "pub fn ref_symbol() -> u32 { 7 }\n",
+    )
+    .unwrap();
+    std::fs::write(ref_repo.path().join("ignored.log"), "ref_symbol_hidden\n").unwrap();
+    std::fs::write(forbidden_dir.path().join("secret.txt"), "top secret\n").unwrap();
+
+    let svc = ToolsService::new(
+        ToolsPluginConfig::default()
+            .with_workspace_root(ws.path_str())
+            .with_extra_read_roots(vec![ref_repo.path_str()])
+            .with_shell(true),
+    )
+    .expect("create tools service with extra_read_roots");
+
+    let ref_file = ref_repo
+        .path()
+        .join("src/ref_lib.rs")
+        .to_string_lossy()
+        .into_owned();
+    let ref_root = ref_repo.path_str();
+
+    // 1. read_file, list_dir, and search_files succeed on extra_read_root (and respect its .gitignore).
+    let read_out = svc
+        .execute(
+            exec_req("read_file", json!({ "path": ref_file })),
+            CancelToken::new(),
+        )
+        .await;
+    assert!(!read_out.is_error, "{}", text_of(&read_out));
+    assert!(text_of(&read_out).contains("pub fn ref_symbol()"));
+
+    let list_out = svc
+        .execute(
+            exec_req("list_dir", json!({ "path": ref_root })),
+            CancelToken::new(),
+        )
+        .await;
+    assert!(!list_out.is_error, "{}", text_of(&list_out));
+    assert!(
+        text_of(&list_out).contains("src/"),
+        "{}",
+        text_of(&list_out)
+    );
+    assert!(
+        !text_of(&list_out).contains("ignored.log"),
+        "extra_read_root .gitignore must be respected: {}",
+        text_of(&list_out)
+    );
+
+    let search_out = svc
+        .execute(
+            exec_req(
+                "search_files",
+                json!({ "path": ref_root, "query": "ref_symbol" }),
+            ),
+            CancelToken::new(),
+        )
+        .await;
+    assert!(!search_out.is_error, "{}", text_of(&search_out));
+    assert!(text_of(&search_out).contains("ref_lib.rs"));
+    assert!(!text_of(&search_out).contains("ignored.log"));
+
+    // 2. ALL mutating tools and shell cwd MUST fail closed on extra_read_root!
+    for (tool, args) in [
+        (
+            "edit_file",
+            json!({ "path": ref_file, "edits": [{ "old_text": "7", "new_text": "8" }] }),
+        ),
+        (
+            "write_file",
+            json!({ "path": ref_repo.path().join("new.txt").to_string_lossy(), "content": "nope" }),
+        ),
+        ("delete_file", json!({ "path": ref_file })),
+        (
+            "apply_patch",
+            json!({ "patch": format!("*** Begin Patch\n*** Delete File: {ref_file}\n*** End Patch") }),
+        ),
+        ("shell", json!({ "command": "echo hi", "cwd": ref_root })),
+    ] {
+        let out = svc.execute(exec_req(tool, args), CancelToken::new()).await;
+        assert!(
+            out.is_error,
+            "{tool} MUST fail closed on extra_read_root, got: {}",
+            text_of(&out)
+        );
+    }
+
+    // 3. Paths outside BOTH workspace_root and extra_read_roots still fail closed on read_file.
+    let forbidden_read = svc
+        .execute(
+            exec_req(
+                "read_file",
+                json!({ "path": forbidden_dir.path().join("secret.txt").to_string_lossy() }),
+            ),
+            CancelToken::new(),
+        )
+        .await;
+    assert!(forbidden_read.is_error, "{}", text_of(&forbidden_read));
+}

@@ -110,7 +110,7 @@ fn exec_read_file_inner(
             )));
         }
     };
-    let path = match sandbox.resolve_existing(&parsed.path) {
+    let path = match sandbox.resolve_existing_for_read(&parsed.path) {
         Ok(p) => p,
         Err(e) => return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(e.to_string())),
     };
@@ -724,7 +724,7 @@ pub(crate) fn exec_read_image(
         Ok(a) => a,
         Err(e) => return ToolExecutionOutput::err_text(format!("invalid read_image args: {e}")),
     };
-    let canonical = match sandbox.resolve_existing(&parsed.path) {
+    let canonical = match sandbox.resolve_existing_for_read(&parsed.path) {
         Ok(p) => p,
         Err(e) => return ToolExecutionOutput::err_text(e.to_string()),
     };
@@ -832,7 +832,7 @@ pub(crate) fn exec_list_dir(
         }
     };
     let raw_path = parsed.path.as_deref().unwrap_or(".");
-    let start_dir = match sandbox.resolve_existing(raw_path) {
+    let start_dir = match sandbox.resolve_existing_for_read(raw_path) {
         Ok(p) => p,
         Err(e) => return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(e.to_string())),
     };
@@ -846,11 +846,7 @@ pub(crate) fn exec_list_dir(
     let max_entries = parsed.max_entries.unwrap_or(200).clamp(1, 500);
     let ignore_set: HashSet<&str> = cfg.ignore_dirs.iter().map(String::as_str).collect();
     let initial_gitignore = if cfg.respect_gitignore {
-        let base_rel = if start_dir == sandbox.root() {
-            String::new()
-        } else {
-            sandbox.display_rel(&start_dir)
-        };
+        let base_rel = sandbox.rel_to_owning_root(&start_dir);
         super::search::preload_ancestor_gitignore(sandbox, &start_dir)
             .extend_from_dir(&start_dir, &base_rel)
             .into_owned()
@@ -969,11 +965,11 @@ fn collect_list_dir_entries(
         let Ok(canon_child) = std::fs::canonicalize(&child) else {
             continue;
         };
-        if !canon_child.starts_with(sandbox.root()) {
+        if !sandbox.is_readable_canonical(&canon_child) {
             continue;
         }
-        let raw_rel = sandbox.display_rel(&child);
-        let child_rel = sandbox.display_rel(&canon_child);
+        let raw_rel = sandbox.rel_to_owning_root(&child);
+        let child_rel = sandbox.rel_to_owning_root(&canon_child);
         let is_dir = canon_child.is_dir();
         if is_dir && ignore_dirs.contains(name) {
             continue;

@@ -226,6 +226,7 @@ pub struct CliArgs {
     pub system_prompt: String,
     pub system_explicit: bool,
     pub workspace: Option<String>,
+    pub extra_read_dirs: Vec<String>,
     pub isolate_tools: bool,
     pub enable_shell: bool,
     pub read_only: bool,
@@ -274,6 +275,7 @@ impl Default for CliArgs {
             system_prompt: "You are elfin, a concise AI coding agent. Use the mounted workspace tools to inspect files before answering questions about the repository.".to_string(),
             system_explicit: false,
             workspace: Some(".".to_string()),
+            extra_read_dirs: Vec::new(),
             isolate_tools: false,
             enable_shell: true,
             read_only: false,
@@ -320,6 +322,7 @@ pub fn cli_help_text() -> String {
         "  --system <prompt>          System prompt\n\n",
         "WORKSPACE & PROCESS ISOLATION OPTIONS:\n",
         "  --workspace <dir>          Mount tools@1 confined to <dir> (default: current directory '.')\n",
+        "  --add-read-dir <dir>       Add an extra read-only directory for read_file/list_dir/search_files (repeatable)\n",
         "  --no-tools, --chat-only    Disable workspace tools (pure chat mode)\n",
         "  --isolate-tools            Run tools@1 in an isolated worker subprocess (fault-domain isolation)\n",
         "  --enable-shell             Allow shell tool execution when --workspace is set (default)\n",
@@ -436,6 +439,9 @@ impl CliArgs {
                     system_explicit = true;
                 }
                 "--workspace" => args.workspace = Some(next_flag_value(&mut it, "--workspace")?),
+                "--add-read-dir" => args
+                    .extra_read_dirs
+                    .push(next_flag_value(&mut it, "--add-read-dir")?),
                 "--no-tools" | "--chat-only" => args.workspace = None,
                 "--isolate-tools" => args.isolate_tools = true,
                 "--enable-shell" => args.enable_shell = true,
@@ -620,9 +626,30 @@ pub fn build_dynamic_workspace_system_prompt(
     enable_shell: bool,
     read_only: bool,
 ) -> String {
+    build_dynamic_workspace_system_prompt_with_read_dirs(workspace, &[], enable_shell, read_only)
+}
+
+pub fn build_dynamic_workspace_system_prompt_with_read_dirs(
+    workspace: &str,
+    extra_read_dirs: &[String],
+    enable_shell: bool,
+    read_only: bool,
+) -> String {
     let root =
         std::fs::canonicalize(workspace).unwrap_or_else(|_| std::path::PathBuf::from(workspace));
     let clean_ws = format_clean_workspace_path(&root);
+    let clean_extras: Vec<String> = extra_read_dirs
+        .iter()
+        .filter_map(|d| {
+            let trimmed = d.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let p = std::fs::canonicalize(trimmed)
+                .unwrap_or_else(|_| std::path::PathBuf::from(trimmed));
+            Some(format_clean_workspace_path(&p))
+        })
+        .collect();
     let os = std::env::consts::OS;
     let arch = std::env::consts::ARCH;
     let shell_note = if cfg!(windows) {
@@ -664,13 +691,19 @@ pub fn build_dynamic_workspace_system_prompt(
         .collect::<Vec<_>>()
         .join("\n");
 
+    let extra_env_line = if clean_extras.is_empty() {
+        String::new()
+    } else {
+        format!("\nextra_read_dirs={}", clean_extras.join(", "))
+    };
+
     let mut prompt = format!(
         "You are elfin, a concise, high-precision AI coding agent.\n\n\
          <environment>\n\
          os={os}/{arch}\n\
          shell={shell_note}\n\
          mode={mode_note}\n\
-         workspace={clean_ws}\n\
+         workspace={clean_ws}{extra_env_line}\n\
          </environment>\n\n\
          <rules>\n\
          {rules_block}\n\

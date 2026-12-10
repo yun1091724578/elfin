@@ -106,7 +106,7 @@ fn exec_search_files_inner(
         }
     };
     let start_raw = parsed.path.as_deref().unwrap_or(".");
-    let start_path = match sandbox.resolve_existing(start_raw) {
+    let start_path = match sandbox.resolve_existing_for_read(start_raw) {
         Ok(p) => p,
         Err(e) => return Ok(ToolExecutionOutput::err_text(e.to_string())),
     };
@@ -325,18 +325,21 @@ fn exec_search_files_inner(
     })))
 }
 
-/// Load `.gitignore` files from `sandbox.root()` strictly down to `start_dir.parent()` so searches
-/// scoped to a subdirectory still respect root and parent `.gitignore` rules.
+/// Load `.gitignore` files from the owning sandbox root strictly down to `start_dir.parent()` so
+/// searches scoped to a subdirectory (or an `extra_read_root`) still respect parent `.gitignore` rules.
 pub(crate) fn preload_ancestor_gitignore(
     sandbox: &WorkspaceSandbox,
     start_dir: &Path,
 ) -> GitIgnoreStack {
     let mut stack = GitIgnoreStack::default();
-    let Ok(rel) = start_dir.strip_prefix(sandbox.root()) else {
+    let Some(owning_root) = sandbox.owning_root_for(start_dir) else {
+        return stack;
+    };
+    let Ok(rel) = start_dir.strip_prefix(owning_root) else {
         return stack;
     };
     let mut ancestors: Vec<PathBuf> = Vec::new();
-    let mut cur = sandbox.root().to_path_buf();
+    let mut cur = owning_root.to_path_buf();
     let components: Vec<_> = rel.components().collect();
     if components.is_empty() {
         return stack;
@@ -347,11 +350,7 @@ pub(crate) fn preload_ancestor_gitignore(
         ancestors.push(cur.clone());
     }
     for dir in ancestors {
-        let base_rel = if dir == sandbox.root() {
-            String::new()
-        } else {
-            sandbox.display_rel(&dir)
-        };
+        let base_rel = sandbox.rel_to_owning_root(&dir);
         stack = stack.extend_from_dir(&dir, &base_rel).into_owned();
     }
     stack
@@ -405,15 +404,11 @@ fn walk_workspace_files_visit(
     if cancel.is_cancelled() || depth > MAX_SEARCH_DEPTH {
         return false;
     }
-    if !canon_dir.starts_with(sandbox.root()) || !visited.dirs.insert(canon_dir.to_path_buf()) {
+    if !sandbox.is_readable_canonical(canon_dir) || !visited.dirs.insert(canon_dir.to_path_buf()) {
         return true;
     }
     let dir_gitignore: std::borrow::Cow<'_, GitIgnoreStack> = if respect_gitignore {
-        let base_rel = if canon_dir == sandbox.root() {
-            String::new()
-        } else {
-            sandbox.display_rel(canon_dir)
-        };
+        let base_rel = sandbox.rel_to_owning_root(canon_dir);
         parent_gitignore.extend_from_dir(canon_dir, &base_rel)
     } else {
         std::borrow::Cow::Borrowed(parent_gitignore)
@@ -441,11 +436,11 @@ fn walk_workspace_files_visit(
             let Ok(canon_child) = std::fs::canonicalize(&child) else {
                 continue;
             };
-            if !canon_child.starts_with(sandbox.root()) {
+            if !sandbox.is_readable_canonical(&canon_child) {
                 continue;
             }
-            let raw_rel = sandbox.display_rel(&child);
-            let child_rel = sandbox.display_rel(&canon_child);
+            let raw_rel = sandbox.rel_to_owning_root(&child);
+            let child_rel = sandbox.rel_to_owning_root(&canon_child);
             if canon_child.is_dir() {
                 if ignore_dirs.contains(name)
                     || (respect_gitignore

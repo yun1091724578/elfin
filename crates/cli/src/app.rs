@@ -1,4 +1,6 @@
-use crate::config::{build_dynamic_workspace_system_prompt, build_provider_config, CliArgs};
+use crate::config::{
+    build_dynamic_workspace_system_prompt_with_read_dirs, build_provider_config, CliArgs,
+};
 use crate::io::{TerminalApprovalProvider, TerminalIo};
 use crate::plugin::CliPlugin;
 use crate::service::{PermissionModeControl, ProviderConfigUpdater, ShellToggleFn};
@@ -242,6 +244,7 @@ async fn bootstrap_app_inner(
         if let Some(ws) = args.workspace.as_deref() {
             let local_cfg = ToolsPluginConfig {
                 workspace_root: Some(ws.to_string()),
+                extra_read_roots: args.extra_read_dirs.clone(),
                 enable_shell: initial_shell_enabled,
                 ..Default::default()
             };
@@ -287,6 +290,7 @@ async fn bootstrap_app_inner(
     } else if let Some(ws) = args.workspace.as_deref() {
         let tools_cfg = json!({
             "workspace_root": ws,
+            "extra_read_roots": args.extra_read_dirs,
             "enable_shell": initial_shell_enabled,
         });
         if args.isolate_tools {
@@ -413,10 +417,16 @@ async fn bootstrap_app_inner(
     let effective_system_prompt = match (args.workspace.as_deref(), args.system_explicit) {
         (Some(ws), false) => {
             let ws_owned = ws.to_string();
+            let extra_read_dirs = args.extra_read_dirs.clone();
             let enable_shell = args.enable_shell;
             let read_only = args.read_only;
             corin::core::run_blocking_io(CancelToken::new(), move |_| {
-                build_dynamic_workspace_system_prompt(&ws_owned, enable_shell, read_only)
+                build_dynamic_workspace_system_prompt_with_read_dirs(
+                    &ws_owned,
+                    &extra_read_dirs,
+                    enable_shell,
+                    read_only,
+                )
             })
             .await
             .map_err(|e| format!("build dynamic system prompt: {e}"))?

@@ -73,7 +73,7 @@ impl ToolsService {
     pub fn new(config: ToolsPluginConfig) -> ToolsResult<Self> {
         validate_config(&config).map_err(|issues| ToolsError::Config(issues.join("; ")))?;
         let root = config.resolve_workspace_root()?;
-        let sandbox = WorkspaceSandbox::new(root)?;
+        let sandbox = WorkspaceSandbox::with_extra_read_roots(root, &config.extra_read_roots)?;
         Ok(Self {
             config: Arc::new(RwLock::new(config)),
             sandbox: Arc::new(sandbox),

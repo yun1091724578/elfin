@@ -56,6 +56,10 @@ pub struct ToolsPluginConfig {
     /// Root directory of workspace path confinement (explicitly required; fails closed if unset).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_root: Option<String>,
+    /// Additional read-only directories accessible to `read_file`, `read_image`, `list_dir`, and
+    /// `search_files` (never writable, deletable, or usable as `shell` `cwd`).
+    #[serde(default)]
+    pub extra_read_roots: Vec<String>,
     /// Whether the `shell` tool is registered and callable (default: `false`; explicit opt-in).
     pub enable_shell: bool,
     /// Whether write tools (`edit_file`) are registered and callable (default: `true`).
@@ -100,6 +104,7 @@ impl Default for ToolsPluginConfig {
     fn default() -> Self {
         Self {
             workspace_root: None,
+            extra_read_roots: Vec::new(),
             enable_shell: false,
             enable_write: true,
             require_read_before_edit: true,
@@ -125,6 +130,11 @@ impl Default for ToolsPluginConfig {
 impl ToolsPluginConfig {
     pub fn with_workspace_root(mut self, root: impl Into<String>) -> Self {
         self.workspace_root = Some(root.into());
+        self
+    }
+
+    pub fn with_extra_read_roots(mut self, roots: Vec<String>) -> Self {
+        self.extra_read_roots = roots;
         self
     }
 
@@ -188,6 +198,24 @@ pub fn validate_config(cfg: &ToolsPluginConfig) -> Result<(), Vec<String>> {
             }
         }
     }
+    if cfg.extra_read_roots.len() > crate::sandbox::MAX_EXTRA_READ_ROOTS {
+        issues.push(format!(
+            "extra_read_roots has {} entries, exceeding maximum of {}",
+            cfg.extra_read_roots.len(),
+            crate::sandbox::MAX_EXTRA_READ_ROOTS
+        ));
+    }
+    for extra in &cfg.extra_read_roots {
+        if extra.trim().is_empty() {
+            issues.push("extra_read_roots entries must be non-empty".to_string());
+        } else if extra.contains('\0') {
+            issues.push("extra_read_roots entries must not contain NUL bytes".to_string());
+        } else if !PathBuf::from(extra).is_dir() {
+            issues.push(format!(
+                "extra_read_root `{extra}` does not exist or is not a directory"
+            ));
+        }
+    }
     if cfg.max_file_bytes < 1024 {
         issues.push("max_file_bytes must be >= 1024".to_string());
     }
@@ -249,6 +277,7 @@ pub(crate) const TOOLS_VOLATILE_PATHS: &[&str] = &[
 pub(crate) fn tools_config_schema_properties() -> serde_json::Map<String, serde_json::Value> {
     serde_json::json!({
         "workspace_root": { "type": "string", "minLength": 1 },
+        "extra_read_roots": { "type": "array", "items": { "type": "string", "minLength": 1 } },
         "enable_shell": { "type": "boolean" },
         "enable_write": { "type": "boolean" },
         "require_read_before_edit": { "type": "boolean" },

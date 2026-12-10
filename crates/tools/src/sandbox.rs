@@ -14,13 +14,23 @@
 use crate::error::{ToolsError, ToolsResult};
 use std::path::{Component, Path, PathBuf, Prefix};
 
+pub const MAX_EXTRA_READ_ROOTS: usize = 16;
+
 #[derive(Debug, Clone)]
 pub struct WorkspaceSandbox {
     canonical_root: PathBuf,
+    extra_read_roots: Vec<PathBuf>,
 }
 
 impl WorkspaceSandbox {
     pub fn new(workspace_root: impl AsRef<Path>) -> ToolsResult<Self> {
+        Self::with_extra_read_roots(workspace_root, &[])
+    }
+
+    pub fn with_extra_read_roots(
+        workspace_root: impl AsRef<Path>,
+        extra_roots: &[String],
+    ) -> ToolsResult<Self> {
         let raw = workspace_root.as_ref();
         let canonical = std::fs::canonicalize(raw).map_err(|e| {
             ToolsError::Config(format!(
@@ -34,8 +44,38 @@ impl WorkspaceSandbox {
                 raw.display()
             )));
         }
+        if extra_roots.len() > MAX_EXTRA_READ_ROOTS {
+            return Err(ToolsError::Config(format!(
+                "extra_read_roots has {} entries, exceeding maximum of {MAX_EXTRA_READ_ROOTS}",
+                extra_roots.len()
+            )));
+        }
+        let mut canonical_extras = Vec::with_capacity(extra_roots.len());
+        for extra in extra_roots {
+            let trimmed = extra.trim();
+            if trimmed.is_empty() || trimmed.contains('\0') {
+                return Err(ToolsError::Config(
+                    "extra_read_roots entries must be non-empty paths without NUL bytes"
+                        .to_string(),
+                ));
+            }
+            let canon = std::fs::canonicalize(trimmed).map_err(|e| {
+                ToolsError::Config(format!(
+                    "failed to canonicalize extra_read_root `{trimmed}`: {e}"
+                ))
+            })?;
+            if !canon.is_dir() {
+                return Err(ToolsError::Config(format!(
+                    "extra_read_root `{trimmed}` is not a directory"
+                )));
+            }
+            if canon != canonical && !canonical_extras.contains(&canon) {
+                canonical_extras.push(canon);
+            }
+        }
         Ok(Self {
             canonical_root: canonical,
+            extra_read_roots: canonical_extras,
         })
     }
 
@@ -43,10 +83,66 @@ impl WorkspaceSandbox {
         &self.canonical_root
     }
 
-    /// Resolve an existing file or directory path, following symlinks and verifying that the final
-    /// canonical path stays inside `workspace_root`.
+    pub fn extra_read_roots(&self) -> &[PathBuf] {
+        &self.extra_read_roots
+    }
+
+    /// Returns the owning sandbox root (`workspace_root` or an `extra_read_root`) containing
+    /// `canonical_path`, if any.
+    pub fn owning_root_for(&self, canonical_path: &Path) -> Option<&Path> {
+        if canonical_path.starts_with(&self.canonical_root) {
+            return Some(self.canonical_root.as_path());
+        }
+        self.extra_read_roots
+            .iter()
+            .find(|r| canonical_path.starts_with(r))
+            .map(PathBuf::as_path)
+    }
+
+    /// Returns `true` if `canonical_path` resides inside `workspace_root` or any configured
+    /// read-only `extra_read_root`.
+    pub fn is_readable_canonical(&self, canonical_path: &Path) -> bool {
+        self.owning_root_for(canonical_path).is_some()
+    }
+
+    /// Return a `/` path relative to whichever sandbox root (`workspace_root` or an
+    /// `extra_read_root`) owns `canonical_path` (empty string at the root itself), used for
+    /// `.gitignore` rule matching inside any readable root.
+    pub fn rel_to_owning_root(&self, canonical_path: &Path) -> String {
+        let Some(root) = self.owning_root_for(canonical_path) else {
+            return String::new();
+        };
+        match canonical_path.strip_prefix(root) {
+            Ok(rel) if rel.as_os_str().is_empty() => String::new(),
+            Ok(rel) => rel
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("/"),
+            Err(_) => String::new(),
+        }
+    }
+
+    /// Resolve an existing file or directory path for **read-only** tools (`read_file`,
+    /// `read_image`, `list_dir`, `search_files`), allowing paths inside `workspace_root` or any
+    /// explicitly configured `extra_read_roots` while blocking traversal/symlink escapes.
+    pub fn resolve_existing_for_read(&self, raw: &str) -> ToolsResult<PathBuf> {
+        let candidate = self.prepare_candidate(raw, true)?;
+        let canonical = std::fs::canonicalize(&candidate)
+            .map_err(|e| ToolsError::Io(format!("cannot access `{raw}`: {e}")))?;
+        if !self.is_readable_canonical(&canonical) {
+            return Err(ToolsError::SandboxViolation(format!(
+                "path `{raw}` escapes workspace sandbox `{}` (not in workspace or extra_read_roots)",
+                self.canonical_root.display()
+            )));
+        }
+        Ok(canonical)
+    }
+
+    /// Resolve an existing file or directory path strictly inside `workspace_root` (used by
+    /// mutating tools and `shell`/`proc_start` `cwd` — never permits `extra_read_roots`).
     pub fn resolve_existing(&self, raw: &str) -> ToolsResult<PathBuf> {
-        let candidate = self.prepare_candidate(raw)?;
+        let candidate = self.prepare_candidate(raw, false)?;
         let canonical = std::fs::canonicalize(&candidate)
             .map_err(|e| ToolsError::Io(format!("cannot access `{raw}`: {e}")))?;
         if !canonical.starts_with(&self.canonical_root) {
@@ -65,7 +161,7 @@ impl WorkspaceSandbox {
     ///   verifies it stays inside `workspace_root`, and requires all remaining segments to be
     ///   plain `Component::Normal` segments (rejecting `..` and symlink-parent escapes).
     pub fn resolve_for_write(&self, raw: &str) -> ToolsResult<PathBuf> {
-        let candidate = self.prepare_candidate(raw)?;
+        let candidate = self.prepare_candidate(raw, false)?;
         if candidate.exists() || candidate.symlink_metadata().is_ok() {
             return self.resolve_existing(raw);
         }
@@ -115,7 +211,7 @@ impl WorkspaceSandbox {
     /// the final component to be a plain `Component::Normal` segment so symlinks are unlinked
     /// directly without ever deleting their targets.
     pub fn resolve_for_delete(&self, raw: &str) -> ToolsResult<PathBuf> {
-        let candidate = self.prepare_candidate(raw)?;
+        let candidate = self.prepare_candidate(raw, false)?;
         let Some(file_name) = candidate.file_name() else {
             return Err(ToolsError::BadRequest(
                 "cannot delete workspace root".to_string(),
@@ -146,7 +242,8 @@ impl WorkspaceSandbox {
         Ok(parent_canon.join(file_name))
     }
 
-    /// Format a canonical in-sandbox path as a clean `/` relative path for model consumption.
+    /// Format a canonical in-sandbox path as a clean `/` relative path for workspace files, or
+    /// as a clean `/` absolute path (without Windows `\\?\` prefix) for `extra_read_roots`.
     pub fn display_rel(&self, canonical_path: &Path) -> String {
         match canonical_path.strip_prefix(&self.canonical_root) {
             Ok(rel) if rel.as_os_str().is_empty() => ".".to_string(),
@@ -155,11 +252,19 @@ impl WorkspaceSandbox {
                 .map(|c| c.as_os_str().to_string_lossy())
                 .collect::<Vec<_>>()
                 .join("/"),
-            Err(_) => canonical_path.to_string_lossy().replace('\\', "/"),
+            Err(_) => {
+                let raw = canonical_path.to_string_lossy();
+                let stripped = raw
+                    .strip_prefix(r"\\?\UNC\")
+                    .map(|r| format!(r"\\{r}"))
+                    .or_else(|| raw.strip_prefix(r"\\?\").map(str::to_string))
+                    .unwrap_or_else(|| raw.into_owned());
+                stripped.replace('\\', "/")
+            }
         }
     }
 
-    fn prepare_candidate(&self, raw: &str) -> ToolsResult<PathBuf> {
+    fn prepare_candidate(&self, raw: &str, allow_extra_read: bool) -> ToolsResult<PathBuf> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             return Err(ToolsError::BadRequest("path must be non-empty".to_string()));
@@ -222,7 +327,13 @@ impl WorkspaceSandbox {
             self.canonical_root.join(p)
         };
         let normalized = normalize_lexical(&joined);
-        if !lexical_within_root(&normalized, &self.canonical_root) {
+        let within_allowed = lexical_within_root(&normalized, &self.canonical_root)
+            || (allow_extra_read
+                && self
+                    .extra_read_roots
+                    .iter()
+                    .any(|r| lexical_within_root(&normalized, r)));
+        if !within_allowed {
             return Err(ToolsError::SandboxViolation(format!(
                 "path `{raw}` escapes workspace sandbox `{}`",
                 self.canonical_root.display()
