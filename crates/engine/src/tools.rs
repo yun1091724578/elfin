@@ -191,15 +191,36 @@ pub(crate) fn before_tool(
     None
 }
 
-/// Synchronous post-dispatch safety floor: enforces UTF-8 safe head+tail byte truncation and
-/// image payload bounds on tool outputs.
+/// Maximum serialized byte size for `ToolExecutionOutput::metadata` forwarded on
+/// `AgentEvent::ToolCallFinished`. Enforced by [`after_tool`] so custom or MCP tools cannot
+/// bypass output budgets and bloat event streams.
+pub(crate) const MAX_TOOL_METADATA_BYTES: usize = 64 * 1024;
+
+/// Synchronous post-dispatch safety floor: enforces UTF-8 safe head+tail byte truncation,
+/// image payload bounds, and metadata size limits on tool outputs.
 pub(crate) fn after_tool(
     mut output: ToolExecutionOutput,
     max_output_bytes: usize,
     max_image_bytes: usize,
 ) -> ToolExecutionOutput {
     truncate_tool_output_with_limits(&mut output, max_output_bytes, max_image_bytes);
+    cap_tool_metadata_bytes(&mut output.metadata, MAX_TOOL_METADATA_BYTES);
     output
+}
+
+fn cap_tool_metadata_bytes(metadata: &mut Option<serde_json::Value>, max_bytes: usize) {
+    let Some(val) = metadata.as_ref() else {
+        return;
+    };
+    let encoded_len = serde_json::to_vec(val).map(|b| b.len()).unwrap_or(0);
+    if encoded_len > max_bytes {
+        *metadata = Some(serde_json::json!({
+            "truncated": true,
+            "reason": "metadata_exceeded_limit",
+            "original_bytes": encoded_len,
+            "max_bytes": max_bytes,
+        }));
+    }
 }
 
 /// Truncate total UTF-8 text bytes across `output.content` to at most `max_bytes` using a
@@ -1052,5 +1073,22 @@ mod tests {
         }
 
         assert!(decode_tool_stream_item(serde_json::json!({"garbage": 1})).is_none());
+    }
+
+    #[test]
+    fn after_tool_caps_oversized_metadata_without_touching_small_metadata() {
+        let small = ToolExecutionOutput::ok_text("ok")
+            .with_metadata(serde_json::json!({"kind": "shell", "exit_code": 0}));
+        let kept = after_tool(small, 4096, 4096);
+        assert_eq!(kept.metadata.as_ref().unwrap()["kind"], "shell");
+
+        let huge = ToolExecutionOutput::ok_text("ok").with_metadata(serde_json::json!({
+            "blob": "x".repeat(MAX_TOOL_METADATA_BYTES + 1024),
+        }));
+        let capped = after_tool(huge, 4096, 4096);
+        let meta = capped.metadata.expect("truncation marker");
+        assert_eq!(meta["truncated"], true);
+        assert_eq!(meta["reason"], "metadata_exceeded_limit");
+        assert!(meta["original_bytes"].as_u64().unwrap() > MAX_TOOL_METADATA_BYTES as u64);
     }
 }

@@ -315,31 +315,20 @@ fn format_error_preview(result: &ToolResultMessage) -> String {
     }
 }
 
-/// Strip ANSI escape sequences and control characters so tool metadata cannot spoof terminal UI.
+/// Strip ANSI escape sequences (CSI + OSC) via the canonical Tier-0 `editor::sanitize_terminal_text`
+/// implementation and collapse newlines/tabs into single spaces for one-line terminal rendering.
 fn sanitize_line(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\x1b' {
-            if chars.peek() == Some(&'[') {
-                chars.next();
-                for next in chars.by_ref() {
-                    if ('@'..='~').contains(&next) {
-                        break;
-                    }
-                }
-            }
-            continue;
-        }
-        if c.is_control() {
-            if c == '\t' {
-                out.push(' ');
-            }
-            continue;
-        }
-        out.push(c);
+    let clean = crate::editor::sanitize_terminal_text(s);
+    if !clean.contains(['\n', '\t']) {
+        return clean;
     }
-    out
+    clean
+        .chars()
+        .map(|c| match c {
+            '\n' | '\t' => ' ',
+            other => other,
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -443,5 +432,27 @@ mod tests {
             |_, s| s.to_string(),
         );
         assert_eq!(custom_out, "  [tool ok] my_mcp_tool (tc1)\n");
+
+        // OSC clipboard/title escape sequences in paths or diff lines must be stripped completely.
+        let hostile_meta = ToolResultDetails::EditFile {
+            path: "a\x1b]52;c;YWJj\x07b\x1b]0;evil\x1b\\.rs".to_string(),
+            hunks_applied: 1,
+            created: false,
+            overwrote: false,
+            old_lines: 1,
+            new_lines: 1,
+            diff_lines: vec!["+\x1b]52;c;evil\x07ok".to_string()],
+        }
+        .to_value();
+        let safe_out = format_tool_finished(
+            ResolvedUiMode::Cli,
+            &mk_result("edit_file", false, ""),
+            Some(&hostile_meta),
+            |_, s| s.to_string(),
+        );
+        assert!(!safe_out.contains("52;c;"), "{safe_out}");
+        assert!(!safe_out.contains("evil"), "{safe_out}");
+        assert!(safe_out.contains("ab.rs"), "{safe_out}");
+        assert!(safe_out.contains("+ok"), "{safe_out}");
     }
 }

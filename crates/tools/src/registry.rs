@@ -153,10 +153,14 @@ impl ToolRegistry {
         handler: Arc<dyn ToolHandler>,
     ) -> ToolsResult<String> {
         let spec = handler.spec(cfg);
-        let name = spec.definition.name.trim().to_string();
-        if name.is_empty() {
+        let name = spec.definition.name;
+        if name.is_empty()
+            || name != name.trim()
+            || name.chars().any(|c| c.is_whitespace() || c.is_control())
+        {
             return Err(ToolsError::Config(
-                "custom tool name must be non-empty".to_string(),
+                "custom tool name must be non-empty and contain no whitespace or control characters"
+                    .to_string(),
             ));
         }
         if self.builtins.contains_key(&name) {

@@ -218,7 +218,7 @@ impl ToolExecutionOutput {
     }
 
     pub fn with_details(mut self, details: &crate::tool_result::ToolResultDetails) -> Self {
-        self.metadata = Some(details.to_value());
+        self.metadata = serde_json::to_value(details).ok();
         self
     }
 }

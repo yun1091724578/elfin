@@ -3,6 +3,7 @@
 //! Each built-in declares its [`ToolSpec`], enablement gate, and execution adapter once here so
 //! `ToolsService::list`, schema coercion, and dispatch stay structurally incapable of drifting.
 
+use crate::coerce::coerce_arguments_against_schema;
 use crate::config::ToolsPluginConfig;
 use crate::error::ToolExecOutcome;
 use crate::fs_tools::{
@@ -354,7 +355,7 @@ pub(crate) fn read_artifact_spec() -> ToolSpec {
 
 pub(crate) async fn exec_read_artifact_with_ctx(
     ctx: &Ctx,
-    req: ToolExecutionRequest,
+    mut req: ToolExecutionRequest,
     cancel: CancelToken,
 ) -> ToolExecOutcome {
     if cancel.is_cancelled() {
@@ -363,6 +364,8 @@ pub(crate) async fn exec_read_artifact_with_ctx(
             message: "read_artifact cancelled".to_string(),
         };
     }
+    let schema = read_artifact_spec().definition.parameters;
+    req.arguments = coerce_arguments_against_schema(&schema, req.arguments);
     if ctx.get(SESSION_SERVICE_KEY).is_none() {
         return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(
             "read_artifact unavailable: `session@1` service is not mounted",

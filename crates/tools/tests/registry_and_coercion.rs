@@ -421,6 +421,34 @@ async fn custom_typed_tool_streams_via_ctx_sink_and_all_builtins_reject_shadowin
         );
     }
 
+    // 1b. Tool names with leading/trailing/interior whitespace or control chars fail closed.
+    for bad_name in ["", "   ", " padded", "padded ", "two words", "tab\tname"] {
+        struct BadNameTool(String);
+        impl ToolHandler for BadNameTool {
+            fn spec(&self, _cfg: &ToolsPluginConfig) -> ToolSpec {
+                ToolSpec::read_only_parallel(ToolDefinition {
+                    name: self.0.clone(),
+                    description: "invalid name".to_string(),
+                    parameters: json!({ "type": "object" }),
+                    strict: None,
+                })
+            }
+            fn execute(
+                &self,
+                _ctx: ToolHandlerContext,
+                _args: Value,
+                _cancel: CancelToken,
+            ) -> BoxFuture<ToolExecOutcome> {
+                Box::pin(async { ToolExecOutcome::Completed(ToolExecutionOutput::ok_text("no")) })
+            }
+        }
+        assert!(
+            svc.register_tool(Arc::new(BadNameTool(bad_name.to_string())))
+                .is_err(),
+            "invalid tool name `{bad_name:?}` must be rejected"
+        );
+    }
+
     // 2. Custom TypedTool emits streaming frames via ctx.sink() under ToolsContract::execute_stream.
     let (sink, mut stream) = StreamSink::new(8);
     let call_ctx = CallContext::detached(None);

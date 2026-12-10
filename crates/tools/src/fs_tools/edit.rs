@@ -327,7 +327,7 @@ fn exec_edit_file_inner(
         let mut working_orig = matches!(eol, FileEol::Mixed { .. }).then(|| body.to_string());
         let mut total_replaced = 0usize;
         let mut hunk_ranges: Vec<String> = Vec::with_capacity(hunks.len());
-        let mut diff_lines: Vec<String> = Vec::new();
+        let mut diff_collector = CompactDiffCollector::new(MAX_DIFF_PREVIEW_LINES);
         let total_hunks = hunks.len();
         for (idx, hunk) in hunks.into_iter().enumerate() {
             if hunk.old_text.is_empty() {
@@ -375,9 +375,7 @@ fn exec_edit_file_inner(
             if let (Some(orig), FileEol::Mixed { majority_crlf }) = (working_orig.as_mut(), eol) {
                 splice_mixed_eol(orig, &norm_old, &norm_new, hunk.replace_all, majority_crlf);
             }
-            if diff_lines.len() < 24 {
-                append_compact_diff_lines(&mut diff_lines, &norm_old, &norm_new, 24);
-            }
+            diff_collector.push_hunk(&norm_old, &norm_new);
             working = if hunk.replace_all {
                 working.replace(&norm_old, &norm_new)
             } else {
@@ -418,7 +416,7 @@ fn exec_edit_file_inner(
                 overwrote: false,
                 old_lines,
                 new_lines,
-                diff_lines,
+                diff_lines: diff_collector.finish(),
             },
         ));
     }
@@ -498,9 +496,10 @@ fn exec_edit_file_inner(
         return Ok(err_out);
     }
 
-    let mut diff_lines = Vec::new();
-    append_compact_diff_lines(&mut diff_lines, &norm_old, &norm_new, 24);
-    let diff_preview = format_compact_diff(&norm_old, &norm_new);
+    let mut diff_collector = CompactDiffCollector::new(MAX_DIFF_PREVIEW_LINES);
+    diff_collector.push_hunk(&norm_old, &norm_new);
+    let diff_lines = diff_collector.finish();
+    let diff_preview = format_compact_diff_from_lines(&diff_lines);
     Ok(edit_ok_output(
         format!(
             "[edited: {rel} | replaced {matches} occurrence(s), {old_lines} -> {new_lines} lines{range_note}]{diff_preview}"
@@ -516,6 +515,8 @@ fn exec_edit_file_inner(
         },
     ))
 }
+
+const MAX_DIFF_PREVIEW_LINES: usize = 24;
 
 struct EditOkMeta<'a> {
     path: &'a str,
@@ -539,52 +540,52 @@ fn edit_ok_output(text: String, meta: EditOkMeta<'_>) -> ToolExecutionOutput {
     })
 }
 
-fn append_compact_diff_lines(out: &mut Vec<String>, old: &str, new: &str, max_lines: usize) {
-    let mut omitted = 0usize;
-    for line in old.split('\n') {
-        if out.len() < max_lines {
-            out.push(format!("-{}", truncate_line(line, 200)));
-        } else {
-            omitted += 1;
+struct CompactDiffCollector {
+    lines: Vec<String>,
+    omitted: usize,
+    max_lines: usize,
+}
+
+impl CompactDiffCollector {
+    fn new(max_lines: usize) -> Self {
+        Self {
+            lines: Vec::new(),
+            omitted: 0,
+            max_lines,
         }
     }
-    for line in new.split('\n') {
-        if out.len() < max_lines {
-            out.push(format!("+{}", truncate_line(line, 200)));
-        } else {
-            omitted += 1;
+
+    fn push_hunk(&mut self, old: &str, new: &str) {
+        for line in old.split('\n') {
+            if self.lines.len() < self.max_lines {
+                self.lines.push(format!("-{}", truncate_line(line, 200)));
+            } else {
+                self.omitted += 1;
+            }
+        }
+        for line in new.split('\n') {
+            if self.lines.len() < self.max_lines {
+                self.lines.push(format!("+{}", truncate_line(line, 200)));
+            } else {
+                self.omitted += 1;
+            }
         }
     }
-    if omitted > 0 && out.len() <= max_lines {
-        out.push(format!("... ({omitted} more diff line(s) omitted)"));
+
+    fn finish(mut self) -> Vec<String> {
+        if self.omitted > 0 {
+            self.lines
+                .push(format!("... ({} more diff line(s) omitted)", self.omitted));
+        }
+        self.lines
     }
 }
 
-fn format_compact_diff(old: &str, new: &str) -> String {
-    const MAX_DIFF_LINES: usize = 24;
+fn format_compact_diff_from_lines(lines: &[String]) -> String {
     let mut out = String::from("\n```diff");
-    let mut count = 0usize;
-    let mut omitted = 0usize;
-    for line in old.split('\n') {
-        if count < MAX_DIFF_LINES {
-            out.push_str("\n-");
-            out.push_str(truncate_line(line, 200));
-            count += 1;
-        } else {
-            omitted += 1;
-        }
-    }
-    for line in new.split('\n') {
-        if count < MAX_DIFF_LINES {
-            out.push_str("\n+");
-            out.push_str(truncate_line(line, 200));
-            count += 1;
-        } else {
-            omitted += 1;
-        }
-    }
-    if omitted > 0 {
-        out.push_str(&format!("\n... ({omitted} more diff line(s) omitted)"));
+    for line in lines {
+        out.push('\n');
+        out.push_str(line);
     }
     out.push_str("\n```");
     out
