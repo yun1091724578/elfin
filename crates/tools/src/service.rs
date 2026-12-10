@@ -428,15 +428,24 @@ pub(crate) async fn exec_read_artifact_with_ctx(
                     "truncated": false,
                 })),
         ),
-        Err(e) if cancel.is_cancelled() || e.to_string().contains("session.cancelled") => {
-            ToolExecOutcome::Cancelled {
-                certainty: "not_executed",
-                message: format!("read_artifact cancelled: {e}"),
+        Err(e) => {
+            let payload = corin::core::to_error_payload(e.as_ref());
+            if cancel.is_cancelled()
+                || payload.category == "cancel"
+                || payload.code == "host_cancel"
+                || payload.code == "session.cancelled"
+            {
+                ToolExecOutcome::Cancelled {
+                    certainty: "not_executed",
+                    message: format!("read_artifact cancelled: {}", payload.error),
+                }
+            } else {
+                ToolExecOutcome::Completed(ToolExecutionOutput::err_text(format!(
+                    "read_artifact failed: {}",
+                    payload.error
+                )))
             }
         }
-        Err(e) => ToolExecOutcome::Completed(ToolExecutionOutput::err_text(format!(
-            "read_artifact failed: {e}"
-        ))),
     }
 }
 

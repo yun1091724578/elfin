@@ -88,6 +88,15 @@ impl SessionRuleStore {
         self.sessions.remove(session_id).is_some()
     }
 
+    fn consume_rule(&mut self, session_id: &str, rule_id: &str) {
+        if let Some(bucket) = self.sessions.get_mut(session_id) {
+            bucket.rules.retain(|r| r.id != rule_id);
+            if bucket.rules.is_empty() {
+                self.sessions.remove(session_id);
+            }
+        }
+    }
+
     fn summaries(&self) -> Vec<PermissionRuleSummary> {
         let mut out = Vec::new();
         for (sid, bucket) in &self.sessions {
@@ -300,6 +309,11 @@ impl PermissionService {
         }
         for r in session_rules.iter().chain(cfg.rules.iter()) {
             if r.effect == PermissionRuleEffect::Allow && rule_matches(r, tool_name, args) {
+                if r.scope == PermissionScope::Once {
+                    if let Some(sid) = session_id {
+                        self.session_rules.lock().consume_rule(sid, &r.id);
+                    }
+                }
                 return Ok(());
             }
         }
@@ -458,6 +472,11 @@ impl PermissionService {
             if rule_matches(rule, &req.tool_name, &req.arguments) {
                 match rule.effect {
                     PermissionRuleEffect::Allow => {
+                        if rule.scope == PermissionScope::Once {
+                            self.session_rules
+                                .lock()
+                                .consume_rule(&req.session_id, &rule.id);
+                        }
                         let tok = self.tokens.issue(
                             Some(req.session_id.clone()),
                             &req.tool_name,

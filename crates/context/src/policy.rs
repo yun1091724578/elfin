@@ -289,8 +289,20 @@ impl DefaultContextPolicy {
                     let cancel = cancel.clone();
                     let session_id = envelope.session_id;
                     Box::pin(async move {
-                        persist_folded_artifacts_best_effort(&ctx, &cancel, &session_id, artifacts)
-                            .await;
+                        let mut prepared = prepared;
+                        let failed_ids = persist_folded_artifacts_best_effort(
+                            &ctx,
+                            &cancel,
+                            &session_id,
+                            artifacts,
+                        )
+                        .await;
+                        if !failed_ids.is_empty() {
+                            strip_failed_artifact_pointers(
+                                &mut prepared.context.messages,
+                                &failed_ids,
+                            );
+                        }
                         Ok(prepared)
                     })
                 }
@@ -520,21 +532,32 @@ enum SyncProjectionOutcome {
     NeedsHardCompact(Box<HardCompactPlan>),
 }
 
+/// Persist newly folded artifacts to `session@1::put_artifact`, returning the deterministic
+/// `artifact_id`s of any entries that failed to persist so callers can strip dangling pointers.
 async fn persist_folded_artifacts_best_effort(
     ctx: &Ctx,
     cancel: &CancelToken,
     session_id: &str,
     artifacts: Vec<FoldedArtifact>,
-) {
-    if artifacts.is_empty() || cancel.is_cancelled() || ctx.get(SESSION_SERVICE_KEY).is_none() {
-        return;
+) -> Vec<String> {
+    if artifacts.is_empty() {
+        return Vec::new();
+    }
+    if cancel.is_cancelled() || ctx.get(SESSION_SERVICE_KEY).is_none() {
+        return artifacts
+            .iter()
+            .map(|a| elfin_ir::compute_artifact_id(&a.tool_name, &a.content))
+            .collect();
     }
     let client = elfin_contracts::SessionContractClient::new(ctx);
+    let mut failed = Vec::new();
     for art in artifacts {
+        let expected_id = elfin_ir::compute_artifact_id(&art.tool_name, &art.content);
         if cancel.is_cancelled() {
-            break;
+            failed.push(expected_id);
+            continue;
         }
-        let _ = client
+        let res = client
             .clone()
             .with_options(CallOptions::new().with_cancel(cancel.clone()))
             .put_artifact(SessionPutArtifactRequest {
@@ -543,6 +566,30 @@ async fn persist_folded_artifacts_best_effort(
                 content: art.content,
             })
             .await;
+        if res.is_err() {
+            failed.push(expected_id);
+        }
+    }
+    failed
+}
+
+fn strip_failed_artifact_pointers(messages: &mut [Message], failed_ids: &[String]) {
+    if failed_ids.is_empty() {
+        return;
+    }
+    for msg in messages {
+        if let Message::ToolResult(tr) = msg {
+            for item in &mut tr.content {
+                if let elfin_ir::UserContent::Text { text } = item {
+                    for id in failed_ids {
+                        let needle = format!(") -> artifact: {id}; preview: ");
+                        if text.contains(&needle) {
+                            *text = text.replacen(&needle, "): ", 1);
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1024,7 +1071,11 @@ async fn finish_hard_compact(
             .tokens
             .saturating_add(overhead_tokens);
     }
-    persist_folded_artifacts_best_effort(ctx, cancel, session_id, pending_artifacts).await;
+    let failed_ids =
+        persist_folded_artifacts_best_effort(ctx, cancel, session_id, pending_artifacts).await;
+    if !failed_ids.is_empty() {
+        strip_failed_artifact_pointers(&mut compacted, &failed_ids);
+    }
     Ok((
         compacted,
         persist_cp,

@@ -1126,6 +1126,31 @@ async fn artifact_put_read_dedup_pagination_cleanup_and_usage_checkpoint_persist
     }
     assert_eq!(reconstructed, cjk);
 
+    // Small max_bytes (< 4) still advances by >= 1 full UTF-8 character (never stalls), and
+    // mid-codepoint offset_bytes is rejected fail-closed.
+    let tiny_page = client
+        .read_artifact(elfin_ir::SessionReadArtifactRequest {
+            session_id: "cjk-sess".to_string(),
+            artifact_id: put_cjk.artifact_id.clone(),
+            offset_bytes: 0,
+            max_bytes: Some(2),
+        })
+        .await
+        .expect("tiny page");
+    assert!(tiny_page.found);
+    assert!(tiny_page.truncated);
+    assert!(!tiny_page.content.is_empty());
+    assert!(!tiny_page.content.contains('\u{FFFD}'));
+    assert!(client
+        .read_artifact(elfin_ir::SessionReadArtifactRequest {
+            session_id: "cjk-sess".to_string(),
+            artifact_id: put_cjk.artifact_id.clone(),
+            offset_bytes: 1, // inside first 3-byte CJK character
+            max_bytes: Some(16),
+        })
+        .await
+        .is_err());
+
     // Same-process concurrent put_artifact calls never collide on temp files.
     let conc_payload = "concurrent-artifact-payload-".repeat(20);
     let mut handles = Vec::new();

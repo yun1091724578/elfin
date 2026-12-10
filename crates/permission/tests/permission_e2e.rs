@@ -400,3 +400,48 @@ async fn l1_allow_list_and_l2_interceptor_enforce_identity_hard_deny_and_single_
 
     app.close().await;
 }
+
+#[tokio::test]
+async fn once_scoped_rule_is_consumed_after_first_allow() {
+    let app = App::new();
+    app.plugin(
+        Arc::new(PermissionPlugin::new()),
+        json!({ "mode": "approve_writes" }),
+    )
+    .await
+    .expect("mount permission@1");
+
+    let client = PermissionContractClient::new(&app.root);
+    client
+        .grant_rule(GrantRuleRequest {
+            session_id: Some("s-once".to_string()),
+            rule: PermissionRule {
+                id: "once-edit".to_string(),
+                effect: PermissionRuleEffect::Allow,
+                scope: PermissionScope::Once,
+                tool_pattern: "edit_file".to_string(),
+                path_glob: Some("src/*".to_string()),
+                command_prefix: None,
+                reason: None,
+            },
+        })
+        .await
+        .expect("grant once rule");
+
+    let mut req = check_req("edit_file", json!({ "path": "src/main.rs" }), false);
+    req.session_id = "s-once".to_string();
+
+    let first = client.evaluate(req.clone()).await.expect("first evaluate");
+    assert!(
+        matches!(first, PermissionDecision::Allow { .. }),
+        "first call must be allowed by Once rule, got {first:?}"
+    );
+
+    let second = client.evaluate(req).await.expect("second evaluate");
+    assert!(
+        matches!(second, PermissionDecision::Deny { .. }),
+        "second call must be denied after Once rule is consumed, got {second:?}"
+    );
+
+    app.close().await;
+}

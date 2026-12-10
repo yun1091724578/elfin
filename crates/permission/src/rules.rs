@@ -61,22 +61,52 @@ pub fn split_shell_subcommands(command: &str) -> Vec<String> {
             i += 1;
             continue;
         }
-        // Extract `$( ... )` command substitution (works both unquoted and inside double quotes).
+        // Extract `$( ... )` command substitution (works both unquoted and inside double quotes),
+        // tracking nested quotes and escapes so `echo $(echo ")" && sudo id)` does not close early.
         if ch == '$' && i + 1 < chars.len() && chars[i + 1] == '(' {
             let mut depth = 1usize;
             let mut j = i + 2;
             let mut inner = String::new();
+            let mut sub_single = false;
+            let mut sub_double = false;
             while j < chars.len() && depth > 0 {
-                if chars[j] == '(' {
+                let c = chars[j];
+                if sub_single {
+                    if c == '\'' {
+                        sub_single = false;
+                    }
+                    inner.push(c);
+                    j += 1;
+                    continue;
+                }
+                if c == '\\' && j + 1 < chars.len() {
+                    inner.push(c);
+                    inner.push(chars[j + 1]);
+                    j += 2;
+                    continue;
+                }
+                if c == '"' {
+                    sub_double = !sub_double;
+                    inner.push(c);
+                    j += 1;
+                    continue;
+                }
+                if !sub_double && c == '\'' {
+                    sub_single = true;
+                    inner.push(c);
+                    j += 1;
+                    continue;
+                }
+                if !sub_double && c == '(' {
                     depth += 1;
                     inner.push('(');
-                } else if chars[j] == ')' {
+                } else if !sub_double && c == ')' {
                     depth -= 1;
                     if depth > 0 {
                         inner.push(')');
                     }
                 } else {
-                    inner.push(chars[j]);
+                    inner.push(c);
                 }
                 j += 1;
             }
@@ -113,6 +143,17 @@ pub fn split_shell_subcommands(command: &str) -> Vec<String> {
                 i += 2;
                 continue;
             }
+            // Split single background `&` unless part of a redirection (`2>&1`, `<&0`, `&>`).
+            if ch == '&' {
+                let prev = current.chars().last();
+                let next = chars.get(i + 1).copied();
+                let is_redirect = matches!(prev, Some('>' | '<')) || matches!(next, Some('>'));
+                if !is_redirect {
+                    push_trimmed(&mut segments, &mut current);
+                    i += 1;
+                    continue;
+                }
+            }
             if ch == '|' {
                 push_trimmed(&mut segments, &mut current);
                 i += 1;
@@ -134,13 +175,38 @@ fn push_trimmed(out: &mut Vec<String>, buf: &mut String) {
     buf.clear();
 }
 
-/// Normalize a path string (`\` -> `/`, strip leading `./`) for deterministic glob matching.
+/// Lexically normalize a path string (`\` -> `/`, collapse `//`, `.`, and `..`) for deterministic
+/// security and glob matching so traversal tricks like `.git/refs/../config` or `.git//hooks/x`
+/// cannot bypass Hard Deny or `path_glob` rules.
 pub fn normalize_path_for_match(raw: &str) -> String {
-    let mut s = raw.trim().replace('\\', "/");
-    while let Some(stripped) = s.strip_prefix("./") {
-        s = stripped.to_string();
+    let replaced = raw.trim().replace('\\', "/");
+    if replaced.is_empty() {
+        return String::new();
     }
-    s
+    let is_abs = replaced.starts_with('/');
+    let mut stack: Vec<&str> = Vec::new();
+    for seg in replaced.split('/') {
+        match seg {
+            "" | "." => continue,
+            ".." => {
+                if let Some(&top) = stack.last() {
+                    if top != ".." {
+                        stack.pop();
+                        continue;
+                    }
+                }
+                if !is_abs {
+                    stack.push("..");
+                }
+            }
+            other => stack.push(other),
+        }
+    }
+    if is_abs {
+        format!("/{}", stack.join("/"))
+    } else {
+        stack.join("/")
+    }
 }
 
 /// Simple `*` and `?` wildcard matcher (case-sensitive on Unix-style normalized paths).
@@ -242,28 +308,78 @@ fn check_hard_deny_shell_command(command: &str) -> Option<String> {
     for seg in split_shell_subcommands(command) {
         let lower = seg.to_ascii_lowercase();
         let tokens: Vec<&str> = lower.split_whitespace().collect();
-        let Some(&first) = tokens.first() else {
+        // Skip leading env assignments (`FOO=1`) and thin command wrappers (`env`, `command`,
+        // `builtin`, `nohup`, `time`, `exec`) so `FOO=1 /usr/bin/sudo id` cannot bypass Hard Deny.
+        let mut idx = 0usize;
+        while idx < tokens.len() {
+            let tok = tokens[idx];
+            if !tok.starts_with('-') && tok.contains('=') {
+                idx += 1;
+                continue;
+            }
+            let base = tok.rsplit(['/', '\\']).next().unwrap_or(tok);
+            if matches!(
+                base,
+                "env" | "command" | "builtin" | "nohup" | "time" | "exec"
+            ) {
+                idx += 1;
+                while idx < tokens.len() && tokens[idx].starts_with('-') {
+                    idx += 1;
+                }
+                continue;
+            }
+            break;
+        }
+        let Some(&cmd_tok) = tokens.get(idx) else {
             continue;
         };
+        let first = cmd_tok.rsplit(['/', '\\']).next().unwrap_or(cmd_tok);
+        let rest = &tokens[idx + 1..];
         if matches!(first, "sudo" | "su" | "doas" | "mkfs" | "fdisk" | "parted") {
             return Some(format!(
                 "privileged or disk-formatting command `{first}` is blocked by hard-deny policy"
             ));
         }
-        if first == "rm"
-            && tokens
-                .iter()
-                .any(|t| t.starts_with('-') && t.contains('r') && t.contains('f'))
-            && tokens
-                .iter()
-                .any(|t| matches!(*t, "/" | "/*" | "~" | "~/*" | "c:\\" | "c:/"))
-        {
-            return Some(
-                "destructive root/home recursive delete (`rm -rf`) is blocked by hard-deny policy"
-                    .to_string(),
-            );
+        if first == "rm" {
+            let mut has_recursive = false;
+            let mut has_force = false;
+            let mut end_of_flags = false;
+            let mut has_dangerous_target = false;
+            for &t in rest {
+                if !end_of_flags && t == "--" {
+                    end_of_flags = true;
+                    continue;
+                }
+                if !end_of_flags && t.starts_with("--") {
+                    if t == "--recursive" {
+                        has_recursive = true;
+                    } else if t == "--force" {
+                        has_force = true;
+                    }
+                    continue;
+                }
+                if !end_of_flags && t.starts_with('-') && t.len() > 1 {
+                    if t[1..].contains('r') {
+                        has_recursive = true;
+                    }
+                    if t[1..].contains('f') {
+                        has_force = true;
+                    }
+                    continue;
+                }
+                let trimmed_target = t.trim_matches(['"', '\'']);
+                if matches!(trimmed_target, "/" | "/*" | "~" | "~/*" | "c:\\" | "c:/") {
+                    has_dangerous_target = true;
+                }
+            }
+            if has_recursive && has_force && has_dangerous_target {
+                return Some(
+                    "destructive root/home recursive delete (`rm -rf`) is blocked by hard-deny policy"
+                        .to_string(),
+                );
+            }
         }
-        if first == "dd" && tokens.iter().any(|t| t.starts_with("of=/dev/")) {
+        if first == "dd" && rest.iter().any(|t| t.starts_with("of=/dev/")) {
             return Some(
                 "raw block-device write (`dd of=/dev/...`) is blocked by hard-deny policy"
                     .to_string(),
@@ -282,6 +398,11 @@ pub fn rule_matches(rule: &PermissionRule, tool_name: &str, arguments: &Value) -
         let Some(target) = extract_target_path(arguments) else {
             return false;
         };
+        if rule.effect == elfin_ir::PermissionRuleEffect::Allow
+            && target.split('/').any(|seg| seg == "..")
+        {
+            return false;
+        }
         let norm_glob = normalize_path_for_match(glob);
         if !wildcard_match(&norm_glob, &target) {
             return false;
@@ -418,5 +539,73 @@ mod tests {
             "shell",
             &json!({ "command": "git status && rm -rf tmp" })
         ));
+        assert!(!rule_matches(
+            &rule,
+            "shell",
+            &json!({ "command": "git status & sudo id" })
+        ));
+        // Redirections like `2>&1` are not split as background operators.
+        assert!(rule_matches(
+            &rule,
+            "shell",
+            &json!({ "command": "git status 2>&1" })
+        ));
+    }
+
+    #[test]
+    fn path_normalization_blocks_traversal_and_repeated_slash_bypasses() {
+        for tricky in [
+            ".git/refs/../config",
+            ".git//hooks/pre-commit",
+            ".git/./hooks/pre-commit",
+            "a/b/../../.env",
+        ] {
+            assert!(
+                check_hard_deny("edit_file", &json!({ "path": tricky }), &[]).is_some(),
+                "hard_deny must block normalized path `{tricky}`"
+            );
+        }
+
+        let allow_src = PermissionRule {
+            id: "allow-src".to_string(),
+            effect: PermissionRuleEffect::Allow,
+            scope: PermissionScope::Session,
+            tool_pattern: "edit_file".to_string(),
+            path_glob: Some("src/*".to_string()),
+            command_prefix: None,
+            reason: None,
+        };
+        assert!(rule_matches(
+            &allow_src,
+            "edit_file",
+            &json!({ "path": "src/lib.rs" })
+        ));
+        assert!(!rule_matches(
+            &allow_src,
+            "edit_file",
+            &json!({ "path": "src/../Cargo.toml" })
+        ));
+        assert!(!rule_matches(
+            &allow_src,
+            "edit_file",
+            &json!({ "path": "../outside.rs" })
+        ));
+    }
+
+    #[test]
+    fn shell_hard_deny_catches_background_wrappers_split_flags_and_quoted_substitutions() {
+        for dangerous in [
+            "echo ok & sudo id",
+            "FOO=1 /usr/bin/sudo id",
+            "env command sudo id",
+            "rm -r -f /",
+            "rm --recursive --force /",
+            r#"echo $(echo ")" && sudo id)"#,
+        ] {
+            assert!(
+                check_hard_deny("shell", &json!({ "command": dangerous }), &[]).is_some(),
+                "hard_deny must block `{dangerous}`"
+            );
+        }
     }
 }

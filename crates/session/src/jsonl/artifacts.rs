@@ -122,31 +122,31 @@ pub(crate) fn read_session_artifact(
             truncated: false,
         });
     }
+    // Clamp minimum page window to 4 bytes (max UTF-8 scalar width) so non-EOF reads always
+    // advance by at least 1 complete UTF-8 character and never stall pagination loops.
     let limit = max_bytes
         .unwrap_or(DEFAULT_READ_ARTIFACT_BYTES)
-        .clamp(1, MAX_READ_ARTIFACT_BYTES);
+        .clamp(4, MAX_READ_ARTIFACT_BYTES);
     file.seek(SeekFrom::Start(offset_bytes as u64))
         .map_err(|e| map_io_err("seek artifact", &target, e))?;
     let mut raw = Vec::with_capacity(limit.min(total_bytes - offset_bytes));
     file.take(limit as u64)
         .read_to_end(&mut raw)
         .map_err(|e| map_io_err("read artifact", &target, e))?;
-    // Advance past up to 3 leading UTF-8 continuation bytes if a caller landed mid-codepoint.
-    let mut start = 0usize;
-    while start < raw.len() && start < 3 && (raw[start] & 0xC0) == 0x80 {
-        start += 1;
+    if offset_bytes > 0 && raw.first().is_some_and(|b| (b & 0xC0) == 0x80) {
+        return Err(SessionStoreError::BadRequest(format!(
+            "offset_bytes ({offset_bytes}) does not fall on a UTF-8 character boundary"
+        )));
     }
-    let slice = &raw[start..];
     // Trim any incomplete trailing multi-byte UTF-8 sequence when more bytes follow on disk so
     // paginated reads never emit spurious U+FFFD replacement characters at page boundaries.
     let raw_truncated = offset_bytes.saturating_add(raw.len()) < total_bytes;
-    let valid_slice = match std::str::from_utf8(slice) {
+    let valid_slice = match std::str::from_utf8(&raw) {
         Ok(s) => s.as_bytes(),
-        Err(err) if raw_truncated && err.error_len().is_none() => &slice[..err.valid_up_to()],
-        Err(_) => slice,
+        Err(err) if raw_truncated && err.error_len().is_none() => &raw[..err.valid_up_to()],
+        Err(_) => &raw[..],
     };
-    let consumed = start.saturating_add(valid_slice.len());
-    let truncated = offset_bytes.saturating_add(consumed) < total_bytes;
+    let truncated = offset_bytes.saturating_add(valid_slice.len()) < total_bytes;
     let content = String::from_utf8_lossy(valid_slice).into_owned();
     Ok(SessionReadArtifactResponse {
         found: true,
