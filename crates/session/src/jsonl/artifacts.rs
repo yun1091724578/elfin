@@ -6,18 +6,19 @@
 
 use super::codec::{encode_session_stem, map_io_err, validate_session_id};
 use crate::error::{SessionStoreError, SessionStoreResult};
-pub use elfin_ir::compute_artifact_id;
+pub use elfin_ir::{compute_artifact_id, MAX_ARTIFACT_BYTES};
 use elfin_ir::{SessionPutArtifactResponse, SessionReadArtifactResponse};
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Maximum single artifact size accepted by `session@1::put_artifact` (16 MiB).
-pub const MAX_ARTIFACT_BYTES: usize = 16 * 1024 * 1024;
 /// Default read window for `session@1::read_artifact` when `max_bytes` is omitted (24 KiB).
 pub const DEFAULT_READ_ARTIFACT_BYTES: usize = 24 * 1024;
 /// Hard ceiling on a single `session@1::read_artifact` response page (256 KiB).
 pub const MAX_READ_ARTIFACT_BYTES: usize = 256 * 1024;
+
+static ARTIFACT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn validate_artifact_id(artifact_id: &str) -> SessionStoreResult<()> {
     let valid = artifact_id.starts_with("art_")
@@ -60,9 +61,11 @@ pub(crate) fn put_session_artifact(
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent).map_err(|e| map_io_err("create artifact dir", parent, e))?;
     }
-    let tmp = target.with_extension(format!("tmp.{}", std::process::id()));
+    let pid = std::process::id();
+    let seq = ARTIFACT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = target.with_extension(format!("tmp.{pid}.{seq}"));
     let write_res = (|| -> std::io::Result<()> {
-        let mut f = File::create(&tmp)?;
+        let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
         f.write_all(content.as_bytes())?;
         f.flush()?;
         Ok(())
@@ -128,8 +131,23 @@ pub(crate) fn read_session_artifact(
     file.take(limit as u64)
         .read_to_end(&mut raw)
         .map_err(|e| map_io_err("read artifact", &target, e))?;
-    let truncated = offset_bytes.saturating_add(raw.len()) < total_bytes;
-    let content = String::from_utf8_lossy(&raw).into_owned();
+    // Advance past up to 3 leading UTF-8 continuation bytes if a caller landed mid-codepoint.
+    let mut start = 0usize;
+    while start < raw.len() && start < 3 && (raw[start] & 0xC0) == 0x80 {
+        start += 1;
+    }
+    let slice = &raw[start..];
+    // Trim any incomplete trailing multi-byte UTF-8 sequence when more bytes follow on disk so
+    // paginated reads never emit spurious U+FFFD replacement characters at page boundaries.
+    let raw_truncated = offset_bytes.saturating_add(raw.len()) < total_bytes;
+    let valid_slice = match std::str::from_utf8(slice) {
+        Ok(s) => s.as_bytes(),
+        Err(err) if raw_truncated && err.error_len().is_none() => &slice[..err.valid_up_to()],
+        Err(_) => slice,
+    };
+    let consumed = start.saturating_add(valid_slice.len());
+    let truncated = offset_bytes.saturating_add(consumed) < total_bytes;
+    let content = String::from_utf8_lossy(valid_slice).into_owned();
     Ok(SessionReadArtifactResponse {
         found: true,
         content,

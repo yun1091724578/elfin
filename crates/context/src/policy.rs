@@ -255,6 +255,83 @@ impl DefaultContextPolicy {
         &self.config
     }
 
+    fn finish_projection(
+        &self,
+        sync_res: SyncProjectionOutcome,
+        envelope: ProjectionEnvelope,
+        ctx: &Ctx,
+        cancel: &CancelToken,
+        emit_artifact_pointers: bool,
+    ) -> BoxFuture<ContextResult<PreparedContext>> {
+        match sync_res {
+            SyncProjectionOutcome::Ready(projection) => {
+                let (projected, new_checkpoint, decision, artifacts) = match projection {
+                    SyncProjected::Verbatim(decision) => {
+                        (envelope.verbatim_messages, None, decision, Vec::new())
+                    }
+                    SyncProjected::Owned(msgs, cp, decision, arts) => (msgs, cp, decision, arts),
+                };
+                let prepared = PreparedContext {
+                    context: Context {
+                        system_prompt: envelope.system_prompt,
+                        messages: projected,
+                        tools: envelope.tools,
+                        tool_choice: envelope.tool_choice,
+                    },
+                    new_checkpoint,
+                    decision,
+                    summarizer_usage: None,
+                };
+                if artifacts.is_empty() {
+                    Box::pin(std::future::ready(Ok(prepared)))
+                } else {
+                    let ctx = ctx.clone();
+                    let cancel = cancel.clone();
+                    let session_id = envelope.session_id;
+                    Box::pin(async move {
+                        persist_folded_artifacts_best_effort(&ctx, &cancel, &session_id, artifacts)
+                            .await;
+                        Ok(prepared)
+                    })
+                }
+            }
+            SyncProjectionOutcome::NeedsHardCompact(plan) => {
+                let cfg = self.config.clone();
+                let summarizer = self.summarizer.clone();
+                let ctx = ctx.clone();
+                let cancel = cancel.clone();
+                Box::pin(async move {
+                    let (projected, new_checkpoint, decision, summarizer_usage) =
+                        finish_hard_compact(
+                            &cfg,
+                            summarizer.as_deref(),
+                            *plan,
+                            HardCompactEnv {
+                                session_id: &envelope.session_id,
+                                run_id: &envelope.run_id,
+                                model_alias: envelope.model_alias.as_deref(),
+                                ctx: &ctx,
+                                cancel: &cancel,
+                                emit_artifact_pointers,
+                            },
+                        )
+                        .await?;
+                    Ok(PreparedContext {
+                        context: Context {
+                            system_prompt: envelope.system_prompt,
+                            messages: projected,
+                            tools: envelope.tools,
+                            tool_choice: envelope.tool_choice,
+                        },
+                        new_checkpoint,
+                        decision,
+                        summarizer_usage,
+                    })
+                })
+            }
+        }
+    }
+
     fn run_projection(
         &self,
         view: ContextView<'_>,
@@ -276,79 +353,29 @@ impl DefaultContextPolicy {
                 emit_artifact_pointers,
             },
         );
-        match sync_res {
-            SyncProjectionOutcome::Ready(projection) => {
-                let (projected, new_checkpoint, decision, artifacts) = match projection {
-                    SyncProjected::Verbatim(decision) => {
-                        (view.messages.to_vec(), None, decision, Vec::new())
-                    }
-                    SyncProjected::Owned(msgs, cp, decision, arts) => (msgs, cp, decision, arts),
-                };
-                let prepared = PreparedContext {
-                    context: Context {
-                        system_prompt: view.system_prompt.map(str::to_string),
-                        messages: projected,
-                        tools: view.tools.to_vec(),
-                        tool_choice: view.tool_choice.cloned(),
-                    },
-                    new_checkpoint,
-                    decision,
-                    summarizer_usage: None,
-                };
-                if artifacts.is_empty() {
-                    Box::pin(std::future::ready(Ok(prepared)))
-                } else {
-                    let ctx = view.ctx.clone();
-                    let cancel = view.cancel.clone();
-                    let session_id = view.session_id.to_string();
-                    Box::pin(async move {
-                        persist_folded_artifacts_best_effort(&ctx, &cancel, &session_id, artifacts)
-                            .await;
-                        Ok(prepared)
-                    })
-                }
-            }
-            SyncProjectionOutcome::NeedsHardCompact(plan) => {
-                let cfg = self.config.clone();
-                let summarizer = self.summarizer.clone();
-                let system_prompt = view.system_prompt.map(str::to_string);
-                let tools = view.tools.to_vec();
-                let tool_choice = view.tool_choice.cloned();
-                let session_id = view.session_id.to_string();
-                let run_id = view.run_id.to_string();
-                let model_alias = view.model_alias.map(str::to_string);
-                let ctx = view.ctx.clone();
-                let cancel = view.cancel.clone();
-                Box::pin(async move {
-                    let (projected, new_checkpoint, decision, summarizer_usage) =
-                        finish_hard_compact(
-                            &cfg,
-                            summarizer.as_deref(),
-                            *plan,
-                            HardCompactEnv {
-                                session_id: &session_id,
-                                run_id: &run_id,
-                                model_alias: model_alias.as_deref(),
-                                ctx: &ctx,
-                                cancel: &cancel,
-                                emit_artifact_pointers,
-                            },
-                        )
-                        .await?;
-                    Ok(PreparedContext {
-                        context: Context {
-                            system_prompt,
-                            messages: projected,
-                            tools,
-                            tool_choice,
-                        },
-                        new_checkpoint,
-                        decision,
-                        summarizer_usage,
-                    })
-                })
-            }
-        }
+        let verbatim_messages = if matches!(
+            sync_res,
+            SyncProjectionOutcome::Ready(SyncProjected::Verbatim(_))
+        ) {
+            view.messages.to_vec()
+        } else {
+            Vec::new()
+        };
+        self.finish_projection(
+            sync_res,
+            ProjectionEnvelope {
+                session_id: view.session_id.to_string(),
+                run_id: view.run_id.to_string(),
+                model_alias: view.model_alias.map(str::to_string),
+                system_prompt: view.system_prompt.map(str::to_string),
+                tools: view.tools.to_vec(),
+                tool_choice: view.tool_choice.cloned(),
+                verbatim_messages,
+            },
+            view.ctx,
+            view.cancel,
+            emit_artifact_pointers,
+        )
     }
 
     /// Owned-request fast path for [`crate::ContextService`]: moves `req.messages` and
@@ -376,71 +403,21 @@ impl DefaultContextPolicy {
                 emit_artifact_pointers,
             },
         );
-        match sync_res {
-            SyncProjectionOutcome::Ready(projection) => {
-                let (projected, new_checkpoint, decision, artifacts) = match projection {
-                    SyncProjected::Verbatim(decision) => (req.messages, None, decision, Vec::new()),
-                    SyncProjected::Owned(msgs, cp, decision, arts) => (msgs, cp, decision, arts),
-                };
-                let prepared = PreparedContext {
-                    context: Context {
-                        system_prompt: req.system_prompt,
-                        messages: projected,
-                        tools: req.tools,
-                        tool_choice: req.tool_choice,
-                    },
-                    new_checkpoint,
-                    decision,
-                    summarizer_usage: None,
-                };
-                if artifacts.is_empty() {
-                    Box::pin(std::future::ready(Ok(prepared)))
-                } else {
-                    let ctx = plugin_ctx.clone();
-                    let cancel = cancel.clone();
-                    let session_id = req.session_id;
-                    Box::pin(async move {
-                        persist_folded_artifacts_best_effort(&ctx, &cancel, &session_id, artifacts)
-                            .await;
-                        Ok(prepared)
-                    })
-                }
-            }
-            SyncProjectionOutcome::NeedsHardCompact(plan) => {
-                let cfg = self.config.clone();
-                let summarizer = self.summarizer.clone();
-                let ctx = plugin_ctx.clone();
-                let cancel = cancel.clone();
-                Box::pin(async move {
-                    let (projected, new_checkpoint, decision, summarizer_usage) =
-                        finish_hard_compact(
-                            &cfg,
-                            summarizer.as_deref(),
-                            *plan,
-                            HardCompactEnv {
-                                session_id: &req.session_id,
-                                run_id: &req.run_id,
-                                model_alias: req.model_alias.as_deref(),
-                                ctx: &ctx,
-                                cancel: &cancel,
-                                emit_artifact_pointers,
-                            },
-                        )
-                        .await?;
-                    Ok(PreparedContext {
-                        context: Context {
-                            system_prompt: req.system_prompt,
-                            messages: projected,
-                            tools: req.tools,
-                            tool_choice: req.tool_choice,
-                        },
-                        new_checkpoint,
-                        decision,
-                        summarizer_usage,
-                    })
-                })
-            }
-        }
+        self.finish_projection(
+            sync_res,
+            ProjectionEnvelope {
+                session_id: req.session_id,
+                run_id: req.run_id,
+                model_alias: req.model_alias,
+                system_prompt: req.system_prompt,
+                tools: req.tools,
+                tool_choice: req.tool_choice,
+                verbatim_messages: req.messages,
+            },
+            plugin_ctx,
+            cancel,
+            emit_artifact_pointers,
+        )
     }
 
     pub(crate) fn on_overflow_owned(
@@ -487,6 +464,16 @@ fn format_checkpoint_message(cp: &CompactionCheckpoint) -> Message {
         ),
         cp.created_at_ms,
     )
+}
+
+struct ProjectionEnvelope {
+    session_id: String,
+    run_id: String,
+    model_alias: Option<String>,
+    system_prompt: Option<String>,
+    tools: Vec<ToolDefinition>,
+    tool_choice: Option<ToolChoice>,
+    verbatim_messages: Vec<Message>,
 }
 
 struct SyncProjectInput<'a> {

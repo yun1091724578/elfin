@@ -1089,5 +1089,99 @@ async fn artifact_put_read_dedup_pagination_cleanup_and_usage_checkpoint_persist
         .expect("read after reset");
     assert!(!after_reset.found);
 
+    // Multi-byte UTF-8 (CJK) paginated reads never corrupt boundary characters with U+FFFD.
+    let cjk = "日志输出：架构边界守卫测试——零破坏分页读取！".repeat(12);
+    let put_cjk = client
+        .put_artifact(elfin_ir::SessionPutArtifactRequest {
+            session_id: "cjk-sess".to_string(),
+            tool_name: "read_file".to_string(),
+            content: cjk.clone(),
+        })
+        .await
+        .expect("put cjk artifact");
+    let mut reconstructed = String::new();
+    let mut offset = 0usize;
+    loop {
+        let page = client
+            .read_artifact(elfin_ir::SessionReadArtifactRequest {
+                session_id: "cjk-sess".to_string(),
+                artifact_id: put_cjk.artifact_id.clone(),
+                offset_bytes: offset,
+                max_bytes: Some(17), // intentionally not a multiple of 3 (UTF-8 CJK width)
+            })
+            .await
+            .expect("read cjk page");
+        assert!(page.found);
+        assert!(
+            !page.content.contains('\u{FFFD}'),
+            "UTF-8 page boundary corrupted at offset {offset}: {:?}",
+            page.content
+        );
+        assert!(!page.content.is_empty());
+        reconstructed.push_str(&page.content);
+        offset += page.content.len();
+        if !page.truncated {
+            break;
+        }
+    }
+    assert_eq!(reconstructed, cjk);
+
+    // Same-process concurrent put_artifact calls never collide on temp files.
+    let conc_payload = "concurrent-artifact-payload-".repeat(20);
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let c = client.clone();
+        let body = conc_payload.clone();
+        handles.push(tokio::spawn(async move {
+            c.put_artifact(elfin_ir::SessionPutArtifactRequest {
+                session_id: "conc-art-sess".to_string(),
+                tool_name: "shell".to_string(),
+                content: body,
+            })
+            .await
+            .expect("concurrent put_artifact")
+        }));
+    }
+    let mut ids = Vec::new();
+    for h in handles {
+        ids.push(h.await.unwrap().artifact_id);
+    }
+    assert!(ids.iter().all(|id| id == &ids[0]));
+
+    // evict_idle cleans up both the session journal and its externalized artifacts.
+    client
+        .append(elfin_ir::SessionAppendRequest {
+            session_id: "conc-art-sess".to_string(),
+            expected_version: 0,
+            delta: SessionAppend {
+                set_system_prompt: None,
+                messages: vec![Message::user_text("evict me")],
+                set_compaction: None,
+                set_usage_checkpoint: None,
+            },
+        })
+        .await
+        .expect("append conc-art-sess");
+    let evict = client
+        .evict_idle(elfin_ir::SessionEvictIdleRequest {
+            protected_ids: vec!["cjk-sess".to_string()],
+        })
+        .await
+        .expect("evict_idle");
+    assert!(evict.evicted);
+    let after_evict = client
+        .read_artifact(elfin_ir::SessionReadArtifactRequest {
+            session_id: "conc-art-sess".to_string(),
+            artifact_id: ids[0].clone(),
+            offset_bytes: 0,
+            max_bytes: None,
+        })
+        .await
+        .expect("read after evict");
+    assert!(
+        !after_evict.found,
+        "evict_idle must remove evicted session's externalized artifacts"
+    );
+
     app.close().await;
 }

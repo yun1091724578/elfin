@@ -13,6 +13,20 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fmt;
 
+/// Canonical Corin service key for LLM provider services (`provider@1`).
+pub const PROVIDER_SERVICE_KEY: &str = "provider@1";
+
+/// Canonical Corin service key for tool execution services (`tools@1`).
+pub const TOOLS_SERVICE_KEY: &str = "tools@1";
+
+/// Canonical Corin service key for agent execution engine services (`engine@1`).
+pub const ENGINE_SERVICE_KEY: &str = "engine@1";
+
+/// Maximum single artifact size accepted by `session@1::put_artifact` (16 MiB).
+/// Shared across Tier-1 `session@1` and `context@1` so `context@1` never emits dangling
+/// `-> artifact:` pointers for oversized payloads that `session@1` would reject.
+pub const MAX_ARTIFACT_BYTES: usize = 16 * 1024 * 1024;
+
 /// Shared wire envelope accepted by `provider@1::complete` and `provider@1::stream`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

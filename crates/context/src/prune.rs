@@ -103,7 +103,9 @@ fn try_fold_tool_result_content(
         if text.starts_with("[pruned old tool_result for ") {
             return None;
         }
-        let artifact_id = (emit_artifact_pointers && !text.is_empty())
+        let artifact_id = (emit_artifact_pointers
+            && !text.is_empty()
+            && text.len() <= elfin_ir::MAX_ARTIFACT_BYTES)
             .then(|| elfin_ir::compute_artifact_id(tr.tool_name.as_str(), text));
         let marker = pruned_marker(
             tr.tool_name.as_str(),
@@ -133,7 +135,9 @@ fn try_fold_tool_result_content(
             UserContent::Image(_) => image_count += 1,
         }
     }
-    let artifact_id = (emit_artifact_pointers && !text_buf.is_empty())
+    let artifact_id = (emit_artifact_pointers
+        && !text_buf.is_empty()
+        && text_buf.len() <= elfin_ir::MAX_ARTIFACT_BYTES)
         .then(|| elfin_ir::compute_artifact_id(tr.tool_name.as_str(), text_buf.as_str()));
     let marker = pruned_marker(
         tr.tool_name.as_str(),

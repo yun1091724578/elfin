@@ -8,8 +8,11 @@ use crate::config::{
     ToolsPluginConfig, TOOLS_VOLATILE_PATHS,
 };
 use crate::error::{ToolsError, ToolsResult};
-use crate::service::TOOLS_SERVICE_KEY;
-use crate::wire_dispatch::{corin_error_to_payload, protocol_payload, TOOLS_STREAM_WINDOW};
+use crate::service::{exec_read_artifact_with_ctx, read_artifact_spec, TOOLS_SERVICE_KEY};
+use crate::wire_dispatch::{
+    cancel_payload, corin_error_to_payload, protocol_payload, send_final_stream_frame,
+    TOOLS_STREAM_WINDOW,
+};
 use corin::core::sync::{Mutex, RwLock};
 use corin::core::{
     BoxFuture, CallContext, Config, Ctx, Disposable, ErrorPayload, Plugin, StreamSink,
@@ -30,7 +33,9 @@ use corin_process::{
     SandboxEnforcement, SandboxPolicy,
 };
 use elfin_contracts::{ToolsContract, ToolsContractService};
-use elfin_ir::{ToolExecutionOutput, ToolExecutionRequest, ToolSpec, MAX_SAFE_TIMEOUT_MS};
+use elfin_ir::{
+    ToolExecutionOutput, ToolExecutionRequest, ToolSpec, MAX_SAFE_TIMEOUT_MS, SESSION_SERVICE_KEY,
+};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -366,6 +371,7 @@ pub struct RemoteToolsService {
     config: Arc<RwLock<ToolsPluginConfig>>,
     config_update_lock: Mutex<()>,
     supervisor: Arc<WorkerSupervisor>,
+    host_ctx: Option<Ctx>,
 }
 
 impl RemoteToolsService {
@@ -480,13 +486,23 @@ impl ToolsContract for RemoteToolsService {
             call_ctx.record_variant_sha256(sha);
         }
         let raw = res.map_err(wire_err_to_payload)?;
-        serde_json::from_value(raw).map_err(|e| {
+        let mut specs: Vec<ToolSpec> = serde_json::from_value(raw).map_err(|e| {
             protocol_payload(
                 format!("remote tools@1::list returned invalid ToolSpec list: {e}"),
                 "unknown",
                 "unknown",
             )
-        })
+        })?;
+        if self
+            .host_ctx
+            .as_ref()
+            .is_some_and(|ctx| ctx.get(SESSION_SERVICE_KEY).is_some())
+            && !specs.iter().any(|s| s.definition.name == "read_artifact")
+        {
+            specs.push(read_artifact_spec());
+            specs.sort_by(|a, b| a.definition.name.cmp(&b.definition.name));
+        }
+        Ok(specs)
     }
 
     async fn execute(
@@ -494,6 +510,17 @@ impl ToolsContract for RemoteToolsService {
         call_ctx: CallContext,
         req: ToolExecutionRequest,
     ) -> std::result::Result<ToolExecutionOutput, ErrorPayload> {
+        if req.name == "read_artifact" {
+            if let Some(ctx) = self.host_ctx.as_ref() {
+                return match exec_read_artifact_with_ctx(ctx, req, call_ctx.cancel().clone()).await
+                {
+                    crate::error::ToolExecOutcome::Completed(out) => Ok(out),
+                    crate::error::ToolExecOutcome::Cancelled { certainty, message } => {
+                        Err(cancel_payload(message, certainty))
+                    }
+                };
+            }
+        }
         let deadline_ms = effective_deadline_ms(&call_ctx, req.timeout_ms);
         let args = serde_json::to_value(&req).map_err(|e| {
             protocol_payload(
@@ -532,6 +559,23 @@ impl ToolsContract for RemoteToolsService {
         req: ToolExecutionRequest,
         sink: StreamSink,
     ) -> std::result::Result<(), ErrorPayload> {
+        if req.name == "read_artifact" {
+            if let Some(ctx) = self.host_ctx.as_ref() {
+                return match exec_read_artifact_with_ctx(ctx, req, call_ctx.cancel().clone()).await
+                {
+                    crate::error::ToolExecOutcome::Completed(out) => {
+                        send_final_stream_frame(&sink, out, "not_executed", "never")
+                            .await
+                            .map_err(|e| *e)
+                    }
+                    crate::error::ToolExecOutcome::Cancelled { certainty, message } => {
+                        let payload = cancel_payload(message, certainty);
+                        let _ = sink.fail_after_drain_payload(payload.clone());
+                        Err(payload)
+                    }
+                };
+            }
+        }
         let deadline_ms = effective_deadline_ms(&call_ctx, req.timeout_ms);
         let args = serde_json::to_value(&req).map_err(|e| {
             protocol_payload(
@@ -615,6 +659,10 @@ impl Plugin for RemoteToolsPlugin {
 
     fn version(&self) -> Option<&str> {
         Some(env!("CARGO_PKG_VERSION"))
+    }
+
+    fn optional_inject(&self) -> Vec<String> {
+        vec![SESSION_SERVICE_KEY.to_string()]
     }
 
     fn provision(&self) -> Vec<String> {
@@ -779,6 +827,7 @@ pub(crate) async fn build_remote_tools_service(
         config: Arc::new(RwLock::new(tools_cfg)),
         config_update_lock: Mutex::new(()),
         supervisor,
+        host_ctx: None,
     }))
 }
 
@@ -797,7 +846,11 @@ impl RemoteToolsPlugin {
                     format!("invalid elfin-tools-remote config: {e}").into()
                 })?
             };
-            let service = build_remote_tools_service(&ctx, parsed, custom_launcher).await?;
+            let mut raw_service = build_remote_tools_service(&ctx, parsed, custom_launcher).await?;
+            if let Some(svc) = Arc::get_mut(&mut raw_service) {
+                svc.host_ctx = Some(ctx.clone());
+            }
+            let service = raw_service;
             ToolsContractService::provide(&ctx, Arc::clone(&service))?;
             *mounted.write() = Some(Arc::clone(&service));
             let cleanup_mounted = Arc::clone(&mounted);

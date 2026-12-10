@@ -1573,3 +1573,88 @@ async fn recoverable_micro_compact_spills_to_session_and_recovers_via_read_artif
     app.close().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn composite_tools_plugin_exposes_and_executes_read_artifact_under_l1_rbac() {
+    let dir = std::env::temp_dir().join(format!(
+        "elfin_phase3_composite_art_e2e_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let sess_dir = dir.join("sessions");
+
+    let app = App::new();
+    corin::core::set_method_allow_list_for(
+        &app,
+        Some(elfin_permission::build_default_method_allow_list()),
+    );
+    app.plugin(
+        Arc::new(elfin_session::SessionPlugin::new()),
+        json!({
+            "data_dir": sess_dir.to_string_lossy(),
+            "fsync": false
+        }),
+    )
+    .await
+    .expect("mount session@1");
+
+    // Pre-constructed local ToolsService (exactly as cli/src/app.rs builds for MCP + local).
+    let local = Arc::new(
+        elfin_tools::ToolsService::new(elfin_tools::ToolsPluginConfig {
+            workspace_root: Some(dir.to_string_lossy().into_owned()),
+            enable_write: false,
+            enable_shell: false,
+            ..Default::default()
+        })
+        .expect("init local tools"),
+    );
+    app.plugin(
+        Arc::new(elfin_tools::CompositeToolsPlugin::new(vec![]).with_local_service(local)),
+        json!(null),
+    )
+    .await
+    .expect("mount composite tools@1");
+
+    let put = elfin_contracts::SessionContractClient::new(&app.root)
+        .put_artifact(elfin_ir::SessionPutArtifactRequest {
+            session_id: "comp-art-sess".to_string(),
+            tool_name: "read_file".to_string(),
+            content: "composite-artifact-body".to_string(),
+        })
+        .await
+        .expect("put_artifact");
+
+    let tools = elfin_contracts::ToolsContractClient::new(&app.root)
+        .list()
+        .await
+        .expect("composite tools list");
+    assert!(
+        tools.iter().any(|t| t.definition.name == "read_artifact"),
+        "CompositeToolsPlugin must expose read_artifact when session@1 is mounted"
+    );
+
+    let out = elfin_contracts::ToolsContractClient::new(&app.root)
+        .execute(elfin_ir::ToolExecutionRequest {
+            tool_call_id: "tc_comp_art".to_string(),
+            name: "read_artifact".to_string(),
+            arguments: json!({ "artifact_id": put.artifact_id }),
+            timeout_ms: None,
+            session_id: Some("comp-art-sess".to_string()),
+            run_id: Some("r1".to_string()),
+        })
+        .await
+        .expect("composite read_artifact execute");
+    assert!(!out.is_error, "read_artifact failed: {out:?}");
+    let recovered = match &out.content[0] {
+        elfin_ir::UserContent::Text { text } => text.as_str(),
+        other => panic!("expected text, got {other:?}"),
+    };
+    assert_eq!(recovered, "composite-artifact-body");
+
+    app.close().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

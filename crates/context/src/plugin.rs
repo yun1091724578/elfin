@@ -7,10 +7,8 @@ use crate::service::ContextService;
 use corin::core::sync::RwLock;
 use corin::core::{BoxFuture, Config, Ctx, Disposable, Plugin, ValidationError};
 use elfin_contracts::ContextContractService;
-use elfin_ir::{CONTEXT_SERVICE_KEY, SESSION_SERVICE_KEY};
+use elfin_ir::{CONTEXT_SERVICE_KEY, PROVIDER_SERVICE_KEY, SESSION_SERVICE_KEY};
 use std::sync::Arc;
-
-const PROVIDER_SERVICE_KEY: &str = "provider@1";
 
 /// Corin Tier-1 plugin mounting [`ContextService`] on `"context@1"`.
 ///

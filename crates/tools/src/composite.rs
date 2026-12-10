@@ -4,7 +4,7 @@
 use crate::config::{apply_volatile_tools_config, TOOLS_VOLATILE_PATHS};
 use crate::mcp::McpToolsService;
 use crate::remote::{build_remote_tools_service, RemoteToolsConfig, RemoteToolsService};
-use crate::service::{ToolsService, TOOLS_SERVICE_KEY};
+use crate::service::{ArtifactToolsDelegate, ToolsService, TOOLS_SERVICE_KEY};
 use crate::wire_dispatch::{corin_error_to_payload, protocol_payload, send_final_stream_frame};
 use corin::core::sync::RwLock;
 use corin::core::{
@@ -12,7 +12,7 @@ use corin::core::{
     StreamSink,
 };
 use elfin_contracts::{ToolsContract, ToolsContractService};
-use elfin_ir::{ToolExecutionOutput, ToolExecutionRequest, ToolSpec};
+use elfin_ir::{ToolExecutionOutput, ToolExecutionRequest, ToolSpec, SESSION_SERVICE_KEY};
 use serde_json::json;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -267,6 +267,10 @@ impl Plugin for CompositeToolsPlugin {
         Some(env!("CARGO_PKG_VERSION"))
     }
 
+    fn optional_inject(&self) -> Vec<String> {
+        vec![SESSION_SERVICE_KEY.to_string()]
+    }
+
     fn provision(&self) -> Vec<String> {
         vec![TOOLS_SERVICE_KEY.to_string()]
     }
@@ -299,6 +303,10 @@ impl Plugin for CompositeToolsPlugin {
         let mcp_services = self.mcp_services.clone();
         let remote_config = self.remote_config.clone();
         let mounted_remote = Arc::clone(&self.mounted_remote);
+        let local_has_ctx = self
+            .local_service
+            .as_ref()
+            .is_some_and(|s| s.has_plugin_ctx());
         Box::pin(async move {
             if let Some(rcfg) = remote_config {
                 let remote_svc = build_remote_tools_service(&ctx, rcfg, None).await?;
@@ -321,6 +329,11 @@ impl Plugin for CompositeToolsPlugin {
                         }
                     })
                 });
+            }
+            if !local_has_ctx {
+                delegates.push(ToolsContractService::adapter(Arc::new(
+                    ArtifactToolsDelegate::new(ctx.clone()),
+                )));
             }
             let svc = Arc::new(CompositeToolsService::new(delegates));
             for mcp in mcp_services {

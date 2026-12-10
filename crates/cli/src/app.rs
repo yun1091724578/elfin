@@ -205,6 +205,30 @@ async fn bootstrap_app_inner(
             updater
         });
 
+    if let Some(sdir) = args.session_dir.as_deref() {
+        app.plugin(Arc::new(SessionPlugin::new()), json!({ "data_dir": sdir }))
+            .await
+            .map_err(|e| format!("mount session@1: {e}"))?;
+        if args.repair_session {
+            let report = SessionContractClient::new(&app.root)
+                .repair(SessionRepairRequest {
+                    session_id: args.session_id.clone(),
+                })
+                .await
+                .map_err(|e| format!("repair session@1: {e}"))?;
+            if !args.json_output {
+                io.write_out(&format!(
+                    "[session repair] existed={} repaired={} version={} truncated_bytes={}\n",
+                    report.existed,
+                    report.repaired,
+                    report.recovered_version,
+                    report.truncated_bytes
+                ));
+                io.flush();
+            }
+        }
+    }
+
     let initial_shell_enabled = args.enable_shell && !args.read_only;
     type ShellStateReader = Arc<dyn Fn() -> Option<bool> + Send + Sync>;
     let mut volatile_tools_plugin: Option<(Arc<dyn Plugin>, ShellStateReader)> = None;
@@ -300,30 +324,6 @@ async fn bootstrap_app_inner(
         });
         toggle
     });
-
-    if let Some(sdir) = args.session_dir.as_deref() {
-        app.plugin(Arc::new(SessionPlugin::new()), json!({ "data_dir": sdir }))
-            .await
-            .map_err(|e| format!("mount session@1: {e}"))?;
-        if args.repair_session {
-            let report = SessionContractClient::new(&app.root)
-                .repair(SessionRepairRequest {
-                    session_id: args.session_id.clone(),
-                })
-                .await
-                .map_err(|e| format!("repair session@1: {e}"))?;
-            if !args.json_output {
-                io.write_out(&format!(
-                    "[session repair] existed={} repaired={} version={} truncated_bytes={}\n",
-                    report.existed,
-                    report.repaired,
-                    report.recovered_version,
-                    report.truncated_bytes
-                ));
-                io.flush();
-            }
-        }
-    }
 
     let json_mode = args.json_output;
     let io_clone = Arc::clone(&io);

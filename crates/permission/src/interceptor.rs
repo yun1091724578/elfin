@@ -6,6 +6,10 @@ use corin::core::{
     BoxFuture, CallInterceptor, CallInvocation, CancelToken, Config, ErrorPayload,
     InterceptDecision, MethodAllowList,
 };
+use elfin_ir::{
+    APPROVAL_SERVICE_KEY, CONTEXT_SERVICE_KEY, ENGINE_SERVICE_KEY, PERMISSION_SERVICE_KEY,
+    PROVIDER_SERVICE_KEY, SESSION_SERVICE_KEY, TOOLS_SERVICE_KEY,
+};
 use std::sync::Arc;
 
 /// `caller_meta` key carrying the single-use, argument-bound decision token issued by
@@ -17,32 +21,38 @@ pub const PERMISSION_TOKEN_META_KEY: &str = "permission_token";
 /// Default-deny for all plugin-to-plugin calls while allowing surviving root host contexts:
 /// - `elfin-engine` → `provider@1`, `tools@1`, `session@1`, `context@1`, `permission@1`, `approval@1`
 /// - `elfin-context` → `provider@1::complete`, `session@1::put_artifact`
-/// - `elfin-tools` → `session@1::read_artifact`
+/// - `elfin-tools` / `elfin-composite-tools` / `elfin-tools-remote` → `session@1::read_artifact`
 /// - `elfin-permission` → `approval@1` only
 /// - `elfin-cli` → `engine@1`, `provider@1::list_models`, `permission@1::{list_rules, grant_rule, clear_session_rules}`,
 ///   `approval@1::{allow_session_tool, clear_session_rules}` (never `tools@1::execute`)
 pub fn build_default_method_allow_list() -> MethodAllowList {
     MethodAllowList::new()
-        .allow_plugin_service("elfin-engine", "provider@1")
-        .allow_plugin_service("elfin-engine", "tools@1")
-        .allow_plugin_service("elfin-engine", "session@1")
-        .allow_plugin_service("elfin-engine", "context@1")
-        .allow_plugin_service("elfin-engine", "permission@1")
-        .allow_plugin_service("elfin-engine", "approval@1")
-        .allow_plugin_method("elfin-context", "provider@1", "complete")
-        .allow_plugin_method("elfin-context", "session@1", "put_artifact")
-        .allow_plugin_method("elfin-tools", "session@1", "read_artifact")
-        .allow_plugin_service("elfin-permission", "approval@1")
-        .allow_plugin_service("elfin-cli", "engine@1")
-        .allow_plugin_method("elfin-cli", "provider@1", "list_models")
+        .allow_plugin_service("elfin-engine", PROVIDER_SERVICE_KEY)
+        .allow_plugin_service("elfin-engine", TOOLS_SERVICE_KEY)
+        .allow_plugin_service("elfin-engine", SESSION_SERVICE_KEY)
+        .allow_plugin_service("elfin-engine", CONTEXT_SERVICE_KEY)
+        .allow_plugin_service("elfin-engine", PERMISSION_SERVICE_KEY)
+        .allow_plugin_service("elfin-engine", APPROVAL_SERVICE_KEY)
+        .allow_plugin_method("elfin-context", PROVIDER_SERVICE_KEY, "complete")
+        .allow_plugin_method("elfin-context", SESSION_SERVICE_KEY, "put_artifact")
+        .allow_plugin_method("elfin-tools", SESSION_SERVICE_KEY, "read_artifact")
+        .allow_plugin_method(
+            "elfin-composite-tools",
+            SESSION_SERVICE_KEY,
+            "read_artifact",
+        )
+        .allow_plugin_method("elfin-tools-remote", SESSION_SERVICE_KEY, "read_artifact")
+        .allow_plugin_service("elfin-permission", APPROVAL_SERVICE_KEY)
+        .allow_plugin_service("elfin-cli", ENGINE_SERVICE_KEY)
+        .allow_plugin_method("elfin-cli", PROVIDER_SERVICE_KEY, "list_models")
         .allow_plugin_methods(
             "elfin-cli",
-            "permission@1",
+            PERMISSION_SERVICE_KEY,
             ["list_rules", "grant_rule", "clear_session_rules"],
         )
         .allow_plugin_methods(
             "elfin-cli",
-            "approval@1",
+            APPROVAL_SERVICE_KEY,
             ["allow_session_tool", "clear_session_rules"],
         )
 }
@@ -82,7 +92,7 @@ impl CallInterceptor for PermissionCallInterceptor {
         args: Config,
         cancel: CancelToken,
     ) -> BoxFuture<std::result::Result<InterceptDecision, ErrorPayload>> {
-        if call.service.as_ref() != "tools@1"
+        if call.service.as_ref() != TOOLS_SERVICE_KEY
             || !matches!(call.method.as_ref(), "execute" | "execute_stream")
         {
             return Box::pin(std::future::ready(Ok(InterceptDecision::Allow)));

@@ -682,7 +682,10 @@ impl JsonlSessionStore {
             }
             self.drop_cache(&sid);
             match std::fs::remove_file(&victim_path) {
-                Ok(()) => return Ok(true),
+                Ok(()) => {
+                    artifacts::remove_session_artifacts(&self.data_dir, &sid);
+                    return Ok(true);
+                }
                 Err(e) if e.kind() == ErrorKind::NotFound => continue,
                 Err(e) => return Err(map_io_err("evict idle session file", &victim_path, e)),
             }

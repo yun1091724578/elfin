@@ -17,6 +17,7 @@ use corin::core::{
     StreamSink,
 };
 use elfin_contracts::{SessionContractClient, ToolsContract};
+pub use elfin_ir::TOOLS_SERVICE_KEY;
 use elfin_ir::{
     SessionReadArtifactRequest, ToolDefinition, ToolExecutionOutput, ToolExecutionRequest,
     ToolSpec, SESSION_SERVICE_KEY,
@@ -24,9 +25,7 @@ use elfin_ir::{
 use serde_json::json;
 use std::sync::Arc;
 
-pub const TOOLS_SERVICE_KEY: &str = "tools@1";
-
-fn read_artifact_spec() -> ToolSpec {
+pub(crate) fn read_artifact_spec() -> ToolSpec {
     ToolSpec::read_only_parallel(ToolDefinition {
         name: "read_artifact".to_string(),
         description: "Read a bounded UTF-8 slice of an externalized session artifact (referenced by `-> artifact: art_<hex>` in pruned tool outputs).".to_string(),
@@ -81,6 +80,10 @@ impl ToolsService {
     pub(crate) fn with_ctx(mut self, ctx: Ctx) -> Self {
         self.plugin_ctx = Some(ctx);
         self
+    }
+
+    pub(crate) fn has_plugin_ctx(&self) -> bool {
+        self.plugin_ctx.is_some()
     }
 
     fn has_session_store(&self) -> bool {
@@ -333,99 +336,164 @@ impl ToolsService {
         req: ToolExecutionRequest,
         cancel: CancelToken,
     ) -> ToolExecOutcome {
-        if cancel.is_cancelled() {
-            return ToolExecOutcome::Cancelled {
-                certainty: "not_executed",
-                message: "read_artifact cancelled".to_string(),
-            };
-        }
         let Some(ctx) = self.plugin_ctx.as_ref() else {
             return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(
                 "read_artifact unavailable: ToolsService is not mounted with a Corin context",
             ));
         };
-        if ctx.get(SESSION_SERVICE_KEY).is_none() {
-            return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(
-                "read_artifact unavailable: `session@1` service is not mounted",
-            ));
-        }
-        let Some(session_id) = req.session_id.filter(|s| !s.trim().is_empty()) else {
-            return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(
-                "read_artifact requires an active `session_id` in ToolExecutionRequest",
-            ));
+        exec_read_artifact_with_ctx(ctx, req, cancel).await
+    }
+}
+
+pub(crate) async fn exec_read_artifact_with_ctx(
+    ctx: &Ctx,
+    req: ToolExecutionRequest,
+    cancel: CancelToken,
+) -> ToolExecOutcome {
+    if cancel.is_cancelled() {
+        return ToolExecOutcome::Cancelled {
+            certainty: "not_executed",
+            message: "read_artifact cancelled".to_string(),
         };
-        let Some(artifact_id) = req
-            .arguments
-            .get("artifact_id")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.trim().is_empty())
-            .map(str::to_string)
-        else {
-            return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(
-                "missing required string argument `artifact_id`",
-            ));
-        };
-        let offset_bytes = match req.arguments.get("offset_bytes") {
-            None => 0usize,
-            Some(v) => match v.as_u64().and_then(|n| usize::try_from(n).ok()) {
-                Some(n) => n,
-                None => {
-                    return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(
-                        "`offset_bytes` must be a non-negative integer",
-                    ));
-                }
-            },
-        };
-        let max_bytes = match req.arguments.get("max_bytes") {
-            None => None,
-            Some(v) => match v.as_u64().and_then(|n| usize::try_from(n).ok()) {
-                Some(n) if n > 0 => Some(n),
-                _ => {
-                    return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(
-                        "`max_bytes` must be a positive integer",
-                    ));
-                }
-            },
-        };
-        match SessionContractClient::new(ctx)
-            .with_options(CallOptions::new().with_cancel(cancel.clone()))
-            .read_artifact(SessionReadArtifactRequest {
-                session_id,
-                artifact_id: artifact_id.clone(),
-                offset_bytes,
-                max_bytes,
-            })
-            .await
-        {
-            Ok(resp) if resp.found => ToolExecOutcome::Completed(
-                ToolExecutionOutput::ok_text(resp.content).with_metadata(json!({
+    }
+    if ctx.get(SESSION_SERVICE_KEY).is_none() {
+        return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(
+            "read_artifact unavailable: `session@1` service is not mounted",
+        ));
+    }
+    let Some(session_id) = req.session_id.filter(|s| !s.trim().is_empty()) else {
+        return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(
+            "read_artifact requires an active `session_id` in ToolExecutionRequest",
+        ));
+    };
+    let Some(artifact_id) = req
+        .arguments
+        .get("artifact_id")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string)
+    else {
+        return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(
+            "missing required string argument `artifact_id`",
+        ));
+    };
+    let offset_bytes = match req.arguments.get("offset_bytes") {
+        None => 0usize,
+        Some(v) => match v.as_u64().and_then(|n| usize::try_from(n).ok()) {
+            Some(n) => n,
+            None => {
+                return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(
+                    "`offset_bytes` must be a non-negative integer",
+                ));
+            }
+        },
+    };
+    let max_bytes = match req.arguments.get("max_bytes") {
+        None => None,
+        Some(v) => match v.as_u64().and_then(|n| usize::try_from(n).ok()) {
+            Some(n) if n > 0 => Some(n),
+            _ => {
+                return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(
+                    "`max_bytes` must be a positive integer",
+                ));
+            }
+        },
+    };
+    match SessionContractClient::new(ctx)
+        .with_options(CallOptions::new().with_cancel(cancel.clone()))
+        .read_artifact(SessionReadArtifactRequest {
+            session_id,
+            artifact_id: artifact_id.clone(),
+            offset_bytes,
+            max_bytes,
+        })
+        .await
+    {
+        Ok(resp) if resp.found => ToolExecOutcome::Completed(
+            ToolExecutionOutput::ok_text(resp.content).with_metadata(json!({
+                "artifact_id": artifact_id,
+                "found": true,
+                "offset_bytes": offset_bytes,
+                "total_bytes": resp.total_bytes,
+                "truncated": resp.truncated,
+            })),
+        ),
+        Ok(resp) => ToolExecOutcome::Completed(
+            ToolExecutionOutput::err_text(format!("artifact `{artifact_id}` not found"))
+                .with_metadata(json!({
                     "artifact_id": artifact_id,
-                    "found": true,
+                    "found": false,
                     "offset_bytes": offset_bytes,
                     "total_bytes": resp.total_bytes,
-                    "truncated": resp.truncated,
+                    "truncated": false,
                 })),
-            ),
-            Ok(resp) => ToolExecOutcome::Completed(
-                ToolExecutionOutput::err_text(format!("artifact `{artifact_id}` not found"))
-                    .with_metadata(json!({
-                        "artifact_id": artifact_id,
-                        "found": false,
-                        "offset_bytes": offset_bytes,
-                        "total_bytes": resp.total_bytes,
-                        "truncated": false,
-                    })),
-            ),
-            Err(e) if cancel.is_cancelled() || e.to_string().contains("session.cancelled") => {
-                ToolExecOutcome::Cancelled {
-                    certainty: "not_executed",
-                    message: format!("read_artifact cancelled: {e}"),
-                }
+        ),
+        Err(e) if cancel.is_cancelled() || e.to_string().contains("session.cancelled") => {
+            ToolExecOutcome::Cancelled {
+                certainty: "not_executed",
+                message: format!("read_artifact cancelled: {e}"),
             }
-            Err(e) => ToolExecOutcome::Completed(ToolExecutionOutput::err_text(format!(
-                "read_artifact failed: {e}"
-            ))),
         }
+        Err(e) => ToolExecOutcome::Completed(ToolExecutionOutput::err_text(format!(
+            "read_artifact failed: {e}"
+        ))),
+    }
+}
+
+/// Host-side `ToolsContract` delegate exposing `read_artifact` whenever `session@1` is mounted,
+/// enabling uniform artifact recovery across `CompositeToolsPlugin` (local/remote + MCP).
+pub(crate) struct ArtifactToolsDelegate {
+    plugin_ctx: Ctx,
+}
+
+impl ArtifactToolsDelegate {
+    pub(crate) fn new(plugin_ctx: Ctx) -> Self {
+        Self { plugin_ctx }
+    }
+}
+
+#[corin::service_impl]
+impl ToolsContract for ArtifactToolsDelegate {
+    async fn list(
+        &self,
+        _call_ctx: CallContext,
+    ) -> std::result::Result<Vec<ToolSpec>, ErrorPayload> {
+        if self.plugin_ctx.get(SESSION_SERVICE_KEY).is_some() {
+            Ok(vec![read_artifact_spec()])
+        } else {
+            Ok(Vec::new())
+        }
+    }
+
+    async fn execute(
+        &self,
+        call_ctx: CallContext,
+        req: ToolExecutionRequest,
+    ) -> std::result::Result<ToolExecutionOutput, ErrorPayload> {
+        if req.name != "read_artifact" {
+            return Ok(ToolExecutionOutput::err_text(format!(
+                "unknown tool `{}`",
+                req.name
+            )));
+        }
+        match exec_read_artifact_with_ctx(&self.plugin_ctx, req, call_ctx.cancel().clone()).await {
+            ToolExecOutcome::Completed(out) => Ok(out),
+            ToolExecOutcome::Cancelled { certainty, message } => {
+                Err(cancel_payload(message, certainty))
+            }
+        }
+    }
+
+    async fn execute_stream(
+        &self,
+        call_ctx: CallContext,
+        req: ToolExecutionRequest,
+        sink: StreamSink,
+    ) -> std::result::Result<(), ErrorPayload> {
+        let out = self.execute(call_ctx, req).await?;
+        send_final_stream_frame(&sink, out, "not_executed", "never")
+            .await
+            .map_err(|e| *e)
     }
 }
 
