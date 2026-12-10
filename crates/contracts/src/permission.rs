@@ -1,7 +1,7 @@
 use corin::{CallContext, ErrorPayload};
 use elfin_ir::{
     ClearSessionRulesRequest, GrantRuleRequest, PermissionCheckRequest, PermissionDecision,
-    PermissionRuleSummary,
+    PermissionMode, PermissionRuleSummary,
 };
 
 #[corin::service(name = "permission", version = 1, envelope = "object")]
@@ -11,6 +11,20 @@ pub trait PermissionContract {
         ctx: CallContext,
         #[flatten] req: PermissionCheckRequest,
     ) -> std::result::Result<PermissionDecision, ErrorPayload>;
+
+    async fn get_mode(&self, ctx: CallContext)
+        -> std::result::Result<PermissionMode, ErrorPayload>;
+
+    async fn set_mode(
+        &self,
+        ctx: CallContext,
+        mode: PermissionMode,
+    ) -> std::result::Result<PermissionMode, ErrorPayload>;
+
+    async fn cycle_mode(
+        &self,
+        ctx: CallContext,
+    ) -> std::result::Result<PermissionMode, ErrorPayload>;
 
     async fn grant_rule(
         &self,

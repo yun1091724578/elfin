@@ -7,6 +7,7 @@
 //! Strictly Tier-1: depends only on `elfin-ir`, `elfin-contracts`, and `corin` — zero dependency
 //! on `elfin-engine`, `elfin-tools`, `elfin-provider`, `elfin-context`, or `elfin-session`.
 
+pub mod classifier;
 pub mod config;
 pub mod interceptor;
 pub mod plugin;

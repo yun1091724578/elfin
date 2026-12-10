@@ -31,6 +31,7 @@ pub enum SlashCommand {
     Model(Option<String>),
     Settings(SettingsCommand),
     ToggleThinking,
+    Permissions(Option<String>),
     SwitchMode(UiMode),
     Clear,
     Image { path: String, prompt: String },
@@ -42,6 +43,10 @@ pub const SLASH_COMMAND_CATALOG: &[(&str, &str)] = &[
     ("/settings", "Interactive settings menu"),
     ("/settings show", "Print current settings"),
     ("/settings setup", "Setup base_url, api_key, model"),
+    (
+        "/permissions",
+        "Switch permission mode (auto|accept-edits|bypass)",
+    ),
     ("/model", "Interactive model picker (or /model <id>)"),
     ("/resume", "Interactive session picker (or /resume <id>)"),
     ("/copy", "Copy last assistant reply to clipboard"),
@@ -72,6 +77,7 @@ pub fn help_text() -> &'static str {
         "  /settings provider <name>       Set provider (deepseek|openai|anthropic)\n",
         "  /settings api <wire>            Set wire api\n",
         "  /settings clear_key             Clear saved api_key\n",
+        "  /permissions [mode]             Open permission picker or set auto|accept-edits|bypass\n",
         "  /model [id]                     Open model selector or switch to <id>\n",
         "  /resume [id]                    Open session selector or switch to <id>\n",
         "  /copy                           Copy last assistant reply to clipboard\n",
@@ -148,6 +154,19 @@ pub fn parse_slash_command(line: &str) -> Option<SlashCommand> {
     }
     if trimmed == "/shell" {
         return Some(SlashCommand::Shell);
+    }
+    if trimmed == "/permissions" || trimmed == "/perm" {
+        return Some(SlashCommand::Permissions(None));
+    }
+    if let Some(arg) = trimmed
+        .strip_prefix("/permissions ")
+        .or_else(|| trimmed.strip_prefix("/perm "))
+    {
+        let arg = arg.trim();
+        if !arg.is_empty() {
+            return Some(SlashCommand::Permissions(Some(arg.to_string())));
+        }
+        return Some(SlashCommand::Permissions(None));
     }
     if trimmed == "/reasoning" {
         return Some(SlashCommand::Reasoning(None));

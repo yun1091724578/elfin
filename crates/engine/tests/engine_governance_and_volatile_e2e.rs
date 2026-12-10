@@ -98,12 +98,14 @@ async fn t15_phase3_approval_service_read_only_mode_and_p2_fixes() {
                             approved: true,
                             reason: None,
                             granted_rule: None,
+                            switch_mode: None,
                         })
                         .unwrap()),
                         "c_deny" => Ok(serde_json::to_value(ApprovalResponse {
                             approved: false,
                             reason: Some("user clicked reject".to_string()),
                             granted_rule: None,
+                            switch_mode: None,
                         })
                         .unwrap()),
                         "c_err" => Err(Box::new(ErrorPayload::new("approval UI crashed"))
@@ -118,6 +120,7 @@ async fn t15_phase3_approval_service_read_only_mode_and_p2_fixes() {
                             approved: false,
                             reason: Some("unexpected".to_string()),
                             granted_rule: None,
+                            switch_mode: None,
                         })
                         .unwrap()),
                     }

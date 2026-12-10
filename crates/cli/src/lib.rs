@@ -25,8 +25,8 @@ pub use io::{StdTerminalIo, TerminalApprovalProvider, TerminalIo};
 pub use plugin::CliPlugin;
 pub use render::{HeaderState, TurnStats};
 pub use service::{
-    CliRunSummary, CliService, PermissionMode, PermissionModeControl, ProviderConfigUpdater,
-    ShellToggleFn, CLI_SERVICE_KEY,
+    CliRunSummary, CliService, PermissionMode, ProviderConfigUpdater, ShellToggleFn,
+    CLI_SERVICE_KEY,
 };
 pub use settings::{
     apply_settings_to_args, build_live_provider_config, default_settings_path, load_settings_sync,

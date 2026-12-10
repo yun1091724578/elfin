@@ -3,7 +3,7 @@ use crate::config::{
 };
 use crate::io::{TerminalApprovalProvider, TerminalIo};
 use crate::plugin::CliPlugin;
-use crate::service::{PermissionModeControl, ProviderConfigUpdater, ShellToggleFn};
+use crate::service::{ProviderConfigUpdater, ShellToggleFn};
 use corin::core::sync::Mutex as SyncMutex;
 use corin::core::{
     run_blocking_io, set_method_allow_list_for, App, BoxFuture, CancelToken, Disposable, Outcome,
@@ -374,14 +374,13 @@ async fn bootstrap_app_inner(
     .map_err(|e| format!("mount approval@1: {e}"))?;
 
     // Tier-1 permission@1 policy plugin + L2 PermissionCallInterceptor (ADR 0005).
-    // Default interactive posture uses `AcceptEdits` (workspace edits + safe read-only shell run
-    // smoothly without interrupting prompts, while destructive/shell/MCP calls still ask).
-    let initial_perm_mode = if args.read_only {
-        PermissionMode::ReadOnly
-    } else if !args.approve_writes {
-        PermissionMode::AutoApprove
+    // Permission state, 3-mode posture (`auto` default / `accept_edits` / `bypass_permissions`),
+    // Auto Mode LLM risk classification, and mode switching all live exclusively inside
+    // `permission@1`; `cli@1` communicates with it strictly via `PermissionContractClient` RPCs.
+    let initial_perm_mode = if !args.approve_writes {
+        PermissionMode::BypassPermissions
     } else {
-        PermissionMode::AcceptEdits
+        args.permission_mode
     };
     let perm_plugin = Arc::new(PermissionPlugin::new());
     app.plugin(
@@ -396,19 +395,6 @@ async fn bootstrap_app_inner(
     if let Some(perm_svc) = perm_plugin.service() {
         let _ = app.add_call_interceptor(Arc::new(PermissionCallInterceptor::new(perm_svc)));
     }
-    let perm_mode_control = {
-        let read_plugin = Arc::clone(&perm_plugin);
-        let write_plugin = Arc::clone(&perm_plugin);
-        let root_ctx = app.root.clone();
-        PermissionModeControl::new(
-            Arc::new(move || read_plugin.mode()),
-            Arc::new(move |next_mode| {
-                write_plugin
-                    .apply_volatile(&root_ctx, &[("mode".to_string(), json!(next_mode))])
-                    .map_err(|e| e.to_string())
-            }),
-        )
-    };
 
     app.plugin(Arc::new(ContextPlugin::new()), json!({}))
         .await
@@ -476,8 +462,7 @@ async fn bootstrap_app_inner(
             CliPlugin::with_io(io)
                 .with_runtime_api_key(runtime_api_key)
                 .with_provider_config_updater(provider_config_updater)
-                .with_shell_toggle(shell_toggle)
-                .with_permission_mode_control(Some(perm_mode_control)),
+                .with_shell_toggle(shell_toggle),
         ),
         cli_cfg,
     )

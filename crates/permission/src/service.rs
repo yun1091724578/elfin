@@ -1,6 +1,7 @@
 //! Tier-1 Corin `"permission@1"` service with LRU session rules, single-use decision tokens,
 //! fail-closed `approval@1` delegation, and optional non-blocking audit JSONL logging.
 
+use crate::classifier::{classify_tool_call, AutoClassifierCache, ClassifierVerdict};
 use crate::config::{validate_config, PermissionPluginConfig};
 use crate::rules::{
     check_hard_deny, hash_canonical_json, is_safe_readonly_shell_command, is_workspace_edit_only,
@@ -222,6 +223,10 @@ enum PolicyVerdict {
     },
     NeedsApproval {
         suggested_rules: Vec<PermissionRule>,
+        risk_reason: Option<String>,
+    },
+    NeedsAutoClassify {
+        suggested_rules: Vec<PermissionRule>,
     },
 }
 
@@ -232,7 +237,7 @@ fn evaluate_policy(
     session_rules: &[PermissionRule],
     input: &PolicyInput<'_>,
 ) -> PolicyVerdict {
-    // 1. Hard Deny (non-bypassable by mode or session rules).
+    // 1. Hard Deny (non-bypassable by ANY mode, including `bypass_permissions` and session rules).
     if let Some((rule_id, reason)) =
         check_hard_deny(input.tool_name, input.arguments, &cfg.hard_deny_paths)
     {
@@ -243,19 +248,7 @@ fn evaluate_policy(
         };
     }
 
-    // 2. ReadOnly mode blocks all non-read-only tools unconditionally.
-    if cfg.mode == PermissionMode::ReadOnly && !input.read_only {
-        return PolicyVerdict::Deny {
-            code: "permission.read_only",
-            reason: format!(
-                "tool `{}` blocked because permission mode is `read_only`",
-                input.tool_name
-            ),
-            rule_id: "mode.read_only".to_string(),
-        };
-    }
-
-    // 3. Explicit Deny rules always take precedence over Allow rules & modes.
+    // 2. Explicit Deny rules always take precedence over Allow rules & modes.
     for rule in session_rules.iter().chain(cfg.rules.iter()) {
         if rule.effect == PermissionRuleEffect::Deny
             && rule_matches_with_context(rule, input.tool_name, input.arguments, input.annotations)
@@ -272,7 +265,7 @@ fn evaluate_policy(
         }
     }
 
-    // 4. Built-in read-only tools are allowed (after Hard Deny & explicit Deny checks).
+    // 3. Built-in read-only tools are allowed (after Hard Deny & explicit Deny checks).
     if input.read_only {
         return PolicyVerdict::Allow {
             rule_id: "builtin.read_only".to_string(),
@@ -280,54 +273,47 @@ fn evaluate_policy(
         };
     }
 
-    // 5. Doom-loop circuit breaker: repeated identical mutating calls force interactive review
-    //    (or fail-closed Deny in `dont_ask` mode) even under `AutoApprove`/`AcceptEdits`.
-    if cfg.doom_loop_threshold > 0 && input.consecutive_identical_calls >= cfg.doom_loop_threshold {
-        if cfg.mode == PermissionMode::DontAsk {
-            return PolicyVerdict::Deny {
-                code: "permission.doom_loop",
-                reason: format!(
-                    "tool `{}` repeated {} identical times (doom-loop threshold {}); blocked in `dont_ask` mode",
-                    input.tool_name, input.consecutive_identical_calls, cfg.doom_loop_threshold
-                ),
-                rule_id: "builtin.doom_loop".to_string(),
-            };
-        }
-        return PolicyVerdict::NeedsApproval {
-            suggested_rules: Vec::new(),
+    // 4. BypassPermissions mode skips all interactive prompts and LLM classification while still
+    //    enforcing Step 1 Hard Deny (catastrophic system destruction) and Step 2 explicit Deny.
+    if cfg.mode == PermissionMode::BypassPermissions {
+        return PolicyVerdict::Allow {
+            rule_id: "mode.bypass_permissions".to_string(),
+            consume_once_rule: None,
         };
     }
 
-    // 6. Explicit Ask rules take precedence over mode postures (`readonly_shell`, `AutoApprove`,
-    //    `AcceptEdits`) and `Allow` rules, guaranteeing `Deny > Ask > Mode / Allow`.
+    // 5. Doom-loop circuit breaker: repeated identical mutating calls force interactive review
+    //    even under `auto` or `accept_edits`.
+    if cfg.doom_loop_threshold > 0 && input.consecutive_identical_calls >= cfg.doom_loop_threshold {
+        return PolicyVerdict::NeedsApproval {
+            suggested_rules: Vec::new(),
+            risk_reason: Some(format!(
+                "tool `{}` repeated {} identical times (doom-loop threshold {})",
+                input.tool_name, input.consecutive_identical_calls, cfg.doom_loop_threshold
+            )),
+        };
+    }
+
+    // 6. Explicit Ask rules take precedence over mode postures (`readonly_shell`, `auto`,
+    //    `accept_edits`) and `Allow` rules, guaranteeing `Deny > Ask > Mode / Allow`.
     for rule in session_rules.iter().chain(cfg.rules.iter()) {
         if rule.effect == PermissionRuleEffect::Ask
             && rule_matches_with_context(rule, input.tool_name, input.arguments, input.annotations)
         {
-            if cfg.mode == PermissionMode::DontAsk {
-                return PolicyVerdict::Deny {
-                    code: "permission.dont_ask",
-                    reason: format!(
-                        "tool `{}` matched explicit ask rule `{}` in `dont_ask` mode (fail-closed)",
-                        input.tool_name, rule.id
-                    ),
-                    rule_id: rule.id.clone(),
-                };
-            }
             return PolicyVerdict::NeedsApproval {
                 suggested_rules: suggest_least_privilege_rules(
                     input.tool_name,
                     input.arguments,
                     input.annotations,
                 ),
+                risk_reason: rule.reason.clone(),
             };
         }
     }
 
-    // 7. Verified read-only shell commands are auto-allowed (unless in `Custom` mode or disabled)
-    //    so routine diagnostic commands (`git status`, `git diff`, `rg`, `ls`) never prompt.
+    // 7. Verified read-only shell commands (including `&&` / `||` / `|` compound read-only chains)
+    //    are auto-allowed at L0 (0ms, 0 tokens).
     if cfg.auto_allow_readonly_shell
-        && cfg.mode != PermissionMode::Custom
         && input.tool_name == "shell"
         && is_safe_readonly_shell_command(input.arguments, &cfg.hard_deny_paths)
     {
@@ -337,26 +323,20 @@ fn evaluate_policy(
         };
     }
 
-    // 8. AutoApprove mode allows non-hard-denied writes.
-    if cfg.mode == PermissionMode::AutoApprove {
+    // 8. Non-destructive builtin workspace file edits (`edit_file`, `write_file`, `apply_patch`
+    //    without deletions) are auto-allowed at L0 in both `auto` and `accept_edits` modes.
+    if is_workspace_edit_only(input.tool_name, input.arguments, input.annotations) {
         return PolicyVerdict::Allow {
-            rule_id: "mode.auto_approve".to_string(),
+            rule_id: match cfg.mode {
+                PermissionMode::Auto => "mode.auto.workspace_edit".to_string(),
+                PermissionMode::AcceptEdits => "mode.accept_edits".to_string(),
+                PermissionMode::BypassPermissions => "mode.bypass_permissions".to_string(),
+            },
             consume_once_rule: None,
         };
     }
 
-    // 9. AcceptEdits mode auto-allows non-destructive builtin workspace edits while still
-    //    gating shell, deletions, and open-world/MCP calls behind rules & approval.
-    if cfg.mode == PermissionMode::AcceptEdits
-        && is_workspace_edit_only(input.tool_name, input.arguments, input.annotations)
-    {
-        return PolicyVerdict::Allow {
-            rule_id: "mode.accept_edits".to_string(),
-            consume_once_rule: None,
-        };
-    }
-
-    // 10. Matching session / static Allow rules.
+    // 9. Matching session / static Allow rules.
     for rule in session_rules.iter().chain(cfg.rules.iter()) {
         if rule.effect == PermissionRuleEffect::Allow
             && rule_matches_with_context(rule, input.tool_name, input.arguments, input.annotations)
@@ -369,32 +349,27 @@ fn evaluate_policy(
         }
     }
 
-    // 11. DontAsk mode fails closed without interactive prompting.
-    if cfg.mode == PermissionMode::DontAsk {
-        return PolicyVerdict::Deny {
-            code: "permission.dont_ask",
-            reason: format!(
-                "tool `{}` has no matching allow rule and permission mode is `dont_ask` (fail-closed)",
-                input.tool_name
-            ),
-            rule_id: "mode.dont_ask".to_string(),
-        };
-    }
-
-    PolicyVerdict::NeedsApproval {
-        suggested_rules: suggest_least_privilege_rules(
-            input.tool_name,
-            input.arguments,
-            input.annotations,
-        ),
+    let suggested_rules =
+        suggest_least_privilege_rules(input.tool_name, input.arguments, input.annotations);
+    match cfg.mode {
+        PermissionMode::Auto => PolicyVerdict::NeedsAutoClassify { suggested_rules },
+        PermissionMode::AcceptEdits => PolicyVerdict::NeedsApproval {
+            suggested_rules,
+            risk_reason: None,
+        },
+        PermissionMode::BypassPermissions => PolicyVerdict::Allow {
+            rule_id: "mode.bypass_permissions".to_string(),
+            consume_once_rule: None,
+        },
     }
 }
 
-/// Tier-1 `"permission@1"` service evaluating Hard Deny, mode posture, explicit rules, and
-/// fail-closed `approval@1` delegation.
+/// Tier-1 `"permission@1"` service owning permission mode state, L0 deterministic guardrails,
+/// L1 Auto Mode LLM risk classification, session rules, and fail-closed `approval@1` delegation.
 pub struct PermissionService {
     config: RwLock<PermissionPluginConfig>,
     session_rules: Mutex<SessionRuleStore>,
+    classifier_cache: Mutex<AutoClassifierCache>,
     tokens: DecisionTokenStore,
     plugin_ctx: Ctx,
     audit_tx: Option<AuditSender>,
@@ -410,6 +385,7 @@ impl PermissionService {
         Self {
             config: RwLock::new(config),
             session_rules: Mutex::new(SessionRuleStore::new()),
+            classifier_cache: Mutex::new(AutoClassifierCache::default()),
             tokens: DecisionTokenStore::new(),
             plugin_ctx,
             audit_tx,
@@ -423,6 +399,19 @@ impl PermissionService {
 
     pub fn mode(&self) -> PermissionMode {
         self.config.read().mode
+    }
+
+    pub fn set_mode(&self, next: PermissionMode) -> PermissionMode {
+        let mut guard = self.config.write();
+        guard.mode = next;
+        next
+    }
+
+    pub fn cycle_mode(&self) -> PermissionMode {
+        let mut guard = self.config.write();
+        let next = guard.mode.next_in_cycle();
+        guard.mode = next;
+        next
     }
 
     pub fn update_config(
@@ -496,7 +485,7 @@ impl PermissionService {
                 Ok(())
             }
             PolicyVerdict::Deny { code, reason, .. } => Err((code.to_string(), reason)),
-            PolicyVerdict::NeedsApproval { .. } => Err((
+            PolicyVerdict::NeedsApproval { .. } | PolicyVerdict::NeedsAutoClassify { .. } => Err((
                 "permission.missing_decision_token".to_string(),
                 format!(
                     "tool `{tool_name}` requires permission@1::evaluate approval before tools@1 execution (fail-closed)"
@@ -556,7 +545,7 @@ impl PermissionService {
             annotations: &req.annotations,
             consecutive_identical_calls: req.consecutive_identical_calls,
         };
-        let suggested_rules = match evaluate_policy(&cfg, &session_rules, &input) {
+        let (suggested_rules, risk_reason) = match evaluate_policy(&cfg, &session_rules, &input) {
             PolicyVerdict::Allow {
                 rule_id,
                 consume_once_rule,
@@ -597,7 +586,83 @@ impl PermissionService {
                     rule_id: Some(rule_id),
                 });
             }
-            PolicyVerdict::NeedsApproval { suggested_rules } => suggested_rules,
+            PolicyVerdict::NeedsApproval {
+                suggested_rules,
+                risk_reason,
+            } => (suggested_rules, risk_reason),
+            PolicyVerdict::NeedsAutoClassify { suggested_rules } => {
+                // L1 Auto Mode: check session classifier cache first (0ms), then ask provider@1.
+                let cache_key =
+                    AutoClassifierCache::cache_key(&req.session_id, &req.tool_name, &req.arguments);
+                if self.classifier_cache.lock().get(&cache_key).is_some() {
+                    let tok = self.tokens.issue(
+                        Some(req.session_id.clone()),
+                        &req.tool_name,
+                        &req.arguments,
+                    );
+                    self.emit_audit(
+                        &req.session_id,
+                        &req.tool_name,
+                        "allow",
+                        Some("auto.classifier.cached"),
+                        correlation_id,
+                    );
+                    return Ok(PermissionDecision::Allow {
+                        rule_id: Some("auto.classifier.cached".to_string()),
+                        decision_token: Some(tok),
+                    });
+                }
+                match classify_tool_call(&self.plugin_ctx, &cfg, &req, &cancel, correlation_id)
+                    .await
+                {
+                    ClassifierVerdict::Safe { reason } => {
+                        self.classifier_cache.lock().insert(cache_key, reason);
+                        let tok = self.tokens.issue(
+                            Some(req.session_id.clone()),
+                            &req.tool_name,
+                            &req.arguments,
+                        );
+                        self.emit_audit(
+                            &req.session_id,
+                            &req.tool_name,
+                            "allow",
+                            Some("auto.classifier.safe"),
+                            correlation_id,
+                        );
+                        return Ok(PermissionDecision::Allow {
+                            rule_id: Some("auto.classifier.safe".to_string()),
+                            decision_token: Some(tok),
+                        });
+                    }
+                    ClassifierVerdict::Deny { reason } => {
+                        self.emit_audit(
+                            &req.session_id,
+                            &req.tool_name,
+                            "deny",
+                            Some("auto.classifier.deny"),
+                            correlation_id,
+                        );
+                        return Ok(PermissionDecision::Deny {
+                            code: "permission.auto_denied".to_string(),
+                            reason,
+                            rule_id: Some("auto.classifier.deny".to_string()),
+                        });
+                    }
+                    ClassifierVerdict::Cancelled => {
+                        return Err(Box::new(cancel_payload(
+                            "permission auto classifier cancelled",
+                        )));
+                    }
+                    ClassifierVerdict::Ask { risk, reason } => (
+                        suggested_rules,
+                        Some(format!("[auto-classifier:{risk}] {reason}")),
+                    ),
+                    ClassifierVerdict::Unavailable { reason } => (
+                        suggested_rules,
+                        Some(format!("[auto-classifier fallback] {reason}")),
+                    ),
+                }
+            }
         };
 
         // Interactive confirmation via optional `approval@1` (strict fail-closed when unmounted).
@@ -618,6 +683,10 @@ impl PermissionService {
             });
         }
 
+        let switchable_modes: Vec<PermissionMode> = PermissionMode::ALL
+            .into_iter()
+            .filter(|m| *m != cfg.mode)
+            .collect();
         let approval_req = ApprovalRequest {
             session_id: req.session_id.clone(),
             run_id: req.run_id,
@@ -630,6 +699,9 @@ impl PermissionService {
             annotations: req.annotations,
             consecutive_identical_calls: req.consecutive_identical_calls,
             suggested_rules,
+            current_mode: Some(cfg.mode),
+            risk_reason,
+            switchable_modes,
         };
         let mut opts = CallOptions::new().with_cancel(cancel.clone());
         if let Some(cid) = correlation_id {
@@ -637,53 +709,78 @@ impl PermissionService {
         }
         let client = ApprovalContractClient::new(&self.plugin_ctx).with_options(opts);
         match client.decide(approval_req).await {
-            Ok(resp) if resp.approved => {
-                let mut granted_rule_id = None;
-                if let Some(mut rule) = resp.granted_rule {
-                    if !rule.id.trim().is_empty()
-                        && !rule.tool_pattern.trim().is_empty()
-                        && matches!(rule.scope, PermissionScope::Session | PermissionScope::Once)
-                        && rule.effect == PermissionRuleEffect::Allow
-                    {
-                        // Interactive approval grants are always scoped to the active session.
-                        rule.scope = PermissionScope::Session;
-                        granted_rule_id = Some(rule.id.clone());
-                        self.session_rules
-                            .lock()
-                            .insert(req.session_id.clone(), rule);
-                    }
-                }
-                let tok =
-                    self.tokens
-                        .issue(Some(req.session_id.clone()), &req.tool_name, &req.arguments);
-                let audit_rule = granted_rule_id.as_deref().unwrap_or("approval.granted");
-                self.emit_audit(
-                    &req.session_id,
-                    &req.tool_name,
-                    "allow",
-                    Some(audit_rule),
-                    correlation_id,
-                );
-                Ok(PermissionDecision::Allow {
-                    rule_id: Some(audit_rule.to_string()),
-                    decision_token: Some(tok),
-                })
-            }
             Ok(resp) => {
-                self.emit_audit(
-                    &req.session_id,
-                    &req.tool_name,
-                    "deny",
-                    Some("approval.denied"),
-                    correlation_id,
-                );
-                Ok(PermissionDecision::Deny {
-                    code: "permission.user_denied".to_string(),
-                    reason: resp
-                        .reason
-                        .unwrap_or_else(|| "denied by approval@1".to_string()),
-                    rule_id: Some("approval.denied".to_string()),
-                })
+                if let Some(next_mode) = resp.switch_mode {
+                    self.set_mode(next_mode);
+                    self.emit_audit(
+                        &req.session_id,
+                        &req.tool_name,
+                        "mode_switch",
+                        Some(next_mode.as_str()),
+                        correlation_id,
+                    );
+                }
+                if resp.approved {
+                    let mut granted_rule_id = None;
+                    if let Some(mut rule) = resp.granted_rule {
+                        if !rule.id.trim().is_empty()
+                            && !rule.tool_pattern.trim().is_empty()
+                            && matches!(
+                                rule.scope,
+                                PermissionScope::Session | PermissionScope::Once
+                            )
+                            && rule.effect == PermissionRuleEffect::Allow
+                        {
+                            // Interactive approval grants are always scoped to the active session.
+                            rule.scope = PermissionScope::Session;
+                            granted_rule_id = Some(rule.id.clone());
+                            self.session_rules
+                                .lock()
+                                .insert(req.session_id.clone(), rule);
+                        }
+                    }
+                    let tok = self.tokens.issue(
+                        Some(req.session_id.clone()),
+                        &req.tool_name,
+                        &req.arguments,
+                    );
+                    let audit_rule = granted_rule_id
+                        .as_deref()
+                        .or_else(|| {
+                            resp.switch_mode.map(|m| match m {
+                                PermissionMode::Auto => "approval.switch_auto",
+                                PermissionMode::AcceptEdits => "approval.switch_accept_edits",
+                                PermissionMode::BypassPermissions => "approval.switch_bypass",
+                            })
+                        })
+                        .unwrap_or("approval.granted");
+                    self.emit_audit(
+                        &req.session_id,
+                        &req.tool_name,
+                        "allow",
+                        Some(audit_rule),
+                        correlation_id,
+                    );
+                    Ok(PermissionDecision::Allow {
+                        rule_id: Some(audit_rule.to_string()),
+                        decision_token: Some(tok),
+                    })
+                } else {
+                    self.emit_audit(
+                        &req.session_id,
+                        &req.tool_name,
+                        "deny",
+                        Some("approval.denied"),
+                        correlation_id,
+                    );
+                    Ok(PermissionDecision::Deny {
+                        code: "permission.user_denied".to_string(),
+                        reason: resp
+                            .reason
+                            .unwrap_or_else(|| "denied by approval@1".to_string()),
+                        rule_id: Some("approval.denied".to_string()),
+                    })
+                }
             }
             Err(err) => {
                 let payload = corin::core::to_error_payload(err.as_ref());
@@ -730,6 +827,53 @@ impl PermissionContract for PermissionService {
         self.evaluate_inner(cancel, cid.as_deref(), req)
             .await
             .map_err(|e| *e)
+    }
+
+    async fn get_mode(
+        &self,
+        ctx: CallContext,
+    ) -> std::result::Result<PermissionMode, ErrorPayload> {
+        if ctx.is_cancelled() {
+            return Err(cancel_payload("permission get_mode cancelled"));
+        }
+        Ok(self.mode())
+    }
+
+    async fn set_mode(
+        &self,
+        ctx: CallContext,
+        mode: PermissionMode,
+    ) -> std::result::Result<PermissionMode, ErrorPayload> {
+        if ctx.is_cancelled() {
+            return Err(cancel_payload("permission set_mode cancelled"));
+        }
+        let next = self.set_mode(mode);
+        self.emit_audit(
+            "",
+            "",
+            "mode_switch",
+            Some(next.as_str()),
+            ctx.correlation_id(),
+        );
+        Ok(next)
+    }
+
+    async fn cycle_mode(
+        &self,
+        ctx: CallContext,
+    ) -> std::result::Result<PermissionMode, ErrorPayload> {
+        if ctx.is_cancelled() {
+            return Err(cancel_payload("permission cycle_mode cancelled"));
+        }
+        let next = self.cycle_mode();
+        self.emit_audit(
+            "",
+            "",
+            "mode_switch",
+            Some(next.as_str()),
+            ctx.correlation_id(),
+        );
+        Ok(next)
     }
 
     async fn grant_rule(
@@ -781,6 +925,7 @@ impl PermissionContract for PermissionService {
         if ctx.is_cancelled() {
             return Err(cancel_payload("permission clear_session_rules cancelled"));
         }
+        self.classifier_cache.lock().clear_session(&req.session_id);
         Ok(self.session_rules.lock().clear_session(&req.session_id))
     }
 

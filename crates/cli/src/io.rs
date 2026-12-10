@@ -456,25 +456,52 @@ impl ApprovalProvider for TerminalApprovalProvider {
             }
             if json_mode {
                 return Ok(ApprovalDecision::Deny {
-                    reason: "interactive approval unavailable in --json mode (use --dangerously-allow-all or --read-only)".to_string(),
+                    reason: "interactive approval unavailable in --json mode (use --permission-mode bypass or --dangerously-skip-permissions)".to_string(),
                 });
             }
             let _pause = InterruptWatchPauseGuard::new(Arc::clone(&io));
             if let Some(preview) = format_approval_preview(&req.tool_name, &req.arguments) {
                 io.write_out(&format!("\n{preview}"));
             }
+            if let Some(reason) = req.risk_reason.as_deref().filter(|s| !s.trim().is_empty()) {
+                let clean_reason = sanitize_terminal_text(reason);
+                io.write_out(&format!("\n  [reason] {clean_reason}"));
+            }
             let clean_name = sanitize_terminal_text(&req.tool_name);
             let clean_args = sanitize_terminal_text(&req.arguments.to_string());
             let primary_suggestion = req.suggested_rules.first().cloned();
-            let prompt_choices = match primary_suggestion.as_ref() {
-                Some(rule) => {
-                    let scope_label = format_suggested_rule_label(rule);
-                    format!("[y=once / p=allow {scope_label} / a=session / n=deny]")
-                }
-                None => "[y=once / a=session / n=deny]".to_string(),
-            };
+            let mut choices = vec!["y=once".to_string()];
+            if let Some(rule) = primary_suggestion.as_ref() {
+                let scope_label = format_suggested_rule_label(rule);
+                choices.push(format!("p=allow {scope_label}"));
+            }
+            choices.push("a=session".to_string());
+            let can_switch_auto = req
+                .switchable_modes
+                .contains(&elfin_ir::PermissionMode::Auto);
+            let can_switch_edits = req
+                .switchable_modes
+                .contains(&elfin_ir::PermissionMode::AcceptEdits);
+            let can_switch_bypass = req
+                .switchable_modes
+                .contains(&elfin_ir::PermissionMode::BypassPermissions);
+            if can_switch_auto {
+                choices.push("m=auto".to_string());
+            }
+            if can_switch_edits {
+                choices.push("e=accept-edits".to_string());
+            }
+            if can_switch_bypass {
+                choices.push("b=bypass".to_string());
+            }
+            choices.push("n=deny".to_string());
+            let prompt_choices = format!("[{}]", choices.join(" / "));
+            let mode_tag = req
+                .current_mode
+                .map(|m| format!(" (mode={})", m.label()))
+                .unwrap_or_default();
             io.write_out(&format!(
-                "\n  [approve?] tool=`{clean_name}` args={clean_args} {prompt_choices}: "
+                "\n  [approve?{mode_tag}] tool=`{clean_name}` args={clean_args} {prompt_choices}: "
             ));
             io.flush();
             match io.read_approval_key(cancel.clone()).await {
@@ -490,6 +517,15 @@ impl ApprovalProvider for TerminalApprovalProvider {
                         approval_svc.allow_session_tool_sync(&req.session_id, &req.tool_name);
                         Ok(ApprovalDecision::Approve)
                     }
+                    'm' if can_switch_auto => Ok(ApprovalDecision::ApproveAndSwitchMode(
+                        elfin_ir::PermissionMode::Auto,
+                    )),
+                    'e' if can_switch_edits => Ok(ApprovalDecision::ApproveAndSwitchMode(
+                        elfin_ir::PermissionMode::AcceptEdits,
+                    )),
+                    'b' if can_switch_bypass => Ok(ApprovalDecision::ApproveAndSwitchMode(
+                        elfin_ir::PermissionMode::BypassPermissions,
+                    )),
                     'y' => Ok(ApprovalDecision::Approve),
                     _ => Ok(ApprovalDecision::Deny {
                         reason: "denied by user in CLI prompt".to_string(),

@@ -508,7 +508,11 @@ fn is_single_readonly_subcommand(seg: &str, extra_deny_paths: &[String]) -> bool
         .next()
         .unwrap_or(raw_cmd)
         .to_ascii_lowercase();
-    let base = base.strip_suffix(".exe").unwrap_or(&base);
+    let base = base
+        .strip_suffix(".exe")
+        .or_else(|| base.strip_suffix(".cmd"))
+        .or_else(|| base.strip_suffix(".bat"))
+        .unwrap_or(&base);
 
     if base == "sort" {
         // `sort -o <file>` / `sort --output=<file>` writes to disk.
@@ -573,10 +577,13 @@ fn is_single_readonly_subcommand(seg: &str, extra_deny_paths: &[String]) -> bool
         return is_readonly_git_invocation(rest);
     }
 
+    if base == "cargo" {
+        return is_readonly_cargo_invocation(rest);
+    }
+
     if matches!(
         base,
         "rustc"
-            | "cargo"
             | "rustup"
             | "node"
             | "npm"
@@ -598,6 +605,48 @@ fn is_single_readonly_subcommand(seg: &str, extra_deny_paths: &[String]) -> bool
     }
 
     false
+}
+
+/// Strictly verify read-only `cargo` invocations (`cargo --version`, `cargo fmt --check`,
+/// `cargo check`, `cargo clippy`, `cargo metadata`, `cargo tree`, `cargo pkgid`,
+/// `cargo locate-project`, `cargo read-manifest`) while rejecting mutating flags (`--fix`).
+fn is_readonly_cargo_invocation(args: &[&str]) -> bool {
+    let mut idx = 0usize;
+    // Skip optional toolchain override (`+stable`, `+nightly`) and global read-only flags.
+    while idx < args.len() {
+        let tok = args[idx];
+        if tok.starts_with('+')
+            || matches!(
+                tok,
+                "--locked" | "--offline" | "--frozen" | "-q" | "--quiet" | "-v" | "-vv"
+            )
+        {
+            idx += 1;
+            continue;
+        }
+        break;
+    }
+    let Some(&sub) = args.get(idx) else {
+        return false;
+    };
+    let sub_args = &args[idx + 1..];
+    match sub {
+        "--version" | "-V" | "version" => sub_args.is_empty(),
+        "fmt" => {
+            // `cargo fmt` only counts as read-only when `--check` is explicitly passed.
+            sub_args.contains(&"--check")
+        }
+        "check" | "clippy" | "metadata" | "tree" | "pkgid" | "locate-project" | "read-manifest" => {
+            // Reject `--fix` or `--allow-dirty` / `--allow-staged` mutations.
+            !sub_args.iter().any(|a| {
+                matches!(
+                    *a,
+                    "--fix" | "--allow-dirty" | "--allow-staged" | "--allow-no-vcs"
+                )
+            })
+        }
+        _ => false,
+    }
 }
 
 fn is_readonly_git_invocation(args: &[&str]) -> bool {

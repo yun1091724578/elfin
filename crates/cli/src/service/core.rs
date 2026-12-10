@@ -2,7 +2,7 @@ use crate::config::{resolve_ui_mode, CliPluginConfig, ResolvedUiMode};
 use crate::io::TerminalIo;
 use crate::render::{Renderer, TurnStats};
 use corin::core::{to_error_payload, AsyncStream, CallOptions, CancelToken, Ctx, ResolveError};
-use elfin_contracts::{EngineContractClient, ProviderContractClient};
+use elfin_contracts::{EngineContractClient, PermissionContractClient, ProviderContractClient};
 use elfin_engine::{AgentEventEnvelope, EngineErrorKind, RunRequest, RunResult, RunStatus};
 use elfin_ir::{SteerRequest, UserContent};
 use elfin_provider::ProviderPluginConfig;
@@ -12,31 +12,6 @@ use std::sync::Arc;
 pub type ProviderConfigUpdater =
     Arc<dyn Fn(&ProviderPluginConfig) -> Result<(), String> + Send + Sync>;
 pub type ShellToggleFn = Arc<dyn Fn() -> Result<bool, String> + Send + Sync>;
-
-/// Host-owned control-plane adapter for reading and hot-updating `permission@1::mode` via Corin
-/// `Plugin::apply_volatile` (replaces the legacy `auto_approve: Arc<AtomicBool>` side channel).
-#[derive(Clone)]
-pub struct PermissionModeControl {
-    read: Arc<dyn Fn() -> Option<PermissionMode> + Send + Sync>,
-    set: Arc<dyn Fn(PermissionMode) -> Result<(), String> + Send + Sync>,
-}
-
-impl PermissionModeControl {
-    pub fn new(
-        read: Arc<dyn Fn() -> Option<PermissionMode> + Send + Sync>,
-        set: Arc<dyn Fn(PermissionMode) -> Result<(), String> + Send + Sync>,
-    ) -> Self {
-        Self { read, set }
-    }
-
-    pub fn current(&self) -> Option<PermissionMode> {
-        (self.read)()
-    }
-
-    pub fn set(&self, mode: PermissionMode) -> Result<(), String> {
-        (self.set)(mode)
-    }
-}
 
 pub const CLI_SERVICE_KEY: &str = "cli@1";
 
@@ -93,24 +68,13 @@ pub struct CliRunSummary {
 
 pub use elfin_ir::PermissionMode;
 
-pub(crate) fn cycle_permission_mode(mode: PermissionMode) -> PermissionMode {
-    match mode {
-        PermissionMode::ApproveWrites | PermissionMode::Custom | PermissionMode::DontAsk => {
-            PermissionMode::AcceptEdits
-        }
-        PermissionMode::AcceptEdits => PermissionMode::AutoApprove,
-        PermissionMode::AutoApprove => PermissionMode::ReadOnly,
-        PermissionMode::ReadOnly => PermissionMode::ApproveWrites,
-    }
-}
-
 pub struct CliService {
     pub(crate) engine: EngineContractClient,
     pub(crate) lifecycle_cancel: CancelToken,
     pub(crate) provider_client: Option<ProviderContractClient>,
+    pub(crate) permission_client: Option<PermissionContractClient>,
     pub(crate) provider_config_updater: Option<ProviderConfigUpdater>,
     pub(crate) shell_toggle: Option<ShellToggleFn>,
-    pub(crate) permission_mode_control: Option<PermissionModeControl>,
     pub(crate) config: CliPluginConfig,
     pub(crate) io: Arc<dyn TerminalIo>,
     pub(crate) runtime_api_key: Option<String>,
@@ -127,9 +91,9 @@ impl CliService {
             engine,
             lifecycle_cancel,
             provider_client: None,
+            permission_client: None,
             provider_config_updater: None,
             shell_toggle: None,
-            permission_mode_control: None,
             config,
             io,
             runtime_api_key: None,
@@ -138,6 +102,11 @@ impl CliService {
 
     pub fn with_provider_client(mut self, client: Option<ProviderContractClient>) -> Self {
         self.provider_client = client;
+        self
+    }
+
+    pub fn with_permission_client(mut self, client: Option<PermissionContractClient>) -> Self {
+        self.permission_client = client;
         self
     }
 
@@ -151,14 +120,51 @@ impl CliService {
         self
     }
 
-    pub fn with_permission_mode_control(mut self, control: Option<PermissionModeControl>) -> Self {
-        self.permission_mode_control = control;
-        self
-    }
-
     pub fn with_runtime_api_key(mut self, key: Option<String>) -> Self {
         self.runtime_api_key = key.filter(|k| !k.trim().is_empty());
         self
+    }
+
+    /// Query the authoritative live [`PermissionMode`] from `permission@1::get_mode`.
+    pub(crate) async fn current_permission_mode(&self) -> PermissionMode {
+        let Some(client) = &self.permission_client else {
+            return PermissionMode::Auto;
+        };
+        client
+            .clone()
+            .with_options(CallOptions::new().with_cancel(self.lifecycle_cancel.clone()))
+            .get_mode()
+            .await
+            .unwrap_or(PermissionMode::Auto)
+    }
+
+    /// Set the authoritative [`PermissionMode`] on `permission@1::set_mode`.
+    pub(crate) async fn set_permission_mode(
+        &self,
+        mode: PermissionMode,
+    ) -> Result<PermissionMode, String> {
+        let Some(client) = &self.permission_client else {
+            return Err("permission@1 service is not mounted".to_string());
+        };
+        client
+            .clone()
+            .with_options(CallOptions::new().with_cancel(self.lifecycle_cancel.clone()))
+            .set_mode(mode)
+            .await
+            .map_err(|e| to_error_payload(e.as_ref()).error)
+    }
+
+    /// Cycle to the next [`PermissionMode`] via `permission@1::cycle_mode`.
+    pub(crate) async fn cycle_permission_mode_rpc(&self) -> Result<PermissionMode, String> {
+        let Some(client) = &self.permission_client else {
+            return Err("permission@1 service is not mounted".to_string());
+        };
+        client
+            .clone()
+            .with_options(CallOptions::new().with_cancel(self.lifecycle_cancel.clone()))
+            .cycle_mode()
+            .await
+            .map_err(|e| to_error_payload(e.as_ref()).error)
     }
 
     /// Enqueue a live mid-run steer message on `engine@1::steer` for `session_id`.

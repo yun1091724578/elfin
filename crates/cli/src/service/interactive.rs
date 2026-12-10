@@ -1,4 +1,4 @@
-use super::core::{cycle_permission_mode, engine_error_message, CliService, PermissionMode};
+use super::core::{engine_error_message, CliService, PermissionMode};
 use crate::commands::{
     help_text, parse_reasoning_level, parse_slash_command, SettingsCommand, SlashCommand,
     SLASH_COMMAND_CATALOG,
@@ -48,6 +48,7 @@ impl CliService {
             .model
             .clone()
             .unwrap_or_else(|| "default".to_string());
+        let mut perm_mode = self.current_permission_mode().await;
         let mut header = HeaderState {
             model: current_model.clone(),
             session_id: session_id.clone(),
@@ -55,22 +56,11 @@ impl CliService {
             workspace: self.config.workspace_label.clone(),
             isolated_tools: self.config.isolated_tools,
             read_only: self.config.read_only,
+            permission_mode: perm_mode,
             total_turns: 0,
             total_in: 0,
             total_out: 0,
             total_cache_read: 0,
-        };
-
-        let mut perm_mode = if self.config.read_only {
-            PermissionMode::ReadOnly
-        } else if let Some(live) = self
-            .permission_mode_control
-            .as_ref()
-            .and_then(crate::service::PermissionModeControl::current)
-        {
-            live
-        } else {
-            PermissionMode::ApproveWrites
         };
         let history_path = self
             .config
@@ -118,7 +108,7 @@ impl CliService {
         if resume {
             renderer.render_info(&format!("resuming session `{session_id}`"));
             let mut req = RunRequest::resume(&session_id);
-            req.read_only_mode = perm_mode == PermissionMode::ReadOnly;
+            req.read_only_mode = self.config.read_only;
             self.run_interactive_turn(
                 &renderer,
                 &current_model,
@@ -127,13 +117,17 @@ impl CliService {
                 &mut last_assistant_reply,
             )
             .await;
+            perm_mode = self.current_permission_mode().await;
+            header.permission_mode = perm_mode;
         }
 
         let mut last_exit_code = 0u8;
         loop {
+            perm_mode = self.current_permission_mode().await;
+            header.permission_mode = perm_mode;
             let prefix = renderer.prompt_prefix(&session_id);
             let mode_hint = format!(
-                "mode: {}  |  Shift+Tab: switch  |  Shift+Enter: newline  |  Tab: complete",
+                "perm: {}  |  Shift+Tab: switch  |  /permissions  |  Shift+Enter: newline  |  Tab: complete",
                 perm_mode.label()
             );
             let outcome = match self
@@ -157,33 +151,19 @@ impl CliService {
             let line = match outcome {
                 PromptOutcome::Submit(l) => l,
                 PromptOutcome::CyclePermissionMode => {
-                    if self.config.read_only {
-                        renderer.render_info("mode locked to `read-only` by --read-only");
-                    } else {
-                        let base = self
-                            .permission_mode_control
-                            .as_ref()
-                            .and_then(crate::service::PermissionModeControl::current)
-                            .unwrap_or(perm_mode);
-                        let next_mode = cycle_permission_mode(base);
-                        let apply_res = match &self.permission_mode_control {
-                            Some(ctrl) => ctrl.set(next_mode),
-                            None => Ok(()),
-                        };
-                        match apply_res {
-                            Ok(()) => {
-                                perm_mode = next_mode;
-                                header.read_only = perm_mode == PermissionMode::ReadOnly;
-                                renderer.render_info(&format!(
-                                    "permission mode -> {}",
-                                    perm_mode.label()
-                                ));
-                            }
-                            Err(err) => {
-                                renderer.render_error(&format!(
-                                    "failed switching permission mode: {err}"
-                                ));
-                            }
+                    match self.cycle_permission_mode_rpc().await {
+                        Ok(next_mode) => {
+                            perm_mode = next_mode;
+                            header.permission_mode = perm_mode;
+                            renderer.render_info(&format!(
+                                "permission mode -> {} ({})",
+                                perm_mode.label(),
+                                perm_mode.description()
+                            ));
+                        }
+                        Err(err) => {
+                            renderer
+                                .render_error(&format!("failed switching permission mode: {err}"));
                         }
                     }
                     continue;
@@ -943,6 +923,64 @@ impl CliService {
                             if next { "enabled" } else { "hidden" }
                         ));
                     }
+                    SlashCommand::Permissions(target) => {
+                        let selected = match target {
+                            Some(raw) => match PermissionMode::parse_cli(&raw) {
+                                Some(m) => Some(m),
+                                None => {
+                                    renderer.render_error(&format!(
+                                        "unknown permission mode `{raw}` (use: auto | accept-edits | bypass)"
+                                    ));
+                                    None
+                                }
+                            },
+                            None => {
+                                let cur = self.current_permission_mode().await;
+                                let items: Vec<String> = PermissionMode::ALL
+                                    .into_iter()
+                                    .map(|m| {
+                                        let mark = if m == cur { " [active]" } else { "" };
+                                        format!("{}{} — {}", m.label(), mark, m.description())
+                                    })
+                                    .collect();
+                                match self
+                                    .io
+                                    .select_menu(
+                                        "Permission Mode",
+                                        &items,
+                                        self.lifecycle_cancel.clone(),
+                                    )
+                                    .await
+                                {
+                                    Ok(Some(idx)) => PermissionMode::ALL.get(idx).copied(),
+                                    Ok(None) => None,
+                                    Err(e) => {
+                                        renderer
+                                            .render_error(&format!("permission picker error: {e}"));
+                                        None
+                                    }
+                                }
+                            }
+                        };
+                        if let Some(next_mode) = selected {
+                            match self.set_permission_mode(next_mode).await {
+                                Ok(applied) => {
+                                    perm_mode = applied;
+                                    header.permission_mode = perm_mode;
+                                    renderer.render_info(&format!(
+                                        "permission mode -> {} ({})",
+                                        perm_mode.label(),
+                                        perm_mode.description()
+                                    ));
+                                }
+                                Err(err) => {
+                                    renderer.render_error(&format!(
+                                        "failed switching permission mode: {err}"
+                                    ));
+                                }
+                            }
+                        }
+                    }
                     SlashCommand::SwitchMode(mode) => {
                         let resolved =
                             resolve_ui_mode(mode, self.io.is_tty(), false, self.config.json_output);
@@ -967,7 +1005,7 @@ impl CliService {
                             Ok(Ok(img)) => {
                                 let mut req = RunRequest::user_text(&session_id, prompt);
                                 req.input.push(UserContent::Image(img));
-                                req.read_only_mode = perm_mode == PermissionMode::ReadOnly;
+                                req.read_only_mode = self.config.read_only;
                                 self.run_interactive_turn(
                                     &renderer,
                                     &current_model,
@@ -995,7 +1033,7 @@ impl CliService {
                 format!("[Local shell output]\n{prefix}\n\n{trimmed}")
             };
             let mut req = RunRequest::user_text(&session_id, user_prompt);
-            req.read_only_mode = perm_mode == PermissionMode::ReadOnly;
+            req.read_only_mode = self.config.read_only;
             req.provider_options.reasoning_effort = reasoning_effort;
             last_exit_code = self
                 .run_interactive_turn(

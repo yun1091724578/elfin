@@ -5,8 +5,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 /// Hot-reloadable fields supported by [`crate::PermissionPlugin::apply_volatile`].
-pub const PERMISSION_VOLATILE_PATHS: &[&str] =
-    &["mode", "auto_allow_readonly_shell", "doom_loop_threshold"];
+pub const PERMISSION_VOLATILE_PATHS: &[&str] = &[
+    "mode",
+    "auto_allow_readonly_shell",
+    "doom_loop_threshold",
+    "classifier_model",
+    "classifier_timeout_ms",
+];
 
 fn default_true() -> bool {
     true
@@ -14,6 +19,10 @@ fn default_true() -> bool {
 
 fn default_doom_loop_threshold() -> u32 {
     4
+}
+
+fn default_classifier_timeout_ms() -> u64 {
+    5_000
 }
 
 /// Configuration for [`crate::PermissionPlugin`] / [`crate::PermissionService`].
@@ -31,27 +40,36 @@ pub struct PermissionPluginConfig {
     /// Optional append-only JSONL audit log path (written off the Tokio executor via `run_blocking_io`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audit_jsonl_path: Option<String>,
-    /// When `true` (default), verified read-only shell commands (`git status`, `git diff`, `rg`,
-    /// `ls`, etc. with no redirects/substitutions/env overrides) are auto-allowed without
-    /// prompting in `approve_writes` / `accept_edits` / `dont_ask` modes.
+    /// When `true` (default), verified read-only shell commands (`git status`, `git diff`,
+    /// `cargo fmt --check`, `cargo clippy`, `rg`, `ls`, etc. including compound `&&`/`|` chains)
+    /// are auto-allowed at L0 (0ms, 0 tokens).
     #[serde(default = "default_true")]
     pub auto_allow_readonly_shell: bool,
     /// Consecutive identical non-read-only tool calls at or above which `permission@1` forces
-    /// interactive confirmation (or fails closed in `dont_ask`) to break doom loops. `0` disables.
+    /// interactive confirmation to break doom loops in `auto` / `accept_edits` modes. `0` disables.
     #[serde(default = "default_doom_loop_threshold")]
     pub doom_loop_threshold: u32,
+    /// Optional model alias for the Auto Mode L1 semantic risk classifier (`None` = use the
+    /// active default model on `provider@1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub classifier_model: Option<String>,
+    /// Hard wall-clock timeout in milliseconds for each Auto Mode L1 classifier call (default 5000ms).
+    #[serde(default = "default_classifier_timeout_ms")]
+    pub classifier_timeout_ms: u64,
 }
 
 impl Default for PermissionPluginConfig {
     fn default() -> Self {
         Self {
-            mode: PermissionMode::ApproveWrites,
+            mode: PermissionMode::Auto,
             workspace_root: None,
             rules: Vec::new(),
             hard_deny_paths: Vec::new(),
             audit_jsonl_path: None,
             auto_allow_readonly_shell: true,
             doom_loop_threshold: default_doom_loop_threshold(),
+            classifier_model: None,
+            classifier_timeout_ms: default_classifier_timeout_ms(),
         }
     }
 }
@@ -90,7 +108,7 @@ pub fn permission_config_schema() -> String {
         "properties": {
             "mode": {
                 "type": "string",
-                "enum": ["read_only", "accept_edits", "approve_writes", "auto_approve", "dont_ask", "custom"]
+                "enum": ["auto", "accept_edits", "bypass_permissions"]
             },
             "workspace_root": { "type": ["string", "null"] },
             "rules": { "type": "array" },
@@ -100,7 +118,9 @@ pub fn permission_config_schema() -> String {
             },
             "audit_jsonl_path": { "type": ["string", "null"] },
             "auto_allow_readonly_shell": { "type": "boolean" },
-            "doom_loop_threshold": { "type": "integer", "minimum": 0 }
+            "doom_loop_threshold": { "type": "integer", "minimum": 0 },
+            "classifier_model": { "type": ["string", "null"] },
+            "classifier_timeout_ms": { "type": "integer", "minimum": 500 }
         }
     })
     .to_string()
@@ -123,6 +143,14 @@ pub(crate) fn apply_volatile_permission_config(
             "doom_loop_threshold" => {
                 cfg.doom_loop_threshold = serde_json::from_value(val.clone())
                     .map_err(|e| format!("invalid volatile doom_loop_threshold: {e}"))?;
+            }
+            "classifier_model" => {
+                cfg.classifier_model = serde_json::from_value(val.clone())
+                    .map_err(|e| format!("invalid volatile classifier_model: {e}"))?;
+            }
+            "classifier_timeout_ms" => {
+                cfg.classifier_timeout_ms = serde_json::from_value(val.clone())
+                    .map_err(|e| format!("invalid volatile classifier_timeout_ms: {e}"))?;
             }
             other => {
                 return Err(format!("unknown volatile permission config path `{other}`").into());

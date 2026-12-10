@@ -43,12 +43,20 @@ pub fn build_default_method_allow_list() -> MethodAllowList {
         )
         .allow_plugin_method("elfin-tools-remote", SESSION_SERVICE_KEY, "read_artifact")
         .allow_plugin_service("elfin-permission", APPROVAL_SERVICE_KEY)
+        .allow_plugin_method("elfin-permission", PROVIDER_SERVICE_KEY, "complete")
         .allow_plugin_service("elfin-cli", ENGINE_SERVICE_KEY)
         .allow_plugin_method("elfin-cli", PROVIDER_SERVICE_KEY, "list_models")
         .allow_plugin_methods(
             "elfin-cli",
             PERMISSION_SERVICE_KEY,
-            ["list_rules", "grant_rule", "clear_session_rules"],
+            [
+                "get_mode",
+                "set_mode",
+                "cycle_mode",
+                "list_rules",
+                "grant_rule",
+                "clear_session_rules",
+            ],
         )
         .allow_plugin_methods(
             "elfin-cli",

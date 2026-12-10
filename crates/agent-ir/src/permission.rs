@@ -31,6 +31,16 @@ pub struct ApprovalRequest {
     /// can offer scoped approvals (e.g. command prefix or directory glob) instead of blanket allows.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub suggested_rules: Vec<PermissionRule>,
+    /// Active permission mode at the moment `permission@1` escalated to `approval@1`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_mode: Option<PermissionMode>,
+    /// Concise human-readable reason explaining why this call required confirmation (e.g. an
+    /// Auto Mode risk classifier explanation or doom-loop warning).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub risk_reason: Option<String>,
+    /// Alternative modes `permission@1` permits the user to switch into from this approval prompt.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub switchable_modes: Vec<PermissionMode>,
 }
 
 /// Wire response returned by `approval@1::decide` (engine treats missing/invalid/errored replies
@@ -44,51 +54,89 @@ pub struct ApprovalResponse {
     /// (e.g. from `ApprovalRequest::suggested_rules`), registered by `permission@1` when approved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub granted_rule: Option<PermissionRule>,
+    /// Optional mode transition requested by the user during interactive approval (e.g. switching
+    /// to `BypassPermissions` or `Auto`); applied atomically by `permission@1`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub switch_mode: Option<PermissionMode>,
 }
 
-/// Runtime permission posture controlling how non-read-only tool calls are handled.
+/// Runtime permission posture controlling how governed tool calls are evaluated by `permission@1`.
+///
+/// Strictly 3 user-facing modes:
+/// - [`PermissionMode::Auto`] (default): L0 deterministic fast-path + L1 LLM semantic risk
+///   classifier via `provider@1::complete` for gray-area commands, failing closed to `approval@1`.
+/// - [`PermissionMode::AcceptEdits`]: Auto-allow read-only tools, verified read-only shell, and
+///   non-destructive workspace file edits; prompt for shell mutations, deletions, or MCP calls.
+/// - [`PermissionMode::BypassPermissions`]: Skip interactive approval prompts and LLM risk
+///   classification while preserving catastrophic system-destruction hard-deny guardrails.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PermissionMode {
-    /// Block all non-read-only tool calls unconditionally.
-    ReadOnly,
-    /// Allow read-only calls, safe read-only shell commands, and non-destructive builtin workspace
-    /// file edits (`edit_file`, `write_file`, `apply_patch` without deletions) without prompting;
-    /// prompt via `approval@1` for destructive, shell, or open-world/MCP calls.
-    AcceptEdits,
-    /// Allow read-only calls and safe read-only shell commands; require explicit rule or
-    /// interactive `approval@1` for writes.
     #[default]
-    ApproveWrites,
-    /// Allow non-hard-denied calls automatically without interactive prompting.
-    AutoApprove,
-    /// Headless strict mode: evaluate rules and safe read-only checks, failing closed (`Deny`)
-    /// instead of prompting `approval@1` when no rule matches.
-    DontAsk,
-    /// Evaluate explicit rule table only; unmatched writes prompt via `approval@1` (fail-closed).
-    Custom,
+    #[serde(alias = "auto-mode", alias = "auto_mode", alias = "approve_writes")]
+    Auto,
+    #[serde(alias = "accept-edits", alias = "accept_edit", alias = "accept-edit")]
+    AcceptEdits,
+    #[serde(
+        alias = "bypass",
+        alias = "bypass-permissions",
+        alias = "bypasspermission",
+        alias = "auto_approve",
+        alias = "allow_all"
+    )]
+    BypassPermissions,
 }
 
 impl PermissionMode {
+    pub const ALL: [Self; 3] = [Self::Auto, Self::AcceptEdits, Self::BypassPermissions];
+
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::ReadOnly => "read_only",
+            Self::Auto => "auto",
             Self::AcceptEdits => "accept_edits",
-            Self::ApproveWrites => "approve_writes",
-            Self::AutoApprove => "auto_approve",
-            Self::DontAsk => "dont_ask",
-            Self::Custom => "custom",
+            Self::BypassPermissions => "bypass_permissions",
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::ReadOnly => "read-only",
+            Self::Auto => "auto",
             Self::AcceptEdits => "accept-edits",
-            Self::ApproveWrites => "approve-writes",
-            Self::AutoApprove => "auto-approve",
-            Self::DontAsk => "dont-ask",
-            Self::Custom => "custom",
+            Self::BypassPermissions => "bypass-permissions",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Auto => {
+                "Auto-allow safe ops; use model risk classifier for gray-area commands, prompt if risky"
+            }
+            Self::AcceptEdits => {
+                "Auto-allow workspace file edits & read-only commands; prompt for shell writes/deletes/MCP"
+            }
+            Self::BypassPermissions => {
+                "Skip all approval prompts (keeps catastrophic rm -rf / & raw disk hard-deny guardrails)"
+            }
+        }
+    }
+
+    pub fn next_in_cycle(self) -> Self {
+        match self {
+            Self::Auto => Self::AcceptEdits,
+            Self::AcceptEdits => Self::BypassPermissions,
+            Self::BypassPermissions => Self::Auto,
+        }
+    }
+
+    pub fn parse_cli(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" | "auto-mode" | "auto_mode" => Some(Self::Auto),
+            "accept-edits" | "accept_edits" | "accept-edit" | "accept_edit" | "edits" => {
+                Some(Self::AcceptEdits)
+            }
+            "bypass" | "bypass-permissions" | "bypass_permissions" | "bypasspermission"
+            | "bypass-permission" => Some(Self::BypassPermissions),
+            _ => None,
         }
     }
 }

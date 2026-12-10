@@ -11,7 +11,9 @@ use corin::core::{
     run_blocking_io, BoxFuture, CancelToken, Config, Ctx, Disposable, Plugin, ValidationError,
 };
 use elfin_contracts::PermissionContractService;
-use elfin_ir::{PermissionMode, APPROVAL_SERVICE_KEY, PERMISSION_SERVICE_KEY};
+use elfin_ir::{
+    PermissionMode, APPROVAL_SERVICE_KEY, PERMISSION_SERVICE_KEY, PROVIDER_SERVICE_KEY,
+};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::PathBuf;
@@ -132,7 +134,10 @@ impl Plugin for PermissionPlugin {
     }
 
     fn optional_inject(&self) -> Vec<String> {
-        vec![APPROVAL_SERVICE_KEY.to_string()]
+        vec![
+            APPROVAL_SERVICE_KEY.to_string(),
+            PROVIDER_SERVICE_KEY.to_string(),
+        ]
     }
 
     fn provision(&self) -> Vec<String> {

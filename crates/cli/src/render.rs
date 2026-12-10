@@ -94,6 +94,7 @@ pub struct HeaderState {
     pub workspace: Option<String>,
     pub isolated_tools: bool,
     pub read_only: bool,
+    pub permission_mode: elfin_ir::PermissionMode,
     pub total_turns: u32,
     pub total_in: u64,
     pub total_out: u64,
@@ -174,11 +175,12 @@ impl Renderer {
                     ""
                 };
                 let ro = if state.read_only { " | read-only" } else { "" };
+                let perm = state.permission_mode.label();
                 self.io.write_out(&format!(
-                    "elfin cli | model={model} | session={session_id} | workspace={ws}{iso}{ro}\n"
+                    "elfin cli | model={model} | session={session_id} | perm={perm} | workspace={ws}{iso}{ro}\n"
                 ));
                 self.io.write_out(
-                    "Commands: /help | /settings | /model <id> | /thinking | /mode <tui|cli|auto> | /clear | /sessions | /fork <id> | /delete <id> | /reset | /exit\n\n",
+                    "Commands: /help | /permissions | /settings | /model <id> | /thinking | /mode <tui|cli|auto> | /clear | /sessions | /fork <id> | /delete <id> | /reset | /exit\n\n",
                 );
                 self.io.flush();
             }
@@ -193,9 +195,10 @@ impl Renderer {
                 } else {
                     ""
                 };
+                let perm = state.permission_mode.label();
                 let title = " elfin ";
                 let line1 = format!(
-                    "model: {model}  |  session: {session_id}  |  tools: {} ({ws}){ro_tag}",
+                    "model: {model}  |  session: {session_id}  |  perm: {perm}  |  tools: {} ({ws}){ro_tag}",
                     tools_tag
                 );
                 let hit = cache_hit_pct(state.total_in, state.total_cache_read);
@@ -204,7 +207,7 @@ impl Renderer {
                     state.total_in, state.total_out, state.total_cache_read, hit, state.total_turns
                 );
                 let line3 =
-                    "cmds: /help  /settings  /model <id>  /clear  /exit  (Esc/Ctrl+C: stop)";
+                    "cmds: /help  /permissions  /settings  /model <id>  /clear  /exit  (Shift+Tab: perm, Esc: stop)";
                 let width = display_width(&line1)
                     .max(display_width(&line2))
                     .max(display_width(line3))

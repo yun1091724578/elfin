@@ -81,6 +81,7 @@ impl ApprovalContract for SessionApprovalService {
                 approved: true,
                 reason: Some("allowed by session rule".to_string()),
                 granted_rule: None,
+                switch_mode: None,
             });
         }
         let Some(fallback) = self.fallback.as_ref().map(Arc::clone) else {
@@ -88,6 +89,7 @@ impl ApprovalContract for SessionApprovalService {
                 approved: false,
                 reason: Some("no approval rule or fallback provider (fail-closed)".to_string()),
                 granted_rule: None,
+                switch_mode: None,
             });
         };
         let tool_ctx = ToolCallContext {
@@ -102,22 +104,34 @@ impl ApprovalContract for SessionApprovalService {
             annotations: req.annotations,
             consecutive_identical_calls: req.consecutive_identical_calls,
             suggested_rules: req.suggested_rules,
+            current_mode: req.current_mode,
+            risk_reason: req.risk_reason,
+            switchable_modes: req.switchable_modes,
         };
         match fallback.approve(tool_ctx, ctx.cancel().clone()).await {
             Ok(ApprovalDecision::Approve) => Ok(ApprovalResponse {
                 approved: true,
                 reason: None,
                 granted_rule: None,
+                switch_mode: None,
             }),
             Ok(ApprovalDecision::ApproveWithRule(rule)) => Ok(ApprovalResponse {
                 approved: true,
                 reason: None,
                 granted_rule: Some(rule),
+                switch_mode: None,
+            }),
+            Ok(ApprovalDecision::ApproveAndSwitchMode(mode)) => Ok(ApprovalResponse {
+                approved: true,
+                reason: None,
+                granted_rule: None,
+                switch_mode: Some(mode),
             }),
             Ok(ApprovalDecision::Deny { reason }) => Ok(ApprovalResponse {
                 approved: false,
                 reason: Some(reason),
                 granted_rule: None,
+                switch_mode: None,
             }),
             Err(err) if err.kind == EngineErrorKind::Cancelled => {
                 Err(ErrorPayload::new(err.message)
@@ -130,6 +144,7 @@ impl ApprovalContract for SessionApprovalService {
                 approved: false,
                 reason: Some(format!("approval fallback error (fail-closed): {err}")),
                 granted_rule: None,
+                switch_mode: None,
             }),
         }
     }
@@ -292,6 +307,9 @@ impl ApprovalProvider for CorinApprovalProvider {
                 annotations: req.annotations,
                 consecutive_identical_calls: req.consecutive_identical_calls,
                 suggested_rules: Vec::new(),
+                current_mode: req.current_mode,
+                risk_reason: req.risk_reason,
+                switchable_modes: req.switchable_modes,
             };
             let resp = ApprovalContractClient::new(&ctx)
                 .with_options(CallOptions::new().with_cancel(cancel.clone()))
@@ -399,6 +417,9 @@ mod tests {
                     },
                     consecutive_identical_calls: 0,
                     suggested_rules: Vec::new(),
+                    current_mode: None,
+                    risk_reason: None,
+                    switchable_modes: Vec::new(),
                 },
                 caller_cancel,
             )

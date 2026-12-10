@@ -135,6 +135,7 @@ const INTRA_CRATE_MODULE_TIERS: &[ModuleTierSpec] = &[
         subtree: true,
         tier: 0,
     },
+    mod_tier("permission", "classifier", 1),
     mod_tier("permission", "service", 1),
     mod_tier("permission", "plugin", 2),
     mod_tier("permission", "interceptor", 2),

@@ -231,6 +231,7 @@ pub struct CliArgs {
     pub enable_shell: bool,
     pub read_only: bool,
     pub approve_writes: bool,
+    pub permission_mode: elfin_ir::PermissionMode,
     pub session_dir: Option<String>,
     pub ephemeral_session: bool,
     pub session_id: String,
@@ -280,6 +281,7 @@ impl Default for CliArgs {
             enable_shell: true,
             read_only: false,
             approve_writes: true,
+            permission_mode: elfin_ir::PermissionMode::Auto,
             session_dir: None,
             ephemeral_session: false,
             session_id: DEFAULT_SESSION_ID.to_string(),
@@ -328,8 +330,11 @@ pub fn cli_help_text() -> String {
         "  --enable-shell             Allow shell tool execution when --workspace is set (default)\n",
         "  --no-shell                 Disable shell tool\n",
         "  --read-only                Read-only inspection mode (hide write/shell tools)\n",
-        "  --approve-writes           Prompt before non-read_only tools (default)\n",
-        "  --dangerously-allow-all    Skip write/shell approval prompts\n\n",
+        "  --permission-mode <mode>   Permission mode: auto (default) | accept-edits | bypass\n",
+        "  --dangerously-skip-permissions\n",
+        "                             Skip approval prompts (alias for --permission-mode bypass)\n",
+        "  --approve-writes           Alias for --permission-mode accept-edits\n",
+        "  --dangerously-allow-all    Legacy alias for --permission-mode bypass\n\n",
         "SESSION & EXECUTION OPTIONS:\n",
         "  --session-dir <dir>        Mount persistent JSONL session@1 under <dir>\n",
         "  --ephemeral, --no-session  Disable default interactive session persistence\n",
@@ -447,8 +452,24 @@ impl CliArgs {
                 "--enable-shell" => args.enable_shell = true,
                 "--no-shell" => args.enable_shell = false,
                 "--read-only" => args.read_only = true,
-                "--approve-writes" => args.approve_writes = true,
-                "--dangerously-allow-all" => args.approve_writes = false,
+                "--permission-mode" => {
+                    let raw = next_flag_value(&mut it, "--permission-mode")?;
+                    let mode = elfin_ir::PermissionMode::parse_cli(&raw).ok_or_else(|| {
+                        format!(
+                            "invalid --permission-mode `{raw}` (expected: auto, accept-edits, bypass)"
+                        )
+                    })?;
+                    args.permission_mode = mode;
+                    args.approve_writes = mode != elfin_ir::PermissionMode::BypassPermissions;
+                }
+                "--approve-writes" => {
+                    args.approve_writes = true;
+                    args.permission_mode = elfin_ir::PermissionMode::AcceptEdits;
+                }
+                "--dangerously-skip-permissions" | "--dangerously-allow-all" => {
+                    args.approve_writes = false;
+                    args.permission_mode = elfin_ir::PermissionMode::BypassPermissions;
+                }
                 "--session-dir" => {
                     args.session_dir = Some(next_flag_value(&mut it, "--session-dir")?)
                 }

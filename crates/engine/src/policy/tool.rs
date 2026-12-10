@@ -41,6 +41,13 @@ pub struct ToolCallContext {
     pub consecutive_identical_calls: u32,
     /// Optional least-privilege rule suggestions propagated from `permission@1` to `approval@1`.
     pub suggested_rules: Vec<elfin_ir::PermissionRule>,
+    /// Active permission mode propagated from `permission@1` to `approval@1`.
+    pub current_mode: Option<elfin_ir::PermissionMode>,
+    /// Optional concise risk explanation propagated from `permission@1` (e.g. Auto Mode classifier
+    /// reason or doom-loop warning).
+    pub risk_reason: Option<String>,
+    /// Alternative permission modes `permission@1` allows switching into from this prompt.
+    pub switchable_modes: Vec<elfin_ir::PermissionMode>,
 }
 
 /// Decision returned by [`ToolPolicy::before_tool`].
@@ -61,6 +68,8 @@ pub enum ApprovalDecision {
     Approve,
     /// Approve this invocation and register a least-privilege session rule with `permission@1`.
     ApproveWithRule(elfin_ir::PermissionRule),
+    /// Approve this invocation and ask `permission@1` to atomically switch to `mode`.
+    ApproveAndSwitchMode(elfin_ir::PermissionMode),
     Deny {
         reason: String,
     },
@@ -204,9 +213,11 @@ impl ToolPolicy for GovernedToolPolicy {
 
         Box::pin(async move {
             match provider.approve(ctx, cancel).await {
-                Ok(ApprovalDecision::Approve | ApprovalDecision::ApproveWithRule(_)) => {
-                    Ok(ToolDecision::Allow)
-                }
+                Ok(
+                    ApprovalDecision::Approve
+                    | ApprovalDecision::ApproveWithRule(_)
+                    | ApprovalDecision::ApproveAndSwitchMode(_),
+                ) => Ok(ToolDecision::Allow),
                 Ok(ApprovalDecision::Deny { reason }) => Ok(ToolDecision::Deny { reason }),
                 Err(err) if err.kind == EngineErrorKind::Cancelled => Err(err),
                 Err(err) => Ok(ToolDecision::Deny {
