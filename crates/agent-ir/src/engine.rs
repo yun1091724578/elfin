@@ -739,6 +739,27 @@ pub struct SessionRequest {
     pub session_id: String,
 }
 
+/// External visibility of a session's concurrency slot in `engine@1`.
+///
+/// Distinguishes actively running turns from brief terminal settlement (`Settling`) and
+/// maintenance (`Resetting`) windows that still occupy the slot and reject concurrent runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionSlotState {
+    #[default]
+    Idle,
+    Running,
+    Settling,
+    Resetting,
+}
+
+impl SessionSlotState {
+    /// Returns `true` when no run, settlement, or reset currently occupies this session slot.
+    pub fn can_accept_run(self) -> bool {
+        matches!(self, Self::Idle)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionSnapshot {
     pub session_id: String,
@@ -746,6 +767,15 @@ pub struct SessionSnapshot {
     pub system_prompt: Option<String>,
     pub messages: Vec<Message>,
     pub is_running: bool,
+    #[serde(default)]
+    pub slot_state: SessionSlotState,
+}
+
+impl SessionSnapshot {
+    /// Returns `true` when the session slot is `Idle` and ready to accept a new run or reset.
+    pub fn can_accept_run(&self) -> bool {
+        self.slot_state.can_accept_run() && !self.is_running
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -232,12 +232,25 @@ impl EventSink {
         // deterministically before `run()` returns, while hung listeners can never deadlock
         // `App::close()` or cancellation.
         if let Some(ctx) = self.ctx.as_ref() {
-            for obs in &self.observers {
-                let _ = tokio::time::timeout(
+            for (idx, obs) in self.observers.iter().enumerate() {
+                if tokio::time::timeout(
                     TERMINAL_OBSERVER_TIMEOUT,
                     obs.on_event(ctx, &terminal_envelope),
                 )
-                .await;
+                .await
+                .is_err()
+                {
+                    ctx.log(
+                        corin::core::Level::Warn,
+                        &format!(
+                            "observer[{idx}] timed out after {}ms during terminal settlement (session_id={}, run_id={}, seq={})",
+                            TERMINAL_OBSERVER_TIMEOUT.as_millis(),
+                            terminal_envelope.session_id,
+                            terminal_envelope.run_id,
+                            terminal_envelope.seq,
+                        ),
+                    );
+                }
             }
         }
 
@@ -349,21 +362,47 @@ impl EventSink {
         }
         let is_model_event = matches!(env.event, AgentEvent::ModelEvent { .. });
         let is_tool_delta = matches!(env.event, AgentEvent::ToolCallOutputDelta { .. });
-        for obs in &self.observers {
+        for (idx, obs) in self.observers.iter().enumerate() {
             if (is_model_event && !obs.wants_model_events())
                 || (is_tool_delta && !obs.wants_tool_deltas())
             {
                 continue;
             }
             if is_tool_finished {
-                let _ = tokio::time::timeout(NON_TERMINAL_OBSERVER_TIMEOUT, obs.on_event(ctx, env))
-                    .await;
+                if tokio::time::timeout(NON_TERMINAL_OBSERVER_TIMEOUT, obs.on_event(ctx, env))
+                    .await
+                    .is_err()
+                {
+                    ctx.log(
+                        corin::core::Level::Warn,
+                        &format!(
+                            "observer[{idx}] timed out after {}ms on tool_finished event (session_id={}, run_id={}, seq={})",
+                            NON_TERMINAL_OBSERVER_TIMEOUT.as_millis(),
+                            env.session_id,
+                            env.run_id,
+                            env.seq,
+                        ),
+                    );
+                }
             } else {
                 tokio::select! {
                     biased;
                     _ = budget.cancelled() => return,
                     _ = budget.wait_wall_deadline() => return,
-                    _ = tokio::time::timeout(NON_TERMINAL_OBSERVER_TIMEOUT, obs.on_event(ctx, env)) => {}
+                    res = tokio::time::timeout(NON_TERMINAL_OBSERVER_TIMEOUT, obs.on_event(ctx, env)) => {
+                        if res.is_err() {
+                            ctx.log(
+                                corin::core::Level::Warn,
+                                &format!(
+                                    "observer[{idx}] timed out after {}ms on non-terminal event (session_id={}, run_id={}, seq={})",
+                                    NON_TERMINAL_OBSERVER_TIMEOUT.as_millis(),
+                                    env.session_id,
+                                    env.run_id,
+                                    env.seq,
+                                ),
+                            );
+                        }
+                    }
                 }
             }
         }

@@ -3,7 +3,10 @@ use crate::config::EvictionPolicy;
 use crate::error::{EngineError, EngineErrorKind, EngineResult};
 use corin::core::sync::{Mutex, MutexGuard};
 use corin::core::CancelToken;
-use elfin_ir::{CancelOutcome, SessionForkResponse, SessionSnapshot, SteerOutcome, UserContent};
+use elfin_ir::{
+    CancelOutcome, SessionForkResponse, SessionSlotState, SessionSnapshot, SteerOutcome,
+    UserContent,
+};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
@@ -179,11 +182,13 @@ impl SessionCoordinator {
         }
     }
 
-    pub(crate) fn is_running(&self, session_id: &str) -> bool {
-        matches!(
-            self.lock_active().get(session_id),
-            Some(SessionSlot::Running(_))
-        )
+    pub(crate) fn slot_state(&self, session_id: &str) -> SessionSlotState {
+        match self.lock_active().get(session_id) {
+            None => SessionSlotState::Idle,
+            Some(SessionSlot::Running(_)) => SessionSlotState::Running,
+            Some(SessionSlot::Closing) => SessionSlotState::Settling,
+            Some(SessionSlot::Resetting) => SessionSlotState::Resetting,
+        }
     }
 
     pub(crate) fn enqueue_steer(
@@ -303,7 +308,7 @@ impl SessionCoordinator {
         store: &dyn SessionStore,
         store_ctx: &StoreCallCtx,
     ) -> EngineResult<SessionSnapshot> {
-        let is_running = self.is_running(session_id);
+        let slot_state = self.slot_state(session_id);
         let rec = store
             .load_with_ctx(session_id, store_ctx)
             .await?
@@ -312,7 +317,8 @@ impl SessionCoordinator {
             session_id: session_id.to_string(),
             system_prompt: rec.system_prompt,
             messages: rec.messages,
-            is_running,
+            is_running: slot_state == SessionSlotState::Running,
+            slot_state,
         })
     }
 
@@ -550,5 +556,52 @@ impl Drop for SessionRunGuard {
             active.remove(&self.session_id);
             self.released = true;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::stores::InMemorySessionStore;
+
+    #[tokio::test]
+    async fn snapshot_exposes_settling_slot_state_distinct_from_idle_and_running() {
+        let coord = Arc::new(SessionCoordinator::new());
+        let store = InMemorySessionStore::new();
+        let store_ctx = StoreCallCtx::new(CancelToken::new(), None);
+
+        let idle = coord.snapshot("s1", &store, &store_ctx).await.unwrap();
+        assert_eq!(idle.slot_state, SessionSlotState::Idle);
+        assert!(!idle.is_running);
+        assert!(idle.can_accept_run());
+
+        let mut guard = coord
+            .try_acquire_run(AcquireRunParams {
+                session_id: "s1",
+                run_cancel: CancelToken::new(),
+                max_steer_queue: 4,
+                store: &store,
+                max_sessions: 8,
+                max_concurrent_runs: 4,
+                eviction: EvictionPolicy::LruIdle,
+                store_ctx: &store_ctx,
+            })
+            .await
+            .unwrap();
+        let running = coord.snapshot("s1", &store, &store_ctx).await.unwrap();
+        assert_eq!(running.slot_state, SessionSlotState::Running);
+        assert!(running.is_running);
+        assert!(!running.can_accept_run());
+
+        let _ = coord.begin_closing_and_take_unconsumed(&mut guard);
+        let settling = coord.snapshot("s1", &store, &store_ctx).await.unwrap();
+        assert_eq!(settling.slot_state, SessionSlotState::Settling);
+        assert!(!settling.is_running);
+        assert!(!settling.can_accept_run());
+
+        coord.release_guard(&mut guard);
+        let after = coord.snapshot("s1", &store, &store_ctx).await.unwrap();
+        assert_eq!(after.slot_state, SessionSlotState::Idle);
+        assert!(after.can_accept_run());
     }
 }

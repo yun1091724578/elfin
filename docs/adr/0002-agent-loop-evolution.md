@@ -80,3 +80,30 @@ crates/engine/src/
 - 不做分布式租约/心跳、远程会话或跨进程事件（`corin` 单宿主模型，CAS 乐观锁足够）；
 - 不做 `engine` 内重复的 HTTP 传输层重试（由 `provider@1` 承担）；
 - 不为脱离 Corin 内存 `App` 强造多层内部 `Port` trait 样板。
+
+## 5. 取消传播树、进程终止边界与会话槽位状态
+
+### 取消传播层次
+
+```text
+App::close()
+  └─ EnginePlugin::effect dispose (有界排空)
+       └─ EngineService::cancel_all() / 外部 CallOptions::cancel / engine.cancel(session_id) / 流丢弃
+            └─ Run 级 CancelToken (+ BudgetGuard wall-time / turn / cost 硬上限)
+                 ├─ Provider 流式请求 (Drop-to-Cancel 断开 HTTP 流)
+                 ├─ Tool 级 child CancelToken (受 min(tool_timeout, remaining_wall) 约束)
+                 │    ├─ T1 进程内工具：协作式取消（不强杀阻塞系统调用；不回滚已提交写副作用）
+                 │    └─ T3 / 子进程工具 (corin-process / shell / proc_start / mcp)：
+                 │         NDJSON cancel/shutdown 协议 + OS 进程树终止
+                 │         (Windows Job Object KILL_ON_JOB_CLOSE / Unix kill(-pgid, SIGTERM -> SIGKILL))
+                 └─ Read-only Observers (100ms 非终态 / 250ms 终态有界超时，超时经 Corin ctx.log(Level::Warn) 落告警)
+```
+
+### `SessionSlotState` 状态迁移与对外可见性
+
+| 内部槽位 | 对外 `SessionSnapshot.slot_state` | `is_running` | `can_accept_run()` | 行为语义 |
+|---|---|---|---|---|
+| 无占位 | `idle` | `false` | `true` | 可立即发起新 `run` / `reset` / `delete` |
+| `Running` | `running` | `true` | `false` | 活跃执行中，接受 `steer` 与 `cancel` |
+| `Closing` | `settling` | `false` | `false` | 终态已锁定，正在通知终态观察者；拒绝新 `steer` / `run` / `reset` 直至 `SessionRunGuard` 释放 |
+| `Resetting` | `resetting` | `false` | `false` | 持久化会话正在重置/删除，拒绝并发 `run` |

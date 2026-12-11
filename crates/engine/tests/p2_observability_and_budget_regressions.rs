@@ -1,12 +1,12 @@
 use bytes::Bytes;
 use corin::core::{
     App, BoxFuture, CallInterceptor, CallInvocation, CancelToken, Config, Ctx, ErrorPayload,
-    InterceptDecision, Outcome, TraceRecord, TraceSink,
+    InterceptDecision, Level, Outcome, TraceRecord, TraceSink,
 };
 use elfin_engine::{
     AgentEvent, AgentEventEnvelope, AtomicRunIdGenerator, EnginePlugin, EnginePluginConfig,
     EnginePolicies, EngineService, InMemorySessionStore, RunIdGenerator, RunObserver, RunRequest,
-    RunStatus, SystemClock, TurnBudget,
+    RunStatus, SessionSlotState, SystemClock, TurnBudget,
 };
 use elfin_provider::{ProviderPlugin, TapeEntry, TapeReplayTransport};
 use elfin_tools::ToolsPlugin;
@@ -72,6 +72,13 @@ async fn p2_hung_observer_does_not_starve_subsequent_observer() {
     }]);
 
     let app = App::new();
+    let warn_logs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let warn_logs_sink = Arc::clone(&warn_logs);
+    app.root.store.set_log_sink(Arc::new(move |level, _, msg| {
+        if matches!(level, Level::Warn) {
+            warn_logs_sink.lock().unwrap().push(msg.to_string());
+        }
+    }));
     app.plugin(
         Arc::new(ProviderPlugin::with_transport(Arc::new(tape))),
         json!({
@@ -116,6 +123,16 @@ async fn p2_hung_observer_does_not_starve_subsequent_observer() {
         2,
         "second observer must still receive RunStarted and RunCompleted"
     );
+    let warns = warn_logs.lock().unwrap().clone();
+    assert!(
+        warns
+            .iter()
+            .any(|m| m.contains("observer[0] timed out") && m.contains("terminal settlement")),
+        "expected Corin warn log for terminal observer timeout, got: {warns:?}"
+    );
+    let snap = svc.get_session("s-obs").await.expect("snapshot");
+    assert_eq!(snap.slot_state, SessionSlotState::Idle);
+    assert!(snap.can_accept_run());
 }
 
 struct SlowRunStartObserver;
@@ -133,6 +150,13 @@ impl RunObserver for SlowRunStartObserver {
 #[tokio::test]
 async fn p2_wall_time_expired_before_stream_returns_budget_exceeded() {
     let app = App::new();
+    let warn_logs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let warn_logs_sink = Arc::clone(&warn_logs);
+    app.root.store.set_log_sink(Arc::new(move |level, _, msg| {
+        if matches!(level, Level::Warn) {
+            warn_logs_sink.lock().unwrap().push(msg.to_string());
+        }
+    }));
     app.plugin(
         Arc::new(ProviderPlugin::with_transport(Arc::new(
             TapeReplayTransport::new(vec![]),

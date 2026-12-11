@@ -55,8 +55,8 @@ pub use elfin_ir::{
     CompactionCheckpoint, ContentBlock, Context, Message, ProviderCallRequest, ProviderErrorKind,
     RunRequest, RunResult, RunStatus, SessionDeleteRequest, SessionDeleteResponse,
     SessionForkRequest, SessionForkResponse, SessionRepairResponse, SessionRequest,
-    SessionSnapshot, SteerOutcome, SteerRequest, StopReason, ToolChoice, ToolDefinition,
-    ToolExecutionOutput, ToolExecutionRequest, ToolOutputStreamKind, ToolResultMessage, ToolSpec,
-    ToolStreamFrame, TurnBudget, Usage, UserContent, WireStreamOptions, AGENT_EVENT_SCHEMA_VERSION,
-    APPROVAL_SERVICE_KEY, MAX_SAFE_TIMEOUT_MS,
+    SessionSlotState, SessionSnapshot, SteerOutcome, SteerRequest, StopReason, ToolChoice,
+    ToolDefinition, ToolExecutionOutput, ToolExecutionRequest, ToolOutputStreamKind,
+    ToolResultMessage, ToolSpec, ToolStreamFrame, TurnBudget, Usage, UserContent,
+    WireStreamOptions, AGENT_EVENT_SCHEMA_VERSION, APPROVAL_SERVICE_KEY, MAX_SAFE_TIMEOUT_MS,
 };

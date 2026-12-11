@@ -36,10 +36,10 @@ pub use engine::{
     SessionListResponse, SessionLoadRequest, SessionPutArtifactRequest, SessionPutArtifactResponse,
     SessionReadArtifactRequest, SessionReadArtifactResponse, SessionRecord, SessionRepairRequest,
     SessionRepairResponse, SessionRequest, SessionResetRequest, SessionResetResponse,
-    SessionSnapshot, SteerOutcome, SteerRequest, ToolAnnotations, ToolExecutionOutput,
-    ToolExecutionRequest, ToolOutputStreamKind, ToolSpec, ToolStreamFrame, TurnBudget,
-    AGENT_EVENT_SCHEMA_VERSION, ENGINE_SERVICE_KEY, MAX_ARTIFACT_BYTES, MAX_SAFE_TIMEOUT_MS,
-    PROVIDER_SERVICE_KEY, SESSION_SERVICE_KEY, TOOLS_SERVICE_KEY,
+    SessionSlotState, SessionSnapshot, SteerOutcome, SteerRequest, ToolAnnotations,
+    ToolExecutionOutput, ToolExecutionRequest, ToolOutputStreamKind, ToolSpec, ToolStreamFrame,
+    TurnBudget, AGENT_EVENT_SCHEMA_VERSION, ENGINE_SERVICE_KEY, MAX_ARTIFACT_BYTES,
+    MAX_SAFE_TIMEOUT_MS, PROVIDER_SERVICE_KEY, SESSION_SERVICE_KEY, TOOLS_SERVICE_KEY,
 };
 pub use error::{EmptyResponseReason, ProviderError, ProviderErrorKind, Result, TimeoutPhase};
 pub use permission::{
