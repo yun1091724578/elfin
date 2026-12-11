@@ -121,7 +121,10 @@ struct DecisionTokenEntry {
     expires_at: Instant,
 }
 
+static NEXT_TOKEN_STORE_GEN: AtomicU64 = AtomicU64::new(1);
+
 pub(crate) struct DecisionTokenStore {
+    generation: u64,
     seq: AtomicU64,
     entries: Mutex<HashMap<String, DecisionTokenEntry>>,
 }
@@ -129,6 +132,7 @@ pub(crate) struct DecisionTokenStore {
 impl DecisionTokenStore {
     pub(crate) fn new() -> Self {
         Self {
+            generation: NEXT_TOKEN_STORE_GEN.fetch_add(1, Ordering::Relaxed),
             seq: AtomicU64::new(1),
             entries: Mutex::new(HashMap::new()),
         }
@@ -143,7 +147,7 @@ impl DecisionTokenStore {
         let seq = self.seq.fetch_add(1, Ordering::Relaxed);
         let args_hash = hash_canonical_json(args);
         let now = Instant::now();
-        let token = format!("ptok_{seq:016x}_{args_hash:016x}");
+        let token = format!("ptok_{:016x}_{seq:016x}_{args_hash:016x}", self.generation);
         let mut guard = self.entries.lock();
         if guard.len() >= MAX_DECISION_TOKENS {
             guard.retain(|_, v| v.expires_at > now);

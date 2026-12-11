@@ -207,6 +207,29 @@ pub(crate) async fn run_tool_phase(
     state: &mut RunState,
 ) -> TurnDirective {
     if let Some(reason) = state.budget.check_tool_batch(complete_calls.len()) {
+        for call in &complete_calls {
+            let rejected = ToolResultMessage {
+                tool_call_id: call.id.clone(),
+                tool_name: call.name.clone(),
+                content: vec![UserContent::text(format!(
+                    "[TOOL_BUDGET_REJECTED] tool `{}` was not executed because batch exceeded run budget ({reason:?})",
+                    call.name
+                ))],
+                is_error: true,
+                timestamp: env.clock.now_ms(),
+            };
+            state
+                .sink
+                .emit(
+                    AgentEvent::ToolCallFinished {
+                        turn,
+                        result: rejected,
+                        metadata: None,
+                    },
+                    &state.budget,
+                )
+                .await;
+        }
         state.journal.flush_delta_terminal_best_effort().await;
         return TurnDirective::BudgetExceeded(reason);
     }
@@ -603,6 +626,11 @@ async fn handle_segment_selection(
             Some(reason)
         }
         Ok(Some((idx, Some(exec)))) => {
+            state.budget.record_tool_outcome(
+                env.catalog.get(&exec.message.tool_name),
+                exec.message.is_error,
+                exec.metadata.as_ref(),
+            );
             state
                 .sink
                 .emit(

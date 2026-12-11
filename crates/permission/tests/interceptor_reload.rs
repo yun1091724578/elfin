@@ -203,8 +203,10 @@ async fn permission_interceptor_tracks_full_plugin_reload_and_fails_closed_when_
         "{unloaded_err}"
     );
 
-    // 3. Full reload into Generation 2 -> tokens issued by Gen 2 MUST be accepted by the same
-    //    host interceptor, while stale Gen 1 tokens MUST be rejected!
+    // 3. Full reload into Generation 2: mint Gen 2 tokens at the EXACT same sequence numbers
+    //    (seq 1 and seq 2) for the exact same arguments BEFORE replaying `stale_gen1_token`,
+    //    proving cross-generation token uniqueness (Gen 1's seq-2 token can never collide with
+    //    or steal Gen 2's seq-2 token).
     let _gen2_fiber = app
         .plugin(
             Arc::clone(&perm_plugin) as Arc<dyn Plugin>,
@@ -213,6 +215,33 @@ async fn permission_interceptor_tracks_full_plugin_reload_and_fails_closed_when_
         .await
         .expect("mount permission gen2");
 
+    let _gen2_seq1 = match perm_client
+        .evaluate(edit_check_req())
+        .await
+        .expect("eval2a")
+    {
+        PermissionDecision::Allow {
+            decision_token: Some(tok),
+            ..
+        } => tok,
+        other => panic!("expected Allow with token in gen2 seq1, got {other:?}"),
+    };
+    let gen2_seq2 = match perm_client
+        .evaluate(edit_check_req())
+        .await
+        .expect("eval2b")
+    {
+        PermissionDecision::Allow {
+            decision_token: Some(tok),
+            ..
+        } => tok,
+        other => panic!("expected Allow with token in gen2 seq2, got {other:?}"),
+    };
+    assert_ne!(
+        stale_gen1_token, gen2_seq2,
+        "tokens issued by different generations at the same seq & args must never collide"
+    );
+
     let scoped_stale = engine_ctx.intercept(
         "tools@1",
         json!({ PERMISSION_TOKEN_META_KEY: stale_gen1_token }),
@@ -220,25 +249,19 @@ async fn permission_interceptor_tracks_full_plugin_reload_and_fails_closed_when_
     let stale_err = ToolsContractClient::new(&scoped_stale)
         .execute(edit_exec_req("stale"))
         .await
-        .expect_err("stale gen1 token must be rejected after reload");
+        .expect_err("stale gen1 token must be rejected even after gen2 issues same-seq token");
     assert!(
         stale_err.to_string().contains("invalid"),
         "expected invalid token error, got: {stale_err}"
     );
 
-    let gen2_token = match perm_client.evaluate(edit_check_req()).await.expect("eval2") {
-        PermissionDecision::Allow {
-            decision_token: Some(tok),
-            ..
-        } => tok,
-        other => panic!("expected Allow with token in gen2, got {other:?}"),
-    };
+    // Gen 2's own seq-2 token must remain intact and usable after rejecting the stale Gen 1 token.
     let scoped_gen2 =
-        engine_ctx.intercept("tools@1", json!({ PERMISSION_TOKEN_META_KEY: gen2_token }));
+        engine_ctx.intercept("tools@1", json!({ PERMISSION_TOKEN_META_KEY: gen2_seq2 }));
     let out2 = ToolsContractClient::new(&scoped_gen2)
         .execute(edit_exec_req("g2"))
         .await
-        .expect("gen2 token after full reload must succeed");
+        .expect("gen2 token after rejecting stale gen1 token must still succeed");
     assert!(!out2.is_error);
 
     let _: Value = json!({});
