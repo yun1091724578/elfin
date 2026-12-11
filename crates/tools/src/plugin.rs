@@ -4,9 +4,7 @@ use crate::config::{
 };
 use crate::service::{ToolsService, TOOLS_SERVICE_KEY};
 use corin::core::sync::RwLock;
-use corin::core::{
-    run_blocking_io, BoxFuture, CancelToken, Config, Ctx, Disposable, Plugin, ValidationError,
-};
+use corin::core::{BoxFuture, Config, Ctx, Disposable, Plugin, ValidationError};
 use elfin_contracts::ToolsContractService;
 use elfin_ir::SESSION_SERVICE_KEY;
 use std::sync::Arc;
@@ -113,23 +111,15 @@ impl Plugin for ToolsPlugin {
                     .with_ctx(ctx.clone()),
             );
             ToolsContractService::provide(&ctx, Arc::clone(&service))?;
-            ToolsService::spawn_background_output_supervisor(&service, &ctx)?;
+            ToolsService::attach_local_lifecycle(&service, &ctx)?;
             *mounted.write() = Some(Arc::clone(&service));
             let cleanup_mounted = Arc::clone(&mounted);
             ctx.effect(move |_| {
-                Disposable::new(move || {
-                    Box::pin(async move {
-                        {
-                            let mut guard = cleanup_mounted.write();
-                            if guard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &service)) {
-                                *guard = None;
-                            }
-                        }
-                        let _ = run_blocking_io(CancelToken::new(), move |_| {
-                            service.shutdown_background_processes();
-                        })
-                        .await;
-                    })
+                Disposable::sync(move || {
+                    let mut guard = cleanup_mounted.write();
+                    if guard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &service)) {
+                        *guard = None;
+                    }
                 })
             });
             Ok(())

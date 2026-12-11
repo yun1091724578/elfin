@@ -11,7 +11,9 @@ use crate::sandbox::WorkspaceSandbox;
 use crate::shell::{BackgroundProcessRegistry, OUTPUT_SUPERVISOR_INTERVAL};
 use crate::wire_dispatch::{cancel_payload, send_final_stream_frame};
 use corin::core::sync::RwLock;
-use corin::core::{run_blocking_io, CallContext, CancelToken, Ctx, ErrorPayload, StreamSink};
+use corin::core::{
+    run_blocking_io, CallContext, CancelToken, Ctx, Disposable, ErrorPayload, StreamSink,
+};
 use elfin_contracts::ToolsContract;
 pub use elfin_ir::TOOLS_SERVICE_KEY;
 use elfin_ir::{ToolExecutionOutput, ToolExecutionRequest, ToolSpec, SESSION_SERVICE_KEY};
@@ -111,6 +113,30 @@ impl ToolsService {
             .map_err(|e| -> corin::core::Error {
                 format!("spawn tools background output supervisor: {e}").into()
             })
+    }
+
+    /// Bind a local [`ToolsService`]'s background-process resources (output-cap supervisor and
+    /// Fiber-unload process-tree shutdown) to `ctx`'s Fiber lifecycle.
+    ///
+    /// Shared by standalone [`crate::ToolsPlugin`] and [`crate::CompositeToolsPlugin`] so local
+    /// tool resources have identical lifecycle guarantees across all host assemblies.
+    pub(crate) fn attach_local_lifecycle(
+        service: &Arc<ToolsService>,
+        ctx: &Ctx,
+    ) -> corin::core::Result<()> {
+        Self::spawn_background_output_supervisor(service, ctx)?;
+        let cleanup_service = Arc::clone(service);
+        ctx.effect(move |_| {
+            Disposable::new(move || {
+                Box::pin(async move {
+                    let _ = run_blocking_io(CancelToken::new(), move |_| {
+                        cleanup_service.shutdown_background_processes();
+                    })
+                    .await;
+                })
+            })
+        });
+        Ok(())
     }
 
     pub(crate) fn with_ctx(self, ctx: Ctx) -> Self {

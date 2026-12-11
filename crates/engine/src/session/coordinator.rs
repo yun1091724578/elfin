@@ -322,39 +322,42 @@ impl SessionCoordinator {
         })
     }
 
-    pub(crate) async fn reset_if_idle(
+    /// Atomically acquire exclusive maintenance ownership (`SessionSlot::Resetting`) for
+    /// `session_id`, guaranteeing mutual exclusion against concurrent `run`, `compact`, `reset`,
+    /// `delete`, and `fork` operations (and protecting the session from ephemeral LRU eviction)
+    /// until the returned RAII [`SessionMaintenanceGuard`] is dropped.
+    ///
+    /// For ephemeral stores, `admission_gate` is held only during the check-and-insert handshake
+    /// to serialize with [`Self::try_acquire_run`], then released immediately so slow maintenance
+    /// I/O or RPC cleanup never blocks unrelated sessions.
+    pub(crate) async fn acquire_maintenance_guard(
         self: &Arc<Self>,
         session_id: &str,
         store: &dyn SessionStore,
         store_ctx: &StoreCallCtx,
-    ) -> EngineResult<()> {
-        if store.is_persistent() {
-            // Reserve a per-session `Resetting` slot without touching the global admission gate
-            // so slow resets never block runs on unrelated sessions, while concurrent `steer`,
-            // `cancel`, `is_running`, and `max_concurrent_runs` treat it strictly as non-running.
-            let _guard = {
-                let mut active = self.lock_active();
-                if active.contains_key(session_id) {
-                    return Err(EngineError::session_busy(session_id));
-                }
-                active.insert(session_id.to_string(), SessionSlot::Resetting);
-                SessionRunGuard {
-                    coordinator: Arc::clone(self),
-                    session_id: session_id.to_string(),
-                    released: false,
-                }
-            };
-            return store.reset_with_ctx(session_id, store_ctx).await;
-        }
-
-        let _gate = run_store_op("admission_gate", store_ctx, async {
-            Ok(self.admission_gate.lock().await)
-        })
-        .await?;
-        if self.lock_active().contains_key(session_id) {
+    ) -> EngineResult<SessionMaintenanceGuard> {
+        let _gate = if store.is_persistent() {
+            None
+        } else {
+            Some(
+                run_store_op("admission_gate", store_ctx, async {
+                    Ok(self.admission_gate.lock().await)
+                })
+                .await?,
+            )
+        };
+        let mut active = self.lock_active();
+        if active.contains_key(session_id) {
             return Err(EngineError::session_busy(session_id));
         }
-        store.reset_with_ctx(session_id, store_ctx).await
+        active.insert(session_id.to_string(), SessionSlot::Resetting);
+        Ok(SessionMaintenanceGuard {
+            _run_guard: SessionRunGuard {
+                coordinator: Arc::clone(self),
+                session_id: session_id.to_string(),
+                released: false,
+            },
+        })
     }
 
     async fn ensure_ephemeral_capacity(
@@ -402,38 +405,6 @@ impl SessionCoordinator {
             total_sessions = count_total_sessions().await?;
         }
         Ok(())
-    }
-
-    pub(crate) async fn delete_if_idle(
-        self: &Arc<Self>,
-        session_id: &str,
-        store: &dyn SessionStore,
-        store_ctx: &StoreCallCtx,
-    ) -> EngineResult<bool> {
-        if store.is_persistent() {
-            let _guard = {
-                let mut active = self.lock_active();
-                if active.contains_key(session_id) {
-                    return Err(EngineError::session_busy(session_id));
-                }
-                active.insert(session_id.to_string(), SessionSlot::Resetting);
-                SessionRunGuard {
-                    coordinator: Arc::clone(self),
-                    session_id: session_id.to_string(),
-                    released: false,
-                }
-            };
-            return store.delete_with_ctx(session_id, store_ctx).await;
-        }
-
-        let _gate = run_store_op("admission_gate", store_ctx, async {
-            Ok(self.admission_gate.lock().await)
-        })
-        .await?;
-        if self.lock_active().contains_key(session_id) {
-            return Err(EngineError::session_busy(session_id));
-        }
-        store.delete_with_ctx(session_id, store_ctx).await
     }
 
     pub(crate) async fn fork_if_idle(
@@ -539,6 +510,13 @@ impl SessionCoordinator {
             )
             .await
     }
+}
+
+/// RAII guard guaranteeing a session's maintenance slot (`SessionSlot::Resetting`) stays held
+/// across the entire lifecycle of `compact`, `reset`, and `delete` operations (including both
+/// storage I/O and downstream authorization rule cleanup) and is always released on drop.
+pub(crate) struct SessionMaintenanceGuard {
+    _run_guard: SessionRunGuard,
 }
 
 /// RAII guard guaranteeing the active session slot is always released on drop (including

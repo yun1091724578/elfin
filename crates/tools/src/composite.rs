@@ -130,17 +130,9 @@ impl ToolsContract for CompositeToolsService {
                 "never",
             )
         })?;
-        let raw = delegate
-            .call(call_ctx, "execute".to_string(), args)
+        call_value_delegate(&delegate, call_ctx, args)
             .await
-            .map_err(|e| corin_error_to_payload(e.as_ref()))?;
-        serde_json::from_value(raw).map_err(|e| {
-            protocol_payload(
-                format!("delegate tools@1::execute invalid output: {e}"),
-                "unknown",
-                "unknown",
-            )
-        })
+            .map_err(|e| *e)
     }
 
     async fn execute_stream(
@@ -181,22 +173,37 @@ impl ToolsContract for CompositeToolsService {
                 .await
                 .map_err(|e| corin_error_to_payload(e.as_ref()))
         } else {
-            let raw = delegate
-                .call(call_ctx, "execute".to_string(), args)
+            let output = call_value_delegate(&delegate, call_ctx, args)
                 .await
-                .map_err(|e| corin_error_to_payload(e.as_ref()))?;
-            let output: ToolExecutionOutput = serde_json::from_value(raw).map_err(|e| {
-                protocol_payload(
-                    format!("delegate tools@1::execute invalid output: {e}"),
-                    "not_executed",
-                    "never",
-                )
-            })?;
-            send_final_stream_frame(&sink, output, "not_executed", "never")
+                .map_err(|e| *e)?;
+            send_final_stream_frame(&sink, output, "unknown", "unknown")
                 .await
                 .map_err(|e| *e)
         }
     }
+}
+
+/// Invoke a value-only `tools@1` delegate and decode its [`ToolExecutionOutput`].
+///
+/// Shared by `execute` and `execute_stream`'s value-delegate compatibility branch so
+/// post-execution decode failures always report `certainty = "unknown", retry = "unknown"`
+/// (the delegate may already have produced side effects).
+async fn call_value_delegate(
+    delegate: &Arc<dyn ExternService>,
+    call_ctx: CallContext,
+    args: serde_json::Value,
+) -> std::result::Result<ToolExecutionOutput, Box<ErrorPayload>> {
+    let raw = delegate
+        .call(call_ctx, "execute".to_string(), args)
+        .await
+        .map_err(|e| Box::new(corin_error_to_payload(e.as_ref())))?;
+    serde_json::from_value(raw).map_err(|e| {
+        Box::new(protocol_payload(
+            format!("delegate tools@1::execute invalid output: {e}"),
+            "unknown",
+            "unknown",
+        ))
+    })
 }
 
 /// Corin plugin mounting [`CompositeToolsService`] on `"tools@1"`.
@@ -310,7 +317,7 @@ impl Plugin for CompositeToolsPlugin {
         let local_service = self.local_service.clone();
         Box::pin(async move {
             if let Some(local) = local_service.as_ref() {
-                ToolsService::spawn_background_output_supervisor(local, &ctx)?;
+                ToolsService::attach_local_lifecycle(local, &ctx)?;
             }
             if let Some(rcfg) = remote_config {
                 let remote_svc = build_remote_tools_service(&ctx, rcfg, None).await?;
