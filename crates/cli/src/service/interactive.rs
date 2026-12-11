@@ -168,6 +168,10 @@ impl CliService {
                     }
                     continue;
                 }
+                PromptOutcome::OpenFoldInspector => {
+                    self.handle_expand_command(&renderer, None).await;
+                    continue;
+                }
                 PromptOutcome::Interrupt => {
                     renderer.render_info("Ctrl+D or /exit to quit");
                     continue;
@@ -213,6 +217,7 @@ impl CliService {
                             header.total_in = 0;
                             header.total_out = 0;
                             header.total_cache_read = 0;
+                            renderer.folds().clear();
                             renderer.render_info("session reset");
                         }
                         Err(err) => renderer.render_error(&engine_error_message(&err)),
@@ -255,6 +260,7 @@ impl CliService {
                             header.total_in = 0;
                             header.total_out = 0;
                             header.total_cache_read = 0;
+                            renderer.folds().clear();
                             renderer.render_info(&format!("resumed session -> `{session_id}`"));
                         }
                     }
@@ -915,6 +921,9 @@ impl CliService {
                             }
                         }
                     },
+                    SlashCommand::Expand(arg) => {
+                        self.handle_expand_command(&renderer, arg).await;
+                    }
                     SlashCommand::ToggleThinking => {
                         let next = !renderer.show_thinking();
                         renderer.set_show_thinking(next);

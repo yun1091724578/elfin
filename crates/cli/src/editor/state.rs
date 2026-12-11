@@ -11,6 +11,7 @@ const PASTE_FOLD_MIN_CHARS: usize = 300;
 pub enum PromptOutcome {
     Submit(String),
     CyclePermissionMode,
+    OpenFoldInspector,
     Interrupt,
     Eof,
 }

@@ -7,6 +7,7 @@ pub mod app;
 pub mod commands;
 pub mod config;
 pub mod editor;
+pub mod fold;
 pub mod io;
 pub mod markdown;
 pub mod plugin;

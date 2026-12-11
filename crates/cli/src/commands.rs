@@ -30,6 +30,7 @@ pub enum SlashCommand {
     Reasoning(Option<String>),
     Model(Option<String>),
     Settings(SettingsCommand),
+    Expand(Option<String>),
     ToggleThinking,
     Permissions(Option<String>),
     SwitchMode(UiMode),
@@ -50,7 +51,11 @@ pub const SLASH_COMMAND_CATALOG: &[(&str, &str)] = &[
     ("/model", "Interactive model picker (or /model <id>)"),
     ("/resume", "Interactive session picker (or /resume <id>)"),
     ("/copy", "Copy last assistant reply to clipboard"),
-    ("/thinking", "Toggle thinking output"),
+    (
+        "/expand",
+        "Inspect collapsed thinking/tool steps (click or /expand <id|all>)",
+    ),
+    ("/thinking", "Toggle inline thinking expansion"),
     ("/mode ", "Switch UI mode (tui|cli|auto)"),
     ("/clear", "Clear screen and redraw header"),
     ("/image ", "Attach local image"),
@@ -83,7 +88,8 @@ pub fn help_text() -> &'static str {
         "  /copy                           Copy last assistant reply to clipboard\n",
         "  !<cmd>                          Run local shell command & attach output to next turn\n",
         "  !!<cmd>                         Run local shell command (local output only)\n",
-        "  /thinking                       Toggle thinking output\n",
+        "  /expand [id|all]                Open clickable thinking/tool inspector (or Ctrl+O) or print item\n",
+        "  /thinking                       Toggle inline thinking expansion (collapsed by default)\n",
         "  /mode <tui|cli|auto>            Switch UI mode\n",
         "  /clear                          Clear screen and redraw header\n",
         "  /image <path> [text]            Attach a local image with optional prompt\n",
@@ -187,6 +193,18 @@ pub fn parse_slash_command(line: &str) -> Option<SlashCommand> {
     }
     if trimmed == "/thinking" {
         return Some(SlashCommand::ToggleThinking);
+    }
+    if trimmed == "/expand" || trimmed == "/show" {
+        return Some(SlashCommand::Expand(None));
+    }
+    if let Some(arg) = trimmed
+        .strip_prefix("/expand ")
+        .or_else(|| trimmed.strip_prefix("/show "))
+    {
+        let arg = arg.trim();
+        return Some(SlashCommand::Expand(
+            (!arg.is_empty()).then(|| arg.to_string()),
+        ));
     }
     if trimmed == "/clear" {
         return Some(SlashCommand::Clear);

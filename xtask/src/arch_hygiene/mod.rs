@@ -302,6 +302,7 @@ const INTRA_CRATE_MODULE_TIERS: &[ModuleTierSpec] = &[
         tier: 0,
     },
     mod_tier("cli", "commands", 1),
+    mod_tier("cli", "fold", 1),
     mod_tier("cli", "settings", 1),
     mod_tier("cli", "io", 1),
     mod_tier("cli", "markdown", 1),

@@ -1,9 +1,9 @@
 #[cfg(unix)]
 use crate::editor::is_raw_mode_active;
 use crate::editor::{
-    display_width, read_prompt_crossterm, read_single_approval_key_crossterm,
-    select_menu_crossterm, watch_interrupt_crossterm, watch_interrupt_or_steer_crossterm,
-    PromptOutcome,
+    display_width, inspect_folds_crossterm, read_prompt_crossterm,
+    read_single_approval_key_crossterm, select_menu_crossterm, watch_interrupt_crossterm,
+    watch_interrupt_or_steer_crossterm, FoldInspectEntry, PromptOutcome,
 };
 use crate::markdown::sanitize_terminal_text;
 use corin::core::sync::{Condvar, Mutex};
@@ -61,6 +61,15 @@ pub trait TerminalIo: Send + Sync {
         _cancel: CancelToken,
     ) -> BoxFuture<Result<Option<usize>, String>> {
         Box::pin(async { Ok(None) })
+    }
+
+    fn inspect_folds(
+        &self,
+        _title: &str,
+        _entries: Vec<FoldInspectEntry>,
+        _cancel: CancelToken,
+    ) -> BoxFuture<Result<(), String>> {
+        Box::pin(async { Ok(()) })
     }
 
     fn watch_interrupt(&self, _cancel: CancelToken, _stop: Arc<AtomicBool>) -> BoxFuture<()> {
@@ -278,6 +287,32 @@ impl TerminalIo for StdTerminalIo {
         Box::pin(async move {
             match run_blocking_io(cancel.clone(), move |c| {
                 select_menu_crossterm(&title, &items, c)
+            })
+            .await
+            {
+                Ok(res) => res,
+                Err(
+                    BlockingError::CancelledBeforeStart(msg)
+                    | BlockingError::CancelledInFlight(msg),
+                ) => Err(msg),
+                Err(BlockingError::Failed(msg)) => Err(msg),
+            }
+        })
+    }
+
+    fn inspect_folds(
+        &self,
+        title: &str,
+        entries: Vec<FoldInspectEntry>,
+        cancel: CancelToken,
+    ) -> BoxFuture<Result<(), String>> {
+        if !self.is_tty() {
+            return Box::pin(async { Ok(()) });
+        }
+        let title = title.to_string();
+        Box::pin(async move {
+            match run_blocking_io(cancel.clone(), move |c| {
+                inspect_folds_crossterm(&title, &entries, c)
             })
             .await
             {

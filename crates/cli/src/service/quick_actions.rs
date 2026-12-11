@@ -1,5 +1,7 @@
 use super::core::{engine_error_message, CliService};
-use crate::config::ProviderPreset;
+use crate::config::{ProviderPreset, ResolvedUiMode};
+use crate::editor::FoldInspectEntry;
+use crate::render::Renderer;
 use crate::settings::CliSettings;
 use corin::core::{run_blocking_io, CancelToken};
 use std::collections::BTreeSet;
@@ -9,6 +11,60 @@ use std::process::{Command, Stdio};
 const MAX_QUICK_SHELL_BYTES: usize = 32 * 1024;
 
 impl CliService {
+    /// Handle `Ctrl+O` or `/expand [id|all]` for inspecting collapsed thinking & tool-call steps.
+    pub(crate) async fn handle_expand_command(&self, renderer: &Renderer, arg: Option<String>) {
+        let items = renderer.folds().snapshot();
+        if items.is_empty() {
+            renderer.render_info("no collapsed thinking or tool calls in this session yet");
+            return;
+        }
+        match arg {
+            None => {
+                if self.io.is_tty() && renderer.mode() != ResolvedUiMode::Json {
+                    let entries: Vec<FoldInspectEntry> = items
+                        .iter()
+                        .map(|item| FoldInspectEntry {
+                            header: item.header_summary(),
+                            detail_lines: item.detail_lines(),
+                        })
+                        .collect();
+                    if let Err(err) = self
+                        .io
+                        .inspect_folds(
+                            "Thinking & Tool Call Trace",
+                            entries,
+                            self.lifecycle_cancel.clone(),
+                        )
+                        .await
+                    {
+                        renderer.render_error(&format!("fold inspector error: {err}"));
+                    }
+                } else {
+                    for item in &items {
+                        self.io
+                            .write_out(&format!("  ▸ {}\n", item.header_summary()));
+                    }
+                    self.io.flush();
+                    renderer.render_info("use /expand <id> or /expand all to inspect");
+                }
+            }
+            Some(raw) if raw.eq_ignore_ascii_case("all") => {
+                for item in &items {
+                    renderer.render_expanded_fold(item);
+                }
+            }
+            Some(raw) => {
+                let parsed = raw.trim().trim_start_matches('#').parse::<usize>();
+                match parsed.ok().and_then(|id| renderer.folds().get(id)) {
+                    Some(item) => renderer.render_expanded_fold(&item),
+                    None => renderer.render_error(&format!(
+                        "no collapsed item `{raw}` (use /expand, /expand <id>, or /expand all)"
+                    )),
+                }
+            }
+        }
+    }
+
     /// Collect deduplicated candidate model IDs for the interactive `/model` picker.
     pub(crate) async fn collect_model_picker_candidates(
         &self,

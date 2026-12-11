@@ -1,5 +1,8 @@
 use crate::config::ResolvedUiMode;
 use crate::editor::display_width;
+use crate::fold::{
+    format_collapsed_line, format_expanded_block, format_pretty_args, FoldItem, FoldStore,
+};
 use crate::io::TerminalIo;
 use crate::markdown::{sanitize_terminal_text, MarkdownStreamRenderer};
 use elfin_engine::{AgentEvent, AgentEventEnvelope, AssistantMessageEvent, CompactionStage};
@@ -119,6 +122,7 @@ pub struct Renderer {
     color_enabled: bool,
     show_thinking: bool,
     show_metrics: bool,
+    folds: FoldStore,
 }
 
 impl Renderer {
@@ -135,7 +139,21 @@ impl Renderer {
             color_enabled,
             show_thinking,
             show_metrics,
+            folds: FoldStore::new(),
         }
+    }
+
+    pub fn folds(&self) -> &FoldStore {
+        &self.folds
+    }
+
+    pub fn render_expanded_fold(&self, item: &FoldItem) {
+        if self.mode == ResolvedUiMode::Json {
+            return;
+        }
+        let block = format_expanded_block(item, self.mode, |code, text| self.style(code, text));
+        self.io.write_out(&block);
+        self.io.flush();
     }
 
     pub fn mode(&self) -> ResolvedUiMode {
@@ -180,7 +198,7 @@ impl Renderer {
                     "elfin cli | model={model} | session={session_id} | perm={perm} | workspace={ws}{iso}{ro}\n"
                 ));
                 self.io.write_out(
-                    "Commands: /help | /permissions | /settings | /model <id> | /thinking | /mode <tui|cli|auto> | /clear | /sessions | /fork <id> | /delete <id> | /reset | /exit\n\n",
+                    "Commands: /help | /expand | /permissions | /settings | /model <id> | /thinking | /mode <tui|cli|auto> | /clear | /sessions | /fork <id> | /delete <id> | /reset | /exit\n\n",
                 );
                 self.io.flush();
             }
@@ -207,7 +225,7 @@ impl Renderer {
                     state.total_in, state.total_out, state.total_cache_read, hit, state.total_turns
                 );
                 let line3 =
-                    "cmds: /help  /permissions  /settings  /model <id>  /clear  /exit  (Shift+Tab: perm, Esc: stop)";
+                    "cmds: /help  /expand  /permissions  /settings  /model <id>  /clear  /exit  (Ctrl+O: expand, Shift+Tab: perm, Esc: stop)";
                 let width = display_width(&line1)
                     .max(display_width(&line2))
                     .max(display_width(line3))
@@ -315,7 +333,9 @@ impl Renderer {
             started: Instant::now(),
             ttft: None,
             stats: TurnStats::default(),
-            in_thinking: false,
+            current_thinking: String::new(),
+            in_thinking_inline: false,
+            live_status_active: false,
             printed_text: false,
             turn_saw_text_delta: false,
             assistant_text: String::new(),
@@ -359,16 +379,52 @@ pub struct TurnRenderer<'a> {
     started: Instant,
     ttft: Option<std::time::Duration>,
     stats: TurnStats,
-    in_thinking: bool,
+    current_thinking: String,
+    in_thinking_inline: bool,
+    live_status_active: bool,
     printed_text: bool,
     turn_saw_text_delta: bool,
     assistant_text: String,
     last_error: Option<String>,
     md: Option<MarkdownStreamRenderer>,
-    pending_tool_args: std::collections::HashMap<String, String>,
+    pending_tool_args: std::collections::HashMap<String, (String, String)>,
 }
 
 impl<'a> TurnRenderer<'a> {
+    fn clear_live_status(&mut self) {
+        if self.live_status_active {
+            self.renderer.io.write_out("\r\x1b[2K");
+            self.live_status_active = false;
+        }
+    }
+
+    fn finish_thinking_block(&mut self) {
+        if self.current_thinking.is_empty() && !self.in_thinking_inline {
+            return;
+        }
+        self.clear_live_status();
+        let text = std::mem::take(&mut self.current_thinking);
+        if self.in_thinking_inline {
+            self.renderer.io.write_out("\n");
+            self.renderer.io.flush();
+            self.in_thinking_inline = false;
+            if !text.is_empty() {
+                let _ = self.renderer.folds.push_thinking(text);
+            }
+            return;
+        }
+        if !text.is_empty() {
+            let item = self.renderer.folds.push_thinking(text);
+            if self.renderer.mode != ResolvedUiMode::Json {
+                let line = format_collapsed_line(&item, self.renderer.mode, |code, s| {
+                    self.renderer.style(code, s)
+                });
+                self.renderer.io.write_out(&line);
+                self.renderer.io.flush();
+            }
+        }
+    }
+
     fn emit_assistant_chunk(&mut self, chunk: &str) {
         if chunk.is_empty() {
             return;
@@ -423,22 +479,34 @@ impl<'a> TurnRenderer<'a> {
                     self.ttft = Some(self.started.elapsed());
                 }
                 self.stats.thinking_deltas += 1;
-                if self.renderer.mode != ResolvedUiMode::Json && self.renderer.show_thinking {
-                    if !self.in_thinking {
-                        let hdr = match self.renderer.mode {
-                            ResolvedUiMode::Tui => self.renderer.style("2;3", "\n[thinking] "),
-                            _ => "\n[thinking] ".to_string(),
+                self.current_thinking.push_str(delta);
+                if self.renderer.mode != ResolvedUiMode::Json {
+                    if self.renderer.show_thinking {
+                        self.clear_live_status();
+                        if !self.in_thinking_inline {
+                            let hdr = match self.renderer.mode {
+                                ResolvedUiMode::Tui => self.renderer.style("2;3", "\n[thinking] "),
+                                _ => "\n[thinking] ".to_string(),
+                            };
+                            self.renderer.io.write_out(&hdr);
+                            self.in_thinking_inline = true;
+                        }
+                        let clean_delta = sanitize_terminal_text(delta);
+                        let chunk = match self.renderer.mode {
+                            ResolvedUiMode::Tui => self.renderer.style("2;3", &clean_delta),
+                            _ => clean_delta,
                         };
-                        self.renderer.io.write_out(&hdr);
-                        self.in_thinking = true;
+                        self.renderer.io.write_out(&chunk);
+                        self.renderer.io.flush();
+                    } else if self.renderer.mode == ResolvedUiMode::Tui {
+                        let chars = self.current_thinking.chars().count();
+                        let status = self
+                            .renderer
+                            .style("2;3", &format!("  ▸ thinking... ({chars} chars)"));
+                        self.renderer.io.write_out(&format!("\r\x1b[2K{status}"));
+                        self.renderer.io.flush();
+                        self.live_status_active = true;
                     }
-                    let clean_delta = sanitize_terminal_text(delta);
-                    let chunk = match self.renderer.mode {
-                        ResolvedUiMode::Tui => self.renderer.style("2;3", &clean_delta),
-                        _ => clean_delta,
-                    };
-                    self.renderer.io.write_out(&chunk);
-                    self.renderer.io.flush();
                 }
             }
             AgentEvent::ModelEvent {
@@ -452,10 +520,8 @@ impl<'a> TurnRenderer<'a> {
                 self.turn_saw_text_delta = true;
                 self.assistant_text.push_str(delta);
                 if self.renderer.mode != ResolvedUiMode::Json {
-                    if self.in_thinking {
-                        self.renderer.io.write_out("\n");
-                        self.in_thinking = false;
-                    }
+                    self.finish_thinking_block();
+                    self.clear_live_status();
                     if let Some(md) = self.md.as_mut() {
                         let chunk = md.push(delta);
                         self.emit_assistant_chunk(&chunk);
@@ -477,10 +543,8 @@ impl<'a> TurnRenderer<'a> {
                         }
                         self.assistant_text.push_str(&fallback);
                         if self.renderer.mode != ResolvedUiMode::Json {
-                            if self.in_thinking {
-                                self.renderer.io.write_out("\n");
-                                self.in_thinking = false;
-                            }
+                            self.finish_thinking_block();
+                            self.clear_live_status();
                             if let Some(md) = self.md.as_mut() {
                                 let chunk = md.push(&fallback);
                                 self.emit_assistant_chunk(&chunk);
@@ -498,58 +562,50 @@ impl<'a> TurnRenderer<'a> {
                 ..
             } => {
                 let preview = format_tool_arg_preview(arguments);
-                if !preview.is_empty() {
-                    self.pending_tool_args.insert(id.clone(), preview);
-                }
+                let pretty = format_pretty_args(arguments);
+                self.pending_tool_args.insert(id.clone(), (preview, pretty));
             }
-            AgentEvent::ToolCallStarted {
-                name, tool_call_id, ..
-            } => {
+            AgentEvent::ToolCallStarted { name, .. } => {
                 if self.renderer.mode != ResolvedUiMode::Json {
+                    self.finish_thinking_block();
+                    self.clear_live_status();
                     self.flush_markdown();
-                    if self.printed_text || self.in_thinking {
+                    if self.printed_text {
                         self.renderer.io.write_out("\n");
-                        self.in_thinking = false;
                         self.printed_text = false;
                     }
-                    let clean_name = sanitize_terminal_text(name);
-                    let clean_id = sanitize_terminal_text(tool_call_id);
-                    let suffix = self
-                        .pending_tool_args
-                        .remove(tool_call_id)
-                        .map(|p| format!(" {p}"))
-                        .unwrap_or_default();
-                    let msg = match self.renderer.mode {
-                        ResolvedUiMode::Tui => self.renderer.style(
-                            "33",
-                            &format!("  ┌ tool: {clean_name} ({clean_id}){suffix}\n"),
-                        ),
-                        _ => format!("  [tool start] {clean_name} ({clean_id}){suffix}\n"),
-                    };
-                    self.renderer.io.write_out(&msg);
-                    self.renderer.io.flush();
+                    if self.renderer.mode == ResolvedUiMode::Tui {
+                        let clean_name = sanitize_terminal_text(name);
+                        let status = self
+                            .renderer
+                            .style("2;33", &format!("  … tool: {clean_name}..."));
+                        self.renderer.io.write_out(&format!("\r\x1b[2K{status}"));
+                        self.renderer.io.flush();
+                        self.live_status_active = true;
+                    }
                 }
             }
-            AgentEvent::ToolCallOutputDelta { name, delta, .. } => {
-                if self.renderer.mode != ResolvedUiMode::Json {
-                    let clean_name = sanitize_terminal_text(name);
-                    let clean = sanitize_terminal_text(delta);
-                    self.renderer
-                        .io
-                        .write_out(&format!("  [{clean_name}] {clean}"));
-                    self.renderer.io.flush();
-                }
+            AgentEvent::ToolCallOutputDelta { .. } => {
+                // Tool execution outputs are intentionally hidden in CLI/TUI.
             }
-            AgentEvent::ToolCallFinished {
-                result, metadata, ..
-            } => {
+            AgentEvent::ToolCallFinished { result, .. } => {
+                self.finish_thinking_block();
+                self.clear_live_status();
+                let (args_preview, args_pretty) = self
+                    .pending_tool_args
+                    .remove(&result.tool_call_id)
+                    .unwrap_or_default();
+                let item = self.renderer.folds.push_tool_call(
+                    &result.tool_name,
+                    &result.tool_call_id,
+                    &args_preview,
+                    args_pretty,
+                    result.is_error,
+                );
                 if self.renderer.mode != ResolvedUiMode::Json {
-                    let msg = crate::tool_display::format_tool_finished(
-                        self.renderer.mode,
-                        result,
-                        metadata.as_ref(),
-                        |code, text| self.renderer.style(code, text),
-                    );
+                    let msg = format_collapsed_line(&item, self.renderer.mode, |code, text| {
+                        self.renderer.style(code, text)
+                    });
                     self.renderer.io.write_out(&msg);
                     self.renderer.io.flush();
                 }
@@ -561,10 +617,11 @@ impl<'a> TurnRenderer<'a> {
                 ..
             } => {
                 if self.renderer.mode != ResolvedUiMode::Json {
+                    self.finish_thinking_block();
+                    self.clear_live_status();
                     self.flush_markdown();
-                    if self.printed_text || self.in_thinking {
+                    if self.printed_text {
                         self.renderer.io.write_out("\n");
-                        self.in_thinking = false;
                         self.printed_text = false;
                     }
                     let stage_label = match stage {
@@ -590,10 +647,11 @@ impl<'a> TurnRenderer<'a> {
                 ..
             } => {
                 if self.renderer.mode != ResolvedUiMode::Json {
+                    self.finish_thinking_block();
+                    self.clear_live_status();
                     self.flush_markdown();
-                    if self.printed_text || self.in_thinking {
+                    if self.printed_text {
                         self.renderer.io.write_out("\n");
-                        self.in_thinking = false;
                         self.printed_text = false;
                     }
                     let line = format!(
@@ -617,9 +675,12 @@ impl<'a> TurnRenderer<'a> {
                 self.stats.cache_read_tokens = result.usage.cache_read;
 
                 if self.renderer.mode != ResolvedUiMode::Json {
+                    self.finish_thinking_block();
+                    self.clear_live_status();
                     self.flush_markdown();
-                    if self.printed_text || self.in_thinking {
+                    if self.printed_text {
                         self.renderer.io.write_out("\n");
+                        self.printed_text = false;
                     }
                     if self.renderer.show_metrics {
                         let tps = if total.as_secs_f64() > 0.0 {
@@ -653,9 +714,12 @@ impl<'a> TurnRenderer<'a> {
                     sanitize_terminal_text(&format!("{:?}: {}", error.kind, error.message));
                 self.last_error = Some(err_msg.clone());
                 if self.renderer.mode != ResolvedUiMode::Json {
+                    self.finish_thinking_block();
+                    self.clear_live_status();
                     self.flush_markdown();
-                    if self.printed_text || self.in_thinking {
+                    if self.printed_text {
                         self.renderer.io.write_out("\n");
+                        self.printed_text = false;
                     }
                     let line = format!("  [failed | {err_msg}]\n");
                     let out = match self.renderer.mode {
@@ -669,6 +733,8 @@ impl<'a> TurnRenderer<'a> {
             AgentEvent::RunCancelled { .. } => {
                 self.last_error = Some("run cancelled".to_string());
                 if self.renderer.mode != ResolvedUiMode::Json {
+                    self.finish_thinking_block();
+                    self.clear_live_status();
                     self.flush_markdown();
                     self.renderer.io.write_out("\n  [cancelled]\n");
                     self.renderer.io.flush();
@@ -678,6 +744,8 @@ impl<'a> TurnRenderer<'a> {
                 let msg = format!("budget exceeded: {reason:?}");
                 self.last_error = Some(msg.clone());
                 if self.renderer.mode != ResolvedUiMode::Json {
+                    self.finish_thinking_block();
+                    self.clear_live_status();
                     self.flush_markdown();
                     self.renderer.io.write_out(&format!("\n  [{msg}]\n"));
                     self.renderer.io.flush();
@@ -689,11 +757,12 @@ impl<'a> TurnRenderer<'a> {
 
     pub fn finish(mut self) -> (String, TurnStats, Option<String>) {
         if self.renderer.mode != ResolvedUiMode::Json {
+            self.finish_thinking_block();
+            self.clear_live_status();
             self.flush_markdown();
-            if self.printed_text || self.in_thinking {
+            if self.printed_text {
                 self.renderer.io.write_out("\n");
                 self.renderer.io.flush();
-                self.in_thinking = false;
                 self.printed_text = false;
             }
         }
@@ -900,87 +969,5 @@ mod tests {
         tr2.on_event(&make_done("streamed"));
         let (text2, _, _) = tr2.finish();
         assert_eq!(text2, "streamed");
-    }
-
-    #[test]
-    fn turn_renderer_includes_tool_arg_and_error_previews() {
-        struct CaptureIo(std::sync::Mutex<String>);
-        impl TerminalIo for CaptureIo {
-            fn is_tty(&self) -> bool {
-                false
-            }
-            fn write_out(&self, text: &str) {
-                self.0.lock().expect("lock").push_str(text);
-            }
-            fn write_err(&self, _text: &str) {}
-            fn flush(&self) {}
-            fn read_line(
-                &self,
-                _cancel: corin::core::CancelToken,
-            ) -> corin::core::BoxFuture<Result<Option<String>, String>> {
-                Box::pin(async { Ok(None) })
-            }
-        }
-
-        let io = Arc::new(CaptureIo(std::sync::Mutex::new(String::new())));
-        let renderer = Renderer::new(io.clone(), ResolvedUiMode::Cli, false, false, false);
-        let mut tr = renderer.start_turn();
-        tr.on_event(&AgentEventEnvelope {
-            v: 1,
-            seq: 1,
-            ts_ms: 100,
-            session_id: "s".to_string(),
-            run_id: "r".to_string(),
-            event: AgentEvent::ModelEvent {
-                turn: 1,
-                event: AssistantMessageEvent::ToolCallEnd {
-                    content_index: 0,
-                    id: "tc1".to_string(),
-                    name: "read_file".to_string(),
-                    arguments: serde_json::json!({ "path": "src/main.rs" }),
-                    raw_arguments: r#"{"path":"src/main.rs"}"#.to_string(),
-                    parse_error: None,
-                },
-            },
-        });
-        tr.on_event(&AgentEventEnvelope {
-            v: 1,
-            seq: 2,
-            ts_ms: 100,
-            session_id: "s".to_string(),
-            run_id: "r".to_string(),
-            event: AgentEvent::ToolCallStarted {
-                turn: 1,
-                tool_call_id: "tc1".to_string(),
-                name: "read_file".to_string(),
-            },
-        });
-        tr.on_event(&AgentEventEnvelope {
-            v: 1,
-            seq: 2,
-            ts_ms: 101,
-            session_id: "s".to_string(),
-            run_id: "r".to_string(),
-            event: AgentEvent::ToolCallFinished {
-                turn: 1,
-                result: elfin_ir::ToolResultMessage {
-                    tool_call_id: "tc1".to_string(),
-                    tool_name: "read_file".to_string(),
-                    content: vec![elfin_ir::UserContent::text("not found inside workspace")],
-                    is_error: true,
-                    timestamp: 101,
-                },
-                metadata: None,
-            },
-        });
-        let out = io.0.lock().expect("lock").clone();
-        assert!(
-            out.contains("[tool start] read_file (tc1) path=src/main.rs"),
-            "{out}"
-        );
-        assert!(
-            out.contains("[tool err] read_file (tc1): not found inside workspace"),
-            "{out}"
-        );
     }
 }

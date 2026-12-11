@@ -711,7 +711,7 @@ def case_metrics_multi_turn():
     m = c.metrics(r)
     c.checks.eq(r["exit"], 0, "exit code 0")
     c.checks.eq(len(r["requests"]), 2, "two provider round-trips")
-    c.checks.contains(r["stdout"], "[tool start] read_file", "tool start rendered")
+    c.checks.contains(r["stdout"], "▸ [#1] [tool ok] read_file", "tool call rendered collapsed")
     c.checks.contains(r["stdout"], "[tool ok] read_file", "tool ok rendered")
     c.checks.ok(m is not None, "metrics present")
     if m:

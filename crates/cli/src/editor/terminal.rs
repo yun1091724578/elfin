@@ -413,6 +413,11 @@ pub fn read_prompt_crossterm(
                             let _ = out.flush();
                             return Ok(PromptOutcome::Eof);
                         }
+                        KeyCode::Char('o') if ctrl => {
+                            clear_rendered_block(&mut out, &rendered);
+                            let _ = out.flush();
+                            return Ok(PromptOutcome::OpenFoldInspector);
+                        }
                         KeyCode::Esc => {
                             burst_chars = 0;
                             if !state.completions().is_empty() {

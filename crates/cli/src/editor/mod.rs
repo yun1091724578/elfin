@@ -1,6 +1,8 @@
+mod fold_inspector;
 mod state;
 mod terminal;
 
+pub use fold_inspector::{inspect_folds_crossterm, FoldInspectEntry};
 pub use state::{
     append_history_sync, char_display_width, default_history_path, display_width,
     load_history_sync, mask_sensitive_input, sanitize_terminal_text, scan_workspace_files_sync,
