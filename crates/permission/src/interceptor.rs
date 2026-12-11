@@ -1,7 +1,7 @@
 //! Host-level L1 (`MethodAllowList`) and L2 (`PermissionCallInterceptor`) enforcement adapters
 //! built atop `corin 1.2.0` (ADR 0005).
 
-use crate::service::PermissionService;
+use crate::service::{PermissionService, PermissionServiceHandle};
 use corin::core::{
     BoxFuture, CallInterceptor, CallInvocation, CancelToken, Config, ErrorPayload,
     InterceptDecision, MethodAllowList,
@@ -72,12 +72,22 @@ pub fn build_default_method_allow_list() -> MethodAllowList {
 /// double-prompting while ensuring no plugin can invoke `tools@1` without passing permission
 /// governance.
 pub struct PermissionCallInterceptor {
-    service: Arc<PermissionService>,
+    handle: PermissionServiceHandle,
 }
 
 impl PermissionCallInterceptor {
+    /// Create an interceptor bound to a single static [`PermissionService`] instance.
     pub fn new(service: Arc<PermissionService>) -> Self {
-        Self { service }
+        Self {
+            handle: PermissionServiceHandle::static_service(service),
+        }
+    }
+
+    /// Create a generation-aware interceptor bound to a [`PermissionServiceHandle`] from
+    /// [`crate::PermissionPlugin::service_handle`], tracking full plugin reloads and failing
+    /// closed whenever `permission@1` is unmounted.
+    pub fn from_handle(handle: PermissionServiceHandle) -> Self {
+        Self { handle }
     }
 }
 
@@ -136,8 +146,17 @@ impl CallInterceptor for PermissionCallInterceptor {
         let tool_args = args.get("arguments").unwrap_or(&serde_json::Value::Null);
         let session_id = args.get("session_id").and_then(serde_json::Value::as_str);
 
+        let Some(service) = self.handle.current() else {
+            return Box::pin(std::future::ready(Ok(InterceptDecision::Deny(
+                deny_payload(
+                    "permission.service_unavailable",
+                    "permission@1 service is not currently mounted (fail-closed)".to_string(),
+                ),
+            ))));
+        };
+
         // 2. Always enforce non-bypassable Hard Deny directly on wire arguments.
-        if let Some((_, reason)) = self.service.check_hard_deny_only(tool_name, tool_args) {
+        if let Some((_, reason)) = service.check_hard_deny_only(tool_name, tool_args) {
             return Box::pin(std::future::ready(Ok(InterceptDecision::Deny(
                 deny_payload("permission.hard_deny", reason),
             ))));
@@ -150,10 +169,7 @@ impl CallInterceptor for PermissionCallInterceptor {
             .and_then(|m| m.get(PERMISSION_TOKEN_META_KEY))
             .and_then(serde_json::Value::as_str);
         if let Some(tok) = token {
-            if self
-                .service
-                .consume_decision_token(tok, session_id, tool_name, tool_args)
-            {
+            if service.consume_decision_token(tok, session_id, tool_name, tool_args) {
                 return Box::pin(std::future::ready(Ok(InterceptDecision::Allow)));
             }
             return Box::pin(std::future::ready(Ok(InterceptDecision::Deny(
@@ -172,10 +188,7 @@ impl CallInterceptor for PermissionCallInterceptor {
             return Box::pin(std::future::ready(Ok(InterceptDecision::Allow)));
         }
 
-        match self
-            .service
-            .evaluate_non_interactive(session_id, tool_name, tool_args)
-        {
+        match service.evaluate_non_interactive(session_id, tool_name, tool_args) {
             Ok(()) => Box::pin(std::future::ready(Ok(InterceptDecision::Allow))),
             Err((code, reason)) => Box::pin(std::future::ready(Ok(InterceptDecision::Deny(
                 deny_payload(&code, reason),

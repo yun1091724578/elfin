@@ -280,6 +280,7 @@ const INTRA_CRATE_MODULE_TIERS: &[ModuleTierSpec] = &[
     mod_tier("engine", "policy", 5),
     mod_tier("engine", "event", 6),
     mod_tier("engine", "tools", 6),
+    mod_tier("engine", "tools::tests", 7),
     mod_tier("engine", "run::recovery", 7),
     mod_tier("engine", "run::route", 7),
     mod_tier("engine", "run::accumulator", 8),

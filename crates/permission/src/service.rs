@@ -24,6 +24,44 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub(crate) type AuditSender = Arc<Mutex<Option<tokio::sync::mpsc::Sender<String>>>>;
 
+/// Generation-tracked handle to the currently active [`PermissionService`] mounted by
+/// [`crate::PermissionPlugin`].
+///
+/// Updates atomically on Fiber `apply` and clears on Fiber `effect` disposal so host-level
+/// [`crate::PermissionCallInterceptor`] always verifies tokens against the active generation and
+/// fails closed whenever `permission@1` is unmounted.
+#[derive(Clone, Default)]
+pub struct PermissionServiceHandle {
+    inner: Arc<RwLock<Option<Arc<PermissionService>>>>,
+}
+
+impl PermissionServiceHandle {
+    pub fn empty() -> Self {
+        Self::default()
+    }
+
+    pub fn static_service(service: Arc<PermissionService>) -> Self {
+        Self {
+            inner: Arc::new(RwLock::new(Some(service))),
+        }
+    }
+
+    pub fn current(&self) -> Option<Arc<PermissionService>> {
+        self.inner.read().clone()
+    }
+
+    pub(crate) fn set(&self, service: Arc<PermissionService>) {
+        *self.inner.write() = Some(service);
+    }
+
+    pub(crate) fn clear_if_same(&self, service: &Arc<PermissionService>) {
+        let mut guard = self.inner.write();
+        if guard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, service)) {
+            *guard = None;
+        }
+    }
+}
+
 struct PolicyInput<'a> {
     tool_name: &'a str,
     arguments: &'a Value,

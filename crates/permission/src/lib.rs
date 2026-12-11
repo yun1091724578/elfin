@@ -27,4 +27,4 @@ pub use interceptor::{
     build_default_method_allow_list, PermissionCallInterceptor, PERMISSION_TOKEN_META_KEY,
 };
 pub use plugin::PermissionPlugin;
-pub use service::PermissionService;
+pub use service::{PermissionService, PermissionServiceHandle};

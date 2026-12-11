@@ -418,28 +418,39 @@ impl ExecutedToolResult {
     }
 }
 
-pub(crate) async fn execute_single_tool_with_deltas(
+/// Immutable authorization snapshot produced before `tools@1` execution begins.
+///
+/// Binds the final (possibly rewritten) `tool_ctx.arguments`, single-use `permission_token`,
+/// and remaining `deadline` together so the dispatched arguments always match what was authorized.
+struct AuthorizedToolCall {
+    tool_ctx: ToolCallContext,
+    permission_token: Option<String>,
+    deadline: Option<tokio::time::Instant>,
+    tool_cancel: CancelToken,
+    args_rewritten: bool,
+}
+
+fn deny_before_execution(
+    env: &ToolExecEnv<'_>,
+    call: &PendingCall,
+    reason: String,
+) -> ExecutedToolResult {
+    let denied = ToolExecutionOutput::err_text(format!("{TOOL_DENIED_PREFIX} {reason}"));
+    let output = after_tool(denied, env.max_output_bytes, env.max_image_bytes);
+    build_tool_result(call, output, env.clock)
+}
+
+async fn authorize_tool_call(
     env: &ToolExecEnv<'_>,
     call: &PendingCall,
     meta: ToolInvocationMeta,
-    delta_tx: Option<ToolDeltaTx>,
-) -> ExecutedToolResult {
-    let ToolExecEnv {
-        ctx,
-        catalog,
-        tool_policy,
-        effective_timeout,
-        max_output_bytes,
-        max_image_bytes,
-        run_cancel,
-        clock,
-    } = *env;
-    if let Some(rejected) = before_tool(call, catalog) {
-        let output = after_tool(rejected, max_output_bytes, max_image_bytes);
-        return build_tool_result(call, output, clock);
+) -> Result<AuthorizedToolCall, ExecutedToolResult> {
+    if let Some(rejected) = before_tool(call, env.catalog) {
+        let output = after_tool(rejected, env.max_output_bytes, env.max_image_bytes);
+        return Err(build_tool_result(call, output, env.clock));
     }
 
-    let spec = catalog.get(&call.name);
+    let spec = env.catalog.get(&call.name);
     let mut tool_ctx = ToolCallContext {
         session_id: meta.session_id,
         run_id: meta.run_id,
@@ -457,35 +468,37 @@ pub(crate) async fn execute_single_tool_with_deltas(
         switchable_modes: Vec::new(),
     };
 
-    // Derive a child token from `run_cancel` so either run cancellation OR this tool's own
-    // `effective_timeout` immediately signals approval hooks and T1/T2 tool execution.
-    let tool_cancel = run_cancel.child();
-    let deadline = effective_timeout.map(|dur| tokio::time::Instant::now() + dur);
+    let tool_cancel = env.run_cancel.child();
+    let deadline = env
+        .effective_timeout
+        .map(|dur| tokio::time::Instant::now() + dur);
     let mut args_rewritten = false;
+
     let before_res = match deadline {
-        Some(dl) => {
-            match tokio::time::timeout_at(
-                dl,
-                tool_policy.before_tool(tool_ctx.clone(), tool_cancel.clone()),
-            )
-            .await
-            {
-                Ok(res) => res,
-                Err(_) => {
-                    tool_cancel.cancel();
-                    return ExecutedToolResult::without_metadata(make_not_started_result(
+        Some(dl) => match tokio::time::timeout_at(
+            dl,
+            env.tool_policy
+                .before_tool(tool_ctx.clone(), tool_cancel.clone()),
+        )
+        .await
+        {
+            Ok(res) => res,
+            Err(_) => {
+                tool_cancel.cancel();
+                return Err(ExecutedToolResult::without_metadata(
+                    make_not_started_result(
                         call,
                         &format!(
                             "tool `{}` approval/policy timed out before execution",
                             call.name
                         ),
-                        clock,
-                    ));
-                }
+                        env.clock,
+                    ),
+                ));
             }
-        }
+        },
         None => {
-            tool_policy
+            env.tool_policy
                 .before_tool(tool_ctx.clone(), tool_cancel.clone())
                 .await
         }
@@ -499,31 +512,31 @@ pub(crate) async fn execute_single_tool_with_deltas(
             tool_ctx.arguments = new_args;
         }
         Ok(ToolDecision::Deny { reason }) => {
-            let denied = ToolExecutionOutput::err_text(format!("{TOOL_DENIED_PREFIX} {reason}"));
-            let output = after_tool(denied, max_output_bytes, max_image_bytes);
-            return build_tool_result(call, output, clock);
+            return Err(deny_before_execution(env, call, reason));
         }
         Err(err) if err.kind == crate::error::EngineErrorKind::Cancelled => {
-            return ExecutedToolResult::without_metadata(make_not_started_result(
-                call,
-                &format!(
-                    "tool `{}` approval/policy cancelled before execution: {err}",
-                    call.name
+            return Err(ExecutedToolResult::without_metadata(
+                make_not_started_result(
+                    call,
+                    &format!(
+                        "tool `{}` approval/policy cancelled before execution: {err}",
+                        call.name
+                    ),
+                    env.clock,
                 ),
-                clock,
             ));
         }
         Err(err) => {
-            let denied = ToolExecutionOutput::err_text(format!(
-                "{TOOL_DENIED_PREFIX} tool policy error (fail-closed): {err}"
+            return Err(deny_before_execution(
+                env,
+                call,
+                format!("tool policy error (fail-closed): {err}"),
             ));
-            let output = after_tool(denied, max_output_bytes, max_image_bytes);
-            return build_tool_result(call, output, clock);
         }
     }
 
     let mut permission_token: Option<String> = None;
-    if ctx.get(PERMISSION_SERVICE_KEY).is_some() {
+    if env.ctx.get(PERMISSION_SERVICE_KEY).is_some() {
         let perm_req = PermissionCheckRequest {
             session_id: tool_ctx.session_id.clone(),
             run_id: tool_ctx.run_id.clone(),
@@ -540,30 +553,34 @@ pub(crate) async fn execute_single_tool_with_deltas(
             deadline.map(|dl| dl.saturating_duration_since(tokio::time::Instant::now()));
         if remaining.is_some_and(|d| d.is_zero()) {
             tool_cancel.cancel();
-            return ExecutedToolResult::without_metadata(make_not_started_result(
-                call,
-                &format!(
-                    "tool `{}` deadline expired before permission check",
-                    call.name
+            return Err(ExecutedToolResult::without_metadata(
+                make_not_started_result(
+                    call,
+                    &format!(
+                        "tool `{}` deadline expired before permission check",
+                        call.name
+                    ),
+                    env.clock,
                 ),
-                clock,
             ));
         }
         let mut perm_opts = CallOptions::new().with_cancel(tool_cancel.clone());
         if let Some(rem) = remaining {
             perm_opts = perm_opts.with_timeout(rem);
         }
-        let client = PermissionContractClient::new(ctx).with_options(perm_opts);
-        let eval_fut = client.evaluate(perm_req);
+        let perm_client = PermissionContractClient::new(env.ctx).with_options(perm_opts);
+        let eval_fut = perm_client.evaluate(perm_req);
         let perm_res = match deadline {
             Some(dl) => match tokio::time::timeout_at(dl, eval_fut).await {
                 Ok(res) => res,
                 Err(_) => {
                     tool_cancel.cancel();
-                    return ExecutedToolResult::without_metadata(make_not_started_result(
-                        call,
-                        &format!("tool `{}` permission check timed out", call.name),
-                        clock,
+                    return Err(ExecutedToolResult::without_metadata(
+                        make_not_started_result(
+                            call,
+                            &format!("tool `{}` permission check timed out", call.name),
+                            env.clock,
+                        ),
                     ));
                 }
             },
@@ -585,10 +602,7 @@ pub(crate) async fn execute_single_tool_with_deltas(
                 permission_token = decision_token;
             }
             Ok(PermissionDecision::Deny { reason, .. }) => {
-                let denied =
-                    ToolExecutionOutput::err_text(format!("{TOOL_DENIED_PREFIX} {reason}"));
-                let output = after_tool(denied, max_output_bytes, max_image_bytes);
-                return build_tool_result(call, output, clock);
+                return Err(deny_before_execution(env, call, reason));
             }
             Err(err) => {
                 let payload = corin::core::to_error_payload(err.as_ref());
@@ -596,44 +610,65 @@ pub(crate) async fn execute_single_tool_with_deltas(
                     || payload.category == "cancel"
                     || payload.code == "host_cancel"
                 {
-                    return ExecutedToolResult::without_metadata(make_not_started_result(
-                        call,
-                        &format!(
-                            "tool `{}` permission check cancelled before execution: {}",
-                            call.name, payload.error
+                    return Err(ExecutedToolResult::without_metadata(
+                        make_not_started_result(
+                            call,
+                            &format!(
+                                "tool `{}` permission check cancelled before execution: {}",
+                                call.name, payload.error
+                            ),
+                            env.clock,
                         ),
-                        clock,
                     ));
                 }
-                let denied = ToolExecutionOutput::err_text(format!(
-                    "{TOOL_DENIED_PREFIX} permission@1 error (fail-closed): {}",
-                    payload.error
+                return Err(deny_before_execution(
+                    env,
+                    call,
+                    format!("permission@1 error (fail-closed): {}", payload.error),
                 ));
-                let output = after_tool(denied, max_output_bytes, max_image_bytes);
-                return build_tool_result(call, output, clock);
             }
         }
     }
 
+    Ok(AuthorizedToolCall {
+        tool_ctx,
+        permission_token,
+        deadline,
+        tool_cancel,
+        args_rewritten,
+    })
+}
+
+pub(crate) async fn execute_single_tool_with_deltas(
+    env: &ToolExecEnv<'_>,
+    call: &PendingCall,
+    meta: ToolInvocationMeta,
+    delta_tx: Option<ToolDeltaTx>,
+) -> ExecutedToolResult {
+    let auth = match authorize_tool_call(env, call, meta).await {
+        Ok(auth) => auth,
+        Err(terminal) => return terminal,
+    };
+
     let scoped_ctx;
-    let invoke_ctx = match permission_token {
+    let invoke_ctx = match auth.permission_token {
         Some(tok) => {
-            scoped_ctx = ctx.intercept(
+            scoped_ctx = env.ctx.intercept(
                 TOOLS_SERVICE_KEY,
                 serde_json::json!({ "permission_token": tok }),
             );
             &scoped_ctx
         }
-        None => ctx,
+        None => env.ctx,
     };
 
     let output = match invoke_tools_service(
         invoke_ctx,
         call,
-        &tool_ctx,
-        deadline,
-        &tool_cancel,
-        clock,
+        &auth.tool_ctx,
+        auth.deadline,
+        &auth.tool_cancel,
+        env.clock,
         delta_tx,
     )
     .await
@@ -642,25 +677,28 @@ pub(crate) async fn execute_single_tool_with_deltas(
         Err(terminal_result) => return ExecutedToolResult::without_metadata(terminal_result),
     };
 
-    let after_res = match deadline {
-        Some(dl) => {
-            match tokio::time::timeout_at(
-                dl,
-                tool_policy.after_tool(tool_ctx, output, tool_cancel.clone()),
-            )
-            .await
-            {
-                Ok(res) => res,
-                Err(_) => {
-                    tool_cancel.cancel();
-                    Ok(ToolExecutionOutput::err_text(format!(
-                        "{TOOL_OUTCOME_UNKNOWN_PREFIX} tool `{}` already executed, but post-policy timed out (fail-closed); do not blindly repeat side-effecting calls",
-                        call.name
-                    )))
-                }
+    let after_res = match auth.deadline {
+        Some(dl) => match tokio::time::timeout_at(
+            dl,
+            env.tool_policy
+                .after_tool(auth.tool_ctx, output, auth.tool_cancel.clone()),
+        )
+        .await
+        {
+            Ok(res) => res,
+            Err(_) => {
+                auth.tool_cancel.cancel();
+                Ok(ToolExecutionOutput::err_text(format!(
+                    "{TOOL_OUTCOME_UNKNOWN_PREFIX} tool `{}` already executed, but post-policy timed out (fail-closed); do not blindly repeat side-effecting calls",
+                    call.name
+                )))
             }
+        },
+        None => {
+            env.tool_policy
+                .after_tool(auth.tool_ctx, output, auth.tool_cancel)
+                .await
         }
-        None => tool_policy.after_tool(tool_ctx, output, tool_cancel).await,
     };
     let mut output = match after_res {
         Ok(shaped) => shaped,
@@ -669,15 +707,14 @@ pub(crate) async fn execute_single_tool_with_deltas(
             call.name
         )),
     };
-    if args_rewritten {
+    if auth.args_rewritten {
         output.content.insert(
             0,
             UserContent::text(format!("{TOOL_ARGS_REWRITTEN_NOTICE}\n")),
         );
     }
-    // Kernel safety floor always runs AFTER policy shaping so byte/image limits are never bypassed.
-    let output = after_tool(output, max_output_bytes, max_image_bytes);
-    build_tool_result(call, output, clock)
+    let output = after_tool(output, env.max_output_bytes, env.max_image_bytes);
+    build_tool_result(call, output, env.clock)
 }
 
 fn find_error_payload<'a>(
@@ -938,160 +975,4 @@ fn decode_tool_stream_item(item: serde_json::Value) -> Option<DecodedToolItem> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use elfin_ir::ImageContent;
-
-    #[test]
-    fn truncate_tool_output_head_tail_respects_utf8_char_boundaries() {
-        let mut out =
-            ToolExecutionOutput::ok_text(format!("{}0123456789abcde", "你好世界".repeat(4)));
-        truncate_tool_output(&mut out, 48);
-        let UserContent::Text { text } = &out.content[0] else {
-            panic!("expected text");
-        };
-        assert!(
-            text.len() <= 48,
-            "exceeded max_bytes=48: {} ({text})",
-            text.len()
-        );
-        assert!(text.contains("[truncated: "), "{text}");
-        assert!(text.starts_with("你"), "{text}");
-        assert!(text.ends_with("abcde"), "{text}");
-
-        let mut tiny = ToolExecutionOutput::ok_text("你好世界abcde");
-        truncate_tool_output(&mut tiny, 10);
-        let UserContent::Text { text: tiny_text } = &tiny.content[0] else {
-            panic!("expected text");
-        };
-        assert!(
-            tiny_text.len() <= 10,
-            "exceeded max_bytes=10: {}",
-            tiny_text.len()
-        );
-    }
-
-    #[test]
-    fn truncate_tool_output_enforces_image_byte_limit() {
-        let mut out = ToolExecutionOutput {
-            content: vec![
-                UserContent::text("caption"),
-                UserContent::Image(ImageContent {
-                    mime_type: "image/png".to_string(),
-                    data: "a".repeat(2048),
-                    is_url: false,
-                }),
-            ],
-            is_error: false,
-            metadata: None,
-        };
-        truncate_tool_output_with_limits(&mut out, 1024, 1024);
-        assert!(out
-            .content
-            .iter()
-            .all(|c| !matches!(c, UserContent::Image(_))));
-        assert!(out.content.iter().any(|c| match c {
-            UserContent::Text { text } => text.contains("[image omitted: 2048 bytes"),
-            _ => false,
-        }));
-    }
-
-    #[test]
-    fn enforce_turn_budget_water_fills_without_shrinking_small_results() {
-        let mut results = vec![
-            ToolResultMessage {
-                tool_call_id: "c1".to_string(),
-                tool_name: "small".to_string(),
-                content: vec![UserContent::text("ok")],
-                is_error: false,
-                timestamp: 1,
-            },
-            ToolResultMessage {
-                tool_call_id: "c2".to_string(),
-                tool_name: "big1".to_string(),
-                content: vec![UserContent::text(format!(
-                    "HEAD1_{}_TAIL1",
-                    "x".repeat(5000)
-                ))],
-                is_error: false,
-                timestamp: 2,
-            },
-            ToolResultMessage {
-                tool_call_id: "c3".to_string(),
-                tool_name: "big2".to_string(),
-                content: vec![UserContent::text(format!(
-                    "HEAD2_{}_TAIL2",
-                    "y".repeat(5000)
-                ))],
-                is_error: false,
-                timestamp: 3,
-            },
-        ];
-        enforce_turn_tool_output_budget(&mut results, 1002);
-        let t = |i: usize| match &results[i].content[0] {
-            UserContent::Text { text } => text.as_str(),
-            _ => panic!("expected text"),
-        };
-        assert_eq!(t(0), "ok", "small result must remain untouched");
-        assert!(t(1).starts_with("HEAD1_") && t(1).ends_with("_TAIL1"));
-        assert!(t(1).contains("[truncated:"));
-        assert!(t(2).starts_with("HEAD2_") && t(2).ends_with("_TAIL2"));
-        assert!(t(2).contains("[truncated:"));
-    }
-
-    #[test]
-    fn decode_tool_stream_item_handles_tagged_frames_and_bare_output_without_cloning() {
-        let delta_val = serde_json::to_value(ToolStreamFrame::Delta {
-            stream: ToolOutputStreamKind::Stdout,
-            delta: "chunk".to_string(),
-        })
-        .unwrap();
-        match decode_tool_stream_item(delta_val) {
-            Some(DecodedToolItem::Delta { stream, delta }) => {
-                assert_eq!(stream, ToolOutputStreamKind::Stdout);
-                assert_eq!(delta, "chunk");
-            }
-            _ => panic!("expected Delta"),
-        }
-
-        let final_val = serde_json::to_value(ToolStreamFrame::Final {
-            output: ToolExecutionOutput::ok_text("done"),
-        })
-        .unwrap();
-        match decode_tool_stream_item(final_val) {
-            Some(DecodedToolItem::Final(out)) => {
-                assert!(!out.is_error);
-                assert_eq!(out.content.len(), 1);
-            }
-            _ => panic!("expected Final"),
-        }
-
-        let bare_val = serde_json::to_value(ToolExecutionOutput::ok_text("legacy")).unwrap();
-        match decode_tool_stream_item(bare_val) {
-            Some(DecodedToolItem::Final(out)) => {
-                assert!(!out.is_error);
-                assert_eq!(out.content.len(), 1);
-            }
-            _ => panic!("expected bare Final"),
-        }
-
-        assert!(decode_tool_stream_item(serde_json::json!({"garbage": 1})).is_none());
-    }
-
-    #[test]
-    fn after_tool_caps_oversized_metadata_without_touching_small_metadata() {
-        let small = ToolExecutionOutput::ok_text("ok")
-            .with_metadata(serde_json::json!({"kind": "shell", "exit_code": 0}));
-        let kept = after_tool(small, 4096, 4096);
-        assert_eq!(kept.metadata.as_ref().unwrap()["kind"], "shell");
-
-        let huge = ToolExecutionOutput::ok_text("ok").with_metadata(serde_json::json!({
-            "blob": "x".repeat(MAX_TOOL_METADATA_BYTES + 1024),
-        }));
-        let capped = after_tool(huge, 4096, 4096);
-        let meta = capped.metadata.expect("truncation marker");
-        assert_eq!(meta["truncated"], true);
-        assert_eq!(meta["reason"], "metadata_exceeded_limit");
-        assert!(meta["original_bytes"].as_u64().unwrap() > MAX_TOOL_METADATA_BYTES as u64);
-    }
-}
+mod tests;

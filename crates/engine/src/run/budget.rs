@@ -3,7 +3,8 @@
 
 use crate::error::{EngineError, EngineResult};
 use corin::core::CancelToken;
-use elfin_ir::{BudgetExceededReason, TurnBudget, Usage};
+use elfin_ir::{BudgetExceededReason, ToolSpec, TurnBudget, Usage};
+use serde_json::Value;
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -43,6 +44,8 @@ pub(crate) struct BudgetGuard {
     soft_budget: SoftBudgetConfig,
     warned_soft: bool,
     warned_final: bool,
+    mutating_tool_calls: u32,
+    failed_tool_calls: u32,
 }
 
 impl BudgetGuard {
@@ -79,6 +82,8 @@ impl BudgetGuard {
             soft_budget,
             warned_soft: false,
             warned_final: false,
+            mutating_tool_calls: 0,
+            failed_tool_calls: 0,
         }
     }
 
@@ -164,14 +169,28 @@ impl BudgetGuard {
         !self.is_aborted() && self.has_remaining_turn_budget() && self.has_remaining_cost_budget()
     }
 
-    /// Verify turn, cost, and tool-call budgets before committing a tool batch (zero half-batches).
+    /// Record strictly observable, domain-agnostic tool execution facts (`mutating_tool_calls`
+    /// and `failed_tool_calls`). Never infers domain-specific verification semantics (e.g., an
+    /// arbitrary `shell` exit code 0 is not assumed to verify prior edits).
+    pub(crate) fn record_tool_outcome(
+        &mut self,
+        spec: Option<&ToolSpec>,
+        is_error: bool,
+        _metadata: Option<&Value>,
+    ) {
+        if is_error {
+            self.failed_tool_calls = self.failed_tool_calls.saturating_add(1);
+        } else if spec.is_some_and(|s| !s.read_only) {
+            self.mutating_tool_calls = self.mutating_tool_calls.saturating_add(1);
+        }
+    }
+
+    /// Verify tool-call batch budget before committing a tool batch (zero half-batches).
+    ///
+    /// Turn and cost limits govern whether a *new* LLM turn may start (`can_continue_turn`), so
+    /// tools emitted by an already-approved turn still execute as long as tool-call and abort
+    /// budgets allow.
     pub(crate) fn check_tool_batch(&self, batch_len: usize) -> Option<BudgetExceededReason> {
-        if !self.has_remaining_turn_budget() {
-            return Some(BudgetExceededReason::MaxTurns);
-        }
-        if !self.has_remaining_cost_budget() {
-            return Some(BudgetExceededReason::MaxCostUsd);
-        }
         if let Some(max_tools) = self.limits.max_tool_calls {
             let executed = u64::from(self.tool_calls_executed);
             let batch = u64::try_from(batch_len).unwrap_or(u64::MAX);
@@ -267,11 +286,19 @@ impl BudgetGuard {
             None => String::new(),
         };
 
+        let mut facts_suffix = String::new();
+        if self.mutating_tool_calls > 0 {
+            facts_suffix.push_str(&format!(", mutating tools {}", self.mutating_tool_calls));
+        }
+        if self.failed_tool_calls > 0 {
+            facts_suffix.push_str(&format!(", tool errors {}", self.failed_tool_calls));
+        }
+
         if !self.warned_final && max_pct >= u64::from(self.soft_budget.final_pct) {
             self.warned_soft = true;
             self.warned_final = true;
             return Some(format!(
-                "<budget_notice level=\"final\">Budget ~{max_pct}% consumed (remaining: {rem_turns}, {rem_tools}{wall_suffix}{cost_suffix}). Stop opening new investigations: finalize minimal edits, run verification tests, remove any temporary files, and deliver your final response.</budget_notice>"
+                "<budget_notice level=\"final\">Budget ~{max_pct}% consumed (remaining: {rem_turns}, {rem_tools}{wall_suffix}{cost_suffix}{facts_suffix}). Conclude remaining work and deliver your final response.</budget_notice>"
             ));
         }
         if !self.warned_soft && max_pct >= u64::from(self.soft_budget.warn_pct) {
@@ -287,7 +314,7 @@ impl BudgetGuard {
                 .map(|limit| format!("{}/{}", self.tool_calls_executed, limit))
                 .unwrap_or_else(|| format!("{}/unlimited", self.tool_calls_executed));
             return Some(format!(
-                "<budget_notice level=\"warn\">Budget ~{max_pct}% consumed (turns {turns_usage}, tool calls {tools_usage}{wall_suffix}{cost_suffix}). Transition from exploration to targeted implementation and test verification.</budget_notice>"
+                "<budget_notice level=\"warn\">Budget ~{max_pct}% consumed (turns {turns_usage}, tool calls {tools_usage}{wall_suffix}{cost_suffix}{facts_suffix}). Prioritize remaining high-value steps and converge toward a final response.</budget_notice>"
             ));
         }
         None
@@ -378,6 +405,74 @@ mod tests {
         assert!(
             final_notice.contains("cost $0.9200/$1.0000"),
             "{final_notice}"
+        );
+    }
+
+    #[test]
+    fn budget_guard_records_facts_without_domain_assumptions_and_allows_final_turn_batch() {
+        let mut guard = BudgetGuard::new(
+            TurnBudget {
+                max_turns: Some(10),
+                max_tool_calls: Some(20),
+                max_wall_time_ms: None,
+                max_cost_usd: None,
+            },
+            CancelToken::new(),
+            None,
+            SoftBudgetConfig {
+                enabled: true,
+                warn_pct: 75,
+                final_pct: 90,
+            },
+        );
+        let write_spec = ToolSpec::serial(elfin_ir::ToolDefinition {
+            name: "edit_file".to_string(),
+            description: "edit".to_string(),
+            parameters: serde_json::json!({}),
+            strict: None,
+        });
+        guard.record_turn_completed();
+        guard.record_tool_outcome(Some(&write_spec), false, None);
+        guard.record_tool_outcome(Some(&write_spec), false, None);
+        guard.record_tool_outcome(Some(&write_spec), false, None);
+        // Domain-agnostic budget guard does not inject coding-specific verify notices below warn_pct.
+        assert!(guard.next_soft_budget_notice().is_none());
+        assert_eq!(guard.mutating_tool_calls, 3);
+
+        // An arbitrary shell exit 0 must not erase the recorded mutation fact.
+        let shell_meta = serde_json::to_value(elfin_ir::ToolResultDetails::Shell {
+            exit_code: Some(0),
+            timed_out: false,
+            timeout_ms: Some(1_000),
+            duration_ms: 10,
+            cwd: Some(".".to_string()),
+            shell_program: Some("sh".to_string()),
+        })
+        .unwrap();
+        guard.record_tool_outcome(None, false, Some(&shell_meta));
+        assert_eq!(guard.mutating_tool_calls, 3);
+        guard.record_tool_outcome(Some(&write_spec), true, None);
+        assert_eq!(guard.failed_tool_calls, 1);
+
+        // At warn threshold, notice reports objective facts without coding-specific directives.
+        for _ in 0..7 {
+            guard.record_turn_completed();
+        }
+        let warn = guard.next_soft_budget_notice().expect("warn notice at 80%");
+        assert!(warn.contains("mutating tools 3"), "{warn}");
+        assert!(warn.contains("tool errors 1"), "{warn}");
+        assert!(!warn.contains("verification tests"), "{warn}");
+
+        // Exhausting turn budget still permits the final approved turn's own tool batch,
+        // while rejecting batches that exceed max_tool_calls.
+        for _ in 0..2 {
+            guard.record_turn_completed();
+        }
+        assert!(!guard.has_remaining_turn_budget());
+        assert_eq!(guard.check_tool_batch(2), None);
+        assert_eq!(
+            guard.check_tool_batch(21),
+            Some(BudgetExceededReason::MaxToolCalls)
         );
     }
 

@@ -339,6 +339,9 @@ async fn bootstrap_app_inner(
     // Auto Mode LLM risk classification, and mode switching all live exclusively inside
     // `permission@1`; `cli@1` communicates with it strictly via `PermissionContractClient` RPCs.
     let perm_plugin = Arc::new(PermissionPlugin::new());
+    let _ = app.add_call_interceptor(Arc::new(PermissionCallInterceptor::from_handle(
+        perm_plugin.service_handle(),
+    )));
     app.plugin(
         Arc::clone(&perm_plugin) as Arc<dyn Plugin>,
         json!({
@@ -348,9 +351,6 @@ async fn bootstrap_app_inner(
     )
     .await
     .map_err(|e| format!("mount permission@1: {e}"))?;
-    if let Some(perm_svc) = perm_plugin.service() {
-        let _ = app.add_call_interceptor(Arc::new(PermissionCallInterceptor::new(perm_svc)));
-    }
 
     app.plugin(Arc::new(ContextPlugin::new()), json!({}))
         .await

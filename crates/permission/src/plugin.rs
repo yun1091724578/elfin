@@ -5,8 +5,8 @@ use crate::config::{
     apply_volatile_permission_config, permission_config_schema, validate_config,
     PermissionPluginConfig, PERMISSION_VOLATILE_PATHS,
 };
-use crate::service::{AuditSender, PermissionService};
-use corin::core::sync::{Mutex, RwLock};
+use crate::service::{AuditSender, PermissionService, PermissionServiceHandle};
+use corin::core::sync::Mutex;
 use corin::core::{
     run_blocking_io, BoxFuture, CancelToken, Config, Ctx, Disposable, Plugin, ValidationError,
 };
@@ -24,7 +24,7 @@ const AUDIT_CHANNEL_CAPACITY: usize = 2048;
 /// Corin Tier-1 plugin mounting [`PermissionService`] on `"permission@1"`.
 #[derive(Default)]
 pub struct PermissionPlugin {
-    mounted: Arc<RwLock<Option<Arc<PermissionService>>>>,
+    mounted: PermissionServiceHandle,
 }
 
 impl PermissionPlugin {
@@ -32,15 +32,20 @@ impl PermissionPlugin {
         Self::default()
     }
 
-    /// Host-side control-plane handle to the currently mounted [`PermissionService`] (for
-    /// constructing [`crate::PermissionCallInterceptor`]).
+    /// Generation-tracked handle for constructing [`crate::PermissionCallInterceptor`] so host
+    /// interception stays bound to the active Fiber generation across full reloads and unloads.
+    pub fn service_handle(&self) -> PermissionServiceHandle {
+        self.mounted.clone()
+    }
+
+    /// Snapshot of the currently mounted [`PermissionService`] (if active).
     pub fn service(&self) -> Option<Arc<PermissionService>> {
-        self.mounted.read().clone()
+        self.mounted.current()
     }
 
     /// Read the live [`PermissionMode`] of the currently mounted service.
     pub fn mode(&self) -> Option<PermissionMode> {
-        self.mounted.read().as_ref().map(|s| s.mode())
+        self.mounted.current().map(|s| s.mode())
     }
 }
 
@@ -158,8 +163,7 @@ impl Plugin for PermissionPlugin {
     fn apply_volatile(&self, _ctx: &Ctx, values: &[(String, Config)]) -> corin::core::Result<()> {
         let svc = self
             .mounted
-            .read()
-            .clone()
+            .current()
             .ok_or_else(|| "elfin-permission is not mounted".to_string())?;
         svc.update_config(|cfg| apply_volatile_permission_config(cfg, values))
     }
@@ -177,7 +181,7 @@ impl Plugin for PermissionPlugin {
     }
 
     fn apply(&self, ctx: Ctx, config: Config) -> BoxFuture<corin::core::Result<()>> {
-        let mounted = Arc::clone(&self.mounted);
+        let mounted = self.mounted.clone();
         Box::pin(async move {
             let parsed: PermissionPluginConfig = if config.is_null() {
                 PermissionPluginConfig::default()
@@ -197,14 +201,11 @@ impl Plugin for PermissionPlugin {
             };
             let service = Arc::new(PermissionService::new(parsed, ctx.clone(), audit_tx));
             PermissionContractService::provide(&ctx, Arc::clone(&service))?;
-            *mounted.write() = Some(Arc::clone(&service));
-            let cleanup = Arc::clone(&mounted);
+            mounted.set(Arc::clone(&service));
+            let cleanup = mounted.clone();
             ctx.effect(move |_| {
                 Disposable::sync(move || {
-                    let mut guard = cleanup.write();
-                    if guard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &service)) {
-                        *guard = None;
-                    }
+                    cleanup.clear_if_same(&service);
                 })
             });
             Ok(())
