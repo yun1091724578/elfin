@@ -406,7 +406,7 @@ impl CliArgs {
             return Ok(CliParseOutcome::InitSandbox(root));
         }
         if it.peek().is_some_and(|f| f.starts_with("--sandbox-")) {
-            return crate::sandbox_command::SandboxCommand::parse(it.collect())
+            return crate::sandbox_command::parse(it.collect())
                 .map(CliParseOutcome::SandboxCommand);
         }
         let mut workspace_explicit = false;

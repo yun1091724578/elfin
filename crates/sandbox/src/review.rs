@@ -3,7 +3,7 @@ use super::{
     files::{publish, read, reject, required, save},
     snapshot::{hash, Baseline, Change, SnapshotFile},
 };
-use crate::sandbox_command::Action;
+use crate::command::Action;
 use corin_sandbox::WorkspaceLease;
 use serde_json::{json, Value};
 use std::{fs, io, path::Path};

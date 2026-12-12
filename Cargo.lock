@@ -201,7 +201,6 @@ dependencies = [
  "async-trait",
  "bytes",
  "corin",
- "corin-sandbox",
  "crossterm",
  "elfin-context",
  "elfin-contracts",
@@ -209,10 +208,10 @@ dependencies = [
  "elfin-ir",
  "elfin-permission",
  "elfin-provider",
+ "elfin-sandbox",
  "elfin-session",
  "elfin-tools",
  "futures-util",
- "reqwest",
  "serde",
  "serde_json",
  "tokio",
@@ -334,6 +333,19 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "elfin-sandbox"
+version = "0.1.0"
+dependencies = [
+ "corin",
+ "corin-sandbox",
+ "elfin-tools",
+ "reqwest",
+ "serde",
+ "serde_json",
  "tokio",
 ]
 

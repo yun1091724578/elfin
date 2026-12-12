@@ -140,7 +140,7 @@ pub(crate) fn check_metadata_dag(
                     }
                     continue;
                 }
-                if dep_name == "corin-sandbox" && name != "elfin-cli" {
+                if dep_name == "corin-sandbox" && name != "elfin-sandbox" {
                     violations.push(format!("{name} cannot depend on corin-sandbox: inject ProcessLauncher at the host boundary"));
                 }
                 if let Some(allowed) = rule.allowed_deps_only {

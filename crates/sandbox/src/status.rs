@@ -3,7 +3,7 @@ use super::{
     files::{read, required},
     journal::Journal,
     snapshot::{self, hash, Baseline, SnapshotFile},
-    trusted_worker,
+    worker::trusted_worker,
 };
 use corin_sandbox::WorkspaceLease;
 use elfin_tools::{remote::wire::sha256_file_hex, WORKER_BINARY_NAME};

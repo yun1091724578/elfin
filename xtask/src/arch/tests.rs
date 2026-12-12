@@ -222,6 +222,7 @@ fn crate_dag_guard_enforces_engine_tier2_service_decoupling() {
                     { "name": "elfin-session", "kind": null, "features": [] },
                     { "name": "elfin-context", "kind": null, "features": [] },
                     { "name": "elfin-permission", "kind": null, "features": [] },
+                    { "name": "elfin-sandbox", "kind": null, "features": [] },
                     { "name": "tokio", "kind": null, "features": ["full"] }
                 ]
             }
@@ -234,6 +235,7 @@ fn crate_dag_guard_enforces_engine_tier2_service_decoupling() {
         "elfin-session",
         "elfin-context",
         "elfin-permission",
+        "elfin-sandbox",
         "full",
     ] {
         assert!(
@@ -244,102 +246,26 @@ fn crate_dag_guard_enforces_engine_tier2_service_decoupling() {
         );
     }
 
-    let good_metadata = json!({
-        "packages": [
-            {
-                "name": "elfin-ir",
-                "manifest_path": "/repo/crates/agent-ir/Cargo.toml",
-                "dependencies": [
-                    { "name": "serde", "kind": null, "features": [] }
-                ]
-            },
-            {
-                "name": "elfin-contracts",
-                "manifest_path": "/repo/crates/contracts/Cargo.toml",
-                "dependencies": [
-                    { "name": "elfin-ir", "kind": null, "features": [] },
-                    { "name": "corin", "kind": null, "features": [] }
-                ]
-            },
-            {
-                "name": "elfin-provider",
-                "manifest_path": "/repo/crates/provider/Cargo.toml",
-                "dependencies": [
-                    { "name": "elfin-ir", "kind": null, "features": [] }
-                ]
-            },
-            {
-                "name": "elfin-tools",
-                "manifest_path": "/repo/crates/tools/Cargo.toml",
-                "dependencies": [
-                    { "name": "elfin-ir", "kind": null, "features": [] }
-                ]
-            },
-            {
-                "name": "elfin-session",
-                "manifest_path": "/repo/crates/session/Cargo.toml",
-                "dependencies": [
-                    { "name": "elfin-ir", "kind": null, "features": [] }
-                ]
-            },
-            {
-                "name": "elfin-context",
-                "manifest_path": "/repo/crates/context/Cargo.toml",
-                "dependencies": [
-                    { "name": "elfin-ir", "kind": null, "features": [] }
-                ]
-            },
-            {
-                "name": "elfin-permission",
-                "manifest_path": "/repo/crates/permission/Cargo.toml",
-                "dependencies": [
-                    { "name": "elfin-ir", "kind": null, "features": [] },
-                    { "name": "elfin-contracts", "kind": null, "features": [] }
-                ]
-            },
-            {
-                "name": "elfin-engine",
-                "manifest_path": "/repo/crates/engine/Cargo.toml",
-                "dependencies": [
-                    { "name": "elfin-ir", "kind": null, "features": [] },
-                    { "name": "corin", "kind": null, "features": [] },
-                    { "name": "elfin-provider", "kind": "dev", "features": [] },
-                    { "name": "elfin-tools", "kind": "dev", "features": [] },
-                    { "name": "elfin-session", "kind": "dev", "features": [] }
-                ]
-            },
-            {
-                "name": "elfin-cli",
-                "manifest_path": "/repo/crates/cli/Cargo.toml",
-                "dependencies": [
-                    { "name": "elfin-ir", "kind": null, "features": [] },
-                    { "name": "elfin-provider", "kind": null, "features": [] },
-                    { "name": "elfin-tools", "kind": null, "features": [] },
-                    { "name": "elfin-session", "kind": null, "features": [] },
-                    { "name": "elfin-engine", "kind": null, "features": [] }
-                ]
-            },
-            {
-                "name": "elfin-eval",
-                "manifest_path": "/repo/crates/eval/Cargo.toml",
-                "dependencies": [
-                    { "name": "elfin-ir", "kind": null, "features": [] },
-                    { "name": "elfin-provider", "kind": null, "features": [] },
-                    { "name": "elfin-tools", "kind": null, "features": [] },
-                    { "name": "elfin-session", "kind": null, "features": [] },
-                    { "name": "elfin-engine", "kind": null, "features": [] }
-                ]
-            },
-            {
-                "name": "elfin-integration-tests",
-                "manifest_path": "/repo/crates/integration-tests/Cargo.toml",
-                "dependencies": [
-                    { "name": "elfin-engine", "kind": "dev", "features": [] },
-                    { "name": "elfin-tools", "kind": "dev", "features": [] }
-                ]
-            }
-        ]
-    });
+    // Keep the package inventory in sync while specifying the permitted edges independently.
+    let packages = CRATE_RULES.iter().map(|rule| {
+        let (normal, dev): (&[&str], &[&str]) = match rule.name {
+            "elfin-ir" => (&["serde"], &[]),
+            "elfin-contracts" => (&["elfin-ir","corin"], &[]),
+            "elfin-provider" | "elfin-tools" | "elfin-session" | "elfin-context" => (&["elfin-ir"], &[]),
+            "elfin-permission" => (&["elfin-ir","elfin-contracts"], &[]),
+            "elfin-engine" => (&["elfin-ir","corin"], &["elfin-provider","elfin-tools","elfin-session"]),
+            "elfin-sandbox" => (&["elfin-tools","corin-sandbox"], &[]),
+            "elfin-cli" => (&["elfin-ir","elfin-provider","elfin-tools","elfin-session","elfin-engine","elfin-sandbox"],&[]),
+            "elfin-eval" => (&["elfin-ir","elfin-provider","elfin-tools","elfin-session","elfin-engine"],&[]),
+            "elfin-integration-tests" => (&[], &["elfin-engine","elfin-tools"]),
+            _ => (&[],&[]),
+        };
+        let deps = normal.iter().map(|name| json!({"name":name,"kind":null,"features":[]}))
+            .chain(dev.iter().map(|name| json!({"name":name,"kind":"dev","features":[]})))
+            .collect::<Vec<_>>();
+        json!({"name":rule.name, "manifest_path":format!("/repo/crates/{}/Cargo.toml",rule.dir_name), "dependencies":deps})
+    }).collect::<Vec<_>>();
+    let good_metadata = json!({"packages":packages});
     let good_violations = check_metadata_dag(&good_metadata, &root, CRATE_RULES);
     assert!(
         good_violations.is_empty(),
@@ -818,6 +744,7 @@ fn sandbox_backend_is_injected_by_the_host_only() {
         "elfin-tools",
         "elfin-permission",
         "elfin-cli",
+        "elfin-sandbox",
     ] {
         let graph = json!({"packages":[{"name":package,"manifest_path":"/repo/crates/sample/Cargo.toml",
             "dependencies":[{"name":"corin-sandbox","rename":"renamed","kind":null}]}]});
@@ -826,7 +753,7 @@ fn sandbox_backend_is_injected_by_the_host_only() {
             violations
                 .iter()
                 .any(|e| e.contains("inject ProcessLauncher")),
-            package != "elfin-cli",
+            package != "elfin-sandbox",
             "{violations:?}"
         );
     }

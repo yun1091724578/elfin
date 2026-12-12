@@ -3,11 +3,12 @@ use super::{
     batch, fetch,
     files::{project_guard, reject},
     journal::Journal,
-    provision, review,
+    review,
     snapshot::{self, Baseline},
     status,
+    worker::provision,
 };
-use crate::sandbox_command::{Action, Group, Operation, SandboxCommand};
+use crate::command::{Action, Group, Operation, SandboxCommand};
 use corin::core::{run_blocking_io, CancelToken};
 use corin_sandbox::WorkspaceLease;
 use serde_json::Value;

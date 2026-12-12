@@ -1,0 +1,17 @@
+[package]
+name = "elfin-sandbox"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Offline tool isolation and host-side workspace transactions for Elfin"
+
+[dependencies]
+corin.workspace = true
+corin-sandbox.workspace = true
+elfin-tools.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+reqwest.workspace = true
+tokio.workspace = true

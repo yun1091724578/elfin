@@ -180,7 +180,7 @@ async fn bootstrap_app_inner(
     provider_plugin: Arc<ProviderPlugin>,
     app: &App,
 ) -> Result<(), String> {
-    let boundary = crate::sandbox::ToolBoundary::from_args(args).await?;
+    let boundary = crate::sandbox::boundary(args).await?;
     if let Some(trace_path) = args.trace_jsonl.as_deref() {
         let sink = JsonlTraceSink::attach(app, trace_path)?;
         app.set_trace_sink(sink);
@@ -267,12 +267,12 @@ async fn bootstrap_app_inner(
             ..Default::default()
         };
         let fiber = if !args.mcp_servers.is_empty() {
-            let mut composite =
-                CompositeToolsPlugin::new(vec![]).with_mcp_service(boundary.mcp(args)?);
+            let mut composite = CompositeToolsPlugin::new(vec![])
+                .with_mcp_service(boundary.mcp(args.mcp_servers.clone())?);
             if args.isolate_tools {
                 composite = composite.with_remote_tools_config(boundary.remote(tools));
-                if let Some(backend) = &boundary.sandbox {
-                    composite = composite.with_launcher(backend.clone());
+                if let Some(backend) = boundary.launcher() {
+                    composite = composite.with_launcher(backend);
                 }
             } else {
                 composite = composite.with_local_service(Arc::new(
@@ -286,8 +286,8 @@ async fn bootstrap_app_inner(
             .await
         } else if args.isolate_tools {
             let mut plugin = RemoteToolsPlugin::new();
-            if let Some(backend) = &boundary.sandbox {
-                plugin = plugin.with_launcher(backend.clone());
+            if let Some(backend) = boundary.launcher() {
+                plugin = plugin.with_launcher(backend);
             }
             let config = serde_json::to_value(boundary.remote(tools)).map_err(|e| e.to_string())?;
             app.plugin(Arc::new(plugin), config).await
