@@ -1,12 +1,11 @@
 # Contributing to Elfin
 
-## Paired Corin development
+## Independent builds
 
-This checkout uses unreleased Corin APIs. Keep the matching Corin checkout at
-`../corin` alongside Elfin. The workspace patch and lockfile select its SDK and
-process carrier. A registry-only 1.3.0 build lacks these APIs. Before independent
-distribution, pin the release containing them, replace the local sandbox dependency and remove both patch entries,
-regenerate the lockfile and rerun the T1 and T3 checks below.
+Elfin consumes Corin 1.4.0 from crates.io. No sibling checkout is required.
+Use the committed lockfile with `--locked`. Keep local Corin overrides out of
+the manifest and lockfile. For upgrades, publish the Corin packages first, then
+update the workspace versions, regenerate the lockfile and rerun the T1 and T3 checks below.
 
 Build `elfin-tools-worker` with the host. Each worker generation must advertise
 `release_session` and `elfin.execution_scope.v1` before configuration. A missing

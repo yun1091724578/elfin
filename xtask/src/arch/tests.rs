@@ -758,3 +758,13 @@ fn sandbox_backend_is_injected_by_the_host_only() {
         );
     }
 }
+
+#[test]
+fn corin_dependencies_must_resolve_without_local_overrides() {
+    let registry = "[[package]]\nname = \"corin\"\nversion = \"1.4.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n";
+    assert!(super::dag::check_lockfile_str(registry).is_empty());
+    let patched = format!("{registry}[[package]]\nname = \"corin-sandbox\"\nversion = \"1.4.0\"\n");
+    let errors = super::dag::check_lockfile_str(&patched);
+    assert_eq!(errors.len(), 1);
+    assert!(errors[0].contains("corin-sandbox"));
+}

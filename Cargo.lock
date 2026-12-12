@@ -113,7 +113,9 @@ checksum = "7f8f80099a98041a3d1622845c271458a2d73e688351bf3cb999266764b81d48"
 
 [[package]]
 name = "corin"
-version = "1.3.0"
+version = "1.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aaedd324911a7d80a8b77c491f5e80a7890cec139bf0be6bb53519c4bc26e711"
 dependencies = [
  "corin-core",
  "corin-macros",
@@ -123,7 +125,9 @@ dependencies = [
 
 [[package]]
 name = "corin-core"
-version = "1.3.0"
+version = "1.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0da3be347a446a6fa6d9c1af16e0d036f828ae9b5548cae485d6be1731241930"
 dependencies = [
  "serde_json",
  "tokio",
@@ -131,7 +135,9 @@ dependencies = [
 
 [[package]]
 name = "corin-macros"
-version = "1.3.0"
+version = "1.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c95a18418ae03ed1b6876bff0970853dae8d3e835a69dd306be2ba9fad5e9f2e"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -141,7 +147,9 @@ dependencies = [
 
 [[package]]
 name = "corin-process"
-version = "1.3.0"
+version = "1.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c2c1fb9542b9aa5b983ce4d4f435bc4a381b10c651295a7f6da892bfbd700f29"
 dependencies = [
  "corin-core",
  "serde",
@@ -151,7 +159,9 @@ dependencies = [
 
 [[package]]
 name = "corin-sandbox"
-version = "1.3.0"
+version = "1.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0ce653c091c112544e460dd0c7ff102d845bf313fe91a9ec37dc9271d9b1ee44"
 dependencies = [
  "corin-process",
  "libc",
@@ -998,9 +1008,9 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.18"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c938015719552d665fd0553b90d96cd7ff58e83e4c061ca99e6bb78865a72752"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "pkg-config"
@@ -1234,9 +1244,9 @@ dependencies = [
 
 [[package]]
 name = "serde"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba"
+checksum = "8437a8b4601ee770ce0c773480d21c760ee62f8fd64acfa662c4ab70a984f7a9"
 dependencies = [
  "serde_core",
  "serde_derive",
@@ -1244,18 +1254,18 @@ dependencies = [
 
 [[package]]
 name = "serde_core"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "67dca2c9c51e58a4791a4b1ed58308b39c64224d349a935ab5039aa360942a48"
+checksum = "10d1b8f4d9b0d838d1d99669695e4f1624eee663c864b8082bf19e9ee97d9d28"
 dependencies = [
  "serde_derive",
 ]
 
 [[package]]
 name = "serde_derive"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7a5d71263a5a7d47b41f6b3f06ba276f10cc18b0931f1799f710578e2309348"
+checksum = "b0ae7ca74a3d1f19b1f0505dd53c9be96d8f4b54175516764124da7422cfb85e"
 dependencies = [
  "proc-macro2",
  "quote",

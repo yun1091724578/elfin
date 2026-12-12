@@ -294,10 +294,16 @@ pub(crate) fn check_lockfile_str(text: &str) -> Vec<String> {
     let mut cur_name: Option<String> = None;
     let mut cur_version: Option<String> = None;
     let mut package_count = 0usize;
+    let mut registry = false;
 
-    let mut flush = |name: &mut Option<String>, version: &mut Option<String>| {
+    let mut flush = |name: &mut Option<String>, version: &mut Option<String>, registry: bool| {
         if let (Some(n), Some(v)) = (name.take(), version.take()) {
             package_count += 1;
+            if (n == "corin" || n.starts_with("corin-")) && !registry {
+                violations.push(format!(
+                    "Cargo.lock: {n} must resolve from a registry for an independent build"
+                ));
+            }
             if n == "windows-sys" && is_forbidden_windows_sys_version(&v) {
                 violations.push(format!(
                     "Cargo.lock 禁止引入 `windows-sys {v}`（0.61+ 的 raw-dylib 会破坏 Windows GNU 自包含链接）；请保持 reqwest/tokio/mio 锁在 windows-sys <= 0.59"
@@ -312,12 +318,13 @@ pub(crate) fn check_lockfile_str(text: &str) -> Vec<String> {
     for raw_line in text.lines() {
         let line = raw_line.trim();
         if line == "[[package]]" {
-            flush(&mut cur_name, &mut cur_version);
+            flush(&mut cur_name, &mut cur_version, registry);
+            registry = false;
             in_package = true;
             continue;
         }
         if line.starts_with('[') {
-            flush(&mut cur_name, &mut cur_version);
+            flush(&mut cur_name, &mut cur_version, registry);
             in_package = false;
             continue;
         }
@@ -330,11 +337,12 @@ pub(crate) fn check_lockfile_str(text: &str) -> Vec<String> {
             match key {
                 "name" => cur_name = Some(val.to_string()),
                 "version" => cur_version = Some(val.to_string()),
+                "source" => registry = val.starts_with("registry+") || val.starts_with("sparse+"),
                 _ => {}
             }
         }
     }
-    flush(&mut cur_name, &mut cur_version);
+    flush(&mut cur_name, &mut cur_version, registry);
 
     if package_count == 0 {
         violations.push("Cargo.lock 未解析到任何 [[package]] 条目（fail closed）".to_string());

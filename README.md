@@ -4,7 +4,7 @@
 
 # Elfin
 
-基于 Corin 的模块化 AI Agent 运行时。当前分支使用同级 `../corin` 工作区中的未发布接口，构建方式见 [CONTRIBUTING.md](CONTRIBUTING.md)。
+基于 Corin 的模块化 AI Agent 运行时。Corin 1.4.0 由 Cargo 从 crates.io 获取，构建方式见 [CONTRIBUTING.md](CONTRIBUTING.md)。
 
 ## 离线工具沙箱
 
