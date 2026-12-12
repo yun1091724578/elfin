@@ -1,7 +1,7 @@
 //! Optional Git checks composed from the same bounded, cancellable shell runner.
 //! A private checkout separates relative writes, not absolute paths or services.
 use crate::{
-    config::ToolsPluginConfig,
+    config::{is_git_oid as oid, ToolsPluginConfig},
     error::ToolExecOutcome,
     sandbox::WorkspaceSandbox,
     shell::{compute_effective_timeout_ms, exec_shell_with_sink},
@@ -148,6 +148,19 @@ impl Check<'_> {
         }
     }
 
+    async fn attach_delivery(
+        &self,
+        ws: &WorkspaceSandbox,
+        base: &str,
+        out: &mut ToolExecutionOutput,
+    ) {
+        let (data, note) = self
+            .delivery(ws, base)
+            .await
+            .unwrap_or_else(|| (Value::Null, "[Git status unavailable]".into()));
+        annotate(out, "delivery", data, note);
+    }
+
     async fn delivery(&self, ws: &WorkspaceSandbox, base: &str) -> Option<(Value, String)> {
         let root = ws.root().to_owned();
         if !run_blocking_io(self.cancel.clone(), move |_| root.join(".git").exists())
@@ -193,16 +206,21 @@ impl Check<'_> {
             "clean"
         };
         let changed = !head.eq_ignore_ascii_case(base);
+        let snapshot = elfin_ir::DeliverySnapshot {
+            head: head.to_owned(),
+            branch: (branch != "(detached)").then(|| branch.to_owned()),
+            head_changed: changed,
+            clean: !pending,
+        };
+        let mut metadata = json!(snapshot);
+        metadata["base"] = json!(base);
         Some((
-            json!({"base":base,"head":head,"branch":branch,"head_changed":changed,"clean":!pending}),
+            metadata,
             format!(
                 "[Git after command: {branch}, HEAD {head}, changed from base={changed}, {state}]"
             ),
         ))
     }
-}
-fn oid(s: &str) -> bool {
-    matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 fn annotate(out: &mut ToolExecutionOutput, key: &str, value: Value, note: String) {
     out.metadata.get_or_insert_with(|| json!({}))[key] = value;
@@ -221,8 +239,40 @@ pub(crate) async fn execute(
 ) -> ToolExecOutcome {
     let baseline = args.get("baseline_commit").is_some();
     let delivery = args.get("delivery_base").is_some();
-    if !baseline && !delivery {
+    if !baseline && !delivery && cfg.commit_base.is_none() {
         return exec_shell_with_sink(ws, cfg, args, timeout, cancel, sink).await;
+    }
+    let ms = compute_effective_timeout_ms(
+        cfg.default_shell_timeout_ms,
+        cfg.max_shell_timeout_ms,
+        args["timeout_ms"].as_u64(),
+        timeout,
+    );
+    let check = Check {
+        cfg,
+        cancel,
+        deadline: Instant::now() + Duration::from_millis(ms),
+    };
+    // Git redirection could switch either checkout back to the caller's index.
+    let git_env = |key: &String| key.to_ascii_uppercase().starts_with("GIT_");
+    let redirected = cfg.shell_inherit_all_env
+        || cfg.shell_env_allowlist.iter().any(git_env)
+        || args["env"]
+            .as_object()
+            .is_some_and(|env| env.keys().any(git_env));
+    if !baseline && !delivery {
+        let mut result = exec_shell_with_sink(ws, cfg, args, timeout, cancel, sink).await;
+        if let (Some(base), ToolExecOutcome::Completed(out)) =
+            (cfg.commit_base.as_deref(), &mut result)
+        {
+            if !redirected && observed_tests(out) {
+                check.attach_delivery(ws, base, out).await;
+            }
+        }
+        return result;
+    }
+    if redirected {
+        return fail("Git checks require filtered environment without Git overrides");
     }
     if args["command"].as_str().is_none_or(|s| s.trim().is_empty()) || !args["argv"].is_array() {
         return fail(
@@ -231,16 +281,6 @@ pub(crate) async fn execute(
     }
     if !cfg.enable_shell || (baseline && delivery) || (baseline && !cfg.enable_write) {
         return fail("choose one Git check, with shell and direct argv enabled. Baseline checkout requires write tools");
-    }
-    // Git redirection could switch either checkout back to the caller's index.
-    let git_env = |key: &String| key.to_ascii_uppercase().starts_with("GIT_");
-    if cfg.shell_inherit_all_env
-        || cfg.shell_env_allowlist.iter().any(git_env)
-        || args["env"]
-            .as_object()
-            .is_some_and(|env| env.keys().any(git_env))
-    {
-        return fail("Git checks require filtered environment without Git overrides");
     }
     let key = if baseline {
         "baseline_commit"
@@ -253,17 +293,14 @@ pub(crate) async fn execute(
             "use the exact full commit hash from git rev-parse HEAD at the start of the task",
         );
     };
-    let ms = compute_effective_timeout_ms(
-        cfg.default_shell_timeout_ms,
-        cfg.max_shell_timeout_ms,
-        args["timeout_ms"].as_u64(),
-        timeout,
-    );
-    let check = Check {
-        cfg,
-        cancel,
-        deadline: Instant::now() + Duration::from_millis(ms),
-    };
+    if delivery
+        && cfg
+            .commit_base
+            .as_deref()
+            .is_some_and(|base| !base.eq_ignore_ascii_case(hash))
+    {
+        return fail("delivery_base must match the configured starting commit");
+    }
     if baseline {
         return check
             .baseline(ws, hash, args, sink)
@@ -272,11 +309,20 @@ pub(crate) async fn execute(
     }
     let mut result = exec_shell_with_sink(ws, cfg, args, timeout, cancel, sink).await;
     if let ToolExecOutcome::Completed(out) = &mut result {
-        let (data, note) = check
-            .delivery(ws, hash)
-            .await
-            .unwrap_or_else(|| (Value::Null, "[Git status unavailable]".into()));
-        annotate(out, "delivery", data, note)
+        check.attach_delivery(ws, hash, out).await;
     }
     result
+}
+
+fn observed_tests(out: &ToolExecutionOutput) -> bool {
+    !out.is_error
+        && matches!(
+            elfin_ir::ToolResultDetails::from_metadata(out.metadata.as_ref()),
+            Some(elfin_ir::ToolResultDetails::Shell {
+                exit_code: Some(0),
+                timed_out: false,
+                test_signal: Some(elfin_ir::TestOutputSignal::TestsReported),
+                ..
+            })
+        )
 }

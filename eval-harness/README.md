@@ -106,3 +106,7 @@ python eval-harness\run_eval.py --only live
   一致性、TTFT/总耗时与服务端时间线的差值上限、NDJSON `v/seq/ts_ms/终态` 不变量、
   工具结果是否真正回传给第二轮请求、文件是否被修改/保持、退出码与 stderr。
 - 所有断言清单见 `eval-out/results.json` 的 `checks` 字段。
+
+### 要求提交的任务
+
+仅对明确要求提交的干净工作区任务，在 `--swe-eval` 上加 `--swe-require-commit`。运行器以该任务的起始版本启用测试后的 Git 状态反馈。报告保留 `tasks_resolved` 的补丁验收口径，另列 `tasks_delivered`，要求补丁通过、当前在分支上、HEAD 已变化且工作区干净。若任务要求特定分支或提交内容，仍应复查分支名和实际差异。历史补丁、Pi 与外部 agent 不支持此选项。

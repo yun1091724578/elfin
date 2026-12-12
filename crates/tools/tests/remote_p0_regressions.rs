@@ -380,6 +380,7 @@ fn p0_tools_and_remote_tools_config_schema_match_structs_and_bounds() {
     let tools_cfg = ToolsPluginConfig {
         workspace_root: Some(ws.path_str()),
         shell_program: Some("cmd".to_string()),
+        commit_base: Some("a".repeat(40)),
         ..Default::default()
     };
     let tools_json = serde_json::to_value(&tools_cfg).unwrap();
@@ -399,17 +400,16 @@ fn p0_tools_and_remote_tools_config_schema_match_structs_and_bounds() {
         tools_schema["properties"]["max_shell_timeout_ms"]["maximum"],
         json!(MAX_SAFE_TIMEOUT_MS)
     );
-    tools_plugin.validate(tools_json).unwrap();
+    tools_plugin.validate(tools_json.clone()).unwrap();
+    let mut invalid = tools_json;
+    invalid["commit_base"] = json!("HEAD");
+    assert!(tools_plugin.validate(invalid).is_err());
 
     let remote_plugin = RemoteToolsPlugin::new();
     let remote_schema: Value =
         serde_json::from_str(&remote_plugin.config_schema().unwrap()).expect("remote schema");
     let remote_cfg = RemoteToolsConfig {
-        tools: ToolsPluginConfig {
-            workspace_root: Some(ws.path_str()),
-            shell_program: Some("cmd".to_string()),
-            ..Default::default()
-        },
+        tools: tools_cfg,
         worker_path: Some(WORKER_BIN.to_string()),
         worker_args: vec!["--max-frame-bytes".into(), "4096".into()],
         max_frame_bytes: 4096,

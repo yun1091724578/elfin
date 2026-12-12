@@ -51,7 +51,7 @@ pub use permission::{
 };
 pub use redact::{redact_headers, redact_secrets_in_text, redact_url};
 pub use secret::{serialize_wire_opt, SecretString};
-pub use tool_result::{TestOutputSignal, ToolResultDetails};
+pub use tool_result::{DeliverySnapshot, TestOutputSignal, ToolResultDetails};
 pub use types::{
     default_max_tokens_for_model, lookup_known_model, now_ms, Api, AssistantMessage,
     AssistantMessageEvent, CacheRetention, ContentBlock, Context, ImageContent, KnownModelSpec,

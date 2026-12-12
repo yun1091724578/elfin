@@ -376,6 +376,22 @@ def probe(exe, root, server, *, isolate=False):
     assert "disposable baseline" in check[0] and "CONTENT_BRAVO" in check[0], check
     assert "changed from base=false" in check[1] and "pending changes" in check[1], check
     assert repo.read_text(encoding="utf-8") == "LOCAL_CHANGE"
+    passed = ("shell", {"command": sys.executable, "argv": ["-c", "print('3 passed in 0.1s')"]})
+    assert "Git after command" not in scripted("plain_tests", [passed])[0]
+    observed = run(
+        "commit_state", b, "inspect", "--permission-mode", "bypass",
+        "--session-id", "commit_state", "--commit-base", base,
+        steps=[passed, passed,
+               ("shell", {"command": "echo 1 failed, 2 passed in 0.1s"}),
+               ("shell", {**passed[1], "baseline_commit": base}),
+               ("write_file", {"path": "candidate.txt", "content": "change"}), passed],
+    )
+    assert "Requested commit pending" in observed[0], observed
+    assert "Requested commit pending" not in observed[1] and "Git after command" in observed[1], observed
+    assert all("Git after command" not in msg for msg in observed[2:4]), observed
+    assert "Requested commit pending" not in observed[5] and "Git after command" in observed[5], observed
+    assert git("rev-parse", "HEAD") == base and repo.read_text(encoding="utf-8") == "LOCAL_CHANGE"
+    out.append({"case": "automatic_delivery", "passed": True})
     repo.write_text("CONTENT_BRAVO", encoding="utf-8")
     out.append({"case": "git_check", "passed": True})
     # Simulate a flat legacy session with a known prompt, user and tool output.

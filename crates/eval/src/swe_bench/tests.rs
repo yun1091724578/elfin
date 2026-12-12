@@ -20,6 +20,7 @@ fn mock_report(resolved_rate: f64, f2p: f64, p2p_ok: bool) -> SweEvalReport {
         split: "dev".to_string(),
         model: "m".to_string(),
         tasks_total: 2,
+        tasks_delivered: None,
         tasks_resolved: if resolved_rate >= 0.5 { 1 } else { 0 },
         resolved_rate,
         mean_f2p_pass_rate: f2p,

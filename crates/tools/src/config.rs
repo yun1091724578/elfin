@@ -63,6 +63,9 @@ pub struct ToolsPluginConfig {
     pub extra_read_roots: Vec<String>,
     /// Whether the `shell` tool is registered and callable (default: `false`; explicit opt-in).
     pub enable_shell: bool,
+    /// Host-declared starting revision for tasks explicitly requesting a commit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_base: Option<String>,
     /// Whether write tools (`edit_file`) are registered and callable (default: `true`).
     pub enable_write: bool,
     /// Report directory-local instructions when their scope is first accessed.
@@ -109,6 +112,7 @@ impl Default for ToolsPluginConfig {
             workspace_root: None,
             extra_read_roots: Vec::new(),
             enable_shell: false,
+            commit_base: None,
             enable_write: true,
             project_instructions: false,
             require_read_before_edit: true,
@@ -178,8 +182,19 @@ impl ToolsPluginConfig {
     }
 }
 
+pub(crate) fn is_git_oid(s: &str) -> bool {
+    matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 pub fn validate_config(cfg: &ToolsPluginConfig) -> Result<(), Vec<String>> {
     let mut issues = Vec::new();
+    if cfg
+        .commit_base
+        .as_deref()
+        .is_some_and(|base| !is_git_oid(base))
+    {
+        issues.push("commit_base must be a full Git commit hash".into());
+    }
     match cfg.workspace_root.as_deref() {
         None => {
             issues.push(
@@ -284,6 +299,7 @@ pub(crate) fn tools_config_schema_properties() -> serde_json::Map<String, serde_
         "extra_read_roots": { "type": "array", "items": { "type": "string", "minLength": 1 } },
         "enable_shell": { "type": "boolean" },
         "project_instructions": { "type": "boolean" },
+        "commit_base": { "type": ["string", "null"] },
         "enable_write": { "type": "boolean" },
         "require_read_before_edit": { "type": "boolean" },
         "respect_gitignore": { "type": "boolean" },

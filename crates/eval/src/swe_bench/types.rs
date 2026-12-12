@@ -761,6 +761,7 @@ impl SweStrategyProfile {
 
 #[derive(Debug, Clone)]
 pub struct SweEvalConfig {
+    pub require_commit: bool,
     pub pi_cli: Option<PathBuf>,
     pub external_agent: Option<String>,
     pub artifact_dir: Option<PathBuf>,
@@ -786,6 +787,7 @@ impl Default for SweEvalConfig {
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(r"E:\code\bench\deep-swe\tasks"));
         Self {
+            require_commit: false,
             pi_cli: None,
             external_agent: None,
             artifact_dir: None,
@@ -804,14 +806,7 @@ impl Default for SweEvalConfig {
     }
 }
 
-/// Independent of the patch verdict. Absent for historical patch-only replay.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DeliverySnapshot {
-    pub head: String,
-    pub branch: Option<String>,
-    pub head_changed: bool,
-    pub clean: bool,
-}
+pub use elfin_ir::DeliverySnapshot;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SweTaskAttribution {
@@ -923,6 +918,9 @@ pub struct SweEvalReport {
     pub model: String,
     pub tasks_total: usize,
     pub tasks_resolved: usize,
+    /// Report separately from patch correctness for clean, commit-required runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tasks_delivered: Option<usize>,
     pub resolved_rate: f64,
     pub mean_f2p_pass_rate: f64,
     pub mean_p2p_pass_rate: f64,

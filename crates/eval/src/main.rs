@@ -172,6 +172,7 @@ fn parse_eval_args<I: IntoIterator<Item = String>>(iter: I) -> Result<EvalCliArg
             "--meta-rsi-live" => cfg.meta_rsi_live = true,
             "--meta-rsi-head" => cfg.meta_rsi_head = true,
             "--swe-eval" => cfg.swe_eval = true,
+            "--swe-require-commit" => cfg.swe_cfg.require_commit = true,
             "--swe-pi-cli" => {
                 cfg.swe_cfg.pi_cli =
                     Some(PathBuf::from(next_arg_value(&mut args, "--swe-pi-cli")?));
@@ -436,6 +437,9 @@ async fn main() -> ExitCode {
                         rep.llm_cache_hit_rate * 100.0,
                         rep.total_elapsed_ms
                     );
+                    if let Some(n) = rep.tasks_delivered {
+                        println!("Verified and committed {n}/{}", rep.tasks_total);
+                    }
                     for t in &rep.tasks {
                         println!(
                             "  [{}] {} ({}) | status={} cat={} | f2p={}/{} ({:.1}%) p2p={}/{} | turns={} calls={} test_requests={} edit_errs={} patch={}B | {:?}",

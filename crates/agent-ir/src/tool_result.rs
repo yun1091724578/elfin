@@ -8,6 +8,16 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// Git observation relative to a caller-selected revision. Not a verdict on
+/// the requested changes, test coverage or ownership of pending files.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeliverySnapshot {
+    pub head: String,
+    pub branch: Option<String>,
+    pub head_changed: bool,
+    pub clean: bool,
+}
+
 fn is_false(v: &bool) -> bool {
     !*v
 }

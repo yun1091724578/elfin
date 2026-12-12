@@ -233,6 +233,7 @@ pub struct CliArgs {
     pub isolate_tools: bool,
     pub sandbox_root: Option<String>,
     pub enable_shell: bool,
+    pub commit_base: Option<String>,
     pub read_only: bool,
     pub permission_mode: elfin_ir::PermissionMode,
     pub session_dir: Option<String>,
@@ -286,6 +287,7 @@ impl Default for CliArgs {
             isolate_tools: false,
             sandbox_root:None,
             enable_shell: true,
+            commit_base: None,
             read_only: false,
             permission_mode: elfin_ir::PermissionMode::Auto,
             session_dir: None,
@@ -348,6 +350,7 @@ pub fn cli_help_text() -> String {
         "  --sandbox-fetch DIR HTTPS_URL SHA256 FILE  Import one pinned artifact, never overwrite\n",
         "  --isolate-tools            Run tools@1 in an isolated worker subprocess (fault-domain isolation)\n",
         "  --enable-shell             Allow shell tool execution when --workspace is set (default)\n",
+        "  --commit-base <hash>       Observe Git status after tests for a requested commit (full starting hash)\n",
         "  --no-shell                 Disable shell tool\n",
         "  --read-only                Read-only inspection mode (hide write/shell tools)\n",
         "  --permission-mode <mode>   Permission mode: auto (default) | accept-edits | bypass\n",
@@ -494,6 +497,9 @@ impl CliArgs {
                 "--no-tools" | "--chat-only" => args.workspace = None,
                 "--isolate-tools" => args.isolate_tools = true,
                 "--enable-shell" => args.enable_shell = true,
+                "--commit-base" => {
+                    args.commit_base = Some(next_flag_value(&mut it, "--commit-base")?)
+                }
                 "--no-shell" => args.enable_shell = false,
                 "--read-only" => args.read_only = true,
                 "--permission-mode" => {
@@ -604,6 +610,11 @@ impl CliArgs {
                     .into_owned(),
             );
             args.isolate_tools = true;
+        }
+        if args.commit_base.is_some()
+            && (args.workspace.is_none() || !args.enable_shell || args.read_only)
+        {
+            return Err("--commit-base requires a writable workspace with shell enabled".into());
         }
         if args.workspace.is_none() && !system_explicit {
             args.system_prompt = "You are elfin, a concise, helpful AI assistant.".to_string();

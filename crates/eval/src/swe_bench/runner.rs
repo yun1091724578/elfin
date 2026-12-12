@@ -374,6 +374,7 @@ async fn run_single_swe_task_inner(
                         "workspace_root": agent_ws.to_string_lossy(),
                         "enable_shell": true,
                         "shell_env_allowlist": shell_allowlist,
+                        "commit_base": cfg.require_commit.then_some(spec.base_commit),
                         "default_shell_timeout_ms": cfg.strategy.default_shell_timeout_ms,
                         "max_shell_timeout_ms": cfg.strategy.max_shell_timeout_ms,
                         "max_read_lines": cfg.strategy.max_read_lines
@@ -844,6 +845,11 @@ pub async fn run_swe_eval(mut cfg: SweEvalConfig) -> Result<SweEvalReport, Strin
     {
         return Err("replay reads existing artifacts and cannot launch another agent or overwrite artifacts".into());
     }
+    if cfg.require_commit
+        && (cfg.replay_dir.is_some() || cfg.external_agent.is_some() || cfg.pi_cli.is_some())
+    {
+        return Err("--swe-require-commit needs a live Elfin workspace".into());
+    }
     let loopback = cfg.replay_dir.is_some() || is_loopback(&cfg.base_url);
     if let Some(cli) = &cfg.pi_cli {
         let base_trimmed = cfg.base_url.trim();
@@ -945,6 +951,18 @@ pub async fn run_swe_eval(mut cfg: SweEvalConfig) -> Result<SweEvalReport, Strin
         },
         tasks_total: n,
         tasks_resolved: resolved_cnt,
+        tasks_delivered: cfg.require_commit.then(|| {
+            results
+                .iter()
+                .filter(|t| {
+                    t.resolved
+                        && t.attribution
+                            .as_ref()
+                            .and_then(|a| a.delivery.as_ref())
+                            .is_some_and(|d| d.clean && d.head_changed && d.branch.is_some())
+                })
+                .count()
+        }),
         resolved_rate,
         mean_f2p_pass_rate: mean_f2p,
         mean_p2p_pass_rate: mean_p2p,

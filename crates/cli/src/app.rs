@@ -262,6 +262,7 @@ async fn bootstrap_app_inner(
             workspace_root: Some(ws.to_owned()),
             extra_read_roots: args.extra_read_dirs.clone(),
             enable_shell: initial_shell_enabled,
+            commit_base: args.commit_base.clone(),
             project_instructions: !args.system_explicit,
             ..Default::default()
         };
