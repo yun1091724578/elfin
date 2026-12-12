@@ -4,6 +4,8 @@
 
 ## 验证与交付耗时
 
+[限时任务对照实验](verification-delivery.md)记录了三批运行的验收、交付和资源开销。
+
 在仓库根目录运行 `python -B eval-harness/trace_timing.py <events.jsonl> [其他轨迹文件]`。每个文件应包含单次运行。输出为每次运行一行 JSON，不输出工具参数或文件内容。
 
 - `terminal_observed` 表示读到终态。缺少终态的轨迹可能被截断，不能推断最终交付。

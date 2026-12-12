@@ -77,7 +77,6 @@ impl RunExecution {
         )
         .with_observers(rt.ctx.clone(), rt.policies.observers.clone());
         let state = RunState {
-            tool_time_left: Default::default(),
             budget: BudgetGuard::new(plan.budget, rt.cancel, wall_deadline, plan.soft_budget),
             journal: SessionJournal::new(
                 plan.session_id.clone(),

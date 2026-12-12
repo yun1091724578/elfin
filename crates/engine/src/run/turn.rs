@@ -729,7 +729,7 @@ async fn project_context_step(
             }
             Some(attempt) => env.policies.context.on_context_overflow(view, attempt),
         };
-    let mut res = tokio::select! {
+    let res = tokio::select! {
         biased;
         _ = state.budget.cancelled() => {
             cancel.cancel();
@@ -757,9 +757,6 @@ async fn project_context_step(
         }
         out = fut => out,
     };
-    if let Ok(Some(prepared)) = &mut res {
-        state.project_tool_times(&mut prepared.context.messages);
-    }
     match (overflow_attempt, res) {
         (None, Ok(Some(prepared))) => {
             if let Some(usage) = &prepared.summarizer_usage {

@@ -233,13 +233,12 @@ async fn run_single_swe_task_inner(
         )
     };
     let prompt = format!(
-        "Task `{}` ({}):\n\n{}\n\nEnvironment & Budget:\n- Initial Git commit: {}\n- OS shell: {}\n- Budget: {}ms total including generation and tools, max_turns={}, max_tool_calls={}\n{}\nImplement the requested changes, keep the git diff clean (source + requested tests only, no stray cache/temp files), and verify existing tests and new behavior pass.",
+        "Task `{}` ({}):\n\n{}\n\nEnvironment & Budget:\n- Initial Git commit: {}\n- OS shell: {}\n- Budget: max_turns={}, max_tool_calls={}\n{}\nImplement the requested changes, keep the git diff clean (source + requested tests only, no stray cache/temp files), and verify existing tests and new behavior pass.",
         spec.task_id,
         spec.language,
         instruction,
         spec.base_commit,
         shell_platform,
-        cfg.max_wall_time_ms,
         cfg.max_turns,
         cfg.max_tool_calls,
         env_section

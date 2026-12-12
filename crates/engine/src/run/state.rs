@@ -9,10 +9,7 @@ use crate::run::journal::SessionJournal;
 use crate::run::settle::TurnDirective;
 use crate::session::Clock;
 use corin::core::scope_correlation;
-use elfin_ir::{
-    AssistantMessage, Message, ToolChoice, ToolResultMessage, TurnBudget, Usage, UserContent,
-    WireStreamOptions,
-};
+use elfin_ir::{AssistantMessage, ToolChoice, TurnBudget, Usage, UserContent, WireStreamOptions};
 use std::future::Future;
 use std::time::Duration;
 
@@ -45,9 +42,6 @@ pub(crate) struct FrozenRunPlan {
 
 pub(crate) struct RunState {
     pub(crate) budget: BudgetGuard,
-    /// One monotonic reading per batch, keyed by its final canonical call ID.
-    /// Run-local so a resumed session never inherits an earlier deadline.
-    pub(crate) tool_time_left: std::collections::HashMap<String, u64>,
     pub(crate) journal: SessionJournal,
     pub(crate) sink: EventSink,
     pub(crate) cumulative_usage: Usage,
@@ -60,32 +54,6 @@ pub(crate) struct RunState {
 }
 
 impl RunState {
-    pub(crate) fn stage_tool_results(&mut self, results: Vec<ToolResultMessage>) {
-        if let (Some(last), Some(left)) = (results.last(), self.budget.remaining_wall()) {
-            self.tool_time_left
-                .insert(last.tool_call_id.clone(), left.as_secs());
-        }
-        self.journal.stage_tool_results(results);
-    }
-
-    /// Reuse the original reading across retries and subsequent requests to
-    /// preserve the cached prefix without saving clock data in the session.
-    pub(crate) fn project_tool_times(&self, messages: &mut [Message]) {
-        if self.tool_time_left.is_empty() {
-            return;
-        }
-        for message in messages {
-            let Message::ToolResult(result) = message else {
-                continue;
-            };
-            if let Some(seconds) = self.tool_time_left.get(&result.tool_call_id) {
-                result.content.push(UserContent::text(format!(
-                    "\n[Run time remaining at tool completion: {seconds}s including generation and tools]"
-                )));
-            }
-        }
-    }
-
     /// Classify a `SessionJournal` persistence failure uniformly: if the run was aborted
     /// (`Cancelled` or `WallTime`), append `<turn_aborted>` and flush any staged deltas
     /// (including completed `ToolResult`s) via `lifecycle_cancel` so no dangling `ToolCall`

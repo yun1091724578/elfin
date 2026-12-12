@@ -304,22 +304,6 @@ def probe(exe, root, server, *, isolate=False):
         and results["B_clean_normal"]["tool_shell"]
     )
 
-    marker = "[Run time remaining at tool completion:"
-    session = ("--session-id", "bounded_run")
-    run("bounded", b, "inspect", *session, "--max-wall-time-ms", "60000", read=2)
-    initial, first, second = [r["messages"] for r in server.requests]
-    assert marker not in json.dumps(initial)
-    for messages in (first, second):
-        assert messages[-1]["role"] == "tool"
-        assert marker in messages[-1]["content"]
-    assert second[:len(first)] == first
-    assert json.dumps(second).count(marker) == 2
-    assert not any(marker in p.read_text(encoding="utf-8-sig")
-                   for p in (root / "sessions").rglob("*.jsonl"))
-    run("unbounded", b, "inspect again", *session, read=True)
-    assert marker not in json.dumps(server.requests)
-    out.append({"case": "wall_clock_is_request_local", "passed": True})
-
     def scripted(label, steps):
         return run(
             label,
