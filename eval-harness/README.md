@@ -1,5 +1,7 @@
 # elfin-cli 指标能力实测 harness
 
+[Git 工具能力消融实验](git-tool-ablation.md)记录了两项真实仓库任务的实验设计、补丁验收和提交结果。
+
 ## 真实 CLI 离线回归
 
 从仓库根目录构建 `elfin-cli` 后，将当前构建的可执行文件路径传给 `python -B eval-harness/probe_cli.py <elfin 可执行文件>`。测试只需要 Python 标准库。请保留断言，避免使用 `python -O`。
