@@ -12,14 +12,7 @@ use serde_json::{json, Value};
 use tokio::time::{Duration, Instant};
 
 /// Shared usage guidance for coding clients that enable the shell tool.
-pub const GIT_CHECK_GUIDANCE: &str = concat!(
-    "Identify required outcomes, including any requested branch or commit, before editing. ",
-    "Check each required behavior through its public interface. Exercise distinct execution paths and assert observable results against the request, even when existing tests pass. ",
-    "Spend remaining time on uncovered risks and required regressions. Allow time for review and delivery before starting slow checks. ",
-    "If a commit was requested, review the diff and commit scoped, verified changes. Preserve unrelated edits. ",
-    "For a baseline use a disposable checkout with relative paths and verify import origins. ",
-    "Example: command=python, argv=[\"-m\",\"pytest\"], baseline_commit=<initial full hash>."
-);
+pub const GIT_CHECK_GUIDANCE: &str = "For Git comparisons record the initial full commit. For baseline checks use a disposable checkout instead of stashing or switching the working tree. Set command to the executable and argv to its arguments only. Add baseline_commit for the baseline, or delivery_base for a requested commit on the working tree. Both take the initial full hash. Use relative paths and verify import origins. Commit scoped, verified work when requested before optional exploration, preserve unrelated edits and recheck status after further changes.";
 
 fn fail(reason: impl Into<String>) -> ToolExecOutcome {
     ToolExecOutcome::Completed(ToolExecutionOutput::err_text(reason.into()))
