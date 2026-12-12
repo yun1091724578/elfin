@@ -150,6 +150,9 @@ impl ToolSpec {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ToolExecutionRequest {
+    /// Host facts, separate from model-supplied arguments.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<ToolExecutionScope>,
     pub tool_call_id: String,
     pub name: String,
     pub arguments: Value,
@@ -163,6 +166,75 @@ pub struct ToolExecutionRequest {
     /// Optional owning run ID for correlation and scoped resource tracking.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_id: Option<String>,
+}
+
+/// Fingerprints of intact context blocks in the actual provider projection.
+/// These identify observations, never capabilities or authorization.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ToolExecutionScope {
+    pub instance: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub visible: std::collections::BTreeSet<u64>,
+}
+
+impl ToolExecutionScope {
+    pub const PREFIX: &'static str = "[tool context] ";
+    pub fn is_context(block: &UserContent) -> bool {
+        matches!(block,UserContent::Text{text} if text.starts_with(Self::PREFIX))
+    }
+
+    /// Small intact pages fit the minimum tool budget with room for status.
+    /// Bind every page to its source revision so a changed file invalidates
+    /// all old receipts, even for pages whose bytes did not change.
+    pub fn pages(text: &str) -> Vec<String> {
+        const PAGE: usize = 704;
+        if text.len() <= PAGE {
+            return vec![format!("{}{text}", Self::PREFIX)];
+        }
+        let revision = Self::fingerprint(text);
+        let mut pages = Vec::new();
+        let mut offset = 0;
+        while offset < text.len() {
+            let end = text.floor_char_boundary((offset + PAGE).min(text.len()));
+            pages.push(format!(
+                "{}[{revision:016x} bytes {offset}..{end}/{}]\n{}",
+                Self::PREFIX,
+                text.len(),
+                &text[offset..end]
+            ));
+            offset = end;
+        }
+        pages
+    }
+
+    pub fn fingerprint(text: &str) -> u64 {
+        text.as_bytes()
+            .iter()
+            .fold(0xcbf29ce484222325u64, |acc, b| {
+                (acc ^ u64::from(*b)).wrapping_mul(0x100000001b3)
+            })
+    }
+    pub fn projected(instance: Option<u64>, messages: &[Message]) -> Self {
+        let mut scope = Self {
+            instance,
+            ..Self::default()
+        };
+        for msg in messages.iter().rev() {
+            if let Message::ToolResult(result) = msg {
+                for block in &result.content {
+                    if let crate::types::UserContent::Text { text } = block {
+                        if text.starts_with(Self::PREFIX) {
+                            scope.visible.insert(Self::fingerprint(text));
+                            if scope.visible.len() >= 512 {
+                                return scope;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        scope
+    }
 }
 
 /// Response payload returned by `tools@1::execute`.
@@ -424,6 +496,9 @@ pub const SESSION_SERVICE_KEY: &str = "session@1";
 /// Persisted state of a single agent session, versioned for optimistic concurrency control (CAS).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SessionRecord {
+    /// Storage incarnation, independent of the reusable user-facing session ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance: Option<u64>,
     /// Monotonic revision bumped on every committed mutation (`0` for a brand-new/empty session).
     #[serde(default)]
     pub version: u64,
@@ -440,6 +515,13 @@ pub struct SessionRecord {
     pub usage_checkpoint: Option<crate::context::UsageCheckpoint>,
 }
 
+impl SessionRecord {
+    pub fn new_instance() -> u64 {
+        use std::hash::BuildHasher;
+        std::collections::hash_map::RandomState::new().hash_one(std::process::id())
+    }
+}
+
 fn deserialize_explicit_option<'de, D, T>(
     deserializer: D,
 ) -> std::result::Result<Option<Option<T>>, D::Error>
@@ -453,6 +535,9 @@ where
 /// Incremental append delta written to `SessionStore::append` / `session@1::append` (O(delta)).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SessionAppend {
+    /// Proposed on creation, then checked together with expected_version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance: Option<u64>,
     /// When `Some(prompt)`, updates the stored session `system_prompt` (`Some(None)` explicitly
     /// clears it, `Some(Some(s))` sets it); `None` (field omitted on wire) leaves it unchanged.
     #[serde(
@@ -530,6 +615,8 @@ pub struct SessionCountResponse {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionListResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest: Option<String>,
     pub session_ids: Vec<String>,
 }
 

@@ -5,7 +5,7 @@
 //!
 //! Usage (Windows GNU):
 //!   $env:DEEPSEEK_API_KEY = "sk-..."
-//!   .\cargo.cmd run --locked -p elfin-engine --example chat_repl
+//!   .\cargo.cmd run --locked -p elfin-integration-tests --example chat_repl
 //!
 //! Optional flags:
 //!   --model <deepseek-chat|deepseek-reasoner>  (default: deepseek-chat)
@@ -28,7 +28,7 @@ use elfin_contracts::{EngineContractClient, SessionContractClient};
 use elfin_engine::{
     AgentEvent, ApprovalDecision, ApprovalProvider, AssistantMessageEvent, EnginePlugin,
     EngineResult, RunRequest, RunStatus, SessionApprovalPlugin, SessionApprovalService,
-    SessionForkRequest, SessionRequest, ToolCallContext,
+    SessionForkRequest, ToolCallContext,
 };
 use elfin_ir::SessionRepairRequest;
 use elfin_provider::ProviderPlugin;
@@ -583,7 +583,7 @@ async fn run_main_with_app(app: &App, args: CliArgs) -> Result<(), String> {
     let mut current_model = args.model;
     println!("elfin DeepSeek REPL (model={current_model}, session={session_id})");
     println!(
-        "Commands: /model <id> | /image <path> [prompt] | /sessions | /fork <new_id> | /delete <id> | /reset | /exit\n"
+        "Commands: /model <id> | /image <path> [prompt] | /sessions | /fork <new_id> | /delete <id> | /exit\n"
     );
 
     loop {
@@ -600,18 +600,6 @@ async fn run_main_with_app(app: &App, args: CliArgs) -> Result<(), String> {
         }
         if trimmed == "/exit" || trimmed == "/quit" {
             break;
-        }
-        if trimmed == "/reset" {
-            match engine
-                .reset_session(SessionRequest {
-                    session_id: session_id.clone(),
-                })
-                .await
-            {
-                Ok(_) => println!("  [session reset]"),
-                Err(err) => eprintln!("  [reset error] {err}"),
-            }
-            continue;
         }
         if trimmed == "/sessions" {
             match engine.list_sessions().await {

@@ -9,7 +9,7 @@ use crate::rules::{
 };
 use crate::store::{DecisionTokenStore, SessionRuleStore};
 use corin::core::sync::{Mutex, RwLock};
-use corin::core::{CallOptions, CancelToken, Ctx, ErrorPayload};
+use corin::core::{Ctx, ErrorPayload};
 use corin::CallContext;
 use elfin_contracts::{ApprovalContractClient, PermissionContract};
 use elfin_ir::{
@@ -32,33 +32,29 @@ pub(crate) type AuditSender = Arc<Mutex<Option<tokio::sync::mpsc::Sender<String>
 /// fails closed whenever `permission@1` is unmounted.
 #[derive(Clone, Default)]
 pub struct PermissionServiceHandle {
-    inner: Arc<RwLock<Option<Arc<PermissionService>>>>,
+    mounted: corin::Mounted<PermissionService>,
+    fixed: Option<Arc<PermissionService>>,
 }
 
 impl PermissionServiceHandle {
     pub fn empty() -> Self {
         Self::default()
     }
-
     pub fn static_service(service: Arc<PermissionService>) -> Self {
         Self {
-            inner: Arc::new(RwLock::new(Some(service))),
+            fixed: Some(service),
+            ..Self::default()
         }
     }
-
     pub fn current(&self) -> Option<Arc<PermissionService>> {
-        self.inner.read().clone()
+        self.fixed.clone().or_else(|| self.mounted.current())
     }
-
-    pub(crate) fn set(&self, service: Arc<PermissionService>) {
-        *self.inner.write() = Some(service);
-    }
-
-    pub(crate) fn clear_if_same(&self, service: &Arc<PermissionService>) {
-        let mut guard = self.inner.write();
-        if guard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, service)) {
-            *guard = None;
-        }
+    pub(crate) fn publish(
+        &self,
+        ctx: &corin::core::Ctx,
+        service: Arc<PermissionService>,
+    ) -> corin::core::Result<()> {
+        self.mounted.publish(ctx, service)
     }
 }
 
@@ -420,10 +416,11 @@ impl PermissionService {
 
     async fn evaluate_inner(
         &self,
-        cancel: CancelToken,
-        correlation_id: Option<&str>,
+        ctx: &CallContext,
         req: PermissionCheckRequest,
     ) -> std::result::Result<PermissionDecision, Box<ErrorPayload>> {
+        let cancel = ctx.cancel();
+        let correlation_id = ctx.correlation_id();
         if cancel.is_cancelled() {
             return Err(Box::new(cancel_payload("permission evaluation cancelled")));
         }
@@ -502,9 +499,7 @@ impl PermissionService {
                             decision_token: Some(tok),
                         });
                     }
-                    match classify_tool_call(&self.plugin_ctx, &cfg, &req, &cancel, correlation_id)
-                        .await
-                    {
+                    match classify_tool_call(&self.plugin_ctx, &cfg, &req, ctx).await {
                         ClassifierVerdict::Safe { reason } => {
                             self.classifier_cache.lock().insert(cache_key, reason);
                             let tok = self.tokens.issue(
@@ -593,10 +588,7 @@ impl PermissionService {
             risk_reason,
             switchable_modes,
         };
-        let mut opts = CallOptions::new().with_cancel(cancel.clone());
-        if let Some(cid) = correlation_id {
-            opts = opts.with_correlation_id(cid);
-        }
+        let opts = ctx.child_options();
         let client = ApprovalContractClient::new(&self.plugin_ctx).with_options(opts);
         match client.decide(approval_req).await {
             Ok(resp) => {
@@ -717,11 +709,7 @@ impl PermissionContract for PermissionService {
         ctx: CallContext,
         req: PermissionCheckRequest,
     ) -> std::result::Result<PermissionDecision, ErrorPayload> {
-        let cancel = ctx.cancel().clone();
-        let cid = ctx.correlation_id().map(str::to_string);
-        self.evaluate_inner(cancel, cid.as_deref(), req)
-            .await
-            .map_err(|e| *e)
+        self.evaluate_inner(&ctx, req).await.map_err(|e| *e)
     }
 
     async fn get_mode(

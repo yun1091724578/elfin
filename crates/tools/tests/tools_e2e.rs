@@ -59,6 +59,7 @@ fn text_of(out: &elfin_tools::ToolExecutionOutput) -> String {
 
 fn exec_req(name: &str, arguments: Value) -> ToolExecutionRequest {
     ToolExecutionRequest {
+        scope: None,
         tool_call_id: format!("call_{name}"),
         name: name.to_string(),
         arguments,
@@ -985,48 +986,8 @@ async fn t8_edit_file_atomic_multi_hunk_and_overwrite() {
     assert!(missing_overwrite.is_error);
 }
 
-#[tokio::test]
-async fn t9_search_files_context_lines_and_sorted_listing() {
-    let ws = TempWorkspace::new("search_ctx");
-    std::fs::write(ws.path().join("z.txt"), "one\n").unwrap();
-    std::fs::write(ws.path().join("a.txt"), "two\n").unwrap();
-    std::fs::write(
-        ws.path().join("code.rs"),
-        "fn a() {}\n// hit 1\nlet x = 1;\n// hit 2\nlet y = 2;\nfn mid1() {}\nfn mid2() {}\nfn mid3() {}\n// hit 3\nfn b() {}\n",
-    )
-    .unwrap();
-
-    let svc = ToolsService::new(ToolsPluginConfig::default().with_workspace_root(ws.path_str()))
-        .expect("create tools service");
-
-    // Deterministic sorted listing when query is omitted.
-    let list_out = svc
-        .execute(exec_req("search_files", json!({})), CancelToken::new())
-        .await;
-    assert!(!list_out.is_error);
-    let list_text = text_of(&list_out);
-    let listed: Vec<&str> = list_text.lines().collect();
-    assert_eq!(listed, vec!["a.txt", "code.rs", "z.txt"]);
-
-    // Context lines merge adjacent hits (lines 2 and 4 with ctx=1) and separate disjoint hit (line 9) with `--`.
-    let ctx_out = svc
-        .execute(
-            exec_req(
-                "search_files",
-                json!({ "query": "hit", "glob": "*.rs", "context_lines": 1 }),
-            ),
-            CancelToken::new(),
-        )
-        .await;
-    assert!(!ctx_out.is_error);
-    let txt = text_of(&ctx_out);
-    assert!(txt.contains("code.rs:1- fn a() {}"), "{txt}");
-    assert!(txt.contains("code.rs:2: // hit 1"), "{txt}");
-    assert!(txt.contains("code.rs:3- let x = 1;"), "{txt}");
-    assert!(txt.contains("code.rs:4: // hit 2"), "{txt}");
-    assert!(txt.contains("\n--\n"), "{txt}");
-    assert!(txt.contains("code.rs:9: // hit 3"), "{txt}");
-}
+#[path = "tools_e2e/search.rs"]
+mod search;
 
 #[tokio::test]
 async fn t10_read_file_outline_and_shell_max_timeout() {
@@ -1753,7 +1714,28 @@ async fn step2a_bg_process_start_poll_kill_session_isolation_and_close_reap() {
         Some(true)
     );
 
-    // 5. Start a second background process and verify App::close() reaps it cleanly without hang.
+    // Releasing a logical ID retires all its instances and leaves unrelated sessions alone.
+    let scope = elfin_ir::ToolExecutionScope {
+        instance: Some(42),
+        ..Default::default()
+    };
+    let mut req = exec_req("proc_start", json!({ "command": bg_cmd }));
+    req.session_id = Some("scoped".into());
+    req.scope = Some(scope.clone());
+    let running = client.execute(req).await.unwrap();
+    let id = running.metadata.as_ref().unwrap()["proc_id"]
+        .as_str()
+        .unwrap();
+    let mut poll = exec_req("proc_poll", json!({"proc_id":id, "wait_ms":0}));
+    poll.session_id = Some("scoped".into());
+    poll.scope = Some(scope);
+    client.release_session("other".into()).await.unwrap();
+    assert!(!client.execute(poll.clone()).await.unwrap().is_error);
+    client.release_session("scoped".into()).await.unwrap();
+    client.release_session("scoped".into()).await.unwrap();
+    assert!(text_of(&client.execute(poll).await.unwrap()).contains("not found"));
+
+    // App::close also reaps the remaining process without hanging.
     let mut start2_req = exec_req("proc_start", json!({ "command": bg_cmd }));
     start2_req.session_id = Some("sess-a".to_string());
     let started2 = client.execute(start2_req).await.expect("proc_start 2 rpc");
@@ -1874,3 +1856,86 @@ async fn extra_read_roots_allow_readonly_inspection_and_block_all_mutations() {
         .await;
     assert!(forbidden_read.is_error, "{}", text_of(&forbidden_read));
 }
+
+#[tokio::test]
+async fn legacy_request_cannot_silently_skip_local_guidance() {
+    let ws = TempWorkspace::new("legacy-guidance");
+    let dir = ws.path().join("sub");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("AGENTS.md"), "read these rules").unwrap();
+    let svc = ToolsService::new(ToolsPluginConfig {
+        workspace_root: Some(ws.path_str()),
+        project_instructions: true,
+        ..Default::default()
+    })
+    .unwrap();
+    let mut request = exec_req("write_file", json!({"path":"sub/new.txt","content":"ok"}));
+    request.session_id = Some("s".into());
+    request.run_id = Some("r".into());
+    let result = svc.execute(request.clone(), CancelToken::new()).await;
+    assert!(result.is_error && text_of(&result).contains("execution scope"));
+    assert!(!dir.join("new.txt").exists());
+    let mut scope = elfin_ir::ToolExecutionScope::default();
+    for block in result
+        .content
+        .iter()
+        .filter(|b| elfin_ir::ToolExecutionScope::is_context(b))
+    {
+        if let UserContent::Text { text } = block {
+            scope
+                .visible
+                .insert(elfin_ir::ToolExecutionScope::fingerprint(text));
+        }
+    }
+    request.scope = Some(scope);
+    assert!(!svc.execute(request, CancelToken::new()).await.is_error);
+    assert_eq!(std::fs::read(dir.join("new.txt")).unwrap(), b"ok");
+}
+
+#[tokio::test]
+async fn repeated_writes_make_progress_only_while_guidance_is_arriving() {
+    let ws = TempWorkspace::new("paged-rules");
+    let dir = ws.path().join("sub");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("AGENTS.md"), "review\n".repeat(580)).unwrap();
+    let mut tape = Vec::new();
+    for i in 0..7 {
+        let id = format!("write-{i}");
+        tape.push(openai_tool_calls_tape(&[(
+            &id,
+            "write_file",
+            json!({"path":"sub/result.txt","content":"done"}).to_string(),
+        )]));
+    }
+    tape.push(openai_text_tape("finished"));
+    let app = App::new();
+    let replay = Arc::new(TapeReplayTransport::new(tape));
+    app.plugin(
+        Arc::new(ProviderPlugin::with_transport(replay)),
+        json!({
+            "providers":{"oai":{"api":"openai-completions","base_url":"http://mock.local/v1"}},
+            "models":{"m":{"id":"gpt-4o","provider":"oai"}},"default_model":"m"
+        }),
+    )
+    .await
+    .unwrap();
+    app.plugin(
+        Arc::new(ToolsPlugin::new()),
+        json!({"workspace_root":ws.path_str(),"project_instructions":true}),
+    )
+    .await
+    .unwrap();
+    let engine = Arc::new(EnginePlugin::new());
+    app.plugin(engine.clone(),json!({"approval_mode":"allow_all","max_tool_output_bytes":1024,"max_turn_tool_output_bytes":1024})).await.unwrap();
+    let result = engine
+        .service()
+        .unwrap()
+        .run(RunRequest::user_text("pages", "write result"), None)
+        .await
+        .unwrap();
+    assert_eq!(result.status, RunStatus::Completed);
+    assert_eq!(std::fs::read(dir.join("result.txt")).unwrap(), b"done");
+    app.close().await;
+}
+#[path = "tools_e2e/verification.rs"]
+mod verification;

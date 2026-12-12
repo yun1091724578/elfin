@@ -3,15 +3,14 @@ use crate::config::{
     ToolsPluginConfig, TOOLS_VOLATILE_PATHS,
 };
 use crate::service::{ToolsService, TOOLS_SERVICE_KEY};
-use corin::core::sync::RwLock;
-use corin::core::{BoxFuture, Config, Ctx, Disposable, Plugin, ValidationError};
+use corin::core::{BoxFuture, Config, Ctx, Plugin, ValidationError};
 use elfin_contracts::ToolsContractService;
 use elfin_ir::SESSION_SERVICE_KEY;
 use std::sync::Arc;
 
 /// Corin Tier-1 plugin mounting [`ToolsService`] on service key `"tools@1"`.
 pub struct ToolsPlugin {
-    mounted: Arc<RwLock<Option<Arc<ToolsService>>>>,
+    mounted: corin::Mounted<ToolsService>,
 }
 
 impl Default for ToolsPlugin {
@@ -23,21 +22,18 @@ impl Default for ToolsPlugin {
 impl ToolsPlugin {
     pub fn new() -> Self {
         Self {
-            mounted: Arc::new(RwLock::new(None)),
+            mounted: Default::default(),
         }
     }
 
     /// Host-side control-plane handle to the currently mounted [`ToolsService`].
     pub fn service(&self) -> Option<Arc<ToolsService>> {
-        self.mounted.read().clone()
+        self.mounted.current()
     }
 
     /// Read the live `enable_shell` setting of the currently mounted [`ToolsService`].
     pub fn enable_shell(&self) -> Option<bool> {
-        self.mounted
-            .read()
-            .as_ref()
-            .map(|s| s.config().enable_shell)
+        self.mounted.current().map(|s| s.config().enable_shell)
     }
 }
 
@@ -96,7 +92,7 @@ impl Plugin for ToolsPlugin {
     }
 
     fn apply(&self, ctx: Ctx, config: Config) -> BoxFuture<corin::core::Result<()>> {
-        let mounted = Arc::clone(&self.mounted);
+        let mounted = self.mounted.clone();
         Box::pin(async move {
             let parsed: ToolsPluginConfig = if config.is_null() {
                 ToolsPluginConfig::default()
@@ -112,16 +108,7 @@ impl Plugin for ToolsPlugin {
             );
             ToolsContractService::provide(&ctx, Arc::clone(&service))?;
             ToolsService::attach_local_lifecycle(&service, &ctx)?;
-            *mounted.write() = Some(Arc::clone(&service));
-            let cleanup_mounted = Arc::clone(&mounted);
-            ctx.effect(move |_| {
-                Disposable::sync(move || {
-                    let mut guard = cleanup_mounted.write();
-                    if guard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &service)) {
-                        *guard = None;
-                    }
-                })
-            });
+            mounted.publish(&ctx, service)?;
             Ok(())
         })
     }

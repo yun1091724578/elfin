@@ -13,6 +13,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 struct StoredSession {
+    instance: u64,
+    last_write_seq: u64,
     version: u64,
     system_prompt: Option<String>,
     messages: Vec<Message>,
@@ -39,6 +41,16 @@ impl InMemorySessionStore {
     }
 }
 
+fn idle_victim(
+    map: &BTreeMap<String, StoredSession>,
+    protected: &HashSet<String>,
+) -> Option<String> {
+    map.iter()
+        .filter(|(id, _)| !protected.contains(*id))
+        .min_by_key(|(_, entry)| entry.last_access_seq.load(Ordering::Relaxed))
+        .map(|(id, _)| id.clone())
+}
+
 impl SessionStore for InMemorySessionStore {
     fn load(&self, session_id: &str) -> BoxFuture<EngineResult<Option<SessionRecord>>> {
         let sessions = Arc::clone(&self.sessions);
@@ -51,6 +63,7 @@ impl SessionStore for InMemorySessionStore {
                     .last_access_seq
                     .store(Self::next_access_seq(&access_seq), Ordering::Relaxed);
                 SessionRecord {
+                    instance: Some(entry.instance),
                     version: entry.version,
                     system_prompt: entry.system_prompt.clone(),
                     messages: entry.messages.clone(),
@@ -76,7 +89,9 @@ impl SessionStore for InMemorySessionStore {
             let seq = Self::next_access_seq(&access_seq);
             match map.get_mut(&session_id) {
                 Some(entry) => {
-                    if entry.version != expected_version {
+                    if entry.version != expected_version
+                        || delta.instance.is_some_and(|id| id != entry.instance)
+                    {
                         Err(EngineError::new(
                             EngineErrorKind::SessionBusy,
                             format!(
@@ -93,6 +108,9 @@ impl SessionStore for InMemorySessionStore {
                         }
                         if let Some(usage_checkpoint) = delta.set_usage_checkpoint {
                             entry.usage_checkpoint = usage_checkpoint;
+                        }
+                        if !delta.messages.is_empty() {
+                            entry.last_write_seq = seq;
                         }
                         entry.messages.extend(delta.messages);
                         entry.version = entry.version.saturating_add(1);
@@ -115,6 +133,10 @@ impl SessionStore for InMemorySessionStore {
                         map.insert(
                             session_id,
                             StoredSession {
+                                instance: delta
+                                    .instance
+                                    .unwrap_or_else(SessionRecord::new_instance),
+                                last_write_seq: seq,
                                 version: 1,
                                 system_prompt,
                                 messages: delta.messages,
@@ -150,28 +172,36 @@ impl SessionStore for InMemorySessionStore {
         Box::pin(async move { Ok(sessions.read().contains_key(&session_id)) })
     }
 
+    fn idle_candidate(
+        &self,
+        protected_ids: &HashSet<String>,
+    ) -> BoxFuture<EngineResult<Option<String>>> {
+        let sessions = Arc::clone(&self.sessions);
+        let protected = protected_ids.clone();
+        Box::pin(async move {
+            let map = sessions.read();
+            Ok(idle_victim(&map, &protected))
+        })
+    }
+
     fn evict_idle(&self, protected_ids: &HashSet<String>) -> BoxFuture<EngineResult<bool>> {
         let sessions = Arc::clone(&self.sessions);
         let protected = protected_ids.clone();
         Box::pin(async move {
             let mut map = sessions.write();
-            let victim = map
-                .iter()
-                .filter(|(id, _)| !protected.contains(*id))
-                .min_by_key(|(_, entry)| entry.last_access_seq.load(Ordering::Relaxed))
-                .map(|(id, _)| id.clone());
-            let evicted = match victim {
-                Some(id) => map.remove(&id).is_some(),
-                None => false,
-            };
-            Ok(evicted)
+            Ok(idle_victim(&map, &protected).is_some_and(|id| map.remove(&id).is_some()))
         })
     }
 
-    fn list_sessions_with_ctx(
+    fn list_sessions_with_ctx(&self, ctx: &StoreCallCtx) -> BoxFuture<EngineResult<Vec<String>>> {
+        let future = self.directory_with_ctx(ctx);
+        Box::pin(async move { Ok(future.await?.session_ids) })
+    }
+
+    fn directory_with_ctx(
         &self,
         call_ctx: &StoreCallCtx,
-    ) -> BoxFuture<EngineResult<Vec<String>>> {
+    ) -> BoxFuture<EngineResult<elfin_ir::SessionListResponse>> {
         if call_ctx.cancel.is_cancelled() {
             return Box::pin(async {
                 Err(EngineError::cancelled(
@@ -180,7 +210,17 @@ impl SessionStore for InMemorySessionStore {
             });
         }
         let sessions = Arc::clone(&self.sessions);
-        Box::pin(async move { Ok(sessions.read().keys().cloned().collect()) })
+        Box::pin(async move {
+            let map = sessions.read();
+            let latest = map
+                .iter()
+                .max_by_key(|(_, entry)| entry.last_write_seq)
+                .map(|(id, _)| id.clone());
+            Ok(elfin_ir::SessionListResponse {
+                session_ids: map.keys().cloned().collect(),
+                latest,
+            })
+        })
     }
 
     fn fork_with_ctx(
@@ -241,6 +281,8 @@ impl SessionStore for InMemorySessionStore {
             map.insert(
                 target_id,
                 StoredSession {
+                    instance: SessionRecord::new_instance(),
+                    last_write_seq: seq,
                     version: 1,
                     system_prompt,
                     messages,
@@ -486,17 +528,22 @@ impl SessionStore for CorinSessionStore {
         })
     }
 
-    fn list_sessions_with_ctx(
+    fn list_sessions_with_ctx(&self, ctx: &StoreCallCtx) -> BoxFuture<EngineResult<Vec<String>>> {
+        let future = self.directory_with_ctx(ctx);
+        Box::pin(async move { Ok(future.await?.session_ids) })
+    }
+
+    fn directory_with_ctx(
         &self,
         call_ctx: &StoreCallCtx,
-    ) -> BoxFuture<EngineResult<Vec<String>>> {
+    ) -> BoxFuture<EngineResult<elfin_ir::SessionListResponse>> {
         let this = self.clone();
         let ctx = call_ctx.clone();
         Box::pin(async move {
             let resp = this
                 .call_session_client("list", &ctx, |client| async move { client.list().await })
                 .await?;
-            Ok(resp.session_ids)
+            Ok(resp)
         })
     }
 

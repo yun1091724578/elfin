@@ -2,7 +2,7 @@ use crate::config::{
     validate_config, validate_run_request, validate_session_id, validate_steer_request,
     EnginePluginConfig,
 };
-use crate::error::{preserve_remote_error, EngineError, EngineErrorExt, EngineResult};
+use crate::error::{EngineError, EngineErrorExt, EngineResult};
 use crate::policy::EnginePolicies;
 use crate::run::budget::SoftBudgetConfig;
 use crate::run::{execute_run, FrozenRunPlan, LoopRuntime};
@@ -14,15 +14,14 @@ pub use crate::stream_bridge::EngineEventStream;
 use crate::stream_bridge::{drive_engine_contract_stream, EngineStreamDropGuard};
 use corin::core::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use corin::core::{
-    current_correlation_id, CallContext, CallOptions, CancelToken, Ctx, ErrorPayload, Fiber,
-    SpawnScopedError, StreamSink,
+    current_correlation_id, CallContext, CancelToken, Ctx, ErrorPayload, Fiber, SpawnScopedError,
+    StreamSink,
 };
-use elfin_contracts::{EngineContract, PermissionContractClient};
+use elfin_contracts::EngineContract;
 use elfin_ir::{
-    CancelOutcome, CancelRequest, ClearSessionRulesRequest, RunRequest, RunResult,
-    SessionDeleteRequest, SessionDeleteResponse, SessionForkRequest, SessionListResponse,
-    SessionRequest, SessionResetResponse, SessionSnapshot, SteerOutcome, SteerRequest,
-    APPROVAL_SERVICE_KEY, PERMISSION_SERVICE_KEY,
+    CancelOutcome, CancelRequest, RunRequest, RunResult, SessionDeleteRequest,
+    SessionDeleteResponse, SessionForkRequest, SessionListResponse, SessionRequest,
+    SessionResetResponse, SessionSnapshot, SteerOutcome, SteerRequest,
 };
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -134,7 +133,15 @@ impl EngineService {
             lifecycle_cancel,
             config: Arc::new(RwLock::new(config)),
             store,
-            coordinator: Arc::new(SessionCoordinator::new()),
+            coordinator: Arc::new(SessionCoordinator::new({
+                let host = ctx.clone();
+                Arc::new(move |id, store| {
+                    let host = host.clone();
+                    Box::pin(async move {
+                        crate::session_cleanup::release_session_resources(&host, &id, &store).await
+                    })
+                })
+            })),
             clock,
             run_id_gen,
             policies,
@@ -405,120 +412,6 @@ impl EngineService {
             .await
     }
 
-    /// Clear session-scoped authorization rules across both `permission@1` and `approval@1`
-    /// while the caller still holds `SessionMaintenanceGuard`.
-    ///
-    /// Fails loudly (and logs via `ctx.log`) if a mounted service fails or times out so stale
-    /// session grants are never silently left behind for a reused `session_id`.
-    async fn clear_session_authorization_rules(
-        &self,
-        session_id: &str,
-        store_ctx: &StoreCallCtx,
-    ) -> EngineResult<()> {
-        let timeout_dur = store_ctx.timeout.unwrap_or(Duration::from_secs(5));
-        let mut first_err: Option<EngineError> = None;
-
-        let perm_supports_clear = self
-            .ctx
-            .get(PERMISSION_SERVICE_KEY)
-            .and_then(|d| d.adapter())
-            .is_some_and(|iface| iface.has_method("clear_session_rules"));
-        if perm_supports_clear {
-            let client = PermissionContractClient::new(&self.ctx)
-                .with_options(CallOptions::new().with_cancel(store_ctx.cancel.clone()));
-            let call_fut = client.clear_session_rules(ClearSessionRulesRequest {
-                session_id: session_id.to_string(),
-            });
-            match tokio::time::timeout(timeout_dur, call_fut).await {
-                Ok(Ok(_)) => {}
-                Ok(Err(err)) => {
-                    self.ctx.log(
-                        corin::core::Level::Warn,
-                        &format!(
-                            "failed to clear permission@1 session rules for `{session_id}`: {err}"
-                        ),
-                    );
-                    let mapped = if store_ctx.cancel.is_cancelled() {
-                        EngineError::cancelled(format!(
-                            "cancelled clearing permission@1 session rules for `{session_id}`"
-                        ))
-                    } else {
-                        preserve_remote_error(
-                            EngineError::protocol(format!(
-                                "failed to clear permission@1 session rules for `{session_id}`: {err}"
-                            )),
-                            &corin::core::to_error_payload(err.as_ref()),
-                        )
-                    };
-                    first_err = Some(mapped);
-                }
-                Err(_) => {
-                    self.ctx.log(
-                        corin::core::Level::Warn,
-                        &format!(
-                            "timed out clearing permission@1 session rules for `{session_id}`"
-                        ),
-                    );
-                    first_err = Some(EngineError::protocol(format!(
-                        "timed out clearing permission@1 session rules for `{session_id}`"
-                    )));
-                }
-            }
-        }
-
-        let approval_supports_clear = self
-            .ctx
-            .get(APPROVAL_SERVICE_KEY)
-            .and_then(|d| d.adapter())
-            .is_some_and(|iface| iface.has_method("clear_session_rules"));
-        if approval_supports_clear {
-            let client = crate::policy::ApprovalContractClient::new(&self.ctx)
-                .with_options(CallOptions::new().with_cancel(store_ctx.cancel.clone()));
-            let call_fut = client.clear_session_rules(session_id.to_string());
-            match tokio::time::timeout(timeout_dur, call_fut).await {
-                Ok(Ok(_)) => {}
-                Ok(Err(err)) => {
-                    self.ctx.log(
-                        corin::core::Level::Warn,
-                        &format!(
-                            "failed to clear approval@1 session rules for `{session_id}`: {err}"
-                        ),
-                    );
-                    if first_err.is_none() {
-                        first_err = Some(if store_ctx.cancel.is_cancelled() {
-                            EngineError::cancelled(format!(
-                                "cancelled clearing approval@1 session rules for `{session_id}`"
-                            ))
-                        } else {
-                            preserve_remote_error(
-                                EngineError::protocol(format!(
-                                    "failed to clear approval@1 session rules for `{session_id}`: {err}"
-                                )),
-                                &corin::core::to_error_payload(err.as_ref()),
-                            )
-                        });
-                    }
-                }
-                Err(_) => {
-                    self.ctx.log(
-                        corin::core::Level::Warn,
-                        &format!("timed out clearing approval@1 session rules for `{session_id}`"),
-                    );
-                    if first_err.is_none() {
-                        first_err = Some(EngineError::protocol(format!(
-                            "timed out clearing approval@1 session rules for `{session_id}`"
-                        )));
-                    }
-                }
-            }
-        }
-
-        match first_err {
-            Some(err) => Err(err),
-            None => Ok(()),
-        }
-    }
-
     /// Compact an idle session's history via the configured `ContextPolicy` and persist the
     /// resulting `CompactionCheckpoint`.
     pub async fn compact_session(&self, session_id: &str) -> EngineResult<String> {
@@ -563,6 +456,7 @@ impl EngineService {
         if let Some(prepared) = self.policies.context.on_context_overflow(view, 1).await? {
             if let Some(cp) = prepared.new_checkpoint {
                 let delta = elfin_ir::SessionAppend {
+                    instance: record.instance,
                     set_system_prompt: None,
                     messages: Vec::new(),
                     set_compaction: Some(Some(cp.clone())),
@@ -602,9 +496,10 @@ impl EngineService {
             .coordinator
             .acquire_maintenance_guard(session_id, self.store.as_ref(), &store_ctx)
             .await?;
-        self.store.reset_with_ctx(session_id, &store_ctx).await?;
-        self.clear_session_authorization_rules(session_id, &store_ctx)
-            .await
+        self.coordinator
+            .release_resources(session_id, &store_ctx)
+            .await?;
+        self.store.reset_with_ctx(session_id, &store_ctx).await
     }
 
     pub async fn list_sessions(&self) -> EngineResult<Vec<String>> {
@@ -634,10 +529,10 @@ impl EngineService {
             .coordinator
             .acquire_maintenance_guard(session_id, self.store.as_ref(), &store_ctx)
             .await?;
-        let deleted = self.store.delete_with_ctx(session_id, &store_ctx).await?;
-        self.clear_session_authorization_rules(session_id, &store_ctx)
+        self.coordinator
+            .release_resources(session_id, &store_ctx)
             .await?;
-        Ok(deleted)
+        self.store.delete_with_ctx(session_id, &store_ctx).await
     }
 
     pub async fn fork_session(
@@ -737,11 +632,10 @@ impl EngineContract for EngineService {
         &self,
         call_ctx: CallContext,
     ) -> std::result::Result<SessionListResponse, ErrorPayload> {
-        let session_ids = self
-            .list_sessions_with_cancel(Some(call_ctx.cancel()))
+        self.store
+            .directory_with_ctx(&self.store_call_ctx(Some(call_ctx.cancel())))
             .await
-            .map_err(|e| e.to_abi_error_payload())?;
-        Ok(SessionListResponse { session_ids })
+            .map_err(|e| e.to_abi_error_payload())
     }
 
     async fn delete_session(

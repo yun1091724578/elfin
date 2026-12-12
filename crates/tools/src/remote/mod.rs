@@ -10,24 +10,19 @@ use crate::config::{
 use crate::error::{ToolsError, ToolsResult};
 use crate::service::{exec_read_artifact_with_ctx, read_artifact_spec, TOOLS_SERVICE_KEY};
 use crate::wire_dispatch::{
-    cancel_payload, corin_error_to_payload, protocol_payload, send_final_stream_frame,
-    TOOLS_STREAM_WINDOW,
+    cancel_payload, protocol_payload, send_final_stream_frame, TOOLS_STREAM_WINDOW,
 };
 use corin::core::sync::{Mutex, RwLock};
 use corin::core::{
-    BoxFuture, CallContext, Config, Ctx, Disposable, ErrorPayload, Plugin, StreamSink,
-    ValidationError,
+    BoxFuture, CallContext, Config, Ctx, ErrorPayload, Plugin, StreamSink, ValidationError,
 };
 use corin_process::supervisor::{
-    WorkerCallMeta, WorkerSpec, WorkerSupervisor, DEFAULT_BACKOFF_BASE_MS, DEFAULT_BACKOFF_MAX_MS,
+    WorkerSpec, WorkerSupervisor, DEFAULT_BACKOFF_BASE_MS, DEFAULT_BACKOFF_MAX_MS,
     DEFAULT_CIRCUIT_COOLDOWN_MS, DEFAULT_HANDSHAKE_TIMEOUT_MS, DEFAULT_HEARTBEAT_INTERVAL_MS,
     DEFAULT_HEARTBEAT_TIMEOUT_MS, DEFAULT_MAX_RESTARTS_IN_WINDOW, DEFAULT_RESTART_WINDOW_MS,
     DEFAULT_SHUTDOWN_GRACE_MS,
 };
-use corin_process::wire::{
-    WireCallerIdentity, WireErrorCodes, WireErrorPayload, DEFAULT_MAX_FRAME_BYTES,
-    MAX_ALLOWED_FRAME_BYTES,
-};
+use corin_process::wire::{WireErrorCodes, DEFAULT_MAX_FRAME_BYTES, MAX_ALLOWED_FRAME_BYTES};
 use corin_process::{
     strip_windows_verbatim_prefix, JobLimits, ProcessLauncher, SandboxCapabilities,
     SandboxEnforcement, SandboxPolicy,
@@ -41,6 +36,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+/// Enforces per-session execution identity and scoped cleanup.
+pub const SCOPE_CAPABILITY: &str = "elfin.execution_scope.v1";
 pub const WIRE_PROTOCOL_VERSION: &str = "tools-wire/1";
 pub const ERROR_CODE_UNAVAILABLE: &str = "tools.unavailable";
 pub const ERROR_CODE_DISCONNECTED: &str = "tools.disconnected";
@@ -442,50 +439,34 @@ impl RemoteToolsService {
     }
 }
 
-fn build_call_meta(call_ctx: &CallContext, deadline_ms: Option<u64>) -> WorkerCallMeta {
-    WorkerCallMeta {
-        deadline_ms,
-        correlation_id: call_ctx.correlation_id().map(str::to_string),
-        caller: Some(WireCallerIdentity::from(call_ctx.caller())),
-        call_id: (call_ctx.call_id() != 0).then_some(call_ctx.call_id()),
-        parent_call_id: (call_ctx.parent_call_id() != 0).then_some(call_ctx.parent_call_id()),
-    }
-}
-
-fn effective_deadline_ms(call_ctx: &CallContext, req_timeout_ms: Option<u64>) -> Option<u64> {
-    match (call_ctx.deadline_ms(), req_timeout_ms) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (Some(a), None) => Some(a),
-        (None, Some(b)) => Some(b),
-        (None, None) => None,
-    }
-}
-
-fn wire_err_to_payload(err: WireErrorPayload) -> ErrorPayload {
-    corin_error_to_payload(err.to_corin_error().as_ref())
-}
-
 #[corin::service_impl]
 impl ToolsContract for RemoteToolsService {
+    async fn release_session(
+        &self,
+        call_ctx: CallContext,
+        session_id: String,
+    ) -> std::result::Result<(), ErrorPayload> {
+        self.supervisor
+            .forward(
+                &call_ctx,
+                "release_session",
+                serde_json::json!({"session_id":session_id}),
+                None,
+            )
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_corin_payload())
+    }
+
     async fn list(
         &self,
         call_ctx: CallContext,
     ) -> std::result::Result<Vec<ToolSpec>, ErrorPayload> {
-        let meta = build_call_meta(&call_ctx, call_ctx.deadline_ms());
-        let (res, variant_sha) = self
+        let raw = self
             .supervisor
-            .call_with_meta(
-                "list",
-                serde_json::json!({}),
-                meta,
-                call_ctx.cancel(),
-                call_ctx.caller_cancel(),
-            )
-            .await;
-        if let Some(sha) = variant_sha {
-            call_ctx.record_variant_sha256(sha);
-        }
-        let raw = res.map_err(wire_err_to_payload)?;
+            .forward(&call_ctx, "list", serde_json::json!({}), None)
+            .await
+            .map_err(|e| e.to_corin_payload())?;
         let mut specs: Vec<ToolSpec> = serde_json::from_value(raw).map_err(|e| {
             protocol_payload(
                 format!("remote tools@1::list returned invalid ToolSpec list: {e}"),
@@ -521,7 +502,6 @@ impl ToolsContract for RemoteToolsService {
                 };
             }
         }
-        let deadline_ms = effective_deadline_ms(&call_ctx, req.timeout_ms);
         let args = serde_json::to_value(&req).map_err(|e| {
             protocol_payload(
                 format!("failed to serialize tools@1::execute request: {e}"),
@@ -529,21 +509,11 @@ impl ToolsContract for RemoteToolsService {
                 "never",
             )
         })?;
-        let meta = build_call_meta(&call_ctx, deadline_ms);
-        let (res, variant_sha) = self
+        let raw = self
             .supervisor
-            .call_with_meta(
-                "execute",
-                args,
-                meta,
-                call_ctx.cancel(),
-                call_ctx.caller_cancel(),
-            )
-            .await;
-        if let Some(sha) = variant_sha {
-            call_ctx.record_variant_sha256(sha);
-        }
-        let raw = res.map_err(wire_err_to_payload)?;
+            .forward(&call_ctx, "execute", args, req.timeout_ms)
+            .await
+            .map_err(|e| e.to_corin_payload())?;
         serde_json::from_value(raw).map_err(|e| {
             protocol_payload(
                 format!("remote tools@1::execute returned invalid ToolExecutionOutput: {e}"),
@@ -576,7 +546,6 @@ impl ToolsContract for RemoteToolsService {
                 };
             }
         }
-        let deadline_ms = effective_deadline_ms(&call_ctx, req.timeout_ms);
         let args = serde_json::to_value(&req).map_err(|e| {
             protocol_payload(
                 format!("failed to serialize tools@1::execute_stream request: {e}"),
@@ -584,27 +553,20 @@ impl ToolsContract for RemoteToolsService {
                 "never",
             )
         })?;
-        if let Some(sha) = self.supervisor.verified_binary_sha256() {
-            call_ctx.record_variant_sha256(sha);
-        }
-        let meta = build_call_meta(&call_ctx, deadline_ms);
-        let (res, variant_sha) = self
-            .supervisor
-            .call_stream(
+        self.supervisor
+            .forward_stream(
+                &call_ctx,
                 "execute_stream",
                 args,
-                meta,
                 sink,
-                None,
-                TOOLS_STREAM_WINDOW,
-                call_ctx.cancel(),
-                call_ctx.caller_cancel(),
+                corin_process::supervisor::ForwardStream {
+                    limit_ms: req.timeout_ms,
+                    output_schema: None,
+                    window: TOOLS_STREAM_WINDOW,
+                },
             )
-            .await;
-        if let Some(sha) = variant_sha {
-            call_ctx.record_variant_sha256(sha);
-        }
-        res.map_err(wire_err_to_payload)
+            .await
+            .map_err(|e| e.to_corin_payload())
     }
 }
 
@@ -616,7 +578,7 @@ impl ToolsContract for RemoteToolsService {
 /// fail-closed OS execution boundaries when supported.
 pub struct RemoteToolsPlugin {
     launcher: Option<Arc<dyn ProcessLauncher>>,
-    mounted: Arc<RwLock<Option<Arc<RemoteToolsService>>>>,
+    mounted: corin::Mounted<RemoteToolsService>,
 }
 
 impl Default for RemoteToolsPlugin {
@@ -629,7 +591,7 @@ impl RemoteToolsPlugin {
     pub fn new() -> Self {
         Self {
             launcher: None,
-            mounted: Arc::new(RwLock::new(None)),
+            mounted: Default::default(),
         }
     }
 
@@ -640,15 +602,12 @@ impl RemoteToolsPlugin {
 
     /// Host-side control-plane handle to the currently mounted [`RemoteToolsService`].
     pub fn service(&self) -> Option<Arc<RemoteToolsService>> {
-        self.mounted.read().clone()
+        self.mounted.current()
     }
 
     /// Read the live `enable_shell` setting of the currently mounted [`RemoteToolsService`].
     pub fn enable_shell(&self) -> Option<bool> {
-        self.mounted
-            .read()
-            .as_ref()
-            .map(|s| s.config().enable_shell)
+        self.mounted.current().map(|s| s.config().enable_shell)
     }
 }
 
@@ -737,12 +696,7 @@ impl Plugin for RemoteToolsPlugin {
     }
 
     fn apply(&self, ctx: Ctx, config: Config) -> BoxFuture<corin::core::Result<()>> {
-        Self::apply_inner(
-            ctx,
-            config,
-            self.launcher.clone(),
-            Arc::clone(&self.mounted),
-        )
+        Self::apply_inner(ctx, config, self.launcher.clone(), self.mounted.clone())
     }
 }
 
@@ -812,7 +766,11 @@ pub(crate) async fn build_remote_tools_service(
 
     let initial_val = serde_json::to_value(&tools_cfg)
         .map_err(|e| -> corin::core::Error { format!("serialize tools config: {e}").into() })?;
-    let supervisor = WorkerSupervisor::new(spec, initial_val);
+    let supervisor = WorkerSupervisor::with_required_capabilities(
+        spec,
+        initial_val,
+        vec!["release_session".into(), SCOPE_CAPABILITY.into()],
+    );
     supervisor.attach_to_fiber(ctx)?;
 
     if parsed.eager_start {
@@ -836,7 +794,7 @@ impl RemoteToolsPlugin {
         ctx: Ctx,
         config: Config,
         custom_launcher: Option<Arc<dyn ProcessLauncher>>,
-        mounted: Arc<RwLock<Option<Arc<RemoteToolsService>>>>,
+        mounted: corin::Mounted<RemoteToolsService>,
     ) -> BoxFuture<corin::core::Result<()>> {
         Box::pin(async move {
             let parsed: RemoteToolsConfig = if config.is_null() {
@@ -852,16 +810,7 @@ impl RemoteToolsPlugin {
             }
             let service = raw_service;
             ToolsContractService::provide(&ctx, Arc::clone(&service))?;
-            *mounted.write() = Some(Arc::clone(&service));
-            let cleanup_mounted = Arc::clone(&mounted);
-            ctx.effect(move |_| {
-                Disposable::sync(move || {
-                    let mut guard = cleanup_mounted.write();
-                    if guard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &service)) {
-                        *guard = None;
-                    }
-                })
-            });
+            mounted.publish(&ctx, service)?;
             Ok(())
         })
     }

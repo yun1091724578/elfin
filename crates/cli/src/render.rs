@@ -97,7 +97,7 @@ pub struct HeaderState {
     pub workspace: Option<String>,
     pub isolated_tools: bool,
     pub read_only: bool,
-    pub permission_mode: elfin_ir::PermissionMode,
+    pub permission_mode: Option<elfin_ir::PermissionMode>,
     pub total_turns: u32,
     pub total_in: u64,
     pub total_out: u64,
@@ -193,12 +193,12 @@ impl Renderer {
                     ""
                 };
                 let ro = if state.read_only { " | read-only" } else { "" };
-                let perm = state.permission_mode.label();
+                let perm = state.permission_mode.map_or("unknown", |mode| mode.label());
                 self.io.write_out(&format!(
                     "elfin cli | model={model} | session={session_id} | perm={perm} | workspace={ws}{iso}{ro}\n"
                 ));
                 self.io.write_out(
-                    "Commands: /help | /expand | /permissions | /settings | /model <id> | /thinking | /mode <tui|cli|auto> | /clear | /new | /sessions | /fork <id> | /delete <id> | /reset | /exit\n\n",
+                    "Commands: /help | /expand | /permissions | /settings | /model <id> | /thinking | /mode <tui|cli|auto> | /clear | /new | /sessions | /fork <id> | /delete <id> | /exit\n\n",
                 );
                 self.io.flush();
             }
@@ -213,7 +213,7 @@ impl Renderer {
                 } else {
                     ""
                 };
-                let perm = state.permission_mode.label();
+                let perm = state.permission_mode.map_or("unknown", |mode| mode.label());
                 let title = " elfin ";
                 let line1 = format!(
                     "model: {model}  |  session: {session_id}  |  perm: {perm}  |  tools: {} ({ws}){ro_tag}",

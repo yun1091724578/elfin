@@ -6,9 +6,9 @@ use crate::settings::CliSettings;
 use corin::core::{run_blocking_io, CancelToken};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
-
-const MAX_QUICK_SHELL_BYTES: usize = 32 * 1024;
+use std::process::Command;
+#[cfg(not(windows))]
+use std::process::Stdio;
 
 impl CliService {
     /// Validate before transferring ownership of transient UI state.
@@ -219,16 +219,6 @@ impl CliService {
         Ok(selected.and_then(|idx| resp.session_ids.get(idx).cloned()))
     }
 
-    /// Resolve the most recent saved session ID via `engine@1::list_sessions` for `--continue`.
-    pub(crate) async fn resolve_latest_session_id(&self) -> Option<String> {
-        let resp = self
-            .engine
-            .list_sessions_with(self.engine_call_opts())
-            .await
-            .ok()?;
-        resp.session_ids.last().cloned()
-    }
-
     /// Copy UTF-8 text to the OS clipboard off the Tokio executor via `run_blocking_io`.
     pub(crate) async fn copy_to_clipboard(&self, text: String) -> Result<(), String> {
         let cancel = self.lifecycle_cancel.clone();
@@ -237,16 +227,13 @@ impl CliService {
             .map_err(|e| format!("clipboard worker cancelled: {e}"))?
     }
 
-    /// Run a local quick shell command (`!cmd` / `!!cmd`) off the Tokio executor via
-    /// `run_blocking_io`, bounded to `MAX_QUICK_SHELL_BYTES`.
-    pub(crate) async fn run_local_quick_shell(&self, cmd: String) -> Result<(i32, String), String> {
-        let cwd = self.config.workspace_label.as_deref().map(PathBuf::from);
-        let cancel = CancelToken::link_all([&self.lifecycle_cancel]);
-        run_blocking_io(cancel, move |_| {
-            run_local_quick_shell_sync(&cmd, cwd.as_deref())
-        })
-        .await
-        .map_err(|e| format!("local shell worker cancelled: {e}"))?
+    pub(crate) async fn run_local_quick_shell(&self, cmd: String) -> Result<String, String> {
+        if self.config.sandboxed {
+            return Err("host quick shell is unavailable in sandbox mode".into());
+        }
+        let cwd = PathBuf::from(self.config.workspace_label.as_deref().unwrap_or("."));
+        elfin_tools::run_terminal_command(cwd, cmd, CancelToken::link_all([&self.lifecycle_cancel]))
+            .await
     }
 }
 
@@ -327,51 +314,4 @@ fn copy_file_to_clipboard(tmp_path: &std::path::Path) -> Result<(), String> {
         }
     }
     Err("no clipboard tool found (install wl-copy, xclip, or xsel)".to_string())
-}
-
-fn run_local_quick_shell_sync(
-    cmd: &str,
-    cwd: Option<&std::path::Path>,
-) -> Result<(i32, String), String> {
-    #[cfg(windows)]
-    let mut command = {
-        let mut c = Command::new("cmd");
-        c.args(["/C", cmd]);
-        c
-    };
-    #[cfg(not(windows))]
-    let mut command = {
-        let mut c = Command::new("sh");
-        c.args(["-c", cmd]);
-        c
-    };
-    if let Some(dir) = cwd.filter(|d| d.is_dir()) {
-        command.current_dir(dir);
-    }
-    command.stdin(Stdio::null());
-    let output = command
-        .output()
-        .map_err(|e| format!("failed to run `{cmd}`: {e}"))?;
-    let code = output.status.code().unwrap_or(-1);
-    let mut combined = String::new();
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    if !stdout.is_empty() {
-        combined.push_str(&stdout);
-    }
-    if !stderr.is_empty() {
-        if !combined.is_empty() && !combined.ends_with('\n') {
-            combined.push('\n');
-        }
-        combined.push_str(&stderr);
-    }
-    if combined.len() > MAX_QUICK_SHELL_BYTES {
-        let mut cut = MAX_QUICK_SHELL_BYTES;
-        while cut > 0 && !combined.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        combined.truncate(cut);
-        combined.push_str("\n[truncated]");
-    }
-    Ok((code, combined))
 }

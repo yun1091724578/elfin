@@ -1528,6 +1528,7 @@ async fn recoverable_micro_compact_spills_to_session_and_recovers_via_read_artif
     // 4. tools@1::execute("read_artifact") recovers the exact original payload under L1 RBAC!
     let out = elfin_contracts::ToolsContractClient::new(&app.root)
         .execute(elfin_ir::ToolExecutionRequest {
+            scope: None,
             tool_call_id: "tc_read_art".to_string(),
             name: "read_artifact".to_string(),
             arguments: json!({ "artifact_id": expected_id }),
@@ -1613,6 +1614,7 @@ async fn composite_tools_plugin_exposes_and_executes_read_artifact_under_l1_rbac
 
     let out = elfin_contracts::ToolsContractClient::new(&app.root)
         .execute(elfin_ir::ToolExecutionRequest {
+            scope: None,
             tool_call_id: "tc_comp_art".to_string(),
             name: "read_artifact".to_string(),
             arguments: json!({ "artifact_id": put.artifact_id }),

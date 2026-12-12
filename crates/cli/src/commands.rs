@@ -18,7 +18,6 @@ pub enum SlashCommand {
     Help,
     Exit,
     New,
-    Reset,
     Sessions,
     Resume(Option<String>),
     Switch(String),
@@ -40,72 +39,50 @@ pub enum SlashCommand {
     Unknown(String),
 }
 
-pub const SLASH_COMMAND_CATALOG: &[(&str, &str)] = &[
-    ("/help", "Show slash command help"),
-    ("/settings", "Interactive settings menu"),
-    ("/settings show", "Print current settings"),
-    ("/settings setup", "Setup base_url, api_key, model"),
-    (
-        "/permissions",
-        "Switch permission mode (auto|accept-edits|bypass)",
-    ),
-    ("/model", "Interactive model picker (or /model <id>)"),
-    ("/resume", "Interactive session picker (or /resume <id>)"),
-    ("/copy", "Copy last assistant reply to clipboard"),
-    (
-        "/expand",
-        "Inspect collapsed thinking/tool steps (click or /expand <id|all>)",
-    ),
-    ("/thinking", "Toggle inline thinking expansion"),
-    ("/mode ", "Switch UI mode (tui|cli|auto)"),
-    ("/clear", "Clear screen and redraw header"),
-    ("/image ", "Attach local image"),
-    ("/sessions", "List sessions"),
-    ("/switch ", "Switch active session ID"),
-    ("/fork ", "Fork current session"),
-    ("/delete ", "Delete a session"),
-    ("/compact", "Compact current session history"),
-    ("/shell", "Toggle workspace shell tool"),
-    ("/reasoning ", "Set reasoning effort (off|low|medium|high)"),
-    ("/new", "Start a fresh task and keep the old session"),
-    ("/reset", "Reset current session"),
-    ("/exit", "Exit elfin"),
-];
+// Completion and help share command spelling, arguments and descriptions.
+macro_rules! slash_commands {
+    ($(($completion:literal, $usage:literal, $description:literal)),+ $(,)?) => {
+        pub const SLASH_COMMAND_CATALOG: &[(&str, &str)] = &[$(($completion, $description)),+];
+        pub fn help_text() -> String {
+            use std::fmt::Write;
+            let mut help = String::from("Slash commands:\n");
+            $(let _ = writeln!(help, "  {:<32}{}", $usage, $description);)+
+            help.push_str("  !<cmd>                          Run local shell command & attach output to next turn\n");
+            help.push_str("  !!<cmd>                         Run local shell command (local output only)");
+            help
+        }
+    };
+}
 
-pub fn help_text() -> &'static str {
-    concat!(
-        "Slash commands:\n",
-        "  /help                           Show this help\n",
-        "  /settings                       Interactive settings menu\n",
-        "  /settings setup                 Interactive wizard (base_url, api_key, model)\n",
-        "  /settings base_url <url>        Set and persist base_url\n",
-        "  /settings api_key <key>         Set and persist api_key (or ${ENV_VAR})\n",
-        "  /settings model <id>            Set and persist default model\n",
-        "  /settings provider <name>       Set provider (deepseek|openai|anthropic)\n",
-        "  /settings api <wire>            Set wire api\n",
-        "  /settings clear_key             Clear saved api_key\n",
-        "  /permissions [mode]             Open permission picker or set auto|accept-edits|bypass\n",
-        "  /model [id]                     Open model selector or switch to <id>\n",
-        "  /resume [id]                    Open session selector or switch to <id>\n",
-        "  /copy                           Copy last assistant reply to clipboard\n",
-        "  !<cmd>                          Run local shell command & attach output to next turn\n",
-        "  !!<cmd>                         Run local shell command (local output only)\n",
-        "  /expand [id|all]                Open clickable thinking/tool inspector (or Ctrl+O) or print item\n",
-        "  /thinking                       Toggle inline thinking expansion (collapsed by default)\n",
-        "  /mode <tui|cli|auto>            Switch UI mode\n",
-        "  /clear                          Clear screen and redraw header\n",
-        "  /image <path> [text]            Attach a local image with optional prompt\n",
-        "  /sessions                       List sessions\n",
-        "  /switch <id>                    Switch active session\n",
-        "  /fork <new_id>                  Fork current session\n",
-        "  /delete <id>                    Delete a session\n",
-        "  /compact                        Compact current session history\n",
-        "  /shell                          Toggle workspace shell tool\n",
-        "  /reasoning [off|low|med|high]   Inspect or set reasoning effort\n",
-        "  /new                            Start a fresh task and keep the old session\n",
-        "  /reset                          Reset current session\n",
-        "  /exit, /quit                    Exit elfin",
-    )
+slash_commands! {
+    ("/help", "/help", "Show this help"),
+    ("/settings", "/settings", "Interactive settings menu"),
+    ("/settings show", "/settings show", "Print current settings"),
+    ("/settings setup", "/settings setup", "Interactive wizard (base_url, api_key, model)"),
+    ("/settings base_url ", "/settings base_url <url>", "Set and persist base_url"),
+    ("/settings api_key ", "/settings api_key <key>", "Set and persist api_key (or ${ENV_VAR})"),
+    ("/settings model ", "/settings model <id>", "Set and persist default model"),
+    ("/settings provider ", "/settings provider <name>", "Set provider (deepseek|openai|anthropic)"),
+    ("/settings api ", "/settings api <wire>", "Set wire api"),
+    ("/settings clear_key", "/settings clear_key", "Clear saved api_key"),
+    ("/permissions", "/permissions [mode]", "Open permission picker or set auto|accept-edits|bypass"),
+    ("/model", "/model [id]", "Open model selector or switch to <id>"),
+    ("/resume", "/resume [id]", "Open session selector or switch to <id>"),
+    ("/copy", "/copy", "Copy last assistant reply to clipboard"),
+    ("/expand", "/expand [id|all]", "Open clickable thinking/tool inspector (or Ctrl+O) or print item"),
+    ("/thinking", "/thinking", "Toggle inline thinking expansion (collapsed by default)"),
+    ("/mode ", "/mode <tui|cli|auto>", "Switch UI mode"),
+    ("/clear", "/clear", "Clear screen and redraw header"),
+    ("/image ", "/image <path> [text]", "Attach a local image with optional prompt"),
+    ("/sessions", "/sessions", "List sessions"),
+    ("/switch ", "/switch <id>", "Switch active session"),
+    ("/fork ", "/fork <new_id>", "Fork current session"),
+    ("/delete ", "/delete <id>", "Delete a session"),
+    ("/compact", "/compact", "Compact current session history"),
+    ("/shell", "/shell", "Toggle workspace shell tool"),
+    ("/reasoning ", "/reasoning [off|low|med|high]", "Inspect or set reasoning effort"),
+    ("/new", "/new", "Start a fresh task and keep the old session"),
+    ("/exit", "/exit, /quit", "Exit elfin"),
 }
 
 pub fn parse_slash_command(line: &str) -> Option<SlashCommand> {
@@ -141,9 +118,6 @@ pub fn parse_slash_command(line: &str) -> Option<SlashCommand> {
     }
     if trimmed == "/new" {
         return Some(SlashCommand::New);
-    }
-    if trimmed == "/reset" {
-        return Some(SlashCommand::Reset);
     }
     if trimmed == "/sessions" {
         return Some(SlashCommand::Sessions);

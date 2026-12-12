@@ -13,6 +13,8 @@ pub mod markdown;
 pub mod plugin;
 pub mod prompt;
 pub mod render;
+pub mod sandbox;
+pub mod sandbox_command;
 pub mod service;
 pub mod settings;
 pub mod tool_display;

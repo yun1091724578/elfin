@@ -127,12 +127,22 @@ pub(crate) fn check_metadata_dag(
         let mut tokio_dep_keys: BTreeSet<String> = BTreeSet::from(["tokio".to_string()]);
         if let Some(deps) = pkg.get("dependencies").and_then(JsonValue::as_array) {
             for dep in deps {
-                if dep.get("kind").and_then(JsonValue::as_str) == Some("dev") {
-                    continue;
-                }
                 let Some(dep_name) = dep.get("name").and_then(JsonValue::as_str) else {
                     continue;
                 };
+                // Test fixtures can compose concrete plugins, but must never
+                // introduce a reverse path into their own dependency graph.
+                if dep.get("kind").and_then(JsonValue::as_str) == Some("dev") {
+                    if rule_map.contains_key(dep_name) {
+                        adj.entry(name.to_string())
+                            .or_default()
+                            .push(dep_name.to_string());
+                    }
+                    continue;
+                }
+                if dep_name == "corin-sandbox" && name != "elfin-cli" {
+                    violations.push(format!("{name} cannot depend on corin-sandbox: inject ProcessLauncher at the host boundary"));
+                }
                 if let Some(allowed) = rule.allowed_deps_only {
                     if !allowed.contains(&dep_name) {
                         violations.push(format!(

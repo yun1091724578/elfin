@@ -245,10 +245,10 @@ impl SessionContract for SessionService {
     ) -> std::result::Result<SessionListResponse, ErrorPayload> {
         let store = Arc::clone(&self.store);
         let cancel = call_ctx.cancel().clone();
-        let session_ids = run_blocking_io(cancel, move |c| store.list_sessions_with_cancel(c))
+        let directory = run_blocking_io(cancel, move |c| store.directory(c))
             .await
             .map_err(to_abi_error_payload)?;
-        Ok(SessionListResponse { session_ids })
+        Ok(directory)
     }
 
     async fn evict_idle(

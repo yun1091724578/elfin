@@ -62,7 +62,7 @@ pub(crate) struct PiResult {
     pub error: Option<String>,
     pub calls_by_name: BTreeMap<String, u32>,
     pub errors_by_name: BTreeMap<String, u32>,
-    pub pytest_runs: u32,
+    pub test_command_requests: u32,
 }
 
 impl PiRun {
@@ -215,11 +215,10 @@ impl PiRun {
                     if let Some(name) = event["toolName"].as_str() {
                         *result.calls_by_name.entry(name.to_string()).or_default() += 1;
                         if name == "bash"
-                            && event["args"]["command"]
-                                .as_str()
-                                .is_some_and(|command| command.contains("pytest"))
+                            && super::observation::shell_request(&event["args"])
+                                .is_some_and(|(_, test)| test)
                         {
-                            result.pytest_runs += 1;
+                            result.test_command_requests += 1;
                         }
                     }
                 }

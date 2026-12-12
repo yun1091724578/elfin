@@ -180,6 +180,11 @@ fn parse_eval_args<I: IntoIterator<Item = String>>(iter: I) -> Result<EvalCliArg
                 cfg.swe_cfg.external_agent =
                     Some(next_arg_value(&mut args, "--swe-external-agent")?);
             }
+            "--swe-replay" => {
+                cfg.swe_eval = true;
+                cfg.swe_cfg.replay_dir =
+                    Some(PathBuf::from(next_arg_value(&mut args, "--swe-replay")?));
+            }
             "--swe-artifacts" => {
                 cfg.swe_cfg.artifact_dir =
                     Some(PathBuf::from(next_arg_value(&mut args, "--swe-artifacts")?));
@@ -419,7 +424,7 @@ async fn main() -> ExitCode {
                     }
                 } else {
                     println!(
-                        "{} DeepSWE ({}, {}): resolved={}/{} ({:.1}%), mean_f2p={:.1}%, p2p_zero_reg={}, llm_cache_hit={:.1}%, elapsed={}ms",
+                        "{} DeepSWE native sample ({}, {}): resolved={}/{} ({:.1}%), mean_f2p={:.1}%, p2p_zero_reg={}, llm_cache_hit={:.1}%, elapsed={}ms",
                         rep.agent,
                         rep.split,
                         rep.model,
@@ -433,8 +438,8 @@ async fn main() -> ExitCode {
                     );
                     for t in &rep.tasks {
                         println!(
-                            "  [{}] {} ({}) | status={} cat={} | f2p={}/{} ({:.1}%) p2p={}/{} | turns={} calls={} pytest={} edit_errs={} patch={}B | {:?}",
-                            if t.resolved { "PASS" } else { "FAIL" },
+                            "  [{}] {} ({}) | status={} cat={} | f2p={}/{} ({:.1}%) p2p={}/{} | turns={} calls={} test_requests={} edit_errs={} patch={}B | {:?}",
+                            if t.verification=="unknown"||t.verification=="not_run" {"UNKNOWN"} else if t.resolved { "PASS" } else { "FAIL" },
                             t.task_id,
                             t.split,
                             t.run_status,
@@ -446,7 +451,7 @@ async fn main() -> ExitCode {
                             t.p2p_total,
                             t.agent_turns,
                             t.agent_tool_calls,
-                            t.shell_pytest_runs,
+                            t.test_command_requests,
                             t.edit_failures,
                             t.patch_bytes,
                             t.top_failures

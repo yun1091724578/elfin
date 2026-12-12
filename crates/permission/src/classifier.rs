@@ -15,7 +15,7 @@
 //!   `Unavailable` -> interactive `approval@1` confirmation, never silent `Allow`.
 
 use crate::config::PermissionPluginConfig;
-use corin::core::{CallOptions, CancelToken, Ctx};
+use corin::core::{CallContext, Ctx};
 use elfin_contracts::ProviderContractClient;
 use elfin_ir::{
     Context, Message, ModelRef, PermissionCheckRequest, ProviderCallRequest, WireStreamOptions,
@@ -107,9 +107,9 @@ pub(crate) async fn classify_tool_call(
     plugin_ctx: &Ctx,
     cfg: &PermissionPluginConfig,
     req: &PermissionCheckRequest,
-    cancel: &CancelToken,
-    correlation_id: Option<&str>,
+    ctx: &CallContext,
 ) -> ClassifierVerdict {
+    let cancel = ctx.cancel();
     if cancel.is_cancelled() {
         return ClassifierVerdict::Cancelled;
     }
@@ -120,12 +120,7 @@ pub(crate) async fn classify_tool_call(
     }
 
     let timeout = Duration::from_millis(cfg.classifier_timeout_ms.max(500));
-    let mut opts = CallOptions::new()
-        .with_cancel(cancel.clone())
-        .with_timeout(timeout);
-    if let Some(cid) = correlation_id {
-        opts = opts.with_correlation_id(cid);
-    }
+    let opts = ctx.child_options().with_timeout(timeout);
 
     let prompt = render_audit_payload(cfg, req);
     let call_req = ProviderCallRequest {
@@ -152,21 +147,7 @@ pub(crate) async fn classify_tool_call(
     };
 
     let client = ProviderContractClient::new(plugin_ctx).with_options(opts);
-    let call_fut = client.complete(call_req);
-    let result = match tokio::time::timeout(timeout, call_fut).await {
-        Ok(res) => res,
-        Err(_) => {
-            return if cancel.is_cancelled() {
-                ClassifierVerdict::Cancelled
-            } else {
-                ClassifierVerdict::Unavailable {
-                    reason: format!("auto classifier timed out after {}ms", timeout.as_millis()),
-                }
-            };
-        }
-    };
-
-    match result {
+    match client.complete(call_req).await {
         Ok(msg) => parse_classifier_reply(&msg.text()),
         Err(err) => {
             let payload = corin::core::to_error_payload(err.as_ref());
@@ -175,6 +156,10 @@ pub(crate) async fn classify_tool_call(
                 || payload.code == "host_cancel"
             {
                 ClassifierVerdict::Cancelled
+            } else if payload.category == "timeout" {
+                ClassifierVerdict::Unavailable {
+                    reason: format!("auto classifier timed out: {}", payload.error),
+                }
             } else {
                 ClassifierVerdict::Unavailable {
                     reason: format!("auto classifier error: {}", payload.error),

@@ -91,6 +91,7 @@ pub fn build_dynamic_workspace_system_prompt_with_hints(
     push_unique(
         "Use workspace-relative paths for all tool calls and cite file paths clearly in responses.",
     );
+    push_unique("Trace unfamiliar behavior through definitions, consumers and tests. Batch independent lookups and use search_files with max_per_file for widespread symbols.");
     if !tool_hints.is_empty() {
         for hint in tool_hints {
             push_unique(hint);
@@ -108,9 +109,9 @@ pub fn build_dynamic_workspace_system_prompt_with_hints(
             push_unique(
                 "For one process use shell with argv and optional stdin. A shell command line reports only the shell exit code.",
             );
-            push_unique(
-                "When changing behavior, check the requested outcome and distinguish observations from unverified assumptions.",
-            );
+            push_unique("For behavior changes, derive the expected result from the request and existing callers. Where interpretations differ, try a small counterexample through the public interface before broad regression checks.");
+            push_unique(elfin_tools::GIT_CHECK_GUIDANCE);
+            push_unique("Recheck affected behavior after changes. State what was actually verified and what remains uncertain. If a commit was requested, confirm the final diff, branch, HEAD and outstanding changes.");
         }
     }
     push_unique("Be concise and factual; report blockers or verification failures directly.");

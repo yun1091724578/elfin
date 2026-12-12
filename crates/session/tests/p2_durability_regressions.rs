@@ -67,6 +67,7 @@ fn p2_append_exceeding_max_file_bytes_preserves_prior_valid_journal() {
             sid,
             0,
             SessionAppend {
+                instance: None,
                 messages: vec![elfin_ir::Message::user_text("hello")],
                 ..SessionAppend::default()
             },
@@ -79,6 +80,7 @@ fn p2_append_exceeding_max_file_bytes_preserves_prior_valid_journal() {
             sid,
             1,
             SessionAppend {
+                instance: None,
                 messages: vec![elfin_ir::Message::user_text("x".repeat(5000))],
                 ..SessionAppend::default()
             },
@@ -114,6 +116,7 @@ fn p1_repair_truncates_torn_tail_and_preserves_fail_closed_header_checks() {
             sid,
             0,
             SessionAppend {
+                instance: None,
                 messages: vec![elfin_ir::Message::user_text("turn 1")],
                 ..SessionAppend::default()
             },
@@ -136,11 +139,18 @@ fn p1_repair_truncates_torn_tail_and_preserves_fail_closed_header_checks() {
             .open(&file_path)
             .expect("open for torn append");
         f.write_all(torn).expect("write torn tail");
+        f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000))
+            .unwrap();
     }
     let err = store.load(sid).expect_err("default load must fail closed");
     assert!(matches!(err, SessionStoreError::Corrupt(_)), "{err:?}");
 
+    let before = std::fs::metadata(&file_path).unwrap().modified().unwrap();
     let rep = store.repair(sid).expect("explicit repair succeeds");
+    assert_eq!(
+        std::fs::metadata(&file_path).unwrap().modified().unwrap(),
+        before
+    );
     assert!(rep.existed);
     assert!(rep.repaired);
     assert_eq!(rep.recovered_version, 1);
@@ -154,6 +164,7 @@ fn p1_repair_truncates_torn_tail_and_preserves_fail_closed_header_checks() {
             sid,
             1,
             SessionAppend {
+                instance: None,
                 messages: vec![elfin_ir::Message::user_text("turn 2")],
                 ..SessionAppend::default()
             },
@@ -188,6 +199,7 @@ fn repair_salvages_torn_multibyte_utf8_tail_and_rejects_mid_file_invalid_utf8() 
             sid,
             0,
             SessionAppend {
+                instance: None,
                 messages: vec![elfin_ir::Message::user_text("你好世界")],
                 ..SessionAppend::default()
             },
@@ -263,6 +275,7 @@ fn fork_and_delete_preserve_history_enforce_target_uniqueness_and_support_prefix
             src,
             0,
             SessionAppend {
+                instance: None,
                 set_system_prompt: Some(Some("sys-prompt".to_string())),
                 messages: vec![
                     elfin_ir::Message::user_text("m1"),
@@ -320,6 +333,7 @@ fn empty_zero_byte_debris_does_not_poison_scan_and_repairs_cleanly() {
             "healthy-sess",
             0,
             SessionAppend {
+                instance: None,
                 messages: vec![elfin_ir::Message::user_text("ok")],
                 ..SessionAppend::default()
             },
@@ -378,6 +392,7 @@ fn initial_session_create_rejects_preexisting_file_without_overwriting() {
             "ext-race",
             0,
             elfin_session::SessionAppend {
+                instance: None,
                 messages: vec![elfin_ir::Message::user_text("winner")],
                 set_system_prompt: None,
                 set_compaction: None,
@@ -396,6 +411,7 @@ fn initial_session_create_rejects_preexisting_file_without_overwriting() {
             "ext-race",
             0,
             elfin_session::SessionAppend {
+                instance: None,
                 messages: vec![elfin_ir::Message::user_text("loser")],
                 set_system_prompt: None,
                 set_compaction: None,
@@ -408,4 +424,98 @@ fn initial_session_create_rejects_preexisting_file_without_overwriting() {
         "expected Busy, got {err:?}"
     );
     assert_eq!(std::fs::read(&target).unwrap(), before);
+}
+
+#[test]
+fn stale_instance_cannot_append_after_delete_and_recreate_at_same_version() {
+    let dir = TempDir::new("replace");
+    let cfg = SessionPluginConfig::new(dir.path().to_string_lossy().into_owned());
+    let store = JsonlSessionStore::open(&cfg).unwrap();
+    let append = |version, instance| {
+        store.append(
+            "same",
+            version,
+            SessionAppend {
+                instance,
+                messages: vec![elfin_ir::Message::user_text("hello")],
+                ..Default::default()
+            },
+        )
+    };
+    let original = append(0, None).unwrap();
+    let stale = store.load("same").unwrap().unwrap().instance.unwrap();
+    assert!(store.delete("same").unwrap());
+    assert_eq!(append(0, None).unwrap(), original);
+    let current = store.load("same").unwrap().unwrap().instance.unwrap();
+    assert_ne!(stale, current);
+    assert!(matches!(
+        append(original, Some(stale)),
+        Err(SessionStoreError::Busy(_))
+    ));
+    assert_eq!(append(original, Some(current)).unwrap(), original + 1);
+}
+
+#[test]
+fn checkpoint_only_commit_preserves_conversation_activity() {
+    let dir = TempDir::new("activity");
+    let cfg = SessionPluginConfig::new(dir.path().to_string_lossy().into_owned());
+    let store = JsonlSessionStore::open(&cfg).unwrap();
+    let first = SessionAppend {
+        messages: vec![elfin_ir::Message::user_text("hello")],
+        ..Default::default()
+    };
+    let version = store.append("old", 0, first).unwrap();
+    let path = dir.path().join(encode_session_filename("old"));
+    let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000))
+        .unwrap();
+    drop(file);
+    let activity = || std::fs::metadata(&path).unwrap().modified().unwrap();
+    let before = activity();
+    let checkpoint = SessionAppend {
+        instance: store.load("old").unwrap().unwrap().instance,
+        set_usage_checkpoint: Some(None),
+        ..Default::default()
+    };
+    assert_eq!(
+        store.append("old", version, checkpoint).unwrap(),
+        version + 1
+    );
+    assert_eq!(activity(), before);
+}
+
+#[test]
+fn legacy_load_pins_instance_across_reopen_and_rejects_stale_append() {
+    let dir = TempDir::new("legacy-instance");
+    let cfg = SessionPluginConfig::new(dir.path().to_string_lossy().into_owned());
+    let store = JsonlSessionStore::open(&cfg).unwrap();
+    let version = store.append("old", 0, SessionAppend::default()).unwrap();
+    let path = dir.path().join(encode_session_filename("old"));
+    let raw = std::fs::read_to_string(&path).unwrap();
+    let (header, body) = raw.split_once('\n').unwrap();
+    let mut header: serde_json::Value = serde_json::from_str(header).unwrap();
+    header.as_object_mut().unwrap().remove("instance");
+    std::fs::write(&path, format!("{header}\n{body}")).unwrap();
+    let activity = std::fs::metadata(&path).unwrap().modified().unwrap();
+    let instance = store.load("old").unwrap().unwrap().instance;
+    assert!(instance.is_some());
+    assert_eq!(
+        activity,
+        std::fs::metadata(&path).unwrap().modified().unwrap()
+    );
+    let other = JsonlSessionStore::open(&cfg).unwrap();
+    assert_eq!(other.load("old").unwrap().unwrap().instance, instance);
+    other.delete("old").unwrap();
+    other.append("old", 0, SessionAppend::default()).unwrap();
+    assert!(matches!(
+        store.append(
+            "old",
+            version,
+            SessionAppend {
+                instance,
+                ..Default::default()
+            }
+        ),
+        Err(SessionStoreError::Busy(_))
+    ));
 }

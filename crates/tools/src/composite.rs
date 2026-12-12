@@ -101,6 +101,29 @@ impl CompositeToolsService {
 
 #[corin::service_impl]
 impl ToolsContract for CompositeToolsService {
+    async fn release_session(
+        &self,
+        call_ctx: CallContext,
+        session_id: String,
+    ) -> std::result::Result<(), ErrorPayload> {
+        let mut failure = None;
+        for delegate in &self.delegates {
+            if delegate.has_method("release_session") {
+                if let Err(err) = delegate
+                    .call(
+                        call_ctx.clone(),
+                        "release_session".into(),
+                        json!({"session_id":session_id}),
+                    )
+                    .await
+                {
+                    failure.get_or_insert_with(|| corin_error_to_payload(err.as_ref()));
+                }
+            }
+        }
+        failure.map_or(Ok(()), Err)
+    }
+
     async fn list(
         &self,
         call_ctx: CallContext,
@@ -212,7 +235,8 @@ pub struct CompositeToolsPlugin {
     mcp_services: Vec<Arc<McpToolsService>>,
     local_service: Option<Arc<ToolsService>>,
     remote_config: Option<RemoteToolsConfig>,
-    mounted_remote: Arc<RwLock<Option<Arc<RemoteToolsService>>>>,
+    launcher: Option<Arc<dyn corin_process::ProcessLauncher>>,
+    mounted_remote: corin::Mounted<RemoteToolsService>,
 }
 
 impl CompositeToolsPlugin {
@@ -222,7 +246,8 @@ impl CompositeToolsPlugin {
             mcp_services: Vec::new(),
             local_service: None,
             remote_config: None,
-            mounted_remote: Arc::new(RwLock::new(None)),
+            launcher: None,
+            mounted_remote: Default::default(),
         }
     }
 
@@ -245,6 +270,11 @@ impl CompositeToolsPlugin {
         self
     }
 
+    pub fn with_launcher(mut self, launcher: Arc<dyn corin_process::ProcessLauncher>) -> Self {
+        self.launcher = Some(launcher);
+        self
+    }
+
     pub fn with_mcp_service(mut self, mcp: Arc<McpToolsService>) -> Self {
         self.delegates.push(ToolsContractService::adapter(
             Arc::clone(&mcp) as Arc<dyn ToolsContract>
@@ -259,8 +289,7 @@ impl CompositeToolsPlugin {
             return Some(local.config().enable_shell);
         }
         self.mounted_remote
-            .read()
-            .as_ref()
+            .current()
             .map(|r| r.config().enable_shell)
     }
 }
@@ -298,7 +327,7 @@ impl Plugin for CompositeToolsPlugin {
             local.update_config(|cfg| apply_volatile_tools_config(cfg, values))?;
             return Ok(());
         }
-        if let Some(remote) = self.mounted_remote.read().as_ref() {
+        if let Some(remote) = self.mounted_remote.current() {
             remote.update_tools_config(|cfg| apply_volatile_tools_config(cfg, values))?;
             return Ok(());
         }
@@ -309,7 +338,8 @@ impl Plugin for CompositeToolsPlugin {
         let mut delegates = self.delegates.clone();
         let mcp_services = self.mcp_services.clone();
         let remote_config = self.remote_config.clone();
-        let mounted_remote = Arc::clone(&self.mounted_remote);
+        let launcher = self.launcher.clone();
+        let mounted_remote = self.mounted_remote.clone();
         let local_has_ctx = self
             .local_service
             .as_ref()
@@ -320,26 +350,14 @@ impl Plugin for CompositeToolsPlugin {
                 ToolsService::attach_local_lifecycle(local, &ctx)?;
             }
             if let Some(rcfg) = remote_config {
-                let remote_svc = build_remote_tools_service(&ctx, rcfg, None).await?;
+                let remote_svc = build_remote_tools_service(&ctx, rcfg, launcher).await?;
                 delegates.insert(
                     0,
                     ToolsContractService::adapter(
                         Arc::clone(&remote_svc) as Arc<dyn ToolsContract>
                     ),
                 );
-                *mounted_remote.write() = Some(Arc::clone(&remote_svc));
-                let cleanup_remote = Arc::clone(&mounted_remote);
-                ctx.effect(move |_| {
-                    Disposable::sync(move || {
-                        let mut guard = cleanup_remote.write();
-                        if guard
-                            .as_ref()
-                            .is_some_and(|cur| Arc::ptr_eq(cur, &remote_svc))
-                        {
-                            *guard = None;
-                        }
-                    })
-                });
+                mounted_remote.publish(&ctx, remote_svc)?;
             }
             if !local_has_ctx {
                 delegates.push(ToolsContractService::adapter(Arc::new(

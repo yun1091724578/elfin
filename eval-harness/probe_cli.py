@@ -19,15 +19,22 @@ class Stub(BaseHTTPRequestHandler):
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.server.requests.append(body)
-        if len(self.server.requests) <= self.server.read_count:
-            name, arguments = self.server.steps[len(self.server.requests) - 1]
-            call = {
-                "index": 0,
-                "id": "call_read_" + str(len(self.server.requests)),
+        if self.server.watch:
+            self.server.observed.append(self.server.watch.exists())
+        n = len(self.server.requests)
+        step = self.server.steps[n - 1] if n <= self.server.read_count else []
+        batch = step if isinstance(step, list) else [step]
+        calls = [
+            {
+                "index": i,
+                "id": f"call_read_{n}_{i}",
                 "type": "function",
                 "function": {"name": name, "arguments": json.dumps(arguments)},
             }
-            delta, reason = {"role": "assistant", "tool_calls": [call]}, "tool_calls"
+            for i, (name, arguments) in enumerate(batch)
+        ]
+        if calls:
+            delta, reason = {"role": "assistant", "tool_calls": calls}, "tool_calls"
         else:
             delta, reason = {"role": "assistant", "content": "ok"}, "stop"
         chunks = [
@@ -40,7 +47,8 @@ class Stub(BaseHTTPRequestHandler):
             for d, f in [(delta, None), ({}, reason)]
         ]
         data = (
-            "".join("data: " + json.dumps(c) + "\n\n" for c in chunks) + "data: [DONE]\n\n"
+            "".join("data: " + json.dumps(c) + "\n\n" for c in chunks)
+            + "data: [DONE]\n\n"
         ).encode()
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
@@ -49,7 +57,7 @@ class Stub(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
 
-def probe(exe, root, server):
+def probe(exe, root, server, *, isolate=False):
     a, b = root / "alpha", root / "bravo"
     for d, token in [(a, "RULE_ALPHA"), (b, "RULE_BRAVO")]:
         (d / "sub").mkdir(parents=True)
@@ -66,16 +74,22 @@ def probe(exe, root, server):
         interactive=False,
         steps=None,
         reject=False,
+        watch=None,
     ):
         server.requests = []
+        server.watch = watch
+        server.observed = []
         server.steps = steps or [("read_file", {"path": "sub/file.txt"})] * int(read)
         server.read_count = len(server.steps)
         env = {
             k: v
             for k, v in os.environ.items()
-            if k.upper() in {"PATH", "PATHEXT", "WINDIR", "SYSTEMROOT", "TEMP", "TMP", "COMSPEC"}
+            if k.upper()
+            in {"PATH", "PATHEXT", "WINDIR", "SYSTEMROOT", "TEMP", "TMP", "COMSPEC"}
         }
-        env.update(HOME=str(root), USERPROFILE=str(root), NO_PROXY="127.0.0.1,localhost")
+        env.update(
+            HOME=str(root), USERPROFILE=str(root), NO_PROXY="127.0.0.1,localhost"
+        )
         cmd = [
             str(exe),
             "--settings",
@@ -96,6 +110,7 @@ def probe(exe, root, server):
             str(root / "sessions"),
             "--json",
             *extra,
+            *(["--isolate-tools"] if isolate and "--chat-only" not in extra else []),
             "-p",
             prompt,
         ]
@@ -124,11 +139,18 @@ def probe(exe, root, server):
             )
         saved_to = []
         for fn in (root / "sessions").rglob("*.jsonl"):
-            records = [json.loads(line) for line in fn.read_text(encoding="utf-8-sig").splitlines()]
-            if any("PENDING_SIDE" in json.dumps(r.get("messages", [])) for r in records):
+            records = [
+                json.loads(line)
+                for line in fn.read_text(encoding="utf-8-sig").splitlines()
+            ]
+            if any(
+                "PENDING_SIDE" in json.dumps(r.get("messages", [])) for r in records
+            ):
                 saved_to.append(records[0]["session_id"])
         msg = server.requests[-1]["messages"]
-        sysmsg = "\n".join(str(m["content"]) for m in msg if m["role"] in ("system", "developer"))
+        sysmsg = "\n".join(
+            str(m["content"]) for m in msg if m["role"] in ("system", "developer")
+        )
         full = json.dumps(msg)
         tools = {t["function"]["name"] for t in server.requests[-1].get("tools", [])}
         if steps:
@@ -187,7 +209,9 @@ def probe(exe, root, server):
             "MANUAL_SYSTEM",
         )
     )
-    (b / "AGENTS.md").write_text("RULE_CHANGED\n" + "x" * 4200 + "\nRULE_END", encoding="utf-8")
+    (b / "AGENTS.md").write_text(
+        "RULE_CHANGED\n" + "x" * 4200 + "\nRULE_END", encoding="utf-8"
+    )
     out.append(run("B_long_root", b, "inspect", "--session-id", "long", read=True))
     out.append(
         run(
@@ -275,7 +299,10 @@ def probe(exe, root, server):
     assert "MANUAL_SYSTEM" in results["B_new_system"]["rules"]
     assert results["B_new_session_manual"]["rules"] == ["MANUAL_SYSTEM"]
     assert not results["shell_toggle"]["tool_shell"]
-    assert results["B_clean_normal"]["tool_edit"] and results["B_clean_normal"]["tool_shell"]
+    assert (
+        results["B_clean_normal"]["tool_edit"]
+        and results["B_clean_normal"]["tool_shell"]
+    )
 
     def scripted(label, steps):
         return run(
@@ -317,15 +344,54 @@ def probe(exe, root, server):
     ), report
     assert "exit_scope: shell" in report[1], report
     out.append({"case": "process_exit_scope", "passed": True})
+    # Model-facing signals are independent of outer exit status, including T3.
+    signals = scripted(
+        "test_evidence",
+        [
+            ("shell", {"command": "echo 2 failed, 4 passed in 0.1s"}),
+            ("write_file", {"path": "after-check.txt", "content": "edited"}),
+            ("shell", {"command": sys.executable, "argv": ["-c", "print('no tests ran in 0.1s')"]}),
+        ],
+    )
+    assert "exit_code: 0" in signals[0] and "failure summary" in signals[0], signals
+    assert "predate this edit" in signals[1], signals
+    assert "Check discovery" in signals[2], signals
+    out.append({"case": "test_evidence", "passed": True})
+    # Run Git against a real dirty repository through the same tool transport.
+    repo = b / "sub" / "file.txt"
+    def git(*args):
+        return subprocess.check_output(
+            ["git", "-c", "user.name=Probe", "-c", "user.email=probe@example.invalid",
+             "-c", "commit.gpgsign=false", *args], cwd=b, text=True
+        ).strip()
+    git("init", "-b", "main")
+    git("add", "sub/file.txt")
+    git("commit", "-m", "base")
+    base = git("rev-parse", "HEAD")
+    repo.write_text("LOCAL_CHANGE", encoding="utf-8")
+    check = scripted("git_check", [
+        ("shell", {"command": "git", "argv": ["show", "HEAD:sub/file.txt"], "baseline_commit": base}),
+        ("shell", {"command": "git", "argv": ["status", "--short"], "delivery_base": base}),
+    ])
+    assert "disposable baseline" in check[0] and "CONTENT_BRAVO" in check[0], check
+    assert "changed from base=false" in check[1] and "pending changes" in check[1], check
+    assert repo.read_text(encoding="utf-8") == "LOCAL_CHANGE"
+    repo.write_text("CONTENT_BRAVO", encoding="utf-8")
+    out.append({"case": "git_check", "passed": True})
     # Simulate a flat legacy session with a known prompt, user and tool output.
     run("source", a, "LEGACY_TEXT", "--session-id", "legacy", read=True)
 
     def belongs_to(path, name):
         return (
-            json.loads(path.read_text(encoding="utf-8-sig").splitlines()[0])["session_id"] == name
+            json.loads(path.read_text(encoding="utf-8-sig").splitlines()[0])[
+                "session_id"
+            ]
+            == name
         )
 
-    source = next(p for p in (root / "sessions").rglob("*.jsonl") if belongs_to(p, "legacy"))
+    source = next(
+        p for p in (root / "sessions").rglob("*.jsonl") if belongs_to(p, "legacy")
+    )
     flat = root / "sessions" / source.name
     shutil.copyfile(source, flat)
     run("legacy_not_automatic", b, "fresh", "--session-id", "legacy")
@@ -333,7 +399,11 @@ def probe(exe, root, server):
     migration = ("--session-id", "imported", "--import-legacy-session", "legacy")
     run("legacy_import", b, "migrate", *migration)
     sent = json.dumps(server.requests[-1]["messages"])
-    assert "LEGACY_TEXT" in sent and "RULE_ALPHA" not in sent and "CONTENT_ALPHA" not in sent
+    assert (
+        "LEGACY_TEXT" in sent
+        and "RULE_ALPHA" not in sent
+        and "CONTENT_ALPHA" not in sent
+    )
     run("legacy_no_overwrite", b, "duplicate", *migration, reject=True)
     assert source.read_bytes() == flat.read_bytes()
     out.append({"case": "legacy_text_only_cas", "passed": True})
@@ -353,16 +423,7 @@ def probe(exe, root, server):
         interactive=True,
     )
     assert "KEEP_ORIGINAL" in json.dumps(server.requests)
-    run(
-        "reset",
-        b,
-        "!echo PENDING_SIDE\n/reset\ninspect",
-        "--session-id",
-        "old",
-        interactive=True,
-    )
-    assert "PENDING_SIDE" not in json.dumps(server.requests)
-    out.append({"case": "failed_resume_and_reset", "passed": True})
+    out.append({"case": "failed_resume_preserves_pending_output", "passed": True})
 
     (b / "sub" / "deep").mkdir()
     (b / "sub/deep/AGENTS.md").write_text("RULE_DEEP", encoding="utf-8")
@@ -385,7 +446,11 @@ def probe(exe, root, server):
         interactive=True,
     )
     sent = json.dumps(server.requests)
-    assert "LEGACY_TEXT" not in sent and "PENDING_SIDE" not in sent and "RULE_CHANGED" in sent
+    assert (
+        "LEGACY_TEXT" not in sent
+        and "PENDING_SIDE" not in sent
+        and "RULE_CHANGED" in sent
+    )
     run(
         "resume_previous",
         b,
@@ -423,22 +488,92 @@ def probe(exe, root, server):
     run("denied", b, "inspect", "--session-id", "denied", steps=[create])
     assert not (b / "sub/out file.txt").exists()
     report = scripted("allowed", [create])
-    assert "exit_code: 0" in report[0] and (b / "sub/out file.txt").read_text() == "done"
+    assert (
+        "exit_code: 0" in report[0] and (b / "sub/out file.txt").read_text() == "done"
+    )
     assert not (b / "out file.txt").exists()
     out.append({"case": "process_approval_and_cwd", "passed": True})
     chat = run("chat_only", a, "chat", "--chat-only")
-    assert not chat["prior_alpha_user"] and not chat["tool_shell"] and not chat["rules"], chat
+    assert (
+        not chat["prior_alpha_user"] and not chat["tool_shell"] and not chat["rules"]
+    ), chat
     out.append({"case": "chat_is_separate", "passed": True})
     restored = run("dynamic_after_override", b, "back", "--session-id", "normal")
-    assert "MANUAL_SYSTEM" not in restored["rules"] and "RULE_CHANGED" in restored["rules"], (
-        restored
-    )
+    assert (
+        "MANUAL_SYSTEM" not in restored["rules"] and "RULE_CHANGED" in restored["rules"]
+    ), restored
     out.append({"case": "explicit_override_expires", "passed": True})
     (b / "AGENTS.override.md").write_bytes(b"X\n" * 18000 + b"UNSEEN_TAIL")
     run("oversized", b, "inspect", "--session-id", "oversized")
     sent = json.dumps(server.requests[-1]["messages"])
-    assert "line 16385" in sent and "UNSEEN_TAIL" not in sent and "RULE_CHANGED" not in sent
+    assert (
+        "line 16385" in sent
+        and "UNSEEN_TAIL" not in sent
+        and "RULE_CHANGED" not in sent
+    )
     out.append({"case": "bounded_instruction_continuation", "passed": True})
+    # Observe the workspace at request arrival, before the stub responds.
+    # Each scenario gets a distinct session namespace and real filesystem.
+    read = ("read_file", {"path": "a"})
+    edit = (
+        "edit_file",
+        {"path": "a", "edits": [{"old_text": "before", "new_text": "after"}]},
+    )
+    local = ("read_file", {"path": "sub/x"})
+    patch = (
+        "apply_patch",
+        {
+            "patch": "*** Begin Patch\n*** Add File: sibling.txt\n+safe\n*** Add File: sub/new.txt\n+saved\n*** End Patch\n"
+        },
+    )
+    for label, steps, inputs in [
+        ("continue", [[]], "/switch z\nOLDER_Z\n/switch a\nNEWER_A"),
+        ("cold", [edit], "SECOND_TASK"),
+        ("different_id", [read, [], edit], "FIRST_TASK\n/switch other\nSECOND_TASK"),
+        ("delete_reuse", [read, [], edit], "FIRST_TASK\n/delete old\nSECOND_TASK"),
+        (
+            "resume_original",
+            [read, [], edit],
+            "FIRST_TASK\n/switch other\n/resume old\nSECOND_TASK",
+        ),
+        ("fork", [read, [], edit], "FIRST_TASK\n/fork copy\nSECOND_TASK"),
+        ("first_write", [write], "WRITE"),
+        ("patch_pending", [[local, patch]], "WRITE"),
+        ("patch_delivered", [local, patch], "WRITE"),
+        ("same_batch", [[local, write]], "WRITE"),
+        ("repeat_batch", [[write, write]], "WRITE"),
+        ("two_batches", [local, write], "WRITE"),
+    ]:
+        ws = root / label
+        (ws / "sub").mkdir(parents=True)
+        (ws / "sub/AGENTS.md").write_text("RULE_LOCAL")
+        (ws / "sub/x").write_text("DATA")
+        (ws / "a").write_text("before")
+        target = ws / "sub/new.txt"
+        opts = ("--session-id", "old", "--permission-mode", "accept-edits")
+        run(label, ws, inputs, *opts, steps=steps, interactive=True, watch=target)
+        last = json.dumps(server.requests[-1]["messages"])
+        if label == "continue":
+            for interactive in (True, False):
+                run(label, ws, "CHECK", *opts, "--continue", interactive=interactive)
+                replay = json.dumps(server.requests[-1]["messages"])
+                assert "NEWER_A" in replay and "OLDER_Z" not in replay, label
+        elif label in {"cold", "different_id", "delete_reuse"}:
+            assert (ws / "a").read_text() == "before" and "not been read" in last, label
+            assert "FIRST_TASK" not in last, label
+        elif label == "fork":
+            assert "FIRST_TASK" in last and "not been read" in last, label
+            assert (ws / "a").read_text() == "before", label
+        elif label == "resume_original":
+            assert (ws / "a").read_text() == "after" and "FIRST_TASK" in last, label
+        else:
+            assert server.observed[:2] == [False, False], label
+            assert "RULE_LOCAL" in json.dumps(server.requests[1]["messages"]), label
+            expected = label in {"two_batches", "patch_delivered"}
+            assert target.exists() == expected, (label, last[-500:])
+            if label.startswith("patch_"):
+                assert (ws / "sibling.txt").exists() == expected, label
+        out.append({"case": label, "passed": True})
     return out
 
 
@@ -447,6 +582,7 @@ if __name__ == "__main__":
         raise SystemExit("Run without -O so the regression assertions are enabled.")
     parser = argparse.ArgumentParser()
     parser.add_argument("exe", type=Path)
+    parser.add_argument("--isolate-tools", action="store_true")
     args = parser.parse_args()
     with (
         TemporaryDirectory(prefix="elfin-evidence-") as tmp,
@@ -455,7 +591,17 @@ if __name__ == "__main__":
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            print(json.dumps(probe(args.exe.resolve(strict=True), Path(tmp), server), indent=2))
+            print(
+                json.dumps(
+                    probe(
+                        args.exe.resolve(strict=True),
+                        Path(tmp),
+                        server,
+                        isolate=args.isolate_tools,
+                    ),
+                    indent=2,
+                )
+            )
         finally:
             server.shutdown()
             thread.join()

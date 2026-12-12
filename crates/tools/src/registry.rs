@@ -23,6 +23,7 @@ use std::sync::Arc;
 /// Execution context supplied to a registered [`ToolHandler`] or [`TypedTool`].
 #[derive(Clone)]
 pub struct ToolHandlerContext {
+    pub scope: Option<elfin_ir::ToolExecutionScope>,
     pub sandbox: Arc<WorkspaceSandbox>,
     pub config: ToolsPluginConfig,
     pub session_id: Option<String>,
@@ -32,6 +33,14 @@ pub struct ToolHandlerContext {
 }
 
 impl ToolHandlerContext {
+    /// Stateful resources follow the session incarnation. Artifact RPCs still
+    /// address the original journal by logical session ID.
+    pub(crate) fn resource_owner(&self) -> Option<String> {
+        self.session_id.as_ref().map(|id| {
+            crate::ownership::key(id, self.scope.as_ref().and_then(|scope| scope.instance))
+        })
+    }
+
     /// Borrow the active Corin [`StreamSink`] when invoked through `tools@1::execute_stream`.
     pub fn sink(&self) -> Option<&StreamSink> {
         self.sink.as_deref()

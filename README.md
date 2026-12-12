@@ -4,7 +4,72 @@
 
 # Elfin
 
-基于 [`corin`](https://crates.io/crates/corin) `1.3.0` 与 `corin-process` `1.3.0` 的模块化 AI Agent 运行时。
+基于 Corin 的模块化 AI Agent 运行时。当前分支使用同级 `../corin` 工作区中的未发布接口，构建方式见 [CONTRIBUTING.md](CONTRIBUTING.md)。
+
+## 离线工具沙箱
+
+`--isolate-tools` 保留原有独立进程故障隔离。显式传入 `--sandbox` 后，工具、Shell 子进程与 MCP 使用同一专用工作区。宿主负责调用模型、处理提示和会话，仍可访问网络。权限审批继续生效。严格模式禁用宿主快速 Shell、额外读取目录和 MCP 自定义工作目录或环境。MCP 仅支持已放在 `bin` 中的可信原生程序，配置只写文件名。
+
+### 从创建沙箱到第二次修改
+
+下面在 Elfin 仓库根目录运行。沙箱与原项目应当互不包含，`$box` 要指向可信本地磁盘上的新目录。管理命令和工具执行共用一把独占锁。退出正在使用该目录的会话后，再执行管理命令。
+
+```powershell
+.\cargo.cmd build --locked -p elfin-tools -p elfin-cli --bins
+$cli = Join-Path ((.\cargo.cmd metadata --locked --no-deps --format-version 1 | ConvertFrom-Json).target_directory) 'debug/elfin.exe'
+$box = '..\isolated-project'
+& $cli --sandbox-create $box . README.md CONTRIBUTING.md
+& $cli --sandbox $box
+```
+
+完成修改并退出后，查看原项目是否存在冲突。预览默认覆盖所有已登记且发生变化的文件。也可在目录后追加相对文件名，只选其中一部分。
+
+```powershell
+$state = & $cli --sandbox-status $box | ConvertFrom-Json
+$state.files | Format-Table
+$plan = & $cli --sandbox-plan $box | ConvertFrom-Json
+$plan.files | ConvertTo-Json -Depth 8
+```
+
+如果 `detail_omitted` 为真，请用 `--sandbox-diff DIR FILE` 查看该文件。预览的文本区段保留换行，二进制文件只给出摘要和长度，请独立核对内容。检查后单独运行合入命令。
+
+```powershell
+& $cli --sandbox-apply $box $plan.token
+```
+
+**合入后先验证原项目，再决定保留还是撤销。** 两条命令只选其一。
+
+- 验证通过后执行 `& $cli --sandbox-accept $box $plan.token`。该批次将失去回滚入口，已批准的内容成为新基线。后续再用 `& $cli --sandbox $box` 开始下一次修改。工作区里尚未批准或合入后继续修改的内容会保留。
+- 验证失败时执行 `& $cli --sandbox-rollback $box $plan.token`。只恢复原项目的登记文件，沙箱内修改继续保留，方便修正。
+
+### 中断和冲突处理
+
+丢失令牌时运行 `$state = & $cli --sandbox-status $box | ConvertFrom-Json`，查看 `$state.batch.phase`、`$state.batch.actions` 和 `$state.batch.token`。状态检查只读取安装文件和审查记录，不启动工具。worker 的 `verified` 只表示文件摘要匹配。
+
+| 阶段 | 可以执行的操作 |
+|---|---|
+| `planned` | 重新审查，或核对后应用当前批次。新的预览会替换旧预览 |
+| `applying` / `reverting` | 先排除冲突或文件占用，再用同一令牌运行 `--sandbox-rollback` |
+| `applied` | 验证后选择 `--sandbox-accept` 或 `--sandbox-rollback` |
+| `accepting` | 继续执行 `--sandbox-accept`，重复恢复不会二次推进版本 |
+
+- 只导入显式列出的 1 至 256 个文件。使用 `/` 分隔相对路径。每个文件最大 8 MiB，基线合计最大 64 MiB。父目录须在原项目中存在。预先登记尚不存在的文件名即可审查新增文件。未登记的生成物不会自动合入。路径过滤不能识别文件内容中的秘密。
+- 每个沙箱只保留一个批次。原始基线和日志位于宿主侧 `review-v1`，旧内容块可能继续占用磁盘。批量预览按文件名排序，内联详情预算为 512 KiB。令牌用于校验版本和内容。批准权限来自宿主用户。
+- 写入前重新核对全部选定文件。应用时逐文件记录写入意图和完成进度，失败时只反向恢复已完成的部分。中断后只清理批次内名称与内容摘要均能验证的暂存文件。无法验证的文件需要先单独检查。若项目内容既不等于基线也不等于批准值，先备份并处理独立编辑，避免覆盖。共享用户主目录的 Elfin 实例按规范化项目根目录加锁。外部编辑器、不同项目根或不同用户不受该锁约束，操作时应暂停其他写入。
+- 中断后检查 `--sandbox-status` 的 `files[].publication`。`published` 表示本批次已完成写入，`unowned` 表示未归本批次所有。如果 `uncertain` 文件和原始基线不同，请先备份并核对来源，确认能恢复到原始基线后再重试回滚。旧版中断日志缺少逐文件进度，需人工核对，不能根据摘要自动恢复。
+- 多文件修改可能短暂呈现中间状态。回滚恢复文件内容，无法保证还原权限、时间戳、备用数据流或清理所有崩溃残留。断电、磁盘故障和单个新文件写入中断可能需要人工恢复。
+- 兼容原来的 `--init-sandbox`、`--sandbox-import`、`--sandbox-diff DIR [FILE]` 和 `--sandbox-apply/--sandbox-rollback DIR FILE TOKEN`。单文件审批沿用原有回执，可从状态中的 `rollback_token` 找回令牌。已有单文件审批的路径不能重复纳入批次。持续迭代单个文件时也可用 `--sandbox-plan DIR FILE`。
+- `--sandbox-create` 会先检查目录关系和导入清单，通过后再创建目录、安装工具和写入快照。如果状态为 `incomplete`，请保留原目录待检查，另建沙箱导入。不要直接修改宿主日志。
+
+### 宿主代取单个文件
+
+`elfin --sandbox-fetch DIR HTTPS_URL SHA256 FILE` 只在用户显式运行时执行，工具没有调用该入口的宿主权限。请通过独立可信渠道取得 SHA-256。只接受 HTTPS 443 域名和公网 IPv4 解析结果，固定解析地址，禁用自动代理与重定向，拒绝用户信息、查询及片段。最长 30 秒、最大 8 MiB，摘要校验通过后只创建新文件。在沙箱根目录的 `fetch.jsonl` 记录请求与结果，地址以摘要记录。无后台监听、凭据转发或任意工具出站访问。
+
+### 部署与信任边界
+
+- Windows 需要支持持久 ACL 的本地固定磁盘，使用 AppContainer 与 Job Object。每个 T3 或 MCP 树最多 32 个进程、1 GiB 作业内存。系统授予应用包的资源仍可能可见。宿主崩溃后，仅在独占租约和路径、身份记录匹配时尝试恢复配置。旧版本残留或记录不匹配时可能需要新建目录。
+- Linux 需要可信的 `/usr/bin/bwrap`、非特权用户命名空间和支持 `--disable-userns` 的 Bubblewrap。使用独立网络与进程命名空间、只读系统程序和库目录、只读安装目录、可写工作区及临时目录。当前没有 Linux cgroup 配额，显式 Windows Job 限制会被拒绝。Linux 运行时使用 `cargo build --locked -p elfin-tools -p elfin-cli --bins` 后执行 `target/debug/elfin`。
+- 仅覆盖可信宿主、本地单用户和专用目录。信任父目录、安装目录、宿主元数据和原项目所在主机。同一目录的工具共享文件，没有磁盘配额、会话间隔离或多租户保证。不同主机或命名空间不可共享同一目录。
 
 ## Quickstart
 
@@ -41,13 +106,25 @@ $env:DEEPSEEK_API_KEY = "sk-..."
 
 CLI 将会话放在 `<session-dir>/workspaces/<工作区标识>` 下。标识取自规范化的工作区路径，指向同一目录的路径别名共用历史，独立 worktree 各自保存。无工作区聊天使用单独的 `chat` 目录。`--session-dir` 和 `--session-id` 相同也不会自动跨项目恢复。
 
-- 继续追问可直接输入。`/new` 开始新任务并保留原会话，`/resume <id>` 回到已有会话，`/switch <id>` 也可指定新 ID。成功切换会清空待附加的本地命令输出、可复制的回复和折叠区。`/reset` 会重置当前会话。
+- 继续追问可直接输入。`/new` 开始新任务并保留原会话，`/resume <id>` 回到已有会话，`/switch <id>` 也可指定新 ID。成功切换会清空待附加的本地命令输出、可复制的回复和折叠区。`/delete <id>` 会删除指定会话。
+- `--continue` 在交互和脚本入口都恢复当前工作区最近保存的会话。内存存储按写入序号选择，JSONL 按日志修改时间选择，同一时间取字典序最大的 ID。外部程序改写时间戳可能改变结果。读取历史不会刷新排序，修复残缺尾部会保留原修改时间。
+- 会话 ID 可以复用。新建和分叉会分配独立的实例标识。首次加载缺少标识的旧 JSONL 时，存储在独占锁下更新文件头，保留消息、尾部和原修改时间。删除时，Engine 在维护锁内先清理会话授权和工具资源，再删除存储。清理失败时保留会话供重试，已撤销的授权和已终止的后台进程不会恢复。切换会话不触发删除。内存会话选择 LRU 淘汰时，也须先完成相同的资源清理。
 - 旧版平铺 JSONL 保留在原处。确认希望带入旧对话后，可运行 `elfin --workspace . --session-dir <原目录> --import-legacy-session default --session-id migrated`。导入仅保留非合成用户消息的文本和正常结束的助手消息文本，目标 ID 已有数据时拒绝覆盖。历史文本本身可能含路径、命令或敏感内容。
-- 默认每次运行使用当前工具清单和工程规则。`--system` 仅覆盖本次 CLI 进程的提示，并关闭自动工程规则。文件规则优先级为 `AGENTS.override.md`、`AGENTS.md`、`CLAUDE.md`。根规则最多读取 32 KiB，子目录每份 8 KiB。`read_file` 返回适用的子目录规则，首次直接编辑遇到新规则时先返回规则并暂停整次写操作。规则不会授予工具权限，任意 Shell 命令内部访问的路径不在文件工具的规则发现范围内。
+- 默认每次运行使用当前工具清单和工程规则。`--system` 仅覆盖本次 CLI 进程的提示，并关闭自动工程规则。文件规则优先级为 `AGENTS.override.md`、`AGENTS.md`、`CLAUDE.md`。根规则最多读取 32 KiB，子目录每份 8 KiB。`read_file` 返回适用的子目录规则，首次直接编辑遇到新规则时先返回规则并暂停整次写操作。同一模型响应内的所有调用共用发起该请求时的上下文。新规则需完整出现在后续模型输入里，工具才会接受后续写请求。大段规则按版本分块，完整进入模型输入的页面才会被确认。输出预算较小时可以继续请求剩余页面。被拦下的写操作不会自动重放。规则不会授予工具权限，任意 Shell 命令内部访问的路径不在文件工具的规则发现范围内。
 
 ### 执行与观察
 
+用户输入的 `!` 与 `!!` 沿用当前用户的环境与权限，复用受管进程的超时、取消、进程树清理和输出上限。`!` 会将结果附到下一次提问，`!!` 仅在本地显示。
+
+SWE 报告记录 `approval_mode`。内置评测使用 `allow_all`，不能据此推断真实审批成本。`test_command_requests` 只统计疑似测试命令的请求，读取旧报告时兼容 `shell_pytest_runs`。`shell_calls_started`、`shell_calls_finished` 记录引擎事件，`shell_exits`、`shell_timeouts` 来自进程结果。验收仍由独立工作区的测试决定。
+
 `shell` 的 `command` 默认仍是 Shell 命令行。提供 `argv` 时，`command` 是单个可执行文件，`argv` 是原样参数数组。两种方式共享工作目录、标准输入、超时、取消和输出上限。直接执行需要单次审批，显式 `bypass` 仍受硬拒绝与拒绝规则约束。`tail_bytes` 只限制返回的每个输出流尾部，原始磁盘保护上限不变。
+
+在 Git 仓库根目录使用直接执行时，可额外指定下列字段之一。两者都需要完整的起始提交哈希，例如工作开始时记录的 `git rev-parse HEAD` 输出。普通命令不会自动触发 Git 检查。
+
+- `baseline_commit` 在独立临时克隆中检出指定提交，再执行命令，适合对比改动前的行为。需要启用写工具。使用相对路径，核对实际加载的包路径。副本不含用户未提交改动，不递归初始化子模块。克隆和检出计入本次超时，大仓库需预留时间和磁盘。临时副本仅分隔工作目录，绝对路径、外部依赖和服务仍可能共享。
+- `delivery_base` 在当前目录执行命令后读取 Git 状态，返回分支、HEAD 是否改变和工作区是否干净。它不会暂存、提交或回滚文件。状态不可得时保留原命令结果并标记未知。存在用户原有改动时需要按文件核对范围。HEAD 变化本身不能证明已提交预期内容。
+- 这两个字段需要过滤后的进程环境，禁止 Git 环境覆盖。不要把可执行文件重复放进 `argv`。
 
 ```json
 {"command":"python","argv":["-"],"stdin":"print(1 + 1)\n","tail_bytes":4096}
@@ -70,6 +147,14 @@ CLI 将会话放在 `<session-dir>/workspaces/<工作区标识>` 下。标识取
 
 详细架构决策见 [`docs/adr/0002-agent-loop-evolution.md`](docs/adr/0002-agent-loop-evolution.md)、[`docs/adr/0003-tools-process-isolation.md`](docs/adr/0003-tools-process-isolation.md)、[`docs/adr/0004-context-plugin-extraction.md`](docs/adr/0004-context-plugin-extraction.md) 与 [`docs/adr/0005-permission-plugin.md`](docs/adr/0005-permission-plugin.md)。
 
+## 验证和交付
+
+使用 `search_files` 的 `max_per_file` 与 `context_lines` 可在一次搜索中限制每个文件的命中数，保留其他文件里的调用示例。省略单文件限制保留普通搜索语义。
+
+`shell` 返回进程或外层 shell 的退出状态。可见输出出现常见测试摘要时，工具会给出可选的 `test_signal`。它仅作诊断，输出截断、特殊格式和多阶段命令都可能使判断不完整。同一次运行中，后续首次成功的文件编辑会标明旧测试结果早于本次修改。该机制不追踪 shell 内部写入、外部进程修改或跨进程重启。只在用户要求时检查提交交付。
+
+[原补丁复验与指标解释](eval-harness/README.md#验证证据和存量补丁复验)
+
 ## 本地实测快照（DeepSWE 12 题）
 
 2026-12-05 使用 `deepseek-flash` 在 12 题零 Docker DeepSWE 基准上测得的本地参考快照（为避免大体积 JSON 轨迹膨胀仓库，原始轨迹未随仓公开；可用下方 `elfin-eval --swe-eval` 命令自行复现）：
@@ -80,7 +165,7 @@ CLI 将会话放在 `<session-dir>/workspaces/<工作区标识>` 下。标识取
 
 ## 契约锚点
 
-- **强类型契约与方法矩阵**：`approval@1`、`context@1`、`session@1`、`provider@1`、`tools@1` 与 `engine@1` 全部由 `elfin-contracts` 的 `#[corin::service(envelope = "object")]` 定义并默认通过强类型 `<Trait>Client` 调用；`provider@1` 的 `list_models` / `complete` 为值方法（流面退化为单元素流），`stream` 为流专用方法（`#[stream]`）；`tools@1` 提供 `list` / `execute` 与流专用 `execute_stream`（`#[stream]`），在 T1、T3、MCP 与 Composite 实现间统一；`engine@1` 的 `run` 为值方法，`run_stream` 为流专用方法。
+- **强类型契约与方法矩阵**：`approval@1`、`context@1`、`session@1`、`provider@1`、`tools@1` 与 `engine@1` 全部由 `elfin-contracts` 的 `#[corin::service(envelope = "object")]` 定义并默认通过强类型 `<Trait>Client` 调用；`provider@1` 的 `list_models` / `complete` 为值方法（流面退化为单元素流），`stream` 为流专用方法（`#[stream]`）；`tools@1` 提供 `release_session` / `list` / `execute` 与流专用 `execute_stream`（`#[stream]`），在 T1、T3、MCP 与 Composite 实现间统一；`engine@1` 的 `run` 为值方法，`run_stream` 为流专用方法。
 - **凭证安全**：JSON 面仅接受已注册模型别名，拒绝内联模型；对外摘要、`Debug`、错误消息与 Tape 均脱敏密钥与 URL 凭据；默认禁用 HTTP 自动重定向。
 - **归因优先级**：仅两级——**宿主 Corin 作用域 (`current_correlation_id()`) → `options.correlation_id`**，不读取 `caller_meta`。
 - **错误契约（`corin` ADR 0013 / ADR 0015）**：服务在值面与流面（通过 `StreamSink::fail_error_payload` / `fail_after_drain_payload`）统一返回结构化 `corin::core::ErrorPayload`，并在 T1/T3 `TraceSink` 中保留精确错误码与 `variant_sha256`。Engine 的 DTO 解码与未知方法诊断交由宏标准适配器处理，不再由手写分派特判为 `engine.bad_request`。
@@ -88,7 +173,7 @@ CLI 将会话放在 `<session-dir>/workspaces/<工作区标识>` 下。标识取
 - **受管并发**：异步任务全部经 `Ctx::spawn_scoped` 绑定到所属 fiber 生命周期，生产源码裸 `spawn` 受 `xtask arch` 白名单守卫。
 - **流式终态**：Provider 流以唯一 `Done` 或 `Error`（含 `partial`）领域事件结算；`Error` 后还必须以结构化传输 `Err` 关闭，不得将错误事件后的 EOF 当作成功。Engine 的 `RunFailed` / `RunCancelled` 仍是领域终态，传输错误单独通过流 `Err` 传播。
 - **同步原语纪律与锁序审计（`corin` ADR 0016）**：所有 T1 插件与宿主生产代码统一使用 `corin::core::sync::{Mutex, RwLock, Condvar}`（毒化不传播，调试构建与 `--release --features corin/lock-audit` 自动检测跨锁类反转与同锁类无序嵌套）；测试跨任务握手禁止边沿触发的 `notify_waiters()`，统一采用电平触发 `Latch`；两条规则均由 `xtask arch` 硬门禁守护。
-- **T3 进程隔离边界**：`RemoteToolsPlugin` 提供故障域、资源上限与凭据隔离，**不是** OS 安全沙箱，不得宣称为沙箱。
+- **T3 进程隔离边界**。默认的 `RemoteToolsPlugin` 提供故障域、资源上限与凭据隔离。离线工具沙箱需要通过 `--sandbox` 显式启用。
 
 ## 构建与门禁
 

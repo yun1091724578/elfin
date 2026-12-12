@@ -11,12 +11,12 @@ use crate::tools::{
     enforce_turn_tool_output_budget, execute_single_tool_with_deltas, make_not_started_result,
     make_outcome_unknown_result, partition_barrier_segments, BarrierSegment, ExecutedToolResult,
     FrozenToolCatalog, PendingCall, ToolDeltaTx, ToolExecEnv, ToolInvocationMeta,
-    TOOL_NOT_STARTED_PREFIX, TOOL_OUTCOME_UNKNOWN_PREFIX,
+    TOOL_NOT_STARTED_PREFIX,
 };
 use corin::core::{CancelToken, Ctx, SpawnScopedError};
 use elfin_ir::{
-    AgentEvent, AssistantMessage, BudgetExceededReason, Message, ToolOutputStreamKind,
-    ToolResultMessage, UserContent,
+    AgentEvent, AssistantMessage, BudgetExceededReason, ToolOutputStreamKind, ToolResultMessage,
+    UserContent,
 };
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use futures_util::FutureExt;
@@ -45,6 +45,8 @@ impl From<AbortReason> for ToolInterrupt {
 }
 
 pub(crate) struct ToolPhaseConfig<'a> {
+    pub scope: Arc<elfin_ir::ToolExecutionScope>,
+    pub repeat_window_start: usize,
     pub(crate) session_id: &'a str,
     pub(crate) run_id: &'a str,
     pub(crate) correlation_id: Option<&'a str>,
@@ -59,6 +61,8 @@ pub(crate) struct ToolPhaseConfig<'a> {
 impl<'a> ToolPhaseConfig<'a> {
     pub(crate) fn from_plan(plan: &'a FrozenRunPlan) -> Self {
         Self {
+            scope: Arc::default(),
+            repeat_window_start: 0,
             session_id: &plan.session_id,
             run_id: &plan.run_id,
             correlation_id: plan.correlation_id.as_deref(),
@@ -224,7 +228,8 @@ pub(crate) async fn run_tool_phase(
                     AgentEvent::ToolCallFinished {
                         turn,
                         result: rejected,
-                        metadata: None,
+                        metadata: serde_json::to_value(elfin_ir::ToolResultDetails::BudgetRejected)
+                            .ok(),
                     },
                     &state.budget,
                 )
@@ -383,7 +388,6 @@ async fn execute_tool_phase(
     }
 
     let mut ordered_results: Vec<ToolResultMessage> = results.into_iter().flatten().collect();
-    append_consecutive_failure_hints(state.journal.messages(), &mut ordered_results);
     enforce_turn_tool_output_budget(&mut ordered_results, env.cfg.max_turn_tool_output_bytes);
     ToolPhaseOutcome {
         ordered_results,
@@ -585,7 +589,7 @@ async fn fill_dispatch_window(
 
         *next_idx += 1;
         let consecutive = count_consecutive_identical_calls(
-            state.journal.messages(),
+            &state.journal.messages()[env.cfg.repeat_window_start..],
             &call.id,
             &call.name,
             &call.arguments,
@@ -626,12 +630,17 @@ async fn handle_segment_selection(
             Some(reason)
         }
         Ok(Some((idx, Some(exec)))) => {
-            state.budget.record_tool_outcome(
-                env.catalog
-                    .get(&exec.message.tool_name)
-                    .is_some_and(|spec| !spec.read_only),
-                exec.message.is_error,
-            );
+            if !matches!(
+                elfin_ir::ToolResultDetails::from_metadata(exec.metadata.as_ref()),
+                Some(elfin_ir::ToolResultDetails::ContextRequired)
+            ) {
+                state.budget.record_tool_outcome(
+                    env.catalog
+                        .get(&exec.message.tool_name)
+                        .is_some_and(|spec| !spec.read_only),
+                    exec.message.is_error,
+                );
+            }
             state
                 .sink
                 .emit(
@@ -718,6 +727,7 @@ fn spawn_tool_call(
     let eff_timeout = budget.effective_tool_timeout(env.cfg.tool_timeout);
     let cancel_grace = env.cfg.cancel_grace;
     let call_owned = call.clone();
+    let scope = Arc::clone(&env.cfg.scope);
     let meta = ToolInvocationMeta {
         session_id: env.cfg.session_id.to_string(),
         run_id: env.cfg.run_id.to_string(),
@@ -742,6 +752,7 @@ fn spawn_tool_call(
         let linked_tool_cancel = CancelToken::link_all([&task_tool_cancel, &scoped_cancel]);
         async move {
             let tool_env = ToolExecEnv {
+                scope: &scope,
                 ctx: &ctx,
                 catalog: &catalog,
                 tool_policy: tool_policy.as_ref(),
@@ -841,112 +852,4 @@ async fn drain_in_flight_on_abort(
         .await;
     }
     in_flight.clear();
-}
-
-/// Append a concise `<retry_hint>` to newly produced error results when the same tool has failed
-/// 3 or more times consecutively without an intervening success or user turn.
-fn append_consecutive_failure_hints(
-    history: &[Message],
-    ordered_results: &mut [ToolResultMessage],
-) {
-    let mut prior_tool: Option<String> = None;
-    let mut prior_streak: u32 = 0;
-
-    fn is_transient_or_unstarted(tr: &ToolResultMessage) -> bool {
-        tr.content.iter().any(|c| match c {
-            UserContent::Text { text } => {
-                text.starts_with(TOOL_NOT_STARTED_PREFIX)
-                    || text.starts_with(TOOL_OUTCOME_UNKNOWN_PREFIX)
-            }
-            UserContent::Image(_) => false,
-        })
-    }
-
-    for msg in history.iter().rev() {
-        match msg {
-            Message::ToolResult(tr) => {
-                if !tr.is_error || is_transient_or_unstarted(tr) {
-                    break;
-                }
-                match &prior_tool {
-                    None => {
-                        prior_tool = Some(tr.tool_name.clone());
-                        prior_streak = 1;
-                    }
-                    Some(name) if *name == tr.tool_name => {
-                        prior_streak = prior_streak.saturating_add(1);
-                    }
-                    Some(_) => break,
-                }
-            }
-            Message::Assistant(_)
-            | Message::User {
-                synthetic: true, ..
-            } => continue,
-            Message::User { .. } => break,
-        }
-    }
-
-    for res in ordered_results.iter_mut() {
-        if !res.is_error || is_transient_or_unstarted(res) {
-            prior_tool = None;
-            prior_streak = 0;
-            continue;
-        }
-        if prior_tool.as_deref() == Some(res.tool_name.as_str()) {
-            prior_streak = prior_streak.saturating_add(1);
-        } else {
-            prior_tool = Some(res.tool_name.clone());
-            prior_streak = 1;
-        }
-        if prior_streak >= 3 {
-            res.content.push(UserContent::text(format!(
-                "\n<retry_hint>Tool `{}` failed {} times in a row. Pause, inspect the relevant state or inputs, and change approach instead of repeating failing calls.</retry_hint>",
-                res.tool_name, prior_streak
-            )));
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn mk_tr(tool_name: &str, is_error: bool) -> ToolResultMessage {
-        ToolResultMessage {
-            tool_call_id: "tc".to_string(),
-            tool_name: tool_name.to_string(),
-            content: vec![UserContent::text("out")],
-            is_error,
-            timestamp: 0,
-        }
-    }
-
-    #[test]
-    fn consecutive_failure_hint_triggers_on_third_error_and_resets_on_ok() {
-        let history = vec![
-            Message::ToolResult(mk_tr("shell", true)),
-            Message::ToolResult(mk_tr("shell", true)),
-        ];
-        let mut results = vec![
-            mk_tr("shell", true),
-            mk_tr("shell", false),
-            mk_tr("shell", true),
-        ];
-        append_consecutive_failure_hints(&history, &mut results);
-        assert!(
-            results[0]
-                .content
-                .iter()
-                .any(|c| matches!(c, UserContent::Text { text } if text.contains("<retry_hint>"))),
-            "3rd consecutive failure should include <retry_hint>"
-        );
-        assert!(
-            !results[2]
-                .content
-                .iter()
-                .any(|c| matches!(c, UserContent::Text { text } if text.contains("<retry_hint>"))),
-            "streak must reset after success"
-        );
-    }
 }

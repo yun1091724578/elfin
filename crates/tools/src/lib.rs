@@ -18,6 +18,7 @@
 //! - Stdio MCP client [`McpToolsPlugin`] / [`McpToolsService`] + [`CompositeToolsPlugin`]
 
 mod builtins;
+mod checks;
 pub mod coerce;
 pub mod composite;
 pub mod config;
@@ -25,6 +26,7 @@ pub mod error;
 mod fs_tools;
 mod gitignore;
 mod instructions;
+mod ownership;
 pub use instructions::project_guidance;
 pub mod mcp;
 mod patch;
@@ -34,6 +36,9 @@ pub mod remote;
 pub mod sandbox;
 pub mod service;
 mod shell;
+mod verification;
+pub use shell::run_terminal_command;
+pub use verification::GIT_CHECK_GUIDANCE;
 pub(crate) mod wire_dispatch;
 mod write_tool;
 

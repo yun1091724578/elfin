@@ -28,6 +28,55 @@ pub struct SweTaskSpec {
     pub cargo_base_args: &'static [&'static str],
 }
 
+// Opt-in only. Do not change the default dev or heldout cohort.
+const fn fastapi_task(
+    task_id: &'static str,
+    new_test_paths: &'static [&'static str],
+) -> SweTaskSpec {
+    SweTaskSpec {
+        task_id,
+        split: "pilot",
+        language: "python",
+        repo_url: "https://github.com/fastapi/fastapi",
+        base_commit: "11614be9021aa4ac078d4d0693a8b5250a1010d8",
+        pip_packages: &[
+            "-e",
+            ".",
+            "pytest",
+            "httpx",
+            "starlette==1.0.0",
+            "pydantic>=2.7.0",
+            "anyio==4.8.0",
+            "orjson",
+            "ujson",
+            "dirty-equals",
+            "inline-snapshot",
+            "pytest-timeout",
+            "pdm-backend",
+        ],
+        new_test_paths,
+        base_test_paths: &[
+            "tests/test_include_router_defaults_overrides.py",
+            "tests/test_deprecated_responses.py",
+            "tests/test_generate_unique_id_function.py",
+        ],
+        cargo_setup_args: &[],
+        cargo_new_args: &[],
+        cargo_base_args: &[],
+    }
+}
+
+pub(super) const PILOT_TASKS: &[SweTaskSpec] = &[
+    fastapi_task(
+        "fastapi-implicit-head-options",
+        &["tests/test_implicit_head_options.py"],
+    ),
+    fastapi_task(
+        "fastapi-deprecation-response-headers",
+        &["tests/test_deprecation_sunset_headers.py"],
+    ),
+];
+
 pub const VERIFIED_DEEPSWE_TASKS: &[SweTaskSpec] = &[
     // --- Dev (6 tasks: 6 Python) ---
     SweTaskSpec {
@@ -62,7 +111,7 @@ pub const VERIFIED_DEEPSWE_TASKS: &[SweTaskSpec] = &[
             "editables",
         ],
         new_test_paths: &["tests/test_partial_structure.py"],
-        base_test_paths: &["tests/test_baseconverter.py"],
+        base_test_paths: &["tests/test_errors.py"],
         cargo_setup_args: &[],
         cargo_new_args: &[],
         cargo_base_args: &[],
@@ -590,7 +639,7 @@ pub const VERIFIED_DEEPSWE_TASKS: &[SweTaskSpec] = &[
             "editables",
         ],
         new_test_paths: &["tests/test_kitty_keyboard_protocol.py"],
-        base_test_paths: &["tests/test_log.py"],
+        base_test_paths: &["tests/test_xterm_parser.py"],
         cargo_setup_args: &[],
         cargo_new_args: &[],
         cargo_base_args: &[],
@@ -691,12 +740,12 @@ impl SweStrategyProfile {
             format!(
                 "You are an autonomous software engineer solving a real repository issue in a clean workspace on {shell_platform}.\n\
                 Rules:\n\
-                1. On large files (>300 lines), call `read_file` with `outline: true` first to locate classes/functions, then read targeted `offset`/`limit` ranges; use `search_files` (with `context_lines`), batch independent read-only calls in parallel, and avoid re-reading unchanged files.\n\
+                1. On large files (>300 lines), call `read_file` with `outline: true` first to locate classes/functions, then read targeted `offset`/`limit` ranges; sample definitions, consumers and tests together using search_files with context_lines and max_per_file, batch independent read-only calls in parallel, and avoid re-reading unchanged files.\n\
                 2. On Windows `cmd.exe`, NEVER run Unix utilities (`ls`, `grep`, `cat`, `head`, `sed`, `find`) or bash syntax; use `edit_file` (with `edits` array for multi-hunk) or `apply_patch` for edits, `write_file` for new source/test files, and `shell` with `stdin` (e.g. `command: '<python> -'`, `stdin: '<multi-line script>'`) for quick one-turn verification probes without creating scratch files. The workspace is strictly offline: NEVER run `pip install`, `pip download`, network commands, `git fsck`/reflog archaeology, unrequested linters (`ruff`/`mypy`/`flake8`), or unrelated doc/changelog edits (`CHANGELOG.md`).\n\
-                3. NEVER run a bare whole-repo `pytest` (it can hang or exhaust wall-time budget); always pass explicit test paths with `-x --maxfail=5` and `timeout_ms <= 60000` (hard cap {}ms).\n\
-                4. Check the requested behavior and relevant existing behavior. Report any limitations honestly.\n\
-                5. Respect the requested delivery format; delete any temporary scratch scripts, run `git status --short`, and re-run both targeted new tests AND relevant existing tests for modified modules before finishing.",
-                self.max_shell_timeout_ms
+                3. Run focused checks first. For slow suites, identify the failing or stalled scope before repeating costly work. Use explicit test paths and bounded commands (hard cap {}ms).\n\
+                4. Derive expected behavior from the request and callers. Try a small counterexample that distinguishes competing interpretations through the public interface. Prefer direct shell argv for checks and stdin for multiline input. A pipeline exit cannot establish individual results.\n\
+                5. Recheck affected behavior after changes, remove scratch files and disclose verification gaps. When a commit is requested, confirm the final branch, HEAD, diff and outstanding changes. {}",
+                self.max_shell_timeout_ms, elfin_tools::GIT_CHECK_GUIDANCE
             )
         };
         if let Some(extra) = &self.extra_system_guidance {
@@ -715,6 +764,7 @@ pub struct SweEvalConfig {
     pub pi_cli: Option<PathBuf>,
     pub external_agent: Option<String>,
     pub artifact_dir: Option<PathBuf>,
+    pub replay_dir: Option<PathBuf>,
     pub bench_tasks_root: PathBuf,
     pub split: SweSplit,
     pub task_filter: Vec<String>,
@@ -739,6 +789,7 @@ impl Default for SweEvalConfig {
             pi_cli: None,
             external_agent: None,
             artifact_dir: None,
+            replay_dir: None,
             bench_tasks_root,
             split: SweSplit::All,
             task_filter: Vec::new(),
@@ -753,8 +804,21 @@ impl Default for SweEvalConfig {
     }
 }
 
+/// Independent of the patch verdict. Absent for historical patch-only replay.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeliverySnapshot {
+    pub head: String,
+    pub branch: Option<String>,
+    pub head_changed: bool,
+    pub clean: bool,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SweTaskAttribution {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<DeliverySnapshot>,
+    #[serde(default)]
+    pub exit_zero_with_failure_summary: u32,
     pub setup_ms: u64,
     pub model_ms: u64,
     pub tool_ms: u64,
@@ -779,6 +843,18 @@ pub struct SweTaskAttribution {
     pub compaction_uncached_tokens: u64,
     #[serde(default)]
     pub budget_rejected_tool_calls: u32,
+    /// Engine events, including calls which may fail during tool validation.
+    #[serde(default)]
+    pub shell_calls_started: u32,
+    #[serde(default)]
+    pub shell_calls_finished: u32,
+    /// Only observed process results count here, independent of request text.
+    #[serde(default)]
+    pub shell_exits: u32,
+    #[serde(default)]
+    pub shell_timeouts: u32,
+    #[serde(default)]
+    pub context_required_calls: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -793,6 +869,12 @@ pub struct SweTaskResult {
     pub p2p_passed: usize,
     pub p2p_total: usize,
     pub p2p_regressed: bool,
+    #[serde(default)]
+    pub verification: String,
+    #[serde(default)]
+    pub f2p_expected: Option<usize>,
+    #[serde(default)]
+    pub p2p_expected: Option<usize>,
     pub agent_turns: u32,
     pub agent_tool_calls: u32,
     pub input_tokens: u64,
@@ -811,8 +893,9 @@ pub struct SweTaskResult {
     pub tool_calls_by_name: BTreeMap<String, u32>,
     #[serde(default)]
     pub tool_errors_by_name: BTreeMap<String, u32>,
-    #[serde(default)]
-    pub shell_pytest_runs: u32,
+    /// Heuristic count of requests. Neither execution nor a successful verification is implied.
+    #[serde(default, alias = "shell_pytest_runs")]
+    pub test_command_requests: u32,
     #[serde(default)]
     pub edit_failures: u32,
     #[serde(default)]
@@ -833,6 +916,9 @@ pub struct SweTaskResult {
 pub struct SweEvalReport {
     #[serde(default)]
     pub agent: String,
+    /// The verifier is independent of the agent host's permission policy.
+    #[serde(default)]
+    pub approval_mode: String,
     pub split: String,
     pub model: String,
     pub tasks_total: usize,

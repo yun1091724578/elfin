@@ -212,6 +212,7 @@ async fn read_image_and_composite_mcp_e2e_with_approval_streaming_and_cancel() {
     let ok_img = local_tools
         .execute(
             elfin_ir::ToolExecutionRequest {
+                scope: None,
                 tool_call_id: "img1".into(),
                 name: "read_image".into(),
                 arguments: json!({ "path": "tiny.png" }),
@@ -234,6 +235,7 @@ async fn read_image_and_composite_mcp_e2e_with_approval_streaming_and_cancel() {
     let bad_img = local_tools
         .execute(
             elfin_ir::ToolExecutionRequest {
+                scope: None,
                 tool_call_id: "img2".into(),
                 name: "read_image".into(),
                 arguments: json!({ "path": "not_an_image.txt" }),

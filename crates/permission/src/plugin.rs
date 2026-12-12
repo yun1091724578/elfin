@@ -8,7 +8,8 @@ use crate::config::{
 use crate::service::{AuditSender, PermissionService, PermissionServiceHandle};
 use corin::core::sync::Mutex;
 use corin::core::{
-    run_blocking_io, BoxFuture, CancelToken, Config, Ctx, Disposable, Plugin, ValidationError,
+    run_tracked_blocking_io, BoxFuture, CancelToken, Config, Ctx, Disposable, Plugin,
+    ValidationError,
 };
 use elfin_contracts::PermissionContractService;
 use elfin_ir::{
@@ -91,7 +92,7 @@ fn spawn_audit_writer(ctx: &Ctx, path: &str) -> corin::core::Result<AuditSender>
                         }
                         if !tail.is_empty() {
                             let w = Arc::clone(&writer);
-                            let _ = run_blocking_io(CancelToken::new(), move |_| {
+                            let _ = run_tracked_blocking_io(CancelToken::new(), move |_| {
                                 let mut guard = w.lock();
                                 for line in tail {
                                     let _ = writeln!(guard, "{line}");
@@ -112,7 +113,7 @@ fn spawn_audit_writer(ctx: &Ctx, path: &str) -> corin::core::Result<AuditSender>
                     }
                 }
                 let w = Arc::clone(&writer);
-                let _ = run_blocking_io(CancelToken::new(), move |_| {
+                let _ = run_tracked_blocking_io(CancelToken::new(), move |_| {
                     let mut guard = w.lock();
                     for line in batch {
                         let _ = writeln!(guard, "{line}");
@@ -201,13 +202,7 @@ impl Plugin for PermissionPlugin {
             };
             let service = Arc::new(PermissionService::new(parsed, ctx.clone(), audit_tx));
             PermissionContractService::provide(&ctx, Arc::clone(&service))?;
-            mounted.set(Arc::clone(&service));
-            let cleanup = mounted.clone();
-            ctx.effect(move |_| {
-                Disposable::sync(move || {
-                    cleanup.clear_if_same(&service);
-                })
-            });
+            mounted.publish(&ctx, service)?;
             Ok(())
         })
     }

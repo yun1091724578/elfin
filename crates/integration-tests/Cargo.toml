@@ -1,0 +1,23 @@
+[package]
+name = "elfin-integration-tests"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dev-dependencies]
+elfin-engine.workspace = true
+elfin-provider.workspace = true
+elfin-context.workspace = true
+elfin-session.workspace = true
+elfin-tools.workspace = true
+elfin-contracts.workspace = true
+elfin-ir.workspace = true
+corin.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+serde_json.workspace = true
+serde.workspace = true
+bytes.workspace = true
+futures-util.workspace = true
+async-trait.workspace = true

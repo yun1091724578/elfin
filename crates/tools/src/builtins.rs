@@ -15,8 +15,8 @@ use crate::patch::{apply_patch_spec, exec_apply_patch};
 use crate::registry::{ToolHandler, ToolHandlerContext, ToolRegistry};
 use crate::sandbox::WorkspaceSandbox;
 use crate::shell::{
-    exec_proc_kill, exec_proc_poll, exec_proc_start, exec_shell_with_sink, proc_kill_spec,
-    proc_poll_spec, proc_start_spec, shell_spec, BackgroundProcessRegistry,
+    exec_proc_kill, exec_proc_poll, exec_proc_start, proc_kill_spec, proc_poll_spec,
+    proc_start_spec, shell_spec, BackgroundProcessRegistry,
 };
 use crate::write_tool::{delete_file_spec, exec_delete_file, exec_write_file, write_file_spec};
 use corin::core::sync::RwLock;
@@ -118,46 +118,48 @@ impl ToolHandler for LedgerBlockingBuiltin {
         let instructions = Arc::clone(&self.instructions);
         Box::pin(async move {
             let work = move |task_cancel: &CancelToken| {
-                let scope = ctx.session_id.as_deref().zip(ctx.run_id.as_deref());
-                let paths = if ctx.config.project_instructions
-                    && scope.is_some()
-                    && !task_cancel.is_cancelled()
-                {
+                let owner = ctx.resource_owner();
+                let empty = elfin_ir::ToolExecutionScope::default();
+                let delivery = ctx.scope.as_ref().unwrap_or(&empty);
+                let paths = if ctx.config.project_instructions && !task_cancel.is_cancelled() {
                     access.targets(&args)
                 } else {
                     Vec::new()
                 };
                 let observe = || {
-                    scope
-                        .map(|(session, run)| {
-                            instructions.observe(&ctx.sandbox, session, run, &paths)
-                        })
-                        .unwrap_or_default()
+                    instructions.observe(
+                        &ctx.sandbox,
+                        owner.as_deref().unwrap_or_default(),
+                        ctx.run_id.as_deref().unwrap_or_default(),
+                        &paths,
+                        delivery,
+                    )
                 };
                 if is_write && !paths.is_empty() {
                     let changed = observe();
                     if !changed.is_empty() {
-                        return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(format!(
-                            "No files changed. Review newly discovered project guidance before retrying:
-{changed}")));
+                        let message = if ctx.scope.is_none() {
+                            "[TOOL_NOT_STARTED] Project guidance requires an execution scope. Upgrade the caller to send projected context receipts."
+                        } else {
+                            "[TOOL_NOT_STARTED] No files changed. Review newly discovered project guidance before retrying."
+                        };
+                        let mut out = ToolExecutionOutput::err_text(message)
+                            .with_details(&elfin_ir::ToolResultDetails::ContextRequired);
+                        out.content.extend(changed);
+                        return ToolExecOutcome::Completed(out);
                     }
                 }
                 let mut outcome = exec_fn(
                     &ctx.sandbox,
                     &ctx.config,
-                    ledger.for_session(ctx.session_id.as_deref()),
+                    ledger.for_session(owner.as_deref()),
                     args,
                     task_cancel,
                 );
                 if !is_write && !paths.is_empty() {
                     if let ToolExecOutcome::Completed(ref mut output) = outcome {
                         if !output.is_error {
-                            let changed = observe();
-                            if !changed.is_empty() {
-                                output
-                                    .content
-                                    .insert(0, elfin_ir::UserContent::text(changed));
-                            }
+                            output.content.splice(0..0, observe());
                         }
                     }
                 }
@@ -191,7 +193,7 @@ impl ToolHandler for ShellBuiltin {
         cancel: CancelToken,
     ) -> BoxFuture<ToolExecOutcome> {
         Box::pin(async move {
-            exec_shell_with_sink(
+            crate::verification::execute(
                 &ctx.sandbox,
                 &ctx.config,
                 args,
@@ -239,7 +241,8 @@ impl ToolHandler for BgProcBuiltin {
         let kind = self.kind;
         let bg_procs = Arc::clone(&self.bg_procs);
         Box::pin(async move {
-            let sid = ctx.session_id.as_deref();
+            let owner = ctx.resource_owner();
+            let sid = owner.as_deref();
             match kind {
                 BgProcKind::Start => {
                     exec_proc_start(&ctx.sandbox, &ctx.config, &bg_procs, sid, args, &cancel).await
@@ -286,6 +289,7 @@ impl ToolHandler for ReadArtifactBuiltin {
                 ));
             };
             let req = ToolExecutionRequest {
+                scope: None,
                 tool_call_id: String::new(),
                 name: "read_artifact".to_string(),
                 arguments: args,
@@ -312,6 +316,7 @@ pub(crate) fn register_all_builtins(
     registry: &mut ToolRegistry,
     cfg: &ToolsPluginConfig,
     read_ledger: &Arc<ReadLedger>,
+    instructions: &Arc<crate::instructions::InstructionLedger>,
     bg_procs: &Arc<BackgroundProcessRegistry>,
     plugin_ctx: &Arc<RwLock<Option<Ctx>>>,
 ) {
@@ -346,7 +351,6 @@ pub(crate) fn register_all_builtins(
         (delete_file_spec, exec_delete_file, FileAccess::Write),
         (apply_patch_spec, exec_apply_patch, FileAccess::Patch),
     ];
-    let instructions = Arc::new(crate::instructions::InstructionLedger::default());
     for &(spec_fn, exec_fn, access) in ledger_tools {
         registry.register_builtin(
             cfg,
@@ -355,7 +359,7 @@ pub(crate) fn register_all_builtins(
                 exec_fn,
                 access,
                 read_ledger: Arc::clone(read_ledger),
-                instructions: Arc::clone(&instructions),
+                instructions: Arc::clone(instructions),
             }),
         );
     }
@@ -544,7 +548,7 @@ async fn run_blocking_write_tool<F>(cancel: CancelToken, f: F) -> ToolExecOutcom
 where
     F: FnOnce(&CancelToken) -> ToolExecOutcome + Send + 'static,
 {
-    match run_blocking_io(cancel, f).await {
+    match corin::core::run_tracked_blocking_io(cancel, f).await {
         Ok(outcome) => outcome,
         Err(BlockingError::CancelledBeforeStart(m)) => ToolExecOutcome::Cancelled {
             certainty: "not_executed",

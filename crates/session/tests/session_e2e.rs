@@ -128,6 +128,7 @@ async fn t1_jsonl_incremental_append_cas_conflict_tri_state_prompt_and_listing()
             "sess/Alpha",
             0,
             SessionAppend {
+                instance: None,
                 set_system_prompt: Some(Some("initial sys".to_string())),
                 messages: vec![Message::user_text("msg 1")],
                 set_compaction: None,
@@ -150,6 +151,7 @@ async fn t1_jsonl_incremental_append_cas_conflict_tri_state_prompt_and_listing()
             "sess/Alpha",
             1,
             SessionAppend {
+                instance: None,
                 set_system_prompt: None,
                 messages: vec![Message::user_text("msg 2")],
                 set_compaction: Some(Some(cp.clone())),
@@ -170,6 +172,7 @@ async fn t1_jsonl_incremental_append_cas_conflict_tri_state_prompt_and_listing()
             "sess/Alpha",
             2,
             SessionAppend {
+                instance: None,
                 set_system_prompt: Some(None),
                 messages: vec![Message::user_text("msg 3")],
                 set_compaction: Some(None),
@@ -194,6 +197,7 @@ async fn t1_jsonl_incremental_append_cas_conflict_tri_state_prompt_and_listing()
             "sess/Alpha",
             2,
             SessionAppend {
+                instance: None,
                 set_system_prompt: None,
                 messages: vec![Message::user_text("stale write")],
                 set_compaction: None,
@@ -208,6 +212,7 @@ async fn t1_jsonl_incremental_append_cas_conflict_tri_state_prompt_and_listing()
         "sess/alpha",
         0,
         SessionAppend {
+            instance: None,
             set_system_prompt: None,
             messages: vec![Message::user_text("lowercase")],
             set_compaction: None,
@@ -219,6 +224,7 @@ async fn t1_jsonl_incremental_append_cas_conflict_tri_state_prompt_and_listing()
         "../../CON",
         0,
         SessionAppend {
+            instance: None,
             set_system_prompt: None,
             messages: vec![Message::user_text("safe")],
             set_compaction: None,
@@ -267,6 +273,7 @@ async fn t2_fail_closed_config_corrupt_jsonl_and_opt_in_tail_salvage() {
             "s-corrupt",
             0,
             SessionAppend {
+                instance: None,
                 set_system_prompt: Some(Some("sys".to_string())),
                 messages: vec![Message::user_text("valid turn 1")],
                 set_compaction: None,
@@ -332,6 +339,7 @@ async fn t2_fail_closed_config_corrupt_jsonl_and_opt_in_tail_salvage() {
             "s-corrupt",
             1,
             SessionAppend {
+                instance: None,
                 set_system_prompt: None,
                 messages: vec![Message::user_text("recovered turn 2")],
                 set_compaction: None,
@@ -573,6 +581,7 @@ async fn t4_concurrent_multi_instance_cas_never_corrupts_and_call_cancel_propaga
             "contended",
             0,
             SessionAppend {
+                instance: None,
                 set_system_prompt: Some(Some("seed".to_string())),
                 messages: vec![Message::user_text("init")],
                 set_compaction: None,
@@ -596,6 +605,7 @@ async fn t4_concurrent_multi_instance_cas_never_corrupts_and_call_cancel_propaga
                         "contended",
                         ver,
                         SessionAppend {
+                            instance: None,
                             set_system_prompt: None,
                             messages: vec![Message::user_text(format!("w{worker_id}-s{step}"))],
                             set_compaction: None,
@@ -823,6 +833,7 @@ async fn t6_p0_jsonl_framing_concurrent_scan_and_oversized_header() {
             "s-no-nl",
             0,
             SessionAppend {
+                instance: None,
                 set_system_prompt: None,
                 messages: vec![Message::user_text("hello")],
                 set_compaction: None,
@@ -848,6 +859,7 @@ async fn t6_p0_jsonl_framing_concurrent_scan_and_oversized_header() {
             "s-no-nl",
             0,
             SessionAppend {
+                instance: None,
                 set_system_prompt: None,
                 messages: vec![Message::user_text("recovered")],
                 set_compaction: None,
@@ -866,6 +878,7 @@ async fn t6_p0_jsonl_framing_concurrent_scan_and_oversized_header() {
             "s-blank-tail",
             0,
             SessionAppend {
+                instance: None,
                 set_system_prompt: None,
                 messages: vec![Message::user_text("one")],
                 set_compaction: None,
@@ -892,6 +905,7 @@ async fn t6_p0_jsonl_framing_concurrent_scan_and_oversized_header() {
             "s-blank-tail",
             1,
             SessionAppend {
+                instance: None,
                 set_system_prompt: None,
                 messages: vec![Message::user_text("two")],
                 set_compaction: None,
@@ -938,6 +952,7 @@ async fn t6_p0_jsonl_framing_concurrent_scan_and_oversized_header() {
                     &format!("conc-{i}"),
                     0,
                     SessionAppend {
+                        instance: None,
                         set_system_prompt: None,
                         messages: vec![Message::user_text("x")],
                         set_compaction: None,
@@ -1055,6 +1070,7 @@ async fn artifact_put_read_dedup_pagination_cleanup_and_usage_checkpoint_persist
             session_id: "art-sess".to_string(),
             expected_version: 0,
             delta: SessionAppend {
+                instance: None,
                 set_system_prompt: None,
                 messages: vec![Message::user_text("hello")],
                 set_compaction: None,
@@ -1179,6 +1195,7 @@ async fn artifact_put_read_dedup_pagination_cleanup_and_usage_checkpoint_persist
             session_id: "conc-art-sess".to_string(),
             expected_version: 0,
             delta: SessionAppend {
+                instance: None,
                 set_system_prompt: None,
                 messages: vec![Message::user_text("evict me")],
                 set_compaction: None,

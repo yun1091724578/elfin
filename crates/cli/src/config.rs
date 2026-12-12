@@ -65,6 +65,7 @@ pub struct CliPluginConfig {
     pub json_output: bool,
     pub workspace_label: Option<String>,
     pub isolated_tools: bool,
+    pub sandboxed: bool,
     pub read_only: bool,
     pub settings_path: Option<String>,
     pub provider: Option<String>,
@@ -86,6 +87,7 @@ impl Default for CliPluginConfig {
             json_output: false,
             workspace_label: None,
             isolated_tools: false,
+            sandboxed: false,
             read_only: false,
             settings_path: None,
             provider: None,
@@ -133,6 +135,7 @@ pub fn cli_config_schema() -> String {
             "json_output": { "type": "boolean" },
             "workspace_label": { "type": ["string", "null"] },
             "isolated_tools": { "type": "boolean" },
+            "sandboxed":{"type":"boolean"},
             "read_only": { "type": "boolean" },
             "settings_path": { "type": ["string", "null"] },
             "provider": { "type": ["string", "null"] },
@@ -228,6 +231,7 @@ pub struct CliArgs {
     pub workspace: Option<String>,
     pub extra_read_dirs: Vec<String>,
     pub isolate_tools: bool,
+    pub sandbox_root: Option<String>,
     pub enable_shell: bool,
     pub read_only: bool,
     pub permission_mode: elfin_ir::PermissionMode,
@@ -253,6 +257,8 @@ pub enum CliParseOutcome {
     Run(Box<CliArgs>),
     Help(String),
     Version(String),
+    InitSandbox(String),
+    SandboxCommand(crate::sandbox_command::SandboxCommand),
 }
 
 impl Default for CliArgs {
@@ -278,6 +284,7 @@ impl Default for CliArgs {
             workspace: Some(".".to_string()),
             extra_read_dirs: Vec::new(),
             isolate_tools: false,
+            sandbox_root:None,
             enable_shell: true,
             read_only: false,
             permission_mode: elfin_ir::PermissionMode::Auto,
@@ -326,6 +333,19 @@ pub fn cli_help_text() -> String {
         "  --workspace <dir>          Mount tools@1 confined to <dir> (default: current directory '.')\n",
         "  --add-read-dir <dir>       Add an extra read-only directory for read_file/list_dir/search_files (repeatable)\n",
         "  --no-tools, --chat-only    Disable workspace tools (pure chat mode)\n",
+        "  --init-sandbox <new-dir>   Create a dedicated offline workspace and install the tools worker\n",
+        "  --sandbox <dir>            Run offline tools (Windows AppContainer or Linux Bubblewrap)\n",
+        "  --sandbox-create DIR PROJECT FILE...     Provision a new workspace and import selected files\n",
+        "  --sandbox-status DIR                     Inspect worker, pending changes, conflicts and recovery token\n",
+        "  --sandbox-plan DIR [FILE...]             Review selected changes (default all changed tracked files)\n",
+        "  --sandbox-apply DIR TOKEN                Apply a reviewed batch after rechecking every file\n",
+        "  --sandbox-rollback DIR TOKEN             Undo a batch or recover interrupted publication\n",
+        "  --sandbox-accept DIR TOKEN               Keep an applied batch as the new baseline, ending rollback\n",
+        "  --sandbox-import DIR PROJECT FILE...     Snapshot explicit relative paths, using / separators\n",
+        "  --sandbox-diff DIR [FILE]                List tracked changes or show the replacement hunk and token\n",
+        "  --sandbox-apply DIR FILE TOKEN           Publish the exact reviewed version\n",
+        "  --sandbox-rollback DIR FILE TOKEN        Restore the baseline if the project is unchanged\n",
+        "  --sandbox-fetch DIR HTTPS_URL SHA256 FILE  Import one pinned artifact, never overwrite\n",
         "  --isolate-tools            Run tools@1 in an isolated worker subprocess (fault-domain isolation)\n",
         "  --enable-shell             Allow shell tool execution when --workspace is set (default)\n",
         "  --no-shell                 Disable shell tool\n",
@@ -373,7 +393,20 @@ impl CliArgs {
     pub fn parse_from<I: IntoIterator<Item = String>>(iter: I) -> Result<CliParseOutcome, String> {
         let mut args = Self::default();
         let mut system_explicit = false;
-        let mut it = iter.into_iter();
+        let mut it = iter.into_iter().peekable();
+        if it.peek().is_some_and(|f| f == "--init-sandbox") {
+            it.next();
+            let root = next_flag_value(&mut it, "--init-sandbox")?;
+            if root.trim().is_empty() || it.next().is_some() {
+                return Err("--init-sandbox requires exactly one new directory".into());
+            }
+            return Ok(CliParseOutcome::InitSandbox(root));
+        }
+        if it.peek().is_some_and(|f| f.starts_with("--sandbox-")) {
+            return crate::sandbox_command::SandboxCommand::parse(it.collect())
+                .map(CliParseOutcome::SandboxCommand);
+        }
+        let mut workspace_explicit = false;
         while let Some(arg) = it.next() {
             match arg.as_str() {
                 "-h" | "--help" => return Ok(CliParseOutcome::Help(cli_help_text())),
@@ -444,7 +477,17 @@ impl CliArgs {
                     args.system_explicit = true;
                     system_explicit = true;
                 }
-                "--workspace" => args.workspace = Some(next_flag_value(&mut it, "--workspace")?),
+                "--workspace" => {
+                    workspace_explicit = true;
+                    args.workspace = Some(next_flag_value(&mut it, "--workspace")?);
+                }
+                "--sandbox" => {
+                    let root = next_flag_value(&mut it, "--sandbox")?;
+                    if root.trim().is_empty() || args.sandbox_root.is_some() {
+                        return Err("--sandbox requires one directory".into());
+                    }
+                    args.sandbox_root = Some(root);
+                }
                 "--add-read-dir" => args
                     .extra_read_dirs
                     .push(next_flag_value(&mut it, "--add-read-dir")?),
@@ -550,6 +593,18 @@ impl CliArgs {
             }
         }
 
+        if let Some(root) = args.sandbox_root.as_ref() {
+            if workspace_explicit || args.workspace.is_none() || !args.extra_read_dirs.is_empty() {
+                return Err("--sandbox owns its workspace and cannot be combined with --workspace, extra read directories or --no-tools".into());
+            }
+            args.workspace = Some(
+                std::path::Path::new(root)
+                    .join("work")
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+            args.isolate_tools = true;
+        }
         if args.workspace.is_none() && !system_explicit {
             args.system_prompt = "You are elfin, a concise, helpful AI assistant.".to_string();
         }
@@ -587,6 +642,7 @@ impl CliArgs {
             json_output: self.json_output,
             workspace_label,
             isolated_tools: self.isolate_tools,
+            sandboxed: self.sandbox_root.is_some(),
             read_only: self.read_only,
             settings_path: self.settings_path.clone(),
             provider: Some(self.provider.name().to_string()),
@@ -760,6 +816,32 @@ pub fn build_provider_config_value(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sandbox_cli_never_downgrades_to_local_execution() {
+        let parse = |args: &[&str]| CliArgs::parse_from(args.iter().map(|x| x.to_string()));
+        assert!(matches!(
+            parse(&["--init-sandbox", "new"]),
+            Ok(CliParseOutcome::InitSandbox(_))
+        ));
+        let CliParseOutcome::Run(args) = parse(&["--sandbox", "project"]).unwrap() else {
+            panic!()
+        };
+        assert!(args.isolate_tools && args.to_plugin_config().sandboxed);
+        assert_eq!(
+            args.workspace.map(std::path::PathBuf::from),
+            Some(std::path::Path::new("project").join("work"))
+        );
+        for input in [
+            &["--init-sandbox", "new", "prompt"][..],
+            &["--workspace", ".", "--sandbox", "project"],
+            &["--sandbox", "project", "--workspace", "."],
+            &["--sandbox", "project", "--no-tools"],
+            &["--sandbox", "project", "--sandbox", "project"],
+        ] {
+            assert!(parse(input).is_err(), "{input:?}");
+        }
+    }
 
     #[test]
     fn parse_cli_args_presets_and_validation() {

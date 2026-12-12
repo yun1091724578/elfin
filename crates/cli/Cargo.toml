@@ -21,6 +21,8 @@ elfin-tools.workspace = true
 elfin-session.workspace = true
 elfin-engine.workspace = true
 corin.workspace = true
+corin-sandbox.workspace = true
+reqwest.workspace = true
 tokio = { workspace = true, features = ["signal"] }
 serde.workspace = true
 serde_json.workspace = true

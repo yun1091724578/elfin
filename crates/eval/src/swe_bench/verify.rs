@@ -8,6 +8,8 @@ use super::types::{compact_excerpt, SweTaskSpec, SWE_SEQ};
 use crate::worktree::tail_lines;
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub(crate) struct JunitSummary {
+    #[serde(default)]
+    pub(crate) expected: Option<usize>,
     pub(crate) total: usize,
     pub(crate) passed: usize,
     pub(crate) failed: usize,
@@ -205,19 +207,53 @@ pub(crate) fn ensure_task_cache_sync(spec: &SweTaskSpec) -> Result<(PathBuf, Pat
     Ok((repo_dir, venv_dir))
 }
 
+/// Installed entry points and .pth files belong to one checkout. Never
+/// repoint the shared dependency cache (or the agent's copy) to a candidate.
+pub(crate) fn workspace_env(language: &str, cache: &Path, ws: &Path) -> Result<PathBuf, String> {
+    if language == "rust" {
+        return Ok(cache.to_path_buf());
+    }
+    let env = ws.with_extension("venv");
+    if let Some(dir) = env.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    let mut cmd = Command::new(venv_python_path(cache));
+    cmd.args(["-I","-S","-c","import os,shutil,sys; shutil.copytree(sys.argv[1],sys.argv[2],symlinks=os.name!='nt',ignore=shutil.ignore_patterns('__pycache__'))"])
+        .arg(cache).arg(&env);
+    let out = crate::proc_exec::run_command_with_timeout(
+        &mut cmd,
+        std::time::Duration::from_secs(120),
+        "copy workspace dependencies",
+    )?;
+    if !out.status.success() {
+        return Err(format!(
+            "copy dependencies: {}",
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    Ok(env)
+}
+
 pub(crate) fn prepare_isolated_ws_sync(
     language: &str,
     cached_repo: &Path,
     venv_dir: &Path,
     ws_dir: &Path,
 ) -> Result<(), String> {
-    let _ = std::fs::remove_dir_all(ws_dir);
+    clone_workspace(cached_repo, ws_dir)?;
+    if language == "rust" {
+        return Ok(());
+    }
+    install_editable(venv_dir, ws_dir)
+}
+
+fn clone_workspace(cached_repo: &Path, ws_dir: &Path) -> Result<(), String> {
     if let Some(parent) = ws_dir.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("create parent ws: {e}"))?;
     }
     let mut clone_cmd = Command::new("git");
     clone_cmd
-        .args(["clone", "--quiet"])
+        .args(["clone", "--quiet", "--no-hardlinks"])
         .arg(cached_repo)
         .arg(ws_dir);
     let clone_out = crate::proc_exec::run_command_with_timeout(
@@ -231,9 +267,10 @@ pub(crate) fn prepare_isolated_ws_sync(
             String::from_utf8_lossy(&clone_out.stderr)
         ));
     }
-    if language == "rust" {
-        return Ok(());
-    }
+    Ok(())
+}
+
+fn install_editable(venv_dir: &Path, ws_dir: &Path) -> Result<(), String> {
     let py = venv_python_path(venv_dir);
     let mut pip_cmd = Command::new("uv");
     pip_cmd
@@ -243,6 +280,7 @@ pub(crate) fn prepare_isolated_ws_sync(
             "--quiet",
             "--python",
             py.to_string_lossy().as_ref(),
+            "--offline",
             "--no-deps",
             "--no-build-isolation",
             "-e",
@@ -260,6 +298,55 @@ pub(crate) fn prepare_isolated_ws_sync(
         ));
     }
     Ok(())
+}
+
+#[derive(Deserialize)]
+struct Manifest {
+    base_commit: String,
+    f2p_node_ids: Vec<String>,
+    p2p_node_ids: Vec<String>,
+}
+
+impl Manifest {
+    /// Catch stale task definitions before making a model request. Only the
+    /// public base test paths enter the prompt, never the verifier's nodes.
+    fn validate(&self, spec: &SweTaskSpec) -> Result<(), String> {
+        let covers = |paths: &[&str], node: &str| {
+            paths.iter().any(|path| {
+                let module = path
+                    .trim_end_matches('/')
+                    .trim_end_matches(".py")
+                    .replace('/', ".");
+                node.strip_prefix(&module)
+                    .is_some_and(|suffix| suffix.starts_with('.'))
+            })
+        };
+        if self.base_commit != spec.base_commit
+            || self.f2p_node_ids.is_empty()
+            || !self
+                .f2p_node_ids
+                .iter()
+                .all(|node| covers(spec.new_test_paths, node))
+            || !self
+                .p2p_node_ids
+                .iter()
+                .any(|node| covers(spec.base_test_paths, node))
+        {
+            return Err(format!("{}: incompatible manifest revision or test paths. Select all feature modules and at least one regression module",spec.task_id));
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn validate_sample(spec: &SweTaskSpec, root: &Path) -> Result<(), String> {
+    if spec.language != "python" {
+        return Ok(());
+    }
+    let path = root.join(spec.task_id).join("tests/config.json");
+    let bytes = std::fs::read(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let manifest: Manifest =
+        serde_json::from_slice(&bytes).map_err(|e| format!("parse {}: {e}", path.display()))?;
+    manifest.validate(spec)
 }
 
 pub(crate) fn read_instruction_sync(tasks_root: &Path, task_id: &str) -> Result<String, String> {
@@ -306,62 +393,6 @@ pub(crate) fn extract_agent_patch_sync(
         ));
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-}
-
-pub(crate) fn parse_junit_summary_sync(
-    py_exe: &Path,
-    xml_path: &Path,
-) -> Result<JunitSummary, String> {
-    if !xml_path.exists() {
-        return Ok(JunitSummary {
-            total: 0,
-            passed: 0,
-            failed: 0,
-            failures: vec!["missing JUnit XML output".to_string()],
-        });
-    }
-    let script = r#"
-import json, sys, xml.etree.ElementTree as ET
-tree = ET.parse(sys.argv[1])
-root = tree.getroot()
-total = passed = failed = 0
-failures = []
-for tc in root.iter("testcase"):
-    total += 1
-    f = tc.find("failure")
-    e = tc.find("error")
-    s = tc.find("skipped")
-    if f is not None or e is not None:
-        failed += 1
-        node = f if f is not None else e
-        msg = (node.attrib.get("message") or node.text or "").strip().splitlines()
-        head = msg[0][:200] if msg else "failed"
-        failures.append(f"{tc.attrib.get('classname','')}.{tc.attrib.get('name','')}: {head}")
-    elif s is not None:
-        failed += 1
-    else:
-        passed += 1
-print(json.dumps({"total": total, "passed": passed, "failed": failed, "failures": failures[:15]}))
-"#;
-    let mut py_cmd = Command::new(py_exe);
-    py_cmd.args(["-c", script]).arg(xml_path);
-    let out = crate::proc_exec::run_command_with_timeout(
-        &mut py_cmd,
-        std::time::Duration::from_secs(60),
-        "parse junit xml",
-    )?;
-    if !out.status.success() {
-        return Err(format!(
-            "junit parser failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        ));
-    }
-    parse_junit_summary_json(&String::from_utf8_lossy(&out.stdout))
-}
-
-pub(crate) fn parse_junit_summary_json(raw: &str) -> Result<JunitSummary, String> {
-    serde_json::from_str::<JunitSummary>(raw.trim())
-        .map_err(|e| format!("invalid JunitSummary JSON `{raw}`: {e}"))
 }
 
 pub(crate) fn extract_patch_target_paths(patch: &str) -> Vec<String> {
@@ -421,6 +452,7 @@ pub(crate) fn parse_cargo_test_output(stdout: &str, stderr: &str, exit_ok: bool)
         ));
     }
     JunitSummary {
+        expected: None,
         total,
         passed,
         failed,
@@ -448,7 +480,6 @@ pub(crate) fn is_test_or_scaffold_path(rel_path: &str, language: &str) -> bool {
             | "pytest.ini"
             | ".pytest.ini"
             | "tox.ini"
-            | "setup.cfg"
             | "pyproject.toml"
             | "setup.py"
             | "test.sh"
@@ -460,8 +491,62 @@ pub(crate) fn is_test_or_scaffold_path(rel_path: &str, language: &str) -> bool {
             || trimmed.starts_with("benches/")
             || matches!(file_name.as_str(), "cargo.toml" | "cargo.lock");
     }
-    (file_name.starts_with("test_") && file_name.ends_with(".py"))
-        || file_name.ends_with("_test.py")
+    // Production modules may follow a runner's test naming convention.
+    // Restore actual test paths from the task and test patch below.
+    false
+}
+
+fn restore_verifier_inputs(ws: &Path, spec: &SweTaskSpec, tests: &str) -> Result<(), String> {
+    let git = |args: &[&str]| {
+        let mut cmd = Command::new("git");
+        cmd.current_dir(ws).arg("--literal-pathspecs").args(args);
+        let out = crate::proc_exec::run_command_with_timeout(
+            &mut cmd,
+            std::time::Duration::from_secs(60),
+            "prepare verification index",
+        )?;
+        if !out.status.success() {
+            return Err(format!(
+                "prepare verification index: {}",
+                String::from_utf8_lossy(&out.stderr)
+            ));
+        }
+        String::from_utf8(out.stdout).map_err(|e| e.to_string())
+    };
+    git(&["add", "-f", "-A", "--", "."])?;
+    let changed = git(&[
+        "diff",
+        "--cached",
+        "--no-renames",
+        "--name-only",
+        "-z",
+        spec.base_commit,
+        "--",
+    ])?;
+    let protected = extract_patch_target_paths(tests);
+    // Only act on paths Git reports as actually modified, including newly
+    // added and deleted files. A missing path in the test patch is normal.
+    for path in changed.split_terminator('\0') {
+        if is_test_or_scaffold_path(path, spec.language)
+            || protected.iter().any(|p| p == path)
+            || spec
+                .new_test_paths
+                .iter()
+                .chain(spec.base_test_paths)
+                .any(|p| Path::new(path).starts_with(p))
+        {
+            git(&[
+                "restore",
+                "--source",
+                spec.base_commit,
+                "--staged",
+                "--worktree",
+                "--",
+                path,
+            ])?;
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn verify_patch_in_pristine_ws_sync(
@@ -472,7 +557,9 @@ pub(crate) fn verify_patch_in_pristine_ws_sync(
     verify_ws: &Path,
     patch_text: &str,
 ) -> Result<(JunitSummary, JunitSummary), String> {
-    prepare_isolated_ws_sync(spec.language, cached_repo, venv_dir, verify_ws)?;
+    clone_workspace(cached_repo, verify_ws)?;
+    let env = workspace_env(spec.language, venv_dir, verify_ws)?;
+    let venv_dir = env.as_path();
     if !patch_text.trim().is_empty() {
         let patch_file = verify_ws.join(".elfin_model.patch");
         std::fs::write(&patch_file, patch_text).map_err(|e| format!("write model patch: {e}"))?;
@@ -502,66 +589,10 @@ pub(crate) fn verify_patch_in_pristine_ws_sync(
     let heldout_patch_raw = std::fs::read_to_string(&heldout_patch)
         .map_err(|e| format!("read {}: {e}", heldout_patch.display()))?;
 
-    let mut reset_paths = BTreeSet::new();
-    for p in extract_patch_target_paths(patch_text) {
-        if is_test_or_scaffold_path(&p, spec.language) {
-            reset_paths.insert(p);
-        }
-    }
-    let mut status_cmd = Command::new("git");
-    status_cmd
-        .current_dir(verify_ws)
-        .args(["status", "--porcelain", "--untracked-files=all"]);
-    if let Ok(st_out) = crate::proc_exec::run_command_with_timeout(
-        &mut status_cmd,
-        std::time::Duration::from_secs(30),
-        "git status verify_ws",
-    ) {
-        if st_out.status.success() {
-            for line in String::from_utf8_lossy(&st_out.stdout).lines() {
-                if line.len() < 4 {
-                    continue;
-                }
-                let raw_path = line[3..].trim();
-                let rel = raw_path
-                    .rsplit(" -> ")
-                    .next()
-                    .unwrap_or(raw_path)
-                    .trim_matches('"')
-                    .replace('\\', "/");
-                if is_test_or_scaffold_path(&rel, spec.language) {
-                    reset_paths.insert(rel);
-                }
-            }
-        }
-    }
-    for p in extract_patch_target_paths(&heldout_patch_raw) {
-        reset_paths.insert(p);
-    }
-    for &p in spec.new_test_paths {
-        reset_paths.insert(p.to_string());
-    }
-    for &p in spec.base_test_paths {
-        reset_paths.insert(p.to_string());
-    }
-    for rel in reset_paths {
-        let mut co_cmd = Command::new("git");
-        co_cmd
-            .current_dir(verify_ws)
-            .args(["checkout", spec.base_commit, "--", &rel]);
-        let checkout = crate::proc_exec::run_command_with_timeout(
-            &mut co_cmd,
-            std::time::Duration::from_secs(30),
-            &format!("git checkout {rel}"),
-        )?;
-        if !checkout.status.success() {
-            let p = verify_ws.join(&rel);
-            if p.is_dir() {
-                let _ = std::fs::remove_dir_all(&p);
-            } else {
-                let _ = std::fs::remove_file(&p);
-            }
-        }
+    restore_verifier_inputs(verify_ws, spec, &heldout_patch_raw)?;
+    if spec.language != "rust" {
+        // Build plugin entry points from the candidate, never from the preimage.
+        install_editable(venv_dir, verify_ws)?;
     }
 
     let mut test_apply_cmd = Command::new("git");
@@ -617,54 +648,63 @@ pub(crate) fn verify_patch_in_pristine_ws_sync(
     }
 
     let py = venv_python_path(venv_dir);
-    let new_xml = verify_ws.join(".elfin_new_junit.xml");
-    let base_xml = verify_ws.join(".elfin_base_junit.xml");
-
-    let mut new_cmd = Command::new(&py);
-    new_cmd
-        .current_dir(verify_ws)
-        .env("PYTHONUTF8", "1")
-        .args([
-            "-m",
-            "pytest",
-            "-q",
-            "-o",
-            "addopts=",
-            "-p",
-            "no:cacheprovider",
-        ])
-        .arg(format!("--junitxml={}", new_xml.display()))
-        .args(spec.new_test_paths);
-    let _ = crate::proc_exec::run_command_with_timeout(
-        &mut new_cmd,
-        std::time::Duration::from_secs(180),
-        &format!("pytest new tests {}", spec.task_id),
+    let config = heldout_patch.with_file_name("config.json");
+    let reports = verify_ws.with_file_name("reports");
+    std::fs::create_dir(&reports).map_err(|e| format!("create fresh reports: {e}"))?;
+    for (group, paths) in [("new", spec.new_test_paths), ("base", spec.base_test_paths)] {
+        let xml = reports.join(format!("{group}.xml"));
+        let mut cmd = Command::new(&py);
+        cmd.current_dir(verify_ws)
+            .env("PYTHONUTF8", "1")
+            .args([
+                "-m",
+                "pytest",
+                "-q",
+                "-o",
+                "addopts=",
+                "-p",
+                "no:cacheprovider",
+            ])
+            .arg(format!("--junitxml={}", xml.display()))
+            .args(paths);
+        let out = crate::proc_exec::run_command_with_timeout(
+            &mut cmd,
+            std::time::Duration::from_secs(360),
+            &format!("pytest {group} tests {}", spec.task_id),
+        )?;
+        // pytest 1 means tests failed. Other failures (including collection
+        // errors) can leave a partial green XML file behind.
+        if !matches!(out.status.code(), Some(0 | 1)) || !xml.is_file() {
+            return Err(format!(
+                "pytest {group} incomplete ({}): {} {}",
+                out.status,
+                tail_lines(&String::from_utf8_lossy(&out.stdout), 4),
+                tail_lines(&String::from_utf8_lossy(&out.stderr), 4)
+            ));
+        }
+        std::fs::write(
+            xml.with_extension("exit"),
+            if out.status.success() { "0" } else { "1" },
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    let mut cmd = Command::new(&py);
+    cmd.args(["-I", "-S", "-X", "utf8", "-c", include_str!("junit.py")])
+        .arg(config)
+        .arg(reports)
+        .arg(spec.base_commit);
+    let out = crate::proc_exec::run_command_with_timeout(
+        &mut cmd,
+        std::time::Duration::from_secs(60),
+        "parse junit xml",
     )?;
-    let f2p = parse_junit_summary_sync(&py, &new_xml)?;
-
-    let mut base_cmd = Command::new(&py);
-    base_cmd
-        .current_dir(verify_ws)
-        .env("PYTHONUTF8", "1")
-        .args([
-            "-m",
-            "pytest",
-            "-q",
-            "-o",
-            "addopts=",
-            "-p",
-            "no:cacheprovider",
-        ])
-        .arg(format!("--junitxml={}", base_xml.display()))
-        .args(spec.base_test_paths);
-    let _ = crate::proc_exec::run_command_with_timeout(
-        &mut base_cmd,
-        std::time::Duration::from_secs(180),
-        &format!("pytest base tests {}", spec.task_id),
-    )?;
-    let p2p = parse_junit_summary_sync(&py, &base_xml)?;
-
-    Ok((f2p, p2p))
+    if !out.status.success() {
+        return Err(format!(
+            "junit parser failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    serde_json::from_slice(&out.stdout).map_err(|e| format!("invalid JUnit results: {e}"))
 }
 
 pub(crate) fn cleanup_dir_sync(path: &Path) {
@@ -674,6 +714,27 @@ pub(crate) fn cleanup_dir_sync(path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preflight_rejects_unrelated_regression_files_and_partial_feature_sets() {
+        let mut spec = super::super::types::VERIFIED_DEEPSWE_TASKS[0].clone();
+        spec.base_test_paths = &["tests/test_existing.py"];
+        spec.new_test_paths = &["tests/test_delta.py"];
+        let mut manifest = Manifest {
+            base_commit: spec.base_commit.into(),
+            f2p_node_ids: vec!["tests.test_delta.Test.test_new".into()],
+            p2p_node_ids: vec!["tests.test_existing_more.test_old".into()],
+        };
+        assert!(manifest.validate(&spec).is_err());
+        manifest
+            .p2p_node_ids
+            .push("tests.test_existing.test_old".into());
+        assert!(manifest.validate(&spec).is_ok());
+        manifest
+            .f2p_node_ids
+            .push("tests.test_other.test_more".into());
+        assert!(manifest.validate(&spec).is_err());
+    }
 
     #[test]
     fn parse_cargo_test_output_counts_nonzero_exit_as_failure_even_after_passing_tests() {

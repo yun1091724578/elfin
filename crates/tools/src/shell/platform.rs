@@ -3,12 +3,14 @@
 
 use crate::config::ToolsPluginConfig;
 use crate::sandbox::WorkspaceSandbox;
-use corin_process::{apply_filtered_env, strip_windows_verbatim_prefix, JobLimits, ManagedChild};
+#[cfg(windows)]
+use corin_process::strip_windows_verbatim_prefix;
+use corin_process::{apply_filtered_env, JobLimits, ManagedChild};
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -117,14 +119,15 @@ impl Drop for TempOutputFiles {
     }
 }
 
-/// Single pinned production `std::process::Command::spawn()` call site (tracked by `xtask arch`).
-fn spawn_shell_child(cmd: &mut Command) -> std::io::Result<Child> {
-    cmd.spawn()
-}
-
+/// The shell inherits the worker token. Each command also gets its own managed tree.
 pub(crate) fn launch_managed_shell(cmd: &mut Command) -> std::io::Result<ManagedChild> {
-    let child = spawn_shell_child(cmd)?;
-    ManagedChild::attach(child, JobLimits::default())
+    corin_process::sandbox::launch_managed(
+        cmd,
+        &corin_process::DefaultProcessLauncher,
+        &corin_process::SandboxPolicy::default(),
+        JobLimits::default(),
+    )
+    .map(|(child, _)| child)
 }
 
 pub(crate) fn disk_safety_cap_bytes(max_output_bytes: usize) -> u64 {
@@ -597,6 +600,7 @@ pub(crate) fn format_shell_output(
     stdout: &str,
     stderr: &str,
     direct: bool,
+    signal: Option<elfin_ir::TestOutputSignal>,
 ) -> String {
     let scope = if direct {
         "process"
@@ -605,6 +609,14 @@ pub(crate) fn format_shell_output(
     };
     let code = exit_code.map_or_else(|| "unavailable".to_owned(), |v| v.to_string());
     let mut out = format!("exit_code: {code}\nexit_scope: {scope}");
+    // Preserve conflicting signals in the head even when the body is clipped.
+    match signal {
+        Some(elfin_ir::TestOutputSignal::FailureSummary) => out.push_str(
+            "\n[test output includes a failure summary. Check the affected scope directly with argv before claiming success.]"),
+        Some(elfin_ir::TestOutputSignal::NoTests) => out.push_str(
+            "\n[test output reports no tests in a scope. Check discovery and filters.]"),
+        Some(elfin_ir::TestOutputSignal::TestsReported) | None => {}
+    }
     if !stdout.is_empty() {
         out.push_str("\n--- stdout ---\n");
         out.push_str(stdout.trim_end_matches(['\r', '\n']));

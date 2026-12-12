@@ -329,6 +329,14 @@ fn crate_dag_guard_enforces_engine_tier2_service_decoupling() {
                     { "name": "elfin-session", "kind": null, "features": [] },
                     { "name": "elfin-engine", "kind": null, "features": [] }
                 ]
+            },
+            {
+                "name": "elfin-integration-tests",
+                "manifest_path": "/repo/crates/integration-tests/Cargo.toml",
+                "dependencies": [
+                    { "name": "elfin-engine", "kind": "dev", "features": [] },
+                    { "name": "elfin-tools", "kind": "dev", "features": [] }
+                ]
             }
         ]
     });
@@ -781,4 +789,45 @@ fn crate_dag_guard_rejects_zombie_and_duplicate_forbidden_deps() {
             .any(|m| m.contains("tokio") && m.contains("重复条目")),
         "duplicate entry in forbidden_deps must fail: {v:?}"
     );
+}
+
+#[test]
+fn crate_dag_rejects_cycles_closed_by_dev_dependencies() {
+    let root = PathBuf::from("/repo");
+    let graph = json!({"packages": [
+        {"name":"elfin-ir","manifest_path":"/repo/crates/agent-ir/Cargo.toml",
+         "dependencies":[{"name":"elfin-provider","kind":"dev","features":[]}]},
+        {"name":"elfin-provider","manifest_path":"/repo/crates/provider/Cargo.toml",
+         "dependencies":[{"name":"elfin-ir","kind":null,"features":[]}]}
+    ]});
+    let errors = check_metadata_dag(&graph, &root, CRATE_RULES);
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("elfin-ir -> elfin-provider")
+                || e.contains("elfin-provider -> elfin-ir")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn sandbox_backend_is_injected_by_the_host_only() {
+    let root = PathBuf::from("/repo");
+    for package in [
+        "elfin-engine",
+        "elfin-tools",
+        "elfin-permission",
+        "elfin-cli",
+    ] {
+        let graph = json!({"packages":[{"name":package,"manifest_path":"/repo/crates/sample/Cargo.toml",
+            "dependencies":[{"name":"corin-sandbox","rename":"renamed","kind":null}]}]});
+        let violations = check_metadata_dag(&graph, &root, CRATE_RULES);
+        assert_eq!(
+            violations
+                .iter()
+                .any(|e| e.contains("inject ProcessLauncher")),
+            package != "elfin-cli",
+            "{violations:?}"
+        );
+    }
 }

@@ -206,6 +206,7 @@ async fn wait_for_marker(marker_path: &Path, timeout: Duration) {
 
 fn shell_request(command: String) -> ToolExecutionRequest {
     ToolExecutionRequest {
+        scope: None,
         tool_call_id: "cancel-contract".into(),
         name: "shell".into(),
         arguments: json!({"command": command}),
@@ -495,7 +496,14 @@ async fn t3_hello_advertises_max_frame_bytes_and_malformed_requests_preserve_err
 
     let caps: Vec<String> = serde_json::from_value(worker.hello()["capabilities"].clone())
         .expect("hello capabilities array");
-    for required in ["list", "execute", "execute_stream", "stream"] {
+    for required in [
+        "list",
+        "execute",
+        "execute_stream",
+        "stream",
+        "release_session",
+        elfin_tools::remote::SCOPE_CAPABILITY,
+    ] {
         assert!(
             caps.iter().any(|c| c == required),
             "hello capabilities must include `{required}`, got {caps:?}"
@@ -635,6 +643,97 @@ async fn t3_req_stream_short_deadline_emits_unique_host_timeout_stream_end() {
         );
         if frame["type"] == json!("pong") && frame["seq"] == json!(909) {
             break;
+        }
+    }
+}
+
+#[tokio::test]
+async fn expired_middleware_budget_prevents_files_on_both_carriers() {
+    use corin::core::{
+        to_error_payload, App, BoxFuture, CallInterceptor, CallInvocation, CallOptions, Config,
+        ErrorPayload, InterceptDecision,
+    };
+    use elfin_contracts::ToolsContractClient;
+    use elfin_tools::{RemoteToolsPlugin, ToolsPlugin};
+
+    struct SlowGate;
+    impl CallInterceptor for SlowGate {
+        fn name(&self) -> &str {
+            "slow_gate"
+        }
+        fn before_call(
+            &self,
+            _: CallInvocation,
+            _: Config,
+            _: CancelToken,
+        ) -> BoxFuture<Result<InterceptDecision, ErrorPayload>> {
+            Box::pin(async {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                Ok(InterceptDecision::Allow)
+            })
+        }
+    }
+    for isolated in [false, true] {
+        let ws = TempWorkspace::new();
+        let app = App::new();
+        if isolated {
+            app.plugin(
+                Arc::new(RemoteToolsPlugin::new()),
+                json!({
+                    "workspace_root":ws.path(),"worker_path":WORKER_BIN,"eager_start":true
+                }),
+            )
+            .await
+            .unwrap();
+        } else {
+            app.plugin(
+                Arc::new(ToolsPlugin::new()),
+                json!({"workspace_root":ws.path()}),
+            )
+            .await
+            .unwrap();
+        }
+        app.add_call_interceptor(Arc::new(SlowGate));
+        let write = |name: &str| ToolExecutionRequest {
+            name: "write_file".into(),
+            tool_call_id: name.into(),
+            arguments: json!({"path":name,"content":"written"}),
+            session_id: Some("session".into()),
+            run_id: Some("run".into()),
+            scope: Some(Default::default()),
+            timeout_ms: None,
+        };
+        let client = ToolsContractClient::new(&app.root)
+            .with_options(CallOptions::new().with_timeout(Duration::from_millis(30)));
+        let direct = client.execute(write("value.txt")).await.unwrap_err();
+        let streamed = client
+            .execute_stream(write("stream.txt"))
+            .unwrap()
+            .next()
+            .await
+            .unwrap_err();
+        for err in [direct, streamed] {
+            let p = to_error_payload(err.as_ref());
+            assert_eq!(
+                (p.code.as_str(), p.certainty.as_str(), p.retry.as_str()),
+                ("host.timeout", "not_executed", "safe")
+            );
+        }
+        let control = ToolsContractClient::new(&app.root)
+            .execute(write("control.txt"))
+            .await
+            .unwrap();
+        assert!(!control.is_error, "{control:?}");
+        app.close().await;
+        assert_eq!(
+            std::fs::read_to_string(ws.path().join("control.txt")).unwrap(),
+            "written"
+        );
+        for target in ["value.txt", "stream.txt"] {
+            assert!(
+                !ws.path().join(target).exists(),
+                "isolated={isolated}, {target}"
+            );
         }
     }
 }

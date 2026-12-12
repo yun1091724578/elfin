@@ -164,6 +164,15 @@ pub trait SessionStore: Send + Sync + 'static {
         Box::pin(async move { Ok(fut.await?.is_some()) })
     }
 
+    /// Select an idle victim without deleting it. Engine owns retirement and
+    /// deletion. Custom ephemeral stores must opt in to coordinated LRU.
+    fn idle_candidate(
+        &self,
+        _protected: &HashSet<String>,
+    ) -> BoxFuture<EngineResult<Option<String>>> {
+        Box::pin(async { Ok(None) })
+    }
+
     /// Best-effort eviction of one idle session whose ID is NOT in `protected_ids` when
     /// `EvictionPolicy::LruIdle` is enabled and `max_sessions` is reached.
     /// Returns `Ok(true)` if an idle session was evicted, `Ok(false)` if none could be evicted.
@@ -293,6 +302,20 @@ pub trait SessionStore: Send + Sync + 'static {
                 repaired: false,
                 recovered_version: rec.map_or(0, |r| r.version),
                 truncated_bytes: 0,
+            })
+        })
+    }
+
+    /// Compatibility for custom stores that have no activity metadata.
+    fn directory_with_ctx(
+        &self,
+        ctx: &StoreCallCtx,
+    ) -> BoxFuture<EngineResult<elfin_ir::SessionListResponse>> {
+        let future = self.list_sessions_with_ctx(ctx);
+        Box::pin(async move {
+            Ok(elfin_ir::SessionListResponse {
+                session_ids: future.await?,
+                latest: None,
             })
         })
     }

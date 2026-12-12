@@ -99,6 +99,15 @@ impl WorkerToolsService {
 
 #[corin::service_impl]
 impl ToolsContract for WorkerToolsService {
+    async fn release_session(
+        &self,
+        call_ctx: CallContext,
+        session_id: String,
+    ) -> std::result::Result<(), ErrorPayload> {
+        let service = self.get_service()?;
+        ToolsContract::release_session(service.as_ref(), call_ctx, session_id).await
+    }
+
     async fn list(&self, call_ctx: CallContext) -> Result<Vec<ToolSpec>, ErrorPayload> {
         let service = self.get_service()?;
         ToolsContract::list(service.as_ref(), call_ctx).await
@@ -239,6 +248,7 @@ fn build_worker_adapter(service: Arc<WorkerToolsService>) -> ExternServiceWorker
         contract,
     )));
     ExternServiceWorkerAdapter::new(wrapped)
+        .with_capability(elfin_tools::remote::SCOPE_CAPABILITY)
         .with_on_configure(move |raw_cfg| {
             let service = Arc::clone(&service);
             async move { service.configure(raw_cfg) }

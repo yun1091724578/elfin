@@ -88,6 +88,7 @@ fn prop_jsonl_state_machine_matches_oracle_including_torn_tail_repair() {
                         sid,
                         cur_ver,
                         SessionAppend {
+                            instance: None,
                             messages: vec![msg.clone()],
                             ..SessionAppend::default()
                         },
@@ -111,6 +112,7 @@ fn prop_jsonl_state_machine_matches_oracle_including_torn_tail_repair() {
                         sid,
                         bad_ver,
                         SessionAppend {
+                            instance: None,
                             messages: vec![Message::user_text("should-fail")],
                             ..SessionAppend::default()
                         },
@@ -198,6 +200,7 @@ fn prop_concurrent_multi_store_cas_linearizability() {
                     sid,
                     expected_ver,
                     SessionAppend {
+                        instance: None,
                         messages: vec![Message::user_text(&tag)],
                         ..SessionAppend::default()
                     },

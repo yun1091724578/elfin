@@ -4,6 +4,8 @@
 
 mod artifacts;
 mod codec;
+mod index;
+mod upgrade;
 
 pub use artifacts::{
     compute_artifact_id, DEFAULT_READ_ARTIFACT_BYTES, MAX_ARTIFACT_BYTES, MAX_READ_ARTIFACT_BYTES,
@@ -15,9 +17,7 @@ pub use codec::{encode_session_filename, JSONL_SCHEMA_VERSION};
 use crate::config::{validate_config, SessionPluginConfig};
 pub use crate::error::{SessionStoreError, SessionStoreResult};
 use crate::lock::acquire_exclusive_lock;
-use codec::{
-    encode_session_stem, map_io_err, read_header_session_id, FileFingerprint, JournalLine,
-};
+use codec::{encode_session_stem, map_io_err, FileFingerprint, JournalLine};
 use corin::core::sync::Mutex;
 use corin::core::CancelToken;
 use elfin_ir::{
@@ -32,6 +32,7 @@ use std::time::SystemTime;
 
 #[derive(Debug, Clone)]
 struct CachedSessionMeta {
+    instance: Option<u64>,
     version: u64,
     valid_prefix_bytes: usize,
     fingerprint: FileFingerprint,
@@ -114,11 +115,19 @@ impl JsonlSessionStore {
         let _lock = acquire_exclusive_lock(&self.session_lock_path(session_id), cancel)?;
         let path = self.session_path(session_id);
         match self.read_journal_locked(&path, session_id, self.salvage_truncated_tail, cancel)? {
-            Some((parsed, fp)) => {
+            Some((mut parsed, mut fp)) => {
+                if parsed.record.instance.is_none() {
+                    let id = SessionRecord::new_instance();
+                    let tail = fp.len as usize - parsed.valid_prefix_bytes;
+                    fp = upgrade::stamp(&path, id, self.max_file_bytes, self.fsync, cancel)?;
+                    parsed.record.instance = Some(id);
+                    parsed.valid_prefix_bytes = fp.len as usize - tail;
+                }
                 if !parsed.had_salvaged_tail {
                     self.put_cache(
                         session_id,
                         CachedSessionMeta {
+                            instance: parsed.record.instance,
                             version: parsed.record.version,
                             valid_prefix_bytes: parsed.valid_prefix_bytes,
                             fingerprint: fp,
@@ -178,6 +187,7 @@ impl JsonlSessionStore {
                     self.put_cache(
                         session_id,
                         CachedSessionMeta {
+                            instance: parsed.record.instance,
                             version: parsed.record.version,
                             valid_prefix_bytes: parsed.valid_prefix_bytes,
                             fingerprint: fp,
@@ -198,6 +208,12 @@ impl JsonlSessionStore {
                     .map_err(|e| map_io_err("open session file for repair", &path, e))?;
                 file.set_len(parsed.valid_prefix_bytes as u64)
                     .map_err(|e| map_io_err("truncate torn session tail", &path, e))?;
+                // Repair is maintenance, not a new conversation. Preserve directory ordering.
+                if let Some(modified) = fp.modified {
+                    file.set_modified(modified).map_err(|e| {
+                        map_io_err("restore session activity after repair", &path, e)
+                    })?;
+                }
                 if self.fsync {
                     file.sync_data()
                         .map_err(|e| map_io_err("fsync repaired session file", &path, e))?;
@@ -208,6 +224,7 @@ impl JsonlSessionStore {
                     self.put_cache(
                         session_id,
                         CachedSessionMeta {
+                            instance: parsed.record.instance,
                             version: parsed.record.version,
                             valid_prefix_bytes: parsed.valid_prefix_bytes,
                             fingerprint: FileFingerprint::from_meta(&post_meta),
@@ -261,7 +278,14 @@ impl JsonlSessionStore {
             Err(e) => return Err(map_io_err("stat session file", &path, e)),
         };
 
-        let existing_state: Option<(u64, usize, bool)> = match stat_meta {
+        // Checkpoint-only commits advance CAS, but do not move an idle session
+        // ahead of a more recent conversation in the directory.
+        let previous_activity = if delta.messages.is_empty() {
+            stat_meta.as_ref().and_then(|meta| meta.modified().ok())
+        } else {
+            None
+        };
+        let existing_state: Option<(u64, usize, bool, Option<u64>)> = match stat_meta {
             None => {
                 self.drop_cache(session_id);
                 None
@@ -269,7 +293,12 @@ impl JsonlSessionStore {
             Some(meta) => {
                 let fp = FileFingerprint::from_meta(&meta);
                 if let Some(cached) = self.get_matching_cache(session_id, &fp) {
-                    Some((cached.version, cached.valid_prefix_bytes, false))
+                    Some((
+                        cached.version,
+                        cached.valid_prefix_bytes,
+                        false,
+                        cached.instance,
+                    ))
                 } else {
                     match self.read_journal_locked(
                         &path,
@@ -282,6 +311,7 @@ impl JsonlSessionStore {
                                 self.put_cache(
                                     session_id,
                                     CachedSessionMeta {
+                                        instance: parsed.record.instance,
                                         version: parsed.record.version,
                                         valid_prefix_bytes: parsed.valid_prefix_bytes,
                                         fingerprint: read_fp,
@@ -292,6 +322,7 @@ impl JsonlSessionStore {
                                 parsed.record.version,
                                 parsed.valid_prefix_bytes,
                                 parsed.had_salvaged_tail,
+                                parsed.record.instance,
                             ))
                         }
                         None => {
@@ -303,7 +334,16 @@ impl JsonlSessionStore {
             }
         };
 
-        let current_version = existing_state.map_or(0, |(v, _, _)| v);
+        let instance = match existing_state {
+            Some((_, _, _, saved)) if delta.instance.is_some() && saved != delta.instance => {
+                return Err(SessionStoreError::Busy(format!(
+                    "session {session_id} was replaced"
+                )))
+            }
+            Some((_, _, _, saved)) => saved,
+            None => Some(delta.instance.unwrap_or_else(SessionRecord::new_instance)),
+        };
+        let current_version = existing_state.map_or(0, |(v, ..)| v);
         if current_version != expected_version {
             return Err(SessionStoreError::Busy(format!(
                 "optimistic concurrency conflict on session `{session_id}`: expected version {expected_version}, found {current_version}"
@@ -324,7 +364,7 @@ impl JsonlSessionStore {
         })?;
         append_json.push('\n');
 
-        let new_valid_prefix_bytes = if let Some((_, valid_prefix_bytes, had_salvaged_tail)) =
+        let new_valid_prefix_bytes = if let Some((_, valid_prefix_bytes, had_salvaged_tail, _)) =
             existing_state
         {
             let next_bytes = valid_prefix_bytes.saturating_add(append_json.len());
@@ -348,6 +388,13 @@ impl JsonlSessionStore {
                 .map_err(|e| map_io_err("open for append", &path, e))?;
             let write_res = (|| -> std::io::Result<()> {
                 file.write_all(append_json.as_bytes())?;
+                if let Some(modified) = previous_activity {
+                    // Windows append-only handles lack FILE_WRITE_ATTRIBUTES.
+                    OpenOptions::new()
+                        .write(true)
+                        .open(&path)?
+                        .set_modified(modified)?;
+                }
                 if self.fsync {
                     file.sync_data()?;
                 }
@@ -366,6 +413,7 @@ impl JsonlSessionStore {
             next_bytes
         } else {
             let header = JournalLine::Header {
+                instance,
                 v: JSONL_SCHEMA_VERSION,
                 session_id: session_id.to_string(),
             };
@@ -490,6 +538,7 @@ impl JsonlSessionStore {
                 session_id,
                 CachedSessionMeta {
                     version: new_version,
+                    instance,
                     valid_prefix_bytes: new_valid_prefix_bytes,
                     fingerprint: FileFingerprint::from_meta(&post_meta),
                 },
@@ -585,6 +634,7 @@ impl JsonlSessionStore {
                 && cp.pruned_until <= message_count
         });
         let delta = SessionAppend {
+            instance: None,
             set_system_prompt: source.system_prompt.map(Some),
             messages,
             set_compaction: kept_compaction.map(Some),
@@ -634,10 +684,14 @@ impl JsonlSessionStore {
         &self,
         cancel: &CancelToken,
     ) -> SessionStoreResult<Vec<String>> {
-        let entries = self.scan_session_entries(cancel)?;
-        let mut ids: Vec<String> = entries.into_iter().map(|(id, _, _, _)| id).collect();
-        ids.sort();
-        Ok(ids)
+        Ok(self.directory(cancel)?.session_ids)
+    }
+
+    pub(crate) fn directory(
+        &self,
+        cancel: &CancelToken,
+    ) -> SessionStoreResult<elfin_ir::SessionListResponse> {
+        index::list(&self.data_dir, cancel)
     }
 
     pub fn session_count(&self) -> SessionStoreResult<usize> {
@@ -645,7 +699,7 @@ impl JsonlSessionStore {
     }
 
     pub fn session_count_with_cancel(&self, cancel: &CancelToken) -> SessionStoreResult<usize> {
-        Ok(self.scan_session_entries(cancel)?.len())
+        Ok(index::scan_session_entries(&self.data_dir, cancel)?.len())
     }
 
     pub fn evict_idle(&self, protected_ids: &HashSet<String>) -> SessionStoreResult<bool> {
@@ -657,12 +711,12 @@ impl JsonlSessionStore {
         protected_ids: &HashSet<String>,
         cancel: &CancelToken,
     ) -> SessionStoreResult<bool> {
-        let mut candidates: Vec<(SystemTime, u64, String, PathBuf)> = self
-            .scan_session_entries(cancel)?
-            .into_iter()
-            .filter(|(id, _, _, _)| !protected_ids.contains(id))
-            .map(|(id, path, mtime, len)| (mtime, len, id, path))
-            .collect();
+        let mut candidates: Vec<(SystemTime, u64, String, PathBuf)> =
+            index::scan_session_entries(&self.data_dir, cancel)?
+                .into_iter()
+                .filter(|(id, _, _, _)| !protected_ids.contains(id))
+                .map(|(id, path, mtime, len)| (mtime, len, id, path))
+                .collect();
         if candidates.is_empty() {
             return Ok(false);
         }
@@ -736,67 +790,6 @@ impl JsonlSessionStore {
     fn drop_cache(&self, session_id: &str) {
         let mut guard = self.meta_cache.lock();
         guard.remove(session_id);
-    }
-
-    fn scan_session_entries(
-        &self,
-        cancel: &CancelToken,
-    ) -> SessionStoreResult<Vec<(String, PathBuf, SystemTime, u64)>> {
-        if cancel.is_cancelled() {
-            return Err(SessionStoreError::Cancelled(
-                "session directory scan cancelled".to_string(),
-            ));
-        }
-        let read_dir = std::fs::read_dir(&self.data_dir)
-            .map_err(|e| map_io_err("read session data_dir", &self.data_dir, e))?;
-        let mut out = Vec::new();
-        for entry in read_dir {
-            if cancel.is_cancelled() {
-                return Err(SessionStoreError::Cancelled(
-                    "session directory scan cancelled".to_string(),
-                ));
-            }
-            let entry =
-                entry.map_err(|e| map_io_err("iterate session data_dir", &self.data_dir, e))?;
-            let path = entry.path();
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            if !name.starts_with("sess_") || !name.ends_with(".jsonl") {
-                continue;
-            }
-            let Some(stem) = name.strip_suffix(".jsonl") else {
-                continue;
-            };
-            let lock_path = self.data_dir.join(format!("{stem}.lock"));
-            let _lock = acquire_exclusive_lock(&lock_path, cancel)?;
-            let meta = match std::fs::metadata(&path) {
-                Ok(m) => m,
-                Err(e) if e.kind() == ErrorKind::NotFound => continue,
-                Err(e) => return Err(map_io_err("stat session file", &path, e)),
-            };
-            if !meta.is_file() {
-                continue;
-            }
-            if meta.len() == 0 {
-                continue;
-            }
-            let sid = match read_header_session_id(&path) {
-                Ok(Some(id)) => id,
-                Ok(None) => continue,
-                Err(err) => return Err(err),
-            };
-            if encode_session_filename(&sid) != name {
-                return Err(SessionStoreError::Corrupt(format!(
-                    "session file `{}` header session_id `{sid}` does not match canonical filename `{}`",
-                    path.display(),
-                    encode_session_filename(&sid)
-                )));
-            }
-            let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-            out.push((sid, path, mtime, meta.len()));
-        }
-        Ok(out)
     }
 
     fn read_journal_locked(
@@ -916,7 +909,12 @@ impl JsonlSessionStore {
             };
 
             match parsed {
-                JournalLine::Header { v, session_id } => {
+                JournalLine::Header {
+                    v,
+                    session_id,
+                    instance,
+                } => {
+                    record.instance = instance;
                     if saw_header || line_no != 1 {
                         return Err(SessionStoreError::Corrupt(format!(
                             "session file `{}` has duplicate header at line {line_no}",

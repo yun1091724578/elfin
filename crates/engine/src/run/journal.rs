@@ -93,11 +93,9 @@ impl SessionJournal {
         let loaded = match self.store.load_with_ctx(&self.session_id, &store_ctx).await {
             Ok(Some(rec)) => rec,
             Ok(None) => SessionRecord::default(),
-            Err(err) => {
-                return Err(EngineError::new(
-                    err.kind,
-                    format!("failed to load session: {}", err.message),
-                ));
+            Err(mut err) => {
+                err.message = format!("failed to load session: {}", err.message);
+                return Err(err);
             }
         };
         self.persisted_version = loaded.version;
@@ -108,6 +106,9 @@ impl SessionJournal {
             .or_else(|| default_system_prompt.cloned());
         self.system_prompt_dirty = self.effective_system_prompt != loaded.system_prompt;
         self.record = loaded;
+        if self.record.version == 0 && self.record.instance.is_none() {
+            self.record.instance = Some(SessionRecord::new_instance());
+        }
         if self.system_prompt_dirty {
             self.invalidate_projection();
         }
@@ -185,6 +186,10 @@ impl SessionJournal {
             self.record.system_prompt = Some(prompt);
             self.system_prompt_dirty = true;
         }
+    }
+
+    pub(crate) fn instance(&self) -> Option<u64> {
+        self.record.instance
     }
 
     pub(crate) fn messages(&self) -> &[Message] {
@@ -405,6 +410,7 @@ impl SessionJournal {
             return Ok(());
         }
         let delta = SessionAppend {
+            instance: self.record.instance,
             set_system_prompt,
             messages: new_msgs,
             set_compaction,

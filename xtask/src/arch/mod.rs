@@ -37,24 +37,8 @@ pub(crate) struct SpawnAllowEntry {
 ///
 /// Keyed by `(file, enclosing_symbol, call_kind)` rather than file totals, so replacing an
 /// allowlisted spawn with an unregistered one elsewhere in the same file always fails CI.
-/// Background async tasks still run exclusively via fiber-scoped `Ctx::spawn_scoped`; the single
-/// pinned entry below is `std::process::Command::spawn()` for OS subprocess execution inside
-/// `elfin-tools` (reaped via RAII `ChildGuard` + process-tree termination on cancel/timeout).
+/// Production tools delegate process creation to Corin. Evaluation runs separate host binaries.
 pub(crate) const PRODUCTION_SPAWN_ALLOWLIST: &[SpawnAllowEntry] = &[
-    SpawnAllowEntry {
-        file: "crates/tools/src/shell/platform.rs",
-        enclosing_fn: "spawn_shell_child",
-        call_kind: ".spawn()",
-        count: 1,
-        boundary: "std::process::Command::spawn for workspace shell & background process tools; reaped by ManagedChild Job Object / process-tree kill on cancel, timeout, or App::close",
-    },
-    SpawnAllowEntry {
-        file: "crates/tools/src/mcp/mod.rs",
-        enclosing_fn: "spawn_mcp_child",
-        call_kind: ".spawn()",
-        count: 1,
-        boundary: "std::process::Command::spawn for stdio MCP server subprocess; reaped by ManagedChild Job Object / process-tree kill on cancel, timeout, or App::close",
-    },
     SpawnAllowEntry {
         file: "crates/eval/src/proc_exec.rs",
         enclosing_fn: "spawn_eval_child",
@@ -210,6 +194,15 @@ pub(crate) const CRATE_RULES: &[CrateRule] = &[
         tier: 3,
         allowed_deps_only: None,
         forbidden_deps: &["elfin-eval"],
+        forbidden_tokio_features: &["full"],
+    },
+    CrateRule {
+        name: "elfin-integration-tests",
+        dir_name: "integration-tests",
+        crate_ident: "elfin_integration_tests",
+        tier: 4,
+        allowed_deps_only: Some(&[]),
+        forbidden_deps: &[],
         forbidden_tokio_features: &["full"],
     },
     CrateRule {

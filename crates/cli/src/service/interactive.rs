@@ -1,15 +1,13 @@
 use super::core::{engine_error_message, CliService, PermissionMode};
 use crate::commands::{
-    help_text, parse_reasoning_level, parse_slash_command, SettingsCommand, SlashCommand,
-    SLASH_COMMAND_CATALOG,
+    help_text, parse_reasoning_level, parse_slash_command, SlashCommand, SLASH_COMMAND_CATALOG,
 };
-use crate::config::{resolve_ui_mode, validate_api_name, ProviderPreset, ResolvedUiMode};
+use crate::config::{resolve_ui_mode, ResolvedUiMode};
 use crate::editor::{
     append_history_sync, default_history_path, load_history_sync, scan_workspace_files_sync,
     should_record_history, PromptOutcome,
 };
 use crate::render::{HeaderState, Renderer};
-use crate::settings::{redact_api_key, switch_settings_provider};
 use corin::core::{run_blocking_io, CancelToken};
 use elfin_engine::{RunRequest, UserContent};
 
@@ -32,6 +30,27 @@ impl ConversationView {
 }
 
 impl CliService {
+    async fn permission_snapshot(
+        &self,
+        renderer: &Renderer,
+        last_error: &mut Option<String>,
+    ) -> Option<PermissionMode> {
+        match self.current_permission_mode().await {
+            Ok(mode) => {
+                *last_error = None;
+                mode
+            }
+            Err(err) => {
+                let error = corin::core::to_error_payload(err.as_ref());
+                if last_error.as_ref() != Some(&error.error) {
+                    renderer.render_error(&format!("permission@1::get_mode: {}", error.error));
+                    *last_error = Some(error.error);
+                }
+                None
+            }
+        }
+    }
+
     async fn run_interactive_turn(
         &self,
         renderer: &Renderer,
@@ -55,18 +74,22 @@ impl CliService {
 
     pub async fn run_interactive(&self, resume: bool) -> u8 {
         let mut renderer = self.build_renderer(false);
-        let mut session_id = self.config.session_id.clone();
-        if self.config.continue_latest {
-            if let Some(latest) = self.resolve_latest_session_id().await {
-                session_id = latest;
+        let mut session_id = match self.initial_session_id().await {
+            Ok(id) => id,
+            Err(err) => {
+                renderer.render_error(&err);
+                return 1;
             }
-        }
+        };
         let mut current_model = self
             .config
             .model
             .clone()
             .unwrap_or_else(|| "default".to_string());
-        let mut perm_mode = self.current_permission_mode().await;
+        let mut permission_error = None;
+        let perm_mode = self
+            .permission_snapshot(&renderer, &mut permission_error)
+            .await;
         let mut header = HeaderState {
             model: current_model.clone(),
             session_id: session_id.clone(),
@@ -128,18 +151,17 @@ impl CliService {
             req.read_only_mode = self.config.read_only;
             self.run_interactive_turn(&renderer, &current_model, req, &mut header, &mut view.reply)
                 .await;
-            perm_mode = self.current_permission_mode().await;
-            header.permission_mode = perm_mode;
         }
 
         let mut last_exit_code = 0u8;
         loop {
-            perm_mode = self.current_permission_mode().await;
-            header.permission_mode = perm_mode;
+            header.permission_mode = self
+                .permission_snapshot(&renderer, &mut permission_error)
+                .await;
             let prefix = renderer.prompt_prefix(&session_id);
             let mode_hint = format!(
                 "perm: {}  |  Shift+Tab: switch  |  /permissions  |  Shift+Enter: newline  |  Tab: complete",
-                perm_mode.label()
+                header.permission_mode.map_or("unknown", |mode| mode.label())
             );
             let outcome = match self
                 .io
@@ -164,12 +186,11 @@ impl CliService {
                 PromptOutcome::CyclePermissionMode => {
                     match self.cycle_permission_mode_rpc().await {
                         Ok(next_mode) => {
-                            perm_mode = next_mode;
-                            header.permission_mode = perm_mode;
+                            header.permission_mode = Some(next_mode);
                             renderer.render_info(&format!(
                                 "permission mode -> {} ({})",
-                                perm_mode.label(),
-                                perm_mode.description()
+                                next_mode.label(),
+                                next_mode.description()
                             ));
                         }
                         Err(err) => {
@@ -213,22 +234,6 @@ impl CliService {
                         }
                     }
                     SlashCommand::Exit => break,
-                    SlashCommand::Reset => match self
-                        .engine
-                        .reset_session_with(
-                            elfin_ir::SessionRequest {
-                                session_id: session_id.clone(),
-                            },
-                            self.engine_call_opts(),
-                        )
-                        .await
-                    {
-                        Ok(_) => {
-                            view.reset(&mut header, &renderer, &session_id);
-                            renderer.render_info("session reset");
-                        }
-                        Err(err) => renderer.render_error(&engine_error_message(&err)),
-                    },
                     SlashCommand::Sessions => {
                         match self
                             .engine
@@ -401,12 +406,8 @@ impl CliService {
                         cmd,
                         inject_context,
                     } => match self.run_local_quick_shell(cmd.clone()).await {
-                        Ok((code, output)) => {
-                            let body = if output.trim().is_empty() {
-                                format!("$ {cmd}\n(exit {code}, no output)")
-                            } else {
-                                format!("$ {cmd}\n{output}\n(exit {code})")
-                            };
+                        Ok(output) => {
+                            let body = format!("$ {cmd}\n{output}");
                             if renderer.mode() != ResolvedUiMode::Json {
                                 self.io.write_out(&format!("{body}\n"));
                                 self.io.flush();
@@ -467,487 +468,17 @@ impl CliService {
                             }
                         }
                     }
-                    SlashCommand::Settings(cmd) => match cmd {
-                        SettingsCommand::Menu => {
-                            if renderer.mode() == ResolvedUiMode::Json {
-                                renderer.render_error(
-                                    "/settings menu requires interactive mode (unavailable with --json)",
-                                );
-                                continue;
-                            }
-                            let mut changed = false;
-                            loop {
-                                let display_settings = Self::effective_settings(
-                                    &active_settings,
-                                    runtime_api_key.as_deref(),
-                                );
-                                let preset = display_settings
-                                    .provider
-                                    .as_deref()
-                                    .and_then(|p| ProviderPreset::parse(p).ok())
-                                    .unwrap_or(ProviderPreset::DeepSeek);
-                                let cur_url = elfin_ir::redact_url(
-                                    display_settings
-                                        .base_url
-                                        .as_deref()
-                                        .unwrap_or_else(|| preset.default_base_url()),
-                                );
-                                let cur_key = display_settings
-                                    .api_key
-                                    .as_deref()
-                                    .map(redact_api_key)
-                                    .or_else(|| {
-                                        display_settings
-                                            .api_key_env
-                                            .as_deref()
-                                            .map(|v| format!("${{{v}}}"))
-                                    })
-                                    .unwrap_or_else(|| "(not set)".to_string());
-                                let cur_model = display_settings
-                                    .model
-                                    .as_deref()
-                                    .unwrap_or_else(|| preset.default_model());
-                                let cur_api = display_settings
-                                    .api
-                                    .as_deref()
-                                    .unwrap_or_else(|| preset.default_api());
-                                let items = vec![
-                                    format!("base_url : {cur_url}"),
-                                    format!("api_key  : {cur_key}"),
-                                    format!("model    : {cur_model}"),
-                                    format!("provider : {}", preset.name()),
-                                    format!("api      : {cur_api}"),
-                                    "clear_key".to_string(),
-                                ];
-                                match self
-                                    .io
-                                    .select_menu(
-                                        "Elfin Settings",
-                                        &items,
-                                        self.lifecycle_cancel.clone(),
-                                    )
-                                    .await
-                                {
-                                    Ok(Some(idx)) => {
-                                        changed = true;
-                                        let mut next = active_settings.clone();
-                                        let mut clears_runtime_key = false;
-                                        let prompt_res: Result<bool, String> = match idx {
-                                            0 => match self
-                                                .prompt_setting_field("base_url", &cur_url)
-                                                .await
-                                            {
-                                                Ok(Some(v)) => {
-                                                    next.base_url = Some(v);
-                                                    Ok(true)
-                                                }
-                                                Ok(None) => Ok(false),
-                                                Err(e) => Err(e),
-                                            },
-                                            1 => match self
-                                                .prompt_setting_field("api_key", &cur_key)
-                                                .await
-                                            {
-                                                Ok(Some(v)) => {
-                                                    next.api_key = Some(v);
-                                                    next.api_key_env = None;
-                                                    clears_runtime_key = true;
-                                                    Ok(true)
-                                                }
-                                                Ok(None) => Ok(false),
-                                                Err(e) => Err(e),
-                                            },
-                                            2 => match self
-                                                .prompt_setting_field("model", cur_model)
-                                                .await
-                                            {
-                                                Ok(Some(v)) => {
-                                                    next.model = Some(v);
-                                                    Ok(true)
-                                                }
-                                                Ok(None) => Ok(false),
-                                                Err(e) => Err(e),
-                                            },
-                                            3 => match self
-                                                .prompt_setting_field("provider", preset.name())
-                                                .await
-                                            {
-                                                Ok(Some(v)) => match ProviderPreset::parse(&v) {
-                                                    Ok(p) => {
-                                                        if switch_settings_provider(&mut next, p) {
-                                                            clears_runtime_key = true;
-                                                        }
-                                                        Ok(true)
-                                                    }
-                                                    Err(e) => Err(e),
-                                                },
-                                                Ok(None) => Ok(false),
-                                                Err(e) => Err(e),
-                                            },
-                                            4 => match self
-                                                .prompt_setting_field("api", cur_api)
-                                                .await
-                                            {
-                                                Ok(Some(v)) => match validate_api_name(&v) {
-                                                    Ok(()) => {
-                                                        next.api = Some(v);
-                                                        Ok(true)
-                                                    }
-                                                    Err(e) => Err(e),
-                                                },
-                                                Ok(None) => Ok(false),
-                                                Err(e) => Err(e),
-                                            },
-                                            5 => {
-                                                next.api_key = None;
-                                                next.api_key_env = None;
-                                                clears_runtime_key = true;
-                                                Ok(true)
-                                            }
-                                            _ => Ok(false),
-                                        };
-                                        match prompt_res {
-                                            Ok(true) => {
-                                                let next_rk = if clears_runtime_key {
-                                                    None
-                                                } else {
-                                                    runtime_api_key.as_deref()
-                                                };
-                                                match self
-                                                    .apply_and_persist_settings(
-                                                        &active_settings,
-                                                        &next,
-                                                        runtime_api_key.as_deref(),
-                                                        next_rk,
-                                                        &mut current_model,
-                                                        &mut header,
-                                                    )
-                                                    .await
-                                                {
-                                                    Ok(loc) => {
-                                                        active_settings = next;
-                                                        if clears_runtime_key {
-                                                            runtime_api_key = None;
-                                                        }
-                                                        renderer.render_info(&format!(
-                                                            "saved settings to {loc} (model={current_model})"
-                                                        ));
-                                                    }
-                                                    Err(e) => renderer.render_error(&e),
-                                                }
-                                            }
-                                            Ok(false) => {}
-                                            Err(e) => renderer.render_error(&e),
-                                        }
-                                    }
-                                    Ok(None) => {
-                                        if !changed {
-                                            self.io.write_out(&format!(
-                                                "{}\n",
-                                                self.format_settings_summary(&display_settings)
-                                            ));
-                                            self.io.flush();
-                                        }
-                                        break;
-                                    }
-                                    Err(e) => {
-                                        renderer.render_error(&e);
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                        SettingsCommand::Show => {
-                            let display_settings = Self::effective_settings(
-                                &active_settings,
-                                runtime_api_key.as_deref(),
-                            );
-                            if renderer.mode() == ResolvedUiMode::Json {
-                                let (provider, api, base_url, api_key, model) =
-                                    self.redacted_settings_fields(&display_settings);
-                                let line = serde_json::json!({
-                                    "type": "cli_settings",
-                                    "provider": provider,
-                                    "api": api,
-                                    "base_url": base_url,
-                                    "api_key": api_key,
-                                    "model": model,
-                                })
-                                .to_string();
-                                self.io.write_err(&format!("{line}\n"));
-                                self.io.flush();
-                            } else {
-                                self.io.write_out(&format!(
-                                    "{}\n",
-                                    self.format_settings_summary(&display_settings)
-                                ));
-                                self.io.flush();
-                            }
-                        }
-                        SettingsCommand::Setup => {
-                            if renderer.mode() == ResolvedUiMode::Json {
-                                renderer.render_error(
-                                    "/settings setup requires interactive mode (unavailable with --json)",
-                                );
-                                continue;
-                            }
-                            let display_settings = Self::effective_settings(
-                                &active_settings,
-                                runtime_api_key.as_deref(),
-                            );
-                            let preset = display_settings
-                                .provider
-                                .as_deref()
-                                .and_then(|p| ProviderPreset::parse(p).ok())
-                                .unwrap_or(ProviderPreset::DeepSeek);
-                            let cur_url = elfin_ir::redact_url(
-                                display_settings
-                                    .base_url
-                                    .as_deref()
-                                    .unwrap_or_else(|| preset.default_base_url()),
-                            );
-                            let cur_key = display_settings
-                                .api_key
-                                .as_deref()
-                                .map(redact_api_key)
-                                .or_else(|| {
-                                    display_settings
-                                        .api_key_env
-                                        .as_deref()
-                                        .map(|v| format!("${{{v}}}"))
-                                })
-                                .unwrap_or_else(|| "(not set)".to_string());
-                            let cur_model = display_settings
-                                .model
-                                .as_deref()
-                                .unwrap_or_else(|| preset.default_model());
-
-                            let mut next = active_settings.clone();
-                            let mut clears_runtime_key = false;
-                            self.io.write_out(
-                                "Configure settings (press Enter to keep current value):\n",
-                            );
-                            self.io.flush();
-                            let url_res = self.prompt_setting_field("base_url", &cur_url).await;
-                            let key_res = match url_res {
-                                Ok(v) => {
-                                    if let Some(u) = v {
-                                        next.base_url = Some(u);
-                                    }
-                                    self.prompt_setting_field("api_key", &cur_key).await
-                                }
-                                Err(e) => Err(e),
-                            };
-                            let model_res = match key_res {
-                                Ok(v) => {
-                                    if let Some(k) = v {
-                                        next.api_key = Some(k);
-                                        next.api_key_env = None;
-                                        clears_runtime_key = true;
-                                    }
-                                    self.prompt_setting_field("model", cur_model).await
-                                }
-                                Err(e) => Err(e),
-                            };
-                            match model_res {
-                                Ok(v) => {
-                                    if let Some(m) = v {
-                                        next.model = Some(m);
-                                    }
-                                    let next_rk = if clears_runtime_key {
-                                        None
-                                    } else {
-                                        runtime_api_key.as_deref()
-                                    };
-                                    match self
-                                        .apply_and_persist_settings(
-                                            &active_settings,
-                                            &next,
-                                            runtime_api_key.as_deref(),
-                                            next_rk,
-                                            &mut current_model,
-                                            &mut header,
-                                        )
-                                        .await
-                                    {
-                                        Ok(loc) => {
-                                            active_settings = next;
-                                            if clears_runtime_key {
-                                                runtime_api_key = None;
-                                            }
-                                            renderer.render_info(&format!(
-                                                "updated settings ({loc}): model={current_model}"
-                                            ));
-                                        }
-                                        Err(e) => renderer.render_error(&e),
-                                    }
-                                }
-                                Err(e) => renderer.render_error(&e),
-                            }
-                        }
-                        SettingsCommand::SetBaseUrl(url) => {
-                            let mut next = active_settings.clone();
-                            next.base_url = Some(url.clone());
-                            match self
-                                .apply_and_persist_settings(
-                                    &active_settings,
-                                    &next,
-                                    runtime_api_key.as_deref(),
-                                    runtime_api_key.as_deref(),
-                                    &mut current_model,
-                                    &mut header,
-                                )
-                                .await
-                            {
-                                Ok(loc) => {
-                                    active_settings = next;
-                                    renderer.render_info(&format!(
-                                        "base_url={} (saved to {loc})",
-                                        elfin_ir::redact_url(&url)
-                                    ));
-                                }
-                                Err(e) => renderer.render_error(&e),
-                            }
-                        }
-                        SettingsCommand::SetApiKey(key) => {
-                            let mut next = active_settings.clone();
-                            next.api_key = Some(key.clone());
-                            next.api_key_env = None;
-                            match self
-                                .apply_and_persist_settings(
-                                    &active_settings,
-                                    &next,
-                                    runtime_api_key.as_deref(),
-                                    None,
-                                    &mut current_model,
-                                    &mut header,
-                                )
-                                .await
-                            {
-                                Ok(loc) => {
-                                    active_settings = next;
-                                    runtime_api_key = None;
-                                    renderer.render_info(&format!(
-                                        "api_key={} (saved to {loc})",
-                                        redact_api_key(&key)
-                                    ));
-                                }
-                                Err(e) => renderer.render_error(&e),
-                            }
-                        }
-                        SettingsCommand::SetModel(model) => {
-                            let mut next = active_settings.clone();
-                            next.model = Some(model.clone());
-                            match self
-                                .apply_and_persist_settings(
-                                    &active_settings,
-                                    &next,
-                                    runtime_api_key.as_deref(),
-                                    runtime_api_key.as_deref(),
-                                    &mut current_model,
-                                    &mut header,
-                                )
-                                .await
-                            {
-                                Ok(loc) => {
-                                    active_settings = next;
-                                    renderer.render_info(&format!(
-                                        "model={current_model} (saved to {loc})"
-                                    ));
-                                }
-                                Err(e) => renderer.render_error(&e),
-                            }
-                        }
-                        SettingsCommand::SetProvider(raw_provider) => {
-                            match ProviderPreset::parse(&raw_provider) {
-                                Ok(preset) => {
-                                    let mut next = active_settings.clone();
-                                    let changed_provider =
-                                        switch_settings_provider(&mut next, preset);
-                                    let next_rk = if changed_provider {
-                                        None
-                                    } else {
-                                        runtime_api_key.as_deref()
-                                    };
-                                    match self
-                                        .apply_and_persist_settings(
-                                            &active_settings,
-                                            &next,
-                                            runtime_api_key.as_deref(),
-                                            next_rk,
-                                            &mut current_model,
-                                            &mut header,
-                                        )
-                                        .await
-                                    {
-                                        Ok(loc) => {
-                                            active_settings = next;
-                                            if changed_provider {
-                                                runtime_api_key = None;
-                                            }
-                                            renderer.render_info(&format!(
-                                                "provider={} (saved to {loc})",
-                                                preset.name()
-                                            ));
-                                        }
-                                        Err(e) => renderer.render_error(&e),
-                                    }
-                                }
-                                Err(e) => renderer.render_error(&e),
-                            }
-                        }
-                        SettingsCommand::SetApi(raw_api) => match validate_api_name(&raw_api) {
-                            Ok(()) => {
-                                let mut next = active_settings.clone();
-                                next.api = Some(raw_api.clone());
-                                match self
-                                    .apply_and_persist_settings(
-                                        &active_settings,
-                                        &next,
-                                        runtime_api_key.as_deref(),
-                                        runtime_api_key.as_deref(),
-                                        &mut current_model,
-                                        &mut header,
-                                    )
-                                    .await
-                                {
-                                    Ok(loc) => {
-                                        active_settings = next;
-                                        renderer.render_info(&format!(
-                                            "api={raw_api} (saved to {loc})"
-                                        ));
-                                    }
-                                    Err(e) => renderer.render_error(&e),
-                                }
-                            }
-                            Err(e) => renderer.render_error(&e),
-                        },
-                        SettingsCommand::ClearApiKey => {
-                            let mut next = active_settings.clone();
-                            next.api_key = None;
-                            next.api_key_env = None;
-                            match self
-                                .apply_and_persist_settings(
-                                    &active_settings,
-                                    &next,
-                                    runtime_api_key.as_deref(),
-                                    None,
-                                    &mut current_model,
-                                    &mut header,
-                                )
-                                .await
-                            {
-                                Ok(loc) => {
-                                    active_settings = next;
-                                    runtime_api_key = None;
-                                    renderer.render_info(&format!(
-                                        "cleared saved api_key (saved to {loc})"
-                                    ));
-                                }
-                                Err(e) => renderer.render_error(&e),
-                            }
-                        }
-                    },
+                    SlashCommand::Settings(cmd) => {
+                        self.handle_settings(
+                            cmd,
+                            &renderer,
+                            &mut active_settings,
+                            &mut runtime_api_key,
+                            &mut current_model,
+                            &mut header,
+                        )
+                        .await;
+                    }
                     SlashCommand::Expand(arg) => {
                         self.handle_expand_command(&renderer, arg).await;
                     }
@@ -971,11 +502,11 @@ impl CliService {
                                 }
                             },
                             None => {
-                                let cur = self.current_permission_mode().await;
+                                let cur = header.permission_mode;
                                 let items: Vec<String> = PermissionMode::ALL
                                     .into_iter()
                                     .map(|m| {
-                                        let mark = if m == cur { " [active]" } else { "" };
+                                        let mark = if Some(m) == cur { " [active]" } else { "" };
                                         format!("{}{} — {}", m.label(), mark, m.description())
                                     })
                                     .collect();
@@ -1001,12 +532,11 @@ impl CliService {
                         if let Some(next_mode) = selected {
                             match self.set_permission_mode(next_mode).await {
                                 Ok(applied) => {
-                                    perm_mode = applied;
-                                    header.permission_mode = perm_mode;
+                                    header.permission_mode = Some(applied);
                                     renderer.render_info(&format!(
                                         "permission mode -> {} ({})",
-                                        perm_mode.label(),
-                                        perm_mode.description()
+                                        applied.label(),
+                                        applied.description()
                                     ));
                                 }
                                 Err(err) => {

@@ -152,3 +152,32 @@ fn after_tool_caps_oversized_metadata_without_touching_small_metadata() {
     assert_eq!(meta["reason"], "metadata_exceeded_limit");
     assert!(meta["original_bytes"].as_u64().unwrap() > MAX_TOOL_METADATA_BYTES as u64);
 }
+
+#[test]
+fn small_budgets_deliver_all_guidance_pages_without_acknowledging_truncation() {
+    use elfin_ir::{Message, ToolExecutionScope as Scope};
+    let pages = Scope::pages(&"中".repeat(1500));
+    let mut history = Vec::new();
+    for n in 0..pages.len() {
+        let seen = Scope::projected(None, &history);
+        assert_eq!(seen.visible.len(), n);
+        let mut result = ToolResultMessage {
+            tool_call_id: n.to_string(),
+            tool_name: "edit_file".into(),
+            is_error: true,
+            timestamp: 0,
+            content: vec![UserContent::text("[TOOL_NOT_STARTED] No files changed.")],
+        };
+        result
+            .content
+            .extend(pages[n..].iter().map(UserContent::text));
+        truncate_content_blocks(&mut result.content, 2048, None);
+        enforce_turn_tool_output_budget(std::slice::from_mut(&mut result), 1024);
+        assert!(total_text_bytes(&result.content) <= 1024);
+        history.push(Message::ToolResult(result));
+    }
+    let seen = Scope::projected(None, &history);
+    assert!(pages
+        .iter()
+        .all(|p| seen.visible.contains(&Scope::fingerprint(p))));
+}

@@ -62,6 +62,7 @@ async fn p1_edit_file_rejects_oversized_new_file_and_replace_all_expansion() {
     let create_out = svc
         .execute(
             ToolExecutionRequest {
+                scope: None,
                 tool_call_id: "c1".into(),
                 name: "edit_file".into(),
                 arguments: json!({
@@ -83,6 +84,7 @@ async fn p1_edit_file_rejects_oversized_new_file_and_replace_all_expansion() {
     let expand_out = svc
         .execute(
             ToolExecutionRequest {
+                scope: None,
                 tool_call_id: "c2".into(),
                 name: "edit_file".into(),
                 arguments: json!({
@@ -125,6 +127,7 @@ async fn p1_sandbox_rejects_reserved_device_names_and_slash_device_paths() {
         let out = svc
             .execute(
                 ToolExecutionRequest {
+                    scope: None,
                     tool_call_id: "dev".into(),
                     name: "read_file".into(),
                     arguments: json!({ "path": bad }),
@@ -164,6 +167,7 @@ async fn p1_search_files_respects_gitignore_bom_escapes_and_globstar() {
     let out = svc
         .execute(
             ToolExecutionRequest {
+                scope: None,
                 tool_call_id: "s1".into(),
                 name: "search_files".into(),
                 arguments: json!({}),
@@ -211,6 +215,7 @@ async fn p1_shell_rejects_zero_timeout_and_bounds_arg_timeout_and_preserves_utf8
     let zero_out = svc
         .execute(
             ToolExecutionRequest {
+                scope: None,
                 tool_call_id: "sh0".into(),
                 name: "shell".into(),
                 arguments: json!({ "command": "echo hi", "timeout_ms": 0 }),
@@ -233,6 +238,7 @@ async fn p1_shell_rejects_zero_timeout_and_bounds_arg_timeout_and_preserves_utf8
     let bounded_out = svc
         .execute(
             ToolExecutionRequest {
+                scope: None,
                 tool_call_id: "sh1".into(),
                 name: "shell".into(),
                 arguments: json!({ "command": sleep_cmd, "timeout_ms": 10_000 }),
@@ -269,6 +275,7 @@ async fn p1_shell_rejects_zero_timeout_and_bounds_arg_timeout_and_preserves_utf8
     let utf8_out = svc_utf8
         .execute(
             ToolExecutionRequest {
+                scope: None,
                 tool_call_id: "sh2".into(),
                 name: "shell".into(),
                 arguments: json!({ "command": print_cmd, "timeout_ms": 5_000 }),
@@ -362,6 +369,7 @@ async fn p1_edit_file_accepts_create_missing_alias_and_benign_mtime_jitter() {
     let created = svc
         .execute(
             ToolExecutionRequest {
+                scope: None,
                 tool_call_id: "e1".into(),
                 name: "edit_file".into(),
                 arguments: json!({
@@ -384,6 +392,7 @@ async fn p1_edit_file_accepts_create_missing_alias_and_benign_mtime_jitter() {
     let edited = svc
         .execute(
             ToolExecutionRequest {
+                scope: None,
                 tool_call_id: "e2".into(),
                 name: "edit_file".into(),
                 arguments: json!({

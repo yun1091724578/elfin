@@ -89,6 +89,7 @@ async fn p2_search_files_respects_early_stop_and_depth() {
     let out = svc
         .execute(
             ToolExecutionRequest {
+                scope: None,
                 tool_call_id: "s1".into(),
                 name: "search_files".into(),
                 arguments: json!({ "max_results": 3 }),
@@ -142,6 +143,7 @@ async fn remote_tools_t3_streams_live_shell_deltas_and_records_variant_sha256() 
     let mut stream = elfin_contracts::ToolsContractClient::new(&app.root)
         .with_options(CallOptions::new().with_cancel(CancelToken::new()))
         .execute_stream(elfin_ir::ToolExecutionRequest {
+            scope: None,
             tool_call_id: "tc-stream-1".to_string(),
             name: "shell".to_string(),
             arguments: json!({ "command": "echo hello-t3-stream" }),

@@ -23,6 +23,14 @@ struct EchoToolsService;
 
 #[corin::service_impl]
 impl ToolsContract for EchoToolsService {
+    async fn release_session(
+        &self,
+        _ctx: CallContext,
+        _session_id: String,
+    ) -> std::result::Result<(), ErrorPayload> {
+        Ok(())
+    }
+
     async fn list(&self, _ctx: CallContext) -> Result<Vec<ToolSpec>, ErrorPayload> {
         Ok(vec![])
     }
@@ -109,6 +117,7 @@ fn edit_check_req() -> PermissionCheckRequest {
 
 fn edit_exec_req(id: &str) -> ToolExecutionRequest {
     ToolExecutionRequest {
+        scope: None,
         tool_call_id: id.to_string(),
         name: "edit_file".to_string(),
         arguments: json!({ "path": "src/a.rs" }),

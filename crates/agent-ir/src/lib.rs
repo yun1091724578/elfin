@@ -37,9 +37,10 @@ pub use engine::{
     SessionReadArtifactRequest, SessionReadArtifactResponse, SessionRecord, SessionRepairRequest,
     SessionRepairResponse, SessionRequest, SessionResetRequest, SessionResetResponse,
     SessionSlotState, SessionSnapshot, SteerOutcome, SteerRequest, ToolAnnotations,
-    ToolExecutionOutput, ToolExecutionRequest, ToolOutputStreamKind, ToolSpec, ToolStreamFrame,
-    TurnBudget, AGENT_EVENT_SCHEMA_VERSION, ENGINE_SERVICE_KEY, MAX_ARTIFACT_BYTES,
-    MAX_SAFE_TIMEOUT_MS, PROVIDER_SERVICE_KEY, SESSION_SERVICE_KEY, TOOLS_SERVICE_KEY,
+    ToolExecutionOutput, ToolExecutionRequest, ToolExecutionScope, ToolOutputStreamKind, ToolSpec,
+    ToolStreamFrame, TurnBudget, AGENT_EVENT_SCHEMA_VERSION, ENGINE_SERVICE_KEY,
+    MAX_ARTIFACT_BYTES, MAX_SAFE_TIMEOUT_MS, PROVIDER_SERVICE_KEY, SESSION_SERVICE_KEY,
+    TOOLS_SERVICE_KEY,
 };
 pub use error::{EmptyResponseReason, ProviderError, ProviderErrorKind, Result, TimeoutPhase};
 pub use permission::{
@@ -50,7 +51,7 @@ pub use permission::{
 };
 pub use redact::{redact_headers, redact_secrets_in_text, redact_url};
 pub use secret::{serialize_wire_opt, SecretString};
-pub use tool_result::ToolResultDetails;
+pub use tool_result::{TestOutputSignal, ToolResultDetails};
 pub use types::{
     default_max_tokens_for_model, lookup_known_model, now_ms, Api, AssistantMessage,
     AssistantMessageEvent, CacheRetention, ContentBlock, Context, ImageContent, KnownModelSpec,
@@ -63,6 +64,30 @@ pub use types::{
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn only_intact_projected_tool_blocks_count_as_delivered() {
+        let block = format!("{}workspace rules", ToolExecutionScope::PREFIX);
+        let project = |body: &str| {
+            ToolExecutionScope::projected(
+                Some(3),
+                &[
+                    Message::user_text(&block),
+                    Message::ToolResult(ToolResultMessage {
+                        tool_call_id: "call".into(),
+                        tool_name: "read_file".into(),
+                        content: vec![UserContent::text(body)],
+                        is_error: false,
+                        timestamp: 1,
+                    }),
+                ],
+            )
+        };
+        let digest = ToolExecutionScope::fingerprint(&block);
+        assert!(project(&block).visible.contains(&digest));
+        assert!(!project(&block[..block.len() - 1]).visible.contains(&digest));
+        assert!(!project("pruned").visible.contains(&digest));
+    }
 
     #[test]
     fn tier0_ir_redaction_and_error_classification_work_without_runtime() {
@@ -129,18 +154,21 @@ mod tests {
     fn session_append_tri_state_system_prompt_roundtrips_losslessly() {
         for case in [
             SessionAppend {
+                instance: None,
                 set_system_prompt: None,
                 messages: Vec::new(),
                 set_compaction: None,
                 set_usage_checkpoint: None,
             },
             SessionAppend {
+                instance: None,
                 set_system_prompt: Some(None),
                 messages: Vec::new(),
                 set_compaction: Some(None),
                 set_usage_checkpoint: Some(None),
             },
             SessionAppend {
+                instance: None,
                 set_system_prompt: Some(Some("sys".to_string())),
                 messages: vec![Message::user_text("hi")],
                 set_compaction: Some(Some(CompactionCheckpoint {

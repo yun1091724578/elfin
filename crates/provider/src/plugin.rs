@@ -2,7 +2,7 @@ use crate::config::{validate_config_complete, ProviderPluginConfig};
 use crate::service::{ProviderService, PROVIDER_SERVICE_KEY};
 use crate::transport::HttpTransport;
 use corin::core::sync::RwLock;
-use corin::core::{BoxFuture, Config, Ctx, Disposable, Plugin, ValidationError};
+use corin::core::{BoxFuture, Config, Ctx, Plugin, ValidationError};
 use elfin_contracts::ProviderContractService;
 use std::sync::{Arc, OnceLock};
 
@@ -28,7 +28,7 @@ pub const PROVIDER_VOLATILE_PATHS: &[&str] = &[
 pub struct ProviderPlugin {
     transport: Option<Arc<dyn HttpTransport>>,
     default_transport: Arc<OnceLock<Arc<dyn HttpTransport>>>,
-    mounted: Arc<RwLock<Option<Arc<ProviderService>>>>,
+    mounted: corin::Mounted<ProviderService>,
     last_config: Arc<RwLock<ProviderPluginConfig>>,
 }
 
@@ -37,7 +37,7 @@ impl ProviderPlugin {
         Self {
             transport: None,
             default_transport: Arc::new(OnceLock::new()),
-            mounted: Arc::new(RwLock::new(None)),
+            mounted: Default::default(),
             last_config: Arc::new(RwLock::new(ProviderPluginConfig::default())),
         }
     }
@@ -47,14 +47,14 @@ impl ProviderPlugin {
         Self {
             transport: Some(transport),
             default_transport: Arc::new(OnceLock::new()),
-            mounted: Arc::new(RwLock::new(None)),
+            mounted: Default::default(),
             last_config: Arc::new(RwLock::new(ProviderPluginConfig::default())),
         }
     }
 
     /// Host-side control-plane handle to the currently mounted [`ProviderService`].
     pub fn service(&self) -> Option<Arc<ProviderService>> {
-        self.mounted.read().clone()
+        self.mounted.current()
     }
 }
 
@@ -188,7 +188,7 @@ impl Plugin for ProviderPlugin {
     fn apply(&self, ctx: Ctx, config: Config) -> BoxFuture<corin::core::Result<()>> {
         let transport = self.transport.clone();
         let default_transport = Arc::clone(&self.default_transport);
-        let mounted = Arc::clone(&self.mounted);
+        let mounted = self.mounted.clone();
         let last_config = Arc::clone(&self.last_config);
         Box::pin(async move {
             let transport = match transport {
@@ -221,16 +221,7 @@ impl Plugin for ProviderPlugin {
 
             ProviderContractService::provide(&ctx, Arc::clone(&service))?;
             *last_config.write() = active_cfg;
-            *mounted.write() = Some(Arc::clone(&service));
-            let mounted_clear = Arc::clone(&mounted);
-            ctx.effect(move |_| {
-                Disposable::sync(move || {
-                    let mut slot = mounted_clear.write();
-                    if slot.as_ref().is_some_and(|s| Arc::ptr_eq(s, &service)) {
-                        *slot = None;
-                    }
-                })
-            });
+            mounted.publish(&ctx, service)?;
             Ok(())
         })
     }

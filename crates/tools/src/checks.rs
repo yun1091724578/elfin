@@ -1,0 +1,99 @@
+//! Remember observations only until the first subsequent successful file edit.
+//! This never grants permission, suppresses execution or certifies correctness.
+use crate::ownership;
+use corin::core::sync::Mutex;
+use elfin_ir::{ToolExecutionOutput, ToolResultDetails, UserContent};
+use std::collections::BTreeMap;
+
+#[derive(Default)]
+pub(crate) struct CheckHistory(Mutex<BTreeMap<String, String>>);
+
+impl CheckHistory {
+    pub(crate) fn release_session(&self, id: &str) {
+        self.0
+            .lock()
+            .retain(|owner, _| !ownership::belongs_to(owner, id));
+    }
+
+    pub(crate) fn observe(&self, owner: String, run: String, out: &mut ToolExecutionOutput) {
+        if out
+            .metadata
+            .as_ref()
+            .is_some_and(|m| m.get("baseline_commit").is_some())
+        {
+            return;
+        }
+        use ToolResultDetails::*;
+        match ToolResultDetails::from_metadata(out.metadata.as_ref()) {
+            Some(Shell {
+                test_signal: Some(_),
+                timed_out: false,
+                ..
+            }) => {
+                let mut seen = self.0.lock();
+                if seen.len() >= 1024 && !seen.contains_key(&owner) {
+                    seen.pop_first();
+                }
+                seen.insert(owner, run);
+            }
+            Some(EditFile { .. } | WriteFile { .. } | DeleteFile { .. } | ApplyPatch { .. })
+                if !out.is_error =>
+            {
+                if self.0.lock().remove(&owner).as_ref() == Some(&run) {
+                    if let Some(UserContent::Text { text }) = out.content.first_mut() {
+                        text.insert_str(0,"[workspace changed after test output. Earlier results predate this edit. Recheck affected behavior before reporting it as verified.]\n");
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use elfin_ir::TestOutputSignal;
+    #[test]
+    fn only_first_edit_in_same_scope_consumes_observation() {
+        let state = CheckHistory::default();
+        let check = |run: &str| {
+            state.observe(
+                ownership::key("s", Some(1)),
+                run.into(),
+                &mut ToolExecutionOutput::ok_text("result").with_details(
+                    &ToolResultDetails::Shell {
+                        exit_code: Some(0),
+                        timed_out: false,
+                        timeout_ms: None,
+                        duration_ms: 1,
+                        cwd: None,
+                        shell_program: None,
+                        test_signal: Some(TestOutputSignal::TestsReported),
+                    },
+                ),
+            )
+        };
+        let edit = |instance: u64, bad: bool| {
+            let mut out = ToolExecutionOutput::ok_text("edited").with_details(
+                &ToolResultDetails::DeleteFile {
+                    path: "x".into(),
+                    deleted_symlink: false,
+                },
+            );
+            out.is_error = bad;
+            state.observe(ownership::key("s", Some(instance)), "r".into(), &mut out);
+            matches!(&out.content[0],UserContent::Text{text} if text.contains("predate"))
+        };
+        check("r");
+        assert!(!edit(2, false));
+        assert!(!edit(1, true));
+        assert!(edit(1, false));
+        assert!(!edit(1, false));
+        check("old");
+        assert!(!edit(1, false));
+        check("r");
+        state.release_session("s");
+        assert!(!edit(1, false));
+    }
+}

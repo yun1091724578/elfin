@@ -4,6 +4,14 @@ use elfin_ir::{ToolExecutionOutput, ToolExecutionRequest, ToolSpec};
 
 #[corin::service(name = "tools", version = 1, envelope = "object", stream_window = 32)]
 pub trait ToolsContract {
+    /// Release session-owned resources while Engine holds the maintenance guard.
+    /// Idempotent. A successful return acknowledges cleanup, even for an empty session.
+    async fn release_session(
+        &self,
+        ctx: CallContext,
+        session_id: String,
+    ) -> std::result::Result<(), ErrorPayload>;
+
     async fn list(&self, ctx: CallContext) -> std::result::Result<Vec<ToolSpec>, ErrorPayload>;
 
     async fn execute(

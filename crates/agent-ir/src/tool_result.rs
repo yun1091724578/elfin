@@ -12,11 +12,26 @@ fn is_false(v: &bool) -> bool {
     !*v
 }
 
+/// A diagnostic in captured text, independent of process status. Absence
+/// never certifies success. Multiple suites can share an output stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TestOutputSignal {
+    FailureSummary,
+    NoTests,
+    /// A runner reported some passing tests. Coverage and other stages are unknown.
+    TestsReported,
+}
+
 /// Strongly-typed metadata payload carried inside `ToolExecutionOutput::metadata` and
 /// `AgentEvent::ToolCallFinished::metadata`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ToolResultDetails {
+    /// No mutation attempted. The model must receive the attached context first.
+    ContextRequired,
+    /// The batch was rejected before any call was scheduled.
+    BudgetRejected,
     ReadFile {
         path: String,
         offset: usize,
@@ -96,6 +111,8 @@ pub enum ToolResultDetails {
         cwd: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         shell_program: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        test_signal: Option<TestOutputSignal>,
     },
     BackgroundProcess {
         proc_id: String,

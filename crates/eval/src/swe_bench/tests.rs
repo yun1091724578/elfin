@@ -1,12 +1,11 @@
 use super::meta_loop::{
     check_swe_dev_improved, check_swe_heldout_no_regression, check_swe_scope_paths,
 };
-use super::runner::{
+use super::observation::{
     classify_swe_failure, extract_final_excerpt, extract_tool_result_excerpt, format_run_status,
 };
 use super::verify::{
     extract_patch_target_paths, is_test_or_scaffold_path, parse_cargo_test_output,
-    parse_junit_summary_json,
 };
 use super::*;
 use elfin_engine::{
@@ -16,6 +15,7 @@ use std::collections::BTreeMap;
 
 fn mock_report(resolved_rate: f64, f2p: f64, p2p_ok: bool) -> SweEvalReport {
     SweEvalReport {
+        approval_mode: "allow_all".into(),
         agent: "elfin".to_string(),
         split: "dev".to_string(),
         model: "m".to_string(),
@@ -36,7 +36,7 @@ fn mock_report(resolved_rate: f64, f2p: f64, p2p_ok: bool) -> SweEvalReport {
 
 #[test]
 fn junit_summary_json_and_scope_guards_work() {
-    let parsed = parse_junit_summary_json(
+    let parsed: super::verify::JunitSummary = serde_json::from_str(
         r#"{"total":10,"passed":7,"failed":3,"failures":["t1: AssertionError"]}"#,
     )
     .expect("parse junit summary");
@@ -169,14 +169,20 @@ fn test_or_scaffold_paths_are_detected_and_infra_errors_block_promotion() {
         "pyproject.toml",
         "pytest.ini",
         "tests/helper.py",
-        "src/pkg/test_extra.py",
     ] {
         assert!(
             is_test_or_scaffold_path(p, "python"),
             "python scaffold expected: {p}"
         );
     }
-    assert!(!is_test_or_scaffold_path("src/app.py", "python"));
+    for path in [
+        "src/app.py",
+        "pkg/base_test.py",
+        "pkg/test_helpers.py",
+        "setup.cfg",
+    ] {
+        assert!(!is_test_or_scaffold_path(path, "python"));
+    }
     assert!(!is_test_or_scaffold_path("vulture/core.py", "python"));
 
     assert!(is_test_or_scaffold_path("tests/it.rs", "rust"));
@@ -196,6 +202,9 @@ fn test_or_scaffold_paths_are_detected_and_infra_errors_block_promotion() {
         p2p_passed: 1,
         p2p_total: 1,
         p2p_regressed: false,
+        verification: "unknown".into(),
+        f2p_expected: None,
+        p2p_expected: None,
         agent_turns: 0,
         agent_tool_calls: 0,
         input_tokens: 0,
@@ -209,7 +218,7 @@ fn test_or_scaffold_paths_are_detected_and_infra_errors_block_promotion() {
         failure_category: "runtime_error".into(),
         tool_calls_by_name: BTreeMap::new(),
         tool_errors_by_name: BTreeMap::new(),
-        shell_pytest_runs: 0,
+        test_command_requests: 0,
         edit_failures: 0,
         edit_multi_hunk_calls: 0,
         final_assistant_excerpt: None,
@@ -219,6 +228,18 @@ fn test_or_scaffold_paths_are_detected_and_infra_errors_block_promotion() {
         error: None,
     });
     assert!(check_swe_dev_improved(&base, &cand).is_err());
+    let mut task = base.tasks[0].clone();
+    task.agent_turns = 42;
+    task.error = None;
+    task.run_status = "budget_exceeded:wall_time".into();
+    task.p2p_passed = 0;
+    task.p2p_total = 0;
+    super::runner::record_verdict(&mut task, Err("verification timed out".into()));
+    assert_eq!(task.verification, "unknown");
+    assert_eq!(task.agent_turns, 42);
+    assert_eq!(task.run_status, "budget_exceeded:wall_time");
+    assert!(!task.resolved && !task.p2p_regressed);
+    assert_eq!(task.error.as_deref(), Some("verification timed out"));
     assert!(check_swe_heldout_no_regression(&base, &cand).is_err());
 }
 

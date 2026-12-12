@@ -47,6 +47,7 @@ fn text_of(out: &ToolExecutionOutput) -> String {
 
 fn exec_req(name: &str, arguments: Value) -> ToolExecutionRequest {
     ToolExecutionRequest {
+        scope: None,
         tool_call_id: format!("tc_{name}"),
         name: name.to_string(),
         arguments,

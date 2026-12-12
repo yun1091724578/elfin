@@ -48,6 +48,7 @@ fn service(ws: &TempWorkspace, max_file_bytes: Option<usize>) -> ToolsService {
 
 fn req(name: &str, args: Value) -> ToolExecutionRequest {
     ToolExecutionRequest {
+        scope: None,
         tool_call_id: format!("call_{name}"),
         name: name.to_string(),
         arguments: args,

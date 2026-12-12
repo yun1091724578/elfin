@@ -83,6 +83,7 @@ async fn run_search(
     cancel: CancelToken,
 ) -> (bool, String) {
     let req = ToolExecutionRequest {
+        scope: None,
         tool_call_id: "c1".to_string(),
         name: "search_files".to_string(),
         arguments: args,

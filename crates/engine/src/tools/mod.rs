@@ -68,7 +68,12 @@ pub(crate) async fn snapshot_tool_catalog(
         .with_options(CallOptions::new().with_cancel(cancel.clone()))
         .list()
         .await
-        .map_err(|err| EngineError::protocol(format!("tools@1::list failed: {err}")))?;
+        .map_err(|err| {
+            crate::error::preserve_remote_error(
+                EngineError::protocol(format!("tools@1::list failed: {err}")),
+                &corin::core::to_error_payload(err.as_ref()),
+            )
+        })?;
     let mut seen_names = BTreeSet::new();
     let mut by_name = BTreeMap::new();
     let mut filtered_write_tools = BTreeSet::new();
@@ -333,6 +338,35 @@ fn truncate_content_blocks(
         return;
     }
 
+    // Keep receipts as independent blocks at both the per-call and turn
+    // boundaries. An omitted page remains discoverable on the next request.
+    let mut reserved = Vec::new();
+    let mut max_text_bytes = max_text_bytes;
+    let mut omitted_page = false;
+    content.retain(|item| {
+        if !elfin_ir::ToolExecutionScope::is_context(item) {
+            return true;
+        }
+        if let UserContent::Text { text } = item {
+            if !omitted_page && text.len() + 192 <= max_text_bytes {
+                max_text_bytes -= text.len();
+                reserved.push(item.clone());
+            } else {
+                omitted_page = true;
+            }
+        }
+        false
+    });
+    if omitted_page {
+        content.push(UserContent::text(
+            "\n[Partial guidance. Request remaining pages with a separate file call.]",
+        ));
+    }
+    let text_bytes = total_text_bytes(content);
+    if text_bytes <= max_text_bytes {
+        content.extend(reserved);
+        return;
+    }
     let mut all_text = String::with_capacity(text_bytes);
     let mut kept_images = Vec::new();
     for item in content.drain(..) {
@@ -373,6 +407,7 @@ fn truncate_content_blocks(
     content.push(UserContent::Text {
         text: truncated_text,
     });
+    content.extend(reserved);
     content.extend(kept_images);
 }
 
@@ -391,6 +426,7 @@ pub(crate) type ToolDeltaTx =
     tokio::sync::mpsc::Sender<(String, String, ToolOutputStreamKind, String)>;
 
 pub(crate) struct ToolExecEnv<'a> {
+    pub scope: &'a elfin_ir::ToolExecutionScope,
     pub ctx: &'a Ctx,
     pub catalog: &'a FrozenToolCatalog,
     pub tool_policy: &'a dyn ToolPolicy,
@@ -569,24 +605,7 @@ async fn authorize_tool_call(
             perm_opts = perm_opts.with_timeout(rem);
         }
         let perm_client = PermissionContractClient::new(env.ctx).with_options(perm_opts);
-        let eval_fut = perm_client.evaluate(perm_req);
-        let perm_res = match deadline {
-            Some(dl) => match tokio::time::timeout_at(dl, eval_fut).await {
-                Ok(res) => res,
-                Err(_) => {
-                    tool_cancel.cancel();
-                    return Err(ExecutedToolResult::without_metadata(
-                        make_not_started_result(
-                            call,
-                            &format!("tool `{}` permission check timed out", call.name),
-                            env.clock,
-                        ),
-                    ));
-                }
-            },
-            None => eval_fut.await,
-        };
-        match perm_res {
+        match perm_client.evaluate(perm_req).await {
             Ok(PermissionDecision::Allow { decision_token, .. }) => {
                 permission_token = decision_token;
             }
@@ -606,6 +625,16 @@ async fn authorize_tool_call(
             }
             Err(err) => {
                 let payload = corin::core::to_error_payload(err.as_ref());
+                if payload.category == "timeout" {
+                    tool_cancel.cancel();
+                    return Err(ExecutedToolResult::without_metadata(
+                        make_not_started_result(
+                            call,
+                            &format!("tool `{}` permission check timed out", call.name),
+                            env.clock,
+                        ),
+                    ));
+                }
                 if tool_cancel.is_cancelled()
                     || payload.category == "cancel"
                     || payload.code == "host_cancel"
@@ -668,7 +697,7 @@ pub(crate) async fn execute_single_tool_with_deltas(
         &auth.tool_ctx,
         auth.deadline,
         &auth.tool_cancel,
-        env.clock,
+        env,
         delta_tx,
     )
     .await
@@ -736,9 +765,10 @@ async fn invoke_tools_service(
     tool_ctx: &ToolCallContext,
     deadline: Option<tokio::time::Instant>,
     tool_cancel: &CancelToken,
-    clock: &dyn Clock,
+    env: &ToolExecEnv<'_>,
     delta_tx: Option<ToolDeltaTx>,
 ) -> std::result::Result<ToolExecutionOutput, ToolResultMessage> {
+    let clock = env.clock;
     let remaining = deadline.map(|dl| dl.saturating_duration_since(tokio::time::Instant::now()));
     if remaining.is_some_and(|d| d.is_zero()) {
         tool_cancel.cancel();
@@ -754,6 +784,7 @@ async fn invoke_tools_service(
             .max(1)
     });
     let req = ToolExecutionRequest {
+        scope: Some(env.scope.clone()),
         tool_call_id: call.id.clone(),
         name: call.name.clone(),
         arguments: tool_ctx.arguments.clone(),
@@ -762,7 +793,6 @@ async fn invoke_tools_service(
         run_id: Some(tool_ctx.run_id.clone()),
     };
 
-    let started = tokio::time::Instant::now();
     let mut opts = CallOptions::new().with_cancel(tool_cancel.clone());
     if let Some(rem) = remaining {
         opts = opts.with_timeout(rem);
@@ -774,26 +804,7 @@ async fn invoke_tools_service(
         .is_some_and(|iface| iface.is_method_stream("execute_stream"));
     if !has_execute_stream {
         let client = ToolsContractClient::new(ctx).with_options(opts);
-        let call_fut = client.execute(req);
-        let raw_outcome = match deadline {
-            Some(dl) => match tokio::time::timeout_at(dl, call_fut).await {
-                Ok(res) => res,
-                Err(_) => {
-                    tool_cancel.cancel();
-                    let elapsed_ms = started.elapsed().as_millis();
-                    return Err(make_error_result(
-                        call,
-                        format!(
-                            "{TOOL_OUTCOME_UNKNOWN_PREFIX} tool `{}` timed out after {elapsed_ms}ms; side effects may have partially occurred — verify current state before retrying",
-                            call.name
-                        ),
-                        clock,
-                    ));
-                }
-            },
-            None => call_fut.await,
-        };
-        return match raw_outcome {
+        return match client.execute(req).await {
             Ok(out) => Ok(out),
             Err(err) => map_tools_rpc_error(call, err, clock),
         };
@@ -831,26 +842,7 @@ async fn invoke_tools_service(
         Ok(final_output)
     };
 
-    let raw_outcome = match deadline {
-        Some(dl) => match tokio::time::timeout_at(dl, stream_fut).await {
-            Ok(res) => res,
-            Err(_) => {
-                tool_cancel.cancel();
-                let elapsed_ms = started.elapsed().as_millis();
-                return Err(make_error_result(
-                    call,
-                    format!(
-                        "{TOOL_OUTCOME_UNKNOWN_PREFIX} tool `{}` timed out after {elapsed_ms}ms; side effects may have partially occurred — verify current state before retrying",
-                        call.name
-                    ),
-                    clock,
-                ));
-            }
-        },
-        None => stream_fut.await,
-    };
-
-    match raw_outcome {
+    match stream_fut.await {
         Ok(Some(out)) => Ok(out),
         Ok(None) => Ok(ToolExecutionOutput::err_text(
             "tools@1::execute stream ended without a final output",

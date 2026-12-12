@@ -296,6 +296,7 @@ async fn engine_recovers_from_cross_model_reasoning_signature_rejection() {
             "reason-poison",
             0,
             SessionAppend {
+                instance: None,
                 set_system_prompt: None,
                 messages: vec![Message::user_text("old"), seed_msg],
                 set_compaction: None,
@@ -769,6 +770,7 @@ async fn engine_recovers_from_anthropic_missing_thinking_block_when_reasoning_ef
             "anthropic-mid-thinking",
             0,
             SessionAppend {
+                instance: None,
                 set_system_prompt: None,
                 messages: vec![Message::user_text("old"), plain_asst],
                 set_compaction: None,
@@ -1192,6 +1194,7 @@ async fn summarizer_usage_is_billed_to_run_result_and_enforces_max_cost_usd() {
                 "s-sum-bill",
                 0,
                 SessionAppend {
+                    instance: None,
                     messages: seed_messages.clone(),
                     set_system_prompt: None,
                     set_compaction: None,
@@ -1248,6 +1251,7 @@ async fn summarizer_usage_is_billed_to_run_result_and_enforces_max_cost_usd() {
                 "s-sum-cap",
                 0,
                 SessionAppend {
+                    instance: None,
                     messages: seed_messages,
                     set_system_prompt: None,
                     set_compaction: None,

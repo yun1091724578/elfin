@@ -37,7 +37,7 @@ where
     T: Send + 'static,
     F: FnOnce(&corin::core::CancelToken) -> SessionStoreResult<T> + Send + 'static,
 {
-    match corin::core::run_blocking_io(cancel, op).await {
+    match corin::core::run_tracked_blocking_io(cancel, op).await {
         Ok(res) => res,
         Err(
             corin::core::BlockingError::CancelledBeforeStart(msg)

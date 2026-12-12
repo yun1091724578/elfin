@@ -1,3 +1,4 @@
+#[path = "../../engine/tests/common/mod.rs"]
 mod common;
 
 use bytes::Bytes;
@@ -636,6 +637,7 @@ async fn p1_default_engine_wires_provider_summarizer_when_auto_summarize_true() 
             "s-sum",
             0,
             elfin_engine::SessionAppend {
+                instance: None,
                 messages: seed_messages,
                 ..Default::default()
             },

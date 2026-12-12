@@ -598,7 +598,7 @@ async fn run_swe_meta_rsi_in_wt(
                 .map(String::as_str)
                 .collect();
             format!(
-                "- {} (resolved={}, status={}, cat={}, f2p={}/{}, p2p={}/{}, turns={}, calls={}, pytest_runs={}, edit_errs={}, multi_hunk={}, tools={:?}, tool_errs={:?}, sh_err_samples={:?}, ed_err_samples={:?}, patch={}B, failures={:?})",
+                "- {} (resolved={}, status={}, cat={}, f2p={}/{}, p2p={}/{}, turns={}, calls={}, test_command_requests={}, edit_errs={}, multi_hunk={}, tools={:?}, tool_errs={:?}, sh_err_samples={:?}, ed_err_samples={:?}, patch={}B, failures={:?})",
                 t.task_id,
                 t.resolved,
                 t.run_status,
@@ -609,7 +609,7 @@ async fn run_swe_meta_rsi_in_wt(
                 t.p2p_total,
                 t.agent_turns,
                 t.agent_tool_calls,
-                t.shell_pytest_runs,
+                t.test_command_requests,
                 t.edit_failures,
                 t.edit_multi_hunk_calls,
                 t.tool_calls_by_name,

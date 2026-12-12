@@ -1,10 +1,49 @@
 # Contributing to Elfin
 
+## Paired Corin development
+
+This checkout uses unreleased Corin APIs. Keep the matching Corin checkout at
+`../corin` alongside Elfin. The workspace patch and lockfile select its SDK and
+process carrier. A registry-only 1.3.0 build lacks these APIs. Before independent
+distribution, pin the release containing them, replace the local sandbox dependency and remove both patch entries,
+regenerate the lockfile and rerun the T1 and T3 checks below.
+
+Build `elfin-tools-worker` with the host. Each worker generation must advertise
+`release_session` and `elfin.execution_scope.v1` before configuration. A missing
+capability rejects the worker. Retain the isolation setting on failure.
+
+Use a generated client with `ctx.child_options()` inside managed permission
+calls. Corin owns the transport deadline and cancellation. Elfin owns the
+overall tool budget, hooks, approval policy, session identity and commit checks.
+An unknown outcome requires checking actual state before replay.
+
 ## Local Development Workflow
 
 - **Interactive dev launcher (Windows)**: run `.\dev` (`cargo run --locked -p elfin-cli --bin elfin`) to build and launch the CLI without producing release artifacts.
 - **Toolchain & Cargo wrapper**: this workspace pins Rust `1.98.1` via `rust-toolchain.toml`. Standard environments run `cargo ... --locked` directly; on Windows GNU with non-ASCII workspace paths, `.\cargo.cmd` is provided as an optional wrapper (override cache root via `CORIN_CACHE_BASE`, add `--offline` when using a pre-warmed cache).
 - **Dependency lock hygiene (`windows-sys < 0.61` sunset policy)**: never run an unfiltered `cargo update` against `Cargo.lock` (keep `windows-sys <= 0.59` and `parking_lot_core 0.9.10` compatible with self-contained Windows GNU linking). **Sunset criteria**: drop this pin once `x86_64-pc-windows-gnu` self-contained import libraries support `windows-sys >= 0.61` or Windows GNU is retired; **review trigger**: every `rust-toolchain.toml` channel bump.
+
+## Windows offline integration
+
+Build the CLI and tools worker together. Supply a trusted fixture to exercise
+the composite MCP path alongside the worker. Run from the Elfin root with
+the workspace's Rust toolchain. Adjust the target directory if overridden.
+
+```powershell
+.\cargo.cmd build --locked -p elfin-cli -p elfin-tools --bins
+$cli = Join-Path ((.\cargo.cmd metadata --locked --no-deps --format-version 1 | ConvertFrom-Json).target_directory) "debug/elfin.exe"
+$fixture = Join-Path $env:TEMP "elfin-mcp-$PID.exe"
+rustc +stable-x86_64-pc-windows-gnu --edition 2021 -C link-self-contained=yes eval-harness/sandbox_mcp_fixture.rs -o $fixture
+python -B eval-harness/probe_sandbox.py $cli --mcp-fixture $fixture
+```
+
+The probe uses a temporary workspace, a loopback model stub and synthetic
+credentials. Keep the host settings and executable directory outside the
+writable workspace. Use the matched worker beside the CLI for provisioning.
+
+Run `python -B eval-harness/probe_review.py $cli` to verify import, review, conflicts, rollback and offline request rejection. Pass `--online` to additionally fetch a SHA-256 pinned Debian package twice, first with a deliberately incorrect digest. The package is never installed or executed by this probe.
+
+Run `python -B eval-harness/probe_batch.py $cli` to check project locking, approval integrity, compensation, rollback and repeated revisions with temporary projects. Add `--interrupt` to terminate a dedicated test CLI during a 128-file batch and verify recovery from a fresh process. This optional test needs a scheduling window between the first and last writes.
 
 ## Verification Gates
 
@@ -27,3 +66,26 @@ cargo run --locked -p xtask -- ci
 - **Corin mental model (ADR 0015, enforced by `xtask arch`)**: every `#[corin::service]` contract must declare `envelope = "object"` and return structured `ErrorPayload`; cross-service calls in production code must use `<Trait>Client` (raw `call_iface*`/`require_as`/`local_direct` and advanced weak-event/`hook_*` APIs are liveness-pinned in `xtask/src/arch_hygiene/mental_model.rs`).
 - **Lint & file-size discipline**: all crates enforce `#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]`. Keep source/example files under the `xtask arch` size cap (`1100` lines), do not add `#[allow(clippy::too_many_arguments)]` exemptions (0 allowed; use parameter structs), and obey the crate-tier & intra-crate DAGs enforced by `xtask arch`.
 - **Test naming**: name new integration tests after the domain contract they verify (e.g., `t3_contract_equivalence.rs`), not audit batch labels (`p0_`/`p1_`). Existing historical regression filenames are kept stable to preserve `git log` history.
+
+## Session and tool lifecycle checks
+
+The crate graph must remain acyclic including development dependencies. Put cross-plugin tests that would introduce a reverse edge in `crates/integration-tests`. Run the chat example with `cargo run --locked -p elfin-integration-tests --example chat_repl`.
+
+Build the CLI and its isolated worker from the same revision. Implement `ToolsContract::release_session` for each carrier, including delegates without session state. A successful call acknowledges cleanup and repeated calls must be safe. The optional wire fields `instance`, `scope` and `latest` retain support for old JSON. Rust struct literals and contract implementations need updating when migrating.
+
+Run the same offline provider stub against both tool carriers after building `elfin` and `elfin-tools-worker`. Use the actual binary path for your target directory.
+
+```sh
+python -B eval-harness/probe_cli.py target/debug/elfin
+python -B eval-harness/probe_cli.py target/debug/elfin --isolate-tools
+```
+
+
+Custom ephemeral stores using `LruIdle` must implement `SessionStore::idle_candidate`.
+Return a candidate without removing it. The engine reserves the victim, releases
+session resources outside the admission gate and deletes the record only after
+all owners acknowledge cleanup. The default implementation declines eviction.
+
+When project instructions are enabled, send `ToolExecutionScope::projected`
+from the exact model input. Clients without receipts can discover guidance on
+reads, but writes requiring guidance remain paused until a capable client retries.

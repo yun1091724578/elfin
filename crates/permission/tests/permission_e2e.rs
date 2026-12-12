@@ -21,6 +21,14 @@ struct EchoToolsService;
 
 #[corin::service_impl]
 impl ToolsContract for EchoToolsService {
+    async fn release_session(
+        &self,
+        _ctx: CallContext,
+        _session_id: String,
+    ) -> std::result::Result<(), ErrorPayload> {
+        Ok(())
+    }
+
     async fn list(&self, _ctx: CallContext) -> Result<Vec<ToolSpec>, ErrorPayload> {
         Ok(vec![ToolSpec::serial(ToolDefinition {
             name: "edit_file".to_string(),
@@ -287,6 +295,7 @@ async fn l1_allow_list_and_l2_interceptor_enforce_identity_hard_deny_and_single_
     // 1. Rogue plugin blocked by L1 MethodAllowList even before L2 runs.
     let rogue_err = ToolsContractClient::new(&rogue_ctx)
         .execute(ToolExecutionRequest {
+            scope: None,
             tool_call_id: "r1".to_string(),
             name: "edit_file".to_string(),
             arguments: json!({ "path": "src/a.rs" }),
@@ -301,6 +310,7 @@ async fn l1_allow_list_and_l2_interceptor_enforce_identity_hard_deny_and_single_
     // 2. Engine calling tools@1 without a decision token in approve_writes fails closed at L2.
     let no_tok_err = ToolsContractClient::new(&engine_ctx)
         .execute(ToolExecutionRequest {
+            scope: None,
             tool_call_id: "e1".to_string(),
             name: "edit_file".to_string(),
             arguments: json!({ "path": "src/a.rs" }),
@@ -350,6 +360,7 @@ async fn l1_allow_list_and_l2_interceptor_enforce_identity_hard_deny_and_single_
     let scoped = engine_ctx.intercept("tools@1", json!({ PERMISSION_TOKEN_META_KEY: token }));
     let tampered = ToolsContractClient::new(&scoped)
         .execute(ToolExecutionRequest {
+            scope: None,
             tool_call_id: "e2".to_string(),
             name: "edit_file".to_string(),
             arguments: json!({ "path": "src/other.rs" }),
@@ -379,6 +390,7 @@ async fn l1_allow_list_and_l2_interceptor_enforce_identity_hard_deny_and_single_
     let scoped2 = engine_ctx.intercept("tools@1", json!({ PERMISSION_TOKEN_META_KEY: token2 }));
     let ok = ToolsContractClient::new(&scoped2)
         .execute(ToolExecutionRequest {
+            scope: None,
             tool_call_id: "e3".to_string(),
             name: "edit_file".to_string(),
             arguments: json!({ "path": "src/a.rs" }),
@@ -392,6 +404,7 @@ async fn l1_allow_list_and_l2_interceptor_enforce_identity_hard_deny_and_single_
 
     let replay_err = ToolsContractClient::new(&scoped2)
         .execute(ToolExecutionRequest {
+            scope: None,
             tool_call_id: "e4".to_string(),
             name: "edit_file".to_string(),
             arguments: json!({ "path": "src/a.rs" }),

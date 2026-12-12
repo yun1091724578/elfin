@@ -8,6 +8,23 @@
 
 此回归不能测量模型自主解决问题的成功率。做模型对照时使用相同初态和独立工作区，预先指定可观察终态，保留成功、失败、未知和用户中止，单独记录返工、成本和耗时。历史 `first_verify_turn` 只是写入尝试后的首次 Shell 返回，现改名为 `first_shell_after_write_attempt_turn`，旧报告仍可反序列化。`split=all` 的任务产物按 `<split>/<task_id>` 分开存放。
 
+## 验证证据和存量补丁复验
+
+从 Elfin 根目录运行下列命令。把 `RUN` 换成保存旧报告的目录名。参数指向包含各任务子目录的根目录。单个 split 读取 `<task_id>/agent.patch`，all 读取 `<split>/<task_id>/agent.patch`。
+
+```powershell
+python -B eval-harness/test_swe_junit.py
+.\cargo.cmd run --locked -p elfin-eval -- --swe-replay eval-out/RUN/elfin --swe-split heldout --concurrency 2 --json
+```
+
+复验没有模型请求，不需要模型凭据。它会执行候选代码和任务测试。仅使用可信补丁、仓库和依赖。首次建立缓存可能需要联网。复验和运行其他 agent、写原始产物互斥。用 `--swe-tasks` 可以选择任务。对耗时敏感的复验建议独占主机并使用相同并发。
+
+- Python 的 agent、验收工作区分别复制依赖环境。验收先应用候选补丁，恢复测试和受保护路径，再离线安装项目并应用测试。生产模块可以以 `_test.py` 结尾，`setup.cfg` 中的插件入口也能生效。
+- 两组 pytest 的结果按任务清单中的节点 ID 归类。重复节点取最差结果，跳过不算通过。缺少必需新增用例、完全没有回归覆盖、收集失败、报告与退出码冲突或验收超时都标成未知。每组验收最多 360 秒，独立于 agent 的运行期限。只有本地选定的路径实际运行，不能代替官方完整镜像。
+- `verification` 区分 `native_sample`、`unknown`、`not_run`。`f2p_expected`、`p2p_expected` 是清单数量，`*_total` 是实际观察数量。未知任务留在总分母，回归未知不计为观察到的回归，也不能获得全组无回归结论。原有按文件分组的分数需要使用同一版本复验后再比较。
+- `resolved` 表示工作区补丁通过本地验收。`run_status` 记录 agent 运行终态。新运行的 `attribution.delivery` 在提取补丁前观察分支、HEAD、相对基线是否变化、工作区是否干净。仅有存量补丁无法恢复这些事实。是否要求提交由用户决定。
+- `attribution.exit_zero_with_failure_summary` 记录成功退出且输出含失败摘要的次数。该信号来自可见输出，可能包含基线或多段命令。它不改变进程退出状态，也不证明具体测试的成败。
+
 ## Elfin / Pi 对照评测
 
 在 Pi 源码目录运行 `npm ci --ignore-scripts` 和 `npm run build`。然后从 Elfin 仓库运行：

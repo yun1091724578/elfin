@@ -43,6 +43,10 @@ pub(crate) fn search_files_spec() -> ToolSpec {
                     "minimum": 1,
                     "description": "Max hits or paths."
                 },
+                "max_per_file": {
+                    "type": "integer", "minimum": 1,
+                    "description": "Cap matches per file and continue in other files. Combine with context_lines to sample definitions, callers and tests."
+                },
                 "context_lines": {
                     "type": "integer",
                     "minimum": 0,
@@ -72,6 +76,7 @@ struct SearchFilesArgs {
     case_sensitive: bool,
     #[serde(default)]
     max_results: Option<usize>,
+    max_per_file: Option<usize>,
     #[serde(default)]
     context_lines: usize,
 }
@@ -120,6 +125,11 @@ fn exec_search_files_inner(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    if parsed.max_per_file.is_some() && (query.is_none() || parsed.max_per_file == Some(0)) {
+        return Ok(ToolExecutionOutput::err_text(
+            "max_per_file requires a query and a positive limit",
+        ));
+    }
     let compiled_regex = if let (true, Some(q)) = (parsed.regex, query) {
         match SimpleRegex::compile(q, parsed.case_sensitive) {
             Ok(re) => Some(re),
@@ -159,6 +169,7 @@ fn exec_search_files_inner(
     let mut hits: Vec<String> = Vec::new();
     let mut match_count = 0usize;
     let mut truncated = false;
+    let mut capped_files = 0usize;
 
     let mut process_file = |file: PathBuf| -> bool {
         if cancel.is_cancelled() {
@@ -203,55 +214,57 @@ fn exec_search_files_inner(
             }
         };
 
-        if ctx_lines == 0 {
-            for (idx, line) in body.lines().enumerate() {
-                if line_matches(line) {
-                    if match_count >= max_results {
-                        truncated = true;
-                        return false;
-                    }
-                    match_count += 1;
-                    let trimmed = truncate_line(line.trim(), 240);
-                    hits.push(format!("{rel}:{}: {trimmed}", idx + 1));
-                }
+        let mut matched_indices = Vec::new();
+        for (idx, line) in body.lines().enumerate() {
+            if idx % 256 == 0 && cancel.is_cancelled() {
+                return false;
             }
-        } else {
+            if !line_matches(line) {
+                continue;
+            }
+            if match_count >= max_results {
+                truncated = true;
+                break;
+            }
+            if parsed.max_per_file == Some(matched_indices.len()) {
+                capped_files += 1;
+                break;
+            }
+            matched_indices.push(idx);
+            match_count += 1;
+            if ctx_lines == 0 {
+                hits.push(format!(
+                    "{rel}:{}: {}",
+                    idx + 1,
+                    truncate_line(line.trim(), 240)
+                ));
+            }
+        }
+        // Flush retained windows even if a later match exceeded the global cap.
+        if ctx_lines > 0 && !matched_indices.is_empty() {
             let lines: Vec<&str> = body.lines().collect();
-            let mut matched_indices: Vec<usize> = Vec::new();
-            for (idx, line) in lines.iter().enumerate() {
-                if line_matches(line) {
-                    if match_count >= max_results {
-                        truncated = true;
-                        return false;
+            let last_idx = lines.len() - 1;
+            let mut windows: Vec<(usize, usize)> = Vec::new();
+            for &m in &matched_indices {
+                let start = m.saturating_sub(ctx_lines);
+                let end = m.saturating_add(ctx_lines).min(last_idx);
+                if let Some((_, prev_end)) = windows.last_mut() {
+                    if start <= *prev_end + 1 {
+                        *prev_end = (*prev_end).max(end);
+                        continue;
                     }
-                    match_count += 1;
-                    matched_indices.push(idx);
                 }
+                windows.push((start, end));
             }
-            if !matched_indices.is_empty() {
-                let last_idx = lines.len() - 1;
-                let mut windows: Vec<(usize, usize)> = Vec::new();
-                for &m in &matched_indices {
-                    let start = m.saturating_sub(ctx_lines);
-                    let end = m.saturating_add(ctx_lines).min(last_idx);
-                    if let Some((_, prev_end)) = windows.last_mut() {
-                        if start <= *prev_end + 1 {
-                            *prev_end = (*prev_end).max(end);
-                            continue;
-                        }
-                    }
-                    windows.push((start, end));
+            let matched_set: HashSet<usize> = matched_indices.into_iter().collect();
+            for (w_idx, (start, end)) in windows.into_iter().enumerate() {
+                if w_idx > 0 {
+                    hits.push("--".to_string());
                 }
-                let matched_set: HashSet<usize> = matched_indices.into_iter().collect();
-                for (w_idx, (start, end)) in windows.into_iter().enumerate() {
-                    if w_idx > 0 {
-                        hits.push("--".to_string());
-                    }
-                    for (idx, line) in lines.iter().enumerate().take(end + 1).skip(start) {
-                        let sep = if matched_set.contains(&idx) { ':' } else { '-' };
-                        let trimmed = truncate_line(line.trim(), 240);
-                        hits.push(format!("{rel}:{}{sep} {trimmed}", idx + 1));
-                    }
+                for (idx, line) in lines.iter().enumerate().take(end + 1).skip(start) {
+                    let sep = if matched_set.contains(&idx) { ':' } else { '-' };
+                    let trimmed = truncate_line(line.trim(), 240);
+                    hits.push(format!("{rel}:{}{sep} {trimmed}", idx + 1));
                 }
             }
         }
@@ -315,8 +328,15 @@ fn exec_search_files_inner(
             },
         ));
     }
-    let hit_count = hits.len();
+    let hit_count = if query.is_some() {
+        match_count
+    } else {
+        hits.len()
+    };
     let mut out = hits.join("\n");
+    if capped_files > 0 {
+        out.push_str(&format!("\n[per-file limit reached in {capped_files} file(s). Narrow path or increase max_per_file for more.]"));
+    }
     if truncated {
         out.push_str(&format!("\n[truncated at max_results={max_results}]"));
     }
@@ -324,7 +344,7 @@ fn exec_search_files_inner(
         ToolExecutionOutput::ok_text(out).with_details(&ToolResultDetails::SearchFiles {
             path: start_rel,
             hits: hit_count,
-            truncated,
+            truncated: truncated || capped_files > 0,
         }),
     )
 }

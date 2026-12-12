@@ -128,16 +128,18 @@ impl CliService {
     }
 
     /// Query the authoritative live [`PermissionMode`] from `permission@1::get_mode`.
-    pub(crate) async fn current_permission_mode(&self) -> PermissionMode {
+    pub(crate) async fn current_permission_mode(
+        &self,
+    ) -> corin::core::Result<Option<PermissionMode>> {
         let Some(client) = &self.permission_client else {
-            return PermissionMode::Auto;
+            return Ok(None);
         };
         client
             .clone()
             .with_options(CallOptions::new().with_cancel(self.lifecycle_cancel.clone()))
             .get_mode()
             .await
-            .unwrap_or(PermissionMode::Auto)
+            .map(Some)
     }
 
     /// Set the authoritative [`PermissionMode`] on `permission@1::set_mode`.
@@ -341,6 +343,21 @@ impl CliService {
             .await
     }
 
+    pub(crate) async fn initial_session_id(&self) -> Result<String, String> {
+        if !self.config.continue_latest {
+            return Ok(self.config.session_id.clone());
+        }
+        let dir = self
+            .engine
+            .list_sessions_with(self.engine_call_opts())
+            .await
+            .map_err(|e| engine_error_message(&e))?;
+        match dir.latest {
+            Some(id) => Ok(id),
+            None if dir.session_ids.is_empty() => Ok(self.config.session_id.clone()),
+            None => Err("session store does not report recent activity; use --session-id".into()),
+        }
+    }
     pub async fn run_scripted(&self, prompts: &[String], resume: bool) -> CliRunSummary {
         self.run_scripted_with_cancel(prompts, resume, CancelToken::new())
             .await
@@ -361,15 +378,25 @@ impl CliService {
             error: None,
         };
 
+        let session_id = match self.initial_session_id().await {
+            Ok(id) => id,
+            Err(err) => {
+                renderer.render_error(&err);
+                last.exit_code = 1;
+                last.status = None;
+                last.error = Some(err);
+                return last;
+            }
+        };
         if resume {
             if renderer.mode() == ResolvedUiMode::Cli {
-                renderer.render_info(&format!("resuming session `{}`", self.config.session_id));
+                renderer.render_info(&format!("resuming session `{}`", session_id));
             }
             last = self
                 .run_with_renderer(
                     &renderer,
                     self.config.model.as_deref(),
-                    RunRequest::resume(&self.config.session_id),
+                    RunRequest::resume(&session_id),
                     Some(cancel.clone()),
                 )
                 .await;
@@ -390,7 +417,7 @@ impl CliService {
                 .run_with_renderer(
                     &renderer,
                     self.config.model.as_deref(),
-                    RunRequest::user_text(&self.config.session_id, prompt),
+                    RunRequest::user_text(&session_id, prompt),
                     Some(cancel.clone()),
                 )
                 .await;

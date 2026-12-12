@@ -4,8 +4,7 @@ use crate::config::{validate_config, ContextPluginConfig, MAX_OVERFLOW_RETRIES_H
 use crate::error::ContextError;
 use crate::policy::{ContextPolicy, ContextSummarizer};
 use crate::service::ContextService;
-use corin::core::sync::RwLock;
-use corin::core::{BoxFuture, Config, Ctx, Disposable, Plugin, ValidationError};
+use corin::core::{BoxFuture, Config, Ctx, Plugin, ValidationError};
 use elfin_contracts::ContextContractService;
 use elfin_ir::{CONTEXT_SERVICE_KEY, PROVIDER_SERVICE_KEY, SESSION_SERVICE_KEY};
 use std::sync::Arc;
@@ -19,7 +18,7 @@ use std::sync::Arc;
 pub struct ContextPlugin {
     custom_policy: Option<Arc<dyn ContextPolicy>>,
     custom_summarizer: Option<Arc<dyn ContextSummarizer>>,
-    mounted: Arc<RwLock<Option<Arc<ContextService>>>>,
+    mounted: corin::Mounted<ContextService>,
 }
 
 impl ContextPlugin {
@@ -39,7 +38,7 @@ impl ContextPlugin {
 
     /// Host-side control-plane handle to the currently mounted [`ContextService`].
     pub fn service(&self) -> Option<Arc<ContextService>> {
-        self.mounted.read().clone()
+        self.mounted.current()
     }
 }
 
@@ -210,7 +209,7 @@ impl Plugin for ContextPlugin {
     fn apply(&self, ctx: Ctx, config: Config) -> BoxFuture<corin::core::Result<()>> {
         let custom_policy = self.custom_policy.clone();
         let custom_summarizer = self.custom_summarizer.clone();
-        let mounted = Arc::clone(&self.mounted);
+        let mounted = self.mounted.clone();
         Box::pin(async move {
             let parsed: ContextPluginConfig = if config.is_null() {
                 ContextPluginConfig::default()
@@ -229,16 +228,7 @@ impl Plugin for ContextPlugin {
                 ctx.clone(),
             ));
             ContextContractService::provide(&ctx, Arc::clone(&service))?;
-            *mounted.write() = Some(Arc::clone(&service));
-            let mounted_clear = Arc::clone(&mounted);
-            ctx.effect(move |_| {
-                Disposable::sync(move || {
-                    let mut slot = mounted_clear.write();
-                    if slot.as_ref().is_some_and(|s| Arc::ptr_eq(s, &service)) {
-                        *slot = None;
-                    }
-                })
-            });
+            mounted.publish(&ctx, service)?;
             Ok(())
         })
     }

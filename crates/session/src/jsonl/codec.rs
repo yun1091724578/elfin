@@ -41,6 +41,8 @@ impl FileFingerprint {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum JournalLine {
     Header {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        instance: Option<u64>,
         v: u16,
         session_id: String,
     },
@@ -116,6 +118,7 @@ pub(crate) fn read_header_session_id(path: &Path) -> SessionStoreResult<Option<S
         Ok(JournalLine::Header {
             v: JSONL_SCHEMA_VERSION,
             session_id,
+            ..
         }) => Ok(Some(session_id)),
         Ok(_) => Err(SessionStoreError::Corrupt(format!(
             "session file `{}` first line is not a v{JSONL_SCHEMA_VERSION} header",

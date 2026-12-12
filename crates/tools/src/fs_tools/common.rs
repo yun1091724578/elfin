@@ -51,6 +51,13 @@ pub(crate) struct ScopedReadLedger<'a> {
 }
 
 impl ReadLedger {
+    pub(crate) fn release_session(&self, id: &str) {
+        self.state
+            .lock()
+            .1
+            .retain(|(owner, _), _| !crate::ownership::belongs_to(owner, id));
+    }
+
     pub(crate) fn for_session<'a>(&'a self, session_id: Option<&'a str>) -> ScopedReadLedger<'a> {
         ScopedReadLedger {
             ledger: self,

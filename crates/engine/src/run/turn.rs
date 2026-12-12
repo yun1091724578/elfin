@@ -435,7 +435,7 @@ async fn handle_provider_stream_item(
 /// retries), and route the finished message via [`complete_turn`].
 pub(crate) async fn run_one_turn(
     plan: &FrozenRunPlan,
-    env: &ToolPhaseContext<'_>,
+    env: &mut ToolPhaseContext<'_>,
     guard: &mut SessionRunGuard,
     state: &mut RunState,
 ) -> TurnDirective {
@@ -481,6 +481,8 @@ pub(crate) async fn run_one_turn(
     let mut overflow_attempt = 0u32;
 
     loop {
+        let projected =
+            elfin_ir::ToolExecutionScope::projected(state.journal.instance(), &context.messages);
         let sent_auth_len = state.journal.messages().len();
         let sent_covered_until = state.journal.compaction().map_or(0, |cp| cp.covered_until);
         let sent_pruned_until = state.journal.compaction().map_or(0, |cp| cp.pruned_until);
@@ -645,6 +647,15 @@ pub(crate) async fn run_one_turn(
                 }
             }
             ProviderStreamOutcome::Done(assistant_msg) => {
+                // A strict increase in delivered pages is observable progress.
+                // Replayed or pruned pages do not reset repetition detection.
+                let previous = &env.cfg.scope.visible;
+                if projected.visible.len() > previous.len()
+                    && previous.is_subset(&projected.visible)
+                {
+                    env.cfg.repeat_window_start = sent_auth_len;
+                }
+                env.cfg.scope = std::sync::Arc::new(projected);
                 let prompt_toks = assistant_msg.usage.prompt_tokens();
                 if prompt_toks > 0 && !state.strip_images && !state.strip_reasoning {
                     let uc = UsageCheckpoint {

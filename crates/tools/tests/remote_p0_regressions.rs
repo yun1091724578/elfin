@@ -181,6 +181,37 @@ async fn p0_dropped_call_future_during_handshake_does_not_leak_or_hang_shutdown(
 }
 
 #[tokio::test]
+async fn worker_missing_scope_is_refused_before_configure() {
+    let ws = TempWorkspace::new("missing_scope");
+    let (bin, args) = fake_staged_worker(
+        &ws,
+        "legacy",
+        &[vec![json!({
+            "type":"hello","proto":"tools-wire/1","worker_version":"0.1.0",
+            "pid":1,"capabilities":["release_session"]
+        })]],
+        false,
+    );
+    let app = App::new();
+    let err = app
+        .plugin(
+            Arc::new(RemoteToolsPlugin::new()),
+            json!({
+                "workspace_root":ws.path_str(),"worker_path":bin,"worker_args":args,
+                "eager_start":true,"handshake_timeout_ms":2000
+            }),
+        )
+        .await
+        .err()
+        .expect("legacy worker accepted");
+    assert!(
+        err.to_string().contains("elfin.execution_scope.v1"),
+        "{err}"
+    );
+    app.close().await;
+}
+
+#[tokio::test]
 async fn p0_worker_panic_aborts_fault_domain_and_recovers_on_next_call() {
     let ws = TempWorkspace::new("panic_recover");
     let (bin, args) = fake_staged_worker(
@@ -192,7 +223,7 @@ async fn p0_worker_panic_aborts_fault_domain_and_recovers_on_next_call() {
                 "proto": "tools-wire/1",
                 "worker_version": "0.1.0",
                 "pid": 1,
-                "capabilities": []
+                "capabilities": ["release_session","elfin.execution_scope.v1"]
             })],
             vec![json!({
                 "type": "res",

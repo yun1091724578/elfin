@@ -157,6 +157,14 @@ impl RunExecution {
                 .stage_user_input(self.plan.initial_input.clone(), self.clock.now_ms());
         }
 
+        let mut env = ToolPhaseContext {
+            ctx: &self.ctx,
+            catalog: &self.catalog,
+            coordinator: &self.coordinator,
+            clock: &self.clock,
+            policies: &self.policies,
+            cfg: ToolPhaseConfig::from_plan(&self.plan),
+        };
         loop {
             if let Some(abort) = self.state.budget.check_abort() {
                 self.state
@@ -194,15 +202,8 @@ impl RunExecution {
                     .stage_synthetic_user_text(notice, self.clock.now_ms());
             }
 
-            let env = ToolPhaseContext {
-                ctx: &self.ctx,
-                catalog: &self.catalog,
-                coordinator: &self.coordinator,
-                clock: &self.clock,
-                policies: &self.policies,
-                cfg: ToolPhaseConfig::from_plan(&self.plan),
-            };
-            let directive = run_one_turn(&self.plan, &env, &mut self.guard, &mut self.state).await;
+            let directive =
+                run_one_turn(&self.plan, &mut env, &mut self.guard, &mut self.state).await;
             let last = self.state.journal.last_committed_assistant();
             if let Some(settlement) = Settlement::from_directive(directive, last) {
                 return self.finish(settlement).await;

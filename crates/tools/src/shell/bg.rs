@@ -139,9 +139,25 @@ impl BackgroundProcessRegistry {
     /// Performs blocking OS process-tree termination; async callers should invoke this inside
     /// `corin::core::run_blocking_io`.
     pub(crate) fn shutdown_all(&self) {
-        let entries: Vec<BgProcessEntry> = {
+        self.shutdown_matching(|_| true);
+    }
+
+    pub(crate) fn release_session(&self, id: &str) {
+        self.shutdown_matching(|owner| crate::ownership::belongs_to(owner, id));
+    }
+
+    fn shutdown_matching(&self, matches: impl Fn(&str) -> bool) {
+        let entries: Vec<_> = {
             let mut guard = self.state.lock();
-            guard.procs.drain().map(|(_, entry)| entry).collect()
+            let keys: Vec<_> = guard
+                .procs
+                .iter()
+                .filter(|(_, entry)| matches(&entry.session_key))
+                .map(|(key, _)| key.clone())
+                .collect();
+            keys.into_iter()
+                .filter_map(|key| guard.procs.remove(&key))
+                .collect()
         };
         for mut entry in entries {
             if let Some(mut child) = entry.child.take() {

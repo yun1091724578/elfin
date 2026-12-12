@@ -775,3 +775,30 @@ fn contributing_governance_sync_guard_catches_stale_ffi_path_and_line_cap() {
         "synced CONTRIBUTING.md must pass"
     );
 }
+
+#[test]
+fn visibility_is_not_an_import_but_parent_symbol_access_is() {
+    let inspect = |child: &str| {
+        let graph = synthetic_crate(
+            "engine",
+            "elfin_engine",
+            &[
+                (
+                    "owner/mod.rs",
+                    "mod leaf; use self::leaf::Data; pub struct Host;",
+                ),
+                ("owner/leaf.rs", child),
+            ],
+        );
+        check_crate_module_dag_and_tiers(&graph, &[], false)
+    };
+    let ok = inspect("pub(super) struct Data { pub(in crate::owner) count: usize }");
+    assert!(ok.is_empty(), "{ok:?}");
+    let cycle = inspect("pub(super) struct Data(pub(super) super::Host);");
+    assert!(
+        cycle
+            .iter()
+            .any(|e| e.contains("owner::leaf") && e.contains("owner ->")),
+        "{cycle:?}"
+    );
+}

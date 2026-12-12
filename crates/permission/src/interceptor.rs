@@ -111,7 +111,10 @@ impl CallInterceptor for PermissionCallInterceptor {
         cancel: CancelToken,
     ) -> BoxFuture<std::result::Result<InterceptDecision, ErrorPayload>> {
         if call.service.as_ref() != TOOLS_SERVICE_KEY
-            || !matches!(call.method.as_ref(), "execute" | "execute_stream")
+            || !matches!(
+                call.method.as_ref(),
+                "execute" | "execute_stream" | "release_session"
+            )
         {
             return Box::pin(std::future::ready(Ok(InterceptDecision::Allow)));
         }
@@ -137,6 +140,11 @@ impl CallInterceptor for PermissionCallInterceptor {
                     ),
                 ),
             ))));
+        }
+
+        // Lifecycle operations require a trusted caller, but have no model arguments.
+        if call.method.as_ref() == "release_session" {
+            return Box::pin(std::future::ready(Ok(InterceptDecision::Allow)));
         }
 
         let tool_name = args

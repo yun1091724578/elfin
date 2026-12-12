@@ -19,6 +19,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+#[path = "../../engine/tests/common/mod.rs"]
 mod common;
 use common::*;
 
@@ -689,6 +690,7 @@ async fn t13_phase1_orphan_repair_turn1_budget_flush_grace_retention_and_store_g
                 "crashed-sess",
                 0,
                 SessionAppend {
+                    instance: None,
                     set_system_prompt: None,
                     messages: vec![
                         Message::user_text("edit a.txt"),

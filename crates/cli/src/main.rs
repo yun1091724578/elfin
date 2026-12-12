@@ -2,13 +2,12 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 use corin::core::run_blocking_io;
-use corin::core::{CallOptions, CancelToken};
+use corin::core::CancelToken;
 use elfin_cli::{
     apply_settings_to_args, bootstrap_app, default_settings_path, has_configured_api_key,
     load_settings_sync, required_api_key_env, CliArgs, CliParseOutcome, CliService, StdTerminalIo,
     TerminalIo,
 };
-use elfin_contracts::EngineContractClient;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -23,6 +22,30 @@ async fn main() -> ExitCode {
         Ok(CliParseOutcome::Version(ver)) => {
             println!("{ver}");
             return ExitCode::SUCCESS;
+        }
+        Ok(CliParseOutcome::InitSandbox(root)) => {
+            return match elfin_cli::sandbox::initialize(std::path::Path::new(&root)) {
+                Ok(path) => {
+                    println!("Offline workspace ready at {}", path.display());
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("Sandbox initialization failed: {err}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
+        Ok(CliParseOutcome::SandboxCommand(command)) => {
+            return match elfin_cli::sandbox::admin::execute(command).await {
+                Ok(value) => {
+                    println!("{value}");
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("Sandbox command failed: {err}");
+                    ExitCode::FAILURE
+                }
+            };
         }
         Ok(CliParseOutcome::Run(args)) => *args,
         Err(err) => {
@@ -61,7 +84,10 @@ async fn main() -> ExitCode {
         || args.json_output
         || !io.is_tty()
         || (args.resume && !io.is_tty());
-    if !is_scripted && args.session_dir.is_none() && !args.ephemeral_session {
+    if (!is_scripted || args.continue_latest)
+        && args.session_dir.is_none()
+        && !args.ephemeral_session
+    {
         let default_sessions_dir = settings_path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -100,27 +126,15 @@ async fn main() -> ExitCode {
     let exit_code = if !args.prompts.is_empty() || (args.resume && !io.is_tty()) {
         let prompts = args.prompts.clone();
         let resume = args.resume;
-        let session_id = args.session_id.clone();
-        let engine = EngineContractClient::new(&app.root);
         let cancel = CancelToken::new();
         let run_fut = cli.run_scripted_with_cancel(&prompts, resume, cancel.clone());
         tokio::pin!(run_fut);
         tokio::select! {
             summary = &mut run_fut => summary.exit_code,
             _ = tokio::signal::ctrl_c() => {
+                // The call token follows the actual run, including a session chosen by --continue.
                 cancel.cancel();
-                let _ = tokio::time::timeout(
-                    std::time::Duration::from_secs(3),
-                    async {
-                        let _ = engine
-                            .cancel_with(
-                                elfin_ir::CancelRequest { session_id },
-                                CallOptions::new(),
-                            )
-                            .await;
-                        let _ = (&mut run_fut).await;
-                    },
-                ).await;
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(3), &mut run_fut).await;
                 130
             }
         }

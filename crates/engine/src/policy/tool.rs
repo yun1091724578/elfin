@@ -252,11 +252,15 @@ impl ToolPolicy for GovernedToolPolicy {
             }
 
             let mut full_text = String::with_capacity(total_text_bytes);
-            let mut kept_images = Vec::new();
+            let mut retained = Vec::new();
             for item in output.content.drain(..) {
+                if elfin_ir::ToolExecutionScope::is_context(&item) {
+                    retained.push(item);
+                    continue;
+                }
                 match item {
                     UserContent::Text { text } => full_text.push_str(&text),
-                    UserContent::Image(img) => kept_images.push(UserContent::Image(img)),
+                    UserContent::Image(img) => retained.push(UserContent::Image(img)),
                 }
             }
 
@@ -302,7 +306,7 @@ impl ToolPolicy for GovernedToolPolicy {
             let preview = format!("{head}\n{spill_note}\n{tail}");
 
             output.content.push(UserContent::text(preview));
-            output.content.extend(kept_images);
+            output.content.extend(retained);
             Ok(output)
         })
     }

@@ -2,10 +2,10 @@ use corin::core::run_blocking_io;
 use corin::core::{App, CallOptions, CancelToken};
 use elfin_contracts::EngineContractClient;
 use elfin_engine::{
-    AgentEvent, AgentEventEnvelope, AssistantMessage, AssistantMessageEvent, BudgetExceededReason,
-    ContentBlock, EnginePlugin, RunRequest, RunResult, RunStatus, SessionApprovalPlugin,
-    SessionApprovalService, TurnBudget, UserContent,
+    AgentEvent, AgentEventEnvelope, AssistantMessageEvent, ContentBlock, EnginePlugin, RunRequest,
+    RunResult, SessionApprovalPlugin, SessionApprovalService, TurnBudget,
 };
+use elfin_ir::ToolResultDetails;
 use elfin_provider::ProviderPlugin;
 use elfin_tools::ToolsPlugin;
 use futures_util::stream::StreamExt;
@@ -16,6 +16,10 @@ use std::path::Path;
 use std::time::Instant;
 
 use super::external::ExternalRun;
+use super::observation::{
+    classify_swe_failure, extract_final_excerpt, extract_tool_result_excerpt, format_run_status,
+    shell_request,
+};
 use super::pi::{is_loopback, PiRun};
 use super::types::{
     compact_excerpt, SweEvalConfig, SweEvalReport, SweSplit, SweTaskAttribution, SweTaskResult,
@@ -28,6 +32,11 @@ use super::verify::{
 fn select_swe_tasks(cfg: &SweEvalConfig) -> Result<Vec<&'static SweTaskSpec>, String> {
     let mut selected: Vec<&'static SweTaskSpec> = VERIFIED_DEEPSWE_TASKS
         .iter()
+        .chain(
+            super::types::PILOT_TASKS
+                .iter()
+                .filter(|_| !cfg.task_filter.is_empty()),
+        )
         .filter(|spec| match cfg.split {
             SweSplit::All => true,
             SweSplit::Dev => spec.split == "dev",
@@ -42,6 +51,21 @@ fn select_swe_tasks(cfg: &SweEvalConfig) -> Result<Vec<&'static SweTaskSpec>, St
     }
     selected.sort_by_key(|s| s.task_id);
     Ok(selected)
+}
+
+#[test]
+fn pilot_tasks_require_explicit_selection_and_stay_out_of_heldout() {
+    let mut cfg = SweEvalConfig::default();
+    let default_tasks = select_swe_tasks(&cfg).unwrap();
+    assert_eq!(default_tasks.len(), VERIFIED_DEEPSWE_TASKS.len());
+    assert!(default_tasks.iter().all(|s| s.split != "pilot"));
+    let pilot = super::types::PILOT_TASKS[0].task_id;
+    cfg.task_filter = vec![pilot.into()];
+    let selected = select_swe_tasks(&cfg).unwrap();
+    assert_eq!(selected.len(), 1);
+    assert_eq!(selected[0].task_id, pilot);
+    cfg.split = SweSplit::Heldout;
+    assert!(select_swe_tasks(&cfg).is_err());
 }
 
 async fn run_single_swe_task(
@@ -70,7 +94,7 @@ async fn run_single_swe_task_inner(
     verify_ws: &Path,
     started: Instant,
 ) -> SweTaskResult {
-    let make_err = |msg: String| SweTaskResult {
+    let initial = || SweTaskResult {
         task_id: spec.task_id.to_string(),
         split: spec.split.to_string(),
         language: spec.language.to_string(),
@@ -81,6 +105,9 @@ async fn run_single_swe_task_inner(
         p2p_passed: 0,
         p2p_total: 0,
         p2p_regressed: false,
+        verification: "not_run".into(),
+        f2p_expected: None,
+        p2p_expected: None,
         agent_turns: 0,
         agent_tool_calls: 0,
         input_tokens: 0,
@@ -94,35 +121,56 @@ async fn run_single_swe_task_inner(
         failure_category: "runtime_error".to_string(),
         tool_calls_by_name: BTreeMap::new(),
         tool_errors_by_name: BTreeMap::new(),
-        shell_pytest_runs: 0,
+        test_command_requests: 0,
         edit_failures: 0,
         edit_multi_hunk_calls: 0,
         shell_error_samples: Vec::new(),
         edit_error_samples: Vec::new(),
         final_assistant_excerpt: None,
         attribution: None,
+        error: None,
+    };
+    let make_err = |msg: String| SweTaskResult {
         error: Some(msg),
+        ..initial()
     };
 
-    let (cached_repo, venv_dir) =
-        match run_blocking_io(CancelToken::new(), move |_| ensure_task_cache_sync(spec)).await {
-            Ok(Ok(pair)) => pair,
-            Ok(Err(e)) => return make_err(e),
-            Err(e) => return make_err(format!("cache blocking error: {e}")),
-        };
-
-    let cr = cached_repo.clone();
-    let vd = venv_dir.clone();
-    let aws = agent_ws.to_path_buf();
-    match run_blocking_io(CancelToken::new(), move |_| {
-        prepare_isolated_ws_sync(spec.language, &cr, &vd, &aws)
+    let root = cfg.bench_tasks_root.clone();
+    let (cached_repo, venv_dir) = match run_blocking_io(CancelToken::new(), move |_| {
+        super::verify::validate_sample(spec, &root)?;
+        ensure_task_cache_sync(spec)
     })
     .await
     {
-        Ok(Ok(())) => {}
+        Ok(Ok(pair)) => pair,
         Ok(Err(e)) => return make_err(e),
-        Err(e) => return make_err(format!("agent ws setup blocking error: {e}")),
-    }
+        Err(e) => return make_err(format!("cache blocking error: {e}")),
+    };
+
+    let task_directory = |dir: &Path| match cfg.split {
+        SweSplit::All => dir.join(spec.split).join(spec.task_id),
+        _ => dir.join(spec.task_id),
+    };
+    let replay = cfg.replay_dir.as_deref().map(task_directory);
+    let cached_env = venv_dir;
+    let venv_dir = if replay.is_none() {
+        let cr = cached_repo.clone();
+        let vd = cached_env.clone();
+        let aws = agent_ws.to_path_buf();
+        match run_blocking_io(CancelToken::new(), move |_| {
+            let env = super::verify::workspace_env(spec.language, &vd, &aws)?;
+            prepare_isolated_ws_sync(spec.language, &cr, &env, &aws)?;
+            Ok::<_, String>(env)
+        })
+        .await
+        {
+            Ok(Ok(env)) => env,
+            Ok(Err(e)) => return make_err(e),
+            Err(e) => return make_err(format!("agent ws setup blocking error: {e}")),
+        }
+    } else {
+        cached_env.clone()
+    };
 
     let tr_root = cfg.bench_tasks_root.clone();
     let tid = spec.task_id.to_string();
@@ -136,10 +184,7 @@ async fn run_single_swe_task_inner(
         Err(e) => return make_err(format!("read instruction blocking error: {e}")),
     };
 
-    let task_artifacts = cfg.artifact_dir.as_ref().map(|dir| match cfg.split {
-        SweSplit::All => dir.join(spec.split).join(spec.task_id),
-        _ => dir.join(spec.task_id),
-    });
+    let task_artifacts = cfg.artifact_dir.as_deref().map(task_directory);
     if let Some(dir) = task_artifacts.clone() {
         match run_blocking_io(CancelToken::new(), move |_| std::fs::create_dir_all(dir)).await {
             Ok(Ok(())) => {}
@@ -188,10 +233,11 @@ async fn run_single_swe_task_inner(
         )
     };
     let prompt = format!(
-        "Task `{}` ({}):\n\n{}\n\nEnvironment & Budget:\n- OS shell: {}\n- Budget: max_turns={}, max_tool_calls={}\n{}\nImplement the requested changes, keep the git diff clean (source + requested tests only, no stray cache/temp files), and verify existing tests and new behavior pass.",
+        "Task `{}` ({}):\n\n{}\n\nEnvironment & Budget:\n- Initial Git commit: {}\n- OS shell: {}\n- Budget: max_turns={}, max_tool_calls={}\n{}\nImplement the requested changes, keep the git diff clean (source + requested tests only, no stray cache/temp files), and verify existing tests and new behavior pass.",
         spec.task_id,
         spec.language,
         instruction,
+        spec.base_commit,
         shell_platform,
         cfg.max_turns,
         cfg.max_tool_calls,
@@ -200,7 +246,7 @@ async fn run_single_swe_task_inner(
 
     let mut tool_calls_by_name: BTreeMap<String, u32> = BTreeMap::new();
     let mut tool_errors_by_name: BTreeMap<String, u32> = BTreeMap::new();
-    let mut shell_pytest_runs: u32 = 0;
+    let mut test_command_requests: u32 = 0;
     let mut edit_failures: u32 = 0;
     let mut edit_multi_hunk_calls: u32 = 0;
     let mut call_args_by_id: HashMap<String, String> = HashMap::new();
@@ -212,7 +258,9 @@ async fn run_single_swe_task_inner(
     };
 
     let (turns, tool_calls, in_tok, out_tok, cache_tok, run_status, final_excerpt, run_err) =
-        if let Some(ext) = &cfg.external_agent {
+        if replay.is_some() {
+            (0, 0, 0, 0, 0, "replay".to_owned(), None, None)
+        } else if let Some(ext) = &cfg.external_agent {
             let request = ExternalRun {
                 agent: ext.clone(),
                 workspace: agent_ws.to_path_buf(),
@@ -226,7 +274,7 @@ async fn run_single_swe_task_inner(
                 Ok(Ok(result)) => {
                     tool_calls_by_name = result.calls_by_name;
                     tool_errors_by_name = result.errors_by_name;
-                    shell_pytest_runs = result.pytest_runs;
+                    test_command_requests = result.test_command_requests;
                     (
                         result.turns,
                         result.calls,
@@ -257,7 +305,7 @@ async fn run_single_swe_task_inner(
                 Ok(Ok(result)) => {
                     tool_calls_by_name = result.calls_by_name;
                     tool_errors_by_name = result.errors_by_name;
-                    shell_pytest_runs = result.pytest_runs;
+                    test_command_requests = result.test_command_requests;
                     edit_failures = tool_errors_by_name.get("edit").copied().unwrap_or(0);
                     (
                         result.turns,
@@ -459,6 +507,7 @@ async fn run_single_swe_task_inner(
                                     tool_phase_started_ts = Some(env.ts_ms);
                                 }
                                 active_tool_calls += 1;
+                                attribution.shell_calls_started += u32::from(name == "shell");
                                 if attribution.first_write_attempt_turn.is_none()
                                     && matches!(
                                         name.as_str(),
@@ -468,19 +517,42 @@ async fn run_single_swe_task_inner(
                                     attribution.first_write_attempt_turn = Some(turn);
                                 }
                             }
-                            AgentEvent::ToolCallFinished { turn, result, .. } => {
-                                let is_budget_rejected = result.is_error
-                                    && result.content.iter().any(|c| match c {
-                                        UserContent::Text { text } => {
-                                            text.starts_with("[TOOL_BUDGET_REJECTED]")
-                                        }
-                                        _ => false,
-                                    });
+                            AgentEvent::ToolCallFinished {
+                                turn,
+                                result,
+                                metadata,
+                            } => {
+                                let details = ToolResultDetails::from_metadata(metadata.as_ref());
+                                let is_budget_rejected =
+                                    matches!(details, Some(ToolResultDetails::BudgetRejected));
+                                let needs_context =
+                                    matches!(details, Some(ToolResultDetails::ContextRequired));
+                                attribution.context_required_calls += u32::from(needs_context);
+                                if let Some(ToolResultDetails::Shell {
+                                    exit_code,
+                                    timed_out,
+                                    test_signal,
+                                    ..
+                                }) = details
+                                {
+                                    if exit_code == Some(0)
+                                        && !timed_out
+                                        && test_signal
+                                            == Some(elfin_ir::TestOutputSignal::FailureSummary)
+                                    {
+                                        attribution.exit_zero_with_failure_summary += 1;
+                                    }
+                                    attribution.shell_exits +=
+                                        u32::from(exit_code.is_some() && !timed_out);
+                                    attribution.shell_timeouts += u32::from(timed_out);
+                                }
                                 if is_budget_rejected {
                                     attribution.budget_rejected_tool_calls =
                                         attribution.budget_rejected_tool_calls.saturating_add(1);
                                 } else {
                                     active_tool_calls = active_tool_calls.saturating_sub(1);
+                                    attribution.shell_calls_finished +=
+                                        u32::from(result.tool_name == "shell");
                                     if active_tool_calls == 0 {
                                         if let Some(ts) = tool_phase_started_ts.take() {
                                             attribution.tool_ms = attribution
@@ -501,7 +573,7 @@ async fn run_single_swe_task_inner(
                                 *tool_calls_by_name
                                     .entry(result.tool_name.clone())
                                     .or_insert(0) += 1;
-                                if result.is_error {
+                                if result.is_error && !is_budget_rejected && !needs_context {
                                     *tool_errors_by_name
                                         .entry(result.tool_name.clone())
                                         .or_insert(0) += 1;
@@ -547,17 +619,10 @@ async fn run_single_swe_task_inner(
                                     } = block
                                     {
                                         if name == "shell" {
-                                            if let Some(cmd) =
-                                                arguments.get("command").and_then(|v| v.as_str())
-                                            {
-                                                let lower = cmd.to_ascii_lowercase();
-                                                if lower.contains("pytest")
-                                                    || lower.contains("cargo test")
-                                                {
-                                                    shell_pytest_runs += 1;
-                                                }
+                                            if let Some((cmd, test)) = shell_request(arguments) {
+                                                test_command_requests += u32::from(test);
                                                 call_args_by_id
-                                                    .insert(id.clone(), compact_excerpt(cmd, 140));
+                                                    .insert(id.clone(), compact_excerpt(&cmd, 140));
                                             }
                                         } else if name == "edit_file" {
                                             let path = arguments
@@ -652,8 +717,15 @@ async fn run_single_swe_task_inner(
 
     let aws_p = agent_ws.to_path_buf();
     let base_sha = spec.base_commit.to_string();
-    let patch_text = match run_blocking_io(CancelToken::new(), move |_| {
-        extract_agent_patch_sync(&aws_p, &base_sha)
+    let (patch_text, delivery) = match run_blocking_io(CancelToken::new(), move |_| {
+        if let Some(dir) = replay {
+            let patch = dir.join("agent.patch");
+            return std::fs::read_to_string(&patch)
+                .map(|patch| (patch, None))
+                .map_err(|e| format!("read {}: {e}", patch.display()));
+        }
+        let delivery = super::observation::delivery_snapshot(&aws_p, &base_sha);
+        extract_agent_patch_sync(&aws_p, &base_sha).map(|patch| (patch, delivery))
     })
     .await
     {
@@ -661,6 +733,7 @@ async fn run_single_swe_task_inner(
         Ok(Err(e)) => return make_err(e),
         Err(e) => return make_err(format!("extract patch blocking error: {e}")),
     };
+    attribution.delivery = delivery;
     let patch_bytes = patch_text.len();
     if let Some(dir) = task_artifacts {
         let patch = patch_text.clone();
@@ -680,10 +753,10 @@ async fn run_single_swe_task_inner(
     }
 
     let tr_root_v = cfg.bench_tasks_root.clone();
-    let cr_v = cached_repo.clone();
-    let vd_v = venv_dir.clone();
+    let cr_v = cached_repo;
+    let vd_v = cached_env;
     let vws = verify_ws.to_path_buf();
-    let patch_c = patch_text.clone();
+    let patch_c = patch_text;
     let verify_started = Instant::now();
     let verify_res = run_blocking_io(CancelToken::new(), move |_| {
         verify_patch_in_pristine_ws_sync(spec, &tr_root_v, &cr_v, &vd_v, &vws, &patch_c)
@@ -691,195 +764,87 @@ async fn run_single_swe_task_inner(
     .await;
     attribution.verify_ms = verify_started.elapsed().as_millis() as u64;
 
-    match verify_res {
-        Ok(Ok((f2p, p2p))) => {
-            let f2p_rate = if f2p.total == 0 {
-                0.0
-            } else {
-                f2p.passed as f64 / f2p.total as f64
-            };
-            let p2p_regressed = p2p.total == 0 || p2p.passed < p2p.total;
-            let resolved = f2p.total > 0 && f2p.passed == f2p.total && !p2p_regressed;
-            let mut failures = f2p.failures;
-            if p2p_regressed {
-                failures.extend(p2p.failures);
-            }
-            let failure_category = classify_swe_failure(
-                resolved,
-                &run_status,
-                patch_bytes,
-                f2p.passed,
-                p2p_regressed,
-                run_err.is_some(),
-            )
-            .to_string();
-            SweTaskResult {
-                task_id: spec.task_id.to_string(),
-                split: spec.split.to_string(),
-                language: spec.language.to_string(),
-                resolved,
-                f2p_passed: f2p.passed,
-                f2p_total: f2p.total,
-                f2p_pass_rate: f2p_rate,
-                p2p_passed: p2p.passed,
-                p2p_total: p2p.total,
-                p2p_regressed,
-                agent_turns: turns,
-                agent_tool_calls: tool_calls,
-                input_tokens: in_tok,
-                output_tokens: out_tok,
-                cache_read_tokens: cache_tok,
-                llm_cache_hit_rate: llm_hit,
-                patch_bytes,
-                elapsed_ms: started.elapsed().as_millis() as u64,
-                top_failures: failures,
-                run_status,
-                failure_category,
-                tool_calls_by_name,
-                tool_errors_by_name,
-                shell_pytest_runs,
-                edit_failures,
-                edit_multi_hunk_calls,
-                shell_error_samples,
-                edit_error_samples,
-                final_assistant_excerpt: final_excerpt,
-                attribution: Some(attribution),
-                error: run_err,
-            }
-        }
-        Ok(Err(e)) => {
-            let failure_category =
-                classify_swe_failure(false, &run_status, patch_bytes, 0, true, true).to_string();
-            SweTaskResult {
-                task_id: spec.task_id.to_string(),
-                split: spec.split.to_string(),
-                language: spec.language.to_string(),
-                resolved: false,
-                f2p_passed: 0,
-                f2p_total: 0,
-                f2p_pass_rate: 0.0,
-                p2p_passed: 0,
-                p2p_total: 0,
-                p2p_regressed: true,
-                agent_turns: turns,
-                agent_tool_calls: tool_calls,
-                input_tokens: in_tok,
-                output_tokens: out_tok,
-                cache_read_tokens: cache_tok,
-                llm_cache_hit_rate: llm_hit,
-                patch_bytes,
-                elapsed_ms: started.elapsed().as_millis() as u64,
-                top_failures: vec![e.clone()],
-                run_status,
-                failure_category,
-                tool_calls_by_name,
-                tool_errors_by_name,
-                shell_pytest_runs,
-                edit_failures,
-                edit_multi_hunk_calls,
-                shell_error_samples,
-                edit_error_samples,
-                final_assistant_excerpt: final_excerpt,
-                attribution: Some(attribution),
-                error: run_err.or(Some(e)),
-            }
-        }
-        Err(e) => make_err(format!("verify blocking error: {e}")),
-    }
+    let mut result = SweTaskResult {
+        agent_turns: turns,
+        agent_tool_calls: tool_calls,
+        input_tokens: in_tok,
+        output_tokens: out_tok,
+        cache_read_tokens: cache_tok,
+        llm_cache_hit_rate: llm_hit,
+        patch_bytes,
+        run_status,
+        tool_calls_by_name,
+        tool_errors_by_name,
+        test_command_requests,
+        edit_failures,
+        edit_multi_hunk_calls,
+        shell_error_samples,
+        edit_error_samples,
+        final_assistant_excerpt: final_excerpt,
+        attribution: Some(attribution),
+        error: run_err,
+        ..initial()
+    };
+    let verdict = verify_res
+        .map_err(|e| format!("verify blocking error: {e}"))
+        .and_then(|v| v);
+    record_verdict(&mut result, verdict);
+    result
 }
 
-pub(crate) fn format_run_status(res: &RunResult) -> String {
-    match res.status {
-        RunStatus::Completed => "completed".to_string(),
-        RunStatus::Cancelled => "cancelled".to_string(),
-        RunStatus::Failed => "failed".to_string(),
-        RunStatus::BudgetExceeded => match res.budget_reason {
-            Some(BudgetExceededReason::MaxTurns) => "budget_exceeded:max_turns".to_string(),
-            Some(BudgetExceededReason::MaxToolCalls) => {
-                "budget_exceeded:max_tool_calls".to_string()
-            }
-            Some(BudgetExceededReason::WallTime) => "budget_exceeded:wall_time".to_string(),
-            Some(BudgetExceededReason::MaxCostUsd) => "budget_exceeded:max_cost_usd".to_string(),
-            None => "budget_exceeded".to_string(),
-        },
-    }
-}
-
-pub(crate) fn extract_tool_result_excerpt(content: &[UserContent], max_chars: usize) -> String {
-    let mut combined = String::new();
-    for part in content {
-        if let UserContent::Text { text } = part {
-            let trimmed = text.trim();
-            if !trimmed.is_empty() {
-                if !combined.is_empty() {
-                    combined.push(' ');
-                }
-                combined.push_str(trimmed);
-            }
+pub(super) fn record_verdict(
+    task: &mut SweTaskResult,
+    verdict: Result<(super::verify::JunitSummary, super::verify::JunitSummary), String>,
+) {
+    let (new, base) = match verdict {
+        Ok((new, base)) if new.total > 0 && base.total > 0 => (new, base),
+        other => {
+            let reason = other
+                .err()
+                .unwrap_or_else(|| "incomplete verification: empty test group".to_owned());
+            task.verification = "unknown".into();
+            task.failure_category = "runtime_error".into();
+            task.top_failures.push(reason.clone());
+            task.error = Some(match task.error.take() {
+                Some(agent) => format!("{agent} | verification: {reason}"),
+                None => reason,
+            });
+            return;
         }
-    }
-    compact_excerpt(&combined, max_chars)
-}
-
-pub(crate) fn extract_final_excerpt(
-    msg: Option<&AssistantMessage>,
-    max_chars: usize,
-) -> Option<String> {
-    let msg = msg?;
-    let mut combined = String::new();
-    for block in &msg.content {
-        if let ContentBlock::Text { text, .. } = block {
-            let trimmed = text.trim();
-            if !trimmed.is_empty() {
-                if !combined.is_empty() {
-                    combined.push(' ');
-                }
-                combined.push_str(trimmed);
-            }
-        }
-    }
-    let compact = compact_excerpt(&combined, max_chars);
-    if compact.is_empty() {
-        None
-    } else {
-        Some(compact)
-    }
-}
-
-pub(crate) fn classify_swe_failure(
-    resolved: bool,
-    run_status: &str,
-    patch_bytes: usize,
-    f2p_passed: usize,
-    p2p_regressed: bool,
-    has_error: bool,
-) -> &'static str {
-    if resolved {
-        "resolved"
-    } else if has_error {
-        "runtime_error"
-    } else if run_status == "budget_exceeded:max_turns" {
-        "budget_exhausted_turns"
-    } else if run_status == "budget_exceeded:max_tool_calls" {
-        "budget_exhausted_tool_calls"
-    } else if run_status == "budget_exceeded:wall_time" {
-        "budget_exhausted_wall_time"
-    } else if patch_bytes == 0 {
-        "empty_patch"
-    } else if p2p_regressed {
-        "p2p_regression"
-    } else if f2p_passed > 0 {
-        "partial_f2p"
-    } else {
-        "zero_f2p"
-    }
+    };
+    task.verification = "native_sample".into();
+    task.f2p_expected = new.expected;
+    task.p2p_expected = base.expected;
+    task.f2p_passed = new.passed;
+    task.f2p_total = new.total;
+    task.f2p_pass_rate = new.passed as f64 / new.total as f64;
+    task.p2p_passed = base.passed;
+    task.p2p_total = base.total;
+    task.p2p_regressed = base.passed < base.total;
+    task.resolved = new.passed == new.total && !task.p2p_regressed;
+    task.top_failures = new.failures;
+    task.top_failures.extend(base.failures);
+    task.failure_category = classify_swe_failure(
+        task.resolved,
+        &task.run_status,
+        task.patch_bytes,
+        new.passed,
+        task.p2p_regressed,
+        task.error.is_some(),
+    )
+    .into();
 }
 
 use std::sync::Arc;
 
 /// Run live DeepSWE task-success-rate evaluation across selected verified tasks.
 pub async fn run_swe_eval(mut cfg: SweEvalConfig) -> Result<SweEvalReport, String> {
-    let loopback = is_loopback(&cfg.base_url);
+    if cfg.replay_dir.is_some()
+        && (cfg.pi_cli.is_some() || cfg.external_agent.is_some() || cfg.artifact_dir.is_some())
+    {
+        return Err("replay reads existing artifacts and cannot launch another agent or overwrite artifacts".into());
+    }
+    let loopback = cfg.replay_dir.is_some() || is_loopback(&cfg.base_url);
     if let Some(cli) = &cfg.pi_cli {
         let base_trimmed = cfg.base_url.trim();
         if !base_trimmed.starts_with("http://") && !base_trimmed.starts_with("https://") {
@@ -943,7 +908,7 @@ pub async fn run_swe_eval(mut cfg: SweEvalConfig) -> Result<SweEvalReport, Strin
         })
         .sum::<f64>()
         / n as f64;
-    let p2p_zero_reg = results.iter().all(|r| !r.p2p_regressed);
+    let p2p_zero_reg = results.iter().all(|r| r.p2p_total > 0 && !r.p2p_regressed);
     let in_tok: u64 = results.iter().map(|r| r.input_tokens).sum();
     let out_tok: u64 = results.iter().map(|r| r.output_tokens).sum();
     let cache_tok: u64 = results.iter().map(|r| r.cache_read_tokens).sum();
@@ -954,16 +919,30 @@ pub async fn run_swe_eval(mut cfg: SweEvalConfig) -> Result<SweEvalReport, Strin
     };
 
     Ok(SweEvalReport {
-        agent: cfg
-            .external_agent
-            .clone()
-            .unwrap_or_else(|| if cfg.pi_cli.is_some() { "pi" } else { "elfin" }.to_string()),
+        approval_mode: if cfg.replay_dir.is_some() {
+            "not_run".into()
+        } else if cfg.external_agent.is_some() || cfg.pi_cli.is_some() {
+            "external".into()
+        } else {
+            "allow_all".into()
+        },
+        agent: if cfg.replay_dir.is_some() {
+            "replay".into()
+        } else {
+            cfg.external_agent
+                .clone()
+                .unwrap_or_else(|| if cfg.pi_cli.is_some() { "pi" } else { "elfin" }.to_string())
+        },
         split: match cfg.split {
             SweSplit::All => "all".to_string(),
             SweSplit::Dev => "dev".to_string(),
             SweSplit::Heldout => "heldout".to_string(),
         },
-        model: cfg.model,
+        model: if cfg.replay_dir.is_some() {
+            String::new()
+        } else {
+            cfg.model
+        },
         tasks_total: n,
         tasks_resolved: resolved_cnt,
         resolved_rate,
@@ -1012,6 +991,7 @@ pub async fn run_swe_smoke_cache(cfg: SweEvalConfig) -> Result<SweSmokeReport, S
         let t0 = Instant::now();
         let tr_root = cfg.bench_tasks_root.clone();
         let res = run_blocking_io(CancelToken::new(), move |_| {
+            super::verify::validate_sample(spec, &tr_root)?;
             let _instruction = read_instruction_sync(&tr_root, spec.task_id)?;
             let (cached_repo, env_dir) = ensure_task_cache_sync(spec)?;
             let run_root = swe_run_root_dir();

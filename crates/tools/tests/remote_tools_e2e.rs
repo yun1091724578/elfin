@@ -503,6 +503,7 @@ async fn r3_p1_host_close_reaps_worker_and_detached_grandchildren() {
         r#"(sleep 1 && echo ALIVE > grandchild_survived.txt) & sleep 30"#
     };
     let req = ToolExecutionRequest {
+        scope: None,
         tool_call_id: "c_detach".to_string(),
         name: "shell".to_string(),
         arguments: json!({ "command": detached_cmd }),
@@ -624,6 +625,7 @@ async fn r4_p1_fake_worker_fault_matrix_protocol_oversized_heartbeat_circuit_and
                 vec![json!({
                     "type": "hello",
                     "proto": "tools-wire/1",
+                    "capabilities":["release_session","elfin.execution_scope.v1"],
                     "worker_version": "0.1.0",
                     "pid": 1
                 })
@@ -669,6 +671,7 @@ async fn r4_p1_fake_worker_fault_matrix_protocol_oversized_heartbeat_circuit_and
                 vec![json!({
                     "type": "hello",
                     "proto": "tools-wire/1",
+                    "capabilities":["release_session","elfin.execution_scope.v1"],
                     "worker_version": "0.1.0",
                     "pid": 1
                 })
@@ -802,6 +805,7 @@ async fn r4_p1_fake_worker_fault_matrix_protocol_oversized_heartbeat_circuit_and
                 1,
                 "execute",
                 serde_json::to_value(ToolExecutionRequest {
+                    scope: None,
                     tool_call_id: "c_sha".to_string(),
                     name: "shell".to_string(),
                     arguments: json!({ "command": "echo sha_ok" }),
@@ -834,6 +838,7 @@ async fn r5_p0_wedged_worker_with_large_payload_never_deadlocks_heartbeat_or_can
             vec![json!({
                 "type": "hello",
                 "proto": "tools-wire/1",
+                    "capabilities":["release_session","elfin.execution_scope.v1"],
                 "worker_version": "0.1.0",
                 "pid": 1
             })
@@ -863,6 +868,7 @@ async fn r5_p0_wedged_worker_with_large_payload_never_deadlocks_heartbeat_or_can
         .unwrap();
 
         let req = ToolExecutionRequest {
+            scope: None,
             tool_call_id: "c_big_cancel".to_string(),
             name: "edit_file".to_string(),
             arguments: json!({
@@ -923,6 +929,7 @@ async fn r5_p0_wedged_worker_with_large_payload_never_deadlocks_heartbeat_or_can
         .unwrap();
 
         let req = ToolExecutionRequest {
+            scope: None,
             tool_call_id: "c_big_hb".to_string(),
             name: "edit_file".to_string(),
             arguments: json!({
@@ -1026,6 +1033,7 @@ async fn r6_multiplexing_cancel_isolation_reconfigure_race_certainty_and_config_
         // cancelling A does NOT kill the worker PID.
         let slow_cancel = CancelToken::new();
         let slow_req = ToolExecutionRequest {
+            scope: None,
             tool_call_id: "c_slow".to_string(),
             name: "shell".to_string(),
             arguments: json!({ "command": slow_sleep_cmd() }),
@@ -1034,6 +1042,7 @@ async fn r6_multiplexing_cancel_isolation_reconfigure_race_certainty_and_config_
             run_id: None,
         };
         let fast_req = ToolExecutionRequest {
+            scope: None,
             tool_call_id: "c_fast".to_string(),
             name: "read_file".to_string(),
             arguments: json!({ "path": "notes.txt", "limit": 10 }),
@@ -1178,6 +1187,7 @@ async fn r6_multiplexing_cancel_isolation_reconfigure_race_certainty_and_config_
                 vec![json!({
                     "type": "hello",
                     "proto": "tools-wire/1",
+                    "capabilities":["release_session","elfin.execution_scope.v1"],
                     "worker_version": "0.1.0",
                     "pid": 1
                 })

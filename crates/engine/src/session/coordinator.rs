@@ -55,14 +55,19 @@ pub(crate) struct ForkSessionParams<'a> {
     pub store_ctx: &'a StoreCallCtx,
 }
 
+type Release =
+    Arc<dyn Fn(String, StoreCallCtx) -> corin::core::BoxFuture<EngineResult<()>> + Send + Sync>;
+
 pub(crate) struct SessionCoordinator {
+    release: Release,
     active: Mutex<HashMap<String, SessionSlot>>,
     admission_gate: tokio::sync::Mutex<()>,
 }
 
 impl SessionCoordinator {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(release: Release) -> Self {
         Self {
+            release,
             active: Mutex::new(HashMap::new()),
             admission_gate: tokio::sync::Mutex::new(()),
         }
@@ -137,42 +142,50 @@ impl SessionCoordinator {
             }
         }
 
-        let _gate = run_store_op("admission_gate", store_ctx, async {
-            Ok(self.admission_gate.lock().await)
-        })
-        .await?;
-        {
-            let active = self.lock_active();
-            if active.contains_key(session_id) {
-                return Err(EngineError::session_busy(session_id));
-            }
-            if Self::active_run_count(&active) >= max_concurrent_runs {
-                return Err(EngineError::resource_exhausted(format!(
+        loop {
+            let gate = run_store_op("admission_gate", store_ctx, async {
+                Ok(self.admission_gate.lock().await)
+            })
+            .await?;
+            {
+                let active = self.lock_active();
+                if active.contains_key(session_id) {
+                    return Err(EngineError::session_busy(session_id));
+                }
+                if Self::active_run_count(&active) >= max_concurrent_runs {
+                    return Err(EngineError::resource_exhausted(format!(
                     "concurrent run capacity reached (max_concurrent_runs={max_concurrent_runs})"
                 )));
+                }
             }
-        }
 
-        let exists_in_store = store.contains_with_ctx(session_id, store_ctx).await?;
-        if !exists_in_store {
-            self.ensure_ephemeral_capacity(store, max_sessions, eviction, &[], store_ctx)
-                .await?;
-        }
+            let exists_in_store = store.contains_with_ctx(session_id, store_ctx).await?;
+            if !exists_in_store {
+                if let Some(victim) = self
+                    .reserve_victim(store, max_sessions, eviction, &[session_id], store_ctx)
+                    .await?
+                {
+                    drop(gate);
+                    self.retire_victim(store, victim, store_ctx).await?;
+                    continue;
+                }
+            }
 
-        self.lock_active().insert(
-            session_id.to_string(),
-            SessionSlot::Running(ActiveRunState {
-                run_cancel,
-                steer_queue: VecDeque::new(),
-                max_steer_queue: max_steer_queue.max(1),
-                unpersisted: !exists_in_store,
-            }),
-        );
-        Ok(SessionRunGuard {
-            coordinator: Arc::clone(self),
-            session_id: session_id.to_string(),
-            released: false,
-        })
+            self.lock_active().insert(
+                session_id.to_string(),
+                SessionSlot::Running(ActiveRunState {
+                    run_cancel,
+                    steer_queue: VecDeque::new(),
+                    max_steer_queue: max_steer_queue.max(1),
+                    unpersisted: !exists_in_store,
+                }),
+            );
+            return Ok(SessionRunGuard {
+                coordinator: Arc::clone(self),
+                session_id: session_id.to_string(),
+                released: false,
+            });
+        }
     }
 
     /// Clear the `unpersisted` flag once the session's first delta has been written to the store.
@@ -360,14 +373,33 @@ impl SessionCoordinator {
         })
     }
 
-    async fn ensure_ephemeral_capacity(
+    pub(crate) async fn release_resources(&self, id: &str, ctx: &StoreCallCtx) -> EngineResult<()> {
+        (self.release)(id.to_owned(), ctx.clone()).await
+    }
+
+    async fn retire_victim(
         &self,
+        store: &dyn SessionStore,
+        victim: SessionRunGuard,
+        ctx: &StoreCallCtx,
+    ) -> EngineResult<()> {
+        self.release_resources(&victim.session_id, ctx).await?;
+        if !store.delete_with_ctx(&victim.session_id, ctx).await? {
+            return Err(EngineError::session_busy(&victim.session_id));
+        }
+        Ok(())
+    }
+
+    // Select and reserve under the short admission gate. Retire outside it,
+    // then recheck all admission preconditions before publishing a new slot.
+    async fn reserve_victim(
+        self: &Arc<Self>,
         store: &dyn SessionStore,
         max_sessions: usize,
         eviction: EvictionPolicy,
         extra_protected: &[&str],
         store_ctx: &StoreCallCtx,
-    ) -> EngineResult<()> {
+    ) -> EngineResult<Option<SessionRunGuard>> {
         let count_total_sessions = || async {
             // Snapshot active IDs first, then union with persisted store IDs while holding
             // `admission_gate`. Any session transitioning from unpersisted -> persisted in
@@ -383,28 +415,34 @@ impl SessionCoordinator {
             }
             Ok::<usize, EngineError>(ids.len())
         };
-        let mut total_sessions = count_total_sessions().await?;
-        if total_sessions < max_sessions {
-            return Ok(());
+        if count_total_sessions().await? < max_sessions {
+            return Ok(None);
         }
-        if eviction != EvictionPolicy::LruIdle {
-            return Err(EngineError::resource_exhausted(format!(
+        let full = || {
+            EngineError::resource_exhausted(format!(
                 "session capacity reached (max_sessions={max_sessions})"
-            )));
+            ))
+        };
+        if eviction != EvictionPolicy::LruIdle {
+            return Err(full());
         }
-        while total_sessions >= max_sessions {
-            let mut protected: HashSet<String> = self.lock_active().keys().cloned().collect();
-            for id in extra_protected {
-                protected.insert((*id).to_string());
-            }
-            if !store.evict_idle_with_ctx(&protected, store_ctx).await? {
-                return Err(EngineError::resource_exhausted(format!(
-                    "session capacity reached (max_sessions={max_sessions})"
-                )));
-            }
-            total_sessions = count_total_sessions().await?;
-        }
-        Ok(())
+        let mut protected: HashSet<String> = self.lock_active().keys().cloned().collect();
+        protected.extend(extra_protected.iter().map(|id| id.to_string()));
+        let id = run_store_op(
+            "idle_candidate",
+            store_ctx,
+            store.idle_candidate(&protected),
+        )
+        .await?
+        .filter(|id| !protected.contains(id))
+        .ok_or_else(full)?;
+        self.lock_active()
+            .insert(id.clone(), SessionSlot::Resetting);
+        Ok(Some(SessionRunGuard {
+            coordinator: Arc::clone(self),
+            session_id: id,
+            released: false,
+        }))
     }
 
     pub(crate) async fn fork_if_idle(
@@ -459,56 +497,64 @@ impl SessionCoordinator {
                 .await;
         }
 
-        let _gate = run_store_op("admission_gate", store_ctx, async {
-            Ok(self.admission_gate.lock().await)
-        })
-        .await?;
-        {
-            let active = self.lock_active();
-            if active.contains_key(source_session_id) {
-                return Err(EngineError::session_busy(source_session_id));
+        loop {
+            let gate = run_store_op("admission_gate", store_ctx, async {
+                Ok(self.admission_gate.lock().await)
+            })
+            .await?;
+            {
+                let active = self.lock_active();
+                if active.contains_key(source_session_id) {
+                    return Err(EngineError::session_busy(source_session_id));
+                }
+                if active.contains_key(target_session_id) {
+                    return Err(EngineError::session_busy(target_session_id));
+                }
             }
-            if active.contains_key(target_session_id) {
-                return Err(EngineError::session_busy(target_session_id));
+            // Validate all read-only preconditions BEFORE touching ephemeral capacity / LRU eviction
+            // so failing forks never evict innocent idle sessions.
+            if store
+                .contains_with_ctx(target_session_id, store_ctx)
+                .await?
+            {
+                return Err(EngineError::new(
+                    EngineErrorKind::SessionBusy,
+                    format!("target session `{target_session_id}` already exists"),
+                ));
             }
+            let Some(mut src) = store.load_with_ctx(source_session_id, store_ctx).await? else {
+                return Err(EngineError::bad_request(format!(
+                    "source session `{source_session_id}` does not exist"
+                )));
+            };
+            if let Some(limit) = up_to_message_count {
+                src.messages.truncate(limit);
+                elfin_ir::validate_safe_session_prefix(&src.messages)
+                    .map_err(EngineError::bad_request)?;
+            }
+            if let Some(victim) = self
+                .reserve_victim(
+                    store,
+                    max_sessions,
+                    eviction,
+                    &[source_session_id, target_session_id],
+                    store_ctx,
+                )
+                .await?
+            {
+                drop(gate);
+                self.retire_victim(store, victim, store_ctx).await?;
+                continue;
+            }
+            return store
+                .fork_with_ctx(
+                    source_session_id,
+                    target_session_id,
+                    up_to_message_count,
+                    store_ctx,
+                )
+                .await;
         }
-        // Validate all read-only preconditions BEFORE touching ephemeral capacity / LRU eviction
-        // so failing forks never evict innocent idle sessions.
-        if store
-            .contains_with_ctx(target_session_id, store_ctx)
-            .await?
-        {
-            return Err(EngineError::new(
-                EngineErrorKind::SessionBusy,
-                format!("target session `{target_session_id}` already exists"),
-            ));
-        }
-        let Some(mut src) = store.load_with_ctx(source_session_id, store_ctx).await? else {
-            return Err(EngineError::bad_request(format!(
-                "source session `{source_session_id}` does not exist"
-            )));
-        };
-        if let Some(limit) = up_to_message_count {
-            src.messages.truncate(limit);
-            elfin_ir::validate_safe_session_prefix(&src.messages)
-                .map_err(EngineError::bad_request)?;
-        }
-        self.ensure_ephemeral_capacity(
-            store,
-            max_sessions,
-            eviction,
-            &[source_session_id, target_session_id],
-            store_ctx,
-        )
-        .await?;
-        store
-            .fork_with_ctx(
-                source_session_id,
-                target_session_id,
-                up_to_message_count,
-                store_ctx,
-            )
-            .await
     }
 }
 
@@ -544,7 +590,9 @@ mod tests {
 
     #[tokio::test]
     async fn snapshot_exposes_settling_slot_state_distinct_from_idle_and_running() {
-        let coord = Arc::new(SessionCoordinator::new());
+        let coord = Arc::new(SessionCoordinator::new(Arc::new(|_, _| {
+            Box::pin(async { Ok(()) })
+        })));
         let store = InMemorySessionStore::new();
         let store_ctx = StoreCallCtx::new(CancelToken::new(), None);
 
@@ -581,5 +629,42 @@ mod tests {
         let after = coord.snapshot("s1", &store, &store_ctx).await.unwrap();
         assert_eq!(after.slot_state, SessionSlotState::Idle);
         assert!(after.can_accept_run());
+    }
+
+    #[tokio::test]
+    async fn failed_lru_cleanup_preserves_history_and_releases_reservation() {
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls = count.clone();
+        let coord = Arc::new(SessionCoordinator::new(Arc::new(move |id, _| {
+            assert_eq!(id, "old");
+            let first = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+            Box::pin(async move {
+                if first {
+                    Err(EngineError::protocol("cleanup failed"))
+                } else {
+                    Ok(())
+                }
+            })
+        })));
+        let store = InMemorySessionStore::new();
+        let ctx = StoreCallCtx::default();
+        store.append("old", 0, Default::default()).await.unwrap();
+        let admit = || {
+            coord.try_acquire_run(AcquireRunParams {
+                session_id: "new",
+                run_cancel: CancelToken::new(),
+                max_steer_queue: 1,
+                store: &store,
+                max_sessions: 1,
+                max_concurrent_runs: 1,
+                eviction: EvictionPolicy::LruIdle,
+                store_ctx: &ctx,
+            })
+        };
+        assert!(admit().await.is_err());
+        assert!(store.contains("old").await.unwrap());
+        let _run = admit().await.unwrap();
+        assert!(!store.contains("old").await.unwrap());
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 }

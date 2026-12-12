@@ -9,6 +9,7 @@
 
 mod external;
 mod meta_loop;
+mod observation;
 mod pi;
 mod runner;
 #[cfg(test)]

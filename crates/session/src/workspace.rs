@@ -71,6 +71,7 @@ pub fn legacy_text(base: &str, id: &str) -> SessionStoreResult<SessionAppend> {
         ));
     }
     Ok(SessionAppend {
+        instance: None,
         messages,
         set_system_prompt: None,
         set_usage_checkpoint: None,

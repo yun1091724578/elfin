@@ -2,13 +2,14 @@
 //! Only canonical paths inside the primary workspace contribute project context.
 use crate::sandbox::WorkspaceSandbox;
 use corin::core::sync::Mutex;
-use std::collections::{BTreeMap, BTreeSet};
+use elfin_ir::{ToolExecutionScope, UserContent};
+use std::collections::BTreeSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
 type Key = (String, String, PathBuf);
 #[derive(Default)]
-pub(crate) struct InstructionLedger(Mutex<BTreeMap<Key, u64>>);
+pub(crate) struct InstructionLedger(Mutex<BTreeSet<Key>>);
 
 /// Read one local policy file from a canonical directory, in precedence order.
 /// Call from a blocking worker after the caller has authorized the directory.
@@ -49,6 +50,12 @@ fn source(dir: &Path, sandbox: &WorkspaceSandbox) -> Option<String> {
 }
 
 impl InstructionLedger {
+    pub(crate) fn release_session(&self, id: &str) {
+        self.0
+            .lock()
+            .retain(|(owner, _, _)| !crate::ownership::belongs_to(owner, id));
+    }
+
     /// Do not hold the mutex across filesystem operations. A first write gets a
     /// non-executed result so the caller can reconsider the whole edit or patch.
     pub(crate) fn observe(
@@ -57,7 +64,8 @@ impl InstructionLedger {
         session: &str,
         run: &str,
         paths: &[String],
-    ) -> String {
+        delivery: &ToolExecutionScope,
+    ) -> Vec<UserContent> {
         let mut directories = BTreeSet::new();
         for raw in paths {
             let Ok(target) = sandbox.resolve_for_write(raw) else {
@@ -73,30 +81,41 @@ impl InstructionLedger {
                 }
             }
         }
-        let mut out = String::new();
+        let mut out = Vec::new();
+        let mut bytes = 0;
         for dir in directories {
             let key = (session.to_owned(), run.to_owned(), dir.clone());
             let current = source(&dir, sandbox);
-            let mut seen = self.0.lock();
-            if let Some(text) = current {
-                let fingerprint = crate::fs_tools::fnv1a64(text.as_bytes());
-                if seen.get(&key) == Some(&fingerprint) {
+            // A discovery does not acknowledge delivery. Every call from a
+            // single model response sees the same immutable set of receipts.
+            let text = match current {
+                Some(body) => {
+                    let mut seen = self.0.lock();
+                    if seen.len() >= 2048 && !seen.contains(&key) {
+                        seen.pop_first();
+                    }
+                    seen.insert(key);
+                    body
+                }
+                None if self.0.lock().contains(&key) => format!(
+                    "[previous project guidance no longer available for {}]",
+                    sandbox.display_rel(&dir)
+                ),
+                None => continue,
+            };
+            for block in ToolExecutionScope::pages(&text) {
+                if delivery
+                    .visible
+                    .contains(&ToolExecutionScope::fingerprint(&block))
+                {
                     continue;
                 }
-                if out.len() + text.len() > 24000 {
-                    out.push_str("[more project guidance remains; inspect the affected directories before editing]\n");
-                    break;
+                bytes += block.len();
+                if bytes > 24000 {
+                    out.push(UserContent::text("[more project guidance remains; inspect the affected directories before editing]"));
+                    return out;
                 }
-                if seen.len() >= 2048 {
-                    seen.pop_first();
-                }
-                seen.insert(key, fingerprint);
-                out.push_str(&text);
-            } else if seen.remove(&key).is_some() {
-                out.push_str(&format!(
-                    "[previous project guidance no longer available for {}]\n",
-                    sandbox.display_rel(&dir)
-                ));
+                out.push(UserContent::text(block));
             }
         }
         out

@@ -70,6 +70,7 @@ async fn composite_plugin_unload_shuts_down_local_background_processes() {
     let start_out = client
         .execute_with(
             ToolExecutionRequest {
+                scope: None,
                 tool_call_id: "bg1".into(),
                 name: "proc_start".into(),
                 arguments: json!({ "command": long_sleep_cmd() }),
@@ -101,6 +102,7 @@ async fn composite_plugin_unload_shuts_down_local_background_processes() {
     let poll_out = local
         .execute(
             ToolExecutionRequest {
+                scope: None,
                 tool_call_id: "bg2".into(),
                 name: "proc_poll".into(),
                 arguments: json!({ "proc_id": proc_id, "wait_ms": 50 }),
@@ -190,6 +192,7 @@ async fn composite_value_and_stream_compat_report_same_unknown_certainty_on_deco
         .expect("mount composite");
 
     let req = ToolExecutionRequest {
+        scope: None,
         tool_call_id: "t1".into(),
         name: "malformed_tool".into(),
         arguments: json!({}),

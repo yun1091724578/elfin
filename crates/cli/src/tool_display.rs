@@ -23,10 +23,14 @@ pub fn format_tool_finished<F>(
 where
     F: Fn(&str, &str) -> String,
 {
-    let status = if result.is_error { "err" } else { "ok" };
+    let details = ToolResultDetails::from_metadata(metadata);
+    let status = match &details {
+        Some(ToolResultDetails::ContextRequired | ToolResultDetails::BudgetRejected) => "skipped",
+        _ if result.is_error => "err",
+        _ => "ok",
+    };
     let clean_name = sanitize_line(&result.tool_name);
     let clean_id = sanitize_line(&result.tool_call_id);
-    let details = ToolResultDetails::from_metadata(metadata);
 
     let detail_summary = details
         .as_ref()
@@ -69,6 +73,8 @@ where
 
 fn format_details_summary(details: &ToolResultDetails) -> String {
     match details {
+        ToolResultDetails::ContextRequired => "context required".to_owned(),
+        ToolResultDetails::BudgetRejected => "batch exceeds budget".to_owned(),
         ToolResultDetails::ReadFile {
             path,
             offset,
@@ -190,6 +196,7 @@ fn format_details_summary(details: &ToolResultDetails) -> String {
         }
         ToolResultDetails::Shell {
             shell_program,
+            test_signal,
             exit_code,
             timed_out,
             timeout_ms,
@@ -208,7 +215,16 @@ fn format_details_summary(details: &ToolResultDetails) -> String {
                     "shell"
                 };
                 match exit_code {
-                    Some(code) => format!("{scope} exit={code} ({duration_ms}ms)"),
+                    Some(code) => {
+                        let note = match test_signal {
+                            Some(elfin_ir::TestOutputSignal::FailureSummary) => {
+                                " [failure summary in output]"
+                            }
+                            Some(elfin_ir::TestOutputSignal::NoTests) => " [no tests reported]",
+                            Some(elfin_ir::TestOutputSignal::TestsReported) | None => "",
+                        };
+                        format!("{scope} exit={code} ({duration_ms}ms){note}")
+                    }
                     None => format!("{duration_ms}ms"),
                 }
             }
@@ -417,6 +433,7 @@ mod tests {
             duration_ms: 42,
             cwd: Some(".".into()),
             shell_program: Some("pwsh".into()),
+            test_signal: None,
         }
         .to_value();
         let shell_out = format_tool_finished(

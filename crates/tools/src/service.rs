@@ -25,6 +25,9 @@ pub struct ToolsService {
     config: Arc<RwLock<ToolsPluginConfig>>,
     sandbox: Arc<WorkspaceSandbox>,
     bg_procs: Arc<BackgroundProcessRegistry>,
+    reads: Arc<ReadLedger>,
+    checks: crate::checks::CheckHistory,
+    instructions: Arc<crate::instructions::InstructionLedger>,
     registry: Arc<ToolRegistry>,
     plugin_ctx: Arc<RwLock<Option<Ctx>>>,
 }
@@ -38,11 +41,22 @@ impl ToolsService {
         let bg_procs = Arc::new(BackgroundProcessRegistry::default());
         let plugin_ctx = Arc::new(RwLock::new(None));
         let mut registry = ToolRegistry::default();
-        register_all_builtins(&mut registry, &config, &read_ledger, &bg_procs, &plugin_ctx);
+        let instructions = Arc::new(crate::instructions::InstructionLedger::default());
+        register_all_builtins(
+            &mut registry,
+            &config,
+            &read_ledger,
+            &instructions,
+            &bg_procs,
+            &plugin_ctx,
+        );
         Ok(Self {
             config: Arc::new(RwLock::new(config)),
             sandbox: Arc::new(sandbox),
             bg_procs,
+            reads: read_ledger,
+            checks: Default::default(),
+            instructions,
             registry: Arc::new(registry),
             plugin_ctx,
         })
@@ -230,9 +244,11 @@ impl ToolsService {
                 req.name
             )));
         }
-        let schema = handler.spec(&cfg).definition.parameters;
+        let spec = handler.spec(&cfg);
+        let schema = spec.definition.parameters;
         req.arguments = coerce_arguments_against_schema(&schema, req.arguments);
         let hctx = ToolHandlerContext {
+            scope: req.scope,
             sandbox: Arc::clone(&self.sandbox),
             config: cfg,
             session_id: req.session_id,
@@ -240,7 +256,14 @@ impl ToolsService {
             timeout_ms: req.timeout_ms,
             sink,
         };
-        handler.execute(hctx, req.arguments, cancel).await
+        let scope = (!spec.read_only)
+            .then(|| hctx.resource_owner().zip(hctx.run_id.clone()))
+            .flatten();
+        let mut outcome = handler.execute(hctx, req.arguments, cancel).await;
+        if let (Some((owner, run)), ToolExecOutcome::Completed(out)) = (scope, &mut outcome) {
+            self.checks.observe(owner, run, out);
+        }
+        outcome
     }
 }
 
@@ -258,6 +281,14 @@ impl ArtifactToolsDelegate {
 
 #[corin::service_impl]
 impl ToolsContract for ArtifactToolsDelegate {
+    async fn release_session(
+        &self,
+        _ctx: CallContext,
+        _session_id: String,
+    ) -> std::result::Result<(), ErrorPayload> {
+        Ok(())
+    }
+
     async fn list(
         &self,
         _call_ctx: CallContext,
@@ -303,6 +334,28 @@ impl ToolsContract for ArtifactToolsDelegate {
 
 #[corin::service_impl]
 impl ToolsContract for ToolsService {
+    async fn release_session(
+        &self,
+        call_ctx: CallContext,
+        session_id: String,
+    ) -> std::result::Result<(), ErrorPayload> {
+        self.reads.release_session(&session_id);
+        self.instructions.release_session(&session_id);
+        self.checks.release_session(&session_id);
+        let registry = self.bg_procs.clone();
+        corin::core::run_tracked_blocking_io(call_ctx.cancel().clone(), move |_| {
+            registry.release_session(&session_id)
+        })
+        .await
+        .map_err(|err| {
+            ErrorPayload::new(format!("release tool resources: {err}"))
+                .with_code("tools.release_failed")
+                .with_category("business")
+                .with_certainty("unknown")
+                .with_retry("safe")
+        })
+    }
+
     async fn list(
         &self,
         _call_ctx: CallContext,
@@ -367,6 +420,7 @@ mod tests {
 
     fn req(name: &str, args: serde_json::Value) -> ToolExecutionRequest {
         ToolExecutionRequest {
+            scope: None,
             tool_call_id: format!("call_{name}"),
             name: name.to_string(),
             arguments: args,

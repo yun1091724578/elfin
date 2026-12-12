@@ -18,6 +18,7 @@
 //! process-tree cleanup; it is **not** an OS kernel sandbox (Seatbelt/Landlock/AppContainer).
 
 mod bg;
+mod diagnostics;
 mod platform;
 use crate::config::ToolsPluginConfig;
 use crate::error::ToolExecOutcome;
@@ -67,11 +68,19 @@ pub(crate) fn shell_spec(cfg: &ToolsPluginConfig) -> ToolSpec {
                 },
                 "argv": {
                     "type": "array", "items": {"type": "string"},
-                    "description": "Run command directly with literal arguments (no shell parsing). Pass [] for no arguments. Prefer this for a single process."
+                    "description": "Direct execution. Put the executable in command, never repeat it in argv. Example: command=python, argv=[\"-m\",\"pytest\"]. Use [] for no arguments. Prefer argv for verification so pipelines cannot mask failures. For multi-line git messages use argv with commit -F - and stdin."
                 },
                 "tail_bytes": {
                     "type": "integer", "minimum": 1,
                     "description": "Return only the last N bytes of each output stream, capped by the configured limit. Does not change the process exit status."
+                },
+                "baseline_commit": {
+                    "type":"string",
+                    "description":"With argv only. Run in a disposable local Git clone at a full commit hash instead of stashing or switching the working tree. Use relative cwd. No uncommitted files. Absolute paths and external dependencies remain shared."
+                },
+                "delivery_base": {
+                    "type":"string",
+                    "description":"With argv only. For requested commits, include Git branch, HEAD vs initial full hash and pending changes after this command. Mutually exclusive with baseline_commit."
                 },
                 "cwd": {
                     "type": "string",
@@ -116,6 +125,54 @@ struct ShellArgs {
     env: BTreeMap<String, String>,
     #[serde(default)]
     stdin: Option<String>,
+}
+
+/// Host-only entry point for an explicit local user command. Uses the same
+/// managed process lifetime and output limits as a shell tool, while retaining
+/// the terminal user's environment. Never use for model-provided commands.
+pub async fn run_terminal_command(
+    cwd: std::path::PathBuf,
+    command: String,
+    cancel: CancelToken,
+) -> Result<String, String> {
+    let sandbox = run_blocking_io(cancel.clone(), move |_| WorkspaceSandbox::new(cwd))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+    let cfg = ToolsPluginConfig {
+        enable_shell: true,
+        shell_inherit_all_env: true,
+        max_shell_output_bytes: 16 * 1024,
+        ..Default::default()
+    };
+    match exec_shell_with_sink(
+        &sandbox,
+        &cfg,
+        json!({"command":command}),
+        None,
+        &cancel,
+        None,
+    )
+    .await
+    {
+        ToolExecOutcome::Cancelled { message, .. } => Err(message),
+        ToolExecOutcome::Completed(out) => {
+            let text = out
+                .content
+                .into_iter()
+                .filter_map(|block| match block {
+                    elfin_ir::UserContent::Text { text } => Some(text),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            if out.is_error && out.metadata.is_none() {
+                Err(text)
+            } else {
+                Ok(text)
+            }
+        }
+    }
 }
 
 pub(crate) async fn exec_shell_with_sink(
@@ -421,6 +478,7 @@ pub(crate) async fn exec_shell_with_sink(
                         duration_ms: started.elapsed().as_millis() as u64,
                         cwd: Some(cwd_rel),
                         shell_program: Some(shell_prog.to_string()),
+                        test_signal: diagnostics::observe(&stdout, &stderr),
                     }),
                 );
             }
@@ -439,7 +497,9 @@ fn completed_process(
     stderr: &str,
 ) -> ToolExecOutcome {
     let exit_code = status.code();
-    let formatted = format_shell_output(exit_code, stdout, stderr, program == "direct");
+    let test_signal = diagnostics::observe(stdout, stderr);
+    let formatted =
+        format_shell_output(exit_code, stdout, stderr, program == "direct", test_signal);
     let output = if status.success() {
         ToolExecutionOutput::ok_text(formatted)
     } else {
@@ -452,6 +512,7 @@ fn completed_process(
         duration_ms: started.elapsed().as_millis() as u64,
         cwd: Some(cwd),
         shell_program: Some(program.to_owned()),
+        test_signal,
     }))
 }
 
@@ -603,7 +664,7 @@ async fn collect_outputs_offloaded(
     .unwrap_or_default()
 }
 
-fn compute_effective_timeout_ms(
+pub(crate) fn compute_effective_timeout_ms(
     default_ms: u64,
     max_ms: u64,
     arg_ms: Option<u64>,

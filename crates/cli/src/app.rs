@@ -19,8 +19,7 @@ use elfin_provider::ProviderPlugin;
 use elfin_session::SessionPlugin;
 use elfin_tools::{
     validate_mcp_plugin_config, CompositeToolsPlugin, McpToolsPlugin, McpToolsPluginConfig,
-    McpToolsService, RemoteToolsConfig, RemoteToolsPlugin, ToolsPlugin, ToolsPluginConfig,
-    ToolsService,
+    RemoteToolsPlugin, ToolsPlugin, ToolsPluginConfig, ToolsService,
 };
 use serde_json::json;
 use std::fs::OpenOptions;
@@ -181,6 +180,7 @@ async fn bootstrap_app_inner(
     provider_plugin: Arc<ProviderPlugin>,
     app: &App,
 ) -> Result<(), String> {
+    let boundary = crate::sandbox::ToolBoundary::from_args(args).await?;
     if let Some(trace_path) = args.trace_jsonl.as_deref() {
         let sink = JsonlTraceSink::attach(app, trace_path)?;
         app.set_trace_sink(sink);
@@ -257,77 +257,60 @@ async fn bootstrap_app_inner(
 
     let initial_shell_enabled = args.enable_shell && !args.read_only;
     let mut tools_fiber: Option<Arc<corin::core::Fiber>> = None;
-    if !args.mcp_servers.is_empty() {
+    if let Some(ws) = args.workspace.as_deref() {
+        let tools = ToolsPluginConfig {
+            workspace_root: Some(ws.to_owned()),
+            extra_read_roots: args.extra_read_dirs.clone(),
+            enable_shell: initial_shell_enabled,
+            project_instructions: !args.system_explicit,
+            ..Default::default()
+        };
+        let fiber = if !args.mcp_servers.is_empty() {
+            let mut composite =
+                CompositeToolsPlugin::new(vec![]).with_mcp_service(boundary.mcp(args)?);
+            if args.isolate_tools {
+                composite = composite.with_remote_tools_config(boundary.remote(tools));
+                if let Some(backend) = &boundary.sandbox {
+                    composite = composite.with_launcher(backend.clone());
+                }
+            } else {
+                composite = composite.with_local_service(Arc::new(
+                    ToolsService::new(tools).map_err(|e| format!("init local tools@1: {e}"))?,
+                ));
+            }
+            app.plugin(
+                Arc::new(composite),
+                json!({"enable_shell":initial_shell_enabled}),
+            )
+            .await
+        } else if args.isolate_tools {
+            let mut plugin = RemoteToolsPlugin::new();
+            if let Some(backend) = &boundary.sandbox {
+                plugin = plugin.with_launcher(backend.clone());
+            }
+            let config = serde_json::to_value(boundary.remote(tools)).map_err(|e| e.to_string())?;
+            app.plugin(Arc::new(plugin), config).await
+        } else {
+            app.plugin(
+                Arc::new(ToolsPlugin::new()),
+                serde_json::to_value(tools).map_err(|e| e.to_string())?,
+            )
+            .await
+        }
+        .map_err(|e| format!("mount tools@1: {e}"))?;
+        tools_fiber = Some(fiber);
+    } else if !args.mcp_servers.is_empty() {
         let mcp_cfg = McpToolsPluginConfig {
             servers: args.mcp_servers.clone(),
         };
-        if let Err(issues) = validate_mcp_plugin_config(&mcp_cfg) {
-            return Err(format!("invalid mcp_servers config: {}", issues.join("; ")));
-        }
-        if let Some(ws) = args.workspace.as_deref() {
-            let local_cfg = ToolsPluginConfig {
-                workspace_root: Some(ws.to_string()),
-                extra_read_roots: args.extra_read_dirs.clone(),
-                enable_shell: initial_shell_enabled,
-                project_instructions: !args.system_explicit,
-                ..Default::default()
-            };
-            let mcp = Arc::new(
-                McpToolsService::new(args.mcp_servers.clone())
-                    .map_err(|e| format!("init mcp tools@1: {e}"))?,
-            );
-            let composite = if args.isolate_tools {
-                let remote_cfg = RemoteToolsConfig {
-                    tools: local_cfg,
-                    ..Default::default()
-                };
-                Arc::new(
-                    CompositeToolsPlugin::new(vec![])
-                        .with_remote_tools_config(remote_cfg)
-                        .with_mcp_service(mcp),
-                )
-            } else {
-                let local = Arc::new(
-                    ToolsService::new(local_cfg).map_err(|e| format!("init local tools@1: {e}"))?,
-                );
-                Arc::new(
-                    CompositeToolsPlugin::new(vec![])
-                        .with_local_service(local)
-                        .with_mcp_service(mcp),
-                )
-            };
-            let fiber = app
-                .plugin(
-                    Arc::clone(&composite) as Arc<dyn Plugin>,
-                    json!({ "enable_shell": initial_shell_enabled }),
-                )
-                .await
-                .map_err(|e| format!("mount composite tools@1: {e}"))?;
-            tools_fiber = Some(fiber);
-        } else {
-            let mcp_val = serde_json::to_value(&mcp_cfg)
-                .map_err(|e| format!("serialize mcp_servers config: {e}"))?;
-            app.plugin(Arc::new(McpToolsPlugin::new()), mcp_val)
-                .await
-                .map_err(|e| format!("mount mcp tools@1: {e}"))?;
-        }
-    } else if let Some(ws) = args.workspace.as_deref() {
-        let tools_cfg = json!({
-            "workspace_root": ws,
-            "extra_read_roots": args.extra_read_dirs,
-            "enable_shell": initial_shell_enabled,
-            "project_instructions": !args.system_explicit,
-        });
-        let fiber = if args.isolate_tools {
-            app.plugin(Arc::new(RemoteToolsPlugin::new()), tools_cfg)
-                .await
-                .map_err(|e| format!("mount remote tools@1 (process-isolated): {e}"))?
-        } else {
-            app.plugin(Arc::new(ToolsPlugin::new()), tools_cfg)
-                .await
-                .map_err(|e| format!("mount tools@1: {e}"))?
-        };
-        tools_fiber = Some(fiber);
+        validate_mcp_plugin_config(&mcp_cfg)
+            .map_err(|issues| format!("invalid mcp_servers config: {}", issues.join("; ")))?;
+        app.plugin(
+            Arc::new(McpToolsPlugin::new()),
+            serde_json::to_value(mcp_cfg).map_err(|e| e.to_string())?,
+        )
+        .await
+        .map_err(|e| format!("mount mcp tools@1: {e}"))?;
     }
     let shell_toggle: Option<ShellToggleFn> = tools_fiber.map(|fiber| {
         let toggle: ShellToggleFn = Arc::new(move || {

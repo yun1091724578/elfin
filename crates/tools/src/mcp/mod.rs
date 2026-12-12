@@ -7,7 +7,14 @@
 //! - Bounded NDJSON frame reads preventing unbounded memory growth;
 //! - Conservative `read_only = false` / `parallel_safe = false` defaults unless explicitly opted in.
 
+mod launch;
 mod wire;
+
+use launch::{spawn_mcp_child, McpExecution};
+pub use launch::{
+    validate_mcp_server_config, McpServerConfig, DEFAULT_MCP_REQUEST_TIMEOUT_MS,
+    DEFAULT_MCP_STARTUP_TIMEOUT_MS,
+};
 
 use crate::error::{ToolsError, ToolsResult};
 use crate::wire_dispatch::{cancel_payload, protocol_payload, send_final_stream_frame};
@@ -16,190 +23,35 @@ use corin::core::{
     run_blocking_io, BlockingError, BoxFuture, CallContext, CancelToken, Config, Ctx, Disposable,
     Dyn, ErrorPayload, Plugin, StreamSink, ValidationError,
 };
-use corin_process::{
-    apply_filtered_env, default_safe_env_allowlist, JobLimits, ManagedChild,
-    DEFAULT_MAX_FRAME_BYTES, MAX_ALLOWED_FRAME_BYTES,
-};
+use corin_process::os_job::{ProcessInput, ProcessOutput};
+use corin_process::ManagedChild;
 use elfin_contracts::{ToolsContract, ToolsContractService};
 use elfin_ir::{
     ImageContent, ToolDefinition, ToolExecutionOutput, ToolExecutionRequest, ToolSpec, UserContent,
-    MAX_SAFE_TIMEOUT_MS,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufReader, BufWriter};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex as AsyncMutex;
 use wire::{read_jsonrpc_response, send_jsonrpc_line};
 
-pub const DEFAULT_MCP_STARTUP_TIMEOUT_MS: u64 = 10_000;
-pub const DEFAULT_MCP_REQUEST_TIMEOUT_MS: u64 = 30_000;
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 pub const MAX_MCP_LIST_PAGES: usize = 64;
 
-fn default_startup_timeout_ms() -> u64 {
-    DEFAULT_MCP_STARTUP_TIMEOUT_MS
-}
-
-fn default_request_timeout_ms() -> u64 {
-    DEFAULT_MCP_REQUEST_TIMEOUT_MS
-}
-
-fn default_max_frame_bytes() -> usize {
-    DEFAULT_MAX_FRAME_BYTES
-}
-
-fn default_mcp_env_allowlist() -> Vec<String> {
-    let mut list = default_safe_env_allowlist();
-    if !list.iter().any(|v| v.eq_ignore_ascii_case("SystemDrive")) {
-        list.push("SystemDrive".to_string());
-    }
-    list
-}
-
-/// Configuration for a single stdio MCP server subprocess.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct McpServerConfig {
-    /// Logical server name used as `<name>__<tool>` namespace prefix (`[A-Za-z0-9_-]+`).
-    pub name: String,
-    pub command: String,
-    #[serde(default)]
-    pub args: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cwd: Option<String>,
-    #[serde(default)]
-    pub env: BTreeMap<String, String>,
-    #[serde(default)]
-    pub inherit_all_env: bool,
-    #[serde(default = "default_mcp_env_allowlist")]
-    pub env_allowlist: Vec<String>,
-    #[serde(default = "default_startup_timeout_ms")]
-    pub startup_timeout_ms: u64,
-    #[serde(default = "default_request_timeout_ms")]
-    pub request_timeout_ms: u64,
-    #[serde(default = "default_max_frame_bytes")]
-    pub max_frame_bytes: usize,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub job_memory_limit_bytes: Option<usize>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub active_process_limit: Option<u32>,
-    /// When `false` (default), every MCP tool is conservatively marked `read_only = false`
-    /// even if the server sets `annotations.readOnlyHint = true`.
-    #[serde(default)]
-    pub trust_read_only_annotations: bool,
-}
-
-impl Default for McpServerConfig {
-    fn default() -> Self {
-        Self {
-            name: String::new(),
-            command: String::new(),
-            args: Vec::new(),
-            cwd: None,
-            env: BTreeMap::new(),
-            inherit_all_env: false,
-            env_allowlist: default_mcp_env_allowlist(),
-            startup_timeout_ms: DEFAULT_MCP_STARTUP_TIMEOUT_MS,
-            request_timeout_ms: DEFAULT_MCP_REQUEST_TIMEOUT_MS,
-            max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
-            job_memory_limit_bytes: None,
-            active_process_limit: None,
-            trust_read_only_annotations: false,
-        }
-    }
-}
-
-pub fn validate_mcp_server_config(cfg: &McpServerConfig) -> std::result::Result<(), Vec<String>> {
-    let mut issues = Vec::new();
-    if cfg.name.trim().is_empty() {
-        issues.push("mcp server `name` must be non-empty".to_string());
-    } else if cfg.name.contains("__") {
-        issues.push(format!(
-            "mcp server `name` (`{}`) must not contain `__` (reserved tool namespace separator)",
-            cfg.name
-        ));
-    } else if !cfg
-        .name
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-    {
-        issues.push(format!(
-            "mcp server `name` (`{}`) may only contain ASCII letters, digits, `-`, and `_`",
-            cfg.name
-        ));
-    }
-    if cfg.command.trim().is_empty() {
-        issues.push(format!(
-            "mcp server `{}` `command` must be non-empty",
-            cfg.name
-        ));
-    }
-    if cfg.startup_timeout_ms == 0 || cfg.startup_timeout_ms > MAX_SAFE_TIMEOUT_MS {
-        issues.push(format!(
-            "mcp server `{}` startup_timeout_ms must be in 1..={MAX_SAFE_TIMEOUT_MS}",
-            cfg.name
-        ));
-    }
-    if cfg.request_timeout_ms == 0 || cfg.request_timeout_ms > MAX_SAFE_TIMEOUT_MS {
-        issues.push(format!(
-            "mcp server `{}` request_timeout_ms must be in 1..={MAX_SAFE_TIMEOUT_MS}",
-            cfg.name
-        ));
-    }
-    if cfg.max_frame_bytes < 1024 || cfg.max_frame_bytes > MAX_ALLOWED_FRAME_BYTES {
-        issues.push(format!(
-            "mcp server `{}` max_frame_bytes must be in 1024..={MAX_ALLOWED_FRAME_BYTES}",
-            cfg.name
-        ));
-    }
-    if issues.is_empty() {
-        Ok(())
-    } else {
-        Err(issues)
-    }
-}
-
 struct McpSession {
     child: Arc<SyncMutex<ManagedChild>>,
-    stdin: BufWriter<ChildStdin>,
-    stdout: BufReader<ChildStdout>,
-}
-
-/// Single audited `std::process::Command::spawn()` site for stdio MCP servers.
-fn spawn_mcp_child(cfg: &McpServerConfig) -> std::io::Result<Child> {
-    let mut cmd = Command::new(&cfg.command);
-    cmd.args(&cfg.args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    if let Some(cwd) = cfg.cwd.as_deref() {
-        cmd.current_dir(cwd);
-    }
-    apply_filtered_env(&mut cmd, cfg.inherit_all_env, &cfg.env_allowlist);
-    for (k, v) in &cfg.env {
-        cmd.env(k, v);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
-    cmd.spawn()
+    stdin: BufWriter<ProcessInput>,
+    stdout: BufReader<ProcessOutput>,
 }
 
 fn connect_mcp_session_sync(
     cfg: &McpServerConfig,
+    execution: &McpExecution,
     next_id: &AtomicU64,
     slot: &SyncMutex<ChildSlotState>,
     task_cancel: &CancelToken,
@@ -210,30 +62,23 @@ fn connect_mcp_session_sync(
             cfg.name
         )));
     }
-    let mut child = spawn_mcp_child(cfg).map_err(|e| {
+    let mut managed = spawn_mcp_child(cfg, execution).map_err(|e| {
         ToolsError::Io(format!(
             "failed to spawn MCP server `{}` (`{}`): {e}",
             cfg.name, cfg.command
         ))
     })?;
-    let stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| ToolsError::Io(format!("MCP server `{}` stdin pipe missing", cfg.name)))?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| ToolsError::Io(format!("MCP server `{}` stdout pipe missing", cfg.name)))?;
-    let limits = JobLimits {
-        job_memory_limit_bytes: cfg.job_memory_limit_bytes,
-        active_process_limit: cfg.active_process_limit,
-    };
-    let mut managed = ManagedChild::attach(child, limits).map_err(|e| {
-        ToolsError::Io(format!(
-            "failed to attach MCP server `{}` to job limits: {e}",
-            cfg.name
-        ))
-    })?;
+    let (stdin, stdout, stderr) = managed.take_stdio();
+    let diagnostics = Arc::new(corin_process::StderrTail::default());
+    if let Some(pipe) = stderr {
+        diagnostics
+            .drain(pipe)
+            .map_err(|e| ToolsError::Io(format!("MCP stderr: {e}")))?;
+    }
+    let stdin =
+        stdin.ok_or_else(|| ToolsError::Io(format!("MCP server {} stdin missing", cfg.name)))?;
+    let stdout =
+        stdout.ok_or_else(|| ToolsError::Io(format!("MCP server {} stdout missing", cfg.name)))?;
     let child_arc = {
         let mut guard = slot.lock();
         if guard.closed || task_cancel.is_cancelled() {
@@ -289,6 +134,10 @@ fn connect_mcp_session_sync(
     if let Err(err) = handshake_res {
         slot.lock().active = None;
         child_arc.lock().terminate_and_reap();
+        let tail = diagnostics.snapshot_lossy_after_drain(std::time::Duration::from_millis(80));
+        if !tail.is_empty() {
+            return Err(ToolsError::Io(format!("{err}; MCP stderr: {tail}")));
+        }
         return Err(err);
     }
     Ok(session)
@@ -302,6 +151,7 @@ struct ChildSlotState {
 /// Supervised stdio MCP client with lazy handshake, bounded NDJSON reads, and cooperative
 /// cancellation/timeout cleanup.
 pub struct McpClient {
+    execution: McpExecution,
     config: McpServerConfig,
     session: Arc<AsyncMutex<Option<McpSession>>>,
     slot: Arc<SyncMutex<ChildSlotState>>,
@@ -314,6 +164,7 @@ impl McpClient {
             .map_err(|issues| ToolsError::Config(issues.join("; ")))?;
         Ok(Self {
             config,
+            execution: Default::default(),
             session: Arc::new(AsyncMutex::new(None)),
             slot: Arc::new(SyncMutex::new(ChildSlotState {
                 closed: false,
@@ -482,6 +333,7 @@ impl McpClient {
             Some(s) => s,
             None => {
                 let cfg_conn = self.config.clone();
+                let execution = self.execution.clone();
                 let next_id_conn = Arc::clone(&self.next_id);
                 let slot_conn = Arc::clone(&self.slot);
                 let startup_timeout_ms = self.config.startup_timeout_ms;
@@ -494,7 +346,13 @@ impl McpClient {
                         self.config.name
                     ),
                     move |task_cancel| {
-                        connect_mcp_session_sync(&cfg_conn, &next_id_conn, &slot_conn, task_cancel)
+                        connect_mcp_session_sync(
+                            &cfg_conn,
+                            &execution,
+                            &next_id_conn,
+                            &slot_conn,
+                            task_cancel,
+                        )
                     },
                 )
                 .await
@@ -804,12 +662,27 @@ pub struct McpToolsService {
 
 impl McpToolsService {
     pub fn new(servers: Vec<McpServerConfig>) -> ToolsResult<Self> {
+        Self::with_launcher(
+            servers,
+            Arc::new(corin_process::DefaultProcessLauncher),
+            Default::default(),
+        )
+    }
+
+    pub fn with_launcher(
+        servers: Vec<McpServerConfig>,
+        launcher: Arc<dyn corin_process::ProcessLauncher>,
+        policy: corin_process::SandboxPolicy,
+    ) -> ToolsResult<Self> {
+        let execution = McpExecution { launcher, policy };
         let cfg = McpToolsPluginConfig { servers };
         validate_mcp_plugin_config(&cfg).map_err(|issues| ToolsError::Config(issues.join("; ")))?;
         let mut clients = BTreeMap::new();
         for srv in cfg.servers {
             let name = srv.name.clone();
-            clients.insert(name, Arc::new(McpClient::new(srv)?));
+            let mut client = McpClient::new(srv)?;
+            client.execution = execution.clone();
+            clients.insert(name, Arc::new(client));
         }
         Ok(Self { clients })
     }
@@ -841,6 +714,14 @@ impl McpToolsService {
 
 #[corin::service_impl]
 impl ToolsContract for McpToolsService {
+    async fn release_session(
+        &self,
+        _ctx: CallContext,
+        _session_id: String,
+    ) -> std::result::Result<(), ErrorPayload> {
+        Ok(())
+    }
+
     async fn list(
         &self,
         call_ctx: CallContext,

@@ -284,6 +284,10 @@ impl<'ast> Visit<'ast> for ModuleDepCollector<'_> {
         }
     }
 
+    // Visibility paths (pub(super), pub(in crate::...)) constrain access.
+    // They do not read a symbol from the enclosing module.
+    fn visit_visibility(&mut self, _: &'ast syn::Visibility) {}
+
     fn visit_path(&mut self, node: &'ast syn::Path) {
         let segs: Vec<String> = node.segments.iter().map(|s| ident_name(&s.ident)).collect();
         self.record_segments(&segs);
