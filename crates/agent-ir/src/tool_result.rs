@@ -123,6 +123,9 @@ pub enum ToolResultDetails {
         shell_program: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         test_signal: Option<TestOutputSignal>,
+        /// At least one output stream was clipped or could not be read completely.
+        #[serde(default)]
+        truncated: bool,
     },
     BackgroundProcess {
         proc_id: String,

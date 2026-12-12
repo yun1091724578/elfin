@@ -27,7 +27,8 @@ enum SessionSlot {
     Running(ActiveRunState),
     /// Run has reached a terminal decision and is notifying observers before releasing the slot.
     Closing,
-    /// Persistent session reset is in flight.
+    /// Reserved but not necessarily visible in the store yet.
+    ForkTarget,
     Resetting,
 }
 
@@ -200,7 +201,7 @@ impl SessionCoordinator {
             None => SessionSlotState::Idle,
             Some(SessionSlot::Running(_)) => SessionSlotState::Running,
             Some(SessionSlot::Closing) => SessionSlotState::Settling,
-            Some(SessionSlot::Resetting) => SessionSlotState::Resetting,
+            Some(SessionSlot::Resetting | SessionSlot::ForkTarget) => SessionSlotState::Resetting,
         }
     }
 
@@ -307,7 +308,7 @@ impl SessionCoordinator {
             .values()
             .filter_map(|slot| match slot {
                 SessionSlot::Running(s) => Some(s.run_cancel.clone()),
-                SessionSlot::Closing | SessionSlot::Resetting => None,
+                SessionSlot::Closing | SessionSlot::Resetting | SessionSlot::ForkTarget => None,
             })
             .collect();
         for tok in tokens {
@@ -349,6 +350,18 @@ impl SessionCoordinator {
         store: &dyn SessionStore,
         store_ctx: &StoreCallCtx,
     ) -> EngineResult<SessionMaintenanceGuard> {
+        let [guard] = self
+            .reserve_maintenance([session_id], store, store_ctx)
+            .await?;
+        Ok(SessionMaintenanceGuard { _run_guard: guard })
+    }
+
+    async fn reserve_maintenance<const N: usize>(
+        self: &Arc<Self>,
+        ids: [&str; N],
+        store: &dyn SessionStore,
+        store_ctx: &StoreCallCtx,
+    ) -> EngineResult<[SessionRunGuard; N]> {
         let _gate = if store.is_persistent() {
             None
         } else {
@@ -359,18 +372,22 @@ impl SessionCoordinator {
                 .await?,
             )
         };
-        let mut active = self.lock_active();
-        if active.contains_key(session_id) {
-            return Err(EngineError::session_busy(session_id));
+        {
+            let mut active = self.lock_active();
+            for id in ids {
+                if active.contains_key(id) {
+                    return Err(EngineError::session_busy(id));
+                }
+            }
+            Ok(ids.map(|id| {
+                active.insert(id.to_owned(), SessionSlot::Resetting);
+                SessionRunGuard {
+                    coordinator: Arc::clone(self),
+                    session_id: id.to_owned(),
+                    released: false,
+                }
+            }))
         }
-        active.insert(session_id.to_string(), SessionSlot::Resetting);
-        Ok(SessionMaintenanceGuard {
-            _run_guard: SessionRunGuard {
-                coordinator: Arc::clone(self),
-                session_id: session_id.to_string(),
-                released: false,
-            },
-        })
     }
 
     pub(crate) async fn release_resources(&self, id: &str, ctx: &StoreCallCtx) -> EngineResult<()> {
@@ -407,7 +424,7 @@ impl SessionCoordinator {
             let mut ids: HashSet<String> = self
                 .lock_active()
                 .iter()
-                .filter(|(_, slot)| matches!(slot, SessionSlot::Running(_) | SessionSlot::Closing))
+                .filter(|(_, slot)| !matches!(slot, SessionSlot::Resetting))
                 .map(|(id, _)| id.clone())
                 .collect();
             for id in store.list_sessions_with_ctx(store_ctx).await? {
@@ -463,54 +480,10 @@ impl SessionCoordinator {
                 "source_session_id and target_session_id must differ",
             ));
         }
-        if store.is_persistent() {
-            let (_src_guard, _dst_guard) = {
-                let mut active = self.lock_active();
-                if active.contains_key(source_session_id) {
-                    return Err(EngineError::session_busy(source_session_id));
-                }
-                if active.contains_key(target_session_id) {
-                    return Err(EngineError::session_busy(target_session_id));
-                }
-                active.insert(source_session_id.to_string(), SessionSlot::Resetting);
-                active.insert(target_session_id.to_string(), SessionSlot::Resetting);
-                (
-                    SessionRunGuard {
-                        coordinator: Arc::clone(self),
-                        session_id: source_session_id.to_string(),
-                        released: false,
-                    },
-                    SessionRunGuard {
-                        coordinator: Arc::clone(self),
-                        session_id: target_session_id.to_string(),
-                        released: false,
-                    },
-                )
-            };
-            return store
-                .fork_with_ctx(
-                    source_session_id,
-                    target_session_id,
-                    up_to_message_count,
-                    store_ctx,
-                )
-                .await;
-        }
-
-        loop {
-            let gate = run_store_op("admission_gate", store_ctx, async {
-                Ok(self.admission_gate.lock().await)
-            })
+        let _guards = self
+            .reserve_maintenance([source_session_id, target_session_id], store, store_ctx)
             .await?;
-            {
-                let active = self.lock_active();
-                if active.contains_key(source_session_id) {
-                    return Err(EngineError::session_busy(source_session_id));
-                }
-                if active.contains_key(target_session_id) {
-                    return Err(EngineError::session_busy(target_session_id));
-                }
-            }
+        if !store.is_persistent() {
             // Validate all read-only preconditions BEFORE touching ephemeral capacity / LRU eviction
             // so failing forks never evict innocent idle sessions.
             if store
@@ -532,29 +505,32 @@ impl SessionCoordinator {
                 elfin_ir::validate_safe_session_prefix(&src.messages)
                     .map_err(EngineError::bad_request)?;
             }
-            if let Some(victim) = self
-                .reserve_victim(
-                    store,
-                    max_sessions,
-                    eviction,
-                    &[source_session_id, target_session_id],
-                    store_ctx,
-                )
-                .await?
-            {
+            loop {
+                let gate = run_store_op("admission_gate", store_ctx, async {
+                    Ok(self.admission_gate.lock().await)
+                })
+                .await?;
+                // Both IDs are already protected from eviction by the guards.
+                let Some(victim) = self
+                    .reserve_victim(store, max_sessions, eviction, &[], store_ctx)
+                    .await?
+                else {
+                    self.lock_active()
+                        .insert(target_session_id.to_owned(), SessionSlot::ForkTarget);
+                    break;
+                };
                 drop(gate);
                 self.retire_victim(store, victim, store_ctx).await?;
-                continue;
             }
-            return store
-                .fork_with_ctx(
-                    source_session_id,
-                    target_session_id,
-                    up_to_message_count,
-                    store_ctx,
-                )
-                .await;
         }
+        store
+            .fork_with_ctx(
+                source_session_id,
+                target_session_id,
+                up_to_message_count,
+                store_ctx,
+            )
+            .await
     }
 }
 
@@ -629,6 +605,88 @@ mod tests {
         let after = coord.snapshot("s1", &store, &store_ctx).await.unwrap();
         assert_eq!(after.slot_state, SessionSlotState::Idle);
         assert!(after.can_accept_run());
+    }
+
+    #[tokio::test]
+    async fn pending_fork_reserves_capacity_without_blocking_other_sessions() {
+        use crate::session::{SessionAppend, SessionRecord};
+        use corin::core::BoxFuture;
+        struct Paused(InMemorySessionStore);
+        impl SessionStore for Paused {
+            fn load(&self, id: &str) -> BoxFuture<EngineResult<Option<SessionRecord>>> {
+                self.0.load(id)
+            }
+            fn append(
+                &self,
+                id: &str,
+                version: u64,
+                delta: SessionAppend,
+            ) -> BoxFuture<EngineResult<u64>> {
+                self.0.append(id, version, delta)
+            }
+            fn reset(&self, id: &str) -> BoxFuture<EngineResult<()>> {
+                self.0.reset(id)
+            }
+            fn session_count(&self) -> BoxFuture<EngineResult<usize>> {
+                self.0.session_count()
+            }
+            fn list_sessions_with_ctx(
+                &self,
+                ctx: &StoreCallCtx,
+            ) -> BoxFuture<EngineResult<Vec<String>>> {
+                self.0.list_sessions_with_ctx(ctx)
+            }
+            fn fork_with_ctx(
+                &self,
+                _: &str,
+                _: &str,
+                _: Option<usize>,
+                _: &StoreCallCtx,
+            ) -> BoxFuture<EngineResult<SessionForkResponse>> {
+                Box::pin(std::future::pending())
+            }
+        }
+        let coord = Arc::new(SessionCoordinator::new(Arc::new(|_, _| {
+            Box::pin(async { Ok(()) })
+        })));
+        let ctx = StoreCallCtx::default();
+        let store = Paused(InMemorySessionStore::new());
+        store.append("src", 0, Default::default()).await.unwrap();
+        let mut fork = Box::pin(coord.fork_if_idle(ForkSessionParams {
+            source_session_id: "src",
+            target_session_id: "dst",
+            up_to_message_count: None,
+            store: &store,
+            max_sessions: 3,
+            eviction: EvictionPolicy::LruIdle,
+            store_ctx: &ctx,
+        }));
+        use std::future::Future;
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(fork.as_mut().poll(&mut cx).is_pending());
+        for id in ["src", "dst"] {
+            assert_eq!(coord.slot_state(id), SessionSlotState::Resetting);
+        }
+        assert!(coord.admission_gate.try_lock().is_ok());
+        let admit = |session_id| {
+            coord.try_acquire_run(AcquireRunParams {
+                session_id,
+                run_cancel: CancelToken::new(),
+                max_steer_queue: 1,
+                store: &store,
+                max_sessions: 3,
+                max_concurrent_runs: 3,
+                eviction: EvictionPolicy::LruIdle,
+                store_ctx: &ctx,
+            })
+        };
+        let _run = admit("other").await.unwrap();
+        assert!(admit("extra").await.is_err());
+        drop(fork);
+        for id in ["src", "dst"] {
+            assert_eq!(coord.slot_state(id), SessionSlotState::Idle);
+        }
+        let _next = admit("extra").await.unwrap();
     }
 
     #[tokio::test]

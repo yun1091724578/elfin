@@ -419,6 +419,7 @@ async fn t3_shell_execution_timeout_large_output_and_cancel_process_tree() {
         )
         .await;
     assert!(!big.is_error, "{}", text_of(&big));
+    assert_eq!(big.metadata.as_ref().unwrap()["truncated"], true);
     let big_txt = text_of(&big);
     assert!(big_txt.contains("LINE_1_"), "{big_txt}");
     assert!(big_txt.contains("bytes omitted"), "{big_txt}");

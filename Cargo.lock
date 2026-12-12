@@ -154,6 +154,7 @@ name = "corin-sandbox"
 version = "1.3.0"
 dependencies = [
  "corin-process",
+ "libc",
  "windows-sys 0.59.0",
 ]
 

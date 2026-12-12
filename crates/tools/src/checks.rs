@@ -137,6 +137,7 @@ mod tests {
                         duration_ms: 1,
                         cwd: None,
                         shell_program: None,
+                        truncated: false,
                         test_signal: Some(TestOutputSignal::TestsReported),
                     },
                 ),

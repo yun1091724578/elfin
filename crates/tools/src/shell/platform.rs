@@ -561,17 +561,19 @@ fn trim_leading_utf8_continuations(bytes: &[u8]) -> &[u8] {
 }
 
 /// Read up to `max_bytes` from a temporary output file, keeping head + tail when oversized.
-pub(crate) fn read_bounded_file(path: &Path, max_bytes: usize, tail_only: bool) -> String {
+pub(crate) fn read_bounded_file(path: &Path, max_bytes: usize, tail_only: bool) -> (String, bool) {
     let Ok(mut file) = File::open(path) else {
-        return String::new();
+        return (String::new(), true);
     };
-    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let Ok(len) = file.metadata().map(|m| m.len()) else {
+        return (String::new(), true);
+    };
     if len == 0 || max_bytes == 0 {
-        return String::new();
+        return (String::new(), len != 0);
     }
     if len <= max_bytes as u64 {
         let buf = read_up_to(&mut file, max_bytes);
-        return decode_shell_bytes(&buf);
+        return (decode_shell_bytes(&buf), buf.len() as u64 != len);
     }
     let head_len = if tail_only { 0 } else { max_bytes / 5 };
     let tail_len = max_bytes.saturating_sub(head_len);
@@ -588,10 +590,13 @@ pub(crate) fn read_bounded_file(path: &Path, max_bytes: usize, tail_only: bool) 
     let head_trimmed = trim_incomplete_utf8_tail(&head);
     let tail_trimmed = trim_leading_utf8_continuations(&tail);
     let omitted = len.saturating_sub((head_trimmed.len() + tail_trimmed.len()) as u64);
-    format!(
-        "{}\n[... {omitted} bytes omitted (total {len} bytes) ...]\n{}",
-        decode_shell_bytes(head_trimmed),
-        decode_shell_bytes(tail_trimmed)
+    (
+        format!(
+            "{}\n[... {omitted} bytes omitted (total {len} bytes) ...]\n{}",
+            decode_shell_bytes(head_trimmed),
+            decode_shell_bytes(tail_trimmed)
+        ),
+        true,
     )
 }
 

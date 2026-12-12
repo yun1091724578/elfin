@@ -68,7 +68,10 @@ async fn baseline_and_delivery_preserve_staged_unstaged_and_untracked_state() {
     assert!(text_of(&invalid).contains("working tree command not run"));
     assert_eq!(invalid.metadata.unwrap()["baseline_commit"], "0".repeat(40));
     assert_eq!(fs::read_to_string(&tracked).unwrap(), "user");
+    let misleading = ws.path().join("bytes omitted --- stderr ---");
+    fs::write(&misleading, "keep").unwrap();
     let dirty = status().await;
+    fs::remove_file(misleading).unwrap();
     let data = &dirty.metadata.as_ref().unwrap()["delivery"];
     assert_eq!(data["clean"], false, "{dirty:?}");
     assert_eq!(data["head_changed"], false);

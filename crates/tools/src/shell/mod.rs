@@ -187,6 +187,35 @@ pub(crate) async fn exec_shell_with_sink(
     cancel: &CancelToken,
     sink: Option<&StreamSink>,
 ) -> ToolExecOutcome {
+    execute_shell(
+        sandbox,
+        cfg,
+        args,
+        request_timeout_ms,
+        cancel,
+        ShellOutput::Display(sink),
+    )
+    .await
+}
+
+pub(crate) enum ShellOutput<'a> {
+    Display(Option<&'a StreamSink>),
+    /// Internal machine-readable output. Never mix diagnostics or headers into stdout.
+    Stdout,
+}
+
+pub(crate) async fn execute_shell(
+    sandbox: &WorkspaceSandbox,
+    cfg: &ToolsPluginConfig,
+    args: Value,
+    request_timeout_ms: Option<u64>,
+    cancel: &CancelToken,
+    mode: ShellOutput<'_>,
+) -> ToolExecOutcome {
+    let sink = match mode {
+        ShellOutput::Display(sink) => sink,
+        ShellOutput::Stdout => None,
+    };
     if !cfg.enable_shell {
         return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(
             "shell tool is disabled by workspace configuration",
@@ -387,7 +416,7 @@ pub(crate) async fn exec_shell_with_sink(
                 if let Some(max_temp_bytes) =
                     check_disk_safety_cap(&temp_files, cfg.max_shell_output_bytes).await
                 {
-                    let (stdout, stderr) =
+                    let (stdout, stderr, _) =
                         collect_outputs_offloaded(None, temp_files, max_output_bytes, tail_only)
                             .await;
                     return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(format!(
@@ -407,15 +436,15 @@ pub(crate) async fn exec_shell_with_sink(
                     .await
                     {}
                 }
-                let (stdout, stderr) =
+                let streams =
                     collect_outputs_offloaded(None, temp_files, max_output_bytes, tail_only).await;
-                return completed_process(status, shell_prog, cwd_rel, started, &stdout, &stderr);
+                return completed_process(status, shell_prog, cwd_rel, started, streams, mode);
             }
             Ok(None) => {
                 if let Some(max_temp_bytes) =
                     check_disk_safety_cap(&temp_files, cfg.max_shell_output_bytes).await
                 {
-                    let (stdout, stderr) = collect_outputs_offloaded(
+                    let (stdout, stderr, _) = collect_outputs_offloaded(
                         Some(guard),
                         temp_files,
                         max_output_bytes,
@@ -446,18 +475,18 @@ pub(crate) async fn exec_shell_with_sink(
                     if let Some(max_temp_bytes) =
                         check_disk_safety_cap(&temp_files, cfg.max_shell_output_bytes).await
                     {
-                        let (stdout, stderr) =
+                        let (stdout, stderr, _) =
                             collect_outputs_offloaded(None, temp_files, max_output_bytes, tail_only).await;
                         return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(format!(
                             "[shell output exceeded disk safety cap ({max_temp_bytes} bytes); command killed]\n{}",
                             format_partial_streams(&stdout, &stderr)
                         )));
                     }
-                    let (stdout, stderr) =
+                    let streams =
                         collect_outputs_offloaded(None, temp_files, max_output_bytes, tail_only).await;
-                    return completed_process(status,shell_prog,cwd_rel,started,&stdout,&stderr);
+                    return completed_process(status,shell_prog,cwd_rel,started,streams,mode);
                 }
-                let (stdout, stderr) =
+                let (stdout, stderr, _) =
                     collect_outputs_offloaded(Some(guard), temp_files, max_output_bytes, tail_only).await;
                 return ToolExecOutcome::Cancelled {
                     certainty: "unknown",
@@ -468,7 +497,7 @@ pub(crate) async fn exec_shell_with_sink(
                 };
             }
             _ = tokio::time::sleep_until(deadline) => {
-                let (stdout, stderr) =
+                let (stdout, stderr, truncated) =
                     collect_outputs_offloaded(Some(guard), temp_files, max_output_bytes, tail_only).await;
                 return ToolExecOutcome::Completed(
                     ToolExecutionOutput::err_text(format!(
@@ -478,6 +507,7 @@ pub(crate) async fn exec_shell_with_sink(
                     .with_details(&ToolResultDetails::Shell {
                         exit_code: None,
                         timed_out: true,
+                        truncated,
                         timeout_ms: Some(effective_timeout_ms),
                         duration_ms: started.elapsed().as_millis() as u64,
                         cwd: Some(cwd_rel),
@@ -497,13 +527,28 @@ fn completed_process(
     program: &str,
     cwd: String,
     started: Instant,
-    stdout: &str,
-    stderr: &str,
+    (stdout, stderr, truncated): (String, String, bool),
+    mode: ShellOutput<'_>,
 ) -> ToolExecOutcome {
     let exit_code = status.code();
-    let test_signal = diagnostics::observe(stdout, stderr);
-    let formatted =
-        format_shell_output(exit_code, stdout, stderr, program == "direct", test_signal);
+    let test_signal = diagnostics::observe(&stdout, &stderr);
+    let formatted = match mode {
+        ShellOutput::Stdout if status.success() => {
+            if truncated || !stderr.is_empty() {
+                return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(
+                    "incomplete command output or unexpected stderr",
+                ));
+            }
+            stdout
+        }
+        _ => format_shell_output(
+            exit_code,
+            &stdout,
+            &stderr,
+            program == "direct",
+            test_signal,
+        ),
+    };
     let output = if status.success() {
         ToolExecutionOutput::ok_text(formatted)
     } else {
@@ -512,6 +557,7 @@ fn completed_process(
     ToolExecOutcome::Completed(output.with_details(&ToolResultDetails::Shell {
         exit_code,
         timed_out: false,
+        truncated,
         timeout_ms: None,
         duration_ms: started.elapsed().as_millis() as u64,
         cwd: Some(cwd),
@@ -653,19 +699,21 @@ async fn collect_outputs_offloaded(
     temp_files: TempOutputFiles,
     max_output_bytes: usize,
     tail_only: bool,
-) -> (String, String) {
+) -> (String, String, bool) {
     // Cleanup & output reads MUST finish even when the tool's cancel token is already cancelled.
     run_blocking_io(CancelToken::new(), move |_| {
         if let Some(mut g) = guard {
             g.terminate_and_reap();
         }
-        let stdout = read_bounded_file(&temp_files.stdout_path, max_output_bytes, tail_only);
-        let stderr = read_bounded_file(&temp_files.stderr_path, max_output_bytes, tail_only);
+        let (stdout, out_cut) =
+            read_bounded_file(&temp_files.stdout_path, max_output_bytes, tail_only);
+        let (stderr, err_cut) =
+            read_bounded_file(&temp_files.stderr_path, max_output_bytes, tail_only);
         drop(temp_files);
-        (stdout, stderr)
+        (stdout, stderr, out_cut || err_cut)
     })
     .await
-    .unwrap_or_default()
+    .unwrap_or_else(|_| (String::new(), String::new(), true))
 }
 
 pub(crate) fn compute_effective_timeout_ms(

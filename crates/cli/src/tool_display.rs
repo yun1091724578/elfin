@@ -434,6 +434,7 @@ mod tests {
             cwd: Some(".".into()),
             shell_program: Some("pwsh".into()),
             test_signal: None,
+            truncated: false,
         }
         .to_value();
         let shell_out = format_tool_finished(

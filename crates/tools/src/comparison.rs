@@ -14,6 +14,18 @@ pub(crate) fn exit(out: &ToolExecutionOutput) -> Option<i32> {
     }
 }
 
+fn complete(out: &ToolExecutionOutput) -> bool {
+    matches!(
+        ToolResultDetails::from_metadata(out.metadata.as_ref()),
+        Some(ToolResultDetails::Shell {
+            exit_code: Some(_),
+            timed_out: false,
+            truncated: false,
+            ..
+        })
+    )
+}
+
 fn display(out: &ToolExecutionOutput) -> Option<&str> {
     match out.content.first()? {
         UserContent::Text { text } => Some(text),
@@ -67,9 +79,7 @@ pub(crate) fn attach(
     let base_code = exit(baseline);
     let current_code = exit(current);
     let (same, detail) = match (display(baseline), display(current), current_code) {
-        (Some(before), Some(after), Some(_))
-            if !before.contains("bytes omitted") && !after.contains("bytes omitted") =>
-        {
+        (Some(before), Some(after), Some(_)) if complete(baseline) && complete(current) => {
             match difference(before, after) {
                 Some(diff) => (Some(false), format!("first differing display line: {diff}")),
                 None if base_code != current_code => (Some(false), "different exit codes".into()),
@@ -111,6 +121,7 @@ mod tests {
             duration_ms: 1,
             cwd: None,
             shell_program: None,
+            truncated: false,
             test_signal: None,
         })
     }
@@ -118,7 +129,14 @@ mod tests {
     #[test]
     fn comparisons_never_promote_clipping_or_missing_exit_to_equivalence() {
         let text = "[... 10 bytes omitted (total 100 bytes) ...]";
+        let mut literal = result(text, 0);
+        attach("base", &result(text, 0), &mut literal);
+        assert_eq!(
+            literal.metadata.unwrap()["comparison"]["same_display"],
+            true
+        );
         let mut out = result(text, 0);
+        out.metadata.as_mut().unwrap()["truncated"] = json!(true);
         attach("base", &result(text, 0), &mut out);
         assert_eq!(
             out.metadata.unwrap()["comparison"]["same_display"],

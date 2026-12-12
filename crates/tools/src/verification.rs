@@ -4,7 +4,7 @@ use crate::{
     config::{is_git_oid as oid, ToolsPluginConfig},
     error::ToolExecOutcome,
     sandbox::WorkspaceSandbox,
-    shell::{compute_effective_timeout_ms, exec_shell_with_sink},
+    shell::{compute_effective_timeout_ms, exec_shell_with_sink, execute_shell, ShellOutput},
 };
 use corin::core::{run_blocking_io, CancelToken, StreamSink};
 use elfin_ir::{ToolExecutionOutput, UserContent};
@@ -40,18 +40,11 @@ impl Check<'_> {
         &self,
         ws: &WorkspaceSandbox,
         argv: &[&str],
+        mode: ShellOutput<'_>,
     ) -> Result<ToolExecutionOutput, ToolExecOutcome> {
-        let args = json!({"command":"git","argv":argv,"timeout_ms":self.remaining()?});
-        match exec_shell_with_sink(
-            ws,
-            self.cfg,
-            args,
-            Some(self.remaining()?),
-            self.cancel,
-            None,
-        )
-        .await
-        {
+        let remaining = self.remaining()?;
+        let args = json!({"command":"git","argv":argv,"timeout_ms":remaining});
+        match execute_shell(ws, self.cfg, args, Some(remaining), self.cancel, mode).await {
             ToolExecOutcome::Completed(out) if !out.is_error => Ok(out),
             other => Err(other),
         }
@@ -100,6 +93,7 @@ impl Check<'_> {
                     ".",
                     dst,
                 ],
+                ShellOutput::Display(None),
             )
             .await?;
             self.git(
@@ -114,6 +108,7 @@ impl Check<'_> {
                     hash,
                     "--",
                 ],
+                ShellOutput::Display(None),
             )
             .await?;
             let result = exec_shell_with_sink(
@@ -203,31 +198,21 @@ impl Check<'_> {
         {
             return None;
         }
-        let status = self
-            .git(
-                ws,
-                &[
-                    "--no-optional-locks",
-                    "-c",
-                    "core.fsmonitor=false",
-                    "status",
-                    "--porcelain=v2",
-                    "--branch",
-                    "--untracked-files=normal",
-                    "--ignore-submodules=none",
-                ],
-            )
-            .await
-            .ok()?;
+        let argv = [
+            "--no-optional-locks",
+            "-c",
+            "core.fsmonitor=false",
+            "status",
+            "--porcelain=v2",
+            "--branch",
+            "--untracked-files=normal",
+            "--ignore-submodules=none",
+        ];
+        let status = self.git(ws, &argv, ShellOutput::Stdout).await.ok()?;
         let UserContent::Text { text } = status.content.first()? else {
             return None;
         };
-        if text.contains("bytes omitted") || text.contains("--- stderr ---") {
-            return None;
-        }
-        let mut lines = text
-            .lines()
-            .skip_while(|line| !line.starts_with("# branch.oid "));
+        let mut lines = text.lines();
         let head = lines.next()?.strip_prefix("# branch.oid ")?;
         let branch = lines.next()?.strip_prefix("# branch.head ")?;
         if !oid(head) || branch.is_empty() {
@@ -273,7 +258,7 @@ pub(crate) async fn execute(
 ) -> ToolExecOutcome {
     let mut modes = ["baseline_commit", "delivery_base", "compare_commit"]
         .into_iter()
-        .filter(|key| args.get(*key).is_some());
+        .filter_map(|key| args.as_object_mut()?.remove(key).map(|value| (key, value)));
     let mode = modes.next();
     if modes.next().is_some() {
         return fail("choose only one Git check mode");
@@ -299,7 +284,7 @@ pub(crate) async fn execute(
         || args["env"]
             .as_object()
             .is_some_and(|env| env.keys().any(git_env));
-    let Some(key) = mode else {
+    let Some((key, value)) = mode else {
         let mut result = exec_shell_with_sink(ws, cfg, args, timeout, cancel, sink).await;
         if let (Some(base), ToolExecOutcome::Completed(out)) =
             (cfg.commit_base.as_deref(), &mut result)
@@ -324,7 +309,6 @@ pub(crate) async fn execute(
             "Git checks require shell access and disposable checkouts require write tools",
         );
     }
-    let value = args.as_object_mut().unwrap().remove(key).unwrap();
     let Some(hash) = value.as_str().filter(|s| oid(s)) else {
         return fail(
             "use the exact full commit hash from git rev-parse HEAD at the start of the task",
