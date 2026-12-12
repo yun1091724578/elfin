@@ -235,6 +235,7 @@ pub struct CliArgs {
     pub ephemeral_session: bool,
     pub session_id: String,
     pub repair_session: bool,
+    pub import_legacy_session: Option<String>,
     pub resume: bool,
     pub continue_latest: bool,
     pub max_turns: Option<u32>,
@@ -284,6 +285,7 @@ impl Default for CliArgs {
             ephemeral_session: false,
             session_id: DEFAULT_SESSION_ID.to_string(),
             repair_session: false,
+            import_legacy_session: None,
             resume: false,
             continue_latest: false,
             max_turns: None,
@@ -334,6 +336,7 @@ pub fn cli_help_text() -> String {
         "  --approve-writes           Alias for --permission-mode accept-edits\n",
         "  --dangerously-allow-all    Legacy alias for --permission-mode bypass\n\n",
         "SESSION & EXECUTION OPTIONS:\n",
+        "  --import-legacy-session <id> Import text from a flat --session-dir into a new scoped session\n",
         "  --session-dir <dir>        Mount persistent JSONL session@1 under <dir>\n",
         "  --ephemeral, --no-session  Disable default interactive session persistence\n",
         "  --session-id <id>          Session ID (default: default)\n",
@@ -483,6 +486,10 @@ impl CliArgs {
                     }
                     args.session_id = sid;
                 }
+                "--import-legacy-session" => {
+                    args.import_legacy_session =
+                        Some(next_flag_value(&mut it, "--import-legacy-session")?)
+                }
                 "--repair-session" => args.repair_session = true,
                 "--resume" => args.resume = true,
                 "--continue" | "-c" => args.continue_latest = true,
@@ -548,6 +555,11 @@ impl CliArgs {
         }
         if args.isolate_tools && args.workspace.is_none() {
             return Err("--isolate-tools cannot be combined with --no-tools".to_string());
+        }
+        if args.import_legacy_session.is_some()
+            && (args.session_dir.is_none() || args.continue_latest || args.repair_session)
+        {
+            return Err("--import-legacy-session requires --session-dir without --continue or --repair-session".into());
         }
         if args.repair_session && args.session_dir.is_none() {
             return Err("--repair-session requires --session-dir <dir>".to_string());

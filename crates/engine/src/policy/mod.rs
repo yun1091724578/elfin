@@ -35,6 +35,10 @@ pub use tool::{
 
 use std::sync::Arc;
 
+/// Host projection over the frozen, permission-filtered catalog. Called on the blocking
+/// pool once per run. The host cannot dispatch tools through this interface.
+pub type RunPrompt = Arc<dyn Fn(Vec<elfin_ir::ToolSpec>, bool) -> String + Send + Sync>;
+
 /// Bundled in-process policy & observer handles attached to an `EngineService` instance.
 #[derive(Clone)]
 pub struct EnginePolicies {

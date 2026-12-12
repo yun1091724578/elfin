@@ -189,6 +189,7 @@ fn format_details_summary(details: &ToolResultDetails) -> String {
             summary
         }
         ToolResultDetails::Shell {
+            shell_program,
             exit_code,
             timed_out,
             timeout_ms,
@@ -201,8 +202,13 @@ fn format_details_summary(details: &ToolResultDetails) -> String {
                     None => format!("timed out ({duration_ms}ms)"),
                 }
             } else {
+                let scope = if shell_program.as_deref() == Some("direct") {
+                    "process"
+                } else {
+                    "shell"
+                };
                 match exit_code {
-                    Some(code) => format!("exit={code} ({duration_ms}ms)"),
+                    Some(code) => format!("{scope} exit={code} ({duration_ms}ms)"),
                     None => format!("{duration_ms}ms"),
                 }
             }
@@ -420,7 +426,7 @@ mod tests {
             |_, s| s.to_string(),
         );
         assert!(
-            shell_out.contains("[tool err] shell (tc1) — exit=1 (42ms): command failed"),
+            shell_out.contains("[tool err] shell (tc1) — shell exit=1 (42ms): command failed"),
             "{shell_out}"
         );
 

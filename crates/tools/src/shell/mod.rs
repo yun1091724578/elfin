@@ -36,7 +36,7 @@ use platform::{
     build_shell_command, decode_shell_bytes, disk_safety_cap_bytes, format_partial_streams,
     format_shell_output, launch_managed_shell, read_bounded_file, read_delta_chunk,
     resolve_shell_cwd, resolve_shell_program, temp_files_total_bytes,
-    validate_shell_command_and_env, TempOutputFiles,
+    validate_shell_command_and_env, TempOutputFiles, MAX_SHELL_STDIN_BYTES,
 };
 #[cfg(test)]
 use platform::{shell_exit_hint, split_streamable_chunk};
@@ -63,7 +63,15 @@ pub(crate) fn shell_spec(cfg: &ToolsPluginConfig) -> ToolSpec {
             "properties": {
                 "command": {
                     "type": "string",
-                    "description": "Shell command line to execute."
+                    "description": "Shell command line, or a single executable name/path when argv is provided."
+                },
+                "argv": {
+                    "type": "array", "items": {"type": "string"},
+                    "description": "Run command directly with literal arguments (no shell parsing). Pass [] for no arguments. Prefer this for a single process."
+                },
+                "tail_bytes": {
+                    "type": "integer", "minimum": 1,
+                    "description": "Return only the last N bytes of each output stream, capped by the configured limit. Does not change the process exit status."
                 },
                 "cwd": {
                     "type": "string",
@@ -78,6 +86,10 @@ pub(crate) fn shell_spec(cfg: &ToolsPluginConfig) -> ToolSpec {
                     "type": "object",
                     "additionalProperties": { "type": "string" },
                     "description": "Optional controlled per-call environment variable overrides (protected system/loader vars are rejected)."
+                },
+                "stdin": {
+                    "type": "string",
+                    "description": "Optional UTF-8 stdin payload piped to the command (e.g. multi-line script for `python -` without creating scratch files; max 256 KiB)."
                 }
             },
             "required": ["command"],
@@ -94,12 +106,16 @@ pub(crate) fn shell_spec(cfg: &ToolsPluginConfig) -> ToolSpec {
 #[serde(deny_unknown_fields)]
 struct ShellArgs {
     command: String,
+    argv: Option<Vec<String>>,
+    tail_bytes: Option<usize>,
     #[serde(default)]
     cwd: Option<String>,
     #[serde(default)]
     timeout_ms: Option<u64>,
     #[serde(default)]
     env: BTreeMap<String, String>,
+    #[serde(default)]
+    stdin: Option<String>,
 }
 
 pub(crate) async fn exec_shell_with_sink(
@@ -128,10 +144,40 @@ pub(crate) async fn exec_shell_with_sink(
             Ok(v) => v,
             Err(msg) => return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(msg)),
         };
+    let direct = parsed.argv.is_some();
+    let shell_prog = if direct { "direct" } else { shell_prog };
+    if direct {
+        let lower = parsed
+            .command
+            .trim_end_matches([' ', '.'])
+            .to_ascii_lowercase();
+        if parsed.command != cmd_owned
+            || cmd_owned.contains(['\n', '\r', '"'])
+            || (cfg!(windows) && (lower.ends_with(".bat") || lower.ends_with(".cmd")))
+        {
+            return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(
+                "argv requires a single executable without quotes or newlines; Windows batch scripts require shell mode",
+            ));
+        }
+    }
+    if parsed.tail_bytes == Some(0) {
+        return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(
+            "tail_bytes must be positive",
+        ));
+    }
     if parsed.timeout_ms == Some(0) {
         return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(
             "shell timeout_ms must be >= 1",
         ));
+    }
+    if parsed
+        .stdin
+        .as_ref()
+        .is_some_and(|s| s.len() > MAX_SHELL_STDIN_BYTES)
+    {
+        return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(format!(
+            "shell stdin payload exceeds maximum allowed size ({MAX_SHELL_STDIN_BYTES} bytes)"
+        )));
     }
 
     if cancel.is_cancelled() {
@@ -149,12 +195,17 @@ pub(crate) async fn exec_shell_with_sink(
         request_timeout_ms,
     );
     let deadline = started + Duration::from_millis(effective_timeout_ms);
-    let max_output_bytes = cfg.max_shell_output_bytes;
+    let tail_only = parsed.tail_bytes.is_some();
+    let max_output_bytes = parsed
+        .tail_bytes
+        .unwrap_or(usize::MAX)
+        .min(cfg.max_shell_output_bytes);
 
     let cfg_owned = cfg.clone();
     let sandbox_owned = sandbox.clone();
     let cwd_arg = parsed.cwd;
     let extra_env = parsed.env;
+    let stdin_arg = parsed.stdin;
     enum SpawnOutcome {
         Spawned(ManagedChild, TempOutputFiles, String),
         Cancelled {
@@ -174,7 +225,7 @@ pub(crate) async fn exec_shell_with_sink(
             Ok(v) => v,
             Err(msg) => return SpawnOutcome::Failed(msg),
         };
-        let (temp_files, stdout_file, stderr_file) = match TempOutputFiles::create() {
+        let (mut temp_files, stdout_file, stderr_file) = match TempOutputFiles::create() {
             Ok(v) => v,
             Err(e) => {
                 return SpawnOutcome::Failed(format!(
@@ -182,14 +233,38 @@ pub(crate) async fn exec_shell_with_sink(
                 ));
             }
         };
-        let mut cmd = build_shell_command(
-            &cmd_owned,
-            &cwd,
-            &cfg_owned,
-            &extra_env,
-            stdout_file,
-            stderr_file,
-        );
+        let mut cmd = if let Some(argv) = parsed.argv {
+            platform::build_direct_command(
+                &cmd_owned,
+                &argv,
+                &cwd,
+                &cfg_owned,
+                &extra_env,
+                stdout_file,
+                stderr_file,
+            )
+        } else {
+            build_shell_command(
+                &cmd_owned,
+                &cwd,
+                &cfg_owned,
+                &extra_env,
+                stdout_file,
+                stderr_file,
+            )
+        };
+        if let Some(stdin_payload) = stdin_arg.as_deref() {
+            match temp_files.attach_stdin(stdin_payload.as_bytes()) {
+                Ok(stdin_file) => {
+                    cmd.stdin(std::process::Stdio::from(stdin_file));
+                }
+                Err(e) => {
+                    return SpawnOutcome::Failed(format!(
+                        "failed to stage shell stdin payload: {e}"
+                    ));
+                }
+            }
+        }
         let mut guard = match launch_managed_shell(&mut cmd) {
             Ok(g) => g,
             Err(e) => return SpawnOutcome::Failed(format!("failed to spawn shell command: {e}")),
@@ -249,10 +324,11 @@ pub(crate) async fn exec_shell_with_sink(
         match guard.try_wait() {
             Ok(Some(status)) => {
                 if let Some(max_temp_bytes) =
-                    check_disk_safety_cap(&temp_files, max_output_bytes).await
+                    check_disk_safety_cap(&temp_files, cfg.max_shell_output_bytes).await
                 {
                     let (stdout, stderr) =
-                        collect_outputs_offloaded(None, temp_files, max_output_bytes).await;
+                        collect_outputs_offloaded(None, temp_files, max_output_bytes, tail_only)
+                            .await;
                     return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(format!(
                         "[shell output exceeded disk safety cap ({max_temp_bytes} bytes); command killed]\n{}",
                         format_partial_streams(&stdout, &stderr)
@@ -271,30 +347,20 @@ pub(crate) async fn exec_shell_with_sink(
                     {}
                 }
                 let (stdout, stderr) =
-                    collect_outputs_offloaded(None, temp_files, max_output_bytes).await;
-                let code = status.code().unwrap_or(-1);
-                let formatted = format_shell_output(code, &stdout, &stderr);
-                let out = if status.success() {
-                    ToolExecutionOutput::ok_text(formatted)
-                } else {
-                    ToolExecutionOutput::err_text(formatted)
-                }
-                .with_details(&ToolResultDetails::Shell {
-                    exit_code: Some(code),
-                    timed_out: false,
-                    timeout_ms: None,
-                    duration_ms: started.elapsed().as_millis() as u64,
-                    cwd: Some(cwd_rel),
-                    shell_program: Some(shell_prog.to_string()),
-                });
-                return ToolExecOutcome::Completed(out);
+                    collect_outputs_offloaded(None, temp_files, max_output_bytes, tail_only).await;
+                return completed_process(status, shell_prog, cwd_rel, started, &stdout, &stderr);
             }
             Ok(None) => {
                 if let Some(max_temp_bytes) =
-                    check_disk_safety_cap(&temp_files, max_output_bytes).await
+                    check_disk_safety_cap(&temp_files, cfg.max_shell_output_bytes).await
                 {
-                    let (stdout, stderr) =
-                        collect_outputs_offloaded(Some(guard), temp_files, max_output_bytes).await;
+                    let (stdout, stderr) = collect_outputs_offloaded(
+                        Some(guard),
+                        temp_files,
+                        max_output_bytes,
+                        tail_only,
+                    )
+                    .await;
                     return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(format!(
                         "[shell output exceeded disk safety cap ({max_temp_bytes} bytes); command killed]\n{}",
                         format_partial_streams(&stdout, &stderr)
@@ -302,7 +368,9 @@ pub(crate) async fn exec_shell_with_sink(
                 }
             }
             Err(e) => {
-                let _ = collect_outputs_offloaded(Some(guard), temp_files, max_output_bytes).await;
+                let _ =
+                    collect_outputs_offloaded(Some(guard), temp_files, max_output_bytes, tail_only)
+                        .await;
                 return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(format!(
                     "failed polling shell process status: {e}"
                 )));
@@ -315,36 +383,21 @@ pub(crate) async fn exec_shell_with_sink(
                 // If the child process already exited before termination, preserve its real outcome.
                 if let Ok(Some(status)) = guard.try_wait() {
                     if let Some(max_temp_bytes) =
-                        check_disk_safety_cap(&temp_files, max_output_bytes).await
+                        check_disk_safety_cap(&temp_files, cfg.max_shell_output_bytes).await
                     {
                         let (stdout, stderr) =
-                            collect_outputs_offloaded(None, temp_files, max_output_bytes).await;
+                            collect_outputs_offloaded(None, temp_files, max_output_bytes, tail_only).await;
                         return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(format!(
                             "[shell output exceeded disk safety cap ({max_temp_bytes} bytes); command killed]\n{}",
                             format_partial_streams(&stdout, &stderr)
                         )));
                     }
                     let (stdout, stderr) =
-                        collect_outputs_offloaded(None, temp_files, max_output_bytes).await;
-                    let code = status.code().unwrap_or(-1);
-                    let formatted = format_shell_output(code, &stdout, &stderr);
-                    let out = if status.success() {
-                        ToolExecutionOutput::ok_text(formatted)
-                    } else {
-                        ToolExecutionOutput::err_text(formatted)
-                    }
-                    .with_details(&ToolResultDetails::Shell {
-                        exit_code: Some(code),
-                        timed_out: false,
-                        timeout_ms: None,
-                        duration_ms: started.elapsed().as_millis() as u64,
-                        cwd: Some(cwd_rel),
-                        shell_program: Some(shell_prog.to_string()),
-                    });
-                    return ToolExecOutcome::Completed(out);
+                        collect_outputs_offloaded(None, temp_files, max_output_bytes, tail_only).await;
+                    return completed_process(status,shell_prog,cwd_rel,started,&stdout,&stderr);
                 }
                 let (stdout, stderr) =
-                    collect_outputs_offloaded(Some(guard), temp_files, max_output_bytes).await;
+                    collect_outputs_offloaded(Some(guard), temp_files, max_output_bytes, tail_only).await;
                 return ToolExecOutcome::Cancelled {
                     certainty: "unknown",
                     message: format!(
@@ -355,18 +408,10 @@ pub(crate) async fn exec_shell_with_sink(
             }
             _ = tokio::time::sleep_until(deadline) => {
                 let (stdout, stderr) =
-                    collect_outputs_offloaded(Some(guard), temp_files, max_output_bytes).await;
-                let max_allowed = cfg.max_shell_timeout_ms.max(cfg.default_shell_timeout_ms);
-                let retry_hint = if effective_timeout_ms < max_allowed {
-                    format!(" and retry with a larger `timeout_ms` (up to {max_allowed}ms)")
-                } else {
-                    String::new()
-                };
+                    collect_outputs_offloaded(Some(guard), temp_files, max_output_bytes, tail_only).await;
                 return ToolExecOutcome::Completed(
                     ToolExecutionOutput::err_text(format!(
-                        "[shell timed out after {effective_timeout_ms}ms]\n{}\n[hint: avoid running the entire test suite at once; \
-                         run targeted test files with `-x --maxfail=5`{retry_hint}; \
-                         the command was killed and its partial output is shown above]",
+                        "[shell timed out after {effective_timeout_ms}ms; partial output, final effect unknown]\n{}",
                         format_partial_streams(&stdout, &stderr)
                     ))
                     .with_details(&ToolResultDetails::Shell {
@@ -382,6 +427,32 @@ pub(crate) async fn exec_shell_with_sink(
             _ = tokio::time::sleep(POLL_INTERVAL) => {}
         }
     }
+}
+
+/// Normal exit and cancellation racing with exit share one terminal representation.
+fn completed_process(
+    status: std::process::ExitStatus,
+    program: &str,
+    cwd: String,
+    started: Instant,
+    stdout: &str,
+    stderr: &str,
+) -> ToolExecOutcome {
+    let exit_code = status.code();
+    let formatted = format_shell_output(exit_code, stdout, stderr, program == "direct");
+    let output = if status.success() {
+        ToolExecutionOutput::ok_text(formatted)
+    } else {
+        ToolExecutionOutput::err_text(formatted)
+    };
+    ToolExecOutcome::Completed(output.with_details(&ToolResultDetails::Shell {
+        exit_code,
+        timed_out: false,
+        timeout_ms: None,
+        duration_ms: started.elapsed().as_millis() as u64,
+        cwd: Some(cwd),
+        shell_program: Some(program.to_owned()),
+    }))
 }
 
 async fn check_disk_safety_cap(
@@ -516,14 +587,15 @@ async fn collect_outputs_offloaded(
     guard: Option<ManagedChild>,
     temp_files: TempOutputFiles,
     max_output_bytes: usize,
+    tail_only: bool,
 ) -> (String, String) {
     // Cleanup & output reads MUST finish even when the tool's cancel token is already cancelled.
     run_blocking_io(CancelToken::new(), move |_| {
         if let Some(mut g) = guard {
             g.terminate_and_reap();
         }
-        let stdout = read_bounded_file(&temp_files.stdout_path, max_output_bytes);
-        let stderr = read_bounded_file(&temp_files.stderr_path, max_output_bytes);
+        let stdout = read_bounded_file(&temp_files.stdout_path, max_output_bytes, tail_only);
+        let stderr = read_bounded_file(&temp_files.stderr_path, max_output_bytes, tail_only);
         drop(temp_files);
         (stdout, stderr)
     })
@@ -672,6 +744,7 @@ mod tests {
         let temp_files = TempOutputFiles {
             stdout_path: out_path.clone(),
             stderr_path: err_path,
+            stdin_path: None,
         };
 
         // Fill a 1-slot sink so the next delta hits backpressure.

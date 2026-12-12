@@ -16,6 +16,7 @@ use std::collections::BTreeMap;
 
 fn mock_report(resolved_rate: f64, f2p: f64, p2p_ok: bool) -> SweEvalReport {
     SweEvalReport {
+        agent: "elfin".to_string(),
         split: "dev".to_string(),
         model: "m".to_string(),
         tasks_total: 2,
@@ -212,6 +213,7 @@ fn test_or_scaffold_paths_are_detected_and_infra_errors_block_promotion() {
         edit_failures: 0,
         edit_multi_hunk_calls: 0,
         final_assistant_excerpt: None,
+        attribution: None,
         shell_error_samples: vec![],
         edit_error_samples: vec![],
         error: None,

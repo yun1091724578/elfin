@@ -111,6 +111,32 @@ fn token_estimator_uses_fixed_image_cost_and_cjk_weighting() {
         soft < 4_000 && hard < 5_000 && soft < hard,
         "soft={soft} hard={hard}"
     );
+
+    // Large-window models scale default thresholds up (bounded to 160k / 240k) instead of
+    // prematurely breaking KV-cache at 48k, while explicit caller overrides stay honored.
+    let (soft_128k, hard_128k) =
+        effective_token_thresholds(&ContextPolicyConfig::default(), Some(128_000), Some(8_192));
+    assert!(
+        soft_128k > 60_000 && hard_128k > 90_000 && soft_128k < hard_128k,
+        "soft_128k={soft_128k} hard_128k={hard_128k}"
+    );
+    let (soft_1m, hard_1m) = effective_token_thresholds(
+        &ContextPolicyConfig::default(),
+        Some(1_048_576),
+        Some(16_384),
+    );
+    assert_eq!(soft_1m, 160_000);
+    assert_eq!(hard_1m, 240_000);
+
+    let custom = ContextPolicyConfig {
+        soft_prune_tokens: 12_000,
+        hard_compact_tokens: 24_000,
+        ..ContextPolicyConfig::default()
+    };
+    let (soft_custom, hard_custom) =
+        effective_token_thresholds(&custom, Some(1_048_576), Some(8_192));
+    assert_eq!(soft_custom, 12_000);
+    assert_eq!(hard_custom, 24_000);
 }
 
 #[test]
@@ -464,17 +490,23 @@ fn effective_token_thresholds_scale_down_on_small_windows_and_cap_on_1m_windows(
     );
     assert!(soft_32k < hard_32k);
 
-    // 128K window caps at default (48K / 80K).
+    // 128K window scales default thresholds proportionally (~65.9K / ~93.4K).
     let (soft_128k, hard_128k) =
         effective_token_thresholds(&default_cfg, Some(128_000), Some(8_192));
-    assert_eq!(soft_128k, default_cfg.soft_prune_tokens);
-    assert_eq!(hard_128k, default_cfg.hard_compact_tokens);
+    assert!(
+        soft_128k > default_cfg.soft_prune_tokens
+            && soft_128k <= crate::config::MAX_AUTO_SOFT_PRUNE_TOKENS
+            && hard_128k > default_cfg.hard_compact_tokens
+            && hard_128k <= crate::config::MAX_AUTO_HARD_COMPACT_TOKENS
+            && soft_128k < hard_128k,
+        "128K should scale up cleanly: soft={soft_128k}, hard={hard_128k}"
+    );
 
-    // 1M window must stay capped at default (48K / 80K), never upscaled to ~574K / ~814K.
+    // 1M window caps at MAX_AUTO_* (160K / 240K), never upscaled to ~574K / ~814K.
     let (soft_1m, hard_1m) =
         effective_token_thresholds(&default_cfg, Some(1_048_576), Some(16_384));
-    assert_eq!(soft_1m, default_cfg.soft_prune_tokens);
-    assert_eq!(hard_1m, default_cfg.hard_compact_tokens);
+    assert_eq!(soft_1m, crate::config::MAX_AUTO_SOFT_PRUNE_TOKENS);
+    assert_eq!(hard_1m, crate::config::MAX_AUTO_HARD_COMPACT_TOKENS);
 
     // Explicit larger caller override on 1M window is still honored up to window capacity.
     let large_cfg = ContextPolicyConfig {

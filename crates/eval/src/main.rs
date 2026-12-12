@@ -172,6 +172,18 @@ fn parse_eval_args<I: IntoIterator<Item = String>>(iter: I) -> Result<EvalCliArg
             "--meta-rsi-live" => cfg.meta_rsi_live = true,
             "--meta-rsi-head" => cfg.meta_rsi_head = true,
             "--swe-eval" => cfg.swe_eval = true,
+            "--swe-pi-cli" => {
+                cfg.swe_cfg.pi_cli =
+                    Some(PathBuf::from(next_arg_value(&mut args, "--swe-pi-cli")?));
+            }
+            "--swe-external-agent" => {
+                cfg.swe_cfg.external_agent =
+                    Some(next_arg_value(&mut args, "--swe-external-agent")?);
+            }
+            "--swe-artifacts" => {
+                cfg.swe_cfg.artifact_dir =
+                    Some(PathBuf::from(next_arg_value(&mut args, "--swe-artifacts")?));
+            }
             "--min-resolved" => {
                 cfg.min_resolved = Some(parse_unit_f64(&mut args, "--min-resolved")?)
             }
@@ -407,7 +419,8 @@ async fn main() -> ExitCode {
                     }
                 } else {
                     println!(
-                        "elfin DeepSWE ({}, {}): resolved={}/{} ({:.1}%), mean_f2p={:.1}%, p2p_zero_reg={}, llm_cache_hit={:.1}%, elapsed={}ms",
+                        "{} DeepSWE ({}, {}): resolved={}/{} ({:.1}%), mean_f2p={:.1}%, p2p_zero_reg={}, llm_cache_hit={:.1}%, elapsed={}ms",
+                        rep.agent,
                         rep.split,
                         rep.model,
                         rep.tasks_resolved,

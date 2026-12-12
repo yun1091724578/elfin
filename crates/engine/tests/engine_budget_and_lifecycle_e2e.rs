@@ -278,6 +278,11 @@ async fn t6_turn_budget_dual_face_trace_reload_and_app_close() {
         let r1 = engine.run(req1, None).await.unwrap();
         assert_eq!(r1.status, RunStatus::BudgetExceeded);
         assert_eq!(r1.budget_reason, Some(BudgetExceededReason::MaxTurns));
+        assert_eq!(
+            exec_count.load(Ordering::SeqCst),
+            1,
+            "approved final turn's tool batch must execute before MaxTurns halts the next turn"
+        );
 
         let mut req2 = RunRequest::user_text("b-tools", "go");
         req2.budget = Some(TurnBudget {
@@ -291,8 +296,8 @@ async fn t6_turn_budget_dual_face_trace_reload_and_app_close() {
         assert_eq!(r2.budget_reason, Some(BudgetExceededReason::MaxToolCalls));
         assert_eq!(
             exec_count.load(Ordering::SeqCst),
-            0,
-            "budget-exceeded batches must execute zero tools"
+            1,
+            "tool-budget-exceeded batches must execute zero tools (no half-batches)"
         );
         app.close().await;
     }

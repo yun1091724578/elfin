@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_SOFT_PRUNE_TOKENS: usize = 48_000;
 pub const DEFAULT_HARD_COMPACT_TOKENS: usize = 80_000;
+pub const MAX_AUTO_SOFT_PRUNE_TOKENS: usize = 160_000;
+pub const MAX_AUTO_HARD_COMPACT_TOKENS: usize = 240_000;
 pub const DEFAULT_KEEP_RECENT_TOOL_RESULTS: usize = 6;
 pub const DEFAULT_KEEP_RECENT_MESSAGES: usize = 8;
 pub const DEFAULT_FOLDED_RESULT_MIN_BYTES: usize = 512;
@@ -155,8 +157,14 @@ pub fn validate_config(cfg: &ContextPluginConfig) -> Result<(), Vec<String>> {
 }
 
 /// Resolve effective `(soft_prune_tokens, hard_compact_tokens)` taking the active model's
-/// `context_window` and `max_output_tokens` into account while respecting explicit smaller caller
-/// overrides.
+/// `context_window` and `max_output_tokens` into account.
+///
+/// - When `cfg` uses the built-in defaults (`DEFAULT_SOFT_PRUNE_TOKENS` /
+///   `DEFAULT_HARD_COMPACT_TOKENS`), thresholds scale both **down** for small windows and **up**
+///   (bounded by `MAX_AUTO_SOFT_PRUNE_TOKENS` / `MAX_AUTO_HARD_COMPACT_TOKENS`) for large
+///   128k–1M windows, avoiding premature KV-cache-breaking pruning on large-context models.
+/// - When the caller sets explicit custom thresholds, those overrides are respected (still capped
+///   by the model's usable window percentages so small models never overflow).
 pub(crate) fn effective_token_thresholds(
     cfg: &ContextPolicyConfig,
     model_context_window: Option<u32>,
@@ -173,8 +181,16 @@ pub(crate) fn effective_token_thresholds(
     let soft_from_window = (usable * SOFT_WINDOW_PERCENT) / 100;
     let hard_from_window = ((usable * HARD_WINDOW_PERCENT) / 100).max(soft_from_window + 1);
 
-    let soft = cfg.soft_prune_tokens.min(soft_from_window);
-    let hard = cfg.hard_compact_tokens.min(hard_from_window).max(soft);
+    let soft = if cfg.soft_prune_tokens == DEFAULT_SOFT_PRUNE_TOKENS {
+        soft_from_window.min(MAX_AUTO_SOFT_PRUNE_TOKENS)
+    } else {
+        cfg.soft_prune_tokens.min(soft_from_window)
+    };
+    let hard = if cfg.hard_compact_tokens == DEFAULT_HARD_COMPACT_TOKENS {
+        hard_from_window.min(MAX_AUTO_HARD_COMPACT_TOKENS).max(soft)
+    } else {
+        cfg.hard_compact_tokens.min(hard_from_window).max(soft)
+    };
     (soft, hard)
 }
 

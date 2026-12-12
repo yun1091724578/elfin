@@ -859,6 +859,19 @@ const KNOWN_MODELS: &[KnownModelSpec] = &[
         supports_image_input: false,
     },
     KnownModelSpec {
+        id: "deepseek-v4.1-flash",
+        reasoning: true,
+        context_window: 400_000,
+        max_tokens: 16_384,
+        cost: ModelCost {
+            input: 0.27,
+            output: 1.10,
+            cache_read: 0.07,
+            cache_write: 0.27,
+        },
+        supports_image_input: true,
+    },
+    KnownModelSpec {
         id: "deepseek-v4-pro",
         reasoning: true,
         context_window: 1_048_576,

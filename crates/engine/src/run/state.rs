@@ -23,6 +23,7 @@ pub(crate) struct FrozenRunPlan {
     pub(crate) resume: bool,
     pub(crate) read_only_mode: bool,
     pub(crate) model_alias: Option<String>,
+    pub(crate) run_prompt: Option<crate::RunPrompt>,
     pub(crate) requested_system_prompt: Option<String>,
     pub(crate) default_system_prompt: Option<String>,
     pub(crate) tool_choice: Option<ToolChoice>,

@@ -32,6 +32,7 @@ pub struct EnginePlugin {
     clock: Arc<dyn Clock>,
     run_id_gen: Arc<dyn RunIdGenerator>,
     policies: EnginePolicies,
+    run_prompt: Option<crate::RunPrompt>,
     custom_context_policy: bool,
     custom_tool_policy: bool,
     mounted: Arc<RwLock<Option<Arc<EngineService>>>>,
@@ -50,10 +51,17 @@ impl EnginePlugin {
             clock: Arc::new(SystemClock),
             run_id_gen: Arc::new(AtomicRunIdGenerator::new()),
             policies: EnginePolicies::default(),
+            run_prompt: None,
             custom_context_policy: false,
             custom_tool_policy: false,
             mounted: Arc::new(RwLock::new(None)),
         }
+    }
+
+    /// Refresh host-owned environment text at the run boundary. Explicit requests win.
+    pub fn with_run_prompt(mut self, resolver: crate::RunPrompt) -> Self {
+        self.run_prompt = Some(resolver);
+        self
     }
 
     /// Host-side control-plane handle to the currently mounted [`EngineService`].
@@ -332,6 +340,7 @@ impl Plugin for EnginePlugin {
         let clock = Arc::clone(&self.clock);
         let run_id_gen = Arc::clone(&self.run_id_gen);
         let mut policies = self.policies.clone();
+        let run_prompt = self.run_prompt.clone();
         let custom_context_policy = self.custom_context_policy;
         let custom_tool_policy = self.custom_tool_policy;
         let mounted = Arc::clone(&self.mounted);
@@ -386,12 +395,12 @@ impl Plugin for EnginePlugin {
                     }
                 }
             };
-            let service = Arc::new(
-                EngineService::with_dependencies_and_policies(
-                    &ctx, parsed, store, clock, run_id_gen, policies,
-                )
-                .map_err(|e| -> corin::core::Error { e.to_string().into() })?,
-            );
+            let mut engine = EngineService::with_dependencies_and_policies(
+                &ctx, parsed, store, clock, run_id_gen, policies,
+            )
+            .map_err(|e| -> corin::core::Error { e.to_string().into() })?;
+            engine.run_prompt = run_prompt;
+            let service = Arc::new(engine);
             EngineContractService::provide(&ctx, Arc::clone(&service))?;
             *mounted.write() = Some(Arc::clone(&service));
             let cleanup_mounted = Arc::clone(&mounted);

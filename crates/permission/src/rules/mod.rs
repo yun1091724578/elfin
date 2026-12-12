@@ -17,6 +17,21 @@ use path::match_sensitive_path;
 use serde_json::Value;
 use shell::{check_hard_deny_shell_command, has_unquoted_redirect_or_substitution};
 
+/// Project literal arguments only for conservative deny checks. Never use
+/// this lossy representation to execute, auto-approve or bind a decision.
+fn command_for_denial(arguments: &Value) -> Option<std::borrow::Cow<'_, str>> {
+    let program = arguments.get("command")?.as_str()?;
+    let Some(argv) = arguments.get("argv").and_then(Value::as_array) else {
+        return Some(program.into());
+    };
+    let mut projected = program.to_owned();
+    for arg in argv.iter().filter_map(Value::as_str) {
+        projected.push(' ');
+        projected.push_str(arg);
+    }
+    Some(projected.into())
+}
+
 /// Check non-bypassable Hard Deny rules (sensitive paths + destructive/privilege-escalating shell
 /// commands + shell output redirections). Returns `Some((rule_id, reason))` if hard-denied.
 pub fn check_hard_deny(
@@ -31,7 +46,7 @@ pub fn check_hard_deny(
     }
 
     if matches!(tool_name, "shell" | "proc_start") {
-        if let Some(cmd) = arguments.get("command").and_then(Value::as_str) {
+        if let Some(cmd) = command_for_denial(arguments).as_deref() {
             for target in extract_shell_redirect_targets(cmd) {
                 if let Some(hit) = match_sensitive_path(&target, extra_deny_paths) {
                     return Some(hit);
@@ -80,6 +95,9 @@ pub fn suggest_least_privilege_rules(
     annotations: &ToolAnnotations,
 ) -> Vec<PermissionRule> {
     let mut out = Vec::new();
+    if tool_name == "shell" && arguments.get("argv").is_some() {
+        return out;
+    }
     if matches!(tool_name, "shell" | "proc_start") {
         if let Some(cmd) = arguments.get("command").and_then(Value::as_str) {
             let subcmds = split_shell_subcommands(cmd);
@@ -245,6 +263,19 @@ pub fn rule_matches_with_context(
         {
             return false;
         }
+        if arguments.get("argv").is_some() {
+            if rule.effect == PermissionRuleEffect::Allow {
+                return false;
+            }
+            let Some(cmd) = command_for_denial(arguments) else {
+                return false;
+            };
+            let want = prefix.trim();
+            return cmd == want
+                || cmd
+                    .strip_prefix(want)
+                    .is_some_and(|rest| rest.starts_with(char::is_whitespace));
+        }
         let Some(cmd) = arguments.get("command").and_then(Value::as_str) else {
             return false;
         };
@@ -365,6 +396,17 @@ mod tests {
             domain_glob: None,
             reason: None,
         };
+        let direct = json!({"command":"git","argv":["status","--short"]});
+        assert!(!rule_matches(&rule, "shell", &direct));
+        assert!(!is_safe_readonly_shell_command(&direct, &[]));
+        let deny = PermissionRule {
+            effect: PermissionRuleEffect::Deny,
+            ..rule.clone()
+        };
+        assert!(rule_matches(&deny, "shell", &direct));
+        assert!(
+            check_hard_deny("shell", &json!({"command":"rm","argv":["-rf","/"]}), &[]).is_some()
+        );
         assert!(rule_matches(
             &rule,
             "shell",

@@ -207,9 +207,34 @@ async fn bootstrap_app_inner(
     }));
 
     if let Some(sdir) = args.session_dir.as_deref() {
-        app.plugin(Arc::new(SessionPlugin::new()), json!({ "data_dir": sdir }))
+        let base = PathBuf::from(sdir);
+        let root = args.workspace.as_ref().map(PathBuf::from);
+        let dir = run_blocking_io(CancelToken::new(), move |_| {
+            elfin_session::workspace::workspace_directory(&base, root.as_deref())
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("resolve session workspace: {e}"))?;
+        app.plugin(Arc::new(SessionPlugin::new()), json!({ "data_dir": dir }))
             .await
             .map_err(|e| format!("mount session@1: {e}"))?;
+        if let Some(source) = args.import_legacy_session.clone() {
+            let base = sdir.to_owned();
+            let delta = run_blocking_io(CancelToken::new(), move |_| {
+                elfin_session::workspace::legacy_text(&base, &source)
+            })
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| format!("read legacy session: {e}"))?;
+            SessionContractClient::new(&app.root)
+                .append(elfin_ir::SessionAppendRequest {
+                    session_id: args.session_id.clone(),
+                    expected_version: 0,
+                    delta,
+                })
+                .await
+                .map_err(|e| format!("import into a new session: {e}"))?;
+        }
         if args.repair_session {
             let report = SessionContractClient::new(&app.root)
                 .repair(SessionRepairRequest {
@@ -244,6 +269,7 @@ async fn bootstrap_app_inner(
                 workspace_root: Some(ws.to_string()),
                 extra_read_roots: args.extra_read_dirs.clone(),
                 enable_shell: initial_shell_enabled,
+                project_instructions: !args.system_explicit,
                 ..Default::default()
             };
             let mcp = Arc::new(
@@ -290,6 +316,7 @@ async fn bootstrap_app_inner(
             "workspace_root": ws,
             "extra_read_roots": args.extra_read_dirs,
             "enable_shell": initial_shell_enabled,
+            "project_instructions": !args.system_explicit,
         });
         let fiber = if args.isolate_tools {
             app.plugin(Arc::new(RemoteToolsPlugin::new()), tools_cfg)
@@ -356,45 +383,26 @@ async fn bootstrap_app_inner(
         .await
         .map_err(|e| format!("mount context@1: {e}"))?;
 
-    let effective_system_prompt = match (args.workspace.as_deref(), args.system_explicit) {
-        (Some(ws), false) => {
-            let tool_hints: Vec<String> = elfin_contracts::ToolsContractClient::new(&app.root)
-                .list()
-                .await
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|spec| !args.read_only || spec.read_only)
-                .filter_map(|spec| spec.usage_hint)
-                .collect();
-            let ws_owned = ws.to_string();
-            let extra_read_dirs = args.extra_read_dirs.clone();
-            let enable_shell = args.enable_shell;
-            let read_only = args.read_only;
-            corin::core::run_blocking_io(CancelToken::new(), move |_| {
-                build_dynamic_workspace_system_prompt_with_hints(
-                    &ws_owned,
-                    &extra_read_dirs,
-                    &tool_hints,
-                    enable_shell,
-                    read_only,
-                )
-            })
-            .await
-            .map_err(|e| format!("build dynamic system prompt: {e}"))?
-        }
-        _ => args.system_prompt.clone(),
-    };
+    let workspace = args.workspace.clone().filter(|_| !args.system_explicit);
+    let extras = args.extra_read_dirs.clone();
+    let fixed = args.system_prompt.clone();
+    let engine = EnginePlugin::new().with_run_prompt(Arc::new(move |tools, read_only| {
+        let Some(ws) = workspace.as_deref() else {
+            return fixed.clone();
+        };
+        let shell = tools.iter().any(|spec| spec.definition.name == "shell");
+        let hints: Vec<_> = tools
+            .into_iter()
+            .filter_map(|spec| spec.usage_hint)
+            .collect();
+        build_dynamic_workspace_system_prompt_with_hints(ws, &extras, &hints, shell, read_only)
+    }));
     let engine_cfg = json!({
         "default_model": args.model,
-        "default_system_prompt": effective_system_prompt,
         "require_session_service": args.session_dir.is_some(),
         "require_context_service": true,
         "read_only_mode": args.read_only,
         "spill_dir": args.spill_dir,
-        "enable_soft_budget_notices": args.max_turns.is_some()
-            || args.max_tool_calls.is_some()
-            || args.max_wall_time_ms.is_some()
-            || args.max_cost_usd.is_some(),
         "default_budget": {
             "max_turns": args.max_turns,
             "max_tool_calls": args.max_tool_calls,
@@ -403,7 +411,7 @@ async fn bootstrap_app_inner(
         },
         "approval_mode": "fail_closed_writes",
     });
-    app.plugin(Arc::new(EnginePlugin::new()), engine_cfg)
+    app.plugin(Arc::new(engine), engine_cfg)
         .await
         .map_err(|e| format!("mount engine@1: {e}"))?;
 

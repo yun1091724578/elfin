@@ -63,6 +63,7 @@ pub fn build_dynamic_workspace_system_prompt_with_hints(
         .collect();
     let os = std::env::consts::OS;
     let arch = std::env::consts::ARCH;
+    let enable_shell = enable_shell && !read_only;
     let shell_note = if cfg!(windows) {
         if enable_shell {
             "cmd.exe (enabled)"
@@ -83,9 +84,7 @@ pub fn build_dynamic_workspace_system_prompt_with_hints(
             rules.push(trimmed.to_string());
         }
     };
-    push_unique(
-        "Inspect relevant files with search_files, read_file, or list_dir before answering or editing; never guess file contents.",
-    );
+    push_unique("Base claims about workspace contents on relevant observations.");
     push_unique(
         "Prefer dedicated file/search tools over shell for listing, searching, and reading files.",
     );
@@ -107,7 +106,10 @@ pub fn build_dynamic_workspace_system_prompt_with_hints(
         );
         if enable_shell {
             push_unique(
-                "After making code changes, run the narrowest relevant check or test to verify your edits before concluding.",
+                "For one process use shell with argv and optional stdin. A shell command line reports only the shell exit code.",
+            );
+            push_unique(
+                "When changing behavior, check the requested outcome and distinguish observations from unverified assumptions.",
             );
         }
     }
@@ -138,33 +140,12 @@ pub fn build_dynamic_workspace_system_prompt_with_hints(
          </rules>"
     );
 
-    // Load at most ONE project instruction file per workspace root in strict priority order
-    // (`AGENTS.override.md > AGENTS.md > CLAUDE.md`) to avoid duplicating mirrored instructions.
-    for name in ["AGENTS.override.md", "AGENTS.md", "CLAUDE.md"] {
-        if let Some(doc) = read_bounded_instruction_file(&root.join(name), 4096) {
-            prompt.push_str(&format!(
-                "\n\n<project_context>\n<project_instructions path=\"{name}\">\n{doc}\n</project_instructions>\n</project_context>"
-            ));
-            break;
-        }
+    if let Some((name, doc)) = elfin_tools::project_guidance(&root, 32 * 1024) {
+        prompt.push_str(&format!(
+            "\n\n<project_context>\n<project_instructions path=\"{name}\">\n{doc}\n</project_instructions>\n</project_context>"
+        ));
     }
     prompt
-}
-
-fn read_bounded_instruction_file(path: &std::path::Path, max_bytes: usize) -> Option<String> {
-    let raw = std::fs::read_to_string(path).ok()?;
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    if trimmed.len() <= max_bytes {
-        return Some(trimmed.to_string());
-    }
-    let mut end = max_bytes;
-    while end > 0 && !trimmed.is_char_boundary(end) {
-        end -= 1;
-    }
-    Some(format!("{}\n[truncated]", &trimmed[..end]))
 }
 
 #[cfg(test)]

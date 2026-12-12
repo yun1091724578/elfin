@@ -15,9 +15,11 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::time::Instant;
 
+use super::external::ExternalRun;
+use super::pi::{is_loopback, PiRun};
 use super::types::{
-    compact_excerpt, SweEvalConfig, SweEvalReport, SweSplit, SweTaskResult, SweTaskSpec,
-    VERIFIED_DEEPSWE_TASKS,
+    compact_excerpt, SweEvalConfig, SweEvalReport, SweSplit, SweTaskAttribution, SweTaskResult,
+    SweTaskSpec, VERIFIED_DEEPSWE_TASKS,
 };
 use super::verify::{
     cleanup_dir_sync, ensure_task_cache_sync, extract_agent_patch_sync, prepare_isolated_ws_sync,
@@ -98,6 +100,7 @@ async fn run_single_swe_task_inner(
         shell_error_samples: Vec::new(),
         edit_error_samples: Vec::new(),
         final_assistant_excerpt: None,
+        attribution: None,
         error: Some(msg),
     };
 
@@ -133,116 +136,32 @@ async fn run_single_swe_task_inner(
         Err(e) => return make_err(format!("read instruction blocking error: {e}")),
     };
 
-    let app = App::new();
-    if let Err(e) = app
-        .plugin(
-            Arc::new(ProviderPlugin::new()),
-            crate::runner::build_live_provider_config(&cfg.base_url, &cfg.model, api_key_ref),
-        )
-        .await
-    {
-        app.close().await;
-        return make_err(format!("mount swe provider: {e}"));
+    let task_artifacts = cfg.artifact_dir.as_ref().map(|dir| match cfg.split {
+        SweSplit::All => dir.join(spec.split).join(spec.task_id),
+        _ => dir.join(spec.task_id),
+    });
+    if let Some(dir) = task_artifacts.clone() {
+        match run_blocking_io(CancelToken::new(), move |_| std::fs::create_dir_all(dir)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return make_err(format!("create task artifacts: {e}")),
+            Err(e) => return make_err(format!("create task artifacts: {e}")),
+        }
     }
-
-    let mut allow_env = vec![
-        "PATH",
-        "PATHEXT",
-        "SYSTEMROOT",
-        "WINDIR",
-        "COMSPEC",
-        "TEMP",
-        "TMP",
-        "TMPDIR",
-        "HOME",
-        "USERPROFILE",
-        "HOMEDRIVE",
-        "HOMEPATH",
-    ];
-    if spec.language == "rust" {
-        allow_env.extend([
-            "RUSTUP_HOME",
-            "RUSTUP_TOOLCHAIN",
-            "CARGO_HOME",
-            "RUSTC",
-            "CARGO",
-            "RUSTFLAGS",
-            "CARGO_TARGET_DIR",
-            "LOCALAPPDATA",
-        ]);
+    let mut trace = (cfg.pi_cli.is_none() && task_artifacts.is_some()).then(Vec::new);
+    let shell_tool = if cfg.pi_cli.is_some() {
+        "bash"
     } else {
-        allow_env.extend(["PYTHONUTF8", "VIRTUAL_ENV"]);
-    }
-    let shell_allowlist = json!(allow_env);
-    if let Err(e) = app
-        .plugin(
-            Arc::new(ToolsPlugin::new()),
-            json!({
-                "workspace_root": agent_ws.to_string_lossy(),
-                "enable_shell": true,
-                "shell_env_allowlist": shell_allowlist,
-                "default_shell_timeout_ms": cfg.strategy.default_shell_timeout_ms,
-                "max_shell_timeout_ms": cfg.strategy.max_shell_timeout_ms,
-                "max_read_lines": cfg.strategy.max_read_lines
-            }),
-        )
-        .await
-    {
-        app.close().await;
-        return make_err(format!("mount swe tools: {e}"));
-    }
-
-    if let Err(e) = app
-        .plugin(
-            Arc::new(SessionApprovalPlugin::new(Arc::new(
-                SessionApprovalService::new(),
-            ))),
-            json!({}),
-        )
-        .await
-    {
-        app.close().await;
-        return make_err(format!("mount swe approval: {e}"));
-    }
-
-    let shell_platform = if cfg!(windows) {
+        "shell"
+    };
+    let shell_platform = if cfg.pi_cli.is_some() {
+        "Bash"
+    } else if cfg!(windows) {
         "Windows (cmd.exe)"
     } else {
         "Unix (sh)"
     };
-    let sys = cfg.strategy.render_system_prompt(shell_platform);
-
-    if let Err(e) = app
-        .plugin(Arc::new(elfin_context::ContextPlugin::new()), json!({}))
-        .await
-    {
-        app.close().await;
-        return make_err(format!("mount swe context: {e}"));
-    }
-
-    if let Err(e) = app
-        .plugin(
-            Arc::new(EnginePlugin::new()),
-            json!({
-                "default_model": "coder",
-                "approval_mode": "allow_all",
-                "default_system_prompt": sys,
-                "default_tool_timeout_ms": cfg.strategy.max_shell_timeout_ms,
-                "enable_soft_budget_notices": cfg.strategy.enable_soft_budget_notices,
-                "soft_budget_warn_pct": cfg.strategy.soft_budget_warn_pct,
-                "soft_budget_final_pct": cfg.strategy.soft_budget_final_pct
-            }),
-        )
-        .await
-    {
-        app.close().await;
-        return make_err(format!("mount swe engine: {e}"));
-    }
-
-    let engine = EngineContractClient::new(&app.root);
-
     let env_section = if spec.language == "rust" {
-        let cmd_hint = if cfg!(windows) {
+        let cmd_hint = if cfg!(windows) && cfg.pi_cli.is_none() {
             format!(
                 "set \"CARGO_TARGET_DIR={}\" && cargo {}",
                 venv_dir.display(),
@@ -256,13 +175,13 @@ async fn run_single_swe_task_inner(
             )
         };
         format!(
-            "- Rust/Cargo target cache dir: `{}`\n- Run existing tests via `shell` with: `{cmd_hint}`",
+            "- Rust/Cargo target cache dir: `{}`\n- Run existing tests via `{shell_tool}` with: `{cmd_hint}`",
             venv_dir.display()
         )
     } else {
         let py_exe = venv_python_path(&venv_dir);
         format!(
-            "- Python interpreter with project dependencies installed: `{}`\n- Run existing tests via `shell` with: `\"{}\" -m pytest -q -o addopts=\"\" {}`",
+            "- Python interpreter with project dependencies installed: `{}`\n- Run existing tests via `{shell_tool}` with: `\"{}\" -m pytest -q -o addopts=\"\" {}`",
             py_exe.display(),
             py_exe.display(),
             spec.base_test_paths.join(" ")
@@ -279,13 +198,6 @@ async fn run_single_swe_task_inner(
         env_section
     );
 
-    let mut req = RunRequest::user_text(format!("swe-{}", spec.task_id), prompt);
-    req.budget = Some(TurnBudget {
-        max_turns: Some(cfg.max_turns),
-        max_tool_calls: Some(cfg.max_tool_calls),
-        max_wall_time_ms: Some(cfg.max_wall_time_ms),
-        max_cost_usd: None,
-    });
     let mut tool_calls_by_name: BTreeMap<String, u32> = BTreeMap::new();
     let mut tool_errors_by_name: BTreeMap<String, u32> = BTreeMap::new();
     let mut shell_pytest_runs: u32 = 0;
@@ -294,153 +206,443 @@ async fn run_single_swe_task_inner(
     let mut call_args_by_id: HashMap<String, String> = HashMap::new();
     let mut shell_error_samples: Vec<String> = Vec::new();
     let mut edit_error_samples: Vec<String> = Vec::new();
-
-    let run_res: Result<RunResult, String> = match engine.run_stream_with(req, CallOptions::new()) {
-        Ok(mut stream) => {
-            let mut terminal: Option<RunResult> = None;
-            let mut stream_error = None;
-            while let Some(value) = match stream.next().await {
-                Ok(value) => value,
-                Err(err) => {
-                    stream_error = Some(format!("engine.run_stream: {err}"));
-                    None
-                }
-            } {
-                let env = match serde_json::from_value::<AgentEventEnvelope>(value) {
-                    Ok(env) => env,
-                    Err(err) => {
-                        stream_error = Some(format!("decode engine agent event: {err}"));
-                        break;
-                    }
-                };
-                if let Some(result) = env.terminal_result() {
-                    if terminal.replace(result.clone()).is_some() {
-                        stream_error =
-                            Some("engine run stream emitted multiple terminal results".to_string());
-                        break;
-                    }
-                }
-                match env.event {
-                    AgentEvent::ToolCallFinished { turn, result, .. } => {
-                        *tool_calls_by_name
-                            .entry(result.tool_name.clone())
-                            .or_insert(0) += 1;
-                        if result.is_error {
-                            *tool_errors_by_name
-                                .entry(result.tool_name.clone())
-                                .or_insert(0) += 1;
-                            let arg = call_args_by_id
-                                .get(&result.tool_call_id)
-                                .map(String::as_str)
-                                .unwrap_or("?");
-                            let excerpt = extract_tool_result_excerpt(&result.content, 220);
-                            if result.tool_name == "shell" && shell_error_samples.len() < 10 {
-                                shell_error_samples
-                                    .push(format!("[t{turn}] cmd=`{arg}` -> {excerpt}"));
-                            } else if result.tool_name == "edit_file" {
-                                edit_failures += 1;
-                                if edit_error_samples.len() < 8 {
-                                    edit_error_samples
-                                        .push(format!("[t{turn}] {arg} -> {excerpt}"));
-                                }
-                            }
-                        }
-                    }
-                    AgentEvent::ModelEvent {
-                        event: AssistantMessageEvent::Done { message, .. },
-                        ..
-                    } => {
-                        for block in &message.content {
-                            if let ContentBlock::ToolCall {
-                                id,
-                                name,
-                                arguments,
-                                ..
-                            } = block
-                            {
-                                if name == "shell" {
-                                    if let Some(cmd) =
-                                        arguments.get("command").and_then(|v| v.as_str())
-                                    {
-                                        let lower = cmd.to_ascii_lowercase();
-                                        if lower.contains("pytest") || lower.contains("cargo test")
-                                        {
-                                            shell_pytest_runs += 1;
-                                        }
-                                        call_args_by_id
-                                            .insert(id.clone(), compact_excerpt(cmd, 140));
-                                    }
-                                } else if name == "edit_file" {
-                                    let path = arguments
-                                        .get("path")
-                                        .and_then(|v| v.as_str())
-                                        .unwrap_or("?");
-                                    let mode = if let Some(hunks) =
-                                        arguments.get("edits").and_then(|v| v.as_array())
-                                    {
-                                        edit_multi_hunk_calls += 1;
-                                        format!("edits({})", hunks.len())
-                                    } else if arguments
-                                        .get("overwrite")
-                                        .and_then(|v| v.as_bool())
-                                        .unwrap_or(false)
-                                    {
-                                        "overwrite".to_string()
-                                    } else if arguments
-                                        .get("create_if_missing")
-                                        .and_then(|v| v.as_bool())
-                                        .unwrap_or(false)
-                                    {
-                                        "create".to_string()
-                                    } else {
-                                        "single".to_string()
-                                    };
-                                    call_args_by_id.insert(id.clone(), format!("{path} [{mode}]"));
-                                }
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            if let Some(err) = stream_error {
-                Err(err)
-            } else {
-                terminal
-                    .ok_or_else(|| "engine run stream closed without a terminal result".to_string())
-            }
-        }
-        Err(err) => Err(format!("engine.run_stream: {err}")),
+    let mut attribution = SweTaskAttribution {
+        setup_ms: started.elapsed().as_millis() as u64,
+        ..SweTaskAttribution::default()
     };
-    app.close().await;
 
     let (turns, tool_calls, in_tok, out_tok, cache_tok, run_status, final_excerpt, run_err) =
-        match run_res {
-            Ok(r) => {
-                let status_str = format_run_status(&r);
-                let excerpt = extract_final_excerpt(r.final_message.as_ref(), 240);
-                let err_str = r.error.as_ref().map(|e| e.to_string());
-                (
-                    r.turns,
-                    r.tool_calls,
-                    r.usage.input,
-                    r.usage.output,
-                    r.usage.cache_read,
-                    status_str,
-                    excerpt,
-                    err_str,
-                )
+        if let Some(ext) = &cfg.external_agent {
+            let request = ExternalRun {
+                agent: ext.clone(),
+                workspace: agent_ws.to_path_buf(),
+                model: cfg.model.clone(),
+                base_url: cfg.base_url.clone(),
+                prompt,
+                max_wall_time_ms: cfg.max_wall_time_ms,
+                artifacts: task_artifacts.clone(),
+            };
+            match run_blocking_io(CancelToken::new(), move |_| request.run()).await {
+                Ok(Ok(result)) => {
+                    tool_calls_by_name = result.calls_by_name;
+                    tool_errors_by_name = result.errors_by_name;
+                    shell_pytest_runs = result.pytest_runs;
+                    (
+                        result.turns,
+                        result.calls,
+                        result.input,
+                        result.output,
+                        result.cache_read,
+                        result.status,
+                        result.excerpt,
+                        result.error,
+                    )
+                }
+                Ok(Err(e)) => return make_err(e),
+                Err(e) => return make_err(format!("external agent blocking error: {e}")),
             }
-            Err(e) => (
-                0,
-                0,
-                0,
-                0,
-                0,
-                "error".to_string(),
-                None,
-                Some(e.to_string()),
-            ),
+        } else if let Some(cli) = &cfg.pi_cli {
+            let request = PiRun {
+                cli: cli.clone(),
+                workspace: agent_ws.to_path_buf(),
+                model: cfg.model.clone(),
+                base_url: cfg.base_url.clone(),
+                prompt,
+                max_wall_time_ms: cfg.max_wall_time_ms,
+                max_turns: cfg.max_turns,
+                max_tool_calls: cfg.max_tool_calls,
+                artifacts: task_artifacts.clone(),
+            };
+            match run_blocking_io(CancelToken::new(), move |_| request.run()).await {
+                Ok(Ok(result)) => {
+                    tool_calls_by_name = result.calls_by_name;
+                    tool_errors_by_name = result.errors_by_name;
+                    shell_pytest_runs = result.pytest_runs;
+                    edit_failures = tool_errors_by_name.get("edit").copied().unwrap_or(0);
+                    (
+                        result.turns,
+                        result.calls,
+                        result.input,
+                        result.output,
+                        result.cache_read,
+                        result.status,
+                        result.excerpt,
+                        result.error,
+                    )
+                }
+                Ok(Err(e)) => return make_err(e),
+                Err(e) => return make_err(format!("Pi blocking error: {e}")),
+            }
+        } else {
+            let app = App::new();
+            if let Err(e) = app
+                .plugin(
+                    Arc::new(ProviderPlugin::new()),
+                    crate::runner::build_live_provider_config(
+                        &cfg.base_url,
+                        &cfg.model,
+                        api_key_ref,
+                    ),
+                )
+                .await
+            {
+                app.close().await;
+                return make_err(format!("mount swe provider: {e}"));
+            }
+
+            let mut allow_env = vec![
+                "PATH",
+                "PATHEXT",
+                "SYSTEMROOT",
+                "WINDIR",
+                "COMSPEC",
+                "TEMP",
+                "TMP",
+                "TMPDIR",
+                "HOME",
+                "USERPROFILE",
+                "HOMEDRIVE",
+                "HOMEPATH",
+            ];
+            if spec.language == "rust" {
+                allow_env.extend([
+                    "RUSTUP_HOME",
+                    "RUSTUP_TOOLCHAIN",
+                    "CARGO_HOME",
+                    "RUSTC",
+                    "CARGO",
+                    "RUSTFLAGS",
+                    "CARGO_TARGET_DIR",
+                    "LOCALAPPDATA",
+                ]);
+            } else {
+                allow_env.extend(["PYTHONUTF8", "VIRTUAL_ENV"]);
+            }
+            let shell_allowlist = json!(allow_env);
+            if let Err(e) = app
+                .plugin(
+                    Arc::new(ToolsPlugin::new()),
+                    json!({
+                        "workspace_root": agent_ws.to_string_lossy(),
+                        "enable_shell": true,
+                        "shell_env_allowlist": shell_allowlist,
+                        "default_shell_timeout_ms": cfg.strategy.default_shell_timeout_ms,
+                        "max_shell_timeout_ms": cfg.strategy.max_shell_timeout_ms,
+                        "max_read_lines": cfg.strategy.max_read_lines
+                    }),
+                )
+                .await
+            {
+                app.close().await;
+                return make_err(format!("mount swe tools: {e}"));
+            }
+
+            if let Err(e) = app
+                .plugin(
+                    Arc::new(SessionApprovalPlugin::new(Arc::new(
+                        SessionApprovalService::new(),
+                    ))),
+                    json!({}),
+                )
+                .await
+            {
+                app.close().await;
+                return make_err(format!("mount swe approval: {e}"));
+            }
+
+            let shell_platform = if cfg!(windows) {
+                "Windows (cmd.exe)"
+            } else {
+                "Unix (sh)"
+            };
+            let sys = cfg.strategy.render_system_prompt(shell_platform);
+
+            if let Err(e) = app
+                .plugin(Arc::new(elfin_context::ContextPlugin::new()), json!({}))
+                .await
+            {
+                app.close().await;
+                return make_err(format!("mount swe context: {e}"));
+            }
+
+            if let Err(e) = app
+                .plugin(
+                    Arc::new(EnginePlugin::new()),
+                    json!({
+                        "default_model": "coder",
+                        "approval_mode": "allow_all",
+                        "default_system_prompt": sys,
+                        "default_tool_timeout_ms": cfg.strategy.max_shell_timeout_ms,
+                        "enable_soft_budget_notices": cfg.strategy.enable_soft_budget_notices,
+                        "soft_budget_warn_pct": cfg.strategy.soft_budget_warn_pct,
+                        "soft_budget_final_pct": cfg.strategy.soft_budget_final_pct
+                    }),
+                )
+                .await
+            {
+                app.close().await;
+                return make_err(format!("mount swe engine: {e}"));
+            }
+
+            let engine = EngineContractClient::new(&app.root);
+
+            let mut turn_started_ts: Option<u64> = None;
+            let mut tool_phase_started_ts: Option<u64> = None;
+            let mut active_tool_calls = 0usize;
+            let mut compacted_on_turn: Option<u32> = None;
+
+            let mut req = RunRequest::user_text(format!("swe-{}", spec.task_id), prompt);
+            req.budget = Some(TurnBudget {
+                max_turns: Some(cfg.max_turns),
+                max_tool_calls: Some(cfg.max_tool_calls),
+                max_wall_time_ms: Some(cfg.max_wall_time_ms),
+                max_cost_usd: None,
+            });
+            let run_res: Result<RunResult, String> = match engine
+                .run_stream_with(req, CallOptions::new())
+            {
+                Ok(mut stream) => {
+                    let mut terminal: Option<RunResult> = None;
+                    let mut stream_error = None;
+                    while let Some(value) = match stream.next().await {
+                        Ok(value) => value,
+                        Err(err) => {
+                            stream_error = Some(format!("engine.run_stream: {err}"));
+                            None
+                        }
+                    } {
+                        let env = match serde_json::from_value::<AgentEventEnvelope>(value) {
+                            Ok(env) => env,
+                            Err(err) => {
+                                stream_error = Some(format!("decode engine agent event: {err}"));
+                                break;
+                            }
+                        };
+                        if let Some(result) = env.terminal_result() {
+                            if terminal.replace(result.clone()).is_some() {
+                                stream_error = Some(
+                                    "engine run stream emitted multiple terminal results"
+                                        .to_string(),
+                                );
+                                break;
+                            }
+                        }
+                        let skip_trace_delta = matches!(
+                            &env.event,
+                            AgentEvent::ModelEvent {
+                                event: AssistantMessageEvent::TextDelta { .. }
+                                    | AssistantMessageEvent::ThinkingDelta { .. }
+                                    | AssistantMessageEvent::ToolCallDelta { .. },
+                                ..
+                            }
+                        );
+                        if !skip_trace_delta {
+                            if let Some(trace) = trace
+                                .as_mut()
+                                .filter(|trace| trace.len() < 16 * 1024 * 1024)
+                            {
+                                let _ = serde_json::to_writer(&mut *trace, &env);
+                                trace.push(b'\n');
+                            }
+                        }
+                        match env.event {
+                            AgentEvent::TurnStarted { .. } => {
+                                turn_started_ts = Some(env.ts_ms);
+                            }
+                            AgentEvent::ContextCompacted { turn, .. } => {
+                                attribution.compaction_count =
+                                    attribution.compaction_count.saturating_add(1);
+                                compacted_on_turn = Some(turn);
+                            }
+                            AgentEvent::ToolCallStarted { turn, name, .. } => {
+                                if active_tool_calls == 0 {
+                                    tool_phase_started_ts = Some(env.ts_ms);
+                                }
+                                active_tool_calls += 1;
+                                if attribution.first_write_attempt_turn.is_none()
+                                    && matches!(
+                                        name.as_str(),
+                                        "write_file" | "edit_file" | "apply_patch"
+                                    )
+                                {
+                                    attribution.first_write_attempt_turn = Some(turn);
+                                }
+                            }
+                            AgentEvent::ToolCallFinished { turn, result, .. } => {
+                                let is_budget_rejected = result.is_error
+                                    && result.content.iter().any(|c| match c {
+                                        UserContent::Text { text } => {
+                                            text.starts_with("[TOOL_BUDGET_REJECTED]")
+                                        }
+                                        _ => false,
+                                    });
+                                if is_budget_rejected {
+                                    attribution.budget_rejected_tool_calls =
+                                        attribution.budget_rejected_tool_calls.saturating_add(1);
+                                } else {
+                                    active_tool_calls = active_tool_calls.saturating_sub(1);
+                                    if active_tool_calls == 0 {
+                                        if let Some(ts) = tool_phase_started_ts.take() {
+                                            attribution.tool_ms = attribution
+                                                .tool_ms
+                                                .saturating_add(env.ts_ms.saturating_sub(ts));
+                                        }
+                                    }
+                                    if attribution.first_write_attempt_turn.is_some()
+                                        && attribution
+                                            .first_shell_after_write_attempt_turn
+                                            .is_none()
+                                        && result.tool_name == "shell"
+                                    {
+                                        attribution.first_shell_after_write_attempt_turn =
+                                            Some(turn);
+                                    }
+                                }
+                                *tool_calls_by_name
+                                    .entry(result.tool_name.clone())
+                                    .or_insert(0) += 1;
+                                if result.is_error {
+                                    *tool_errors_by_name
+                                        .entry(result.tool_name.clone())
+                                        .or_insert(0) += 1;
+                                    let arg = call_args_by_id
+                                        .get(&result.tool_call_id)
+                                        .map(String::as_str)
+                                        .unwrap_or("?");
+                                    let excerpt = extract_tool_result_excerpt(&result.content, 220);
+                                    if result.tool_name == "shell" && shell_error_samples.len() < 10
+                                    {
+                                        shell_error_samples
+                                            .push(format!("[t{turn}] cmd=`{arg}` -> {excerpt}"));
+                                    } else if result.tool_name == "edit_file" {
+                                        edit_failures += 1;
+                                        if edit_error_samples.len() < 8 {
+                                            edit_error_samples
+                                                .push(format!("[t{turn}] {arg} -> {excerpt}"));
+                                        }
+                                    }
+                                }
+                            }
+                            AgentEvent::ModelEvent {
+                                turn,
+                                event: AssistantMessageEvent::Done { message, .. },
+                            } => {
+                                if let Some(ts) = turn_started_ts.take() {
+                                    attribution.model_ms = attribution
+                                        .model_ms
+                                        .saturating_add(env.ts_ms.saturating_sub(ts));
+                                }
+                                if compacted_on_turn == Some(turn) {
+                                    attribution.compaction_uncached_tokens = attribution
+                                        .compaction_uncached_tokens
+                                        .saturating_add(message.usage.input);
+                                    compacted_on_turn = None;
+                                }
+                                for block in &message.content {
+                                    if let ContentBlock::ToolCall {
+                                        id,
+                                        name,
+                                        arguments,
+                                        ..
+                                    } = block
+                                    {
+                                        if name == "shell" {
+                                            if let Some(cmd) =
+                                                arguments.get("command").and_then(|v| v.as_str())
+                                            {
+                                                let lower = cmd.to_ascii_lowercase();
+                                                if lower.contains("pytest")
+                                                    || lower.contains("cargo test")
+                                                {
+                                                    shell_pytest_runs += 1;
+                                                }
+                                                call_args_by_id
+                                                    .insert(id.clone(), compact_excerpt(cmd, 140));
+                                            }
+                                        } else if name == "edit_file" {
+                                            let path = arguments
+                                                .get("path")
+                                                .and_then(|v| v.as_str())
+                                                .unwrap_or("?");
+                                            let mode = if let Some(hunks) =
+                                                arguments.get("edits").and_then(|v| v.as_array())
+                                            {
+                                                edit_multi_hunk_calls += 1;
+                                                format!("edits({})", hunks.len())
+                                            } else if arguments
+                                                .get("overwrite")
+                                                .and_then(|v| v.as_bool())
+                                                .unwrap_or(false)
+                                            {
+                                                "overwrite".to_string()
+                                            } else if arguments
+                                                .get("create_if_missing")
+                                                .and_then(|v| v.as_bool())
+                                                .unwrap_or(false)
+                                            {
+                                                "create".to_string()
+                                            } else {
+                                                "single".to_string()
+                                            };
+                                            call_args_by_id
+                                                .insert(id.clone(), format!("{path} [{mode}]"));
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    if let Some(err) = stream_error {
+                        Err(err)
+                    } else {
+                        terminal.ok_or_else(|| {
+                            "engine run stream closed without a terminal result".to_string()
+                        })
+                    }
+                }
+                Err(err) => Err(format!("engine.run_stream: {err}")),
+            };
+            app.close().await;
+
+            let (turns, tool_calls, in_tok, out_tok, cache_tok, run_status, final_excerpt, run_err) =
+                match run_res {
+                    Ok(r) => {
+                        let status_str = format_run_status(&r);
+                        let excerpt = extract_final_excerpt(r.final_message.as_ref(), 240);
+                        let err_str = r.error.as_ref().map(|e| e.to_string());
+                        (
+                            r.turns,
+                            r.tool_calls,
+                            r.usage.input,
+                            r.usage.output,
+                            r.usage.cache_read,
+                            status_str,
+                            excerpt,
+                            err_str,
+                        )
+                    }
+                    Err(e) => (
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        "error".to_string(),
+                        None,
+                        Some(e.to_string()),
+                    ),
+                };
+            (
+                turns,
+                tool_calls,
+                in_tok,
+                out_tok,
+                cache_tok,
+                run_status,
+                final_excerpt,
+                run_err,
+            )
         };
     let llm_hit = if in_tok + cache_tok == 0 {
         0.0
@@ -460,16 +662,34 @@ async fn run_single_swe_task_inner(
         Err(e) => return make_err(format!("extract patch blocking error: {e}")),
     };
     let patch_bytes = patch_text.len();
+    if let Some(dir) = task_artifacts {
+        let patch = patch_text.clone();
+        match run_blocking_io(CancelToken::new(), move |_| -> std::io::Result<()> {
+            std::fs::write(dir.join("agent.patch"), patch)?;
+            if let Some(trace) = trace {
+                std::fs::write(dir.join("events.jsonl"), trace)?;
+            }
+            Ok(())
+        })
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return make_err(format!("write task artifacts: {e}")),
+            Err(e) => return make_err(format!("write task artifacts: {e}")),
+        }
+    }
 
     let tr_root_v = cfg.bench_tasks_root.clone();
     let cr_v = cached_repo.clone();
     let vd_v = venv_dir.clone();
     let vws = verify_ws.to_path_buf();
     let patch_c = patch_text.clone();
+    let verify_started = Instant::now();
     let verify_res = run_blocking_io(CancelToken::new(), move |_| {
         verify_patch_in_pristine_ws_sync(spec, &tr_root_v, &cr_v, &vd_v, &vws, &patch_c)
     })
     .await;
+    attribution.verify_ms = verify_started.elapsed().as_millis() as u64;
 
     match verify_res {
         Ok(Ok((f2p, p2p))) => {
@@ -523,6 +743,7 @@ async fn run_single_swe_task_inner(
                 shell_error_samples,
                 edit_error_samples,
                 final_assistant_excerpt: final_excerpt,
+                attribution: Some(attribution),
                 error: run_err,
             }
         }
@@ -559,6 +780,7 @@ async fn run_single_swe_task_inner(
                 shell_error_samples,
                 edit_error_samples,
                 final_assistant_excerpt: final_excerpt,
+                attribution: Some(attribution),
                 error: run_err.or(Some(e)),
             }
         }
@@ -656,8 +878,38 @@ pub(crate) fn classify_swe_failure(
 use std::sync::Arc;
 
 /// Run live DeepSWE task-success-rate evaluation across selected verified tasks.
-pub async fn run_swe_eval(cfg: SweEvalConfig) -> Result<SweEvalReport, String> {
-    let api_key_ref = crate::runner::resolve_live_api_key_ref(&cfg.base_url, &cfg.model)?;
+pub async fn run_swe_eval(mut cfg: SweEvalConfig) -> Result<SweEvalReport, String> {
+    let loopback = is_loopback(&cfg.base_url);
+    if let Some(cli) = &cfg.pi_cli {
+        let base_trimmed = cfg.base_url.trim();
+        if !base_trimmed.starts_with("http://") && !base_trimmed.starts_with("https://") {
+            return Err(format!(
+                "--swe-pi-cli requires an http:// or https:// --base-url, got `{}`",
+                cfg.base_url
+            ));
+        }
+        if !loopback && std::env::var("DEEPSEEK_API_KEY").map_or(true, |key| key.trim().is_empty())
+        {
+            return Err("--swe-pi-cli requires DEEPSEEK_API_KEY".to_string());
+        }
+        let cli = cli.clone();
+        cfg.pi_cli = Some(
+            run_blocking_io(CancelToken::new(), move |_| {
+                std::path::absolute(cli).and_then(|path| {
+                    std::fs::metadata(&path)?;
+                    Ok(path)
+                })
+            })
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| format!("resolve Pi CLI path: {e}"))?,
+        );
+    }
+    let api_key_ref = if loopback {
+        "elfin-local-eval"
+    } else {
+        crate::runner::resolve_live_api_key_ref(&cfg.base_url, &cfg.model)?
+    };
     let started = Instant::now();
     let specs = select_swe_tasks(&cfg)?;
 
@@ -702,6 +954,10 @@ pub async fn run_swe_eval(cfg: SweEvalConfig) -> Result<SweEvalReport, String> {
     };
 
     Ok(SweEvalReport {
+        agent: cfg
+            .external_agent
+            .clone()
+            .unwrap_or_else(|| if cfg.pi_cli.is_some() { "pi" } else { "elfin" }.to_string()),
         split: match cfg.split {
             SweSplit::All => "all".to_string(),
             SweSplit::Dev => "dev".to_string(),

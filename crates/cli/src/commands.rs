@@ -17,6 +17,7 @@ pub enum SettingsCommand {
 pub enum SlashCommand {
     Help,
     Exit,
+    New,
     Reset,
     Sessions,
     Resume(Option<String>),
@@ -66,6 +67,7 @@ pub const SLASH_COMMAND_CATALOG: &[(&str, &str)] = &[
     ("/compact", "Compact current session history"),
     ("/shell", "Toggle workspace shell tool"),
     ("/reasoning ", "Set reasoning effort (off|low|medium|high)"),
+    ("/new", "Start a fresh task and keep the old session"),
     ("/reset", "Reset current session"),
     ("/exit", "Exit elfin"),
 ];
@@ -100,6 +102,7 @@ pub fn help_text() -> &'static str {
         "  /compact                        Compact current session history\n",
         "  /shell                          Toggle workspace shell tool\n",
         "  /reasoning [off|low|med|high]   Inspect or set reasoning effort\n",
+        "  /new                            Start a fresh task and keep the old session\n",
         "  /reset                          Reset current session\n",
         "  /exit, /quit                    Exit elfin",
     )
@@ -135,6 +138,9 @@ pub fn parse_slash_command(line: &str) -> Option<SlashCommand> {
     }
     if trimmed == "/exit" || trimmed == "/quit" {
         return Some(SlashCommand::Exit);
+    }
+    if trimmed == "/new" {
+        return Some(SlashCommand::New);
     }
     if trimmed == "/reset" {
         return Some(SlashCommand::Reset);

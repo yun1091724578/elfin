@@ -108,6 +108,9 @@ impl SessionJournal {
             .or_else(|| default_system_prompt.cloned());
         self.system_prompt_dirty = self.effective_system_prompt != loaded.system_prompt;
         self.record = loaded;
+        if self.system_prompt_dirty {
+            self.invalidate_projection();
+        }
         self.record.system_prompt = self.effective_system_prompt.clone();
         self.repair_trailing_orphan_tool_calls(clock);
         Ok(())
@@ -168,6 +171,20 @@ impl SessionJournal {
             "<turn_aborted reason=\"recovered_crash\">Previous turn ended unexpectedly before all tool results were persisted. Any tool marked TOOL_OUTCOME_UNKNOWN may have partially executed; verify current state before continuing.</turn_aborted>",
             clock.now_ms(),
         ));
+    }
+
+    fn invalidate_projection(&mut self) {
+        self.compaction_dirty |= self.record.compaction.take().is_some();
+        self.usage_checkpoint_dirty |= self.record.usage_checkpoint.take().is_some();
+    }
+
+    pub(crate) fn refresh_prompt(&mut self, prompt: String) {
+        if self.effective_system_prompt.as_ref() != Some(&prompt) {
+            self.invalidate_projection();
+            self.effective_system_prompt = Some(prompt.clone());
+            self.record.system_prompt = Some(prompt);
+            self.system_prompt_dirty = true;
+        }
     }
 
     pub(crate) fn messages(&self) -> &[Message] {

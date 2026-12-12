@@ -24,6 +24,8 @@ pub mod config;
 pub mod error;
 mod fs_tools;
 mod gitignore;
+mod instructions;
+pub use instructions::project_guidance;
 pub mod mcp;
 mod patch;
 pub mod plugin;

@@ -13,6 +13,24 @@ use crate::settings::{redact_api_key, switch_settings_provider};
 use corin::core::{run_blocking_io, CancelToken};
 use elfin_engine::{RunRequest, UserContent};
 
+/// Transient output belongs to one conversation, even when the renderer is reused.
+#[derive(Default)]
+struct ConversationView {
+    reply: String,
+    pending: Vec<String>,
+}
+impl ConversationView {
+    fn reset(&mut self, header: &mut HeaderState, renderer: &Renderer, id: &str) {
+        *self = Self::default();
+        header.session_id = id.to_owned();
+        header.total_turns = 0;
+        header.total_in = 0;
+        header.total_out = 0;
+        header.total_cache_read = 0;
+        renderer.folds().clear();
+    }
+}
+
 impl CliService {
     async fn run_interactive_turn(
         &self,
@@ -88,8 +106,7 @@ impl CliService {
         let mut active_settings = self.load_initial_settings(&current_model).await;
         let mut runtime_api_key = self.runtime_api_key.clone();
         let mut reasoning_effort: Option<elfin_ir::ReasoningEffort> = None;
-        let mut last_assistant_reply = String::new();
-        let mut pending_shell_context: Vec<String> = Vec::new();
+        let mut view = ConversationView::default();
         renderer.render_banner(&header);
         if self.config.continue_latest && session_id != self.config.session_id {
             renderer.render_info(&format!("continued latest session -> `{session_id}`"));
@@ -109,14 +126,8 @@ impl CliService {
             renderer.render_info(&format!("resuming session `{session_id}`"));
             let mut req = RunRequest::resume(&session_id);
             req.read_only_mode = self.config.read_only;
-            self.run_interactive_turn(
-                &renderer,
-                &current_model,
-                req,
-                &mut header,
-                &mut last_assistant_reply,
-            )
-            .await;
+            self.run_interactive_turn(&renderer, &current_model, req, &mut header, &mut view.reply)
+                .await;
             perm_mode = self.current_permission_mode().await;
             header.permission_mode = perm_mode;
         }
@@ -213,11 +224,7 @@ impl CliService {
                         .await
                     {
                         Ok(_) => {
-                            header.total_turns = 0;
-                            header.total_in = 0;
-                            header.total_out = 0;
-                            header.total_cache_read = 0;
-                            renderer.folds().clear();
+                            view.reset(&mut header, &renderer, &session_id);
                             renderer.render_info("session reset");
                         }
                         Err(err) => renderer.render_error(&engine_error_message(&err)),
@@ -254,23 +261,38 @@ impl CliService {
                             }
                         };
                         if let Some(target_id) = chosen {
+                            if let Err(err) = self.validate_session_target(&target_id, true).await {
+                                renderer.render_error(&err);
+                                continue;
+                            }
                             session_id = target_id;
-                            header.session_id = session_id.clone();
-                            header.total_turns = 0;
-                            header.total_in = 0;
-                            header.total_out = 0;
-                            header.total_cache_read = 0;
-                            renderer.folds().clear();
+                            view.reset(&mut header, &renderer, &session_id);
                             renderer.render_info(&format!("resumed session -> `{session_id}`"));
                         }
                     }
+                    SlashCommand::New => {
+                        let id = format!("task-{}-{}", elfin_ir::now_ms(), std::process::id());
+                        match self
+                            .engine
+                            .list_sessions_with(self.engine_call_opts())
+                            .await
+                        {
+                            Ok(list) if !list.session_ids.contains(&id) && id != session_id => {
+                                session_id = id;
+                                view.reset(&mut header, &renderer, &session_id);
+                                renderer.render_info(&format!("new session -> {session_id}"));
+                            }
+                            Ok(_) => renderer.render_error("session ID already exists, retry /new"),
+                            Err(err) => renderer.render_error(&engine_error_message(&err)),
+                        }
+                    }
                     SlashCommand::Switch(target_id) => {
+                        if let Err(err) = self.validate_session_target(&target_id, false).await {
+                            renderer.render_error(&err);
+                            continue;
+                        }
                         session_id = target_id;
-                        header.session_id = session_id.clone();
-                        header.total_turns = 0;
-                        header.total_in = 0;
-                        header.total_out = 0;
-                        header.total_cache_read = 0;
+                        view.reset(&mut header, &renderer, &session_id);
                         renderer.render_info(&format!("switched session -> `{session_id}`"));
                     }
                     SlashCommand::Compact => match self
@@ -332,7 +354,7 @@ impl CliService {
                                     rep.version, rep.message_count
                                 ));
                                 session_id = target_id;
-                                header.session_id = session_id.clone();
+                                view.reset(&mut header, &renderer, &session_id);
                             }
                             Err(err) => renderer.render_error(&engine_error_message(&err)),
                         }
@@ -348,23 +370,28 @@ impl CliService {
                             )
                             .await
                         {
-                            Ok(response) => renderer.render_info(&format!(
-                                "delete `{del_id}`: deleted={}",
-                                response.deleted
-                            )),
+                            Ok(response) => {
+                                if response.deleted && del_id == session_id {
+                                    view.reset(&mut header, &renderer, &session_id);
+                                }
+                                renderer.render_info(&format!(
+                                    "delete `{del_id}`: deleted={}",
+                                    response.deleted
+                                ))
+                            }
                             Err(err) => renderer.render_error(&engine_error_message(&err)),
                         }
                     }
                     SlashCommand::Copy => {
-                        if last_assistant_reply.trim().is_empty() {
+                        if view.reply.trim().is_empty() {
                             renderer.render_error(
                                 "nothing to copy yet (no assistant reply in this session)",
                             );
                         } else {
-                            match self.copy_to_clipboard(last_assistant_reply.clone()).await {
+                            match self.copy_to_clipboard(view.reply.clone()).await {
                                 Ok(()) => renderer.render_info(&format!(
                                     "copied last reply ({} chars) to clipboard",
-                                    last_assistant_reply.chars().count()
+                                    view.reply.chars().count()
                                 )),
                                 Err(e) => renderer.render_error(&e),
                             }
@@ -385,7 +412,7 @@ impl CliService {
                                 self.io.flush();
                             }
                             if inject_context {
-                                pending_shell_context.push(body);
+                                view.pending.push(body);
                                 renderer.render_info(
                                     "attached command output to next prompt (use `!!cmd` for local-only)",
                                 );
@@ -1020,7 +1047,7 @@ impl CliService {
                                     &current_model,
                                     req,
                                     &mut header,
-                                    &mut last_assistant_reply,
+                                    &mut view.reply,
                                 )
                                 .await;
                             }
@@ -1035,23 +1062,17 @@ impl CliService {
                 continue;
             }
 
-            let user_prompt = if pending_shell_context.is_empty() {
+            let user_prompt = if view.pending.is_empty() {
                 trimmed.to_string()
             } else {
-                let prefix = std::mem::take(&mut pending_shell_context).join("\n\n");
+                let prefix = std::mem::take(&mut view.pending).join("\n\n");
                 format!("[Local shell output]\n{prefix}\n\n{trimmed}")
             };
             let mut req = RunRequest::user_text(&session_id, user_prompt);
             req.read_only_mode = self.config.read_only;
             req.provider_options.reasoning_effort = reasoning_effort;
             last_exit_code = self
-                .run_interactive_turn(
-                    &renderer,
-                    &current_model,
-                    req,
-                    &mut header,
-                    &mut last_assistant_reply,
-                )
+                .run_interactive_turn(&renderer, &current_model, req, &mut header, &mut view.reply)
                 .await;
         }
         last_exit_code

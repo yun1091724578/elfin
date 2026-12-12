@@ -311,6 +311,290 @@ pub const VERIFIED_DEEPSWE_TASKS: &[SweTaskSpec] = &[
         cargo_new_args: &[],
         cargo_base_args: &[],
     },
+    SweTaskSpec {
+        task_id: "adaptix-name-mapping-aliases",
+        split: "heldout",
+        language: "python",
+        repo_url: "https://github.com/reagento/adaptix",
+        base_commit: "a691069fcadf9131e5f7a5a130a022dc678f3e1d",
+        pip_packages: &[
+            "-e",
+            ".",
+            "-e",
+            "tests/tests_helpers",
+            "pytest",
+            "setuptools",
+        ],
+        new_test_paths: &["tests/integration/morphing/test_aliases.py"],
+        base_test_paths: &["tests/integration/morphing/test_basics.py"],
+        cargo_setup_args: &[],
+        cargo_new_args: &[],
+        cargo_base_args: &[],
+    },
+    SweTaskSpec {
+        task_id: "bandit-interprocedural-taint-checks",
+        split: "heldout",
+        language: "python",
+        repo_url: "https://github.com/PyCQA/bandit",
+        base_commit: "b46fa3a2723635aa29cc012538df4867ac2ac006",
+        pip_packages: &[
+            "-e",
+            ".",
+            "pytest",
+            "testtools",
+            "fixtures",
+            "PyYAML",
+            "tomli",
+            "stevedore",
+            "rich",
+            "pbr",
+            "setuptools",
+        ],
+        new_test_paths: &["tests/functional/test_taint_new.py"],
+        base_test_paths: &[
+            "tests/unit/core/test_issue.py",
+            "tests/unit/core/test_blacklisting.py",
+        ],
+        cargo_setup_args: &[],
+        cargo_new_args: &[],
+        cargo_base_args: &[],
+    },
+    SweTaskSpec {
+        task_id: "bandit-structured-nosec-directives",
+        split: "heldout",
+        language: "python",
+        repo_url: "https://github.com/PyCQA/bandit",
+        base_commit: "b46fa3a2723635aa29cc012538df4867ac2ac006",
+        pip_packages: &[
+            "-e",
+            ".",
+            "pytest",
+            "testtools",
+            "fixtures",
+            "PyYAML",
+            "tomli",
+            "stevedore",
+            "rich",
+            "pbr",
+            "setuptools",
+        ],
+        new_test_paths: &["tests/unit/core/test_nosec_directives.py"],
+        base_test_paths: &[
+            "tests/unit/core/test_issue.py",
+            "tests/unit/core/test_blacklisting.py",
+        ],
+        cargo_setup_args: &[],
+        cargo_new_args: &[],
+        cargo_base_args: &[],
+    },
+    SweTaskSpec {
+        task_id: "vulture-persistent-analysis-cache",
+        split: "heldout",
+        language: "python",
+        repo_url: "https://github.com/jendrikseipp/vulture",
+        base_commit: "1eb212f0a0707ad6f4c720bb2010c2b7517cf0f9",
+        pip_packages: &["-e", ".", "pytest", "setuptools", "pint"],
+        new_test_paths: &["tests/test_cache.py"],
+        base_test_paths: &["tests/test_confidence.py"],
+        cargo_setup_args: &[],
+        cargo_new_args: &[],
+        cargo_base_args: &[],
+    },
+    SweTaskSpec {
+        task_id: "tomlkit-toml-table-converters",
+        split: "heldout",
+        language: "python",
+        repo_url: "https://github.com/python-poetry/tomlkit",
+        base_commit: "dd05eebc8ed9e30fc6c223088a5a450cb54c1cab",
+        pip_packages: &["-e", ".", "pytest", "poetry-core", "editables"],
+        new_test_paths: &["tests/test_convert.py"],
+        base_test_paths: &["tests/test_api.py"],
+        cargo_setup_args: &[],
+        cargo_new_args: &[],
+        cargo_base_args: &[],
+    },
+    SweTaskSpec {
+        task_id: "sqlite-utils-safe-import-checkpoints",
+        split: "heldout",
+        language: "python",
+        repo_url: "https://github.com/simonw/sqlite-utils",
+        base_commit: "8d74ffc93292c604d5827e2b44fffedca0c28c19",
+        pip_packages: &[
+            "-e",
+            ".",
+            "pytest",
+            "click",
+            "click-default-group",
+            "pluggy",
+            "python-dateutil",
+            "sqlite-fts4",
+            "tabulate",
+            "hypothesis",
+            "setuptools",
+        ],
+        new_test_paths: &["tests/test_safe_bulk_import.py"],
+        base_test_paths: &["tests/test_lookup.py"],
+        cargo_setup_args: &[],
+        cargo_new_args: &[],
+        cargo_base_args: &[],
+    },
+    SweTaskSpec {
+        task_id: "gql-incremental-graphql-delivery",
+        split: "heldout",
+        language: "python",
+        repo_url: "https://github.com/graphql-python/gql",
+        base_commit: "f07c89f8f065010a36b4263eded209b2b1d37063",
+        pip_packages: &[
+            "-e",
+            ".",
+            "pytest",
+            "pytest-asyncio",
+            "aiohttp",
+            "httpx",
+            "requests",
+            "websockets",
+            "setuptools",
+        ],
+        new_test_paths: &["tests/test_incremental_delivery.py"],
+        base_test_paths: &["tests/test_graphql_request.py"],
+        cargo_setup_args: &[],
+        cargo_new_args: &[],
+        cargo_base_args: &[],
+    },
+    SweTaskSpec {
+        task_id: "ipython-session-bundle-replay",
+        split: "heldout",
+        language: "python",
+        repo_url: "https://github.com/ipython/ipython",
+        base_commit: "0bb317d10fdcb3aa13beb1031d5f10e5b821203b",
+        pip_packages: &["-e", ".", "pytest", "testpath", "pickleshare", "setuptools"],
+        new_test_paths: &["tests/test_session_bundle.py"],
+        base_test_paths: &["tests/test_events.py", "tests/test_capture.py"],
+        cargo_setup_args: &[],
+        cargo_new_args: &[],
+        cargo_base_args: &[],
+    },
+    SweTaskSpec {
+        task_id: "kombu-single-active-consumer-priority",
+        split: "heldout",
+        language: "python",
+        repo_url: "https://github.com/celery/kombu",
+        base_commit: "3c5c1bd86376ee73d52a4cc770bdaeab15bbc2f3",
+        pip_packages: &[
+            "-e",
+            ".",
+            "pytest",
+            "pytz",
+            "PyYAML",
+            "msgpack",
+            "hypothesis",
+            "setuptools",
+        ],
+        new_test_paths: &["t/unit/transport/virtual/test_sac_priority.py"],
+        base_test_paths: &["t/unit/transport/virtual/test_base.py"],
+        cargo_setup_args: &[],
+        cargo_new_args: &[],
+        cargo_base_args: &[],
+    },
+    SweTaskSpec {
+        task_id: "kombu-virtual-queue-dead-lettering",
+        split: "heldout",
+        language: "python",
+        repo_url: "https://github.com/celery/kombu",
+        base_commit: "3c5c1bd86376ee73d52a4cc770bdaeab15bbc2f3",
+        pip_packages: &[
+            "-e",
+            ".",
+            "pytest",
+            "pytz",
+            "PyYAML",
+            "msgpack",
+            "hypothesis",
+            "setuptools",
+        ],
+        new_test_paths: &["t/unit/transport/virtual/test_dlx_ttl.py"],
+        base_test_paths: &["t/unit/transport/virtual/test_base.py"],
+        cargo_setup_args: &[],
+        cargo_new_args: &[],
+        cargo_base_args: &[],
+    },
+    SweTaskSpec {
+        task_id: "mnamer-daemon-watch-lifecycle",
+        split: "heldout",
+        language: "python",
+        repo_url: "https://github.com/jkwill87/mnamer",
+        base_commit: "73f5b537c8cad998e8e6d6bc40ad60e2e23bf268",
+        pip_packages: &["-e", ".", "pytest"],
+        new_test_paths: &["tests/e2e/test_watch_folder_daemon_mode.py"],
+        base_test_paths: &["tests/local/test_argument.py"],
+        cargo_setup_args: &[],
+        cargo_new_args: &[],
+        cargo_base_args: &[],
+    },
+    SweTaskSpec {
+        task_id: "mobly-grouped-test-barriers",
+        split: "heldout",
+        language: "python",
+        repo_url: "https://github.com/google/mobly",
+        base_commit: "ec052921917ef201e73cc8e275dc91c5706b345f",
+        pip_packages: &[
+            "-e",
+            ".",
+            "pytest",
+            "portpicker",
+            "pyyaml",
+            "mock",
+            "pytz",
+            "setuptools",
+        ],
+        new_test_paths: &["tests/mobly/execution_phases_test.py"],
+        base_test_paths: &["tests/mobly/base_test_test.py"],
+        cargo_setup_args: &[],
+        cargo_new_args: &[],
+        cargo_base_args: &[],
+    },
+    SweTaskSpec {
+        task_id: "returns-validated-error-accumulation",
+        split: "heldout",
+        language: "python",
+        repo_url: "https://github.com/dry-python/returns",
+        base_commit: "41607fae1289de2787523c452d75212206b9c7c0",
+        pip_packages: &[
+            "-e",
+            ".",
+            "pytest",
+            "pytest-subtests",
+            "hypothesis",
+            "anyio",
+            "poetry-core",
+            "editables",
+        ],
+        new_test_paths: &["tests/test_validated"],
+        base_test_paths: &["tests/test_result/test_result_bind.py"],
+        cargo_setup_args: &[],
+        cargo_new_args: &[],
+        cargo_base_args: &[],
+    },
+    SweTaskSpec {
+        task_id: "textual-kitty-key-phases",
+        split: "heldout",
+        language: "python",
+        repo_url: "https://github.com/Textualize/textual",
+        base_commit: "9737a5ab723f79e59f0a83eb036a3d15fad6b054",
+        pip_packages: &[
+            "-e",
+            ".",
+            "pytest",
+            "pytest-asyncio",
+            "poetry-core",
+            "editables",
+        ],
+        new_test_paths: &["tests/test_kitty_keyboard_protocol.py"],
+        base_test_paths: &["tests/test_log.py"],
+        cargo_setup_args: &[],
+        cargo_new_args: &[],
+        cargo_base_args: &[],
+    },
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -341,7 +625,7 @@ impl Default for SweStrategyProfile {
             name: "default".to_string(),
             system_prompt_template: None,
             extra_system_guidance: None,
-            enable_soft_budget_notices: true,
+            enable_soft_budget_notices: false,
             soft_budget_warn_pct: 75,
             soft_budget_final_pct: 90,
             default_shell_timeout_ms: 30_000,
@@ -408,10 +692,10 @@ impl SweStrategyProfile {
                 "You are an autonomous software engineer solving a real repository issue in a clean workspace on {shell_platform}.\n\
                 Rules:\n\
                 1. On large files (>300 lines), call `read_file` with `outline: true` first to locate classes/functions, then read targeted `offset`/`limit` ranges; use `search_files` (with `context_lines`), batch independent read-only calls in parallel, and avoid re-reading unchanged files.\n\
-                2. On Windows `cmd.exe`, NEVER run Unix utilities (`ls`, `grep`, `cat`, `head`, `sed`, `find`) or bash syntax; use `write_file` to create new files or temporary `.py` debug scripts, `edit_file` (with `edits` array for multi-hunk) for partial edits, and `shell` for targeted Python/pytest commands. The workspace is strictly offline: NEVER run `pip install`, `pip download`, network commands, unrequested linters (`ruff`/`mypy`/`flake8`), or unrelated doc/changelog edits (`CHANGELOG.md`).\n\
+                2. On Windows `cmd.exe`, NEVER run Unix utilities (`ls`, `grep`, `cat`, `head`, `sed`, `find`) or bash syntax; use `edit_file` (with `edits` array for multi-hunk) or `apply_patch` for edits, `write_file` for new source/test files, and `shell` with `stdin` (e.g. `command: '<python> -'`, `stdin: '<multi-line script>'`) for quick one-turn verification probes without creating scratch files. The workspace is strictly offline: NEVER run `pip install`, `pip download`, network commands, `git fsck`/reflog archaeology, unrequested linters (`ruff`/`mypy`/`flake8`), or unrelated doc/changelog edits (`CHANGELOG.md`).\n\
                 3. NEVER run a bare whole-repo `pytest` (it can hang or exhaust wall-time budget); always pass explicit test paths with `-x --maxfail=5` and `timeout_ms <= 60000` (hard cap {}ms).\n\
-                4. Start implementing promptly (<=10 exploration turns); before wrapping up, re-read the task requirements line by line and verify every edge case, boundary condition, and exception type; heed any `<budget_notice>` checkpoints.\n\
-                5. NEVER run `git commit`, `git checkout -b`, or modify git history; delete all temporary scratch scripts, run `git status --short`, and re-run targeted + base tests before finishing.",
+                4. Check the requested behavior and relevant existing behavior. Report any limitations honestly.\n\
+                5. Respect the requested delivery format; delete any temporary scratch scripts, run `git status --short`, and re-run both targeted new tests AND relevant existing tests for modified modules before finishing.",
                 self.max_shell_timeout_ms
             )
         };
@@ -428,6 +712,9 @@ impl SweStrategyProfile {
 
 #[derive(Debug, Clone)]
 pub struct SweEvalConfig {
+    pub pi_cli: Option<PathBuf>,
+    pub external_agent: Option<String>,
+    pub artifact_dir: Option<PathBuf>,
     pub bench_tasks_root: PathBuf,
     pub split: SweSplit,
     pub task_filter: Vec<String>,
@@ -449,6 +736,9 @@ impl Default for SweEvalConfig {
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(r"E:\code\bench\deep-swe\tasks"));
         Self {
+            pi_cli: None,
+            external_agent: None,
+            artifact_dir: None,
             bench_tasks_root,
             split: SweSplit::All,
             task_filter: Vec::new(),
@@ -461,6 +751,34 @@ impl Default for SweEvalConfig {
             strategy: SweStrategyProfile::default(),
         }
     }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SweTaskAttribution {
+    pub setup_ms: u64,
+    pub model_ms: u64,
+    pub tool_ms: u64,
+    pub verify_ms: u64,
+    /// Tool start only. The edit may subsequently fail.
+    #[serde(
+        default,
+        alias = "first_write_turn",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub first_write_attempt_turn: Option<u32>,
+    /// Timing diagnostic only. Acceptance is evaluated independently in the verifier.
+    #[serde(
+        default,
+        alias = "first_verify_turn",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub first_shell_after_write_attempt_turn: Option<u32>,
+    #[serde(default)]
+    pub compaction_count: u32,
+    #[serde(default)]
+    pub compaction_uncached_tokens: u64,
+    #[serde(default)]
+    pub budget_rejected_tool_calls: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -506,11 +824,15 @@ pub struct SweTaskResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub final_assistant_excerpt: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attribution: Option<SweTaskAttribution>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SweEvalReport {
+    #[serde(default)]
+    pub agent: String,
     pub split: String,
     pub model: String,
     pub tasks_total: usize,

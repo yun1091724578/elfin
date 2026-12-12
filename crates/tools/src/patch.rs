@@ -121,6 +121,22 @@ enum PatchCancel {
     Unknown(String),
 }
 
+/// Reuse the real patch grammar for preflight instead of scanning user text for headers.
+pub(crate) fn patch_paths(raw: &str) -> Vec<String> {
+    if raw.len() > MAX_PATCH_INPUT_BYTES {
+        return Vec::new();
+    }
+    parse_patch(raw)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|op| match op {
+            PatchOp::Add { path, .. } | PatchOp::Update { path, .. } | PatchOp::Delete { path } => {
+                path
+            }
+        })
+        .collect()
+}
+
 fn parse_patch(raw: &str) -> Result<Vec<PatchOp>, String> {
     let norm = normalize_lf(raw);
     let lines: Vec<&str> = norm.split('\n').collect();

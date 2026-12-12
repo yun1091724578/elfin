@@ -11,6 +11,34 @@ use std::process::{Command, Stdio};
 const MAX_QUICK_SHELL_BYTES: usize = 32 * 1024;
 
 impl CliService {
+    /// Validate before transferring ownership of transient UI state.
+    pub(crate) async fn validate_session_target(
+        &self,
+        id: &str,
+        must_exist: bool,
+    ) -> Result<(), String> {
+        if must_exist {
+            let list = self
+                .engine
+                .list_sessions_with(self.engine_call_opts())
+                .await
+                .map_err(|e| engine_error_message(&e))?;
+            if !list.session_ids.iter().any(|s| s == id) {
+                return Err(format!("session {id} not found"));
+            }
+        }
+        self.engine
+            .get_session_with(
+                elfin_ir::SessionRequest {
+                    session_id: id.to_owned(),
+                },
+                self.engine_call_opts(),
+            )
+            .await
+            .map_err(|e| engine_error_message(&e))?;
+        Ok(())
+    }
+
     /// Handle `Ctrl+O` or `/expand [id|all]` for inspecting collapsed thinking & tool-call steps.
     pub(crate) async fn handle_expand_command(&self, renderer: &Renderer, arg: Option<String>) {
         let items = renderer.folds().snapshot();

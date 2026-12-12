@@ -198,7 +198,7 @@ impl Renderer {
                     "elfin cli | model={model} | session={session_id} | perm={perm} | workspace={ws}{iso}{ro}\n"
                 ));
                 self.io.write_out(
-                    "Commands: /help | /expand | /permissions | /settings | /model <id> | /thinking | /mode <tui|cli|auto> | /clear | /sessions | /fork <id> | /delete <id> | /reset | /exit\n\n",
+                    "Commands: /help | /expand | /permissions | /settings | /model <id> | /thinking | /mode <tui|cli|auto> | /clear | /new | /sessions | /fork <id> | /delete <id> | /reset | /exit\n\n",
                 );
                 self.io.flush();
             }
@@ -225,7 +225,7 @@ impl Renderer {
                     state.total_in, state.total_out, state.total_cache_read, hit, state.total_turns
                 );
                 let line3 =
-                    "cmds: /help  /expand  /permissions  /settings  /model <id>  /clear  /exit  (Ctrl+O: expand, Shift+Tab: perm, Esc: stop)";
+                    "cmds: /help  /expand  /permissions  /settings  /model <id>  /new  /clear  /exit  (Ctrl+O: expand, Shift+Tab: perm, Esc: stop)";
                 let width = display_width(&line1)
                     .max(display_width(&line2))
                     .max(display_width(line3))

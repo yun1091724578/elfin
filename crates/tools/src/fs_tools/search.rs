@@ -60,7 +60,7 @@ pub(crate) fn search_files_spec() -> ToolSpec {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SearchFilesArgs {
-    #[serde(default)]
+    #[serde(default, alias = "pattern")]
     query: Option<String>,
     #[serde(default)]
     regex: bool,

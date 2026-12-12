@@ -249,6 +249,7 @@ const INTRA_CRATE_MODULE_TIERS: &[ModuleTierSpec] = &[
     mod_tier("tools", "mcp", 5),
     mod_tier("tools", "write_tool", 5),
     mod_tier("tools", "patch", 5),
+    mod_tier("tools", "instructions", 5),
     mod_tier("tools", "builtins", 6),
     mod_tier("tools", "service", 7),
     mod_tier("tools", "composite", 8),
@@ -261,6 +262,7 @@ const INTRA_CRATE_MODULE_TIERS: &[ModuleTierSpec] = &[
     mod_tier("session", "jsonl::codec", 2),
     mod_tier("session", "jsonl::artifacts", 3),
     mod_tier("session", "jsonl", 4),
+    mod_tier("session", "workspace", 5),
     mod_tier("session", "service", 5),
     mod_tier("session", "plugin", 6),
     // --- engine ---

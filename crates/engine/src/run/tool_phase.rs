@@ -627,9 +627,10 @@ async fn handle_segment_selection(
         }
         Ok(Some((idx, Some(exec)))) => {
             state.budget.record_tool_outcome(
-                env.catalog.get(&exec.message.tool_name),
+                env.catalog
+                    .get(&exec.message.tool_name)
+                    .is_some_and(|spec| !spec.read_only),
                 exec.message.is_error,
-                exec.metadata.as_ref(),
             );
             state
                 .sink

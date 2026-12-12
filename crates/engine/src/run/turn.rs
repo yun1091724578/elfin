@@ -62,6 +62,31 @@ pub(crate) async fn prepare_run_resources(
     };
     let catalog = catalog_res
         .map_err(|err| Box::new(crate::run::settle::Settlement::failed(err, None, None)))?;
+    if let Some(resolve) = plan
+        .run_prompt
+        .clone()
+        .filter(|_| plan.requested_system_prompt.is_none())
+    {
+        let specs = catalog
+            .definitions
+            .iter()
+            .filter_map(|d| catalog.get(&d.name).cloned())
+            .collect();
+        let read_only = catalog.read_only_mode;
+        let cancel = state.budget.child_cancel();
+        let prompt = tokio::select! {
+            biased;
+            _ = state.budget.cancelled() => return Err(Box::new(crate::run::settle::Settlement::cancelled(None, None))),
+            _ = state.budget.wait_wall_deadline() => {
+                cancel.cancel();
+                return Err(Box::new(crate::run::settle::Settlement::budget_exceeded(BudgetExceededReason::WallTime, None)));
+            }
+            value = corin::core::run_blocking_io(cancel.clone(), move |_| resolve(specs, read_only)) => value,
+        }.map_err(|err| Box::new(crate::run::settle::Settlement::failed(
+            EngineError::protocol(format!("prepare run prompt: {err}")), None, None)))?;
+        state.journal.refresh_prompt(prompt);
+        state.usage_checkpoint = state.journal.usage_checkpoint().cloned();
+    }
     let (ctx_win, max_out) = resolve_model_context_limits(
         ctx,
         plan.model_alias.as_deref(),

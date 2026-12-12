@@ -7,7 +7,9 @@
 //!   synchronous helpers offloaded via `corin::core::run_blocking_io`.
 //! - Zero `.spawn()` / `tokio::spawn()` / `tokio::task::spawn_blocking()` calls.
 
+mod external;
 mod meta_loop;
+mod pi;
 mod runner;
 #[cfg(test)]
 mod tests;

@@ -457,6 +457,9 @@ pub(crate) fn has_unquoted_redirect_or_substitution(command: &str) -> bool {
 /// prompting (eliminating approval fatigue for everyday diagnostic commands like `git status`,
 /// `git diff`, `git log`, `rg`, `ls`, `dir`, `rustc --version`).
 pub fn is_safe_readonly_shell_command(arguments: &Value, extra_deny_paths: &[String]) -> bool {
+    if arguments.get("argv").is_some() {
+        return false;
+    }
     if arguments
         .get("env")
         .and_then(Value::as_object)

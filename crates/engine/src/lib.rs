@@ -27,6 +27,7 @@ pub use error::{
     EngineResult,
 };
 pub use plugin::EnginePlugin;
+pub use policy::RunPrompt;
 pub use policy::{
     build_default_tool_policy, AllowAllToolPolicy, ApprovalContract, ApprovalContractClient,
     ApprovalContractService, ApprovalDecision, ApprovalProvider, CompactionDecision,

@@ -13,9 +13,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
+pub(crate) const MAX_SHELL_STDIN_BYTES: usize = 256 * 1024;
+
 pub(crate) struct TempOutputFiles {
     pub(crate) stdout_path: PathBuf,
     pub(crate) stderr_path: PathBuf,
+    pub(crate) stdin_path: Option<PathBuf>,
 }
 
 impl TempOutputFiles {
@@ -46,6 +49,7 @@ impl TempOutputFiles {
                 Self {
                     stdout_path,
                     stderr_path,
+                    stdin_path: None,
                 },
                 out_file,
                 err_file,
@@ -54,6 +58,40 @@ impl TempOutputFiles {
         Err(std::io::Error::new(
             std::io::ErrorKind::AlreadyExists,
             "failed to allocate unique shell temp output files",
+        ))
+    }
+
+    pub(crate) fn attach_stdin(&mut self, data: &[u8]) -> std::io::Result<File> {
+        use std::io::Write;
+        let pid = std::process::id();
+        let dir = std::env::temp_dir();
+        for _ in 0..32 {
+            let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = dir.join(format!("elfin_shell_{pid}_{seq}_in.tmp"));
+            let mut f = match open_temp_output_file(&path) {
+                Ok(f) => f,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            };
+            if let Err(e) = f.write_all(data).and_then(|_| f.flush()) {
+                drop(f);
+                let _ = std::fs::remove_file(&path);
+                return Err(e);
+            }
+            drop(f);
+            let read_file = match File::open(&path) {
+                Ok(rf) => rf,
+                Err(e) => {
+                    let _ = std::fs::remove_file(&path);
+                    return Err(e);
+                }
+            };
+            self.stdin_path = Some(path);
+            return Ok(read_file);
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "failed to allocate unique shell temp stdin file",
         ))
     }
 }
@@ -73,6 +111,9 @@ impl Drop for TempOutputFiles {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.stdout_path);
         let _ = std::fs::remove_file(&self.stderr_path);
+        if let Some(p) = &self.stdin_path {
+            let _ = std::fs::remove_file(p);
+        }
     }
 }
 
@@ -296,6 +337,33 @@ fn apply_shell_env(
     }
 }
 
+/// Same execution envelope as shell mode, with no command-line interpretation.
+pub(crate) fn build_direct_command(
+    executable: &str,
+    argv: &[String],
+    cwd: &Path,
+    cfg: &ToolsPluginConfig,
+    extra_env: &BTreeMap<String, String>,
+    stdout: File,
+    stderr: File,
+) -> Command {
+    let mut cmd = Command::new(executable);
+    #[cfg(windows)]
+    let cwd = strip_windows_verbatim_prefix(cwd);
+    cmd.args(argv)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(stdout)
+        .stderr(stderr);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    apply_shell_env(&mut cmd, cfg, extra_env);
+    cmd
+}
+
 #[cfg(windows)]
 pub(crate) fn build_shell_command(
     command: &str,
@@ -490,7 +558,7 @@ fn trim_leading_utf8_continuations(bytes: &[u8]) -> &[u8] {
 }
 
 /// Read up to `max_bytes` from a temporary output file, keeping head + tail when oversized.
-pub(crate) fn read_bounded_file(path: &Path, max_bytes: usize) -> String {
+pub(crate) fn read_bounded_file(path: &Path, max_bytes: usize, tail_only: bool) -> String {
     let Ok(mut file) = File::open(path) else {
         return String::new();
     };
@@ -502,7 +570,7 @@ pub(crate) fn read_bounded_file(path: &Path, max_bytes: usize) -> String {
         let buf = read_up_to(&mut file, max_bytes);
         return decode_shell_bytes(&buf);
     }
-    let head_len = max_bytes / 5;
+    let head_len = if tail_only { 0 } else { max_bytes / 5 };
     let tail_len = max_bytes.saturating_sub(head_len);
     let head = read_up_to(&mut file, head_len);
     let tail = if tail_len > 0
@@ -524,8 +592,19 @@ pub(crate) fn read_bounded_file(path: &Path, max_bytes: usize) -> String {
     )
 }
 
-pub(crate) fn format_shell_output(exit_code: i32, stdout: &str, stderr: &str) -> String {
-    let mut out = format!("exit_code: {exit_code}");
+pub(crate) fn format_shell_output(
+    exit_code: Option<i32>,
+    stdout: &str,
+    stderr: &str,
+    direct: bool,
+) -> String {
+    let scope = if direct {
+        "process"
+    } else {
+        "shell (individual stage statuses unknown)"
+    };
+    let code = exit_code.map_or_else(|| "unavailable".to_owned(), |v| v.to_string());
+    let mut out = format!("exit_code: {code}\nexit_scope: {scope}");
     if !stdout.is_empty() {
         out.push_str("\n--- stdout ---\n");
         out.push_str(stdout.trim_end_matches(['\r', '\n']));
@@ -534,7 +613,9 @@ pub(crate) fn format_shell_output(exit_code: i32, stdout: &str, stderr: &str) ->
         out.push_str("\n--- stderr ---\n");
         out.push_str(stderr.trim_end_matches(['\r', '\n']));
     }
-    out.push_str(&shell_exit_hint(exit_code, stdout, stderr));
+    if let Some(exit_code) = exit_code.filter(|_| !direct) {
+        out.push_str(&shell_exit_hint(exit_code, stdout, stderr));
+    }
     out
 }
 
@@ -568,7 +649,7 @@ pub(crate) fn shell_exit_hint(exit_code: i32, stdout: &str, stderr: &str) -> Str
     }
     let combined_lower = format!("{stdout}\n{stderr}").to_lowercase();
     if is_missing_optional_linter(&combined_lower) {
-        return "\n[hint: optional linter/formatter is not installed in this environment; skip it and rely on the project's test suite]"
+        return "\n[hint: optional linter/formatter is not installed in this environment; check the selected environment before drawing conclusions]"
             .to_string();
     }
     if combined_lower.contains("no module named") {
@@ -586,7 +667,7 @@ pub(crate) fn shell_exit_hint(exit_code: i32, stdout: &str, stderr: &str) -> Str
             .to_string();
     }
     if combined_lower.contains("syntaxerror") && combined_lower.contains("file \"<string>\"") {
-        return "\n[hint: inline `python -c` syntax error — avoid stuffing multi-line Python or `\\n` into a single-line cmd.exe command; write a temporary `.py` file with `write_file` and run it instead]"
+        return "\n[hint: inline `python -c` syntax error — avoid stuffing multi-line Python or `\\n` into a single-line cmd.exe command; pass the script via stdin to python - or write a temporary `.py` file with `write_file` and run it instead]"
             .to_string();
     }
     if combined_lower.contains("the syntax of the command is incorrect")
@@ -656,5 +737,24 @@ mod tests {
         assert_eq!(off4, 8);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn temp_output_files_attach_stdin_writes_multiline_payload_and_cleans_up_on_drop() {
+        let (mut temps, _out, _err) = TempOutputFiles::create().expect("create temp files");
+        let payload = "line1\nline2\n中文\n";
+        let mut reader = temps
+            .attach_stdin(payload.as_bytes())
+            .expect("attach stdin");
+        let stdin_path = temps.stdin_path.clone().expect("stdin path recorded");
+        let mut got = String::new();
+        reader.read_to_string(&mut got).expect("read stdin file");
+        assert_eq!(got, payload);
+        drop(reader);
+        drop(temps);
+        assert!(
+            !stdin_path.exists(),
+            "temp stdin file must be unlinked on drop"
+        );
     }
 }

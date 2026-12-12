@@ -8,6 +8,7 @@ mod codec;
 pub use artifacts::{
     compute_artifact_id, DEFAULT_READ_ARTIFACT_BYTES, MAX_ARTIFACT_BYTES, MAX_READ_ARTIFACT_BYTES,
 };
+pub(crate) use codec::sha256;
 pub(crate) use codec::validate_session_id;
 pub use codec::{encode_session_filename, JSONL_SCHEMA_VERSION};
 

@@ -443,7 +443,15 @@ pub fn format_approval_preview(tool_name: &str, args: &serde_json::Value) -> Opt
         }
         "shell" => {
             if let Some(cmd) = args.get("command").and_then(|v| v.as_str()) {
-                out.push(preview_line("$", cmd));
+                if let Some(argv) = args.get("argv") {
+                    out.push(format!(
+                        "  [direct] {} {}",
+                        sanitize_terminal_text(&serde_json::json!(cmd).to_string()),
+                        sanitize_terminal_text(&argv.to_string())
+                    ));
+                } else {
+                    out.push(preview_line("$", cmd));
+                }
             }
         }
         _ => {}

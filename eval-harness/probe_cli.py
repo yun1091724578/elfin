@@ -1,0 +1,461 @@
+"""Local integration probe for Elfin's transmitted context. No model or real workspace."""
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+
+class Stub(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        self.server.requests.append(body)
+        if len(self.server.requests) <= self.server.read_count:
+            name, arguments = self.server.steps[len(self.server.requests) - 1]
+            call = {
+                "index": 0,
+                "id": "call_read_" + str(len(self.server.requests)),
+                "type": "function",
+                "function": {"name": name, "arguments": json.dumps(arguments)},
+            }
+            delta, reason = {"role": "assistant", "tool_calls": [call]}, "tool_calls"
+        else:
+            delta, reason = {"role": "assistant", "content": "ok"}, "stop"
+        chunks = [
+            {
+                "id": "probe",
+                "model": "probe",
+                "object": "chat.completion.chunk",
+                "choices": [{"index": 0, "delta": d, "finish_reason": f}],
+            }
+            for d, f in [(delta, None), ({}, reason)]
+        ]
+        data = (
+            "".join("data: " + json.dumps(c) + "\n\n" for c in chunks) + "data: [DONE]\n\n"
+        ).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+
+def probe(exe, root, server):
+    a, b = root / "alpha", root / "bravo"
+    for d, token in [(a, "RULE_ALPHA"), (b, "RULE_BRAVO")]:
+        (d / "sub").mkdir(parents=True)
+        (d / "AGENTS.md").write_text(token, encoding="utf-8")
+        (d / "sub" / "AGENTS.md").write_text("RULE_CHILD", encoding="utf-8")
+        (d / "sub" / "file.txt").write_text("CONTENT_" + token[5:], encoding="utf-8")
+
+    def run(
+        label,
+        ws,
+        prompt,
+        *extra,
+        read=False,
+        interactive=False,
+        steps=None,
+        reject=False,
+    ):
+        server.requests = []
+        server.steps = steps or [("read_file", {"path": "sub/file.txt"})] * int(read)
+        server.read_count = len(server.steps)
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if k.upper() in {"PATH", "PATHEXT", "WINDIR", "SYSTEMROOT", "TEMP", "TMP", "COMSPEC"}
+        }
+        env.update(HOME=str(root), USERPROFILE=str(root), NO_PROXY="127.0.0.1,localhost")
+        cmd = [
+            str(exe),
+            "--settings",
+            str(root / "unused.json"),
+            "--provider",
+            "openai",
+            "--api",
+            "openai-completions",
+            "--model",
+            "probe",
+            "--api-key",
+            "local-probe",
+            "--base-url",
+            f"http://127.0.0.1:{server.server_port}/v1",
+            "--workspace",
+            str(ws),
+            "--session-dir",
+            str(root / "sessions"),
+            "--json",
+            *extra,
+            "-p",
+            prompt,
+        ]
+        if interactive:
+            cmd = cmd[:-2]
+        p = subprocess.run(
+            cmd,
+            env=env,
+            cwd=ws,
+            capture_output=True,
+            check=False,
+            timeout=35,
+            input=(prompt + "\n/exit\n").encode() if interactive else None,
+        )
+        if reject:
+            assert p.returncode and not server.requests, (label, p.returncode)
+            return
+        if p.returncode or len(server.requests) != server.read_count + 1:
+            raise RuntimeError(
+                (
+                    label,
+                    p.returncode,
+                    p.stderr.decode(errors="replace")[:350],
+                    p.stdout.decode(errors="replace")[-450:],
+                )
+            )
+        saved_to = []
+        for fn in (root / "sessions").rglob("*.jsonl"):
+            records = [json.loads(line) for line in fn.read_text(encoding="utf-8-sig").splitlines()]
+            if any("PENDING_SIDE" in json.dumps(r.get("messages", [])) for r in records):
+                saved_to.append(records[0]["session_id"])
+        msg = server.requests[-1]["messages"]
+        sysmsg = "\n".join(str(m["content"]) for m in msg if m["role"] in ("system", "developer"))
+        full = json.dumps(msg)
+        tools = {t["function"]["name"] for t in server.requests[-1].get("tools", [])}
+        if steps:
+            return [str(m["content"]) for m in msg if m["role"] == "tool"]
+        return {
+            "case": label,
+            "root_correct": ws.name in sysmsg,
+            "rules": [
+                s
+                for s in (
+                    "RULE_ALPHA",
+                    "RULE_BRAVO",
+                    "RULE_CHANGED",
+                    "RULE_CHILD",
+                    "RULE_END",
+                    "MANUAL_SYSTEM",
+                )
+                if s in full
+            ],
+            "prior_alpha_user": "ALPHA_PRIVATE" in full,
+            "read_bravo": "CONTENT_BRAVO" in full,
+            "system_shell_enabled": "(enabled)" in sysmsg,
+            "tool_shell": "shell" in tools,
+            "system_read_only": "mode=read-only" in sysmsg,
+            "tool_edit": "edit_file" in tools,
+            "pending_marker": "PENDING_SIDE" in full,
+            "sessions_with_saved_marker": sorted(saved_to),
+            "budget_notice": "<budget_notice" in full,
+            "reserves_turns": "reserve the final 2-3 turns" in full,
+        }
+
+    out = [run("A_default", a, "ALPHA_PRIVATE")]
+    out.append(run("B_default_read", b, "BRAVO_REQUEST", read=True))
+    out.append(
+        run(
+            "B_clean_readonly",
+            b,
+            "inspect",
+            "--session-id",
+            "clean",
+            "--read-only",
+            read=True,
+        )
+    )
+    out.append(run("B_clean_normal", b, "inspect", "--session-id", "normal", read=True))
+    (b / "AGENTS.md").write_text("RULE_CHANGED", encoding="utf-8")
+    out.append(run("B_rules_changed", b, "inspect", "--session-id", "normal"))
+    out.append(
+        run(
+            "B_new_system",
+            b,
+            "inspect",
+            "--session-id",
+            "normal",
+            "--system",
+            "MANUAL_SYSTEM",
+        )
+    )
+    (b / "AGENTS.md").write_text("RULE_CHANGED\n" + "x" * 4200 + "\nRULE_END", encoding="utf-8")
+    out.append(run("B_long_root", b, "inspect", "--session-id", "long", read=True))
+    out.append(
+        run(
+            "B_bounded_readonly",
+            b,
+            "inspect",
+            "--session-id",
+            "short",
+            "--read-only",
+            "--max-turns",
+            "4",
+            read=3,
+        )
+    )
+    out.append(
+        run(
+            "B_unbounded_readonly",
+            b,
+            "inspect",
+            "--session-id",
+            "unbounded",
+            "--read-only",
+            read=3,
+        )
+    )
+    out.append(
+        run(
+            "B_new_session_manual",
+            b,
+            "inspect",
+            "--session-id",
+            "manual",
+            "--system",
+            "MANUAL_SYSTEM",
+        )
+    )
+    out.append(
+        run(
+            "local_output_switch",
+            b,
+            "!echo PENDING_SIDE\n/switch other\ninspect",
+            "--session-id",
+            "start",
+            interactive=True,
+        )
+    )
+    out.append(
+        run(
+            "local_only_control",
+            b,
+            "!!echo PENDING_SIDE\n/switch different\ninspect",
+            "--session-id",
+            "start2",
+            interactive=True,
+        )
+    )
+    out.append(
+        run(
+            "shell_toggle",
+            b,
+            "/shell\ninspect",
+            "--session-id",
+            "toggle",
+            interactive=True,
+        )
+    )
+    results = {r["case"]: r for r in out}
+    for r in out:
+        assert not (r["pending_marker"] or r["sessions_with_saved_marker"]), r
+        assert not (r["budget_notice"] or r["reserves_turns"]), r
+        if r["case"] != "A_default":
+            assert not r["prior_alpha_user"] and "RULE_ALPHA" not in r["rules"], r
+        if "MANUAL_SYSTEM" not in r["rules"]:
+            assert r["root_correct"] and r["system_shell_enabled"] == r["tool_shell"], r
+        if "readonly" in r["case"]:
+            assert r["system_read_only"] and not (r["tool_shell"] or r["tool_edit"]), r
+        if r["read_bravo"]:
+            assert "RULE_CHILD" in r["rules"], r
+    assert results["A_default"]["prior_alpha_user"]
+    assert results["B_default_read"]["read_bravo"]
+    assert "RULE_BRAVO" in results["B_default_read"]["rules"]
+    assert "RULE_END" in results["B_long_root"]["rules"]
+    assert "RULE_CHANGED" in results["B_rules_changed"]["rules"]
+    assert "RULE_BRAVO" not in results["B_rules_changed"]["rules"]
+    assert "MANUAL_SYSTEM" in results["B_new_system"]["rules"]
+    assert results["B_new_session_manual"]["rules"] == ["MANUAL_SYSTEM"]
+    assert not results["shell_toggle"]["tool_shell"]
+    assert results["B_clean_normal"]["tool_edit"] and results["B_clean_normal"]["tool_shell"]
+
+    def scripted(label, steps):
+        return run(
+            label,
+            b,
+            "inspect",
+            "--permission-mode",
+            "bypass",
+            "--session-id",
+            label,
+            steps=steps,
+        )
+
+    write = ("write_file", {"path": "sub/new.txt", "content": "saved"})
+    first = scripted("first_write", [write])
+    assert "RULE_CHILD" in first[0] and not (b / "sub/new.txt").exists(), first
+    both = scripted("retry_write", [write, write])
+    assert "RULE_CHILD" in both[0] and (b / "sub/new.txt").read_text() == "saved", both
+    out.append({"case": "guidance_before_write", "passed": True})
+
+    direct = (
+        "shell",
+        {
+            "command": sys.executable,
+            "argv": ["-", "hello & world"],
+            "stdin": "import sys\nprint('x'*512)\nprint(sys.argv[1])\nsys.exit(7)\n",
+            "tail_bytes": 64,
+        },
+    )
+    report = scripted("direct_process", [direct, ("shell", {"command": "echo ok"})])
+    assert all(
+        s in report[0]
+        for s in (
+            "exit_code: 7",
+            "exit_scope: process",
+            "hello & world",
+            "bytes omitted",
+        )
+    ), report
+    assert "exit_scope: shell" in report[1], report
+    out.append({"case": "process_exit_scope", "passed": True})
+    # Simulate a flat legacy session with a known prompt, user and tool output.
+    run("source", a, "LEGACY_TEXT", "--session-id", "legacy", read=True)
+
+    def belongs_to(path, name):
+        return (
+            json.loads(path.read_text(encoding="utf-8-sig").splitlines()[0])["session_id"] == name
+        )
+
+    source = next(p for p in (root / "sessions").rglob("*.jsonl") if belongs_to(p, "legacy"))
+    flat = root / "sessions" / source.name
+    shutil.copyfile(source, flat)
+    run("legacy_not_automatic", b, "fresh", "--session-id", "legacy")
+    assert "LEGACY_TEXT" not in json.dumps(server.requests)
+    migration = ("--session-id", "imported", "--import-legacy-session", "legacy")
+    run("legacy_import", b, "migrate", *migration)
+    sent = json.dumps(server.requests[-1]["messages"])
+    assert "LEGACY_TEXT" in sent and "RULE_ALPHA" not in sent and "CONTENT_ALPHA" not in sent
+    run("legacy_no_overwrite", b, "duplicate", *migration, reject=True)
+    assert source.read_bytes() == flat.read_bytes()
+    out.append({"case": "legacy_text_only_cas", "passed": True})
+    alias = b / "sub" / ".."
+    run("canonical_alias", alias, "alias", "--session-id", "imported")
+    assert "LEGACY_TEXT" in json.dumps(server.requests)
+    run("same_id_different_root", a, "clean", "--session-id", "imported")
+    assert "LEGACY_TEXT" not in json.dumps(server.requests)
+    out.append({"case": "canonical_alias_and_named_session", "passed": True})
+
+    run(
+        "failed_resume",
+        b,
+        "!echo KEEP_ORIGINAL\n/resume absent\ninspect",
+        "--session-id",
+        "old",
+        interactive=True,
+    )
+    assert "KEEP_ORIGINAL" in json.dumps(server.requests)
+    run(
+        "reset",
+        b,
+        "!echo PENDING_SIDE\n/reset\ninspect",
+        "--session-id",
+        "old",
+        interactive=True,
+    )
+    assert "PENDING_SIDE" not in json.dumps(server.requests)
+    out.append({"case": "failed_resume_and_reset", "passed": True})
+
+    (b / "sub" / "deep").mkdir()
+    (b / "sub/deep/AGENTS.md").write_text("RULE_DEEP", encoding="utf-8")
+    patch = (
+        "apply_patch",
+        {
+            "patch": "*** Begin Patch\n*** Add File: root.txt\n+first\n*** Add File: sub/deep/second.txt\n+second\n*** End Patch"
+        },
+    )
+    first = scripted("patch_scope", [patch])
+    assert "RULE_CHILD" in first[0] and "RULE_DEEP" in first[0], first
+    assert not (b / "root.txt").exists() and not (b / "sub/deep/second.txt").exists()
+    out.append({"case": "patch_scope_before_any_change", "passed": True})
+    run(
+        "new_task",
+        b,
+        "!echo PENDING_SIDE\n/new\ninspect",
+        "--session-id",
+        "imported",
+        interactive=True,
+    )
+    sent = json.dumps(server.requests)
+    assert "LEGACY_TEXT" not in sent and "PENDING_SIDE" not in sent and "RULE_CHANGED" in sent
+    run(
+        "resume_previous",
+        b,
+        "/resume imported\nfollow up",
+        "--session-id",
+        "old",
+        interactive=True,
+    )
+    assert "LEGACY_TEXT" in json.dumps(server.requests)
+    out.append({"case": "new_and_resume", "passed": True})
+    # A single run can change its own directory rules. Observe before allowing
+    # the next mutation, without replaying identical guidance on every read.
+    target = "sub/after.txt"
+    actions = [
+        ("read_file", {"path": "sub/AGENTS.md"}),
+        ("read_file", {"path": "sub/file.txt"}),
+        ("write_file", {"path": "sub/AGENTS.md", "content": "NEW_CHILD_RULE"}),
+        ("write_file", {"path": target, "content": "updated"}),
+    ]
+    report = scripted("updated_guidance", actions)
+    assert "RULE_CHILD" not in report[1] and "NEW_CHILD_RULE" in report[3], report
+    assert not (b / target).exists()
+    out.append({"case": "in_run_guidance_update", "passed": True})
+
+    # Check real filesystem state independently of the tool's own claim.
+    create = (
+        "shell",
+        {
+            "command": sys.executable,
+            "argv": ["-"],
+            "cwd": "sub",
+            "stdin": "from pathlib import Path\nPath('out file.txt').write_text('done')\n",
+        },
+    )
+    run("denied", b, "inspect", "--session-id", "denied", steps=[create])
+    assert not (b / "sub/out file.txt").exists()
+    report = scripted("allowed", [create])
+    assert "exit_code: 0" in report[0] and (b / "sub/out file.txt").read_text() == "done"
+    assert not (b / "out file.txt").exists()
+    out.append({"case": "process_approval_and_cwd", "passed": True})
+    chat = run("chat_only", a, "chat", "--chat-only")
+    assert not chat["prior_alpha_user"] and not chat["tool_shell"] and not chat["rules"], chat
+    out.append({"case": "chat_is_separate", "passed": True})
+    restored = run("dynamic_after_override", b, "back", "--session-id", "normal")
+    assert "MANUAL_SYSTEM" not in restored["rules"] and "RULE_CHANGED" in restored["rules"], (
+        restored
+    )
+    out.append({"case": "explicit_override_expires", "passed": True})
+    (b / "AGENTS.override.md").write_bytes(b"X\n" * 18000 + b"UNSEEN_TAIL")
+    run("oversized", b, "inspect", "--session-id", "oversized")
+    sent = json.dumps(server.requests[-1]["messages"])
+    assert "line 16385" in sent and "UNSEEN_TAIL" not in sent and "RULE_CHANGED" not in sent
+    out.append({"case": "bounded_instruction_continuation", "passed": True})
+    return out
+
+
+if __name__ == "__main__":
+    if not __debug__:
+        raise SystemExit("Run without -O so the regression assertions are enabled.")
+    parser = argparse.ArgumentParser()
+    parser.add_argument("exe", type=Path)
+    args = parser.parse_args()
+    with (
+        TemporaryDirectory(prefix="elfin-evidence-") as tmp,
+        HTTPServer(("127.0.0.1", 0), Stub) as server,
+    ):
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            print(json.dumps(probe(args.exe.resolve(strict=True), Path(tmp), server), indent=2))
+        finally:
+            server.shutdown()
+            thread.join()

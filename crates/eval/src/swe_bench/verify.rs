@@ -158,7 +158,11 @@ pub(crate) fn ensure_task_cache_sync(spec: &SweTaskSpec) -> Result<(PathBuf, Pat
 
     let py = venv_python_path(&venv_dir);
     let ready_marker = venv_dir.join(".elfin-deps-ready");
-    if !(py.exists() && ready_marker.exists()) {
+    let expected_marker = spec.pip_packages.join("\n");
+    let marker_matches = std::fs::read_to_string(&ready_marker)
+        .ok()
+        .is_some_and(|actual| actual == expected_marker);
+    if !(py.exists() && marker_matches) {
         let _ = std::fs::remove_dir_all(&venv_dir);
         let mut venv_cmd = Command::new("uv");
         venv_cmd.args(["venv", "--quiet"]).arg(&venv_dir);

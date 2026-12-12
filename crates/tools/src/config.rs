@@ -65,6 +65,8 @@ pub struct ToolsPluginConfig {
     pub enable_shell: bool,
     /// Whether write tools (`edit_file`) are registered and callable (default: `true`).
     pub enable_write: bool,
+    /// Report directory-local instructions when their scope is first accessed.
+    pub project_instructions: bool,
     /// Require an existing file to be read via `read_file` before `edit_file` can modify it,
     /// and reject edits if the file was modified externally since it was last read (default: `true`).
     #[serde(default = "default_true")]
@@ -108,6 +110,7 @@ impl Default for ToolsPluginConfig {
             extra_read_roots: Vec::new(),
             enable_shell: false,
             enable_write: true,
+            project_instructions: false,
             require_read_before_edit: true,
             respect_gitignore: true,
             shell_inherit_all_env: false,
@@ -280,6 +283,7 @@ pub(crate) fn tools_config_schema_properties() -> serde_json::Map<String, serde_
         "workspace_root": { "type": "string", "minLength": 1 },
         "extra_read_roots": { "type": "array", "items": { "type": "string", "minLength": 1 } },
         "enable_shell": { "type": "boolean" },
+        "project_instructions": { "type": "boolean" },
         "enable_write": { "type": "boolean" },
         "require_read_before_edit": { "type": "boolean" },
         "respect_gitignore": { "type": "boolean" },

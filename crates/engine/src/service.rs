@@ -57,6 +57,7 @@ pub struct EngineService {
     clock: Arc<dyn Clock>,
     run_id_gen: Arc<dyn RunIdGenerator>,
     policies: EnginePolicies,
+    pub(crate) run_prompt: Option<crate::RunPrompt>,
 }
 
 impl EngineService {
@@ -137,6 +138,7 @@ impl EngineService {
             clock,
             run_id_gen,
             policies,
+            run_prompt: None,
         })
     }
 
@@ -285,6 +287,7 @@ impl EngineService {
             read_only_mode: req.read_only_mode || cfg.read_only_mode,
             model_alias: effective_model,
             requested_system_prompt: req.system_prompt,
+            run_prompt: self.run_prompt.clone(),
             default_system_prompt: cfg.default_system_prompt,
             tool_choice: req.tool_choice,
             provider_options,

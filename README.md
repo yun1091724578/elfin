@@ -37,6 +37,24 @@ $env:DEEPSEEK_API_KEY = "sk-..."
 
 > 如需关闭 `shell` 工具、持久化会话、切换 OpenAI/Anthropic 预设、指定模型、权限模式或只读巡检，可加 `--no-shell`、`--session-dir <dir>`、`--provider <deepseek|openai|anthropic>`、`--model <alias>`、`--permission-mode <auto|accept-edits|bypass>`、`--read-only`，或运行 `cargo run --locked -p elfin-cli -- --help`。可通过 `~/.elfin/settings.json`（`--settings <path>`）或在交互式 CLI 中随时执行 `/settings` 持久化配置 `base_url`、`api_key` 与 `model`。
 
+## 会话与任务边界
+
+CLI 将会话放在 `<session-dir>/workspaces/<工作区标识>` 下。标识取自规范化的工作区路径，指向同一目录的路径别名共用历史，独立 worktree 各自保存。无工作区聊天使用单独的 `chat` 目录。`--session-dir` 和 `--session-id` 相同也不会自动跨项目恢复。
+
+- 继续追问可直接输入。`/new` 开始新任务并保留原会话，`/resume <id>` 回到已有会话，`/switch <id>` 也可指定新 ID。成功切换会清空待附加的本地命令输出、可复制的回复和折叠区。`/reset` 会重置当前会话。
+- 旧版平铺 JSONL 保留在原处。确认希望带入旧对话后，可运行 `elfin --workspace . --session-dir <原目录> --import-legacy-session default --session-id migrated`。导入仅保留非合成用户消息的文本和正常结束的助手消息文本，目标 ID 已有数据时拒绝覆盖。历史文本本身可能含路径、命令或敏感内容。
+- 默认每次运行使用当前工具清单和工程规则。`--system` 仅覆盖本次 CLI 进程的提示，并关闭自动工程规则。文件规则优先级为 `AGENTS.override.md`、`AGENTS.md`、`CLAUDE.md`。根规则最多读取 32 KiB，子目录每份 8 KiB。`read_file` 返回适用的子目录规则，首次直接编辑遇到新规则时先返回规则并暂停整次写操作。规则不会授予工具权限，任意 Shell 命令内部访问的路径不在文件工具的规则发现范围内。
+
+### 执行与观察
+
+`shell` 的 `command` 默认仍是 Shell 命令行。提供 `argv` 时，`command` 是单个可执行文件，`argv` 是原样参数数组。两种方式共享工作目录、标准输入、超时、取消和输出上限。直接执行需要单次审批，显式 `bypass` 仍受硬拒绝与拒绝规则约束。`tail_bytes` 只限制返回的每个输出流尾部，原始磁盘保护上限不变。
+
+```json
+{"command":"python","argv":["-"],"stdin":"print(1 + 1)\n","tail_bytes":4096}
+```
+
+`exit_scope: process` 描述主进程终态，`exit_scope: shell` 只说明 Shell 自身退出状态。管道各阶段的结果可能不同。工具返回、进程成功和用户要求达成需要分开判断。
+
 ## 核心模块
 
 - **`elfin-ir`**：零异步运行时、零 HTTP、零 Corin 依赖的轻量核心契约 crate（仅依赖 `serde` / `serde_json` / `thiserror`，提供 `AgentEventEnvelope`、`RunRequest`、`RunResult`、`ToolSpec`、`ToolResultDetails`、`PermissionMode`、`WireModelSummary`、`ErrorPayload` 映射与凭据脱敏原语）。

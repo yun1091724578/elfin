@@ -16,6 +16,7 @@ pub mod jsonl;
 mod lock;
 pub mod plugin;
 pub mod service;
+pub mod workspace;
 
 pub use config::{validate_config, SessionPluginConfig};
 pub use error::{SessionStoreError, SessionStoreResult};

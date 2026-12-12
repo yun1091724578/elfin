@@ -67,13 +67,33 @@ impl ToolHandler for BlockingReadBuiltin {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FileAccess {
+    Read,
+    Write,
+    Patch,
+}
+impl FileAccess {
+    fn targets(self, args: &Value) -> Vec<String> {
+        match self {
+            Self::Patch => crate::patch::patch_paths(args["patch"].as_str().unwrap_or_default()),
+            Self::Read | Self::Write => args["path"]
+                .as_str()
+                .map(str::to_owned)
+                .into_iter()
+                .collect(),
+        }
+    }
+}
+
 /// Blocking filesystem built-in sharing the session-scoped [`ReadLedger`] (`read_file`,
 /// `write_file`, `edit_file`, `delete_file`, `apply_patch`).
 struct LedgerBlockingBuiltin {
     spec_fn: fn() -> ToolSpec,
     exec_fn: LedgerToolFn,
-    is_write: bool,
+    access: FileAccess,
     read_ledger: Arc<ReadLedger>,
+    instructions: Arc<crate::instructions::InstructionLedger>,
 }
 
 impl ToolHandler for LedgerBlockingBuiltin {
@@ -82,7 +102,7 @@ impl ToolHandler for LedgerBlockingBuiltin {
     }
 
     fn is_enabled(&self, cfg: &ToolsPluginConfig) -> bool {
-        !self.is_write || cfg.enable_write
+        self.access == FileAccess::Read || cfg.enable_write
     }
 
     fn execute(
@@ -92,17 +112,56 @@ impl ToolHandler for LedgerBlockingBuiltin {
         cancel: CancelToken,
     ) -> BoxFuture<ToolExecOutcome> {
         let exec_fn = self.exec_fn;
-        let is_write = self.is_write;
+        let access = self.access;
+        let is_write = access != FileAccess::Read;
         let ledger = Arc::clone(&self.read_ledger);
+        let instructions = Arc::clone(&self.instructions);
         Box::pin(async move {
             let work = move |task_cancel: &CancelToken| {
-                exec_fn(
+                let scope = ctx.session_id.as_deref().zip(ctx.run_id.as_deref());
+                let paths = if ctx.config.project_instructions
+                    && scope.is_some()
+                    && !task_cancel.is_cancelled()
+                {
+                    access.targets(&args)
+                } else {
+                    Vec::new()
+                };
+                let observe = || {
+                    scope
+                        .map(|(session, run)| {
+                            instructions.observe(&ctx.sandbox, session, run, &paths)
+                        })
+                        .unwrap_or_default()
+                };
+                if is_write && !paths.is_empty() {
+                    let changed = observe();
+                    if !changed.is_empty() {
+                        return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(format!(
+                            "No files changed. Review newly discovered project guidance before retrying:
+{changed}")));
+                    }
+                }
+                let mut outcome = exec_fn(
                     &ctx.sandbox,
                     &ctx.config,
                     ledger.for_session(ctx.session_id.as_deref()),
                     args,
                     task_cancel,
-                )
+                );
+                if !is_write && !paths.is_empty() {
+                    if let ToolExecOutcome::Completed(ref mut output) = outcome {
+                        if !output.is_error {
+                            let changed = observe();
+                            if !changed.is_empty() {
+                                output
+                                    .content
+                                    .insert(0, elfin_ir::UserContent::text(changed));
+                            }
+                        }
+                    }
+                }
+                outcome
             };
             if is_write {
                 run_blocking_write_tool(cancel, work).await
@@ -280,21 +339,23 @@ pub(crate) fn register_all_builtins(
     );
 
     // ReadLedger-backed filesystem built-ins.
-    let ledger_tools: &[(SpecFn, LedgerToolFn, bool)] = &[
-        (read_file_spec, exec_read_file, false),
-        (write_file_spec, exec_write_file, true),
-        (edit_file_spec, exec_edit_file, true),
-        (delete_file_spec, exec_delete_file, true),
-        (apply_patch_spec, exec_apply_patch, true),
+    let ledger_tools: &[(SpecFn, LedgerToolFn, FileAccess)] = &[
+        (read_file_spec, exec_read_file, FileAccess::Read),
+        (write_file_spec, exec_write_file, FileAccess::Write),
+        (edit_file_spec, exec_edit_file, FileAccess::Write),
+        (delete_file_spec, exec_delete_file, FileAccess::Write),
+        (apply_patch_spec, exec_apply_patch, FileAccess::Patch),
     ];
-    for &(spec_fn, exec_fn, is_write) in ledger_tools {
+    let instructions = Arc::new(crate::instructions::InstructionLedger::default());
+    for &(spec_fn, exec_fn, access) in ledger_tools {
         registry.register_builtin(
             cfg,
             Arc::new(LedgerBlockingBuiltin {
                 spec_fn,
                 exec_fn,
-                is_write,
+                access,
                 read_ledger: Arc::clone(read_ledger),
+                instructions: Arc::clone(&instructions),
             }),
         );
     }

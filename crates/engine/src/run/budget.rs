@@ -3,8 +3,7 @@
 
 use crate::error::{EngineError, EngineResult};
 use corin::core::CancelToken;
-use elfin_ir::{BudgetExceededReason, ToolSpec, TurnBudget, Usage};
-use serde_json::Value;
+use elfin_ir::{BudgetExceededReason, TurnBudget, Usage};
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -44,7 +43,7 @@ pub(crate) struct BudgetGuard {
     soft_budget: SoftBudgetConfig,
     warned_soft: bool,
     warned_final: bool,
-    mutating_tool_calls: u32,
+    non_read_only_calls: u32,
     failed_tool_calls: u32,
 }
 
@@ -82,7 +81,7 @@ impl BudgetGuard {
             soft_budget,
             warned_soft: false,
             warned_final: false,
-            mutating_tool_calls: 0,
+            non_read_only_calls: 0,
             failed_tool_calls: 0,
         }
     }
@@ -169,19 +168,14 @@ impl BudgetGuard {
         !self.is_aborted() && self.has_remaining_turn_budget() && self.has_remaining_cost_budget()
     }
 
-    /// Record strictly observable, domain-agnostic tool execution facts (`mutating_tool_calls`
+    /// Record strictly observable, domain-agnostic tool execution facts (`non_read_only_calls`
     /// and `failed_tool_calls`). Never infers domain-specific verification semantics (e.g., an
     /// arbitrary `shell` exit code 0 is not assumed to verify prior edits).
-    pub(crate) fn record_tool_outcome(
-        &mut self,
-        spec: Option<&ToolSpec>,
-        is_error: bool,
-        _metadata: Option<&Value>,
-    ) {
+    pub(crate) fn record_tool_outcome(&mut self, non_read_only: bool, is_error: bool) {
         if is_error {
             self.failed_tool_calls = self.failed_tool_calls.saturating_add(1);
-        } else if spec.is_some_and(|s| !s.read_only) {
-            self.mutating_tool_calls = self.mutating_tool_calls.saturating_add(1);
+        } else if non_read_only {
+            self.non_read_only_calls = self.non_read_only_calls.saturating_add(1);
         }
     }
 
@@ -287,8 +281,11 @@ impl BudgetGuard {
         };
 
         let mut facts_suffix = String::new();
-        if self.mutating_tool_calls > 0 {
-            facts_suffix.push_str(&format!(", mutating tools {}", self.mutating_tool_calls));
+        if self.non_read_only_calls > 0 {
+            facts_suffix.push_str(&format!(
+                ", non-read-only calls {}",
+                self.non_read_only_calls
+            ));
         }
         if self.failed_tool_calls > 0 {
             facts_suffix.push_str(&format!(", tool errors {}", self.failed_tool_calls));
@@ -298,7 +295,7 @@ impl BudgetGuard {
             self.warned_soft = true;
             self.warned_final = true;
             return Some(format!(
-                "<budget_notice level=\"final\">Budget ~{max_pct}% consumed (remaining: {rem_turns}, {rem_tools}{wall_suffix}{cost_suffix}{facts_suffix}). Conclude remaining work and deliver your final response.</budget_notice>"
+                "<budget_notice level=\"final\">Budget ~{max_pct}% consumed (remaining: {rem_turns}, {rem_tools}{wall_suffix}{cost_suffix}{facts_suffix}).</budget_notice>"
             ));
         }
         if !self.warned_soft && max_pct >= u64::from(self.soft_budget.warn_pct) {
@@ -314,7 +311,7 @@ impl BudgetGuard {
                 .map(|limit| format!("{}/{}", self.tool_calls_executed, limit))
                 .unwrap_or_else(|| format!("{}/unlimited", self.tool_calls_executed));
             return Some(format!(
-                "<budget_notice level=\"warn\">Budget ~{max_pct}% consumed (turns {turns_usage}, tool calls {tools_usage}{wall_suffix}{cost_suffix}{facts_suffix}). Prioritize remaining high-value steps and converge toward a final response.</budget_notice>"
+                "<budget_notice level=\"warn\">Budget ~{max_pct}% consumed (turns {turns_usage}, tool calls {tools_usage}{wall_suffix}{cost_suffix}{facts_suffix}).</budget_notice>"
             ));
         }
         None
@@ -425,33 +422,15 @@ mod tests {
                 final_pct: 90,
             },
         );
-        let write_spec = ToolSpec::serial(elfin_ir::ToolDefinition {
-            name: "edit_file".to_string(),
-            description: "edit".to_string(),
-            parameters: serde_json::json!({}),
-            strict: None,
-        });
         guard.record_turn_completed();
-        guard.record_tool_outcome(Some(&write_spec), false, None);
-        guard.record_tool_outcome(Some(&write_spec), false, None);
-        guard.record_tool_outcome(Some(&write_spec), false, None);
-        // Domain-agnostic budget guard does not inject coding-specific verify notices below warn_pct.
+        for _ in 0..3 {
+            guard.record_tool_outcome(true, false);
+        }
+        // A tool returning successfully cannot imply completion or erase prior observations.
         assert!(guard.next_soft_budget_notice().is_none());
-        assert_eq!(guard.mutating_tool_calls, 3);
-
-        // An arbitrary shell exit 0 must not erase the recorded mutation fact.
-        let shell_meta = serde_json::to_value(elfin_ir::ToolResultDetails::Shell {
-            exit_code: Some(0),
-            timed_out: false,
-            timeout_ms: Some(1_000),
-            duration_ms: 10,
-            cwd: Some(".".to_string()),
-            shell_program: Some("sh".to_string()),
-        })
-        .unwrap();
-        guard.record_tool_outcome(None, false, Some(&shell_meta));
-        assert_eq!(guard.mutating_tool_calls, 3);
-        guard.record_tool_outcome(Some(&write_spec), true, None);
+        guard.record_tool_outcome(false, false);
+        assert_eq!(guard.non_read_only_calls, 3);
+        guard.record_tool_outcome(true, true);
         assert_eq!(guard.failed_tool_calls, 1);
 
         // At warn threshold, notice reports objective facts without coding-specific directives.
@@ -459,9 +438,12 @@ mod tests {
             guard.record_turn_completed();
         }
         let warn = guard.next_soft_budget_notice().expect("warn notice at 80%");
-        assert!(warn.contains("mutating tools 3"), "{warn}");
+        assert!(warn.contains("non-read-only calls 3"), "{warn}");
         assert!(warn.contains("tool errors 1"), "{warn}");
-        assert!(!warn.contains("verification tests"), "{warn}");
+        assert!(
+            !warn.contains("verify") && !warn.contains("reserve"),
+            "{warn}"
+        );
 
         // Exhausting turn budget still permits the final approved turn's own tool batch,
         // while rejecting batches that exceed max_tool_calls.
