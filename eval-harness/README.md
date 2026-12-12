@@ -2,6 +2,15 @@
 
 [Git 工具能力消融实验](git-tool-ablation.md)记录了两项真实仓库任务的实验设计、补丁验收和提交结果。
 
+## 验证与交付耗时
+
+在仓库根目录运行 `python -B eval-harness/trace_timing.py <events.jsonl> [其他轨迹文件]`。每个文件应包含单次运行。输出为每次运行一行 JSON，不输出工具参数或文件内容。
+
+- `terminal_observed` 表示读到终态。缺少终态的轨迹可能被截断，不能推断最终交付。
+- `last_edit_ms` 是最后一次成功的文件编辑工具返回时间。`first_test_report_ms` 是首次编辑后第一次出现退出码为零且含测试汇总的前台 shell 结果的时间。`last_test_report_after_last_edit_ms` 只保留末次编辑后最近的一次此类结果。均相对于运行起点，空值表示未观测到。
+- `test_signals` 也包含失败和未发现测试的信号。排除已标记的独立基线和超时结果。`repeated_checks` 只计相邻成功编辑之间参数完全相同的后续检查。`repeated_check_ms` 和 `poll_ms` 是调用起止间隔的累加，并行调用可能重叠。
+- 脚本无法识别任意 shell 写入、后台测试覆盖或断言是否匹配需求。结合外部验收、分支、HEAD 与工作区状态判断交付，不能用该数据自动跳过检查。
+
 ## 真实 CLI 离线回归
 
 从仓库根目录构建 `elfin-cli` 后，将当前构建的可执行文件路径传给 `python -B eval-harness/probe_cli.py <elfin 可执行文件>`。测试只需要 Python 标准库。请保留断言，避免使用 `python -O`。
