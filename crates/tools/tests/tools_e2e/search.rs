@@ -77,3 +77,75 @@ async fn t9_search_files_context_lines_and_sorted_listing() {
     assert!(txt.contains("\n--\n"), "{txt}");
     assert!(txt.contains("code.rs:9: // hit 3"), "{txt}");
 }
+
+#[tokio::test]
+async fn test_symbols_ranks_distinct_uses_inside_approved_test_paths() {
+    let ws = TempWorkspace::new("test_symbols");
+    let dir = ws.path().join("tests");
+    std::fs::create_dir(&dir).unwrap();
+    for (name, body) in [
+        ("a.py", "from service import connect, close"),
+        ("b.py", "connect()\nconnect()\nconnect()"),
+        ("c.py", "reconnect()\n# connect()\nclose_all()"),
+        (
+            "z.py",
+            "from service import connect\nconnect()\nassert close(connect())",
+        ),
+        ("private.py", "close(connect())"),
+    ] {
+        std::fs::write(dir.join(name), body).unwrap();
+    }
+    std::fs::write(ws.path().join(".gitignore"), "tests/private.py\n").unwrap();
+    std::fs::write(ws.path().join("service.py"), "close(connect())").unwrap();
+    std::fs::write(
+        ws.path().join("service.spec.ts"),
+        "expect(close()).toBe(true)",
+    )
+    .unwrap();
+    let svc =
+        ToolsService::new(ToolsPluginConfig::default().with_workspace_root(ws.path_str())).unwrap();
+    let run = |args| svc.execute(exec_req("search_files", args), CancelToken::new());
+    let result = run(json!({"test_symbols":["close","connect","close"],"max_results":2})).await;
+    let text = text_of(&result);
+    assert!(
+        text.lines()
+            .nth(1)
+            .unwrap()
+            .contains("z.py:3: assert close(connect())"),
+        "{text}"
+    );
+    assert!(text.contains("file references: close, connect"));
+    assert!(!text.contains("private.py") && !text.contains("a.py"));
+    let meta = result.metadata.unwrap();
+    assert_eq!(meta["hits"], 2);
+    assert_eq!(meta["truncated"], true);
+    let minimum = run(json!({"test_symbols":["connect"],"max_results":0})).await;
+    assert_eq!(minimum.metadata.unwrap()["hits"], 1);
+    let missing = run(json!({"test_symbols":["new_function"]})).await;
+    assert!(text_of(&missing).contains("No test file references"));
+    assert_eq!(missing.metadata.unwrap()["hits"], 0);
+    let filename = run(json!({"path":"tests","pattern":"b.py"})).await;
+    assert!(text_of(&filename).contains("use glob alone"));
+    assert!(text_of(&filename).contains("test_symbols"));
+    let ordinary = run(json!({"query":"new_function"})).await;
+    assert!(!text_of(&ordinary).contains("test_symbols"));
+    let filtered = run(json!({"test_symbols":["connect"],"glob":"*.py","path":"tests"})).await;
+    assert_eq!(filtered.metadata.unwrap()["hits"], 3);
+    assert!(
+        text_of(&run(json!({"test_symbols":["close"],"glob":"*.ts"})).await)
+            .contains("service.spec.ts")
+    );
+    std::fs::write(dir.join("z_connect_timeout.py"), "connect()").unwrap();
+    std::fs::write(dir.join("a_reconnect.py"), "connect()").unwrap();
+    let tied = run(json!({"test_symbols":["connect"],"max_results":1})).await;
+    assert!(text_of(&tied).contains("z_connect_timeout.py"));
+    for bad in [
+        json!({"test_symbols":[]}),
+        json!({"test_symbols":["123"]}),
+        json!({"test_symbols":["a.b"]}),
+        json!({"test_symbols":["a"],"query":"b"}),
+        json!({"test_symbols":["a"],"path":"../outside"}),
+    ] {
+        assert!(run(bad).await.is_error);
+    }
+}

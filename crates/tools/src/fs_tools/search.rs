@@ -1,5 +1,6 @@
 use super::common::{default_true, read_text_file_bounded, truncate_line};
 use super::regex_engine::{contains_ascii_ci, SimpleRegex};
+use super::targets::{test_path, Targets};
 use crate::config::ToolsPluginConfig;
 use crate::gitignore::{glob_matches_path, GitIgnoreStack};
 use crate::sandbox::WorkspaceSandbox;
@@ -13,14 +14,18 @@ use std::path::{Path, PathBuf};
 pub(crate) fn search_files_spec() -> ToolSpec {
     ToolSpec::read_only_parallel(ToolDefinition {
         name: "search_files".to_string(),
-        description: "List files or search UTF-8 text in workspace (honors .gitignore)."
+        description: "List files, search text or rank regression tests by existing API symbols. Honors .gitignore."
             .to_string(),
         parameters: json!({
             "type": "object",
             "properties": {
                 "query": {
                     "type": "string",
-                    "description": "Substring (or regex when regex=true) to match; omit to list files."
+                    "description": "Match file contents (substring or regex when regex=true). For filenames use glob alone. For related tests use test_symbols instead."
+                },
+                "test_symbols": {
+                    "type":"array", "items":{"type":"string"}, "minItems":1, "maxItems":8,
+                    "description":"Find focused regression tests before running broad suites. Give existing, case-sensitive identifiers used by the changed behavior or its consumers, not just new names. Ranks test paths by distinct references, favoring usage over imports. One example per file. Use only with path, glob and max_results (default 8, cap 32)."
                 },
                 "regex": {
                     "type": "boolean",
@@ -66,6 +71,7 @@ pub(crate) fn search_files_spec() -> ToolSpec {
 struct SearchFilesArgs {
     #[serde(default, alias = "pattern")]
     query: Option<String>,
+    test_symbols: Option<Vec<String>>,
     #[serde(default)]
     regex: bool,
     #[serde(default)]
@@ -117,7 +123,11 @@ fn exec_search_files_inner(
     };
     let max_results = parsed
         .max_results
-        .unwrap_or(cfg.max_search_results)
+        .unwrap_or(if parsed.test_symbols.is_some() {
+            8
+        } else {
+            cfg.max_search_results
+        })
         .clamp(1, cfg.max_search_results.max(1));
     let ctx_lines = parsed.context_lines.min(5);
     let query = parsed
@@ -130,6 +140,24 @@ fn exec_search_files_inner(
             "max_per_file requires a query and a positive limit",
         ));
     }
+    let mut targets = if let Some(symbols) = parsed.test_symbols.as_deref() {
+        if parsed.query.is_some()
+            || parsed.regex
+            || !parsed.case_sensitive
+            || parsed.max_per_file.is_some()
+            || parsed.context_lines != 0
+        {
+            return Ok(ToolExecutionOutput::err_text(
+                "use test_symbols only with path, glob and max_results",
+            ));
+        }
+        match Targets::new(symbols, max_results) {
+            Ok(t) => Some(t),
+            Err(msg) => return Ok(ToolExecutionOutput::err_text(msg)),
+        }
+    } else {
+        None
+    };
     let compiled_regex = if let (true, Some(q)) = (parsed.regex, query) {
         match SimpleRegex::compile(q, parsed.case_sensitive) {
             Ok(re) => Some(re),
@@ -186,6 +214,14 @@ fn exec_search_files_inner(
             }
         }
 
+        if let Some(ranking) = targets.as_mut() {
+            if test_path(&rel) {
+                if let Ok((_, body)) = read_text_file_bounded(&file, cfg.max_file_bytes) {
+                    ranking.consider(rel, body.trim_start_matches('\u{feff}'), cancel);
+                }
+            }
+            return !cancel.is_cancelled();
+        }
         let Some(q) = query else {
             if hits.len() >= max_results {
                 truncated = true;
@@ -304,6 +340,29 @@ fn exec_search_files_inner(
         return Err("search_files cancelled".to_string());
     }
 
+    if let Some(ranking) = targets {
+        let (rows, limited) = ranking.finish();
+        let text = if rows.is_empty() {
+            "[No test file references found. Try existing caller names, or query the source for inline tests.]".to_owned()
+        } else {
+            let scope = if limited {
+                "Top test candidates, truncated"
+            } else {
+                "Test candidates"
+            };
+            format!(
+                "[{scope}. Inspect assertions before selecting checks. References do not prove coverage.]\n{}",
+                rows.join("\n")
+            )
+        };
+        return Ok(ToolExecutionOutput::ok_text(text).with_details(
+            &ToolResultDetails::SearchFiles {
+                path: start_rel,
+                hits: rows.len(),
+                truncated: limited,
+            },
+        ));
+    }
     if query.is_none() {
         hits.sort();
     }
@@ -319,6 +378,9 @@ fn exec_search_files_inner(
         }
         if let Some(pat) = glob {
             msg.push_str(&format!(" (glob filter `{pat}` was applied)"));
+        }
+        if query.is_some() && (test_path(&start_rel) || glob.is_some_and(test_path)) {
+            msg.push_str("\n[query searches contents. To find filenames use glob alone. To find related tests use test_symbols with existing caller names instead of query.]");
         }
         return Ok(ToolExecutionOutput::ok_text(msg).with_details(
             &ToolResultDetails::SearchFiles {

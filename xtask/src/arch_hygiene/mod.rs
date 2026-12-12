@@ -244,6 +244,7 @@ const INTRA_CRATE_MODULE_TIERS: &[ModuleTierSpec] = &[
     mod_tier("tools", "registry", 2),
     mod_tier("tools", "fs_tools::read", 3),
     mod_tier("tools", "fs_tools::edit", 3),
+    mod_tier("tools", "fs_tools::targets", 2),
     mod_tier("tools", "fs_tools::search", 3),
     mod_tier("tools", "shell::bg", 3),
     mod_tier("tools", "fs_tools", 4),

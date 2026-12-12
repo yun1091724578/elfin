@@ -344,6 +344,13 @@ def probe(exe, root, server, *, isolate=False):
     ), report
     assert "exit_scope: shell" in report[1], report
     out.append({"case": "process_exit_scope", "passed": True})
+    (b / "test_checkout.py").write_text("def test_cart():\n    assert close(connect())\n", encoding="utf8")
+    checks = scripted(
+        "select_checks", [("search_files", {"test_symbols": ["connect", "close"]})]
+    )
+    assert "test_checkout.py:2: assert close(connect())" in checks[0], checks
+    out.append({"case": "select_checks", "passed": True})
+
     # Model-facing signals are independent of outer exit status, including T3.
     signals = scripted(
         "test_evidence",

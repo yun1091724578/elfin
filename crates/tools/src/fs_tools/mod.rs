@@ -15,6 +15,7 @@ mod edit;
 mod read;
 mod regex_engine;
 mod search;
+mod targets;
 #[cfg(test)]
 mod tests;
 
