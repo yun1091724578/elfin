@@ -38,6 +38,36 @@ async fn baseline_and_delivery_preserve_staged_unstaged_and_untracked_state() {
     let svc = ToolsService::new(config).unwrap();
     let call = |args| svc.execute(exec_req("shell", args), CancelToken::new());
     let status = || call(json!({"command":"git","argv":["rev-parse","HEAD"],"delivery_base":base}));
+    let paired =
+        call(json!({"command":"git","argv":["hash-object","tracked"],"compare_commit":base})).await;
+    assert!(!paired.is_error, "{paired:?}");
+    let diff = &paired.metadata.as_ref().unwrap()["comparison"];
+    assert_eq!(diff["same_display"], false);
+    assert_eq!(diff["baseline_exit"], 0);
+    assert_eq!(diff["working_exit"], 0);
+    assert!(text_of(&paired).contains(&git(&["rev-parse", "HEAD:tracked"])));
+    assert!(text_of(&paired).contains(&git(&["hash-object", "tracked"])));
+    let same = call(json!({
+        "command":"git", "argv":["hash-object","--stdin"],
+        "stdin":"repeatable","compare_commit":base
+    }))
+    .await;
+    assert_eq!(same.metadata.unwrap()["comparison"]["same_display"], true);
+    let newly_available =
+        call(json!({"command":"git","argv":["hash-object","untracked"],"compare_commit":base}))
+            .await;
+    assert!(!newly_available.is_error);
+    assert_ne!(
+        newly_available.metadata.unwrap()["comparison"]["baseline_exit"],
+        0
+    );
+    let invalid =
+        call(json!({"command":"git","argv":["rm","-f","tracked"],"compare_commit":"0".repeat(40)}))
+            .await;
+    assert!(invalid.is_error);
+    assert!(text_of(&invalid).contains("working tree command not run"));
+    assert_eq!(invalid.metadata.unwrap()["baseline_commit"], "0".repeat(40));
+    assert_eq!(fs::read_to_string(&tracked).unwrap(), "user");
     let dirty = status().await;
     let data = &dirty.metadata.as_ref().unwrap()["delivery"];
     assert_eq!(data["clean"], false, "{dirty:?}");
@@ -51,6 +81,9 @@ async fn baseline_and_delivery_preserve_staged_unstaged_and_untracked_state() {
     let out = call(json!({"command":"git","argv":["rm","tracked"],"baseline_commit":base})).await;
     assert!(!out.is_error, "{out:?}");
     for bad in [
+        json!({"command":"git","argv":["status"],"compare_commit":base,"baseline_commit":base}),
+        json!({"command":"git","argv":["status"],"compare_commit":base,"delivery_base":base}),
+        json!({"command":"git status","compare_commit":base}),
         json!({"command":"git","argv":["rm","untracked"],"baseline_commit":"HEAD"}),
         json!({"command":"git","argv":["status"],"baseline_commit":base,"delivery_base":base}),
         json!({"command":"git status","baseline_commit":base}),

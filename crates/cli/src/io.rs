@@ -442,6 +442,12 @@ pub fn format_approval_preview(tool_name: &str, args: &serde_json::Value) -> Opt
             }
         }
         "shell" => {
+            if let Some(hash) = args.get("compare_commit") {
+                out.push(format!(
+                    "  [runs twice] disposable Git checkout {} then live workspace",
+                    sanitize_terminal_text(&hash.to_string())
+                ));
+            }
             if let Some(cmd) = args.get("command").and_then(|v| v.as_str()) {
                 if let Some(argv) = args.get("argv") {
                     out.push(format!(
@@ -638,6 +644,18 @@ mod tests {
         let sh_preview = format_approval_preview("shell", &json!({ "command": "cargo test" }))
             .expect("shell preview");
         assert!(sh_preview.contains("$ cargo test"), "{sh_preview}");
+        let compare = format_approval_preview(
+            "shell",
+            &json!({
+                 "command":"python","argv":["-"],"compare_commit":"a".repeat(40)
+            }),
+        )
+        .unwrap();
+        assert!(
+            compare.contains("runs twice")
+                && compare.contains("live workspace")
+                && compare.contains("[direct]")
+        );
     }
 
     #[test]

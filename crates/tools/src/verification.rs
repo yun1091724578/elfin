@@ -116,7 +116,7 @@ impl Check<'_> {
                 ],
             )
             .await?;
-            let mut result = exec_shell_with_sink(
+            let result = exec_shell_with_sink(
                 &copy,
                 self.cfg,
                 args,
@@ -125,14 +125,6 @@ impl Check<'_> {
                 sink,
             )
             .await;
-            if let ToolExecOutcome::Completed(out) = &mut result {
-                annotate(
-                    out,
-                    "baseline_commit",
-                    json!(hash),
-                    format!("[disposable baseline {hash}, not the working tree]"),
-                );
-            }
             Ok(result)
         }
         .await;
@@ -146,6 +138,48 @@ impl Check<'_> {
             }
             (result, _) => result,
         }
+    }
+
+    async fn compare(
+        &self,
+        ws: &WorkspaceSandbox,
+        hash: &str,
+        args: Value,
+        sink: Option<&StreamSink>,
+    ) -> ToolExecOutcome {
+        // A failing probe is useful evidence. A failed checkout, timeout or
+        // missing executable is not permission to continue in the live tree.
+        let baseline = match self.baseline(ws, hash, args.clone(), None).await {
+            Ok(ToolExecOutcome::Completed(out)) if crate::comparison::exit(&out).is_some() => out,
+            Ok(ToolExecOutcome::Completed(mut out)) | Err(ToolExecOutcome::Completed(mut out)) => {
+                annotate(
+                    &mut out,
+                    "baseline_commit",
+                    json!(hash),
+                    "[comparison stopped during baseline, working tree command not run]".into(),
+                );
+                return ToolExecOutcome::Completed(out);
+            }
+            Ok(other) | Err(other) => return other,
+        };
+        let remaining = match self.remaining() {
+            Ok(ms) => ms,
+            Err(out) => return out,
+        };
+        let mut result =
+            exec_shell_with_sink(ws, self.cfg, args, Some(remaining), self.cancel, sink).await;
+        if let ToolExecOutcome::Completed(out) = &mut result {
+            crate::comparison::attach(hash, &baseline, out);
+            if let Some(base) = self
+                .cfg
+                .commit_base
+                .as_deref()
+                .filter(|_| observed_tests(out))
+            {
+                self.attach_delivery(ws, base, out).await;
+            }
+        }
+        result
     }
 
     async fn attach_delivery(
@@ -237,9 +271,14 @@ pub(crate) async fn execute(
     cancel: &CancelToken,
     sink: Option<&StreamSink>,
 ) -> ToolExecOutcome {
-    let baseline = args.get("baseline_commit").is_some();
-    let delivery = args.get("delivery_base").is_some();
-    if !baseline && !delivery && cfg.commit_base.is_none() {
+    let mut modes = ["baseline_commit", "delivery_base", "compare_commit"]
+        .into_iter()
+        .filter(|key| args.get(*key).is_some());
+    let mode = modes.next();
+    if modes.next().is_some() {
+        return fail("choose only one Git check mode");
+    }
+    if mode.is_none() && cfg.commit_base.is_none() {
         return exec_shell_with_sink(ws, cfg, args, timeout, cancel, sink).await;
     }
     let ms = compute_effective_timeout_ms(
@@ -260,7 +299,7 @@ pub(crate) async fn execute(
         || args["env"]
             .as_object()
             .is_some_and(|env| env.keys().any(git_env));
-    if !baseline && !delivery {
+    let Some(key) = mode else {
         let mut result = exec_shell_with_sink(ws, cfg, args, timeout, cancel, sink).await;
         if let (Some(base), ToolExecOutcome::Completed(out)) =
             (cfg.commit_base.as_deref(), &mut result)
@@ -270,7 +309,7 @@ pub(crate) async fn execute(
             }
         }
         return result;
-    }
+    };
     if redirected {
         return fail("Git checks require filtered environment without Git overrides");
     }
@@ -279,14 +318,12 @@ pub(crate) async fn execute(
             r#"Git checks require direct execution. Example: {"command":"python","argv":["-m","pytest"],"baseline_commit":"<full SHA>"}. Do not include the executable in argv."#,
         );
     }
-    if !cfg.enable_shell || (baseline && delivery) || (baseline && !cfg.enable_write) {
-        return fail("choose one Git check, with shell and direct argv enabled. Baseline checkout requires write tools");
+    let delivery = key == "delivery_base";
+    if !cfg.enable_shell || (!delivery && !cfg.enable_write) {
+        return fail(
+            "Git checks require shell access and disposable checkouts require write tools",
+        );
     }
-    let key = if baseline {
-        "baseline_commit"
-    } else {
-        "delivery_base"
-    };
     let value = args.as_object_mut().unwrap().remove(key).unwrap();
     let Some(hash) = value.as_str().filter(|s| oid(s)) else {
         return fail(
@@ -301,11 +338,23 @@ pub(crate) async fn execute(
     {
         return fail("delivery_base must match the configured starting commit");
     }
-    if baseline {
-        return check
-            .baseline(ws, hash, args, sink)
-            .await
-            .unwrap_or_else(|out| out);
+    if key == "compare_commit" {
+        return check.compare(ws, hash, args, sink).await;
+    }
+    if key == "baseline_commit" {
+        let mut result = match check.baseline(ws, hash, args, sink).await {
+            Ok(result) => result,
+            Err(error) => return error,
+        };
+        if let ToolExecOutcome::Completed(out) = &mut result {
+            annotate(
+                out,
+                "baseline_commit",
+                json!(hash),
+                format!("[disposable baseline {hash}, not the working tree]"),
+            );
+        }
+        return result;
     }
     let mut result = exec_shell_with_sink(ws, cfg, args, timeout, cancel, sink).await;
     if let ToolExecOutcome::Completed(out) = &mut result {

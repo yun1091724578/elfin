@@ -110,3 +110,7 @@ python eval-harness\run_eval.py --only live
 ### 要求提交的任务
 
 仅对明确要求提交的干净工作区任务，在 `--swe-eval` 上加 `--swe-require-commit`。运行器以该任务的起始版本启用测试后的 Git 状态反馈。报告保留 `tasks_resolved` 的补丁验收口径，另列 `tasks_delivered`，要求补丁通过、当前在分支上、HEAD 已变化且工作区干净。若任务要求特定分支或提交内容，仍应复查分支名和实际差异。历史补丁、Pi 与外部 agent 不支持此选项。
+
+### 行为对照实验
+
+用 `--swe-strategy eval-harness/behavior.json` 增加一段实验指导，要求依据公开接口和现有调用方推导预期，逐项改变条件，检查需要保留的行为及后续操作。对照组省略这个参数即可。两组使用同一个构建、相同模型和相同预算，分别记录功能、回归、交付和超时。只有明确要求提交的任务才启用 `--swe-require-commit`。策略不会替模型执行命令。

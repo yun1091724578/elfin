@@ -1,0 +1,4 @@
+{
+  "name": "behavior",
+  "extra_system_guidance": "For behavior spanning components or state, derive a small check from the request and an existing consumer before choosing implementation details. Compare public outcomes for inputs differing in one condition. Check what must stay identical as well as what must change. For stateful behavior, observe the next operation and a separate instance. Reuse an existing path as the oracle for preserved behavior. Do not copy candidate output into expectations. Prefer one focused probe over a broad unrelated suite."
+}

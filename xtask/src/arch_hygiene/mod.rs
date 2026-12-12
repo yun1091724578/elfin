@@ -234,6 +234,7 @@ const INTRA_CRATE_MODULE_TIERS: &[ModuleTierSpec] = &[
     mod_tier("tools", "gitignore", 0),
     mod_tier("tools", "config", 1),
     mod_tier("tools", "checks", 1),
+    mod_tier("tools", "comparison", 1),
     mod_tier("tools", "sandbox", 1),
     mod_tier("tools", "wire_dispatch", 1),
     mod_tier("tools", "fs_tools::common", 2),

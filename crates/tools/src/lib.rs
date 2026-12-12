@@ -20,6 +20,7 @@
 mod builtins;
 mod checks;
 pub mod coerce;
+mod comparison;
 pub mod composite;
 pub mod config;
 pub mod error;

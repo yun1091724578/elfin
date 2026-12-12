@@ -373,6 +373,12 @@ def probe(exe, root, server, *, isolate=False):
         ("shell", {"command": "git", "argv": ["show", "HEAD:sub/file.txt"], "baseline_commit": base}),
         ("shell", {"command": "git", "argv": ["status", "--short"], "delivery_base": base}),
     ])
+    paired = scripted("compare_git", [
+        ("shell", {"command": sys.executable, "argv":["-"], "compare_commit":base,
+                   "stdin":"from pathlib import Path\nprint(Path('sub/file.txt').read_text())"})
+    ])[0]
+    assert "first differing display line" in paired and "CONTENT_BRAVO" in paired and "LOCAL_CHANGE" in paired, paired
+    out.append({"case":"compare_git","passed":True})
     assert "disposable baseline" in check[0] and "CONTENT_BRAVO" in check[0], check
     assert "changed from base=false" in check[1] and "pending changes" in check[1], check
     assert repo.read_text(encoding="utf-8") == "LOCAL_CHANGE"

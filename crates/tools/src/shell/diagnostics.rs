@@ -2,12 +2,21 @@
 use elfin_ir::TestOutputSignal::{self, FailureSummary, NoTests, TestsReported};
 
 pub(super) fn observe(stdout: &str, stderr: &str) -> Option<TestOutputSignal> {
+    strongest(stdout.lines().chain(stderr.lines())).map(|(signal, _)| signal)
+}
+
+pub(crate) fn summary_excerpt(output: &str) -> Option<String> {
+    strongest(output.lines()).map(|(_, line)| line.chars().take(200).collect())
+}
+
+/// Preserve an observed failure over any later successful sub-suite.
+fn strongest<'a>(lines: impl Iterator<Item = &'a str>) -> Option<(TestOutputSignal, &'a str)> {
     let mut observed = None;
-    for line in stdout.lines().chain(stderr.lines()) {
-        match summary(line.trim().trim_matches('=').trim()) {
-            Some(FailureSummary) => return Some(FailureSummary),
-            Some(TestsReported) => observed = Some(TestsReported),
-            Some(NoTests) if observed.is_none() => observed = Some(NoTests),
+    for line in lines.map(|s| s.trim().trim_matches('=').trim()) {
+        match summary(line) {
+            Some(FailureSummary) => return Some((FailureSummary, line)),
+            Some(TestsReported) => observed = Some((TestsReported, line)),
+            Some(NoTests) if observed.is_none() => observed = Some((NoTests, line)),
             _ => {}
         }
     }

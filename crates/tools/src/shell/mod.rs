@@ -18,7 +18,7 @@
 //! process-tree cleanup; it is **not** an OS kernel sandbox (Seatbelt/Landlock/AppContainer).
 
 mod bg;
-mod diagnostics;
+pub(crate) mod diagnostics;
 mod platform;
 use crate::config::ToolsPluginConfig;
 use crate::error::ToolExecOutcome;
@@ -73,6 +73,10 @@ pub(crate) fn shell_spec(cfg: &ToolsPluginConfig) -> ToolSpec {
                 "tail_bytes": {
                     "type": "integer", "minimum": 1,
                     "description": "Return only the last N bytes of each output stream, capped by the configured limit. Does not change the process exit status."
+                },
+                "compare_commit": {
+                    "type": "string",
+                    "description": "Run the same direct argv probe TWICE, first in a disposable clone of this full commit hash, then in the live workspace. Only for repeatable checks without external side effects. Compare stable public observations using relative paths and stdin. Shares a deadline. Exclusive with baseline_commit and delivery_base."
                 },
                 "baseline_commit": {
                     "type":"string",
