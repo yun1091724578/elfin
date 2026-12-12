@@ -195,15 +195,17 @@ impl BudgetGuard {
         None
     }
 
+    pub(crate) fn remaining_wall(&self) -> Option<Duration> {
+        self.wall_deadline
+            .map(|d| d.saturating_duration_since(Instant::now()))
+    }
+
     /// Effective per-tool timeout bounded by remaining run wall-time budget.
     pub(crate) fn effective_tool_timeout(
         &self,
         tool_timeout: Option<Duration>,
     ) -> Option<Duration> {
-        let remaining_wall = self
-            .wall_deadline
-            .map(|d| d.saturating_duration_since(Instant::now()));
-        match (tool_timeout, remaining_wall) {
+        match (tool_timeout, self.remaining_wall()) {
             (Some(t), Some(w)) => Some(t.min(w)),
             (Some(t), None) => Some(t),
             (None, Some(w)) => Some(w),
@@ -213,10 +215,8 @@ impl BudgetGuard {
 
     /// Effective session store timeout bounded by remaining run wall-time budget.
     pub(crate) fn effective_store_timeout(&self, store_timeout: Duration) -> Duration {
-        match self.wall_deadline {
-            Some(d) => store_timeout.min(d.saturating_duration_since(Instant::now())),
-            None => store_timeout,
-        }
+        self.remaining_wall()
+            .map_or(store_timeout, |wall| store_timeout.min(wall))
     }
 
     /// Emit at most one `warn` and one `final` synthetic wrap-up notice when turn, tool-call,

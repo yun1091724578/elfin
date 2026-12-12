@@ -250,7 +250,7 @@ pub(crate) async fn run_tool_phase(
     }
 
     let outcome = execute_tool_phase(env, turn, &complete_calls, state).await;
-    state.journal.stage_tool_results(outcome.ordered_results);
+    state.stage_tool_results(outcome.ordered_results);
 
     match outcome.interrupted {
         Some(ToolInterrupt::Cancelled) => {
