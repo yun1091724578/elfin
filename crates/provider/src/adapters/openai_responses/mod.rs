@@ -64,13 +64,22 @@ impl ApiAdapter for OpenAiResponsesAdapter {
                             UserContent::Text { text } => {
                                 json!({ "type": "input_text", "text": text })
                             }
-                            UserContent::Image(img) => {
+                            UserContent::Image(img) if compat.supports_image_input => {
                                 let url = if img.is_url {
                                     img.data.clone()
                                 } else {
                                     format!("data:{};base64,{}", img.mime_type, img.data)
                                 };
                                 json!({ "type": "input_image", "image_url": url })
+                            }
+                            UserContent::Image(img) => {
+                                json!({
+                                    "type": "input_text",
+                                    "text": format!(
+                                        "[image: {} (omitted: model/endpoint does not support image input)]",
+                                        img.mime_type
+                                    )
+                                })
                             }
                         })
                         .collect();
@@ -249,10 +258,11 @@ impl ApiAdapter for OpenAiResponsesAdapter {
                 }
                 Message::ToolResult(tr) => {
                     last_msg_group = None;
-                    let has_image = tr
-                        .content
-                        .iter()
-                        .any(|c| matches!(c, UserContent::Image(_)));
+                    let has_image = compat.supports_image_input
+                        && tr
+                            .content
+                            .iter()
+                            .any(|c| matches!(c, UserContent::Image(_)));
                     let output_val = if has_image {
                         let items: Vec<Value> = tr
                             .content
@@ -276,9 +286,12 @@ impl ApiAdapter for OpenAiResponsesAdapter {
                         let output_text = tr
                             .content
                             .iter()
-                            .filter_map(|c| match c {
-                                UserContent::Text { text } => Some(text.as_str()),
-                                _ => None,
+                            .map(|c| match c {
+                                UserContent::Text { text } => text.clone(),
+                                UserContent::Image(img) => format!(
+                                    "[image: {} (omitted: model/endpoint does not support image input)]",
+                                    img.mime_type
+                                ),
                             })
                             .collect::<Vec<_>>()
                             .join("\n");
@@ -355,9 +368,7 @@ impl ApiAdapter for OpenAiResponsesAdapter {
                     );
                     obj.insert("parameters".to_string(), canonicalize_json(&t.parameters));
                     if compat.supports_strict_tools {
-                        if let Some(strict) = t.strict {
-                            obj.insert("strict".to_string(), Value::Bool(strict));
-                        }
+                        obj.insert("strict".to_string(), Value::Bool(t.strict.unwrap_or(false)));
                     }
                     Value::Object(obj)
                 })

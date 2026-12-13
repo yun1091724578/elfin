@@ -124,22 +124,9 @@ impl CliService {
             .as_deref()
             .and_then(|p| ProviderPreset::parse(p).ok())
             .unwrap_or(ProviderPreset::DeepSeek);
-        match preset {
-            ProviderPreset::DeepSeek => {
-                push("deepseek-flash");
-                push("deepseek-v4.1-flash");
-                push("deepseek-v4-pro");
-                push("deepseek-chat");
-                push("deepseek-reasoner");
-            }
-            ProviderPreset::OpenAi => {
-                push("gpt-4o");
-                push("gpt-4.1");
-                push("o3-mini");
-            }
-            ProviderPreset::Anthropic => {
-                push("claude-sonnet-4-20250514");
-                push("claude-3-7-sonnet-20250219");
+        if let Some(spec) = crate::catalog::lookup_provider_preset(preset.name()) {
+            for id in &spec.picker_models {
+                push(id);
             }
         }
         out

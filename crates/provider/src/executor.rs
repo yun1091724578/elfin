@@ -570,7 +570,9 @@ async fn run_single_attempt(
                     for item in sse_items_buf.drain(..) {
                         match item {
                             SseItem::Comment(_) => {
-                                // Heartbeat received; loop iteration naturally resets idle timer.
+                                // Heartbeat received; switch to Idle timeout so keep-alive streams
+                                // ride up to `timeouts.total` while pre-content Idle stalls retry.
+                                saw_any_chunk = true;
                             }
                             SseItem::Event(ev) => {
                                 saw_any_chunk = true;

@@ -106,7 +106,7 @@ impl ProviderError {
             ProviderErrorKind::RateLimited | ProviderErrorKind::Network => true,
             ProviderErrorKind::Upstream { status } => matches!(
                 status.or(self.status),
-                Some(408 | 429 | 500 | 502 | 503 | 504 | 529) | None
+                Some(408 | 429 | 500 | 502 | 503 | 504 | 520..=526 | 529) | None
             ),
             ProviderErrorKind::Timeout {
                 phase: TimeoutPhase::FirstChunk | TimeoutPhase::Idle,
@@ -224,7 +224,6 @@ impl ProviderError {
             || code_lower.contains("invalid_request")
             || code_lower.contains("bad_request")
             || code_lower.contains("not_found")
-            || code_lower.contains("request_too_large")
         {
             ProviderErrorKind::BadRequest
         } else if code_lower.contains("overloaded") {
@@ -310,6 +309,8 @@ pub fn is_image_input_rejected_fields(
             "unable to",
             "failed to download",
             "could not process",
+            "unknown variant",
+            "expected `text`",
         ]
         .iter()
         .any(|kw| combined.contains(kw))
@@ -471,6 +472,7 @@ fn is_context_length_error(msg_lower: &str, code_lower: &str) -> bool {
     code_lower.contains("context_length")
         || code_lower.contains("max_tokens_exceeded")
         || code_lower.contains("string_above_max_length")
+        || code_lower.contains("request_too_large")
         || msg_lower.contains("context length")
         || msg_lower.contains("maximum context")
         || msg_lower.contains("prompt is too long")
@@ -479,6 +481,11 @@ fn is_context_length_error(msg_lower: &str, code_lower: &str) -> bool {
         || msg_lower.contains("exceeds the context window")
         || msg_lower.contains("maximum model length")
         || msg_lower.contains("exceeds the maximum number of tokens")
+        || msg_lower.contains("exceed context limit")
+        || msg_lower.contains("exceeds context limit")
+        || msg_lower.contains("context window exceeded")
+        || msg_lower.contains("token limit exceeded")
+        || msg_lower.contains("reduce the length of the messages")
 }
 
 fn truncate_for_error(s: &str, max_bytes: usize) -> &str {

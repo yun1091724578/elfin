@@ -28,8 +28,8 @@ pub use adapters::openai_completions::OpenAiCompletionsAdapter;
 pub use adapters::openai_responses::OpenAiResponsesAdapter;
 pub use adapters::{ApiAdapter, BuiltRequest, DecoderSink, SseDecoder};
 pub use config::{
-    validate_config_complete, validate_config_static, ModelEntryConfig, ProviderEntryConfig,
-    ProviderPluginConfig,
+    validate_config_complete, validate_config_static, ModelEntryConfig, OpenAiCompatOverride,
+    ProviderEntryConfig, ProviderPluginConfig,
 };
 pub use error::{
     to_abi_error_payload, EmptyResponseReason, ProviderError, ProviderErrorExt, ProviderErrorKind,

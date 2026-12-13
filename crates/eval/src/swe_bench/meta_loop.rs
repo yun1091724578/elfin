@@ -487,7 +487,7 @@ async fn run_swe_meta_rsi_in_wt(
         &cfg.model,
         api_key_ref,
         "proposer",
-        elfin_ir::default_max_tokens_for_model(&cfg.model, false),
+        crate::catalog::default_max_tokens_for_model(&cfg.model, false),
     );
     let (app, _) = close_on_error(
         app.plugin(Arc::new(ProviderPlugin::new()), provider_cfg)

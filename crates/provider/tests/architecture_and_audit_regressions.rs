@@ -638,10 +638,13 @@ async fn a2_a6_s6_config_validation_hot_reload_limits_and_error_classification()
                     max_tokens: None,
                     cost: ModelCost::default(),
                     headers: BTreeMap::new(),
-                    compat: Some(OpenAiCompat {
-                        supports_store: true,
-                        ..Default::default()
-                    }),
+                    compat: Some(
+                        OpenAiCompat {
+                            supports_store: true,
+                            ..Default::default()
+                        }
+                        .into(),
+                    ),
                 },
             ),
         ]),

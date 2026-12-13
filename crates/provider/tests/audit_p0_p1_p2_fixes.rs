@@ -155,8 +155,14 @@ async fn p1_anthropic_sse_error_classifies_4xx_and_context_length_without_retry(
     assert!(!err_ctx.is_retryable_before_first_chunk(false));
     assert_eq!(tr_ctx.calls.load(Ordering::SeqCst), 1);
 
-    // Case C: not_found_error and request_too_large -> BadRequest
-    for err_type in ["not_found_error", "request_too_large"] {
+    // Case C: not_found_error -> BadRequest, request_too_large -> ContextLengthExceeded (matches HTTP 413)
+    for (err_type, expected_kind) in [
+        ("not_found_error", ProviderErrorKind::BadRequest),
+        (
+            "request_too_large",
+            ProviderErrorKind::ContextLengthExceeded,
+        ),
+    ] {
         let mut decoder = AnthropicAdapter.new_decoder(&model);
         let mut sink = DecoderSink::default();
         let ev = SseEvent {
@@ -172,9 +178,8 @@ async fn p1_anthropic_sse_error_classifies_4xx_and_context_length_without_retry(
             .on_event(&ev, &mut sink)
             .expect_err("must return error");
         assert_eq!(
-            err.kind,
-            ProviderErrorKind::BadRequest,
-            "expected BadRequest for {err_type}"
+            err.kind, expected_kind,
+            "expected {expected_kind:?} for {err_type}"
         );
     }
 }

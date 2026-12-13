@@ -739,6 +739,7 @@ pub fn build_provider_config_value(
     extra_aliases: &[String],
 ) -> Value {
     let provider_name = preset.name();
+    let preset_spec = crate::catalog::lookup_provider_preset(provider_name);
 
     let mut provider_entry = Map::new();
     provider_entry.insert("api".to_string(), json!(api));
@@ -746,26 +747,19 @@ pub fn build_provider_config_value(
     if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
         provider_entry.insert("api_key".to_string(), json!(key));
     }
-    if preset == ProviderPreset::DeepSeek && api == "openai-completions" {
-        provider_entry.insert(
-            "compat".to_string(),
-            json!({
-                "supports_store": false,
-                "supports_developer_role": false,
-                "supports_reasoning_effort": false,
-                "supports_usage_in_streaming": true,
-                "max_tokens_field": "max_tokens",
-                "thinking_format": "reasoning_content",
-                "supports_strict_tools": false
-            }),
-        );
+    if let Some(compat) = preset_spec.and_then(|p| p.compat_by_api.get(api)) {
+        provider_entry.insert("compat".to_string(), compat.clone());
     }
+
+    let emit_per_model_image_compat =
+        preset_spec.is_some_and(|p| p.per_model_image_input_compat_apis.iter().any(|a| a == api));
+    let unknown_image_input = preset_spec.map_or(true, |p| p.unknown_model_image_input);
 
     let build_model_entry = |id: &str| -> Value {
         let mut m = Map::new();
         m.insert("id".to_string(), json!(id));
         m.insert("provider".to_string(), json!(provider_name));
-        if let Some(spec) = elfin_ir::lookup_known_model(id) {
+        if let Some(spec) = crate::catalog::lookup_known_model(id) {
             if spec.reasoning {
                 m.insert("reasoning".to_string(), json!(true));
             }
@@ -780,19 +774,19 @@ pub fn build_provider_config_value(
                     "cache_write": spec.cost.cache_write,
                 }),
             );
-            if preset == ProviderPreset::DeepSeek && api == "openai-completions" {
+            if emit_per_model_image_compat {
                 m.insert(
                     "compat".to_string(),
                     json!({ "supports_image_input": spec.supports_image_input }),
                 );
             }
         } else {
-            let max_tokens = elfin_ir::default_max_tokens_for_model(id, false);
+            let max_tokens = crate::catalog::default_max_tokens_for_model(id, false);
             m.insert("max_tokens".to_string(), json!(max_tokens));
-            if preset == ProviderPreset::DeepSeek && api == "openai-completions" {
+            if emit_per_model_image_compat {
                 m.insert(
                     "compat".to_string(),
-                    json!({ "supports_image_input": false }),
+                    json!({ "supports_image_input": unknown_image_input }),
                 );
             }
         }
@@ -800,15 +794,9 @@ pub fn build_provider_config_value(
     };
 
     let mut models = Map::new();
-    if preset == ProviderPreset::DeepSeek {
-        for id in [
-            "deepseek-flash",
-            "deepseek-v4.1-flash",
-            "deepseek-v4-pro",
-            "deepseek-chat",
-            "deepseek-reasoner",
-        ] {
-            models.insert(id.to_string(), build_model_entry(id));
+    if let Some(spec) = preset_spec {
+        for id in &spec.preload_models {
+            models.insert(id.clone(), build_model_entry(id));
         }
     }
 
@@ -1030,5 +1018,39 @@ mod tests {
             cfg["models"]["deepseek-v4.1-flash"]["compat"]["supports_image_input"],
             false
         );
+
+        // End-to-end: deserialize through ProviderPluginConfig + ProviderService::apply_config
+        // to verify per-model compat merges onto DeepSeek provider compat rather than wiping it.
+        let parsed: elfin_provider::ProviderPluginConfig =
+            serde_json::from_value(cfg).expect("valid ProviderPluginConfig");
+        let svc = elfin_provider::ProviderService::new().expect("provider service");
+        svc.apply_config(&parsed).expect("apply_config");
+        let flash = svc
+            .resolve_model(&"deepseek-v4.1-flash".into())
+            .expect("deepseek-v4.1-flash");
+        let flash_compat = flash.compat.expect("flash compat");
+        assert!(!flash_compat.supports_developer_role);
+        assert!(!flash_compat.supports_store);
+        assert!(!flash_compat.supports_strict_tools);
+        assert_eq!(
+            flash_compat.thinking_format,
+            elfin_ir::ThinkingFormat::ReasoningContent
+        );
+        assert_eq!(
+            flash_compat.max_tokens_field,
+            elfin_ir::MaxTokensField::MaxTokens
+        );
+        assert!(flash_compat.supports_image_input);
+
+        let reasoner = svc
+            .resolve_model(&"deepseek-reasoner".into())
+            .expect("deepseek-reasoner");
+        let r_compat = reasoner.compat.expect("reasoner compat");
+        assert!(!r_compat.supports_developer_role);
+        assert_eq!(
+            r_compat.thinking_format,
+            elfin_ir::ThinkingFormat::ReasoningContent
+        );
+        assert!(!r_compat.supports_image_input);
     }
 }

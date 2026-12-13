@@ -904,3 +904,235 @@ async fn sse_cr_retry_after_tool_collision_and_usage_invariants() {
     assert!(svc.apply_config(&cfg).is_err());
     assert!(svc.list_models().is_empty());
 }
+
+#[tokio::test]
+async fn compat_merge_known_models_responses_strict_completions_decoder_and_error_classification() {
+    use elfin_ir::{
+        ImageContent, MaxTokensField, OpenAiCompat, ThinkingFormat, ToolDefinition, UserContent,
+    };
+    use elfin_provider::{
+        ApiAdapter, DecoderSink, OpenAiCompletionsAdapter, OpenAiResponsesAdapter,
+    };
+
+    // 1. Partial model-level compat merges field-by-field onto provider compat (without clobbering).
+    let svc = ProviderService::new().unwrap();
+    let cfg: ProviderPluginConfig = serde_json::from_value(json!({
+        "providers": {
+            "custom-compat": {
+                "api": "openai-completions",
+                "base_url": "https://api.example.invalid/v1",
+                "compat": {
+                    "supports_store": false,
+                    "supports_developer_role": false,
+                    "max_tokens_field": "max_tokens",
+                    "thinking_format": "reasoning_content",
+                    "supports_strict_tools": false
+                }
+            }
+        },
+        "models": {
+            "m-vision": {
+                "id": "model-vision",
+                "provider": "custom-compat",
+                "reasoning": true,
+                "max_tokens": 16384,
+                "compat": { "supports_image_input": true }
+            },
+            "m-text": {
+                "id": "model-text",
+                "provider": "custom-compat",
+                "compat": { "supports_image_input": false }
+            }
+        }
+    }))
+    .unwrap();
+    svc.apply_config(&cfg).unwrap();
+    let v4 = svc.resolve_model(&"m-vision".into()).unwrap();
+    let v4_compat = v4.compat.clone().unwrap();
+    assert!(!v4_compat.supports_developer_role);
+    assert!(!v4_compat.supports_store);
+    assert!(!v4_compat.supports_strict_tools);
+    assert_eq!(v4_compat.max_tokens_field, MaxTokensField::MaxTokens);
+    assert_eq!(v4_compat.thinking_format, ThinkingFormat::ReasoningContent);
+    assert!(v4_compat.supports_image_input);
+    assert!(v4.reasoning);
+    assert_eq!(v4.max_tokens, 16_384);
+
+    let ds_chat = svc.resolve_model(&"m-text".into()).unwrap();
+    assert!(!ds_chat.compat.clone().unwrap().supports_image_input);
+    assert!(!ds_chat.compat.clone().unwrap().supports_developer_role);
+
+    // 2. OpenAiResponsesAdapter emits explicit `"strict": false` when `strict: None`, and omits images when unsupported.
+    let mut resp_model = v4.clone();
+    resp_model.api = Api::OpenAiResponses;
+    resp_model.compat = Some(OpenAiCompat {
+        supports_strict_tools: true,
+        supports_image_input: false,
+        ..Default::default()
+    });
+    let resp_ctx = Context {
+        system_prompt: None,
+        messages: vec![Message::User {
+            content: vec![
+                UserContent::text("describe"),
+                UserContent::Image(ImageContent {
+                    mime_type: "image/png".into(),
+                    data: "AAAA".into(),
+                    is_url: false,
+                }),
+            ],
+            timestamp: 1,
+            synthetic: false,
+        }],
+        tools: vec![ToolDefinition {
+            name: "read_file".into(),
+            description: "read".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": { "path": {"type": "string"}, "offset": {"type": "integer"} },
+                "required": ["path"],
+                "additionalProperties": false
+            }),
+            strict: None,
+        }],
+        tool_choice: None,
+    };
+    let built_resp = OpenAiResponsesAdapter
+        .build_request(&resp_model, &resp_ctx, &StreamOptions::default(), None)
+        .unwrap();
+    let resp_body = &built_resp.payload;
+    assert_eq!(resp_body["tools"][0]["strict"], json!(false));
+    assert_eq!(
+        resp_body["input"][0]["content"][1]["type"],
+        json!("input_text")
+    );
+
+    // 3. OpenAiCompletionsAdapter: omits images in User when supports_image_input=false,
+    //    and emits empty `reasoning_content` on reasoning tool-call turns.
+    let mut asst_tool = AssistantMessage::empty_for(&v4);
+    asst_tool.content.push(ContentBlock::ToolCall {
+        id: "call_1".into(),
+        name: "read_file".into(),
+        arguments: json!({"path": "a.rs"}),
+        raw_arguments: r#"{"path":"a.rs"}"#.into(),
+        parse_error: None,
+        incomplete: false,
+    });
+    let mut cc_model = ds_chat.clone();
+    cc_model.reasoning = true;
+    let cc_ctx = Context {
+        system_prompt: None,
+        messages: vec![
+            Message::User {
+                content: vec![
+                    UserContent::text("hi"),
+                    UserContent::Image(ImageContent {
+                        mime_type: "image/png".into(),
+                        data: "AAAA".into(),
+                        is_url: false,
+                    }),
+                ],
+                timestamp: 1,
+                synthetic: false,
+            },
+            Message::Assistant(asst_tool),
+            Message::ToolResult(elfin_ir::ToolResultMessage {
+                tool_call_id: "call_1".into(),
+                tool_name: "read_file".into(),
+                content: vec![UserContent::text("ok")],
+                is_error: false,
+                timestamp: 2,
+            }),
+        ],
+        tools: vec![],
+        tool_choice: None,
+    };
+    let built_cc = OpenAiCompletionsAdapter
+        .build_request(&cc_model, &cc_ctx, &StreamOptions::default(), None)
+        .unwrap();
+    let cc_body = &built_cc.payload;
+    assert!(cc_body["messages"][0]["content"].is_string());
+    assert_eq!(cc_body["messages"][1]["reasoning_content"], json!(""));
+
+    // 4. OpenAiCompletionsDecoder: same-index parallel tool calls & late-arriving id + error finish_reason.
+    let mut dec = OpenAiCompletionsAdapter.new_decoder(&v4);
+    let mut sink = DecoderSink::with_max_content_blocks(100);
+    for data in [
+        r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"a"}}]}}]}"#,
+        r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_A","function":{"arguments":"{\"x\":1}"}}]}}]}"#,
+        r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_B","function":{"name":"b","arguments":"{\"y\":"}}]}}]}"#,
+        r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"2}"}}]}}]}"#,
+        r#"{"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
+    ] {
+        dec.on_event(
+            &elfin_provider::sse::SseEvent {
+                event: None,
+                data: data.to_string(),
+                id: None,
+            },
+            &mut sink,
+        )
+        .unwrap();
+    }
+    let (msg, _) = dec.finish();
+    let calls: Vec<(&str, &str, &serde_json::Value)> = msg
+        .content
+        .iter()
+        .filter_map(|b| match b {
+            ContentBlock::ToolCall {
+                id,
+                name,
+                arguments,
+                ..
+            } => Some((id.as_str(), name.as_str(), arguments)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0], ("call_A", "a", &json!({"x": 1})));
+    assert_eq!(calls[1], ("call_B", "b", &json!({"y": 2})));
+
+    let mut err_dec = OpenAiCompletionsAdapter.new_decoder(&v4);
+    let mut err_sink = DecoderSink::with_max_content_blocks(100);
+    let err = err_dec
+        .on_event(
+            &elfin_provider::sse::SseEvent {
+                event: None,
+                data: r#"{"choices":[{"index":0,"delta":{},"finish_reason":"insufficient_system_resource"}]}"#
+                    .to_string(),
+                id: None,
+            },
+            &mut err_sink,
+        )
+        .unwrap_err();
+    assert!(matches!(err.kind, ProviderErrorKind::Upstream { .. }));
+
+    // 5. Error classification: Anthropic context limit, request_too_large, DeepSeek image_url, Cloudflare 522.
+    let anthropic_ctx_err = ProviderError::from_http_status(
+        400,
+        r#"{"error":{"type":"invalid_request_error","message":"input length and `max_tokens` exceed context limit: 195000 + 8192 > 200000"}}"#,
+        None,
+    );
+    assert_eq!(
+        anthropic_ctx_err.kind,
+        ProviderErrorKind::ContextLengthExceeded
+    );
+
+    let sse_too_large = ProviderError::from_sse_error_object(
+        &json!({
+            "type": "request_too_large",
+            "message": "Request exceeds the maximum size"
+        }),
+        "request too large",
+    );
+    assert_eq!(sse_too_large.kind, ProviderErrorKind::ContextLengthExceeded);
+
+    assert!(elfin_ir::error::is_image_input_rejected_fields(
+        Some(400),
+        None,
+        "Failed to deserialize the JSON body into the target type: messages[0]: unknown variant `image_url`, expected `text`"
+    ));
+
+    let cf_522 = ProviderError::from_http_status(522, "origin timeout", None);
+    assert!(cf_522.is_retryable_before_first_chunk(false));
+}

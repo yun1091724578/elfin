@@ -87,12 +87,14 @@ impl ApiAdapter for OpenAiCompletionsAdapter {
             match msg {
                 Message::User { content, .. } => {
                     flush_pending_tool_images(&mut wire_messages, &mut pending_tool_images);
-                    wire_messages.push(encode_user_message(content));
+                    wire_messages.push(encode_user_message(content, compat.supports_image_input));
                 }
                 Message::Assistant(asst) => {
                     flush_pending_tool_images(&mut wire_messages, &mut pending_tool_images);
                     let include_reasoning = last_user_idx.is_none_or(|u| idx > u);
-                    if let Some(v) = encode_assistant_message(asst, &compat, include_reasoning) {
+                    if let Some(v) =
+                        encode_assistant_message(asst, &compat, include_reasoning, model.reasoning)
+                    {
                         wire_messages.push(v);
                     }
                 }
@@ -203,11 +205,17 @@ impl ApiAdapter for OpenAiCompletionsAdapter {
     }
 }
 
-fn encode_user_message(content: &[UserContent]) -> Value {
+fn encode_user_message(content: &[UserContent], supports_image_input: bool) -> Value {
     if content.len() == 1 {
         if let UserContent::Text { text } = &content[0] {
             return json!({ "role": "user", "content": text });
         }
+    }
+    if !supports_image_input {
+        return json!({
+            "role": "user",
+            "content": flatten_user_content_text(content, false),
+        });
     }
     let parts: Vec<Value> = content
         .iter()
@@ -233,6 +241,7 @@ fn encode_assistant_message(
     asst: &AssistantMessage,
     compat: &OpenAiCompat,
     include_reasoning: bool,
+    model_reasoning: bool,
 ) -> Option<Value> {
     let mut text_buf = String::new();
     let mut refusal_buf = String::new();
@@ -284,11 +293,11 @@ fn encode_assistant_message(
     }
 
     let emit_thinking = include_reasoning
-        && !thinking_buf.is_empty()
         && matches!(
             compat.thinking_format,
             crate::types::ThinkingFormat::ReasoningContent
-        );
+        )
+        && (!thinking_buf.is_empty() || (model_reasoning && !tool_calls.is_empty()));
 
     if text_buf.is_empty() && refusal_buf.is_empty() && tool_calls.is_empty() && !emit_thinking {
         return None;
@@ -385,6 +394,11 @@ struct OpenAiCompletionsDecoder {
     active_text: Option<ActiveTextBlock>,
     tool_call_slots: BTreeMap<usize, usize>,
     tool_call_ids: std::collections::HashMap<String, usize>,
+    /// Latest allocated wire slot for each explicit upstream `index`, so follow-up `id`-less deltas
+    /// route to the newly collided tool call rather than corrupting slot 0.
+    active_wire_by_explicit_index: BTreeMap<usize, usize>,
+    /// Wire slots that already received an explicit upstream `id` (vs. synthetic placeholder `call_N`).
+    explicit_id_slots: std::collections::HashSet<usize>,
     closed_tool_slots: BTreeMap<usize, bool>,
     // Cache details can precede the prompt count, so keep the raw observation.
     reported_cached: u64,
@@ -404,6 +418,8 @@ impl OpenAiCompletionsDecoder {
             active_text: None,
             tool_call_slots: BTreeMap::new(),
             tool_call_ids: std::collections::HashMap::new(),
+            active_wire_by_explicit_index: BTreeMap::new(),
+            explicit_id_slots: std::collections::HashSet::new(),
             closed_tool_slots: BTreeMap::new(),
             reported_cached: 0,
             saw_done: false,
@@ -567,6 +583,21 @@ impl SseDecoder for OpenAiCompletionsDecoder {
             .and_then(|r| r.as_str())
             .filter(|s| !s.is_empty())
         {
+            if matches!(
+                reason,
+                "error" | "insufficient_system_resource" | "network_error"
+            ) {
+                if let Some(err_obj) = choice.get("error").filter(|v| v.is_object()) {
+                    return Err(ProviderError::from_sse_error_object(
+                        err_obj,
+                        "upstream stream error",
+                    ));
+                }
+                return Err(ProviderError::new(
+                    ProviderErrorKind::Upstream { status: Some(503) },
+                    format!("upstream stream interrupted with finish_reason `{reason}`"),
+                ));
+            }
             self.saw_finish_reason = true;
             if matches!(reason, "length" | "content_filter") {
                 self.saw_truncated_finish = true;
@@ -732,25 +763,35 @@ impl SseDecoder for OpenAiCompletionsDecoder {
                     };
                     let wire_index = match explicit_index {
                         Some(idx) => {
+                            let active_idx = self
+                                .active_wire_by_explicit_index
+                                .get(&idx)
+                                .copied()
+                                .unwrap_or(idx);
                             let collides_with_distinct_id = non_empty_id.is_some_and(|new_id| {
-                                self.tool_call_slots.get(&idx).is_some_and(|&content_idx| {
-                                    matches!(
-                                        self.message.content.get(content_idx),
-                                        Some(ContentBlock::ToolCall { id, .. })
-                                            if !id.is_empty() && id != new_id
+                                self.explicit_id_slots.contains(&active_idx)
+                                    && self.tool_call_slots.get(&active_idx).is_some_and(
+                                        |&content_idx| {
+                                            matches!(
+                                                self.message.content.get(content_idx),
+                                                Some(ContentBlock::ToolCall { id, .. })
+                                                    if !id.is_empty() && id != new_id
+                                            )
+                                        },
                                     )
-                                })
                             });
                             if collides_with_distinct_id {
-                                if let Some(&mapped) =
+                                let next_wire = if let Some(&mapped) =
                                     non_empty_id.and_then(|id| self.tool_call_ids.get(id))
                                 {
                                     mapped
                                 } else {
                                     alloc_next_wire_index()?
-                                }
+                                };
+                                self.active_wire_by_explicit_index.insert(idx, next_wire);
+                                next_wire
                             } else {
-                                idx
+                                active_idx
                             }
                         }
                         None => {
@@ -805,6 +846,7 @@ impl SseDecoder for OpenAiCompletionsDecoder {
                         self.tool_call_slots.insert(wire_index, i);
                         if let Some(id_str) = non_empty_id {
                             self.tool_call_ids.insert(id_str.to_string(), wire_index);
+                            self.explicit_id_slots.insert(wire_index);
                         }
                         sink.push(AssistantMessageEvent::ToolCallStart {
                             content_index: i,
@@ -825,6 +867,7 @@ impl SseDecoder for OpenAiCompletionsDecoder {
                             if let Some(id_str) = id_part.filter(|s| !s.is_empty()) {
                                 *id = id_str.to_string();
                                 self.tool_call_ids.insert(id_str.to_string(), wire_index);
+                                self.explicit_id_slots.insert(wire_index);
                             }
                             if let Some(name_str) = name_part.filter(|s| !s.is_empty()) {
                                 // Some compatible endpoints resend the full function name on every chunk.

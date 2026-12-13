@@ -48,6 +48,91 @@ impl fmt::Debug for ProviderEntryConfig {
     }
 }
 
+/// Partial model-level compatibility overrides merged field-by-field onto the provider's
+/// [`OpenAiCompat`] (or `OpenAiCompat::default()` when the provider declared none).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OpenAiCompatOverride {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub supports_store: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub supports_developer_role: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub supports_reasoning_effort: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub supports_usage_in_streaming: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_tokens_field: Option<crate::types::MaxTokensField>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking_format: Option<crate::types::ThinkingFormat>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub supports_strict_tools: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub supports_image_input: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub supports_temperature: Option<bool>,
+}
+
+impl OpenAiCompatOverride {
+    /// Merge any specified override fields onto `base` (or `OpenAiCompat::default()`).
+    pub fn merge_onto(&self, base: Option<&OpenAiCompat>) -> OpenAiCompat {
+        let mut out = base.cloned().unwrap_or_default();
+        if let Some(v) = self.supports_store {
+            out.supports_store = v;
+        }
+        if let Some(v) = self.supports_developer_role {
+            out.supports_developer_role = v;
+        }
+        if let Some(v) = self.supports_reasoning_effort {
+            out.supports_reasoning_effort = v;
+        }
+        if let Some(v) = self.supports_usage_in_streaming {
+            out.supports_usage_in_streaming = v;
+        }
+        if let Some(v) = self.max_tokens_field {
+            out.max_tokens_field = v;
+        }
+        if let Some(v) = self.thinking_format {
+            out.thinking_format = v;
+        }
+        if let Some(v) = self.supports_strict_tools {
+            out.supports_strict_tools = v;
+        }
+        if let Some(v) = self.supports_image_input {
+            out.supports_image_input = v;
+        }
+        if let Some(v) = self.supports_temperature {
+            out.supports_temperature = v;
+        }
+        out
+    }
+
+    /// Resolve effective model `OpenAiCompat` from optional model overrides and provider defaults.
+    pub fn resolve(own: Option<&Self>, provider: Option<&OpenAiCompat>) -> Option<OpenAiCompat> {
+        match (own, provider) {
+            (Some(ov), base) => Some(ov.merge_onto(base)),
+            (None, Some(base)) => Some(base.clone()),
+            (None, None) => None,
+        }
+    }
+}
+
+impl From<OpenAiCompat> for OpenAiCompatOverride {
+    fn from(c: OpenAiCompat) -> Self {
+        Self {
+            supports_store: Some(c.supports_store),
+            supports_developer_role: Some(c.supports_developer_role),
+            supports_reasoning_effort: Some(c.supports_reasoning_effort),
+            supports_usage_in_streaming: Some(c.supports_usage_in_streaming),
+            max_tokens_field: Some(c.max_tokens_field),
+            thinking_format: Some(c.thinking_format),
+            supports_strict_tools: Some(c.supports_strict_tools),
+            supports_image_input: Some(c.supports_image_input),
+            supports_temperature: Some(c.supports_temperature),
+        }
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModelEntryConfig {
@@ -73,7 +158,7 @@ pub struct ModelEntryConfig {
     #[serde(default)]
     pub headers: BTreeMap<String, String>,
     #[serde(default)]
-    pub compat: Option<OpenAiCompat>,
+    pub compat: Option<OpenAiCompatOverride>,
 }
 
 impl fmt::Debug for ModelEntryConfig {

@@ -4,6 +4,7 @@
 //! Minimal Corin CLI/TUI plugin (`cli@1`) and binary entry point for `elfin`.
 
 pub mod app;
+pub mod catalog;
 pub mod commands;
 pub mod config;
 pub mod editor;

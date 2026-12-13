@@ -82,7 +82,7 @@ impl PiRun {
             .map_err(|e| format!("write Pi settings: {e}"))?;
         let loopback = is_loopback(&self.base_url);
         let custom_endpoint = self.base_url.trim_end_matches('/') != "https://api.deepseek.com/v1";
-        let known = elfin_ir::lookup_known_model(&self.model);
+        let known = crate::catalog::lookup_known_model(&self.model);
         let is_builtin_pi_deepseek = matches!(
             self.model.as_str(),
             "deepseek-chat" | "deepseek-reasoner" | "deepseek-flash"

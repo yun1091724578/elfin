@@ -53,7 +53,7 @@ struct RegistryState {
     /// so rotating or removing provider-level headers cleanly refreshes surviving aliases.
     model_own_headers: BTreeMap<String, BTreeMap<String, String>>,
     /// Model-specific `compat` override declared directly on each model alias (`None` = inherit provider).
-    model_own_compat: BTreeMap<String, Option<OpenAiCompat>>,
+    model_own_compat: BTreeMap<String, Option<crate::config::OpenAiCompatOverride>>,
     /// Model-specific `api` override declared directly on each model alias (`None` = inherit provider).
     model_own_api: BTreeMap<String, Option<Api>>,
     /// Model-specific `base_url` override declared directly on each model alias (`None` = inherit provider).
@@ -325,10 +325,10 @@ impl ProviderService {
             staged_model_own_api.insert(alias.clone(), m.api.clone());
             staged_model_own_base_url.insert(alias.clone(), m.base_url.clone());
 
-            let compat = m
-                .compat
-                .clone()
-                .or_else(|| prov.and_then(|p| p.compat.clone()));
+            let compat = crate::config::OpenAiCompatOverride::resolve(
+                m.compat.as_ref(),
+                prov.and_then(|p| p.compat.as_ref()),
+            );
             let wire_id = m.id.clone().unwrap_or_else(|| alias.clone());
             let name = m.name.clone().unwrap_or_else(|| wire_id.clone());
 
@@ -480,10 +480,10 @@ impl ProviderService {
                     }
                     staged.headers = merged;
                 }
-                if staged.compat.is_none() {
-                    if let Some(existing_compat) = guard.provider_compat.get(&staged.provider) {
-                        staged.compat = existing_compat.clone();
-                    }
+                if let Some(existing_compat) = guard.provider_compat.get(&staged.provider) {
+                    let own = staged_model_own_compat.get(alias).and_then(|c| c.as_ref());
+                    staged.compat =
+                        crate::config::OpenAiCompatOverride::resolve(own, existing_compat.as_ref());
                 }
             }
         }
@@ -505,8 +505,11 @@ impl ProviderService {
                 existing.headers = merged;
             }
             if let Some(new_prov_compat) = staged_provider_compat.get(&existing.provider) {
-                let own_compat = own_compat_snapshot.get(alias).and_then(|c| c.clone());
-                existing.compat = own_compat.or_else(|| new_prov_compat.clone());
+                let own_compat = own_compat_snapshot.get(alias).and_then(|c| c.as_ref());
+                existing.compat = crate::config::OpenAiCompatOverride::resolve(
+                    own_compat,
+                    new_prov_compat.as_ref(),
+                );
             }
             if let Some(new_prov_api) = staged_provider_api.get(&existing.provider) {
                 let own_api = own_api_snapshot.get(alias).and_then(|a| a.clone());
@@ -534,7 +537,7 @@ impl ProviderService {
             .iter()
             .map(|(k, v)| (k.to_ascii_lowercase(), v.clone()))
             .collect();
-        let own_compat = model.compat.clone();
+        let own_compat = model.compat.clone().map(Into::into);
         let own_api = Some(model.api.clone());
         let mut guard = write_state(&self.state);
         guard.model_own_headers.insert(alias.clone(), own_headers);

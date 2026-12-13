@@ -697,7 +697,7 @@ pub(crate) fn build_live_provider_config(
     model: &str,
     api_key_ref: &str,
 ) -> serde_json::Value {
-    let max_tokens = elfin_ir::default_max_tokens_for_model(model, false);
+    let max_tokens = crate::catalog::default_max_tokens_for_model(model, false);
     build_live_provider_config_with_alias(base_url, model, api_key_ref, "coder", max_tokens)
 }
 
@@ -710,15 +710,24 @@ pub(crate) fn build_live_provider_config_with_alias(
 ) -> serde_json::Value {
     let url_lower = base_url.to_ascii_lowercase();
     let model_lower = model.to_ascii_lowercase();
-    let known = elfin_ir::lookup_known_model(model);
+    let known = crate::catalog::lookup_known_model(model);
+    let is_anthropic = url_lower.contains("anthropic.com") || model_lower.starts_with("claude-");
     let is_deepseek = url_lower.contains("deepseek") || model_lower.starts_with("deepseek-");
     let is_reasoning = known
         .map(|s| s.reasoning)
         .unwrap_or_else(|| model_lower.contains("reason"));
-    let context_window = known.map(|s| s.context_window).unwrap_or(128_000);
+    let context_window =
+        known
+            .map(|s| s.context_window)
+            .unwrap_or(if is_anthropic { 200_000 } else { 128_000 });
 
     let mut provider_entry = serde_json::Map::new();
-    provider_entry.insert("api".to_string(), json!("openai-completions"));
+    let api_wire = if is_anthropic {
+        "anthropic-messages"
+    } else {
+        "openai-completions"
+    };
+    provider_entry.insert("api".to_string(), json!(api_wire));
     provider_entry.insert("base_url".to_string(), json!(base_url));
     provider_entry.insert("api_key".to_string(), json!(api_key_ref));
     if is_deepseek {
@@ -732,7 +741,7 @@ pub(crate) fn build_live_provider_config_with_alias(
                 "max_tokens_field": "max_tokens",
                 "thinking_format": "reasoning_content",
                 "supports_strict_tools": false,
-                "supports_image_input": false
+                "supports_image_input": known.map(|s| s.supports_image_input).unwrap_or(false)
             }),
         );
     }

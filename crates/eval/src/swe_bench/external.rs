@@ -170,7 +170,7 @@ impl ExternalRun {
             .join("lib")
             .join("bin.js");
         let patch_path = self.workspace.with_file_name("dsh-patch.yml");
-        let context_window = elfin_ir::lookup_known_model(&self.model)
+        let context_window = crate::catalog::lookup_known_model(&self.model)
             .map(|s| s.context_window)
             .unwrap_or(400_000);
         let patch_yaml = format!(

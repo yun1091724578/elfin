@@ -308,6 +308,7 @@ const INTRA_CRATE_MODULE_TIERS: &[ModuleTierSpec] = &[
     mod_tier("engine", "service", 13),
     mod_tier("engine", "plugin", 14),
     // --- cli ---
+    mod_tier("cli", "catalog", 0),
     mod_tier("cli", "config", 0),
     mod_tier("cli", "prompt", 0),
     ModuleTierSpec {
@@ -343,6 +344,7 @@ const INTRA_CRATE_MODULE_TIERS: &[ModuleTierSpec] = &[
     mod_tier("cli", "plugin", 6),
     mod_tier("cli", "app", 7),
     // --- eval ---
+    mod_tier("eval", "catalog", 0),
     mod_tier("eval", "app", 0),
     ModuleTierSpec {
         crate_dir: "eval",
