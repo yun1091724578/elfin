@@ -281,7 +281,7 @@ impl EngineService {
             .map(Duration::from_millis);
         let mut provider_options = req.provider_options;
         if provider_options.cache_key.is_none() {
-            provider_options.cache_key = Some(req.session_id.clone());
+            provider_options.cache_key = Some(opaque_session_cache_key(&req.session_id));
         }
 
         let plan = FrozenRunPlan {
@@ -743,4 +743,18 @@ impl EngineContract for EngineService {
         }
         Ok(())
     }
+}
+
+fn opaque_session_cache_key(session_id: &str) -> String {
+    fn fnv1a_64(bytes: &[u8], seed: u64) -> u64 {
+        let mut h = seed;
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h
+    }
+    let lo = fnv1a_64(session_id.as_bytes(), 0xcbf2_9ce4_8422_2325);
+    let hi = fnv1a_64(session_id.as_bytes(), 0x8422_2325_cbf2_9ce4 ^ 0x9e37_79b9_7f4a_7c15);
+    format!("elfin-{hi:016x}{lo:016x}")
 }

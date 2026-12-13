@@ -759,7 +759,11 @@ impl ProviderService {
     }
 }
 
-fn wire_model_summary_from_model(alias: String, model: Model) -> WireModelSummary {
+fn wire_model_summary_from_model(
+    alias: String,
+    model: Model,
+    is_default: bool,
+) -> WireModelSummary {
     WireModelSummary {
         alias,
         id: model.id,
@@ -771,6 +775,7 @@ fn wire_model_summary_from_model(alias: String, model: Model) -> WireModelSummar
         context_window: model.context_window,
         max_tokens: model.max_tokens,
         cost: model.cost,
+        is_default,
         compat: model.compat,
     }
 }
@@ -781,10 +786,14 @@ impl ProviderContract for ProviderService {
         &self,
         _call_ctx: CallContext,
     ) -> std::result::Result<Vec<WireModelSummary>, ErrorPayload> {
+        let default_alias = read_state(&self.state).default_model.clone();
         Ok(self
             .list_models()
             .into_iter()
-            .map(|(alias, model)| wire_model_summary_from_model(alias, model))
+            .map(|(alias, model)| {
+                let is_default = default_alias.as_deref() == Some(alias.as_str());
+                wire_model_summary_from_model(alias, model, is_default)
+            })
             .collect())
     }
 

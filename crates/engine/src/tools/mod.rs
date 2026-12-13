@@ -585,25 +585,9 @@ async fn authorize_tool_call(
             annotations: tool_ctx.annotations.clone(),
             consecutive_identical_calls: tool_ctx.consecutive_identical_calls,
         };
-        let remaining =
-            deadline.map(|dl| dl.saturating_duration_since(tokio::time::Instant::now()));
-        if remaining.is_some_and(|d| d.is_zero()) {
-            tool_cancel.cancel();
-            return Err(ExecutedToolResult::without_metadata(
-                make_not_started_result(
-                    call,
-                    &format!(
-                        "tool `{}` deadline expired before permission check",
-                        call.name
-                    ),
-                    env.clock,
-                ),
-            ));
-        }
-        let mut perm_opts = CallOptions::new().with_cancel(tool_cancel.clone());
-        if let Some(rem) = remaining {
-            perm_opts = perm_opts.with_timeout(rem);
-        }
+        // Human approval wait time is bounded by `tool_cancel` (run cancel + wall_deadline),
+        // not by per-tool execution timeout (`effective_timeout`), which starts after approval.
+        let perm_opts = CallOptions::new().with_cancel(tool_cancel.clone());
         let perm_client = PermissionContractClient::new(env.ctx).with_options(perm_opts);
         match perm_client.evaluate(perm_req).await {
             Ok(PermissionDecision::Allow { decision_token, .. }) => {
@@ -659,10 +643,14 @@ async fn authorize_tool_call(
         }
     }
 
+    let exec_deadline = env
+        .effective_timeout
+        .map(|dur| tokio::time::Instant::now() + dur);
+
     Ok(AuthorizedToolCall {
         tool_ctx,
         permission_token,
-        deadline,
+        deadline: exec_deadline,
         tool_cancel,
         args_rewritten,
     })

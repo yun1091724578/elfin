@@ -142,8 +142,10 @@ async fn resolve_run_model(
     };
     let matched = match model_alias {
         Some(alias) => models.iter().find(|m| m.alias == alias),
-        None if models.len() == 1 => models.first(),
-        None => None,
+        None => models
+            .iter()
+            .find(|m| m.is_default)
+            .or_else(|| (models.len() == 1).then(|| &models[0])),
     };
     matched.cloned()
 }
@@ -383,7 +385,10 @@ async fn handle_provider_stream_item(
                     partial,
                     ..
                 } => {
-                    if !*usage_recorded {
+                    let has_usage = partial.usage.prompt_tokens() > 0
+                        || partial.usage.output > 0
+                        || partial.usage.cost.is_some();
+                    if !*usage_recorded && has_usage {
                         record_turn_usage(state, &partial.usage);
                         *usage_recorded = true;
                     }

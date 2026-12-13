@@ -856,7 +856,7 @@ async fn sse_cr_retry_after_tool_collision_and_usage_invariants() {
         )
         .unwrap();
     assert_eq!(built40.payload["max_tokens"], 4096);
-    assert_eq!(built40.payload["thinking"]["budget_tokens"], 4095);
+    assert_eq!(built40.payload["thinking"]["budget_tokens"], 3072);
 
     // 5. Retry-After HTTP-date parsing (RFC 9110 IMF-fixdate).
     let now = UNIX_EPOCH + Duration::from_secs(1_795_420_800); // 2026-11-23 08:00:00 GMT

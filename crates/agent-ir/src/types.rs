@@ -1052,6 +1052,8 @@ pub struct WireModelSummary {
     pub context_window: u32,
     pub max_tokens: u32,
     pub cost: ModelCost,
+    #[serde(default)]
+    pub is_default: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compat: Option<OpenAiCompat>,
 }

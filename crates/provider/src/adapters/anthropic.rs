@@ -241,7 +241,12 @@ impl ApiAdapter for AnthropicAdapter {
                         ),
                     ));
                 }
-                let budget = requested_budget.min(max_tokens - 1).max(1_024);
+                let min_output = (max_tokens / 4)
+                    .clamp(1_024, 4_096)
+                    .min(max_tokens.saturating_sub(1_024));
+                let budget = requested_budget
+                    .min(max_tokens.saturating_sub(min_output))
+                    .max(1_024);
                 body.insert(
                     "thinking".to_string(),
                     json!({

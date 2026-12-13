@@ -552,7 +552,6 @@ async fn run_single_attempt(
                 if bytes.is_empty() {
                     continue;
                 }
-                saw_any_chunk = true;
                 // Step in bounded 4 KiB slices reusing a single `sse_items_buf` via
                 // `push_checked_each` so a huge HTTP chunk packed with tiny `data:\n\n` frames
                 // cannot amplify peak memory or allocate per slice before limits/backpressure run.
@@ -574,6 +573,7 @@ async fn run_single_attempt(
                                 // Heartbeat received; loop iteration naturally resets idle timer.
                             }
                             SseItem::Event(ev) => {
+                                saw_any_chunk = true;
                                 if let Err(err) = decoder.on_event(&ev, &mut sink) {
                                     set_abort_reason(&abort_reason, err.clone());
                                     return Err((err, decoder.partial_message()));

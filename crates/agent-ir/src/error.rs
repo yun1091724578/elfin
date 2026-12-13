@@ -109,7 +109,7 @@ impl ProviderError {
                 Some(408 | 429 | 500 | 502 | 503 | 504 | 529) | None
             ),
             ProviderErrorKind::Timeout {
-                phase: TimeoutPhase::FirstChunk,
+                phase: TimeoutPhase::FirstChunk | TimeoutPhase::Idle,
             } => true,
             ProviderErrorKind::EmptyResponse { .. } => retry_on_empty_response,
             ProviderErrorKind::Auth
@@ -164,13 +164,15 @@ impl ProviderError {
                 && (code_lower.contains("auth") || code_lower.contains("permission")))
         {
             ProviderErrorKind::Auth
+        } else if is_quota_exhausted_error(&lower, &code_lower) {
+            ProviderErrorKind::BadRequest
         } else if effective_status == 429
             || code_lower.contains("rate_limit")
             || code_lower.contains("too_many_requests")
             || ((200..300).contains(&effective_status) && lower.contains("rate limit"))
         {
             ProviderErrorKind::RateLimited
-        } else if is_context_length_error(&lower, &code_lower) {
+        } else if effective_status == 413 || is_context_length_error(&lower, &code_lower) {
             ProviderErrorKind::ContextLengthExceeded
         } else if (400..500).contains(&effective_status) && effective_status != 408 {
             ProviderErrorKind::BadRequest
@@ -208,13 +210,15 @@ impl ProviderError {
             || code_lower.contains("permission")
         {
             ProviderErrorKind::Auth
+        } else if is_quota_exhausted_error(&lower, &code_lower) {
+            ProviderErrorKind::BadRequest
         } else if embedded_status == Some(429)
             || code_lower.contains("rate_limit")
             || code_lower.contains("too_many_requests")
             || lower.contains("rate limit")
         {
             ProviderErrorKind::RateLimited
-        } else if is_context_length_error(&lower, &code_lower) {
+        } else if embedded_status == Some(413) || is_context_length_error(&lower, &code_lower) {
             ProviderErrorKind::ContextLengthExceeded
         } else if embedded_status.is_some_and(|st| (400..500).contains(&st) && st != 408)
             || code_lower.contains("invalid_request")
@@ -455,13 +459,26 @@ fn extract_error_fields_depth(
     (code, err_type, message, embedded_status)
 }
 
+fn is_quota_exhausted_error(msg_lower: &str, code_lower: &str) -> bool {
+    code_lower.contains("insufficient_quota")
+        || code_lower.contains("billing_hard_limit")
+        || msg_lower.contains("insufficient_quota")
+        || msg_lower.contains("exceeded your current quota")
+        || msg_lower.contains("billing hard limit")
+}
+
 fn is_context_length_error(msg_lower: &str, code_lower: &str) -> bool {
     code_lower.contains("context_length")
+        || code_lower.contains("max_tokens_exceeded")
+        || code_lower.contains("string_above_max_length")
         || msg_lower.contains("context length")
         || msg_lower.contains("maximum context")
         || msg_lower.contains("prompt is too long")
+        || msg_lower.contains("input is too long")
         || msg_lower.contains("too many tokens")
         || msg_lower.contains("exceeds the context window")
+        || msg_lower.contains("maximum model length")
+        || msg_lower.contains("exceeds the maximum number of tokens")
 }
 
 fn truncate_for_error(s: &str, max_bytes: usize) -> &str {
@@ -476,3 +493,25 @@ fn truncate_for_error(s: &str, max_bytes: usize) -> &str {
 }
 
 pub type Result<T> = std::result::Result<T, ProviderError>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn http_413_insufficient_quota_and_pre_content_idle_timeout_classify_accurately() {
+        let too_large = ProviderError::from_http_status(413, "Payload Too Large", None);
+        assert_eq!(too_large.kind, ProviderErrorKind::ContextLengthExceeded);
+
+        let quota = ProviderError::from_http_status(
+            429,
+            r#"{"error":{"code":"insufficient_quota","message":"You exceeded your current quota"}}"#,
+            None,
+        );
+        assert_eq!(quota.kind, ProviderErrorKind::BadRequest);
+        assert!(!quota.is_retryable_before_first_chunk(false));
+
+        let idle_timeout = ProviderError::timeout(TimeoutPhase::Idle, "stalled after heartbeat");
+        assert!(idle_timeout.is_retryable_before_first_chunk(false));
+    }
+}
