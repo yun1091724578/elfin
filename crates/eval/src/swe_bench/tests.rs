@@ -15,6 +15,11 @@ use std::collections::BTreeMap;
 
 fn mock_report(resolved_rate: f64, f2p: f64, p2p_ok: bool) -> SweEvalReport {
     SweEvalReport {
+        elfin_git_commit: None,
+        host_os: None,
+        max_turns: None,
+        max_tool_calls: None,
+        max_wall_time_ms: None,
         approval_mode: "allow_all".into(),
         agent: "elfin".to_string(),
         split: "dev".to_string(),
@@ -32,6 +37,7 @@ fn mock_report(resolved_rate: f64, f2p: f64, p2p_ok: bool) -> SweEvalReport {
         total_cache_read_tokens: 0,
         llm_cache_hit_rate: 0.0,
         total_elapsed_ms: 0,
+        attribution_summary: None,
         tasks: Vec::new(),
     }
 }

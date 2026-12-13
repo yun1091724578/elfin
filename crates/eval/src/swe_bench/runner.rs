@@ -913,10 +913,17 @@ pub async fn run_swe_eval(mut cfg: SweEvalConfig) -> Result<SweEvalReport, Strin
         .buffer_unordered(concurrency)
         .collect()
         .await;
+    let elfin_git_commit = run_blocking_io(CancelToken::new(), |_| {
+        super::observation::detect_elfin_git_commit_sync()
+    })
+    .await
+    .ok()
+    .flatten();
     Ok(super::observation::report(
         cfg,
         results,
         started.elapsed().as_millis() as u64,
+        elfin_git_commit,
     ))
 }
 

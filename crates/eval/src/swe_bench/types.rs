@@ -866,8 +866,32 @@ pub struct SweTaskResult {
     pub error: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SweReportAttributionSummary {
+    pub median_turns: f64,
+    pub total_tool_calls: u32,
+    pub avg_calls_per_turn: f64,
+    pub completed_tasks: usize,
+    pub wall_time_timeout_tasks: usize,
+    pub solved_but_timeout_tasks: usize,
+    pub zero_compaction_total: usize,
+    pub zero_compaction_resolved: usize,
+    pub compacted_total: usize,
+    pub compacted_resolved: usize,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SweEvalReport {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elfin_git_commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_os: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_turns: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tool_calls: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_wall_time_ms: Option<u64>,
     #[serde(default)]
     pub require_new_branch: bool,
     #[serde(default)]
@@ -891,6 +915,8 @@ pub struct SweEvalReport {
     pub total_cache_read_tokens: u64,
     pub llm_cache_hit_rate: f64,
     pub total_elapsed_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attribution_summary: Option<SweReportAttributionSummary>,
     pub tasks: Vec<SweTaskResult>,
 }
 

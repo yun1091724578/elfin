@@ -1,5 +1,8 @@
 //! Interpret recorded evidence without influencing engine execution or acceptance.
-use super::types::{compact_excerpt, SweEvalConfig, SweEvalReport, SweSplit, SweTaskResult};
+use super::types::{
+    compact_excerpt, SweEvalConfig, SweEvalReport, SweReportAttributionSummary, SweSplit,
+    SweTaskResult,
+};
 use elfin_engine::{
     AssistantMessage, BudgetExceededReason, ContentBlock, RunResult, RunStatus, UserContent,
 };
@@ -129,6 +132,66 @@ fn command_requests_cover_direct_argv_and_shell_forms() {
     );
 }
 
+#[test]
+fn report_attribution_summary_splits_compaction_and_timeouts() {
+    use super::types::SweTaskAttribution;
+    let mk_task =
+        |id: &str, resolved: bool, status: &str, turns: u32, calls: u32, cmp: u32| SweTaskResult {
+            task_id: id.into(),
+            split: "heldout".into(),
+            language: "python".into(),
+            resolved,
+            f2p_passed: usize::from(resolved),
+            f2p_total: 1,
+            f2p_pass_rate: if resolved { 1.0 } else { 0.0 },
+            p2p_passed: 1,
+            p2p_total: 1,
+            p2p_regressed: false,
+            verification: "native_sample".into(),
+            f2p_expected: None,
+            p2p_expected: None,
+            agent_turns: turns,
+            agent_tool_calls: calls,
+            input_tokens: 0,
+            output_tokens: 0,
+            cache_read_tokens: 0,
+            llm_cache_hit_rate: 0.0,
+            patch_bytes: 10,
+            elapsed_ms: 100,
+            top_failures: Vec::new(),
+            run_status: status.into(),
+            failure_category: String::new(),
+            tool_calls_by_name: Default::default(),
+            tool_errors_by_name: Default::default(),
+            test_command_requests: 0,
+            edit_failures: 0,
+            edit_multi_hunk_calls: 0,
+            shell_error_samples: Vec::new(),
+            edit_error_samples: Vec::new(),
+            final_assistant_excerpt: None,
+            attribution: Some(SweTaskAttribution {
+                compaction_count: cmp,
+                ..Default::default()
+            }),
+            error: None,
+        };
+    let tasks = vec![
+        mk_task("a", true, "completed", 80, 100, 0),
+        mk_task("b", true, "budget_exceeded:wall_time", 120, 140, 1),
+        mk_task("c", false, "budget_exceeded:wall_time", 140, 160, 2),
+    ];
+    let summary = summarize_report_attribution(&tasks);
+    assert_eq!(summary.median_turns, 120.0);
+    assert_eq!(summary.total_tool_calls, 400);
+    assert_eq!(summary.completed_tasks, 1);
+    assert_eq!(summary.wall_time_timeout_tasks, 2);
+    assert_eq!(summary.solved_but_timeout_tasks, 1);
+    assert_eq!(summary.zero_compaction_total, 1);
+    assert_eq!(summary.zero_compaction_resolved, 1);
+    assert_eq!(summary.compacted_total, 2);
+    assert_eq!(summary.compacted_resolved, 1);
+}
+
 /// Observe before patch extraction adds intent-to-add entries. Do not infer
 /// repository state from an agent message or a successful command alone.
 pub(super) fn delivery_snapshot(
@@ -193,10 +256,106 @@ pub(super) fn delivered(attr: &super::types::SweTaskAttribution, new_branch: boo
     })
 }
 
+pub(super) fn detect_elfin_git_commit_sync() -> Option<String> {
+    let mut cmd = std::process::Command::new("git");
+    cmd.args(["rev-parse", "--short=12", "HEAD"]);
+    let out = crate::proc_exec::run_command_with_timeout(
+        &mut cmd,
+        std::time::Duration::from_secs(5),
+        "git rev-parse elfin HEAD",
+    )
+    .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let sha = String::from_utf8(out.stdout).ok()?.trim().to_string();
+    if sha.is_empty() {
+        return None;
+    }
+    let mut status_cmd = std::process::Command::new("git");
+    status_cmd.args(["status", "--porcelain", "--untracked-files=no"]);
+    let dirty = crate::proc_exec::run_command_with_timeout(
+        &mut status_cmd,
+        std::time::Duration::from_secs(5),
+        "git status elfin",
+    )
+    .ok()
+    .is_some_and(|s| s.status.success() && !s.stdout.is_empty());
+    Some(if dirty { format!("{sha}-dirty") } else { sha })
+}
+
+pub(super) fn summarize_report_attribution(
+    results: &[SweTaskResult],
+) -> SweReportAttributionSummary {
+    let mut turns: Vec<u32> = results.iter().map(|r| r.agent_turns).collect();
+    turns.sort_unstable();
+    let median_turns = if turns.is_empty() {
+        0.0
+    } else if turns.len() % 2 == 1 {
+        turns[turns.len() / 2] as f64
+    } else {
+        (turns[turns.len() / 2 - 1] as f64 + turns[turns.len() / 2] as f64) / 2.0
+    };
+    let total_turns: u32 = results.iter().map(|r| r.agent_turns).sum();
+    let total_tool_calls: u32 = results.iter().map(|r| r.agent_tool_calls).sum();
+    let avg_calls_per_turn = if total_turns == 0 {
+        0.0
+    } else {
+        total_tool_calls as f64 / total_turns as f64
+    };
+    let completed_tasks = results
+        .iter()
+        .filter(|r| r.run_status == "completed")
+        .count();
+    let wall_time_timeout_tasks = results
+        .iter()
+        .filter(|r| r.run_status == "budget_exceeded:wall_time")
+        .count();
+    let solved_but_timeout_tasks = results
+        .iter()
+        .filter(|r| r.resolved && r.run_status == "budget_exceeded:wall_time")
+        .count();
+    let mut zero_compaction_total = 0usize;
+    let mut zero_compaction_resolved = 0usize;
+    let mut compacted_total = 0usize;
+    let mut compacted_resolved = 0usize;
+    for r in results {
+        let cmp = r
+            .attribution
+            .as_ref()
+            .map(|a| a.compaction_count)
+            .unwrap_or(0);
+        if cmp == 0 {
+            zero_compaction_total += 1;
+            if r.resolved {
+                zero_compaction_resolved += 1;
+            }
+        } else {
+            compacted_total += 1;
+            if r.resolved {
+                compacted_resolved += 1;
+            }
+        }
+    }
+    SweReportAttributionSummary {
+        median_turns,
+        total_tool_calls,
+        avg_calls_per_turn,
+        completed_tasks,
+        wall_time_timeout_tasks,
+        solved_but_timeout_tasks,
+        zero_compaction_total,
+        zero_compaction_resolved,
+        compacted_total,
+        compacted_resolved,
+    }
+}
+
 pub(super) fn report(
     cfg: SweEvalConfig,
     mut results: Vec<SweTaskResult>,
     elapsed_ms: u64,
+    elfin_git_commit: Option<String>,
 ) -> SweEvalReport {
     results.sort_by(|a, b| a.task_id.cmp(&b.task_id));
 
@@ -226,7 +385,17 @@ pub(super) fn report(
     };
 
     let require_commit = cfg.needs_commit();
+    let attribution_summary = Some(summarize_report_attribution(&results));
     SweEvalReport {
+        elfin_git_commit,
+        host_os: Some(format!(
+            "{}/{}",
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        )),
+        max_turns: Some(cfg.max_turns),
+        max_tool_calls: Some(cfg.max_tool_calls),
+        max_wall_time_ms: Some(cfg.max_wall_time_ms),
         approval_mode: if cfg.replay_dir.is_some() {
             "not_run".into()
         } else if cfg.external_agent.is_some() || cfg.pi_cli.is_some() {
@@ -274,6 +443,7 @@ pub(super) fn report(
         total_cache_read_tokens: cache_tok,
         llm_cache_hit_rate: llm_hit,
         total_elapsed_ms: elapsed_ms,
+        attribution_summary,
         tasks: results,
     }
 }

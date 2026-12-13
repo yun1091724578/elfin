@@ -1,4 +1,4 @@
-//! Launch external coding agent CLIs (`icode`, `dsh`) headlessly inside the same isolated
+//! Launch external coding agent CLIs (`icode`, `dsh`, `codex`) headlessly inside the same isolated
 //! DeepSWE workspace and translate their outputs into `SweEvalReport` metrics.
 
 use std::collections::BTreeMap;
@@ -41,8 +41,9 @@ impl ExternalRun {
         match self.agent.as_str() {
             "icode" => self.run_icode(),
             "dsh" => self.run_dsh(),
+            "codex" => self.run_codex(),
             other => Err(format!(
-                "unsupported external agent `{other}` (expected `icode` or `dsh`)"
+                "unsupported external agent `{other}` (expected `icode`, `dsh`, or `codex`)"
             )),
         }
     }
@@ -231,6 +232,197 @@ impl ExternalRun {
         }
         Ok(res)
     }
+
+    fn run_codex(self) -> Result<ExternalResult, String> {
+        let codex_bin = std::env::var("ELFIN_SWE_CODEX_BIN")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| "codex".to_string());
+        let mut cmd = Command::new(&codex_bin);
+        cmd.current_dir(&self.workspace)
+            .args([
+                "exec",
+                "--json",
+                "--skip-git-repo-check",
+                "--dangerously-bypass-approvals-and-sandbox",
+                "--cd",
+            ])
+            .arg(&self.workspace);
+        if !self.model.trim().is_empty() {
+            cmd.args(["--model", &self.model]);
+        }
+        if let Ok(profile) = std::env::var("ELFIN_SWE_CODEX_PROFILE") {
+            let trimmed = profile.trim();
+            if !trimmed.is_empty() {
+                cmd.args(["--profile", trimmed]);
+            }
+        }
+        cmd.arg(&self.prompt);
+
+        let output = match run_command_with_timeout(
+            &mut cmd,
+            Duration::from_millis(self.max_wall_time_ms),
+            "codex CLI",
+        ) {
+            Ok(out) => out,
+            Err(err) if err.starts_with("codex CLI timed out") => {
+                return Ok(ExternalResult {
+                    status: "budget_exceeded:wall_time".to_string(),
+                    ..Default::default()
+                });
+            }
+            Err(err) => return Err(err),
+        };
+
+        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+        let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+        if let Some(dir) = &self.artifacts {
+            let _ = std::fs::write(dir.join("events.jsonl"), &stdout);
+            let _ = std::fs::write(dir.join("stderr.txt"), &stderr);
+        }
+
+        let mut res = ExternalResult {
+            status: if output.status.success() {
+                "completed".to_string()
+            } else {
+                "error".to_string()
+            },
+            ..Default::default()
+        };
+        parse_codex_jsonl(&stdout, &mut res);
+        if !output.status.success() && res.error.is_none() {
+            let msg = if !stderr.trim().is_empty() {
+                compact_excerpt(&stderr, 400)
+            } else {
+                format!("codex exited with status {}", output.status)
+            };
+            res.error = Some(msg);
+        }
+        Ok(res)
+    }
+}
+
+fn parse_codex_jsonl(stdout: &str, res: &mut ExternalResult) {
+    for line in stdout.lines() {
+        let Ok(val) = serde_json::from_str::<Value>(line.trim()) else {
+            continue;
+        };
+        let ty = val.get("type").and_then(Value::as_str).unwrap_or("");
+        match ty {
+            "turn.completed" => {
+                res.turns = res.turns.saturating_add(1);
+                if let Some(usage) = val.get("usage") {
+                    let total_in = usage
+                        .get("input_tokens")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0)
+                        .max(0) as u64;
+                    let cached_in = usage
+                        .get("cached_input_tokens")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0)
+                        .max(0) as u64;
+                    let uncached_in = total_in.saturating_sub(cached_in);
+                    let out = usage
+                        .get("output_tokens")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0)
+                        .max(0) as u64;
+                    res.input = res.input.saturating_add(uncached_in);
+                    res.cache_read = res.cache_read.saturating_add(cached_in);
+                    res.output = res.output.saturating_add(out);
+                }
+            }
+            "turn.failed" => {
+                if let Some(msg) = val
+                    .get("error")
+                    .and_then(|e| e.get("message"))
+                    .and_then(Value::as_str)
+                {
+                    res.error = Some(compact_excerpt(msg, 400));
+                }
+            }
+            "error" => {
+                if let Some(msg) = val.get("message").and_then(Value::as_str) {
+                    res.error = Some(compact_excerpt(msg, 400));
+                }
+            }
+            "item.completed" => {
+                let Some(item) = val.get("item") else {
+                    continue;
+                };
+                let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
+                match item_type {
+                    "agent_message" => {
+                        if let Some(text) = item.get("text").and_then(Value::as_str) {
+                            if !text.trim().is_empty() {
+                                res.excerpt = Some(compact_excerpt(text, 240));
+                            }
+                        }
+                    }
+                    "command_execution" => {
+                        res.calls = res.calls.saturating_add(1);
+                        *res.calls_by_name.entry("shell".to_string()).or_insert(0) += 1;
+                        if let Some(cmd) = item.get("command").and_then(Value::as_str) {
+                            let lower = cmd.to_ascii_lowercase();
+                            if lower.contains("pytest") || lower.contains("cargo test") {
+                                res.test_command_requests =
+                                    res.test_command_requests.saturating_add(1);
+                            }
+                        }
+                        let failed = item
+                            .get("exit_code")
+                            .and_then(Value::as_i64)
+                            .is_some_and(|c| c != 0)
+                            || item
+                                .get("status")
+                                .and_then(Value::as_str)
+                                .is_some_and(|s| s == "failed");
+                        if failed {
+                            *res.errors_by_name.entry("shell".to_string()).or_insert(0) += 1;
+                        }
+                    }
+                    "file_change" => {
+                        res.calls = res.calls.saturating_add(1);
+                        *res.calls_by_name
+                            .entry("file_change".to_string())
+                            .or_insert(0) += 1;
+                        if item
+                            .get("status")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| s == "failed")
+                        {
+                            *res.errors_by_name
+                                .entry("file_change".to_string())
+                                .or_insert(0) += 1;
+                        }
+                    }
+                    "mcp_tool_call" => {
+                        res.calls = res.calls.saturating_add(1);
+                        let name = item
+                            .get("tool")
+                            .and_then(Value::as_str)
+                            .unwrap_or("mcp_tool");
+                        *res.calls_by_name.entry(name.to_string()).or_insert(0) += 1;
+                        if item
+                            .get("status")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| s == "failed")
+                        {
+                            *res.errors_by_name.entry(name.to_string()).or_insert(0) += 1;
+                        }
+                    }
+                    "tool_call" => {
+                        res.calls = res.calls.saturating_add(1);
+                        let name = item.get("tool").and_then(Value::as_str).unwrap_or("tool");
+                        *res.calls_by_name.entry(name.to_string()).or_insert(0) += 1;
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 fn parse_dsh_ndjson(stdout: &str, res: &mut ExternalResult) {
@@ -349,6 +541,32 @@ mod tests {
         assert_eq!(
             (result.input, result.cache_read, result.output),
             (17, 85, 3)
+        );
+    }
+
+    #[test]
+    fn codex_jsonl_extracts_disjoint_usage_tools_and_errors() {
+        let mut result = ExternalResult::default();
+        let stream = "\
+{\"type\":\"thread.started\",\"thread_id\":\"t1\"}\n\
+{\"type\":\"item.completed\",\"item\":{\"id\":\"i1\",\"type\":\"command_execution\",\"command\":\"pytest -q tests/test_a.py\",\"exit_code\":1,\"status\":\"failed\"}}\n\
+{\"type\":\"item.completed\",\"item\":{\"id\":\"i2\",\"type\":\"file_change\",\"status\":\"completed\"}}\n\
+{\"type\":\"item.completed\",\"item\":{\"id\":\"i3\",\"type\":\"agent_message\",\"text\":\"Fixed edge case and verified.\"}}\n\
+{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":1000,\"cached_input_tokens\":800,\"output_tokens\":120,\"reasoning_output_tokens\":40}}\n";
+        parse_codex_jsonl(stream, &mut result);
+        assert_eq!(result.turns, 1);
+        assert_eq!(result.calls, 2);
+        assert_eq!(
+            (result.input, result.cache_read, result.output),
+            (200, 800, 120)
+        );
+        assert_eq!(result.calls_by_name.get("shell"), Some(&1));
+        assert_eq!(result.errors_by_name.get("shell"), Some(&1));
+        assert_eq!(result.calls_by_name.get("file_change"), Some(&1));
+        assert_eq!(result.test_command_requests, 1);
+        assert_eq!(
+            result.excerpt.as_deref(),
+            Some("Fixed edge case and verified.")
         );
     }
 }

@@ -20,6 +20,6 @@ mod verify;
 pub use meta_loop::run_swe_meta_rsi_live;
 pub use runner::{run_swe_eval, run_swe_smoke_cache, SweSmokeReport, SweSmokeTaskResult};
 pub use types::{
-    SweEvalConfig, SweEvalReport, SweMetaRsiReport, SweMetaRsiRoundSummary, SweSplit,
-    SweStrategyProfile, SweTaskResult, SweTaskSpec,
+    SweEvalConfig, SweEvalReport, SweMetaRsiReport, SweMetaRsiRoundSummary,
+    SweReportAttributionSummary, SweSplit, SweStrategyProfile, SweTaskResult, SweTaskSpec,
 };
