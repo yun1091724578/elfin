@@ -42,11 +42,30 @@ impl CompositeToolsService {
         let mut merged = Vec::new();
         let mut seen = BTreeSet::new();
         let mut new_routes = HashMap::new();
+        let mut first_err: Option<Box<ErrorPayload>> = None;
+        let mut succeeded = 0usize;
         for (idx, delegate) in self.delegates.iter().enumerate() {
-            let raw = delegate
+            let raw = match delegate
                 .call(call_ctx.clone(), "list".to_string(), json!({}))
                 .await
-                .map_err(|e| Box::new(corin_error_to_payload(e.as_ref())))?;
+            {
+                Ok(raw) => raw,
+                Err(e) => {
+                    let payload = Box::new(corin_error_to_payload(e.as_ref()));
+                    if self.delegates.len() == 1 {
+                        return Err(payload);
+                    }
+                    eprintln!(
+                        "[elfin-tools] warning: delegate #{idx} tools@1::list failed: {}",
+                        payload.error
+                    );
+                    if first_err.is_none() {
+                        first_err = Some(payload);
+                    }
+                    continue;
+                }
+            };
+            succeeded += 1;
             let specs: Vec<ToolSpec> = serde_json::from_value(raw).map_err(|e| {
                 Box::new(protocol_payload(
                     format!("delegate tools@1::list invalid response: {e}"),
@@ -72,6 +91,11 @@ impl CompositeToolsService {
                 }
                 new_routes.insert(name, idx);
                 merged.push(spec);
+            }
+        }
+        if succeeded == 0 {
+            if let Some(err) = first_err {
+                return Err(err);
             }
         }
         merged.sort_by(|a, b| a.definition.name.cmp(&b.definition.name));

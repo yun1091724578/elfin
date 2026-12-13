@@ -864,3 +864,107 @@ async fn bench_search_files_release_matrix() {
         );
     }
 }
+
+#[tokio::test]
+async fn fuzzy_edit_patch_move_to_and_extra_read_roots_gitignore_work_accurately() {
+    use elfin_ir::ToolExecutionRequest;
+
+    let ws = TempWorkspace::new("fuzzy_and_extra");
+    let extra = TempWorkspace::new("extra_root");
+    std::fs::write(extra.path().join(".gitignore"), "ignored_extra.txt\n").unwrap();
+    std::fs::write(extra.path().join("ignored_extra.txt"), "secret_needle\n").unwrap();
+    std::fs::write(extra.path().join("visible_extra.txt"), "secret_needle\n").unwrap();
+
+    // File with trailing whitespace & smart quotes, plus two identical blocks under different anchors.
+    std::fs::write(
+        ws.path().join("demo.txt"),
+        "fn alpha() {\n    let x = 1;  \n}\nfn beta() {\n    let x = 1;  \n}\nlet msg = \u{201C}hi\u{201D};\n",
+    )
+    .unwrap();
+
+    let svc = ToolsService::new(ToolsPluginConfig {
+        workspace_root: Some(ws.path().to_string_lossy().into_owned()),
+        extra_read_roots: vec![extra.path().to_string_lossy().into_owned()],
+        require_read_before_edit: false,
+        ..ToolsPluginConfig::default()
+    })
+    .unwrap();
+
+    // 1. extra_read_roots respects .gitignore
+    let search_out = svc
+        .execute(
+            ToolExecutionRequest {
+                scope: None,
+                tool_call_id: "s1".into(),
+                name: "search_files".into(),
+                arguments: json!({
+                    "path": extra.path().to_string_lossy(),
+                    "query": "secret_needle",
+                    "regex": false
+                }),
+                timeout_ms: None,
+                session_id: None,
+                run_id: None,
+            },
+            CancelToken::new(),
+        )
+        .await;
+    assert!(!search_out.is_error);
+    let txt = match &search_out.content[0] {
+        elfin_ir::UserContent::Text { text } => text.clone(),
+        _ => panic!("expected text"),
+    };
+    assert!(txt.contains("visible_extra.txt"), "{txt}");
+    assert!(!txt.contains("ignored_extra.txt"), "{txt}");
+
+    // 2. edit_file fuzzy Unicode punctuation fallback
+    let edit_out = svc
+        .execute(
+            ToolExecutionRequest {
+                scope: None,
+                tool_call_id: "e1".into(),
+                name: "edit_file".into(),
+                arguments: json!({
+                    "path": "demo.txt",
+                    "edits": [{ "old_text": "let msg = \"hi\";", "new_text": "let msg = \"bye\";" }]
+                }),
+                timeout_ms: None,
+                session_id: None,
+                run_id: None,
+            },
+            CancelToken::new(),
+        )
+        .await;
+    assert!(!edit_out.is_error, "{:?}", edit_out.content);
+    let after_edit = std::fs::read_to_string(ws.path().join("demo.txt")).unwrap();
+    assert!(after_edit.contains("let msg = \"bye\";"), "{after_edit}");
+
+    // 3. apply_patch @@ anchor disambiguation + *** Move to:
+    let patch = "\
+*** Begin Patch
+*** Update File: demo.txt
+*** Move to: moved_demo.txt
+@@ fn beta()
+-    let x = 1;
++    let x = 42;
+*** End Patch";
+    let patch_out = svc
+        .execute(
+            ToolExecutionRequest {
+                scope: None,
+                tool_call_id: "p1".into(),
+                name: "apply_patch".into(),
+                arguments: json!({ "patch": patch }),
+                timeout_ms: None,
+                session_id: None,
+                run_id: None,
+            },
+            CancelToken::new(),
+        )
+        .await;
+    assert!(!patch_out.is_error, "{:?}", patch_out.content);
+    assert!(!ws.path().join("demo.txt").exists());
+    let moved = std::fs::read_to_string(ws.path().join("moved_demo.txt")).unwrap();
+    assert!(moved.contains("fn alpha() {\n    let x = 1;"), "{moved}");
+    assert!(moved.contains("fn beta() {\n    let x = 42;"), "{moved}");
+}

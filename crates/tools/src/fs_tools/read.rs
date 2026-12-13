@@ -961,7 +961,7 @@ fn collect_list_dir_entries(
         return;
     }
     let dir_gitignore: std::borrow::Cow<'_, GitIgnoreStack> = if respect_gitignore && depth > 0 {
-        let base_rel = sandbox.display_rel(dir);
+        let base_rel = sandbox.rel_to_owning_root(dir);
         parent_gitignore.extend_from_dir(dir, &base_rel)
     } else {
         std::borrow::Cow::Borrowed(parent_gitignore)

@@ -57,13 +57,23 @@ struct ApplyPatchArgs {
 
 #[derive(Debug)]
 enum PatchOp {
-    Add { path: String, content: String },
-    Update { path: String, hunks: Vec<PatchHunk> },
-    Delete { path: String },
+    Add {
+        path: String,
+        content: String,
+    },
+    Update {
+        path: String,
+        move_to: Option<String>,
+        hunks: Vec<PatchHunk>,
+    },
+    Delete {
+        path: String,
+    },
 }
 
 #[derive(Debug)]
 struct PatchHunk {
+    anchor: Option<String>,
     old_lines: Vec<String>,
     new_lines: Vec<String>,
 }
@@ -81,10 +91,12 @@ pub(crate) fn patch_paths(raw: &str) -> Vec<String> {
     parse_patch(raw)
         .unwrap_or_default()
         .into_iter()
-        .map(|op| match op {
-            PatchOp::Add { path, .. } | PatchOp::Update { path, .. } | PatchOp::Delete { path } => {
-                path
-            }
+        .flat_map(|op| match op {
+            PatchOp::Add { path, .. } | PatchOp::Delete { path } => vec![path],
+            PatchOp::Update { path, move_to, .. } => match move_to {
+                Some(dest) => vec![path, dest],
+                None => vec![path],
+            },
         })
         .collect()
 }
@@ -147,10 +159,23 @@ fn parse_patch(raw: &str) -> Result<Vec<PatchOp>, String> {
                 return Err("`*** Update File:` requires a non-empty file path".to_string());
             }
             i += 1;
+            let mut move_to = None;
+            if i < end_idx {
+                if let Some(raw_dest) = lines[i].strip_prefix("*** Move to:") {
+                    let dest = raw_dest.trim().to_string();
+                    if dest.is_empty() {
+                        return Err("`*** Move to:` requires a non-empty destination path".to_string());
+                    }
+                    move_to = Some(dest);
+                    i += 1;
+                }
+            }
             let mut hunks = Vec::new();
             while i < end_idx && !lines[i].starts_with("*** ") {
-                if lines[i].starts_with("@@") {
+                let anchor = if let Some(raw_anchor) = lines[i].strip_prefix("@@") {
                     i += 1;
+                    let trimmed = raw_anchor.trim();
+                    (!trimmed.is_empty()).then(|| trimmed.to_string())
                 } else if lines[i].trim().is_empty() {
                     i += 1;
                     continue;
@@ -160,7 +185,9 @@ fn parse_patch(raw: &str) -> Result<Vec<PatchOp>, String> {
                         i + 1,
                         lines[i]
                     ));
-                }
+                } else {
+                    None
+                };
                 let mut old_lines = Vec::new();
                 let mut new_lines = Vec::new();
                 while i < end_idx && !lines[i].starts_with("*** ") && !lines[i].starts_with("@@") {
@@ -195,16 +222,21 @@ fn parse_patch(raw: &str) -> Result<Vec<PatchOp>, String> {
                     ));
                 }
                 hunks.push(PatchHunk {
+                    anchor,
                     old_lines,
                     new_lines,
                 });
             }
-            if hunks.is_empty() {
+            if hunks.is_empty() && move_to.is_none() {
                 return Err(format!(
                     "`*** Update File: {path}` contains no modification hunks"
                 ));
             }
-            ops.push(PatchOp::Update { path, hunks });
+            ops.push(PatchOp::Update {
+                path,
+                move_to,
+                hunks,
+            });
         } else {
             return Err(format!(
                 "unexpected patch directive at line {}: `{line}`",
@@ -232,38 +264,54 @@ fn apply_hunk_lines(
     file_lines: &mut Vec<String>,
     hunk: &PatchHunk,
 ) -> Result<(), String> {
-    let needle = &hunk.old_lines;
-    if needle.len() > file_lines.len() {
-        return Err(format!(
-            "[update `{rel}` hunk {}/{total_hunks} failed; zero files modified] hunk is longer than file ({} > {} lines)",
-            hunk_idx + 1,
-            needle.len(),
-            file_lines.len()
-        ));
-    }
-    let mut matches = Vec::new();
-    for start in 0..=(file_lines.len() - needle.len()) {
-        if file_lines[start..start + needle.len()] == needle[..] {
-            matches.push(start);
-            if matches.len() > 1 {
-                break;
-            }
-        }
-    }
-    match matches.as_slice() {
-        [] => Err(format!(
-            "[update `{rel}` hunk {}/{total_hunks} failed; zero files modified] context/removed lines not found verbatim in `{rel}`",
-            hunk_idx + 1
-        )),
-        [pos] => {
-            let start = *pos;
-            file_lines.splice(start..start + needle.len(), hunk.new_lines.iter().cloned());
+    let haystack_refs: Vec<&str> = file_lines.iter().map(String::as_str).collect();
+    let needle_refs: Vec<&str> = hunk.old_lines.iter().map(String::as_str).collect();
+    match crate::fs_tools::common::find_unique_fuzzy_line_match(
+        &haystack_refs,
+        &needle_refs,
+        hunk.anchor.as_deref(),
+    ) {
+        Ok(start) => {
+            file_lines.splice(
+                start..start + hunk.old_lines.len(),
+                hunk.new_lines.iter().cloned(),
+            );
             Ok(())
         }
-        _ => Err(format!(
-            "[update `{rel}` hunk {}/{total_hunks} failed; zero files modified] hunk matched multiple locations in `{rel}`; include more surrounding context lines",
+        Err(crate::fs_tools::common::FuzzyMatchError::Ambiguous(_)) => Err(format!(
+            "[update `{rel}` hunk {}/{total_hunks} failed; zero files modified] hunk matched multiple locations in `{rel}`; include more surrounding context lines or a `@@ <symbol>` anchor",
             hunk_idx + 1
         )),
+        Err(crate::fs_tools::common::FuzzyMatchError::NotFound) => {
+            let probe = hunk
+                .old_lines
+                .iter()
+                .map(|l| l.trim())
+                .find(|l| l.len() >= 4)
+                .unwrap_or("");
+            let hint_excerpt = if !probe.is_empty() {
+                file_lines
+                    .iter()
+                    .position(|l| l.contains(probe))
+                    .map(|idx| {
+                        let s = idx.saturating_sub(2);
+                        let e = (idx + 4).min(file_lines.len());
+                        format!(
+                            "\nclosest region (lines {}-{}):\n{}",
+                            s + 1,
+                            e,
+                            file_lines[s..e].join("\n")
+                        )
+                    })
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            Err(format!(
+                "[update `{rel}` hunk {}/{total_hunks} failed; zero files modified] context/removed lines not found in `{rel}`{hint_excerpt}",
+                hunk_idx + 1
+            ))
+        }
     }
 }
 
@@ -448,7 +496,11 @@ fn exec_apply_patch_inner(
                 };
                 planned.push(Change::delete(target, rel, before, meta.permissions()));
             }
-            PatchOp::Update { path, hunks } => {
+            PatchOp::Update {
+                path,
+                move_to,
+                hunks,
+            } => {
                 let target = match sandbox.resolve_existing(&path) {
                     Ok(p) => p,
                     Err(e) => return Ok(ToolExecutionOutput::err_text(e.to_string())),
@@ -554,15 +606,52 @@ fn exec_apply_patch_inner(
                         )));
                     }
                 };
-                planned.push(Change::update(
-                    target,
-                    rel,
-                    existing_raw.into_bytes(),
-                    meta.permissions(),
-                    final_text,
-                    total_hunks,
-                    (old_lines, new_lines),
-                ));
+                if let Some(dest_raw) = move_to {
+                    let dest = match sandbox.resolve_for_write(&dest_raw) {
+                        Ok(p) => p,
+                        Err(e) => return Ok(ToolExecutionOutput::err_text(e.to_string())),
+                    };
+                    let dest_rel = sandbox.display_rel(&dest);
+                    if dest != target {
+                        if !seen_targets.insert(dest.clone()) {
+                            return Ok(ToolExecutionOutput::err_text(format!(
+                                "duplicate target path `{dest_rel}` in patch; zero files modified"
+                            )));
+                        }
+                        if std::fs::symlink_metadata(&dest).is_ok() {
+                            return Ok(ToolExecutionOutput::err_text(format!(
+                                "cannot move `{rel}` to `{dest_rel}`: destination already exists; zero files modified"
+                            )));
+                        }
+                        planned.push(Change::delete(
+                            target,
+                            rel,
+                            existing_raw.into_bytes(),
+                            meta.permissions(),
+                        ));
+                        planned.push(Change::add(dest, dest_rel, final_text));
+                    } else {
+                        planned.push(Change::update(
+                            target,
+                            rel,
+                            existing_raw.into_bytes(),
+                            meta.permissions(),
+                            final_text,
+                            total_hunks,
+                            (old_lines, new_lines),
+                        ));
+                    }
+                } else {
+                    planned.push(Change::update(
+                        target,
+                        rel,
+                        existing_raw.into_bytes(),
+                        meta.permissions(),
+                        final_text,
+                        total_hunks,
+                        (old_lines, new_lines),
+                    ));
+                }
             }
         }
     }

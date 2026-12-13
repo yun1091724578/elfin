@@ -555,3 +555,125 @@ pub(crate) fn splice_mixed_eol(
         orig.replace_range(os..oe, &encoded_new);
     }
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FuzzyMatchError {
+    NotFound,
+    Ambiguous(usize),
+}
+
+fn normalize_unicode_punct(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' => out.push('\''),
+            '\u{201C}' | '\u{201D}' | '\u{201E}' | '\u{201F}' => out.push('"'),
+            '\u{2010}'..='\u{2015}' | '\u{2212}' => out.push('-'),
+            '\u{00A0}' | '\u{2000}'..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}' => {
+                out.push(' ')
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Find a unique match for `needle_lines` inside `haystack_lines` using progressive fallback:
+/// 1) exact slice equality; 2) `trim_end()` line equality; 3) `trim()` + Unicode punctuation
+/// normalization. When multiple positions match and `anchor_hint` is provided, narrows to the
+/// unique candidate closest after a line containing `anchor_hint`.
+pub(crate) fn find_unique_fuzzy_line_match(
+    haystack_lines: &[&str],
+    needle_lines: &[&str],
+    anchor_hint: Option<&str>,
+) -> Result<usize, FuzzyMatchError> {
+    if needle_lines.is_empty() || needle_lines.len() > haystack_lines.len() {
+        return Err(FuzzyMatchError::NotFound);
+    }
+    let last_start = haystack_lines.len() - needle_lines.len();
+
+    let mut matches: Vec<usize> = (0..=last_start)
+        .filter(|&start| haystack_lines[start..start + needle_lines.len()] == needle_lines[..])
+        .collect();
+    if matches.is_empty() {
+        matches = (0..=last_start)
+            .filter(|&start| {
+                haystack_lines[start..start + needle_lines.len()]
+                    .iter()
+                    .zip(needle_lines.iter())
+                    .all(|(a, b)| a.trim_end() == b.trim_end())
+            })
+            .collect();
+    }
+    if matches.is_empty() {
+        let norm_needle: Vec<String> = needle_lines
+            .iter()
+            .map(|l| normalize_unicode_punct(l.trim()))
+            .collect();
+        matches = (0..=last_start)
+            .filter(|&start| {
+                haystack_lines[start..start + needle_lines.len()]
+                    .iter()
+                    .zip(norm_needle.iter())
+                    .all(|(a, b)| normalize_unicode_punct(a.trim()) == *b)
+            })
+            .collect();
+    }
+
+    match matches.as_slice() {
+        [] => Err(FuzzyMatchError::NotFound),
+        [pos] => Ok(*pos),
+        many => {
+            if let Some(hint) = anchor_hint.map(str::trim).filter(|h| !h.is_empty()) {
+                let mut best_dist = usize::MAX;
+                let mut best_pos = None;
+                let mut tied = false;
+                for &pos in many {
+                    if let Some(anchor_idx) = haystack_lines[..pos].iter().rposition(|l| l.contains(hint)) {
+                        let dist = pos - anchor_idx;
+                        if dist < best_dist {
+                            best_dist = dist;
+                            best_pos = Some(pos);
+                            tied = false;
+                        } else if dist == best_dist {
+                            tied = true;
+                        }
+                    }
+                }
+                if let (Some(pos), false) = (best_pos, tied) {
+                    return Ok(pos);
+                }
+            }
+            Err(FuzzyMatchError::Ambiguous(many.len()))
+        }
+    }
+}
+
+/// Find a unique fuzzy line-span match in `haystack` for `needle` (trailing-whitespace or
+/// trim+Unicode-punctuation normalized), returning exact `(start_byte, end_byte)` in `haystack`.
+pub(crate) fn find_unique_fuzzy_text_span(
+    haystack: &str,
+    needle: &str,
+) -> Result<(usize, usize), FuzzyMatchError> {
+    if needle.is_empty() || haystack.is_empty() {
+        return Err(FuzzyMatchError::NotFound);
+    }
+    let needle_no_trail = needle.strip_suffix('\n').unwrap_or(needle);
+    let needle_lines: Vec<&str> = needle_no_trail.split('\n').collect();
+    let mut line_slices: Vec<&str> = Vec::new();
+    let mut byte_spans: Vec<(usize, usize)> = Vec::new();
+    let mut offset = 0usize;
+    for raw in haystack.split('\n') {
+        let len = raw.len();
+        line_slices.push(raw);
+        byte_spans.push((offset, offset + len));
+        offset += len + 1;
+    }
+    let pos = find_unique_fuzzy_line_match(&line_slices, &needle_lines, None)?;
+    let start_byte = byte_spans[pos].0;
+    let mut end_byte = byte_spans[pos + needle_lines.len() - 1].1;
+    if needle.ends_with('\n') && haystack.as_bytes().get(end_byte) == Some(&b'\n') {
+        end_byte += 1;
+    }
+    Ok((start_byte, end_byte))
+}

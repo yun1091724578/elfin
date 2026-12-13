@@ -561,7 +561,7 @@ fn walk_workspace_files_visit(
                 continue;
             }
             if respect_gitignore {
-                let child_rel = sandbox.display_rel(&child);
+                let child_rel = sandbox.rel_to_owning_root(&child);
                 if dir_gitignore.is_ignored(&child_rel, true) {
                     continue;
                 }
@@ -578,7 +578,7 @@ fn walk_workspace_files_visit(
             }
         } else if ft.is_file() {
             if respect_gitignore {
-                let child_rel = sandbox.display_rel(&child);
+                let child_rel = sandbox.rel_to_owning_root(&child);
                 if dir_gitignore.is_ignored(&child_rel, false) {
                     continue;
                 }

@@ -158,7 +158,7 @@ pub(super) fn spawn_mcp_child(
     cmd.args(&cfg.args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
     if let Some(cwd) = cfg.cwd.as_deref() {
         cmd.current_dir(cwd);
     }

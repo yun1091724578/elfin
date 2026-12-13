@@ -689,8 +689,29 @@ impl McpToolsService {
 
     pub async fn list_all(&self, cancel: &CancelToken) -> ToolsResult<Vec<ToolSpec>> {
         let mut all = Vec::new();
-        for client in self.clients.values() {
-            all.extend(client.list_tools(cancel).await?);
+        let mut first_err: Option<ToolsError> = None;
+        let mut succeeded = 0usize;
+        for (name, client) in &self.clients {
+            match client.list_tools(cancel).await {
+                Ok(specs) => {
+                    succeeded += 1;
+                    all.extend(specs);
+                }
+                Err(err) => {
+                    if self.clients.len() == 1 {
+                        return Err(err);
+                    }
+                    eprintln!("[elfin-mcp] warning: server `{name}` tools/list failed: {err}");
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+        if succeeded == 0 {
+            if let Some(err) = first_err {
+                return Err(err);
+            }
         }
         all.sort_by(|a, b| a.definition.name.cmp(&b.definition.name));
         Ok(all)

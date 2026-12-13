@@ -10,7 +10,7 @@
 //! - `search_files` honors workspace `.gitignore` rules (including negation `!` and `**` globs)
 //!   when `respect_gitignore` is enabled.
 
-mod common;
+pub(crate) mod common;
 mod edit;
 pub(crate) mod patch_commit;
 mod read;

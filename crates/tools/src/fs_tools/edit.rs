@@ -1,7 +1,7 @@
 use super::common::{
-    atomic_write_file, create_new_file_atomically, detect_file_eol, fnv1a64, is_binary_bytes,
-    normalize_lf, read_regular_file_bounded, splice_mixed_eol, truncate_line, FileEol,
-    ReadBoundedError, ScopedReadLedger,
+    atomic_write_file, create_new_file_atomically, detect_file_eol, find_unique_fuzzy_text_span,
+    fnv1a64, is_binary_bytes, normalize_lf, read_regular_file_bounded, splice_mixed_eol,
+    truncate_line, FileEol, ReadBoundedError, ScopedReadLedger,
 };
 use crate::config::ToolsPluginConfig;
 use crate::sandbox::WorkspaceSandbox;
@@ -342,9 +342,15 @@ fn exec_edit_file_inner(
                     total_hunks
                 )));
             }
-            let norm_old = normalize_lf(&hunk.old_text);
+            let mut norm_old = normalize_lf(&hunk.old_text);
             let norm_new = normalize_lf(&hunk.new_text);
-            let matches = working.matches(&norm_old).count();
+            let mut matches = working.matches(&norm_old).count();
+            if matches == 0 && !hunk.replace_all {
+                if let Ok((s, e)) = find_unique_fuzzy_text_span(&working, &norm_old) {
+                    norm_old = working[s..e].to_string();
+                    matches = 1;
+                }
+            }
             if matches == 0 {
                 return Ok(ToolExecutionOutput::err_text(format!(
                     "[hunk {}/{} failed; no changes written to `{rel}`]\n{}",
@@ -435,10 +441,16 @@ fn exec_edit_file_inner(
         }
     };
     let new_text = parsed.new_text.as_deref().unwrap_or("");
-    let norm_old = normalize_lf(old_text);
+    let mut norm_old = normalize_lf(old_text);
     let norm_new = normalize_lf(new_text);
 
-    let matches = norm_body.matches(&norm_old).count();
+    let mut matches = norm_body.matches(&norm_old).count();
+    if matches == 0 && !parsed.replace_all {
+        if let Ok((s, e)) = find_unique_fuzzy_text_span(&norm_body, &norm_old) {
+            norm_old = norm_body[s..e].to_string();
+            matches = 1;
+        }
+    }
     if matches == 0 {
         return Ok(ToolExecutionOutput::err_text(explain_old_text_mismatch(
             &rel, &norm_body, &norm_old,
@@ -859,8 +871,9 @@ fn explain_old_text_mismatch(rel: &str, body: &str, old: &str) -> String {
                 start + 1,
                 end
             ));
-            for (off, line) in body_lines[start..end].iter().enumerate() {
-                out.push_str(&format!("\n{}: {}", start + off + 1, line));
+            for line in &body_lines[start..end] {
+                out.push('\n');
+                out.push_str(line);
             }
             out.push_str(
                 "\n- copy `old_text` verbatim from the excerpt above (or narrow it to a unique shorter snippet)",

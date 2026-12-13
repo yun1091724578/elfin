@@ -10,7 +10,7 @@
 
 use std::collections::HashMap;
 
-const MAX_NFA_STATES: usize = 512;
+const MAX_NFA_STATES: usize = 2048;
 const MAX_DFA_STATES: usize = 1024;
 const DFA_UNKNOWN: u16 = u16::MAX;
 const DFA_MATCH: u16 = u16::MAX - 1;
@@ -118,9 +118,10 @@ impl RegexMatcher {
 enum NfaState {
     Match,
     Split(usize, usize),
-    Step(RegexMatcher, usize),
+    Step(RegexMatcher, bool, usize),
     AnchorStart(usize),
     AnchorEnd(usize),
+    WordBoundary { negated: bool, out: usize },
 }
 
 #[derive(Clone, Default)]
@@ -226,7 +227,7 @@ struct NfaFrag {
     lit: LitSummary,
 }
 
-enum Prefilter {
+pub(super) enum Prefilter {
     None,
     SingleByte(u8),
     SingleByteCi(u8, u8),
@@ -269,7 +270,7 @@ impl Prefilter {
     }
 
     #[inline]
-    fn may_match(&self, haystack: &[u8]) -> bool {
+    pub(super) fn may_match(&self, haystack: &[u8]) -> bool {
         match self {
             Self::None => true,
             Self::SingleByte(b) => memchr::memchr(*b, haystack).is_some(),
@@ -284,7 +285,7 @@ impl Prefilter {
     }
 }
 
-pub(crate) struct NfaScratch {
+pub(super) struct NfaScratch {
     curr: Vec<usize>,
     next: Vec<usize>,
     stack: Vec<usize>,
@@ -293,7 +294,7 @@ pub(crate) struct NfaScratch {
 }
 
 impl NfaScratch {
-    fn new(num_states: usize) -> Self {
+    pub(super) fn new(num_states: usize) -> Self {
         Self {
             curr: Vec::with_capacity(num_states.min(32)),
             next: Vec::with_capacity(num_states.min(32)),
@@ -365,7 +366,7 @@ pub(crate) struct RegexExecState {
 }
 
 impl RegexExecState {
-    fn new(num_states: usize, max_dfa_states: usize) -> Self {
+    pub(super) fn new(num_states: usize, max_dfa_states: usize) -> Self {
         Self {
             scratch: NfaScratch::new(num_states),
             dfa: LazyDfa::new(max_dfa_states),
@@ -377,8 +378,8 @@ pub(crate) struct SimpleRegex {
     states: Vec<NfaState>,
     start: usize,
     match_state: usize,
-    case_sensitive: bool,
-    prefilter: Prefilter,
+    has_word_boundary: bool,
+    pub(super) prefilter: Prefilter,
 }
 
 impl SimpleRegex {
@@ -388,6 +389,9 @@ impl SimpleRegex {
             chars: &chars,
             pos: 0,
             states: Vec::new(),
+            case_sensitive,
+            saw_case_toggle: false,
+            has_word_boundary: false,
         };
         let frag = builder.parse_alt()?;
         if builder.pos != chars.len() {
@@ -395,12 +399,15 @@ impl SimpleRegex {
         }
         let match_state = builder.push_state(NfaState::Match)?;
         builder.patch(&frag.out, match_state);
-        let prefilter = Prefilter::build(&frag.lit.best, case_sensitive);
+        let prefilter = Prefilter::build(
+            &frag.lit.best,
+            case_sensitive && !builder.saw_case_toggle,
+        );
         Ok(Self {
             states: builder.states,
             start: frag.start,
             match_state,
-            case_sensitive,
+            has_word_boundary: builder.has_word_boundary,
             prefilter,
         })
     }
@@ -409,12 +416,17 @@ impl SimpleRegex {
         RegexExecState::new(self.states.len(), MAX_DFA_STATES)
     }
 
+    #[cfg(test)]
+    pub(super) fn num_states(&self) -> usize {
+        self.states.len()
+    }
+
     #[inline]
     pub(crate) fn is_match(&self, text: &str, exec: &mut RegexExecState) -> bool {
         if !self.prefilter.may_match(text.as_bytes()) {
             return false;
         }
-        if !text.is_empty() && !exec.dfa.overflowed && text.is_ascii() {
+        if !self.has_word_boundary && !text.is_empty() && !exec.dfa.overflowed && text.is_ascii() {
             if let Some(hit) = self.try_match_ascii_dfa(text.as_bytes(), exec) {
                 return hit;
             }
@@ -509,10 +521,9 @@ impl SimpleRegex {
                 let ep = exec.scratch.next_epoch();
                 exec.scratch.next.clear();
                 for &st in &exec.dfa.state_sets[cur as usize] {
-                    if let NfaState::Step(ref matcher, target) = self.states[st as usize] {
-                        if matcher.matches(ch, self.case_sensitive)
-                            && exec.scratch.seen[target] != ep
-                        {
+                    if let NfaState::Step(ref matcher, case_sens, target) = self.states[st as usize]
+                    {
+                        if matcher.matches(ch, case_sens) && exec.scratch.seen[target] != ep {
                             exec.scratch.seen[target] = ep;
                             exec.scratch.next.push(target);
                         }
@@ -549,6 +560,7 @@ impl SimpleRegex {
         scratch: &mut NfaScratch,
         at_start: bool,
         at_end: bool,
+        at_word_boundary: bool,
     ) -> bool {
         let ep = scratch.next_epoch();
         scratch.stack.clear();
@@ -593,20 +605,30 @@ impl SimpleRegex {
                     scratch.curr.push(target);
                     scratch.stack.push(target);
                 }
+                NfaState::WordBoundary { negated, out }
+                    if (at_word_boundary != negated) && scratch.seen[out] != ep =>
+                {
+                    scratch.seen[out] = ep;
+                    scratch.curr.push(out);
+                    scratch.stack.push(out);
+                }
                 _ => {}
             }
         }
         false
     }
 
-    fn is_match_nfa(&self, text: &str, scratch: &mut NfaScratch) -> bool {
+    pub(super) fn is_match_nfa(&self, text: &str, scratch: &mut NfaScratch) -> bool {
         scratch.curr.clear();
         let mut iter = text.chars();
         let mut at_start = true;
+        let mut prev_is_word = false;
         loop {
             let next_ch = iter.next();
             let at_end = next_ch.is_none();
-            if self.epsilon_closure_into_curr(scratch, at_start, at_end) {
+            let next_is_word = next_ch.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+            let at_word_boundary = prev_is_word != next_is_word;
+            if self.epsilon_closure_into_curr(scratch, at_start, at_end, at_word_boundary) {
                 return true;
             }
             let Some(ch) = next_ch else {
@@ -615,8 +637,8 @@ impl SimpleRegex {
             let ep = scratch.next_epoch();
             scratch.next.clear();
             for &idx in &scratch.curr {
-                if let NfaState::Step(ref matcher, target) = self.states[idx] {
-                    if matcher.matches(ch, self.case_sensitive) && scratch.seen[target] != ep {
+                if let NfaState::Step(ref matcher, case_sens, target) = self.states[idx] {
+                    if matcher.matches(ch, case_sens) && scratch.seen[target] != ep {
                         scratch.seen[target] = ep;
                         scratch.next.push(target);
                     }
@@ -624,6 +646,7 @@ impl SimpleRegex {
             }
             std::mem::swap(&mut scratch.curr, &mut scratch.next);
             at_start = false;
+            prev_is_word = next_is_word;
         }
         false
     }
@@ -633,6 +656,9 @@ struct NfaBuilder<'a> {
     chars: &'a [char],
     pos: usize,
     states: Vec<NfaState>,
+    case_sensitive: bool,
+    saw_case_toggle: bool,
+    has_word_boundary: bool,
 }
 
 impl<'a> NfaBuilder<'a> {
@@ -648,9 +674,10 @@ impl<'a> NfaBuilder<'a> {
     fn patch(&mut self, outs: &[usize], target: usize) {
         for &idx in outs {
             match &mut self.states[idx] {
-                NfaState::Step(_, t) | NfaState::AnchorStart(t) | NfaState::AnchorEnd(t) => {
-                    *t = target
-                }
+                NfaState::Step(_, _, t)
+                | NfaState::AnchorStart(t)
+                | NfaState::AnchorEnd(t)
+                | NfaState::WordBoundary { out: t, .. } => *t = target,
                 NfaState::Split(_, b) => *b = target,
                 NfaState::Match => {}
             }
@@ -709,45 +736,151 @@ impl<'a> NfaBuilder<'a> {
         }
     }
 
-    fn parse_rep(&mut self) -> Result<NfaFrag, String> {
-        let atom = self.parse_atom()?;
-        if self.pos < self.chars.len() {
-            match self.chars[self.pos] {
-                '*' => {
-                    self.pos += 1;
-                    let split = self.push_state(NfaState::Split(atom.start, usize::MAX))?;
-                    self.patch(&atom.out, split);
-                    return Ok(NfaFrag {
-                        start: split,
-                        out: vec![split],
-                        lit: LitSummary::empty(),
-                    });
+    fn concat_frag(&mut self, acc: Option<NfaFrag>, next: NfaFrag) -> NfaFrag {
+        match acc {
+            None => next,
+            Some(prev) => {
+                self.patch(&prev.out, next.start);
+                NfaFrag {
+                    start: prev.start,
+                    out: next.out,
+                    lit: LitSummary::concat(prev.lit, next.lit),
                 }
-                '+' => {
-                    self.pos += 1;
-                    let split = self.push_state(NfaState::Split(atom.start, usize::MAX))?;
-                    self.patch(&atom.out, split);
-                    return Ok(NfaFrag {
-                        start: atom.start,
-                        out: vec![split],
-                        lit: atom.lit.one_or_more(),
-                    });
-                }
-                '?' => {
-                    self.pos += 1;
-                    let split = self.push_state(NfaState::Split(atom.start, usize::MAX))?;
-                    let mut out = atom.out;
-                    out.push(split);
-                    return Ok(NfaFrag {
-                        start: split,
-                        out,
-                        lit: LitSummary::empty(),
-                    });
-                }
-                _ => {}
             }
         }
-        Ok(atom)
+    }
+
+    fn make_empty_frag(&mut self) -> Result<NfaFrag, String> {
+        let s = self.push_state(NfaState::Split(usize::MAX, usize::MAX))?;
+        self.states[s] = NfaState::Split(s, s);
+        Ok(NfaFrag {
+            start: s,
+            out: vec![s],
+            lit: LitSummary::empty(),
+        })
+    }
+
+    fn parse_rep(&mut self) -> Result<NfaFrag, String> {
+        let atom_start = self.pos;
+        let atom = self.parse_atom()?;
+        if self.pos >= self.chars.len() {
+            return Ok(atom);
+        }
+        let op = self.chars[self.pos];
+        let frag = match op {
+            '*' | '+' | '?' => {
+                self.pos += 1;
+                if self.pos < self.chars.len() && self.chars[self.pos] == '?' {
+                    self.pos += 1;
+                }
+                let split = self.push_state(NfaState::Split(atom.start, usize::MAX))?;
+                match op {
+                    '*' => {
+                        self.patch(&atom.out, split);
+                        NfaFrag { start: split, out: vec![split], lit: LitSummary::empty() }
+                    }
+                    '+' => {
+                        self.patch(&atom.out, split);
+                        NfaFrag { start: atom.start, out: vec![split], lit: atom.lit.one_or_more() }
+                    }
+                    _ => {
+                        let mut out = atom.out;
+                        out.push(split);
+                        NfaFrag { start: split, out, lit: LitSummary::empty() }
+                    }
+                }
+            }
+            '{' => {
+                let Some((min, max_opt, after_pos)) = self.try_parse_brace_range(self.pos) else {
+                    return Ok(atom);
+                };
+                self.pos = after_pos;
+                if self.pos < self.chars.len() && self.chars[self.pos] == '?' {
+                    self.pos += 1;
+                }
+                self.build_counted_rep(atom_start, atom, min, max_opt)?
+            }
+            _ => atom,
+        };
+        Ok(frag)
+    }
+
+    fn try_parse_brace_range(&self, open: usize) -> Option<(usize, Option<usize>, usize)> {
+        let mut p = open + 1;
+        let read_num = |idx: &mut usize| -> Option<usize> {
+            let start = *idx;
+            while *idx < self.chars.len() && self.chars[*idx].is_ascii_digit() {
+                *idx += 1;
+            }
+            (*idx > start)
+                .then(|| self.chars[start..*idx].iter().collect::<String>().parse().ok())
+                .flatten()
+        };
+        let min = read_num(&mut p)?;
+        if p < self.chars.len() && self.chars[p] == '}' {
+            return Some((min, Some(min), p + 1));
+        }
+        if p >= self.chars.len() || self.chars[p] != ',' {
+            return None;
+        }
+        p += 1;
+        let max_opt = read_num(&mut p);
+        (p < self.chars.len() && self.chars[p] == '}').then_some((min, max_opt, p + 1))
+    }
+
+    fn build_counted_rep(
+        &mut self,
+        atom_start: usize,
+        first_atom: NfaFrag,
+        min: usize,
+        max_opt: Option<usize>,
+    ) -> Result<NfaFrag, String> {
+        const MAX_REPEAT_BOUND: usize = 64;
+        if min > MAX_REPEAT_BOUND || max_opt.is_some_and(|m| m > MAX_REPEAT_BOUND || m < min) {
+            return Err("regex repetition count out of bounds".to_string());
+        }
+        let resume_pos = self.pos;
+        if min == 0 && max_opt == Some(0) {
+            self.pos = resume_pos;
+            return self.make_empty_frag();
+        }
+        let mut first_slot = Some(first_atom);
+        let mut take_atom = |builder: &mut Self| -> Result<NfaFrag, String> {
+            if let Some(f) = first_slot.take() {
+                return Ok(f);
+            }
+            let saved = builder.pos;
+            builder.pos = atom_start;
+            let f = builder.parse_atom()?;
+            builder.pos = saved;
+            Ok(f)
+        };
+        let mut acc: Option<NfaFrag> = None;
+        for _ in 0..min {
+            let f = take_atom(self)?;
+            acc = Some(self.concat_frag(acc, f));
+        }
+        match max_opt {
+            None => {
+                let star_atom = take_atom(self)?;
+                let split = self.push_state(NfaState::Split(star_atom.start, usize::MAX))?;
+                self.patch(&star_atom.out, split);
+                let tail = NfaFrag { start: split, out: vec![split], lit: LitSummary::empty() };
+                acc = Some(self.concat_frag(acc, tail));
+            }
+            Some(max) => {
+                for _ in min..max {
+                    let opt_atom = take_atom(self)?;
+                    let split = self.push_state(NfaState::Split(opt_atom.start, usize::MAX))?;
+                    let mut out = opt_atom.out;
+                    out.push(split);
+                    let opt_frag = NfaFrag { start: split, out, lit: LitSummary::empty() };
+                    acc = Some(self.concat_frag(acc, opt_frag));
+                }
+            }
+        }
+        self.pos = resume_pos;
+        Ok(acc.unwrap())
     }
 
     fn parse_atom(&mut self) -> Result<NfaFrag, String> {
@@ -756,7 +889,48 @@ impl<'a> NfaBuilder<'a> {
             '*' | '+' | '?' => Err(format!("dangling quantifier `{ch}`")),
             '(' => {
                 self.pos += 1;
+                let prev_case = self.case_sensitive;
+                if self.pos < self.chars.len() && self.chars[self.pos] == '?' {
+                    self.pos += 1;
+                    if self.pos < self.chars.len()
+                        && matches!(self.chars[self.pos], '=' | '!' | '<')
+                    {
+                        return Err("lookaround assertions are not supported in regex".to_string());
+                    }
+                    let mut negated = false;
+                    while self.pos < self.chars.len() {
+                        match self.chars[self.pos] {
+                            '-' => {
+                                negated = true;
+                                self.pos += 1;
+                            }
+                            'i' => {
+                                self.case_sensitive = negated;
+                                self.saw_case_toggle = true;
+                                self.pos += 1;
+                            }
+                            ':' => {
+                                self.pos += 1;
+                                break;
+                            }
+                            ')' => {
+                                self.pos += 1;
+                                let s = self.push_state(NfaState::Split(usize::MAX, usize::MAX))?;
+                                self.states[s] = NfaState::Split(s, s);
+                                return Ok(NfaFrag {
+                                    start: s,
+                                    out: vec![s],
+                                    lit: LitSummary::empty(),
+                                });
+                            }
+                            other => {
+                                return Err(format!("unsupported inline regex flag `{other}`"));
+                            }
+                        }
+                    }
+                }
                 let inner = self.parse_alt()?;
+                self.case_sensitive = prev_case;
                 if self.pos >= self.chars.len() || self.chars[self.pos] != ')' {
                     return Err("unclosed `(` in regex".to_string());
                 }
@@ -783,7 +957,11 @@ impl<'a> NfaBuilder<'a> {
             }
             '.' => {
                 self.pos += 1;
-                let s = self.push_state(NfaState::Step(RegexMatcher::Any, usize::MAX))?;
+                let s = self.push_state(NfaState::Step(
+                    RegexMatcher::Any,
+                    self.case_sensitive,
+                    usize::MAX,
+                ))?;
                 Ok(NfaFrag {
                     start: s,
                     out: vec![s],
@@ -798,12 +976,24 @@ impl<'a> NfaBuilder<'a> {
                 }
                 let esc = self.chars[self.pos];
                 self.pos += 1;
-                let matcher = Self::escape_matcher(esc);
+                if matches!(esc, 'b' | 'B') {
+                    self.has_word_boundary = true;
+                    let s = self.push_state(NfaState::WordBoundary {
+                        negated: esc == 'B',
+                        out: usize::MAX,
+                    })?;
+                    return Ok(NfaFrag {
+                        start: s,
+                        out: vec![s],
+                        lit: LitSummary::empty(),
+                    });
+                }
+                let matcher = Self::escape_matcher(esc)?;
                 let lit = match matcher {
                     RegexMatcher::Literal(c) => LitSummary::literal(c),
                     _ => LitSummary::empty(),
                 };
-                let s = self.push_state(NfaState::Step(matcher, usize::MAX))?;
+                let s = self.push_state(NfaState::Step(matcher, self.case_sensitive, usize::MAX))?;
                 Ok(NfaFrag {
                     start: s,
                     out: vec![s],
@@ -812,8 +1002,11 @@ impl<'a> NfaBuilder<'a> {
             }
             other => {
                 self.pos += 1;
-                let s =
-                    self.push_state(NfaState::Step(RegexMatcher::Literal(other), usize::MAX))?;
+                let s = self.push_state(NfaState::Step(
+                    RegexMatcher::Literal(other),
+                    self.case_sensitive,
+                    usize::MAX,
+                ))?;
                 Ok(NfaFrag {
                     start: s,
                     out: vec![s],
@@ -823,18 +1016,21 @@ impl<'a> NfaBuilder<'a> {
         }
     }
 
-    fn escape_matcher(esc: char) -> RegexMatcher {
+    fn escape_matcher(esc: char) -> Result<RegexMatcher, String> {
         match esc {
-            'd' => RegexMatcher::Digit,
-            'D' => RegexMatcher::NonDigit,
-            'w' => RegexMatcher::Word,
-            'W' => RegexMatcher::NonWord,
-            's' => RegexMatcher::Space,
-            'S' => RegexMatcher::NonSpace,
-            't' => RegexMatcher::Literal('\t'),
-            'n' => RegexMatcher::Literal('\n'),
-            'r' => RegexMatcher::Literal('\r'),
-            other => RegexMatcher::Literal(other),
+            'd' => Ok(RegexMatcher::Digit),
+            'D' => Ok(RegexMatcher::NonDigit),
+            'w' => Ok(RegexMatcher::Word),
+            'W' => Ok(RegexMatcher::NonWord),
+            's' => Ok(RegexMatcher::Space),
+            'S' => Ok(RegexMatcher::NonSpace),
+            't' => Ok(RegexMatcher::Literal('\t')),
+            'n' => Ok(RegexMatcher::Literal('\n')),
+            'r' => Ok(RegexMatcher::Literal('\r')),
+            'x' | 'u' | 'p' | 'P' | 'A' | 'z' | 'Z' | '1'..='9' => {
+                Err(format!("unsupported regex escape `\\{esc}`"))
+            }
+            other => Ok(RegexMatcher::Literal(other)),
         }
     }
 
@@ -858,6 +1054,7 @@ impl<'a> NfaBuilder<'a> {
                         ranges,
                         shorthands,
                     },
+                    self.case_sensitive,
                     usize::MAX,
                 ))?;
                 return Ok(NfaFrag {
@@ -874,7 +1071,7 @@ impl<'a> NfaBuilder<'a> {
                 }
                 let esc = self.chars[self.pos];
                 self.pos += 1;
-                match Self::escape_matcher(esc) {
+                match Self::escape_matcher(esc)? {
                     RegexMatcher::Literal(lit) => ranges.push((lit, lit)),
                     other => shorthands.push(other),
                 }
@@ -896,66 +1093,5 @@ impl<'a> NfaBuilder<'a> {
             }
         }
         Err("unclosed `[` in regex".to_string())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn required_literal_soundness_respects_alternation_and_quantifiers() {
-        let alt = SimpleRegex::compile("alpha|beta", true).expect("compile");
-        assert!(matches!(alt.prefilter, Prefilter::None));
-
-        let star = SimpleRegex::compile("(NEEDLE)*", true).expect("compile");
-        assert!(matches!(star.prefilter, Prefilter::None));
-
-        let plus =
-            SimpleRegex::compile("(alpha|beta).*NEEDLE_TOKEN_[0-9]+", true).expect("compile");
-        assert!(matches!(plus.prefilter, Prefilter::Bytes(_)));
-        assert!(!plus.prefilter.may_match(b"alpha beta gamma"));
-        assert!(plus.prefilter.may_match(b"xx NEEDLE_TOKEN_99"));
-    }
-
-    #[test]
-    fn lazy_dfa_state_cap_overflow_falls_back_deterministically_to_nfa() {
-        let re = SimpleRegex::compile("([a-z0-9_]+|alpha|beta)+_[0-9]+", true).expect("compile");
-        let mut tiny_exec = RegexExecState::new(re.states.len(), 2);
-        let inputs = [
-            "alpha_beta_gamma_123",
-            "no_match_here",
-            "xyz_999",
-            "___0",
-            "plain_text",
-        ];
-        for s in inputs {
-            let expected = re.is_match_nfa(s, &mut NfaScratch::new(re.states.len()));
-            let actual = re.is_match(s, &mut tiny_exec);
-            assert_eq!(actual, expected, "mismatch on `{s}` after DFA cap overflow");
-        }
-        assert!(
-            tiny_exec.dfa.overflowed,
-            "tiny DFA cap=2 must overflow and exercise deterministic NFA fallback"
-        );
-    }
-
-    #[test]
-    fn required_literal_tie_breaker_prefers_rarer_byte_over_common_separators() {
-        let re = SimpleRegex::compile(
-            r"([a-z0-9_]+|alpha|beta|gamma|delta)+_[0-9]+@[a-z]+\.(rs|toml|md)",
-            true,
-        )
-        .expect("compile");
-        assert!(
-            matches!(re.prefilter, Prefilter::SingleByte(b'@')),
-            "expected `@` to win over `_` and `.` among 1-byte mandatory literals"
-        );
-
-        let longer = SimpleRegex::compile(r"[a-z]+@[0-9]+_token", true).expect("compile");
-        assert!(
-            matches!(longer.prefilter, Prefilter::Bytes(_)),
-            "longer mandatory literal `_token` must still beat shorter rare byte `@`"
-        );
     }
 }
