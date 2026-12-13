@@ -456,7 +456,7 @@ async fn usage_checkpoint_calibrates_soft_prune_and_ignores_implausible_mocks() 
 }
 
 #[tokio::test]
-async fn max_cost_usd_enforces_hard_and_soft_budgets_and_validates_bounds() {
+async fn max_cost_usd_enforces_admission_and_validates_bounds() {
     for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
         let b = TurnBudget {
             max_cost_usd: Some(bad),
@@ -563,7 +563,7 @@ async fn max_cost_usd_enforces_hard_and_soft_budgets_and_validates_bounds() {
     assert_eq!(res.status, RunStatus::BudgetExceeded);
     assert_eq!(res.budget_reason, Some(BudgetExceededReason::MaxCostUsd));
 
-    // Unpriced model (`cost: None`) never fabricates fake cost or falsely trips MaxCostUsd.
+    // A cost limit requires pricing. Refuse before sending a request.
     let mut unpriced_req = RunRequest::user_text("s-unpriced", "run");
     unpriced_req.model = Some("unpriced".into());
     unpriced_req.budget = Some(TurnBudget {
@@ -573,7 +573,20 @@ async fn max_cost_usd_enforces_hard_and_soft_budgets_and_validates_bounds() {
         max_cost_usd: Some(0.01),
     });
     let unpriced_res = svc.run(unpriced_req, None).await.unwrap();
-    assert_eq!(unpriced_res.status, RunStatus::Completed);
+    assert_eq!(unpriced_res.status, RunStatus::Failed);
+    assert_eq!(
+        unpriced_res.error.unwrap().kind,
+        EngineErrorKind::BadRequest
+    );
+    assert_eq!(transport.requests().len(), 1);
+
+    // No USD limit preserves unpriced providers without inventing a charge.
+    let mut uncapped = RunRequest::user_text("s-unpriced-uncapped", "run");
+    uncapped.model = Some("unpriced".into());
+    let answer = svc.run(uncapped, None).await.unwrap();
+    assert_eq!(answer.status, RunStatus::Completed);
+    assert!(answer.usage.cost.is_none());
+    assert_eq!(transport.requests().len(), 2);
 
     app.close().await;
 }
