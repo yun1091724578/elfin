@@ -753,7 +753,7 @@ pub fn build_provider_config_value(
 
     let emit_per_model_image_compat =
         preset_spec.is_some_and(|p| p.per_model_image_input_compat_apis.iter().any(|a| a == api));
-    let unknown_image_input = preset_spec.map_or(true, |p| p.unknown_model_image_input);
+    let unknown_image_input = preset_spec.is_none_or(|p| p.unknown_model_image_input);
 
     let build_model_entry = |id: &str| -> Value {
         let mut m = Map::new();

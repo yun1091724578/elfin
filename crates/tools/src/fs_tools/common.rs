@@ -656,10 +656,9 @@ fn uniform_indent_adjustment(
             IndentAdjustment::None
         } else if let Some(extra) = h_ws.strip_suffix(n_ws) {
             IndentAdjustment::AddPrefix(extra.to_string())
-        } else if let Some(extra) = n_ws.strip_suffix(h_ws) {
-            IndentAdjustment::StripPrefix(extra.to_string())
         } else {
-            return None;
+            let extra = n_ws.strip_suffix(h_ws)?;
+            IndentAdjustment::StripPrefix(extra.to_string())
         };
         match &adj {
             None => adj = Some(line_adj),

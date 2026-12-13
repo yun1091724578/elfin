@@ -465,7 +465,7 @@ pub(crate) fn decode_shell_bytes(bytes: &[u8]) -> String {
                 out.push_str(&String::from_utf8_lossy(line));
             }
         }
-        return out;
+        out
     }
     #[cfg(not(windows))]
     String::from_utf8_lossy(bytes).into_owned()
