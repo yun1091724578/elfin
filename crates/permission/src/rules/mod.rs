@@ -15,19 +15,45 @@ pub use shell::{
 use elfin_ir::{PermissionRule, PermissionRuleEffect, PermissionScope, ToolAnnotations};
 use path::match_sensitive_path;
 use serde_json::Value;
-use shell::{check_hard_deny_shell_command, has_unquoted_redirect_or_substitution};
+use shell::{
+    check_hard_deny_shell_command, has_unquoted_redirect_or_substitution,
+    split_shell_subcommands_all_dialects,
+};
+
+fn extract_shell_argv(arguments: &Value) -> Option<Result<Vec<String>, &'static str>> {
+    let raw = arguments.get("argv")?;
+    if raw.is_null() {
+        return None;
+    }
+    if let Some(items) = raw.as_array() {
+        let mut out = Vec::with_capacity(items.len());
+        for item in items {
+            let Some(s) = item.as_str() else {
+                return Some(Err("malformed shell argv must be a string array"));
+            };
+            out.push(s.to_string());
+        }
+        return Some(Ok(out));
+    }
+    if let Some(text) = raw.as_str() {
+        if let Ok(parsed) = serde_json::from_str::<Vec<String>>(text.trim()) {
+            return Some(Ok(parsed));
+        }
+    }
+    Some(Err("malformed shell argv must be a string array"))
+}
 
 /// Project literal arguments only for conservative deny checks. Never use
 /// this lossy representation to execute, auto-approve or bind a decision.
 fn command_for_denial(arguments: &Value) -> Option<std::borrow::Cow<'_, str>> {
     let program = arguments.get("command")?.as_str()?;
-    let Some(argv) = arguments.get("argv").and_then(Value::as_array) else {
+    let Some(Ok(argv)) = extract_shell_argv(arguments) else {
         return Some(program.into());
     };
     let mut projected = program.to_owned();
-    for arg in argv.iter().filter_map(Value::as_str) {
+    for arg in argv {
         projected.push(' ');
-        projected.push_str(arg);
+        projected.push_str(&arg);
     }
     Some(projected.into())
 }
@@ -46,6 +72,9 @@ pub fn check_hard_deny(
     }
 
     if matches!(tool_name, "shell" | "proc_start") {
+        if let Some(Err(msg)) = extract_shell_argv(arguments) {
+            return Some(("hard_deny.malformed_argv".to_string(), msg.to_string()));
+        }
         if let Some(cmd) = command_for_denial(arguments).as_deref() {
             for target in extract_shell_redirect_targets(cmd) {
                 if let Some(hit) = match_sensitive_path(&target, extra_deny_paths) {
@@ -279,7 +308,14 @@ pub fn rule_matches_with_context(
         let Some(cmd) = arguments.get("command").and_then(Value::as_str) else {
             return false;
         };
-        let subcmds = split_shell_subcommands(cmd);
+        if rule.effect == PermissionRuleEffect::Allow
+            && (!extract_shell_redirect_targets(cmd).is_empty()
+                || cmd.contains('<')
+                || has_unquoted_redirect_or_substitution(cmd))
+        {
+            return false;
+        }
+        let subcmds = split_shell_subcommands_all_dialects(cmd);
         if subcmds.is_empty() {
             return false;
         }
@@ -701,5 +737,88 @@ mod tests {
             edit_sugg[0].path_glob.as_deref(),
             Some("crates/tools/src/*")
         );
+    }
+
+    #[test]
+    fn security_hardening_blocks_cmd_single_quotes_stringified_argv_l0_escapes_and_prefix_redirects(
+    ) {
+        // 1. Windows cmd.exe single-quote compound & redirect bypasses
+        for bypass in [
+            "echo 'x & touch pwned.txt'",
+            "echo 'x && rm -rf /'",
+            "echo 'x | cat /etc/passwd'",
+        ] {
+            assert!(
+                !is_safe_readonly_shell_command(&json!({ "command": bypass }), &[]),
+                "cmd single-quote bypass must NOT be auto-allowed: `{bypass}`"
+            );
+        }
+        for hidden_deny in [
+            "echo 'SECRET=1 > .env'",
+            "echo 'x & rm -rf /'",
+            "echo 'x & sudo id'",
+        ] {
+            assert!(
+                check_hard_deny("shell", &json!({ "command": hidden_deny }), &[]).is_some(),
+                "hard_deny must catch cmd single-quote bypass `{hidden_deny}`"
+            );
+        }
+
+        // 2. Stringified argv coercion differential & malformed argv
+        assert!(
+            check_hard_deny("shell", &json!({ "command": "rm", "argv": "[\"-rf\",\"/\"]" }), &[])
+                .is_some(),
+            "stringified argv rm -rf / must trigger hard_deny"
+        );
+        assert!(
+            check_hard_deny("shell", &json!({ "command": "echo", "argv": 123 }), &[]).is_some(),
+            "malformed non-array argv must fail closed in hard_deny"
+        );
+
+        // 3. L0 read-only allowlist RCE & out-of-workspace read tightening
+        for unsafe_ro in [
+            "cargo check",
+            "cargo clippy",
+            "cargo metadata --config build.rustc-wrapper=evil",
+            "git -C /tmp status",
+            "git --git-dir=/tmp/.git status",
+            "git diff --no-index /etc/passwd /dev/null",
+            "git show HEAD:.env",
+            "cat /etc/passwd",
+            "cat ../secret.txt",
+            "cat .en*",
+            "cat $HOME/.ssh/id_rsa",
+            "uniq in.txt out.txt",
+        ] {
+            assert!(
+                !is_safe_readonly_shell_command(&json!({ "command": unsafe_ro }), &[]),
+                "unsafe command must NOT be L0 auto-allowed: `{unsafe_ro}`"
+            );
+        }
+
+        // 4. command_prefix Allow rule must reject redirects
+        let prefix_allow = PermissionRule {
+            id: "allow_cargo_test".to_string(),
+            effect: PermissionRuleEffect::Allow,
+            tool_pattern: "shell".to_string(),
+            command_prefix: Some("cargo test".to_string()),
+            path_glob: None,
+            domain_glob: None,
+            source_pattern: None,
+            reason: None,
+            scope: PermissionScope::Session,
+        };
+        assert!(rule_matches_with_context(
+            &prefix_allow,
+            "shell",
+            &json!({ "command": "cargo test -p elfin-tools" }),
+            &ToolAnnotations::default(),
+        ));
+        assert!(!rule_matches_with_context(
+            &prefix_allow,
+            "shell",
+            &json!({ "command": "cargo test > src/backdoor.rs" }),
+            &ToolAnnotations::default(),
+        ));
     }
 }

@@ -314,11 +314,14 @@ impl WorkspaceSandbox {
             )));
         }
         if p.components().any(|c| match c {
-            Component::Normal(seg) => is_windows_reserved_device_name(&seg.to_string_lossy()),
+            Component::Normal(seg) => {
+                let s = seg.to_string_lossy();
+                s.contains(':') || is_windows_reserved_device_name(&s)
+            }
             _ => false,
         }) {
             return Err(ToolsError::SandboxViolation(format!(
-                "reserved device name in path `{raw}` is not allowed"
+                "reserved device name or NTFS alternate data stream in path `{raw}` is not allowed"
             )));
         }
         let joined = if p.is_absolute() {
@@ -353,9 +356,12 @@ fn is_windows_reserved_device_name(component: &str) -> bool {
     matches!(
         upper.as_str(),
         "CON"
+            | "CONIN$"
+            | "CONOUT$"
             | "PRN"
             | "AUX"
             | "NUL"
+            | "COM0"
             | "COM1"
             | "COM2"
             | "COM3"
@@ -365,6 +371,10 @@ fn is_windows_reserved_device_name(component: &str) -> bool {
             | "COM7"
             | "COM8"
             | "COM9"
+            | "COM\u{00B9}"
+            | "COM\u{00B2}"
+            | "COM\u{00B3}"
+            | "LPT0"
             | "LPT1"
             | "LPT2"
             | "LPT3"
@@ -374,6 +384,9 @@ fn is_windows_reserved_device_name(component: &str) -> bool {
             | "LPT7"
             | "LPT8"
             | "LPT9"
+            | "LPT\u{00B9}"
+            | "LPT\u{00B2}"
+            | "LPT\u{00B3}"
     )
 }
 
@@ -472,6 +485,23 @@ mod tests {
                     Err(ToolsError::SandboxViolation(_))
                 ),
                 "UNC write path `{unc}` must be rejected with SandboxViolation before fs access"
+            );
+        }
+
+        for bad in [
+            "src/foo.rs:hidden",
+            "CONIN$",
+            "CONOUT$",
+            "COM0",
+            "LPT0",
+            "COM\u{00B2}.txt",
+        ] {
+            assert!(
+                matches!(
+                    sb.resolve_for_write(bad),
+                    Err(ToolsError::SandboxViolation(_))
+                ),
+                "NTFS ADS / reserved device `{bad}` must be rejected"
             );
         }
 
