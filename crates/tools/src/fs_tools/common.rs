@@ -505,6 +505,7 @@ pub(crate) fn splice_mixed_eol(
     norm_new: &str,
     replace_all: bool,
     majority_crlf: bool,
+    explicit_span: Option<(usize, usize)>,
 ) {
     let orig_bytes = orig.as_bytes();
     let mut norm = String::with_capacity(orig.len());
@@ -529,7 +530,13 @@ pub(crate) fn splice_mixed_eol(
     }
     norm_to_orig.push(orig_bytes.len());
 
-    let spans: Vec<(usize, usize)> = if replace_all {
+    let spans: Vec<(usize, usize)> = if let Some((s, e)) = explicit_span {
+        if s <= e && e <= norm.len() {
+            vec![(s, e)]
+        } else {
+            Vec::new()
+        }
+    } else if replace_all {
         norm.match_indices(norm_old)
             .map(|(s, _)| (s, s + norm_old.len()))
             .collect()
@@ -578,9 +585,96 @@ fn normalize_unicode_punct(s: &str) -> String {
     out
 }
 
+/// Uniform indentation adjustment computed when a fuzzy match succeeds via indentation shift.
+///
+/// Applying this to replacement lines preserves the file's indentation structure (preventing
+/// Python/YAML dedent corruption on single-line or uniformly shifted multi-line edits).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum IndentAdjustment {
+    None,
+    AddPrefix(String),
+    StripPrefix(String),
+}
+
+impl IndentAdjustment {
+    pub(crate) fn apply_to_line(&self, line: &str) -> String {
+        match self {
+            Self::None => line.to_string(),
+            Self::AddPrefix(prefix) => {
+                if line.trim().is_empty() {
+                    line.to_string()
+                } else {
+                    format!("{prefix}{line}")
+                }
+            }
+            Self::StripPrefix(prefix) => line
+                .strip_prefix(prefix.as_str())
+                .unwrap_or(line)
+                .to_string(),
+        }
+    }
+
+    pub(crate) fn apply_to_text(&self, text: &str) -> String {
+        if matches!(self, Self::None) {
+            return text.to_string();
+        }
+        let has_trail_nl = text.ends_with('\n');
+        let body = text.strip_suffix('\n').unwrap_or(text);
+        let mut out = body
+            .split('\n')
+            .map(|l| self.apply_to_line(l))
+            .collect::<Vec<_>>()
+            .join("\n");
+        if has_trail_nl {
+            out.push('\n');
+        }
+        out
+    }
+}
+
+fn leading_ws(s: &str) -> &str {
+    let end = s
+        .find(|c: char| !matches!(c, ' ' | '\t'))
+        .unwrap_or(s.len());
+    &s[..end]
+}
+
+/// Compute a uniform indentation shift across all non-empty lines in `haystack_slice` vs `needle_lines`.
+/// Returns `None` if lines have inconsistent indentation shifts (preventing structural corruption).
+fn uniform_indent_adjustment(
+    haystack_slice: &[&str],
+    needle_lines: &[&str],
+) -> Option<IndentAdjustment> {
+    let mut adj: Option<IndentAdjustment> = None;
+    for (&h, &n) in haystack_slice.iter().zip(needle_lines.iter()) {
+        if h.trim().is_empty() && n.trim().is_empty() {
+            continue;
+        }
+        let h_ws = leading_ws(h);
+        let n_ws = leading_ws(n);
+        let line_adj = if h_ws == n_ws {
+            IndentAdjustment::None
+        } else if let Some(extra) = h_ws.strip_suffix(n_ws) {
+            IndentAdjustment::AddPrefix(extra.to_string())
+        } else if let Some(extra) = n_ws.strip_suffix(h_ws) {
+            IndentAdjustment::StripPrefix(extra.to_string())
+        } else {
+            return None;
+        };
+        match &adj {
+            None => adj = Some(line_adj),
+            Some(prev) if prev == &line_adj => {}
+            Some(_) => return None,
+        }
+    }
+    Some(adj.unwrap_or(IndentAdjustment::None))
+}
+
 /// Find a unique match for `needle_lines` inside `haystack_lines` using progressive fallback:
-/// 1) exact slice equality; 2) `trim_end()` line equality;
-/// 3) `trim()` + Unicode punctuation normalization.
+/// 1) exact slice equality; 2) `trim_end()` equality (preserving indentation);
+/// 3) `trim_end()` + Unicode punctuation normalization (preserving indentation);
+/// 4) `trim()` + Unicode punctuation normalization ONLY when all matched lines share a uniform
+///    leading-whitespace shift, returning the exact [`IndentAdjustment`] for replacement lines.
 ///
 /// When multiple positions match and `anchor_hint` is provided, narrows to the unique candidate
 /// closest after a line containing `anchor_hint`.
@@ -588,14 +682,15 @@ pub(crate) fn find_unique_fuzzy_line_match(
     haystack_lines: &[&str],
     needle_lines: &[&str],
     anchor_hint: Option<&str>,
-) -> Result<usize, FuzzyMatchError> {
+) -> Result<(usize, IndentAdjustment), FuzzyMatchError> {
     if needle_lines.is_empty() || needle_lines.len() > haystack_lines.len() {
         return Err(FuzzyMatchError::NotFound);
     }
     let last_start = haystack_lines.len() - needle_lines.len();
 
-    let mut matches: Vec<usize> = (0..=last_start)
+    let mut matches: Vec<(usize, IndentAdjustment)> = (0..=last_start)
         .filter(|&start| haystack_lines[start..start + needle_lines.len()] == needle_lines[..])
+        .map(|start| (start, IndentAdjustment::None))
         .collect();
     if matches.is_empty() {
         matches = (0..=last_start)
@@ -605,6 +700,22 @@ pub(crate) fn find_unique_fuzzy_line_match(
                     .zip(needle_lines.iter())
                     .all(|(a, b)| a.trim_end() == b.trim_end())
             })
+            .map(|start| (start, IndentAdjustment::None))
+            .collect();
+    }
+    if matches.is_empty() {
+        let norm_needle: Vec<String> = needle_lines
+            .iter()
+            .map(|l| normalize_unicode_punct(l.trim_end()))
+            .collect();
+        matches = (0..=last_start)
+            .filter(|&start| {
+                haystack_lines[start..start + needle_lines.len()]
+                    .iter()
+                    .zip(norm_needle.iter())
+                    .all(|(a, b)| normalize_unicode_punct(a.trim_end()) == *b)
+            })
+            .map(|start| (start, IndentAdjustment::None))
             .collect();
     }
     if matches.is_empty() {
@@ -613,39 +724,45 @@ pub(crate) fn find_unique_fuzzy_line_match(
             .map(|l| normalize_unicode_punct(l.trim()))
             .collect();
         matches = (0..=last_start)
-            .filter(|&start| {
-                haystack_lines[start..start + needle_lines.len()]
+            .filter_map(|start| {
+                let slice = &haystack_lines[start..start + needle_lines.len()];
+                let text_matches = slice
                     .iter()
                     .zip(norm_needle.iter())
-                    .all(|(a, b)| normalize_unicode_punct(a.trim()) == *b)
+                    .all(|(a, b)| normalize_unicode_punct(a.trim()) == *b);
+                if !text_matches {
+                    return None;
+                }
+                uniform_indent_adjustment(slice, needle_lines).map(|adj| (start, adj))
             })
             .collect();
     }
 
     match matches.as_slice() {
         [] => Err(FuzzyMatchError::NotFound),
-        [pos] => Ok(*pos),
+        [(pos, adj)] => Ok((*pos, adj.clone())),
         many => {
             if let Some(hint) = anchor_hint.map(str::trim).filter(|h| !h.is_empty()) {
                 let mut best_dist = usize::MAX;
-                let mut best_pos = None;
+                let mut best_entry: Option<(usize, IndentAdjustment)> = None;
                 let mut tied = false;
-                for &pos in many {
-                    if let Some(anchor_idx) =
-                        haystack_lines[..pos].iter().rposition(|l| l.contains(hint))
+                for (pos, adj) in many {
+                    if let Some(anchor_idx) = haystack_lines[..*pos]
+                        .iter()
+                        .rposition(|l| l.contains(hint))
                     {
-                        let dist = pos - anchor_idx;
+                        let dist = *pos - anchor_idx;
                         if dist < best_dist {
                             best_dist = dist;
-                            best_pos = Some(pos);
+                            best_entry = Some((*pos, adj.clone()));
                             tied = false;
                         } else if dist == best_dist {
                             tied = true;
                         }
                     }
                 }
-                if let (Some(pos), false) = (best_pos, tied) {
-                    return Ok(pos);
+                if let (Some(entry), false) = (best_entry, tied) {
+                    return Ok(entry);
                 }
             }
             Err(FuzzyMatchError::Ambiguous(many.len()))
@@ -653,31 +770,40 @@ pub(crate) fn find_unique_fuzzy_line_match(
     }
 }
 
-/// Find a unique fuzzy line-span match in `haystack` for `needle` (trailing-whitespace or
-/// trim+Unicode-punctuation normalized), returning exact `(start_byte, end_byte)` in `haystack`.
+/// Find a unique fuzzy line-span match in `haystack` for `needle`, returning exact
+/// `(start_byte, end_byte, IndentAdjustment)` in `haystack`.
 pub(crate) fn find_unique_fuzzy_text_span(
     haystack: &str,
     needle: &str,
-) -> Result<(usize, usize), FuzzyMatchError> {
+) -> Result<(usize, usize, IndentAdjustment), FuzzyMatchError> {
     if needle.is_empty() || haystack.is_empty() {
         return Err(FuzzyMatchError::NotFound);
     }
     let needle_no_trail = needle.strip_suffix('\n').unwrap_or(needle);
+    if needle_no_trail.is_empty() {
+        return Err(FuzzyMatchError::NotFound);
+    }
     let needle_lines: Vec<&str> = needle_no_trail.split('\n').collect();
+    // Strip at most one trailing `\n` from `haystack` so newline-terminated files never expose
+    // a phantom empty trailing line at `(haystack.len(), haystack.len())`.
+    let hay_no_trail = haystack.strip_suffix('\n').unwrap_or(haystack);
     let mut line_slices: Vec<&str> = Vec::new();
     let mut byte_spans: Vec<(usize, usize)> = Vec::new();
     let mut offset = 0usize;
-    for raw in haystack.split('\n') {
+    for raw in hay_no_trail.split('\n') {
         let len = raw.len();
         line_slices.push(raw);
         byte_spans.push((offset, offset + len));
         offset += len + 1;
     }
-    let pos = find_unique_fuzzy_line_match(&line_slices, &needle_lines, None)?;
+    let (pos, indent_adj) = find_unique_fuzzy_line_match(&line_slices, &needle_lines, None)?;
     let start_byte = byte_spans[pos].0;
     let mut end_byte = byte_spans[pos + needle_lines.len() - 1].1;
     if needle.ends_with('\n') && haystack.as_bytes().get(end_byte) == Some(&b'\n') {
         end_byte += 1;
     }
-    Ok((start_byte, end_byte))
+    if start_byte >= end_byte {
+        return Err(FuzzyMatchError::NotFound);
+    }
+    Ok((start_byte, end_byte, indent_adj))
 }

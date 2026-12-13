@@ -51,15 +51,21 @@ impl RegexMatcher {
                                 hit = true;
                                 break;
                             }
-                        } else {
-                            let cl = ch.to_ascii_lowercase();
-                            let cu = ch.to_ascii_uppercase();
-                            let lo_l = lo.to_ascii_lowercase();
-                            let hi_l = hi.to_ascii_lowercase();
-                            if (cl >= lo_l && cl <= hi_l) || (cu >= lo && cu <= hi) {
-                                hit = true;
-                                break;
-                            }
+                        } else if (ch >= lo && ch <= hi)
+                            || (ch.is_ascii_lowercase() && {
+                                let u = ch.to_ascii_uppercase();
+                                u >= lo && u <= hi
+                            })
+                            || (ch.is_ascii_uppercase() && {
+                                let l = ch.to_ascii_lowercase();
+                                l >= lo && l <= hi
+                            })
+                            || (lo == hi
+                                && !ch.is_ascii()
+                                && ch.to_lowercase().eq(lo.to_lowercase()))
+                        {
+                            hit = true;
+                            break;
                         }
                     }
                 }
@@ -597,6 +603,22 @@ impl<'a> NfaBuilder<'a> {
         }
     }
 
+    fn parse_class_atom(&mut self) -> Result<RegexMatcher, String> {
+        let ch = self.chars[self.pos];
+        if ch == '\\' {
+            self.pos += 1;
+            if self.pos >= self.chars.len() {
+                return Err("unclosed `[` in regex".to_string());
+            }
+            let esc = self.chars[self.pos];
+            self.pos += 1;
+            Self::escape_matcher(esc)
+        } else {
+            self.pos += 1;
+            Ok(RegexMatcher::Literal(ch))
+        }
+    }
+
     fn parse_class(&mut self) -> Result<NfaFrag, String> {
         self.pos += 1;
         let mut negated = false;
@@ -627,32 +649,31 @@ impl<'a> NfaBuilder<'a> {
                 });
             }
             first = false;
-            if ch == '\\' {
-                self.pos += 1;
-                if self.pos >= self.chars.len() {
-                    return Err("unclosed `[` in regex".to_string());
+            match self.parse_class_atom()? {
+                RegexMatcher::Literal(lo) => {
+                    if self.pos + 1 < self.chars.len()
+                        && self.chars[self.pos] == '-'
+                        && self.chars[self.pos + 1] != ']'
+                    {
+                        self.pos += 1;
+                        match self.parse_class_atom()? {
+                            RegexMatcher::Literal(hi) => {
+                                if hi < lo {
+                                    return Err(format!("invalid character range `{lo}-{hi}`"));
+                                }
+                                ranges.push((lo, hi));
+                            }
+                            other => {
+                                ranges.push((lo, lo));
+                                ranges.push(('-', '-'));
+                                shorthands.push(other);
+                            }
+                        }
+                    } else {
+                        ranges.push((lo, lo));
+                    }
                 }
-                let esc = self.chars[self.pos];
-                self.pos += 1;
-                match Self::escape_matcher(esc)? {
-                    RegexMatcher::Literal(lit) => ranges.push((lit, lit)),
-                    other => shorthands.push(other),
-                }
-                continue;
-            }
-            self.pos += 1;
-            if self.pos + 1 < self.chars.len()
-                && self.chars[self.pos] == '-'
-                && self.chars[self.pos + 1] != ']'
-            {
-                let hi = self.chars[self.pos + 1];
-                if hi < ch {
-                    return Err(format!("invalid character range `{ch}-{hi}`"));
-                }
-                self.pos += 2;
-                ranges.push((ch, hi));
-            } else {
-                ranges.push((ch, ch));
+                other => shorthands.push(other),
             }
         }
         Err("unclosed `[` in regex".to_string())

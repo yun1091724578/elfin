@@ -101,16 +101,32 @@ pub(crate) fn patch_paths(raw: &str) -> Vec<String> {
         .collect()
 }
 
+fn extract_anchor_hint(raw_after_at: &str) -> Option<String> {
+    let trimmed = raw_after_at.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // Strip unified-diff range prefix `@@ -a,b +c,d @@ optional_hint` when models emit it.
+    let hint = if let Some((_, tail)) = trimmed.split_once("@@") {
+        tail.trim()
+    } else {
+        trimmed
+    };
+    (!hint.is_empty()).then(|| hint.to_string())
+}
+
 fn parse_patch(raw: &str) -> Result<Vec<PatchOp>, String> {
     let norm = normalize_lf(raw);
     let lines: Vec<&str> = norm.split('\n').collect();
 
-    let Some(begin_idx) = lines.iter().position(|l| l.trim() == "*** Begin Patch") else {
+    // Do not strip leading spaces so context lines like `" *** End Patch"` inside hunks
+    // never prematurely terminate the patch envelope.
+    let Some(begin_idx) = lines.iter().position(|l| l.trim_end() == "*** Begin Patch") else {
         return Err("patch must start with a `*** Begin Patch` line".to_string());
     };
     let Some(end_rel) = lines[begin_idx + 1..]
         .iter()
-        .position(|l| l.trim() == "*** End Patch")
+        .rposition(|l| l.trim_end() == "*** End Patch")
     else {
         return Err("patch must end with a `*** End Patch` line".to_string());
     };
@@ -132,6 +148,10 @@ fn parse_patch(raw: &str) -> Result<Vec<PatchOp>, String> {
             i += 1;
             let mut body_lines = Vec::new();
             while i < end_idx && !lines[i].starts_with("*** ") {
+                if lines[i].is_empty() && (i + 1 == end_idx || lines[i + 1].starts_with("*** ")) {
+                    i += 1;
+                    break;
+                }
                 let Some(added) = lines[i].strip_prefix('+') else {
                     return Err(format!(
                         "`*** Add File: {path}` line {} must start with `+`",
@@ -176,8 +196,7 @@ fn parse_patch(raw: &str) -> Result<Vec<PatchOp>, String> {
             while i < end_idx && !lines[i].starts_with("*** ") {
                 let anchor = if let Some(raw_anchor) = lines[i].strip_prefix("@@") {
                     i += 1;
-                    let trimmed = raw_anchor.trim();
-                    (!trimmed.is_empty()).then(|| trimmed.to_string())
+                    extract_anchor_hint(raw_anchor)
                 } else if lines[i].trim().is_empty() {
                     i += 1;
                     continue;
@@ -203,10 +222,17 @@ fn parse_patch(raw: &str) -> Result<Vec<PatchOp>, String> {
                         new_lines.push(rest.to_string());
                     } else if cur == "\\ No newline at end of file" {
                         // Tolerated unified-diff trailer.
-                    } else if cur.is_empty() && i + 1 < end_idx && lines[i + 1].starts_with("*** ")
+                    } else if cur.is_empty()
+                        && (i + 1 == end_idx
+                            || lines[i + 1].starts_with("*** ")
+                            || lines[i + 1].starts_with("@@"))
                     {
                         i += 1;
                         break;
+                    } else if cur.is_empty() {
+                        // Models frequently omit the single space on blank context lines.
+                        old_lines.push(String::new());
+                        new_lines.push(String::new());
                     } else {
                         return Err(format!(
                             "`*** Update File: {path}` invalid hunk line {} (`{cur}`): expected leading ` `, `-`, or `+`",
@@ -273,10 +299,10 @@ fn apply_hunk_lines(
         &needle_refs,
         hunk.anchor.as_deref(),
     ) {
-        Ok(start) => {
+        Ok((start, indent_adj)) => {
             file_lines.splice(
                 start..start + hunk.old_lines.len(),
-                hunk.new_lines.iter().cloned(),
+                hunk.new_lines.iter().map(|l| indent_adj.apply_to_line(l)),
             );
             Ok(())
         }
@@ -496,7 +522,7 @@ fn exec_apply_patch_inner(
                     }
                     bytes
                 };
-                planned.push(Change::delete(target, rel, before, meta.permissions()));
+                planned.push(Change::delete(ledger_key, rel, before, meta.permissions()));
             }
             PatchOp::Update {
                 path,
@@ -613,14 +639,24 @@ fn exec_apply_patch_inner(
                         Ok(p) => p,
                         Err(e) => return Ok(ToolExecutionOutput::err_text(e.to_string())),
                     };
-                    let dest_rel = sandbox.display_rel(&dest);
-                    if dest != target {
-                        if !seen_targets.insert(dest.clone()) {
+                    let requested_dest = sandbox.resolve_for_delete(&dest_raw).ok();
+                    let case_only_rename = dest == target
+                        && requested_dest
+                            .as_ref()
+                            .is_some_and(|req| req.file_name() != target.file_name());
+                    let actual_dest = if case_only_rename {
+                        requested_dest.unwrap_or(dest)
+                    } else {
+                        dest
+                    };
+                    let dest_rel = sandbox.display_rel(&actual_dest);
+                    if actual_dest != target {
+                        if !seen_targets.insert(actual_dest.clone()) {
                             return Ok(ToolExecutionOutput::err_text(format!(
                                 "duplicate target path `{dest_rel}` in patch; zero files modified"
                             )));
                         }
-                        if std::fs::symlink_metadata(&dest).is_ok() {
+                        if !case_only_rename && std::fs::symlink_metadata(&actual_dest).is_ok() {
                             return Ok(ToolExecutionOutput::err_text(format!(
                                 "cannot move `{rel}` to `{dest_rel}`: destination already exists; zero files modified"
                             )));
@@ -631,7 +667,7 @@ fn exec_apply_patch_inner(
                             existing_raw.into_bytes(),
                             meta.permissions(),
                         ));
-                        planned.push(Change::add(dest, dest_rel, final_text));
+                        planned.push(Change::add(actual_dest, dest_rel, final_text));
                     } else {
                         planned.push(Change::update(
                             target,

@@ -313,13 +313,15 @@ impl WorkspaceSandbox {
                 "ambiguous drive-relative path `{raw}` is not allowed"
             )));
         }
-        if p.components().any(|c| match c {
-            Component::Normal(seg) => {
-                let s = seg.to_string_lossy();
-                s.contains(':') || is_windows_reserved_device_name(&s)
-            }
-            _ => false,
-        }) {
+        if cfg!(windows)
+            && p.components().any(|c| match c {
+                Component::Normal(seg) => {
+                    let s = seg.to_string_lossy();
+                    s.contains(':') || is_windows_reserved_device_name(&s)
+                }
+                _ => false,
+            })
+        {
             return Err(ToolsError::SandboxViolation(format!(
                 "reserved device name or NTFS alternate data stream in path `{raw}` is not allowed"
             )));

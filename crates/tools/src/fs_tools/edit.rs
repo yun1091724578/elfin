@@ -343,11 +343,14 @@ fn exec_edit_file_inner(
                 )));
             }
             let mut norm_old = normalize_lf(&hunk.old_text);
-            let norm_new = normalize_lf(&hunk.new_text);
+            let mut norm_new = normalize_lf(&hunk.new_text);
             let mut matches = working.matches(&norm_old).count();
+            let mut explicit_span: Option<(usize, usize)> = None;
             if matches == 0 && !hunk.replace_all {
-                if let Ok((s, e)) = find_unique_fuzzy_text_span(&working, &norm_old) {
+                if let Ok((s, e, indent_adj)) = find_unique_fuzzy_text_span(&working, &norm_old) {
+                    explicit_span = Some((s, e));
                     norm_old = working[s..e].to_string();
+                    norm_new = indent_adj.apply_to_text(&norm_new);
                     matches = 1;
                 }
             }
@@ -380,18 +383,29 @@ fn exec_edit_file_inner(
                     cfg.max_file_bytes
                 )));
             }
-            if let Some((start_l, end_l)) = matched_line_range(&working, &norm_old, &norm_new) {
+            if let Some((start_l, end_l)) =
+                matched_line_range(&working, &norm_old, &norm_new, explicit_span)
+            {
                 hunk_ranges.push(format!("L{start_l}-{end_l}"));
             }
             if let (Some(orig), FileEol::Mixed { majority_crlf }) = (working_orig.as_mut(), eol) {
-                splice_mixed_eol(orig, &norm_old, &norm_new, hunk.replace_all, majority_crlf);
+                splice_mixed_eol(
+                    orig,
+                    &norm_old,
+                    &norm_new,
+                    hunk.replace_all,
+                    majority_crlf,
+                    explicit_span,
+                );
             }
             diff_collector.push_hunk(&norm_old, &norm_new);
-            working = if hunk.replace_all {
-                working.replace(&norm_old, &norm_new)
+            if let Some((s, e)) = explicit_span {
+                working.replace_range(s..e, &norm_new);
+            } else if hunk.replace_all {
+                working = working.replace(&norm_old, &norm_new);
             } else {
-                working.replacen(&norm_old, &norm_new, 1)
-            };
+                working = working.replacen(&norm_old, &norm_new, 1);
+            }
             total_replaced += matches;
         }
         let new_lines = working.lines().count();
@@ -442,12 +456,15 @@ fn exec_edit_file_inner(
     };
     let new_text = parsed.new_text.as_deref().unwrap_or("");
     let mut norm_old = normalize_lf(old_text);
-    let norm_new = normalize_lf(new_text);
+    let mut norm_new = normalize_lf(new_text);
 
     let mut matches = norm_body.matches(&norm_old).count();
+    let mut explicit_span: Option<(usize, usize)> = None;
     if matches == 0 && !parsed.replace_all {
-        if let Ok((s, e)) = find_unique_fuzzy_text_span(&norm_body, &norm_old) {
+        if let Ok((s, e, indent_adj)) = find_unique_fuzzy_text_span(&norm_body, &norm_old) {
+            explicit_span = Some((s, e));
             norm_old = norm_body[s..e].to_string();
+            norm_new = indent_adj.apply_to_text(&norm_new);
             matches = 1;
         }
     }
@@ -476,7 +493,7 @@ fn exec_edit_file_inner(
         )));
     }
 
-    let range_note = matched_line_range(&norm_body, &norm_old, &norm_new)
+    let range_note = matched_line_range(&norm_body, &norm_old, &norm_new, explicit_span)
         .map(|(s, e)| format!(" (around L{s}-{e})"))
         .unwrap_or_default();
     let (final_body, convert_crlf, new_lines) = if let FileEol::Mixed { majority_crlf } = eol {
@@ -487,11 +504,16 @@ fn exec_edit_file_inner(
             &norm_new,
             parsed.replace_all,
             majority_crlf,
+            explicit_span,
         );
         let lines = orig.lines().count();
         (orig, false, lines)
     } else {
-        let norm_updated = if parsed.replace_all {
+        let norm_updated = if let Some((s, e)) = explicit_span {
+            let mut out = norm_body.clone();
+            out.replace_range(s..e, &norm_new);
+            out
+        } else if parsed.replace_all {
             norm_body.replace(&norm_old, &norm_new)
         } else {
             norm_body.replacen(&norm_old, &norm_new, 1)
@@ -626,8 +648,15 @@ fn within_max_file_bytes(
         .is_some_and(|len| len <= max_file_bytes)
 }
 
-fn matched_line_range(haystack: &str, needle: &str, replacement: &str) -> Option<(usize, usize)> {
-    let idx = haystack.find(needle)?;
+fn matched_line_range(
+    haystack: &str,
+    needle: &str,
+    replacement: &str,
+    explicit_span: Option<(usize, usize)>,
+) -> Option<(usize, usize)> {
+    let idx = explicit_span
+        .map(|(s, _)| s)
+        .or_else(|| haystack.find(needle))?;
     let start_line = haystack[..idx].bytes().filter(|&b| b == b'\n').count() + 1;
     let rep_lines = replacement.split('\n').count().max(1);
     let end_line = start_line + rep_lines - 1;

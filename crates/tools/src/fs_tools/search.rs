@@ -130,11 +130,7 @@ fn exec_search_files_inner(
         })
         .clamp(1, cfg.max_search_results.max(1));
     let ctx_lines = parsed.context_lines.min(5);
-    let query = parsed
-        .query
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    let query = parsed.query.as_deref().filter(|s| !s.is_empty());
     if parsed.max_per_file.is_some() && (query.is_none() || parsed.max_per_file == Some(0)) {
         return Ok(ToolExecutionOutput::err_text(
             "max_per_file requires a query and a positive limit",
@@ -199,6 +195,7 @@ fn exec_search_files_inner(
     let mut truncated = false;
     let mut capped_files = 0usize;
 
+    let start_dir_for_glob = start_path.is_dir().then(|| start_path.clone());
     let mut process_file = |file: PathBuf| -> bool {
         if cancel.is_cancelled() {
             return false;
@@ -209,7 +206,16 @@ fn exec_search_files_inner(
                 .file_name()
                 .map(|s| s.to_string_lossy())
                 .unwrap_or_default();
-            if !glob_matches_path(pat, &rel, &file_name) {
+            let own_rel = sandbox.rel_to_owning_root(&file);
+            let start_rel = start_dir_for_glob
+                .as_ref()
+                .and_then(|d| file.strip_prefix(d).ok())
+                .map(|p| p.to_string_lossy().replace('\\', "/"));
+            let matched = glob_matches_path(pat, &own_rel, &file_name)
+                || start_rel
+                    .as_deref()
+                    .is_some_and(|sr| !sr.is_empty() && glob_matches_path(pat, sr, &file_name));
+            if !matched {
                 return true;
             }
         }
@@ -487,8 +493,12 @@ fn walk_workspace_files_visit(
         cancel,
     } = *ctx;
     const MAX_SEARCH_DEPTH: usize = 64;
-    if cancel.is_cancelled() || depth > MAX_SEARCH_DEPTH {
+    if cancel.is_cancelled() {
         return false;
+    }
+    if depth > MAX_SEARCH_DEPTH {
+        // Prune only this overly deep branch without aborting sibling directories.
+        return true;
     }
     if !sandbox.is_readable_canonical(canon_dir) || !visited.dirs.insert(canon_dir.to_path_buf()) {
         return true;

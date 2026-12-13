@@ -27,7 +27,7 @@ fn schema_allows_type(schema: &Value, target: &str) -> bool {
 }
 
 fn coerce_value(schema: &Value, val: Value) -> Value {
-    if schema_allows_type(schema, "object") {
+    if schema_allows_type(schema, "object") && val.is_object() {
         if let Value::Object(mut map) = val {
             if let Some(props) = schema.get("properties").and_then(Value::as_object) {
                 let required: Vec<&str> = schema
@@ -69,6 +69,11 @@ fn coerce_value(schema: &Value, val: Value) -> Value {
             }
             return Value::Object(map);
         }
+        return val;
+    }
+
+    // Preserve valid strings untouched whenever the schema itself accepts `"string"` (union types).
+    if val.is_string() && schema_allows_type(schema, "string") {
         return val;
     }
 

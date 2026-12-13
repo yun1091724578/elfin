@@ -18,16 +18,33 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+#[derive(Clone)]
+struct DelegateEntry {
+    service: Arc<dyn ExternService>,
+    required: bool,
+}
+
 /// Aggregates multiple `tools@1` [`ExternService`] delegates under a single `"tools@1"` surface,
 /// failing closed on duplicate tool names and preserving streaming deltas for streaming delegates.
 pub struct CompositeToolsService {
-    delegates: Vec<Arc<dyn ExternService>>,
+    delegates: Vec<DelegateEntry>,
     routes: Arc<RwLock<HashMap<String, usize>>>,
     populated: Arc<AtomicBool>,
 }
 
 impl CompositeToolsService {
     pub fn new(delegates: Vec<Arc<dyn ExternService>>) -> Self {
+        let entries = delegates
+            .into_iter()
+            .map(|service| DelegateEntry {
+                service,
+                required: false,
+            })
+            .collect();
+        Self::with_entries(entries)
+    }
+
+    fn with_entries(delegates: Vec<DelegateEntry>) -> Self {
         Self {
             delegates,
             routes: Arc::new(RwLock::new(HashMap::new())),
@@ -44,21 +61,29 @@ impl CompositeToolsService {
         let mut new_routes = HashMap::new();
         let mut first_err: Option<Box<ErrorPayload>> = None;
         let mut succeeded = 0usize;
-        for (idx, delegate) in self.delegates.iter().enumerate() {
-            let raw = match delegate
+        let mut had_optional_failure = false;
+        let mut failed_optional_indices = BTreeSet::new();
+        for (idx, entry) in self.delegates.iter().enumerate() {
+            let raw = match entry
+                .service
                 .call(call_ctx.clone(), "list".to_string(), json!({}))
                 .await
             {
                 Ok(raw) => raw,
                 Err(e) => {
                     let payload = Box::new(corin_error_to_payload(e.as_ref()));
-                    if self.delegates.len() == 1 {
+                    let is_cancel = call_ctx.cancel().is_cancelled()
+                        || payload.category == "cancel"
+                        || payload.code == "host_cancel";
+                    if is_cancel || entry.required || self.delegates.len() == 1 {
                         return Err(payload);
                     }
                     eprintln!(
-                        "[elfin-tools] warning: delegate #{idx} tools@1::list failed: {}",
+                        "[elfin-tools] warning: optional delegate #{idx} tools@1::list failed: {}",
                         payload.error
                     );
+                    had_optional_failure = true;
+                    failed_optional_indices.insert(idx);
                     if first_err.is_none() {
                         first_err = Some(payload);
                     }
@@ -98,9 +123,21 @@ impl CompositeToolsService {
                 return Err(err);
             }
         }
+        if !failed_optional_indices.is_empty() {
+            // Preserve previously known routes for transiently failing optional delegates.
+            let prev = self.routes.read();
+            for (tool, &idx) in prev.iter() {
+                if failed_optional_indices.contains(&idx) && !new_routes.contains_key(tool) {
+                    new_routes.insert(tool.clone(), idx);
+                }
+            }
+        }
         merged.sort_by(|a, b| a.definition.name.cmp(&b.definition.name));
         *self.routes.write() = new_routes;
-        self.populated.store(true, Ordering::Release);
+        // Leave `populated = false` on partial optional failures so `resolve_delegate` retries
+        // once a transiently down MCP server recovers.
+        self.populated
+            .store(!had_optional_failure, Ordering::Release);
         Ok(merged)
     }
 
@@ -110,7 +147,7 @@ impl CompositeToolsService {
         tool_name: &str,
     ) -> std::result::Result<Option<Arc<dyn ExternService>>, Box<ErrorPayload>> {
         if let Some(&idx) = self.routes.read().get(tool_name) {
-            return Ok(self.delegates.get(idx).cloned());
+            return Ok(self.delegates.get(idx).map(|e| Arc::clone(&e.service)));
         }
         if !self.populated.load(Ordering::Acquire) {
             let _ = self.collect_specs(call_ctx).await?;
@@ -119,7 +156,7 @@ impl CompositeToolsService {
             .routes
             .read()
             .get(tool_name)
-            .and_then(|&idx| self.delegates.get(idx).cloned()))
+            .and_then(|&idx| self.delegates.get(idx).map(|e| Arc::clone(&e.service))))
     }
 }
 
@@ -131,7 +168,8 @@ impl ToolsContract for CompositeToolsService {
         session_id: String,
     ) -> std::result::Result<(), ErrorPayload> {
         let mut failure = None;
-        for delegate in &self.delegates {
+        for entry in &self.delegates {
+            let delegate = &entry.service;
             if delegate.has_method("release_session") {
                 if let Err(err) = delegate
                     .call(
@@ -255,7 +293,7 @@ async fn call_value_delegate(
 
 /// Corin plugin mounting [`CompositeToolsService`] on `"tools@1"`.
 pub struct CompositeToolsPlugin {
-    delegates: Vec<Arc<dyn ExternService>>,
+    delegates: Vec<DelegateEntry>,
     mcp_services: Vec<Arc<McpToolsService>>,
     local_service: Option<Arc<ToolsService>>,
     remote_config: Option<RemoteToolsConfig>,
@@ -266,7 +304,13 @@ pub struct CompositeToolsPlugin {
 impl CompositeToolsPlugin {
     pub fn new(delegates: Vec<Arc<dyn ExternService>>) -> Self {
         Self {
-            delegates,
+            delegates: delegates
+                .into_iter()
+                .map(|service| DelegateEntry {
+                    service,
+                    required: false,
+                })
+                .collect(),
             mcp_services: Vec::new(),
             local_service: None,
             remote_config: None,
@@ -276,14 +320,20 @@ impl CompositeToolsPlugin {
     }
 
     pub fn with_tools_contract<T: ToolsContract + 'static>(mut self, svc: Arc<T>) -> Self {
-        self.delegates.push(ToolsContractService::adapter(svc));
+        self.delegates.push(DelegateEntry {
+            service: ToolsContractService::adapter(svc),
+            required: false,
+        });
         self
     }
 
     /// Attach a local in-process [`ToolsService`] delegate and enable `apply_volatile` forwarding.
     pub fn with_local_service(mut self, svc: Arc<ToolsService>) -> Self {
         self.local_service = Some(Arc::clone(&svc));
-        self.delegates.push(ToolsContractService::adapter(svc));
+        self.delegates.push(DelegateEntry {
+            service: ToolsContractService::adapter(svc),
+            required: true,
+        });
         self
     }
 
@@ -300,9 +350,10 @@ impl CompositeToolsPlugin {
     }
 
     pub fn with_mcp_service(mut self, mcp: Arc<McpToolsService>) -> Self {
-        self.delegates.push(ToolsContractService::adapter(
-            Arc::clone(&mcp) as Arc<dyn ToolsContract>
-        ));
+        self.delegates.push(DelegateEntry {
+            service: ToolsContractService::adapter(Arc::clone(&mcp) as Arc<dyn ToolsContract>),
+            required: false,
+        });
         self.mcp_services.push(mcp);
         self
     }
@@ -377,18 +428,24 @@ impl Plugin for CompositeToolsPlugin {
                 let remote_svc = build_remote_tools_service(&ctx, rcfg, launcher).await?;
                 delegates.insert(
                     0,
-                    ToolsContractService::adapter(
-                        Arc::clone(&remote_svc) as Arc<dyn ToolsContract>
-                    ),
+                    DelegateEntry {
+                        service: ToolsContractService::adapter(
+                            Arc::clone(&remote_svc) as Arc<dyn ToolsContract>
+                        ),
+                        required: true,
+                    },
                 );
                 mounted_remote.publish(&ctx, remote_svc)?;
             }
             if !local_has_ctx {
-                delegates.push(ToolsContractService::adapter(Arc::new(
-                    ArtifactToolsDelegate::new(ctx.clone()),
-                )));
+                delegates.push(DelegateEntry {
+                    service: ToolsContractService::adapter(Arc::new(ArtifactToolsDelegate::new(
+                        ctx.clone(),
+                    ))),
+                    required: false,
+                });
             }
-            let svc = Arc::new(CompositeToolsService::new(delegates));
+            let svc = Arc::new(CompositeToolsService::with_entries(delegates));
             for mcp in mcp_services {
                 ctx.effect(move |_| {
                     Disposable::new(move || {
