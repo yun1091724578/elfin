@@ -724,7 +724,8 @@ fn spawn_tool_call(
     delta_tx: Option<ToolDeltaTx>,
 ) -> std::result::Result<InFlightTool, SpawnScopedError> {
     let idx = call.index;
-    let eff_timeout = budget.effective_tool_timeout(env.cfg.tool_timeout);
+    let tool_timeout = env.cfg.tool_timeout;
+    let wall_deadline = budget.wall_deadline();
     let cancel_grace = env.cfg.cancel_grace;
     let call_owned = call.clone();
     let scope = Arc::clone(&env.cfg.scope);
@@ -756,7 +757,8 @@ fn spawn_tool_call(
                 ctx: &ctx,
                 catalog: &catalog,
                 tool_policy: tool_policy.as_ref(),
-                effective_timeout: eff_timeout,
+                effective_timeout: tool_timeout,
+                wall_deadline,
                 max_output_bytes: max_bytes,
                 max_image_bytes,
                 run_cancel: &linked_tool_cancel,

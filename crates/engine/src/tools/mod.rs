@@ -431,10 +431,24 @@ pub(crate) struct ToolExecEnv<'a> {
     pub catalog: &'a FrozenToolCatalog,
     pub tool_policy: &'a dyn ToolPolicy,
     pub effective_timeout: Option<Duration>,
+    pub wall_deadline: Option<tokio::time::Instant>,
     pub max_output_bytes: usize,
     pub max_image_bytes: usize,
     pub run_cancel: &'a CancelToken,
     pub clock: &'a dyn Clock,
+}
+
+fn compute_clamped_deadline(
+    tool_timeout: Option<Duration>,
+    wall_deadline: Option<tokio::time::Instant>,
+) -> Option<tokio::time::Instant> {
+    let tool_dl = tool_timeout.map(|dur| tokio::time::Instant::now() + dur);
+    match (tool_dl, wall_deadline) {
+        (Some(t), Some(w)) => Some(t.min(w)),
+        (Some(t), None) => Some(t),
+        (None, Some(w)) => Some(w),
+        (None, None) => None,
+    }
 }
 
 /// Outcome of a single tool invocation: the canonical [`ToolResultMessage`] persisted to session
@@ -505,9 +519,7 @@ async fn authorize_tool_call(
     };
 
     let tool_cancel = env.run_cancel.child();
-    let deadline = env
-        .effective_timeout
-        .map(|dur| tokio::time::Instant::now() + dur);
+    let deadline = compute_clamped_deadline(env.effective_timeout, env.wall_deadline);
     let mut args_rewritten = false;
 
     let before_res = match deadline {
@@ -643,9 +655,7 @@ async fn authorize_tool_call(
         }
     }
 
-    let exec_deadline = env
-        .effective_timeout
-        .map(|dur| tokio::time::Instant::now() + dur);
+    let exec_deadline = compute_clamped_deadline(env.effective_timeout, env.wall_deadline);
 
     Ok(AuthorizedToolCall {
         tool_ctx,

@@ -100,6 +100,10 @@ impl BudgetGuard {
         self.cancel.is_cancelled()
     }
 
+    pub(crate) fn wall_deadline(&self) -> Option<Instant> {
+        self.wall_deadline
+    }
+
     pub(crate) fn is_wall_time_expired(&self) -> bool {
         self.wall_deadline.is_some_and(|d| Instant::now() >= d)
     }
@@ -151,9 +155,17 @@ impl BudgetGuard {
     }
 
     pub(crate) fn record_usage_cost(&mut self, usage: &Usage) {
+        self.record_usage_cost_inner(usage, false);
+    }
+
+    pub(crate) fn record_partial_usage_cost(&mut self, usage: &Usage) {
+        self.record_usage_cost_inner(usage, true);
+    }
+
+    fn record_usage_cost_inner(&mut self, usage: &Usage, allow_pre_output: bool) {
+        let missing_tokens = usage.prompt_tokens() == 0 || (!allow_pre_output && usage.output == 0);
         if self.limits.max_cost_usd.is_some()
-            && (usage.prompt_tokens() == 0
-                || usage.output == 0
+            && (missing_tokens
                 || !usage
                     .cost
                     .is_some_and(|cost| cost.total.is_finite() && cost.total > 0.0))
@@ -210,22 +222,6 @@ impl BudgetGuard {
             }
         }
         None
-    }
-
-    /// Effective per-tool timeout bounded by remaining run wall-time budget.
-    pub(crate) fn effective_tool_timeout(
-        &self,
-        tool_timeout: Option<Duration>,
-    ) -> Option<Duration> {
-        let remaining_wall = self
-            .wall_deadline
-            .map(|d| d.saturating_duration_since(Instant::now()));
-        match (tool_timeout, remaining_wall) {
-            (Some(t), Some(w)) => Some(t.min(w)),
-            (Some(t), None) => Some(t),
-            (None, Some(w)) => Some(w),
-            (None, None) => None,
-        }
     }
 
     /// Effective session store timeout bounded by remaining run wall-time budget.

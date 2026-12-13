@@ -332,7 +332,9 @@ pub(crate) fn deterministic_prefix_digest(prefix: &[Message]) -> String {
         std::collections::BTreeMap::new();
     for msg in prefix {
         match msg {
-            Message::User { content, .. } => {
+            Message::User {
+                content, synthetic, ..
+            } => {
                 let text = content
                     .iter()
                     .filter_map(|c| match c {
@@ -341,7 +343,13 @@ pub(crate) fn deterministic_prefix_digest(prefix: &[Message]) -> String {
                     })
                     .collect::<Vec<_>>()
                     .join(" ");
-                let snippet = utf8_prefix(text.trim(), 160).replace('\n', " ");
+                let trimmed = text.trim();
+                let limit = if *synthetic && trimmed.starts_with("<context_summary") {
+                    4_096
+                } else {
+                    160
+                };
+                let snippet = utf8_prefix(trimmed, limit).replace('\n', " ");
                 if !snippet.is_empty() {
                     entries.push(format!("- user: {snippet}"));
                 }
@@ -400,7 +408,7 @@ fn render_single_message_for_summary(msg: &Message) -> Option<String> {
                 })
                 .collect::<Vec<_>>()
                 .join(" ");
-            let limit = if *synthetic && text.contains("<context_summary>") {
+            let limit = if *synthetic && text.trim_start().starts_with("<context_summary") {
                 8_192
             } else {
                 1_200
@@ -517,6 +525,24 @@ pub(crate) fn render_messages_for_summary(messages: &[Message], max_bytes: usize
     out
 }
 
+const OVERFLOW_COMPACT_NOTICE: &str = "\n[... compacted due to context overflow ...]";
+
+fn truncate_text_for_overflow(text: &mut String, max_block_bytes: usize) {
+    if text.len() <= max_block_bytes {
+        return;
+    }
+    let keep = max_block_bytes.saturating_sub(OVERFLOW_COMPACT_NOTICE.len());
+    if keep > 0 {
+        let prefix = utf8_prefix(text, keep).to_string();
+        let candidate = format!("{prefix}{OVERFLOW_COMPACT_NOTICE}");
+        if candidate.len() < text.len() {
+            *text = candidate;
+            return;
+        }
+    }
+    text.truncate(floor_char_boundary(text, max_block_bytes));
+}
+
 pub(crate) fn shrink_extreme_messages(messages: &mut [Message], max_block_bytes: usize) {
     let drop_images = max_block_bytes <= 512;
     for msg in messages {
@@ -525,12 +551,7 @@ pub(crate) fn shrink_extreme_messages(messages: &mut [Message], max_block_bytes:
                 for item in content {
                     match item {
                         UserContent::Text { text } => {
-                            if text.len() > max_block_bytes {
-                                let prefix = utf8_prefix(text, max_block_bytes).to_string();
-                                *text = format!(
-                                    "{prefix}\n[... compacted due to context overflow ...]"
-                                );
-                            }
+                            truncate_text_for_overflow(text, max_block_bytes);
                         }
                         UserContent::Image(_) if drop_images => {
                             *item = UserContent::text("[image omitted due to context overflow]");
@@ -545,12 +566,7 @@ pub(crate) fn shrink_extreme_messages(messages: &mut [Message], max_block_bytes:
                 {
                     for item in &mut tr.content {
                         if let UserContent::Text { text } = item {
-                            if text.len() > max_block_bytes {
-                                let prefix = utf8_prefix(text, max_block_bytes).to_string();
-                                *text = format!(
-                                    "{prefix}\n[... compacted due to context overflow ...]"
-                                );
-                            }
+                            truncate_text_for_overflow(text, max_block_bytes);
                         }
                     }
                 }
@@ -564,9 +580,8 @@ pub(crate) fn shrink_extreme_messages(messages: &mut [Message], max_block_bytes:
             }
             Message::Assistant(asst) => {
                 asst.content.retain_mut(|block| match block {
-                    ContentBlock::Text { text, .. } if text.len() > max_block_bytes => {
-                        let prefix = utf8_prefix(text, max_block_bytes).to_string();
-                        *text = format!("{prefix}\n[... compacted due to context overflow ...]");
+                    ContentBlock::Text { text, .. } => {
+                        truncate_text_for_overflow(text, max_block_bytes);
                         true
                     }
                     ContentBlock::Thinking {
@@ -579,11 +594,32 @@ pub(crate) fn shrink_extreme_messages(messages: &mut [Message], max_block_bytes:
                         if signature.is_some() {
                             false
                         } else {
-                            let prefix = utf8_prefix(thinking, max_block_bytes).to_string();
-                            *thinking =
-                                format!("{prefix}\n[... compacted due to context overflow ...]");
+                            truncate_text_for_overflow(thinking, max_block_bytes);
                             true
                         }
+                    }
+                    ContentBlock::RedactedThinking { data }
+                        if drop_images && data.len() > max_block_bytes =>
+                    {
+                        false
+                    }
+                    ContentBlock::ToolCall {
+                        arguments,
+                        raw_arguments,
+                        ..
+                    } => {
+                        let stub = r#"{"_compacted":"omitted due to context overflow"}"#;
+                        let args_len = if !raw_arguments.is_empty() {
+                            raw_arguments.len()
+                        } else {
+                            serde_json::to_string(arguments).map_or(0, |s| s.len())
+                        };
+                        if args_len > max_block_bytes && stub.len() < args_len {
+                            *arguments =
+                                serde_json::json!({"_compacted": "omitted due to context overflow"});
+                            *raw_arguments = stub.to_string();
+                        }
+                        true
                     }
                     _ => true,
                 });

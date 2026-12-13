@@ -389,7 +389,7 @@ async fn handle_provider_stream_item(
                         || partial.usage.output > 0
                         || partial.usage.cost.is_some();
                     if !*usage_recorded && has_usage {
-                        record_turn_usage(state, &partial.usage);
+                        record_partial_turn_usage(state, &partial.usage);
                         *usage_recorded = true;
                     }
                     Some(ProviderStreamOutcome::ProviderError(ProviderFailure {
@@ -462,37 +462,41 @@ pub(crate) async fn run_one_turn(
         .emit(AgentEvent::TurnStarted { turn }, &state.budget)
         .await;
 
-    let (mut context, mut sent_bytes) = match assemble_context(plan, env, turn, state).await {
-        ContextStep::Ready(mut prepared) => {
-            if let Some(cp) = prepared.new_checkpoint {
-                state.journal.stage_compaction_checkpoint(cp);
+    let (mut context, mut sent_bytes, mut ephemeral_projection) =
+        match assemble_context(plan, env, turn, state).await {
+            ContextStep::Ready(mut prepared) => {
+                let is_ephemeral = prepared.decision.stage != CompactionStage::None
+                    && prepared.new_checkpoint.is_none();
+                if let Some(cp) = prepared.new_checkpoint {
+                    state.journal.stage_compaction_checkpoint(cp);
+                    state.compaction_level = 0;
+                }
+                if prepared.decision.stage != CompactionStage::None {
+                    state
+                        .sink
+                        .emit(
+                            AgentEvent::ContextCompacted {
+                                turn,
+                                stage: prepared.decision.stage,
+                                cut_at: prepared.decision.cut_at,
+                                tokens_before: prepared.decision.tokens_before,
+                                tokens_after: prepared.decision.tokens_after,
+                                compaction_level: prepared.decision.compaction_level,
+                            },
+                            &state.budget,
+                        )
+                        .await;
+                }
+                sanitize_context_for_recovery(
+                    &mut prepared.context,
+                    state.strip_images,
+                    state.strip_reasoning,
+                );
+                let sz = context_byte_size(&prepared.context);
+                (prepared.context, sz, is_ephemeral)
             }
-            if prepared.decision.stage != CompactionStage::None {
-                state
-                    .sink
-                    .emit(
-                        AgentEvent::ContextCompacted {
-                            turn,
-                            stage: prepared.decision.stage,
-                            cut_at: prepared.decision.cut_at,
-                            tokens_before: prepared.decision.tokens_before,
-                            tokens_after: prepared.decision.tokens_after,
-                            compaction_level: prepared.decision.compaction_level,
-                        },
-                        &state.budget,
-                    )
-                    .await;
-            }
-            sanitize_context_for_recovery(
-                &mut prepared.context,
-                state.strip_images,
-                state.strip_reasoning,
-            );
-            let sz = context_byte_size(&prepared.context);
-            (prepared.context, sz)
-        }
-        ContextStep::Stop(directive) => return *directive,
-    };
+            ContextStep::Stop(directive) => return *directive,
+        };
 
     let base_compaction_level = state.compaction_level;
     let mut overflow_attempt = 0u32;
@@ -580,19 +584,27 @@ pub(crate) async fn run_one_turn(
                 );
                 match decision {
                     RecoveryDecision::RetryOverflow { next_attempt } => {
-                        overflow_attempt = next_attempt;
                         match retry_context_after_overflow(
                             plan,
                             env,
                             turn,
                             base_compaction_level,
-                            overflow_attempt,
+                            next_attempt,
                             sent_bytes,
                             state,
                         )
                         .await
                         {
-                            ContextStep::Ready(Some((prepared, next_level, new_bytes))) => {
+                            ContextStep::Ready(Some((
+                                prepared,
+                                used_attempt,
+                                next_level,
+                                new_bytes,
+                            ))) => {
+                                overflow_attempt = used_attempt;
+                                ephemeral_projection = prepared.decision.stage
+                                    != CompactionStage::None
+                                    && prepared.new_checkpoint.is_none();
                                 if let Some(cp) = prepared.new_checkpoint {
                                     state.journal.stage_compaction_checkpoint(cp);
                                 }
@@ -690,7 +702,11 @@ pub(crate) async fn run_one_turn(
                 }
                 env.cfg.scope = std::sync::Arc::new(projected);
                 let prompt_toks = assistant_msg.usage.prompt_tokens();
-                if prompt_toks > 0 && !state.strip_images && !state.strip_reasoning {
+                if prompt_toks > 0
+                    && !ephemeral_projection
+                    && !state.strip_images
+                    && !state.strip_reasoning
+                {
                     let uc = UsageCheckpoint {
                         measured_prompt_tokens: usize::try_from(prompt_toks).unwrap_or(usize::MAX),
                         authoritative_len: sent_auth_len,
@@ -794,6 +810,14 @@ async fn project_context_step(
         (None, Ok(Some(prepared))) => {
             if let Some(usage) = &prepared.summarizer_usage {
                 record_turn_usage(state, usage);
+                if state.budget.missing_metering() {
+                    return ContextStep::Stop(Box::new(TurnDirective::Failed {
+                        error: EngineError::protocol(
+                            "USD budget requires complete summarizer usage and cost",
+                        ),
+                        partial: None,
+                    }));
+                }
                 if !state.budget.has_remaining_cost_budget() {
                     return ContextStep::Stop(Box::new(TurnDirective::BudgetExceeded(
                         BudgetExceededReason::MaxCostUsd,
@@ -810,6 +834,14 @@ async fn project_context_step(
         (Some(_), Ok(Some(prepared))) => {
             if let Some(usage) = &prepared.summarizer_usage {
                 record_turn_usage(state, usage);
+                if state.budget.missing_metering() {
+                    return ContextStep::Stop(Box::new(TurnDirective::Failed {
+                        error: EngineError::protocol(
+                            "USD budget requires complete summarizer usage and cost",
+                        ),
+                        partial: None,
+                    }));
+                }
                 if !state.budget.has_remaining_cost_budget() {
                     return ContextStep::Stop(Box::new(TurnDirective::BudgetExceeded(
                         BudgetExceededReason::MaxCostUsd,
@@ -845,27 +877,32 @@ async fn retry_context_after_overflow(
     env: &ToolPhaseContext<'_>,
     turn: u32,
     base_compaction_level: u32,
-    attempt: u32,
+    mut attempt: u32,
     prev_bytes: usize,
     state: &mut RunState,
-) -> ContextStep<Option<(PreparedContext, u32, usize)>> {
-    match project_context_step(plan, env, turn, base_compaction_level, Some(attempt), state).await {
-        ContextStep::Ready(Some(mut prepared)) => {
-            sanitize_context_for_recovery(
-                &mut prepared.context,
-                state.strip_images,
-                state.strip_reasoning,
-            );
-            match settle_overflow_retry(base_compaction_level, attempt, prev_bytes, &prepared) {
-                Some((next_level, new_bytes)) => {
-                    ContextStep::Ready(Some((prepared, next_level, new_bytes)))
+) -> ContextStep<Option<(PreparedContext, u32, u32, usize)>> {
+    while attempt <= crate::run::recovery::MAX_OVERFLOW_RETRIES_HARD_CAP {
+        match project_context_step(plan, env, turn, base_compaction_level, Some(attempt), state)
+            .await
+        {
+            ContextStep::Ready(Some(mut prepared)) => {
+                sanitize_context_for_recovery(
+                    &mut prepared.context,
+                    state.strip_images,
+                    state.strip_reasoning,
+                );
+                if let Some((next_level, new_bytes)) =
+                    settle_overflow_retry(base_compaction_level, attempt, prev_bytes, &prepared)
+                {
+                    return ContextStep::Ready(Some((prepared, attempt, next_level, new_bytes)));
                 }
-                None => ContextStep::Ready(None),
+                attempt = attempt.saturating_add(1);
             }
+            ContextStep::Ready(None) => return ContextStep::Ready(None),
+            ContextStep::Stop(d) => return ContextStep::Stop(d),
         }
-        ContextStep::Ready(None) => ContextStep::Ready(None),
-        ContextStep::Stop(d) => ContextStep::Stop(d),
     }
+    ContextStep::Ready(None)
 }
 
 /// Execute the post-`Done` routing decision for a finished turn, delegating tool execution and
@@ -982,8 +1019,16 @@ fn record_turn_usage(state: &mut RunState, usage: &Usage) {
     state.budget.record_usage_cost(usage);
 }
 
+fn record_partial_turn_usage(state: &mut RunState, usage: &Usage) {
+    state.cumulative_usage.saturating_add_assign(usage);
+    state.budget.record_partial_usage_cost(usage);
+}
+
 fn add_partial_usage(state: &mut RunState, partial: &Option<AssistantMessage>) {
     if let Some(p) = partial {
-        record_turn_usage(state, &p.usage);
+        let has_usage = p.usage.prompt_tokens() > 0 || p.usage.output > 0 || p.usage.cost.is_some();
+        if has_usage {
+            record_partial_turn_usage(state, &p.usage);
+        }
     }
 }

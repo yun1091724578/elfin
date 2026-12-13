@@ -628,15 +628,84 @@ async fn provider_context_summarizer_preserves_usage_and_cost() {
 fn incremental_summary_render_preserves_prior_summary_beyond_600_bytes() {
     let tail_marker = "SECTION_5_PENDING_WORK_MARKER";
     let prior_summary = format!(
-        "<context_summary>\n{}\n{tail_marker}\n</context_summary>",
-        "A".repeat(1200)
+        "<context_summary compacted_messages=\"12\">\n{}\n{tail_marker}\n</context_summary>",
+        "A".repeat(2000)
     );
     let msgs = [Message::synthetic_user_text(prior_summary, 1)];
     let rendered = crate::prune::render_messages_for_summary(&msgs, 48_000);
     assert!(
         rendered.contains(tail_marker),
-        "prior <context_summary> beyond 600 bytes must be preserved: {rendered}"
+        "prior <context_summary compacted_messages=...> beyond 1200 bytes must be preserved: {rendered}"
     );
+    let digest = crate::prune::deterministic_prefix_digest(&msgs);
+    assert!(
+        digest.contains(tail_marker),
+        "deterministic_prefix_digest must preserve prior <context_summary> beyond 160 bytes: {digest}"
+    );
+}
+
+#[test]
+fn shrink_extreme_messages_strictly_shrinks_medium_text_tool_calls_and_redacted_thinking() {
+    let medium = "M".repeat(1030);
+    let mut msgs = vec![
+        Message::user_text(medium.clone()),
+        Message::Assistant(AssistantMessage {
+            content: vec![
+                ContentBlock::ToolCall {
+                    id: "tc_big".into(),
+                    name: "write_file".into(),
+                    arguments: serde_json::json!({"path": "a.rs", "content": "X".repeat(5000)}),
+                    raw_arguments: format!(r#"{{"path":"a.rs","content":"{}"}}"#, "X".repeat(5000)),
+                    parse_error: None,
+                    incomplete: false,
+                },
+                ContentBlock::RedactedThinking {
+                    data: "R".repeat(2000),
+                },
+            ],
+            api: Api::AnthropicMessages,
+            provider: "anthropic".to_string(),
+            model: "claude".to_string(),
+            usage: Usage::default(),
+            stop_reason: StopReason::ToolUse,
+            error_message: None,
+            response_id: None,
+            timestamp: 1,
+        }),
+    ];
+    crate::prune::shrink_extreme_messages(&mut msgs, 1024);
+    if let Message::User { content, .. } = &msgs[0] {
+        if let UserContent::Text { text } = &content[0] {
+            assert!(
+                text.len() < medium.len(),
+                "1030B text must strictly shrink under 1024B budget, got {}B",
+                text.len()
+            );
+        }
+    }
+    if let Message::Assistant(asst) = &msgs[1] {
+        if let ContentBlock::ToolCall {
+            arguments,
+            raw_arguments,
+            ..
+        } = &asst.content[0]
+        {
+            assert!(raw_arguments.len() < 200);
+            assert!(arguments.is_object());
+        } else {
+            panic!("expected compacted ToolCall");
+        }
+        // At 1024B (`drop_images = false`), RedactedThinking is still kept.
+        assert_eq!(asst.content.len(), 2);
+    }
+    crate::prune::shrink_extreme_messages(&mut msgs, 512);
+    if let Message::Assistant(asst) = &msgs[1] {
+        assert_eq!(
+            asst.content.len(),
+            1,
+            "oversized RedactedThinking must be dropped at <=512B overflow budget"
+        );
+    }
 }
 
 #[test]

@@ -367,7 +367,6 @@ struct HardCompactPlan {
     auth_tail: Vec<Message>,
     cut_idx: usize,
     new_covered_until: usize,
-    existing_pruned_until: usize,
     new_pruned_until: usize,
     frozen_fold_min_bytes: usize,
     orig_bytes: usize,
@@ -798,7 +797,6 @@ fn sync_project_stage0_and_1(
             auth_tail,
             cut_idx,
             new_covered_until,
-            existing_pruned_until,
             new_pruned_until,
             frozen_fold_min_bytes: min_fold_bytes,
             orig_bytes,
@@ -882,7 +880,6 @@ async fn finish_hard_compact(
         auth_tail,
         cut_idx,
         new_covered_until,
-        existing_pruned_until,
         new_pruned_until,
         frozen_fold_min_bytes,
         orig_bytes,
@@ -914,11 +911,9 @@ async fn finish_hard_compact(
         _ => (deterministic_prefix_digest(prefix), None, false),
     };
     let summary_ts = working.get(cut_idx).map(message_timestamp).unwrap_or(0);
-    let mut effective_pruned_until = if compaction_level == 0 {
-        new_pruned_until.max(new_covered_until)
-    } else {
-        existing_pruned_until.max(new_covered_until)
-    };
+    // Preserve Stage 1's folding watermark across both normal compaction and overflow recovery so
+    // oversized tail tool results never rebound to raw text on `compaction_level >= 1`.
+    let mut effective_pruned_until = new_pruned_until.max(new_covered_until);
     let tail_fold_min_bytes = if effective_pruned_until > new_covered_until {
         frozen_fold_min_bytes
     } else {
@@ -954,16 +949,18 @@ async fn finish_hard_compact(
         }
         compacted.push(out_msg);
     }
-    let compacted_bytes = cp_bytes.saturating_add(tail_scan.bytes);
+    let mut compacted_bytes = cp_bytes.saturating_add(tail_scan.bytes);
     let mut compacted_tokens = cp_tokens
         .saturating_add(tail_scan.tokens)
         .saturating_add(overhead_tokens);
     let mut persist_cp = Some(new_cp);
-    if compaction_level == 0 && (compacted_tokens > hard_tokens || compacted_bytes >= orig_bytes) {
+    let is_manual_compact = run_id == "manual-compact";
+    if compacted_tokens > hard_tokens || compacted_bytes >= orig_bytes {
+        let tail_keep_recent = if compaction_level >= 2 { 0 } else { 1 };
         if let Some(pruned) = prune_old_tool_results(
             &mut compacted[1..],
             &mut tail_scan,
-            1,
+            tail_keep_recent,
             tail_fold_min_bytes,
             160,
             emit_artifact_pointers,
@@ -979,15 +976,15 @@ async fn finish_hard_compact(
                 cp.folded_min_bytes = Some(tail_fold_min_bytes);
                 compacted[0] = format_checkpoint_message(cp);
             }
-            let (_, cp_tokens_after) = message_len_and_tokens(&compacted[0]);
+            let (cp_bytes_after, cp_tokens_after) = message_len_and_tokens(&compacted[0]);
+            compacted_bytes = cp_bytes_after.saturating_add(tail_scan.bytes);
             compacted_tokens = cp_tokens_after
                 .saturating_add(tail_scan.tokens)
                 .saturating_add(overhead_tokens);
         }
-    } else if compaction_level >= 1 && compacted_bytes >= orig_bytes {
+    }
+    if compaction_level >= 1 && !is_manual_compact && compacted_bytes >= orig_bytes {
         persist_cp = None;
-        compacted.truncate(1);
-        compacted.extend_from_slice(&working[cut_idx..]);
         let step_budget = match compaction_level {
             1 => 1024,
             2 => 512,
@@ -995,10 +992,17 @@ async fn finish_hard_compact(
             _ => 128,
         };
         shrink_extreme_messages(&mut compacted[1..], step_budget);
+        if measure_messages(&compacted).bytes >= orig_bytes {
+            shrink_extreme_messages(&mut compacted[..1], step_budget);
+        }
         compacted_tokens = measure_messages(&compacted)
             .tokens
             .saturating_add(overhead_tokens);
     }
+    // Only spill artifacts for messages that remain folded inside the projected tail.
+    pending_artifacts.retain(|art| {
+        art.message_idx >= new_covered_until && art.message_idx < effective_pruned_until
+    });
     let failed =
         persist_folded_artifacts_best_effort(ctx, cancel, session_id, pending_artifacts).await;
     if !failed.ids.is_empty() {
