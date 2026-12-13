@@ -2,6 +2,14 @@
 pub use elfin_sandbox::command::{Action, SandboxCommand};
 use elfin_sandbox::command::{Group, Operation};
 
+pub fn format_output(value: &serde_json::Value, pretty: bool) -> String {
+    if pretty {
+        serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string())
+    } else {
+        value.to_string()
+    }
+}
+
 pub(crate) fn parse(args: Vec<String>) -> Result<SandboxCommand, String> {
     if args
         .iter()
@@ -73,5 +81,23 @@ mod tests {
         ] {
             assert!(parse(input.split_whitespace().map(str::to_owned).collect()).is_err());
         }
+    }
+
+    #[test]
+    fn format_output_pretty_prints_on_tty_and_stays_compact_for_pipes() {
+        let val = serde_json::json!({"revision": 0, "token": "abc"});
+        let compact = format_output(&val, false);
+        assert!(!compact.contains('\n'));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&compact).unwrap(),
+            val
+        );
+
+        let pretty = format_output(&val, true);
+        assert!(pretty.contains('\n'));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&pretty).unwrap(),
+            val
+        );
     }
 }

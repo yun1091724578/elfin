@@ -134,7 +134,8 @@ pub fn extract_target_paths(tool_name: &str, args: &Value) -> Vec<String> {
                 let raw = line
                     .strip_prefix("*** Add File:")
                     .or_else(|| line.strip_prefix("*** Update File:"))
-                    .or_else(|| line.strip_prefix("*** Delete File:"));
+                    .or_else(|| line.strip_prefix("*** Delete File:"))
+                    .or_else(|| line.strip_prefix("*** Move to:"));
                 if let Some(p) = raw {
                     let norm = normalize_path_for_match(p);
                     if !norm.is_empty() {

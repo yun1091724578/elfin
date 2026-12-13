@@ -13,7 +13,7 @@ use std::path::PathBuf;
 pub(crate) fn edit_file_spec() -> ToolSpec {
     ToolSpec::serial(ToolDefinition {
         name: "edit_file".to_string(),
-        description: "Make precise targeted text replacements in a workspace file (preserves BOM/CRLF). Batch multiple changes to one file in a single call via edits[]. Use write_file to create or overwrite whole files, and apply_patch for multi-file edits.".to_string(),
+        description: "Targeted text replacements in one workspace file (preserves BOM/CRLF); batch changes in edits[].".to_string(),
         parameters: json!({
             "type": "object",
             "properties": {
@@ -24,13 +24,13 @@ pub(crate) fn edit_file_spec() -> ToolSpec {
                 "edits": {
                     "type": "array",
                     "minItems": 1,
-                    "description": "One or more atomic sequential exact replacements [{old_text, new_text, replace_all?}]. Keep old_text exact, concise, and unique in the file.",
+                    "description": "Atomic sequential replacements [{old_text, new_text, replace_all?}].",
                     "items": {
                         "type": "object",
                         "properties": {
                             "old_text": {
                                 "type": "string",
-                                "description": "Exact text to replace (must be unique unless replace_all is true)."
+                                "description": "Exact text to replace (unique unless replace_all=true)."
                             },
                             "new_text": {
                                 "type": "string",
@@ -60,7 +60,9 @@ pub(crate) fn edit_file_spec() -> ToolSpec {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct EditHunk {
+    #[serde(alias = "old_string")]
     old_text: String,
+    #[serde(alias = "new_string")]
     new_text: String,
     #[serde(default)]
     replace_all: bool,
@@ -70,9 +72,9 @@ struct EditHunk {
 #[serde(deny_unknown_fields)]
 struct EditFileArgs {
     path: String,
-    #[serde(default)]
+    #[serde(default, alias = "old_string")]
     old_text: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "new_string")]
     new_text: Option<String>,
     #[serde(default)]
     edits: Option<Vec<EditHunk>>,

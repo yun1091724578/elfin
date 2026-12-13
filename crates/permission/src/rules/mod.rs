@@ -980,5 +980,12 @@ mod tests {
                 "Deny command_prefix must catch evasive form: {evasive}"
             );
         }
+
+        // 7. apply_patch `*** Move to:` destination must also be audited by Hard Deny.
+        let move_to_env = "*** Begin Patch\n*** Update File: safe.txt\n*** Move to: .env\n@@\n-a\n+b\n*** End Patch";
+        assert!(
+            check_hard_deny("apply_patch", &json!({ "patch": move_to_env }), &[]).is_some(),
+            "apply_patch *** Move to: .env must trigger sensitive-path hard_deny"
+        );
     }
 }

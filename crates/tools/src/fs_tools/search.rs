@@ -21,15 +21,15 @@ pub(crate) fn search_files_spec() -> ToolSpec {
             "properties": {
                 "query": {
                     "type": "string",
-                    "description": "Match file contents (substring or regex when regex=true). For filenames use glob alone. For related tests use test_symbols instead."
+                    "description": "Content match (substring, or regex if regex=true). Use glob alone for filenames, test_symbols for related tests."
                 },
                 "test_symbols": {
                     "type":"array", "items":{"type":"string"}, "minItems":1, "maxItems":8,
-                    "description":"Find focused regression tests before running broad suites. Give existing, case-sensitive identifiers used by the changed behavior or its consumers, not just new names. Ranks test paths by distinct references, favoring usage over imports. One example per file. Use only with path, glob and max_results (default 8, cap 32)."
+                    "description":"Rank focused regression tests by existing case-sensitive identifiers (preferring usage over imports). Use only with path/glob/max_results (default 8, cap 32)."
                 },
                 "regex": {
                     "type": "boolean",
-                    "description": "Treat query as a regular expression (default: false)."
+                    "description": "Treat query as regex (default: false)."
                 },
                 "path": {
                     "type": "string",
@@ -50,13 +50,13 @@ pub(crate) fn search_files_spec() -> ToolSpec {
                 },
                 "max_per_file": {
                     "type": "integer", "minimum": 1,
-                    "description": "Cap matches per file and continue in other files. Combine with context_lines to sample definitions, callers and tests."
+                    "description": "Cap matches per file and continue scanning other files."
                 },
                 "context_lines": {
                     "type": "integer",
                     "minimum": 0,
                     "maximum": 5,
-                    "description": "Surrounding context lines (0..=5)."
+                    "description": "Context lines around hits (0..=5)."
                 }
             },
             "additionalProperties": false

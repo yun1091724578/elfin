@@ -28,13 +28,13 @@ const MAX_PATCH_INPUT_BYTES: usize = 4 * 1024 * 1024;
 pub(crate) fn apply_patch_spec() -> ToolSpec {
     ToolSpec::serial(ToolDefinition {
         name: "apply_patch".to_string(),
-        description: "Apply a multi-file patch with preflight and best-effort rollback (`*** Begin Patch` ... `*** End Patch`) supporting `*** Add File:`, `*** Update File:`, and `*** Delete File:` operations inside the workspace.".to_string(),
+        description: "Apply a validated multi-file patch inside the workspace with preflight and rollback.".to_string(),
         parameters: json!({
             "type": "object",
             "properties": {
                 "patch": {
                     "type": "string",
-                    "description": "Patch text delimited by `*** Begin Patch` and `*** End Patch` with `*** Add File: <path>`, `*** Update File: <path>` (`@@` hunks with ` `, `-`, `+` lines), and `*** Delete File: <path>`."
+                    "description": "`*** Begin Patch`..`*** End Patch` with `*** Add File:`, `*** Update File:` (`@@` hunks, optional `*** Move to:`), and `*** Delete File:`."
                 }
             },
             "required": ["patch"],

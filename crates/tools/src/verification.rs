@@ -11,8 +11,8 @@ use elfin_ir::{ToolExecutionOutput, UserContent};
 use serde_json::{json, Value};
 use tokio::time::{Duration, Instant};
 
-/// Shared usage guidance for coding clients that enable the shell tool.
-pub const GIT_CHECK_GUIDANCE: &str = "For Git comparisons record the initial full commit. For baseline checks use a disposable checkout instead of stashing or switching the working tree. Set command to the executable and argv to its arguments only. Add baseline_commit for the baseline, or delivery_base for a requested commit on the working tree. Both take the initial full hash. Use relative paths and verify import origins. Commit scoped, verified work when requested before optional exploration, preserve unrelated edits and recheck status after further changes.";
+/// Shared usage guidance for Git workspaces when the shell tool is enabled.
+pub const GIT_CHECK_GUIDANCE: &str = "For Git comparisons record the initial full SHA. Use shell argv with baseline_commit (disposable clone, never stash/checkout) or delivery_base (requested commit check), relative paths, and verified import origins. Commit scoped verified work before extra exploration, preserve unrelated edits, and recheck status after changes.";
 
 fn fail(reason: impl Into<String>) -> ToolExecOutcome {
     ToolExecOutcome::Completed(ToolExecutionOutput::err_text(reason.into()))

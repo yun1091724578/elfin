@@ -333,28 +333,28 @@ pub(crate) fn proc_start_spec(cfg: &ToolsPluginConfig) -> ToolSpec {
     ToolSpec::serial(ToolDefinition {
         name: "proc_start".to_string(),
         description: format!(
-            "Start a managed background process using `{shell_name}` (for dev servers, watchers, or long-running test suites). Returns a `proc_id` to inspect via `proc_poll` and stop via `proc_kill`."
+            "Start a managed background process (`{shell_name}` or direct argv). Returns `proc_id` for `proc_poll`/`proc_kill`."
         ),
         parameters: json!({
             "type": "object",
             "properties": {
                 "command": {
                     "type": "string",
-                    "description": "Shell command line, or a single executable name/path when argv is provided."
+                    "description": "Shell command line, or executable name/path when argv is set."
                 },
                 "argv": {
                     "type": "array",
                     "items": { "type": "string" },
-                    "description": "Optional direct execution arguments (executable in command, never repeated in argv; bypasses shell quoting)."
+                    "description": "Direct exec args (executable in command, never repeated in argv)."
                 },
                 "cwd": {
                     "type": "string",
-                    "description": "Optional working directory inside the workspace (default: workspace root)."
+                    "description": "Workspace working directory (default: root)."
                 },
                 "env": {
                     "type": "object",
                     "additionalProperties": { "type": "string" },
-                    "description": "Optional controlled per-call environment variable overrides (protected system/loader vars are rejected)."
+                    "description": "Per-call env overrides (protected loader/auth vars blocked)."
                 }
             },
             "required": ["command"],
@@ -373,24 +373,25 @@ pub(crate) fn proc_start_spec(cfg: &ToolsPluginConfig) -> ToolSpec {
 pub(crate) fn proc_poll_spec() -> ToolSpec {
     ToolSpec::read_only_parallel(ToolDefinition {
         name: "proc_poll".to_string(),
-        description: "Poll a background process started with `proc_start`, returning its running/exit status and any newly produced stdout/stderr since the last poll.".to_string(),
+        description: "Poll a background process for status and newly produced stdout/stderr."
+            .to_string(),
         parameters: json!({
             "type": "object",
             "properties": {
                 "proc_id": {
                     "type": "string",
-                    "description": "Process handle returned by `proc_start` (e.g. `proc_1`)."
+                    "description": "Handle from `proc_start` (e.g. `proc_1`)."
                 },
                 "wait_ms": {
                     "type": "integer",
                     "minimum": 0,
                     "maximum": MAX_POLL_WAIT_MS,
-                    "description": "Optional milliseconds to wait for new output or process exit (default: 0, max: 10000)."
+                    "description": "Ms to wait for output or exit (default: 0, max: 10000)."
                 },
                 "max_output_bytes": {
                     "type": "integer",
                     "minimum": 1,
-                    "description": "Optional maximum combined stdout/stderr bytes to read in this poll."
+                    "description": "Max combined stdout/stderr bytes to read."
                 }
             },
             "required": ["proc_id"],
@@ -404,13 +405,15 @@ pub(crate) fn proc_poll_spec() -> ToolSpec {
 pub(crate) fn proc_kill_spec() -> ToolSpec {
     ToolSpec::serial(ToolDefinition {
         name: "proc_kill".to_string(),
-        description: "Terminate a background process (and its entire OS process tree) started with `proc_start`, returning any final unread output.".to_string(),
+        description:
+            "Terminate a background process tree started by `proc_start` and return unread output."
+                .to_string(),
         parameters: json!({
             "type": "object",
             "properties": {
                 "proc_id": {
                     "type": "string",
-                    "description": "Process handle returned by `proc_start` (e.g. `proc_1`)."
+                    "description": "Handle from `proc_start` (e.g. `proc_1`)."
                 }
             },
             "required": ["proc_id"],

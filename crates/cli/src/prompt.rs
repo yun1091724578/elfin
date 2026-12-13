@@ -4,6 +4,10 @@
 //! (`AGENTS.override.md > AGENTS.md > CLAUDE.md`) sections without embedding volatile Git HEAD
 //! hashes or Windows `\\?\` verbatim prefixes so provider KV-cache prefix hits remain stable.
 
+fn workspace_has_git(root: &std::path::Path) -> bool {
+    root.ancestors().any(|dir| dir.join(".git").exists())
+}
+
 fn format_clean_workspace_path(path: &std::path::Path) -> String {
     let raw = path.to_string_lossy();
     let stripped = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
@@ -110,7 +114,9 @@ pub fn build_dynamic_workspace_system_prompt_with_hints(
                 "For one process use shell with argv and optional stdin. A shell command line reports only the shell exit code.",
             );
             push_unique("For behavior changes, derive the expected result from the request and existing callers. Where interpretations differ, try a small counterexample through the public interface before broad regression checks.");
-            push_unique(elfin_tools::GIT_CHECK_GUIDANCE);
+            if workspace_has_git(&root) {
+                push_unique(elfin_tools::GIT_CHECK_GUIDANCE);
+            }
             push_unique("Recheck affected behavior after changes. State what was actually verified and what remains uncertain. If a commit was requested, confirm the final diff, branch, HEAD and outstanding changes.");
         }
     }
@@ -170,6 +176,22 @@ mod tests {
         // Prefix cache stability: never embed volatile Git HEAD or Windows `\\?\` verbatim prefix.
         assert!(!prompt.contains("Git HEAD"), "{prompt}");
         assert!(!prompt.contains(r"\\?\"), "{prompt}");
+        assert!(
+            prompt.contains("baseline_commit"),
+            "Git workspace should include GIT_CHECK_GUIDANCE: {prompt}"
+        );
+
+        let non_git_dir =
+            std::env::temp_dir().join(format!("elfin_cli_nongit_prompt_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&non_git_dir);
+        std::fs::create_dir_all(&non_git_dir).expect("create non-git dir");
+        let non_git_prompt =
+            build_dynamic_workspace_system_prompt(&non_git_dir.to_string_lossy(), true, false);
+        assert!(
+            !non_git_prompt.contains("baseline_commit"),
+            "non-Git workspace should omit GIT_CHECK_GUIDANCE: {non_git_prompt}"
+        );
+        let _ = std::fs::remove_dir_all(&non_git_dir);
         // Priority deduplication: AGENTS.md shadows CLAUDE.md (never inject both).
         assert!(
             prompt.contains("<project_instructions path=\"AGENTS.md\">\nAlways run xtask test."),

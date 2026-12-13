@@ -8,6 +8,7 @@ use elfin_cli::{
     load_settings_sync, required_api_key_env, CliArgs, CliParseOutcome, CliService, StdTerminalIo,
     TerminalIo,
 };
+use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -38,7 +39,13 @@ async fn main() -> ExitCode {
         Ok(CliParseOutcome::SandboxCommand(command)) => {
             return match elfin_cli::sandbox::admin::execute(command).await {
                 Ok(value) => {
-                    println!("{value}");
+                    println!(
+                        "{}",
+                        elfin_cli::sandbox_command::format_output(
+                            &value,
+                            std::io::stdout().is_terminal()
+                        )
+                    );
                     ExitCode::SUCCESS
                 }
                 Err(err) => {

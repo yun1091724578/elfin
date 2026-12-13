@@ -18,23 +18,23 @@ use std::path::{Path, PathBuf};
 pub(crate) fn read_file_spec() -> ToolSpec {
     ToolSpec::read_only_parallel(ToolDefinition {
         name: "read_file".to_string(),
-        description: "Read UTF-8 text from a file inside the workspace with optional 1-based line offset and line limit.".to_string(),
+        description: "Read UTF-8 text from a workspace file with optional 1-based offset/limit or symbol outline.".to_string(),
         parameters: json!({
             "type": "object",
             "properties": {
                 "path": {
                     "type": "string",
-                    "description": "Relative or absolute path inside the workspace."
+                    "description": "Workspace file path."
                 },
                 "offset": {
                     "type": "integer",
                     "minimum": 1,
-                    "description": "1-based starting line number (default: 1)."
+                    "description": "1-based start line (default: 1)."
                 },
                 "limit": {
                     "type": "integer",
                     "minimum": 1,
-                    "description": "Maximum number of lines to read (default: 400, capped by config; a page is also bounded to ~24KB so use offset to page on)."
+                    "description": "Max lines (default: 400; paged at ~24KB, advance via offset)."
                 },
                 "outline": {
                     "type": "boolean",
@@ -52,13 +52,14 @@ pub(crate) fn read_file_spec() -> ToolSpec {
 pub(crate) fn read_image_spec() -> ToolSpec {
     ToolSpec::read_only_parallel(ToolDefinition {
         name: "read_image".to_string(),
-        description: "Load a workspace image file (PNG, JPEG, GIF, or WebP) as a base64 multimodal content block.".to_string(),
+        description: "Load a workspace image (PNG/JPEG/GIF/WebP) as a multimodal content block."
+            .to_string(),
         parameters: json!({
             "type": "object",
             "properties": {
                 "path": {
                     "type": "string",
-                    "description": "Relative or absolute path inside the workspace."
+                    "description": "Workspace image path."
                 }
             },
             "required": ["path"],
@@ -73,9 +74,9 @@ pub(crate) fn read_image_spec() -> ToolSpec {
 #[serde(deny_unknown_fields)]
 struct ReadFileArgs {
     path: String,
-    #[serde(default)]
+    #[serde(default, alias = "start_line")]
     offset: Option<usize>,
-    #[serde(default)]
+    #[serde(default, alias = "max_lines")]
     limit: Option<usize>,
     #[serde(default)]
     outline: bool,

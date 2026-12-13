@@ -64,45 +64,45 @@ pub(crate) fn shell_spec(cfg: &ToolsPluginConfig) -> ToolSpec {
             "properties": {
                 "command": {
                     "type": "string",
-                    "description": "Shell command line, or a single executable name/path when argv is provided."
+                    "description": "Shell command line, or executable name/path when argv is set."
                 },
                 "argv": {
                     "type": "array", "items": {"type": "string"},
-                    "description": "Direct execution. Put the executable in command, never repeat it in argv. Example: command=python, argv=[\"-m\",\"pytest\"]. Use [] for no arguments. Prefer argv for verification so pipelines cannot mask failures. For multi-line git messages use argv with commit -F - and stdin."
+                    "description": "Direct exec args (never repeat executable, e.g. command=python, argv=[\"-m\",\"pytest\"], [] for none). Prefer for verification and `git commit -F -` with stdin."
                 },
                 "tail_bytes": {
                     "type": "integer", "minimum": 1,
-                    "description": "Return only the last N bytes of each output stream, capped by the configured limit. Does not change the process exit status."
+                    "description": "Return only the last N bytes per stream (capped by config)."
                 },
                 "compare_commit": {
                     "type": "string",
-                    "description": "Run the same direct argv probe TWICE, first in a disposable clone of this full commit hash, then in the live workspace. Only for repeatable checks without external side effects. Compare stable public observations using relative paths and stdin. Shares a deadline. Exclusive with baseline_commit and delivery_base."
+                    "description": "Run repeatable argv probe twice: disposable clone of full SHA, then live workspace. Exclusive with baseline_commit/delivery_base."
                 },
                 "baseline_commit": {
                     "type":"string",
-                    "description":"With argv only. Run in a disposable local Git clone at a full commit hash instead of stashing or switching the working tree. Use relative cwd. No uncommitted files. Absolute paths and external dependencies remain shared."
+                    "description":"With argv only: run in disposable local Git clone at full SHA (relative cwd; no uncommitted files)."
                 },
                 "delivery_base": {
                     "type":"string",
-                    "description":"With argv only. For requested commits, include Git branch, HEAD vs initial full hash and pending changes after this command. Mutually exclusive with baseline_commit."
+                    "description":"With argv only: append Git branch, HEAD vs full SHA, and status after run. Exclusive with baseline_commit."
                 },
                 "cwd": {
                     "type": "string",
-                    "description": "Optional working directory inside the workspace (default: workspace root)."
+                    "description": "Workspace working directory (default: root)."
                 },
                 "timeout_ms": {
                     "type": "integer",
                     "minimum": 1,
-                    "description": "Optional timeout in milliseconds (bounded by engine/config limits)."
+                    "description": "Timeout in ms (bounded by config)."
                 },
                 "env": {
                     "type": "object",
                     "additionalProperties": { "type": "string" },
-                    "description": "Optional controlled per-call environment variable overrides (protected system/loader vars are rejected)."
+                    "description": "Per-call env overrides (protected loader/auth vars blocked)."
                 },
                 "stdin": {
                     "type": "string",
-                    "description": "Optional UTF-8 stdin payload piped to the command (e.g. multi-line script for `python -` without creating scratch files; max 256 KiB)."
+                    "description": "UTF-8 stdin payload (e.g. `python -`; max 256 KiB)."
                 }
             },
             "required": ["command"],
