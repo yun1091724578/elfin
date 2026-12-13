@@ -235,9 +235,15 @@ impl Renderer {
                 );
                 let line3 =
                     "cmds: /help  /expand  /permissions  /settings  /model <id>  /new  /clear  /exit  (Ctrl+O: expand, Shift+Tab: perm, Esc: stop)";
+                let max_inner = crossterm::terminal::size()
+                    .map(|(w, _)| usize::from(w).saturating_sub(4).max(36))
+                    .unwrap_or(usize::MAX);
+                let line1 = crate::tool_display::clamp_banner_line(&line1, max_inner);
+                let line2 = crate::tool_display::clamp_banner_line(&line2, max_inner);
+                let line3 = crate::tool_display::clamp_banner_line(line3, max_inner);
                 let width = display_width(&line1)
                     .max(display_width(&line2))
-                    .max(display_width(line3))
+                    .max(display_width(&line3))
                     .max(display_width(title))
                     + 2;
                 let top_fill = width.saturating_sub(display_width(title));
@@ -252,7 +258,7 @@ impl Renderer {
                 self.io.write_out(&self.style("1;36", &top));
                 self.io.write_out(&pad(&line1));
                 self.io.write_out(&self.style("2", &pad(&line2)));
-                self.io.write_out(&self.style("2", &pad(line3)));
+                self.io.write_out(&self.style("2", &pad(&line3)));
                 self.io.write_out(&self.style("1;36", &bot));
                 self.io.write_out("\n");
                 self.io.flush();
@@ -619,25 +625,43 @@ impl<'a> TurnRenderer<'a> {
             AgentEvent::ToolCallOutputDelta { .. } => {
                 // Tool execution outputs are intentionally hidden in CLI/TUI.
             }
-            AgentEvent::ToolCallFinished { result, .. } => {
+            AgentEvent::ToolCallFinished {
+                result, metadata, ..
+            } => {
                 self.finish_thinking_block();
                 self.clear_live_status();
                 let (args_preview, args_pretty) = self
                     .pending_tool_args
                     .remove(&result.tool_call_id)
                     .unwrap_or_default();
-                let item = self.renderer.folds.push_tool_call(
+                let outcome_summary =
+                    crate::tool_display::summarize_tool_metadata(metadata.as_ref());
+                let diff_lines = crate::tool_display::extract_edit_diff_lines(metadata.as_ref());
+                let item = self.renderer.folds.push_tool_call_with_details(
                     &result.tool_name,
                     &result.tool_call_id,
                     &args_preview,
                     args_pretty,
                     result.is_error,
+                    outcome_summary,
+                    diff_lines.clone(),
                 );
                 if self.renderer.mode != ResolvedUiMode::Json {
                     let msg = format_collapsed_line(&item, self.renderer.mode, |code, text| {
                         self.renderer.style(code, text)
                     });
                     self.renderer.io.write_out(&msg);
+                    if self.renderer.mode == ResolvedUiMode::Tui
+                        && !result.is_error
+                        && !diff_lines.is_empty()
+                    {
+                        let preview = crate::tool_display::format_diff_preview(
+                            self.renderer.mode,
+                            &diff_lines,
+                            |code, text| self.renderer.style(code, text),
+                        );
+                        self.renderer.io.write_out(&preview);
+                    }
                     self.renderer.io.flush();
                 }
             }
@@ -720,8 +744,14 @@ impl<'a> TurnRenderer<'a> {
                         };
                         let cache_hit =
                             cache_hit_display(result.usage.input, result.usage.cache_read);
+                        let cost_part = result
+                            .usage
+                            .cost
+                            .filter(|c| c.total.is_finite() && c.total > 0.0)
+                            .map(|c| format!(" cost=${:.4}", c.total))
+                            .unwrap_or_default();
                         let summary = format!(
-                            "  [ok | ttft={}ms total={}ms tps={:.1} tok/s | turns={} | in={} out={} cache_read={} cache_hit={}]\n",
+                            "  [ok | ttft={}ms total={}ms tps={:.1} tok/s | turns={} | in={} out={} cache_read={} cache_hit={}{cost_part}]\n",
                             self.stats.ttft_ms,
                             self.stats.total_ms,
                             tps,

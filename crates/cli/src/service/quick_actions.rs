@@ -127,6 +127,8 @@ impl CliService {
         match preset {
             ProviderPreset::DeepSeek => {
                 push("deepseek-flash");
+                push("deepseek-v4.1-flash");
+                push("deepseek-v4-pro");
                 push("deepseek-chat");
                 push("deepseek-reasoner");
             }

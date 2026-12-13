@@ -26,6 +26,8 @@ pub enum FoldKind {
         call_id: String,
         args_preview: String,
         is_error: bool,
+        outcome_summary: Option<String>,
+        diff_lines: Vec<String>,
     },
 }
 
@@ -83,18 +85,32 @@ impl FoldItem {
                 name,
                 call_id,
                 is_error,
+                outcome_summary,
+                diff_lines,
                 ..
             } => {
                 let clean_name = sanitize_terminal_text(name);
                 let clean_id = sanitize_terminal_text(call_id);
                 let status = if *is_error { "error" } else { "ok" };
                 let mut lines = vec![format!("tool: {clean_name} ({clean_id}) [{status}]")];
+                if let Some(summary) = outcome_summary {
+                    let clean_sum = sanitize_terminal_text(summary);
+                    if !clean_sum.trim().is_empty() {
+                        lines.push(format!("result: {clean_sum}"));
+                    }
+                }
                 let clean_args = sanitize_terminal_text(&self.body);
                 let trimmed = clean_args.trim();
                 if !trimmed.is_empty() {
                     lines.push("args:".to_string());
                     for line in trimmed.lines() {
                         lines.push(format!("  {line}"));
+                    }
+                }
+                if !diff_lines.is_empty() {
+                    lines.push("diff:".to_string());
+                    for d in diff_lines {
+                        lines.push(format!("  {}", sanitize_terminal_text(d)));
                     }
                 }
                 lines
@@ -141,12 +157,35 @@ impl FoldStore {
         args_pretty: String,
         is_error: bool,
     ) -> FoldItem {
+        self.push_tool_call_with_details(
+            name,
+            call_id,
+            args_preview,
+            args_pretty,
+            is_error,
+            None,
+            Vec::new(),
+        )
+    }
+
+    pub fn push_tool_call_with_details(
+        &self,
+        name: &str,
+        call_id: &str,
+        args_preview: &str,
+        args_pretty: String,
+        is_error: bool,
+        outcome_summary: Option<String>,
+        diff_lines: Vec<String>,
+    ) -> FoldItem {
         self.push_item(
             FoldKind::ToolCall {
                 name: name.to_string(),
                 call_id: call_id.to_string(),
                 args_preview: args_preview.to_string(),
                 is_error,
+                outcome_summary,
+                diff_lines,
             },
             truncate_utf8(&args_pretty, MAX_TOOL_ARGS_DETAIL_BYTES),
         )

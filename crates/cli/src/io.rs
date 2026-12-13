@@ -1,7 +1,7 @@
 #[cfg(unix)]
 use crate::editor::is_raw_mode_active;
 use crate::editor::{
-    display_width, inspect_folds_crossterm, read_prompt_crossterm,
+    display_width, inspect_folds_crossterm, read_prompt_crossterm, read_secret_line_crossterm,
     read_single_approval_key_crossterm, select_menu_crossterm, watch_interrupt_crossterm,
     watch_interrupt_or_steer_crossterm, FoldInspectEntry, PromptOutcome,
 };
@@ -23,6 +23,10 @@ pub trait TerminalIo: Send + Sync {
     fn write_err(&self, text: &str);
     fn flush(&self);
     fn read_line(&self, cancel: CancelToken) -> BoxFuture<Result<Option<String>, String>>;
+
+    fn read_secret_line(&self, cancel: CancelToken) -> BoxFuture<Result<Option<String>, String>> {
+        self.read_line(cancel)
+    }
 
     fn read_prompt(
         &self,
@@ -237,6 +241,22 @@ impl TerminalIo for StdTerminalIo {
             })
             .await
             {
+                Ok(res) => res,
+                Err(
+                    BlockingError::CancelledBeforeStart(msg)
+                    | BlockingError::CancelledInFlight(msg),
+                ) => Err(msg),
+                Err(BlockingError::Failed(msg)) => Err(msg),
+            }
+        })
+    }
+
+    fn read_secret_line(&self, cancel: CancelToken) -> BoxFuture<Result<Option<String>, String>> {
+        if !self.is_tty() {
+            return self.read_line(cancel);
+        }
+        Box::pin(async move {
+            match run_blocking_io(cancel.clone(), move |c| read_secret_line_crossterm(c)).await {
                 Ok(res) => res,
                 Err(
                     BlockingError::CancelledBeforeStart(msg)

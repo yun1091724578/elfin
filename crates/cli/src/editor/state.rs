@@ -203,6 +203,12 @@ impl EditorState {
         if self.cursor_byte == 0 {
             return;
         }
+        if let Some(start) = self.paste_marker_ending_at(self.cursor_byte) {
+            self.buf.drain(start..self.cursor_byte);
+            self.cursor_byte = start;
+            self.history_idx = None;
+            return;
+        }
         let target = self.prev_word_boundary(self.cursor_byte);
         self.buf.drain(target..self.cursor_byte);
         self.cursor_byte = target;
@@ -273,6 +279,51 @@ impl EditorState {
             .find('\n')
             .map(|i| self.cursor_byte + i)
             .unwrap_or(self.buf.len());
+    }
+
+    /// Move cursor to the previous logical line if one exists, preserving char column.
+    pub fn move_line_up(&mut self) -> bool {
+        let Some(cur_line_nl) = self.buf[..self.cursor_byte].rfind('\n') else {
+            return false;
+        };
+        let col_chars = self.buf[cur_line_nl + 1..self.cursor_byte].chars().count();
+        let prev_line_start = self.buf[..cur_line_nl]
+            .rfind('\n')
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        let prev_line = &self.buf[prev_line_start..cur_line_nl];
+        let byte_off = prev_line
+            .char_indices()
+            .nth(col_chars)
+            .map(|(i, _)| i)
+            .unwrap_or(prev_line.len());
+        self.cursor_byte = prev_line_start + byte_off;
+        true
+    }
+
+    /// Move cursor to the next logical line if one exists, preserving char column.
+    pub fn move_line_down(&mut self) -> bool {
+        let Some(rel_nl) = self.buf[self.cursor_byte..].find('\n') else {
+            return false;
+        };
+        let cur_line_start = self.buf[..self.cursor_byte]
+            .rfind('\n')
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        let col_chars = self.buf[cur_line_start..self.cursor_byte].chars().count();
+        let next_line_start = self.cursor_byte + rel_nl + 1;
+        let next_line_end = self.buf[next_line_start..]
+            .find('\n')
+            .map(|i| next_line_start + i)
+            .unwrap_or(self.buf.len());
+        let next_line = &self.buf[next_line_start..next_line_end];
+        let byte_off = next_line
+            .char_indices()
+            .nth(col_chars)
+            .map(|(i, _)| i)
+            .unwrap_or(next_line.len());
+        self.cursor_byte = next_line_start + byte_off;
+        true
     }
 
     pub fn move_word_left(&mut self) {
@@ -392,12 +443,15 @@ impl EditorState {
         self.completions.clear();
         self.completion_idx = 0;
 
-        if self.buf.starts_with('/') && !self.buf.contains('\n') && !self.buf.contains(' ') {
+        if self.buf.starts_with('/') && !self.buf.contains('\n') {
             let query = &self.buf[1..];
             let mut scored: Vec<(usize, CompletionItem)> = slash_cmds
                 .iter()
                 .filter_map(|&(cmd, desc)| {
                     let body = cmd.strip_prefix('/').unwrap_or(cmd);
+                    if query.contains(' ') && !body.starts_with(query) {
+                        return None;
+                    }
                     fuzzy_score(query, body).map(|score| {
                         (
                             score,

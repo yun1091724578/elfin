@@ -280,16 +280,41 @@ fn split_table_cells(line: &str) -> Vec<String> {
     if let Some(rest) = trimmed.strip_prefix('|') {
         trimmed = rest;
     }
-    if let Some(rest) = trimmed.strip_suffix('|') {
-        trimmed = rest;
+    if trimmed.ends_with('|') && !trimmed.ends_with("\\|") {
+        trimmed = &trimmed[..trimmed.len() - 1];
     }
     if trimmed.is_empty() {
         return Vec::new();
     }
-    trimmed
-        .split('|')
-        .map(|cell| cell.trim().to_string())
-        .collect()
+    let mut cells = Vec::new();
+    let mut cur = String::new();
+    let mut in_code = false;
+    let mut escaped = false;
+    for ch in trimmed.chars() {
+        if escaped {
+            cur.push(ch);
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && !in_code {
+            escaped = true;
+            cur.push(ch);
+            continue;
+        }
+        if ch == '`' {
+            in_code = !in_code;
+            cur.push(ch);
+            continue;
+        }
+        if ch == '|' && !in_code {
+            cells.push(cur.trim().to_string());
+            cur.clear();
+            continue;
+        }
+        cur.push(ch);
+    }
+    cells.push(cur.trim().to_string());
+    cells
 }
 
 fn build_border(left: char, mid: char, right: char, widths: &[usize]) -> String {
@@ -688,5 +713,13 @@ mod tests {
         assert_eq!(render_inline("__bold text__", false), "bold text");
         let link = render_inline("[a] and [b](https://example.com)", false);
         assert!(link.contains("[a] and b (https://example.com)"), "{link}");
+    }
+
+    #[test]
+    fn split_table_cells_respects_inline_code_and_escaped_pipes() {
+        assert_eq!(
+            split_table_cells(r"| `a|b` | left\|right | plain |"),
+            vec!["`a|b`", r"left\|right", "plain"]
+        );
     }
 }

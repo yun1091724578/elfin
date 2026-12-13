@@ -115,6 +115,7 @@ fn redraw_editor(
     mode_hint: &str,
     state: &EditorState,
 ) -> RenderedBlock {
+    let _ = write!(out, "\x1b[?2026h");
     clear_rendered_block(out, prev);
 
     let (masked_text, masked_cursor) = mask_sensitive_input(state.text(), state.cursor_byte());
@@ -177,6 +178,7 @@ fn redraw_editor(
         let _ = execute!(out, MoveUp(rows_up));
     }
     let _ = execute!(out, MoveToColumn(cursor_col));
+    let _ = write!(out, "\x1b[?2026l");
     let _ = out.flush();
 
     RenderedBlock {
@@ -328,7 +330,7 @@ pub fn read_prompt_crossterm(
                             burst_chars = 0;
                             if !state.completions().is_empty() {
                                 state.prev_completion();
-                            } else {
+                            } else if !state.move_line_up() {
                                 state.history_prev();
                             }
                             dirty = true;
@@ -337,7 +339,7 @@ pub fn read_prompt_crossterm(
                             burst_chars = 0;
                             if !state.completions().is_empty() {
                                 state.next_completion();
-                            } else {
+                            } else if !state.move_line_down() {
                                 state.history_next();
                             }
                             dirty = true;
@@ -522,25 +524,28 @@ pub fn select_menu_crossterm(
     let _guard = RawModeGuard::enter(false)?;
     let mut out = io::stdout();
     let mut selected = 0usize;
-    let term_w = size().map(|(w, _)| usize::from(w).max(20)).unwrap_or(80);
     let clean_title = sanitize_terminal_text(title);
     let clean_items: Vec<String> = items.iter().map(|s| sanitize_terminal_text(s)).collect();
-    let mut total_rows = display_width(&clean_title).max(1).div_ceil(term_w) as u16;
-    for item in &clean_items {
-        total_rows = total_rows.saturating_add(
-            4usize
-                .saturating_add(display_width(item))
-                .max(1)
-                .div_ceil(term_w) as u16,
-        );
-    }
-    total_rows = total_rows.saturating_add(1);
+    let compute_rows = || -> u16 {
+        let term_w = size().map(|(w, _)| usize::from(w).max(20)).unwrap_or(80);
+        let mut rows = display_width(&clean_title).max(1).div_ceil(term_w) as u16;
+        for item in &clean_items {
+            rows = rows.saturating_add(
+                4usize
+                    .saturating_add(display_width(item))
+                    .max(1)
+                    .div_ceil(term_w) as u16,
+            );
+        }
+        rows.saturating_add(1)
+    };
+    let mut total_rows = compute_rows();
 
-    let draw = |out: &mut io::Stdout, sel: usize, first: bool| {
+    let draw = |out: &mut io::Stdout, sel: usize, first: bool, rows: u16| {
         if !first {
             let _ = execute!(
                 out,
-                MoveUp(total_rows.saturating_sub(1)),
+                MoveUp(rows.saturating_sub(1)),
                 MoveToColumn(0),
                 Clear(ClearType::FromCursorDown)
             );
@@ -557,7 +562,7 @@ pub fn select_menu_crossterm(
         let _ = out.flush();
     };
 
-    draw(&mut out, selected, true);
+    draw(&mut out, selected, true, total_rows);
 
     loop {
         if cancel.is_cancelled() {
@@ -572,59 +577,66 @@ pub fn select_menu_crossterm(
         if !poll(Duration::from_millis(40)).map_err(|e| format!("poll menu: {e}"))? {
             continue;
         }
-        if let Event::Key(KeyEvent {
-            code,
-            modifiers,
-            kind: KeyEventKind::Press | KeyEventKind::Repeat,
-            ..
-        }) = read().map_err(|e| format!("read menu: {e}"))?
-        {
-            let ctrl = modifiers.contains(KeyModifiers::CONTROL);
-            match code {
-                KeyCode::Up | KeyCode::Char('k') => {
-                    selected = if selected == 0 {
-                        items.len() - 1
-                    } else {
-                        selected - 1
-                    };
-                    draw(&mut out, selected, false);
-                }
-                KeyCode::Down | KeyCode::Char('j') => {
-                    selected = (selected + 1) % items.len();
-                    draw(&mut out, selected, false);
-                }
-                KeyCode::Enter => {
-                    let _ = execute!(
-                        out,
-                        MoveUp(total_rows.saturating_sub(1)),
-                        MoveToColumn(0),
-                        Clear(ClearType::FromCursorDown)
-                    );
-                    let _ = out.flush();
-                    return Ok(Some(selected));
-                }
-                KeyCode::Esc | KeyCode::Char('q') => {
-                    let _ = execute!(
-                        out,
-                        MoveUp(total_rows.saturating_sub(1)),
-                        MoveToColumn(0),
-                        Clear(ClearType::FromCursorDown)
-                    );
-                    let _ = out.flush();
-                    return Ok(None);
-                }
-                KeyCode::Char('c') if ctrl => {
-                    let _ = execute!(
-                        out,
-                        MoveUp(total_rows.saturating_sub(1)),
-                        MoveToColumn(0),
-                        Clear(ClearType::FromCursorDown)
-                    );
-                    let _ = out.flush();
-                    return Ok(None);
-                }
-                _ => {}
+        match read().map_err(|e| format!("read menu: {e}"))? {
+            Event::Resize(_, _) => {
+                let prev_rows = total_rows;
+                total_rows = compute_rows();
+                draw(&mut out, selected, false, prev_rows);
             }
+            Event::Key(KeyEvent {
+                code,
+                modifiers,
+                kind: KeyEventKind::Press | KeyEventKind::Repeat,
+                ..
+            }) => {
+                let ctrl = modifiers.contains(KeyModifiers::CONTROL);
+                match code {
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        selected = if selected == 0 {
+                            items.len() - 1
+                        } else {
+                            selected - 1
+                        };
+                        draw(&mut out, selected, false, total_rows);
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        selected = (selected + 1) % items.len();
+                        draw(&mut out, selected, false, total_rows);
+                    }
+                    KeyCode::Enter => {
+                        let _ = execute!(
+                            out,
+                            MoveUp(total_rows.saturating_sub(1)),
+                            MoveToColumn(0),
+                            Clear(ClearType::FromCursorDown)
+                        );
+                        let _ = out.flush();
+                        return Ok(Some(selected));
+                    }
+                    KeyCode::Esc | KeyCode::Char('q') => {
+                        let _ = execute!(
+                            out,
+                            MoveUp(total_rows.saturating_sub(1)),
+                            MoveToColumn(0),
+                            Clear(ClearType::FromCursorDown)
+                        );
+                        let _ = out.flush();
+                        return Ok(None);
+                    }
+                    KeyCode::Char('c') if ctrl => {
+                        let _ = execute!(
+                            out,
+                            MoveUp(total_rows.saturating_sub(1)),
+                            MoveToColumn(0),
+                            Clear(ClearType::FromCursorDown)
+                        );
+                        let _ = out.flush();
+                        return Ok(None);
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -744,8 +756,11 @@ fn read_steer_line_crossterm(
                             return (!trimmed.is_empty()).then(|| trimmed.to_string());
                         }
                         KeyCode::Backspace => {
-                            if buf.pop().is_some() {
-                                let _ = write!(out, "\x08 \x08");
+                            if let Some(ch) = buf.pop() {
+                                let cols = super::state::char_display_width(ch).max(1);
+                                for _ in 0..cols {
+                                    let _ = write!(out, "\x08 \x08");
+                                }
                                 let _ = out.flush();
                             }
                         }
@@ -765,4 +780,68 @@ fn read_steer_line_crossterm(
     let _ = write!(out, "\r\n");
     let _ = out.flush();
     None
+}
+
+/// Read a single secret line in raw mode while echoing `*` per character instead of plaintext.
+pub fn read_secret_line_crossterm(cancel: &CancelToken) -> Result<Option<String>, String> {
+    let _guard = RawModeGuard::enter(true)?;
+    let mut out = io::stdout();
+    let mut buf = String::new();
+    while !cancel.is_cancelled() {
+        if !poll(Duration::from_millis(40)).map_err(|e| format!("poll secret input: {e}"))? {
+            continue;
+        }
+        match read().map_err(|e| format!("read secret input: {e}"))? {
+            Event::Paste(text) => {
+                for ch in text.chars() {
+                    if ch != '\r' && ch != '\n' {
+                        buf.push(ch);
+                        let _ = write!(out, "*");
+                    }
+                }
+                let _ = out.flush();
+            }
+            Event::Key(KeyEvent {
+                code,
+                modifiers,
+                kind: KeyEventKind::Press | KeyEventKind::Repeat,
+                ..
+            }) => {
+                let ctrl = modifiers.contains(KeyModifiers::CONTROL);
+                match code {
+                    KeyCode::Char('c') if ctrl => {
+                        let _ = write!(out, "\r\n");
+                        let _ = out.flush();
+                        return Ok(None);
+                    }
+                    KeyCode::Esc => {
+                        let _ = write!(out, "\r\n");
+                        let _ = out.flush();
+                        return Ok(None);
+                    }
+                    KeyCode::Enter => {
+                        let _ = write!(out, "\r\n");
+                        let _ = out.flush();
+                        return Ok(Some(buf));
+                    }
+                    KeyCode::Backspace => {
+                        if buf.pop().is_some() {
+                            let _ = write!(out, "\x08 \x08");
+                            let _ = out.flush();
+                        }
+                    }
+                    KeyCode::Char(ch) if !ctrl && !modifiers.contains(KeyModifiers::ALT) => {
+                        buf.push(ch);
+                        let _ = write!(out, "*");
+                        let _ = out.flush();
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    let _ = write!(out, "\r\n");
+    let _ = out.flush();
+    Ok(None)
 }

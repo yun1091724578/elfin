@@ -9,8 +9,9 @@ pub use state::{
     should_record_history, CompletionItem, EditorState, PromptOutcome,
 };
 pub use terminal::{
-    is_raw_mode_active, read_prompt_crossterm, read_single_approval_key_crossterm,
-    select_menu_crossterm, watch_interrupt_crossterm, watch_interrupt_or_steer_crossterm,
+    is_raw_mode_active, read_prompt_crossterm, read_secret_line_crossterm,
+    read_single_approval_key_crossterm, select_menu_crossterm, watch_interrupt_crossterm,
+    watch_interrupt_or_steer_crossterm,
 };
 
 #[cfg(test)]
@@ -187,5 +188,36 @@ mod tests {
         st.backspace();
         assert_eq!(st.text(), "分析下面报错: [prefix] ");
         assert_eq!(st.expand_pastes(), "分析下面报错: [prefix] ");
+    }
+
+    #[test]
+    fn multiline_up_down_ctrl_w_paste_and_slash_subcommand_completion() {
+        let mut st = EditorState::new(vec!["older".to_string()]);
+        st.insert_str("line one\nline two");
+        assert!(st.move_line_up());
+        assert!(!st.move_line_up());
+        assert_eq!(st.cursor_byte(), 8);
+        assert!(st.move_line_down());
+        assert!(!st.move_line_down());
+        assert_eq!(st.cursor_byte(), st.text().len());
+
+        let mut p = EditorState::new(vec![]);
+        p.insert_str("check ");
+        p.insert_pasted("a\nb\nc\nd");
+        assert_eq!(p.text(), "check [paste #1 +4 lines]");
+        p.delete_word_backward();
+        assert_eq!(p.text(), "check ");
+        assert_eq!(p.expand_pastes(), "check ");
+
+        let cmds = &[
+            ("/settings", "Settings"),
+            ("/settings setup", "Wizard"),
+            ("/settings model", "Set model"),
+        ];
+        let mut s = EditorState::new(vec![]);
+        s.insert_str("/settings se");
+        s.update_completions(cmds, &[]);
+        assert_eq!(s.completions().len(), 1);
+        assert_eq!(s.completions()[0].insert, "/settings setup");
     }
 }

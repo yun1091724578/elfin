@@ -756,8 +756,7 @@ pub fn build_provider_config_value(
                 "supports_usage_in_streaming": true,
                 "max_tokens_field": "max_tokens",
                 "thinking_format": "reasoning_content",
-                "supports_strict_tools": false,
-                "supports_image_input": false
+                "supports_strict_tools": false
             }),
         );
     }
@@ -781,9 +780,21 @@ pub fn build_provider_config_value(
                     "cache_write": spec.cost.cache_write,
                 }),
             );
+            if preset == ProviderPreset::DeepSeek && api == "openai-completions" {
+                m.insert(
+                    "compat".to_string(),
+                    json!({ "supports_image_input": spec.supports_image_input }),
+                );
+            }
         } else {
             let max_tokens = elfin_ir::default_max_tokens_for_model(id, false);
             m.insert("max_tokens".to_string(), json!(max_tokens));
+            if preset == ProviderPreset::DeepSeek && api == "openai-completions" {
+                m.insert(
+                    "compat".to_string(),
+                    json!({ "supports_image_input": false }),
+                );
+            }
         }
         Value::Object(m)
     };
@@ -792,6 +803,7 @@ pub fn build_provider_config_value(
     if preset == ProviderPreset::DeepSeek {
         for id in [
             "deepseek-flash",
+            "deepseek-v4.1-flash",
             "deepseek-v4-pro",
             "deepseek-chat",
             "deepseek-reasoner",
@@ -1002,8 +1014,20 @@ mod tests {
                 "{model_id} should have non-zero output cost"
             );
         }
+        assert!(
+            cfg["providers"]["deepseek"]["compat"]["supports_image_input"].is_null(),
+            "supports_image_input should be per-model so multimodal DeepSeek models are not blocked"
+        );
         assert_eq!(
-            cfg["providers"]["deepseek"]["compat"]["supports_image_input"],
+            cfg["models"]["deepseek-chat"]["compat"]["supports_image_input"],
+            false
+        );
+        assert_eq!(
+            cfg["models"]["deepseek-reasoner"]["compat"]["supports_image_input"],
+            false
+        );
+        assert_ne!(
+            cfg["models"]["deepseek-v4.1-flash"]["compat"]["supports_image_input"],
             false
         );
     }

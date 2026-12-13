@@ -11,6 +11,51 @@ use serde_json::Value;
 const MAX_DISPLAY_DIFF_LINES: usize = 12;
 const MAX_DISPLAY_PATCH_PATHS: usize = 4;
 
+/// Summarize typed `ToolResultDetails` metadata into a concise single-line string.
+pub fn summarize_tool_metadata(metadata: Option<&Value>) -> Option<String> {
+    let details = ToolResultDetails::from_metadata(metadata)?;
+    let summary = format_details_summary(&details);
+    (!summary.is_empty()).then_some(summary)
+}
+
+/// Extract bounded edit diff lines from typed `ToolResultDetails::EditFile` metadata.
+pub fn extract_edit_diff_lines(metadata: Option<&Value>) -> Vec<String> {
+    match ToolResultDetails::from_metadata(metadata) {
+        Some(ToolResultDetails::EditFile { diff_lines, .. }) => diff_lines,
+        _ => Vec::new(),
+    }
+}
+
+/// Format bounded colored diff preview lines for TUI/CLI display.
+pub fn format_diff_preview<F>(mode: ResolvedUiMode, diff_lines: &[String], style_fn: F) -> String
+where
+    F: Fn(&str, &str) -> String,
+{
+    let mut out = String::new();
+    append_diff_preview(&mut out, mode, diff_lines, &style_fn);
+    out
+}
+
+/// Clamp a banner text line to at most `max_cols` display cells, appending `…` if truncated.
+pub fn clamp_banner_line(s: &str, max_cols: usize) -> String {
+    if crate::editor::display_width(s) <= max_cols {
+        return s.to_string();
+    }
+    let budget = max_cols.saturating_sub(1);
+    let mut out = String::new();
+    let mut cols = 0usize;
+    for ch in s.chars() {
+        let w = crate::editor::char_display_width(ch);
+        if cols + w > budget {
+            break;
+        }
+        out.push(ch);
+        cols += w;
+    }
+    out.push('…');
+    out
+}
+
 /// Format a finished tool call for Plain or TUI terminal output.
 ///
 /// `style_fn` applies ANSI SGR styling when `color` is enabled (e.g. `Renderer::style`).

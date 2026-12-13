@@ -285,6 +285,31 @@ impl CliService {
             None => Err("input closed".to_string()),
         }
     }
+
+    pub(crate) async fn prompt_secret_field(
+        &self,
+        label: &str,
+        current_display: &str,
+    ) -> Result<Option<String>, String> {
+        self.io
+            .write_out(&format!("  {label} [{current_display}]: "));
+        self.io.flush();
+        match self
+            .io
+            .read_secret_line(self.lifecycle_cancel.clone())
+            .await?
+        {
+            Some(line) => {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    Ok(None)
+                } else {
+                    Ok(Some(trimmed.to_string()))
+                }
+            }
+            None => Err("input closed".to_string()),
+        }
+    }
 }
 
 impl CliService {
@@ -371,17 +396,18 @@ impl CliService {
                                             Err(e) => Err(e),
                                         }
                                     }
-                                    1 => match self.prompt_setting_field("api_key", &cur_key).await
-                                    {
-                                        Ok(Some(v)) => {
-                                            next.api_key = Some(v);
-                                            next.api_key_env = None;
-                                            clears_runtime_key = true;
-                                            Ok(true)
+                                    1 => {
+                                        match self.prompt_secret_field("api_key", &cur_key).await {
+                                            Ok(Some(v)) => {
+                                                next.api_key = Some(v);
+                                                next.api_key_env = None;
+                                                clears_runtime_key = true;
+                                                Ok(true)
+                                            }
+                                            Ok(None) => Ok(false),
+                                            Err(e) => Err(e),
                                         }
-                                        Ok(None) => Ok(false),
-                                        Err(e) => Err(e),
-                                    },
+                                    }
                                     2 => {
                                         match self.prompt_setting_field("model", cur_model).await {
                                             Ok(Some(v)) => {
@@ -554,7 +580,7 @@ impl CliService {
                             if let Some(u) = v {
                                 next.base_url = Some(u);
                             }
-                            self.prompt_setting_field("api_key", &cur_key).await
+                            self.prompt_secret_field("api_key", &cur_key).await
                         }
                         Err(e) => Err(e),
                     };

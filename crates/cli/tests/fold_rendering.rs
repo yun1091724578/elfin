@@ -176,3 +176,52 @@ fn turn_renderer_folds_thinking_and_tools_hides_results_and_shows_conclusions() 
     assert!(tool_detail.contains("src/main.rs"));
     assert!(!tool_detail.contains("not found inside workspace"));
 }
+
+#[test]
+fn tui_renders_typed_edit_diff_preview_and_fold_details() {
+    let io = Arc::new(CaptureIo(Mutex::new(String::new())));
+    let renderer = Renderer::new(io.clone(), ResolvedUiMode::Tui, false, false, false);
+    let mut tr = renderer.start_turn();
+
+    let meta = elfin_ir::ToolResultDetails::EditFile {
+        path: "src/lib.rs".to_string(),
+        hunks_applied: 1,
+        created: false,
+        overwrote: false,
+        old_lines: 10,
+        new_lines: 11,
+        diff_lines: vec!["-let a = 1;".to_string(), "+let a = 2;".to_string()],
+    }
+    .to_value();
+
+    tr.on_event(&AgentEventEnvelope {
+        v: 1,
+        seq: 1,
+        ts_ms: 100,
+        session_id: "s".to_string(),
+        run_id: "r".to_string(),
+        event: AgentEvent::ToolCallFinished {
+            turn: 1,
+            result: elfin_ir::ToolResultMessage {
+                tool_call_id: "tc_edit".to_string(),
+                tool_name: "edit_file".to_string(),
+                content: vec![elfin_ir::UserContent::text("raw text hidden")],
+                is_error: false,
+                timestamp: 100,
+            },
+            metadata: Some(meta),
+        },
+    });
+    let _ = tr.finish();
+
+    let out = io.0.lock().expect("lock").clone();
+    assert!(out.contains("-let a = 1;"), "{out}");
+    assert!(out.contains("+let a = 2;"), "{out}");
+    assert!(!out.contains("raw text hidden"), "{out}");
+
+    let item = renderer.folds().get(1).expect("edit fold stored");
+    let detail = item.detail_lines().join("\n");
+    assert!(detail.contains("result: src/lib.rs (1 hunk(s), 10 -> 11 lines)"));
+    assert!(detail.contains("diff:"));
+    assert!(detail.contains("+let a = 2;"));
+}
