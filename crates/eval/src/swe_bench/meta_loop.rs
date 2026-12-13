@@ -50,6 +50,27 @@ fn has_infra_errors(rep: &SweEvalReport) -> bool {
         .any(|t| t.failure_category == "runtime_error")
 }
 
+fn check_delivery(base: &SweEvalReport, cand: &SweEvalReport) -> Result<(), String> {
+    let ids = |r: &SweEvalReport| {
+        r.tasks
+            .iter()
+            .map(|t| t.task_id.clone())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    if base.split != cand.split
+        || base.tasks_total != cand.tasks_total
+        || ids(base) != ids(cand)
+        || base.require_new_branch != cand.require_new_branch
+    {
+        return Err("incomparable SWE tasks or delivery requirements".into());
+    }
+    match (base.tasks_delivered, cand.tasks_delivered) {
+        (None, None) if !base.require_new_branch => Ok(()),
+        (Some(b), Some(c)) if c >= b && c <= cand.tasks_resolved => Ok(()),
+        _ => Err("required delivery regressed or cannot be verified".into()),
+    }
+}
+
 pub(crate) fn check_swe_dev_improved(
     base: &SweEvalReport,
     cand: &SweEvalReport,
@@ -66,6 +87,7 @@ pub(crate) fn check_swe_dev_improved(
                 .to_string(),
         );
     }
+    check_delivery(base, cand)?;
     if !cand.p2p_zero_regression {
         return Err("Dev P2P regression detected".to_string());
     }
@@ -100,6 +122,7 @@ pub(crate) fn check_swe_heldout_no_regression(
                 .to_string(),
         );
     }
+    check_delivery(base, cand)?;
     if !cand.p2p_zero_regression {
         return Err("Held-out P2P regression detected".to_string());
     }
@@ -136,11 +159,40 @@ struct SweGateOutput {
     failure_summary: Option<String>,
 }
 
+fn run_split(
+    wt: &Path,
+    target: &Path,
+    split: &str,
+    model: &str,
+    url: &str,
+    delivery: Option<&str>,
+) -> Result<String, String> {
+    let mut args = vec![
+        "run",
+        "--locked",
+        "--offline",
+        "-p",
+        "elfin-eval",
+        "--",
+        "--swe-eval",
+        "--swe-split",
+        split,
+        "--model",
+        model,
+        "--base-url",
+        url,
+        "--json",
+    ];
+    args.extend(delivery);
+    run_cargo_in_worktree(wt, target, &args, false, 1800)
+}
+
 fn evaluate_swe_gates_sync(
     host_repo_root: &Path,
     wt: &Path,
     target_dir: &Path,
     cfg: &LiveRsiConfig,
+    delivery: Option<&str>,
     base_dev: &SweEvalReport,
     base_heldout: &SweEvalReport,
 ) -> SweGateOutput {
@@ -283,28 +335,7 @@ fn evaluate_swe_gates_sync(
         };
     }
 
-    let dev_res = run_cargo_in_worktree(
-        wt,
-        target_dir,
-        &[
-            "run",
-            "--locked",
-            "--offline",
-            "-p",
-            "elfin-eval",
-            "--",
-            "--swe-eval",
-            "--swe-split",
-            "dev",
-            "--model",
-            &cfg.model,
-            "--base-url",
-            &cfg.base_url,
-            "--json",
-        ],
-        false,
-        1800,
-    );
+    let dev_res = run_split(wt, target_dir, "dev", &cfg.model, &cfg.base_url, delivery);
     let dev_eval = dev_res
         .as_ref()
         .ok()
@@ -338,27 +369,13 @@ fn evaluate_swe_gates_sync(
         };
     }
 
-    let held_res = run_cargo_in_worktree(
+    let held_res = run_split(
         wt,
         target_dir,
-        &[
-            "run",
-            "--locked",
-            "--offline",
-            "-p",
-            "elfin-eval",
-            "--",
-            "--swe-eval",
-            "--swe-split",
-            "heldout",
-            "--model",
-            &cfg.model,
-            "--base-url",
-            &cfg.base_url,
-            "--json",
-        ],
-        false,
-        1800,
+        "heldout",
+        &cfg.model,
+        &cfg.base_url,
+        delivery,
     );
     let heldout_eval = held_res
         .as_ref()
@@ -386,7 +403,10 @@ fn evaluate_swe_gates_sync(
 
 /// Live Second-Order Meta-RSI optimizing `elfin`'s coding-agent harness
 /// (`crates/tools/src/**` and `crates/engine/src/**`) directly for DeepSWE task success rate.
-pub async fn run_swe_meta_rsi_live(cfg: LiveRsiConfig) -> Result<SweMetaRsiReport, String> {
+pub async fn run_swe_meta_rsi_live(
+    cfg: LiveRsiConfig,
+    swe: &super::types::SweEvalConfig,
+) -> Result<SweMetaRsiReport, String> {
     let api_key_ref = crate::runner::resolve_live_api_key_ref(&cfg.base_url, &cfg.model)?;
     let started = Instant::now();
     let repo_root = run_blocking_io(CancelToken::new(), |_| find_repo_root_sync())
@@ -404,8 +424,13 @@ pub async fn run_swe_meta_rsi_live(cfg: LiveRsiConfig) -> Result<SweMetaRsiRepor
     .await
     .map_err(|e| format!("swe worktree blocking error: {e}"))??;
 
+    let delivery = if swe.require_new_branch {
+        Some("--swe-require-new-branch")
+    } else {
+        swe.require_commit.then_some("--swe-require-commit")
+    };
     let res = run_swe_meta_rsi_in_wt(
-        &cfg,
+        (&cfg, delivery),
         api_key_ref,
         &repo_root,
         &base_commit,
@@ -431,7 +456,7 @@ pub async fn run_swe_meta_rsi_live(cfg: LiveRsiConfig) -> Result<SweMetaRsiRepor
 }
 
 async fn run_swe_meta_rsi_in_wt(
-    cfg: &LiveRsiConfig,
+    (cfg, delivery): (&LiveRsiConfig, Option<&'static str>),
     api_key_ref: &str,
     host_repo_root: &Path,
     base_commit: &str,
@@ -445,52 +470,10 @@ async fn run_swe_meta_rsi_in_wt(
     let model_b = cfg.model.clone();
     let url_b = cfg.base_url.clone();
     let (base_dev, base_heldout) = run_blocking_io(CancelToken::new(), move |_| {
-        let dev_raw = run_cargo_in_worktree(
-            &wt_b,
-            &td_b,
-            &[
-                "run",
-                "--locked",
-                "--offline",
-                "-p",
-                "elfin-eval",
-                "--",
-                "--swe-eval",
-                "--swe-split",
-                "dev",
-                "--model",
-                &model_b,
-                "--base-url",
-                &url_b,
-                "--json",
-            ],
-            false,
-            1800,
-        )?;
+        let dev_raw = run_split(&wt_b, &td_b, "dev", &model_b, &url_b, delivery)?;
         let dev = serde_json::from_str::<SweEvalReport>(dev_raw.trim())
             .map_err(|e| format!("parse base dev SweEvalReport: {e}"))?;
-        let held_raw = run_cargo_in_worktree(
-            &wt_b,
-            &td_b,
-            &[
-                "run",
-                "--locked",
-                "--offline",
-                "-p",
-                "elfin-eval",
-                "--",
-                "--swe-eval",
-                "--swe-split",
-                "heldout",
-                "--model",
-                &model_b,
-                "--base-url",
-                &url_b,
-                "--json",
-            ],
-            false,
-            1800,
-        )?;
+        let held_raw = run_split(&wt_b, &td_b, "heldout", &model_b, &url_b, delivery)?;
         let held = serde_json::from_str::<SweEvalReport>(held_raw.trim())
             .map_err(|e| format!("parse base heldout SweEvalReport: {e}"))?;
         Ok::<_, String>((dev, held))
@@ -674,7 +657,7 @@ async fn run_swe_meta_rsi_in_wt(
         let bd_g = base_dev.clone();
         let bh_g = base_heldout.clone();
         let g = match run_blocking_io(CancelToken::new(), move |_| {
-            evaluate_swe_gates_sync(&hr_g, &wt_g, &td_g, &cfg_g, &bd_g, &bh_g)
+            evaluate_swe_gates_sync(&hr_g, &wt_g, &td_g, &cfg_g, delivery, &bd_g, &bh_g)
         })
         .await
         .map_err(|e| format!("swe gate blocking error: {e}"))

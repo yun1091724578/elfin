@@ -1,5 +1,5 @@
 //! Interpret recorded evidence without influencing engine execution or acceptance.
-use super::types::compact_excerpt;
+use super::types::{compact_excerpt, SweEvalConfig, SweEvalReport, SweSplit, SweTaskResult};
 use elfin_engine::{
     AssistantMessage, BudgetExceededReason, ContentBlock, RunResult, RunStatus, UserContent,
 };
@@ -158,4 +158,122 @@ pub(super) fn delivery_snapshot(
         branch: (!branch.is_empty()).then_some(branch),
         clean,
     })
+}
+
+pub(super) fn local_branches(workspace: &std::path::Path) -> Result<Vec<String>, String> {
+    let mut cmd = std::process::Command::new("git");
+    cmd.current_dir(workspace)
+        .args(["for-each-ref", "--format=%(refname:strip=2)", "refs/heads/"]);
+    let out = crate::proc_exec::run_command_with_timeout(
+        &mut cmd,
+        std::time::Duration::from_secs(15),
+        "list initial branches",
+    )?;
+    if !out.status.success() {
+        return Err("could not enumerate initial branches".into());
+    }
+    Ok(String::from_utf8(out.stdout)
+        .map_err(|e| e.to_string())?
+        .lines()
+        .map(str::to_owned)
+        .collect())
+}
+
+pub(super) fn delivered(attr: &super::types::SweTaskAttribution, new_branch: bool) -> bool {
+    attr.delivery.as_ref().is_some_and(|d| {
+        d.clean
+            && d.head_changed
+            && d.branch.as_ref().is_some_and(|name| {
+                !new_branch
+                    || attr
+                        .initial_branches
+                        .as_ref()
+                        .is_some_and(|branches| !branches.contains(name))
+            })
+    })
+}
+
+pub(super) fn report(
+    cfg: SweEvalConfig,
+    mut results: Vec<SweTaskResult>,
+    elapsed_ms: u64,
+) -> SweEvalReport {
+    results.sort_by(|a, b| a.task_id.cmp(&b.task_id));
+
+    let n = results.len();
+    let resolved_cnt = results.iter().filter(|r| r.resolved).count();
+    let resolved_rate = resolved_cnt as f64 / n as f64;
+    let mean_f2p = results.iter().map(|r| r.f2p_pass_rate).sum::<f64>() / n as f64;
+    let mean_p2p = results
+        .iter()
+        .map(|r| {
+            if r.p2p_total == 0 {
+                0.0
+            } else {
+                r.p2p_passed as f64 / r.p2p_total as f64
+            }
+        })
+        .sum::<f64>()
+        / n as f64;
+    let p2p_zero_reg = results.iter().all(|r| r.p2p_total > 0 && !r.p2p_regressed);
+    let in_tok: u64 = results.iter().map(|r| r.input_tokens).sum();
+    let out_tok: u64 = results.iter().map(|r| r.output_tokens).sum();
+    let cache_tok: u64 = results.iter().map(|r| r.cache_read_tokens).sum();
+    let llm_hit = if in_tok + cache_tok == 0 {
+        0.0
+    } else {
+        cache_tok as f64 / (in_tok + cache_tok) as f64
+    };
+
+    let require_commit = cfg.needs_commit();
+    SweEvalReport {
+        approval_mode: if cfg.replay_dir.is_some() {
+            "not_run".into()
+        } else if cfg.external_agent.is_some() || cfg.pi_cli.is_some() {
+            "external".into()
+        } else {
+            "allow_all".into()
+        },
+        agent: if cfg.replay_dir.is_some() {
+            "replay".into()
+        } else {
+            cfg.external_agent
+                .clone()
+                .unwrap_or_else(|| if cfg.pi_cli.is_some() { "pi" } else { "elfin" }.to_string())
+        },
+        split: match cfg.split {
+            SweSplit::All => "all".to_string(),
+            SweSplit::Dev => "dev".to_string(),
+            SweSplit::Heldout => "heldout".to_string(),
+        },
+        model: if cfg.replay_dir.is_some() {
+            String::new()
+        } else {
+            cfg.model
+        },
+        tasks_total: n,
+        tasks_resolved: resolved_cnt,
+        require_new_branch: cfg.require_new_branch,
+        tasks_delivered: require_commit.then(|| {
+            results
+                .iter()
+                .filter(|t| {
+                    t.resolved
+                        && t.attribution
+                            .as_ref()
+                            .is_some_and(|a| delivered(a, cfg.require_new_branch))
+                })
+                .count()
+        }),
+        resolved_rate,
+        mean_f2p_pass_rate: mean_f2p,
+        mean_p2p_pass_rate: mean_p2p,
+        p2p_zero_regression: p2p_zero_reg,
+        total_input_tokens: in_tok,
+        total_output_tokens: out_tok,
+        total_cache_read_tokens: cache_tok,
+        llm_cache_hit_rate: llm_hit,
+        total_elapsed_ms: elapsed_ms,
+        tasks: results,
+    }
 }

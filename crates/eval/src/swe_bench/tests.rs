@@ -21,6 +21,7 @@ fn mock_report(resolved_rate: f64, f2p: f64, p2p_ok: bool) -> SweEvalReport {
         model: "m".to_string(),
         tasks_total: 2,
         tasks_delivered: None,
+        require_new_branch: false,
         tasks_resolved: if resolved_rate >= 0.5 { 1 } else { 0 },
         resolved_rate,
         mean_f2p_pass_rate: f2p,
@@ -337,4 +338,84 @@ fn swe_strategy_profile_parses_validates_and_renders_prompt() {
         r#"{ "default_shell_timeout_ms": 200000, "max_shell_timeout_ms": 100000 }"#,
     )
     .is_err());
+}
+
+#[test]
+fn delivery_requires_a_fresh_branch_only_when_requested() {
+    use super::observation::delivered;
+    let mut attr = super::types::SweTaskAttribution {
+        initial_branches: Some(vec!["existing".into(), "other".into()]),
+        delivery: Some(elfin_ir::DeliverySnapshot {
+            head: "changed".into(),
+            branch: Some("other".into()),
+            head_changed: true,
+            clean: true,
+        }),
+        ..Default::default()
+    };
+    assert!(delivered(&attr, false));
+    assert!(!delivered(&attr, true));
+    attr.delivery.as_mut().unwrap().branch = Some("fresh".into());
+    assert!(delivered(&attr, true));
+    attr.delivery.as_mut().unwrap().clean = false;
+    assert!(!delivered(&attr, true));
+}
+
+#[test]
+fn better_patch_scores_cannot_mask_lost_delivery() {
+    let mut base = mock_report(0.5, 0.6, true);
+    base.tasks_delivered = Some(1);
+    let mut cand = mock_report(1.0, 1.0, true);
+    for value in [None, Some(0)] {
+        cand.tasks_delivered = value;
+        assert!(check_swe_dev_improved(&base, &cand).is_err());
+        assert!(check_swe_heldout_no_regression(&base, &cand).is_err());
+    }
+    cand.tasks_delivered = Some(1);
+    assert!(check_swe_dev_improved(&base, &cand).is_ok());
+}
+
+#[test]
+fn patch_extraction_requires_staging_and_lossless_text() {
+    use super::verify::extract_agent_patch_sync;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let git = |args: &[&str]| {
+        let mut cmd = std::process::Command::new("git");
+        cmd.current_dir(root).args(args);
+        let out = crate::proc_exec::run_command_with_timeout(
+            &mut cmd,
+            std::time::Duration::from_secs(10),
+            "fixture",
+        )
+        .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+    git(&["init", "-q"]);
+    git(&[
+        "-c",
+        "user.name=fixture",
+        "-c",
+        "user.email=test@example.invalid",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "--allow-empty",
+        "-qm",
+        "base",
+    ]);
+    let lock = root.join(".git/index.lock");
+    std::fs::write(root.join("new.txt"), b"ok\n").unwrap();
+    std::fs::write(&lock, []).unwrap();
+    assert!(extract_agent_patch_sync(root, "HEAD")
+        .unwrap_err()
+        .contains("add -N"));
+    std::fs::remove_file(lock).unwrap();
+    assert!(extract_agent_patch_sync(root, "HEAD")
+        .unwrap()
+        .contains("new.txt"));
+    std::fs::write(root.join("new.txt"), [0xff, b'\n']).unwrap();
+    assert!(extract_agent_patch_sync(root, "HEAD")
+        .unwrap_err()
+        .contains("UTF-8"));
 }

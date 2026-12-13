@@ -762,6 +762,7 @@ impl SweStrategyProfile {
 #[derive(Debug, Clone)]
 pub struct SweEvalConfig {
     pub require_commit: bool,
+    pub require_new_branch: bool,
     pub pi_cli: Option<PathBuf>,
     pub external_agent: Option<String>,
     pub artifact_dir: Option<PathBuf>,
@@ -778,6 +779,12 @@ pub struct SweEvalConfig {
     pub strategy: SweStrategyProfile,
 }
 
+impl SweEvalConfig {
+    pub fn needs_commit(&self) -> bool {
+        self.require_commit || self.require_new_branch
+    }
+}
+
 impl Default for SweEvalConfig {
     fn default() -> Self {
         let bench_tasks_root = std::env::var("ELFIN_DEEPSWE_DIR")
@@ -788,6 +795,7 @@ impl Default for SweEvalConfig {
             .unwrap_or_else(|| PathBuf::from(r"E:\code\bench\deep-swe\tasks"));
         Self {
             require_commit: false,
+            require_new_branch: false,
             pi_cli: None,
             external_agent: None,
             artifact_dir: None,
@@ -810,6 +818,8 @@ pub use elfin_ir::DeliverySnapshot;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SweTaskAttribution {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_branches: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery: Option<DeliverySnapshot>,
     #[serde(default)]
@@ -909,6 +919,8 @@ pub struct SweTaskResult {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SweEvalReport {
+    #[serde(default)]
+    pub require_new_branch: bool,
     #[serde(default)]
     pub agent: String,
     /// The verifier is independent of the agent host's permission policy.

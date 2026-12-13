@@ -372,11 +372,17 @@ pub(crate) fn extract_agent_patch_sync(
         ":(exclude)coverage.xml",
         ":(exclude)target",
     ]);
-    let _ = crate::proc_exec::run_command_with_timeout(
+    let staged = crate::proc_exec::run_command_with_timeout(
         &mut add_cmd,
         std::time::Duration::from_secs(60),
         "git add -N agent_ws",
-    );
+    )?;
+    if !staged.status.success() {
+        return Err(format!(
+            "git add -N failed: {}",
+            String::from_utf8_lossy(&staged.stderr)
+        ));
+    }
     let mut diff_cmd = Command::new("git");
     diff_cmd
         .current_dir(agent_ws)
@@ -392,7 +398,7 @@ pub(crate) fn extract_agent_patch_sync(
             String::from_utf8_lossy(&out.stderr)
         ));
     }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    String::from_utf8(out.stdout).map_err(|e| format!("non-UTF-8 git patch: {e}"))
 }
 
 pub(crate) fn extract_patch_target_paths(patch: &str) -> Vec<String> {

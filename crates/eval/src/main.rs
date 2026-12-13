@@ -173,6 +173,7 @@ fn parse_eval_args<I: IntoIterator<Item = String>>(iter: I) -> Result<EvalCliArg
             "--meta-rsi-head" => cfg.meta_rsi_head = true,
             "--swe-eval" => cfg.swe_eval = true,
             "--swe-require-commit" => cfg.swe_cfg.require_commit = true,
+            "--swe-require-new-branch" => cfg.swe_cfg.require_new_branch = true,
             "--swe-pi-cli" => {
                 cfg.swe_cfg.pi_cli =
                     Some(PathBuf::from(next_arg_value(&mut args, "--swe-pi-cli")?));
@@ -481,12 +482,15 @@ async fn main() -> ExitCode {
     }
 
     if swe_meta_rsi {
-        match run_swe_meta_rsi_live(LiveRsiConfig {
-            base_url: live_base_url,
-            model: live_model,
-            max_rounds: live_max_rounds,
-            trials: 1,
-        })
+        match run_swe_meta_rsi_live(
+            LiveRsiConfig {
+                base_url: live_base_url,
+                model: live_model,
+                max_rounds: live_max_rounds,
+                trials: 1,
+            },
+            &swe_cfg,
+        )
         .await
         {
             Ok(rep) => {

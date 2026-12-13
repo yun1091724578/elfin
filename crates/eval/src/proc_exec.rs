@@ -78,13 +78,18 @@ impl Drop for TempIoFiles {
     }
 }
 
-fn read_bounded_file(path: &Path, cap: u64) -> Vec<u8> {
-    let Ok(f) = File::open(path) else {
-        return Vec::new();
-    };
+fn read_bounded_file(path: &Path, cap: u64) -> Result<Vec<u8>, String> {
+    let failure = |err| format!("read capture {}: {err}", path.display());
     let mut buf = Vec::new();
-    let _ = f.take(cap).read_to_end(&mut buf);
-    buf
+    File::open(path)
+        .map_err(failure)?
+        .take(cap.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(failure)?;
+    if buf.len() as u64 > cap {
+        return Err(format!("output exceeded capture limit ({cap} bytes)"));
+    }
+    Ok(buf)
 }
 
 fn combined_temp_output_bytes(temp_files: &TempIoFiles) -> u64 {
@@ -157,8 +162,10 @@ fn run_command_with_timeout_and_cap(
         }
     };
 
-    let stdout = read_bounded_file(&temp_files.out_path, capture_cap);
-    let stderr = read_bounded_file(&temp_files.err_path, capture_cap);
+    let stdout = read_bounded_file(&temp_files.out_path, capture_cap)
+        .map_err(|e| format!("{label}: {e}"))?;
+    let stderr = read_bounded_file(&temp_files.err_path, capture_cap)
+        .map_err(|e| format!("{label}: {e}"))?;
     Ok(Output {
         status,
         stdout,
@@ -169,6 +176,17 @@ fn run_command_with_timeout_and_cap(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capture_requires_a_complete_read() {
+        let (files, out, err) = TempIoFiles::create().unwrap();
+        drop((out, err));
+        std::fs::write(&files.out_path, b"data").unwrap();
+        assert_eq!(read_bounded_file(&files.out_path, 4).unwrap(), b"data");
+        assert!(read_bounded_file(&files.out_path, 3).is_err());
+        std::fs::remove_file(&files.out_path).unwrap();
+        assert!(read_bounded_file(&files.out_path, 4).is_err());
+    }
 
     #[test]
     fn eval_command_times_out_and_terminates_hanging_child() {

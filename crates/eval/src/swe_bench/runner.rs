@@ -153,14 +153,18 @@ async fn run_single_swe_task_inner(
     };
     let replay = cfg.replay_dir.as_deref().map(task_directory);
     let cached_env = venv_dir;
-    let venv_dir = if replay.is_none() {
+    let new_branch = cfg.require_new_branch;
+    let (venv_dir, initial_branches) = if replay.is_none() {
         let cr = cached_repo.clone();
         let vd = cached_env.clone();
         let aws = agent_ws.to_path_buf();
         match run_blocking_io(CancelToken::new(), move |_| {
             let env = super::verify::workspace_env(spec.language, &vd, &aws)?;
             prepare_isolated_ws_sync(spec.language, &cr, &env, &aws)?;
-            Ok::<_, String>(env)
+            let branches = new_branch
+                .then(|| super::observation::local_branches(&aws))
+                .transpose()?;
+            Ok::<_, String>((env, branches))
         })
         .await
         {
@@ -169,7 +173,7 @@ async fn run_single_swe_task_inner(
             Err(e) => return make_err(format!("agent ws setup blocking error: {e}")),
         }
     } else {
-        cached_env.clone()
+        (cached_env.clone(), None)
     };
 
     let tr_root = cfg.bench_tasks_root.clone();
@@ -253,6 +257,7 @@ async fn run_single_swe_task_inner(
     let mut shell_error_samples: Vec<String> = Vec::new();
     let mut edit_error_samples: Vec<String> = Vec::new();
     let mut attribution = SweTaskAttribution {
+        initial_branches,
         setup_ms: started.elapsed().as_millis() as u64,
         ..SweTaskAttribution::default()
     };
@@ -374,7 +379,7 @@ async fn run_single_swe_task_inner(
                         "workspace_root": agent_ws.to_string_lossy(),
                         "enable_shell": true,
                         "shell_env_allowlist": shell_allowlist,
-                        "commit_base": cfg.require_commit.then_some(spec.base_commit),
+                        "commit_base": cfg.needs_commit().then_some(spec.base_commit),
                         "default_shell_timeout_ms": cfg.strategy.default_shell_timeout_ms,
                         "max_shell_timeout_ms": cfg.strategy.max_shell_timeout_ms,
                         "max_read_lines": cfg.strategy.max_read_lines
@@ -716,6 +721,7 @@ async fn run_single_swe_task_inner(
         cache_tok as f64 / (in_tok + cache_tok) as f64
     };
 
+    let require_delivery = cfg.needs_commit();
     let aws_p = agent_ws.to_path_buf();
     let base_sha = spec.base_commit.to_string();
     let (patch_text, delivery) = match run_blocking_io(CancelToken::new(), move |_| {
@@ -726,6 +732,9 @@ async fn run_single_swe_task_inner(
                 .map_err(|e| format!("read {}: {e}", patch.display()));
         }
         let delivery = super::observation::delivery_snapshot(&aws_p, &base_sha);
+        if require_delivery && delivery.is_none() {
+            return Err("cannot verify final repository state".into());
+        }
         extract_agent_patch_sync(&aws_p, &base_sha).map(|patch| (patch, delivery))
     })
     .await
@@ -845,10 +854,10 @@ pub async fn run_swe_eval(mut cfg: SweEvalConfig) -> Result<SweEvalReport, Strin
     {
         return Err("replay reads existing artifacts and cannot launch another agent or overwrite artifacts".into());
     }
-    if cfg.require_commit
+    if cfg.needs_commit()
         && (cfg.replay_dir.is_some() || cfg.external_agent.is_some() || cfg.pi_cli.is_some())
     {
-        return Err("--swe-require-commit needs a live Elfin workspace".into());
+        return Err("delivery checks require a live Elfin workspace".into());
     }
     let loopback = cfg.replay_dir.is_some() || is_loopback(&cfg.base_url);
     if let Some(cli) = &cfg.pi_cli {
@@ -892,88 +901,16 @@ pub async fn run_swe_eval(mut cfg: SweEvalConfig) -> Result<SweEvalReport, Strin
         }
     }
     let cfg_ref = &cfg;
-    let mut results: Vec<SweTaskResult> = futures_util::stream::iter(specs)
+    let results: Vec<SweTaskResult> = futures_util::stream::iter(specs)
         .map(|spec| async move { run_single_swe_task(spec, cfg_ref, api_key_ref).await })
         .buffer_unordered(concurrency)
         .collect()
         .await;
-    results.sort_by(|a, b| a.task_id.cmp(&b.task_id));
-
-    let n = results.len();
-    let resolved_cnt = results.iter().filter(|r| r.resolved).count();
-    let resolved_rate = resolved_cnt as f64 / n as f64;
-    let mean_f2p = results.iter().map(|r| r.f2p_pass_rate).sum::<f64>() / n as f64;
-    let mean_p2p = results
-        .iter()
-        .map(|r| {
-            if r.p2p_total == 0 {
-                0.0
-            } else {
-                r.p2p_passed as f64 / r.p2p_total as f64
-            }
-        })
-        .sum::<f64>()
-        / n as f64;
-    let p2p_zero_reg = results.iter().all(|r| r.p2p_total > 0 && !r.p2p_regressed);
-    let in_tok: u64 = results.iter().map(|r| r.input_tokens).sum();
-    let out_tok: u64 = results.iter().map(|r| r.output_tokens).sum();
-    let cache_tok: u64 = results.iter().map(|r| r.cache_read_tokens).sum();
-    let llm_hit = if in_tok + cache_tok == 0 {
-        0.0
-    } else {
-        cache_tok as f64 / (in_tok + cache_tok) as f64
-    };
-
-    Ok(SweEvalReport {
-        approval_mode: if cfg.replay_dir.is_some() {
-            "not_run".into()
-        } else if cfg.external_agent.is_some() || cfg.pi_cli.is_some() {
-            "external".into()
-        } else {
-            "allow_all".into()
-        },
-        agent: if cfg.replay_dir.is_some() {
-            "replay".into()
-        } else {
-            cfg.external_agent
-                .clone()
-                .unwrap_or_else(|| if cfg.pi_cli.is_some() { "pi" } else { "elfin" }.to_string())
-        },
-        split: match cfg.split {
-            SweSplit::All => "all".to_string(),
-            SweSplit::Dev => "dev".to_string(),
-            SweSplit::Heldout => "heldout".to_string(),
-        },
-        model: if cfg.replay_dir.is_some() {
-            String::new()
-        } else {
-            cfg.model
-        },
-        tasks_total: n,
-        tasks_resolved: resolved_cnt,
-        tasks_delivered: cfg.require_commit.then(|| {
-            results
-                .iter()
-                .filter(|t| {
-                    t.resolved
-                        && t.attribution
-                            .as_ref()
-                            .and_then(|a| a.delivery.as_ref())
-                            .is_some_and(|d| d.clean && d.head_changed && d.branch.is_some())
-                })
-                .count()
-        }),
-        resolved_rate,
-        mean_f2p_pass_rate: mean_f2p,
-        mean_p2p_pass_rate: mean_p2p,
-        p2p_zero_regression: p2p_zero_reg,
-        total_input_tokens: in_tok,
-        total_output_tokens: out_tok,
-        total_cache_read_tokens: cache_tok,
-        llm_cache_hit_rate: llm_hit,
-        total_elapsed_ms: started.elapsed().as_millis() as u64,
-        tasks: results,
-    })
+    Ok(super::observation::report(
+        cfg,
+        results,
+        started.elapsed().as_millis() as u64,
+    ))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
