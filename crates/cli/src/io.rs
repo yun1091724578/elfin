@@ -269,12 +269,8 @@ impl TerminalIo for StdTerminalIo {
 
     fn read_approval_key(&self, cancel: CancelToken) -> BoxFuture<Result<Option<char>, String>> {
         if !self.is_tty() {
-            let fut = self.read_line(cancel);
-            return Box::pin(async move {
-                match fut.await? {
-                    Some(line) => Ok(line.trim().chars().next()),
-                    None => Ok(None),
-                }
+            return Box::pin(async {
+                Err("interactive approval unavailable on non-TTY stdin (use --permission-mode bypass or --dangerously-skip-permissions)".to_string())
             });
         }
         Box::pin(async move {

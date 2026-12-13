@@ -436,11 +436,24 @@ impl EngineService {
             return Ok(format!("session `{session_id}` is empty"));
         }
         let cfg = self.config();
+        let live_default_model = if self.ctx.get(elfin_ir::PROVIDER_SERVICE_KEY).is_some() {
+            let client = elfin_contracts::ProviderContractClient::new(&self.ctx).with_options(
+                corin::core::CallOptions::new().with_cancel(store_ctx.cancel.clone()),
+            );
+            client
+                .list_models()
+                .await
+                .ok()
+                .and_then(|models| models.into_iter().find(|m| m.is_default).map(|m| m.alias))
+        } else {
+            None
+        };
+        let effective_model = live_default_model.or_else(|| cfg.default_model.clone());
         let view = crate::policy::ContextView {
             session_id,
             run_id: "manual-compact",
             turn: 1,
-            model_alias: cfg.default_model.as_deref(),
+            model_alias: effective_model.as_deref(),
             model_context_window: None,
             model_max_output_tokens: None,
             system_prompt: record.system_prompt.as_deref(),

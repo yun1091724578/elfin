@@ -84,7 +84,7 @@ async fn main() -> ExitCode {
         || args.json_output
         || !io.is_tty()
         || (args.resume && !io.is_tty());
-    if (!is_scripted || args.continue_latest)
+    if (!is_scripted || args.continue_latest || args.resume)
         && args.session_dir.is_none()
         && !args.ephemeral_session
     {

@@ -57,10 +57,26 @@ pub(crate) fn venv_python_path(venv_dir: &Path) -> PathBuf {
     }
 }
 
+fn deps_fingerprint(pkgs: &[&str]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for p in pkgs {
+        for &b in p.as_bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h ^= 0xff;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
 pub(crate) fn ensure_task_cache_sync(spec: &SweTaskSpec) -> Result<(PathBuf, PathBuf), String> {
     let cache_base = swe_cache_base_dir();
     let repo_dir = cache_base.join("repos").join(spec.task_id);
-    let venv_dir = cache_base.join("venvs").join(spec.task_id);
+    let deps_tag = deps_fingerprint(spec.pip_packages);
+    let venv_dir = cache_base
+        .join("venvs")
+        .join(format!("{}-{deps_tag:016x}", spec.task_id));
     std::fs::create_dir_all(cache_base.join("repos"))
         .map_err(|e| format!("create swe repos dir: {e}"))?;
     std::fs::create_dir_all(cache_base.join("venvs"))

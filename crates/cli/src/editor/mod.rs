@@ -219,5 +219,7 @@ mod tests {
         s.update_completions(cmds, &[]);
         assert_eq!(s.completions().len(), 1);
         assert_eq!(s.completions()[0].insert, "/settings setup");
+        assert!(s.accept_completion());
+        assert_eq!(s.text(), "/settings setup");
     }
 }

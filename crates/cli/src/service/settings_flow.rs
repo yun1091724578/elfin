@@ -27,7 +27,7 @@ impl CliService {
     pub(crate) async fn collect_provider_aliases(
         &self,
         settings: &CliSettings,
-        current_model: &str,
+        carry_model: Option<&str>,
     ) -> Result<(ProviderPreset, Vec<String>), String> {
         let preset = match settings
             .provider
@@ -49,8 +49,10 @@ impl CliService {
                     .collect();
             }
         }
-        if current_model != "default" && !existing_aliases.iter().any(|a| a == current_model) {
-            existing_aliases.push(current_model.to_string());
+        if let Some(cm) = carry_model.filter(|m| *m != "default") {
+            if !existing_aliases.iter().any(|a| a == cm) {
+                existing_aliases.push(cm.to_string());
+            }
         }
         Ok((preset, existing_aliases))
     }
@@ -76,7 +78,11 @@ impl CliService {
         if !settings_match_target_scope(&settings, cli_preset, self.config.base_url.as_deref())
             .unwrap_or(false)
         {
+            let preserved_mcp = settings.mcp_servers;
+            let preserved_spill = settings.spill_dir;
             settings = CliSettings::default();
+            settings.mcp_servers = preserved_mcp;
+            settings.spill_dir = preserved_spill;
         }
         if let Some(cli_provider) = self.config.provider.as_deref() {
             settings.provider = Some(cli_provider.to_string());
@@ -142,11 +148,26 @@ impl CliService {
     ) -> Result<String, String> {
         let prev_effective = Self::effective_settings(prev, prev_runtime_key);
         let next_effective = Self::effective_settings(next, next_runtime_key);
+        let prev_provider_name = prev_effective
+            .provider
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("deepseek");
+        let next_provider_name = next_effective
+            .provider
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("deepseek");
+        let carry_for_next = prev_provider_name
+            .eq_ignore_ascii_case(next_provider_name)
+            .then_some(current_model.as_str());
         let (_, prev_aliases) = self
-            .collect_provider_aliases(&prev_effective, current_model)
+            .collect_provider_aliases(&prev_effective, Some(current_model.as_str()))
             .await?;
         let (preset, next_aliases) = self
-            .collect_provider_aliases(&next_effective, current_model)
+            .collect_provider_aliases(&next_effective, carry_for_next)
             .await?;
 
         let prev_provider_cfg = build_live_provider_config(&prev_effective, &prev_aliases).ok();

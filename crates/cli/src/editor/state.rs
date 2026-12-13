@@ -501,7 +501,7 @@ impl EditorState {
         let Some(item) = self.completions.get(self.completion_idx).cloned() else {
             return false;
         };
-        if self.buf.starts_with('/') && !self.buf.contains('\n') && !self.buf.contains(' ') {
+        if self.buf.starts_with('/') && !self.buf.contains('\n') {
             self.buf = item.insert;
             self.cursor_byte = self.buf.len();
             self.close_completions();

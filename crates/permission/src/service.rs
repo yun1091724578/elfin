@@ -121,8 +121,7 @@ fn evaluate_policy(
     }
 
     // 3. Built-in read-only tools are allowed (after Hard Deny & explicit Deny checks).
-    let direct = input.tool_name == "shell" && input.arguments.get("argv").is_some();
-    if input.read_only && !direct {
+    if input.read_only {
         return PolicyVerdict::Allow {
             rule_id: "builtin.read_only".to_string(),
             consume_once_rule: None,
@@ -135,14 +134,6 @@ fn evaluate_policy(
         return PolicyVerdict::Allow {
             rule_id: "mode.bypass_permissions".to_string(),
             consume_once_rule: None,
-        };
-    }
-
-    // Shell-string allow rules and classifiers cannot authorize a literal argv.
-    if direct {
-        return PolicyVerdict::NeedsApproval {
-            suggested_rules: Vec::new(),
-            risk_reason: Some("Direct process execution with literal arguments".into()),
         };
     }
 

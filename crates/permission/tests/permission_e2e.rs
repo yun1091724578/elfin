@@ -900,7 +900,7 @@ async fn approval_granted_suggested_rule_registers_least_privilege_session_rule(
             PermissionDecision::Allow {
                 rule_id: Some(ref id),
                 ..
-            } if id == "suggest.shell.prefix"
+            } if id.starts_with("suggest.shell.prefix.")
         ),
         "{d1:?}"
     );
@@ -920,7 +920,7 @@ async fn approval_granted_suggested_rule_registers_least_privilege_session_rule(
             PermissionDecision::Allow {
                 rule_id: Some(ref id),
                 ..
-            } if id == "suggest.shell.prefix"
+            } if id.starts_with("suggest.shell.prefix.")
         ),
         "{d2:?}"
     );
@@ -944,7 +944,9 @@ async fn approval_granted_suggested_rule_registers_least_privilege_session_rule(
     //    `permission@1::clear_session_rules` (single authoritative rule store).
     let rules = client.list_rules().await.expect("list_rules");
     assert!(
-        rules.iter().any(|r| r.id == "suggest.shell.prefix"),
+        rules
+            .iter()
+            .any(|r| r.id.starts_with("suggest.shell.prefix.")),
         "adopted rule must be visible in permission@1::list_rules: {rules:?}"
     );
     assert!(client
@@ -955,7 +957,9 @@ async fn approval_granted_suggested_rule_registers_least_privilege_session_rule(
         .expect("clear_session_rules"));
     let after_clear = client.list_rules().await.expect("list_rules after clear");
     assert!(
-        !after_clear.iter().any(|r| r.id == "suggest.shell.prefix"),
+        !after_clear
+            .iter()
+            .any(|r| r.id.starts_with("suggest.shell.prefix.")),
         "cleared session rules must disappear from permission@1::list_rules: {after_clear:?}"
     );
 

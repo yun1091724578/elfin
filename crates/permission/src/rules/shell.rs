@@ -12,14 +12,27 @@ pub fn split_shell_subcommands(command: &str) -> Vec<String> {
     split_shell_subcommands_with_mode(command, true)
 }
 
+/// Split a shell command into sub-commands using platform-appropriate quoting semantics:
+/// on Windows (or explicit `cmd` invocations), checks both POSIX single-quoting and `cmd.exe`
+/// (which does not treat `'` as a quote delimiter); on Unix, uses POSIX quoting only.
 pub(crate) fn split_shell_subcommands_all_dialects(command: &str) -> Vec<String> {
     let mut out = split_shell_subcommands_with_mode(command, true);
-    for seg in split_shell_subcommands_with_mode(command, false) {
-        if !out.contains(&seg) {
-            out.push(seg);
+    if should_apply_cmd_dialect(command) {
+        for seg in split_shell_subcommands_with_mode(command, false) {
+            if !out.contains(&seg) {
+                out.push(seg);
+            }
         }
     }
     out
+}
+
+fn should_apply_cmd_dialect(command: &str) -> bool {
+    if cfg!(windows) {
+        return true;
+    }
+    let lower = command.to_ascii_lowercase();
+    lower.contains("cmd.exe") || lower.contains("cmd /c") || lower.contains("cmd /k")
 }
 
 fn split_shell_subcommands_with_mode(command: &str, single_quotes_quote: bool) -> Vec<String> {
@@ -176,9 +189,11 @@ fn push_trimmed(out: &mut Vec<String>, buf: &mut String) {
 /// so `echo SECRET=1 > .env` or `cat x >> .git/hooks/pre-commit` cannot bypass sensitive-path Hard Deny.
 pub fn extract_shell_redirect_targets(command: &str) -> Vec<String> {
     let mut out = extract_shell_redirect_targets_with_mode(command, true);
-    for t in extract_shell_redirect_targets_with_mode(command, false) {
-        if !out.contains(&t) {
-            out.push(t);
+    if should_apply_cmd_dialect(command) {
+        for t in extract_shell_redirect_targets_with_mode(command, false) {
+            if !out.contains(&t) {
+                out.push(t);
+            }
         }
     }
     out
@@ -289,26 +304,249 @@ fn extract_shell_redirect_targets_with_mode(
     targets
 }
 
-pub(crate) fn check_hard_deny_shell_command(command: &str) -> Option<String> {
-    let lower_full = command.to_ascii_lowercase();
-    if (lower_full.contains("curl ") || lower_full.contains("wget "))
-        && (lower_full.contains("| sh")
-            || lower_full.contains("|sh")
-            || lower_full.contains("| bash")
-            || lower_full.contains("|bash")
-            || lower_full.contains("| pwsh")
-            || lower_full.contains("| powershell"))
+fn normalize_cmd_base(raw_tok: &str) -> String {
+    let stripped = raw_tok
+        .trim_matches(|c| matches!(c, '(' | '{' | ')' | '}' | '"' | '\''))
+        .replace('^', "");
+    stripped
+        .trim_start_matches('\\')
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(&stripped)
+        .to_ascii_lowercase()
+}
+
+fn unwrap_launcher_prefix<'a>(tokens: &'a [&'a str]) -> usize {
+    let mut idx = 0usize;
+    while idx < tokens.len() {
+        let tok = tokens[idx].trim_matches(|c| matches!(c, '(' | '{' | '"' | '\''));
+        if !tok.starts_with('-') && tok.contains('=') {
+            idx += 1;
+            continue;
+        }
+        let base = normalize_cmd_base(tok);
+        if matches!(
+            base.as_str(),
+            "env" | "command" | "builtin" | "nohup" | "time" | "exec" | "nice" | "stdbuf"
+        ) {
+            idx += 1;
+            while idx < tokens.len() {
+                let next = tokens[idx];
+                if matches!(next, "-u" | "-c" | "-n" | "--unset") {
+                    idx += 2;
+                } else if next.starts_with('-') {
+                    idx += 1;
+                } else {
+                    break;
+                }
+            }
+            continue;
+        }
+        if base == "timeout" {
+            idx += 1;
+            while idx < tokens.len() && tokens[idx].starts_with('-') {
+                idx += 1;
+            }
+            if idx < tokens.len()
+                && tokens[idx]
+                    .trim_end_matches(['s', 'm', 'h', 'd'])
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || c == '.')
+            {
+                idx += 1;
+            }
+            continue;
+        }
+        break;
+    }
+    idx
+}
+
+fn check_hard_deny_tokens(tokens: &[&str]) -> Option<String> {
+    let idx = unwrap_launcher_prefix(tokens);
+    let &cmd_tok = tokens.get(idx)?;
+    let first_owned = normalize_cmd_base(cmd_tok);
+    let first = first_owned
+        .strip_suffix(".exe")
+        .or_else(|| first_owned.strip_suffix(".cmd"))
+        .or_else(|| first_owned.strip_suffix(".bat"))
+        .unwrap_or(&first_owned);
+    let rest_lower: Vec<String> = tokens[idx + 1..]
+        .iter()
+        .map(|t| t.to_ascii_lowercase())
+        .collect();
+    let rest: Vec<&str> = rest_lower.iter().map(String::as_str).collect();
+    if matches!(
+        first,
+        "sudo" | "su" | "doas" | "mkfs" | "fdisk" | "parted" | "format-volume" | "clear-disk"
+    ) {
+        return Some(format!(
+            "privileged or disk-formatting command `{first}` is blocked by hard-deny policy"
+        ));
+    }
+    if matches!(first, "remove-item" | "ri") {
+        let has_recurse = rest
+            .iter()
+            .any(|t| matches!(*t, "-r" | "-recurse" | "-rec"));
+        let has_force = rest.iter().any(|t| matches!(*t, "-f" | "-fo" | "-force"));
+        let has_dangerous_target = rest
+            .iter()
+            .any(|t| is_root_or_home_target(t.trim_matches(['"', '\''])));
+        if has_recurse && has_force && has_dangerous_target {
+            return Some(
+                "destructive PowerShell recursive delete (`Remove-Item -Recurse -Force`) is blocked by hard-deny policy"
+                    .to_string(),
+            );
+        }
+    }
+    if matches!(first, "del" | "erase" | "rd" | "rmdir") {
+        let has_s = rest.iter().any(|t| *t == "/s" || t.contains("/s/"));
+        let has_q = rest.iter().any(|t| *t == "/q" || t.contains("/q"));
+        let has_dangerous_target = rest.iter().any(|t| {
+            let target = t.trim_matches(['"', '\'']);
+            is_root_or_home_target(target) || matches!(target, "*" | "*.*")
+        });
+        if has_s && has_q && has_dangerous_target {
+            return Some(
+                "destructive Windows recursive delete (`del/rd /s /q`) is blocked by hard-deny policy"
+                    .to_string(),
+            );
+        }
+    }
+    if first == "rm" {
+        let mut has_recursive = false;
+        let mut has_force = false;
+        let mut end_of_flags = false;
+        let mut has_dangerous_target = false;
+        for &t in &rest {
+            if !end_of_flags && t == "--" {
+                end_of_flags = true;
+                continue;
+            }
+            if !end_of_flags && t.starts_with("--") {
+                if t == "--recursive" {
+                    has_recursive = true;
+                } else if t == "--force" {
+                    has_force = true;
+                }
+                continue;
+            }
+            if !end_of_flags && t.starts_with('-') && t.len() > 1 {
+                if t[1..].contains('r') {
+                    has_recursive = true;
+                }
+                if t[1..].contains('f') {
+                    has_force = true;
+                }
+                continue;
+            }
+            let trimmed_target = t.trim_matches(['"', '\'']);
+            if is_root_or_home_target(trimmed_target) {
+                has_dangerous_target = true;
+            }
+        }
+        if has_recursive && has_force && has_dangerous_target {
+            return Some(
+                "destructive root/home recursive delete (`rm -rf`) is blocked by hard-deny policy"
+                    .to_string(),
+            );
+        }
+    }
+    if first == "dd"
+        && rest
+            .iter()
+            .any(|t| t.trim_matches(['"', '\'']).starts_with("of=/dev/"))
     {
+        return Some(
+            "raw block-device write (`dd of=/dev/...`) is blocked by hard-deny policy".to_string(),
+        );
+    }
+    None
+}
+
+/// Structurally audit direct `(program, argv)` execution (zero shell parsing on literal data args).
+/// Only applies shell lexing to inline script payloads when `program` itself is a shell interpreter.
+pub(crate) fn check_hard_deny_direct_argv(
+    program: &str,
+    argv: &[String],
+    extra_deny_paths: &[String],
+) -> Option<(String, String)> {
+    let mut tokens: Vec<&str> = Vec::with_capacity(1 + argv.len());
+    tokens.push(program);
+    tokens.extend(argv.iter().map(String::as_str));
+    if let Some(reason) = check_hard_deny_tokens(&tokens) {
+        return Some(("hard_deny.shell".to_string(), reason));
+    }
+    let idx = unwrap_launcher_prefix(&tokens);
+    let &cmd_tok = tokens.get(idx)?;
+    let base = normalize_cmd_base(cmd_tok);
+    let base_stem = base
+        .strip_suffix(".exe")
+        .or_else(|| base.strip_suffix(".cmd"))
+        .or_else(|| base.strip_suffix(".bat"))
+        .unwrap_or(&base);
+    if matches!(
+        base_stem,
+        "sh" | "bash" | "zsh" | "dash" | "ash" | "ksh" | "cmd" | "powershell" | "pwsh"
+    ) {
+        let rest = &tokens[idx + 1..];
+        let mut i = 0usize;
+        while i < rest.len() {
+            let flag = rest[i].to_ascii_lowercase();
+            let is_payload_flag = matches!(
+                flag.as_str(),
+                "-c" | "-lc" | "/c" | "/k" | "-command" | "-comm" | "-e"
+            );
+            if is_payload_flag {
+                if let Some(&payload) = rest.get(i + 1) {
+                    for target in extract_shell_redirect_targets(payload) {
+                        if let Some(hit) = match_sensitive_path(&target, extra_deny_paths) {
+                            return Some(hit);
+                        }
+                    }
+                    if let Some(reason) = check_hard_deny_shell_command(payload) {
+                        return Some(("hard_deny.shell".to_string(), reason));
+                    }
+                }
+                i += 2;
+                continue;
+            }
+            i += 1;
+        }
+    }
+    None
+}
+
+pub(crate) fn check_hard_deny_shell_command(command: &str) -> Option<String> {
+    let segments = split_shell_subcommands_all_dialects(command);
+    let seg_bases: Vec<String> = segments
+        .iter()
+        .filter_map(|seg| {
+            let toks: Vec<&str> = seg.split_whitespace().collect();
+            let idx = unwrap_launcher_prefix(&toks);
+            toks.get(idx).map(|t| normalize_cmd_base(t))
+        })
+        .collect();
+    let has_downloader = seg_bases
+        .iter()
+        .any(|b| matches!(b.as_str(), "curl" | "wget" | "curl.exe" | "wget.exe"));
+    let has_shell_sink = seg_bases.iter().any(|b| {
+        matches!(
+            b.as_str(),
+            "sh" | "bash" | "zsh" | "dash" | "pwsh" | "powershell" | "pwsh.exe" | "powershell.exe"
+        )
+    });
+    if has_downloader && has_shell_sink {
         return Some(
             "piping remote download directly into a shell interpreter is blocked by hard-deny policy"
                 .to_string(),
         );
     }
-    if (lower_full.contains("iex ")
-        || lower_full.contains("iex(")
-        || lower_full.contains("| iex")
-        || lower_full.contains("|iex")
-        || lower_full.contains("invoke-expression"))
+    let has_ps_exec = seg_bases
+        .iter()
+        .any(|b| matches!(b.as_str(), "iex" | "invoke-expression"));
+    let lower_full = command.to_ascii_lowercase();
+    if (has_ps_exec || lower_full.contains("iex(") || lower_full.contains("invoke-expression"))
         && (lower_full.contains("irm ")
             || lower_full.contains("irm(")
             || lower_full.contains("iwr ")
@@ -322,151 +560,11 @@ pub(crate) fn check_hard_deny_shell_command(command: &str) -> Option<String> {
         );
     }
 
-    for seg in split_shell_subcommands_all_dialects(command) {
-        let lower = seg.to_ascii_lowercase();
-        let tokens: Vec<&str> = lower.split_whitespace().collect();
-        let mut idx = 0usize;
-        while idx < tokens.len() {
-            let tok = tokens[idx].trim_matches(|c| matches!(c, '(' | '{' | '"' | '\''));
-            if !tok.starts_with('-') && tok.contains('=') {
-                idx += 1;
-                continue;
-            }
-            let cleaned_tok = tok.replace('^', "").replace('\\', "/");
-            let base = cleaned_tok.rsplit('/').next().unwrap_or(&cleaned_tok);
-            if matches!(
-                base,
-                "env" | "command" | "builtin" | "nohup" | "time" | "exec" | "nice" | "stdbuf"
-            ) {
-                idx += 1;
-                while idx < tokens.len() {
-                    let next = tokens[idx];
-                    if matches!(next, "-u" | "-c" | "-n" | "--unset") {
-                        idx += 2;
-                    } else if next.starts_with('-') {
-                        idx += 1;
-                    } else {
-                        break;
-                    }
-                }
-                continue;
-            }
-            if base == "timeout" {
-                idx += 1;
-                while idx < tokens.len() && tokens[idx].starts_with('-') {
-                    idx += 1;
-                }
-                if idx < tokens.len()
-                    && tokens[idx]
-                        .trim_end_matches(['s', 'm', 'h', 'd'])
-                        .chars()
-                        .all(|c| c.is_ascii_digit() || c == '.')
-                {
-                    idx += 1;
-                }
-                continue;
-            }
-            break;
-        }
-        let Some(&cmd_tok) = tokens.get(idx) else {
-            continue;
-        };
-        let stripped_cmd = cmd_tok
-            .trim_matches(|c| matches!(c, '(' | '{' | ')' | '}' | '"' | '\''))
-            .replace('^', "");
-        let first_owned = stripped_cmd
-            .trim_start_matches('\\')
-            .rsplit(['/', '\\'])
-            .next()
-            .unwrap_or(&stripped_cmd)
-            .to_string();
-        let first = first_owned.as_str();
-        let rest = &tokens[idx + 1..];
-        if matches!(
-            first,
-            "sudo" | "su" | "doas" | "mkfs" | "fdisk" | "parted" | "format-volume" | "clear-disk"
-        ) {
-            return Some(format!(
-                "privileged or disk-formatting command `{first}` is blocked by hard-deny policy"
-            ));
-        }
-        if matches!(first, "remove-item" | "ri") {
-            let has_recurse = rest
-                .iter()
-                .any(|t| matches!(*t, "-r" | "-recurse" | "-rec"));
-            let has_force = rest.iter().any(|t| matches!(*t, "-f" | "-fo" | "-force"));
-            let has_dangerous_target = rest
-                .iter()
-                .any(|t| is_root_or_home_target(t.trim_matches(['"', '\''])));
-            if has_recurse && has_force && has_dangerous_target {
-                return Some(
-                    "destructive PowerShell recursive delete (`Remove-Item -Recurse -Force`) is blocked by hard-deny policy"
-                        .to_string(),
-                );
-            }
-        }
-        if matches!(first, "del" | "erase" | "rd" | "rmdir") {
-            let has_s = rest.iter().any(|t| *t == "/s" || t.contains("/s/"));
-            let has_q = rest.iter().any(|t| *t == "/q" || t.contains("/q"));
-            let has_dangerous_target = rest.iter().any(|t| {
-                let target = t.trim_matches(['"', '\'']);
-                is_root_or_home_target(target) || matches!(target, "*" | "*.*")
-            });
-            if has_s && has_q && has_dangerous_target {
-                return Some(
-                    "destructive Windows recursive delete (`del/rd /s /q`) is blocked by hard-deny policy"
-                        .to_string(),
-                );
-            }
-        }
-        if first == "rm" {
-            let mut has_recursive = false;
-            let mut has_force = false;
-            let mut end_of_flags = false;
-            let mut has_dangerous_target = false;
-            for &t in rest {
-                if !end_of_flags && t == "--" {
-                    end_of_flags = true;
-                    continue;
-                }
-                if !end_of_flags && t.starts_with("--") {
-                    if t == "--recursive" {
-                        has_recursive = true;
-                    } else if t == "--force" {
-                        has_force = true;
-                    }
-                    continue;
-                }
-                if !end_of_flags && t.starts_with('-') && t.len() > 1 {
-                    if t[1..].contains('r') {
-                        has_recursive = true;
-                    }
-                    if t[1..].contains('f') {
-                        has_force = true;
-                    }
-                    continue;
-                }
-                let trimmed_target = t.trim_matches(['"', '\'']);
-                if is_root_or_home_target(trimmed_target) {
-                    has_dangerous_target = true;
-                }
-            }
-            if has_recursive && has_force && has_dangerous_target {
-                return Some(
-                    "destructive root/home recursive delete (`rm -rf`) is blocked by hard-deny policy"
-                        .to_string(),
-                );
-            }
-        }
-        if first == "dd"
-            && rest
-                .iter()
-                .any(|t| t.trim_matches(['"', '\'']).starts_with("of=/dev/"))
-        {
-            return Some(
-                "raw block-device write (`dd of=/dev/...`) is blocked by hard-deny policy"
-                    .to_string(),
-            );
+    for seg in &segments {
+        let tokens = tokenize_shell_segment(seg);
+        let token_refs: Vec<&str> = tokens.iter().map(String::as_str).collect();
+        if let Some(reason) = check_hard_deny_tokens(&token_refs) {
+            return Some(reason);
         }
     }
     None
@@ -498,6 +596,15 @@ fn is_root_or_home_target(target: &str) -> bool {
 }
 
 pub(crate) fn has_unquoted_redirect_or_substitution(command: &str) -> bool {
+    has_unquoted_redirect_or_substitution_with_mode(command, true)
+        || (should_apply_cmd_dialect(command)
+            && has_unquoted_redirect_or_substitution_with_mode(command, false))
+}
+
+fn has_unquoted_redirect_or_substitution_with_mode(
+    command: &str,
+    single_quotes_quote: bool,
+) -> bool {
     let chars: Vec<char> = command.chars().collect();
     let mut i = 0usize;
     let mut in_single = false;
@@ -520,7 +627,7 @@ pub(crate) fn has_unquoted_redirect_or_substitution(command: &str) -> bool {
             i += 1;
             continue;
         }
-        if !in_double && ch == '\'' {
+        if single_quotes_quote && !in_double && ch == '\'' {
             in_single = true;
             i += 1;
             continue;
@@ -544,365 +651,86 @@ pub(crate) fn has_unquoted_redirect_or_substitution(command: &str) -> bool {
     false
 }
 
-/// Returns `true` if a `shell` invocation is strictly read-only and safe to auto-allow without
-/// prompting (eliminating approval fatigue for everyday diagnostic commands like `git status`,
-/// `git diff`, `git log`, `rg`, `ls`, `dir`, `rustc --version`).
-pub fn is_safe_readonly_shell_command(arguments: &Value, extra_deny_paths: &[String]) -> bool {
-    if arguments.get("argv").is_some() {
-        return false;
-    }
-    if arguments
-        .get("env")
-        .and_then(Value::as_object)
-        .is_some_and(|m| !m.is_empty())
-    {
-        return false;
-    }
-    let Some(cmd) = arguments.get("command").and_then(Value::as_str) else {
-        return false;
-    };
-    let trimmed = cmd.trim();
-    if trimmed.is_empty() || trimmed.contains('\0') {
-        return false;
-    }
-    // Fail-closed on any redirection operator (`>` / `<`) anywhere in the command (even inside
-    // single quotes, because Windows `cmd.exe` does not treat `'` as a quoting delimiter), as well
-    // as any command substitution (`$(...)` or backticks).
-    if trimmed.contains('>')
-        || trimmed.contains('<')
-        || has_unquoted_redirect_or_substitution(trimmed)
-    {
-        return false;
-    }
-    let posix_subcmds = split_shell_subcommands_with_mode(trimmed, true);
-    let cmd_subcmds = split_shell_subcommands_with_mode(trimmed, false);
-    if posix_subcmds.is_empty() || cmd_subcmds.is_empty() {
-        return false;
-    }
-    posix_subcmds
-        .iter()
-        .all(|seg| is_single_readonly_subcommand(seg, extra_deny_paths))
-        && cmd_subcmds
-            .iter()
-            .all(|seg| is_single_readonly_subcommand(seg, extra_deny_paths))
-}
-
-fn is_safe_workspace_relative_arg(raw: &str) -> bool {
-    let tok = raw.trim_matches(['"', '\'']);
-    if tok.is_empty() {
-        return true;
-    }
-    if tok.starts_with(['/', '\\', '~']) {
-        return false;
-    }
-    if tok.len() >= 2 && tok.as_bytes()[0].is_ascii_alphabetic() && tok.as_bytes()[1] == b':' {
-        return false;
-    }
-    if tok.contains('$')
-        || tok.contains('%')
-        || tok.contains('*')
-        || tok.contains('?')
-        || tok.contains('[')
-    {
-        return false;
-    }
-    !tok.split(['/', '\\']).any(|seg| seg == "..")
-}
-
-fn is_single_readonly_subcommand(seg: &str, extra_deny_paths: &[String]) -> bool {
-    let tokens: Vec<&str> = seg.split_whitespace().collect();
-    let Some(&raw_cmd) = tokens.first() else {
-        return false;
-    };
-    let rest = &tokens[1..];
-    for &tok in rest {
-        let cleaned = tok.trim_matches(['"', '\'']);
-        let norm = normalize_path_for_match(cleaned);
-        if !norm.is_empty() && match_sensitive_path(&norm, extra_deny_paths).is_some() {
-            return false;
-        }
-        if let Some((_, rhs)) = cleaned.rsplit_once(':') {
-            let rhs_norm = normalize_path_for_match(rhs);
-            if !rhs_norm.is_empty() && match_sensitive_path(&rhs_norm, extra_deny_paths).is_some() {
-                return false;
+/// Quote-aware tokenization of a single shell subcommand segment (preserving spaces inside
+/// quotes and stripping benign fd-duplication tokens such as `2>&1` / `1>&2`).
+pub(super) fn tokenize_shell_segment(seg: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let chars: Vec<char> = seg.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            } else {
+                cur.push(ch);
             }
-        }
-    }
-    let base = raw_cmd
-        .trim_matches(['"', '\''])
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(raw_cmd)
-        .to_ascii_lowercase();
-    let base = base
-        .strip_suffix(".exe")
-        .or_else(|| base.strip_suffix(".cmd"))
-        .or_else(|| base.strip_suffix(".bat"))
-        .unwrap_or(&base);
-
-    if base == "sort" {
-        // `sort -o <file>` / `sort --output=<file>` writes to disk.
-        let writes_output = rest.iter().any(|t| {
-            let l = t.to_ascii_lowercase();
-            l == "-o" || l.starts_with("-o") || l == "--output" || l.starts_with("--output=")
-        });
-        return !writes_output
-            && rest
-                .iter()
-                .filter(|t| !t.starts_with('-'))
-                .all(|t| is_safe_workspace_relative_arg(t));
-    }
-
-    if base == "uniq" {
-        let mut positional = 0usize;
-        for &t in rest {
-            if t.starts_with('-') {
-                continue;
-            }
-            if !is_safe_workspace_relative_arg(t) {
-                return false;
-            }
-            positional += 1;
-            if positional > 1 {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    if matches!(base, "rg" | "grep" | "findstr") {
-        let mut saw_pattern = false;
-        let mut end_of_flags = false;
-        for &t in rest {
-            if base == "rg" {
-                let l = t.to_ascii_lowercase();
-                if l == "--pre"
-                    || l.starts_with("--pre=")
-                    || l == "--pre-glob"
-                    || l.starts_with("--pre-glob=")
-                {
-                    return false;
-                }
-            }
-            if !end_of_flags && t == "--" {
-                end_of_flags = true;
-                continue;
-            }
-            if !end_of_flags && t.starts_with('-') {
-                continue;
-            }
-            if !saw_pattern {
-                saw_pattern = true;
-                continue;
-            }
-            if !is_safe_workspace_relative_arg(t) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    if matches!(
-        base,
-        "ls" | "dir"
-            | "tree"
-            | "cat"
-            | "type"
-            | "head"
-            | "tail"
-            | "wc"
-            | "cut"
-            | "tr"
-            | "stat"
-            | "file"
-            | "nl"
-    ) {
-        return rest
-            .iter()
-            .filter(|t| !t.starts_with('-'))
-            .all(|t| is_safe_workspace_relative_arg(t));
-    }
-
-    if matches!(
-        base,
-        "pwd"
-            | "echo"
-            | "printf"
-            | "which"
-            | "where"
-            | "uname"
-            | "whoami"
-            | "hostname"
-            | "date"
-            | "true"
-            | "false"
-            | "test"
-            | "["
-            | "basename"
-            | "dirname"
-            | "realpath"
-            | "readlink"
-    ) {
-        return true;
-    }
-
-    if base == "git" {
-        return is_readonly_git_invocation(rest);
-    }
-
-    if base == "cargo" {
-        return is_readonly_cargo_invocation(rest);
-    }
-
-    if matches!(
-        base,
-        "rustc"
-            | "rustup"
-            | "node"
-            | "npm"
-            | "pnpm"
-            | "yarn"
-            | "python"
-            | "python3"
-            | "pip"
-            | "go"
-            | "java"
-            | "javac"
-            | "dotnet"
-            | "gcc"
-            | "clang"
-            | "make"
-            | "cmake"
-    ) {
-        return rest.len() == 1 && matches!(rest[0], "--version" | "-V" | "-v" | "version");
-    }
-
-    false
-}
-
-/// Strictly verify read-only `cargo` invocations (`cargo --version`, `cargo fmt --check`,
-/// `cargo metadata`, `cargo tree`, `cargo pkgid`, `cargo locate-project`, `cargo read-manifest`)
-/// while rejecting `build.rs`-executing subcommands (`check`, `clippy`) and `--config` overrides.
-fn is_readonly_cargo_invocation(args: &[&str]) -> bool {
-    let mut idx = 0usize;
-    // Skip optional toolchain override (`+stable`, `+nightly`) and global read-only flags.
-    while idx < args.len() {
-        let tok = args[idx];
-        if tok.starts_with('+')
-            || matches!(
-                tok,
-                "--locked" | "--offline" | "--frozen" | "-q" | "--quiet" | "-v" | "-vv"
-            )
-        {
-            idx += 1;
+            i += 1;
             continue;
         }
-        break;
-    }
-    let Some(&sub) = args.get(idx) else {
-        return false;
-    };
-    let sub_args = &args[idx + 1..];
-    if args
-        .iter()
-        .any(|a| *a == "--config" || a.starts_with("--config="))
-    {
-        return false;
-    }
-    for w in sub_args.windows(2) {
-        if w[0] == "--manifest-path" && !is_safe_workspace_relative_arg(w[1]) {
-            return false;
-        }
-    }
-    if sub_args.iter().any(|a| {
-        a.strip_prefix("--manifest-path=")
-            .is_some_and(|p| !is_safe_workspace_relative_arg(p))
-    }) {
-        return false;
-    }
-    match sub {
-        "--version" | "-V" | "version" => sub_args.is_empty(),
-        "fmt" => {
-            // `cargo fmt` only counts as read-only when `--check` is explicitly passed.
-            sub_args.contains(&"--check")
-        }
-        "metadata" | "tree" | "pkgid" | "locate-project" | "read-manifest" => {
-            !sub_args.iter().any(|a| {
-                matches!(
-                    *a,
-                    "--fix" | "--allow-dirty" | "--allow-staged" | "--allow-no-vcs"
-                )
-            })
-        }
-        _ => false,
-    }
-}
-
-fn is_readonly_git_invocation(args: &[&str]) -> bool {
-    let mut idx = 0usize;
-    while idx < args.len() {
-        let tok = args[idx];
-        if matches!(
-            tok,
-            "-C" | "-c" | "--config" | "--config-env" | "--exec-path" | "--git-dir" | "--work-tree"
-        ) || tok.starts_with("-c")
-            || tok.starts_with("-C")
-            || tok.starts_with("--config=")
-            || tok.starts_with("--config-env=")
-            || tok.starts_with("--exec-path=")
-            || tok.starts_with("--git-dir=")
-            || tok.starts_with("--work-tree=")
-        {
-            return false;
-        }
-        if matches!(tok, "--no-pager" | "-P" | "--paginate") {
-            idx += 1;
+        if in_double {
+            if ch == '\\' && i + 1 < chars.len() && matches!(chars[i + 1], '"' | '\\' | '$') {
+                cur.push(chars[i + 1]);
+                i += 2;
+                continue;
+            }
+            if ch == '"' {
+                in_double = false;
+            } else {
+                cur.push(ch);
+            }
+            i += 1;
             continue;
         }
-        break;
-    }
-    let Some(&sub) = args.get(idx) else {
-        return false;
-    };
-    let sub_args = &args[idx + 1..];
-    // Reject git flags that execute external helpers, read outside repo, or write output files.
-    if sub_args.iter().any(|a| {
-        matches!(
-            *a,
-            "--ext-diff"
-                | "--textconv"
-                | "--output"
-                | "--upload-pack"
-                | "--receive-pack"
-                | "--no-index"
-        ) || a.starts_with("--output=")
-            || a.starts_with("--upload-pack=")
-            || a.starts_with("--receive-pack=")
-    }) {
-        return false;
-    }
-    match sub {
-        "status" | "diff" | "log" | "show" | "rev-parse" | "ls-files" | "ls-tree" | "describe"
-        | "blame" | "shortlog" | "grep" | "--version" | "version" => true,
-        "branch" => !sub_args.iter().any(|a| {
-            matches!(
-                *a,
-                "-d" | "-D"
-                    | "-m"
-                    | "-M"
-                    | "-c"
-                    | "-C"
-                    | "-f"
-                    | "--delete"
-                    | "--move"
-                    | "--copy"
-                    | "--force"
-            ) || !a.starts_with('-')
-        }),
-        "tag" => sub_args.is_empty() || sub_args.iter().all(|a| matches!(*a, "-l" | "--list")),
-        "remote" => {
-            sub_args.is_empty() || sub_args.iter().all(|a| matches!(*a, "-v" | "--verbose"))
+        if ch == '\'' {
+            in_single = true;
+            i += 1;
+            continue;
         }
-        _ => false,
+        if ch == '"' {
+            in_double = true;
+            i += 1;
+            continue;
+        }
+        if ch.is_whitespace() {
+            if !cur.is_empty() {
+                tokens.push(std::mem::take(&mut cur));
+            }
+            i += 1;
+            continue;
+        }
+        cur.push(ch);
+        i += 1;
     }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    tokens.retain(|t| !matches!(t.as_str(), "2>&1" | "1>&2" | ">&1" | ">&2"));
+    tokens
+}
+
+pub(super) fn extract_shell_argv(arguments: &Value) -> Option<Result<Vec<String>, &'static str>> {
+    let raw = arguments.get("argv")?;
+    if raw.is_null() {
+        return None;
+    }
+    if let Some(items) = raw.as_array() {
+        let mut out = Vec::with_capacity(items.len());
+        for item in items {
+            let Some(s) = item.as_str() else {
+                return Some(Err("malformed shell argv must be a string array"));
+            };
+            out.push(s.to_string());
+        }
+        return Some(Ok(out));
+    }
+    if let Some(text) = raw.as_str() {
+        if let Ok(parsed) = serde_json::from_str::<Vec<String>>(text.trim()) {
+            return Some(Ok(parsed));
+        }
+    }
+    Some(Err("malformed shell argv must be a string array"))
 }

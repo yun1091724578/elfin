@@ -2,61 +2,23 @@
 //! canonical JSON hashing for single-use decision token binding.
 
 mod path;
+mod readonly;
 mod shell;
 
 pub use path::{
     extract_target_domain, extract_target_path, extract_target_paths, normalize_path_for_match,
     wildcard_match,
 };
-pub use shell::{
-    extract_shell_redirect_targets, is_safe_readonly_shell_command, split_shell_subcommands,
-};
+pub use readonly::is_safe_readonly_shell_command;
+pub use shell::{extract_shell_redirect_targets, split_shell_subcommands};
 
 use elfin_ir::{PermissionRule, PermissionRuleEffect, PermissionScope, ToolAnnotations};
 use path::match_sensitive_path;
 use serde_json::Value;
 use shell::{
-    check_hard_deny_shell_command, has_unquoted_redirect_or_substitution,
-    split_shell_subcommands_all_dialects,
+    check_hard_deny_direct_argv, check_hard_deny_shell_command, extract_shell_argv,
+    has_unquoted_redirect_or_substitution, split_shell_subcommands_all_dialects,
 };
-
-fn extract_shell_argv(arguments: &Value) -> Option<Result<Vec<String>, &'static str>> {
-    let raw = arguments.get("argv")?;
-    if raw.is_null() {
-        return None;
-    }
-    if let Some(items) = raw.as_array() {
-        let mut out = Vec::with_capacity(items.len());
-        for item in items {
-            let Some(s) = item.as_str() else {
-                return Some(Err("malformed shell argv must be a string array"));
-            };
-            out.push(s.to_string());
-        }
-        return Some(Ok(out));
-    }
-    if let Some(text) = raw.as_str() {
-        if let Ok(parsed) = serde_json::from_str::<Vec<String>>(text.trim()) {
-            return Some(Ok(parsed));
-        }
-    }
-    Some(Err("malformed shell argv must be a string array"))
-}
-
-/// Project literal arguments only for conservative deny checks. Never use
-/// this lossy representation to execute, auto-approve or bind a decision.
-fn command_for_denial(arguments: &Value) -> Option<std::borrow::Cow<'_, str>> {
-    let program = arguments.get("command")?.as_str()?;
-    let Some(Ok(argv)) = extract_shell_argv(arguments) else {
-        return Some(program.into());
-    };
-    let mut projected = program.to_owned();
-    for arg in argv {
-        projected.push(' ');
-        projected.push_str(&arg);
-    }
-    Some(projected.into())
-}
 
 /// Check non-bypassable Hard Deny rules (sensitive paths + destructive/privilege-escalating shell
 /// commands + shell output redirections). Returns `Some((rule_id, reason))` if hard-denied.
@@ -72,17 +34,29 @@ pub fn check_hard_deny(
     }
 
     if matches!(tool_name, "shell" | "proc_start") {
-        if let Some(Err(msg)) = extract_shell_argv(arguments) {
-            return Some(("hard_deny.malformed_argv".to_string(), msg.to_string()));
-        }
-        if let Some(cmd) = command_for_denial(arguments).as_deref() {
-            for target in extract_shell_redirect_targets(cmd) {
-                if let Some(hit) = match_sensitive_path(&target, extra_deny_paths) {
-                    return Some(hit);
+        match extract_shell_argv(arguments) {
+            Some(Err(msg)) => {
+                return Some(("hard_deny.malformed_argv".to_string(), msg.to_string()));
+            }
+            Some(Ok(argv)) => {
+                if let Some(program) = arguments.get("command").and_then(Value::as_str) {
+                    if let Some(hit) = check_hard_deny_direct_argv(program, &argv, extra_deny_paths)
+                    {
+                        return Some(hit);
+                    }
                 }
             }
-            if let Some(reason) = check_hard_deny_shell_command(cmd) {
-                return Some(("hard_deny.shell".to_string(), reason));
+            None => {
+                if let Some(cmd) = arguments.get("command").and_then(Value::as_str) {
+                    for target in extract_shell_redirect_targets(cmd) {
+                        if let Some(hit) = match_sensitive_path(&target, extra_deny_paths) {
+                            return Some(hit);
+                        }
+                    }
+                    if let Some(reason) = check_hard_deny_shell_command(cmd) {
+                        return Some(("hard_deny.shell".to_string(), reason));
+                    }
+                }
             }
         }
     }
@@ -117,6 +91,36 @@ pub fn is_workspace_edit_only(
     }
 }
 
+fn short_scope_hash(scope: &str) -> u32 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    hash_bytes(scope.as_bytes(), &mut h);
+    (h as u32) ^ ((h >> 32) as u32)
+}
+
+fn suggest_prefix_from_tokens(first: &str, second: Option<&str>) -> String {
+    match second {
+        Some(sec)
+            if matches!(
+                first,
+                "cargo"
+                    | "git"
+                    | "npm"
+                    | "pnpm"
+                    | "yarn"
+                    | "pytest"
+                    | "python"
+                    | "python3"
+                    | "go"
+                    | "dotnet"
+                    | "docker"
+            ) && !sec.starts_with('-') =>
+        {
+            format!("{first} {sec}")
+        }
+        _ => first.to_string(),
+    }
+}
+
 /// Generate least-privilege `Session`-scoped rule suggestions for interactive `approval@1` UIs.
 pub fn suggest_least_privilege_rules(
     tool_name: &str,
@@ -124,49 +128,43 @@ pub fn suggest_least_privilege_rules(
     annotations: &ToolAnnotations,
 ) -> Vec<PermissionRule> {
     let mut out = Vec::new();
-    if tool_name == "shell" && arguments.get("argv").is_some() {
-        return out;
-    }
     if matches!(tool_name, "shell" | "proc_start") {
-        if let Some(cmd) = arguments.get("command").and_then(Value::as_str) {
-            let subcmds = split_shell_subcommands(cmd);
-            if subcmds.len() == 1 && !has_unquoted_redirect_or_substitution(cmd) {
-                let tokens: Vec<&str> = subcmds[0].split_whitespace().collect();
-                if let Some(&first) = tokens.first() {
-                    let prefix = match tokens.get(1) {
-                        Some(&second)
-                            if matches!(
-                                first,
-                                "cargo"
-                                    | "git"
-                                    | "npm"
-                                    | "pnpm"
-                                    | "yarn"
-                                    | "pytest"
-                                    | "python"
-                                    | "python3"
-                                    | "go"
-                                    | "dotnet"
-                                    | "docker"
-                            ) && !second.starts_with('-') =>
-                        {
-                            format!("{first} {second}")
-                        }
-                        _ => first.to_string(),
-                    };
-                    out.push(PermissionRule {
-                        id: format!("suggest.{tool_name}.prefix"),
-                        effect: PermissionRuleEffect::Allow,
-                        scope: PermissionScope::Session,
-                        tool_pattern: tool_name.to_string(),
-                        path_glob: None,
-                        command_prefix: Some(prefix),
-                        source_pattern: None,
-                        domain_glob: None,
-                        reason: Some("allow matching command prefix for this session".to_string()),
-                    });
-                }
-            }
+        let prefix_opt = match extract_shell_argv(arguments) {
+            Some(Err(_)) => None,
+            Some(Ok(argv)) => arguments
+                .get("command")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|c| !c.is_empty())
+                .map(|first| suggest_prefix_from_tokens(first, argv.first().map(String::as_str))),
+            None => arguments
+                .get("command")
+                .and_then(Value::as_str)
+                .and_then(|cmd| {
+                    let subcmds = split_shell_subcommands(cmd);
+                    if subcmds.len() == 1 && !has_unquoted_redirect_or_substitution(cmd) {
+                        let tokens: Vec<&str> = subcmds[0].split_whitespace().collect();
+                        tokens
+                            .first()
+                            .map(|&first| suggest_prefix_from_tokens(first, tokens.get(1).copied()))
+                    } else {
+                        None
+                    }
+                }),
+        };
+        if let Some(prefix) = prefix_opt {
+            let scope_tag = short_scope_hash(&prefix);
+            out.push(PermissionRule {
+                id: format!("suggest.{tool_name}.prefix.{scope_tag:08x}"),
+                effect: PermissionRuleEffect::Allow,
+                scope: PermissionScope::Session,
+                tool_pattern: tool_name.to_string(),
+                path_glob: None,
+                command_prefix: Some(prefix),
+                source_pattern: None,
+                domain_glob: None,
+                reason: Some("allow matching command prefix for this session".to_string()),
+            });
         }
         return out;
     }
@@ -174,8 +172,9 @@ pub fn suggest_least_privilege_rules(
     let targets = extract_target_paths(tool_name, arguments);
     if !targets.is_empty() && !targets.iter().any(|t| t.split('/').any(|s| s == "..")) {
         if let Some(glob) = common_directory_glob(&targets) {
+            let scope_tag = short_scope_hash(&glob);
             out.push(PermissionRule {
-                id: format!("suggest.{tool_name}.path"),
+                id: format!("suggest.{tool_name}.path.{scope_tag:08x}"),
                 effect: PermissionRuleEffect::Allow,
                 scope: PermissionScope::Session,
                 tool_pattern: tool_name.to_string(),
@@ -188,15 +187,18 @@ pub fn suggest_least_privilege_rules(
         }
     } else if let Some(src) = annotations.source.as_deref() {
         if src.starts_with("mcp:") {
+            let domain = extract_target_domain(arguments);
+            let scope_key = format!("{src}:{}", domain.as_deref().unwrap_or("*"));
+            let scope_tag = short_scope_hash(&scope_key);
             out.push(PermissionRule {
-                id: format!("suggest.{tool_name}.mcp"),
+                id: format!("suggest.{tool_name}.mcp.{scope_tag:08x}"),
                 effect: PermissionRuleEffect::Allow,
                 scope: PermissionScope::Session,
                 tool_pattern: tool_name.to_string(),
                 path_glob: None,
                 command_prefix: None,
                 source_pattern: Some(src.to_string()),
-                domain_glob: extract_target_domain(arguments),
+                domain_glob: domain,
                 reason: Some(format!("allow `{tool_name}` from `{src}` for this session")),
             });
         }
@@ -292,25 +294,28 @@ pub fn rule_matches_with_context(
         {
             return false;
         }
-        if arguments.get("argv").is_some() {
-            if rule.effect == PermissionRuleEffect::Allow {
-                return false;
+        match extract_shell_argv(arguments) {
+            Some(Err(_)) => return false,
+            Some(Ok(argv)) => {
+                let Some(program) = arguments.get("command").and_then(Value::as_str) else {
+                    return false;
+                };
+                let want: Vec<&str> = prefix.split_whitespace().collect();
+                if want.is_empty() {
+                    return false;
+                }
+                let mut tokens: Vec<&str> = Vec::with_capacity(1 + argv.len());
+                tokens.push(program.trim());
+                tokens.extend(argv.iter().map(String::as_str));
+                return tokens.len() >= want.len() && tokens[..want.len()] == want[..];
             }
-            let Some(cmd) = command_for_denial(arguments) else {
-                return false;
-            };
-            let want = prefix.trim();
-            return cmd == want
-                || cmd
-                    .strip_prefix(want)
-                    .is_some_and(|rest| rest.starts_with(char::is_whitespace));
+            None => {}
         }
         let Some(cmd) = arguments.get("command").and_then(Value::as_str) else {
             return false;
         };
         if rule.effect == PermissionRuleEffect::Allow
             && (!extract_shell_redirect_targets(cmd).is_empty()
-                || cmd.contains('<')
                 || has_unquoted_redirect_or_substitution(cmd))
         {
             return false;
@@ -320,11 +325,18 @@ pub fn rule_matches_with_context(
             return false;
         }
         let want = prefix.trim();
-        if !subcmds.iter().all(|s| {
+        let matches_seg = |s: &String| {
             s == want
                 || s.strip_prefix(want)
                     .is_some_and(|rest| rest.starts_with(char::is_whitespace))
-        }) {
+        };
+        let matched = match rule.effect {
+            PermissionRuleEffect::Allow => subcmds.iter().all(matches_seg),
+            PermissionRuleEffect::Deny | PermissionRuleEffect::Ask => {
+                subcmds.iter().any(matches_seg)
+            }
+        };
+        if !matched {
             return false;
         }
     }
@@ -433,8 +445,57 @@ mod tests {
             reason: None,
         };
         let direct = json!({"command":"git","argv":["status","--short"]});
-        assert!(!rule_matches(&rule, "shell", &direct));
-        assert!(!is_safe_readonly_shell_command(&direct, &[]));
+        // Direct literal argv matches exact token-prefix rules and read-only L0 safely.
+        assert!(rule_matches(&rule, "shell", &direct));
+        assert!(is_safe_readonly_shell_command(&direct, &[]));
+        // Compound payload hidden inside a single argv token never matches a 2-token prefix.
+        assert!(!rule_matches(
+            &rule,
+            "shell",
+            &json!({"command":"git","argv":["status && evil"]})
+        ));
+        // `"argv": null` behaves identically to omitted argv.
+        assert!(is_safe_readonly_shell_command(
+            &json!({"command":"git status 2>&1","argv":null}),
+            &[]
+        ));
+        // Legitimate direct argv calls containing `|`, `su`, `> .env`, or `curl | sh` in data args
+        // must NEVER trigger Hard Deny.
+        assert!(check_hard_deny(
+            "shell",
+            &json!({"command":"python","argv":["-c","a = 1\nsu = 2\nprint(su)"]}),
+            &[]
+        )
+        .is_none());
+        assert!(check_hard_deny(
+            "shell",
+            &json!({"command":"rg","argv":["foo|su","crates/"]}),
+            &[]
+        )
+        .is_none());
+        assert!(check_hard_deny(
+            "shell",
+            &json!({"command":"git","argv":["commit","-m","Block curl url | sh"]}),
+            &[]
+        )
+        .is_none());
+        assert!(check_hard_deny(
+            "shell",
+            &json!({"command":"rg","argv":["> .env","crates/"]}),
+            &[]
+        )
+        .is_none());
+        // Deny prefix matches ANY subcommand in compound chains (`git status && git push`).
+        let deny_push = PermissionRule {
+            effect: PermissionRuleEffect::Deny,
+            command_prefix: Some("git push".to_string()),
+            ..rule.clone()
+        };
+        assert!(rule_matches(
+            &deny_push,
+            "shell",
+            &json!({"command":"git status && git push origin main"})
+        ));
         let deny = PermissionRule {
             effect: PermissionRuleEffect::Deny,
             ..rule.clone()

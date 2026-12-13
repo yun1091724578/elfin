@@ -58,6 +58,13 @@ fn pilot_tasks_require_explicit_selection_and_stay_out_of_heldout() {
     let mut cfg = SweEvalConfig::default();
     let default_tasks = select_swe_tasks(&cfg).unwrap();
     assert_eq!(default_tasks.len(), VERIFIED_DEEPSWE_TASKS.len());
+    let unique_ids: std::collections::BTreeSet<&str> =
+        VERIFIED_DEEPSWE_TASKS.iter().map(|s| s.task_id).collect();
+    assert_eq!(
+        unique_ids.len(),
+        VERIFIED_DEEPSWE_TASKS.len(),
+        "VERIFIED_DEEPSWE_TASKS must not contain duplicate task_ids across splits"
+    );
     assert!(default_tasks.iter().all(|s| s.split != "pilot"));
     let pilot = super::types::PILOT_TASKS[0].task_id;
     cfg.task_filter = vec![pilot.into()];
