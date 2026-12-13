@@ -59,3 +59,14 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo run --locked -p xtask -- verify-toolchain 1.98.1
       - run: cargo run --locked -p xtask -- test
+
+  windows-package:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1
+      - run: cargo run --locked -p xtask -- verify-toolchain 1.98.1
+      - run: python -B -X utf8 -m unittest discover -s eval-harness -p "test_*.py"
+      - run: rustc eval-harness/sandbox_mcp_fixture.rs -o "$env:RUNNER_TEMP/fixture.exe"
+      - run: python -B -X utf8 eval-harness/package_release.py "$env:RUNNER_TEMP/packages" --mcp-fixture "$env:RUNNER_TEMP/fixture.exe"

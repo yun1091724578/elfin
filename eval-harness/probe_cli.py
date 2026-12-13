@@ -46,6 +46,9 @@ class Stub(BaseHTTPRequestHandler):
             }
             for d, f in [(delta, None), ({}, reason)]
         ]
+        self.send_sse(chunks)
+
+    def send_sse(self, chunks):
         data = (
             "".join("data: " + json.dumps(c) + "\n\n" for c in chunks)
             + "data: [DONE]\n\n"

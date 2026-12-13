@@ -213,3 +213,23 @@ cargo build --release --locked -p elfin-tools --bin elfin-tools-worker
 .\cargo.cmd run --locked --offline -p elfin-eval -- --swe-eval --swe-split dev --concurrency 3
 .\cargo.cmd run --locked --offline -p elfin-eval -- --swe-meta-rsi
 ```
+
+## Windows 候选包与升级
+
+在源码目录使用 `elfin.cmd` 时，启动器会先用锁定依赖增量构建 release 版 CLI 与工具进程。构建失败就停止。日常使用可直接解压发布包，把 `elfin.exe` 和 `elfin-tools-worker.exe` 放在同一目录，执行 `elfin.exe --version` 检查版本。升级时解压到新目录，再切换启动路径。保留旧目录可供回退。沿用原工作区与会话目录，先备份会话再用 `--resume` 验证。该选项会发起一次模型调用，后续每个 `-p` 还会分别发起请求。
+
+在干净的 Windows 源码目录生成本地候选包，输出目录须在仓库外。
+
+```powershell
+python -B -X utf8 eval-harness/package_release.py ../packages --cargo .\cargo.cmd
+```
+
+脚本使用同一次构建产生的两个程序，记录 Git 提交及文件 SHA-256。解压后校验内容，运行本地模拟服务、两种工具模式、会话迁移路径、审阅与批次中断探针。传入 `--mcp-fixture` 可同时运行沙箱探针，Windows CI 会构建该夹具。清单用于核对文件一致性，不提供签名认证。
+
+## 脚本与预算
+
+脚本模式下，截断、内容过滤、拒答、暂停或尚有未应用指令会返回非零退出码，停止后续 `-p`。JSON 保留原始引擎事件与结束原因。退出码为零只表示正常结束，任务交付仍需独立验收。交互中未应用的文本会显示给用户，需自行决定是否重发。
+
+`--max-cost-usd` 按单次运行的估算费用控制下一次模型调用。需要已知输入输出价格和可用用量。单次调用可超出余额，已准入且计量完整的本轮工具仍可执行。该参数无法保证实际账单上限。缺少输入总量时缓存命中率显示 `n/a`。
+
+多文件补丁在写入前校验整组路径。写入按文件发布，失败时逆序尝试恢复，遇到检测出的外部修改会保留现场并报告。使用者应检查未恢复路径。此过程不提供跨文件隔离或崩溃恢复。
