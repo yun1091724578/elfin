@@ -1,27 +1,26 @@
-//! Atomic multi-file `apply_patch` tool (Codex-compatible patch envelope).
+//! Validated multi-file `apply_patch` tool (Codex-compatible patch envelope).
 //!
 //! Supports creating, updating (multi-hunk), and deleting multiple workspace files in a single
-//! tool invocation using a strict two-phase transaction:
+//! tool invocation using a preflight and compensating writes:
 //! 1. **Validate & Plan (zero disk writes)**: parse all file operations, verify workspace sandbox
 //!    confinement, `max_file_bytes`, `ReadLedger` read-before-edit & external-modification conflict
 //!    checks, BOM/CRLF preservation, and exact hunk matching across every file. If any hunk or
 //!    file fails validation, zero files are modified on disk.
-//! 2. **Commit**: atomically write/create/delete each planned file and synchronize `ReadLedger`.
+//! 2. **Commit**: compensate earlier writes on failure, then synchronize `ReadLedger`.
 
 use crate::config::ToolsPluginConfig;
 use crate::error::ToolExecOutcome;
+use crate::fs_tools::patch_commit::{commit, Change};
 use crate::fs_tools::{
-    commit_encoded_edit, create_new_file_atomically, detect_file_eol, encode_edit_text, fnv1a64,
-    is_binary_bytes, normalize_lf, read_regular_file_bounded, FileEol, ReadBoundedError,
-    ScopedReadLedger,
+    detect_file_eol, encode_edit_text, fnv1a64, is_binary_bytes, normalize_lf,
+    read_regular_file_bounded, FileEol, ReadBoundedError, ScopedReadLedger,
 };
 use crate::sandbox::WorkspaceSandbox;
 use corin::core::CancelToken;
-use elfin_ir::{ToolDefinition, ToolExecutionOutput, ToolResultDetails, ToolSpec};
+use elfin_ir::{ToolDefinition, ToolExecutionOutput, ToolSpec};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashSet;
-use std::path::PathBuf;
 
 const MAX_PATCH_FILES: usize = 64;
 const MAX_PATCH_INPUT_BYTES: usize = 4 * 1024 * 1024;
@@ -29,7 +28,7 @@ const MAX_PATCH_INPUT_BYTES: usize = 4 * 1024 * 1024;
 pub(crate) fn apply_patch_spec() -> ToolSpec {
     ToolSpec::serial(ToolDefinition {
         name: "apply_patch".to_string(),
-        description: "Apply an atomic multi-file patch (`*** Begin Patch` ... `*** End Patch`) supporting `*** Add File:`, `*** Update File:`, and `*** Delete File:` operations inside the workspace.".to_string(),
+        description: "Apply a multi-file patch with preflight and best-effort rollback (`*** Begin Patch` ... `*** End Patch`) supporting `*** Add File:`, `*** Update File:`, and `*** Delete File:` operations inside the workspace.".to_string(),
         parameters: json!({
             "type": "object",
             "properties": {
@@ -46,7 +45,7 @@ pub(crate) fn apply_patch_spec() -> ToolSpec {
     .with_destructive(true)
     .with_source("builtin")
     .with_usage_hint(
-        "Use apply_patch for atomic multi-file additions, updates, and deletions in a single call.",
+        "Use apply_patch for validated multi-file additions, updates, and deletions in a single call.",
     )
 }
 
@@ -67,53 +66,6 @@ enum PatchOp {
 struct PatchHunk {
     old_lines: Vec<String>,
     new_lines: Vec<String>,
-}
-
-enum PlannedOp {
-    Add {
-        target: PathBuf,
-        rel: String,
-        content: String,
-    },
-    /// `final_text` is the exact encoded output (CRLF/BOM restored, size-checked) and
-    /// `expected_hash` the content fingerprint the hunks were applied against.
-    Update {
-        target: PathBuf,
-        rel: String,
-        final_text: String,
-        expected_hash: u64,
-        hunks_applied: usize,
-        old_lines: usize,
-        new_lines: usize,
-    },
-    /// `expected_hash` is `None` only for symlinks (the link itself is removed, never its target).
-    Delete {
-        target: PathBuf,
-        ledger_key: PathBuf,
-        rel: String,
-        expected_hash: Option<u64>,
-    },
-}
-
-/// Re-read `target` and confirm it still has the content fingerprint the plan was built from.
-/// Shared by update and delete so neither can clobber a concurrent user edit.
-fn verify_unchanged(
-    target: &std::path::Path,
-    rel: &str,
-    expected_hash: u64,
-    max_bytes: usize,
-) -> Result<(), String> {
-    match read_regular_file_bounded(target, max_bytes) {
-        Ok((_, bytes)) if fnv1a64(&bytes) == expected_hash => Ok(()),
-        Ok(_) => Err(format!(
-            "file `{rel}` was modified externally since last read; call read_file again before patching"
-        )),
-        Err(ReadBoundedError::TooLarge { len, limit }) => Err(format!(
-            "file `{rel}` is {len} bytes, exceeding max_file_bytes ({limit}); cannot verify it is unchanged"
-        )),
-        Err(ReadBoundedError::NotRegularFile) => Err(format!("`{rel}` is not a regular file")),
-        Err(ReadBoundedError::Io(e)) => Err(format!("failed to read `{rel}`: {e}")),
-    }
 }
 
 enum PatchCancel {
@@ -374,6 +326,7 @@ fn exec_apply_patch_inner(
     // Phase 1: Validate every file and compute final buffers before touching disk.
     let mut seen_targets = HashSet::new();
     let mut planned = Vec::with_capacity(ops.len());
+    let single = ops.len() == 1;
     for op in ops {
         if cancel.is_cancelled() {
             return Err(PatchCancel::NotExecuted(
@@ -404,11 +357,7 @@ fn exec_apply_patch_inner(
                         cfg.max_file_bytes
                     )));
                 }
-                planned.push(PlannedOp::Add {
-                    target,
-                    rel,
-                    content,
-                });
+                planned.push(Change::add(target, rel, content));
             }
             PatchOp::Delete { path } => {
                 let target = match sandbox.resolve_for_delete(&path) {
@@ -447,14 +396,23 @@ fn exec_apply_patch_inner(
                         "cannot delete directory `{rel}`; zero files modified"
                     )));
                 }
-                let ledger_key = if is_symlink {
-                    target.clone()
-                } else {
-                    std::fs::canonicalize(&target).unwrap_or_else(|_| target.clone())
-                };
-                let expected_hash = if is_symlink {
-                    None
-                } else {
+                if is_symlink {
+                    if !single {
+                        return Ok(ToolExecutionOutput::err_text(
+                            "remove symlinks separately; zero files modified",
+                        ));
+                    }
+                    if cancel.is_cancelled() {
+                        return Err(PatchCancel::NotExecuted("patch cancelled".into()));
+                    }
+                    return Ok(crate::fs_tools::patch_commit::unlink(
+                        &target,
+                        rel,
+                        read_ledger,
+                    ));
+                }
+                let ledger_key = std::fs::canonicalize(&target).unwrap_or_else(|_| target.clone());
+                let before = {
                     let (_, bytes) = match read_regular_file_bounded(&target, cfg.max_file_bytes) {
                         Ok(res) => res,
                         Err(ReadBoundedError::TooLarge { len, limit }) => {
@@ -486,14 +444,9 @@ fn exec_apply_patch_inner(
                             )));
                         }
                     }
-                    Some(current)
+                    bytes
                 };
-                planned.push(PlannedOp::Delete {
-                    target,
-                    ledger_key,
-                    rel,
-                    expected_hash,
-                });
+                planned.push(Change::delete(target, rel, before, meta.permissions()));
             }
             PatchOp::Update { path, hunks } => {
                 let target = match sandbox.resolve_existing(&path) {
@@ -506,10 +459,8 @@ fn exec_apply_patch_inner(
                         "duplicate target path `{rel}` in patch; zero files modified"
                     )));
                 }
-                let (_meta, raw_bytes) = match read_regular_file_bounded(
-                    &target,
-                    cfg.max_file_bytes,
-                ) {
+                let (meta, raw_bytes) = match read_regular_file_bounded(&target, cfg.max_file_bytes)
+                {
                     Ok(res) => res,
                     Err(ReadBoundedError::NotRegularFile) => {
                         return Ok(ToolExecutionOutput::err_text(format!(
@@ -603,135 +554,23 @@ fn exec_apply_patch_inner(
                         )));
                     }
                 };
-                planned.push(PlannedOp::Update {
+                planned.push(Change::update(
                     target,
                     rel,
+                    existing_raw.into_bytes(),
+                    meta.permissions(),
                     final_text,
-                    expected_hash,
-                    hunks_applied: total_hunks,
-                    old_lines,
-                    new_lines,
-                });
-            }
-        }
-    }
-
-    // Phase 2: Commit all validated operations.
-    let mut added = 0usize;
-    let mut updated = 0usize;
-    let mut deleted = 0usize;
-    let mut total_hunks = 0usize;
-    let mut summary_lines = Vec::with_capacity(planned.len());
-    let mut affected_paths = Vec::with_capacity(planned.len());
-
-    for op in planned {
-        if cancel.is_cancelled() {
-            return Err(if affected_paths.is_empty() {
-                PatchCancel::NotExecuted("apply_patch cancelled before commit".to_string())
-            } else {
-                PatchCancel::Unknown(format!(
-                    "apply_patch cancelled mid-commit (committed so far: {affected_paths:?})"
-                ))
-            });
-        }
-        match op {
-            PlannedOp::Add {
-                target,
-                rel,
-                content,
-            } => {
-                if let Some(parent) = target.parent() {
-                    if let Err(e) = std::fs::create_dir_all(parent) {
-                        return Ok(ToolExecutionOutput::err_text(format!(
-                            "failed to create parent directory for `{rel}`: {e} (committed so far: {affected_paths:?})"
-                        )));
-                    }
-                }
-                if let Err(e) = create_new_file_atomically(&target, content.as_bytes()) {
-                    return Ok(ToolExecutionOutput::err_text(format!(
-                        "failed to create `{rel}`: {e} (committed so far: {affected_paths:?})"
-                    )));
-                }
-                if let Ok(meta) = std::fs::metadata(&target) {
-                    let canon = std::fs::canonicalize(&target).unwrap_or_else(|_| target.clone());
-                    read_ledger.record(canon, &meta, content.as_bytes());
-                }
-                added += 1;
-                summary_lines.push(format!("A {rel} ({} bytes)", content.len()));
-                affected_paths.push(rel);
-            }
-            PlannedOp::Update {
-                target,
-                rel,
-                final_text,
-                expected_hash,
-                hunks_applied,
-                old_lines,
-                new_lines,
-            } => {
-                if let Err(msg) = verify_unchanged(&target, &rel, expected_hash, cfg.max_file_bytes)
-                {
-                    return Ok(ToolExecutionOutput::err_text(format!(
-                        "{msg} (committed so far: {affected_paths:?})"
-                    )));
-                }
-                match commit_encoded_edit(target, &rel, &final_text, read_ledger, cancel) {
-                    Ok(Some(err_out)) => return Ok(err_out),
-                    Ok(None) => {}
-                    Err(msg) => {
-                        return Err(if affected_paths.is_empty() {
-                            PatchCancel::NotExecuted(msg)
-                        } else {
-                            PatchCancel::Unknown(format!(
-                                "{msg} (committed so far: {affected_paths:?})"
-                            ))
-                        });
-                    }
-                }
-                updated += 1;
-                total_hunks += hunks_applied;
-                summary_lines.push(format!(
-                    "M {rel} ({hunks_applied} hunk(s), {old_lines} -> {new_lines} lines)"
+                    total_hunks,
+                    (old_lines, new_lines),
                 ));
-                affected_paths.push(rel);
-            }
-            PlannedOp::Delete {
-                target,
-                ledger_key,
-                rel,
-                expected_hash,
-            } => {
-                if let Some(hash) = expected_hash {
-                    if let Err(msg) = verify_unchanged(&target, &rel, hash, cfg.max_file_bytes) {
-                        return Ok(ToolExecutionOutput::err_text(format!(
-                            "{msg} (committed so far: {affected_paths:?})"
-                        )));
-                    }
-                }
-                if let Err(e) = std::fs::remove_file(&target) {
-                    return Ok(ToolExecutionOutput::err_text(format!(
-                        "failed to delete `{rel}`: {e} (committed so far: {affected_paths:?})"
-                    )));
-                }
-                read_ledger.remove(&ledger_key);
-                deleted += 1;
-                summary_lines.push(format!("D {rel}"));
-                affected_paths.push(rel);
             }
         }
     }
-
-    let out = format!(
-        "[apply_patch: +{added} ~{updated} -{deleted} ({total_hunks} hunk(s))]\n{}",
-        summary_lines.join("\n")
-    );
-    Ok(
-        ToolExecutionOutput::ok_text(out).with_details(&ToolResultDetails::ApplyPatch {
-            files_added: added,
-            files_updated: updated,
-            files_deleted: deleted,
-            total_hunks,
-            affected_paths,
-        }),
-    )
+    commit(&planned, read_ledger, || cancel.is_cancelled()).map_err(|(started, msg)| {
+        if started {
+            PatchCancel::Unknown(msg)
+        } else {
+            PatchCancel::NotExecuted(msg)
+        }
+    })
 }

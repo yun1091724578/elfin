@@ -12,6 +12,7 @@
 
 mod common;
 mod edit;
+pub(crate) mod patch_commit;
 mod read;
 mod regex_engine;
 mod search;
@@ -24,8 +25,7 @@ pub(crate) use common::{
     read_regular_file_bounded, FileEol, ReadBoundedError, ReadLedger, ScopedReadLedger,
 };
 pub(crate) use edit::{
-    commit_encoded_edit, edit_file_spec, encode_edit_text, exec_edit_file, finalize_and_write_edit,
-    WriteEditParams,
+    edit_file_spec, encode_edit_text, exec_edit_file, finalize_and_write_edit, WriteEditParams,
 };
 pub use read::load_image_from_path;
 pub(crate) use read::{

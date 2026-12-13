@@ -297,7 +297,10 @@ pub(crate) fn atomic_write_file(target: &Path, data: &[u8]) -> std::io::Result<(
     }
 
     if let Ok(existing_meta) = std::fs::metadata(target) {
-        let _ = std::fs::set_permissions(&tmp_path, existing_meta.permissions());
+        if let Err(err) = std::fs::set_permissions(&tmp_path, existing_meta.permissions()) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err);
+        }
     }
 
     if let Err(e) = replace_file_atomically(&tmp_path, target) {

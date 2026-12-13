@@ -98,7 +98,7 @@ pub fn build_dynamic_workspace_system_prompt_with_hints(
         }
     } else if !read_only {
         push_unique(
-            "Choose the right edit tool: use edit_file (batching multiple changes to one file in edits[]) for targeted edits, apply_patch for atomic multi-file changes, and write_file for creating or replacing a whole file.",
+            "Choose the right edit tool: use edit_file (batching multiple changes to one file in edits[]) for targeted edits, apply_patch for preflighted multi-file changes, and write_file for creating or replacing a whole file.",
         );
     }
     if !read_only {

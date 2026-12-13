@@ -41,6 +41,13 @@ impl CheckHistory {
         {
             return;
         }
+        if out.metadata.as_ref().is_some_and(|m| {
+            m["kind"] == "patch_recovery"
+                && m["unresolved"].as_array().is_some_and(|v| !v.is_empty())
+        }) {
+            self.0.lock().remove(&owner);
+            return;
+        }
         use ToolResultDetails::*;
         match ToolResultDetails::from_metadata(out.metadata.as_ref()) {
             Some(Shell {
