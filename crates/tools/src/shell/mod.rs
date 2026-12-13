@@ -372,8 +372,10 @@ pub(crate) async fn execute_shell(
     })
     .await;
 
-    let (mut guard, temp_files, cwd_rel) = match spawned {
-        Ok(SpawnOutcome::Spawned(guard, temp_files, cwd_rel)) => (guard, temp_files, cwd_rel),
+    // Bind `temp_files` before `guard` so reverse local drop order terminates the child BEFORE
+    // unlinking temp files (avoiding Windows sharing-violation `.tmp` leaks on future drop).
+    let (temp_files, mut guard, cwd_rel) = match spawned {
+        Ok(SpawnOutcome::Spawned(guard, temp_files, cwd_rel)) => (temp_files, guard, cwd_rel),
         Ok(SpawnOutcome::Cancelled { certainty, message }) => {
             return ToolExecOutcome::Cancelled { certainty, message };
         }
@@ -728,7 +730,15 @@ pub(crate) fn compute_effective_timeout_ms(
         None => default_ms.min(cap_ms),
     };
     if let Some(req) = request_ms {
-        ms = ms.min(req);
+        // Reserve bounded cleanup headroom under `request_ms` so the internal shell timeout fires
+        // before the outer RPC/worker deadline drops the future, preserving partial stdout/stderr.
+        let capped_req = if req > 500 {
+            let headroom = (req / 10).min(1_500);
+            req.saturating_sub(headroom).max(1)
+        } else {
+            req
+        };
+        ms = ms.min(capped_req);
     }
     ms.clamp(1, MAX_SAFE_TIMEOUT_MS)
 }
@@ -840,7 +850,11 @@ mod tests {
         );
         assert_eq!(
             compute_effective_timeout_ms(30_000, 180_000, Some(90_000), Some(60_000)),
-            60_000
+            58_500
+        );
+        assert_eq!(
+            compute_effective_timeout_ms(30_000, 180_000, Some(90_000), Some(90_000)),
+            88_500
         );
     }
 

@@ -1,5 +1,5 @@
 //! Immutable host baseline and captured content for single and grouped reviews.
-use super::files::{create, digest, read, reject, required, resolve, save};
+use super::files::{create, digest, read, read_sandbox_file, reject, required, resolve, save};
 use corin_sandbox::WorkspaceLease;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -180,7 +180,7 @@ impl SnapshotFile {
         })
     }
     pub(super) fn review(self, home: &WorkspaceLease) -> io::Result<Change> {
-        let after = read(&resolve(home.workspace(), &self.name, false)?)?;
+        let after = read_sandbox_file(home.workspace(), &self.name)?;
         let token = digest(&serde_json::to_vec(&(
             &self.receipt,
             &self.target,

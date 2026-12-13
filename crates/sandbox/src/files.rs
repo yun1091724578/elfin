@@ -75,6 +75,26 @@ pub(super) fn resolve(root: &Path, name: &str, create: bool) -> io::Result<PathB
     Ok(path)
 }
 
+/// Read a file inside the sandbox workspace, treating a deleted ancestor directory as a deleted
+/// file (`Ok(None)`) while still failing closed on symlinks/reparse points or non-directory parents.
+pub(super) fn read_sandbox_file(root: &Path, name: &str) -> io::Result<Option<Vec<u8>>> {
+    relative(name)?;
+    let mut path = root.to_owned();
+    let mut parts = name.split('/').peekable();
+    while let Some(part) = parts.next() {
+        path.push(part);
+        if parts.peek().is_none() {
+            break;
+        }
+        match path.symlink_metadata() {
+            Ok(m) if m.is_dir() && !linked(&m) => (),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            _ => return Err(reject("missing or linked parent directory")),
+        }
+    }
+    read(&path)
+}
+
 pub(super) fn read(path: &Path) -> io::Result<Option<Vec<u8>>> {
     match path.symlink_metadata() {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),

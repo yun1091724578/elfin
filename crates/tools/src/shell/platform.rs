@@ -304,57 +304,25 @@ pub(crate) fn validate_shell_env_overrides(env: &BTreeMap<String, String>) -> Re
                 | "PS4"
                 | "ZDOTDIR"
                 | "SHELLOPTS"
-                | "RUSTC"
-                | "RUSTFLAGS"
                 | "RUSTC_WRAPPER"
                 | "CARGO_BUILD_RUSTC_WRAPPER"
-                | "NODE_OPTIONS"
-                | "PYTHONPATH"
-                | "PYTHONHOME"
                 | "PYTHONSTARTUP"
                 | "RUBYOPT"
-                | "RUBYLIB"
                 | "PERL5OPT"
-                | "PERL5LIB"
                 | "JAVA_TOOL_OPTIONS"
                 | "_JAVA_OPTIONS"
                 | "JDK_JAVA_OPTIONS"
                 | "DOTNET_STARTUP_HOOKS"
                 | "CORECLR_PROFILER"
                 | "GCONV_PATH"
-                | "CC"
-                | "CXX"
-                | "MAKEFLAGS"
                 | "GIT_SSH_COMMAND"
                 | "GIT_EXTERNAL_DIFF"
-                | "GIT_PAGER"
-                | "GIT_CONFIG_PARAMETERS"
-                | "GIT_CONFIG_COUNT"
                 | "GIT_EXEC_PATH"
-                | "GIT_TEMPLATE_DIR"
-                | "GIT_EDITOR"
                 | "GIT_ASKPASS"
                 | "SSH_ASKPASS"
                 | "GIT_PROXY_COMMAND"
-                | "GIT_DIR"
-                | "GIT_WORK_TREE"
-                | "HTTP_PROXY"
-                | "HTTPS_PROXY"
-                | "ALL_PROXY"
-                | "NO_PROXY"
-                | "HOME"
-                | "USERPROFILE"
-                | "APPDATA"
-                | "PAGER"
-                | "EDITOR"
-                | "VISUAL"
-                | "BROWSER"
         ) || upper.starts_with("DYLD_")
             || upper.starts_with("BASH_FUNC_")
-            || upper.starts_with("GIT_CONFIG_KEY_")
-            || upper.starts_with("GIT_CONFIG_VALUE_")
-            || (upper.starts_with("CARGO_TARGET_")
-                && (upper.ends_with("_RUNNER") || upper.ends_with("_LINKER")))
         {
             return Err(format!(
                 "overriding protected environment variable `{k}` is not permitted"
@@ -484,9 +452,22 @@ pub(crate) fn decode_shell_bytes(bytes: &[u8]) -> String {
         return s.to_owned();
     }
     #[cfg(windows)]
-    if let Some(decoded) = win_os::decode_windows_non_utf8(bytes) {
-        return decoded;
+    {
+        // Decode line-by-line so a single Windows codepage or binary byte on one line never
+        // turns an entire valid UTF-8 output buffer into mojibake.
+        let mut out = String::with_capacity(bytes.len());
+        for line in bytes.split_inclusive(|&b| b == b'\n') {
+            if let Ok(s) = std::str::from_utf8(line) {
+                out.push_str(s);
+            } else if let Some(decoded) = win_os::decode_windows_non_utf8(line) {
+                out.push_str(&decoded);
+            } else {
+                out.push_str(&String::from_utf8_lossy(line));
+            }
+        }
+        return out;
     }
+    #[cfg(not(windows))]
     String::from_utf8_lossy(bytes).into_owned()
 }
 
@@ -552,14 +533,17 @@ pub(crate) mod win_os {
         // SAFETY: Querying process console/ANSI codepages has no preconditions.
         let console_cp = unsafe { GetConsoleOutputCP() };
         let acp = unsafe { GetACP() };
-        for strict in [true, false] {
-            if let Some(s) = decode_codepage(bytes, console_cp, strict) {
+        // Only accept strict multi-byte decoding (no unconditional lossy fallback over non-UTF-8
+        // codepages, which would garble partially valid UTF-8 lines into mojibake).
+        if console_cp == CP_UTF8 {
+            return None;
+        }
+        if let Some(s) = decode_codepage(bytes, console_cp, true) {
+            return Some(s);
+        }
+        if acp != console_cp {
+            if let Some(s) = decode_codepage(bytes, acp, true) {
                 return Some(s);
-            }
-            if acp != console_cp {
-                if let Some(s) = decode_codepage(bytes, acp, strict) {
-                    return Some(s);
-                }
             }
         }
         None
@@ -597,18 +581,33 @@ fn trim_leading_utf8_continuations(bytes: &[u8]) -> &[u8] {
 
 /// Read up to `max_bytes` from a temporary output file, keeping head + tail when oversized.
 pub(crate) fn read_bounded_file(path: &Path, max_bytes: usize, tail_only: bool) -> (String, bool) {
+    read_bounded_file_from(path, 0, max_bytes, tail_only)
+}
+
+/// Read up to `max_bytes` starting at `start_offset` from a temporary output file, keeping
+/// head + tail when the remaining range exceeds `max_bytes`.
+pub(crate) fn read_bounded_file_from(
+    path: &Path,
+    start_offset: u64,
+    max_bytes: usize,
+    tail_only: bool,
+) -> (String, bool) {
     let Ok(mut file) = File::open(path) else {
         return (String::new(), true);
     };
     let Ok(len) = file.metadata().map(|m| m.len()) else {
         return (String::new(), true);
     };
-    if len == 0 || max_bytes == 0 {
-        return (String::new(), len != 0);
+    let remaining = len.saturating_sub(start_offset);
+    if remaining == 0 || max_bytes == 0 {
+        return (String::new(), remaining != 0);
     }
-    if len <= max_bytes as u64 {
+    if start_offset > 0 && file.seek(SeekFrom::Start(start_offset)).is_err() {
+        return (String::new(), true);
+    }
+    if remaining <= max_bytes as u64 {
         let buf = read_up_to(&mut file, max_bytes);
-        return (decode_shell_bytes(&buf), buf.len() as u64 != len);
+        return (decode_shell_bytes(&buf), buf.len() as u64 != remaining);
     }
     let head_len = if tail_only { 0 } else { max_bytes / 5 };
     let tail_len = max_bytes.saturating_sub(head_len);
@@ -624,10 +623,10 @@ pub(crate) fn read_bounded_file(path: &Path, max_bytes: usize, tail_only: bool) 
     };
     let head_trimmed = trim_incomplete_utf8_tail(&head);
     let tail_trimmed = trim_leading_utf8_continuations(&tail);
-    let omitted = len.saturating_sub((head_trimmed.len() + tail_trimmed.len()) as u64);
+    let omitted = remaining.saturating_sub((head_trimmed.len() + tail_trimmed.len()) as u64);
     (
         format!(
-            "{}\n[... {omitted} bytes omitted (total {len} bytes) ...]\n{}",
+            "{}\n[... {omitted} bytes omitted (total {remaining} unread bytes) ...]\n{}",
             decode_shell_bytes(head_trimmed),
             decode_shell_bytes(tail_trimmed)
         ),

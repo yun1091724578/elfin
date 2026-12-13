@@ -25,13 +25,19 @@ pub(crate) fn send_jsonrpc_line<W: std::io::Write>(
         })
 }
 
+#[derive(Debug, PartialEq)]
+pub(crate) enum JsonRpcReply {
+    Result(Value),
+    RpcError { code: i64, message: String },
+}
+
 pub(crate) fn read_jsonrpc_response<R: std::io::BufRead, W: std::io::Write>(
     stdout: &mut R,
     stdin: &mut W,
     expected_id: u64,
     max_frame_bytes: usize,
     server_name: &str,
-) -> ToolsResult<Value> {
+) -> ToolsResult<JsonRpcReply> {
     loop {
         let line_bytes = match read_bounded_line(stdout, max_frame_bytes).map_err(|e| {
             ToolsError::Io(format!(
@@ -94,7 +100,7 @@ pub(crate) fn read_jsonrpc_response<R: std::io::BufRead, W: std::io::Write>(
         if resp_id != expected_id {
             continue;
         }
-        if let Some(err_obj) = val.get("error") {
+        if let Some(err_obj) = val.get("error").filter(|v| !v.is_null()) {
             let msg = err_obj
                 .get("message")
                 .and_then(Value::as_str)
@@ -103,10 +109,13 @@ pub(crate) fn read_jsonrpc_response<R: std::io::BufRead, W: std::io::Write>(
                 .get("code")
                 .and_then(Value::as_i64)
                 .unwrap_or(-32000);
-            return Err(ToolsError::Protocol(format!(
-                "MCP server `{server_name}` error ({code}): {msg}"
-            )));
+            return Ok(JsonRpcReply::RpcError {
+                code,
+                message: msg.to_string(),
+            });
         }
-        return Ok(val.get("result").cloned().unwrap_or(Value::Null));
+        return Ok(JsonRpcReply::Result(
+            val.get("result").cloned().unwrap_or(Value::Null),
+        ));
     }
 }

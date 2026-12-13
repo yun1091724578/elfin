@@ -651,45 +651,62 @@ pub(crate) async fn exec_proc_poll(
         };
 
         let max_disk_bytes = disk_safety_cap_bytes(cfg.max_shell_output_bytes);
-        let (new_out_off, out_bytes, new_err_off, err_bytes, has_more, exceeded_disk_cap) =
-            match run_blocking_io(cancel.clone(), move |_| {
-                let total_disk = temp_files_total_bytes(&out_path, &err_path);
-                let at_eof = !running;
-                let (o_off, o_bytes) =
-                    read_delta_chunk_with_eof(&out_path, out_off, max_bytes, at_eof);
-                let rem = max_bytes.saturating_sub(o_bytes.len());
-                let (e_off, e_bytes) = read_delta_chunk_with_eof(&err_path, err_off, rem, at_eof);
-                let out_len = std::fs::metadata(&out_path)
-                    .map(|m| m.len())
-                    .unwrap_or(o_off);
-                let err_len = std::fs::metadata(&err_path)
-                    .map(|m| m.len())
-                    .unwrap_or(e_off);
-                let more = out_len > o_off || err_len > e_off;
-                (
-                    o_off,
-                    o_bytes,
-                    e_off,
-                    e_bytes,
-                    more,
-                    killed_by_supervisor || total_disk > max_disk_bytes,
-                )
-            })
-            .await
-            {
-                Ok(res) => res,
-                Err(
-                    BlockingError::CancelledBeforeStart(m) | BlockingError::CancelledInFlight(m),
-                ) => {
-                    return ToolExecOutcome::Cancelled {
-                        certainty: "not_executed",
-                        message: m,
-                    };
-                }
-                Err(BlockingError::Failed(m)) => {
-                    return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(m));
-                }
-            };
+        let (
+            new_out_off,
+            out_bytes,
+            new_err_off,
+            err_bytes,
+            unread_out_after,
+            unread_err_after,
+            exceeded_disk_cap,
+        ) = match run_blocking_io(cancel.clone(), move |_| {
+            let total_disk = temp_files_total_bytes(&out_path, &err_path);
+            let at_eof = !running;
+            let pre_out_len = std::fs::metadata(&out_path)
+                .map(|m| m.len())
+                .unwrap_or(out_off);
+            let pre_err_len = std::fs::metadata(&err_path)
+                .map(|m| m.len())
+                .unwrap_or(err_off);
+            let (out_budget, err_budget) = split_dual_stream_budget(
+                max_bytes,
+                pre_out_len.saturating_sub(out_off),
+                pre_err_len.saturating_sub(err_off),
+            );
+            let (o_off, o_bytes) =
+                read_delta_chunk_with_eof(&out_path, out_off, out_budget, at_eof);
+            let (e_off, e_bytes) =
+                read_delta_chunk_with_eof(&err_path, err_off, err_budget, at_eof);
+            let out_len = std::fs::metadata(&out_path)
+                .map(|m| m.len())
+                .unwrap_or(o_off);
+            let err_len = std::fs::metadata(&err_path)
+                .map(|m| m.len())
+                .unwrap_or(e_off);
+            (
+                o_off,
+                o_bytes,
+                e_off,
+                e_bytes,
+                out_len.saturating_sub(o_off),
+                err_len.saturating_sub(e_off),
+                killed_by_supervisor || total_disk > max_disk_bytes,
+            )
+        })
+        .await
+        {
+            Ok(res) => res,
+            Err(BlockingError::CancelledBeforeStart(m) | BlockingError::CancelledInFlight(m)) => {
+                return ToolExecOutcome::Cancelled {
+                    certainty: "not_executed",
+                    message: m,
+                };
+            }
+            Err(BlockingError::Failed(m)) => {
+                return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(m));
+            }
+        };
+        let has_more = unread_out_after > 0 || unread_err_after > 0;
 
         if exceeded_disk_cap {
             let removed = {
@@ -761,7 +778,7 @@ pub(crate) async fn exec_proc_poll(
                     parsed.proc_id, duration_ms
                 ),
             };
-            let body = if stdout_str.is_empty() && stderr_str.is_empty() {
+            let mut body = if stdout_str.is_empty() && stderr_str.is_empty() {
                 format!("{header}\n(no new output)")
             } else {
                 format!(
@@ -769,6 +786,11 @@ pub(crate) async fn exec_proc_poll(
                     format_partial_streams(&stdout_str, &stderr_str)
                 )
             };
+            if has_more {
+                body.push_str(&format!(
+                    "\n[more unread output remaining: stdout +{unread_out_after}B, stderr +{unread_err_after}B; call proc_poll again]"
+                ));
+            }
             return ToolExecOutcome::Completed(ToolExecutionOutput::ok_text(body).with_details(
                 &ToolResultDetails::BackgroundProcess {
                     proc_id: parsed.proc_id,
@@ -858,32 +880,37 @@ pub(crate) async fn exec_proc_kill(
     let max_bytes = cfg.max_shell_output_bytes;
 
     // Termination and final output drain MUST finish even if the caller's token cancels mid-kill.
-    let (stdout_str, stderr_str) = match run_blocking_io(CancelToken::new(), move |_| {
+    let (stdout_str, stderr_str, truncated) = match run_blocking_io(CancelToken::new(), move |_| {
         if let Some(mut child) = entry.child.take() {
             if was_running {
                 child.terminate_and_reap();
             }
         }
-        let (o_off, o_bytes) = read_delta_chunk_with_eof(
+        let unread_out = std::fs::metadata(&entry.temp_files.stdout_path)
+            .map(|m| m.len().saturating_sub(entry.stdout_offset))
+            .unwrap_or(0);
+        let unread_err = std::fs::metadata(&entry.temp_files.stderr_path)
+            .map(|m| m.len().saturating_sub(entry.stderr_offset))
+            .unwrap_or(0);
+        let (out_budget, err_budget) = split_dual_stream_budget(max_bytes, unread_out, unread_err);
+        let (out_text, out_trunc) = crate::shell::platform::read_bounded_file_from(
             &entry.temp_files.stdout_path,
             entry.stdout_offset,
-            max_bytes,
-            true,
+            out_budget,
+            false,
         );
-        let rem = max_bytes.saturating_sub(o_bytes.len());
-        let (_e_off, e_bytes) = read_delta_chunk_with_eof(
+        let (err_text, err_trunc) = crate::shell::platform::read_bounded_file_from(
             &entry.temp_files.stderr_path,
             entry.stderr_offset,
-            rem,
-            true,
+            err_budget,
+            false,
         );
-        let _ = o_off;
         // `entry.temp_files` drops here after the child is reaped and output is read.
-        (decode_shell_bytes(&o_bytes), decode_shell_bytes(&e_bytes))
+        (out_text, err_text, out_trunc || err_trunc)
     })
     .await
     {
-        Ok(pair) => pair,
+        Ok(triple) => triple,
         Err(
             BlockingError::Failed(m)
             | BlockingError::CancelledBeforeStart(m)
@@ -926,8 +953,27 @@ pub(crate) async fn exec_proc_kill(
             shell_program: None,
             stdout_bytes: None,
             stderr_bytes: None,
-            has_more_output: false,
+            has_more_output: truncated,
             disk_cap_exceeded: false,
         },
     ))
+}
+
+fn split_dual_stream_budget(total: usize, unread_out: u64, unread_err: u64) -> (usize, usize) {
+    if unread_out == 0 {
+        return (0, total);
+    }
+    if unread_err == 0 {
+        return (total, 0);
+    }
+    let half = total / 2;
+    let out_need = usize::try_from(unread_out).unwrap_or(usize::MAX);
+    let err_need = usize::try_from(unread_err).unwrap_or(usize::MAX);
+    if out_need < half {
+        (out_need, total.saturating_sub(out_need))
+    } else if err_need < half {
+        (total.saturating_sub(err_need), err_need)
+    } else {
+        (half, total.saturating_sub(half))
+    }
 }

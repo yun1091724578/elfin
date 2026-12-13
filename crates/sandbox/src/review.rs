@@ -33,20 +33,27 @@ impl Change {
         }
         self.validate_target()?;
         let receipt = serde_json::to_vec(&(token, hash(&self.after)?))?;
-        if let Some(previous) = read(&self.file.receipt)? {
+        let created_receipt = if let Some(previous) = read(&self.file.receipt)? {
             if previous != receipt {
                 return Err(reject(
                     "different pending approval, inspect the project before retrying",
                 ));
             }
+            false
         } else {
             save(&self.file.receipt, &receipt)?;
-        }
-        publish(
+            true
+        };
+        if let Err(err) = publish(
             &self.file.target,
             self.file.before.as_deref(),
             self.after.as_deref(),
-        )?;
+        ) {
+            if created_receipt && read(&self.file.target).ok().flatten() == self.file.before {
+                let _ = fs::remove_file(&self.file.receipt);
+            }
+            return Err(err);
+        }
         Ok(json!({"applied":self.file.name,"token":token}))
     }
 }

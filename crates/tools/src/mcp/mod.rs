@@ -38,7 +38,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex as AsyncMutex;
-use wire::{read_jsonrpc_response, send_jsonrpc_line};
+use wire::{read_jsonrpc_response, send_jsonrpc_line, JsonRpcReply};
 
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 pub const MAX_MCP_LIST_PAGES: usize = 64;
@@ -116,13 +116,21 @@ fn connect_mcp_session_sync(
     });
     let handshake_res = (|| -> ToolsResult<()> {
         send_jsonrpc_line(&mut session.stdin, &init_req, &cfg.name)?;
-        let _init_res = read_jsonrpc_response(
+        match read_jsonrpc_response(
             &mut session.stdout,
             &mut session.stdin,
             init_id,
             cfg.max_frame_bytes,
             &cfg.name,
-        )?;
+        )? {
+            JsonRpcReply::Result(_) => {}
+            JsonRpcReply::RpcError { code, message } => {
+                return Err(ToolsError::Protocol(format!(
+                    "MCP server `{}` error ({code}): {message}",
+                    cfg.name
+                )));
+            }
+        }
         let initialized_note = json!({
             "jsonrpc": "2.0",
             "method": "notifications/initialized",
@@ -132,7 +140,7 @@ fn connect_mcp_session_sync(
         Ok(())
     })();
     if let Err(err) = handshake_res {
-        slot.lock().active = None;
+        clear_active_child_if_matches(slot, &child_arc);
         child_arc.lock().terminate_and_reap();
         let tail = diagnostics.snapshot_lossy_after_drain(std::time::Duration::from_millis(80));
         if !tail.is_empty() {
@@ -140,7 +148,22 @@ fn connect_mcp_session_sync(
         }
         return Err(err);
     }
+    clear_active_child_if_matches(slot, &child_arc);
     Ok(session)
+}
+
+fn clear_active_child_if_matches(
+    slot: &SyncMutex<ChildSlotState>,
+    child_arc: &Arc<SyncMutex<ManagedChild>>,
+) {
+    let mut guard = slot.lock();
+    if guard
+        .active
+        .as_ref()
+        .is_some_and(|cur| Arc::ptr_eq(cur, child_arc))
+    {
+        guard.active = None;
+    }
 }
 
 struct ChildSlotState {
@@ -257,7 +280,6 @@ impl McpClient {
             res = &mut io_fut => res,
         };
         guard.armed = false;
-        self.slot.lock().active = None;
         match outcome {
             Ok(Ok(val)) => Ok(val),
             Ok(Err(err)) => Err(err),
@@ -273,7 +295,7 @@ impl McpClient {
         params: Value,
         cancel: &CancelToken,
         timeout_override_ms: Option<u64>,
-    ) -> std::result::Result<Value, (bool, ToolsError)> {
+    ) -> std::result::Result<JsonRpcReply, (bool, ToolsError)> {
         if self.slot.lock().closed {
             return Err((
                 false,
@@ -397,21 +419,23 @@ impl McpClient {
                         "params": params,
                     });
                     request_sent_blocking.store(true, Ordering::Release);
+                    let active_child = Arc::clone(&session.child);
                     if let Err(err) = send_jsonrpc_line(&mut session.stdin, &req, &cfg.name) {
-                        slot.lock().active = None;
+                        clear_active_child_if_matches(&slot, &active_child);
                         session.child.lock().terminate_and_reap();
                         return Err(err);
                     }
-                    match read_jsonrpc_response(
+                    let reply = read_jsonrpc_response(
                         &mut session.stdout,
                         &mut session.stdin,
                         req_id,
                         cfg.max_frame_bytes,
                         &cfg.name,
-                    ) {
+                    );
+                    clear_active_child_if_matches(&slot, &active_child);
+                    match reply {
                         Ok(res) => Ok((session, res)),
                         Err(err) => {
-                            slot.lock().active = None;
                             session.child.lock().terminate_and_reap();
                             Err(err)
                         }
@@ -454,10 +478,19 @@ impl McpClient {
                 Some(c) => json!({ "cursor": c }),
                 None => json!({}),
             };
-            let result = self
+            let result = match self
                 .call_jsonrpc("tools/list", params, cancel, None)
                 .await
-                .map_err(|(_, e)| e)?;
+                .map_err(|(_, e)| e)?
+            {
+                JsonRpcReply::Result(v) => v,
+                JsonRpcReply::RpcError { code, message } => {
+                    return Err(ToolsError::Protocol(format!(
+                        "MCP server `{}` error ({code}): {message}",
+                        self.config.name
+                    )));
+                }
+            };
             let tools = result
                 .get("tools")
                 .and_then(Value::as_array)
@@ -572,9 +605,20 @@ impl McpClient {
             "name": raw_tool,
             "arguments": if arguments.is_null() { json!({}) } else { arguments },
         });
-        let result = self
+        let result = match self
             .call_jsonrpc("tools/call", params, cancel, timeout_override_ms)
-            .await?;
+            .await?
+        {
+            JsonRpcReply::Result(v) => v,
+            JsonRpcReply::RpcError { code, message } => {
+                // Ordinary JSON-RPC application errors (e.g. -32602 Invalid params) keep the
+                // stateful MCP session alive and return a recoverable tool error to the model.
+                return Ok(ToolExecutionOutput::err_text(format!(
+                    "MCP server `{}` tool `{raw_tool}` error ({code}): {message}",
+                    self.config.name
+                )));
+            }
+        };
         let is_error = result
             .get("isError")
             .and_then(Value::as_bool)
@@ -934,7 +978,29 @@ mod tests {
         let mut writer = Vec::<u8>::new();
         let res = read_jsonrpc_response(&mut reader, &mut writer, 42, 64 * 1024, "mock-srv")
             .expect("must complete expected response");
-        assert_eq!(res, json!({ "ok": true }));
+        assert_eq!(res, JsonRpcReply::Result(json!({ "ok": true })));
+
+        // `"error": null` on a successful reply must NOT fail as an RPC error, while a structured
+        // JSON-RPC error object returns `JsonRpcReply::RpcError` without closing transport.
+        let null_err_frame = r#"{"jsonrpc":"2.0","id":7,"result":{"v":1},"error":null}"#;
+        let mut r_null = std::io::Cursor::new(format!("{null_err_frame}\n").into_bytes());
+        let mut w_null = Vec::new();
+        assert_eq!(
+            read_jsonrpc_response(&mut r_null, &mut w_null, 7, 64 * 1024, "mock-srv").unwrap(),
+            JsonRpcReply::Result(json!({ "v": 1 }))
+        );
+
+        let rpc_err_frame =
+            r#"{"jsonrpc":"2.0","id":8,"error":{"code":-32602,"message":"bad arg"}}"#;
+        let mut r_err = std::io::Cursor::new(format!("{rpc_err_frame}\n").into_bytes());
+        let mut w_err = Vec::new();
+        assert_eq!(
+            read_jsonrpc_response(&mut r_err, &mut w_err, 8, 64 * 1024, "mock-srv").unwrap(),
+            JsonRpcReply::RpcError {
+                code: -32602,
+                message: "bad arg".to_string()
+            }
+        );
 
         let sent = String::from_utf8(writer).unwrap();
         let replies: Vec<Value> = sent
