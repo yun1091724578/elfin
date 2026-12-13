@@ -53,6 +53,14 @@ pub trait ContextPolicy: Send + Sync {
         let _ = (view, attempt);
         Box::pin(async { Ok(None) })
     }
+
+    /// Explicit compaction (e.g. `/compact`) preserving the resulting checkpoint.
+    fn compact_context(
+        &self,
+        view: ContextView<'_>,
+    ) -> BoxFuture<EngineResult<Option<PreparedContext>>> {
+        self.on_context_overflow(view, 1)
+    }
 }
 
 /// Minimal fallback [`ContextPolicy`] used when no `"context@1"` service is mounted and no custom
@@ -215,6 +223,29 @@ impl ContextPolicy for CorinContextPolicy {
             let resp = elfin_contracts::ContextContractClient::new(&ctx)
                 .with_options(CallOptions::new().with_cancel(cancel.clone()))
                 .on_overflow(req)
+                .await
+                .map_err(|e| map_context_rpc_error(e, &cancel))?;
+            Ok(resp.prepared.map(from_prepare_response))
+        })
+    }
+
+    fn compact_context(
+        &self,
+        view: ContextView<'_>,
+    ) -> BoxFuture<EngineResult<Option<PreparedContext>>> {
+        let ctx = view.ctx.clone();
+        let cancel = view.cancel.clone();
+        if cancel.is_cancelled() {
+            return Box::pin(async { Err(EngineError::cancelled("context@1::compact cancelled")) });
+        }
+        let req = build_prepare_request(&view);
+        Box::pin(async move {
+            if cancel.is_cancelled() {
+                return Err(EngineError::cancelled("context@1::compact cancelled"));
+            }
+            let resp = elfin_contracts::ContextContractClient::new(&ctx)
+                .with_options(CallOptions::new().with_cancel(cancel.clone()))
+                .compact(req)
                 .await
                 .map_err(|e| map_context_rpc_error(e, &cancel))?;
             Ok(resp.prepared.map(from_prepare_response))

@@ -656,6 +656,7 @@ pub(crate) async fn run_one_turn(
                     }
                     RecoveryDecision::StripImages { notice } => {
                         state.strip_images = true;
+                        state.compaction_level = 0;
                         state.usage_checkpoint = None;
                         state.journal.set_usage_checkpoint(None);
                         let now_ms = env.clock.now_ms();
@@ -670,6 +671,7 @@ pub(crate) async fn run_one_turn(
                     }
                     RecoveryDecision::StripReasoning => {
                         state.strip_reasoning = true;
+                        state.compaction_level = 0;
                         state.usage_checkpoint = None;
                         state.journal.set_usage_checkpoint(None);
                         sent_bytes = context_byte_size(&context);
@@ -719,6 +721,10 @@ pub(crate) async fn run_one_turn(
                     state.journal.set_usage_checkpoint(Some(uc.clone()));
                     state.usage_checkpoint = Some(uc);
                 }
+                // `compaction_level` is a per-turn overflow-retry escalation; reset once a turn
+                // completes so a single ephemeral `OverflowShrink` never pins later turns in
+                // forced compaction / 512B truncation mode.
+                state.compaction_level = 0;
                 state.budget.record_turn_completed();
                 return complete_turn(env, guard, turn, assistant_msg, state).await;
             }

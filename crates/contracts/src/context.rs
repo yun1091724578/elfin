@@ -18,6 +18,14 @@ pub trait ContextContract {
         #[flatten] req: ContextOverflowRequest,
     ) -> std::result::Result<ContextOverflowResponse, ErrorPayload>;
 
+    /// Explicit compaction (e.g. user `/compact`): forces checkpoint compaction and preserves
+    /// the resulting checkpoint without degrading into destructive ephemeral `OverflowShrink`.
+    async fn compact(
+        &self,
+        ctx: CallContext,
+        #[flatten] req: ContextPrepareRequest,
+    ) -> std::result::Result<ContextOverflowResponse, ErrorPayload>;
+
     async fn estimate(
         &self,
         ctx: CallContext,

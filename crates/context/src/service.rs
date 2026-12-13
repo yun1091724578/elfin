@@ -138,6 +138,22 @@ impl ContextService {
         }
     }
 
+    pub async fn compact(
+        &self,
+        req: ContextPrepareRequest,
+        cancel: &CancelToken,
+    ) -> ContextResult<ContextOverflowResponse> {
+        if let Some(custom) = &self.custom_policy {
+            compact_with_policy(&**custom, &self.plugin_ctx, req, cancel).await
+        } else {
+            let policy = self.default_policy();
+            let prepared = policy.compact_owned(req, &self.plugin_ctx, cancel).await?;
+            Ok(ContextOverflowResponse {
+                prepared: prepared.map(to_prepare_response),
+            })
+        }
+    }
+
     pub fn estimate(&self, req: &ContextEstimateRequest) -> ContextEstimateResponse {
         ContextEstimateResponse {
             estimated_tokens: estimate_context_tokens(
@@ -206,6 +222,35 @@ async fn on_overflow_with_policy(
     })
 }
 
+async fn compact_with_policy(
+    policy: &dyn ContextPolicy,
+    plugin_ctx: &Ctx,
+    req: ContextPrepareRequest,
+    cancel: &CancelToken,
+) -> ContextResult<ContextOverflowResponse> {
+    let view = ContextView {
+        session_id: &req.session_id,
+        run_id: &req.run_id,
+        turn: req.turn,
+        model_alias: req.model_alias.as_deref(),
+        model_context_window: req.model_context_window,
+        model_max_output_tokens: req.model_max_output_tokens,
+        system_prompt: req.system_prompt.as_deref(),
+        messages: &req.messages,
+        compaction_checkpoint: req.compaction_checkpoint.as_ref(),
+        tools: &req.tools,
+        tool_choice: req.tool_choice.as_ref(),
+        compaction_level: req.compaction_level,
+        usage_checkpoint: req.usage_checkpoint.as_ref(),
+        ctx: plugin_ctx,
+        cancel,
+    };
+    let prepared = policy.compact_context(view).await?;
+    Ok(ContextOverflowResponse {
+        prepared: prepared.map(to_prepare_response),
+    })
+}
+
 fn to_prepare_response(prepared: PreparedContext) -> ContextPrepareResponse {
     ContextPrepareResponse {
         context: prepared.context,
@@ -235,6 +280,17 @@ impl ContextContract for ContextService {
     ) -> std::result::Result<ContextOverflowResponse, ErrorPayload> {
         let cancel = call_ctx.cancel().clone();
         self.on_overflow(req, &cancel)
+            .await
+            .map_err(to_abi_error_payload)
+    }
+
+    async fn compact(
+        &self,
+        call_ctx: CallContext,
+        req: ContextPrepareRequest,
+    ) -> std::result::Result<ContextOverflowResponse, ErrorPayload> {
+        let cancel = call_ctx.cancel().clone();
+        self.compact(req, &cancel)
             .await
             .map_err(to_abi_error_payload)
     }

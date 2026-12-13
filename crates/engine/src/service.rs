@@ -466,7 +466,7 @@ impl EngineService {
             ctx: &self.ctx,
             cancel: &store_ctx.cancel,
         };
-        if let Some(prepared) = self.policies.context.on_context_overflow(view, 1).await? {
+        if let Some(prepared) = self.policies.context.compact_context(view).await? {
             if let Some(cp) = prepared.new_checkpoint {
                 let delta = elfin_ir::SessionAppend {
                     instance: record.instance,

@@ -464,6 +464,82 @@ fn check_hard_deny_tokens(tokens: &[&str]) -> Option<String> {
     None
 }
 
+pub(super) fn cmd_stem(raw_tok: &str) -> String {
+    let base = normalize_cmd_base(raw_tok);
+    base.strip_suffix(".exe")
+        .or_else(|| base.strip_suffix(".cmd"))
+        .or_else(|| base.strip_suffix(".bat"))
+        .unwrap_or(&base)
+        .to_string()
+}
+
+/// Extract inline script payloads passed to shell interpreters (e.g. `sh -c <payload>`,
+/// `bash -lc <payload>`, `cmd /c <payload>`, `powershell -Command <payload>`).
+pub(super) fn extract_shell_interpreter_payloads<'a>(tokens: &'a [&'a str]) -> Vec<&'a str> {
+    let idx = unwrap_launcher_prefix(tokens);
+    let Some(&cmd_tok) = tokens.get(idx) else {
+        return Vec::new();
+    };
+    let stem = cmd_stem(cmd_tok);
+    if !matches!(
+        stem.as_str(),
+        "sh" | "bash" | "zsh" | "dash" | "ash" | "ksh" | "cmd" | "powershell" | "pwsh"
+    ) {
+        return Vec::new();
+    }
+    let mut payloads = Vec::new();
+    let rest = &tokens[idx + 1..];
+    let mut i = 0usize;
+    while i < rest.len() {
+        let flag = rest[i].to_ascii_lowercase();
+        let is_payload_flag = matches!(
+            flag.as_str(),
+            "-c" | "-lc" | "/c" | "/k" | "-command" | "-comm" | "-e"
+        );
+        if is_payload_flag {
+            if let Some(&payload) = rest.get(i + 1) {
+                payloads.push(payload);
+            }
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    payloads
+}
+
+/// Match tokenized command against a tokenized `command_prefix`.
+///
+/// When `unwrap_launcher` is `true` (used for `Deny`/`Ask` rules), unwraps launcher wrappers
+/// (`env`, `timeout`, `nohup`, ...) and compares executable basenames/stems so `/usr/bin/git push`
+/// or `env FOO=1 git push` cannot bypass `Deny: git push`.
+pub(super) fn matches_command_prefix_tokens(
+    tokens: &[&str],
+    want: &[&str],
+    unwrap_launcher: bool,
+) -> bool {
+    if want.is_empty() {
+        return false;
+    }
+    let start = if unwrap_launcher {
+        unwrap_launcher_prefix(tokens)
+    } else {
+        0
+    };
+    let Some(slice) = tokens.get(start..) else {
+        return false;
+    };
+    if slice.len() < want.len() {
+        return false;
+    }
+    let head_matches = if unwrap_launcher {
+        cmd_stem(slice[0]) == cmd_stem(want[0])
+    } else {
+        slice[0] == want[0]
+    };
+    head_matches && slice[1..want.len()] == want[1..]
+}
+
 /// Structurally audit direct `(program, argv)` execution (zero shell parsing on literal data args).
 /// Only applies shell lexing to inline script payloads when `program` itself is a shell interpreter.
 pub(crate) fn check_hard_deny_direct_argv(
@@ -477,94 +553,125 @@ pub(crate) fn check_hard_deny_direct_argv(
     if let Some(reason) = check_hard_deny_tokens(&tokens) {
         return Some(("hard_deny.shell".to_string(), reason));
     }
-    let idx = unwrap_launcher_prefix(&tokens);
-    let &cmd_tok = tokens.get(idx)?;
-    let base = normalize_cmd_base(cmd_tok);
-    let base_stem = base
-        .strip_suffix(".exe")
-        .or_else(|| base.strip_suffix(".cmd"))
-        .or_else(|| base.strip_suffix(".bat"))
-        .unwrap_or(&base);
-    if matches!(
-        base_stem,
-        "sh" | "bash" | "zsh" | "dash" | "ash" | "ksh" | "cmd" | "powershell" | "pwsh"
-    ) {
-        let rest = &tokens[idx + 1..];
-        let mut i = 0usize;
-        while i < rest.len() {
-            let flag = rest[i].to_ascii_lowercase();
-            let is_payload_flag = matches!(
-                flag.as_str(),
-                "-c" | "-lc" | "/c" | "/k" | "-command" | "-comm" | "-e"
-            );
-            if is_payload_flag {
-                if let Some(&payload) = rest.get(i + 1) {
-                    for target in extract_shell_redirect_targets(payload) {
-                        if let Some(hit) = match_sensitive_path(&target, extra_deny_paths) {
-                            return Some(hit);
-                        }
-                    }
-                    if let Some(reason) = check_hard_deny_shell_command(payload) {
-                        return Some(("hard_deny.shell".to_string(), reason));
-                    }
-                }
-                i += 2;
-                continue;
-            }
-            i += 1;
+    for payload in extract_shell_interpreter_payloads(&tokens) {
+        if let Some(hit) = check_hard_deny_shell_payload(payload, extra_deny_paths, 0) {
+            return Some(hit);
         }
     }
     None
 }
 
-pub(crate) fn check_hard_deny_shell_command(command: &str) -> Option<String> {
+pub(crate) fn check_hard_deny_shell_command(
+    command: &str,
+    extra_deny_paths: &[String],
+) -> Option<(String, String)> {
+    check_hard_deny_shell_payload(command, extra_deny_paths, 0)
+}
+
+fn is_ps_exec_token(raw_lower: &str, head_stem: &str) -> bool {
+    matches!(head_stem, "iex" | "invoke-expression")
+        || raw_lower.starts_with("iex(")
+        || raw_lower.starts_with("invoke-expression(")
+}
+
+fn is_ps_download_head(head_stem: &str) -> bool {
+    matches!(
+        head_stem,
+        "irm" | "iwr" | "invoke-restmethod" | "invoke-webrequest"
+    )
+}
+
+fn token_contains_ps_download(tok: &str) -> bool {
+    let trimmed = tok
+        .trim_matches(|c| matches!(c, '(' | ')' | '{' | '}' | '$' | ';'))
+        .to_ascii_lowercase();
+    matches!(
+        trimmed.as_str(),
+        "irm" | "iwr" | "invoke-restmethod" | "invoke-webrequest"
+    ) || trimmed.starts_with("irm(")
+        || trimmed.starts_with("iwr(")
+        || trimmed.contains("invoke-restmethod")
+        || trimmed.contains("invoke-webrequest")
+        || trimmed.contains("downloadstring")
+}
+
+fn check_hard_deny_shell_payload(
+    command: &str,
+    extra_deny_paths: &[String],
+    depth: u8,
+) -> Option<(String, String)> {
+    if depth > 2 {
+        return None;
+    }
+    for target in extract_shell_redirect_targets(command) {
+        if let Some(hit) = match_sensitive_path(&target, extra_deny_paths) {
+            return Some(hit);
+        }
+    }
+
     let segments = split_shell_subcommands_all_dialects(command);
-    let seg_bases: Vec<String> = segments
+    let tokenized: Vec<Vec<String>> = segments
         .iter()
-        .filter_map(|seg| {
-            let toks: Vec<&str> = seg.split_whitespace().collect();
-            let idx = unwrap_launcher_prefix(&toks);
-            toks.get(idx).map(|t| normalize_cmd_base(t))
+        .map(|seg| tokenize_shell_segment(seg))
+        .collect();
+    let seg_heads: Vec<(String, String)> = tokenized
+        .iter()
+        .filter_map(|toks| {
+            let refs: Vec<&str> = toks.iter().map(String::as_str).collect();
+            let idx = unwrap_launcher_prefix(&refs);
+            refs.get(idx).map(|t| (t.to_ascii_lowercase(), cmd_stem(t)))
         })
         .collect();
-    let has_downloader = seg_bases
+
+    let has_downloader = seg_heads
         .iter()
-        .any(|b| matches!(b.as_str(), "curl" | "wget" | "curl.exe" | "wget.exe"));
-    let has_shell_sink = seg_bases.iter().any(|b| {
+        .any(|(_, stem)| matches!(stem.as_str(), "curl" | "wget"));
+    let has_shell_sink = seg_heads.iter().any(|(_, stem)| {
         matches!(
-            b.as_str(),
-            "sh" | "bash" | "zsh" | "dash" | "pwsh" | "powershell" | "pwsh.exe" | "powershell.exe"
+            stem.as_str(),
+            "sh" | "bash" | "zsh" | "dash" | "pwsh" | "powershell"
         )
     });
     if has_downloader && has_shell_sink {
-        return Some(
+        return Some((
+            "hard_deny.shell".to_string(),
             "piping remote download directly into a shell interpreter is blocked by hard-deny policy"
                 .to_string(),
-        );
-    }
-    let has_ps_exec = seg_bases
-        .iter()
-        .any(|b| matches!(b.as_str(), "iex" | "invoke-expression"));
-    let lower_full = command.to_ascii_lowercase();
-    if (has_ps_exec || lower_full.contains("iex(") || lower_full.contains("invoke-expression"))
-        && (lower_full.contains("irm ")
-            || lower_full.contains("irm(")
-            || lower_full.contains("iwr ")
-            || lower_full.contains("invoke-restmethod")
-            || lower_full.contains("invoke-webrequest")
-            || lower_full.contains("downloadstring"))
-    {
-        return Some(
-            "PowerShell remote download-and-execute (`iex`/`Invoke-Expression`) is blocked by hard-deny policy"
-                .to_string(),
-        );
+        ));
     }
 
-    for seg in &segments {
-        let tokens = tokenize_shell_segment(seg);
-        let token_refs: Vec<&str> = tokens.iter().map(String::as_str).collect();
+    let has_ps_exec_seg = seg_heads
+        .iter()
+        .any(|(raw, stem)| is_ps_exec_token(raw, stem));
+    let has_ps_download_seg = seg_heads.iter().any(|(_, stem)| is_ps_download_head(stem));
+    let has_ps_inline_download = tokenized.iter().any(|toks| {
+        let refs: Vec<&str> = toks.iter().map(String::as_str).collect();
+        let idx = unwrap_launcher_prefix(&refs);
+        let Some(&head) = refs.get(idx) else {
+            return false;
+        };
+        let raw_lower = head.to_ascii_lowercase();
+        let stem = cmd_stem(head);
+        is_ps_exec_token(&raw_lower, &stem)
+            && refs[idx..].iter().any(|t| token_contains_ps_download(t))
+    });
+    if (has_ps_exec_seg && has_ps_download_seg) || has_ps_inline_download {
+        return Some((
+            "hard_deny.shell".to_string(),
+            "PowerShell remote download-and-execute (`iex`/`Invoke-Expression`) is blocked by hard-deny policy"
+                .to_string(),
+        ));
+    }
+
+    for toks in &tokenized {
+        let token_refs: Vec<&str> = toks.iter().map(String::as_str).collect();
         if let Some(reason) = check_hard_deny_tokens(&token_refs) {
-            return Some(reason);
+            return Some(("hard_deny.shell".to_string(), reason));
+        }
+        for payload in extract_shell_interpreter_payloads(&token_refs) {
+            if let Some(hit) = check_hard_deny_shell_payload(payload, extra_deny_paths, depth + 1) {
+                return Some(hit);
+            }
         }
     }
     None

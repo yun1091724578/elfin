@@ -68,6 +68,15 @@ pub trait ContextPolicy: Send + Sync {
         let _ = (view, attempt);
         Box::pin(async { Ok(None) })
     }
+
+    /// Explicit compaction (e.g. `/compact`): forces checkpoint compaction and preserves the
+    /// generated checkpoint rather than discarding it into destructive ephemeral `OverflowShrink`.
+    fn compact_context(
+        &self,
+        view: ContextView<'_>,
+    ) -> BoxFuture<ContextResult<Option<PreparedContext>>> {
+        self.on_context_overflow(view, 1)
+    }
 }
 
 /// Production two-stage KV-cache-friendly context policy.
@@ -175,6 +184,7 @@ impl DefaultContextPolicy {
                                 ctx: &ctx,
                                 cancel: &cancel,
                                 emit_artifact_pointers,
+                                preserve_checkpoint: envelope.preserve_checkpoint,
                             },
                         )
                         .await?;
@@ -198,6 +208,7 @@ impl DefaultContextPolicy {
         &self,
         view: ContextView<'_>,
         compaction_level: u32,
+        preserve_checkpoint: bool,
     ) -> BoxFuture<ContextResult<PreparedContext>> {
         let emit_artifact_pointers = view.ctx.get(SESSION_SERVICE_KEY).is_some();
         let sync_res = sync_project_stage0_and_1(
@@ -213,6 +224,7 @@ impl DefaultContextPolicy {
                 usage_checkpoint: view.usage_checkpoint,
                 model_alias: view.model_alias,
                 emit_artifact_pointers,
+                preserve_checkpoint,
             },
         );
         let verbatim_messages = if matches!(
@@ -233,6 +245,7 @@ impl DefaultContextPolicy {
                 tools: view.tools.to_vec(),
                 tool_choice: view.tool_choice.cloned(),
                 verbatim_messages,
+                preserve_checkpoint,
             },
             view.ctx,
             view.cancel,
@@ -246,6 +259,17 @@ impl DefaultContextPolicy {
         &self,
         req: ContextPrepareRequest,
         compaction_level: u32,
+        plugin_ctx: &Ctx,
+        cancel: &CancelToken,
+    ) -> BoxFuture<ContextResult<PreparedContext>> {
+        self.prepare_owned_with_mode(req, compaction_level, false, plugin_ctx, cancel)
+    }
+
+    fn prepare_owned_with_mode(
+        &self,
+        req: ContextPrepareRequest,
+        compaction_level: u32,
+        preserve_checkpoint: bool,
         plugin_ctx: &Ctx,
         cancel: &CancelToken,
     ) -> BoxFuture<ContextResult<PreparedContext>> {
@@ -263,6 +287,7 @@ impl DefaultContextPolicy {
                 usage_checkpoint: req.usage_checkpoint.as_ref(),
                 model_alias: req.model_alias.as_deref(),
                 emit_artifact_pointers,
+                preserve_checkpoint,
             },
         );
         self.finish_projection(
@@ -275,6 +300,7 @@ impl DefaultContextPolicy {
                 tools: req.tools,
                 tool_choice: req.tool_choice,
                 verbatim_messages: req.messages,
+                preserve_checkpoint,
             },
             plugin_ctx,
             cancel,
@@ -293,7 +319,18 @@ impl DefaultContextPolicy {
             return Box::pin(std::future::ready(Ok(None)));
         }
         let escalated = req.compaction_level.saturating_add(attempt);
-        let fut = self.prepare_owned(req, escalated, plugin_ctx, cancel);
+        let fut = self.prepare_owned_with_mode(req, escalated, false, plugin_ctx, cancel);
+        Box::pin(async move { fut.await.map(Some) })
+    }
+
+    pub(crate) fn compact_owned(
+        &self,
+        req: ContextPrepareRequest,
+        plugin_ctx: &Ctx,
+        cancel: &CancelToken,
+    ) -> BoxFuture<ContextResult<Option<PreparedContext>>> {
+        let level = req.compaction_level.max(1);
+        let fut = self.prepare_owned_with_mode(req, level, true, plugin_ctx, cancel);
         Box::pin(async move { fut.await.map(Some) })
     }
 }
@@ -301,7 +338,7 @@ impl DefaultContextPolicy {
 impl ContextPolicy for DefaultContextPolicy {
     fn prepare_context(&self, view: ContextView<'_>) -> BoxFuture<ContextResult<PreparedContext>> {
         let level = view.compaction_level;
-        self.run_projection(view, level)
+        self.run_projection(view, level, false)
     }
 
     fn on_context_overflow(
@@ -313,7 +350,16 @@ impl ContextPolicy for DefaultContextPolicy {
             return Box::pin(async { Ok(None) });
         }
         let escalated = view.compaction_level.saturating_add(attempt);
-        let fut = self.run_projection(view, escalated);
+        let fut = self.run_projection(view, escalated, false);
+        Box::pin(async move { fut.await.map(Some) })
+    }
+
+    fn compact_context(
+        &self,
+        view: ContextView<'_>,
+    ) -> BoxFuture<ContextResult<Option<PreparedContext>>> {
+        let level = view.compaction_level.max(1);
+        let fut = self.run_projection(view, level, true);
         Box::pin(async move { fut.await.map(Some) })
     }
 }
@@ -336,6 +382,7 @@ struct ProjectionEnvelope {
     tools: Vec<ToolDefinition>,
     tool_choice: Option<ToolChoice>,
     verbatim_messages: Vec<Message>,
+    preserve_checkpoint: bool,
 }
 
 struct SyncProjectInput<'a> {
@@ -349,6 +396,7 @@ struct SyncProjectInput<'a> {
     usage_checkpoint: Option<&'a UsageCheckpoint>,
     model_alias: Option<&'a str>,
     emit_artifact_pointers: bool,
+    preserve_checkpoint: bool,
 }
 
 enum SyncProjected {
@@ -522,6 +570,7 @@ fn sync_project_stage0_and_1(
         usage_checkpoint,
         model_alias,
         emit_artifact_pointers,
+        preserve_checkpoint,
     } = input;
 
     // 0. Build the working view starting from any valid persisted summary checkpoint so earlier
@@ -817,7 +866,7 @@ fn sync_project_stage0_and_1(
         CompactionStage::None
     };
     let mut cut_at = did_prune.then_some(new_pruned_until);
-    if compaction_level >= 1 && cur_bytes >= orig_bytes {
+    if compaction_level >= 1 && !preserve_checkpoint && cur_bytes >= orig_bytes {
         let step_budget = match compaction_level {
             1 => 1024,
             2 => 512,
@@ -854,6 +903,7 @@ struct HardCompactEnv<'a> {
     ctx: &'a Ctx,
     cancel: &'a CancelToken,
     emit_artifact_pointers: bool,
+    preserve_checkpoint: bool,
 }
 
 async fn finish_hard_compact(
@@ -874,6 +924,7 @@ async fn finish_hard_compact(
         ctx,
         cancel,
         emit_artifact_pointers,
+        preserve_checkpoint,
     } = env;
     let HardCompactPlan {
         working,
@@ -954,7 +1005,6 @@ async fn finish_hard_compact(
         .saturating_add(tail_scan.tokens)
         .saturating_add(overhead_tokens);
     let mut persist_cp = Some(new_cp);
-    let is_manual_compact = run_id == "manual-compact";
     if compacted_tokens > hard_tokens || compacted_bytes >= orig_bytes {
         let tail_keep_recent = if compaction_level >= 2 { 0 } else { 1 };
         if let Some(pruned) = prune_old_tool_results(
@@ -983,7 +1033,7 @@ async fn finish_hard_compact(
                 .saturating_add(overhead_tokens);
         }
     }
-    if compaction_level >= 1 && !is_manual_compact && compacted_bytes >= orig_bytes {
+    if compaction_level >= 1 && !preserve_checkpoint && compacted_bytes >= orig_bytes {
         persist_cp = None;
         let step_budget = match compaction_level {
             1 => 1024,

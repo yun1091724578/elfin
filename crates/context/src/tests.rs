@@ -878,3 +878,60 @@ async fn calibrated_tokens_trigger_stage2_hard_compaction_when_raw_heuristic_is_
     assert!(res.new_checkpoint.is_some());
     app.close().await;
 }
+
+#[tokio::test]
+async fn compact_context_preserves_checkpoint_without_magic_run_id() {
+    let app = corin::core::App::new();
+    let policy = DefaultContextPolicy::new(ContextPolicyConfig {
+        keep_recent_messages: 1,
+        ..ContextPolicyConfig::default()
+    });
+    // Short history where deterministic summary wrapper is longer than raw messages.
+    let msgs = vec![
+        Message::user_text("u1"),
+        Message::Assistant(AssistantMessage {
+            content: vec![ContentBlock::Text {
+                text: "a1".into(),
+                phase: None,
+                item_id: None,
+                is_refusal: false,
+            }],
+            api: Api::OpenAiCompletions,
+            provider: "p".into(),
+            model: "m".into(),
+            usage: Usage::default(),
+            stop_reason: StopReason::Stop,
+            error_message: None,
+            response_id: None,
+            timestamp: 1,
+        }),
+        Message::user_text("u2"),
+    ];
+    let cancel = CancelToken::new();
+    let prepared = policy
+        .compact_context(ContextView {
+            session_id: "s-explicit-compact",
+            run_id: "arbitrary-caller-id",
+            turn: 1,
+            model_alias: None,
+            model_context_window: None,
+            model_max_output_tokens: None,
+            system_prompt: None,
+            messages: &msgs,
+            compaction_checkpoint: None,
+            tools: &[],
+            tool_choice: None,
+            compaction_level: 0,
+            usage_checkpoint: None,
+            ctx: &app.root,
+            cancel: &cancel,
+        })
+        .await
+        .expect("compact_context")
+        .expect("prepared");
+    assert!(
+        prepared.new_checkpoint.is_some(),
+        "explicit compact_context must preserve checkpoint regardless of run_id"
+    );
+    app.close().await;
+}

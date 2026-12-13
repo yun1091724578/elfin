@@ -327,201 +327,122 @@ fn exec_edit_file_inner(
         ));
     }
 
-    if let Some(hunks) = parsed.edits {
-        let mut working = norm_body;
-        let mut working_orig = matches!(eol, FileEol::Mixed { .. }).then(|| body.to_string());
-        let mut total_replaced = 0usize;
-        let mut hunk_ranges: Vec<String> = Vec::with_capacity(hunks.len());
-        let mut diff_collector = CompactDiffCollector::new(MAX_DIFF_PREVIEW_LINES);
-        let total_hunks = hunks.len();
-        for (idx, hunk) in hunks.into_iter().enumerate() {
-            if hunk.old_text.is_empty() {
-                return Ok(ToolExecutionOutput::err_text(format!(
+    let (is_batch, hunks) = match parsed.edits {
+        Some(hunks) => (true, hunks),
+        None => {
+            let old_text = match parsed.old_text {
+                Some(s) if !s.is_empty() => s,
+                _ => {
+                    return Ok(ToolExecutionOutput::err_text(
+                        "old_text must be non-empty when editing an existing file",
+                    ));
+                }
+            };
+            (
+                false,
+                vec![EditHunk {
+                    old_text,
+                    new_text: parsed.new_text.unwrap_or_default(),
+                    replace_all: parsed.replace_all,
+                }],
+            )
+        }
+    };
+
+    let mut working = norm_body;
+    let mut working_orig = matches!(eol, FileEol::Mixed { .. }).then(|| body.to_string());
+    let mut total_replaced = 0usize;
+    let mut hunk_ranges: Vec<(usize, usize)> = Vec::with_capacity(hunks.len());
+    let mut diff_collector = CompactDiffCollector::new(MAX_DIFF_PREVIEW_LINES);
+    let total_hunks = hunks.len();
+
+    for (idx, hunk) in hunks.into_iter().enumerate() {
+        let format_hunk_err = |msg: String| {
+            if is_batch {
+                format!(
+                    "[hunk {}/{} failed; no changes written to `{rel}`]\n{msg}",
+                    idx + 1,
+                    total_hunks
+                )
+            } else {
+                msg
+            }
+        };
+        if hunk.old_text.is_empty() {
+            return Ok(ToolExecutionOutput::err_text(if is_batch {
+                format!(
                     "[hunk {}/{} failed; no changes written to `{rel}`] old_text must be non-empty",
                     idx + 1,
                     total_hunks
-                )));
-            }
-            let mut norm_old = normalize_lf(&hunk.old_text);
-            let mut norm_new = normalize_lf(&hunk.new_text);
-            let mut matches = working.matches(&norm_old).count();
-            let mut explicit_span: Option<(usize, usize)> = None;
-            if matches == 0 && !hunk.replace_all {
-                if let Ok((s, e, indent_adj)) = find_unique_fuzzy_text_span(&working, &norm_old) {
-                    explicit_span = Some((s, e));
-                    norm_old = working[s..e].to_string();
-                    norm_new = indent_adj.apply_to_text(&norm_new);
-                    matches = 1;
-                }
-            }
-            if matches == 0 {
-                return Ok(ToolExecutionOutput::err_text(format!(
-                    "[hunk {}/{} failed; no changes written to `{rel}`]\n{}",
-                    idx + 1,
-                    total_hunks,
-                    explain_old_text_mismatch(&rel, &working, &norm_old)
-                )));
-            }
-            if matches > 1 && !hunk.replace_all {
-                return Ok(ToolExecutionOutput::err_text(format!(
-                    "[hunk {}/{} failed; no changes written to `{rel}`]\n{}",
-                    idx + 1,
-                    total_hunks,
-                    format_ambiguous_match(&rel, &working, &norm_old, matches)
-                )));
-            }
-            let replaced_count = if hunk.replace_all { matches } else { 1 };
-            if !within_max_file_bytes(
-                working.len(),
-                norm_old.len(),
-                norm_new.len(),
-                replaced_count,
-                cfg.max_file_bytes,
-            ) {
-                return Ok(ToolExecutionOutput::err_text(format!(
-                    "edited content for `{rel}` would exceed max_file_bytes ({})",
-                    cfg.max_file_bytes
-                )));
-            }
-            if let Some((start_l, end_l)) =
-                matched_line_range(&working, &norm_old, &norm_new, explicit_span)
-            {
-                hunk_ranges.push(format!("L{start_l}-{end_l}"));
-            }
-            if let (Some(orig), FileEol::Mixed { majority_crlf }) = (working_orig.as_mut(), eol) {
-                splice_mixed_eol(
-                    orig,
-                    &norm_old,
-                    &norm_new,
-                    hunk.replace_all,
-                    majority_crlf,
-                    explicit_span,
-                );
-            }
-            diff_collector.push_hunk(&norm_old, &norm_new);
-            if let Some((s, e)) = explicit_span {
-                working.replace_range(s..e, &norm_new);
-            } else if hunk.replace_all {
-                working = working.replace(&norm_old, &norm_new);
+                )
             } else {
-                working = working.replacen(&norm_old, &norm_new, 1);
+                "old_text must be non-empty when editing an existing file".to_string()
+            }));
+        }
+        let mut norm_old = normalize_lf(&hunk.old_text);
+        let mut norm_new = normalize_lf(&hunk.new_text);
+        let mut matches = working.matches(&norm_old).count();
+        let mut explicit_span: Option<(usize, usize)> = None;
+        if matches == 0 && !hunk.replace_all {
+            if let Ok((s, e, indent_adj)) = find_unique_fuzzy_text_span(&working, &norm_old) {
+                explicit_span = Some((s, e));
+                norm_old = working[s..e].to_string();
+                norm_new = indent_adj.apply_to_text(&norm_new);
+                matches = 1;
             }
-            total_replaced += matches;
         }
-        let new_lines = working.lines().count();
-        let (final_body, convert_crlf) = match working_orig {
-            Some(orig) => (orig, false),
-            None => (working, use_crlf),
-        };
-        if let Some(err_out) = finalize_and_write_edit(WriteEditParams {
-            target,
-            rel: &rel,
-            norm_updated: final_body,
-            use_crlf: convert_crlf,
-            has_bom,
-            max_file_bytes: cfg.max_file_bytes,
-            read_ledger,
-            cancel,
-        })? {
-            return Ok(err_out);
+        if matches == 0 {
+            return Ok(ToolExecutionOutput::err_text(format_hunk_err(
+                explain_old_text_mismatch(&rel, &working, &norm_old),
+            )));
         }
-        let range_note = if hunk_ranges.is_empty() {
-            String::new()
+        if matches > 1 && !hunk.replace_all {
+            return Ok(ToolExecutionOutput::err_text(format_hunk_err(
+                format_ambiguous_match(&rel, &working, &norm_old, matches),
+            )));
+        }
+        let replaced_count = if hunk.replace_all { matches } else { 1 };
+        if !within_max_file_bytes(
+            working.len(),
+            norm_old.len(),
+            norm_new.len(),
+            replaced_count,
+            cfg.max_file_bytes,
+        ) {
+            return Ok(ToolExecutionOutput::err_text(format!(
+                "edited content for `{rel}` would exceed max_file_bytes ({})",
+                cfg.max_file_bytes
+            )));
+        }
+        if let Some(range) = matched_line_range(&working, &norm_old, &norm_new, explicit_span) {
+            hunk_ranges.push(range);
+        }
+        if let (Some(orig), FileEol::Mixed { majority_crlf }) = (working_orig.as_mut(), eol) {
+            splice_mixed_eol(
+                orig,
+                &norm_old,
+                &norm_new,
+                hunk.replace_all,
+                majority_crlf,
+                explicit_span,
+            );
+        }
+        diff_collector.push_hunk(&norm_old, &norm_new);
+        if let Some((s, e)) = explicit_span {
+            working.replace_range(s..e, &norm_new);
+        } else if hunk.replace_all {
+            working = working.replace(&norm_old, &norm_new);
         } else {
-            format!(" ({})", hunk_ranges.join(", "))
-        };
-        return Ok(edit_ok_output(
-            format!(
-                "[edited: {rel} | applied {total_hunks} hunk(s), replaced {total_replaced} occurrence(s), {old_lines} -> {new_lines} lines{range_note}]"
-            ),
-            EditOkMeta {
-                path: &rel,
-                hunks_applied: total_hunks,
-                created: false,
-                overwrote: false,
-                old_lines,
-                new_lines,
-                diff_lines: diff_collector.finish(),
-            },
-        ));
-    }
-
-    let old_text = match parsed.old_text.as_deref() {
-        Some(s) if !s.is_empty() => s,
-        _ => {
-            return Ok(ToolExecutionOutput::err_text(
-                "old_text must be non-empty when editing an existing file",
-            ));
+            working = working.replacen(&norm_old, &norm_new, 1);
         }
+        total_replaced += replaced_count;
+    }
+
+    let (final_body, convert_crlf) = match working_orig {
+        Some(orig) => (orig, false),
+        None => (working, use_crlf),
     };
-    let new_text = parsed.new_text.as_deref().unwrap_or("");
-    let mut norm_old = normalize_lf(old_text);
-    let mut norm_new = normalize_lf(new_text);
-
-    let mut matches = norm_body.matches(&norm_old).count();
-    let mut explicit_span: Option<(usize, usize)> = None;
-    if matches == 0 && !parsed.replace_all {
-        if let Ok((s, e, indent_adj)) = find_unique_fuzzy_text_span(&norm_body, &norm_old) {
-            explicit_span = Some((s, e));
-            norm_old = norm_body[s..e].to_string();
-            norm_new = indent_adj.apply_to_text(&norm_new);
-            matches = 1;
-        }
-    }
-    if matches == 0 {
-        return Ok(ToolExecutionOutput::err_text(explain_old_text_mismatch(
-            &rel, &norm_body, &norm_old,
-        )));
-    }
-    if matches > 1 && !parsed.replace_all {
-        return Ok(ToolExecutionOutput::err_text(format_ambiguous_match(
-            &rel, &norm_body, &norm_old, matches,
-        )));
-    }
-
-    let replaced_count = if parsed.replace_all { matches } else { 1 };
-    if !within_max_file_bytes(
-        norm_body.len(),
-        norm_old.len(),
-        norm_new.len(),
-        replaced_count,
-        cfg.max_file_bytes,
-    ) {
-        return Ok(ToolExecutionOutput::err_text(format!(
-            "edited content for `{rel}` would exceed max_file_bytes ({})",
-            cfg.max_file_bytes
-        )));
-    }
-
-    let range_note = matched_line_range(&norm_body, &norm_old, &norm_new, explicit_span)
-        .map(|(s, e)| format!(" (around L{s}-{e})"))
-        .unwrap_or_default();
-    let (final_body, convert_crlf, new_lines) = if let FileEol::Mixed { majority_crlf } = eol {
-        let mut orig = body.to_string();
-        splice_mixed_eol(
-            &mut orig,
-            &norm_old,
-            &norm_new,
-            parsed.replace_all,
-            majority_crlf,
-            explicit_span,
-        );
-        let lines = orig.lines().count();
-        (orig, false, lines)
-    } else {
-        let norm_updated = if let Some((s, e)) = explicit_span {
-            let mut out = norm_body.clone();
-            out.replace_range(s..e, &norm_new);
-            out
-        } else if parsed.replace_all {
-            norm_body.replace(&norm_old, &norm_new)
-        } else {
-            norm_body.replacen(&norm_old, &norm_new, 1)
-        };
-        let lines = norm_updated.lines().count();
-        (norm_updated, use_crlf, lines)
-    };
-
+    let new_lines = final_body.lines().count();
     if let Some(err_out) = finalize_and_write_edit(WriteEditParams {
         target,
         rel: &rel,
@@ -535,24 +456,52 @@ fn exec_edit_file_inner(
         return Ok(err_out);
     }
 
-    let mut diff_collector = CompactDiffCollector::new(MAX_DIFF_PREVIEW_LINES);
-    diff_collector.push_hunk(&norm_old, &norm_new);
     let diff_lines = diff_collector.finish();
-    let diff_preview = format_compact_diff_from_lines(&diff_lines);
-    Ok(edit_ok_output(
-        format!(
-            "[edited: {rel} | replaced {matches} occurrence(s), {old_lines} -> {new_lines} lines{range_note}]{diff_preview}"
-        ),
-        EditOkMeta {
-            path: &rel,
-            hunks_applied: replaced_count,
-            created: false,
-            overwrote: false,
-            old_lines,
-            new_lines,
-            diff_lines,
-        },
-    ))
+    if is_batch {
+        let range_note = if hunk_ranges.is_empty() {
+            String::new()
+        } else {
+            let formatted: Vec<String> = hunk_ranges
+                .iter()
+                .map(|(s, e)| format!("L{s}-{e}"))
+                .collect();
+            format!(" ({})", formatted.join(", "))
+        };
+        Ok(edit_ok_output(
+            format!(
+                "[edited: {rel} | applied {total_hunks} hunk(s), replaced {total_replaced} occurrence(s), {old_lines} -> {new_lines} lines{range_note}]"
+            ),
+            EditOkMeta {
+                path: &rel,
+                hunks_applied: total_hunks,
+                created: false,
+                overwrote: false,
+                old_lines,
+                new_lines,
+                diff_lines,
+            },
+        ))
+    } else {
+        let range_note = hunk_ranges
+            .first()
+            .map(|(s, e)| format!(" (around L{s}-{e})"))
+            .unwrap_or_default();
+        let diff_preview = format_compact_diff_from_lines(&diff_lines);
+        Ok(edit_ok_output(
+            format!(
+                "[edited: {rel} | replaced {total_replaced} occurrence(s), {old_lines} -> {new_lines} lines{range_note}]{diff_preview}"
+            ),
+            EditOkMeta {
+                path: &rel,
+                hunks_applied: total_replaced,
+                created: false,
+                overwrote: false,
+                old_lines,
+                new_lines,
+                diff_lines,
+            },
+        ))
+    }
 }
 
 const MAX_DIFF_PREVIEW_LINES: usize = 24;
