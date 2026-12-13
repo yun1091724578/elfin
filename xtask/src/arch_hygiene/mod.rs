@@ -238,6 +238,7 @@ const INTRA_CRATE_MODULE_TIERS: &[ModuleTierSpec] = &[
     mod_tier("tools", "sandbox", 1),
     mod_tier("tools", "wire_dispatch", 1),
     mod_tier("tools", "fs_tools::common", 2),
+    mod_tier("tools", "fs_tools::regex_engine::compiler", 1),
     mod_tier("tools", "fs_tools::regex_engine", 2),
     mod_tier("tools", "shell::platform", 2),
     mod_tier("tools", "shell::diagnostics", 0),

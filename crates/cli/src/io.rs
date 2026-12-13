@@ -256,7 +256,7 @@ impl TerminalIo for StdTerminalIo {
             return self.read_line(cancel);
         }
         Box::pin(async move {
-            match run_blocking_io(cancel.clone(), move |c| read_secret_line_crossterm(c)).await {
+            match run_blocking_io(cancel.clone(), read_secret_line_crossterm).await {
                 Ok(res) => res,
                 Err(
                     BlockingError::CancelledBeforeStart(msg)

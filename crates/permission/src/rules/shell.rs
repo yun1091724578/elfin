@@ -394,9 +394,7 @@ pub(crate) fn check_hard_deny_shell_command(command: &str) -> Option<String> {
             let has_recurse = rest
                 .iter()
                 .any(|t| matches!(*t, "-r" | "-recurse" | "-rec"));
-            let has_force = rest
-                .iter()
-                .any(|t| matches!(*t, "-f" | "-fo" | "-force"));
+            let has_force = rest.iter().any(|t| matches!(*t, "-f" | "-fo" | "-force"));
             let has_dangerous_target = rest
                 .iter()
                 .any(|t| is_root_or_home_target(t.trim_matches(['"', '\''])));
@@ -828,9 +826,14 @@ fn is_readonly_cargo_invocation(args: &[&str]) -> bool {
             // `cargo fmt` only counts as read-only when `--check` is explicitly passed.
             sub_args.contains(&"--check")
         }
-        "metadata" | "tree" | "pkgid" | "locate-project" | "read-manifest" => !sub_args.iter().any(
-            |a| matches!(*a, "--fix" | "--allow-dirty" | "--allow-staged" | "--allow-no-vcs"),
-        ),
+        "metadata" | "tree" | "pkgid" | "locate-project" | "read-manifest" => {
+            !sub_args.iter().any(|a| {
+                matches!(
+                    *a,
+                    "--fix" | "--allow-dirty" | "--allow-staged" | "--allow-no-vcs"
+                )
+            })
+        }
         _ => false,
     }
 }

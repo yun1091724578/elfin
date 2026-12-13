@@ -17,6 +17,13 @@ pub const MAX_FOLD_ITEMS: usize = 200;
 /// Maximum bytes of pretty-printed tool arguments retained for on-demand expansion.
 pub const MAX_TOOL_ARGS_DETAIL_BYTES: usize = 4096;
 
+/// Optional structured outcome details attached to a folded tool call.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ToolCallDetails {
+    pub outcome_summary: Option<String>,
+    pub diff_lines: Vec<String>,
+}
+
 /// Kind of collapsible process step recorded during a turn.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FoldKind {
@@ -163,8 +170,7 @@ impl FoldStore {
             args_preview,
             args_pretty,
             is_error,
-            None,
-            Vec::new(),
+            ToolCallDetails::default(),
         )
     }
 
@@ -175,8 +181,7 @@ impl FoldStore {
         args_preview: &str,
         args_pretty: String,
         is_error: bool,
-        outcome_summary: Option<String>,
-        diff_lines: Vec<String>,
+        details: ToolCallDetails,
     ) -> FoldItem {
         self.push_item(
             FoldKind::ToolCall {
@@ -184,8 +189,8 @@ impl FoldStore {
                 call_id: call_id.to_string(),
                 args_preview: args_preview.to_string(),
                 is_error,
-                outcome_summary,
-                diff_lines,
+                outcome_summary: details.outcome_summary,
+                diff_lines: details.diff_lines,
             },
             truncate_utf8(&args_pretty, MAX_TOOL_ARGS_DETAIL_BYTES),
         )

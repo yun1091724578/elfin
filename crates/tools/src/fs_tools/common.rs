@@ -579,9 +579,11 @@ fn normalize_unicode_punct(s: &str) -> String {
 }
 
 /// Find a unique match for `needle_lines` inside `haystack_lines` using progressive fallback:
-/// 1) exact slice equality; 2) `trim_end()` line equality; 3) `trim()` + Unicode punctuation
-/// normalization. When multiple positions match and `anchor_hint` is provided, narrows to the
-/// unique candidate closest after a line containing `anchor_hint`.
+/// 1) exact slice equality; 2) `trim_end()` line equality;
+/// 3) `trim()` + Unicode punctuation normalization.
+///
+/// When multiple positions match and `anchor_hint` is provided, narrows to the unique candidate
+/// closest after a line containing `anchor_hint`.
 pub(crate) fn find_unique_fuzzy_line_match(
     haystack_lines: &[&str],
     needle_lines: &[&str],
@@ -629,7 +631,9 @@ pub(crate) fn find_unique_fuzzy_line_match(
                 let mut best_pos = None;
                 let mut tied = false;
                 for &pos in many {
-                    if let Some(anchor_idx) = haystack_lines[..pos].iter().rposition(|l| l.contains(hint)) {
+                    if let Some(anchor_idx) =
+                        haystack_lines[..pos].iter().rposition(|l| l.contains(hint))
+                    {
                         let dist = pos - anchor_idx;
                         if dist < best_dist {
                             best_dist = dist;

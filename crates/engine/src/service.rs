@@ -755,6 +755,9 @@ fn opaque_session_cache_key(session_id: &str) -> String {
         h
     }
     let lo = fnv1a_64(session_id.as_bytes(), 0xcbf2_9ce4_8422_2325);
-    let hi = fnv1a_64(session_id.as_bytes(), 0x8422_2325_cbf2_9ce4 ^ 0x9e37_79b9_7f4a_7c15);
+    let hi = fnv1a_64(
+        session_id.as_bytes(),
+        0x8422_2325_cbf2_9ce4 ^ 0x9e37_79b9_7f4a_7c15,
+    );
     format!("elfin-{hi:016x}{lo:016x}")
 }

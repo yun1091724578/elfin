@@ -643,8 +643,10 @@ impl<'a> TurnRenderer<'a> {
                     &args_preview,
                     args_pretty,
                     result.is_error,
-                    outcome_summary,
-                    diff_lines.clone(),
+                    crate::fold::ToolCallDetails {
+                        outcome_summary,
+                        diff_lines: diff_lines.clone(),
+                    },
                 );
                 if self.renderer.mode != ResolvedUiMode::Json {
                     let msg = format_collapsed_line(&item, self.renderer.mode, |code, text| {

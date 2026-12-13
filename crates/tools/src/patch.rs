@@ -164,7 +164,9 @@ fn parse_patch(raw: &str) -> Result<Vec<PatchOp>, String> {
                 if let Some(raw_dest) = lines[i].strip_prefix("*** Move to:") {
                     let dest = raw_dest.trim().to_string();
                     if dest.is_empty() {
-                        return Err("`*** Move to:` requires a non-empty destination path".to_string());
+                        return Err(
+                            "`*** Move to:` requires a non-empty destination path".to_string()
+                        );
                     }
                     move_to = Some(dest);
                     i += 1;

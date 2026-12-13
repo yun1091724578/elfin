@@ -580,9 +580,8 @@ pub(crate) fn shrink_extreme_messages(messages: &mut [Message], max_block_bytes:
                             false
                         } else {
                             let prefix = utf8_prefix(thinking, max_block_bytes).to_string();
-                            *thinking = format!(
-                                "{prefix}\n[... compacted due to context overflow ...]"
-                            );
+                            *thinking =
+                                format!("{prefix}\n[... compacted due to context overflow ...]");
                             true
                         }
                     }

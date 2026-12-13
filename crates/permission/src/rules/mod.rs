@@ -766,8 +766,12 @@ mod tests {
 
         // 2. Stringified argv coercion differential & malformed argv
         assert!(
-            check_hard_deny("shell", &json!({ "command": "rm", "argv": "[\"-rf\",\"/\"]" }), &[])
-                .is_some(),
+            check_hard_deny(
+                "shell",
+                &json!({ "command": "rm", "argv": "[\"-rf\",\"/\"]" }),
+                &[]
+            )
+            .is_some(),
             "stringified argv rm -rf / must trigger hard_deny"
         );
         assert!(
