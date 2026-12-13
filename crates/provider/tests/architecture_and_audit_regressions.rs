@@ -4,7 +4,7 @@ use corin::core::{
     scope_correlation, App, CallContext, CallOptions, CancelToken, ErrorPayload, Outcome,
     TraceRecord, TraceSink,
 };
-use elfin_provider::config::official_env_var_for_base_url;
+use elfin_provider::config::is_safe_https_default_origin;
 use elfin_provider::executor::CancelGroup;
 use elfin_provider::sse::SseEvent;
 use elfin_provider::{
@@ -601,6 +601,7 @@ async fn a2_a6_s6_config_validation_hot_reload_limits_and_error_classification()
                 api: Api::OpenAiCompletions,
                 base_url: "http://mock.local/v1".to_string(),
                 api_key: None,
+                api_key_env: None,
                 headers: BTreeMap::new(),
                 compat: Some(OpenAiCompat {
                     supports_store: true,
@@ -660,6 +661,7 @@ async fn a2_a6_s6_config_validation_hot_reload_limits_and_error_classification()
                 api: Api::OpenAiResponses,
                 base_url: "http://mock.local/v1".to_string(),
                 api_key: None,
+                api_key_env: None,
                 headers: BTreeMap::new(),
                 compat: Some(OpenAiCompat {
                     supports_store: false,
@@ -718,23 +720,17 @@ async fn a2_a6_s6_config_validation_hot_reload_limits_and_error_classification()
         "TapeRecorder with_max_entries(1) must cap retained entries"
     );
 
-    // S6: official_env_var_for_base_url port & userinfo restrictions.
-    assert_eq!(
-        official_env_var_for_base_url("https://api.openai.com/v1"),
-        Some("OPENAI_API_KEY")
-    );
-    assert_eq!(
-        official_env_var_for_base_url("https://api.openai.com:443/v1"),
-        Some("OPENAI_API_KEY")
-    );
-    assert_eq!(
-        official_env_var_for_base_url("https://api.openai.com:8443/v1"),
-        None
-    );
-    assert_eq!(
-        official_env_var_for_base_url("https://user:pass@api.openai.com/v1"),
-        None
-    );
+    // S6: is_safe_https_default_origin port & userinfo restrictions (vendor-agnostic).
+    assert!(is_safe_https_default_origin("https://api.openai.com/v1"));
+    assert!(is_safe_https_default_origin(
+        "https://api.openai.com:443/v1"
+    ));
+    assert!(!is_safe_https_default_origin(
+        "https://api.openai.com:8443/v1"
+    ));
+    assert!(!is_safe_https_default_origin(
+        "https://user:pass@api.openai.com/v1"
+    ));
 
     // S6: schemeless userinfo redaction without breaking `@` in path.
     assert_eq!(

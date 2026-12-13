@@ -2,10 +2,14 @@
   "providers": [
     {
       "name": "deepseek",
+      "display_name": "DeepSeek",
+      "official_hosts": ["api.deepseek.com", "deepseek.com"],
+      "model_prefixes": ["deepseek-"],
       "default_api": "openai-completions",
       "default_base_url": "https://api.deepseek.com/v1",
       "default_model": "deepseek-flash",
       "default_api_key_env": "DEEPSEEK_API_KEY",
+      "default_context_window": 128000,
       "preload_models": [
         "deepseek-flash",
         "deepseek-v4.1-flash",
@@ -36,10 +40,14 @@
     },
     {
       "name": "openai",
+      "display_name": "OpenAI",
+      "official_hosts": ["api.openai.com", "openai.com"],
+      "model_prefixes": ["gpt-", "o1-", "o3-", "o4-"],
       "default_api": "openai-responses",
       "default_base_url": "https://api.openai.com/v1",
       "default_model": "gpt-4o",
       "default_api_key_env": "OPENAI_API_KEY",
+      "default_context_window": 128000,
       "preload_models": [],
       "picker_models": ["gpt-4o", "gpt-4.1", "o3-mini"],
       "compat_by_api": {},
@@ -48,16 +56,60 @@
     },
     {
       "name": "anthropic",
+      "display_name": "Anthropic",
+      "official_hosts": ["api.anthropic.com", "anthropic.com"],
+      "model_prefixes": ["claude-"],
       "default_api": "anthropic-messages",
       "default_base_url": "https://api.anthropic.com/v1",
       "default_model": "claude-sonnet-4-20250514",
       "default_api_key_env": "ANTHROPIC_API_KEY",
+      "default_context_window": 200000,
       "preload_models": [],
       "picker_models": [
         "claude-sonnet-4-20250514",
         "claude-3-7-sonnet-20250219"
       ],
       "compat_by_api": {},
+      "per_model_image_input_compat_apis": [],
+      "unknown_model_image_input": true
+    },
+    {
+      "name": "openrouter",
+      "display_name": "OpenRouter",
+      "official_hosts": ["openrouter.ai", "api.openrouter.ai"],
+      "model_prefixes": [],
+      "default_api": "openai-completions",
+      "default_base_url": "https://openrouter.ai/api/v1",
+      "default_model": "openai/gpt-4o",
+      "default_api_key_env": "OPENROUTER_API_KEY",
+      "default_context_window": 128000,
+      "preload_models": [],
+      "picker_models": [],
+      "compat_by_api": {
+        "openai-completions": {
+          "session_id_header": "x-session-id"
+        }
+      },
+      "per_model_image_input_compat_apis": [],
+      "unknown_model_image_input": true
+    },
+    {
+      "name": "moonshot",
+      "display_name": "Moonshot",
+      "official_hosts": ["api.moonshot.cn", "moonshot.cn", "api.moonshot.ai", "moonshot.ai"],
+      "model_prefixes": ["moonshot-", "kimi-"],
+      "default_api": "openai-completions",
+      "default_base_url": "https://api.moonshot.cn/v1",
+      "default_model": "kimi-k2.5",
+      "default_api_key_env": "MOONSHOT_API_KEY",
+      "default_context_window": 128000,
+      "preload_models": [],
+      "picker_models": [],
+      "compat_by_api": {
+        "openai-completions": {
+          "supports_temperature": false
+        }
+      },
       "per_model_image_input_compat_apis": [],
       "unknown_model_image_input": true
     }

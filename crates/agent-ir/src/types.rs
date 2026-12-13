@@ -70,6 +70,10 @@ pub struct OpenAiCompat {
     /// OpenAI reasoning models that reject `temperature != 1`).
     #[serde(default = "default_true")]
     pub supports_temperature: bool,
+    /// Optional HTTP header name used to carry session/prompt-cache affinity keys on
+    /// OpenAI-compatible gateways that support sticky routing (e.g. `"x-session-id"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id_header: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -88,6 +92,7 @@ impl Default for OpenAiCompat {
             supports_strict_tools: true,
             supports_image_input: true,
             supports_temperature: true,
+            session_id_header: None,
         }
     }
 }

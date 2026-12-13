@@ -47,6 +47,7 @@ fn p2_config_rejects_header_crlf_injection_even_with_env_placeholder() {
             api: Api::OpenAiCompletions,
             base_url: "https://api.openai.com/v1".into(),
             api_key: Some("sk-${KEY}\r\nX-Evil: 1".into()),
+            api_key_env: None,
             headers: BTreeMap::from([(
                 "X-Custom".into(),
                 "Bearer ${TOKEN}\nX-Injected: yes".into(),

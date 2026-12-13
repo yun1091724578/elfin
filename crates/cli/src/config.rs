@@ -177,35 +177,27 @@ impl ProviderPreset {
     }
 
     pub fn default_api(self) -> &'static str {
-        match self {
-            Self::DeepSeek => "openai-completions",
-            Self::OpenAi => "openai-responses",
-            Self::Anthropic => "anthropic-messages",
-        }
+        crate::catalog::lookup_provider_preset(self.name())
+            .map(|p| p.default_api.as_str())
+            .unwrap_or("openai-completions")
     }
 
     pub fn default_base_url(self) -> &'static str {
-        match self {
-            Self::DeepSeek => "https://api.deepseek.com/v1",
-            Self::OpenAi => "https://api.openai.com/v1",
-            Self::Anthropic => "https://api.anthropic.com/v1",
-        }
+        crate::catalog::lookup_provider_preset(self.name())
+            .map(|p| p.default_base_url.as_str())
+            .unwrap_or("")
     }
 
     pub fn default_model(self) -> &'static str {
-        match self {
-            Self::DeepSeek => "deepseek-flash",
-            Self::OpenAi => "gpt-4o",
-            Self::Anthropic => "claude-sonnet-4-20250514",
-        }
+        crate::catalog::lookup_provider_preset(self.name())
+            .map(|p| p.default_model.as_str())
+            .unwrap_or("")
     }
 
     pub fn default_api_key_env(self) -> &'static str {
-        match self {
-            Self::DeepSeek => "DEEPSEEK_API_KEY",
-            Self::OpenAi => "OPENAI_API_KEY",
-            Self::Anthropic => "ANTHROPIC_API_KEY",
-        }
+        crate::catalog::lookup_provider_preset(self.name())
+            .map(|p| p.default_api_key_env.as_str())
+            .unwrap_or("")
     }
 }
 
@@ -746,6 +738,12 @@ pub fn build_provider_config_value(
     provider_entry.insert("base_url".to_string(), json!(base_url));
     if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
         provider_entry.insert("api_key".to_string(), json!(key));
+    } else if let Some(spec) = preset_spec {
+        if crate::catalog::matches_official_host(spec, base_url)
+            && !spec.default_api_key_env.trim().is_empty()
+        {
+            provider_entry.insert("api_key_env".to_string(), json!(spec.default_api_key_env));
+        }
     }
     if let Some(compat) = preset_spec.and_then(|p| p.compat_by_api.get(api)) {
         provider_entry.insert("compat".to_string(), compat.clone());
@@ -965,6 +963,23 @@ mod tests {
         let cfg = build_provider_config(&default_args);
         assert_eq!(cfg["default_model"], "deepseek-flash");
         assert!(cfg["providers"]["deepseek"].get("api_key").is_none());
+        assert_eq!(
+            cfg["providers"]["deepseek"]["api_key_env"],
+            "DEEPSEEK_API_KEY"
+        );
+
+        let custom_relay_args = CliArgs {
+            base_url: Some("https://relay.example.com/v1".to_string()),
+            ..CliArgs::default()
+        };
+        let relay_cfg = build_provider_config(&custom_relay_args);
+        assert!(relay_cfg["providers"]["deepseek"].get("api_key").is_none());
+        assert!(
+            relay_cfg["providers"]["deepseek"]
+                .get("api_key_env")
+                .is_none(),
+            "custom gateway must never inherit official preset api_key_env"
+        );
 
         let custom_args = CliArgs {
             provider: ProviderPreset::Anthropic,

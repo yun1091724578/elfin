@@ -16,6 +16,8 @@ const EMBEDDED_CATALOG_JSON: &str = include_str!("../../../catalog/models.json")
 #[derive(Debug, Clone, Deserialize)]
 pub struct ProviderPresetSpec {
     pub name: String,
+    #[serde(default)]
+    pub official_hosts: Vec<String>,
     pub default_api: String,
     pub default_base_url: String,
     pub default_model: String,
@@ -68,6 +70,31 @@ pub fn lookup_provider_preset(name: &str) -> Option<&'static ProviderPresetSpec>
         .providers
         .iter()
         .find(|p| p.name.eq_ignore_ascii_case(trimmed))
+}
+
+/// Returns `true` when `base_url` uses a safe default HTTPS origin whose host matches one of
+/// `spec.official_hosts` (exact host or subdomain match).
+pub fn matches_official_host(spec: &ProviderPresetSpec, base_url: &str) -> bool {
+    if !elfin_provider::config::is_safe_https_default_origin(base_url) {
+        return false;
+    }
+    let Some(host) = extract_https_host(base_url) else {
+        return false;
+    };
+    spec.official_hosts.iter().any(|allowed| {
+        let a = allowed.to_ascii_lowercase();
+        host == a || host.ends_with(&format!(".{a}"))
+    })
+}
+
+fn extract_https_host(url: &str) -> Option<String> {
+    let rest = url.trim().strip_prefix("https://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if authority.contains('@') {
+        return None;
+    }
+    let host = authority.split(':').next()?.trim().to_ascii_lowercase();
+    (!host.is_empty()).then_some(host)
 }
 
 /// Look up catalog metadata for a known model ID (case-insensitive).

@@ -219,9 +219,14 @@ fn cache_key_affinity_across_responses_and_openrouter_respects_retention_and_hea
     assert!(built_no_cache.payload.get("prompt_cache_key").is_none());
     assert!(!built_no_cache.headers.contains_key("session_id"));
 
-    // OpenRouter OpenAI Completions gets `x-session-id`, generic endpoint does not.
-    let or_model =
+    // OpenAI Completions sends custom session affinity header only when declared via
+    // `OpenAiCompat.session_id_header` (capability-driven, zero vendor-host hardcoding).
+    let mut or_model =
         Model::openai_completions("deepseek/deepseek-chat", "https://openrouter.ai/api/v1");
+    or_model.compat = Some(OpenAiCompat {
+        session_id_header: Some("x-session-id".to_string()),
+        ..Default::default()
+    });
     let built_or = OpenAiCompletionsAdapter
         .build_request(&or_model, &ctx, &opts, Some(&SecretString::new("sk-test")))
         .unwrap();

@@ -625,17 +625,10 @@ fn extract_url_host(base_url: &str) -> String {
     host.trim_end_matches('.').to_ascii_lowercase()
 }
 
-fn host_matches(host: &str, domain: &str) -> bool {
-    host == domain
-        || (host.len() > domain.len()
-            && host.ends_with(domain)
-            && host.as_bytes()[host.len() - domain.len() - 1] == b'.')
-}
-
 /// Resolve the live API key placeholder bound strictly to the target service (`base_url`).
 ///
-/// Known vendor endpoints fail closed if their own credential is missing — an OpenAI key is
-/// never sent to DeepSeek, and a DeepSeek key is never sent to OpenAI even when both are set.
+/// Known catalog endpoints fail closed if their own credential is missing — one provider's key is
+/// never sent to another known provider's host even when multiple keys are present in the env.
 pub(crate) fn resolve_live_api_key_ref(
     base_url: &str,
     model: &str,
@@ -653,24 +646,15 @@ where
 {
     let has_var = |name: &str| lookup(name).map(|v| !v.trim().is_empty()).unwrap_or(false);
     let host = extract_url_host(base_url);
-    let strict_target: Option<(&'static str, &'static str, &'static str)> =
-        if host_matches(&host, "deepseek.com") {
-            Some(("DEEPSEEK_API_KEY", "${DEEPSEEK_API_KEY}", "DeepSeek"))
-        } else if host_matches(&host, "openai.com") {
-            Some(("OPENAI_API_KEY", "${OPENAI_API_KEY}", "OpenAI"))
-        } else if host_matches(&host, "anthropic.com") {
-            Some(("ANTHROPIC_API_KEY", "${ANTHROPIC_API_KEY}", "Anthropic"))
-        } else if host_matches(&host, "moonshot.cn") || host_matches(&host, "moonshot.ai") {
-            Some(("MOONSHOT_API_KEY", "${MOONSHOT_API_KEY}", "Moonshot"))
-        } else if host_matches(&host, "openrouter.ai") {
-            Some(("OPENROUTER_API_KEY", "${OPENROUTER_API_KEY}", "OpenRouter"))
+    if let Some(preset) = crate::catalog::lookup_provider_by_host(&host) {
+        let env_name = preset.default_api_key_env.as_str();
+        let service = if preset.display_name.is_empty() {
+            preset.name.as_str()
         } else {
-            None
+            preset.display_name.as_str()
         };
-
-    if let Some((env_name, placeholder, service)) = strict_target {
         return if has_var(env_name) {
-            Ok(placeholder)
+            Ok(preset.api_key_placeholder.as_str())
         } else {
             Err(format!(
                 "missing {env_name} for {service} endpoint `{base_url}`"
@@ -678,11 +662,12 @@ where
         };
     }
 
-    // Custom OpenAI-compatible gateway/proxy: bind to model-specific key when clearly targeted,
-    // otherwise use OPENAI_API_KEY.
-    let model_lower = model.trim().to_ascii_lowercase();
-    if model_lower.starts_with("deepseek-") && has_var("DEEPSEEK_API_KEY") {
-        return Ok("${DEEPSEEK_API_KEY}");
+    // Custom OpenAI-compatible gateway/proxy: bind to model-specific preset key when clearly
+    // targeted and present, otherwise fall back to OPENAI_API_KEY.
+    if let Some(preset) = crate::catalog::lookup_provider_by_model(model) {
+        if has_var(&preset.default_api_key_env) {
+            return Ok(preset.api_key_placeholder.as_str());
+        }
     }
     if has_var("OPENAI_API_KEY") {
         return Ok("${OPENAI_API_KEY}");
@@ -708,42 +693,32 @@ pub(crate) fn build_live_provider_config_with_alias(
     model_alias: &str,
     max_tokens: u32,
 ) -> serde_json::Value {
-    let url_lower = base_url.to_ascii_lowercase();
+    let host = extract_url_host(base_url);
     let model_lower = model.to_ascii_lowercase();
     let known = crate::catalog::lookup_known_model(model);
-    let is_anthropic = url_lower.contains("anthropic.com") || model_lower.starts_with("claude-");
-    let is_deepseek = url_lower.contains("deepseek") || model_lower.starts_with("deepseek-");
+    let preset = crate::catalog::lookup_provider_by_host(&host)
+        .or_else(|| crate::catalog::lookup_provider_by_model(model));
     let is_reasoning = known
         .map(|s| s.reasoning)
         .unwrap_or_else(|| model_lower.contains("reason"));
-    let context_window =
-        known
-            .map(|s| s.context_window)
-            .unwrap_or(if is_anthropic { 200_000 } else { 128_000 });
+    let context_window = known
+        .map(|s| s.context_window)
+        .or_else(|| preset.map(|p| p.default_context_window))
+        .unwrap_or(128_000);
+
+    // Live eval defaults to chat-completions for OpenAI-compatible gateways while honoring
+    // non-OpenAI wire protocols declared on the preset (e.g. `anthropic-messages`).
+    let api_wire = match preset.map(|p| p.default_api.as_str()) {
+        Some("anthropic-messages") => "anthropic-messages",
+        _ => "openai-completions",
+    };
 
     let mut provider_entry = serde_json::Map::new();
-    let api_wire = if is_anthropic {
-        "anthropic-messages"
-    } else {
-        "openai-completions"
-    };
     provider_entry.insert("api".to_string(), json!(api_wire));
     provider_entry.insert("base_url".to_string(), json!(base_url));
     provider_entry.insert("api_key".to_string(), json!(api_key_ref));
-    if is_deepseek {
-        provider_entry.insert(
-            "compat".to_string(),
-            json!({
-                "supports_store": false,
-                "supports_developer_role": false,
-                "supports_reasoning_effort": false,
-                "supports_usage_in_streaming": true,
-                "max_tokens_field": "max_tokens",
-                "thinking_format": "reasoning_content",
-                "supports_strict_tools": false,
-                "supports_image_input": known.map(|s| s.supports_image_input).unwrap_or(false)
-            }),
-        );
+    if let Some(compat) = preset.and_then(|p| p.compat_by_api.get(api_wire)) {
+        provider_entry.insert("compat".to_string(), compat.clone());
     }
 
     let mut model_entry = serde_json::Map::new();
@@ -753,6 +728,20 @@ pub(crate) fn build_live_provider_config_with_alias(
     model_entry.insert("max_tokens".to_string(), json!(max_tokens));
     if is_reasoning {
         model_entry.insert("reasoning".to_string(), json!(true));
+    }
+    if let Some(p) = preset {
+        if p.per_model_image_input_compat_apis
+            .iter()
+            .any(|a| a == api_wire)
+        {
+            let supports_img = known
+                .map(|s| s.supports_image_input)
+                .unwrap_or(p.unknown_model_image_input);
+            model_entry.insert(
+                "compat".to_string(),
+                json!({ "supports_image_input": supports_img }),
+            );
+        }
     }
     if let Some(spec) = known {
         model_entry.insert(

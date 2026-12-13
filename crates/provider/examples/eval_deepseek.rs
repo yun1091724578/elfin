@@ -4,8 +4,7 @@
 //! Usage (Windows GNU):
 //!   .\cargo.cmd run --locked -p elfin-provider --example eval_deepseek
 //!
-//! Requires `DEEPSEEK_API_KEY` in the environment (automatically resolved by
-//! `official_env_var_for_base_url` for `https://api.deepseek.com/*`).
+//! Requires `DEEPSEEK_API_KEY` in the environment (`ProviderEntryConfig::api_key_env`).
 
 use corin::core::{scope_correlation, App, CancelToken, FiberState};
 use elfin_provider::{
@@ -87,8 +86,8 @@ fn build_plugin_config() -> ProviderPluginConfig {
         ProviderEntryConfig {
             api: Api::OpenAiCompletions,
             base_url: DEEPSEEK_OAI_BASE.to_string(),
-            // Leave `api_key: None` intentionally to exercise official-host env resolution (`DEEPSEEK_API_KEY`).
             api_key: None,
+            api_key_env: Some("DEEPSEEK_API_KEY".to_string()),
             headers: BTreeMap::new(),
             compat: Some(deepseek_compat()),
         },
@@ -99,6 +98,7 @@ fn build_plugin_config() -> ProviderPluginConfig {
             api: Api::AnthropicMessages,
             base_url: DEEPSEEK_ANTHROPIC_BASE.to_string(),
             api_key: None,
+            api_key_env: Some("DEEPSEEK_API_KEY".to_string()),
             headers: BTreeMap::new(),
             compat: None,
         },

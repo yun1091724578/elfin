@@ -1,6 +1,7 @@
 use crate::adapters::{
-    build_request_headers, clean_cache_key, is_header_value_safe, join_url_path,
-    resolve_tool_choice, ApiAdapter, AuthHeaderScheme, BuiltRequest, DecoderSink, SseDecoder,
+    build_request_headers, clean_cache_key, is_header_value_safe, is_reserved_transport_header,
+    join_url_path, resolve_tool_choice, ApiAdapter, AuthHeaderScheme, BuiltRequest, DecoderSink,
+    SseDecoder,
 };
 use crate::error::{ProviderError, ProviderErrorKind, Result};
 use crate::partial_json::{maybe_parse_partial_json, parse_final_tool_args};
@@ -19,11 +20,10 @@ use std::collections::BTreeMap;
 #[derive(Debug, Default, Clone)]
 pub struct OpenAiCompletionsAdapter;
 
-fn is_openrouter_base_url(base_url: &str) -> bool {
-    reqwest::Url::parse(base_url)
-        .ok()
-        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
-        .is_some_and(|host| host == "openrouter.ai" || host.ends_with(".openrouter.ai"))
+fn is_safe_session_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && !is_reserved_transport_header(name)
+        && reqwest::header::HeaderName::from_bytes(name.as_bytes()).is_ok()
 }
 
 impl ApiAdapter for OpenAiCompletionsAdapter {
@@ -41,9 +41,14 @@ impl ApiAdapter for OpenAiCompletionsAdapter {
         let compat = model.compat.clone().unwrap_or_default();
         let url = join_url_path(&model.base_url, "chat/completions", &["/chat/completions"]);
         let mut extra_headers: Vec<(&str, &str)> = Vec::new();
-        if is_openrouter_base_url(&model.base_url) {
+        if let Some(hdr_name) = compat
+            .session_id_header
+            .as_deref()
+            .map(str::trim)
+            .filter(|h| is_safe_session_header_name(h))
+        {
             if let Some(key) = clean_cache_key(options).filter(|k| is_header_value_safe(k)) {
-                extra_headers.push(("x-session-id", key));
+                extra_headers.push((hdr_name, key));
             }
         }
         let headers = build_request_headers(

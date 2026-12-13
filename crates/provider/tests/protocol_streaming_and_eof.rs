@@ -234,24 +234,17 @@ async fn backpressure_terminal_delivery_empty_retry_encrypted_thinking_and_strea
         );
     }
 
-    // 5. Env-var fallback restricted to official HTTPS hosts only.
-    use elfin_provider::config::official_env_var_for_base_url;
-    assert_eq!(
-        official_env_var_for_base_url("https://api.openai.com/v1"),
-        Some("OPENAI_API_KEY")
-    );
-    assert_eq!(
-        official_env_var_for_base_url("https://api.anthropic.com"),
-        Some("ANTHROPIC_API_KEY")
-    );
-    assert_eq!(
-        official_env_var_for_base_url("https://my-gateway.internal/v1"),
-        None
-    );
-    assert_eq!(
-        official_env_var_for_base_url("http://api.openai.com/v1"),
-        None
-    );
+    // 5. Lazy env-var lookup restricted to safe default HTTPS origins (no vendor hardcodes).
+    use elfin_provider::config::is_safe_https_default_origin;
+    assert!(is_safe_https_default_origin("https://api.openai.com/v1"));
+    assert!(is_safe_https_default_origin("https://api.anthropic.com"));
+    assert!(is_safe_https_default_origin(
+        "https://my-gateway.internal/v1"
+    ));
+    assert!(!is_safe_https_default_origin("http://api.openai.com/v1"));
+    assert!(!is_safe_https_default_origin(
+        "https://api.openai.com:8443/v1"
+    ));
 
     // 6. JSON call_iface_stream inherits correlation_id from host Corin scope (`with_correlation`);
     //    `caller_meta` (`ctx.intercept`) is ignored.

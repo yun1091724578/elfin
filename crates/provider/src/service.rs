@@ -39,7 +39,8 @@ fn lock_batch(lock: &Mutex<CancelToken>) -> MutexGuard<'_, CancelToken> {
 
 #[derive(Clone)]
 struct ProviderKeyEntry {
-    secret: SecretString,
+    secret: Option<SecretString>,
+    env_var: Option<String>,
     /// Canonical endpoint (`scheme://host:port/path`) bound when configured via `apply_config`.
     /// `None` only for explicit programmatic `register_api_key`.
     bound_endpoint: Option<String>,
@@ -250,7 +251,7 @@ impl ProviderService {
                 expanded_headers.insert(k.to_ascii_lowercase(), expanded);
             }
             staged_provider_headers.insert(prov_name.clone(), expanded_headers);
-            if let Some(raw_key) = &prov.api_key {
+            let secret = if let Some(raw_key) = &prov.api_key {
                 let expanded = expand_env_vars(raw_key)?;
                 if reqwest::header::HeaderValue::from_str(&expanded).is_err() {
                     return Err(ProviderError::new(
@@ -258,10 +259,22 @@ impl ProviderService {
                         format!("provider `{prov_name}` api_key contains invalid HTTP header characters"),
                     ));
                 }
+                Some(SecretString::new(expanded))
+            } else {
+                None
+            };
+            let env_var = prov
+                .api_key_env
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_string);
+            if secret.is_some() || env_var.is_some() {
                 staged_keys.insert(
                     prov_name.clone(),
                     ProviderKeyEntry {
-                        secret: SecretString::new(expanded),
+                        secret,
+                        env_var,
                         bound_endpoint: Some(endpoint),
                     },
                 );
@@ -551,7 +564,8 @@ impl ProviderService {
         write_state(&self.state).provider_keys.insert(
             provider.into(),
             ProviderKeyEntry {
-                secret: key,
+                secret: Some(key),
+                env_var: None,
                 bound_endpoint: None,
             },
         );
@@ -630,13 +644,20 @@ impl ProviderService {
                 })?;
             let api_key = if is_registered {
                 let model_ep = crate::config::canonical_endpoint(&model.base_url);
-                let configured_key = guard.provider_keys.get(&model.provider).and_then(|entry| {
+                let bound_entry = guard.provider_keys.get(&model.provider).filter(|entry| {
                     match entry.bound_endpoint.as_deref() {
-                        Some(bound) if model_ep.as_deref() != Some(bound) => None,
-                        _ => Some(&entry.secret),
+                        Some(bound) => model_ep.as_deref() == Some(bound),
+                        None => true,
                     }
                 });
-                resolve_api_key(options.api_key.as_ref(), configured_key, &model)
+                let configured_key = bound_entry.and_then(|e| e.secret.as_ref());
+                let configured_env = bound_entry.and_then(|e| e.env_var.as_deref());
+                resolve_api_key(
+                    options.api_key.as_ref(),
+                    configured_key,
+                    configured_env,
+                    &model,
+                )
             } else {
                 // Inline models only receive explicitly provided credentials; never leak host keys.
                 options.api_key.clone().filter(|k| !k.is_empty())

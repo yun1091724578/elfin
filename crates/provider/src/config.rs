@@ -27,9 +27,13 @@ pub struct ProviderPluginConfig {
 pub struct ProviderEntryConfig {
     pub api: Api,
     pub base_url: String,
-    /// Supports `${ENV_VAR}` interpolation.
+    /// Supports `${ENV_VAR}` interpolation (strict: fails config load if unset).
     #[serde(default)]
     pub api_key: Option<String>,
+    /// Optional environment variable name resolved lazily at request time when `api_key` is
+    /// omitted. Bound to this provider's canonical HTTPS origin (port 443, no URL userinfo).
+    #[serde(default)]
+    pub api_key_env: Option<String>,
     #[serde(default)]
     pub headers: BTreeMap<String, String>,
     #[serde(default)]
@@ -42,6 +46,7 @@ impl fmt::Debug for ProviderEntryConfig {
             .field("api", &self.api)
             .field("base_url", &redact_url(&self.base_url))
             .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .field("api_key_env", &self.api_key_env)
             .field("headers", &redact_headers(&self.headers))
             .field("compat", &self.compat)
             .finish()
@@ -71,6 +76,8 @@ pub struct OpenAiCompatOverride {
     pub supports_image_input: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub supports_temperature: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id_header: Option<String>,
 }
 
 impl OpenAiCompatOverride {
@@ -104,6 +111,9 @@ impl OpenAiCompatOverride {
         if let Some(v) = self.supports_temperature {
             out.supports_temperature = v;
         }
+        if let Some(v) = &self.session_id_header {
+            out.session_id_header = Some(v.clone());
+        }
         out
     }
 
@@ -129,6 +139,7 @@ impl From<OpenAiCompat> for OpenAiCompatOverride {
             supports_strict_tools: Some(c.supports_strict_tools),
             supports_image_input: Some(c.supports_image_input),
             supports_temperature: Some(c.supports_temperature),
+            session_id_header: c.session_id_header,
         }
     }
 }
@@ -221,6 +232,30 @@ pub fn validate_config_static(cfg: &ProviderPluginConfig) -> std::result::Result
                 ));
             }
         }
+        if let Some(env_var) = &prov.api_key_env {
+            let trimmed = env_var.trim();
+            if trimmed.is_empty()
+                || !trimmed
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_')
+            {
+                issues.push(format!(
+                    "providers.{prov_name}.api_key_env: must be a valid ASCII environment variable name"
+                ));
+            }
+        }
+        if let Some(hdr) = prov
+            .compat
+            .as_ref()
+            .and_then(|c| c.session_id_header.as_deref())
+        {
+            if let Err(err) = crate::adapters::validate_custom_header(hdr, "session") {
+                issues.push(format!(
+                    "providers.{prov_name}.compat.session_id_header: {}",
+                    err.message
+                ));
+            }
+        }
         validate_config_headers(
             &prov.headers,
             &format!("providers.{prov_name}.headers"),
@@ -243,6 +278,18 @@ pub fn validate_config_static(cfg: &ProviderPluginConfig) -> std::result::Result
             issues.push(format!("models.{alias}.max_tokens: must be > 0"));
         }
         validate_model_cost(&m.cost, &format!("models.{alias}.cost"), &mut issues);
+        if let Some(hdr) = m
+            .compat
+            .as_ref()
+            .and_then(|c| c.session_id_header.as_deref())
+        {
+            if let Err(err) = crate::adapters::validate_custom_header(hdr, "session") {
+                issues.push(format!(
+                    "models.{alias}.compat.session_id_header: {}",
+                    err.message
+                ));
+            }
+        }
         validate_config_headers(&m.headers, &format!("models.{alias}.headers"), &mut issues);
 
         let prov = cfg.providers.get(&m.provider);
@@ -488,14 +535,16 @@ where
 
 /// Resolve the API key with precedence:
 /// 1. Request-level `StreamOptions::api_key`
-/// 2. Configured provider `api_key` (with `${ENV_VAR}` expansion)
-/// 3. Official-host-only environment variable fallback (`api.openai.com` -> `OPENAI_API_KEY`,
-///    `api.anthropic.com` -> `ANTHROPIC_API_KEY`, `api.deepseek.com` -> `DEEPSEEK_API_KEY`,
-///    `openrouter.ai` -> `OPENROUTER_API_KEY`). Custom/third-party gateways never inherit
-///    official host environment keys automatically.
+/// 2. Configured provider `api_key` (with `${ENV_VAR}` expansion, endpoint-bound)
+/// 3. Configured provider `api_key_env` (resolved lazily from environment only when `model.base_url`
+///    satisfies [`is_safe_https_default_origin`] and matches the provider's bound endpoint).
+///
+/// Tier-1 `elfin-provider` never hardcodes vendor domains or vendor env-var tables; application
+/// hosts declare `api_key_env` from their own config/catalog.
 pub fn resolve_api_key(
     request_key: Option<&SecretString>,
     configured_key: Option<&SecretString>,
+    configured_env_var: Option<&str>,
     model: &Model,
 ) -> Option<SecretString> {
     if let Some(k) = request_key.filter(|k| !k.is_empty()) {
@@ -504,35 +553,29 @@ pub fn resolve_api_key(
     if let Some(k) = configured_key.filter(|k| !k.is_empty()) {
         return Some(k.clone());
     }
-    let env_name = official_env_var_for_base_url(&model.base_url)?;
+    let env_name = configured_env_var
+        .map(str::trim)
+        .filter(|v| !v.is_empty())?;
+    if !is_safe_https_default_origin(&model.base_url) {
+        return None;
+    }
     std::env::var(env_name)
         .ok()
         .filter(|v| !v.is_empty())
         .map(SecretString::new)
 }
 
-/// Only allow automatic host env-var key fallback when `base_url` targets a known official host
-/// on the standard HTTPS port (443) without embedded URL credentials.
-pub fn official_env_var_for_base_url(base_url: &str) -> Option<&'static str> {
+/// Returns `true` only when `base_url` uses HTTPS on the standard port (443 or implicit)
+/// without embedded URL credentials (`user:pass@`), making it safe for ambient env-var key lookup.
+pub fn is_safe_https_default_origin(base_url: &str) -> bool {
     if !is_valid_http_base_url(base_url) {
-        return None;
+        return false;
     }
-    let parsed = reqwest::Url::parse(base_url).ok()?;
-    if parsed.scheme() != "https" {
-        return None;
-    }
-    if parsed.port().is_some_and(|p| p != 443) {
-        return None;
-    }
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return None;
-    }
-    let host = parsed.host_str()?.to_ascii_lowercase();
-    match host.as_str() {
-        "api.openai.com" => Some("OPENAI_API_KEY"),
-        "api.anthropic.com" => Some("ANTHROPIC_API_KEY"),
-        "api.deepseek.com" => Some("DEEPSEEK_API_KEY"),
-        "openrouter.ai" | "api.openrouter.ai" => Some("OPENROUTER_API_KEY"),
-        _ => None,
-    }
+    let Ok(parsed) = reqwest::Url::parse(base_url) else {
+        return false;
+    };
+    parsed.scheme() == "https"
+        && parsed.port().is_none_or(|p| p == 443)
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
 }
