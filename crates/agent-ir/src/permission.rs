@@ -265,3 +265,14 @@ pub struct PermissionRuleSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub domain_glob: Option<String>,
 }
+
+/// Read-only audit log telemetry returned by `permission@1::audit_status`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct PermissionAuditStatus {
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    pub written: u64,
+    pub dropped: u64,
+    pub write_errors: u64,
+}

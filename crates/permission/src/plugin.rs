@@ -5,7 +5,7 @@ use crate::config::{
     apply_volatile_permission_config, permission_config_schema, validate_config,
     PermissionPluginConfig, PERMISSION_VOLATILE_PATHS,
 };
-use crate::service::{AuditSender, PermissionService, PermissionServiceHandle};
+use crate::service::{AuditCounters, AuditSender, PermissionService, PermissionServiceHandle};
 use corin::core::sync::Mutex;
 use corin::core::{
     run_tracked_blocking_io, BoxFuture, CancelToken, Config, Ctx, Disposable, Plugin,
@@ -21,6 +21,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 const AUDIT_CHANNEL_CAPACITY: usize = 2048;
+/// Rotate existing JSONL audit log at startup once it reaches 10 MiB (`<path>.1`).
+const AUDIT_ROTATE_MAX_BYTES: u64 = 10 * 1024 * 1024;
 
 /// Corin Tier-1 plugin mounting [`PermissionService`] on `"permission@1"`.
 #[derive(Default)]
@@ -50,7 +52,19 @@ impl PermissionPlugin {
     }
 }
 
-fn spawn_audit_writer(ctx: &Ctx, path: &str) -> corin::core::Result<AuditSender> {
+fn rotate_oversized_audit_log(path: &std::path::Path) {
+    if std::fs::metadata(path).is_ok_and(|m| m.len() >= AUDIT_ROTATE_MAX_BYTES) {
+        let mut rotated = path.as_os_str().to_os_string();
+        rotated.push(".1");
+        let _ = std::fs::rename(path, PathBuf::from(rotated));
+    }
+}
+
+fn spawn_audit_writer(
+    ctx: &Ctx,
+    path: &str,
+    counters: Arc<AuditCounters>,
+) -> corin::core::Result<AuditSender> {
     let p = PathBuf::from(path);
     if let Some(parent) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent).map_err(|e| {
@@ -60,9 +74,15 @@ fn spawn_audit_writer(ctx: &Ctx, path: &str) -> corin::core::Result<AuditSender>
             )
         })?;
     }
-    let file = OpenOptions::new()
-        .create(true)
-        .append(true)
+    rotate_oversized_audit_log(&p);
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts
         .open(&p)
         .map_err(|e| format!("open audit_jsonl_path `{}`: {e}", p.display()))?;
     let writer = Arc::new(Mutex::new(std::io::BufWriter::new(file)));
@@ -92,12 +112,22 @@ fn spawn_audit_writer(ctx: &Ctx, path: &str) -> corin::core::Result<AuditSender>
                         }
                         if !tail.is_empty() {
                             let w = Arc::clone(&writer);
+                            let c = Arc::clone(&counters);
                             let _ = run_tracked_blocking_io(CancelToken::new(), move |_| {
                                 let mut guard = w.lock();
+                                let mut ok_count = 0u64;
+                                let mut err_count = 0u64;
                                 for line in tail {
-                                    let _ = writeln!(guard, "{line}");
+                                    if writeln!(guard, "{line}").is_ok() {
+                                        ok_count += 1;
+                                    } else {
+                                        err_count += 1;
+                                    }
                                 }
-                                let _ = guard.flush();
+                                if guard.flush().is_err() {
+                                    err_count += 1;
+                                }
+                                c.record_batch(ok_count, err_count);
                             })
                             .await;
                         }
@@ -113,12 +143,22 @@ fn spawn_audit_writer(ctx: &Ctx, path: &str) -> corin::core::Result<AuditSender>
                     }
                 }
                 let w = Arc::clone(&writer);
+                let c = Arc::clone(&counters);
                 let _ = run_tracked_blocking_io(CancelToken::new(), move |_| {
                     let mut guard = w.lock();
+                    let mut ok_count = 0u64;
+                    let mut err_count = 0u64;
                     for line in batch {
-                        let _ = writeln!(guard, "{line}");
+                        if writeln!(guard, "{line}").is_ok() {
+                            ok_count += 1;
+                        } else {
+                            err_count += 1;
+                        }
                     }
-                    let _ = guard.flush();
+                    if guard.flush().is_err() {
+                        err_count += 1;
+                    }
+                    c.record_batch(ok_count, err_count);
                 })
                 .await;
             }
@@ -196,11 +236,17 @@ impl Plugin for PermissionPlugin {
                     format!("invalid elfin-permission config: {}", issues.join("; ")).into(),
                 );
             }
+            let audit_counters = Arc::new(AuditCounters::default());
             let audit_tx = match parsed.audit_jsonl_path.as_deref() {
-                Some(path) => Some(spawn_audit_writer(&ctx, path)?),
+                Some(path) => Some(spawn_audit_writer(&ctx, path, Arc::clone(&audit_counters))?),
                 None => None,
             };
-            let service = Arc::new(PermissionService::new(parsed, ctx.clone(), audit_tx));
+            let service = Arc::new(PermissionService::new(
+                parsed,
+                ctx.clone(),
+                audit_tx,
+                audit_counters,
+            ));
             PermissionContractService::provide(&ctx, Arc::clone(&service))?;
             mounted.publish(&ctx, service)?;
             Ok(())

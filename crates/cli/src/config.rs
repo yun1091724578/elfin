@@ -228,6 +228,8 @@ pub struct CliArgs {
     pub commit_base: Option<String>,
     pub read_only: bool,
     pub permission_mode: elfin_ir::PermissionMode,
+    pub audit_log_path: Option<String>,
+    pub no_audit_log: bool,
     pub session_dir: Option<String>,
     pub ephemeral_session: bool,
     pub session_id: String,
@@ -282,6 +284,8 @@ impl Default for CliArgs {
             commit_base: None,
             read_only: false,
             permission_mode: elfin_ir::PermissionMode::Auto,
+            audit_log_path: None,
+            no_audit_log: false,
             session_dir: None,
             ephemeral_session: false,
             session_id: DEFAULT_SESSION_ID.to_string(),
@@ -346,6 +350,8 @@ pub fn cli_help_text() -> String {
         "  --no-shell                 Disable shell tool\n",
         "  --read-only                Read-only inspection mode (hide write/shell tools)\n",
         "  --permission-mode <mode>   Permission mode: auto (default) | accept-edits | bypass\n",
+        "  --audit-log <path>         Append permission audit JSONL to <path> (default: ~/.elfin/audit/permission.jsonl)\n",
+        "  --no-audit-log             Disable default permission audit JSONL logging\n",
         "  --dangerously-skip-permissions\n",
         "                             Skip approval prompts (alias for --permission-mode bypass)\n",
         "  --approve-writes           Alias for --permission-mode accept-edits\n",
@@ -505,6 +511,18 @@ impl CliArgs {
                 }
                 "--approve-writes" => {
                     args.permission_mode = elfin_ir::PermissionMode::AcceptEdits;
+                }
+                "--audit-log" => {
+                    let path = next_flag_value(&mut it, "--audit-log")?;
+                    if path.trim().is_empty() {
+                        return Err("--audit-log must not be empty".to_string());
+                    }
+                    args.audit_log_path = Some(path);
+                    args.no_audit_log = false;
+                }
+                "--no-audit-log" => {
+                    args.no_audit_log = true;
+                    args.audit_log_path = None;
                 }
                 "--dangerously-skip-permissions" | "--dangerously-allow-all" => {
                     args.permission_mode = elfin_ir::PermissionMode::BypassPermissions;

@@ -40,9 +40,9 @@ pub struct PermissionPluginConfig {
     /// Optional append-only JSONL audit log path (written off the Tokio executor via `run_blocking_io`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audit_jsonl_path: Option<String>,
-    /// When `true` (default), verified read-only shell commands (`git status`, `git diff`,
-    /// `cargo fmt --check`, `cargo clippy`, `rg`, `ls`, etc. including compound `&&`/`|` chains)
-    /// are auto-allowed at L0 (0ms, 0 tokens).
+    /// When `true` (default), direct `argv` read-only commands (`git status`, `git diff`,
+    /// `cargo fmt --check`, `rg`, `ls`, etc. with zero OS shell interpreter) are auto-allowed at
+    /// L0 (0ms, 0 tokens). String shell commands always escalate past L0.
     #[serde(default = "default_true")]
     pub auto_allow_readonly_shell: bool,
     /// Consecutive identical non-read-only tool calls at or above which `permission@1` forces

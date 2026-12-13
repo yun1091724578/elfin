@@ -1,308 +1,14 @@
-//! Lexical shell compound-command splitting, output-redirection extraction, cross-platform
-//! Hard Deny detectors (POSIX + Windows cmd + PowerShell), and verified read-only shell
-//! classification.
+//! Shell Hard-Deny policy auditing (destructive commands, cross-tool sensitive-path arguments,
+//! download-to-shell pipes, PowerShell `iex`, nested interpreter payloads) and prefix matching.
+//!
+//! Lexical primitives (`ShellDialect`, subcommand splitting, redirect extraction, tokenization,
+//! inert-syntax gating) live in [`super::shell_lex`].
 
 use super::path::{match_sensitive_path, normalize_path_for_match};
-use serde_json::Value;
-
-/// Split a shell command into compound sub-command segments on unquoted shell control operators
-/// (`&&`, `||`, `;`, `|`, `&`, `\n`), while also extracting any inline command substitutions
-/// (`$(...)` or backticks) so dangerous sub-commands cannot hide behind a benign prefix.
-pub fn split_shell_subcommands(command: &str) -> Vec<String> {
-    split_shell_subcommands_with_mode(command, true)
-}
-
-/// Split a shell command into sub-commands using platform-appropriate quoting semantics:
-/// on Windows (or explicit `cmd` invocations), checks both POSIX single-quoting and `cmd.exe`
-/// (which does not treat `'` as a quote delimiter); on Unix, uses POSIX quoting only.
-pub(crate) fn split_shell_subcommands_all_dialects(command: &str) -> Vec<String> {
-    let mut out = split_shell_subcommands_with_mode(command, true);
-    if should_apply_cmd_dialect(command) {
-        for seg in split_shell_subcommands_with_mode(command, false) {
-            if !out.contains(&seg) {
-                out.push(seg);
-            }
-        }
-    }
-    out
-}
-
-fn should_apply_cmd_dialect(command: &str) -> bool {
-    if cfg!(windows) {
-        return true;
-    }
-    let lower = command.to_ascii_lowercase();
-    lower.contains("cmd.exe") || lower.contains("cmd /c") || lower.contains("cmd /k")
-}
-
-fn split_shell_subcommands_with_mode(command: &str, single_quotes_quote: bool) -> Vec<String> {
-    let mut segments = Vec::new();
-    let mut current = String::new();
-    let chars: Vec<char> = command.chars().collect();
-    let mut i = 0usize;
-    let mut in_single = false;
-    let mut in_double = false;
-
-    while i < chars.len() {
-        let ch = chars[i];
-        if in_single {
-            if ch == '\'' {
-                in_single = false;
-            }
-            current.push(ch);
-            i += 1;
-            continue;
-        }
-        if ch == '\\' && i + 1 < chars.len() {
-            current.push(ch);
-            current.push(chars[i + 1]);
-            i += 2;
-            continue;
-        }
-        if ch == '"' {
-            in_double = !in_double;
-            current.push(ch);
-            i += 1;
-            continue;
-        }
-        if single_quotes_quote && !in_double && ch == '\'' {
-            in_single = true;
-            current.push(ch);
-            i += 1;
-            continue;
-        }
-        // Extract `$( ... )` command substitution (works both unquoted and inside double quotes),
-        // tracking nested quotes and escapes so `echo $(echo ")" && sudo id)` does not close early.
-        if ch == '$' && i + 1 < chars.len() && chars[i + 1] == '(' {
-            let mut depth = 1usize;
-            let mut j = i + 2;
-            let mut inner = String::new();
-            let mut sub_single = false;
-            let mut sub_double = false;
-            while j < chars.len() && depth > 0 {
-                let c = chars[j];
-                if sub_single {
-                    if c == '\'' {
-                        sub_single = false;
-                    }
-                    inner.push(c);
-                    j += 1;
-                    continue;
-                }
-                if c == '\\' && j + 1 < chars.len() {
-                    inner.push(c);
-                    inner.push(chars[j + 1]);
-                    j += 2;
-                    continue;
-                }
-                if c == '"' {
-                    sub_double = !sub_double;
-                    inner.push(c);
-                    j += 1;
-                    continue;
-                }
-                if !sub_double && c == '\'' {
-                    sub_single = true;
-                    inner.push(c);
-                    j += 1;
-                    continue;
-                }
-                if !sub_double && c == '(' {
-                    depth += 1;
-                    inner.push('(');
-                } else if !sub_double && c == ')' {
-                    depth -= 1;
-                    if depth > 0 {
-                        inner.push(')');
-                    }
-                } else {
-                    inner.push(c);
-                }
-                j += 1;
-            }
-            for sub in split_shell_subcommands(&inner) {
-                segments.push(sub);
-            }
-            current.push(' ');
-            i = j;
-            continue;
-        }
-        // Extract backtick command substitution.
-        if ch == '`' {
-            let mut j = i + 1;
-            let mut inner = String::new();
-            while j < chars.len() && chars[j] != '`' {
-                inner.push(chars[j]);
-                j += 1;
-            }
-            for sub in split_shell_subcommands(&inner) {
-                segments.push(sub);
-            }
-            current.push(' ');
-            i = if j < chars.len() { j + 1 } else { j };
-            continue;
-        }
-        if !in_double {
-            if ch == ';' || ch == '\n' {
-                push_trimmed(&mut segments, &mut current);
-                i += 1;
-                continue;
-            }
-            if (ch == '&' || ch == '|') && i + 1 < chars.len() && chars[i + 1] == ch {
-                push_trimmed(&mut segments, &mut current);
-                i += 2;
-                continue;
-            }
-            // Split single background `&` unless part of a redirection (`2>&1`, `<&0`, `&>`).
-            if ch == '&' {
-                let prev = current.chars().last();
-                let next = chars.get(i + 1).copied();
-                let is_redirect = matches!(prev, Some('>' | '<')) || matches!(next, Some('>'));
-                if !is_redirect {
-                    push_trimmed(&mut segments, &mut current);
-                    i += 1;
-                    continue;
-                }
-            }
-            if ch == '|' {
-                push_trimmed(&mut segments, &mut current);
-                i += 1;
-                continue;
-            }
-        }
-        current.push(ch);
-        i += 1;
-    }
-    push_trimmed(&mut segments, &mut current);
-    segments
-}
-
-fn push_trimmed(out: &mut Vec<String>, buf: &mut String) {
-    let trimmed = buf.trim();
-    if !trimmed.is_empty() {
-        out.push(trimmed.to_string());
-    }
-    buf.clear();
-}
-
-/// Extract unquoted output-redirection targets (`>`, `>>`, `1>`, `2>`, `&>`) from a shell command
-/// so `echo SECRET=1 > .env` or `cat x >> .git/hooks/pre-commit` cannot bypass sensitive-path Hard Deny.
-pub fn extract_shell_redirect_targets(command: &str) -> Vec<String> {
-    let mut out = extract_shell_redirect_targets_with_mode(command, true);
-    if should_apply_cmd_dialect(command) {
-        for t in extract_shell_redirect_targets_with_mode(command, false) {
-            if !out.contains(&t) {
-                out.push(t);
-            }
-        }
-    }
-    out
-}
-
-fn extract_shell_redirect_targets_with_mode(
-    command: &str,
-    single_quotes_quote: bool,
-) -> Vec<String> {
-    let chars: Vec<char> = command.chars().collect();
-    let mut targets = Vec::new();
-    let mut i = 0usize;
-    let mut in_single = false;
-    let mut in_double = false;
-
-    while i < chars.len() {
-        let ch = chars[i];
-        if in_single {
-            if ch == '\'' {
-                in_single = false;
-            }
-            i += 1;
-            continue;
-        }
-        if ch == '\\' && i + 1 < chars.len() {
-            i += 2;
-            continue;
-        }
-        if ch == '"' {
-            in_double = !in_double;
-            i += 1;
-            continue;
-        }
-        if single_quotes_quote && !in_double && ch == '\'' {
-            in_single = true;
-            i += 1;
-            continue;
-        }
-        if !in_double && ch == '>' {
-            i += 1;
-            if i < chars.len() && chars[i] == '>' {
-                i += 1;
-            }
-            if i < chars.len() && chars[i] == '&' {
-                i += 1;
-                while i < chars.len() && chars[i].is_ascii_digit() {
-                    i += 1;
-                }
-                continue;
-            }
-            while i < chars.len() && chars[i].is_whitespace() {
-                i += 1;
-            }
-            let mut tok = String::new();
-            let mut q_single = false;
-            let mut q_double = false;
-            while i < chars.len() {
-                let c = chars[i];
-                if q_single {
-                    if c == '\'' {
-                        q_single = false;
-                    } else {
-                        tok.push(c);
-                    }
-                    i += 1;
-                    continue;
-                }
-                if q_double {
-                    if c == '"' {
-                        q_double = false;
-                    } else if c == '\\' && i + 1 < chars.len() {
-                        tok.push(chars[i + 1]);
-                        i += 2;
-                        continue;
-                    } else {
-                        tok.push(c);
-                    }
-                    i += 1;
-                    continue;
-                }
-                if c == '\'' {
-                    q_single = true;
-                    i += 1;
-                    continue;
-                }
-                if c == '"' {
-                    q_double = true;
-                    i += 1;
-                    continue;
-                }
-                if c.is_whitespace() || matches!(c, ';' | '|' | '&' | '\n' | '\r' | '<' | '>') {
-                    break;
-                }
-                tok.push(c);
-                i += 1;
-            }
-            let lower = tok.to_ascii_lowercase();
-            if !tok.is_empty() && lower != "/dev/null" && lower != "nul" {
-                let norm = normalize_path_for_match(&tok);
-                if !norm.is_empty() {
-                    targets.push(norm);
-                }
-            }
-            continue;
-        }
-        i += 1;
-    }
-    targets
-}
+use super::shell_lex::{
+    extract_shell_redirect_targets_with_forced, split_shell_subcommands_with_dialects,
+    tokenize_shell_segment_with_dialect, ShellDialect,
+};
 
 fn normalize_cmd_base(raw_tok: &str) -> String {
     let stripped = raw_tok
@@ -464,6 +170,175 @@ fn check_hard_deny_tokens(tokens: &[&str]) -> Option<String> {
     None
 }
 
+/// Audit a single shell argument token against sensitive-path Hard Deny rules, including
+/// attached prefixes (`--file=.env`, `if=.env`, `@.env`, `HEAD:.env`, `<.env`, `>.env`).
+pub(super) fn match_sensitive_arg_token(
+    raw_tok: &str,
+    extra_deny_paths: &[String],
+) -> Option<(String, String)> {
+    let cleaned = raw_tok.trim_matches(['"', '\'']);
+    if cleaned.is_empty() {
+        return None;
+    }
+    let check_candidate = |cand: &str| {
+        let trimmed = cand.trim_matches(['"', '\'']);
+        let norm = normalize_path_for_match(trimmed);
+        if norm.is_empty() {
+            None
+        } else {
+            match_sensitive_path(&norm, extra_deny_paths)
+        }
+    };
+    if let Some(hit) = check_candidate(cleaned) {
+        return Some(hit);
+    }
+    if let Some(rest) = cleaned.strip_prefix('@') {
+        if let Some(hit) = check_candidate(rest) {
+            return Some(hit);
+        }
+    }
+    let stripped_redir = cleaned.trim_start_matches(['<', '>']);
+    if stripped_redir.len() < cleaned.len() {
+        if let Some(hit) = check_candidate(stripped_redir) {
+            return Some(hit);
+        }
+    }
+    if let Some((_, rhs)) = cleaned.split_once('=') {
+        let rhs_clean = rhs.strip_prefix('@').unwrap_or(rhs);
+        if let Some(hit) = check_candidate(rhs_clean) {
+            return Some(hit);
+        }
+    }
+    if let Some((lhs, rhs)) = cleaned.rsplit_once(':') {
+        let is_drive_letter = lhs.len() == 1
+            && lhs.as_bytes()[0].is_ascii_alphabetic()
+            && rhs.starts_with(['/', '\\']);
+        if !is_drive_letter {
+            if let Some(hit) = check_candidate(rhs) {
+                return Some(hit);
+            }
+        }
+    }
+    None
+}
+
+/// Enforce the same sensitive-path Hard Deny boundary on `shell` / `proc_start` arguments as on
+/// `read_file` / `edit_file` / `apply_patch` (blocking `cat .env`, `type .env`, `Get-Content .env`,
+/// `git show HEAD:.env`, `curl -d @.env`, etc., while preserving legitimate `git commit -m <msg>`
+/// prose and `rg`/`grep`/`findstr` search-pattern tokens).
+fn check_hard_deny_sensitive_args(
+    tokens: &[&str],
+    extra_deny_paths: &[String],
+) -> Option<(String, String)> {
+    let idx = unwrap_launcher_prefix(tokens);
+    let &cmd_tok = tokens.get(idx)?;
+    let stem = cmd_stem(cmd_tok);
+    let args = &tokens[idx + 1..];
+
+    if stem == "git" {
+        let mut sub_idx = 0usize;
+        while sub_idx < args.len() && args[sub_idx].starts_with('-') {
+            if matches!(
+                args[sub_idx],
+                "-C" | "-c"
+                    | "--config"
+                    | "--config-env"
+                    | "--exec-path"
+                    | "--git-dir"
+                    | "--work-tree"
+            ) {
+                if let Some(&val) = args.get(sub_idx + 1) {
+                    if let Some(hit) = match_sensitive_arg_token(val, extra_deny_paths) {
+                        return Some(hit);
+                    }
+                }
+                sub_idx += 2;
+            } else {
+                if let Some(hit) = match_sensitive_arg_token(args[sub_idx], extra_deny_paths) {
+                    return Some(hit);
+                }
+                sub_idx += 1;
+            }
+        }
+        let is_commit = args.get(sub_idx).is_some_and(|s| *s == "commit");
+        let mut i = sub_idx;
+        while i < args.len() {
+            let tok = args[i];
+            if is_commit && matches!(tok, "-m" | "--message") {
+                i += 2;
+                continue;
+            }
+            if is_commit && tok.starts_with("--message=") {
+                i += 1;
+                continue;
+            }
+            if let Some(hit) = match_sensitive_arg_token(tok, extra_deny_paths) {
+                return Some(hit);
+            }
+            i += 1;
+        }
+        return None;
+    }
+
+    if matches!(stem.as_str(), "rg" | "grep" | "findstr") {
+        let mut saw_pattern = false;
+        let mut end_of_flags = false;
+        let mut i = 0usize;
+        while i < args.len() {
+            let tok = args[i];
+            if !end_of_flags && tok == "--" {
+                end_of_flags = true;
+                i += 1;
+                continue;
+            }
+            if !end_of_flags && tok.starts_with('-') {
+                if matches!(tok, "-e" | "--regexp") {
+                    saw_pattern = true;
+                    i += 2;
+                    continue;
+                }
+                if tok.starts_with("--regexp=") {
+                    saw_pattern = true;
+                    i += 1;
+                    continue;
+                }
+                if matches!(tok, "-f" | "--file") {
+                    if let Some(&p) = args.get(i + 1) {
+                        if let Some(hit) = match_sensitive_arg_token(p, extra_deny_paths) {
+                            return Some(hit);
+                        }
+                    }
+                    saw_pattern = true;
+                    i += 2;
+                    continue;
+                }
+                if let Some(hit) = match_sensitive_arg_token(tok, extra_deny_paths) {
+                    return Some(hit);
+                }
+                i += 1;
+                continue;
+            }
+            if !saw_pattern {
+                saw_pattern = true;
+                i += 1;
+                continue;
+            }
+            if let Some(hit) = match_sensitive_arg_token(tok, extra_deny_paths) {
+                return Some(hit);
+            }
+            i += 1;
+        }
+        return None;
+    }
+
+    for &tok in args {
+        if let Some(hit) = match_sensitive_arg_token(tok, extra_deny_paths) {
+            return Some(hit);
+        }
+    }
+    None
+}
+
 pub(super) fn cmd_stem(raw_tok: &str) -> String {
     let base = normalize_cmd_base(raw_tok);
     base.strip_suffix(".exe")
@@ -473,20 +348,22 @@ pub(super) fn cmd_stem(raw_tok: &str) -> String {
         .to_string()
 }
 
-/// Extract inline script payloads passed to shell interpreters (e.g. `sh -c <payload>`,
-/// `bash -lc <payload>`, `cmd /c <payload>`, `powershell -Command <payload>`).
-pub(super) fn extract_shell_interpreter_payloads<'a>(tokens: &'a [&'a str]) -> Vec<&'a str> {
+/// Extract inline script payloads passed to shell interpreters along with their target dialect
+/// (`sh -c` -> `Posix`, `cmd /c` -> `Cmd`, `pwsh -Command` -> `PowerShell`).
+pub(super) fn extract_shell_interpreter_payloads_with_dialect<'a>(
+    tokens: &'a [&'a str],
+) -> Vec<(ShellDialect, &'a str)> {
     let idx = unwrap_launcher_prefix(tokens);
     let Some(&cmd_tok) = tokens.get(idx) else {
         return Vec::new();
     };
     let stem = cmd_stem(cmd_tok);
-    if !matches!(
-        stem.as_str(),
-        "sh" | "bash" | "zsh" | "dash" | "ash" | "ksh" | "cmd" | "powershell" | "pwsh"
-    ) {
-        return Vec::new();
-    }
+    let dialect = match stem.as_str() {
+        "sh" | "bash" | "zsh" | "dash" | "ash" | "ksh" => ShellDialect::Posix,
+        "cmd" => ShellDialect::Cmd,
+        "powershell" | "pwsh" => ShellDialect::PowerShell,
+        _ => return Vec::new(),
+    };
     let mut payloads = Vec::new();
     let rest = &tokens[idx + 1..];
     let mut i = 0usize;
@@ -498,7 +375,7 @@ pub(super) fn extract_shell_interpreter_payloads<'a>(tokens: &'a [&'a str]) -> V
         );
         if is_payload_flag {
             if let Some(&payload) = rest.get(i + 1) {
-                payloads.push(payload);
+                payloads.push((dialect, payload));
             }
             i += 2;
             continue;
@@ -541,7 +418,8 @@ pub(super) fn matches_command_prefix_tokens(
 }
 
 /// Structurally audit direct `(program, argv)` execution (zero shell parsing on literal data args).
-/// Only applies shell lexing to inline script payloads when `program` itself is a shell interpreter.
+/// Enforces destructive command hard-deny, sensitive-path argument hard-deny, and recursive
+/// auditing when `program` itself is a shell interpreter.
 pub(crate) fn check_hard_deny_direct_argv(
     program: &str,
     argv: &[String],
@@ -553,8 +431,13 @@ pub(crate) fn check_hard_deny_direct_argv(
     if let Some(reason) = check_hard_deny_tokens(&tokens) {
         return Some(("hard_deny.shell".to_string(), reason));
     }
-    for payload in extract_shell_interpreter_payloads(&tokens) {
-        if let Some(hit) = check_hard_deny_shell_payload(payload, extra_deny_paths, 0) {
+    if let Some(hit) = check_hard_deny_sensitive_args(&tokens, extra_deny_paths) {
+        return Some(hit);
+    }
+    for (dialect, payload) in extract_shell_interpreter_payloads_with_dialect(&tokens) {
+        if let Some(hit) =
+            check_hard_deny_shell_payload(payload, extra_deny_paths, Some(dialect), 0)
+        {
             return Some(hit);
         }
     }
@@ -565,7 +448,7 @@ pub(crate) fn check_hard_deny_shell_command(
     command: &str,
     extra_deny_paths: &[String],
 ) -> Option<(String, String)> {
-    check_hard_deny_shell_payload(command, extra_deny_paths, 0)
+    check_hard_deny_shell_payload(command, extra_deny_paths, None, 0)
 }
 
 fn is_ps_exec_token(raw_lower: &str, head_stem: &str) -> bool {
@@ -598,21 +481,22 @@ fn token_contains_ps_download(tok: &str) -> bool {
 fn check_hard_deny_shell_payload(
     command: &str,
     extra_deny_paths: &[String],
+    forced_dialect: Option<ShellDialect>,
     depth: u8,
 ) -> Option<(String, String)> {
     if depth > 2 {
         return None;
     }
-    for target in extract_shell_redirect_targets(command) {
+    for target in extract_shell_redirect_targets_with_forced(command, forced_dialect) {
         if let Some(hit) = match_sensitive_path(&target, extra_deny_paths) {
             return Some(hit);
         }
     }
 
-    let segments = split_shell_subcommands_all_dialects(command);
+    let segments = split_shell_subcommands_with_dialects(command, forced_dialect);
     let tokenized: Vec<Vec<String>> = segments
         .iter()
-        .map(|seg| tokenize_shell_segment(seg))
+        .map(|(dialect, seg)| tokenize_shell_segment_with_dialect(seg, *dialect))
         .collect();
     let seg_heads: Vec<(String, String)> = tokenized
         .iter()
@@ -668,8 +552,17 @@ fn check_hard_deny_shell_payload(
         if let Some(reason) = check_hard_deny_tokens(&token_refs) {
             return Some(("hard_deny.shell".to_string(), reason));
         }
-        for payload in extract_shell_interpreter_payloads(&token_refs) {
-            if let Some(hit) = check_hard_deny_shell_payload(payload, extra_deny_paths, depth + 1) {
+        if let Some(hit) = check_hard_deny_sensitive_args(&token_refs, extra_deny_paths) {
+            return Some(hit);
+        }
+        for (inner_dialect, payload) in extract_shell_interpreter_payloads_with_dialect(&token_refs)
+        {
+            if let Some(hit) = check_hard_deny_shell_payload(
+                payload,
+                extra_deny_paths,
+                Some(inner_dialect),
+                depth + 1,
+            ) {
                 return Some(hit);
             }
         }
@@ -700,144 +593,4 @@ fn is_root_or_home_target(target: &str) -> bool {
         && bytes[0].is_ascii_alphabetic()
         && bytes[1] == b':'
         && matches!(&target[2..], "" | "\\" | "/" | "\\*" | "/*")
-}
-
-pub(crate) fn has_unquoted_redirect_or_substitution(command: &str) -> bool {
-    has_unquoted_redirect_or_substitution_with_mode(command, true)
-        || (should_apply_cmd_dialect(command)
-            && has_unquoted_redirect_or_substitution_with_mode(command, false))
-}
-
-fn has_unquoted_redirect_or_substitution_with_mode(
-    command: &str,
-    single_quotes_quote: bool,
-) -> bool {
-    let chars: Vec<char> = command.chars().collect();
-    let mut i = 0usize;
-    let mut in_single = false;
-    let mut in_double = false;
-    while i < chars.len() {
-        let ch = chars[i];
-        if in_single {
-            if ch == '\'' {
-                in_single = false;
-            }
-            i += 1;
-            continue;
-        }
-        if ch == '\\' && i + 1 < chars.len() {
-            i += 2;
-            continue;
-        }
-        if ch == '"' {
-            in_double = !in_double;
-            i += 1;
-            continue;
-        }
-        if single_quotes_quote && !in_double && ch == '\'' {
-            in_single = true;
-            i += 1;
-            continue;
-        }
-        if ch == '`' || (ch == '$' && i + 1 < chars.len() && chars[i + 1] == '(') {
-            return true;
-        }
-        if !in_double && ch == '<' {
-            return true;
-        }
-        if !in_double && ch == '>' {
-            // Allow benign fd duplication like `2>&1` or `1>&2` without treating it as a file redirect.
-            let is_fd_dup = chars.get(i + 1) == Some(&'&')
-                && chars.get(i + 2).is_some_and(char::is_ascii_digit);
-            if !is_fd_dup {
-                return true;
-            }
-        }
-        i += 1;
-    }
-    false
-}
-
-/// Quote-aware tokenization of a single shell subcommand segment (preserving spaces inside
-/// quotes and stripping benign fd-duplication tokens such as `2>&1` / `1>&2`).
-pub(super) fn tokenize_shell_segment(seg: &str) -> Vec<String> {
-    let mut tokens = Vec::new();
-    let mut cur = String::new();
-    let mut in_single = false;
-    let mut in_double = false;
-    let chars: Vec<char> = seg.chars().collect();
-    let mut i = 0usize;
-    while i < chars.len() {
-        let ch = chars[i];
-        if in_single {
-            if ch == '\'' {
-                in_single = false;
-            } else {
-                cur.push(ch);
-            }
-            i += 1;
-            continue;
-        }
-        if in_double {
-            if ch == '\\' && i + 1 < chars.len() && matches!(chars[i + 1], '"' | '\\' | '$') {
-                cur.push(chars[i + 1]);
-                i += 2;
-                continue;
-            }
-            if ch == '"' {
-                in_double = false;
-            } else {
-                cur.push(ch);
-            }
-            i += 1;
-            continue;
-        }
-        if ch == '\'' {
-            in_single = true;
-            i += 1;
-            continue;
-        }
-        if ch == '"' {
-            in_double = true;
-            i += 1;
-            continue;
-        }
-        if ch.is_whitespace() {
-            if !cur.is_empty() {
-                tokens.push(std::mem::take(&mut cur));
-            }
-            i += 1;
-            continue;
-        }
-        cur.push(ch);
-        i += 1;
-    }
-    if !cur.is_empty() {
-        tokens.push(cur);
-    }
-    tokens.retain(|t| !matches!(t.as_str(), "2>&1" | "1>&2" | ">&1" | ">&2"));
-    tokens
-}
-
-pub(super) fn extract_shell_argv(arguments: &Value) -> Option<Result<Vec<String>, &'static str>> {
-    let raw = arguments.get("argv")?;
-    if raw.is_null() {
-        return None;
-    }
-    if let Some(items) = raw.as_array() {
-        let mut out = Vec::with_capacity(items.len());
-        for item in items {
-            let Some(s) = item.as_str() else {
-                return Some(Err("malformed shell argv must be a string array"));
-            };
-            out.push(s.to_string());
-        }
-        return Some(Ok(out));
-    }
-    if let Some(text) = raw.as_str() {
-        if let Ok(parsed) = serde_json::from_str::<Vec<String>>(text.trim()) {
-            return Some(Ok(parsed));
-        }
-    }
-    Some(Err("malformed shell argv must be a string array"))
 }

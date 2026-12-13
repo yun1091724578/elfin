@@ -19,9 +19,9 @@ pub use config::{
     permission_config_schema, validate_config, PermissionPluginConfig, PERMISSION_VOLATILE_PATHS,
 };
 pub use elfin_ir::{
-    ClearSessionRulesRequest, GrantRuleRequest, PermissionCheckRequest, PermissionDecision,
-    PermissionMode, PermissionRule, PermissionRuleEffect, PermissionRuleSummary, PermissionScope,
-    PERMISSION_SERVICE_KEY,
+    ClearSessionRulesRequest, GrantRuleRequest, PermissionAuditStatus, PermissionCheckRequest,
+    PermissionDecision, PermissionMode, PermissionRule, PermissionRuleEffect,
+    PermissionRuleSummary, PermissionScope, PERMISSION_SERVICE_KEY,
 };
 pub use interceptor::{
     build_default_method_allow_list, PermissionCallInterceptor, PERMISSION_TOKEN_META_KEY,

@@ -353,15 +353,18 @@ async fn bootstrap_app_inner(
     let _ = app.add_call_interceptor(Arc::new(PermissionCallInterceptor::from_handle(
         perm_plugin.service_handle(),
     )));
-    app.plugin(
-        Arc::clone(&perm_plugin) as Arc<dyn Plugin>,
-        json!({
-            "mode": args.permission_mode,
-            "workspace_root": args.workspace,
-        }),
-    )
-    .await
-    .map_err(|e| format!("mount permission@1: {e}"))?;
+    let mut perm_cfg = json!({
+        "mode": args.permission_mode,
+        "workspace_root": args.workspace,
+    });
+    if let (Some(obj), Some(audit_path)) =
+        (perm_cfg.as_object_mut(), args.audit_log_path.as_deref())
+    {
+        obj.insert("audit_jsonl_path".to_string(), json!(audit_path));
+    }
+    app.plugin(Arc::clone(&perm_plugin) as Arc<dyn Plugin>, perm_cfg)
+        .await
+        .map_err(|e| format!("mount permission@1: {e}"))?;
 
     app.plugin(Arc::new(ContextPlugin::new()), json!({}))
         .await

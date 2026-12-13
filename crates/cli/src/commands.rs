@@ -65,7 +65,7 @@ slash_commands! {
     ("/settings provider ", "/settings provider <name>", "Set provider (deepseek|openai|anthropic)"),
     ("/settings api ", "/settings api <wire>", "Set wire api"),
     ("/settings clear_key", "/settings clear_key", "Clear saved api_key"),
-    ("/permissions", "/permissions [mode]", "Open permission picker or set auto|accept-edits|bypass"),
+    ("/permissions", "/permissions [mode|rules|clear]", "Switch mode (auto|accept-edits|bypass), inspect rules/audit, or clear session rules"),
     ("/model", "/model [id]", "Open model selector or switch to <id>"),
     ("/resume", "/resume [id]", "Open session selector or switch to <id>"),
     ("/copy", "/copy", "Copy last assistant reply to clipboard"),

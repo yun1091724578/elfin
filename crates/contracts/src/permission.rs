@@ -1,7 +1,7 @@
 use corin::{CallContext, ErrorPayload};
 use elfin_ir::{
-    ClearSessionRulesRequest, GrantRuleRequest, PermissionCheckRequest, PermissionDecision,
-    PermissionMode, PermissionRuleSummary,
+    ClearSessionRulesRequest, GrantRuleRequest, PermissionAuditStatus, PermissionCheckRequest,
+    PermissionDecision, PermissionMode, PermissionRuleSummary,
 };
 
 #[corin::service(name = "permission", version = 1, envelope = "object")]
@@ -42,4 +42,9 @@ pub trait PermissionContract {
         &self,
         ctx: CallContext,
     ) -> std::result::Result<Vec<PermissionRuleSummary>, ErrorPayload>;
+
+    async fn audit_status(
+        &self,
+        ctx: CallContext,
+    ) -> std::result::Result<PermissionAuditStatus, ErrorPayload>;
 }

@@ -481,11 +481,27 @@ pub fn format_approval_preview(tool_name: &str, args: &serde_json::Value) -> Opt
     (!out.is_empty()).then(|| out.join("\n"))
 }
 
+/// Returns `true` only for low-risk tools where a blanket session-wide allow rule (without
+/// command prefix or path scoping) is safe to offer interactively.
+///
+/// High-risk tools (`shell`, `proc_start`, `delete_file`, destructive tools, and open-world tools)
+/// NEVER offer blanket `a=session`; users approve once (`y`) or adopt a least-privilege scoped
+/// rule (`p`, e.g. command prefix / workspace path glob / MCP domain).
+fn allows_blanket_session_tool_grant(
+    tool_name: &str,
+    annotations: &elfin_ir::ToolAnnotations,
+) -> bool {
+    !matches!(tool_name, "shell" | "proc_start" | "delete_file")
+        && !annotations.destructive
+        && !annotations.open_world
+}
+
 /// Pure stateless terminal `approval@1` interaction adapter.
 ///
-/// Never mutates permission state locally: scoped approvals (`p=prefix`, `a=session`) return a
-/// [`elfin_ir::PermissionRule`] and mode switches (`m`/`e`/`b`) return `ApproveAndSwitchMode`,
-/// keeping `permission@1` the single authoritative owner of all rules, modes, and audit records.
+/// Never mutates permission state locally: scoped approvals (`p=allow <scope>`, and `a=session`
+/// for low-risk tools only) return a [`elfin_ir::PermissionRule`] and mode switches (`m`/`e`/`b`)
+/// return `ApproveAndSwitchMode`, keeping `permission@1` the single authoritative owner of all
+/// rules, modes, and audit records.
 pub struct TerminalApprovalProvider {
     io: Arc<dyn TerminalIo>,
     json_mode: bool,
@@ -529,12 +545,16 @@ impl ApprovalProvider for TerminalApprovalProvider {
             let clean_name = sanitize_terminal_text(&req.tool_name);
             let clean_args = sanitize_terminal_text(&req.arguments.to_string());
             let primary_suggestion = req.suggested_rules.first().cloned();
+            let allow_blanket_session =
+                allows_blanket_session_tool_grant(&req.tool_name, &req.annotations);
             let mut choices = vec!["y=once".to_string()];
             if let Some(rule) = primary_suggestion.as_ref() {
                 let scope_label = format_suggested_rule_label(rule);
                 choices.push(format!("p=allow {scope_label}"));
             }
-            choices.push("a=session".to_string());
+            if allow_blanket_session {
+                choices.push("a=session".to_string());
+            }
             let can_switch_auto = req
                 .switchable_modes
                 .contains(&elfin_ir::PermissionMode::Auto);
@@ -572,7 +592,7 @@ impl ApprovalProvider for TerminalApprovalProvider {
                             Ok(ApprovalDecision::Approve)
                         }
                     }
-                    'a' => Ok(ApprovalDecision::ApproveWithRule(
+                    'a' if allow_blanket_session => Ok(ApprovalDecision::ApproveWithRule(
                         elfin_ir::PermissionRule {
                             id: format!("session.tool.{}", req.tool_name),
                             effect: elfin_ir::PermissionRuleEffect::Allow,
@@ -730,7 +750,7 @@ mod tests {
             }
         }
 
-        let mk_ctx = || ToolCallContext {
+        let mk_shell_ctx = || ToolCallContext {
             session_id: "s1".to_string(),
             run_id: "r1".to_string(),
             turn: 1,
@@ -739,9 +759,24 @@ mod tests {
             arguments: json!({ "command": "git push" }),
             read_only: false,
             parallel_safe: false,
-            annotations: elfin_ir::ToolAnnotations::default(),
+            annotations: elfin_ir::ToolAnnotations {
+                destructive: true,
+                open_world: true,
+                source: Some("builtin".to_string()),
+                ..Default::default()
+            },
             consecutive_identical_calls: 0,
-            suggested_rules: Vec::new(),
+            suggested_rules: vec![elfin_ir::PermissionRule {
+                id: "suggest.shell.prefix.gitpush".to_string(),
+                effect: elfin_ir::PermissionRuleEffect::Allow,
+                scope: elfin_ir::PermissionScope::Session,
+                tool_pattern: "shell".to_string(),
+                path_glob: None,
+                command_prefix: Some("git push".to_string()),
+                source_pattern: None,
+                domain_glob: None,
+                reason: Some("allow git push prefix".to_string()),
+            }],
             current_mode: Some(elfin_ir::PermissionMode::Auto),
             risk_reason: Some("[auto-classifier:high] pushes to remote".to_string()),
             switchable_modes: vec![
@@ -750,41 +785,89 @@ mod tests {
             ],
         };
 
-        // 1. Pressing `a` emits a typed Session PermissionRule for permission@1 instead of
-        //    mutating any private state inside approval@1.
+        // 1. High-risk `shell` NEVER offers blanket `a=session`; pressing `a` fails closed as Deny.
         let io_a = Arc::new(KeyIo {
             key: 'a',
             out: Mutex::new(String::new()),
         });
         let provider_a = TerminalApprovalProvider::new(Arc::clone(&io_a) as Arc<dyn TerminalIo>);
         let dec_a = provider_a
-            .approve(mk_ctx(), CancelToken::new())
+            .approve(mk_shell_ctx(), CancelToken::new())
             .await
             .expect("approve a");
-        match dec_a {
-            ApprovalDecision::ApproveWithRule(rule) => {
-                assert_eq!(rule.id, "session.tool.shell");
-                assert_eq!(rule.scope, elfin_ir::PermissionScope::Session);
-                assert_eq!(rule.effect, elfin_ir::PermissionRuleEffect::Allow);
-                assert_eq!(rule.tool_pattern, "shell");
-            }
-            other => panic!("expected ApproveWithRule, got {other:?}"),
-        }
+        assert!(
+            matches!(dec_a, ApprovalDecision::Deny { .. }),
+            "high-risk shell must fail closed on blanket 'a' keypress, got {dec_a:?}"
+        );
         let rendered = io_a.out.lock().clone();
+        assert!(
+            !rendered.contains("a=session"),
+            "high-risk shell prompt must omit a=session: {rendered}"
+        );
+        assert!(
+            rendered.contains("p=allow `git push`*"),
+            "prompt must offer least-privilege prefix option: {rendered}"
+        );
         assert!(
             rendered.contains("[reason] [auto-classifier:high] pushes to remote"),
             "{rendered}"
         );
         assert!(rendered.contains("b=bypass"), "{rendered}");
 
-        // 2. Pressing `b` emits ApproveAndSwitchMode(BypassPermissions).
+        // 2. Pressing `p` adopts the least-privilege scoped PermissionRule.
+        let io_p = Arc::new(KeyIo {
+            key: 'p',
+            out: Mutex::new(String::new()),
+        });
+        let provider_p = TerminalApprovalProvider::new(Arc::clone(&io_p) as Arc<dyn TerminalIo>);
+        let dec_p = provider_p
+            .approve(mk_shell_ctx(), CancelToken::new())
+            .await
+            .expect("approve p");
+        match dec_p {
+            ApprovalDecision::ApproveWithRule(rule) => {
+                assert_eq!(rule.id, "suggest.shell.prefix.gitpush");
+                assert_eq!(rule.command_prefix.as_deref(), Some("git push"));
+            }
+            other => panic!("expected scoped ApproveWithRule, got {other:?}"),
+        }
+
+        // 3. Low-risk non-destructive, non-open-world tool still supports `a=session`.
+        let mut low_risk_ctx = mk_shell_ctx();
+        low_risk_ctx.tool_name = "format_doc".to_string();
+        low_risk_ctx.annotations = elfin_ir::ToolAnnotations {
+            destructive: false,
+            open_world: false,
+            source: Some("builtin".to_string()),
+            ..Default::default()
+        };
+        low_risk_ctx.suggested_rules.clear();
+        let io_low = Arc::new(KeyIo {
+            key: 'a',
+            out: Mutex::new(String::new()),
+        });
+        let provider_low =
+            TerminalApprovalProvider::new(Arc::clone(&io_low) as Arc<dyn TerminalIo>);
+        let dec_low = provider_low
+            .approve(low_risk_ctx, CancelToken::new())
+            .await
+            .expect("approve low risk a");
+        match dec_low {
+            ApprovalDecision::ApproveWithRule(rule) => {
+                assert_eq!(rule.id, "session.tool.format_doc");
+                assert_eq!(rule.tool_pattern, "format_doc");
+            }
+            other => panic!("expected ApproveWithRule for low-risk tool, got {other:?}"),
+        }
+
+        // 4. Pressing `b` emits ApproveAndSwitchMode(BypassPermissions).
         let io_b = Arc::new(KeyIo {
             key: 'b',
             out: Mutex::new(String::new()),
         });
         let provider_b = TerminalApprovalProvider::new(Arc::clone(&io_b) as Arc<dyn TerminalIo>);
         let dec_b = provider_b
-            .approve(mk_ctx(), CancelToken::new())
+            .approve(mk_shell_ctx(), CancelToken::new())
             .await
             .expect("approve b");
         assert_eq!(

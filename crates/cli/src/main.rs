@@ -102,6 +102,15 @@ async fn main() -> ExitCode {
             .join("sessions");
         args.session_dir = Some(default_sessions_dir.to_string_lossy().to_string());
     }
+    if !args.no_audit_log && !args.ephemeral_session && args.audit_log_path.is_none() {
+        let default_audit_path = settings_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new(".elfin"))
+            .join("audit")
+            .join("permission.jsonl");
+        args.audit_log_path = Some(default_audit_path.to_string_lossy().to_string());
+    }
     if is_scripted && !has_configured_api_key(&args) {
         if let Some(env_var) = required_api_key_env(&args) {
             eprintln!(

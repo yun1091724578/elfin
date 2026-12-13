@@ -613,6 +613,9 @@ async fn cli_service_shift_tab_cycles_permission_mode_and_auto_approves() {
             PromptOutcome::CyclePermissionMode, // auto -> accept-edits
             PromptOutcome::CyclePermissionMode, // accept-edits -> bypass-permissions
             PromptOutcome::CyclePermissionMode, // bypass-permissions -> auto
+            PromptOutcome::Submit("/permissions rules".to_string()),
+            PromptOutcome::Submit("/permissions clear".to_string()),
+            PromptOutcome::Submit("/permissions rules".to_string()),
             PromptOutcome::Submit("/permissions bypass".to_string()),
             PromptOutcome::Submit("/exit".to_string()),
         ])),
@@ -620,8 +623,21 @@ async fn cli_service_shift_tab_cycles_permission_mode_and_auto_approves() {
         err: Mutex::new(String::new()),
     });
     let transport = Arc::new(TapeReplayTransport::new(Vec::new()));
+    let audit_path = std::env::temp_dir().join(format!(
+        "elfin_cli_perm_audit_{}_{}.jsonl",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_file(&audit_path);
 
     let app = App::new();
+    corin::core::set_method_allow_list_for(
+        &app,
+        Some(elfin_permission::build_default_method_allow_list()),
+    );
     app.plugin(
         Arc::new(ProviderPlugin::with_transport(transport)),
         mock_provider_cfg(),
@@ -631,10 +647,30 @@ async fn cli_service_shift_tab_cycles_permission_mode_and_auto_approves() {
     let perm_plugin = Arc::new(elfin_permission::PermissionPlugin::new());
     app.plugin(
         Arc::clone(&perm_plugin) as Arc<dyn Plugin>,
-        json!({ "mode": "auto" }),
+        json!({
+            "mode": "auto",
+            "audit_jsonl_path": audit_path.to_string_lossy(),
+        }),
     )
     .await
     .unwrap();
+    elfin_contracts::PermissionContractClient::new(&app.root)
+        .grant_rule(elfin_ir::GrantRuleRequest {
+            session_id: Some("default".to_string()),
+            rule: elfin_ir::PermissionRule {
+                id: "suggest.shell.prefix.cargo".to_string(),
+                effect: elfin_ir::PermissionRuleEffect::Allow,
+                scope: elfin_ir::PermissionScope::Session,
+                tool_pattern: "shell".to_string(),
+                path_glob: None,
+                command_prefix: Some("cargo test".to_string()),
+                source_pattern: None,
+                domain_glob: None,
+                reason: Some("session test rule".to_string()),
+            },
+        })
+        .await
+        .unwrap();
     app.plugin(
         Arc::new(EnginePlugin::new()),
         json!({ "default_model": "mock-chat", "approval_mode": "fail_closed_writes" }),
@@ -661,7 +697,24 @@ async fn cli_service_shift_tab_cycles_permission_mode_and_auto_approves() {
         "{out}"
     );
     assert!(out.contains("permission mode -> auto"), "{out}");
+    assert!(
+        out.contains("suggest.shell.prefix.cargo") && out.contains("prefix=`cargo test`"),
+        "expected /permissions rules to display active session rule: {out}"
+    );
+    assert!(
+        out.contains("Audit log:") && out.contains("dropped=0, write_errors=0"),
+        "expected /permissions rules to display audit status: {out}"
+    );
+    assert!(
+        out.contains("cleared session permission rules for `default`"),
+        "expected /permissions clear to revoke session rules: {out}"
+    );
+    assert!(
+        out.contains("Active rules: none"),
+        "expected cleared session rules to disappear: {out}"
+    );
     app.close().await;
+    let _ = std::fs::remove_file(&audit_path);
 }
 
 #[tokio::test]

@@ -4,7 +4,7 @@
 use serde_json::Value;
 
 /// Built-in sensitive path fragments denied unconditionally (cannot be bypassed by `AutoApprove`
-/// or session rules).
+/// or session rules). Aligned with `elfin-sandbox` sensitive-file guardrails.
 pub(crate) const BUILTIN_HARD_DENY_PATH_PATTERNS: &[&str] = &[
     ".env",
     ".env.*",
@@ -19,6 +19,10 @@ pub(crate) const BUILTIN_HARD_DENY_PATH_PATTERNS: &[&str] = &[
     ".ssh/*",
     "*/.aws/*",
     ".aws/*",
+    "*/.gnupg/*",
+    ".gnupg/*",
+    ".netrc",
+    "*/.netrc",
 ];
 
 /// Lexically normalize a path string (`\` -> `/`, collapse `//`, `.`, and `..`) for deterministic

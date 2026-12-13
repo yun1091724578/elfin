@@ -231,7 +231,7 @@ async fn permission_hard_deny_volatile_mode_rules_and_audit_jsonl() {
         "{sudo_deny:?}"
     );
 
-    // 5. Clear session rules works.
+    // 5. Clear session rules works & audit_status exposes written/dropped telemetry.
     let cleared = client
         .clear_session_rules(ClearSessionRulesRequest {
             session_id: "s1".to_string(),
@@ -240,6 +240,25 @@ async fn permission_hard_deny_volatile_mode_rules_and_audit_jsonl() {
         .expect("clear");
     assert!(cleared);
 
+    // Cross-tool sensitive-path read via shell is also Hard-Denied in BypassPermissions mode.
+    let shell_env_deny = client
+        .evaluate(check_req("shell", json!({ "command": "type .env" }), false))
+        .await
+        .expect("eval type .env");
+    assert!(
+        matches!(shell_env_deny, PermissionDecision::Deny { ref code, .. } if code == "permission.hard_deny"),
+        "{shell_env_deny:?}"
+    );
+
+    let audit_before_close = client.audit_status().await.expect("audit_status");
+    assert!(audit_before_close.enabled);
+    assert_eq!(
+        audit_before_close.path.as_deref(),
+        Some(audit_path.to_string_lossy().as_ref())
+    );
+    assert_eq!(audit_before_close.dropped, 0);
+    assert_eq!(audit_before_close.write_errors, 0);
+
     app.close().await;
 
     let audit_raw = std::fs::read_to_string(&audit_path).expect("audit jsonl flushed");
@@ -247,6 +266,14 @@ async fn permission_hard_deny_volatile_mode_rules_and_audit_jsonl() {
     assert!(
         audit_raw.contains("hard_deny.sensitive_path"),
         "{audit_raw}"
+    );
+    assert!(
+        audit_raw.contains("\"mode\":\"bypass_permissions\""),
+        "audit jsonl must record active permission mode: {audit_raw}"
+    );
+    assert!(
+        audit_raw.contains("cmd:`type .env`"),
+        "audit jsonl must include redacted target summary: {audit_raw}"
     );
 }
 
@@ -705,16 +732,16 @@ async fn phase_ab_accept_edits_readonly_shell_dont_ask_and_doom_loop() {
         "{d_edit:?}"
     );
 
-    // 2. Compound read-only shell (`git status --short && cargo fmt --all -- --check`) is
-    //    auto-allowed at L0 (0ms, 0 tokens) without prompting.
+    // 2. Direct-`argv` read-only commands (`git status --short`, `cargo fmt --all -- --check`)
+    //    are auto-allowed at L0 (0ms, 0 tokens); arbitrary string shell commands never qualify.
     let d_git = client
         .evaluate(check_req(
             "shell",
-            json!({ "command": "git status --short && cargo fmt --all -- --check" }),
+            json!({ "command": "git", "argv": ["status", "--short"] }),
             false,
         ))
         .await
-        .expect("eval compound readonly shell");
+        .expect("eval direct argv readonly shell");
     assert!(
         matches!(
             d_git,
@@ -725,6 +752,24 @@ async fn phase_ab_accept_edits_readonly_shell_dont_ask_and_doom_loop() {
         ),
         "{d_git:?}"
     );
+    for string_shell in [
+        "git status --short && cargo fmt --all -- --check",
+        "echo foo\\&echo INJECTED",
+        "echo ^\" & echo INJECTED",
+    ] {
+        let d_str = client
+            .evaluate(check_req(
+                "shell",
+                json!({ "command": string_shell }),
+                false,
+            ))
+            .await
+            .expect("eval string shell");
+        assert!(
+            matches!(d_str, PermissionDecision::Deny { .. }),
+            "string shell `{string_shell}` must escalate past L0 (fail-closed without approval@1), got {d_str:?}"
+        );
+    }
 
     // 3. Non-readonly shell (`cargo test`) still requires approval (unmounted -> fail-closed).
     let d_cargo = client
@@ -1155,11 +1200,11 @@ async fn auto_mode_llm_classifier_caches_safe_escalates_risky_with_reason_and_ha
     let client = PermissionContractClient::new(&app.root);
     assert_eq!(client.get_mode().await.unwrap(), PermissionMode::Auto);
 
-    // 1. L0 compound read-only shell passes at 0ms without invoking classifier or approval.
+    // 1. L0 direct-`argv` read-only command passes at 0ms without invoking classifier or approval.
     let d_ro = client
         .evaluate(check_req(
             "shell",
-            json!({ "command": "git status --short && cargo fmt --all -- --check" }),
+            json!({ "command": "git", "argv": ["status", "--short"] }),
             false,
         ))
         .await

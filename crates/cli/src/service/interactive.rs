@@ -11,6 +11,13 @@ use crate::render::{HeaderState, Renderer};
 use corin::core::{run_blocking_io, CancelToken};
 use elfin_engine::{RunRequest, UserContent};
 
+#[derive(Debug, Clone, Copy)]
+enum PermissionAction {
+    SetMode(PermissionMode),
+    ShowRules,
+    ClearSession,
+}
+
 /// Transient output belongs to one conversation, even when the renderer is reused.
 #[derive(Default)]
 struct ConversationView {
@@ -516,36 +523,60 @@ impl CliService {
                         ));
                     }
                     SlashCommand::Permissions(target) => {
-                        let selected = match target {
-                            Some(raw) => match PermissionMode::parse_cli(&raw) {
-                                Some(m) => Some(m),
-                                None => {
-                                    renderer.render_error(&format!(
-                                        "unknown permission mode `{raw}` (use: auto | accept-edits | bypass)"
-                                    ));
-                                    None
+                        let action = match target {
+                            Some(raw) => {
+                                let lower = raw.trim().to_ascii_lowercase();
+                                match lower.as_str() {
+                                    "rules" | "list" | "status" => {
+                                        Some(PermissionAction::ShowRules)
+                                    }
+                                    "clear" | "reset" => Some(PermissionAction::ClearSession),
+                                    _ => match PermissionMode::parse_cli(&raw) {
+                                        Some(m) => Some(PermissionAction::SetMode(m)),
+                                        None => {
+                                            renderer.render_error(&format!(
+                                                "unknown /permissions action `{raw}` (use: auto | accept-edits | bypass | rules | clear)"
+                                            ));
+                                            None
+                                        }
+                                    },
                                 }
-                            },
+                            }
                             None => {
                                 let cur = header.permission_mode;
-                                let items: Vec<String> = PermissionMode::ALL
+                                let mut items: Vec<String> = PermissionMode::ALL
                                     .into_iter()
                                     .map(|m| {
                                         let mark = if Some(m) == cur { " [active]" } else { "" };
                                         format!("{}{} — {}", m.label(), mark, m.description())
                                     })
                                     .collect();
+                                items.push(
+                                    "Inspect active rules & audit status (/permissions rules)"
+                                        .to_string(),
+                                );
+                                items.push(
+                                    "Clear current session rules (/permissions clear)".to_string(),
+                                );
                                 match self
                                     .io
                                     .select_menu(
-                                        "Permission Mode",
+                                        "Permissions",
                                         &items,
                                         self.lifecycle_cancel.clone(),
                                     )
                                     .await
                                 {
-                                    Ok(Some(idx)) => PermissionMode::ALL.get(idx).copied(),
-                                    Ok(None) => None,
+                                    Ok(Some(idx)) if idx < PermissionMode::ALL.len() => {
+                                        Some(PermissionAction::SetMode(PermissionMode::ALL[idx]))
+                                    }
+                                    Ok(Some(idx)) if idx == PermissionMode::ALL.len() => {
+                                        Some(PermissionAction::ShowRules)
+                                    }
+                                    Ok(Some(idx)) if idx == PermissionMode::ALL.len() + 1 => {
+                                        Some(PermissionAction::ClearSession)
+                                    }
+                                    Ok(_) => None,
                                     Err(e) => {
                                         renderer
                                             .render_error(&format!("permission picker error: {e}"));
@@ -554,22 +585,46 @@ impl CliService {
                                 }
                             }
                         };
-                        if let Some(next_mode) = selected {
-                            match self.set_permission_mode(next_mode).await {
-                                Ok(applied) => {
-                                    header.permission_mode = Some(applied);
-                                    renderer.render_info(&format!(
-                                        "permission mode -> {} ({})",
-                                        applied.label(),
-                                        applied.description()
-                                    ));
-                                }
-                                Err(err) => {
-                                    renderer.render_error(&format!(
-                                        "failed switching permission mode: {err}"
-                                    ));
+                        match action {
+                            Some(PermissionAction::SetMode(next_mode)) => {
+                                match self.set_permission_mode(next_mode).await {
+                                    Ok(applied) => {
+                                        header.permission_mode = Some(applied);
+                                        renderer.render_info(&format!(
+                                            "permission mode -> {} ({})",
+                                            applied.label(),
+                                            applied.description()
+                                        ));
+                                    }
+                                    Err(err) => {
+                                        renderer.render_error(&format!(
+                                            "failed switching permission mode: {err}"
+                                        ));
+                                    }
                                 }
                             }
+                            Some(PermissionAction::ShowRules) => {
+                                self.render_permission_rules_and_audit(
+                                    &renderer,
+                                    header.permission_mode,
+                                    &session_id,
+                                )
+                                .await;
+                            }
+                            Some(PermissionAction::ClearSession) => {
+                                match self.clear_session_permission_rules(&session_id).await {
+                                    Ok(true) => renderer.render_info(&format!(
+                                        "cleared session permission rules for `{session_id}`"
+                                    )),
+                                    Ok(false) => renderer.render_info(&format!(
+                                        "no active session permission rules for `{session_id}`"
+                                    )),
+                                    Err(err) => renderer.render_error(&format!(
+                                        "failed clearing session rules: {err}"
+                                    )),
+                                }
+                            }
+                            None => {}
                         }
                     }
                     SlashCommand::SwitchMode(mode) => {
@@ -631,5 +686,78 @@ impl CliService {
                 .await;
         }
         last_exit_code
+    }
+
+    async fn render_permission_rules_and_audit(
+        &self,
+        renderer: &Renderer,
+        active_mode: Option<PermissionMode>,
+        current_session_id: &str,
+    ) {
+        let mode_label = active_mode
+            .map(PermissionMode::label)
+            .unwrap_or("unmounted");
+        let mut lines = vec![format!("Permission mode: {mode_label}")];
+        match self.permission_audit_status().await {
+            Ok(audit) => {
+                if audit.enabled {
+                    let path = audit.path.as_deref().unwrap_or("<unknown>");
+                    let mut status = format!(
+                        "Audit log: {path} (written={}, dropped={}, write_errors={})",
+                        audit.written, audit.dropped, audit.write_errors
+                    );
+                    if audit.dropped > 0 || audit.write_errors > 0 {
+                        status.push_str(" [WARNING: audit events lost]");
+                    }
+                    lines.push(status);
+                } else {
+                    lines.push("Audit log: disabled".to_string());
+                }
+            }
+            Err(err) => {
+                lines.push(format!("Audit log: unavailable ({err})"));
+            }
+        }
+        match self.list_permission_rules().await {
+            Ok(rules) => {
+                if rules.is_empty() {
+                    lines.push("Active rules: none".to_string());
+                } else {
+                    lines.push(format!("Active rules ({}):", rules.len()));
+                    for r in &rules {
+                        let mut parts = vec![format!(
+                            "  - [{:?} {:?}] {} tool={}",
+                            r.effect, r.scope, r.id, r.tool_pattern
+                        )];
+                        if let Some(prefix) = r.command_prefix.as_deref() {
+                            parts.push(format!("prefix=`{prefix}`"));
+                        }
+                        if let Some(glob) = r.path_glob.as_deref() {
+                            parts.push(format!("path=`{glob}`"));
+                        }
+                        if let Some(src) = r.source_pattern.as_deref() {
+                            parts.push(format!("source=`{src}`"));
+                        }
+                        if let Some(dom) = r.domain_glob.as_deref() {
+                            parts.push(format!("domain=`{dom}`"));
+                        }
+                        if let Some(sid) = r.session_id.as_deref() {
+                            let tag = if sid == current_session_id {
+                                format!("session={sid} (current)")
+                            } else {
+                                format!("session={sid}")
+                            };
+                            parts.push(tag);
+                        }
+                        lines.push(parts.join(" "));
+                    }
+                }
+            }
+            Err(err) => {
+                renderer.render_error(&format!("failed listing permission rules: {err}"));
+                return;
+            }
+        }
+        renderer.render_info(&lines.join("\n"));
     }
 }

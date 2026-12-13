@@ -109,6 +109,13 @@ impl PermissionContract for MockPermissionService {
     ) -> std::result::Result<Vec<PermissionRuleSummary>, ErrorPayload> {
         Ok(Vec::new())
     }
+
+    async fn audit_status(
+        &self,
+        _ctx: CallContext,
+    ) -> std::result::Result<elfin_ir::PermissionAuditStatus, ErrorPayload> {
+        Ok(elfin_ir::PermissionAuditStatus::default())
+    }
 }
 
 struct MockPermissionPlugin(Arc<MockPermissionService>);

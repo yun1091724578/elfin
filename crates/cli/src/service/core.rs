@@ -6,7 +6,10 @@ use corin::core::{
 };
 use elfin_contracts::{EngineContractClient, PermissionContractClient, ProviderContractClient};
 use elfin_engine::{AgentEventEnvelope, EngineErrorKind, RunRequest, RunResult, RunStatus};
-use elfin_ir::{ContentBlock, Message, SessionRequest, SteerRequest, StopReason, UserContent};
+use elfin_ir::{
+    ClearSessionRulesRequest, ContentBlock, Message, PermissionAuditStatus, PermissionRuleSummary,
+    SessionRequest, SteerRequest, StopReason, UserContent,
+};
 use elfin_provider::ProviderPluginConfig;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -197,6 +200,50 @@ impl CliService {
             .clone()
             .with_options(CallOptions::new().with_cancel(self.lifecycle_cancel.clone()))
             .cycle_mode()
+            .await
+            .map_err(|e| to_error_payload(e.as_ref()).error)
+    }
+
+    /// List all active static and session permission rules via `permission@1::list_rules`.
+    pub(crate) async fn list_permission_rules(&self) -> Result<Vec<PermissionRuleSummary>, String> {
+        let Some(client) = &self.permission_client else {
+            return Err("permission@1 service is not mounted".to_string());
+        };
+        client
+            .clone()
+            .with_options(CallOptions::new().with_cancel(self.lifecycle_cancel.clone()))
+            .list_rules()
+            .await
+            .map_err(|e| to_error_payload(e.as_ref()).error)
+    }
+
+    /// Clear session-scoped permission rules via `permission@1::clear_session_rules`.
+    pub(crate) async fn clear_session_permission_rules(
+        &self,
+        session_id: &str,
+    ) -> Result<bool, String> {
+        let Some(client) = &self.permission_client else {
+            return Err("permission@1 service is not mounted".to_string());
+        };
+        client
+            .clone()
+            .with_options(CallOptions::new().with_cancel(self.lifecycle_cancel.clone()))
+            .clear_session_rules(ClearSessionRulesRequest {
+                session_id: session_id.to_string(),
+            })
+            .await
+            .map_err(|e| to_error_payload(e.as_ref()).error)
+    }
+
+    /// Query permission audit log telemetry via `permission@1::audit_status`.
+    pub(crate) async fn permission_audit_status(&self) -> Result<PermissionAuditStatus, String> {
+        let Some(client) = &self.permission_client else {
+            return Err("permission@1 service is not mounted".to_string());
+        };
+        client
+            .clone()
+            .with_options(CallOptions::new().with_cancel(self.lifecycle_cancel.clone()))
+            .audit_status()
             .await
             .map_err(|e| to_error_payload(e.as_ref()).error)
     }

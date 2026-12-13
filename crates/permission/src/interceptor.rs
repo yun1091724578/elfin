@@ -56,6 +56,7 @@ pub fn build_default_method_allow_list() -> MethodAllowList {
                 "list_rules",
                 "grant_rule",
                 "clear_session_rules",
+                "audit_status",
             ],
         )
         .allow_plugin_methods(

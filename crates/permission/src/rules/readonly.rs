@@ -1,15 +1,16 @@
-//! Verified L0 read-only shell command classification (string and direct `argv` forms).
+//! Verified L0 read-only shell command classification — strictly direct `argv` ONLY.
+//!
+//! Security boundary: string shell commands (`cmd /D /S /C`, `pwsh -Command`, `sh -c`) are NEVER
+//! auto-allowed at L0 because hand-rolled string lexing cannot soundly predict OS shell quoting,
+//! escaping (`\` vs `^` vs `` ` ``), variable expansion, or provider aliases (`cat env:KEY`).
+//! Only structured direct-exec `argv` invocations (zero shell interpreter) qualify for L0.
 
-use super::path::{match_sensitive_path, normalize_path_for_match};
-use super::shell::{
-    extract_shell_argv, has_unquoted_redirect_or_substitution,
-    split_shell_subcommands_all_dialects, tokenize_shell_segment,
-};
+use super::shell::match_sensitive_arg_token;
+use super::shell_lex::extract_shell_argv;
 use serde_json::Value;
 
-/// Returns `true` if a `shell` invocation is strictly read-only and safe to auto-allow without
-/// prompting (eliminating approval fatigue for everyday diagnostic commands like `git status`,
-/// `git diff`, `git log`, `rg`, `ls`, `dir`, `rustc --version`, in both string and literal `argv` forms).
+/// Returns `true` if a `shell` invocation is a direct `argv` execution (no OS shell interpreter)
+/// of a strictly read-only, workspace-confined command safe to auto-allow at L0 (0ms, 0 tokens).
 pub fn is_safe_readonly_shell_command(arguments: &Value, extra_deny_paths: &[String]) -> bool {
     if arguments
         .get("env")
@@ -21,34 +22,29 @@ pub fn is_safe_readonly_shell_command(arguments: &Value, extra_deny_paths: &[Str
     let Some(cmd) = arguments.get("command").and_then(Value::as_str) else {
         return false;
     };
-    match extract_shell_argv(arguments) {
-        Some(Err(_)) => return false,
-        Some(Ok(argv)) => {
-            if cmd.trim().is_empty() || cmd.contains('\0') || argv.iter().any(|a| a.contains('\0'))
-            {
-                return false;
-            }
-            let mut tokens: Vec<&str> = Vec::with_capacity(1 + argv.len());
-            tokens.push(cmd.trim());
-            tokens.extend(argv.iter().map(String::as_str));
-            return is_single_readonly_tokens(&tokens, extra_deny_paths);
-        }
-        None => {}
-    }
+    // Direct `argv` execution ONLY: reject omitted/null/malformed `argv` so no arbitrary shell
+    // string can ever receive L0 zero-approval auto-allow.
+    let Some(Ok(argv)) = extract_shell_argv(arguments) else {
+        return false;
+    };
     let trimmed = cmd.trim();
-    if trimmed.is_empty() || trimmed.contains('\0') {
+    if trimmed.is_empty()
+        || cmd != trimmed
+        || cmd.contains(['\0', '\n', '\r', '"', '\''])
+        || argv.iter().any(|a| a.contains('\0'))
+    {
         return false;
     }
-    if has_unquoted_redirect_or_substitution(trimmed) {
+    // Mirror `elfin-tools` direct-exec validation: Windows batch scripts invoke `cmd.exe`.
+    let lower_cmd = cmd.trim_end_matches([' ', '.']).to_ascii_lowercase();
+    if lower_cmd.ends_with(".bat") || lower_cmd.ends_with(".cmd") {
         return false;
     }
-    let subcmds = split_shell_subcommands_all_dialects(trimmed);
-    if subcmds.is_empty() {
-        return false;
-    }
-    subcmds
-        .iter()
-        .all(|seg| is_single_readonly_subcommand(seg, extra_deny_paths))
+
+    let mut tokens: Vec<&str> = Vec::with_capacity(1 + argv.len());
+    tokens.push(cmd);
+    tokens.extend(argv.iter().map(String::as_str));
+    is_single_readonly_tokens(&tokens, extra_deny_paths)
 }
 
 fn is_safe_workspace_relative_arg(raw: &str) -> bool {
@@ -73,10 +69,11 @@ fn is_safe_workspace_relative_arg(raw: &str) -> bool {
     !tok.split(['/', '\\']).any(|seg| seg == "..")
 }
 
-fn is_single_readonly_subcommand(seg: &str, extra_deny_paths: &[String]) -> bool {
-    let owned = tokenize_shell_segment(seg);
-    let tokens: Vec<&str> = owned.iter().map(String::as_str).collect();
-    is_single_readonly_tokens(&tokens, extra_deny_paths)
+fn short_flag_cluster_contains(flag: &str, needles: &[char]) -> bool {
+    flag.starts_with('-')
+        && !flag.starts_with("--")
+        && flag.len() > 1
+        && flag[1..].chars().any(|c| needles.contains(&c))
 }
 
 fn is_single_readonly_tokens(tokens: &[&str], extra_deny_paths: &[String]) -> bool {
@@ -85,16 +82,8 @@ fn is_single_readonly_tokens(tokens: &[&str], extra_deny_paths: &[String]) -> bo
     };
     let rest = &tokens[1..];
     for &tok in rest {
-        let cleaned = tok.trim_matches(['"', '\'']);
-        let norm = normalize_path_for_match(cleaned);
-        if !norm.is_empty() && match_sensitive_path(&norm, extra_deny_paths).is_some() {
+        if match_sensitive_arg_token(tok, extra_deny_paths).is_some() {
             return false;
-        }
-        if let Some((_, rhs)) = cleaned.rsplit_once(':') {
-            let rhs_norm = normalize_path_for_match(rhs);
-            if !rhs_norm.is_empty() && match_sensitive_path(&rhs_norm, extra_deny_paths).is_some() {
-                return false;
-            }
         }
     }
     let base = raw_cmd
@@ -140,29 +129,55 @@ fn is_single_readonly_tokens(tokens: &[&str], extra_deny_paths: &[String]) -> bo
     }
 
     if matches!(base, "rg" | "grep" | "findstr") {
+        // Custom non-dotfile hard-deny globs (e.g. `secrets.json`) would be searched recursively
+        // by `rg` even without `--hidden`; escalate to approval when configured.
+        if base == "rg" && !extra_deny_paths.is_empty() {
+            return false;
+        }
         let mut saw_pattern = false;
         let mut end_of_flags = false;
         let mut i = 0usize;
         while i < rest.len() {
             let t = rest[i];
-            if base == "rg" {
-                let l = t.to_ascii_lowercase();
-                if l == "--pre"
-                    || l.starts_with("--pre=")
-                    || l == "--pre-glob"
-                    || l.starts_with("--pre-glob=")
-                {
-                    return false;
-                }
-            }
             if !end_of_flags && t == "--" {
                 end_of_flags = true;
                 i += 1;
                 continue;
             }
+            if base == "rg" && !end_of_flags {
+                let l = t.to_ascii_lowercase();
+                if l == "--pre"
+                    || l.starts_with("--pre=")
+                    || l == "--pre-glob"
+                    || l.starts_with("--pre-glob=")
+                    || l == "--hidden"
+                    || l == "--unrestricted"
+                    || l == "--no-ignore"
+                    || l.starts_with("--no-ignore-")
+                    || short_flag_cluster_contains(t, &['.', 'u'])
+                {
+                    return false;
+                }
+            }
+            if matches!(base, "grep" | "findstr") && !end_of_flags {
+                let l = t.to_ascii_lowercase();
+                if l == "--recursive"
+                    || l == "--dereference-recursive"
+                    || l == "--directories=recurse"
+                    || l == "/s"
+                    || short_flag_cluster_contains(t, &['r', 'R'])
+                {
+                    return false;
+                }
+                if l == "-d"
+                    && rest
+                        .get(i + 1)
+                        .is_some_and(|v| v.eq_ignore_ascii_case("recurse"))
+                {
+                    return false;
+                }
+            }
             if !end_of_flags && t.starts_with('-') {
-                // Pattern-providing flags satisfy the pattern requirement; value-taking flags
-                // consume the next argument without mistaking it for a file path.
                 if matches!(t, "-e" | "--regexp") {
                     saw_pattern = true;
                     i += 2;
@@ -255,7 +270,7 @@ fn is_single_readonly_tokens(tokens: &[&str], extra_deny_paths: &[String]) -> bo
 
     if matches!(
         base,
-        "ls" | "dir" | "tree" | "cat" | "type" | "head" | "tail" | "wc" | "stat" | "file" | "nl"
+        "ls" | "tree" | "cat" | "head" | "tail" | "wc" | "stat" | "file" | "nl"
     ) {
         return rest
             .iter()
@@ -325,7 +340,6 @@ fn is_single_readonly_tokens(tokens: &[&str], extra_deny_paths: &[String]) -> bo
 /// while rejecting `build.rs`-executing subcommands (`check`, `clippy`) and `--config` overrides.
 fn is_readonly_cargo_invocation(args: &[&str]) -> bool {
     let mut idx = 0usize;
-    // Skip optional toolchain override (`+stable`, `+nightly`) and global read-only flags.
     while idx < args.len() {
         let tok = args[idx];
         if tok.starts_with('+')
@@ -362,10 +376,7 @@ fn is_readonly_cargo_invocation(args: &[&str]) -> bool {
     }
     match sub {
         "--version" | "-V" | "version" => sub_args.is_empty(),
-        "fmt" => {
-            // `cargo fmt` only counts as read-only when `--check` is explicitly passed.
-            sub_args.contains(&"--check")
-        }
+        "fmt" => sub_args.contains(&"--check"),
         "metadata" | "tree" | "pkgid" | "locate-project" | "read-manifest" => {
             !sub_args.iter().any(|a| {
                 matches!(
@@ -405,7 +416,8 @@ fn is_readonly_git_invocation(args: &[&str]) -> bool {
         return false;
     };
     let sub_args = &args[idx + 1..];
-    // Reject git flags that execute external helpers, read outside repo, or write output files.
+    // Reject git flags that execute external helpers, read outside repo, scan untracked dotfiles,
+    // or write output files.
     if sub_args.iter().any(|a| {
         matches!(
             *a,
@@ -415,6 +427,7 @@ fn is_readonly_git_invocation(args: &[&str]) -> bool {
                 | "--upload-pack"
                 | "--receive-pack"
                 | "--no-index"
+                | "--untracked"
         ) || a.starts_with("--output=")
             || a.starts_with("--upload-pack=")
             || a.starts_with("--receive-pack=")
