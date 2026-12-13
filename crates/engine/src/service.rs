@@ -448,7 +448,7 @@ impl EngineService {
             compaction_checkpoint: record.compaction.as_ref(),
             tools: &[],
             tool_choice: None,
-            compaction_level: 1,
+            compaction_level: 0,
             usage_checkpoint: None,
             ctx: &self.ctx,
             cancel: &store_ctx.cancel,

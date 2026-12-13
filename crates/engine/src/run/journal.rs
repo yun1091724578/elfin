@@ -110,7 +110,7 @@ impl SessionJournal {
             self.record.instance = Some(SessionRecord::new_instance());
         }
         if self.system_prompt_dirty {
-            self.invalidate_projection();
+            self.invalidate_usage_checkpoint();
         }
         self.record.system_prompt = self.effective_system_prompt.clone();
         self.repair_trailing_orphan_tool_calls(clock);
@@ -174,14 +174,13 @@ impl SessionJournal {
         ));
     }
 
-    fn invalidate_projection(&mut self) {
-        self.compaction_dirty |= self.record.compaction.take().is_some();
+    fn invalidate_usage_checkpoint(&mut self) {
         self.usage_checkpoint_dirty |= self.record.usage_checkpoint.take().is_some();
     }
 
     pub(crate) fn refresh_prompt(&mut self, prompt: String) {
         if self.effective_system_prompt.as_ref() != Some(&prompt) {
-            self.invalidate_projection();
+            self.invalidate_usage_checkpoint();
             self.effective_system_prompt = Some(prompt.clone());
             self.record.system_prompt = Some(prompt);
             self.system_prompt_dirty = true;
@@ -438,5 +437,53 @@ impl SessionJournal {
     fn commit_assistant_in_memory(&mut self, msg: AssistantMessage) {
         self.last_committed_assistant = Some(msg.clone());
         self.record.messages.push(Message::Assistant(msg));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::InMemorySessionStore;
+
+    #[test]
+    fn refresh_prompt_preserves_compaction_checkpoint_while_invalidating_usage_checkpoint() {
+        let mut journal = SessionJournal::new(
+            "s1".to_string(),
+            Arc::new(InMemorySessionStore::new()),
+            Arc::new(SessionCoordinator::new(Arc::new(|_, _| {
+                Box::pin(async { Ok(()) })
+            }))),
+            CancelToken::new(),
+            Duration::from_secs(5),
+        );
+        journal.effective_system_prompt = Some("prompt v1".to_string());
+        journal.record.system_prompt = Some("prompt v1".to_string());
+        journal.record.compaction = Some(CompactionCheckpoint {
+            covered_until: 4,
+            pruned_until: 4,
+            summary: "kept summary".to_string(),
+            created_at_ms: 100,
+            folded_min_bytes: None,
+        });
+        journal.record.usage_checkpoint = Some(UsageCheckpoint {
+            measured_prompt_tokens: 1000,
+            authoritative_len: 4,
+            covered_until: 4,
+            pruned_until: 4,
+            compaction_level: 0,
+            request_fingerprint: 1,
+            prefix_fingerprint: 2,
+        });
+
+        journal.refresh_prompt("prompt v2".to_string());
+
+        assert!(
+            journal.compaction().is_some(),
+            "compaction checkpoint must survive system_prompt updates"
+        );
+        assert!(
+            journal.usage_checkpoint().is_none(),
+            "usage checkpoint must be invalidated when system_prompt changes"
+        );
     }
 }

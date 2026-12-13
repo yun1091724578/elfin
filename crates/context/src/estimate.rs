@@ -11,7 +11,7 @@ pub(crate) const IMAGE_TOKEN_ESTIMATE: usize = 1_600;
 
 /// Maximum input budget rendered for LLM summarization (head 20% + tail 80% preserving recent
 /// turns and errors rather than dropping the tail).
-pub(crate) const SUMMARY_RENDER_MAX_BYTES: usize = 24_000;
+pub(crate) const SUMMARY_RENDER_MAX_BYTES: usize = 48_000;
 
 /// Running `(bytes, tokens, tool_result_count)` totals for a message slice.
 #[derive(Clone, Copy, Default)]

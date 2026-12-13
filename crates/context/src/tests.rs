@@ -623,3 +623,189 @@ async fn provider_context_summarizer_preserves_usage_and_cost() {
 
     app.close().await;
 }
+
+#[test]
+fn incremental_summary_render_preserves_prior_summary_beyond_600_bytes() {
+    let tail_marker = "SECTION_5_PENDING_WORK_MARKER";
+    let prior_summary = format!(
+        "<context_summary>\n{}\n{tail_marker}\n</context_summary>",
+        "A".repeat(1200)
+    );
+    let msgs = [Message::synthetic_user_text(prior_summary, 1)];
+    let rendered = crate::prune::render_messages_for_summary(&msgs, 48_000);
+    assert!(
+        rendered.contains(tail_marker),
+        "prior <context_summary> beyond 600 bytes must be preserved: {rendered}"
+    );
+}
+
+#[test]
+fn shrink_extreme_messages_drops_signed_thinking_and_shrinks_folded_tool_results() {
+    let mut msgs = vec![
+        Message::Assistant(AssistantMessage {
+            content: vec![
+                ContentBlock::Thinking {
+                    thinking: "T".repeat(2000),
+                    signature: Some("sig_abc".to_string()),
+                    item_id: None,
+                },
+                ContentBlock::Thinking {
+                    thinking: "U".repeat(2000),
+                    signature: None,
+                    item_id: None,
+                },
+                ContentBlock::Text {
+                    text: "answer".to_string(),
+                    phase: None,
+                    item_id: None,
+                    is_refusal: false,
+                },
+            ],
+            api: Api::AnthropicMessages,
+            provider: "anthropic".to_string(),
+            model: "claude".to_string(),
+            usage: Usage::default(),
+            stop_reason: StopReason::Stop,
+            error_message: None,
+            response_id: None,
+            timestamp: 1,
+        }),
+        Message::ToolResult(ToolResultMessage {
+            tool_call_id: "tc1".to_string(),
+            tool_name: "read_file".to_string(),
+            content: vec![UserContent::text(format!(
+                "[pruned old tool_result for `read_file`]\n{}",
+                "Z".repeat(2000)
+            ))],
+            is_error: false,
+            timestamp: 2,
+        }),
+    ];
+
+    crate::prune::shrink_extreme_messages(&mut msgs, 256);
+
+    let Message::Assistant(asst) = &msgs[0] else {
+        panic!("expected assistant");
+    };
+    assert!(
+        !asst.content.iter().any(|b| matches!(
+            b,
+            ContentBlock::Thinking {
+                signature: Some(_),
+                ..
+            }
+        )),
+        "signed thinking must be dropped rather than mutated"
+    );
+    assert!(
+        asst.content.iter().any(|b| matches!(
+            b,
+            ContentBlock::Thinking {
+                signature: None,
+                thinking,
+                ..
+            } if thinking.contains("compacted due to context overflow")
+        )),
+        "unsigned thinking should be truncated"
+    );
+
+    let Message::ToolResult(tr) = &msgs[1] else {
+        panic!("expected tool result");
+    };
+    let tr_len: usize = tr
+        .content
+        .iter()
+        .map(|c| match c {
+            UserContent::Text { text } => text.len(),
+            UserContent::Image(_) => 0,
+        })
+        .sum();
+    assert!(
+        tr_len < 400,
+        "already-folded tool result must shrink further on overflow, got {tr_len} bytes"
+    );
+}
+
+#[tokio::test]
+async fn calibrated_tokens_trigger_stage2_hard_compaction_when_raw_heuristic_is_below_hard_limit() {
+    let app = corin::core::App::new();
+    let cfg = ContextPolicyConfig {
+        soft_prune_tokens: 200,
+        hard_compact_tokens: 400,
+        keep_recent_tool_results: 1,
+        keep_recent_messages: 2,
+        folded_result_min_bytes: 10_000, // nothing gets folded in Stage 1
+        ..ContextPolicyConfig::default()
+    };
+    let policy = DefaultContextPolicy::new(cfg);
+    let msgs = vec![
+        Message::user_text("u1 ".repeat(30)),
+        Message::Assistant(AssistantMessage {
+            content: vec![ContentBlock::Text {
+                text: "a1 ".repeat(30),
+                phase: None,
+                item_id: None,
+                is_refusal: false,
+            }],
+            api: Api::OpenAiCompletions,
+            provider: "p".into(),
+            model: "m".into(),
+            usage: Usage::default(),
+            stop_reason: StopReason::Stop,
+            error_message: None,
+            response_id: None,
+            timestamp: 1,
+        }),
+        Message::user_text("u2 ".repeat(30)),
+        Message::Assistant(AssistantMessage {
+            content: vec![ContentBlock::Text {
+                text: "a2 ".repeat(30),
+                phase: None,
+                item_id: None,
+                is_refusal: false,
+            }],
+            api: Api::OpenAiCompletions,
+            provider: "p".into(),
+            model: "m".into(),
+            usage: Usage::default(),
+            stop_reason: StopReason::Stop,
+            error_message: None,
+            response_id: None,
+            timestamp: 2,
+        }),
+        Message::user_text("u3 ".repeat(30)),
+    ];
+    let uc = UsageCheckpoint {
+        measured_prompt_tokens: 550, // > hard_compact_tokens (400), while raw heuristic is ~120
+        authoritative_len: msgs.len(),
+        covered_until: 0,
+        pruned_until: 0,
+        compaction_level: 0,
+        request_fingerprint: context_request_fingerprint(None, None, &[], false, false),
+        prefix_fingerprint: messages_prefix_fingerprint(&msgs),
+    };
+    let cancel = CancelToken::new();
+    let res = policy
+        .prepare_context(ContextView {
+            session_id: "s-stage2-cal",
+            run_id: "r-stage2-cal",
+            turn: 2,
+            model_alias: None,
+            model_context_window: None,
+            model_max_output_tokens: None,
+            system_prompt: None,
+            messages: &msgs,
+            compaction_checkpoint: None,
+            tools: &[],
+            tool_choice: None,
+            compaction_level: 0,
+            usage_checkpoint: Some(&uc),
+            ctx: &app.root,
+            cancel: &cancel,
+        })
+        .await
+        .expect("calibrated hard compact");
+    assert_eq!(res.decision.stage, elfin_ir::CompactionStage::HardCompact);
+    assert!(res.new_checkpoint.is_some());
+    app.close().await;
+}

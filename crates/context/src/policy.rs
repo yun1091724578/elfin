@@ -609,6 +609,16 @@ fn sync_project_stage0_and_1(
     };
 
     let orig_bytes = current.bytes;
+    let initial_heuristic = current.tokens.saturating_add(overhead_tokens);
+    let calibrate_tokens = |raw_tokens: usize| -> usize {
+        if initial_heuristic > 0 && tokens_before != initial_heuristic {
+            let scaled = (raw_tokens as u128).saturating_mul(tokens_before as u128)
+                / (initial_heuristic as u128);
+            usize::try_from(scaled).unwrap_or(usize::MAX)
+        } else {
+            raw_tokens
+        }
+    };
     if compaction_level == 0 && tokens_before <= soft_tokens {
         return SyncProjectionOutcome::Ready(SyncProjected::Owned(
             working,
@@ -702,7 +712,7 @@ fn sync_project_stage0_and_1(
         }
     };
 
-    let est_after_prune = current.tokens.saturating_add(overhead_tokens);
+    let est_after_prune = calibrate_tokens(current.tokens.saturating_add(overhead_tokens));
     if compaction_level == 0 && est_after_prune <= hard_tokens {
         return SyncProjectionOutcome::Ready(SyncProjected::Owned(
             working,
@@ -743,7 +753,8 @@ fn sync_project_stage0_and_1(
             new_pruned_until =
                 new_pruned_until.max(candidate_until.min(authoritative_messages.len()));
         }
-        let est_after_aggressive_prune = current.tokens.saturating_add(overhead_tokens);
+        let est_after_aggressive_prune =
+            calibrate_tokens(current.tokens.saturating_add(overhead_tokens));
         if est_after_aggressive_prune <= hard_tokens {
             return SyncProjectionOutcome::Ready(SyncProjected::Owned(
                 working,
@@ -977,6 +988,13 @@ async fn finish_hard_compact(
         persist_cp = None;
         compacted.truncate(1);
         compacted.extend_from_slice(&working[cut_idx..]);
+        let step_budget = match compaction_level {
+            1 => 1024,
+            2 => 512,
+            3 => 256,
+            _ => 128,
+        };
+        shrink_extreme_messages(&mut compacted[1..], step_budget);
         compacted_tokens = measure_messages(&compacted)
             .tokens
             .saturating_add(overhead_tokens);

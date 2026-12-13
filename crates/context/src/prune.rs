@@ -389,7 +389,9 @@ pub(crate) fn deterministic_prefix_digest(prefix: &[Message]) -> String {
 
 fn render_single_message_for_summary(msg: &Message) -> Option<String> {
     match msg {
-        Message::User { content, .. } => {
+        Message::User {
+            content, synthetic, ..
+        } => {
             let text = content
                 .iter()
                 .filter_map(|c| match c {
@@ -398,7 +400,12 @@ fn render_single_message_for_summary(msg: &Message) -> Option<String> {
                 })
                 .collect::<Vec<_>>()
                 .join(" ");
-            Some(format!("USER: {}\n", utf8_prefix(&text, 600)))
+            let limit = if *synthetic && text.contains("<context_summary>") {
+                8_192
+            } else {
+                1_200
+            };
+            Some(format!("USER: {}\n", utf8_prefix(&text, limit)))
         }
         Message::Assistant(asst) => {
             let text = asst.text();
@@ -417,7 +424,7 @@ fn render_single_message_for_summary(msg: &Message) -> Option<String> {
                         } else {
                             arguments.to_string()
                         };
-                        Some(format!("{name}({})", utf8_prefix(&args_str, 80)))
+                        Some(format!("{name}({})", utf8_prefix(&args_str, 240)))
                     }
                     _ => None,
                 })
@@ -446,10 +453,11 @@ fn render_single_message_for_summary(msg: &Message) -> Option<String> {
                 })
                 .collect::<Vec<_>>()
                 .join(" ");
+            let err_tag = if tr.is_error { " [ERROR]" } else { "" };
             Some(format!(
-                "TOOL({}): {}\n",
+                "TOOL({}){err_tag}: {}\n",
                 tr.tool_name,
-                utf8_prefix(&text, 300)
+                utf8_prefix(&text, 600)
             ))
         }
     }
@@ -532,8 +540,20 @@ pub(crate) fn shrink_extreme_messages(messages: &mut [Message], max_block_bytes:
                 }
             }
             Message::ToolResult(tr) => {
-                let _ =
-                    fold_tool_result_with_artifact(tr, (max_block_bytes / 4).max(32), 128, false);
+                if fold_tool_result_with_artifact(tr, (max_block_bytes / 4).max(32), 128, false)
+                    .is_none()
+                {
+                    for item in &mut tr.content {
+                        if let UserContent::Text { text } = item {
+                            if text.len() > max_block_bytes {
+                                let prefix = utf8_prefix(text, max_block_bytes).to_string();
+                                *text = format!(
+                                    "{prefix}\n[... compacted due to context overflow ...]"
+                                );
+                            }
+                        }
+                    }
+                }
                 if drop_images {
                     for item in &mut tr.content {
                         if matches!(item, UserContent::Image(_)) {
@@ -543,23 +563,31 @@ pub(crate) fn shrink_extreme_messages(messages: &mut [Message], max_block_bytes:
                 }
             }
             Message::Assistant(asst) => {
-                for block in &mut asst.content {
-                    match block {
-                        ContentBlock::Text { text, .. } if text.len() > max_block_bytes => {
-                            let prefix = utf8_prefix(text, max_block_bytes).to_string();
-                            *text =
-                                format!("{prefix}\n[... compacted due to context overflow ...]");
-                        }
-                        ContentBlock::Thinking { thinking, .. }
-                            if thinking.len() > max_block_bytes =>
-                        {
-                            let prefix = utf8_prefix(thinking, max_block_bytes).to_string();
-                            *thinking =
-                                format!("{prefix}\n[... compacted due to context overflow ...]");
-                        }
-                        _ => {}
+                asst.content.retain_mut(|block| match block {
+                    ContentBlock::Text { text, .. } if text.len() > max_block_bytes => {
+                        let prefix = utf8_prefix(text, max_block_bytes).to_string();
+                        *text = format!("{prefix}\n[... compacted due to context overflow ...]");
+                        true
                     }
-                }
+                    ContentBlock::Thinking {
+                        thinking,
+                        signature,
+                        ..
+                    } if thinking.len() > max_block_bytes => {
+                        // Signed Anthropic thinking blocks cannot be mutated without invalidating
+                        // the cryptographic signature; drop them instead of triggering HTTP 400.
+                        if signature.is_some() {
+                            false
+                        } else {
+                            let prefix = utf8_prefix(thinking, max_block_bytes).to_string();
+                            *thinking = format!(
+                                "{prefix}\n[... compacted due to context overflow ...]"
+                            );
+                            true
+                        }
+                    }
+                    _ => true,
+                });
             }
         }
     }

@@ -597,7 +597,7 @@ async fn context_stage2_preserves_pruned_watermark_without_rebound_and_summarize
     use elfin_ir::{ToolResultMessage, UserContent};
 
     let summarizer = ProviderContextSummarizer::default();
-    assert_eq!(summarizer.max_summary_tokens, Some(1024));
+    assert_eq!(summarizer.max_summary_tokens, Some(2048));
 
     // Construct a history where Stage 1 folds ToolResults (some of which fall inside `keep_recent_messages`),
     // then Stage 2 runs at `compaction_level == 0` because total tokens still exceed `hard_compact_tokens`.
