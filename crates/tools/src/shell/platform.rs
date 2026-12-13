@@ -142,6 +142,38 @@ pub(crate) fn temp_files_total_bytes(out_path: &Path, err_path: &Path) -> u64 {
     out_len.saturating_add(err_len)
 }
 
+/// Shared pure validation for `shell` and `proc_start` invocations (both shell-command and direct
+/// `argv` modes): validates non-empty command, NUL bytes, single-line `cmd.exe` constraints,
+/// direct-executable rules, and the controlled `env` allowlist.
+pub(crate) fn validate_shell_invocation(
+    tool_name: &str,
+    cfg: &ToolsPluginConfig,
+    raw_command: &str,
+    argv: Option<&[String]>,
+    env: &BTreeMap<String, String>,
+) -> Result<(String, &'static str), String> {
+    let (cmd_owned, shell_prog) = validate_shell_command_and_env(tool_name, cfg, raw_command, env)?;
+    if let Some(args) = argv {
+        if args.iter().any(|a| a.contains('\0')) {
+            return Err(format!("{tool_name} argv must not contain NUL bytes"));
+        }
+        let lower = raw_command
+            .trim_end_matches([' ', '.'])
+            .to_ascii_lowercase();
+        if raw_command != cmd_owned
+            || cmd_owned.contains(['\n', '\r', '"'])
+            || (cfg!(windows) && (lower.ends_with(".bat") || lower.ends_with(".cmd")))
+        {
+            return Err(
+                "argv requires a single executable without quotes or newlines; Windows batch scripts require shell mode"
+                    .to_string(),
+            );
+        }
+        return Ok((cmd_owned, "direct"));
+    }
+    Ok((cmd_owned, shell_prog))
+}
+
 /// Shared pure validation for `shell` and `proc_start` arguments (command syntax, NUL bytes,
 /// `cmd.exe` single-line constraint, and controlled `env` allowlist).
 pub(crate) fn validate_shell_command_and_env(
@@ -340,6 +372,27 @@ fn apply_shell_env(
     apply_filtered_env(cmd, cfg.shell_inherit_all_env, &cfg.shell_env_allowlist);
     for (k, v) in extra_env {
         cmd.env(k, v);
+    }
+}
+
+pub(crate) struct ShellInvocation<'a> {
+    pub(crate) command: &'a str,
+    pub(crate) argv: Option<&'a [String]>,
+    pub(crate) cwd: &'a Path,
+    pub(crate) env: &'a BTreeMap<String, String>,
+}
+
+/// Build either a direct `argv` process or a platform shell command sharing one execution envelope.
+pub(crate) fn build_invocation_command(
+    inv: ShellInvocation<'_>,
+    cfg: &ToolsPluginConfig,
+    stdout: File,
+    stderr: File,
+) -> Command {
+    if let Some(argv) = inv.argv {
+        build_direct_command(inv.command, argv, inv.cwd, cfg, inv.env, stdout, stderr)
+    } else {
+        build_shell_command(inv.command, inv.cwd, cfg, inv.env, stdout, stderr)
     }
 }
 

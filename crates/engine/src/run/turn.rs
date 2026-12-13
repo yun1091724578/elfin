@@ -110,9 +110,13 @@ pub(crate) async fn prepare_run_resources(
             None,
         )));
     }
-    if let Some(m) = model.filter(|m| m.context_window > 0) {
-        state.model_context_window = Some(m.context_window);
-        state.model_max_output_tokens = (m.max_tokens > 0).then_some(m.max_tokens);
+    if let Some(m) = model {
+        if m.context_window > 0 {
+            state.model_context_window = Some(m.context_window);
+        }
+        if m.max_tokens > 0 {
+            state.model_max_output_tokens = Some(m.max_tokens);
+        }
     }
     Ok(catalog)
 }
@@ -186,6 +190,9 @@ fn open_provider_stream(
         return Err(Box::new(ProviderStreamOutcome::WallTimeExceeded));
     }
     let mut effective_options = params.provider_options.clone();
+    if effective_options.max_tokens.is_none() {
+        effective_options.max_tokens = state.model_max_output_tokens;
+    }
     if state.strip_reasoning && effective_options.reasoning_effort.is_some() {
         effective_options.reasoning_effort = None;
     }

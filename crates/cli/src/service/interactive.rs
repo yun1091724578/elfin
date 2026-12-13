@@ -1,4 +1,4 @@
-use super::core::{engine_error_message, CliService, PermissionMode};
+use super::core::{engine_error_message, CliService, PermissionMode, SessionResumeState};
 use crate::commands::{
     help_text, parse_reasoning_level, parse_slash_command, SlashCommand, SLASH_COMMAND_CATALOG,
 };
@@ -151,11 +151,31 @@ impl CliService {
         }
 
         if resume {
-            renderer.render_info(&format!("resuming session `{session_id}`"));
-            let mut req = RunRequest::resume(&session_id);
-            req.read_only_mode = self.config.read_only;
-            self.run_interactive_turn(&renderer, &current_model, req, &mut header, &mut view.reply)
-                .await;
+            match self.inspect_session_resume_state(&session_id).await {
+                Ok(SessionResumeState::NeedsResume { .. }) => {
+                    renderer.render_info(&format!("resuming session `{session_id}`"));
+                    let mut req = RunRequest::resume(&session_id);
+                    req.read_only_mode = self.config.read_only;
+                    self.run_interactive_turn(
+                        &renderer,
+                        &current_model,
+                        req,
+                        &mut header,
+                        &mut view.reply,
+                    )
+                    .await;
+                }
+                Ok(SessionResumeState::Settled { message_count }) => {
+                    renderer.render_info(&format!(
+                        "resumed session `{session_id}` ({message_count} messages; ready for next turn)"
+                    ));
+                }
+                Ok(SessionResumeState::Empty) => {
+                    renderer
+                        .render_info(&format!("session `{session_id}` is empty; ready for input"));
+                }
+                Err(err) => renderer.render_error(&err),
+            }
         }
 
         let mut last_exit_code = 0u8;

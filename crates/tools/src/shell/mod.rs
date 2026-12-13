@@ -34,10 +34,10 @@ use elfin_ir::{
     ToolStreamFrame, MAX_SAFE_TIMEOUT_MS,
 };
 use platform::{
-    build_shell_command, decode_shell_bytes, disk_safety_cap_bytes, format_partial_streams,
+    build_invocation_command, decode_shell_bytes, disk_safety_cap_bytes, format_partial_streams,
     format_shell_output, launch_managed_shell, read_bounded_file, read_delta_chunk,
-    resolve_shell_cwd, resolve_shell_program, temp_files_total_bytes,
-    validate_shell_command_and_env, TempOutputFiles, MAX_SHELL_STDIN_BYTES,
+    resolve_shell_cwd, resolve_shell_program, temp_files_total_bytes, validate_shell_invocation,
+    ShellInvocation, TempOutputFiles, MAX_SHELL_STDIN_BYTES,
 };
 #[cfg(test)]
 use platform::{shell_exit_hint, split_streamable_chunk};
@@ -229,27 +229,16 @@ pub(crate) async fn execute_shell(
             )));
         }
     };
-    let (cmd_owned, shell_prog) =
-        match validate_shell_command_and_env("shell", cfg, &parsed.command, &parsed.env) {
-            Ok(v) => v,
-            Err(msg) => return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(msg)),
-        };
-    let direct = parsed.argv.is_some();
-    let shell_prog = if direct { "direct" } else { shell_prog };
-    if direct {
-        let lower = parsed
-            .command
-            .trim_end_matches([' ', '.'])
-            .to_ascii_lowercase();
-        if parsed.command != cmd_owned
-            || cmd_owned.contains(['\n', '\r', '"'])
-            || (cfg!(windows) && (lower.ends_with(".bat") || lower.ends_with(".cmd")))
-        {
-            return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(
-                "argv requires a single executable without quotes or newlines; Windows batch scripts require shell mode",
-            ));
-        }
-    }
+    let (cmd_owned, shell_prog) = match validate_shell_invocation(
+        "shell",
+        cfg,
+        &parsed.command,
+        parsed.argv.as_deref(),
+        &parsed.env,
+    ) {
+        Ok(v) => v,
+        Err(msg) => return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(msg)),
+    };
     if parsed.tail_bytes == Some(0) {
         return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(
             "tail_bytes must be positive",
@@ -323,26 +312,17 @@ pub(crate) async fn execute_shell(
                 ));
             }
         };
-        let mut cmd = if let Some(argv) = parsed.argv {
-            platform::build_direct_command(
-                &cmd_owned,
-                &argv,
-                &cwd,
-                &cfg_owned,
-                &extra_env,
-                stdout_file,
-                stderr_file,
-            )
-        } else {
-            build_shell_command(
-                &cmd_owned,
-                &cwd,
-                &cfg_owned,
-                &extra_env,
-                stdout_file,
-                stderr_file,
-            )
-        };
+        let mut cmd = build_invocation_command(
+            ShellInvocation {
+                command: &cmd_owned,
+                argv: parsed.argv.as_deref(),
+                cwd: &cwd,
+                env: &extra_env,
+            },
+            &cfg_owned,
+            stdout_file,
+            stderr_file,
+        );
         if let Some(stdin_payload) = stdin_arg.as_deref() {
             match temp_files.attach_stdin(stdin_payload.as_bytes()) {
                 Ok(stdin_file) => {

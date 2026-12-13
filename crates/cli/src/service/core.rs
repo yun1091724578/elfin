@@ -6,7 +6,7 @@ use corin::core::{
 };
 use elfin_contracts::{EngineContractClient, PermissionContractClient, ProviderContractClient};
 use elfin_engine::{AgentEventEnvelope, EngineErrorKind, RunRequest, RunResult, RunStatus};
-use elfin_ir::{SteerRequest, UserContent};
+use elfin_ir::{ContentBlock, Message, SessionRequest, SteerRequest, StopReason, UserContent};
 use elfin_provider::ProviderPluginConfig;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -67,6 +67,35 @@ pub struct CliRunSummary {
     pub assistant_text: String,
     pub stats: TurnStats,
     pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SessionResumeState {
+    Empty,
+    Settled { message_count: usize },
+    NeedsResume { message_count: usize },
+}
+
+pub(crate) fn classify_session_resume_state(messages: &[Message]) -> SessionResumeState {
+    let Some(last) = messages.last() else {
+        return SessionResumeState::Empty;
+    };
+    match last {
+        Message::Assistant(msg)
+            if msg.stop_reason == StopReason::Stop
+                && !msg
+                    .content
+                    .iter()
+                    .any(|b| matches!(b, ContentBlock::ToolCall { .. })) =>
+        {
+            SessionResumeState::Settled {
+                message_count: messages.len(),
+            }
+        }
+        _ => SessionResumeState::NeedsResume {
+            message_count: messages.len(),
+        },
+    }
 }
 
 pub use elfin_ir::PermissionMode;
@@ -369,6 +398,23 @@ impl CliService {
             .await
     }
 
+    pub(crate) async fn inspect_session_resume_state(
+        &self,
+        session_id: &str,
+    ) -> Result<SessionResumeState, String> {
+        let snap = self
+            .engine
+            .get_session_with(
+                SessionRequest {
+                    session_id: session_id.to_owned(),
+                },
+                self.engine_call_opts(),
+            )
+            .await
+            .map_err(|e| engine_error_message(&e))?;
+        Ok(classify_session_resume_state(&snap.messages))
+    }
+
     pub async fn run_scripted_with_cancel(
         &self,
         prompts: &[String],
@@ -396,19 +442,50 @@ impl CliService {
             }
         };
         if resume {
-            if renderer.mode() == ResolvedUiMode::Cli {
-                renderer.render_info(&format!("resuming session `{}`", session_id));
-            }
-            last = self
-                .run_with_renderer(
-                    &renderer,
-                    self.config.model.as_deref(),
-                    RunRequest::resume(&session_id),
-                    Some(cancel.clone()),
-                )
-                .await;
-            if last.exit_code != 0 {
-                return last;
+            let resume_state = match self.inspect_session_resume_state(&session_id).await {
+                Ok(st) => st,
+                Err(err) => {
+                    renderer.render_error(&err);
+                    last.exit_code = 1;
+                    last.status = None;
+                    last.error = Some(err);
+                    return last;
+                }
+            };
+            match resume_state {
+                SessionResumeState::NeedsResume { .. } => {
+                    if renderer.mode() == ResolvedUiMode::Cli {
+                        renderer.render_info(&format!("resuming session `{}`", session_id));
+                    }
+                    last = self
+                        .run_with_renderer(
+                            &renderer,
+                            self.config.model.as_deref(),
+                            RunRequest::resume(&session_id),
+                            Some(cancel.clone()),
+                        )
+                        .await;
+                    if last.exit_code != 0 {
+                        return last;
+                    }
+                }
+                SessionResumeState::Settled { message_count } => {
+                    if renderer.mode() == ResolvedUiMode::Cli {
+                        renderer.render_info(&format!(
+                            "resumed settled session `{session_id}` ({message_count} messages)"
+                        ));
+                    }
+                }
+                SessionResumeState::Empty if prompts.is_empty() => {
+                    let msg =
+                        "BadRequest: cannot resume an empty session without input".to_string();
+                    renderer.render_error(&msg);
+                    last.exit_code = 1;
+                    last.status = None;
+                    last.error = Some(msg);
+                    return last;
+                }
+                SessionResumeState::Empty => {}
             }
         }
 
@@ -433,5 +510,110 @@ impl CliService {
             }
         }
         last
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use elfin_ir::{Api, AssistantMessage, ToolResultMessage, Usage};
+
+    fn asst(stop_reason: StopReason, content: Vec<ContentBlock>) -> Message {
+        Message::Assistant(AssistantMessage {
+            content,
+            api: Api::OpenAiCompletions,
+            provider: "p".into(),
+            model: "m".into(),
+            usage: Usage::default(),
+            stop_reason,
+            error_message: None,
+            response_id: None,
+            timestamp: 1,
+        })
+    }
+
+    #[test]
+    fn classify_session_resume_state_distinguishes_empty_settled_and_incomplete() {
+        assert_eq!(
+            classify_session_resume_state(&[]),
+            SessionResumeState::Empty
+        );
+
+        let settled = vec![
+            Message::user_text("hi"),
+            asst(
+                StopReason::Stop,
+                vec![ContentBlock::Text {
+                    text: "hello".into(),
+                    phase: None,
+                    item_id: None,
+                    is_refusal: false,
+                }],
+            ),
+        ];
+        assert_eq!(
+            classify_session_resume_state(&settled),
+            SessionResumeState::Settled { message_count: 2 }
+        );
+
+        let truncated = vec![
+            Message::user_text("hi"),
+            asst(
+                StopReason::Length,
+                vec![ContentBlock::Text {
+                    text: "partial".into(),
+                    phase: None,
+                    item_id: None,
+                    is_refusal: false,
+                }],
+            ),
+        ];
+        assert_eq!(
+            classify_session_resume_state(&truncated),
+            SessionResumeState::NeedsResume { message_count: 2 }
+        );
+
+        let pending_tool = vec![
+            Message::user_text("hi"),
+            asst(
+                StopReason::Stop,
+                vec![ContentBlock::ToolCall {
+                    id: "c1".into(),
+                    name: "read_file".into(),
+                    arguments: serde_json::json!({"path": "a.rs"}),
+                    raw_arguments: String::new(),
+                    parse_error: None,
+                    incomplete: false,
+                }],
+            ),
+        ];
+        assert_eq!(
+            classify_session_resume_state(&pending_tool),
+            SessionResumeState::NeedsResume { message_count: 2 }
+        );
+
+        let trailing_tool_result = vec![
+            Message::user_text("hi"),
+            Message::ToolResult(ToolResultMessage {
+                tool_call_id: "c1".into(),
+                tool_name: "read_file".into(),
+                content: vec![UserContent::text("ok")],
+                is_error: false,
+                timestamp: 2,
+            }),
+        ];
+        assert_eq!(
+            classify_session_resume_state(&trailing_tool_result),
+            SessionResumeState::NeedsResume { message_count: 2 }
+        );
+
+        let aborted = vec![
+            Message::user_text("hi"),
+            Message::synthetic_user_text("<turn_aborted reason=\"cancelled\"/>", 3),
+        ];
+        assert_eq!(
+            classify_session_resume_state(&aborted),
+            SessionResumeState::NeedsResume { message_count: 2 }
+        );
     }
 }

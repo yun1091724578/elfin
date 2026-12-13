@@ -10,9 +10,9 @@
 //!   incremental output reads with cooperative `CancelToken` support during `proc_poll(wait_ms)`.
 
 use super::platform::{
-    build_shell_command, decode_shell_bytes, disk_safety_cap_bytes, format_partial_streams,
+    build_invocation_command, decode_shell_bytes, disk_safety_cap_bytes, format_partial_streams,
     launch_managed_shell, read_delta_chunk_with_eof, resolve_shell_cwd, resolve_shell_program,
-    temp_files_total_bytes, validate_shell_command_and_env, TempOutputFiles,
+    temp_files_total_bytes, validate_shell_invocation, ShellInvocation, TempOutputFiles,
 };
 use crate::config::ToolsPluginConfig;
 use crate::error::ToolExecOutcome;
@@ -340,7 +340,12 @@ pub(crate) fn proc_start_spec(cfg: &ToolsPluginConfig) -> ToolSpec {
             "properties": {
                 "command": {
                     "type": "string",
-                    "description": "Shell command line to run in the background."
+                    "description": "Shell command line, or a single executable name/path when argv is provided."
+                },
+                "argv": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Optional direct execution arguments (executable in command, never repeated in argv; bypasses shell quoting)."
                 },
                 "cwd": {
                     "type": "string",
@@ -422,6 +427,8 @@ pub(crate) fn proc_kill_spec() -> ToolSpec {
 struct ProcStartArgs {
     command: String,
     #[serde(default)]
+    argv: Option<Vec<String>>,
+    #[serde(default)]
     cwd: Option<String>,
     #[serde(default)]
     env: BTreeMap<String, String>,
@@ -433,7 +440,7 @@ struct ProcPollArgs {
     proc_id: String,
     #[serde(default)]
     wait_ms: u64,
-    #[serde(default)]
+    #[serde(default, alias = "max_bytes")]
     max_output_bytes: Option<usize>,
 }
 
@@ -464,11 +471,16 @@ pub(crate) async fn exec_proc_start(
             )));
         }
     };
-    let (spawn_cmd, shell_prog) =
-        match validate_shell_command_and_env("proc_start", cfg, &parsed.command, &parsed.env) {
-            Ok(v) => v,
-            Err(msg) => return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(msg)),
-        };
+    let (spawn_cmd, shell_prog) = match validate_shell_invocation(
+        "proc_start",
+        cfg,
+        &parsed.command,
+        parsed.argv.as_deref(),
+        &parsed.env,
+    ) {
+        Ok(v) => v,
+        Err(msg) => return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(msg)),
+    };
 
     let sess = session_key(session_id);
     if cancel.is_cancelled() {
@@ -489,6 +501,7 @@ pub(crate) async fn exec_proc_start(
 
     let sandbox_owned = sandbox.clone();
     let cwd_arg = parsed.cwd;
+    let spawn_argv = parsed.argv;
     let spawn_cfg = cfg.clone();
     let spawn_env = parsed.env;
 
@@ -496,8 +509,16 @@ pub(crate) async fn exec_proc_start(
         let (spawn_cwd, cwd_rel) = resolve_shell_cwd(&sandbox_owned, cwd_arg.as_deref())?;
         let (temp_files, out_file, err_file) = TempOutputFiles::create()
             .map_err(|e| format!("failed creating background process temp files: {e}"))?;
-        let mut cmd = build_shell_command(
-            &spawn_cmd, &spawn_cwd, &spawn_cfg, &spawn_env, out_file, err_file,
+        let mut cmd = build_invocation_command(
+            ShellInvocation {
+                command: &spawn_cmd,
+                argv: spawn_argv.as_deref(),
+                cwd: &spawn_cwd,
+                env: &spawn_env,
+            },
+            &spawn_cfg,
+            out_file,
+            err_file,
         );
         let child = launch_managed_shell(&mut cmd)
             .map_err(|e| format!("failed to spawn background process: {e}"))?;
