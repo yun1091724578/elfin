@@ -7,6 +7,7 @@
 //! collaborates exclusively via Corin `"provider@1"` (required) and `"tools@1"` (optional)
 //! service contracts plus Tier-0 `elfin-ir` DTOs.
 
+mod budget;
 pub mod config;
 pub mod error;
 mod event;

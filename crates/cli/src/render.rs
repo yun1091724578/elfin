@@ -42,12 +42,21 @@ const ELFIN_LOGO_ROWS: &[(&str, &str)] = &[
     ("   ⠉⠲⣼⣡⡴⠞⠉ ⠈", "   BBBBBBB B"),
 ];
 
-fn cache_hit_pct(input_tokens: u64, cache_read_tokens: u64) -> f64 {
-    let total_prompt = input_tokens.saturating_add(cache_read_tokens);
-    if total_prompt == 0 {
-        0.0
+pub(crate) fn incomplete_reason(result: &elfin_ir::RunResult) -> Option<String> {
+    use elfin_ir::StopReason;
+    match result.stop_reason {
+        Some(StopReason::Stop) | None if result.unconsumed_steers.is_empty() => None,
+        Some(StopReason::Stop) | None => Some("incomplete: pending user input".into()),
+        Some(reason) => Some(format!("incomplete answer ({reason:?})")),
+    }
+}
+
+fn cache_hit_display(input_tokens: u64, cache_read_tokens: u64) -> String {
+    let prompt = input_tokens.saturating_add(cache_read_tokens);
+    if prompt == 0 {
+        "n/a".into()
     } else {
-        (cache_read_tokens as f64 / total_prompt as f64) * 100.0
+        format!("{:.1}%", cache_read_tokens as f64 / prompt as f64 * 100.0)
     }
 }
 
@@ -219,9 +228,9 @@ impl Renderer {
                     "model: {model}  |  session: {session_id}  |  perm: {perm}  |  tools: {} ({ws}){ro_tag}",
                     tools_tag
                 );
-                let hit = cache_hit_pct(state.total_in, state.total_cache_read);
+                let hit = cache_hit_display(state.total_in, state.total_cache_read);
                 let line2 = format!(
-                    "tokens: in={} out={} cache={} (hit {:.1}%)  |  turns={}",
+                    "tokens: in={} out={} cache={} (hit {})  |  turns={}",
                     state.total_in, state.total_out, state.total_cache_read, hit, state.total_turns
                 );
                 let line3 =
@@ -464,7 +473,29 @@ impl<'a> TurnRenderer<'a> {
             }
         }
 
+        if let Some(result) = envelope.terminal_result() {
+            let total = self.started.elapsed();
+            self.stats.ttft_ms = self.ttft.map(|d| d.as_millis() as u64).unwrap_or(0);
+            self.stats.total_ms = total.as_millis() as u64;
+            self.stats.turns = result.turns;
+            self.stats.input_tokens = result.usage.input;
+            self.stats.output_tokens = result.usage.output;
+            self.stats.cache_read_tokens = result.usage.cache_read;
+
+            if !result.unconsumed_steers.is_empty() && self.renderer.mode != ResolvedUiMode::Json {
+                self.renderer.render_error(&format!(
+                    "{} steer(s) not applied",
+                    result.unconsumed_steers.len()
+                ));
+            }
+        }
         match &envelope.event {
+            AgentEvent::SteerApplied { messages, .. }
+                if self.renderer.mode != ResolvedUiMode::Json =>
+            {
+                self.renderer
+                    .render_info(&format!("{} steer(s) applied", messages.len()));
+            }
             AgentEvent::ModelEvent {
                 event: AssistantMessageEvent::Start { .. },
                 ..
@@ -667,13 +698,10 @@ impl<'a> TurnRenderer<'a> {
             }
             AgentEvent::RunCompleted { result } => {
                 let total = self.started.elapsed();
-                self.stats.ttft_ms = self.ttft.map(|d| d.as_millis() as u64).unwrap_or(0);
-                self.stats.total_ms = total.as_millis() as u64;
-                self.stats.turns = result.turns;
-                self.stats.input_tokens = result.usage.input;
-                self.stats.output_tokens = result.usage.output;
-                self.stats.cache_read_tokens = result.usage.cache_read;
-
+                let incomplete = incomplete_reason(result);
+                if let Some(reason) = &incomplete {
+                    self.last_error = Some(reason.clone());
+                }
                 if self.renderer.mode != ResolvedUiMode::Json {
                     self.finish_thinking_block();
                     self.clear_live_status();
@@ -682,15 +710,18 @@ impl<'a> TurnRenderer<'a> {
                         self.renderer.io.write_out("\n");
                         self.printed_text = false;
                     }
-                    if self.renderer.show_metrics {
+                    if let Some(reason) = incomplete {
+                        self.renderer.render_error(&reason);
+                    } else if self.renderer.show_metrics {
                         let tps = if total.as_secs_f64() > 0.0 {
                             result.usage.output as f64 / total.as_secs_f64()
                         } else {
                             0.0
                         };
-                        let cache_hit = cache_hit_pct(result.usage.input, result.usage.cache_read);
+                        let cache_hit =
+                            cache_hit_display(result.usage.input, result.usage.cache_read);
                         let summary = format!(
-                            "  [ok | ttft={}ms total={}ms tps={:.1} tok/s | turns={} | in={} out={} cache_read={} cache_hit={:.1}%]\n",
+                            "  [ok | ttft={}ms total={}ms tps={:.1} tok/s | turns={} | in={} out={} cache_read={} cache_hit={}]\n",
                             self.stats.ttft_ms,
                             self.stats.total_ms,
                             tps,
@@ -815,35 +846,87 @@ mod tests {
     }
 
     #[test]
-    fn cache_hit_pct_handles_zero_and_typical_prompt_cache_totals() {
-        assert_eq!(cache_hit_pct(0, 0), 0.0);
-        let pct = cache_hit_pct(34_505, 160_384);
-        assert!((pct - 82.295).abs() < 0.05, "unexpected pct: {pct}");
+    fn cache_hit_display_distinguishes_unknown_and_zero_hits() {
+        assert_eq!(cache_hit_display(0, 0), "n/a");
+        assert_eq!(cache_hit_display(1, 0), "0.0%");
+        assert_eq!(cache_hit_display(34_505, 160_384), "82.3%");
+    }
+
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct CaptureIo(Mutex<String>);
+    impl TerminalIo for CaptureIo {
+        fn is_tty(&self) -> bool {
+            false
+        }
+        fn write_out(&self, text: &str) {
+            self.0.lock().expect("lock").push_str(text);
+        }
+        fn write_err(&self, _text: &str) {}
+        fn flush(&self) {}
+        fn read_line(
+            &self,
+            _cancel: corin::core::CancelToken,
+        ) -> corin::core::BoxFuture<Result<Option<String>, String>> {
+            Box::pin(async { Ok(None) })
+        }
+    }
+
+    #[test]
+    fn cancelled_turn_keeps_usage_and_does_not_echo_queued_input() {
+        let mut result: elfin_ir::RunResult = serde_json::from_value(serde_json::json!({
+            "session_id":"s", "run_id":"r", "status":"cancelled",
+            "turns":2, "tool_calls":1, "usage":{"input":10,"output":4,"cache_read":7}
+        }))
+        .unwrap();
+        result
+            .unconsumed_steers
+            .push(vec![elfin_ir::UserContent::text("private")]);
+        let io = Arc::new(CaptureIo::default());
+        let renderer = Renderer::new(io.clone(), ResolvedUiMode::Cli, false, false, false);
+        let mut turn = renderer.start_turn();
+        turn.on_event(&AgentEventEnvelope {
+            v: 1,
+            seq: 1,
+            ts_ms: 1,
+            session_id: "s".into(),
+            run_id: "r".into(),
+            event: AgentEvent::RunCancelled {
+                result,
+                partial: None,
+            },
+        });
+        let (_, stats, err) = turn.finish();
+        assert!(err.is_some());
+        assert_eq!(
+            (
+                stats.turns,
+                stats.input_tokens,
+                stats.output_tokens,
+                stats.cache_read_tokens
+            ),
+            (2, 10, 4, 7)
+        );
+        assert!(!io.0.lock().unwrap().contains("private"));
+    }
+
+    #[test]
+    fn queued_input_prevents_a_clean_cli_completion() {
+        let mut result: elfin_ir::RunResult = serde_json::from_value(serde_json::json!({
+            "session_id":"s", "run_id":"r", "status":"completed", "stop_reason":"stop",
+            "turns":1, "tool_calls":0, "usage":{}
+        }))
+        .unwrap();
+        assert!(incomplete_reason(&result).is_none());
+        result
+            .unconsumed_steers
+            .push(vec![elfin_ir::UserContent::text("pending")]);
+        assert!(incomplete_reason(&result).is_some());
     }
 
     #[test]
     fn context_compaction_and_overflow_events_render_subtly_in_cli_and_json() {
-        use std::sync::Mutex;
-
-        #[derive(Default)]
-        struct CaptureIo(Mutex<String>);
-        impl TerminalIo for CaptureIo {
-            fn is_tty(&self) -> bool {
-                false
-            }
-            fn write_out(&self, text: &str) {
-                self.0.lock().expect("lock").push_str(text);
-            }
-            fn write_err(&self, _text: &str) {}
-            fn flush(&self) {}
-            fn read_line(
-                &self,
-                _cancel: corin::core::CancelToken,
-            ) -> corin::core::BoxFuture<Result<Option<String>, String>> {
-                Box::pin(async { Ok(None) })
-            }
-        }
-
         let compacted_env = AgentEventEnvelope {
             v: 1,
             seq: 1,
@@ -892,24 +975,6 @@ mod tests {
 
     #[test]
     fn turn_renderer_falls_back_to_done_message_when_no_text_delta_emitted() {
-        struct CaptureIo(std::sync::Mutex<String>);
-        impl TerminalIo for CaptureIo {
-            fn is_tty(&self) -> bool {
-                false
-            }
-            fn write_out(&self, text: &str) {
-                self.0.lock().expect("lock").push_str(text);
-            }
-            fn write_err(&self, _text: &str) {}
-            fn flush(&self) {}
-            fn read_line(
-                &self,
-                _cancel: corin::core::CancelToken,
-            ) -> corin::core::BoxFuture<Result<Option<String>, String>> {
-                Box::pin(async { Ok(None) })
-            }
-        }
-
         let make_done = |txt: &str| {
             let mut msg = elfin_ir::AssistantMessage::empty_for(
                 &elfin_ir::Model::openai_completions("m", "http://mock.local/v1"),
@@ -936,7 +1001,7 @@ mod tests {
             }
         };
 
-        let io = Arc::new(CaptureIo(std::sync::Mutex::new(String::new())));
+        let io = Arc::new(CaptureIo::default());
         let renderer = Renderer::new(io.clone(), ResolvedUiMode::Cli, false, false, false);
         let mut tr = renderer.start_turn();
         tr.on_event(&make_done("final answer without delta"));
@@ -949,7 +1014,7 @@ mod tests {
         );
 
         // When TextDelta was already emitted, Done must NOT duplicate it.
-        let io2 = Arc::new(CaptureIo(std::sync::Mutex::new(String::new())));
+        let io2 = Arc::new(CaptureIo::default());
         let renderer2 = Renderer::new(io2.clone(), ResolvedUiMode::Cli, false, false, false);
         let mut tr2 = renderer2.start_turn();
         tr2.on_event(&AgentEventEnvelope {

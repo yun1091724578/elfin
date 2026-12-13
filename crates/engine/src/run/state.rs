@@ -1,10 +1,10 @@
 //! Shared run-scoped execution plan, mutable run state, and correlation scoping helper
 //! (kept below `turn.rs`, `tool_phase.rs`, and `run/mod.rs` to preserve a strict intra-crate DAG).
 
+use crate::budget::{BudgetGuard, SoftBudgetConfig};
 use crate::error::EngineError;
 use crate::event::EventSink;
 use crate::policy::UsageCheckpoint;
-use crate::run::budget::{BudgetGuard, SoftBudgetConfig};
 use crate::run::journal::SessionJournal;
 use crate::run::settle::TurnDirective;
 use crate::session::Clock;

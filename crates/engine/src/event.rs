@@ -9,8 +9,8 @@
 //!   dedicated non-blocking `oneshot` channels after closing `mpsc`, guaranteeing BOTH zero
 //!   dropped characters AND zero `App::close()` deadlock under slow consumers.
 
+use crate::budget::BudgetGuard;
 use crate::policy::RunObserver;
-use crate::run::budget::BudgetGuard;
 use crate::session::Clock;
 use corin::core::Ctx;
 use elfin_ir::{
@@ -541,7 +541,7 @@ mod tests {
             TurnBudget::default(),
             CancelToken::new(),
             None,
-            crate::run::budget::SoftBudgetConfig::default(),
+            crate::budget::SoftBudgetConfig::default(),
         );
         let mut sink = EventSink::new(
             "sess-1".to_string(),
@@ -625,7 +625,7 @@ mod tests {
             TurnBudget::default(),
             CancelToken::new(),
             None,
-            crate::run::budget::SoftBudgetConfig::default(),
+            crate::budget::SoftBudgetConfig::default(),
         );
         let mut sink = EventSink::new(
             "s-drain".to_string(),
@@ -686,7 +686,7 @@ mod tests {
             TurnBudget::default(),
             CancelToken::new(),
             None,
-            crate::run::budget::SoftBudgetConfig::default(),
+            crate::budget::SoftBudgetConfig::default(),
         );
         let mut sink = EventSink::new(
             "s-full".to_string(),
@@ -747,7 +747,7 @@ mod tests {
             TurnBudget::default(),
             CancelToken::new(),
             None,
-            crate::run::budget::SoftBudgetConfig::default(),
+            crate::budget::SoftBudgetConfig::default(),
         );
         let mut sink = EventSink::new(
             "s-tc".to_string(),

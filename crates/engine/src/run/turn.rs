@@ -1,6 +1,7 @@
 //! Single-turn `provider@1::stream` invocation, streaming `PartialAccumulator`, correlation
 //! scoping, and post-turn `RouteAction` execution (ADR 0002 §3 `turn.rs`).
 
+use crate::budget::AbortReason;
 use crate::error::classify_provider_call_error;
 use crate::error::EngineError;
 use crate::policy::context::{
@@ -8,7 +9,6 @@ use crate::policy::context::{
 };
 use crate::policy::UsageCheckpoint;
 use crate::run::accumulator::PartialAccumulator;
-use crate::run::budget::AbortReason;
 use crate::run::recovery::{
     classify_provider_error_recovery, settle_overflow_retry, RecoveryDecision, RecoveryInput,
 };
@@ -87,26 +87,44 @@ pub(crate) async fn prepare_run_resources(
         state.journal.refresh_prompt(prompt);
         state.usage_checkpoint = state.journal.usage_checkpoint().cloned();
     }
-    let (ctx_win, max_out) = resolve_model_context_limits(
+    let model = resolve_run_model(
         ctx,
         plan.model_alias.as_deref(),
         plan.correlation_id.as_deref(),
         &state.budget,
     )
     .await;
-    state.model_context_window = ctx_win;
-    state.model_max_output_tokens = max_out;
+    if plan.budget.max_cost_usd.is_some()
+        && !state.budget.is_aborted()
+        && !model.as_ref().is_some_and(|m| {
+            [m.cost.input, m.cost.output]
+                .into_iter()
+                .all(|v| v.is_finite() && v > 0.0)
+        })
+    {
+        return Err(Box::new(crate::run::settle::Settlement::failed(
+            EngineError::bad_request(
+                "USD budget requires known input and output pricing for the selected model",
+            ),
+            None,
+            None,
+        )));
+    }
+    if let Some(m) = model.filter(|m| m.context_window > 0) {
+        state.model_context_window = Some(m.context_window);
+        state.model_max_output_tokens = (m.max_tokens > 0).then_some(m.max_tokens);
+    }
     Ok(catalog)
 }
 
-async fn resolve_model_context_limits(
+async fn resolve_run_model(
     ctx: &Ctx,
     model_alias: Option<&str>,
     correlation_id: Option<&str>,
-    budget: &crate::run::budget::BudgetGuard,
-) -> (Option<u32>, Option<u32>) {
+    budget: &crate::budget::BudgetGuard,
+) -> Option<elfin_ir::WireModelSummary> {
     if budget.is_aborted() {
-        return (None, None);
+        return None;
     }
     let mut call_opts = CallOptions::new().with_cancel(budget.cancel_token().clone());
     if let Some(cid) = correlation_id {
@@ -115,11 +133,11 @@ async fn resolve_model_context_limits(
     let client = ProviderContractClient::new(ctx).with_options(call_opts);
     let models = tokio::select! {
         biased;
-        _ = budget.cancelled() => return (None, None),
-        _ = budget.wait_wall_deadline() => return (None, None),
+        _ = budget.cancelled() => return None,
+        _ = budget.wait_wall_deadline() => return None,
         res = client.list_models() => match res {
             Ok(v) => v,
-            Err(_) => return (None, None),
+            Err(_) => return None,
         },
     };
     let matched = match model_alias {
@@ -127,13 +145,7 @@ async fn resolve_model_context_limits(
         None if models.len() == 1 => models.first(),
         None => None,
     };
-    match matched {
-        Some(m) if m.context_window > 0 => (
-            Some(m.context_window),
-            (m.max_tokens > 0).then_some(m.max_tokens),
-        ),
-        _ => (None, None),
-    }
+    matched.cloned()
 }
 
 pub(crate) struct ProviderFailure {
@@ -538,6 +550,14 @@ pub(crate) async fn run_one_turn(
                 partial,
                 ..
             }) => {
+                // Recovery would start another request. Do not bypass admission
+                // after a partial response consumed an unknown or exhausted budget.
+                if !state.budget.has_remaining_cost_budget() {
+                    return TurnDirective::Failed {
+                        error: EngineError::from_provider(kind, message),
+                        partial,
+                    };
+                }
                 let decision = classify_provider_error_recovery(
                     &RecoveryInput {
                         kind: &kind,
@@ -647,6 +667,14 @@ pub(crate) async fn run_one_turn(
                 }
             }
             ProviderStreamOutcome::Done(assistant_msg) => {
+                if state.budget.missing_metering() {
+                    return TurnDirective::Failed {
+                        error: EngineError::protocol(
+                            "USD budget requires complete provider usage and cost",
+                        ),
+                        partial: Some(assistant_msg),
+                    };
+                }
                 // A strict increase in delivered pages is observable progress.
                 // Replayed or pruned pages do not reset repetition detection.
                 let previous = &env.cfg.scope.visible;
@@ -933,7 +961,7 @@ async fn complete_turn(
 async fn persist_assistant_if_non_empty(
     journal: &mut crate::run::journal::SessionJournal,
     msg: &AssistantMessage,
-    budget: &crate::run::budget::BudgetGuard,
+    budget: &crate::budget::BudgetGuard,
 ) -> crate::error::EngineResult<()> {
     if !msg.content.is_empty() {
         journal

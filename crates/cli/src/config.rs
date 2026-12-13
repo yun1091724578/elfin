@@ -370,7 +370,7 @@ pub fn cli_help_text() -> String {
         "  --max-turns <N>            Optional hard limit on LLM turns per run (default: unlimited)\n",
         "  --max-tool-calls <N>       Optional hard limit on tool calls per run (default: unlimited)\n",
         "  --max-wall-time-ms <MS>    Optional hard wall-clock limit in milliseconds\n",
-        "  --max-cost-usd <USD>       Optional hard USD cost cap per run\n",
+        "  --max-cost-usd <USD>       Estimated per-run admission budget (requires pricing and usage, last call may exceed it)\n",
         "  -p, --prompt <text>        Run a scripted prompt and exit (repeatable)\n",
         "  -h, --help                 Print help\n",
         "  -V, --version              Print version\n",

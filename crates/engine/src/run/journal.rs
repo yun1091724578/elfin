@@ -9,8 +9,8 @@
 //! - Atomic commit + in-memory rollback on failed store appends (including restoring drained
 //!   steers to `failed_steers` so user text is never silently dropped).
 
+use crate::budget::BudgetGuard;
 use crate::error::{EngineError, EngineResult};
-use crate::run::budget::BudgetGuard;
 use crate::run::route::strip_incomplete_tool_calls;
 use crate::session::{
     Clock, SessionAppend, SessionCoordinator, SessionRecord, SessionStore, StoreCallCtx,

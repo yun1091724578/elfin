@@ -1,8 +1,7 @@
 //! Core ReAct run state machine decomposed by single responsibility (ADR 0002 §3):
-//! `budget`, `route`, `journal`, `settle`, `state`, `tool_phase`, `turn`.
+//! `route`, `journal`, `settle`, `state`, `tool_phase`, `turn`.
 
 mod accumulator;
-pub(crate) mod budget;
 mod journal;
 mod recovery;
 pub(crate) mod route;
@@ -13,10 +12,10 @@ mod turn;
 
 pub(crate) use state::{FrozenRunPlan, RunState};
 
+use crate::budget::BudgetGuard;
 use crate::error::EngineError;
 use crate::event::{EventSink, TerminalEventBundle};
 use crate::policy::EnginePolicies;
-use crate::run::budget::BudgetGuard;
 use crate::run::journal::SessionJournal;
 use crate::run::settle::{settle_run, RunCounters, Settlement};
 use crate::run::tool_phase::{ToolPhaseConfig, ToolPhaseContext};

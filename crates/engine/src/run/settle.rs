@@ -1,9 +1,9 @@
 //! Single non-blocking terminal settlement exit for all 4 run outcomes (`Completed`,
 //! `BudgetExceeded`, `Cancelled`, `Failed`).
 
+use crate::budget::AbortReason;
 use crate::error::{EngineError, EngineErrorKind};
 use crate::event::EventSink;
-use crate::run::budget::AbortReason;
 use crate::session::{SessionCoordinator, SessionRunGuard};
 use elfin_ir::{
     AgentEvent, AssistantMessage, BudgetExceededReason, RunResult, RunStatus, StopReason, Usage,

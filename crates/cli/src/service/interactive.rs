@@ -62,6 +62,11 @@ impl CliService {
         let summary = self
             .run_with_renderer(renderer, Some(current_model), req, None)
             .await;
+        for content in summary.unconsumed_steers.iter().flatten() {
+            if let elfin_ir::UserContent::Text { text } = content {
+                renderer.render_info(&format!("Unapplied input (resend manually): {text}"));
+            }
+        }
         header.total_turns += summary.stats.turns;
         header.total_in += summary.stats.input_tokens;
         header.total_out += summary.stats.output_tokens;

@@ -386,6 +386,8 @@ struct OpenAiCompletionsDecoder {
     tool_call_slots: BTreeMap<usize, usize>,
     tool_call_ids: std::collections::HashMap<String, usize>,
     closed_tool_slots: BTreeMap<usize, bool>,
+    // Cache details can precede the prompt count, so keep the raw observation.
+    reported_cached: u64,
     saw_done: bool,
     saw_finish_reason: bool,
     /// Latches `true` whenever a truncating finish reason (`length` / `content_filter`) is seen so a
@@ -403,6 +405,7 @@ impl OpenAiCompletionsDecoder {
             tool_call_slots: BTreeMap::new(),
             tool_call_ids: std::collections::HashMap::new(),
             closed_tool_slots: BTreeMap::new(),
+            reported_cached: 0,
             saw_done: false,
             saw_finish_reason: false,
             saw_truncated_finish: false,
@@ -531,30 +534,22 @@ impl SseDecoder for OpenAiCompletionsDecoder {
             .and_then(|u| u.as_object())
             .filter(|m| !m.is_empty())
         {
-            let prompt_tokens = usage
-                .get("prompt_tokens")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
-            let completion_tokens = usage
-                .get("completion_tokens")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
-            let cached = usage
+            // Gateways may split a cumulative snapshot across multiple chunks.
+            let previous = &self.message.usage;
+            let count = |key: &str| usage.get(key).and_then(|v| v.as_u64());
+            let prompt_tokens = count("prompt_tokens").unwrap_or_else(|| previous.prompt_tokens());
+            let completion_tokens = count("completion_tokens").unwrap_or(previous.output);
+            self.reported_cached = usage
                 .get("prompt_tokens_details")
                 .and_then(|d| d.get("cached_tokens"))
                 .and_then(|v| v.as_u64())
-                .or_else(|| {
-                    usage
-                        .get("prompt_cache_hit_tokens")
-                        .and_then(|v| v.as_u64())
-                })
-                .unwrap_or(0);
-            self.message.usage.input = prompt_tokens.saturating_sub(cached);
+                .or_else(|| count("prompt_cache_hit_tokens"))
+                .unwrap_or(self.reported_cached);
+            let cached = self.reported_cached.min(prompt_tokens);
+            self.message.usage.input = prompt_tokens - cached;
             self.message.usage.cache_read = cached;
             self.message.usage.output = completion_tokens;
-            self.message.usage.total_tokens = usage
-                .get("total_tokens")
-                .and_then(|v| v.as_u64())
+            self.message.usage.total_tokens = count("total_tokens")
                 .unwrap_or_else(|| prompt_tokens.saturating_add(completion_tokens));
             self.message.usage.compute_cost(&self.model.cost);
         }

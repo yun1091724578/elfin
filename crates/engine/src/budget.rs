@@ -40,6 +40,7 @@ pub(crate) struct BudgetGuard {
     turns: u32,
     tool_calls_executed: u32,
     spent_cost_usd: f64,
+    missing_metering: bool,
     soft_budget: SoftBudgetConfig,
     warned_soft: bool,
     warned_final: bool,
@@ -78,6 +79,7 @@ impl BudgetGuard {
             turns: 0,
             tool_calls_executed: 0,
             spent_cost_usd: 0.0,
+            missing_metering: false,
             soft_budget,
             warned_soft: false,
             warned_final: false,
@@ -149,6 +151,15 @@ impl BudgetGuard {
     }
 
     pub(crate) fn record_usage_cost(&mut self, usage: &Usage) {
+        if self.limits.max_cost_usd.is_some()
+            && (usage.prompt_tokens() == 0
+                || usage.output == 0
+                || !usage
+                    .cost
+                    .is_some_and(|cost| cost.total.is_finite() && cost.total > 0.0))
+        {
+            self.missing_metering = true;
+        }
         let Some(cost) = usage.cost else {
             return;
         };
@@ -158,10 +169,16 @@ impl BudgetGuard {
         }
     }
 
+    pub(crate) fn missing_metering(&self) -> bool {
+        self.missing_metering
+    }
+
     pub(crate) fn has_remaining_cost_budget(&self) -> bool {
-        self.limits
-            .max_cost_usd
-            .is_none_or(|limit| self.spent_cost_usd < limit)
+        !self.missing_metering
+            && self
+                .limits
+                .max_cost_usd
+                .is_none_or(|limit| self.spent_cost_usd < limit)
     }
 
     pub(crate) fn can_continue_turn(&self) -> bool {
@@ -376,6 +393,8 @@ mod tests {
         );
         guard.record_turn_completed();
         guard.record_usage_cost(&Usage {
+            input: 1,
+            output: 1,
             cost: Some(elfin_ir::UsageCost {
                 total: 0.76,
                 ..Default::default()
@@ -389,6 +408,8 @@ mod tests {
         assert!(warn.contains("cost $0.7600/$1.0000"), "{warn}");
 
         guard.record_usage_cost(&Usage {
+            input: 1,
+            output: 1,
             cost: Some(elfin_ir::UsageCost {
                 total: 0.16,
                 ..Default::default()

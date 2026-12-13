@@ -61,6 +61,7 @@ async fn consume_engine_stream(
 
 #[derive(Debug, Clone)]
 pub struct CliRunSummary {
+    pub unconsumed_steers: Vec<Vec<elfin_ir::UserContent>>,
     pub status: Option<RunStatus>,
     pub exit_code: u8,
     pub assistant_text: String,
@@ -256,6 +257,7 @@ impl CliService {
                 let msg = engine_error_message(&err);
                 renderer.render_error(&msg);
                 return CliRunSummary {
+                    unconsumed_steers: Vec::new(),
                     status: None,
                     exit_code: 1,
                     assistant_text: String::new(),
@@ -312,11 +314,14 @@ impl CliService {
         match result {
             Ok(res) => {
                 let exit_code = match res.status {
-                    RunStatus::Completed => 0,
+                    RunStatus::Completed => {
+                        u8::from(crate::render::incomplete_reason(&res).is_some())
+                    }
                     RunStatus::Cancelled => 130,
                     RunStatus::Failed | RunStatus::BudgetExceeded => 1,
                 };
                 CliRunSummary {
+                    unconsumed_steers: res.unconsumed_steers,
                     status: Some(res.status),
                     exit_code,
                     assistant_text,
@@ -327,6 +332,7 @@ impl CliService {
             Err(msg) => {
                 renderer.render_error(&msg);
                 CliRunSummary {
+                    unconsumed_steers: Vec::new(),
                     status: None,
                     exit_code: 1,
                     assistant_text,
@@ -371,6 +377,7 @@ impl CliService {
     ) -> CliRunSummary {
         let renderer = self.build_renderer(true);
         let mut last = CliRunSummary {
+            unconsumed_steers: Vec::new(),
             status: Some(RunStatus::Completed),
             exit_code: 0,
             assistant_text: String::new(),

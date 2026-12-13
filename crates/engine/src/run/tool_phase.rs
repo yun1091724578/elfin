@@ -1,8 +1,8 @@
 //! Barrier-partitioned, fiber-scoped tool execution phase (ADR 0001 §2 Decisions 5–6 +
 //! ADR 0002 §3 `tool_phase.rs`).
 
+use crate::budget::{AbortReason, BudgetGuard};
 use crate::policy::{count_consecutive_identical_calls, EnginePolicies, TOOL_DENIED_PREFIX};
-use crate::run::budget::{AbortReason, BudgetGuard};
 use crate::run::route::strip_incomplete_tool_calls;
 use crate::run::settle::TurnDirective;
 use crate::run::state::{run_with_correlation, FrozenRunPlan, RunState};

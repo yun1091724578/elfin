@@ -125,8 +125,11 @@ fn p2_openai_completions_ignores_empty_usage_and_reads_deepseek_cache_hit() {
     for payload in [
         json!({
             "choices": [{ "delta": { "content": "ok" }, "finish_reason": "stop" }],
-            "usage": { "prompt_tokens": 100, "completion_tokens": 10, "prompt_cache_hit_tokens": 42 }
+            "usage": { "prompt_cache_hit_tokens": 42 }
         }),
+        json!({ "choices": [], "usage": {"prompt_tokens": 100, "completion_tokens": 10} }),
+        json!({ "choices": [], "usage": {"completion_tokens": 4} }),
+        json!({ "choices": [], "usage": {"completion_tokens": 4} }),
         json!({ "choices": [], "usage": {} }),
     ] {
         dec.on_event(
@@ -143,7 +146,8 @@ fn p2_openai_completions_ignores_empty_usage_and_reads_deepseek_cache_hit() {
     let (msg, _) = dec.finish();
     assert_eq!(msg.usage.cache_read, 42);
     assert_eq!(msg.usage.input, 58);
-    assert_eq!(msg.usage.output, 10);
+    assert_eq!(msg.usage.output, 4);
+    assert_eq!(msg.usage.total_tokens, 104);
 }
 
 #[test]

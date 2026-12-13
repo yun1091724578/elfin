@@ -284,7 +284,7 @@ const INTRA_CRATE_MODULE_TIERS: &[ModuleTierSpec] = &[
         subtree: true,
         tier: 2,
     },
-    mod_tier("engine", "run::budget", 2),
+    mod_tier("engine", "budget", 2),
     mod_tier("engine", "policy::context", 3),
     mod_tier("engine", "policy::observer", 3),
     mod_tier("engine", "policy::tool", 3),
