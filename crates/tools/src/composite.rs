@@ -24,12 +24,15 @@ struct DelegateEntry {
     required: bool,
 }
 
+const MAX_STORED_COMPOSITE_WARNINGS: usize = 64;
+
 /// Aggregates multiple `tools@1` [`ExternService`] delegates under a single `"tools@1"` surface,
 /// failing closed on duplicate tool names and preserving streaming deltas for streaming delegates.
 pub struct CompositeToolsService {
     delegates: Vec<DelegateEntry>,
     routes: Arc<RwLock<HashMap<String, usize>>>,
     populated: Arc<AtomicBool>,
+    warnings: Arc<RwLock<Vec<String>>>,
 }
 
 impl CompositeToolsService {
@@ -49,7 +52,22 @@ impl CompositeToolsService {
             delegates,
             routes: Arc::new(RwLock::new(HashMap::new())),
             populated: Arc::new(AtomicBool::new(false)),
+            warnings: Arc::new(RwLock::new(Vec::new())),
         }
+    }
+
+    /// Drain recorded non-fatal optional-delegate warnings (captured without raw `eprintln!` so
+    /// TUI raw mode is never corrupted).
+    pub fn take_warnings(&self) -> Vec<String> {
+        std::mem::take(&mut *self.warnings.write())
+    }
+
+    fn record_warning(&self, msg: String) {
+        let mut guard = self.warnings.write();
+        if guard.len() >= MAX_STORED_COMPOSITE_WARNINGS {
+            guard.remove(0);
+        }
+        guard.push(msg);
     }
 
     async fn collect_specs(
@@ -78,10 +96,10 @@ impl CompositeToolsService {
                     if is_cancel || entry.required || self.delegates.len() == 1 {
                         return Err(payload);
                     }
-                    eprintln!(
+                    self.record_warning(format!(
                         "[elfin-tools] warning: optional delegate #{idx} tools@1::list failed: {}",
                         payload.error
-                    );
+                    ));
                     had_optional_failure = true;
                     failed_optional_indices.insert(idx);
                     if first_err.is_none() {

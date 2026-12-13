@@ -1,17 +1,20 @@
 mod fold_inspector;
+mod guard;
 mod state;
 mod terminal;
 
 pub use fold_inspector::{inspect_folds_crossterm, FoldInspectEntry};
+pub(crate) use guard::{flush_coordinated, write_stderr_coordinated, write_stdout_coordinated};
+pub use guard::{is_raw_mode_active, restore_terminal_state};
 pub use state::{
     append_history_sync, char_display_width, default_history_path, display_width,
     load_history_sync, mask_sensitive_input, sanitize_terminal_text, scan_workspace_files_sync,
     should_record_history, CompletionItem, EditorState, PromptOutcome,
 };
 pub use terminal::{
-    is_raw_mode_active, read_prompt_crossterm, read_secret_line_crossterm,
+    read_prompt_crossterm, read_prompt_crossterm_with_prefill, read_secret_line_crossterm,
     read_single_approval_key_crossterm, select_menu_crossterm, watch_interrupt_crossterm,
-    watch_interrupt_or_steer_crossterm,
+    watch_interrupt_or_steer_crossterm, LiveControlSync, PromptReadParams, SteerInputOutcome,
 };
 
 #[cfg(test)]
@@ -28,6 +31,35 @@ mod tests {
         // 8-bit C1 CSI/OSC + bare CR spoofing must also be stripped without C0 bytes.
         let c1_and_cr = "safe\u{9b}2J\u{9d}52;c;YWJj\u{9c}\rspoof\r\nok";
         assert_eq!(sanitize_terminal_text(c1_and_cr), "safespoof\nok");
+
+        // Trojan-Source Bidi overrides/isolates/marks and Unicode Tag chars must be stripped.
+        let trojan = concat!(
+            "rm ",
+            "\u{202E}",
+            "safe",
+            "\u{202C}",
+            "\u{2066}",
+            "iso",
+            "\u{2069}",
+            "\u{200E}\u{200F}\u{061C}",
+            "\u{E0001}\u{E0041}\u{E007F}",
+            "!"
+        );
+        assert_eq!(sanitize_terminal_text(trojan), "rm safeiso!");
+    }
+
+    #[test]
+    fn preserve_steer_draft_retains_partial_input_and_drops_whitespace_only() {
+        use super::terminal::preserve_steer_draft;
+
+        assert_eq!(
+            preserve_steer_draft("pivot to unit tests".to_string()),
+            SteerInputOutcome::Draft("pivot to unit tests".to_string())
+        );
+        assert_eq!(
+            preserve_steer_draft("   \t ".to_string()),
+            SteerInputOutcome::Cancelled
+        );
     }
 
     #[test]

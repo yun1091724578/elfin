@@ -350,10 +350,10 @@ impl WorkspaceSandbox {
 
 fn is_windows_reserved_device_name(component: &str) -> bool {
     let stem = component
-        .trim_end_matches([' ', '.'])
         .split('.')
         .next()
-        .unwrap_or("");
+        .unwrap_or("")
+        .trim_end_matches([' ', '.']);
     let upper = stem.to_ascii_uppercase();
     matches!(
         upper.as_str(),
@@ -497,13 +497,39 @@ mod tests {
             "COM0",
             "LPT0",
             "COM\u{00B2}.txt",
+            "CON .txt",
+            "NUL .rs",
+            "AUX  .log",
+            "COM1 .txt",
+        ] {
+            if cfg!(windows) {
+                assert!(
+                    matches!(
+                        sb.resolve_for_write(bad),
+                        Err(ToolsError::SandboxViolation(_))
+                    ),
+                    "NTFS ADS / reserved device `{bad}` must be rejected"
+                );
+            }
+        }
+        for dev in [
+            "CON .txt",
+            "NUL .rs",
+            "AUX  .log",
+            "COM1 .txt",
+            "LPT9 .rs",
+            "CONIN$ .txt",
+            "con.",
         ] {
             assert!(
-                matches!(
-                    sb.resolve_for_write(bad),
-                    Err(ToolsError::SandboxViolation(_))
-                ),
-                "NTFS ADS / reserved device `{bad}` must be rejected"
+                is_windows_reserved_device_name(dev),
+                "`{dev}` must be recognized as a Windows reserved device name"
+            );
+        }
+        for ok_name in ["console.rs", "normal.txt", "my_con.rs", "null_check.py"] {
+            assert!(
+                !is_windows_reserved_device_name(ok_name),
+                "`{ok_name}` must NOT be flagged as a Windows reserved device name"
             );
         }
 

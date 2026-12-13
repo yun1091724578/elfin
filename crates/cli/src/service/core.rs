@@ -541,7 +541,8 @@ impl CliService {
                 break;
             }
             if renderer.mode() != ResolvedUiMode::Json {
-                self.io.write_out(&format!("user> {prompt}\n"));
+                let clean_prompt = crate::editor::sanitize_terminal_text(prompt);
+                self.io.write_out(&format!("user> {clean_prompt}\n"));
                 self.io.flush();
             }
             last = self

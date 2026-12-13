@@ -1,14 +1,14 @@
 use super::core::{engine_error_message, CliService};
 use crate::config::{ProviderPreset, ResolvedUiMode};
-use crate::editor::FoldInspectEntry;
+use crate::editor::{sanitize_terminal_text, FoldInspectEntry};
 use crate::render::Renderer;
 use crate::settings::CliSettings;
 use corin::core::{run_blocking_io, CancelToken};
 use std::collections::BTreeSet;
+use std::io::Write;
 use std::path::PathBuf;
-use std::process::Command;
-#[cfg(not(windows))]
-use std::process::Stdio;
+use std::process::{Command, Stdio};
+use std::sync::Arc;
 
 impl CliService {
     /// Validate before transferring ownership of transient UI state.
@@ -69,8 +69,10 @@ impl CliService {
                     }
                 } else {
                     for item in &items {
-                        self.io
-                            .write_out(&format!("  ▸ {}\n", item.header_summary()));
+                        self.io.write_out(&format!(
+                            "  ▸ {}\n",
+                            sanitize_terminal_text(&item.header_summary())
+                        ));
                     }
                     self.io.flush();
                     renderer.render_info("use /expand <id> or /expand all to inspect");
@@ -208,17 +210,18 @@ impl CliService {
         Ok(selected.and_then(|idx| resp.session_ids.get(idx).cloned()))
     }
 
-    /// Copy UTF-8 text to the OS clipboard off the Tokio executor via `run_blocking_io`.
+    /// Copy UTF-8 text to the OS clipboard via an in-memory anonymous pipe off the Tokio executor
+    /// (zero temporary files on disk).
     pub(crate) async fn copy_to_clipboard(&self, text: String) -> Result<(), String> {
-        let cancel = self.lifecycle_cancel.clone();
-        run_blocking_io(cancel, move |_| copy_to_clipboard_sync(&text))
-            .await
-            .map_err(|e| format!("clipboard worker cancelled: {e}"))?
+        copy_to_clipboard_piped(Arc::from(text), self.lifecycle_cancel.clone()).await
     }
 
     pub(crate) async fn run_local_quick_shell(&self, cmd: String) -> Result<String, String> {
         if self.config.sandboxed {
             return Err("host quick shell is unavailable in sandbox mode".into());
+        }
+        if self.config.read_only {
+            return Err("host quick shell is unavailable in --read-only mode".into());
         }
         let cwd = PathBuf::from(self.config.workspace_label.as_deref().unwrap_or("."));
         elfin_tools::run_terminal_command(cwd, cmd, CancelToken::link_all([&self.lifecycle_cancel]))
@@ -226,81 +229,132 @@ impl CliService {
     }
 }
 
-fn copy_to_clipboard_sync(text: &str) -> Result<(), String> {
-    let tmp_path = std::env::temp_dir().join(format!(
-        "elfin_clip_{}_{}.txt",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
-    std::fs::write(&tmp_path, text.as_bytes())
-        .map_err(|e| format!("write clipboard temp file: {e}"))?;
-
-    let result = copy_file_to_clipboard(&tmp_path);
-    let _ = std::fs::remove_file(&tmp_path);
-    result
+/// Stream UTF-8 text directly into a clipboard command's stdin via an anonymous OS pipe
+/// (`std::io::pipe`) and `Stdio::from(reader)` on governed blocking workers — zero temporary files
+/// on disk and no OS pipe buffer deadlocks on large replies.
+async fn pipe_text_to_command(
+    bin: &'static str,
+    args: &'static [&'static str],
+    text: Arc<str>,
+    cancel: CancelToken,
+) -> Result<(), String> {
+    let (reader, mut writer) =
+        std::io::pipe().map_err(|e| format!("create clipboard pipe: {e}"))?;
+    let writer_fut = run_blocking_io(cancel.clone(), move |_| {
+        let res = writer.write_all(text.as_bytes());
+        drop(writer);
+        res
+    });
+    let cmd_fut = run_blocking_io(cancel, move |_| {
+        Command::new(bin)
+            .args(args)
+            .stdin(Stdio::from(reader))
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()
+    });
+    let (write_join, cmd_join) = tokio::join!(writer_fut, cmd_fut);
+    let out = cmd_join
+        .map_err(|e| format!("clipboard worker cancelled: {e}"))?
+        .map_err(|e| format!("invoke {bin}: {e}"))?;
+    let write_err = write_join.ok().and_then(Result::err);
+    if out.status.success() {
+        if let Some(err) = write_err {
+            return Err(format!("write stdin to {bin}: {err}"));
+        }
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        if stderr.is_empty() {
+            if let Some(err) = write_err {
+                return Err(format!("{bin} failed ({err})"));
+            }
+            Err(format!("{bin} failed with status {}", out.status))
+        } else {
+            Err(format!("{bin} failed: {stderr}"))
+        }
+    }
 }
 
 #[cfg(windows)]
-fn copy_file_to_clipboard(tmp_path: &std::path::Path) -> Result<(), String> {
-    let out = Command::new("powershell")
-        .args([
+async fn copy_to_clipboard_piped(text: Arc<str>, cancel: CancelToken) -> Result<(), String> {
+    pipe_text_to_command(
+        "powershell",
+        &[
             "-NoProfile",
             "-NonInteractive",
             "-Command",
-            "Get-Content -LiteralPath $env:ELFIN_CLIP_PATH -Raw -Encoding UTF8 | Set-Clipboard",
-        ])
-        .env("ELFIN_CLIP_PATH", tmp_path)
-        .output()
-        .map_err(|e| format!("invoke powershell Set-Clipboard: {e}"))?;
-    if out.status.success() {
-        Ok(())
-    } else {
-        Err(format!(
-            "Set-Clipboard failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ))
-    }
+            "[Console]::InputEncoding = [System.Text.Encoding]::UTF8; $t = [Console]::In.ReadToEnd(); Set-Clipboard -Value $t",
+        ],
+        text,
+        cancel,
+    )
+    .await
 }
 
 #[cfg(target_os = "macos")]
-fn copy_file_to_clipboard(tmp_path: &std::path::Path) -> Result<(), String> {
-    let file = std::fs::File::open(tmp_path).map_err(|e| format!("open clip tmp: {e}"))?;
-    let out = Command::new("pbcopy")
-        .stdin(Stdio::from(file))
-        .output()
-        .map_err(|e| format!("invoke pbcopy: {e}"))?;
-    if out.status.success() {
-        Ok(())
-    } else {
-        Err(format!(
-            "pbcopy failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ))
-    }
+async fn copy_to_clipboard_piped(text: Arc<str>, cancel: CancelToken) -> Result<(), String> {
+    pipe_text_to_command("pbcopy", &[], text, cancel).await
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
-fn copy_file_to_clipboard(tmp_path: &std::path::Path) -> Result<(), String> {
+async fn copy_to_clipboard_piped(text: Arc<str>, cancel: CancelToken) -> Result<(), String> {
     for (bin, args) in [
         ("wl-copy", &[][..]),
         ("xclip", &["-selection", "clipboard"][..]),
         ("xsel", &["--clipboard", "--input"][..]),
     ] {
-        let Ok(file) = std::fs::File::open(tmp_path) else {
-            return Err("open clip tmp failed".to_string());
-        };
-        if let Ok(out) = Command::new(bin)
-            .args(args)
-            .stdin(Stdio::from(file))
-            .output()
+        if pipe_text_to_command(bin, args, Arc::clone(&text), cancel.clone())
+            .await
+            .is_ok()
         {
-            if out.status.success() {
-                return Ok(());
-            }
+            return Ok(());
         }
     }
     Err("no clipboard tool found (install wl-copy, xclip, or xsel)".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn pipe_text_to_command_streams_via_stdin_without_temp_files() {
+        let before: BTreeSet<_> = std::fs::read_dir(std::env::temp_dir())
+            .expect("read temp_dir")
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("elfin_clip_"))
+            .collect();
+
+        // Stream a payload larger than default OS pipe buffers to prove zero deadlock & zero temp files.
+        let payload: Arc<str> = Arc::from("secret clipboard payload\n".repeat(4000));
+        #[cfg(windows)]
+        let res = pipe_text_to_command(
+            "powershell",
+            &[
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "$null = [Console]::In.ReadToEnd()",
+            ],
+            payload,
+            CancelToken::new(),
+        )
+        .await;
+        #[cfg(not(windows))]
+        let res = pipe_text_to_command("cat", &[], payload, CancelToken::new()).await;
+        assert!(res.is_ok(), "stdin pipe should succeed: {res:?}");
+
+        let after: BTreeSet<_> = std::fs::read_dir(std::env::temp_dir())
+            .expect("read temp_dir")
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("elfin_clip_"))
+            .collect();
+        assert_eq!(
+            before, after,
+            "clipboard piping must create zero temp files"
+        );
+    }
 }

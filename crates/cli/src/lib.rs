@@ -26,11 +26,13 @@ pub use config::{
     required_api_key_env, CliArgs, CliParseOutcome, CliPluginConfig, ProviderPreset,
     ResolvedUiMode, UiMode,
 };
+pub use editor::restore_terminal_state;
 pub use io::{StdTerminalIo, TerminalApprovalProvider, TerminalIo};
 pub use plugin::CliPlugin;
 pub use prompt::{
     build_dynamic_workspace_system_prompt, build_dynamic_workspace_system_prompt_with_hints,
     build_dynamic_workspace_system_prompt_with_read_dirs,
+    build_dynamic_workspace_system_prompt_with_trust, escape_project_instruction_tags,
 };
 pub use render::{HeaderState, TurnStats};
 pub use service::{
@@ -38,7 +40,7 @@ pub use service::{
     CLI_SERVICE_KEY,
 };
 pub use settings::{
-    apply_settings_to_args, build_live_provider_config, default_settings_path, load_settings_sync,
-    redact_api_key, save_settings_sync, settings_match_target_scope, switch_settings_provider,
-    CliSettings,
+    apply_settings_to_args, build_live_provider_config, default_home_elfin_dir,
+    default_settings_path, load_settings_sync, redact_api_key, save_settings_sync,
+    settings_match_target_scope, switch_settings_provider, trust, CliSettings,
 };

@@ -12,8 +12,12 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Once;
+use std::time::{Duration, SystemTime};
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+static ORPHAN_SWEEP_ONCE: Once = Once::new();
+const ORPHAN_TEMP_MAX_AGE: Duration = Duration::from_secs(3600);
 
 pub(crate) const MAX_SHELL_STDIN_BYTES: usize = 256 * 1024;
 
@@ -23,10 +27,67 @@ pub(crate) struct TempOutputFiles {
     pub(crate) stdin_path: Option<PathBuf>,
 }
 
+/// Best-effort sweep of orphaned `elfin_shell_<other_pid>_*.tmp` files left behind by prior
+/// SIGKILL/OOM crashes, skipping files belonging to the current process or newer than `max_age`.
+pub(crate) fn cleanup_orphaned_shell_temp_files(dir: &Path, max_age: Duration) -> usize {
+    let my_pid = std::process::id();
+    let now = SystemTime::now();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_file() {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let Some(rest) = name_str
+            .strip_prefix("elfin_shell_")
+            .and_then(|s| s.strip_suffix(".tmp"))
+        else {
+            continue;
+        };
+        let Some(pid_str) = rest.split('_').next() else {
+            continue;
+        };
+        let Ok(file_pid) = pid_str.parse::<u32>() else {
+            continue;
+        };
+        if file_pid == my_pid {
+            continue;
+        }
+        if !max_age.is_zero() {
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            let Ok(modified) = meta.modified() else {
+                continue;
+            };
+            let elapsed = now.duration_since(modified).unwrap_or(Duration::ZERO);
+            if elapsed < max_age {
+                continue;
+            }
+        }
+        if std::fs::remove_file(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 impl TempOutputFiles {
     pub(crate) fn create() -> std::io::Result<(Self, File, File)> {
         let pid = std::process::id();
         let dir = std::env::temp_dir();
+        ORPHAN_SWEEP_ONCE.call_once(|| {
+            let _ = cleanup_orphaned_shell_temp_files(&dir, ORPHAN_TEMP_MAX_AGE);
+        });
         for _ in 0..32 {
             let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
             let stdout_path = dir.join(format!("elfin_shell_{pid}_{seq}_out.tmp"));
@@ -88,7 +149,9 @@ impl TempOutputFiles {
                     return Err(e);
                 }
             };
-            self.stdin_path = Some(path);
+            if let Some(old_stdin) = self.stdin_path.replace(path) {
+                let _ = std::fs::remove_file(old_stdin);
+            }
             return Ok(read_file);
         }
         Err(std::io::Error::new(
@@ -113,7 +176,7 @@ impl Drop for TempOutputFiles {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.stdout_path);
         let _ = std::fs::remove_file(&self.stderr_path);
-        if let Some(p) = &self.stdin_path {
+        if let Some(p) = self.stdin_path.take() {
             let _ = std::fs::remove_file(p);
         }
     }
@@ -336,16 +399,22 @@ pub(crate) fn validate_shell_env_overrides(env: &BTreeMap<String, String>) -> Re
                 | "PS4"
                 | "ZDOTDIR"
                 | "SHELLOPTS"
+                | "RUSTC"
                 | "RUSTC_WRAPPER"
+                | "CARGO_BUILD_RUSTC"
                 | "CARGO_BUILD_RUSTC_WRAPPER"
                 | "PYTHONSTARTUP"
                 | "RUBYOPT"
+                | "RUBYLIB"
                 | "PERL5OPT"
+                | "PERL5LIB"
                 | "JAVA_TOOL_OPTIONS"
                 | "_JAVA_OPTIONS"
                 | "JDK_JAVA_OPTIONS"
                 | "DOTNET_STARTUP_HOOKS"
                 | "CORECLR_PROFILER"
+                | "COR_PROFILER"
+                | "COR_ENABLE_PROFILING"
                 | "GCONV_PATH"
                 | "GIT_SSH_COMMAND"
                 | "GIT_EXTERNAL_DIFF"
@@ -353,8 +422,14 @@ pub(crate) fn validate_shell_env_overrides(env: &BTreeMap<String, String>) -> Re
                 | "GIT_ASKPASS"
                 | "SSH_ASKPASS"
                 | "GIT_PROXY_COMMAND"
+                | "GIT_CONFIG_PARAMETERS"
+                | "GIT_CONFIG_COUNT"
+                | "GIT_TEMPLATE_DIR"
         ) || upper.starts_with("DYLD_")
             || upper.starts_with("BASH_FUNC_")
+            || upper.starts_with("GIT_CONFIG_KEY_")
+            || upper.starts_with("GIT_CONFIG_VALUE_")
+            || (upper.starts_with("CARGO_TARGET_") && upper.ends_with("_RUNNER"))
         {
             return Err(format!(
                 "overriding protected environment variable `{k}` is not permitted"
@@ -860,5 +935,74 @@ mod tests {
             !stdin_path.exists(),
             "temp stdin file must be unlinked on drop"
         );
+    }
+
+    #[test]
+    fn validate_shell_env_overrides_blocks_git_cargo_interpreter_and_profiler_hijacks() {
+        for blocked in [
+            "GIT_CONFIG_PARAMETERS",
+            "GIT_CONFIG_COUNT",
+            "GIT_CONFIG_KEY_0",
+            "GIT_CONFIG_VALUE_0",
+            "git_config_key_1",
+            "GIT_TEMPLATE_DIR",
+            "RUSTC",
+            "CARGO_BUILD_RUSTC",
+            "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER",
+            "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUNNER",
+            "PERL5LIB",
+            "RUBYLIB",
+            "COR_PROFILER",
+            "COR_ENABLE_PROFILING",
+        ] {
+            let mut map = BTreeMap::new();
+            map.insert(blocked.to_string(), "/tmp/evil".to_string());
+            assert!(
+                validate_shell_env_overrides(&map).is_err(),
+                "protected env var `{blocked}` must be rejected"
+            );
+        }
+        let mut ok = BTreeMap::new();
+        ok.insert("MY_APP_MODE".to_string(), "test".to_string());
+        assert!(validate_shell_env_overrides(&ok).is_ok());
+    }
+
+    #[test]
+    fn cleanup_orphaned_shell_temp_files_removes_stale_foreign_files_and_preserves_own() {
+        let dir =
+            std::env::temp_dir().join(format!("elfin_orphan_sweep_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let other_pid = std::process::id().wrapping_add(99_999);
+        let orphan = dir.join(format!("elfin_shell_{other_pid}_1_out.tmp"));
+        let mine = dir.join(format!("elfin_shell_{}_1_out.tmp", std::process::id()));
+        let unrelated = dir.join("other_app.tmp");
+        std::fs::write(&orphan, "stale").unwrap();
+        std::fs::write(&mine, "active").unwrap();
+        std::fs::write(&unrelated, "keep").unwrap();
+
+        let removed = cleanup_orphaned_shell_temp_files(&dir, Duration::ZERO);
+        assert_eq!(removed, 1);
+        assert!(
+            !orphan.exists(),
+            "orphan file from another PID must be removed"
+        );
+        assert!(mine.exists(), "current PID temp file must be preserved");
+        assert!(unrelated.exists(), "unrelated file must be preserved");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let (temps, _out, _err) = TempOutputFiles::create().expect("create temp");
+            let mode = std::fs::metadata(&temps.stdout_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "temp output file must be mode 0600");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

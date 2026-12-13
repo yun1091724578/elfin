@@ -121,6 +121,11 @@ fn exec_search_files_inner(
         Ok(p) => p,
         Err(e) => return Ok(ToolExecutionOutput::err_text(e.to_string())),
     };
+    if is_sensitive_search_path(sandbox, &start_path) {
+        return Ok(ToolExecutionOutput::err_text(format!(
+            "access to protected path `{start_raw}` is blocked by sensitive-file policy"
+        )));
+    }
     let max_results = parsed
         .max_results
         .unwrap_or(if parsed.test_symbols.is_some() {
@@ -199,6 +204,9 @@ fn exec_search_files_inner(
     let mut process_file = |file: PathBuf| -> bool {
         if cancel.is_cancelled() {
             return false;
+        }
+        if is_sensitive_search_path(sandbox, &file) {
+            return true;
         }
         let rel = sandbox.display_rel(&file);
         if let Some(pat) = glob {
@@ -460,6 +468,32 @@ struct WalkVisited {
     files: HashSet<PathBuf>,
 }
 
+fn is_sensitive_component(raw_comp: &str) -> bool {
+    let seg = raw_comp.trim_end_matches([' ', '.']).to_ascii_lowercase();
+    if seg.is_empty() {
+        return false;
+    }
+    matches!(
+        seg.as_str(),
+        ".git" | ".ssh" | ".aws" | ".gnupg" | ".netrc" | ".env"
+    ) || seg.starts_with(".env.")
+}
+
+fn is_sensitive_rel_str(rel: &str) -> bool {
+    rel.split(['/', '\\']).any(is_sensitive_component)
+}
+
+fn is_sensitive_search_path(sandbox: &WorkspaceSandbox, canonical_path: &Path) -> bool {
+    let own_rel = sandbox.rel_to_owning_root(canonical_path);
+    if is_sensitive_rel_str(&own_rel) {
+        return true;
+    }
+    if !canonical_path.starts_with(sandbox.root()) {
+        return is_sensitive_rel_str(&canonical_path.to_string_lossy());
+    }
+    false
+}
+
 fn is_symlink_or_reparse(ft: &std::fs::FileType) -> bool {
     if ft.is_symlink() {
         return true;
@@ -537,6 +571,9 @@ fn walk_workspace_files_visit(
             }
             let raw_rel = sandbox.rel_to_owning_root(&child);
             let child_rel = sandbox.rel_to_owning_root(&canon_child);
+            if is_sensitive_rel_str(&raw_rel) || is_sensitive_search_path(sandbox, &canon_child) {
+                continue;
+            }
             if canon_child.is_dir() {
                 if ignore_dirs.contains(name)
                     || (respect_gitignore
@@ -567,7 +604,7 @@ fn walk_workspace_files_visit(
                 }
             }
         } else if ft.is_dir() {
-            if ignore_dirs.contains(name) {
+            if ignore_dirs.contains(name) || is_sensitive_search_path(sandbox, &child) {
                 continue;
             }
             if respect_gitignore {
@@ -587,6 +624,9 @@ fn walk_workspace_files_visit(
                 return false;
             }
         } else if ft.is_file() {
+            if is_sensitive_search_path(sandbox, &child) {
+                continue;
+            }
             if respect_gitignore {
                 let child_rel = sandbox.rel_to_owning_root(&child);
                 if dir_gitignore.is_ignored(&child_rel, false) {

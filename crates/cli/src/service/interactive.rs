@@ -4,8 +4,8 @@ use crate::commands::{
 };
 use crate::config::{resolve_ui_mode, ResolvedUiMode};
 use crate::editor::{
-    append_history_sync, default_history_path, load_history_sync, scan_workspace_files_sync,
-    should_record_history, PromptOutcome,
+    append_history_sync, default_history_path, load_history_sync, sanitize_terminal_text,
+    scan_workspace_files_sync, should_record_history, PromptOutcome,
 };
 use crate::render::{HeaderState, Renderer};
 use corin::core::{run_blocking_io, CancelToken};
@@ -65,14 +65,19 @@ impl CliService {
         req: RunRequest,
         header: &mut HeaderState,
         last_assistant_reply: &mut String,
+        cancel: Option<CancelToken>,
     ) -> u8 {
         let summary = self
-            .run_with_renderer(renderer, Some(current_model), req, None)
+            .run_with_renderer(renderer, Some(current_model), req, cancel)
             .await;
         for content in summary.unconsumed_steers.iter().flatten() {
             if let elfin_ir::UserContent::Text { text } = content {
                 renderer.render_info(&format!("Unapplied input (resend manually): {text}"));
             }
+        }
+        if let Some(draft) = self.io.take_pending_steer_draft() {
+            renderer.render_info("preserved unfinished steer draft in prompt");
+            self.io.set_prompt_prefill(Some(draft));
         }
         header.total_turns += summary.stats.turns;
         header.total_in += summary.stats.input_tokens;
@@ -85,6 +90,12 @@ impl CliService {
     }
 
     pub async fn run_interactive(&self, resume: bool) -> u8 {
+        self.run_interactive_with_cancel(resume, CancelToken::new())
+            .await
+    }
+
+    pub async fn run_interactive_with_cancel(&self, resume: bool, cancel: CancelToken) -> u8 {
+        let interactive_cancel = CancelToken::link_all([&self.lifecycle_cancel, &cancel]);
         let mut renderer = self.build_renderer(false);
         let mut session_id = match self.initial_session_id().await {
             Ok(id) => id,
@@ -119,7 +130,7 @@ impl CliService {
             .config
             .settings_path
             .as_ref()
-            .map(|_| default_history_path());
+            .and_then(|_| default_history_path());
         let mut history = if let Some(hp) = history_path.clone() {
             run_blocking_io(CancelToken::new(), move |_| load_history_sync(&hp))
                 .await
@@ -169,6 +180,7 @@ impl CliService {
                         req,
                         &mut header,
                         &mut view.reply,
+                        Some(interactive_cancel.clone()),
                     )
                     .await;
                 }
@@ -187,6 +199,9 @@ impl CliService {
 
         let mut last_exit_code = 0u8;
         loop {
+            if interactive_cancel.is_cancelled() {
+                return 130;
+            }
             header.permission_mode = self
                 .permission_snapshot(&renderer, &mut permission_error)
                 .await;
@@ -203,12 +218,15 @@ impl CliService {
                     &history,
                     SLASH_COMMAND_CATALOG,
                     &workspace_files,
-                    self.lifecycle_cancel.clone(),
+                    interactive_cancel.clone(),
                 )
                 .await
             {
                 Ok(o) => o,
                 Err(err) => {
+                    if interactive_cancel.is_cancelled() {
+                        return 130;
+                    }
                     renderer.render_error(&err);
                     return 1;
                 }
@@ -346,7 +364,10 @@ impl CliService {
                         Err(err) => renderer.render_error(&engine_error_message(&err)),
                     },
                     SlashCommand::Shell => {
-                        if let Some(toggle) = &self.shell_toggle {
+                        if self.config.read_only {
+                            renderer
+                                .render_error("shell tool cannot be enabled in --read-only mode");
+                        } else if let Some(toggle) = &self.shell_toggle {
                             match toggle().await {
                                 Ok(enabled) => renderer.render_info(&format!(
                                     "shell tool {}",
@@ -441,7 +462,8 @@ impl CliService {
                         Ok(output) => {
                             let body = format!("$ {cmd}\n{output}");
                             if renderer.mode() != ResolvedUiMode::Json {
-                                self.io.write_out(&format!("{body}\n"));
+                                let clean_body = sanitize_terminal_text(&body);
+                                self.io.write_out(&format!("{clean_body}\n"));
                                 self.io.flush();
                             }
                             if inject_context {
@@ -658,6 +680,7 @@ impl CliService {
                                     req,
                                     &mut header,
                                     &mut view.reply,
+                                    Some(interactive_cancel.clone()),
                                 )
                                 .await;
                             }
@@ -682,7 +705,14 @@ impl CliService {
             req.read_only_mode = self.config.read_only;
             req.provider_options.reasoning_effort = reasoning_effort;
             last_exit_code = self
-                .run_interactive_turn(&renderer, &current_model, req, &mut header, &mut view.reply)
+                .run_interactive_turn(
+                    &renderer,
+                    &current_model,
+                    req,
+                    &mut header,
+                    &mut view.reply,
+                    Some(interactive_cancel.clone()),
+                )
                 .await;
         }
         last_exit_code

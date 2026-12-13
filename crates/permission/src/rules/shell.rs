@@ -4,11 +4,106 @@
 //! Lexical primitives (`ShellDialect`, subcommand splitting, redirect extraction, tokenization,
 //! inert-syntax gating) live in [`super::shell_lex`].
 
-use super::path::{match_sensitive_path, normalize_path_for_match};
+use super::path::{
+    canonical_stays_in_workspace, compose_cwd_path, match_sensitive_path_with_workspace,
+    normalize_path_for_match,
+};
 use super::shell_lex::{
     extract_shell_redirect_targets_with_forced, split_shell_subcommands_with_dialects,
     tokenize_shell_segment_with_dialect, ShellDialect,
 };
+
+/// Shared read-only path & flag validation context used by `rules::readonly`,
+/// `rules::readonly_git`, and `rules::readonly_search` (strictly acyclic downward tiering).
+pub(super) struct ReadOnlyCtx<'a> {
+    pub(super) cwd: Option<&'a str>,
+    pub(super) extra_deny_paths: &'a [String],
+    pub(super) workspace_root: Option<&'a str>,
+}
+
+impl ReadOnlyCtx<'_> {
+    pub(super) fn is_safe_path(&self, raw: &str) -> bool {
+        if !is_safe_workspace_relative_arg(raw) {
+            return false;
+        }
+        let composed = compose_cwd_path(self.cwd, raw);
+        if composed.is_empty() {
+            return true;
+        }
+        if composed.split('/').any(|seg| seg == "..") {
+            return false;
+        }
+        if match_sensitive_path_with_workspace(
+            &composed,
+            self.extra_deny_paths,
+            self.workspace_root,
+        )
+        .is_some()
+        {
+            return false;
+        }
+        canonical_stays_in_workspace(&composed, self.workspace_root)
+    }
+
+    pub(super) fn is_safe_git_arg(&self, raw: &str) -> bool {
+        let tok = raw.trim_matches(['"', '\'']);
+        if tok.is_empty() || tok.starts_with(['/', '\\', '~']) {
+            return false;
+        }
+        if tok.len() >= 2 && tok.as_bytes()[0].is_ascii_alphabetic() && tok.as_bytes()[1] == b':' {
+            return false;
+        }
+        if tok.contains(['$', '%', '*', '?', '[']) || tok.split(['/', '\\']).any(|seg| seg == "..")
+        {
+            return false;
+        }
+        if match_sensitive_arg_token(tok, self.cwd, self.extra_deny_paths, self.workspace_root)
+            .is_some()
+        {
+            return false;
+        }
+        if !tok.contains(':') && !tok.contains("..") {
+            let composed = compose_cwd_path(self.cwd, tok);
+            if !composed.is_empty() && !canonical_stays_in_workspace(&composed, self.workspace_root)
+            {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+pub(super) fn is_safe_workspace_relative_arg(raw: &str) -> bool {
+    let tok = raw.trim_matches(['"', '\'']);
+    if tok.is_empty() {
+        return true;
+    }
+    if tok.starts_with(['/', '\\', '~']) {
+        return false;
+    }
+    if tok.len() >= 2 && tok.as_bytes()[0].is_ascii_alphabetic() && tok.as_bytes()[1] == b':' {
+        return false;
+    }
+    if tok.contains(['$', '%', '*', '?', '[']) {
+        return false;
+    }
+    !tok.split(['/', '\\']).any(|seg| seg == "..")
+}
+
+pub(super) fn short_cluster_allowed(tok: &str, allowed: &[char]) -> bool {
+    tok.starts_with('-')
+        && !tok.starts_with("--")
+        && tok.len() > 1
+        && tok[1..].chars().all(|c| allowed.contains(&c))
+}
+
+pub(super) fn is_ascii_digits(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+pub(super) fn is_color_value(s: &str) -> bool {
+    matches!(s, "never" | "auto" | "always")
+}
 
 fn normalize_cmd_base(raw_tok: &str) -> String {
     let stripped = raw_tok
@@ -171,10 +266,13 @@ fn check_hard_deny_tokens(tokens: &[&str]) -> Option<String> {
 }
 
 /// Audit a single shell argument token against sensitive-path Hard Deny rules, including
-/// attached prefixes (`--file=.env`, `if=.env`, `@.env`, `HEAD:.env`, `<.env`, `>.env`).
+/// attached prefixes (`--file=.env`, `if=.env`, `@.env`, `HEAD:.env`, `<.env`, `>.env`),
+/// composing with optional `cwd` and resolving symlinks against `workspace_root`.
 pub(super) fn match_sensitive_arg_token(
     raw_tok: &str,
+    cwd: Option<&str>,
     extra_deny_paths: &[String],
+    workspace_root: Option<&str>,
 ) -> Option<(String, String)> {
     let cleaned = raw_tok.trim_matches(['"', '\'']);
     if cleaned.is_empty() {
@@ -184,10 +282,24 @@ pub(super) fn match_sensitive_arg_token(
         let trimmed = cand.trim_matches(['"', '\'']);
         let norm = normalize_path_for_match(trimmed);
         if norm.is_empty() {
-            None
-        } else {
-            match_sensitive_path(&norm, extra_deny_paths)
+            return None;
         }
+        if let Some(hit) =
+            match_sensitive_path_with_workspace(&norm, extra_deny_paths, workspace_root)
+        {
+            return Some(hit);
+        }
+        if let Some(dir) = cwd {
+            let composed = compose_cwd_path(Some(dir), trimmed);
+            if !composed.is_empty() && composed != norm {
+                if let Some(hit) =
+                    match_sensitive_path_with_workspace(&composed, extra_deny_paths, workspace_root)
+                {
+                    return Some(hit);
+                }
+            }
+        }
+        None
     };
     if let Some(hit) = check_candidate(cleaned) {
         return Some(hit);
@@ -228,7 +340,9 @@ pub(super) fn match_sensitive_arg_token(
 /// prose and `rg`/`grep`/`findstr` search-pattern tokens).
 fn check_hard_deny_sensitive_args(
     tokens: &[&str],
+    cwd: Option<&str>,
     extra_deny_paths: &[String],
+    workspace_root: Option<&str>,
 ) -> Option<(String, String)> {
     let idx = unwrap_launcher_prefix(tokens);
     let &cmd_tok = tokens.get(idx)?;
@@ -248,13 +362,17 @@ fn check_hard_deny_sensitive_args(
                     | "--work-tree"
             ) {
                 if let Some(&val) = args.get(sub_idx + 1) {
-                    if let Some(hit) = match_sensitive_arg_token(val, extra_deny_paths) {
+                    if let Some(hit) =
+                        match_sensitive_arg_token(val, cwd, extra_deny_paths, workspace_root)
+                    {
                         return Some(hit);
                     }
                 }
                 sub_idx += 2;
             } else {
-                if let Some(hit) = match_sensitive_arg_token(args[sub_idx], extra_deny_paths) {
+                if let Some(hit) =
+                    match_sensitive_arg_token(args[sub_idx], cwd, extra_deny_paths, workspace_root)
+                {
                     return Some(hit);
                 }
                 sub_idx += 1;
@@ -272,7 +390,8 @@ fn check_hard_deny_sensitive_args(
                 i += 1;
                 continue;
             }
-            if let Some(hit) = match_sensitive_arg_token(tok, extra_deny_paths) {
+            if let Some(hit) = match_sensitive_arg_token(tok, cwd, extra_deny_paths, workspace_root)
+            {
                 return Some(hit);
             }
             i += 1;
@@ -304,7 +423,9 @@ fn check_hard_deny_sensitive_args(
                 }
                 if matches!(tok, "-f" | "--file") {
                     if let Some(&p) = args.get(i + 1) {
-                        if let Some(hit) = match_sensitive_arg_token(p, extra_deny_paths) {
+                        if let Some(hit) =
+                            match_sensitive_arg_token(p, cwd, extra_deny_paths, workspace_root)
+                        {
                             return Some(hit);
                         }
                     }
@@ -312,7 +433,9 @@ fn check_hard_deny_sensitive_args(
                     i += 2;
                     continue;
                 }
-                if let Some(hit) = match_sensitive_arg_token(tok, extra_deny_paths) {
+                if let Some(hit) =
+                    match_sensitive_arg_token(tok, cwd, extra_deny_paths, workspace_root)
+                {
                     return Some(hit);
                 }
                 i += 1;
@@ -323,7 +446,8 @@ fn check_hard_deny_sensitive_args(
                 i += 1;
                 continue;
             }
-            if let Some(hit) = match_sensitive_arg_token(tok, extra_deny_paths) {
+            if let Some(hit) = match_sensitive_arg_token(tok, cwd, extra_deny_paths, workspace_root)
+            {
                 return Some(hit);
             }
             i += 1;
@@ -332,7 +456,7 @@ fn check_hard_deny_sensitive_args(
     }
 
     for &tok in args {
-        if let Some(hit) = match_sensitive_arg_token(tok, extra_deny_paths) {
+        if let Some(hit) = match_sensitive_arg_token(tok, cwd, extra_deny_paths, workspace_root) {
             return Some(hit);
         }
     }
@@ -418,12 +542,15 @@ pub(super) fn matches_command_prefix_tokens(
 }
 
 /// Structurally audit direct `(program, argv)` execution (zero shell parsing on literal data args).
-/// Enforces destructive command hard-deny, sensitive-path argument hard-deny, and recursive
-/// auditing when `program` itself is a shell interpreter.
+/// Enforces destructive command hard-deny, sensitive-path argument hard-deny (composed with `cwd`
+/// and canonicalized against `workspace_root`), and recursive auditing when `program` itself is a
+/// shell interpreter.
 pub(crate) fn check_hard_deny_direct_argv(
     program: &str,
     argv: &[String],
+    cwd: Option<&str>,
     extra_deny_paths: &[String],
+    workspace_root: Option<&str>,
 ) -> Option<(String, String)> {
     let mut tokens: Vec<&str> = Vec::with_capacity(1 + argv.len());
     tokens.push(program);
@@ -431,13 +558,20 @@ pub(crate) fn check_hard_deny_direct_argv(
     if let Some(reason) = check_hard_deny_tokens(&tokens) {
         return Some(("hard_deny.shell".to_string(), reason));
     }
-    if let Some(hit) = check_hard_deny_sensitive_args(&tokens, extra_deny_paths) {
+    if let Some(hit) =
+        check_hard_deny_sensitive_args(&tokens, cwd, extra_deny_paths, workspace_root)
+    {
         return Some(hit);
     }
     for (dialect, payload) in extract_shell_interpreter_payloads_with_dialect(&tokens) {
-        if let Some(hit) =
-            check_hard_deny_shell_payload(payload, extra_deny_paths, Some(dialect), 0)
-        {
+        if let Some(hit) = check_hard_deny_shell_payload(
+            payload,
+            cwd,
+            extra_deny_paths,
+            workspace_root,
+            Some(dialect),
+            0,
+        ) {
             return Some(hit);
         }
     }
@@ -446,9 +580,11 @@ pub(crate) fn check_hard_deny_direct_argv(
 
 pub(crate) fn check_hard_deny_shell_command(
     command: &str,
+    cwd: Option<&str>,
     extra_deny_paths: &[String],
+    workspace_root: Option<&str>,
 ) -> Option<(String, String)> {
-    check_hard_deny_shell_payload(command, extra_deny_paths, None, 0)
+    check_hard_deny_shell_payload(command, cwd, extra_deny_paths, workspace_root, None, 0)
 }
 
 fn is_ps_exec_token(raw_lower: &str, head_stem: &str) -> bool {
@@ -480,7 +616,9 @@ fn token_contains_ps_download(tok: &str) -> bool {
 
 fn check_hard_deny_shell_payload(
     command: &str,
+    cwd: Option<&str>,
     extra_deny_paths: &[String],
+    workspace_root: Option<&str>,
     forced_dialect: Option<ShellDialect>,
     depth: u8,
 ) -> Option<(String, String)> {
@@ -488,8 +626,20 @@ fn check_hard_deny_shell_payload(
         return None;
     }
     for target in extract_shell_redirect_targets_with_forced(command, forced_dialect) {
-        if let Some(hit) = match_sensitive_path(&target, extra_deny_paths) {
+        if let Some(hit) =
+            match_sensitive_path_with_workspace(&target, extra_deny_paths, workspace_root)
+        {
             return Some(hit);
+        }
+        if let Some(dir) = cwd {
+            let composed = compose_cwd_path(Some(dir), &target);
+            if !composed.is_empty() && composed != target {
+                if let Some(hit) =
+                    match_sensitive_path_with_workspace(&composed, extra_deny_paths, workspace_root)
+                {
+                    return Some(hit);
+                }
+            }
         }
     }
 
@@ -552,14 +702,18 @@ fn check_hard_deny_shell_payload(
         if let Some(reason) = check_hard_deny_tokens(&token_refs) {
             return Some(("hard_deny.shell".to_string(), reason));
         }
-        if let Some(hit) = check_hard_deny_sensitive_args(&token_refs, extra_deny_paths) {
+        if let Some(hit) =
+            check_hard_deny_sensitive_args(&token_refs, cwd, extra_deny_paths, workspace_root)
+        {
             return Some(hit);
         }
         for (inner_dialect, payload) in extract_shell_interpreter_payloads_with_dialect(&token_refs)
         {
             if let Some(hit) = check_hard_deny_shell_payload(
                 payload,
+                cwd,
                 extra_deny_paths,
+                workspace_root,
                 Some(inner_dialect),
                 depth + 1,
             ) {

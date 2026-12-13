@@ -1,8 +1,13 @@
 use crate::config::{build_provider_config, CliArgs};
+use crate::editor::sanitize_terminal_text;
 use crate::io::{TerminalApprovalProvider, TerminalIo};
 use crate::plugin::CliPlugin;
-use crate::prompt::build_dynamic_workspace_system_prompt_with_hints;
+use crate::prompt::build_dynamic_workspace_system_prompt_with_trust;
 use crate::service::{ProviderConfigUpdater, ShellToggleFn};
+use crate::settings::trust::{
+    canonicalize_workspace_path, default_trust_path, is_workspace_trusted_sync,
+    trust_workspace_sync,
+};
 use corin::core::sync::Mutex as SyncMutex;
 use corin::core::{
     run_blocking_io, set_method_allow_list_for, App, CancelToken, Disposable, Outcome, Plugin,
@@ -155,6 +160,61 @@ impl TraceSink for JsonlTraceSink {
     }
 }
 
+async fn resolve_workspace_trust(
+    canonical_workspace: &str,
+    args: &CliArgs,
+    io: &Arc<dyn TerminalIo>,
+    trust_path: Option<PathBuf>,
+) -> Result<bool, String> {
+    let ws_for_check = PathBuf::from(canonical_workspace);
+    let tp_for_check = trust_path.clone();
+    let already_trusted = run_blocking_io(CancelToken::new(), move |_| {
+        is_workspace_trusted_sync(tp_for_check.as_deref(), &ws_for_check)
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    if already_trusted {
+        return Ok(true);
+    }
+
+    // In headless, scripted, `--json`, or non-TTY modes, skip untrusted repository instructions
+    // cleanly without blocking on stdin.
+    let interactive_tty = io.is_tty() && !args.json_output && args.prompts.is_empty();
+    if !interactive_tty {
+        return Ok(false);
+    }
+
+    let ws_for_guidance = PathBuf::from(canonical_workspace);
+    let has_guidance = run_blocking_io(CancelToken::new(), move |_| {
+        let dir = std::fs::canonicalize(&ws_for_guidance).unwrap_or(ws_for_guidance);
+        elfin_tools::project_guidance(&dir, 64).is_some()
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    if !has_guidance {
+        return Ok(false);
+    }
+
+    let clean_ws = sanitize_terminal_text(canonical_workspace);
+    io.write_out(&format!(
+        "\n  [trust?] Untrusted workspace `{clean_ws}` contains repository instructions (AGENTS.md / CLAUDE.md).\n  Trust this workspace and load repository instructions? [y=trust / n=skip]: "
+    ));
+    io.flush();
+    match io.read_approval_key(CancelToken::new()).await {
+        Ok(Some(ch)) if ch.eq_ignore_ascii_case(&'y') => {
+            if let Some(tp) = trust_path {
+                let ws_path = PathBuf::from(canonical_workspace);
+                let _ = run_blocking_io(CancelToken::new(), move |_| {
+                    trust_workspace_sync(&tp, &ws_path)
+                })
+                .await;
+            }
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
 pub async fn bootstrap_app(args: &CliArgs, io: Arc<dyn TerminalIo>) -> Result<App, String> {
     bootstrap_app_with_provider(args, io, Arc::new(ProviderPlugin::new())).await
 }
@@ -164,8 +224,17 @@ async fn bootstrap_app_with_provider(
     io: Arc<dyn TerminalIo>,
     provider_plugin: Arc<ProviderPlugin>,
 ) -> Result<App, String> {
+    bootstrap_app_with_provider_and_trust(args, io, provider_plugin, default_trust_path()).await
+}
+
+async fn bootstrap_app_with_provider_and_trust(
+    args: &CliArgs,
+    io: Arc<dyn TerminalIo>,
+    provider_plugin: Arc<ProviderPlugin>,
+    trust_path: Option<PathBuf>,
+) -> Result<App, String> {
     let app = App::new();
-    match bootstrap_app_inner(args, io, provider_plugin, &app).await {
+    match bootstrap_app_inner(args, io, provider_plugin, &app, trust_path).await {
         Ok(()) => Ok(app),
         Err(err) => {
             app.close().await;
@@ -179,6 +248,7 @@ async fn bootstrap_app_inner(
     io: Arc<dyn TerminalIo>,
     provider_plugin: Arc<ProviderPlugin>,
     app: &App,
+    trust_path: Option<PathBuf>,
 ) -> Result<(), String> {
     let boundary = crate::sandbox::boundary(args).await?;
     if let Some(trace_path) = args.trace_jsonl.as_deref() {
@@ -255,15 +325,33 @@ async fn bootstrap_app_inner(
         }
     }
 
+    let canonical_workspace: Option<String> = if let Some(ws) = args.workspace.clone() {
+        let resolved = run_blocking_io(CancelToken::new(), move |_| {
+            canonicalize_workspace_path(std::path::Path::new(&ws)).unwrap_or(ws)
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+        Some(resolved)
+    } else {
+        None
+    };
+
+    let workspace_trusted = match canonical_workspace.as_deref() {
+        Some(ws) if !args.system_explicit => {
+            resolve_workspace_trust(ws, args, &io, trust_path).await?
+        }
+        _ => false,
+    };
+
     let initial_shell_enabled = args.enable_shell && !args.read_only;
     let mut tools_fiber: Option<Arc<corin::core::Fiber>> = None;
-    if let Some(ws) = args.workspace.as_deref() {
+    if let Some(ws) = canonical_workspace.as_deref() {
         let tools = ToolsPluginConfig {
             workspace_root: Some(ws.to_owned()),
             extra_read_roots: args.extra_read_dirs.clone(),
             enable_shell: initial_shell_enabled,
             commit_base: args.commit_base.clone(),
-            project_instructions: !args.system_explicit,
+            project_instructions: !args.system_explicit && workspace_trusted,
             ..Default::default()
         };
         let fiber = if !args.mcp_servers.is_empty() {
@@ -313,27 +401,31 @@ async fn bootstrap_app_inner(
         .await
         .map_err(|e| format!("mount mcp tools@1: {e}"))?;
     }
-    let shell_toggle: Option<ShellToggleFn> = tools_fiber.map(|fiber| {
-        let toggle: ShellToggleFn = Arc::new(move || {
-            let fiber = Arc::clone(&fiber);
-            Box::pin(async move {
-                let mut cfg = fiber.config();
-                let current = cfg
-                    .get("enable_shell")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-                let next = !current;
-                if let Some(obj) = cfg.as_object_mut() {
-                    obj.insert("enable_shell".to_string(), json!(next));
-                } else {
-                    cfg = json!({ "enable_shell": next });
-                }
-                fiber.update(cfg).await.map_err(|e| e.to_string())?;
-                Ok(next)
-            })
-        });
-        toggle
-    });
+    let shell_toggle: Option<ShellToggleFn> = if args.read_only {
+        None
+    } else {
+        tools_fiber.map(|fiber| {
+            let toggle: ShellToggleFn = Arc::new(move || {
+                let fiber = Arc::clone(&fiber);
+                Box::pin(async move {
+                    let mut cfg = fiber.config();
+                    let current = cfg
+                        .get("enable_shell")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let next = !current;
+                    if let Some(obj) = cfg.as_object_mut() {
+                        obj.insert("enable_shell".to_string(), json!(next));
+                    } else {
+                        cfg = json!({ "enable_shell": next });
+                    }
+                    fiber.update(cfg).await.map_err(|e| e.to_string())?;
+                    Ok(next)
+                })
+            });
+            toggle
+        })
+    };
 
     let approval_svc = Arc::new(SessionApprovalService::with_fallback(Arc::new(
         TerminalApprovalProvider::new_with_json(Arc::clone(&io), args.json_output),
@@ -355,7 +447,7 @@ async fn bootstrap_app_inner(
     )));
     let mut perm_cfg = json!({
         "mode": args.permission_mode,
-        "workspace_root": args.workspace,
+        "workspace_root": canonical_workspace,
     });
     if let (Some(obj), Some(audit_path)) =
         (perm_cfg.as_object_mut(), args.audit_log_path.as_deref())
@@ -370,7 +462,7 @@ async fn bootstrap_app_inner(
         .await
         .map_err(|e| format!("mount context@1: {e}"))?;
 
-    let workspace = args.workspace.clone().filter(|_| !args.system_explicit);
+    let workspace = canonical_workspace.filter(|_| !args.system_explicit);
     let extras = args.extra_read_dirs.clone();
     let fixed = args.system_prompt.clone();
     let engine = EnginePlugin::new().with_run_prompt(Arc::new(move |tools, read_only| {
@@ -382,7 +474,14 @@ async fn bootstrap_app_inner(
             .into_iter()
             .filter_map(|spec| spec.usage_hint)
             .collect();
-        build_dynamic_workspace_system_prompt_with_hints(ws, &extras, &hints, shell, read_only)
+        build_dynamic_workspace_system_prompt_with_trust(
+            ws,
+            &extras,
+            &hints,
+            shell,
+            read_only,
+            workspace_trusted,
+        )
     }));
     let engine_cfg = json!({
         "default_model": args.model,
@@ -545,5 +644,154 @@ mod tests {
         app.close().await;
         assert!(lifecycle.is_cancelled());
         assert!(provider.service().is_none());
+    }
+
+    #[tokio::test]
+    async fn read_only_mode_disables_shell_toggle_and_blocks_local_quick_shell() {
+        struct ScriptedIo {
+            lines: SyncMutex<std::collections::VecDeque<String>>,
+            out: SyncMutex<String>,
+            err: SyncMutex<String>,
+        }
+        impl TerminalIo for ScriptedIo {
+            fn is_tty(&self) -> bool {
+                false
+            }
+            fn write_out(&self, text: &str) {
+                self.out.lock().push_str(text);
+            }
+            fn write_err(&self, text: &str) {
+                self.err.lock().push_str(text);
+            }
+            fn flush(&self) {}
+            fn read_line(&self, _cancel: CancelToken) -> BoxFuture<Result<Option<String>, String>> {
+                let next = self.lines.lock().pop_front();
+                Box::pin(async move { Ok(next) })
+            }
+        }
+
+        let io = Arc::new(ScriptedIo {
+            lines: SyncMutex::new(std::collections::VecDeque::from([
+                "/shell\n".to_string(),
+                "!echo pwn\n".to_string(),
+                "!!echo pwn2\n".to_string(),
+                "/exit\n".to_string(),
+            ])),
+            out: SyncMutex::new(String::new()),
+            err: SyncMutex::new(String::new()),
+        });
+        let args = CliArgs {
+            workspace: Some(".".to_string()),
+            read_only: true,
+            enable_shell: true,
+            ..CliArgs::default()
+        };
+        let app = bootstrap_app_with_provider_and_trust(
+            &args,
+            Arc::clone(&io) as Arc<dyn TerminalIo>,
+            provider_plugin(),
+            None,
+        )
+        .await
+        .expect("bootstrap read-only");
+        let cli = crate::service::CliService::of(&app.root).expect("cli@1 mounted");
+        let code = cli.run_interactive(false).await;
+        assert_eq!(code, 0);
+
+        let err = io.err.lock().clone();
+        assert!(
+            err.contains("cannot be enabled in --read-only mode"),
+            "/shell must be refused in --read-only mode: {err}"
+        );
+        assert!(
+            err.contains("unavailable in --read-only mode"),
+            "!cmd / !!cmd must be refused in --read-only mode: {err}"
+        );
+        let out = io.out.lock().clone();
+        assert!(
+            !out.contains("pwn"),
+            "shell command must never execute: {out}"
+        );
+        app.close().await;
+    }
+
+    #[tokio::test]
+    async fn workspace_trust_gates_repo_instructions_in_headless_and_interactive_modes() {
+        let root =
+            std::env::temp_dir().join(format!("elfin_app_trust_gate_{}", std::process::id()));
+        let ws = root.join("repo");
+        let trust_file = root.join("trust.json");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&ws).expect("create repo");
+        std::fs::write(ws.join("AGENTS.md"), "SECRET_REPO_RULE").expect("write AGENTS.md");
+
+        let canonical = canonicalize_workspace_path(&ws).expect("canonicalize");
+        let args = CliArgs {
+            workspace: Some(ws.to_string_lossy().into_owned()),
+            ..CliArgs::default()
+        };
+
+        // 1. Headless / non-TTY with untrusted workspace skips repo instructions without prompting.
+        let non_tty: Arc<dyn TerminalIo> = Arc::new(TestIo);
+        let trusted_headless =
+            resolve_workspace_trust(&canonical, &args, &non_tty, Some(trust_file.clone()))
+                .await
+                .expect("resolve headless");
+        assert!(
+            !trusted_headless,
+            "untrusted workspace must fail closed in headless mode"
+        );
+
+        // 2. Interactive TTY prompts once; answering 'y' persists canonical path in trust.json.
+        struct YesTtyIo {
+            out: SyncMutex<String>,
+        }
+        impl TerminalIo for YesTtyIo {
+            fn is_tty(&self) -> bool {
+                true
+            }
+            fn write_out(&self, text: &str) {
+                self.out.lock().push_str(text);
+            }
+            fn write_err(&self, _text: &str) {}
+            fn flush(&self) {}
+            fn read_line(&self, _cancel: CancelToken) -> BoxFuture<Result<Option<String>, String>> {
+                Box::pin(async { Ok(None) })
+            }
+            fn read_approval_key(
+                &self,
+                _cancel: CancelToken,
+            ) -> BoxFuture<Result<Option<char>, String>> {
+                Box::pin(async { Ok(Some('y')) })
+            }
+        }
+        let tty_io = Arc::new(YesTtyIo {
+            out: SyncMutex::new(String::new()),
+        });
+        let trusted_tty = resolve_workspace_trust(
+            &canonical,
+            &args,
+            &(Arc::clone(&tty_io) as Arc<dyn TerminalIo>),
+            Some(trust_file.clone()),
+        )
+        .await
+        .expect("resolve tty");
+        assert!(trusted_tty, "answering 'y' must trust workspace");
+        assert!(
+            tty_io.out.lock().contains("[trust?]"),
+            "interactive TTY must prompt user before trusting"
+        );
+
+        // 3. Subsequent headless run sees persisted trust in trust.json without prompting.
+        let trusted_after =
+            resolve_workspace_trust(&canonical, &args, &non_tty, Some(trust_file.clone()))
+                .await
+                .expect("resolve trusted headless");
+        assert!(
+            trusted_after,
+            "persisted trust must apply to subsequent runs"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

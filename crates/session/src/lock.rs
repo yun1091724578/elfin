@@ -7,7 +7,7 @@
 use crate::error::{SessionStoreError, SessionStoreResult};
 use corin::core::CancelToken;
 use std::fs::{File, OpenOptions};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 const INITIAL_BACKOFF_MS: u64 = 2;
@@ -16,11 +16,93 @@ const MAX_BACKOFF_MS: u64 = 10;
 /// RAII guard holding an OS-level exclusive file lock on a session `.lock` file.
 pub(crate) struct FileLockGuard {
     file: File,
+    path: PathBuf,
+}
+
+impl FileLockGuard {
+    /// Release this lock and safely unlink the `.lock` sidecar if `session_path` no longer exists
+    /// and no other writer is using the lock.
+    ///
+    /// - On Unix, the sidecar is unlinked *while still holding* `flock` (safe because
+    ///   [`acquire_exclusive_lock`] verifies `(dev, ino)` against `stat(lock_path)` after locking).
+    /// - On Windows, the lock is dropped first and the sidecar is only removed via an exclusive
+    ///   `share_mode(0)` + `FILE_FLAG_DELETE_ON_CLOSE` open so an active waiter is never disturbed.
+    pub(crate) fn release_and_prune_if_unused(self, session_path: &Path) {
+        #[cfg(unix)]
+        {
+            if !session_path.exists() {
+                let _ = std::fs::remove_file(&self.path);
+            }
+            drop(self);
+        }
+        #[cfg(windows)]
+        {
+            let lock_path = self.path.clone();
+            drop(self);
+            if !session_path.exists() {
+                sys::try_delete_idle_lock(&lock_path);
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = session_path;
+            drop(self);
+        }
+    }
 }
 
 impl Drop for FileLockGuard {
     fn drop(&mut self) {
         sys::unlock(&self.file);
+    }
+}
+
+fn open_lock_file(lock_path: &Path, cancel: &CancelToken) -> SessionStoreResult<File> {
+    let mut backoff_ms = INITIAL_BACKOFF_MS;
+    #[cfg(windows)]
+    let mut access_denied_retries = 0u8;
+    loop {
+        if cancel.is_cancelled() {
+            return Err(SessionStoreError::Cancelled(
+                "session lock acquisition cancelled".to_string(),
+            ));
+        }
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(lock_path) {
+            Ok(file) => return Ok(file),
+            Err(e) => {
+                #[cfg(windows)]
+                {
+                    const ERROR_SHARING_VIOLATION: i32 = 32;
+                    const ERROR_ACCESS_DENIED: i32 = 5;
+                    match e.raw_os_error() {
+                        Some(ERROR_SHARING_VIOLATION) => {
+                            std::thread::sleep(Duration::from_millis(backoff_ms));
+                            backoff_ms = (backoff_ms.saturating_mul(2)).min(MAX_BACKOFF_MS);
+                            continue;
+                        }
+                        Some(ERROR_ACCESS_DENIED) if access_denied_retries < 5 => {
+                            access_denied_retries += 1;
+                            std::thread::sleep(Duration::from_millis(backoff_ms));
+                            backoff_ms = (backoff_ms.saturating_mul(2)).min(MAX_BACKOFF_MS);
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+                let _ = &mut backoff_ms;
+                return Err(SessionStoreError::Io(format!(
+                    "open session lock file `{}` failed: {e}",
+                    lock_path.display()
+                )));
+            }
+        }
     }
 }
 
@@ -36,37 +118,37 @@ pub(crate) fn acquire_exclusive_lock(
         ));
     }
 
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(lock_path)
-        .map_err(|e| {
-            SessionStoreError::Io(format!(
-                "open session lock file `{}` failed: {e}",
-                lock_path.display()
-            ))
-        })?;
-
     let mut backoff_ms = INITIAL_BACKOFF_MS;
     loop {
-        if cancel.is_cancelled() {
-            return Err(SessionStoreError::Cancelled(
-                "session lock wait cancelled".to_string(),
-            ));
-        }
-        match sys::try_lock_exclusive(&file) {
-            Ok(true) => return Ok(FileLockGuard { file }),
-            Ok(false) => {
-                std::thread::sleep(Duration::from_millis(backoff_ms));
-                backoff_ms = (backoff_ms.saturating_mul(2)).min(MAX_BACKOFF_MS);
+        let file = open_lock_file(lock_path, cancel)?;
+        loop {
+            if cancel.is_cancelled() {
+                return Err(SessionStoreError::Cancelled(
+                    "session lock wait cancelled".to_string(),
+                ));
             }
-            Err(e) => {
-                return Err(SessionStoreError::Io(format!(
-                    "lock session file `{}` failed: {e}",
-                    lock_path.display()
-                )));
+            match sys::try_lock_exclusive(&file) {
+                Ok(true) => {
+                    if !sys::locked_file_matches_path(&file, lock_path) {
+                        sys::unlock(&file);
+                        drop(file);
+                        break;
+                    }
+                    return Ok(FileLockGuard {
+                        file,
+                        path: lock_path.to_path_buf(),
+                    });
+                }
+                Ok(false) => {
+                    std::thread::sleep(Duration::from_millis(backoff_ms));
+                    backoff_ms = (backoff_ms.saturating_mul(2)).min(MAX_BACKOFF_MS);
+                }
+                Err(e) => {
+                    return Err(SessionStoreError::Io(format!(
+                        "lock session file `{}` failed: {e}",
+                        lock_path.display()
+                    )));
+                }
             }
         }
     }
@@ -157,6 +239,20 @@ mod sys {
             let _ = UnlockFileEx(file.as_raw_handle(), 0, 1, 0, &mut overlapped);
         }
     }
+
+    pub(super) fn try_delete_idle_lock(lock_path: &std::path::Path) {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+        let _ = std::fs::OpenOptions::new()
+            .write(true)
+            .share_mode(0)
+            .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
+            .open(lock_path);
+    }
+
+    pub(super) fn locked_file_matches_path(_file: &File, _lock_path: &std::path::Path) -> bool {
+        true
+    }
 }
 
 #[cfg(unix)]
@@ -196,6 +292,17 @@ mod sys {
         unsafe {
             let _ = flock(file.as_raw_fd(), LOCK_UN);
         }
+    }
+
+    pub(super) fn locked_file_matches_path(file: &File, lock_path: &std::path::Path) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        let Ok(fd_meta) = file.metadata() else {
+            return false;
+        };
+        let Ok(path_meta) = std::fs::metadata(lock_path) else {
+            return false;
+        };
+        fd_meta.dev() == path_meta.dev() && fd_meta.ino() == path_meta.ino()
     }
 }
 

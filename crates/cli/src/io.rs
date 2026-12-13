@@ -1,9 +1,8 @@
-#[cfg(unix)]
-use crate::editor::is_raw_mode_active;
 use crate::editor::{
-    display_width, inspect_folds_crossterm, read_prompt_crossterm, read_secret_line_crossterm,
-    read_single_approval_key_crossterm, select_menu_crossterm, watch_interrupt_crossterm,
-    watch_interrupt_or_steer_crossterm, FoldInspectEntry, PromptOutcome,
+    display_width, flush_coordinated, inspect_folds_crossterm, read_prompt_crossterm_with_prefill,
+    read_secret_line_crossterm, read_single_approval_key_crossterm, select_menu_crossterm,
+    watch_interrupt_crossterm, watch_interrupt_or_steer_crossterm, write_stderr_coordinated,
+    write_stdout_coordinated, FoldInspectEntry, LiveControlSync, PromptOutcome, PromptReadParams,
 };
 use crate::markdown::sanitize_terminal_text;
 use corin::core::sync::{Condvar, Mutex};
@@ -12,10 +11,9 @@ use corin::core::{BoxFuture, CancelToken};
 use elfin_engine::{
     ApprovalDecision, ApprovalProvider, EngineError, EngineResult, ToolCallContext,
 };
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, IsTerminal};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 pub trait TerminalIo: Send + Sync {
     fn is_tty(&self) -> bool;
@@ -92,6 +90,12 @@ pub trait TerminalIo: Send + Sync {
     fn set_interrupt_watch_paused(&self, _paused: bool) {}
 
     fn wait_interrupt_watch_not_in_raw(&self) {}
+
+    fn take_pending_steer_draft(&self) -> Option<String> {
+        None
+    }
+
+    fn set_prompt_prefill(&self, _draft: Option<String>) {}
 }
 
 struct InterruptWatchPauseGuard {
@@ -116,6 +120,9 @@ impl Drop for InterruptWatchPauseGuard {
 pub struct StdTerminalIo {
     interrupt_paused: Arc<AtomicBool>,
     watcher_in_raw: Arc<(Mutex<bool>, Condvar)>,
+    stdin_lock: Arc<Mutex<()>>,
+    pending_steer_draft: Arc<Mutex<Option<String>>>,
+    prompt_prefill: Arc<Mutex<Option<String>>>,
 }
 
 impl StdTerminalIo {
@@ -147,44 +154,15 @@ impl TerminalIo for StdTerminalIo {
     }
 
     fn write_out(&self, text: &str) {
-        #[cfg(unix)]
-        if is_raw_mode_active() && text.contains('\n') {
-            let mut normalized = String::with_capacity(text.len() + 8);
-            let mut prev_cr = false;
-            for ch in text.chars() {
-                if ch == '\n' && !prev_cr {
-                    normalized.push('\r');
-                }
-                normalized.push(ch);
-                prev_cr = ch == '\r';
-            }
-            print!("{normalized}");
-            return;
-        }
-        print!("{text}");
+        write_stdout_coordinated(text);
     }
 
     fn write_err(&self, text: &str) {
-        #[cfg(unix)]
-        if is_raw_mode_active() && text.contains('\n') {
-            let mut normalized = String::with_capacity(text.len() + 8);
-            let mut prev_cr = false;
-            for ch in text.chars() {
-                if ch == '\n' && !prev_cr {
-                    normalized.push('\r');
-                }
-                normalized.push(ch);
-                prev_cr = ch == '\r';
-            }
-            eprint!("{normalized}");
-            return;
-        }
-        eprint!("{text}");
+        write_stderr_coordinated(text);
     }
 
     fn flush(&self) {
-        let _ = io::stdout().flush();
-        let _ = io::stderr().flush();
+        flush_coordinated();
     }
 
     fn read_line(&self, cancel: CancelToken) -> BoxFuture<Result<Option<String>, String>> {
@@ -235,9 +213,23 @@ impl TerminalIo for StdTerminalIo {
         let hist = history.to_vec();
         let cmds = slash_cmds.to_vec();
         let files = workspace_files.to_vec();
+        let initial_draft = self.prompt_prefill.lock().take();
+        let stdin_lock = Arc::clone(&self.stdin_lock);
         Box::pin(async move {
             match run_blocking_io(cancel.clone(), move |c| {
-                read_prompt_crossterm(&prefix, prompt_cols, &hint, &hist, &cmds, &files, c)
+                let _stdin_guard = stdin_lock.lock();
+                read_prompt_crossterm_with_prefill(
+                    &PromptReadParams {
+                        prompt_prefix: &prefix,
+                        prompt_cols,
+                        mode_hint: &hint,
+                        history: &hist,
+                        slash_cmds: &cmds,
+                        workspace_files: &files,
+                        initial_draft: initial_draft.as_deref(),
+                    },
+                    c,
+                )
             })
             .await
             {
@@ -255,8 +247,14 @@ impl TerminalIo for StdTerminalIo {
         if !self.is_tty() {
             return self.read_line(cancel);
         }
+        let stdin_lock = Arc::clone(&self.stdin_lock);
         Box::pin(async move {
-            match run_blocking_io(cancel.clone(), read_secret_line_crossterm).await {
+            match run_blocking_io(cancel.clone(), move |c| {
+                let _stdin_guard = stdin_lock.lock();
+                read_secret_line_crossterm(c)
+            })
+            .await
+            {
                 Ok(res) => res,
                 Err(
                     BlockingError::CancelledBeforeStart(msg)
@@ -273,8 +271,10 @@ impl TerminalIo for StdTerminalIo {
                 Err("interactive approval unavailable on non-TTY stdin (use --permission-mode bypass or --dangerously-skip-permissions)".to_string())
             });
         }
+        let stdin_lock = Arc::clone(&self.stdin_lock);
         Box::pin(async move {
             match run_blocking_io(cancel.clone(), move |c| {
+                let _stdin_guard = stdin_lock.lock();
                 read_single_approval_key_crossterm(c)
             })
             .await
@@ -300,8 +300,10 @@ impl TerminalIo for StdTerminalIo {
         }
         let title = title.to_string();
         let items = items.to_vec();
+        let stdin_lock = Arc::clone(&self.stdin_lock);
         Box::pin(async move {
             match run_blocking_io(cancel.clone(), move |c| {
+                let _stdin_guard = stdin_lock.lock();
                 select_menu_crossterm(&title, &items, c)
             })
             .await
@@ -326,8 +328,10 @@ impl TerminalIo for StdTerminalIo {
             return Box::pin(async { Ok(()) });
         }
         let title = title.to_string();
+        let stdin_lock = Arc::clone(&self.stdin_lock);
         Box::pin(async move {
             match run_blocking_io(cancel.clone(), move |c| {
+                let _stdin_guard = stdin_lock.lock();
                 inspect_folds_crossterm(&title, &entries, c)
             })
             .await
@@ -344,29 +348,32 @@ impl TerminalIo for StdTerminalIo {
 
     fn set_interrupt_watch_paused(&self, paused: bool) {
         self.interrupt_paused.store(paused, Ordering::Release);
+        let _guard = self.watcher_in_raw.0.lock();
+        self.watcher_in_raw.1.notify_all();
     }
 
     fn wait_interrupt_watch_not_in_raw(&self) {
-        let deadline = Instant::now() + Duration::from_millis(250);
         let mut guard = self.watcher_in_raw.0.lock();
         while *guard {
-            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
-                break;
-            };
-            let (g, wait_res) = self.watcher_in_raw.1.wait_timeout(guard, rem);
-            guard = g;
-            if wait_res.timed_out() {
-                break;
-            }
+            guard = self.watcher_in_raw.1.wait(guard);
         }
+    }
+
+    fn take_pending_steer_draft(&self) -> Option<String> {
+        self.pending_steer_draft.lock().take()
+    }
+
+    fn set_prompt_prefill(&self, draft: Option<String>) {
+        *self.prompt_prefill.lock() = draft.filter(|s| !s.is_empty());
     }
 
     fn watch_interrupt(&self, cancel: CancelToken, stop: Arc<AtomicBool>) -> BoxFuture<()> {
         let paused = Arc::clone(&self.interrupt_paused);
         let watcher_in_raw = Arc::clone(&self.watcher_in_raw);
+        let stdin_lock = Arc::clone(&self.stdin_lock);
         Box::pin(async move {
             let _ = run_blocking_io(CancelToken::new(), move |_| {
-                watch_interrupt_crossterm(&cancel, &stop, &paused, &watcher_in_raw);
+                watch_interrupt_crossterm(&cancel, &stop, &paused, &watcher_in_raw, &stdin_lock);
             })
             .await;
         })
@@ -380,14 +387,20 @@ impl TerminalIo for StdTerminalIo {
     ) -> BoxFuture<()> {
         let paused = Arc::clone(&self.interrupt_paused);
         let watcher_in_raw = Arc::clone(&self.watcher_in_raw);
+        let stdin_lock = Arc::clone(&self.stdin_lock);
+        let pending_draft = Arc::clone(&self.pending_steer_draft);
         Box::pin(async move {
             let _ = run_blocking_io(CancelToken::new(), move |_| {
                 watch_interrupt_or_steer_crossterm(
                     &cancel,
-                    &stop,
-                    &paused,
-                    &watcher_in_raw,
-                    Some(&steer_tx),
+                    &LiveControlSync {
+                        stop: &stop,
+                        paused: &paused,
+                        watcher_in_raw: &watcher_in_raw,
+                        stdin_lock: &stdin_lock,
+                        steer_tx: Some(&steer_tx),
+                        pending_draft: Some(&pending_draft),
+                    },
                 );
             })
             .await;

@@ -4,8 +4,9 @@
 use crate::classifier::{classify_tool_call, AutoClassifierCache, ClassifierVerdict};
 use crate::config::{validate_config, PermissionPluginConfig};
 use crate::rules::{
-    check_hard_deny, extract_target_domain, extract_target_paths, is_safe_readonly_shell_command,
-    is_workspace_edit_only, rule_matches_with_context, suggest_least_privilege_rules,
+    check_hard_deny_with_workspace, extract_target_domain, extract_target_paths,
+    is_safe_readonly_shell_command_with_workspace, is_workspace_edit_only_with_workspace,
+    rule_matches_with_context, suggest_least_privilege_rules,
 };
 use crate::store::{DecisionTokenStore, SessionRuleStore};
 use corin::core::sync::{Mutex, RwLock};
@@ -186,9 +187,12 @@ fn evaluate_policy(
     input: &PolicyInput<'_>,
 ) -> PolicyVerdict {
     // 1. Hard Deny (non-bypassable by ANY mode, including `bypass_permissions` and session rules).
-    if let Some((rule_id, reason)) =
-        check_hard_deny(input.tool_name, input.arguments, &cfg.hard_deny_paths)
-    {
+    if let Some((rule_id, reason)) = check_hard_deny_with_workspace(
+        input.tool_name,
+        input.arguments,
+        &cfg.hard_deny_paths,
+        cfg.workspace_root.as_deref(),
+    ) {
         return PolicyVerdict::Deny {
             code: "permission.hard_deny",
             reason,
@@ -263,7 +267,11 @@ fn evaluate_policy(
     //    at L0 (0ms, 0 tokens). Arbitrary string shell commands never qualify for L0.
     if cfg.auto_allow_readonly_shell
         && input.tool_name == "shell"
-        && is_safe_readonly_shell_command(input.arguments, &cfg.hard_deny_paths)
+        && is_safe_readonly_shell_command_with_workspace(
+            input.arguments,
+            &cfg.hard_deny_paths,
+            cfg.workspace_root.as_deref(),
+        )
     {
         return PolicyVerdict::Allow {
             rule_id: "builtin.readonly_shell".to_string(),
@@ -272,8 +280,13 @@ fn evaluate_policy(
     }
 
     // 8. Non-destructive builtin workspace file edits (`edit_file`, `write_file`, `apply_patch`
-    //    without deletions) are auto-allowed at L0 in both `auto` and `accept_edits` modes.
-    if is_workspace_edit_only(input.tool_name, input.arguments, input.annotations) {
+    //    without deletions/moves or build/CI trigger files) are auto-allowed at L0.
+    if is_workspace_edit_only_with_workspace(
+        input.tool_name,
+        input.arguments,
+        input.annotations,
+        cfg.workspace_root.as_deref(),
+    ) {
         return PolicyVerdict::Allow {
             rule_id: match cfg.mode {
                 PermissionMode::Auto => "mode.auto.workspace_edit".to_string(),
@@ -401,7 +414,16 @@ impl PermissionService {
         args: &Value,
     ) -> Option<(String, String)> {
         let cfg = self.config.read();
-        check_hard_deny(tool_name, args, &cfg.hard_deny_paths)
+        check_hard_deny_with_workspace(
+            tool_name,
+            args,
+            &cfg.hard_deny_paths,
+            cfg.workspace_root.as_deref(),
+        )
+    }
+
+    pub(crate) fn invalidate_classifier_cache(&self, session_id: &str) {
+        self.classifier_cache.lock().clear_session(session_id);
     }
 
     /// Non-interactive fallback policy check for L2 enforcement when no decision token was
@@ -422,7 +444,14 @@ impl PermissionService {
             consecutive_identical_calls: 0,
         };
         match self.evaluate_and_consume(&cfg, session_id, &input) {
-            PolicyVerdict::Allow { .. } => Ok(()),
+            PolicyVerdict::Allow { rule_id, .. } => {
+                if rule_id != "builtin.readonly_shell" {
+                    if let Some(sid) = session_id {
+                        self.classifier_cache.lock().clear_session(sid);
+                    }
+                }
+                Ok(())
+            }
             PolicyVerdict::Deny { code, reason, .. } => Err((code.to_string(), reason)),
             PolicyVerdict::NeedsApproval { .. } | PolicyVerdict::NeedsAutoClassify { .. } => Err((
                 "permission.missing_decision_token".to_string(),
@@ -524,6 +553,9 @@ impl PermissionService {
         let (suggested_rules, risk_reason) =
             match self.evaluate_and_consume(&cfg, Some(&req.session_id), &input) {
                 PolicyVerdict::Allow { rule_id, .. } => {
+                    if !req.read_only && rule_id != "builtin.readonly_shell" {
+                        self.classifier_cache.lock().clear_session(&req.session_id);
+                    }
                     let tok = self.tokens.issue(
                         Some(req.session_id.clone()),
                         &req.tool_name,
@@ -596,7 +628,13 @@ impl PermissionService {
                     }
                     match classify_tool_call(&self.plugin_ctx, &cfg, &req, ctx).await {
                         ClassifierVerdict::Safe { reason } => {
-                            self.classifier_cache.lock().insert(cache_key, reason);
+                            {
+                                let mut cache = self.classifier_cache.lock();
+                                if !req.read_only {
+                                    cache.clear_session(&req.session_id);
+                                }
+                                cache.insert(cache_key, reason);
+                            }
                             let tok = self.tokens.issue(
                                 Some(req.session_id.clone()),
                                 &req.tool_name,
@@ -706,6 +744,9 @@ impl PermissionService {
                     });
                 }
                 if resp.approved {
+                    if !req.read_only {
+                        self.classifier_cache.lock().clear_session(&req.session_id);
+                    }
                     let mut granted_rule_id = None;
                     if let Some(rule) = resp.granted_rule {
                         if !rule.id.trim().is_empty()

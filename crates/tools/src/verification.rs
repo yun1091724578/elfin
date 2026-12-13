@@ -14,6 +14,29 @@ use tokio::time::{Duration, Instant};
 /// Shared usage guidance for Git workspaces when the shell tool is enabled.
 pub const GIT_CHECK_GUIDANCE: &str = "For Git comparisons record the initial full SHA. Use shell argv with baseline_commit (disposable clone, never stash/checkout) or delivery_base (requested commit check), relative paths, and verified import origins. Commit scoped verified work before extra exploration, preserve unrelated edits, and recheck status after changes.";
 
+/// GitSpawn defense-in-depth config overrides injected before every internal `git` subcommand
+/// (`clone --local`, `checkout`, `status`) so malicious `.git/config` hooks, fsmonitor daemons,
+/// pagers, external diff drivers, or smudge filters never execute on untrusted repositories.
+const HARDENED_GIT_CONFIG_ARGS: &[&str] = &[
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "core.pager=cat",
+    "-c",
+    "diff.external=",
+    "-c",
+    "filter.*.smudge=",
+];
+
+fn hardened_git_argv<'a>(subcommand_args: &[&'a str]) -> Vec<&'a str> {
+    let mut argv = Vec::with_capacity(HARDENED_GIT_CONFIG_ARGS.len() + subcommand_args.len());
+    argv.extend_from_slice(HARDENED_GIT_CONFIG_ARGS);
+    argv.extend_from_slice(subcommand_args);
+    argv
+}
+
 fn fail(reason: impl Into<String>) -> ToolExecOutcome {
     ToolExecOutcome::Completed(ToolExecutionOutput::err_text(reason.into()))
 }
@@ -80,37 +103,29 @@ impl Check<'_> {
                 .path()
                 .to_str()
                 .ok_or_else(|| fail("non-UTF8 temporary directory"))?;
-            self.git(
-                source,
-                &[
-                    "clone",
-                    "--quiet",
-                    "--local",
-                    "--no-hardlinks",
-                    "--no-checkout",
-                    "--no-tags",
-                    "--",
-                    ".",
-                    dst,
-                ],
-                ShellOutput::Display(None),
-            )
-            .await?;
-            self.git(
-                &copy,
-                &[
-                    "-c",
-                    "core.hooksPath=.git/elfin-empty-hooks",
-                    "checkout",
-                    "--quiet",
-                    "--detach",
-                    "--no-recurse-submodules",
-                    hash,
-                    "--",
-                ],
-                ShellOutput::Display(None),
-            )
-            .await?;
+            let clone_argv = hardened_git_argv(&[
+                "clone",
+                "--quiet",
+                "--local",
+                "--no-hardlinks",
+                "--no-checkout",
+                "--no-tags",
+                "--",
+                ".",
+                dst,
+            ]);
+            self.git(source, &clone_argv, ShellOutput::Display(None))
+                .await?;
+            let checkout_argv = hardened_git_argv(&[
+                "checkout",
+                "--quiet",
+                "--detach",
+                "--no-recurse-submodules",
+                hash,
+                "--",
+            ]);
+            self.git(&copy, &checkout_argv, ShellOutput::Display(None))
+                .await?;
             let result = exec_shell_with_sink(
                 &copy,
                 self.cfg,
@@ -198,16 +213,14 @@ impl Check<'_> {
         {
             return None;
         }
-        let argv = [
+        let argv = hardened_git_argv(&[
             "--no-optional-locks",
-            "-c",
-            "core.fsmonitor=false",
             "status",
             "--porcelain=v2",
             "--branch",
             "--untracked-files=normal",
             "--ignore-submodules=none",
-        ];
+        ]);
         let status = self.git(ws, &argv, ShellOutput::Stdout).await.ok()?;
         let UserContent::Text { text } = status.content.first()? else {
             return None;
@@ -358,4 +371,28 @@ fn observed_tests(out: &ToolExecutionOutput) -> bool {
                 ..
             })
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hardened_git_argv_injects_gitspawn_defense_flags_before_subcommand() {
+        let argv = hardened_git_argv(&["clone", "--local", ".", "/tmp/dst"]);
+        for pair in [
+            ["-c", "core.fsmonitor=false"],
+            ["-c", "core.hooksPath=/dev/null"],
+            ["-c", "core.pager=cat"],
+            ["-c", "diff.external="],
+            ["-c", "filter.*.smudge="],
+        ] {
+            assert!(
+                argv.windows(2).any(|w| w == pair),
+                "missing GitSpawn defense pair {pair:?} in {argv:?}"
+            );
+        }
+        let clone_pos = argv.iter().position(|&a| a == "clone").expect("clone arg");
+        assert!(clone_pos >= HARDENED_GIT_CONFIG_ARGS.len());
+    }
 }

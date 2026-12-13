@@ -37,6 +37,10 @@ impl FileFingerprint {
     }
 }
 
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum JournalLine {
@@ -45,6 +49,22 @@ pub(crate) enum JournalLine {
         instance: Option<u64>,
         v: u16,
         session_id: String,
+    },
+    /// Vacuumed generational snapshot replacing superseded pre-compaction history and redundant
+    /// checkpoint lines while preserving monotonic `version` and authoritative message indices.
+    Snapshot {
+        v: u16,
+        version: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        system_prompt: Option<String>,
+        #[serde(default, skip_serializing_if = "is_zero_usize")]
+        dropped_prefix_messages: usize,
+        #[serde(default)]
+        messages: Vec<Message>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        compaction: Option<CompactionCheckpoint>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        usage_checkpoint: Option<UsageCheckpoint>,
     },
     Append {
         v: u16,
@@ -69,6 +89,42 @@ pub(crate) enum JournalLine {
             deserialize_with = "deserialize_explicit_option"
         )]
         set_usage_checkpoint: Option<Option<UsageCheckpoint>>,
+    },
+}
+
+/// Borrowed wire-identical serializer matching [`JournalLine`] without cloning message buffers.
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum JournalLineRef<'a> {
+    Header {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        instance: Option<u64>,
+        v: u16,
+        session_id: &'a str,
+    },
+    Snapshot {
+        v: u16,
+        version: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        system_prompt: Option<&'a str>,
+        #[serde(skip_serializing_if = "is_zero_usize")]
+        dropped_prefix_messages: usize,
+        messages: &'a [Message],
+        #[serde(skip_serializing_if = "Option::is_none")]
+        compaction: Option<&'a CompactionCheckpoint>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        usage_checkpoint: Option<&'a UsageCheckpoint>,
+    },
+    Append {
+        v: u16,
+        version: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        set_system_prompt: Option<&'a Option<String>>,
+        messages: &'a [Message],
+        #[serde(skip_serializing_if = "Option::is_none")]
+        set_compaction: Option<&'a Option<CompactionCheckpoint>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        set_usage_checkpoint: Option<&'a Option<UsageCheckpoint>>,
     },
 }
 

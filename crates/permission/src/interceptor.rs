@@ -194,6 +194,14 @@ impl CallInterceptor for PermissionCallInterceptor {
         // 4. Root host calls without a token still obey Hard Deny (above); non-root engine calls
         // without a token fall back to non-interactive policy evaluation (fail-closed).
         if call.caller.is_root {
+            if let Some(sid) = session_id {
+                if !matches!(
+                    tool_name,
+                    "read_file" | "read_image" | "list_dir" | "search_files" | "read_artifact"
+                ) {
+                    service.invalidate_classifier_cache(sid);
+                }
+            }
             return Box::pin(std::future::ready(Ok(InterceptDecision::Allow)));
         }
 

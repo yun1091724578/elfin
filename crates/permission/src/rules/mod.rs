@@ -3,6 +3,8 @@
 
 mod path;
 mod readonly;
+mod readonly_git;
+mod readonly_search;
 mod shell;
 mod shell_lex;
 #[cfg(test)]
@@ -12,11 +14,14 @@ pub use path::{
     extract_target_domain, extract_target_path, extract_target_paths, normalize_path_for_match,
     wildcard_match,
 };
-pub use readonly::is_safe_readonly_shell_command;
+pub use readonly::{is_safe_readonly_shell_command, is_safe_readonly_shell_command_with_workspace};
 pub use shell_lex::{extract_shell_redirect_targets, split_shell_subcommands};
 
 use elfin_ir::{PermissionRule, PermissionRuleEffect, PermissionScope, ToolAnnotations};
-use path::match_sensitive_path;
+use path::{
+    compose_cwd_path, is_absolute_like_path, is_execution_trigger_path_with_workspace,
+    match_sensitive_path_with_workspace,
+};
 use serde_json::Value;
 use shell::{
     check_hard_deny_direct_argv, check_hard_deny_shell_command,
@@ -36,9 +41,42 @@ pub fn check_hard_deny(
     arguments: &Value,
     extra_deny_paths: &[String],
 ) -> Option<(String, String)> {
+    check_hard_deny_with_workspace(tool_name, arguments, extra_deny_paths, None)
+}
+
+/// Workspace-aware Hard Deny check that additionally composes `cwd` with relative path/shell
+/// targets and canonicalizes symlinks against `workspace_root` when configured.
+pub fn check_hard_deny_with_workspace(
+    tool_name: &str,
+    arguments: &Value,
+    extra_deny_paths: &[String],
+    workspace_root: Option<&str>,
+) -> Option<(String, String)> {
+    let cwd_norm = arguments
+        .get("cwd")
+        .and_then(Value::as_str)
+        .map(normalize_path_for_match)
+        .filter(|s| !s.is_empty());
+
     for norm_path in extract_target_paths(tool_name, arguments) {
-        if let Some(hit) = match_sensitive_path(&norm_path, extra_deny_paths) {
+        if let Some(hit) =
+            match_sensitive_path_with_workspace(&norm_path, extra_deny_paths, workspace_root)
+        {
             return Some(hit);
+        }
+        if let Some(ref dir) = cwd_norm {
+            if norm_path != *dir && !is_absolute_like_path(&norm_path) {
+                let composed = compose_cwd_path(Some(dir), &norm_path);
+                if !composed.is_empty() && composed != norm_path {
+                    if let Some(hit) = match_sensitive_path_with_workspace(
+                        &composed,
+                        extra_deny_paths,
+                        workspace_root,
+                    ) {
+                        return Some(hit);
+                    }
+                }
+            }
         }
     }
 
@@ -49,15 +87,25 @@ pub fn check_hard_deny(
             }
             Some(Ok(argv)) => {
                 if let Some(program) = arguments.get("command").and_then(Value::as_str) {
-                    if let Some(hit) = check_hard_deny_direct_argv(program, &argv, extra_deny_paths)
-                    {
+                    if let Some(hit) = check_hard_deny_direct_argv(
+                        program,
+                        &argv,
+                        cwd_norm.as_deref(),
+                        extra_deny_paths,
+                        workspace_root,
+                    ) {
                         return Some(hit);
                     }
                 }
             }
             None => {
                 if let Some(cmd) = arguments.get("command").and_then(Value::as_str) {
-                    if let Some(hit) = check_hard_deny_shell_command(cmd, extra_deny_paths) {
+                    if let Some(hit) = check_hard_deny_shell_command(
+                        cmd,
+                        cwd_norm.as_deref(),
+                        extra_deny_paths,
+                        workspace_root,
+                    ) {
                         return Some(hit);
                     }
                 }
@@ -69,15 +117,40 @@ pub fn check_hard_deny(
 }
 
 /// Returns `true` if a tool invocation is a non-destructive builtin workspace file edit eligible
-/// for auto-approval under [`elfin_ir::PermissionMode::AcceptEdits`].
+/// for auto-approval under [`elfin_ir::PermissionMode::Auto`] / [`elfin_ir::PermissionMode::AcceptEdits`].
+///
+/// Excludes execution-triggering build/CI/toolchain configuration files (`build.rs`, `Makefile`,
+/// `Cargo.toml`, `.cargo/config*`, `package.json`, `pyproject.toml`, `setup.py`, `conftest.py`,
+/// `.github/workflows/*`, `.vscode/tasks.json`, `justfile`, `Taskfile.yml`, etc.) as well as
+/// `apply_patch` deletions (`*** Delete File:`) and moves (`*** Move to:`).
 pub fn is_workspace_edit_only(
     tool_name: &str,
     arguments: &Value,
     annotations: &ToolAnnotations,
 ) -> bool {
+    is_workspace_edit_only_with_workspace(tool_name, arguments, annotations, None)
+}
+
+/// Workspace-aware variant of [`is_workspace_edit_only`] that also checks canonical symlink
+/// targets against execution-triggering build/CI/toolchain paths.
+pub fn is_workspace_edit_only_with_workspace(
+    tool_name: &str,
+    arguments: &Value,
+    annotations: &ToolAnnotations,
+    workspace_root: Option<&str>,
+) -> bool {
     // Strictly fail-closed: only verified builtin tools (never `source: None` or MCP tools)
     // qualify for automatic workspace edit approval.
     if annotations.open_world || annotations.source.as_deref() != Some("builtin") {
+        return false;
+    }
+    let targets = extract_target_paths(tool_name, arguments);
+    if targets.is_empty()
+        || targets.iter().any(|t| {
+            t.split('/').any(|s| s == "..")
+                || is_execution_trigger_path_with_workspace(t, workspace_root)
+        })
+    {
         return false;
     }
     match tool_name {
@@ -87,9 +160,9 @@ pub fn is_workspace_edit_only(
                 return false;
             };
             let norm = patch.replace("\r\n", "\n").replace('\r', "\n");
-            !norm
-                .split('\n')
-                .any(|line| line.starts_with("*** Delete File:"))
+            !norm.split('\n').any(|line| {
+                line.starts_with("*** Delete File:") || line.starts_with("*** Move to:")
+            })
         }
         _ => false,
     }

@@ -272,7 +272,8 @@ impl Renderer {
             ResolvedUiMode::Cli => "you> ".to_string(),
             ResolvedUiMode::Tui => {
                 let prefix = self.style("1;36", "elfin");
-                let sess = self.style("2", &format!("[{session_id}]"));
+                let clean_sid = sanitize_terminal_text(session_id);
+                let sess = self.style("2", &format!("[{clean_sid}]"));
                 format!("{prefix} {sess} › ")
             }
         }

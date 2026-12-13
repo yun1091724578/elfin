@@ -1,4 +1,7 @@
-use crate::config::{validate_config, SessionPluginConfig, MIN_MAX_SESSION_FILE_BYTES};
+use crate::config::{
+    validate_config, SessionPluginConfig, MIN_MAX_SESSION_ARTIFACTS,
+    MIN_MAX_SESSION_ARTIFACT_BYTES, MIN_MAX_SESSION_FILE_BYTES,
+};
 use crate::error::run_blocking_io;
 use crate::service::SessionService;
 use corin::core::{BoxFuture, Config, Ctx, Plugin, ValidationError};
@@ -52,7 +55,9 @@ impl Plugin for SessionPlugin {
                     "create_dir_if_missing": { "type": "boolean" },
                     "fsync": { "type": "boolean" },
                     "salvage_truncated_tail": { "type": "boolean" },
-                    "max_session_file_bytes": { "type": "integer", "minimum": MIN_MAX_SESSION_FILE_BYTES }
+                    "max_session_file_bytes": { "type": "integer", "minimum": MIN_MAX_SESSION_FILE_BYTES },
+                    "max_session_artifacts": { "type": "integer", "minimum": MIN_MAX_SESSION_ARTIFACTS },
+                    "max_session_artifact_bytes": { "type": "integer", "minimum": MIN_MAX_SESSION_ARTIFACT_BYTES }
                 }
             })
             .to_string(),

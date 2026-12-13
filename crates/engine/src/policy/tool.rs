@@ -233,6 +233,7 @@ impl ToolPolicy for GovernedToolPolicy {
         mut output: ToolExecutionOutput,
         cancel: CancelToken,
     ) -> BoxFuture<EngineResult<ToolExecutionOutput>> {
+        redact_governed_tool_output(&mut output);
         let Some(spill_dir) = self.spill_dir.clone() else {
             return Box::pin(async move { Ok(output) });
         };
@@ -280,11 +281,8 @@ impl ToolPolicy for GovernedToolPolicy {
             let spill_path = spill_dir.join(file_name);
             let spill_path_for_task = spill_path.clone();
             let write_ok = corin::core::run_blocking_io(cancel, move |_| {
-                let ok = std::fs::create_dir_all(&spill_dir).is_ok()
-                    && std::fs::OpenOptions::new()
-                        .write(true)
-                        .create_new(true)
-                        .open(&spill_path_for_task)
+                let ok = create_private_dir_all(&spill_dir).is_ok()
+                    && open_private_spill_file(&spill_path_for_task)
                         .and_then(|mut f| f.write_all(full_text.as_bytes()))
                         .is_ok();
                 if ok {
@@ -310,6 +308,67 @@ impl ToolPolicy for GovernedToolPolicy {
             Ok(output)
         })
     }
+}
+
+fn redact_governed_tool_output(output: &mut ToolExecutionOutput) {
+    for item in &mut output.content {
+        if elfin_ir::ToolExecutionScope::is_context(item) {
+            continue;
+        }
+        if let UserContent::Text { text } = item {
+            let redacted = elfin_ir::redact_secrets_in_text(text);
+            if redacted != *text {
+                *text = redacted;
+            }
+        }
+    }
+    if let Some(meta) = output.metadata.as_mut() {
+        redact_governed_json_strings(meta);
+    }
+}
+
+fn redact_governed_json_strings(val: &mut Value) {
+    match val {
+        Value::String(s) => {
+            let redacted = elfin_ir::redact_secrets_in_text(s);
+            if redacted != *s {
+                *s = redacted;
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                redact_governed_json_strings(item);
+            }
+        }
+        Value::Object(map) => {
+            for item in map.values_mut() {
+                redact_governed_json_strings(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn create_private_dir_all(dir: &Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(dir)
+}
+
+fn open_private_spill_file(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)
 }
 
 fn prune_old_spill_files(dir: &Path, max_files: usize, keep_path: &Path) {
@@ -586,5 +645,104 @@ mod tests {
             count_consecutive_identical_calls(&history, "c5", "read_file", &json!({ "p": "a" })),
             2
         );
+    }
+
+    fn dummy_tool_ctx() -> ToolCallContext {
+        ToolCallContext {
+            session_id: "sess1".into(),
+            run_id: "run1".into(),
+            turn: 1,
+            tool_call_id: "call1".into(),
+            tool_name: "shell".into(),
+            arguments: json!({}),
+            read_only: false,
+            parallel_safe: false,
+            annotations: elfin_ir::ToolAnnotations::default(),
+            consecutive_identical_calls: 0,
+            suggested_rules: Vec::new(),
+            current_mode: None,
+            risk_reason: None,
+            switchable_modes: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn governed_after_tool_redacts_secrets_before_return_and_spill_file() {
+        // Without spill_dir: secrets still redacted, [tool context] preserved.
+        let policy_no_spill = GovernedToolPolicy::new();
+        let ctx_block = format!(
+            "{}OPENAI_API_KEY=realvalue987654321",
+            elfin_ir::ToolExecutionScope::PREFIX
+        );
+        let out = ToolExecutionOutput {
+            content: vec![
+                UserContent::text("leaked ghp_1234567890abcdef1234 and PASSWORD=my-real-password"),
+                UserContent::text(ctx_block.clone()),
+            ],
+            is_error: false,
+            metadata: None,
+        };
+        let res = policy_no_spill
+            .after_tool(dummy_tool_ctx(), out, CancelToken::new())
+            .await
+            .unwrap();
+        let UserContent::Text { text: first } = &res.content[0] else {
+            panic!("expected text");
+        };
+        assert!(!first.contains("ghp_1234567890abcdef1234"), "{first}");
+        assert!(!first.contains("my-real-password"), "{first}");
+        let UserContent::Text { text: second } = &res.content[1] else {
+            panic!("expected context");
+        };
+        assert_eq!(second, &ctx_block);
+
+        // With spill_dir: spill file on disk is redacted (and 0o600 on Unix).
+        let spill_dir = std::env::temp_dir().join(format!(
+            "elfin_spill_redact_test_{}_{}",
+            std::process::id(),
+            SPILL_FILE_SEQ.load(Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&spill_dir);
+        let policy_spill = GovernedToolPolicy::new().with_spill(&spill_dir, 1024);
+        let payload = format!(
+            "HEADER sk-ant-1234567890abcdef {} TAIL_SECRET_TOKEN=tok_supersecret_99999",
+            "x".repeat(2048)
+        );
+        let res = policy_spill
+            .after_tool(
+                dummy_tool_ctx(),
+                ToolExecutionOutput::ok_text(payload),
+                CancelToken::new(),
+            )
+            .await
+            .unwrap();
+        let UserContent::Text { text: preview } = &res.content[0] else {
+            panic!("expected text preview");
+        };
+        assert!(!preview.contains("sk-ant-1234567890abcdef"), "{preview}");
+        assert!(!preview.contains("tok_supersecret_99999"), "{preview}");
+        assert!(preview.contains("spilled to:"), "{preview}");
+
+        let entries: Vec<PathBuf> = std::fs::read_dir(&spill_dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|x| x.path()))
+            .collect();
+        assert_eq!(entries.len(), 1);
+        let disk_text = std::fs::read_to_string(&entries[0]).unwrap();
+        assert!(!disk_text.contains("sk-ant-1234567890abcdef"));
+        assert!(!disk_text.contains("tok_supersecret_99999"));
+        assert!(disk_text.contains("[REDACTED_KEY]"));
+        assert!(disk_text.contains("TAIL_SECRET_TOKEN=[REDACTED]"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&entries[0]).unwrap().permissions().mode() & 0o777;
+            assert_eq!(
+                mode, 0o600,
+                "spill file must have mode 0o600, got {mode:#o}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&spill_dir);
     }
 }

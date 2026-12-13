@@ -4,18 +4,16 @@
 //! Enters alternate screen + mouse capture ONLY while the inspector is open and restores the
 //! main terminal (leaving native scrollback and drag-to-copy intact) via an RAII guard on exit.
 
+use super::guard::{InspectorScreenGuard, SyncOutputGuard};
 use super::state::sanitize_terminal_text;
 use corin::core::CancelToken;
-use crossterm::cursor::{Hide, MoveTo, Show};
+use crossterm::cursor::MoveTo;
 use crossterm::event::{
-    poll, read, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
-    KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    poll, read, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
+    MouseEventKind,
 };
 use crossterm::execute;
-use crossterm::terminal::{
-    disable_raw_mode, enable_raw_mode, size, Clear, ClearType, EnterAlternateScreen,
-    LeaveAlternateScreen,
-};
+use crossterm::terminal::{size, Clear, ClearType};
 use std::io::{self, Write};
 use std::time::Duration;
 
@@ -24,30 +22,6 @@ use std::time::Duration;
 pub struct FoldInspectEntry {
     pub header: String,
     pub detail_lines: Vec<String>,
-}
-
-struct InspectorScreenGuard {
-    active: bool,
-}
-
-impl InspectorScreenGuard {
-    fn enter() -> Result<Self, String> {
-        enable_raw_mode().map_err(|e| format!("enable raw mode: {e}"))?;
-        let mut out = io::stdout();
-        let _ = execute!(out, EnterAlternateScreen, EnableMouseCapture, Hide);
-        Ok(Self { active: true })
-    }
-}
-
-impl Drop for InspectorScreenGuard {
-    fn drop(&mut self) {
-        if self.active {
-            let mut out = io::stdout();
-            let _ = execute!(out, DisableMouseCapture, Show, LeaveAlternateScreen);
-            let _ = disable_raw_mode();
-            self.active = false;
-        }
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -112,8 +86,11 @@ fn draw_inspector(
     let footer_rows = 1usize;
     let body_h = h.saturating_sub(header_rows + footer_rows).max(1);
 
+    let mut sync = SyncOutputGuard::begin(out);
+    let out = sync.writer();
     let _ = execute!(out, MoveTo(0, 0), Clear(ClearType::All));
-    let title_line = truncate_to_cols(&format!(" {title} "), w);
+    let clean_title = sanitize_terminal_text(title);
+    let title_line = truncate_to_cols(&format!(" {clean_title} "), w);
     let _ = write!(out, "\x1b[1;36m{title_line}\x1b[0m\r\n");
     let hint_line = truncate_to_cols(
         " Click any item or press Enter/Space to expand/collapse · ↑/↓ scroll · a toggle all · Esc/q/Ctrl+O close",
@@ -149,7 +126,7 @@ fn draw_inspector(
         w,
     );
     let _ = write!(out, "\x1b[2m{status}\x1b[0m");
-    let _ = out.flush();
+    drop(sync);
 }
 
 /// Open an interactive mouse-clickable + keyboard-navigable accordion inspector for collapsed
@@ -285,5 +262,47 @@ pub fn inspect_folds_crossterm(
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn draw_inspector_wraps_in_dec_2026_and_sanitizes_title_escapes_and_bidi() {
+        let entries = vec![FoldInspectEntry {
+            header: "step \x1b]52;c;YWJj\x07\u{202E}evil".to_string(),
+            detail_lines: vec!["detail \x1b[2Jline".to_string()],
+        }];
+        let rows = build_visual_rows(&entries, &[true]);
+        let mut buf = Vec::new();
+        draw_inspector(
+            &mut buf,
+            "Trace \x1b]52;c;YWJj\x07\x1b[31m\u{202E}spoof\u{E0041}",
+            &rows,
+            0,
+            0,
+            80,
+            12,
+        );
+        let rendered = String::from_utf8(buf).expect("valid utf8");
+        assert!(
+            rendered.starts_with("\x1b[?2026h"),
+            "draw_inspector must begin with DEC 2026 sync start: {rendered:?}"
+        );
+        assert!(
+            rendered.ends_with("\x1b[?2026l"),
+            "draw_inspector must end with DEC 2026 sync end: {rendered:?}"
+        );
+        assert!(
+            !rendered.contains("\x1b]52;"),
+            "OSC 52 must be stripped from title/rows: {rendered:?}"
+        );
+        assert!(
+            !rendered.contains('\u{202E}') && !rendered.contains('\u{E0041}'),
+            "Bidi override and Unicode Tag chars must be stripped: {rendered:?}"
+        );
+        assert!(rendered.contains("Trace spoof"), "{rendered:?}");
     }
 }

@@ -3,6 +3,10 @@ use std::path::PathBuf;
 
 pub const DEFAULT_MAX_SESSION_FILE_BYTES: usize = 64 * 1024 * 1024;
 pub const MIN_MAX_SESSION_FILE_BYTES: usize = 4 * 1024;
+pub const DEFAULT_MAX_SESSION_ARTIFACTS: usize = 256;
+pub const MIN_MAX_SESSION_ARTIFACTS: usize = 1;
+pub const DEFAULT_MAX_SESSION_ARTIFACT_BYTES: usize = 64 * 1024 * 1024;
+pub const MIN_MAX_SESSION_ARTIFACT_BYTES: usize = 1024;
 
 /// Configuration schema for [`crate::SessionPlugin`] (`session@1`).
 ///
@@ -27,6 +31,14 @@ pub struct SessionPluginConfig {
     /// Hard upper bound on a single session `.jsonl` file size in bytes (default: 64 MiB).
     #[serde(default = "default_max_session_file_bytes")]
     pub max_session_file_bytes: usize,
+    /// Maximum number of retained artifact files per session before oldest artifacts are evicted
+    /// (default: 256).
+    #[serde(default = "default_max_session_artifacts")]
+    pub max_session_artifacts: usize,
+    /// Maximum total retained artifact bytes per session before oldest artifacts are evicted
+    /// (default: 64 MiB).
+    #[serde(default = "default_max_session_artifact_bytes")]
+    pub max_session_artifact_bytes: usize,
 }
 
 fn default_true() -> bool {
@@ -37,6 +49,14 @@ fn default_max_session_file_bytes() -> usize {
     DEFAULT_MAX_SESSION_FILE_BYTES
 }
 
+fn default_max_session_artifacts() -> usize {
+    DEFAULT_MAX_SESSION_ARTIFACTS
+}
+
+fn default_max_session_artifact_bytes() -> usize {
+    DEFAULT_MAX_SESSION_ARTIFACT_BYTES
+}
+
 impl SessionPluginConfig {
     pub fn new(data_dir: impl Into<String>) -> Self {
         Self {
@@ -45,6 +65,8 @@ impl SessionPluginConfig {
             fsync: true,
             salvage_truncated_tail: false,
             max_session_file_bytes: DEFAULT_MAX_SESSION_FILE_BYTES,
+            max_session_artifacts: DEFAULT_MAX_SESSION_ARTIFACTS,
+            max_session_artifact_bytes: DEFAULT_MAX_SESSION_ARTIFACT_BYTES,
         }
     }
 
@@ -65,6 +87,16 @@ impl SessionPluginConfig {
 
     pub fn with_max_session_file_bytes(mut self, bytes: usize) -> Self {
         self.max_session_file_bytes = bytes;
+        self
+    }
+
+    pub fn with_max_session_artifacts(mut self, count: usize) -> Self {
+        self.max_session_artifacts = count;
+        self
+    }
+
+    pub fn with_max_session_artifact_bytes(mut self, bytes: usize) -> Self {
+        self.max_session_artifact_bytes = bytes;
         self
     }
 }
@@ -92,6 +124,16 @@ pub fn validate_config(cfg: &SessionPluginConfig) -> Result<(), Vec<String>> {
     if cfg.max_session_file_bytes < MIN_MAX_SESSION_FILE_BYTES {
         issues.push(format!(
             "max_session_file_bytes must be >= {MIN_MAX_SESSION_FILE_BYTES}"
+        ));
+    }
+    if cfg.max_session_artifacts < MIN_MAX_SESSION_ARTIFACTS {
+        issues.push(format!(
+            "max_session_artifacts must be >= {MIN_MAX_SESSION_ARTIFACTS}"
+        ));
+    }
+    if cfg.max_session_artifact_bytes < MIN_MAX_SESSION_ARTIFACT_BYTES {
+        issues.push(format!(
+            "max_session_artifact_bytes must be >= {MIN_MAX_SESSION_ARTIFACT_BYTES}"
         ));
     }
     if issues.is_empty() {

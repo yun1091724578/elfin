@@ -554,14 +554,13 @@ fn fuzzy_score(query: &str, candidate: &str) -> Option<usize> {
     None
 }
 
-pub fn default_history_path() -> PathBuf {
-    if let Some(home) = std::env::var_os("USERPROFILE")
+pub fn default_history_path() -> Option<PathBuf> {
+    std::env::var_os("USERPROFILE")
         .filter(|v| !v.is_empty())
         .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()))
-    {
-        return PathBuf::from(home).join(".elfin").join("history");
-    }
-    PathBuf::from(".elfin").join("history")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .map(|home| home.join(".elfin").join("history"))
 }
 
 pub fn load_history_sync(path: &Path) -> Vec<String> {
@@ -696,8 +695,20 @@ fn is_wide_char(c: char) -> bool {
     )
 }
 
+fn is_dangerous_unicode_format(c: char) -> bool {
+    let u = c as u32;
+    matches!(
+        u,
+        0x061C              // Arabic Letter Mark
+            | 0x200E..=0x200F // LRM, RLM
+            | 0x202A..=0x202E // Bidi embeddings & overrides (Trojan Source)
+            | 0x2066..=0x2069 // Bidi isolates
+            | 0xE0000..=0xE007F // Unicode Tag characters
+    )
+}
+
 pub fn char_display_width(c: char) -> usize {
-    if c.is_control() {
+    if c.is_control() || is_dangerous_unicode_format(c) {
         0
     } else if is_wide_char(c) {
         2
@@ -775,7 +786,11 @@ pub fn mask_sensitive_input(text: &str, cursor_byte: usize) -> (String, usize) {
 
 pub fn sanitize_terminal_text(input: &str) -> String {
     let needs_sanitize = input.chars().any(|c| {
-        c == '\x1b' || c == '\r' || c == '\x7f' || (c.is_control() && !matches!(c, '\n' | '\t'))
+        c == '\x1b'
+            || c == '\r'
+            || c == '\x7f'
+            || is_dangerous_unicode_format(c)
+            || (c.is_control() && !matches!(c, '\n' | '\t'))
     });
     if !needs_sanitize {
         return input.to_string();
@@ -840,7 +855,10 @@ pub fn sanitize_terminal_text(input: &str) -> String {
             }
             continue;
         }
-        if (c.is_control() && !matches!(c, '\n' | '\t')) || c == '\x7f' {
+        if (c.is_control() && !matches!(c, '\n' | '\t'))
+            || c == '\x7f'
+            || is_dangerous_unicode_format(c)
+        {
             continue;
         }
         out.push(c);

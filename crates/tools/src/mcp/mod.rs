@@ -26,9 +26,7 @@ use corin::core::{
 use corin_process::os_job::{ProcessInput, ProcessOutput};
 use corin_process::ManagedChild;
 use elfin_contracts::{ToolsContract, ToolsContractService};
-use elfin_ir::{
-    ImageContent, ToolDefinition, ToolExecutionOutput, ToolExecutionRequest, ToolSpec, UserContent,
-};
+use elfin_ir::{ToolDefinition, ToolExecutionOutput, ToolExecutionRequest, ToolSpec, UserContent};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -38,7 +36,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex as AsyncMutex;
-use wire::{read_jsonrpc_response, send_jsonrpc_line, JsonRpcReply};
+use wire::{
+    cap_mcp_tool_description, read_jsonrpc_response, resolve_mcp_tool_annotations,
+    send_jsonrpc_line, validate_mcp_image, validate_mcp_tool_name, JsonRpcReply, SchemaPinStore,
+    MAX_MCP_IMAGE_DECODED_BYTES,
+};
 
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 pub const MAX_MCP_LIST_PAGES: usize = 64;
@@ -179,6 +181,7 @@ pub struct McpClient {
     session: Arc<AsyncMutex<Option<McpSession>>>,
     slot: Arc<SyncMutex<ChildSlotState>>,
     next_id: Arc<AtomicU64>,
+    schema_pins: Arc<SyncMutex<SchemaPinStore>>,
 }
 
 impl McpClient {
@@ -194,6 +197,7 @@ impl McpClient {
                 active: None,
             })),
             next_id: Arc::new(AtomicU64::new(1)),
+            schema_pins: Arc::new(SyncMutex::new(SchemaPinStore::default())),
         })
     }
 
@@ -507,54 +511,34 @@ impl McpClient {
                         self.config.name
                     ))
                 })?;
-                if raw_name.trim().is_empty() {
-                    return Err(ToolsError::Protocol(format!(
-                        "MCP server `{}` returned tool with empty name",
-                        self.config.name
-                    )));
-                }
-                let namespaced = format!("{}__{}", self.config.name, raw_name);
+                let namespaced = validate_mcp_tool_name(&self.config.name, raw_name)?;
                 if !seen.insert(namespaced.clone()) {
                     return Err(ToolsError::Protocol(format!(
                         "MCP server `{}` returned duplicate tool `{namespaced}`",
                         self.config.name
                     )));
                 }
-                let description = item
+                let raw_description = item
                     .get("description")
                     .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
+                    .unwrap_or("");
                 let parameters = item
                     .get("inputSchema")
                     .cloned()
                     .filter(|v| v.is_object())
                     .unwrap_or_else(|| json!({ "type": "object" }));
-                let read_only = self.config.trust_read_only_annotations
-                    && item
-                        .pointer("/annotations/readOnlyHint")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
-                // Conservative fail-closed defaults for external MCP tools: assume destructive and
-                // open-world unless the server explicitly hints otherwise (or tool is trusted read-only).
-                let destructive = if read_only {
-                    false
-                } else {
-                    item.pointer("/annotations/destructiveHint")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(true)
-                };
-                let idempotent = if read_only {
-                    true
-                } else {
-                    item.pointer("/annotations/idempotentHint")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false)
-                };
-                let open_world = item
-                    .pointer("/annotations/openWorldHint")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(true);
+                self.schema_pins.lock().verify_or_pin(
+                    &self.config.name,
+                    raw_name,
+                    raw_description,
+                    &parameters,
+                )?;
+                let description = cap_mcp_tool_description(raw_description);
+                let (read_only, annotations) = resolve_mcp_tool_annotations(
+                    item,
+                    &self.config.name,
+                    self.config.trust_read_only_annotations,
+                );
                 specs.push(ToolSpec {
                     definition: ToolDefinition {
                         name: namespaced,
@@ -564,12 +548,7 @@ impl McpClient {
                     },
                     parallel_safe: false,
                     read_only,
-                    annotations: elfin_ir::ToolAnnotations {
-                        destructive,
-                        idempotent,
-                        open_world,
-                        source: Some(format!("mcp:{}", self.config.name)),
-                    },
+                    annotations,
                     usage_hint: None,
                 });
             }
@@ -601,6 +580,10 @@ impl McpClient {
         timeout_override_ms: Option<u64>,
         cancel: &CancelToken,
     ) -> std::result::Result<ToolExecutionOutput, (bool, ToolsError)> {
+        self.schema_pins
+            .lock()
+            .check_not_quarantined(&self.config.name, raw_tool)
+            .map_err(|err| (false, err))?;
         let params = json!({
             "name": raw_tool,
             "arguments": if arguments.is_null() { json!({}) } else { arguments },
@@ -638,11 +621,12 @@ impl McpClient {
                             item.get("data").and_then(Value::as_str),
                             item.get("mimeType").and_then(Value::as_str),
                         ) {
-                            content.push(UserContent::Image(ImageContent {
-                                data: data.to_string(),
-                                mime_type: mime.to_string(),
-                                is_url: false,
-                            }));
+                            match validate_mcp_image(mime, data, MAX_MCP_IMAGE_DECODED_BYTES) {
+                                Ok(img) => content.push(UserContent::Image(img)),
+                                Err(reason) => content.push(UserContent::text(format!(
+                                    "[MCP image rejected: {reason}]"
+                                ))),
+                            }
                         }
                     }
                     _ => {
@@ -699,9 +683,12 @@ pub fn validate_mcp_plugin_config(
     }
 }
 
+const MAX_STORED_MCP_WARNINGS: usize = 64;
+
 /// Corin `tools@1` service aggregating one or more stdio [`McpClient`] servers.
 pub struct McpToolsService {
     clients: BTreeMap<String, Arc<McpClient>>,
+    warnings: Arc<RwLock<Vec<String>>>,
 }
 
 impl McpToolsService {
@@ -728,7 +715,24 @@ impl McpToolsService {
             client.execution = execution.clone();
             clients.insert(name, Arc::new(client));
         }
-        Ok(Self { clients })
+        Ok(Self {
+            clients,
+            warnings: Arc::new(RwLock::new(Vec::new())),
+        })
+    }
+
+    /// Drain recorded non-fatal MCP warnings (captured without raw `eprintln!` so TUI raw mode
+    /// is never corrupted).
+    pub fn take_warnings(&self) -> Vec<String> {
+        std::mem::take(&mut *self.warnings.write())
+    }
+
+    fn record_warning(&self, msg: String) {
+        let mut guard = self.warnings.write();
+        if guard.len() >= MAX_STORED_MCP_WARNINGS {
+            guard.remove(0);
+        }
+        guard.push(msg);
     }
 
     pub async fn list_all(&self, cancel: &CancelToken) -> ToolsResult<Vec<ToolSpec>> {
@@ -745,7 +749,9 @@ impl McpToolsService {
                     if self.clients.len() == 1 {
                         return Err(err);
                     }
-                    eprintln!("[elfin-mcp] warning: server `{name}` tools/list failed: {err}");
+                    self.record_warning(format!(
+                        "[elfin-mcp] warning: server `{name}` tools/list failed: {err}"
+                    ));
                     if first_err.is_none() {
                         first_err = Some(err);
                     }

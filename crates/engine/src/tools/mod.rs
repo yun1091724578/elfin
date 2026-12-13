@@ -201,16 +201,56 @@ pub(crate) fn before_tool(
 /// bypass output budgets and bloat event streams.
 pub(crate) const MAX_TOOL_METADATA_BYTES: usize = 64 * 1024;
 
-/// Synchronous post-dispatch safety floor: enforces UTF-8 safe head+tail byte truncation,
-/// image payload bounds, and metadata size limits on tool outputs.
+/// Synchronous post-dispatch safety floor: redacts leaked credentials, enforces UTF-8 safe
+/// head+tail byte truncation, image payload bounds, and metadata size limits on tool outputs.
 pub(crate) fn after_tool(
     mut output: ToolExecutionOutput,
     max_output_bytes: usize,
     max_image_bytes: usize,
 ) -> ToolExecutionOutput {
+    redact_tool_output(&mut output);
     truncate_tool_output_with_limits(&mut output, max_output_bytes, max_image_bytes);
     cap_tool_metadata_bytes(&mut output.metadata, MAX_TOOL_METADATA_BYTES);
     output
+}
+
+fn redact_tool_output(output: &mut ToolExecutionOutput) {
+    for item in &mut output.content {
+        if elfin_ir::ToolExecutionScope::is_context(item) {
+            continue;
+        }
+        if let UserContent::Text { text } = item {
+            let redacted = elfin_ir::redact_secrets_in_text(text);
+            if redacted != *text {
+                *text = redacted;
+            }
+        }
+    }
+    if let Some(meta) = output.metadata.as_mut() {
+        redact_json_strings(meta);
+    }
+}
+
+fn redact_json_strings(val: &mut Value) {
+    match val {
+        Value::String(s) => {
+            let redacted = elfin_ir::redact_secrets_in_text(s);
+            if redacted != *s {
+                *s = redacted;
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                redact_json_strings(item);
+            }
+        }
+        Value::Object(map) => {
+            for item in map.values_mut() {
+                redact_json_strings(item);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn cap_tool_metadata_bytes(metadata: &mut Option<serde_json::Value>, max_bytes: usize) {
@@ -824,7 +864,9 @@ async fn invoke_tools_service(
             match decode_tool_stream_item(item) {
                 Some(DecodedToolItem::Delta { stream, delta }) => {
                     if let Some(tx) = delta_tx.as_ref() {
-                        let _ = tx.try_send((call.id.clone(), call.name.clone(), stream, delta));
+                        let safe_delta = elfin_ir::redact_secrets_in_text(&delta);
+                        let _ =
+                            tx.try_send((call.id.clone(), call.name.clone(), stream, safe_delta));
                     }
                 }
                 Some(DecodedToolItem::Final(output)) => {
@@ -931,7 +973,9 @@ fn make_error_result(call: &PendingCall, message: String, clock: &dyn Clock) -> 
     ToolResultMessage {
         tool_call_id: call.id.clone(),
         tool_name: call.name.clone(),
-        content: vec![UserContent::text(message)],
+        content: vec![UserContent::text(elfin_ir::redact_secrets_in_text(
+            &message,
+        ))],
         is_error: true,
         timestamp: clock.now_ms(),
     }
@@ -966,3 +1010,46 @@ fn decode_tool_stream_item(item: serde_json::Value) -> Option<DecodedToolItem> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod redaction_tests {
+    use super::*;
+
+    #[test]
+    fn after_tool_redacts_secrets_in_text_and_metadata_while_preserving_tool_context() {
+        let ctx_block = format!(
+            "{}keep verbatim guidance with OPENAI_API_KEY=realvalue987654321",
+            elfin_ir::ToolExecutionScope::PREFIX
+        );
+        let out = ToolExecutionOutput {
+            content: vec![
+                UserContent::text(
+                    "output: sk-proj-1234567890abcdef AKIAIOSFODNN7EXAMPLE DB_PASSWORD=supersecretpw",
+                ),
+                UserContent::text(ctx_block.clone()),
+            ],
+            is_error: false,
+            metadata: Some(serde_json::json!({
+                "stderr": "Authorization: Bearer my-secret-bearer-token",
+                "exit_code": 0
+            })),
+        };
+        let cleaned = after_tool(out, 4096, 4096);
+        let UserContent::Text { text: first } = &cleaned.content[0] else {
+            panic!("expected text");
+        };
+        assert!(!first.contains("sk-proj-1234567890abcdef"), "{first}");
+        assert!(!first.contains("AKIAIOSFODNN7EXAMPLE"), "{first}");
+        assert!(!first.contains("supersecretpw"), "{first}");
+        assert!(first.contains("DB_PASSWORD=[REDACTED]"), "{first}");
+
+        let UserContent::Text { text: second } = &cleaned.content[1] else {
+            panic!("expected context text");
+        };
+        assert_eq!(second, &ctx_block, "[tool context] block must stay intact");
+
+        let meta = cleaned.metadata.as_ref().unwrap();
+        assert_eq!(meta["stderr"], "Authorization: Bearer [REDACTED]");
+        assert_eq!(meta["exit_code"], 0);
+    }
+}

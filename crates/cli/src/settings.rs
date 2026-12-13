@@ -1,6 +1,7 @@
 use crate::config::{build_provider_config_value, validate_api_name, CliArgs, ProviderPreset};
 use elfin_provider::ProviderPluginConfig;
 use serde::{Deserialize, Serialize};
+use std::ffi::OsStr;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -28,20 +29,47 @@ pub struct CliSettings {
     pub mcp_servers: Vec<elfin_tools::McpServerConfig>,
 }
 
-pub fn default_settings_path() -> PathBuf {
-    if let Ok(override_path) = std::env::var("ELFIN_SETTINGS_PATH") {
-        let trimmed = override_path.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed);
-        }
-    }
-    if let Some(home) = std::env::var_os("USERPROFILE")
+fn default_home_elfin_dir_from(
+    userprofile: Option<&OsStr>,
+    home: Option<&OsStr>,
+) -> Option<PathBuf> {
+    userprofile
         .filter(|v| !v.is_empty())
-        .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()))
-    {
-        return PathBuf::from(home).join(".elfin").join("settings.json");
+        .or_else(|| home.filter(|v| !v.is_empty()))
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .map(|home_dir| home_dir.join(".elfin"))
+}
+
+pub fn default_home_elfin_dir() -> Option<PathBuf> {
+    let userprofile = std::env::var_os("USERPROFILE");
+    let home = std::env::var_os("HOME");
+    default_home_elfin_dir_from(userprofile.as_deref(), home.as_deref())
+}
+
+fn default_settings_path_from(
+    override_path: Option<&str>,
+    userprofile: Option<&OsStr>,
+    home: Option<&OsStr>,
+) -> Option<PathBuf> {
+    if let Some(trimmed) = override_path.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(PathBuf::from(trimmed));
     }
-    PathBuf::from(".elfin").join("settings.json")
+    default_home_elfin_dir_from(userprofile, home).map(|dir| dir.join("settings.json"))
+}
+
+/// Resolve the default settings file path from `ELFIN_SETTINGS_PATH` or an absolute
+/// `USERPROFILE`/`HOME` directory. Returns `None` (fail-closed ephemeral mode) when no explicit
+/// path or absolute home directory exists — never falls back to relative CWD `.elfin/settings.json`.
+pub fn default_settings_path() -> Option<PathBuf> {
+    let override_path = std::env::var("ELFIN_SETTINGS_PATH").ok();
+    let userprofile = std::env::var_os("USERPROFILE");
+    let home = std::env::var_os("HOME");
+    default_settings_path_from(
+        override_path.as_deref(),
+        userprofile.as_deref(),
+        home.as_deref(),
+    )
 }
 
 pub fn load_settings_sync(path: &Path) -> Result<CliSettings, String> {
@@ -322,6 +350,180 @@ pub fn build_live_provider_config(
         .map_err(|e| format!("invalid provider settings: {e}"))
 }
 
+/// Canonical-path workspace trust registry persisted at `~/.elfin/trust.json` (`0o600` on Unix,
+/// atomic write+rename). Fail-closed when no trust file exists or cannot be parsed.
+pub mod trust {
+    use super::{default_home_elfin_dir, write_private_file, TMP_SEQ};
+    use serde::{Deserialize, Serialize};
+    use std::io::ErrorKind;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::Ordering;
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(default)]
+    pub struct WorkspaceTrustStore {
+        pub version: u32,
+        #[serde(default)]
+        pub trusted_paths: Vec<String>,
+    }
+
+    impl Default for WorkspaceTrustStore {
+        fn default() -> Self {
+            Self {
+                version: 1,
+                trusted_paths: Vec::new(),
+            }
+        }
+    }
+
+    pub fn default_trust_path() -> Option<PathBuf> {
+        if let Ok(override_path) = std::env::var("ELFIN_TRUST_PATH") {
+            let trimmed = override_path.trim();
+            if !trimmed.is_empty() {
+                return Some(PathBuf::from(trimmed));
+            }
+        }
+        default_home_elfin_dir().map(|dir| dir.join("trust.json"))
+    }
+
+    /// Canonicalize a workspace path on disk and strip Windows `\\?\` verbatim prefixes so
+    /// canonical keys stay stable and portable across tools and `PermissionPlugin`.
+    pub fn canonicalize_workspace_path(workspace: &Path) -> Result<String, String> {
+        let canonical = std::fs::canonicalize(workspace)
+            .map_err(|e| format!("canonicalize workspace `{}`: {e}", workspace.display()))?;
+        Ok(strip_verbatim_prefix(&canonical))
+    }
+
+    pub(crate) fn strip_verbatim_prefix(path: &Path) -> String {
+        let raw = path.to_string_lossy();
+        if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+            format!(r"\\{rest}")
+        } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+            rest.to_string()
+        } else {
+            raw.into_owned()
+        }
+    }
+
+    fn normalize_trust_key(raw: &str) -> String {
+        let trimmed = raw.trim().replace('\\', "/");
+        if trimmed.len() > 1 {
+            trimmed.trim_end_matches('/').to_string()
+        } else {
+            trimmed
+        }
+    }
+
+    pub fn load_trust_store_sync(path: &Path) -> Result<WorkspaceTrustStore, String> {
+        match std::fs::read_to_string(path) {
+            Ok(raw) => serde_json::from_str::<WorkspaceTrustStore>(&raw)
+                .map_err(|e| format!("failed to parse trust store `{}`: {e}", path.display())),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(WorkspaceTrustStore::default()),
+            Err(e) => Err(format!(
+                "failed to read trust store `{}`: {e}",
+                path.display()
+            )),
+        }
+    }
+
+    pub fn save_trust_store_sync(path: &Path, store: &WorkspaceTrustStore) -> Result<(), String> {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create dir `{}`: {e}", parent.display()))?;
+        }
+        let mut json = serde_json::to_string_pretty(store)
+            .map_err(|e| format!("failed to serialize trust store: {e}"))?;
+        json.push('\n');
+
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_name = format!(
+            ".{}.{}.{}.tmp",
+            path.file_name().and_then(|n| n.to_str()).unwrap_or("trust"),
+            std::process::id(),
+            seq
+        );
+        let tmp_path = path.with_file_name(tmp_name);
+        if let Err(e) = write_private_file(&tmp_path, json.as_bytes()) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!(
+                "failed to write temp trust store `{}`: {e}",
+                tmp_path.display()
+            ));
+        }
+        if let Err(e) = std::fs::rename(&tmp_path, path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!(
+                "failed to replace trust store `{}`: {e}",
+                path.display()
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn is_workspace_trusted_in_store(store: &WorkspaceTrustStore, workspace: &Path) -> bool {
+        let Ok(canon) = canonicalize_workspace_path(workspace) else {
+            return false;
+        };
+        let target = normalize_trust_key(&canon);
+        store.trusted_paths.iter().any(|entry| {
+            let norm = normalize_trust_key(entry);
+            #[cfg(windows)]
+            {
+                norm.eq_ignore_ascii_case(&target)
+            }
+            #[cfg(not(windows))]
+            {
+                norm == target
+            }
+        })
+    }
+
+    pub fn is_workspace_trusted_sync(trust_path: Option<&Path>, workspace: &Path) -> bool {
+        let Some(path) = trust_path else {
+            return false;
+        };
+        let Ok(store) = load_trust_store_sync(path) else {
+            return false;
+        };
+        is_workspace_trusted_in_store(&store, workspace)
+    }
+
+    pub fn trust_workspace_sync(trust_path: &Path, workspace: &Path) -> Result<String, String> {
+        let canon = canonicalize_workspace_path(workspace)?;
+        let mut store = load_trust_store_sync(trust_path)?;
+        if !is_workspace_trusted_in_store(&store, workspace) {
+            store.trusted_paths.push(canon.clone());
+            store.trusted_paths.sort();
+            store.trusted_paths.dedup();
+            save_trust_store_sync(trust_path, &store)?;
+        }
+        Ok(canon)
+    }
+
+    pub fn untrust_workspace_sync(trust_path: &Path, workspace: &Path) -> Result<bool, String> {
+        let canon = canonicalize_workspace_path(workspace)?;
+        let target = normalize_trust_key(&canon);
+        let mut store = load_trust_store_sync(trust_path)?;
+        let before = store.trusted_paths.len();
+        store.trusted_paths.retain(|entry| {
+            let norm = normalize_trust_key(entry);
+            #[cfg(windows)]
+            {
+                !norm.eq_ignore_ascii_case(&target)
+            }
+            #[cfg(not(windows))]
+            {
+                norm != target
+            }
+        });
+        let removed = store.trusted_paths.len() != before;
+        if removed {
+            save_trust_store_sync(trust_path, &store)?;
+        }
+        Ok(removed)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -528,5 +730,67 @@ mod tests {
             .collect();
         assert!(leftovers.is_empty(), "temp files must be cleaned up");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn default_settings_path_fails_closed_without_absolute_home_or_override() {
+        assert_eq!(default_settings_path_from(None, None, None), None);
+        assert_eq!(
+            default_settings_path_from(Some("   "), Some(OsStr::new("")), Some(OsStr::new(""))),
+            None
+        );
+        // Relative HOME/USERPROFILE must NEVER fall back to CWD `.elfin/settings.json`.
+        assert_eq!(
+            default_settings_path_from(None, Some(OsStr::new(".")), Some(OsStr::new("./home"))),
+            None
+        );
+
+        let abs_home = std::env::temp_dir();
+        assert_eq!(
+            default_settings_path_from(None, Some(abs_home.as_os_str()), None),
+            Some(abs_home.join(".elfin").join("settings.json"))
+        );
+        assert_eq!(
+            default_settings_path_from(Some("/explicit/settings.json"), None, None),
+            Some(PathBuf::from("/explicit/settings.json"))
+        );
+    }
+
+    #[test]
+    fn workspace_trust_store_canonicalizes_persists_and_fails_closed() {
+        let root = std::env::temp_dir().join(format!(
+            "elfin_trust_test_{}_{}",
+            std::process::id(),
+            TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let ws = root.join("repo");
+        let trust_file = root.join("trust.json");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&ws).expect("create repo dir");
+
+        // Fail-closed when trust_path is None or file doesn't exist yet.
+        assert!(!trust::is_workspace_trusted_sync(None, &ws));
+        assert!(!trust::is_workspace_trusted_sync(Some(&trust_file), &ws));
+
+        let canon = trust::trust_workspace_sync(&trust_file, &ws).expect("trust workspace");
+        assert!(
+            !canon.starts_with(r"\\?\"),
+            "must strip verbatim prefix: {canon}"
+        );
+        assert!(trust::is_workspace_trusted_sync(Some(&trust_file), &ws));
+
+        // Relative / non-normalized path to the same workspace still matches canonical entry.
+        let dot_ws = ws.join(".");
+        assert!(trust::is_workspace_trusted_sync(Some(&trust_file), &dot_ws));
+
+        // Corrupt trust file must fail closed.
+        let bad_file = root.join("corrupt.json");
+        std::fs::write(&bad_file, "{not json").expect("write corrupt");
+        assert!(!trust::is_workspace_trusted_sync(Some(&bad_file), &ws));
+
+        assert!(trust::untrust_workspace_sync(&trust_file, &ws).expect("untrust"));
+        assert!(!trust::is_workspace_trusted_sync(Some(&trust_file), &ws));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
