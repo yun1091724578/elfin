@@ -8,10 +8,9 @@
 use crate::error::{EngineErrorKind, EngineResult};
 use corin::core::sync::Mutex;
 use corin::core::{BoxFuture, CancelToken};
+pub use elfin_ir::canonical_json_string;
 use elfin_ir::{ContentBlock, Message, ToolExecutionOutput, UserContent};
 use serde_json::Value;
-use std::collections::BTreeMap;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -233,7 +232,6 @@ impl ToolPolicy for GovernedToolPolicy {
         mut output: ToolExecutionOutput,
         cancel: CancelToken,
     ) -> BoxFuture<EngineResult<ToolExecutionOutput>> {
-        redact_governed_tool_output(&mut output);
         let Some(spill_dir) = self.spill_dir.clone() else {
             return Box::pin(async move { Ok(output) });
         };
@@ -255,10 +253,6 @@ impl ToolPolicy for GovernedToolPolicy {
             let mut full_text = String::with_capacity(total_text_bytes);
             let mut retained = Vec::new();
             for item in output.content.drain(..) {
-                if elfin_ir::ToolExecutionScope::is_context(&item) {
-                    retained.push(item);
-                    continue;
-                }
                 match item {
                     UserContent::Text { text } => full_text.push_str(&text),
                     UserContent::Image(img) => retained.push(UserContent::Image(img)),
@@ -280,11 +274,14 @@ impl ToolPolicy for GovernedToolPolicy {
             );
             let spill_path = spill_dir.join(file_name);
             let spill_path_for_task = spill_path.clone();
-            let write_ok = corin::core::run_blocking_io(cancel, move |_| {
-                let ok = create_private_dir_all(&spill_dir).is_ok()
-                    && open_private_spill_file(&spill_path_for_task)
-                        .and_then(|mut f| f.write_all(full_text.as_bytes()))
-                        .is_ok();
+            let write_ok = corin::core::run_blocking_io(cancel, move |task_cancel| {
+                let ok = elfin_fs::atomic_write_with_cancel(
+                    &spill_path_for_task,
+                    full_text.as_bytes(),
+                    elfin_fs::AtomicWriteOptions::durable(),
+                    || task_cancel.is_cancelled(),
+                )
+                .is_ok();
                 if ok {
                     prune_old_spill_files(&spill_dir, max_spill_files, &spill_path_for_task);
                 }
@@ -308,67 +305,6 @@ impl ToolPolicy for GovernedToolPolicy {
             Ok(output)
         })
     }
-}
-
-fn redact_governed_tool_output(output: &mut ToolExecutionOutput) {
-    for item in &mut output.content {
-        if elfin_ir::ToolExecutionScope::is_context(item) {
-            continue;
-        }
-        if let UserContent::Text { text } = item {
-            let redacted = elfin_ir::redact_secrets_in_text(text);
-            if redacted != *text {
-                *text = redacted;
-            }
-        }
-    }
-    if let Some(meta) = output.metadata.as_mut() {
-        redact_governed_json_strings(meta);
-    }
-}
-
-fn redact_governed_json_strings(val: &mut Value) {
-    match val {
-        Value::String(s) => {
-            let redacted = elfin_ir::redact_secrets_in_text(s);
-            if redacted != *s {
-                *s = redacted;
-            }
-        }
-        Value::Array(arr) => {
-            for item in arr {
-                redact_governed_json_strings(item);
-            }
-        }
-        Value::Object(map) => {
-            for item in map.values_mut() {
-                redact_governed_json_strings(item);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn create_private_dir_all(dir: &Path) -> std::io::Result<()> {
-    let mut builder = std::fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder.create(dir)
-}
-
-fn open_private_spill_file(path: &Path) -> std::io::Result<std::fs::File> {
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    opts.open(path)
 }
 
 fn prune_old_spill_files(dir: &Path, max_files: usize, keep_path: &Path) {
@@ -409,27 +345,6 @@ fn prune_old_spill_files(dir: &Path, max_files: usize, keep_path: &Path) {
         let _ = std::fs::remove_file(&path);
         removed += 1;
     }
-}
-
-/// Produce a deterministic JSON string with recursively sorted object keys so equivalent JSON
-/// arguments compare identically regardless of field order.
-pub fn canonical_json_string(value: &Value) -> String {
-    fn canonicalize(v: &Value) -> Value {
-        match v {
-            Value::Object(map) => {
-                let sorted: BTreeMap<&String, Value> =
-                    map.iter().map(|(k, val)| (k, canonicalize(val))).collect();
-                let mut out = serde_json::Map::with_capacity(sorted.len());
-                for (k, val) in sorted {
-                    out.insert(k.clone(), val);
-                }
-                Value::Object(out)
-            }
-            Value::Array(arr) => Value::Array(arr.iter().map(canonicalize).collect()),
-            other => other.clone(),
-        }
-    }
-    canonicalize(value).to_string()
 }
 
 /// O(1) trailing-window doom-loop detector counting consecutive immediately preceding identical
@@ -667,51 +582,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn governed_after_tool_redacts_secrets_before_return_and_spill_file() {
-        // Without spill_dir: secrets still redacted, [tool context] preserved.
+    async fn governed_after_tool_spills_content_atomically_and_preserves_context_blocks() {
+        // Without spill_dir: output and typed context_blocks pass through untouched.
         let policy_no_spill = GovernedToolPolicy::new();
-        let ctx_block = format!(
-            "{}OPENAI_API_KEY=realvalue987654321",
-            elfin_ir::ToolExecutionScope::PREFIX
-        );
-        let out = ToolExecutionOutput {
-            content: vec![
-                UserContent::text("leaked ghp_1234567890abcdef1234 and PASSWORD=my-real-password"),
-                UserContent::text(ctx_block.clone()),
-            ],
-            is_error: false,
-            metadata: None,
-        };
+        let ctx_block = "[project guidance: AGENTS.md]\nFollow workspace conventions.".to_string();
+        let out = ToolExecutionOutput::ok_text("small output")
+            .with_context_blocks(vec![ctx_block.clone()]);
         let res = policy_no_spill
             .after_tool(dummy_tool_ctx(), out, CancelToken::new())
             .await
             .unwrap();
-        let UserContent::Text { text: first } = &res.content[0] else {
-            panic!("expected text");
-        };
-        assert!(!first.contains("ghp_1234567890abcdef1234"), "{first}");
-        assert!(!first.contains("my-real-password"), "{first}");
-        let UserContent::Text { text: second } = &res.content[1] else {
-            panic!("expected context");
-        };
-        assert_eq!(second, &ctx_block);
+        assert_eq!(res.context_blocks, vec![ctx_block.clone()]);
 
-        // With spill_dir: spill file on disk is redacted (and 0o600 on Unix).
+        // With spill_dir: oversized content (even starting with spoofed `[tool context] `)
+        // is atomically spilled to disk (0o600 on Unix), while typed `context_blocks` stays intact.
         let spill_dir = std::env::temp_dir().join(format!(
-            "elfin_spill_redact_test_{}_{}",
+            "elfin_spill_atomic_test_{}_{}",
             std::process::id(),
             SPILL_FILE_SEQ.load(Ordering::Relaxed)
         ));
         let _ = std::fs::remove_dir_all(&spill_dir);
         let policy_spill = GovernedToolPolicy::new().with_spill(&spill_dir, 1024);
-        let payload = format!(
-            "HEADER sk-ant-1234567890abcdef {} TAIL_SECRET_TOKEN=tok_supersecret_99999",
-            "x".repeat(2048)
-        );
+        let payload = format!("[tool context] HEADER {} TAIL_MARKER", "x".repeat(2048));
         let res = policy_spill
             .after_tool(
                 dummy_tool_ctx(),
-                ToolExecutionOutput::ok_text(payload),
+                ToolExecutionOutput::ok_text(payload.clone())
+                    .with_context_blocks(vec![ctx_block.clone()]),
                 CancelToken::new(),
             )
             .await
@@ -719,9 +616,13 @@ mod tests {
         let UserContent::Text { text: preview } = &res.content[0] else {
             panic!("expected text preview");
         };
-        assert!(!preview.contains("sk-ant-1234567890abcdef"), "{preview}");
-        assert!(!preview.contains("tok_supersecret_99999"), "{preview}");
         assert!(preview.contains("spilled to:"), "{preview}");
+        assert!(preview.contains("TAIL_MARKER"), "{preview}");
+        assert_eq!(
+            res.context_blocks,
+            vec![ctx_block],
+            "typed context_blocks must stay untouched across spill"
+        );
 
         let entries: Vec<PathBuf> = std::fs::read_dir(&spill_dir)
             .unwrap()
@@ -729,10 +630,7 @@ mod tests {
             .collect();
         assert_eq!(entries.len(), 1);
         let disk_text = std::fs::read_to_string(&entries[0]).unwrap();
-        assert!(!disk_text.contains("sk-ant-1234567890abcdef"));
-        assert!(!disk_text.contains("tok_supersecret_99999"));
-        assert!(disk_text.contains("[REDACTED_KEY]"));
-        assert!(disk_text.contains("TAIL_SECRET_TOKEN=[REDACTED]"));
+        assert_eq!(disk_text, payload);
 
         #[cfg(unix)]
         {

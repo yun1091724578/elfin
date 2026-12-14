@@ -212,13 +212,13 @@ fn p1_anthropic_merges_consecutive_same_role_messages() {
                 response_id: None,
                 timestamp: 1,
             }),
-            Message::ToolResult(ToolResultMessage {
-                tool_call_id: "toolu_1".to_string(),
-                tool_name: "echo".to_string(),
-                content: vec![UserContent::text("ok")],
-                is_error: false,
-                timestamp: 2,
-            }),
+            Message::ToolResult(ToolResultMessage::new(
+                "toolu_1",
+                "echo",
+                vec![UserContent::text("ok")],
+                false,
+                2,
+            )),
             Message::user_text("now summarize"),
         ],
         ..Default::default()

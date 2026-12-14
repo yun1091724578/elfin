@@ -1,5 +1,4 @@
 use super::common::*;
-use super::read::*;
 use crate::gitignore::glob_segment_match;
 #[test]
 fn wildcard_matcher_handles_stars_and_questions() {

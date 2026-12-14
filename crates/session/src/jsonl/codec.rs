@@ -2,7 +2,7 @@
 //! [`super::JsonlSessionStore`].
 
 use crate::error::{SessionStoreError, SessionStoreResult};
-use elfin_ir::{CompactionCheckpoint, Message, UsageCheckpoint};
+use elfin_ir::{CompactionCheckpoint, Message, SessionAppend, SessionRecord, UsageCheckpoint};
 use serde::{Deserialize, Serialize};
 use std::fs::{File, Metadata};
 use std::io::ErrorKind;
@@ -10,6 +10,9 @@ use std::path::Path;
 use std::time::SystemTime;
 
 pub const JSONL_SCHEMA_VERSION: u16 = 1;
+/// Extra headroom granted above `max_session_file_bytes` when stamping `"instance"` onto a legacy
+/// session header during read-only `load()` so legacy sessions near the cap are never bricked.
+pub(crate) const UPGRADE_HEADER_HEADROOM_BYTES: usize = 4 * 1024;
 const MAX_SESSION_ID_BYTES: usize = 256;
 const MAX_SLUG_BYTES: usize = 48;
 const MAX_HEADER_LINE_BYTES: usize = 4096;
@@ -189,6 +192,103 @@ pub(crate) fn read_header_session_id(path: &Path) -> SessionStoreResult<Option<S
 
 pub(crate) fn map_io_err(op: &str, path: &Path, err: std::io::Error) -> SessionStoreError {
     SessionStoreError::Io(format!("{op} `{}` failed: {err}", path.display()))
+}
+
+/// Core vacuumed-snapshot invariant: whenever `dropped_prefix_messages > 0`, a compaction
+/// checkpoint MUST be present with `covered_until >= dropped_prefix_messages`, otherwise the
+/// synthetic tombstone prefix has no summary covering it.
+pub(crate) fn has_valid_dropped_prefix_compaction(
+    dropped_prefix_messages: usize,
+    compaction: Option<&CompactionCheckpoint>,
+) -> bool {
+    dropped_prefix_messages == 0
+        || compaction.is_some_and(|cp| cp.covered_until >= dropped_prefix_messages)
+}
+
+/// Returns the valid `covered_until` prefix length of `record` matching `context@1` semantics.
+pub(crate) fn valid_covered_until(record: &SessionRecord) -> usize {
+    record
+        .compaction
+        .as_ref()
+        .filter(|cp| {
+            cp.covered_until > 0
+                && cp.covered_until <= record.messages.len()
+                && !matches!(
+                    record.messages.get(cp.covered_until),
+                    Some(Message::ToolResult(_))
+                )
+        })
+        .map_or(0, |cp| cp.covered_until)
+}
+
+/// Returns the valid `covered_until` prefix length after applying `delta` on top of `record`.
+pub(crate) fn valid_covered_until_with_delta(
+    record: &SessionRecord,
+    delta: &SessionAppend,
+) -> usize {
+    let effective_compaction = match &delta.set_compaction {
+        Some(opt) => opt.as_ref(),
+        None => record.compaction.as_ref(),
+    };
+    let combined_len = record.messages.len().saturating_add(delta.messages.len());
+    let msg_at = |idx: usize| -> Option<&Message> {
+        if idx < record.messages.len() {
+            record.messages.get(idx)
+        } else {
+            delta.messages.get(idx - record.messages.len())
+        }
+    };
+    effective_compaction
+        .filter(|cp| {
+            cp.covered_until > 0
+                && cp.covered_until <= combined_len
+                && !matches!(msg_at(cp.covered_until), Some(Message::ToolResult(_)))
+        })
+        .map_or(0, |cp| cp.covered_until)
+}
+
+/// Fast-path validation of `cp.covered_until` when updating `SessionMetaCache` without reading
+/// the full journal from disk.
+pub(crate) fn validate_cached_covered_until(
+    cp: &CompactionCheckpoint,
+    prev_message_count: usize,
+    delta_messages: &[Message],
+) -> usize {
+    let combined_len = prev_message_count.saturating_add(delta_messages.len());
+    if cp.covered_until == 0 || cp.covered_until > combined_len {
+        return 0;
+    }
+    if cp.covered_until >= prev_message_count
+        && matches!(
+            delta_messages.get(cp.covered_until - prev_message_count),
+            Some(Message::ToolResult(_))
+        )
+    {
+        return 0;
+    }
+    cp.covered_until
+}
+
+/// Crash-atomic exclusive session journal creation backed by [`elfin_fs::create_exclusive_file_atomic`].
+pub(crate) fn create_exclusive_session_file(
+    session_id: &str,
+    target: &Path,
+    bytes: &[u8],
+    fsync: bool,
+) -> SessionStoreResult<()> {
+    elfin_fs::create_exclusive_file_atomic(target, bytes, fsync).map_err(|err| {
+        if err.kind() == ErrorKind::AlreadyExists {
+            SessionStoreError::Busy(format!(
+                "optimistic concurrency conflict creating session `{session_id}`: file created concurrently"
+            ))
+        } else {
+            map_io_err("commit initial session file", target, err)
+        }
+    })
+}
+
+pub(crate) fn encode_session_lock_filename(session_id: &str) -> String {
+    format!("{}.lock", encode_session_stem(session_id))
 }
 
 pub(crate) fn validate_session_id(session_id: &str) -> SessionStoreResult<()> {

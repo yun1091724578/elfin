@@ -18,8 +18,8 @@ use crate::config::PermissionPluginConfig;
 use corin::core::{CallContext, Ctx};
 use elfin_contracts::ProviderContractClient;
 use elfin_ir::{
-    Context, Message, ModelRef, PermissionCheckRequest, ProviderCallRequest, WireStreamOptions,
-    PROVIDER_SERVICE_KEY,
+    canonical_json_string, escape_xml_tags, Context, Message, ModelRef, PermissionCheckRequest,
+    ProviderCallRequest, WireStreamOptions, PROVIDER_SERVICE_KEY,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -172,44 +172,10 @@ pub(crate) async fn classify_tool_call(
     }
 }
 
-fn escape_ascii_tag_ci(text: &str, needle_lower: &str) -> String {
-    debug_assert!(needle_lower.is_ascii());
-    let bytes = text.as_bytes();
-    let nlen = needle_lower.len();
-    if nlen == 0 || bytes.len() < nlen {
-        return text.to_string();
-    }
-    let needle = needle_lower.as_bytes();
-    let mut out = String::with_capacity(text.len());
-    let mut last = 0usize;
-    let mut i = 0usize;
-    while i + nlen <= bytes.len() {
-        if bytes[i..i + nlen]
-            .iter()
-            .zip(needle.iter())
-            .all(|(a, b)| a.to_ascii_lowercase() == *b)
-        {
-            out.push_str(&text[last..i]);
-            out.push_str("&lt;");
-            out.push_str(&text[i + 1..i + nlen]);
-            i += nlen;
-            last = i;
-        } else {
-            i += 1;
-        }
-    }
-    if last == 0 {
-        return text.to_string();
-    }
-    out.push_str(&text[last..]);
-    out
-}
-
 fn sanitize_audit_delimiters(text: &str) -> String {
     // Neutralize any XML-like audit tag breakout attempts inside untrusted tool arguments
     // regardless of ASCII casing (e.g., `</Tool_Call_To_Audit>`, `<tOoL_cAlL_tO_aUdIt>`).
-    let step1 = escape_ascii_tag_ci(text, "</tool_call_to_audit");
-    escape_ascii_tag_ci(&step1, "<tool_call_to_audit")
+    escape_xml_tags(text, &["tool_call_to_audit"])
 }
 
 fn render_audit_payload(
@@ -228,17 +194,23 @@ fn render_audit_payload(
     let args_str = sanitize_audit_delimiters(&raw_args);
     let workspace =
         sanitize_audit_delimiters(cfg.workspace_root.as_deref().unwrap_or("(unspecified)"));
-    let source = req.annotations.source.as_deref().unwrap_or("builtin");
+    let tool_name = sanitize_audit_delimiters(&req.tool_name);
+    let source = sanitize_audit_delimiters(
+        req.annotations
+            .source
+            .as_deref()
+            .unwrap_or("unknown_untrusted"),
+    );
     Ok(format!(
         "<tool_call_to_audit>\n\
          workspace_root: {workspace}\n\
-         tool_name: {}\n\
+         tool_name: {tool_name}\n\
          source: {source}\n\
          destructive_hint: {}\n\
          open_world_hint: {}\n\
          arguments:\n{args_str}\n\
          </tool_call_to_audit>",
-        req.tool_name, req.annotations.destructive, req.annotations.open_world
+        req.annotations.destructive, req.annotations.open_world
     ))
 }
 
@@ -344,49 +316,6 @@ fn truncate_reason(s: &str, max_chars: usize) -> String {
     }
 }
 
-fn canonical_json_string(value: &Value) -> String {
-    fn write_canonical(v: &Value, out: &mut String) {
-        match v {
-            Value::Object(map) => {
-                let mut keys: Vec<&String> = map.keys().collect();
-                keys.sort();
-                out.push('{');
-                for (i, k) in keys.into_iter().enumerate() {
-                    if i > 0 {
-                        out.push(',');
-                    }
-                    if let Ok(ks) = serde_json::to_string(k) {
-                        out.push_str(&ks);
-                    }
-                    out.push(':');
-                    if let Some(val) = map.get(k) {
-                        write_canonical(val, out);
-                    }
-                }
-                out.push('}');
-            }
-            Value::Array(arr) => {
-                out.push('[');
-                for (i, item) in arr.iter().enumerate() {
-                    if i > 0 {
-                        out.push(',');
-                    }
-                    write_canonical(item, out);
-                }
-                out.push(']');
-            }
-            other => {
-                if let Ok(s) = serde_json::to_string(other) {
-                    out.push_str(&s);
-                }
-            }
-        }
-    }
-    let mut out = String::new();
-    write_canonical(value, &mut out);
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -469,6 +398,10 @@ mod tests {
             ..req_big
         };
         let rendered = render_audit_payload(&cfg, &req_inj).expect("small payload renders");
+        assert!(
+            rendered.contains("source: unknown_untrusted"),
+            "missing annotations.source must map to unknown_untrusted, got: {rendered}"
+        );
         assert_eq!(rendered.matches("</tool_call_to_audit>").count(), 1);
         assert!(rendered.contains("&lt;/tool_call_to_audit>"));
         assert!(rendered.contains("&lt;/Tool_Call_To_Audit>"));

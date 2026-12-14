@@ -5,17 +5,17 @@ use crate::config::{
     apply_volatile_permission_config, permission_config_schema, validate_config,
     PermissionPluginConfig, PERMISSION_VOLATILE_PATHS,
 };
-use crate::service::{AuditCounters, AuditSender, PermissionService, PermissionServiceHandle};
+use crate::service::{PermissionService, PermissionServiceHandle};
+use crate::store::{AuditCounters, AuditSender};
 use corin::core::sync::Mutex;
 use corin::core::{
-    run_tracked_blocking_io, BoxFuture, CancelToken, Config, Ctx, Disposable, Plugin,
-    ValidationError,
+    run_blocking_io, run_tracked_blocking_io, BoxFuture, CancelToken, Config, Ctx, Disposable,
+    Plugin, ValidationError,
 };
 use elfin_contracts::PermissionContractService;
 use elfin_ir::{
     PermissionMode, APPROVAL_SERVICE_KEY, PERMISSION_SERVICE_KEY, PROVIDER_SERVICE_KEY,
 };
-use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -56,35 +56,40 @@ fn rotate_oversized_audit_log(path: &std::path::Path) {
     if std::fs::metadata(path).is_ok_and(|m| m.len() >= AUDIT_ROTATE_MAX_BYTES) {
         let mut rotated = path.as_os_str().to_os_string();
         rotated.push(".1");
-        let _ = std::fs::rename(path, PathBuf::from(rotated));
+        let _ = elfin_fs::atomic_rename(path, &PathBuf::from(rotated));
     }
+}
+
+async fn open_audit_log_file(path: &str) -> corin::core::Result<std::fs::File> {
+    let p = PathBuf::from(path);
+    run_blocking_io(
+        CancelToken::new(),
+        move |_| -> std::result::Result<std::fs::File, String> {
+            if let Some(parent) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
+                elfin_fs::create_private_dir_all(parent).map_err(|e| {
+                    format!(
+                        "create audit_jsonl_path parent dir `{}`: {e}",
+                        parent.display()
+                    )
+                })?;
+            }
+            rotate_oversized_audit_log(&p);
+            elfin_fs::open_private_append(&p)
+                .map_err(|e| format!("open audit_jsonl_path `{}`: {e}", p.display()))
+        },
+    )
+    .await
+    .map_err(|e| -> corin::core::Error {
+        format!("open audit_jsonl_path blocking io: {e}").into()
+    })?
+    .map_err(|e| -> corin::core::Error { e.into() })
 }
 
 fn spawn_audit_writer(
     ctx: &Ctx,
-    path: &str,
+    file: std::fs::File,
     counters: Arc<AuditCounters>,
 ) -> corin::core::Result<AuditSender> {
-    let p = PathBuf::from(path);
-    if let Some(parent) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent).map_err(|e| {
-            format!(
-                "create audit_jsonl_path parent dir `{}`: {e}",
-                parent.display()
-            )
-        })?;
-    }
-    rotate_oversized_audit_log(&p);
-    let mut opts = OpenOptions::new();
-    opts.create(true).append(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let file = opts
-        .open(&p)
-        .map_err(|e| format!("open audit_jsonl_path `{}`: {e}", p.display()))?;
     let writer = Arc::new(Mutex::new(std::io::BufWriter::new(file)));
     let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(AUDIT_CHANNEL_CAPACITY);
     let tx_slot: AuditSender = Arc::new(Mutex::new(Some(tx)));
@@ -238,7 +243,10 @@ impl Plugin for PermissionPlugin {
             }
             let audit_counters = Arc::new(AuditCounters::default());
             let audit_tx = match parsed.audit_jsonl_path.as_deref() {
-                Some(path) => Some(spawn_audit_writer(&ctx, path, Arc::clone(&audit_counters))?),
+                Some(path) => {
+                    let file = open_audit_log_file(path).await?;
+                    Some(spawn_audit_writer(&ctx, file, Arc::clone(&audit_counters))?)
+                }
                 None => None,
             };
             let service = Arc::new(PermissionService::new(

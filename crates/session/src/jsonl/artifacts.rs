@@ -5,10 +5,8 @@
 //! without introducing any Tier-1 horizontal Cargo coupling.
 
 use super::codec::{encode_session_stem, map_io_err, validate_session_id};
-use super::fs_util::{
-    atomic_rename, create_private_dir_all, open_private_create_new, sync_parent_dir_best_effort,
-};
 use crate::error::{SessionStoreError, SessionStoreResult};
+use elfin_fs::{atomic_rename, create_private_dir_all, open_private_create_new, sync_parent_dir};
 pub use elfin_ir::{compute_artifact_id, MAX_ARTIFACT_BYTES};
 use elfin_ir::{SessionPutArtifactResponse, SessionReadArtifactResponse};
 use std::fs::{self, File};
@@ -164,10 +162,10 @@ pub(crate) fn put_session_artifact(
         let _ = fs::remove_file(&tmp);
         return Err(map_io_err("write artifact temp", &tmp, e));
     }
-    match atomic_rename(&tmp, &target, None) {
+    match atomic_rename(&tmp, &target) {
         Ok(()) => {
             if fsync {
-                sync_parent_dir_best_effort(&target);
+                let _ = sync_parent_dir(&target);
             }
         }
         Err(_) if target.exists() => {
@@ -321,7 +319,7 @@ pub(crate) fn copy_session_artifacts(
             let _ = fs::remove_file(&tmp_path);
             return Err(map_io_err("copy session artifact", &dst_path, e));
         }
-        match atomic_rename(&tmp_path, &dst_path, None) {
+        match atomic_rename(&tmp_path, &dst_path) {
             Ok(()) => {
                 last_committed = Some(dst_path);
             }
@@ -336,7 +334,7 @@ pub(crate) fn copy_session_artifacts(
     }
     if fsync {
         if let Some(ref committed) = last_committed {
-            sync_parent_dir_best_effort(committed);
+            let _ = sync_parent_dir(committed);
         }
     }
     if created_dst {

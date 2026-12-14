@@ -64,6 +64,10 @@ pub struct McpServerConfig {
     /// even if the server sets `annotations.readOnlyHint = true`.
     #[serde(default)]
     pub trust_read_only_annotations: bool,
+    /// Optional path to persist anti-rug-pull tool schema pins across restarts (e.g.
+    /// `~/.elfin/mcp_pins.json`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin_store_path: Option<String>,
 }
 
 impl Default for McpServerConfig {
@@ -82,6 +86,7 @@ impl Default for McpServerConfig {
             job_memory_limit_bytes: None,
             active_process_limit: None,
             trust_read_only_annotations: false,
+            pin_store_path: None,
         }
     }
 }

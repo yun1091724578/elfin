@@ -3,8 +3,6 @@
 
 mod path;
 mod readonly;
-mod readonly_git;
-mod readonly_search;
 mod shell;
 mod shell_lex;
 #[cfg(test)]

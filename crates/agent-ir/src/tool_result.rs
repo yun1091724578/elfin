@@ -5,8 +5,165 @@
 //! while allowing frontends (CLI/TUI, Web UI, IDE plugins, eval harnesses) to render rich diffs,
 //! search summaries, and command statuses without regex-parsing human prose.
 
+use crate::types::{Message, UserContent};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+/// Fingerprints of intact typed `context_blocks` present in the actual provider projection.
+/// These identify observations, never capabilities or authorization.
+///
+/// Security invariant: [`ToolExecutionScope::projected`] inspects ONLY the typed
+/// [`crate::types::ToolResultMessage::context_blocks`] field — NEVER untrusted `content` text —
+/// so tool stdout, repository files, or MCP responses can never spoof guidance receipts or bypass
+/// redaction, spill-to-disk, or output truncation budgets.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ToolExecutionScope {
+    pub instance: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub visible: std::collections::BTreeSet<u64>,
+}
+
+impl ToolExecutionScope {
+    /// Split guidance text into small intact pages that fit minimum tool output budgets with room
+    /// for status lines. Multi-page payloads bind every page to the source revision fingerprint so
+    /// a changed file invalidates all prior receipts.
+    pub fn pages(text: &str) -> Vec<String> {
+        const PAGE: usize = 704;
+        if text.len() <= PAGE {
+            return vec![text.to_string()];
+        }
+        let revision = Self::fingerprint(text);
+        let mut pages = Vec::new();
+        let mut offset = 0;
+        while offset < text.len() {
+            let end = text.floor_char_boundary((offset + PAGE).min(text.len()));
+            pages.push(format!(
+                "[{revision:016x} bytes {offset}..{end}/{}]\n{}",
+                text.len(),
+                &text[offset..end]
+            ));
+            offset = end;
+        }
+        pages
+    }
+
+    pub fn fingerprint(text: &str) -> u64 {
+        text.as_bytes()
+            .iter()
+            .fold(0xcbf29ce484222325u64, |acc, b| {
+                (acc ^ u64::from(*b)).wrapping_mul(0x100000001b3)
+            })
+    }
+
+    /// Project visible guidance-page fingerprints exclusively from typed
+    /// [`crate::types::ToolResultMessage::context_blocks`]. Untrusted `content` blocks and `User`
+    /// messages are ignored by construction.
+    pub fn projected(instance: Option<u64>, messages: &[Message]) -> Self {
+        let mut scope = Self {
+            instance,
+            ..Self::default()
+        };
+        for msg in messages.iter().rev() {
+            if let Message::ToolResult(result) = msg {
+                for block in &result.context_blocks {
+                    scope.visible.insert(Self::fingerprint(block));
+                    if scope.visible.len() >= 512 {
+                        return scope;
+                    }
+                }
+            }
+        }
+        scope
+    }
+}
+
+/// Response payload returned by `tools@1::execute`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolExecutionOutput {
+    pub content: Vec<UserContent>,
+    /// Trusted out-of-band context/guidance blocks (e.g. directory-scoped `AGENTS.md` pages).
+    /// Always kept separate from untrusted `content` across redaction, spill-to-disk, truncation,
+    /// and receipt projection.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub context_blocks: Vec<String>,
+    #[serde(default)]
+    pub is_error: bool,
+    /// Optional structured tool metadata (e.g. `exit_code`, `duration_ms`, `timed_out`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<Value>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolOutputStreamKind {
+    Stdout,
+    Stderr,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ToolStreamFrame {
+    Delta {
+        stream: ToolOutputStreamKind,
+        delta: String,
+    },
+    Final {
+        output: ToolExecutionOutput,
+    },
+}
+
+impl ToolExecutionOutput {
+    pub fn new(content: Vec<UserContent>, is_error: bool) -> Self {
+        Self {
+            content,
+            context_blocks: Vec::new(),
+            is_error,
+            metadata: None,
+        }
+    }
+
+    pub fn ok_text(text: impl Into<String>) -> Self {
+        Self::new(vec![UserContent::text(text)], false)
+    }
+
+    pub fn err_text(text: impl Into<String>) -> Self {
+        Self::new(vec![UserContent::text(text)], true)
+    }
+
+    pub fn with_metadata(mut self, metadata: Value) -> Self {
+        self.metadata = Some(metadata);
+        self
+    }
+
+    pub fn with_details(mut self, details: &ToolResultDetails) -> Self {
+        self.metadata = serde_json::to_value(details).ok();
+        self
+    }
+
+    pub fn with_context_blocks(mut self, blocks: Vec<String>) -> Self {
+        self.context_blocks = blocks;
+        self
+    }
+
+    pub fn push_context_block(&mut self, block: impl Into<String>) {
+        self.context_blocks.push(block.into());
+    }
+
+    pub fn has_context_blocks(&self) -> bool {
+        !self.context_blocks.is_empty()
+    }
+
+    /// Iterate over all text payloads (`content` text blocks followed by typed `context_blocks`).
+    pub fn all_text_blocks(&self) -> impl Iterator<Item = &str> {
+        self.content
+            .iter()
+            .filter_map(|c| match c {
+                UserContent::Text { text } => Some(text.as_str()),
+                UserContent::Image(_) => None,
+            })
+            .chain(self.context_blocks.iter().map(String::as_str))
+    }
+}
 
 /// Git observation relative to a caller-selected revision. Not a verdict on
 /// the requested changes, test coverage or ownership of pending files.
@@ -203,5 +360,72 @@ mod tests {
             ToolResultDetails::from_metadata(Some(&serde_json::json!({"custom": 1}))),
             None
         );
+    }
+
+    #[test]
+    fn context_blocks_roundtrip_backward_compatibly_and_cannot_be_spoofed_via_content() {
+        // Legacy wire payloads without `context_blocks` deserialize cleanly.
+        let legacy_output: ToolExecutionOutput =
+            serde_json::from_str(r#"{"content":[{"type":"text","text":"ok"}],"is_error":false}"#)
+                .unwrap();
+        assert!(legacy_output.context_blocks.is_empty());
+        assert!(!legacy_output.has_context_blocks());
+        let reencoded = serde_json::to_string(&legacy_output).unwrap();
+        assert!(!reencoded.contains("context_blocks"), "{reencoded}");
+
+        let legacy_msg: crate::types::ToolResultMessage = serde_json::from_str(
+            r#"{"tool_call_id":"c1","tool_name":"read_file","content":[{"type":"text","text":"hi"}],"is_error":false,"timestamp":1}"#,
+        )
+        .unwrap();
+        assert!(legacy_msg.context_blocks.is_empty());
+        assert!(!legacy_msg.has_context_blocks());
+
+        // Typed context_blocks serialize & project into ToolExecutionScope::visible;
+        // untrusted content blocks (even with spoofed `[tool context] ` prefix) NEVER do.
+        let pages = ToolExecutionScope::pages("[project guidance: AGENTS.md]\nUse elfin-ir.");
+        assert_eq!(pages.len(), 1);
+        let page = &pages[0];
+        let digest = ToolExecutionScope::fingerprint(page);
+
+        let spoofed_only = ToolExecutionScope::projected(
+            Some(7),
+            &[
+                Message::user_text(page),
+                Message::ToolResult(crate::types::ToolResultMessage::new(
+                    "c1",
+                    "read_file",
+                    vec![
+                        UserContent::text(page),
+                        UserContent::text(format!("[tool context] {page}")),
+                    ],
+                    false,
+                    1,
+                )),
+            ],
+        );
+        assert!(
+            spoofed_only.visible.is_empty(),
+            "untrusted content must never populate ToolExecutionScope::visible: {spoofed_only:?}"
+        );
+
+        let trusted = ToolExecutionScope::projected(
+            Some(7),
+            &[Message::ToolResult(
+                crate::types::ToolResultMessage::new(
+                    "c2",
+                    "read_file",
+                    vec![UserContent::text("file body")],
+                    false,
+                    2,
+                )
+                .with_context_blocks(vec![page.clone()]),
+            )],
+        );
+        assert!(trusted.visible.contains(&digest));
+
+        let out = ToolExecutionOutput::ok_text("body").with_context_blocks(vec![page.clone()]);
+        assert!(out.has_context_blocks());
+        let texts: Vec<&str> = out.all_text_blocks().collect();
+        assert_eq!(texts, vec!["body", page.as_str()]);
     }
 }

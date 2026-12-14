@@ -805,13 +805,15 @@ impl<'a> TurnRenderer<'a> {
                 }
             }
             AgentEvent::RunBudgetExceeded { reason, .. } => {
-                let msg = format!("budget exceeded: {reason:?}");
+                let msg = sanitize_terminal_text(&format!("budget exceeded: {reason:?}"));
                 self.last_error = Some(msg.clone());
                 if self.renderer.mode != ResolvedUiMode::Json {
                     self.finish_thinking_block();
                     self.clear_live_status();
                     self.flush_markdown();
-                    self.renderer.io.write_out(&format!("\n  [{msg}]\n"));
+                    self.renderer
+                        .io
+                        .write_out_sanitized(&format!("\n  [{msg}]\n"));
                     self.renderer.io.flush();
                 }
             }

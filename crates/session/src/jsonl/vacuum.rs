@@ -6,34 +6,22 @@
 //! file containing only the active checkpoint and surviving post-compaction messages while
 //! keeping monotonic `version` and authoritative message indices 100% invariant.
 
-use super::codec::{encode_session_stem, JournalLineRef, JSONL_SCHEMA_VERSION};
-use super::fs_util::write_atomic_replace;
+use super::codec::{
+    has_valid_dropped_prefix_compaction, map_io_err, valid_covered_until_with_delta,
+    JournalLineRef, JSONL_SCHEMA_VERSION,
+};
 use super::reader::ParsedJournal;
 use crate::error::{SessionStoreError, SessionStoreResult};
 use corin::core::CancelToken;
-use elfin_ir::{CompactionCheckpoint, Message, SessionAppend, SessionRecord, UsageCheckpoint};
+use elfin_fs::{atomic_write_with_cancel, AtomicWriteOptions};
+use elfin_ir::{CompactionCheckpoint, Message, SessionAppend, UsageCheckpoint};
+use std::io::ErrorKind;
 use std::path::Path;
 use std::time::SystemTime;
 
 /// Trigger threshold fraction (`3/4 = 75%`) of `max_file_bytes` for proactive journal vacuum.
 pub(crate) fn vacuum_threshold_bytes(max_file_bytes: usize) -> usize {
     max_file_bytes.saturating_mul(3) / 4
-}
-
-/// Returns the valid `covered_until` prefix length of `record` matching `context@1` semantics.
-pub(crate) fn valid_covered_until(record: &SessionRecord) -> usize {
-    record
-        .compaction
-        .as_ref()
-        .filter(|cp| {
-            cp.covered_until > 0
-                && cp.covered_until <= record.messages.len()
-                && !matches!(
-                    record.messages.get(cp.covered_until),
-                    Some(Message::ToolResult(_))
-                )
-        })
-        .map_or(0, |cp| cp.covered_until)
 }
 
 pub(crate) struct SnapshotPayload<'a> {
@@ -78,6 +66,7 @@ pub(crate) fn build_snapshot_journal_bytes(
 
 pub(crate) struct VacuumOutcome {
     pub(crate) new_valid_prefix_bytes: usize,
+    pub(crate) new_message_count: usize,
     pub(crate) dropped_prefix_messages: usize,
     pub(crate) covered_until: usize,
     pub(crate) compaction_line_count: usize,
@@ -121,23 +110,12 @@ pub(crate) fn try_vacuum_and_commit(
         None => record.usage_checkpoint.as_ref(),
     };
 
-    let combined_len = record.messages.len().saturating_add(delta.messages.len());
-    let msg_at = |idx: usize| -> Option<&Message> {
-        if idx < record.messages.len() {
-            record.messages.get(idx)
-        } else {
-            delta.messages.get(idx - record.messages.len())
-        }
-    };
-    let valid_covered = effective_compaction
-        .filter(|cp| {
-            cp.covered_until > 0
-                && cp.covered_until <= combined_len
-                && !matches!(msg_at(cp.covered_until), Some(Message::ToolResult(_)))
-        })
-        .map_or(0, |cp| cp.covered_until);
-
+    let valid_covered = valid_covered_until_with_delta(record, delta);
     let new_dropped = req.parsed.dropped_prefix_messages.max(valid_covered);
+    if !has_valid_dropped_prefix_compaction(new_dropped, effective_compaction) {
+        return Ok(None);
+    }
+
     let drops_new_messages = new_dropped > req.parsed.dropped_prefix_messages;
     let total_compaction_lines = req
         .parsed
@@ -185,19 +163,24 @@ pub(crate) fn try_vacuum_and_commit(
         return Ok(None);
     }
 
-    let stem = encode_session_stem(req.session_id);
-    write_atomic_replace(
-        req.path,
-        &snapshot_bytes,
-        req.preserve_modified,
-        req.fsync,
-        req.cancel,
-        &format!(".vacuum.{stem}"),
-        "vacuum session journal",
-    )?;
+    let opts = AtomicWriteOptions {
+        fsync: req.fsync,
+        preserve_mtime: req.preserve_modified,
+    };
+    if let Err(e) = atomic_write_with_cancel(req.path, &snapshot_bytes, opts, || {
+        req.cancel.is_cancelled()
+    }) {
+        if e.kind() == ErrorKind::Interrupted || req.cancel.is_cancelled() {
+            return Err(SessionStoreError::Cancelled(
+                "vacuum session journal cancelled".to_string(),
+            ));
+        }
+        return Err(map_io_err("vacuum session journal", req.path, e));
+    }
 
     Ok(Some(VacuumOutcome {
         new_valid_prefix_bytes: snapshot_bytes.len(),
+        new_message_count: record.messages.len().saturating_add(delta.messages.len()),
         dropped_prefix_messages: new_dropped,
         covered_until: valid_covered,
         compaction_line_count: usize::from(effective_compaction.is_some()),

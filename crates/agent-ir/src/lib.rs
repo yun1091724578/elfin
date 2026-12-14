@@ -14,6 +14,7 @@
 pub mod context;
 pub mod engine;
 pub mod error;
+pub mod path_policy;
 pub mod permission;
 pub mod redact;
 pub mod secret;
@@ -43,13 +44,21 @@ pub use engine::{
     TOOLS_SERVICE_KEY,
 };
 pub use error::{EmptyResponseReason, ProviderError, ProviderErrorKind, Result, TimeoutPhase};
+pub use path_policy::{
+    canonical_json_string, escape_xml_tags, has_ntfs_ads_colon, is_windows_reserved_device_name,
+    normalize_lexical_path, to_canonical_json_vec, wildcard_match, CanonicalJson,
+    SensitivePathMatch, SensitivePathMatchKind, SensitivePathPolicy,
+    BUILTIN_SENSITIVE_PATH_PATTERNS,
+};
 pub use permission::{
     ApprovalRequest, ApprovalResponse, ClearSessionRulesRequest, GrantRuleRequest,
     PermissionAuditStatus, PermissionCheckRequest, PermissionDecision, PermissionMode,
     PermissionRule, PermissionRuleEffect, PermissionRuleSummary, PermissionScope,
     APPROVAL_SERVICE_KEY, PERMISSION_SERVICE_KEY,
 };
-pub use redact::{redact_headers, redact_secrets_in_text, redact_url};
+pub use redact::{
+    redact_headers, redact_high_confidence_secrets, redact_secrets_in_text, redact_url,
+};
 pub use secret::{serialize_wire_opt, SecretString};
 pub use tool_result::{DeliverySnapshot, TestOutputSignal, ToolResultDetails};
 pub use types::{
@@ -67,8 +76,8 @@ mod tests {
 
     #[test]
     fn only_intact_projected_tool_blocks_count_as_delivered() {
-        let block = format!("{}workspace rules", ToolExecutionScope::PREFIX);
-        let project = |body: &str| {
+        let block = "workspace rules".to_string();
+        let project = |ctx_blocks: Vec<String>, content_body: &str| {
             ToolExecutionScope::projected(
                 Some(3),
                 &[
@@ -76,7 +85,8 @@ mod tests {
                     Message::ToolResult(ToolResultMessage {
                         tool_call_id: "call".into(),
                         tool_name: "read_file".into(),
-                        content: vec![UserContent::text(body)],
+                        content: vec![UserContent::text(content_body)],
+                        context_blocks: ctx_blocks,
                         is_error: false,
                         timestamp: 1,
                     }),
@@ -84,9 +94,15 @@ mod tests {
             )
         };
         let digest = ToolExecutionScope::fingerprint(&block);
-        assert!(project(&block).visible.contains(&digest));
-        assert!(!project(&block[..block.len() - 1]).visible.contains(&digest));
-        assert!(!project("pruned").visible.contains(&digest));
+        assert!(project(vec![block.clone()], "body")
+            .visible
+            .contains(&digest));
+        assert!(!project(vec![block[..block.len() - 1].to_string()], "body")
+            .visible
+            .contains(&digest));
+        // Untrusted content carrying the exact block text must NEVER spoof delivery receipts.
+        assert!(!project(Vec::new(), &block).visible.contains(&digest));
+        assert!(!project(Vec::new(), "pruned").visible.contains(&digest));
     }
 
     #[test]

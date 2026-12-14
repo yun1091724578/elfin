@@ -1,6 +1,6 @@
 use super::core::{engine_error_message, CliService};
 use crate::config::{ProviderPreset, ResolvedUiMode};
-use crate::editor::{sanitize_terminal_text, FoldInspectEntry};
+use crate::editor::FoldInspectEntry;
 use crate::render::Renderer;
 use crate::settings::CliSettings;
 use corin::core::{run_blocking_io, CancelToken};
@@ -9,6 +9,10 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const CLIPBOARD_TIMEOUT: Duration = Duration::from_secs(10);
+const CLIPBOARD_WRITE_CHUNK_BYTES: usize = 8192;
 
 impl CliService {
     /// Validate before transferring ownership of transient UI state.
@@ -69,10 +73,8 @@ impl CliService {
                     }
                 } else {
                     for item in &items {
-                        self.io.write_out(&format!(
-                            "  ▸ {}\n",
-                            sanitize_terminal_text(&item.header_summary())
-                        ));
+                        self.io
+                            .write_out_sanitized(&format!("  ▸ {}\n", item.header_summary()));
                     }
                     self.io.flush();
                     renderer.render_info("use /expand <id> or /expand all to inspect");
@@ -139,6 +141,7 @@ impl CliService {
         &self,
         current_model: &str,
         settings: &CliSettings,
+        cancel: CancelToken,
     ) -> Result<Option<String>, String> {
         let candidates = self
             .collect_model_picker_candidates(current_model, settings)
@@ -160,7 +163,7 @@ impl CliService {
             .select_menu(
                 "Select model (↑/↓ + Enter, Esc to cancel)",
                 &labels,
-                self.lifecycle_cancel.clone(),
+                cancel.clone(),
             )
             .await?;
 
@@ -170,7 +173,7 @@ impl CliService {
         if idx < candidates.len() {
             return Ok(Some(candidates[idx].clone()));
         }
-        self.prompt_setting_field("Custom model ID", current_model)
+        self.prompt_setting_field("Custom model ID", current_model, cancel)
             .await
     }
 
@@ -210,13 +213,25 @@ impl CliService {
         Ok(selected.and_then(|idx| resp.session_ids.get(idx).cloned()))
     }
 
-    /// Copy UTF-8 text to the OS clipboard via an in-memory anonymous pipe off the Tokio executor
+    /// Copy UTF-8 text to the OS clipboard via a managed child's stdin pipe off the Tokio executor
     /// (zero temporary files on disk).
-    pub(crate) async fn copy_to_clipboard(&self, text: String) -> Result<(), String> {
-        copy_to_clipboard_piped(Arc::from(text), self.lifecycle_cancel.clone()).await
+    pub(crate) async fn copy_to_clipboard(
+        &self,
+        text: String,
+        cancel: CancelToken,
+    ) -> Result<(), String> {
+        copy_to_clipboard_piped(
+            Arc::from(text),
+            CancelToken::link_all([&self.lifecycle_cancel, &cancel]),
+        )
+        .await
     }
 
-    pub(crate) async fn run_local_quick_shell(&self, cmd: String) -> Result<String, String> {
+    pub(crate) async fn run_local_quick_shell(
+        &self,
+        cmd: String,
+        cancel: CancelToken,
+    ) -> Result<String, String> {
         if self.config.sandboxed {
             return Err("host quick shell is unavailable in sandbox mode".into());
         }
@@ -224,55 +239,119 @@ impl CliService {
             return Err("host quick shell is unavailable in --read-only mode".into());
         }
         let cwd = PathBuf::from(self.config.workspace_label.as_deref().unwrap_or("."));
-        elfin_tools::run_terminal_command(cwd, cmd, CancelToken::link_all([&self.lifecycle_cancel]))
-            .await
+        elfin_tools::run_terminal_command(
+            cwd,
+            cmd,
+            CancelToken::link_all([&self.lifecycle_cancel, &cancel]),
+        )
+        .await
     }
 }
 
-/// Stream UTF-8 text directly into a clipboard command's stdin via an anonymous OS pipe
-/// (`std::io::pipe`) and `Stdio::from(reader)` on governed blocking workers — zero temporary files
-/// on disk and no OS pipe buffer deadlocks on large replies.
+/// Stream UTF-8 text directly into a clipboard command's stdin inside a single governed blocking
+/// task using `corin_process::ManagedChild` (zero raw `Command::spawn`, zero temp files, zero
+/// 2-slot blocking-pool deadlock, and `Stdio::null()` on stdout/stderr so forked X11 clipboard
+/// daemons like `xclip`/`xsel` exit immediately without hanging).
 async fn pipe_text_to_command(
     bin: &'static str,
     args: &'static [&'static str],
     text: Arc<str>,
     cancel: CancelToken,
 ) -> Result<(), String> {
-    let (reader, mut writer) =
-        std::io::pipe().map_err(|e| format!("create clipboard pipe: {e}"))?;
-    let writer_fut = run_blocking_io(cancel.clone(), move |_| {
-        let res = writer.write_all(text.as_bytes());
-        drop(writer);
-        res
-    });
-    let cmd_fut = run_blocking_io(cancel, move |_| {
-        Command::new(bin)
-            .args(args)
-            .stdin(Stdio::from(reader))
+    pipe_text_to_command_with_timeout(bin, args, text, cancel, CLIPBOARD_TIMEOUT).await
+}
+
+async fn pipe_text_to_command_with_timeout(
+    bin: &'static str,
+    args: &'static [&'static str],
+    text: Arc<str>,
+    cancel: CancelToken,
+    timeout: Duration,
+) -> Result<(), String> {
+    let join_res = run_blocking_io(cancel, move |task_cancel| -> Result<(), String> {
+        if task_cancel.is_cancelled() {
+            return Err(format!("{bin} cancelled"));
+        }
+        let mut cmd = Command::new(bin);
+        cmd.args(args)
+            .stdin(Stdio::piped())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .output()
-    });
-    let (write_join, cmd_join) = tokio::join!(writer_fut, cmd_fut);
-    let out = cmd_join
-        .map_err(|e| format!("clipboard worker cancelled: {e}"))?
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+
+        let (mut child, _) = corin_process::sandbox::launch_managed(
+            &mut cmd,
+            &corin_process::DefaultProcessLauncher,
+            &corin_process::SandboxPolicy::default(),
+            corin_process::JobLimits::default(),
+        )
         .map_err(|e| format!("invoke {bin}: {e}"))?;
-    let write_err = write_join.ok().and_then(Result::err);
-    if out.status.success() {
-        if let Some(err) = write_err {
-            return Err(format!("write stdin to {bin}: {err}"));
-        }
-        Ok(())
-    } else {
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        if stderr.is_empty() {
-            if let Some(err) = write_err {
-                return Err(format!("{bin} failed ({err})"));
+
+        let deadline = Instant::now() + timeout;
+        let (mut stdin_opt, _, _) = child.take_stdio();
+        let mut write_err: Option<std::io::Error> = None;
+        if let Some(mut stdin) = stdin_opt.take() {
+            for chunk in text.as_bytes().chunks(CLIPBOARD_WRITE_CHUNK_BYTES) {
+                if task_cancel.is_cancelled() {
+                    drop(stdin);
+                    child.terminate_and_reap();
+                    return Err(format!("{bin} cancelled"));
+                }
+                if Instant::now() >= deadline {
+                    drop(stdin);
+                    child.terminate_and_reap();
+                    return Err(format!("{bin} timed out after {}s", timeout.as_secs()));
+                }
+                if let Err(err) = stdin.write_all(chunk) {
+                    write_err = Some(err);
+                    break;
+                }
             }
-            Err(format!("{bin} failed with status {}", out.status))
-        } else {
-            Err(format!("{bin} failed: {stderr}"))
+            drop(stdin);
         }
+
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    if status.success() {
+                        if let Some(err) = write_err {
+                            return Err(format!("write stdin to {bin}: {err}"));
+                        }
+                        return Ok(());
+                    }
+                    if let Some(err) = write_err {
+                        return Err(format!("{bin} failed with status {status} ({err})"));
+                    }
+                    return Err(format!("{bin} failed with status {status}"));
+                }
+                Ok(None) => {
+                    if task_cancel.is_cancelled() {
+                        child.terminate_and_reap();
+                        return Err(format!("{bin} cancelled"));
+                    }
+                    if Instant::now() >= deadline {
+                        child.terminate_and_reap();
+                        return Err(format!("{bin} timed out after {}s", timeout.as_secs()));
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(err) => {
+                    child.terminate_and_reap();
+                    return Err(format!("wait for {bin}: {err}"));
+                }
+            }
+        }
+    })
+    .await;
+
+    match join_res {
+        Ok(res) => res,
+        Err(err) => Err(format!("clipboard worker cancelled: {err}")),
     }
 }
 
@@ -356,5 +435,35 @@ mod tests {
             before, after,
             "clipboard piping must create zero temp files"
         );
+    }
+
+    #[tokio::test]
+    async fn pipe_text_to_command_enforces_timeout_and_reaps_stalled_child() {
+        let payload: Arc<str> = Arc::from("hello");
+        #[cfg(windows)]
+        let res = pipe_text_to_command_with_timeout(
+            "powershell",
+            &[
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "$null = [Console]::In.ReadToEnd(); Start-Sleep -Seconds 30",
+            ],
+            payload,
+            CancelToken::new(),
+            Duration::from_millis(250),
+        )
+        .await;
+        #[cfg(not(windows))]
+        let res = pipe_text_to_command_with_timeout(
+            "sh",
+            &["-c", "cat >/dev/null; sleep 30"],
+            payload,
+            CancelToken::new(),
+            Duration::from_millis(250),
+        )
+        .await;
+        let err = res.expect_err("stalled clipboard helper must time out and be reaped");
+        assert!(err.contains("timed out"), "unexpected error: {err}");
     }
 }

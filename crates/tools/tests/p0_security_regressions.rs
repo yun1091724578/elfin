@@ -62,6 +62,12 @@ async fn top01_search_files_never_exfiltrates_sensitive_files_or_symlinks() {
     std::fs::create_dir_all(ws.0.join(".gnupg")).unwrap();
 
     std::fs::write(ws.0.join("src").join("app.rs"), "const PUBLIC_VAL = 42;\n").unwrap();
+    std::fs::create_dir_all(ws.0.join("secrets")).unwrap();
+    std::fs::write(
+        ws.0.join("secrets").join("custom.yaml"),
+        "CUSTOM_SECRET=extra_deny_secret\n",
+    )
+    .unwrap();
     std::fs::write(ws.0.join(".env"), "TOP_SECRET_ENV=hunter2\n").unwrap();
     std::fs::write(ws.0.join(".env.local"), "LOCAL_SECRET=hunter3\n").unwrap();
     std::fs::write(ws.0.join(".netrc"), "machine api password=netrc_pw\n").unwrap();
@@ -97,6 +103,7 @@ async fn top01_search_files_never_exfiltrates_sensitive_files_or_symlinks() {
         let mut cfg =
             ToolsPluginConfig::default().with_workspace_root(ws.0.to_string_lossy().to_string());
         cfg.respect_gitignore = respect_gitignore;
+        cfg.extra_deny_paths = vec!["secrets/*".to_string()];
         // Even if caller removes `.git` from ignore_dirs, sensitive-file filtering still protects it.
         cfg.ignore_dirs.clear();
         let svc = ToolsService::new(cfg).expect("tools service");
@@ -116,6 +123,8 @@ async fn top01_search_files_never_exfiltrates_sensitive_files_or_symlinks() {
         for leaked in [
             "hunter2",
             "hunter3",
+            "extra_deny_secret",
+            "secrets/custom.yaml",
             "netrc_pw",
             "gitcfg",
             "hookval",

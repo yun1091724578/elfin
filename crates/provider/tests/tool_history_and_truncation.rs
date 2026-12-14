@@ -123,20 +123,20 @@ async fn duplicate_tool_id_disambiguation_and_incomplete_tool_replay() {
         Message::user_text("run both"),
         Message::Assistant(asst_ooo),
         // tool_b arrives FIRST!
-        Message::ToolResult(ToolResultMessage {
-            tool_call_id: "dup".into(),
-            tool_name: "tool_b".into(),
-            content: vec![UserContent::text("result from B")],
-            is_error: false,
-            timestamp: 1,
-        }),
-        Message::ToolResult(ToolResultMessage {
-            tool_call_id: "dup".into(),
-            tool_name: "tool_a".into(),
-            content: vec![UserContent::text("result from A")],
-            is_error: false,
-            timestamp: 2,
-        }),
+        Message::ToolResult(ToolResultMessage::new(
+            "dup",
+            "tool_b",
+            vec![UserContent::text("result from B")],
+            false,
+            1,
+        )),
+        Message::ToolResult(ToolResultMessage::new(
+            "dup",
+            "tool_a",
+            vec![UserContent::text("result from A")],
+            false,
+            2,
+        )),
     ];
     let out_ooo = transform_messages(&hist_ooo, &target);
     let trs_ooo: Vec<&ToolResultMessage> = out_ooo
@@ -178,13 +178,13 @@ async fn duplicate_tool_id_disambiguation_and_incomplete_tool_replay() {
     let hist_amb = vec![
         Message::user_text("search twice"),
         Message::Assistant(asst_amb),
-        Message::ToolResult(ToolResultMessage {
-            tool_call_id: "dup".into(),
-            tool_name: "search".into(),
-            content: vec![UserContent::text("which one?")],
-            is_error: false,
-            timestamp: 1,
-        }),
+        Message::ToolResult(ToolResultMessage::new(
+            "dup",
+            "search",
+            vec![UserContent::text("which one?")],
+            false,
+            1,
+        )),
         Message::user_text("next"),
     ];
     let out_amb = transform_messages(&hist_amb, &target);
@@ -290,13 +290,13 @@ async fn duplicate_tool_id_disambiguation_and_incomplete_tool_replay() {
         messages: vec![
             Message::user_text("hi"),
             Message::Assistant(msg),
-            Message::ToolResult(ToolResultMessage {
-                tool_call_id: "call_ok".into(),
-                tool_name: "done_tool".into(),
-                content: vec![UserContent::text("ok result")],
-                is_error: false,
-                timestamp: 10,
-            }),
+            Message::ToolResult(ToolResultMessage::new(
+                "call_ok",
+                "done_tool",
+                vec![UserContent::text("ok result")],
+                false,
+                10,
+            )),
             Message::user_text("continue"),
         ],
         ..Default::default()
@@ -350,21 +350,21 @@ async fn pre_filter_tool_id_collision_and_chat_completions_length_truncation() {
         Message::user_text("run"),
         Message::Assistant(asst_mix),
         // Incomplete call's error result arrives FIRST:
-        Message::ToolResult(ToolResultMessage {
-            tool_call_id: "dup".into(),
-            tool_name: "tool_inc".into(),
-            content: vec![UserContent::text("incomplete call failed")],
-            is_error: true,
-            timestamp: 1,
-        }),
+        Message::ToolResult(ToolResultMessage::new(
+            "dup",
+            "tool_inc",
+            vec![UserContent::text("incomplete call failed")],
+            true,
+            1,
+        )),
         // Completed call's real result arrives SECOND:
-        Message::ToolResult(ToolResultMessage {
-            tool_call_id: "dup".into(),
-            tool_name: "tool_ok".into(),
-            content: vec![UserContent::text("real ok output")],
-            is_error: false,
-            timestamp: 2,
-        }),
+        Message::ToolResult(ToolResultMessage::new(
+            "dup",
+            "tool_ok",
+            vec![UserContent::text("real ok output")],
+            false,
+            2,
+        )),
     ];
     let out_mix = transform_messages(&hist_mix, &target);
     let trs_mix: Vec<&ToolResultMessage> = out_mix
@@ -405,13 +405,13 @@ async fn pre_filter_tool_id_collision_and_chat_completions_length_truncation() {
     let hist_mix_amb = vec![
         Message::user_text("search"),
         Message::Assistant(asst_mix_amb),
-        Message::ToolResult(ToolResultMessage {
-            tool_call_id: "dup".into(),
-            tool_name: "search".into(),
-            content: vec![UserContent::text("ambiguous output")],
-            is_error: false,
-            timestamp: 1,
-        }),
+        Message::ToolResult(ToolResultMessage::new(
+            "dup",
+            "search",
+            vec![UserContent::text("ambiguous output")],
+            false,
+            1,
+        )),
         Message::user_text("next"),
     ];
     let out_mix_amb = transform_messages(&hist_mix_amb, &target);
@@ -624,13 +624,13 @@ async fn anthropic_max_tokens_and_eof_message_stop_preserve_incomplete_tools() {
         messages: vec![
             Message::user_text("edit files"),
             Message::Assistant(msg1),
-            Message::ToolResult(ToolResultMessage {
-                tool_call_id: "toolu_ok".into(),
-                tool_name: "read_file".into(),
-                content: vec![UserContent::text("file contents")],
-                is_error: false,
-                timestamp: 10,
-            }),
+            Message::ToolResult(ToolResultMessage::new(
+                "toolu_ok",
+                "read_file",
+                vec![UserContent::text("file contents")],
+                false,
+                10,
+            )),
             Message::user_text("continue"),
         ],
         ..Default::default()

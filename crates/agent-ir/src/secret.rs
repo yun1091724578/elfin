@@ -1,9 +1,10 @@
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
+use zeroize::Zeroize;
 
 /// A string wrapper that redacts its contents in `Debug`, `Display`, and `Serialize`,
-/// and zeroizes its backing heap buffer in place on `Drop` to prevent API keys or bearer
-/// tokens from leaking into logs, traces, or freed process memory.
+/// and zeroizes its backing heap buffer in place on `Drop` via `zeroize::Zeroize` to prevent
+/// API keys or bearer tokens from leaking into logs, traces, or freed process memory.
 #[derive(Clone, PartialEq, Eq)]
 pub struct SecretString(Vec<u8>);
 
@@ -19,21 +20,11 @@ impl SecretString {
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
-
-    fn zeroize_in_place(&mut self) {
-        let cap = self.0.capacity();
-        self.0.fill(0);
-        if cap > self.0.len() {
-            self.0.resize(cap, 0);
-        }
-        std::hint::black_box(self.0.as_mut_slice());
-        self.0.clear();
-    }
 }
 
 impl Drop for SecretString {
     fn drop(&mut self) {
-        self.zeroize_in_place();
+        self.0.zeroize();
     }
 }
 
@@ -117,18 +108,16 @@ mod tests {
             .unwrap()
             .contains("sk-ant-super-secret-value-123456"));
 
-        // Explicit in-place wipe (invoked by Drop) overwrites backing bytes with zeroes and clears.
+        // Explicit in-place zeroize (invoked by Drop) overwrites backing bytes and clears len.
         let prev_cap = s.0.capacity();
         assert!(prev_cap >= 32);
-        s.zeroize_in_place();
+        s.0.zeroize();
         assert!(s.is_empty());
         assert_eq!(s.expose(), "");
-        // Spare capacity bytes were zeroed before clear; reallocating back to prev_cap in a fresh
-        // resize would observe no residual secret bytes if we inspect before clear.
-        let mut s2 = SecretString::from("my-top-secret-password");
-        let len = s2.0.len();
-        s2.0.fill(0);
-        assert_eq!(s2.0, vec![0u8; len]);
+        drop(s);
+
+        let s2 = SecretString::from("my-top-secret-password");
+        assert_eq!(s2.expose(), "my-top-secret-password");
         drop(s2);
     }
 }

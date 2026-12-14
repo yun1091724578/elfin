@@ -211,10 +211,12 @@ dependencies = [
  "async-trait",
  "bytes",
  "corin",
+ "corin-process",
  "crossterm",
  "elfin-context",
  "elfin-contracts",
  "elfin-engine",
+ "elfin-fs",
  "elfin-ir",
  "elfin-permission",
  "elfin-provider",
@@ -259,6 +261,7 @@ dependencies = [
  "bytes",
  "corin",
  "elfin-contracts",
+ "elfin-fs",
  "elfin-ir",
  "elfin-provider",
  "futures-util",
@@ -290,6 +293,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "elfin-fs"
+version = "0.1.0"
+
+[[package]]
 name = "elfin-integration-tests"
 version = "0.1.0"
 dependencies = [
@@ -313,9 +320,11 @@ dependencies = [
 name = "elfin-ir"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "serde",
  "serde_json",
  "thiserror",
+ "zeroize",
 ]
 
 [[package]]
@@ -324,6 +333,7 @@ version = "0.1.0"
 dependencies = [
  "corin",
  "elfin-contracts",
+ "elfin-fs",
  "elfin-ir",
  "serde",
  "serde_json",
@@ -353,6 +363,8 @@ version = "0.1.0"
 dependencies = [
  "corin",
  "corin-sandbox",
+ "elfin-fs",
+ "elfin-ir",
  "elfin-tools",
  "reqwest",
  "serde",
@@ -367,6 +379,7 @@ dependencies = [
  "corin",
  "elfin-contracts",
  "elfin-engine",
+ "elfin-fs",
  "elfin-ir",
  "elfin-provider",
  "elfin-tools",
@@ -379,10 +392,12 @@ dependencies = [
 name = "elfin-tools"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "corin",
  "corin-process",
  "elfin-contracts",
  "elfin-engine",
+ "elfin-fs",
  "elfin-ir",
  "elfin-provider",
  "memchr",

@@ -12,6 +12,7 @@
 //! isolation for untrusted workloads.
 
 use crate::error::{ToolsError, ToolsResult};
+use elfin_ir::{has_ntfs_ads_colon, is_windows_reserved_device_name, SensitivePathPolicy};
 use std::path::{Component, Path, PathBuf, Prefix};
 
 pub const MAX_EXTRA_READ_ROOTS: usize = 16;
@@ -20,6 +21,7 @@ pub const MAX_EXTRA_READ_ROOTS: usize = 16;
 pub struct WorkspaceSandbox {
     canonical_root: PathBuf,
     extra_read_roots: Vec<PathBuf>,
+    sensitive_policy: SensitivePathPolicy,
 }
 
 impl WorkspaceSandbox {
@@ -76,7 +78,40 @@ impl WorkspaceSandbox {
         Ok(Self {
             canonical_root: canonical,
             extra_read_roots: canonical_extras,
+            sensitive_policy: SensitivePathPolicy::builtin(),
         })
+    }
+
+    /// Attach additional caller-configured deny patterns (`extra_deny_paths`) onto this sandbox's
+    /// [`SensitivePathPolicy`].
+    pub fn with_extra_deny_paths(mut self, extra_deny_paths: Vec<String>) -> Self {
+        self.sensitive_policy = SensitivePathPolicy::with_extra_deny_paths(extra_deny_paths);
+        self
+    }
+
+    pub fn sensitive_policy(&self) -> &SensitivePathPolicy {
+        &self.sensitive_policy
+    }
+
+    /// Returns `true` if `rel` matches built-in sensitive path rules or configured `extra_deny_paths`.
+    pub fn is_sensitive_rel(&self, rel: &str) -> bool {
+        self.sensitive_policy.is_sensitive(rel)
+    }
+
+    /// Returns `true` if `canonical_path` (checked relative to its owning sandbox root, and also
+    /// lexically when residing under an `extra_read_root`) matches this sandbox's
+    /// [`SensitivePathPolicy`].
+    pub fn is_sensitive_canonical(&self, canonical_path: &Path) -> bool {
+        let own_rel = self.rel_to_owning_root(canonical_path);
+        if self.sensitive_policy.is_sensitive(&own_rel) {
+            return true;
+        }
+        if !canonical_path.starts_with(&self.canonical_root) {
+            return self
+                .sensitive_policy
+                .is_sensitive(&canonical_path.to_string_lossy());
+        }
+        false
     }
 
     pub fn root(&self) -> &Path {
@@ -254,12 +289,7 @@ impl WorkspaceSandbox {
                 .join("/"),
             Err(_) => {
                 let raw = canonical_path.to_string_lossy();
-                let stripped = raw
-                    .strip_prefix(r"\\?\UNC\")
-                    .map(|r| format!(r"\\{r}"))
-                    .or_else(|| raw.strip_prefix(r"\\?\").map(str::to_string))
-                    .unwrap_or_else(|| raw.into_owned());
-                stripped.replace('\\', "/")
+                elfin_fs::strip_verbatim_prefix_str(&raw).replace('\\', "/")
             }
         }
     }
@@ -317,7 +347,7 @@ impl WorkspaceSandbox {
             && p.components().any(|c| match c {
                 Component::Normal(seg) => {
                     let s = seg.to_string_lossy();
-                    s.contains(':') || is_windows_reserved_device_name(&s)
+                    has_ntfs_ads_colon(&s) || is_windows_reserved_device_name(&s)
                 }
                 _ => false,
             })
@@ -346,50 +376,6 @@ impl WorkspaceSandbox {
         }
         Ok(normalized)
     }
-}
-
-fn is_windows_reserved_device_name(component: &str) -> bool {
-    let stem = component
-        .split('.')
-        .next()
-        .unwrap_or("")
-        .trim_end_matches([' ', '.']);
-    let upper = stem.to_ascii_uppercase();
-    matches!(
-        upper.as_str(),
-        "CON"
-            | "CONIN$"
-            | "CONOUT$"
-            | "PRN"
-            | "AUX"
-            | "NUL"
-            | "COM0"
-            | "COM1"
-            | "COM2"
-            | "COM3"
-            | "COM4"
-            | "COM5"
-            | "COM6"
-            | "COM7"
-            | "COM8"
-            | "COM9"
-            | "COM\u{00B9}"
-            | "COM\u{00B2}"
-            | "COM\u{00B3}"
-            | "LPT0"
-            | "LPT1"
-            | "LPT2"
-            | "LPT3"
-            | "LPT4"
-            | "LPT5"
-            | "LPT6"
-            | "LPT7"
-            | "LPT8"
-            | "LPT9"
-            | "LPT\u{00B9}"
-            | "LPT\u{00B2}"
-            | "LPT\u{00B3}"
-    )
 }
 
 /// Lexically verify that `candidate` stays inside `canonical_root` BEFORE any filesystem

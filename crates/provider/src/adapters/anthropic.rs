@@ -83,8 +83,14 @@ impl ApiAdapter for AnthropicAdapter {
                     let mut blocks: Vec<Value> = Vec::new();
                     while idx < transformed.len() {
                         if let Message::ToolResult(tr) = &transformed[idx] {
-                            let content_blocks: Vec<Value> =
+                            let mut content_blocks: Vec<Value> =
                                 tr.content.iter().filter_map(encode_user_block).collect();
+                            for ctx_block in &tr.context_blocks {
+                                if !ctx_block.trim().is_empty() {
+                                    content_blocks
+                                        .push(json!({ "type": "text", "text": ctx_block }));
+                                }
+                            }
                             let mut obj = Map::new();
                             obj.insert(
                                 "type".to_string(),

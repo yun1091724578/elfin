@@ -263,13 +263,13 @@ pub fn transform_messages(messages: &[Message], target_model: &Model) -> Vec<Mes
                     } else {
                         "No result provided"
                     };
-                    result.push(Message::ToolResult(ToolResultMessage {
-                        tool_call_id: call.target_id,
-                        tool_name: call.tool_name,
-                        content: vec![UserContent::text(err_text)],
-                        is_error: true,
-                        timestamp: crate::types::now_ms(),
-                    }));
+                    result.push(Message::ToolResult(ToolResultMessage::new(
+                        call.target_id,
+                        call.tool_name,
+                        vec![UserContent::text(err_text)],
+                        true,
+                        crate::types::now_ms(),
+                    )));
                 }
             }
             orig_indices.clear();

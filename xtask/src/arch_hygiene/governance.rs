@@ -21,30 +21,16 @@ pub(crate) struct TooManyArgsExemption {
 
 /// Crates allowed to use `#![deny(unsafe_code)]` instead of `#![forbid(unsafe_code)]` solely
 /// because they contain explicitly audited OS FFI in `UNSAFE_ALLOW_SITES`.
-pub(crate) const UNSAFE_DENY_CRATES: &[&str] = &["elfin-session", "elfin-tools"];
+pub(crate) const UNSAFE_DENY_CRATES: &[&str] = &["elfin-tools"];
 
 /// Liveness-pinned allowlist for every `#[allow(unsafe_code)]` attribute in production code
 /// (`crates/*/src/**`, excluding `#[cfg(test)]`). Adding a new site or leaving a stale entry
 /// fails `xtask arch` immediately.
-pub(crate) const UNSAFE_ALLOW_SITES: &[UnsafeAllowEntry] = &[
-    UnsafeAllowEntry {
-        file: "crates/session/src/lock.rs",
-        count: 2,
-        reason:
-            "Audited OS exclusive file lock FFI (Windows LockFileEx/UnlockFileEx and Unix flock)",
-    },
-    UnsafeAllowEntry {
-        file: "crates/tools/src/shell/platform.rs",
-        count: 1,
-        reason:
-            "Audited Windows console codepage FFI (GetConsoleOutputCP/GetACP/MultiByteToWideChar)",
-    },
-    UnsafeAllowEntry {
-        file: "crates/tools/src/fs_tools/common.rs",
-        count: 1,
-        reason: "Audited Windows atomic file replace FFI (MoveFileExW)",
-    },
-];
+pub(crate) const UNSAFE_ALLOW_SITES: &[UnsafeAllowEntry] = &[UnsafeAllowEntry {
+    file: "crates/tools/src/shell/platform.rs",
+    count: 1,
+    reason: "Audited Windows console codepage FFI (GetConsoleOutputCP/GetACP/MultiByteToWideChar)",
+}];
 
 /// Liveness-pinned high-water-mark ratchet for `#[allow(clippy::too_many_arguments)]` in
 /// production code (`crates/*/src/**`, excluding `#[cfg(test)]`). All legacy exemptions have been

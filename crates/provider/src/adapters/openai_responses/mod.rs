@@ -264,7 +264,7 @@ impl ApiAdapter for OpenAiResponsesAdapter {
                             .iter()
                             .any(|c| matches!(c, UserContent::Image(_)));
                     let output_val = if has_image {
-                        let items: Vec<Value> = tr
+                        let mut items: Vec<Value> = tr
                             .content
                             .iter()
                             .map(|c| match c {
@@ -281,9 +281,14 @@ impl ApiAdapter for OpenAiResponsesAdapter {
                                 }
                             })
                             .collect();
+                        for ctx_block in &tr.context_blocks {
+                            if !ctx_block.trim().is_empty() {
+                                items.push(json!({ "type": "input_text", "text": ctx_block }));
+                            }
+                        }
                         Value::Array(items)
                     } else {
-                        let output_text = tr
+                        let mut parts: Vec<String> = tr
                             .content
                             .iter()
                             .map(|c| match c {
@@ -293,9 +298,13 @@ impl ApiAdapter for OpenAiResponsesAdapter {
                                     img.mime_type
                                 ),
                             })
-                            .collect::<Vec<_>>()
-                            .join("\n");
-                        Value::String(output_text)
+                            .collect();
+                        for ctx_block in &tr.context_blocks {
+                            if !ctx_block.trim().is_empty() {
+                                parts.push(ctx_block.clone());
+                            }
+                        }
+                        Value::String(parts.join("\n"))
                     };
                     input_items.push(json!({
                         "type": "function_call_output",

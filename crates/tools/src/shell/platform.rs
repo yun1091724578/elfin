@@ -3,11 +3,9 @@
 
 use crate::config::ToolsPluginConfig;
 use crate::sandbox::WorkspaceSandbox;
-#[cfg(windows)]
-use corin_process::strip_windows_verbatim_prefix;
 use corin_process::{apply_filtered_env, JobLimits, ManagedChild};
 use std::collections::BTreeMap;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -162,14 +160,7 @@ impl TempOutputFiles {
 }
 
 fn open_temp_output_file(path: &Path) -> std::io::Result<File> {
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    opts.open(path)
+    elfin_fs::open_private_create_new(path)
 }
 
 impl Drop for TempOutputFiles {
@@ -258,7 +249,7 @@ pub(crate) fn validate_shell_command_and_env(
             "Windows cmd.exe {tool_name} commands must be single-line; chain commands with `&&` or configure `shell_program: \"pwsh\"` for multi-line commands."
         ));
     }
-    validate_shell_env_overrides(env)?;
+    validate_shell_env_overrides(env, &cfg.shell_env_override_allowlist)?;
     Ok((command_text.to_string(), shell_prog))
 }
 
@@ -368,9 +359,40 @@ pub(crate) fn resolve_shell_program(cfg: &ToolsPluginConfig) -> &'static str {
     }
 }
 
-/// Validate per-call `shell` environment overrides, rejecting malformed keys and dangerous
-/// loader/interpreter hijack variables (`PATH`, `COMSPEC`, `LD_PRELOAD`, `DYLD_*`, etc.).
-pub(crate) fn validate_shell_env_overrides(env: &BTreeMap<String, String>) -> Result<(), String> {
+/// Built-in safe positive allowlist for per-call `shell` / `proc_start` `env` overrides.
+const SAFE_SHELL_ENV_OVERRIDES: &[&str] = &[
+    "NO_COLOR",
+    "TERM",
+    "LANG",
+    "TZ",
+    "RUST_LOG",
+    "RUST_BACKTRACE",
+    "FORCE_COLOR",
+    "CLICOLOR",
+    "CLICOLOR_FORCE",
+];
+
+fn is_hard_blocked_env_override(upper: &str) -> bool {
+    upper.starts_with("LD_") || upper.starts_with("DYLD_") || upper.starts_with("BASH_FUNC_")
+}
+
+fn is_builtin_safe_env_override(upper: &str) -> bool {
+    SAFE_SHELL_ENV_OVERRIDES.contains(&upper)
+        || (upper.starts_with("LC_")
+            && upper.len() > 3
+            && upper[3..]
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+}
+
+/// Validate per-call `shell` environment overrides using a strict **positive allowlist**
+/// (`NO_COLOR`, `TERM`, `LANG`, `LC_*`, `TZ`, `RUST_LOG`, `RUST_BACKTRACE`, `FORCE_COLOR`,
+/// `CLICOLOR`, `CLICOLOR_FORCE` + configured user allowlist) while unconditionally hard-blocking
+/// dynamic loader variables (`LD_*`, `DYLD_*`) and `BASH_FUNC_*`.
+pub(crate) fn validate_shell_env_overrides(
+    env: &BTreeMap<String, String>,
+    extra_allowlist: &[String],
+) -> Result<(), String> {
     for (k, v) in env {
         let key = k.trim();
         if key.is_empty() || key.contains('=') || key.contains('\0') {
@@ -382,57 +404,17 @@ pub(crate) fn validate_shell_env_overrides(env: &BTreeMap<String, String>) -> Re
             ));
         }
         let upper = key.to_ascii_uppercase();
-        if matches!(
-            upper.as_str(),
-            "PATH"
-                | "PATHEXT"
-                | "COMSPEC"
-                | "SYSTEMROOT"
-                | "WINDIR"
-                | "LD_PRELOAD"
-                | "LD_LIBRARY_PATH"
-                | "LD_AUDIT"
-                | "IFS"
-                | "ENV"
-                | "BASH_ENV"
-                | "PROMPT_COMMAND"
-                | "PS4"
-                | "ZDOTDIR"
-                | "SHELLOPTS"
-                | "RUSTC"
-                | "RUSTC_WRAPPER"
-                | "CARGO_BUILD_RUSTC"
-                | "CARGO_BUILD_RUSTC_WRAPPER"
-                | "PYTHONSTARTUP"
-                | "RUBYOPT"
-                | "RUBYLIB"
-                | "PERL5OPT"
-                | "PERL5LIB"
-                | "JAVA_TOOL_OPTIONS"
-                | "_JAVA_OPTIONS"
-                | "JDK_JAVA_OPTIONS"
-                | "DOTNET_STARTUP_HOOKS"
-                | "CORECLR_PROFILER"
-                | "COR_PROFILER"
-                | "COR_ENABLE_PROFILING"
-                | "GCONV_PATH"
-                | "GIT_SSH_COMMAND"
-                | "GIT_EXTERNAL_DIFF"
-                | "GIT_EXEC_PATH"
-                | "GIT_ASKPASS"
-                | "SSH_ASKPASS"
-                | "GIT_PROXY_COMMAND"
-                | "GIT_CONFIG_PARAMETERS"
-                | "GIT_CONFIG_COUNT"
-                | "GIT_TEMPLATE_DIR"
-        ) || upper.starts_with("DYLD_")
-            || upper.starts_with("BASH_FUNC_")
-            || upper.starts_with("GIT_CONFIG_KEY_")
-            || upper.starts_with("GIT_CONFIG_VALUE_")
-            || (upper.starts_with("CARGO_TARGET_") && upper.ends_with("_RUNNER"))
-        {
+        if is_hard_blocked_env_override(&upper) {
             return Err(format!(
                 "overriding protected environment variable `{k}` is not permitted"
+            ));
+        }
+        let in_extra = extra_allowlist
+            .iter()
+            .any(|allowed| allowed.trim().eq_ignore_ascii_case(key));
+        if !is_builtin_safe_env_override(&upper) && !in_extra {
+            return Err(format!(
+                "overriding protected environment variable `{k}` is not permitted (not in shell env override allowlist)"
             ));
         }
     }
@@ -483,7 +465,7 @@ pub(crate) fn build_direct_command(
 ) -> Command {
     let mut cmd = Command::new(executable);
     #[cfg(windows)]
-    let cwd = strip_windows_verbatim_prefix(cwd);
+    let cwd = elfin_fs::strip_verbatim_prefix(cwd);
     cmd.args(argv)
         .current_dir(cwd)
         .stdin(Stdio::null())
@@ -508,7 +490,7 @@ pub(crate) fn build_shell_command(
     stderr: File,
 ) -> Command {
     use std::os::windows::process::CommandExt;
-    let clean_cwd = strip_windows_verbatim_prefix(cwd);
+    let clean_cwd = elfin_fs::strip_verbatim_prefix(cwd);
     let prog = resolve_shell_program(cfg);
     let mut cmd = match prog {
         "pwsh" | "powershell" => {
@@ -938,8 +920,12 @@ mod tests {
     }
 
     #[test]
-    fn validate_shell_env_overrides_blocks_git_cargo_interpreter_and_profiler_hijacks() {
+    fn validate_shell_env_overrides_enforces_positive_allowlist_and_hard_blocks_loader_vars() {
         for blocked in [
+            "PATH",
+            "LD_PRELOAD",
+            "LD_LIBRARY_PATH",
+            "DYLD_INSERT_LIBRARIES",
             "GIT_CONFIG_PARAMETERS",
             "GIT_CONFIG_COUNT",
             "GIT_CONFIG_KEY_0",
@@ -954,17 +940,54 @@ mod tests {
             "RUBYLIB",
             "COR_PROFILER",
             "COR_ENABLE_PROFILING",
+            "ARBITRARY_UNALLOWLISTED_VAR",
         ] {
             let mut map = BTreeMap::new();
             map.insert(blocked.to_string(), "/tmp/evil".to_string());
             assert!(
-                validate_shell_env_overrides(&map).is_err(),
-                "protected env var `{blocked}` must be rejected"
+                validate_shell_env_overrides(&map, &[]).is_err(),
+                "unallowlisted/protected env var `{blocked}` must be rejected"
             );
         }
-        let mut ok = BTreeMap::new();
-        ok.insert("MY_APP_MODE".to_string(), "test".to_string());
-        assert!(validate_shell_env_overrides(&ok).is_ok());
+        // Built-in positive allowlist variables succeed.
+        for allowed in [
+            "NO_COLOR",
+            "TERM",
+            "LANG",
+            "LC_ALL",
+            "LC_CTYPE",
+            "TZ",
+            "RUST_LOG",
+            "RUST_BACKTRACE",
+            "FORCE_COLOR",
+            "CLICOLOR",
+            "CLICOLOR_FORCE",
+        ] {
+            let mut ok = BTreeMap::new();
+            ok.insert(allowed.to_string(), "1".to_string());
+            assert!(
+                validate_shell_env_overrides(&ok, &[]).is_ok(),
+                "built-in safe env var `{allowed}` must be permitted"
+            );
+        }
+        // User-configured allowlist permits custom var, while LD_*/DYLD_* stay hard-blocked.
+        let extra = vec![
+            "MY_APP_MODE".to_string(),
+            "LD_PRELOAD".to_string(),
+            "DYLD_INSERT_LIBRARIES".to_string(),
+        ];
+        let mut custom_ok = BTreeMap::new();
+        custom_ok.insert("MY_APP_MODE".to_string(), "test".to_string());
+        assert!(validate_shell_env_overrides(&custom_ok, &extra).is_ok());
+
+        for loader in ["LD_PRELOAD", "ld_audit", "DYLD_INSERT_LIBRARIES"] {
+            let mut loader_map = BTreeMap::new();
+            loader_map.insert(loader.to_string(), "/tmp/evil.so".to_string());
+            assert!(
+                validate_shell_env_overrides(&loader_map, &extra).is_err(),
+                "loader var `{loader}` must stay hard-blocked even if present in user allowlist"
+            );
+        }
     }
 
     #[test]

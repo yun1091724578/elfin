@@ -10,6 +10,8 @@ description = "Offline tool isolation and host-side workspace transactions for E
 [dependencies]
 corin.workspace = true
 corin-sandbox.workspace = true
+elfin-fs.workspace = true
+elfin-ir.workspace = true
 elfin-tools.workspace = true
 serde.workspace = true
 serde_json.workspace = true

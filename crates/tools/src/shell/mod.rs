@@ -212,6 +212,27 @@ pub(crate) async fn execute_shell(
     cancel: &CancelToken,
     mode: ShellOutput<'_>,
 ) -> ToolExecOutcome {
+    execute_shell_with_internal_env(
+        sandbox,
+        cfg,
+        args,
+        &BTreeMap::new(),
+        request_timeout_ms,
+        cancel,
+        mode,
+    )
+    .await
+}
+
+pub(crate) async fn execute_shell_with_internal_env(
+    sandbox: &WorkspaceSandbox,
+    cfg: &ToolsPluginConfig,
+    args: Value,
+    internal_env: &BTreeMap<String, String>,
+    request_timeout_ms: Option<u64>,
+    cancel: &CancelToken,
+    mode: ShellOutput<'_>,
+) -> ToolExecOutcome {
     let sink = match mode {
         ShellOutput::Display(sink) => sink,
         ShellOutput::Stdout => None,
@@ -283,7 +304,10 @@ pub(crate) async fn execute_shell(
     let cfg_owned = cfg.clone();
     let sandbox_owned = sandbox.clone();
     let cwd_arg = parsed.cwd;
-    let extra_env = parsed.env;
+    let mut extra_env = parsed.env;
+    for (k, v) in internal_env {
+        extra_env.insert(k.clone(), v.clone());
+    }
     let stdin_arg = parsed.stdin;
     enum SpawnOutcome {
         Spawned(ManagedChild, TempOutputFiles, String),

@@ -802,3 +802,163 @@ fn visibility_is_not_an_import_but_parent_symbol_access_is() {
         "{cycle:?}"
     );
 }
+
+#[test]
+fn cross_module_inherent_impl_guard_catches_same_and_higher_tier_coupling() {
+    let same_tier = &[
+        mod_tier("demo", "jsonl", 4),
+        mod_tier("demo", "jsonl::fork", 4),
+    ];
+
+    // 1. Direct import, renamed import, qualified path, glob import, and type alias all fail at same tier.
+    for (label, fork_src) in [
+        (
+            "direct import",
+            "use super::Store; impl Store { pub(super) fn fork(&self) {} }",
+        ),
+        (
+            "renamed import",
+            "use super::Store as S; impl S { pub(super) fn fork(&self) {} }",
+        ),
+        (
+            "qualified path",
+            "impl super::Store { pub(super) fn fork(&self) {} }",
+        ),
+        (
+            "glob import",
+            "use super::*; impl Store { pub(super) fn fork(&self) {} }",
+        ),
+        (
+            "type alias",
+            "type StoreAlias = super::Store; impl StoreAlias { pub(super) fn fork(&self) {} }",
+        ),
+    ] {
+        let bad = synthetic_crate(
+            "demo",
+            "elfin_demo",
+            &[
+                ("jsonl/mod.rs", "mod fork; pub struct Store;"),
+                ("jsonl/fork.rs", fork_src),
+            ],
+        );
+        let v = check_crate_module_dag_and_tiers(&bad, same_tier, true);
+        assert!(
+            v.iter()
+                .any(|m| m.contains("跨模块同层/逆向固有实现") && m.contains("jsonl::fork")),
+            "{label} same-tier inherent impl must fail: {v:?}"
+        );
+    }
+
+    // 2. Higher-tier target (fork tier 3 implementing Store defined in jsonl tier 4) fails.
+    let upward_tiers = &[
+        mod_tier("demo", "jsonl::fork", 3),
+        mod_tier("demo", "jsonl", 4),
+    ];
+    let upward = synthetic_crate(
+        "demo",
+        "elfin_demo",
+        &[
+            ("jsonl/mod.rs", "mod fork; pub struct Store;"),
+            (
+                "jsonl/fork.rs",
+                "use super::Store; impl Store { pub(super) fn fork(&self) {} }",
+            ),
+        ],
+    );
+    let v_up = check_crate_module_dag_and_tiers(&upward, upward_tiers, true);
+    assert!(
+        v_up.iter()
+            .any(|m| m.contains("跨模块同层/逆向固有实现") && m.contains("Store")),
+        "higher-tier target inherent impl must fail: {v_up:?}"
+    );
+
+    // 3. Strictly downward inherent impl (tier 4 implementing type defined in tier 3),
+    //    local inherent impl, trait impl, and #[cfg(test)] inherent impl all pass.
+    let downward_tiers = &[
+        mod_tier("demo", "service::core", 3),
+        mod_tier("demo", "service::interactive", 4),
+    ];
+    let clean = synthetic_crate(
+        "demo",
+        "elfin_demo",
+        &[
+            (
+                "service/core.rs",
+                "pub struct CliService; impl CliService { pub fn base(&self) {} }",
+            ),
+            (
+                "service/interactive.rs",
+                "use super::core::CliService;\n\
+                 impl CliService { pub fn run(&self) {} }\n\
+                 impl std::fmt::Display for CliService {\n\
+                     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { Ok(()) }\n\
+                 }",
+            ),
+        ],
+    );
+    let v_ok = check_crate_module_dag_and_tiers(&clean, downward_tiers, true);
+    assert!(
+        v_ok.is_empty(),
+        "strictly downward cross-module inherent impl must pass: {v_ok:?}"
+    );
+}
+
+#[test]
+fn inline_pub_mod_guard_rejects_production_inline_pub_mod_and_allows_file_private_and_test_mods() {
+    let tiers = &[
+        mod_tier("demo", "settings", 1),
+        mod_tier("demo", "trust", 1),
+    ];
+
+    // Non-test inline `pub mod` in both a submodule file and `lib.rs` must be rejected.
+    let bad = synthetic_crate(
+        "demo",
+        "elfin_demo",
+        &[
+            (
+                "lib.rs",
+                "pub mod settings;\npub mod trust;\npub mod sneaky { pub fn x() {} }",
+            ),
+            (
+                "settings.rs",
+                "pub mod inline_trust { pub fn check() {} }\npub struct Settings;",
+            ),
+            ("trust.rs", "pub struct Trust;"),
+        ],
+    );
+    let v = check_crate_module_dag_and_tiers(&bad, tiers, true);
+    assert!(
+        v.iter()
+            .any(|m| m.contains("settings.rs") && m.contains("pub mod inline_trust")),
+        "inline pub mod in submodule must fail: {v:?}"
+    );
+    assert!(
+        v.iter()
+            .any(|m| m.contains("lib.rs") && m.contains("pub mod sneaky")),
+        "inline pub mod in lib.rs must fail: {v:?}"
+    );
+
+    // File-backed `pub mod trust;`, private `mod helper {}`, `pub(crate) mod win_os {}`,
+    // and `#[cfg(test)] pub mod test_helpers {}` must all pass.
+    let good = synthetic_crate(
+        "demo",
+        "elfin_demo",
+        &[
+            ("lib.rs", "pub mod settings;\npub mod trust;"),
+            (
+                "settings.rs",
+                "mod private_helper { pub(super) fn f() {} }\n\
+                 pub(crate) mod win_os { pub(crate) fn g() {} }\n\
+                 #[cfg(test)]\n\
+                 pub mod test_helpers { pub fn h() {} }\n\
+                 pub struct Settings;",
+            ),
+            ("trust.rs", "pub struct Trust;"),
+        ],
+    );
+    let v_ok = check_crate_module_dag_and_tiers(&good, tiers, true);
+    assert!(
+        v_ok.is_empty(),
+        "file-backed, private, pub(crate), and #[cfg(test)] inline mods must pass: {v_ok:?}"
+    );
+}

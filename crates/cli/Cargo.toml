@@ -12,6 +12,7 @@ name = "elfin"
 path = "src/main.rs"
 
 [dependencies]
+elfin-fs.workspace = true
 elfin-ir.workspace = true
 elfin-contracts.workspace = true
 elfin-context.workspace = true
@@ -21,6 +22,7 @@ elfin-tools.workspace = true
 elfin-session.workspace = true
 elfin-engine.workspace = true
 corin.workspace = true
+corin-process.workspace = true
 elfin-sandbox.workspace = true
 tokio = { workspace = true, features = ["signal"] }
 serde.workspace = true

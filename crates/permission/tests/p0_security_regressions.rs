@@ -156,81 +156,83 @@ fn top01_cwd_composition_and_git_check_modes_blocked_in_hard_deny_and_l0() {
 }
 
 #[test]
-fn top01_strict_positive_flag_allowlists_block_all_exploits_and_keep_dev_commands() {
-    // Exploits that MUST be rejected by strict positive flag allowlists.
+fn top01_hardened_l0_boundary_blocks_config_reading_and_file_commands_keeps_inert_probes() {
+    // Repo-config-executing git/cargo commands & file/search shell commands duplicating built-in
+    // tools MUST NOT auto-allow at L0 (escalate to L1 classifier / approval).
     for (cmd, argv) in [
+        ("git", vec!["status", "--short"]),
+        ("git", vec!["--no-pager", "diff", "--stat"]),
+        ("git", vec!["log", "-n", "5", "--oneline"]),
+        ("git", vec!["show", "HEAD"]),
+        ("git", vec!["blame", "Cargo.toml"]),
         ("git", vec!["grep", "-O", "sh -c 'id > /tmp/pwn' #", "fn"]),
         ("git", vec!["grep", "--open-files-in-pager=sh", "fn"]),
         ("git", vec!["--paginate", "status"]),
         ("git", vec!["-p", "status"]),
-        ("sort", vec!["-ro", "Cargo.toml", "a.txt"]),
-        ("sort", vec!["-o", "Cargo.toml", "a.txt"]),
-        ("sort", vec!["--files0-from=/etc/passwd"]),
-        ("tree", vec!["-o", "src/main.rs"]),
-        ("tree", vec!["-l", "."]),
-        ("rg", vec!["--file=/etc/passwd", "."]),
-        ("rg", vec!["-f/etc/passwd", "."]),
-        ("rg", vec!["-f", "patterns.txt", "."]),
-        ("rg", vec!["-L", "TODO", "."]),
-        ("rg", vec!["--follow", "TODO", "."]),
-        ("grep", vec!["--file=/etc/passwd", "a.txt"]),
-        ("grep", vec!["-f/etc/passwd", "a.txt"]),
-        ("file", vec!["--files-from=/etc/passwd"]),
-        ("file", vec!["-f", "/etc/passwd"]),
-        ("find", vec![".", "-exec", "sh", "-c", "id", ";"]),
-        ("find", vec![".", "-delete"]),
-        ("find", vec![".", "-ok", "rm", "{}", ";"]),
-        ("find", vec!["-L", "."]),
-        ("cat", vec!["--unrecognized-flag", "src/lib.rs"]),
-        ("ls", vec!["--unrecognized-flag"]),
-        ("git", vec!["status", "--unrecognized-flag"]),
+        ("cargo", vec!["metadata", "--no-deps", "--format-version=1"]),
         (
             "cargo",
             vec!["metadata", "--config", "build.rustc-wrapper=evil"],
         ),
-    ] {
-        assert!(
-            !is_safe_readonly_shell_command(&json!({ "command": cmd, "argv": argv }), &[]),
-            "exploit direct argv `{cmd} {argv:?}` must be rejected at L0"
-        );
-    }
-
-    // Legitimate read-only dev commands that MUST remain allowed at L0.
-    for (cmd, argv) in [
-        ("git", vec!["status", "--short"]),
-        ("git", vec!["--no-pager", "diff", "--stat"]),
-        (
-            "git",
-            vec!["diff", "HEAD~1..HEAD", "--", "crates/permission/src/lib.rs"],
-        ),
-        ("git", vec!["log", "-n", "5", "--oneline"]),
-        ("git", vec!["log", "-5", "--oneline"]),
-        ("git", vec!["grep", "-n", "fn", "crates/"]),
-        ("git", vec!["branch", "--show-current"]),
-        ("rg", vec!["-in", "-C", "2", "TODO", "crates/"]),
-        ("rg", vec!["--glob", "*.rs", "TODO", "crates/"]),
+        ("cargo", vec!["tree", "--depth", "1"]),
+        ("cargo", vec!["fmt", "--all", "--", "--check"]),
+        ("sort", vec!["-rn", "a.txt"]),
+        ("sort", vec!["-ro", "Cargo.toml", "a.txt"]),
+        ("tree", vec!["-L", "2", "crates"]),
+        ("tree", vec!["-o", "src/main.rs"]),
+        ("rg", vec!["-in", "TODO", "crates/"]),
+        ("rg", vec!["--file=/etc/passwd", "."]),
         ("grep", vec!["-n", "TODO", "Cargo.toml"]),
+        ("grep", vec!["--file=/etc/passwd", "a.txt"]),
+        ("file", vec!["src/lib.rs"]),
+        ("find", vec!["crates", "-maxdepth", "2", "-type", "f"]),
+        ("cat", vec!["src/lib.rs"]),
         ("ls", vec!["-la", "crates"]),
-        ("cat", vec!["-n", "src/lib.rs"]),
         ("head", vec!["-n", "20", "src/lib.rs"]),
         ("tail", vec!["-n", "20", "src/lib.rs"]),
         ("wc", vec!["-l", "src/lib.rs"]),
-        ("sort", vec!["-rn", "a.txt"]),
+        ("stat", vec!["src/lib.rs"]),
+        ("du", vec!["-sh", "."]),
+        ("cut", vec!["-d:", "-f1", "a.txt"]),
         ("uniq", vec!["-c", "a.txt"]),
-        ("tree", vec!["-L", "2", "crates"]),
-        (
-            "find",
-            vec!["crates", "-maxdepth", "2", "-type", "f", "-name", "*.rs"],
-        ),
-        ("cargo", vec!["fmt", "--all", "--", "--check"]),
-        ("cargo", vec!["metadata", "--no-deps", "--format-version=1"]),
-        ("cargo", vec!["tree", "--depth", "1"]),
+        ("tr", vec!["a-z", "A-Z"]),
+        ("python", vec!["-v"]),
+    ] {
+        assert!(
+            !is_safe_readonly_shell_command(&json!({ "command": cmd, "argv": argv }), &[]),
+            "command `{cmd} {argv:?}` must escalate past L0"
+        );
+    }
+
+    // Genuinely inert non-config-reading direct-`argv` probes remain allowed at L0 (0ms).
+    for (cmd, argv) in [
+        ("pwd", vec![]),
+        ("pwd", vec!["-P"]),
+        ("whoami", vec![]),
+        ("uname", vec!["-a"]),
+        ("date", vec!["-u"]),
+        ("echo", vec!["ok"]),
+        ("true", vec![]),
+        ("false", vec![]),
+        ("git", vec!["--version"]),
+        ("git", vec!["version"]),
+        ("git", vec!["rev-parse", "--is-inside-work-tree"]),
+        ("rustc", vec!["--version"]),
+        ("cargo", vec!["--version"]),
+        ("python", vec!["--version"]),
+        ("node", vec!["--version"]),
     ] {
         assert!(
             is_safe_readonly_shell_command(&json!({ "command": cmd, "argv": argv }), &[]),
-            "valid read-only dev command `{cmd} {argv:?}` must be allowed at L0"
+            "inert direct-argv probe `{cmd} {argv:?}` must be allowed at L0"
         );
     }
+
+    // Inert probe with sensitive `cwd` must still be rejected at L0.
+    assert!(!is_safe_readonly_shell_command(
+        &json!({ "command": "pwd", "argv": [], "cwd": ".git" }),
+        &[]
+    ));
 }
 
 #[test]
@@ -302,7 +304,35 @@ fn top01_workspace_root_canonicalization_catches_symlink_aliases() {
         );
     }
 
-    // Normal in-workspace file stays allowed with workspace_root configured.
+    // Multi-hop dangling symlink chain (3 hops: hop1 -> hop2 -> hop3 -> .env.missing) must be
+    // resolved and caught by workspace-aware Hard Deny (closing 1-hop dangling symlink bypass).
+    #[cfg(unix)]
+    let dangling_chain_ok =
+        std::os::unix::fs::symlink(base.join(".env.missing"), base.join("hop3"))
+            .and_then(|()| std::os::unix::fs::symlink(base.join("hop3"), base.join("hop2")))
+            .and_then(|()| std::os::unix::fs::symlink(base.join("hop2"), base.join("hop1")))
+            .is_ok();
+    #[cfg(windows)]
+    let dangling_chain_ok =
+        std::os::windows::fs::symlink_file(base.join(".env.missing"), base.join("hop3"))
+            .and_then(|()| std::os::windows::fs::symlink_file(base.join("hop3"), base.join("hop2")))
+            .and_then(|()| std::os::windows::fs::symlink_file(base.join("hop2"), base.join("hop1")))
+            .is_ok();
+    if dangling_chain_ok {
+        assert!(
+            check_hard_deny_with_workspace(
+                "write_file",
+                &json!({ "path": "hop1" }),
+                &[],
+                Some(&ws_str)
+            )
+            .is_some(),
+            "multi-hop dangling symlink hop1 -> hop2 -> hop3 -> .env.missing must hit Hard Deny"
+        );
+    }
+
+    // Normal in-workspace file and inert probe with safe `cwd` stay allowed; uncanonicalizable
+    // workspace_root fails closed.
     assert!(check_hard_deny_with_workspace(
         "read_file",
         &json!({ "path": "src/lib.rs" }),
@@ -311,10 +341,18 @@ fn top01_workspace_root_canonicalization_catches_symlink_aliases() {
     )
     .is_none());
     assert!(is_safe_readonly_shell_command_with_workspace(
-        &json!({ "command": "cat", "argv": ["src/lib.rs"] }),
+        &json!({ "command": "pwd", "argv": [], "cwd": "src" }),
         &[],
         Some(&ws_str),
     ));
+    assert!(
+        !is_safe_readonly_shell_command_with_workspace(
+            &json!({ "command": "pwd", "argv": [], "cwd": "src" }),
+            &[],
+            Some("/nonexistent/elfin_missing_workspace_root_99999"),
+        ),
+        "uncanonicalizable workspace_root must fail closed"
+    );
 
     let _ = std::fs::remove_dir_all(&base);
 }
@@ -541,7 +579,7 @@ async fn top02_auto_classifier_cache_invalidates_after_mutating_tool_calls() {
             "shell",
             json!({ "command": "python run.py" }),
             false,
-            builtin,
+            builtin.clone(),
         ))
         .await
         .expect("eval 3 re-classified");
@@ -550,6 +588,57 @@ async fn top02_auto_classifier_cache_invalidates_after_mutating_tool_calls() {
         matches!(d3, PermissionDecision::Deny { ref code, .. } if code == "permission.auto_denied"),
         "post-edit invocation must be re-classified instead of returning stale cache, got {d3:?}"
     );
+
+    // 5. Verify cache HIT for a non-read_only call also invalidates the session cache so a 3rd
+    //    call cannot reuse a stale pre-mutation verdict!
+    let app2 = App::new();
+    let calls2 = Arc::new(CorinMutex::new(0usize));
+    let replies2 = Arc::new(CorinMutex::new(VecDeque::from([
+        r#"{"verdict":"safe","risk":"low","reason":"first run safe"}"#.to_string(),
+        r#"{"verdict":"deny","risk":"high","reason":"re-evaluated after cached mutating hit"}"#
+            .to_string(),
+    ])));
+    app2.plugin(
+        Arc::new(ProviderPlugin(Arc::new(CountingClassifierProvider {
+            calls: Arc::clone(&calls2),
+            replies: replies2,
+        }))),
+        json!({}),
+    )
+    .await
+    .expect("mount provider 2");
+    app2.plugin(
+        Arc::new(PermissionPlugin::new()),
+        json!({ "mode": PermissionMode::Auto }),
+    )
+    .await
+    .expect("mount permission 2");
+    let client2 = PermissionContractClient::new(&app2.root);
+    let mut_req = check_req(
+        "shell",
+        json!({ "command": "python mutate.py" }),
+        false,
+        builtin,
+    );
+    let r1 = client2.evaluate(mut_req.clone()).await.expect("r1");
+    assert!(
+        matches!(r1, PermissionDecision::Allow { rule_id: Some(ref r), .. } if r == "auto.classifier.safe")
+    );
+    let r2 = client2.evaluate(mut_req.clone()).await.expect("r2");
+    assert!(
+        matches!(r2, PermissionDecision::Allow { rule_id: Some(ref r), .. } if r == "auto.classifier.cached")
+    );
+    assert_eq!(*calls2.lock(), 1);
+    let r3 = client2.evaluate(mut_req).await.expect("r3");
+    assert_eq!(
+        *calls2.lock(),
+        2,
+        "cache hit on non-read_only tool must invalidate session cache"
+    );
+    assert!(
+        matches!(r3, PermissionDecision::Deny { ref code, .. } if code == "permission.auto_denied")
+    );
+    app2.close().await;
 
     app.close().await;
 }

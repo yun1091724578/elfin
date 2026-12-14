@@ -1,6 +1,7 @@
 use crate::config::{resolve_ui_mode, CliPluginConfig, ResolvedUiMode};
 use crate::io::TerminalIo;
 use crate::render::{Renderer, TurnStats};
+use corin::core::sync::Mutex as SyncMutex;
 use corin::core::{
     to_error_payload, AsyncStream, BoxFuture, CallOptions, CancelToken, Ctx, ResolveError,
 };
@@ -11,6 +12,7 @@ use elfin_ir::{
     SessionRequest, SteerRequest, StopReason, UserContent,
 };
 use elfin_provider::ProviderPluginConfig;
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -113,6 +115,8 @@ pub struct CliService {
     pub(crate) config: CliPluginConfig,
     pub(crate) io: Arc<dyn TerminalIo>,
     pub(crate) runtime_api_key: Option<String>,
+    pub(crate) root_project_guidance: Option<String>,
+    pub(crate) delivered_guidance_sessions: SyncMutex<BTreeSet<String>>,
 }
 
 impl CliService {
@@ -132,6 +136,8 @@ impl CliService {
             config,
             io,
             runtime_api_key: None,
+            root_project_guidance: None,
+            delivered_guidance_sessions: SyncMutex::new(BTreeSet::new()),
         }
     }
 
@@ -158,6 +164,15 @@ impl CliService {
     pub fn with_runtime_api_key(mut self, key: Option<String>) -> Self {
         self.runtime_api_key = key.filter(|k| !k.trim().is_empty());
         self
+    }
+
+    pub fn with_root_project_guidance(mut self, guidance: Option<String>) -> Self {
+        self.root_project_guidance = guidance.filter(|g| !g.trim().is_empty());
+        self
+    }
+
+    pub(crate) fn clear_guidance_delivered(&self, session_id: &str) {
+        self.delivered_guidance_sessions.lock().remove(session_id);
     }
 
     /// Query the authoritative live [`PermissionMode`] from `permission@1::get_mode`.
@@ -324,12 +339,33 @@ impl CliService {
             None => self.lifecycle_cancel.child(),
         };
         let steer_session_id = req.session_id.clone();
+        let injected_guidance = if !req.resume && !req.input.is_empty() {
+            if let Some(guidance) = self.root_project_guidance.as_deref() {
+                if self
+                    .delivered_guidance_sessions
+                    .lock()
+                    .insert(req.session_id.clone())
+                {
+                    req.input.insert(0, UserContent::text(guidance.to_string()));
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
         let mut stream = match self.engine.run_stream_with(
             req,
             CallOptions::new().with_cancel(effective_cancel.clone()),
         ) {
             Ok(stream) => stream,
             Err(err) => {
+                if injected_guidance {
+                    self.clear_guidance_delivered(&steer_session_id);
+                }
                 let msg = engine_error_message(&err);
                 renderer.render_error(&msg);
                 return CliRunSummary {
@@ -459,6 +495,19 @@ impl CliService {
             )
             .await
             .map_err(|e| engine_error_message(&e))?;
+        if let Some(guidance) = self.root_project_guidance.as_deref() {
+            let already_present = snap.messages.iter().any(|msg| match msg {
+                Message::User { content, .. } => content
+                    .iter()
+                    .any(|part| matches!(part, UserContent::Text { text } if text == guidance)),
+                _ => false,
+            });
+            if already_present {
+                self.delivered_guidance_sessions
+                    .lock()
+                    .insert(session_id.to_owned());
+            }
+        }
         Ok(classify_session_resume_state(&snap.messages))
     }
 
@@ -541,8 +590,7 @@ impl CliService {
                 break;
             }
             if renderer.mode() != ResolvedUiMode::Json {
-                let clean_prompt = crate::editor::sanitize_terminal_text(prompt);
-                self.io.write_out(&format!("user> {clean_prompt}\n"));
+                self.io.write_out_sanitized(&format!("user> {prompt}\n"));
                 self.io.flush();
             }
             last = self
@@ -646,6 +694,7 @@ mod tests {
                 tool_call_id: "c1".into(),
                 tool_name: "read_file".into(),
                 content: vec![UserContent::text("ok")],
+                context_blocks: Vec::new(),
                 is_error: false,
                 timestamp: 2,
             }),

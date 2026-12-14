@@ -1,7 +1,7 @@
 use super::common::{
-    encode_base64, is_binary_bytes, read_regular_file_bounded, read_text_file_bounded,
-    truncate_line, ReadBoundedError, ReadTextError, ScopedReadLedger, BINARY_PROBE_BYTES,
-    DEFAULT_READ_WINDOW_BYTES, DEFAULT_READ_WINDOW_LINES, MAX_READ_LINE_BYTES,
+    detect_image_mime, encode_base64, is_binary_bytes, read_regular_file_bounded,
+    read_text_file_bounded, truncate_line, ReadBoundedError, ReadTextError, ScopedReadLedger,
+    BINARY_PROBE_BYTES, DEFAULT_READ_WINDOW_BYTES, DEFAULT_READ_WINDOW_LINES, MAX_READ_LINE_BYTES,
 };
 use crate::config::ToolsPluginConfig;
 use crate::error::ToolExecOutcome;
@@ -689,20 +689,6 @@ fn render_file_outline(
     ToolExecutionOutput::ok_text(out)
 }
 
-pub(crate) fn detect_image_mime(bytes: &[u8]) -> Option<&'static str> {
-    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        Some("image/png")
-    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
-        Some("image/jpeg")
-    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-        Some("image/gif")
-    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        Some("image/webp")
-    } else {
-        None
-    }
-}
-
 /// Load a bounded regular image file (PNG, JPEG, GIF, or WebP) into an [`ImageContent`] block.
 pub fn load_image_from_path(path: &Path, max_bytes: usize) -> Result<ImageContent, String> {
     let (_meta, bytes) = read_regular_file_bounded(path, max_bytes).map_err(|err| match err {
@@ -768,8 +754,8 @@ pub(crate) fn exec_read_image(
         ));
     };
     let byte_len = bytes.len();
-    ToolExecutionOutput {
-        content: vec![
+    let mut out = ToolExecutionOutput::new(
+        vec![
             UserContent::text(format!("Loaded image {display} ({mime}, {byte_len} bytes)")),
             UserContent::Image(ImageContent {
                 data: encode_base64(&bytes),
@@ -777,9 +763,10 @@ pub(crate) fn exec_read_image(
                 is_url: false,
             }),
         ],
-        is_error: false,
-        metadata: Some(json!({ "mime_type": mime, "bytes": byte_len })),
-    }
+        false,
+    );
+    out.metadata = Some(json!({ "mime_type": mime, "bytes": byte_len }));
+    out
 }
 
 pub(crate) fn list_dir_spec() -> ToolSpec {

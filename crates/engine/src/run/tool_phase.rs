@@ -212,16 +212,16 @@ pub(crate) async fn run_tool_phase(
 ) -> TurnDirective {
     if let Some(reason) = state.budget.check_tool_batch(complete_calls.len()) {
         for call in &complete_calls {
-            let rejected = ToolResultMessage {
-                tool_call_id: call.id.clone(),
-                tool_name: call.name.clone(),
-                content: vec![UserContent::text(format!(
+            let rejected = ToolResultMessage::new(
+                call.id.clone(),
+                call.name.clone(),
+                vec![UserContent::text(format!(
                     "[TOOL_BUDGET_REJECTED] tool `{}` was not executed because batch exceeded run budget ({reason:?})",
                     call.name
                 ))],
-                is_error: true,
-                timestamp: env.clock.now_ms(),
-            };
+                true,
+                env.clock.now_ms(),
+            );
             state
                 .sink
                 .emit(
@@ -662,16 +662,16 @@ async fn handle_segment_selection(
                 return Some(abort.into());
             }
             let call = &complete_calls[idx];
-            let fallback = ToolResultMessage {
-                tool_call_id: call.id.clone(),
-                tool_name: call.name.clone(),
-                content: vec![UserContent::text(format!(
+            let fallback = ToolResultMessage::new(
+                call.id.clone(),
+                call.name.clone(),
+                vec![UserContent::text(format!(
                     "tool `{}` execution task terminated unexpectedly",
                     call.name
                 ))],
-                is_error: true,
-                timestamp: env.clock.now_ms(),
-            };
+                true,
+                env.clock.now_ms(),
+            );
             state
                 .sink
                 .emit(

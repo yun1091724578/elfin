@@ -117,13 +117,13 @@ fn build_head_bench_messages() -> Vec<Message> {
                 "pub fn helper_{i}_line() -> &'static str {{ \"deterministic context fixture\" }}\n"
             ));
         }
-        msgs.push(Message::ToolResult(ToolResultMessage {
-            tool_call_id: format!("tc_{i}"),
-            tool_name: "read_file".to_string(),
-            content: vec![UserContent::text(payload)],
-            is_error: false,
-            timestamp: (i as u64) * 2 + 2,
-        }));
+        msgs.push(Message::ToolResult(ToolResultMessage::new(
+            format!("tc_{i}"),
+            "read_file",
+            vec![UserContent::text(payload)],
+            false,
+            (i as u64) * 2 + 2,
+        )));
     }
     msgs
 }
@@ -289,13 +289,13 @@ async fn verify_head_bench_semantics(
         response_id: None,
         timestamp: 61,
     }));
-    extended.push(Message::ToolResult(ToolResultMessage {
-        tool_call_id: "tc_30".to_string(),
-        tool_name: "read_file".to_string(),
-        content: vec![UserContent::text("ok")],
-        is_error: false,
-        timestamp: 62,
-    }));
+    extended.push(Message::ToolResult(ToolResultMessage::new(
+        "tc_30",
+        "read_file",
+        vec![UserContent::text("ok")],
+        false,
+        62,
+    )));
 
     let next = match policy
         .prepare_context(ContextView {

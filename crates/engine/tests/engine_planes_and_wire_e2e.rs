@@ -1396,8 +1396,8 @@ async fn t9f_head_tail_truncation_turn_cap_and_image_cap() {
                         "HEAD_TWO_{}_TAIL_ERR_TWO",
                         "b".repeat(3000)
                     ))),
-                    "img" => Ok(ToolExecutionOutput {
-                        content: vec![
+                    "img" => Ok(ToolExecutionOutput::new(
+                        vec![
                             UserContent::text("shot"),
                             UserContent::Image(elfin_ir::ImageContent {
                                 mime_type: "image/png".to_string(),
@@ -1405,9 +1405,8 @@ async fn t9f_head_tail_truncation_turn_cap_and_image_cap() {
                                 is_url: false,
                             }),
                         ],
-                        is_error: false,
-                        metadata: None,
-                    }),
+                        false,
+                    )),
                     _ => unreachable!(),
                 }
             })

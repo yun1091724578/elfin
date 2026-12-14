@@ -256,28 +256,7 @@ fn build_worker_adapter(service: Arc<WorkerToolsService>) -> ExternServiceWorker
         .with_cancel_grace(STREAM_CANCEL_GRACE)
 }
 
-fn is_dangerous_loader_env(key: &str) -> bool {
-    let bytes = key.as_bytes();
-    (bytes.len() >= 3 && bytes[..3].eq_ignore_ascii_case(b"LD_"))
-        || (bytes.len() >= 5 && bytes[..5].eq_ignore_ascii_case(b"DYLD_"))
-}
-
-/// Strip dangerous dynamic-loader/debugger environment variables (`LD_*`, `DYLD_*`) early in
-/// single-threaded `main` before starting the Tokio runtime or spawning any child processes.
-fn strip_dangerous_loader_env_vars() {
-    let keys: Vec<std::ffi::OsString> = std::env::vars_os()
-        .filter_map(|(k, _)| {
-            let lossy = k.to_string_lossy();
-            is_dangerous_loader_env(&lossy).then_some(k)
-        })
-        .collect();
-    for key in keys {
-        std::env::remove_var(key);
-    }
-}
-
 fn main() {
-    strip_dangerous_loader_env_vars();
     let Ok(rt) = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -643,31 +622,5 @@ mod tests {
             .expect("worker shutdown must finish")
             .expect("worker task must not panic")
             .expect("worker io must exit cleanly");
-    }
-
-    #[test]
-    fn strip_dangerous_loader_env_vars_removes_ld_and_dyld_only() {
-        assert!(is_dangerous_loader_env("LD_PRELOAD"));
-        assert!(is_dangerous_loader_env("LD_LIBRARY_PATH"));
-        assert!(is_dangerous_loader_env("ld_audit"));
-        assert!(is_dangerous_loader_env("DYLD_INSERT_LIBRARIES"));
-        assert!(is_dangerous_loader_env("DYLD_LIBRARY_PATH"));
-        assert!(!is_dangerous_loader_env("PATH"));
-        assert!(!is_dangerous_loader_env("HOME"));
-        assert!(!is_dangerous_loader_env("MY_LD_VAR"));
-
-        let ld_key = "LD_ELFIN_TEST_PRELOAD_STRIP";
-        let dyld_key = "DYLD_ELFIN_TEST_INSERT_STRIP";
-        let safe_key = "ELFIN_TEST_SAFE_KEEP";
-        std::env::set_var(ld_key, "/tmp/evil.so");
-        std::env::set_var(dyld_key, "/tmp/evil.dylib");
-        std::env::set_var(safe_key, "keep_me");
-
-        strip_dangerous_loader_env_vars();
-
-        assert!(std::env::var_os(ld_key).is_none());
-        assert!(std::env::var_os(dyld_key).is_none());
-        assert_eq!(std::env::var(safe_key).as_deref(), Ok("keep_me"));
-        std::env::remove_var(safe_key);
     }
 }

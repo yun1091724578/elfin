@@ -104,7 +104,16 @@ impl ApiAdapter for OpenAiCompletionsAdapter {
                     }
                 }
                 Message::ToolResult(tr) => {
-                    let text = flatten_user_content_text(&tr.content, compat.supports_image_input);
+                    let mut text =
+                        flatten_user_content_text(&tr.content, compat.supports_image_input);
+                    for ctx_block in &tr.context_blocks {
+                        if !ctx_block.trim().is_empty() {
+                            if !text.is_empty() {
+                                text.push('\n');
+                            }
+                            text.push_str(ctx_block);
+                        }
+                    }
                     if compat.supports_image_input {
                         for item in &tr.content {
                             if let UserContent::Image(img) = item {

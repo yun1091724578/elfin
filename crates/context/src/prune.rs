@@ -216,13 +216,16 @@ pub(crate) fn clone_with_fold(
             emit_artifact_pointers,
             false,
         ) {
-            return Message::ToolResult(ToolResultMessage {
-                tool_call_id: tr.tool_call_id.clone(),
-                tool_name: tr.tool_name.clone(),
-                content: folded,
-                is_error: tr.is_error,
-                timestamp: tr.timestamp,
-            });
+            return Message::ToolResult(
+                ToolResultMessage::new(
+                    tr.tool_call_id.clone(),
+                    tr.tool_name.clone(),
+                    folded,
+                    tr.is_error,
+                    tr.timestamp,
+                )
+                .with_context_blocks(tr.context_blocks.clone()),
+            );
         }
     }
     msg.clone()

@@ -4,30 +4,46 @@ use crate::{
     config::{is_git_oid as oid, ToolsPluginConfig},
     error::ToolExecOutcome,
     sandbox::WorkspaceSandbox,
-    shell::{compute_effective_timeout_ms, exec_shell_with_sink, execute_shell, ShellOutput},
+    shell::{
+        compute_effective_timeout_ms, exec_shell_with_sink, execute_shell_with_internal_env,
+        ShellOutput,
+    },
 };
 use corin::core::{run_blocking_io, CancelToken, StreamSink};
 use elfin_ir::{ToolExecutionOutput, UserContent};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use tokio::time::{Duration, Instant};
 
 /// Shared usage guidance for Git workspaces when the shell tool is enabled.
 pub const GIT_CHECK_GUIDANCE: &str = "For Git comparisons record the initial full SHA. Use shell argv with baseline_commit (disposable clone, never stash/checkout) or delivery_base (requested commit check), relative paths, and verified import origins. Commit scoped verified work before extra exploration, preserve unrelated edits, and recheck status after changes.";
 
+#[cfg(windows)]
+const NULL_DEVICE: &str = "NUL";
+#[cfg(not(windows))]
+const NULL_DEVICE: &str = "/dev/null";
+
+#[cfg(windows)]
+const HOOKS_PATH_CONFIG: &str = "core.hooksPath=NUL";
+#[cfg(not(windows))]
+const HOOKS_PATH_CONFIG: &str = "core.hooksPath=/dev/null";
+
 /// GitSpawn defense-in-depth config overrides injected before every internal `git` subcommand
 /// (`clone --local`, `checkout`, `status`) so malicious `.git/config` hooks, fsmonitor daemons,
-/// pagers, external diff drivers, or smudge filters never execute on untrusted repositories.
+/// pagers, external diff drivers, ext protocols, or ssh commands never execute on untrusted repos.
 const HARDENED_GIT_CONFIG_ARGS: &[&str] = &[
     "-c",
     "core.fsmonitor=false",
     "-c",
-    "core.hooksPath=/dev/null",
+    HOOKS_PATH_CONFIG,
     "-c",
     "core.pager=cat",
     "-c",
     "diff.external=",
     "-c",
-    "filter.*.smudge=",
+    "protocol.ext.allow=never",
+    "-c",
+    "core.sshCommand=false",
 ];
 
 fn hardened_git_argv<'a>(subcommand_args: &[&'a str]) -> Vec<&'a str> {
@@ -35,6 +51,14 @@ fn hardened_git_argv<'a>(subcommand_args: &[&'a str]) -> Vec<&'a str> {
     argv.extend_from_slice(HARDENED_GIT_CONFIG_ARGS);
     argv.extend_from_slice(subcommand_args);
     argv
+}
+
+fn hardened_git_env() -> BTreeMap<String, String> {
+    BTreeMap::from([
+        ("GIT_CONFIG_NOSYSTEM".to_string(), "1".to_string()),
+        ("GIT_CONFIG_GLOBAL".to_string(), NULL_DEVICE.to_string()),
+        ("GIT_ATTR_NOSYSTEM".to_string(), "1".to_string()),
+    ])
 }
 
 fn fail(reason: impl Into<String>) -> ToolExecOutcome {
@@ -67,7 +91,18 @@ impl Check<'_> {
     ) -> Result<ToolExecutionOutput, ToolExecOutcome> {
         let remaining = self.remaining()?;
         let args = json!({"command":"git","argv":argv,"timeout_ms":remaining});
-        match execute_shell(ws, self.cfg, args, Some(remaining), self.cancel, mode).await {
+        let git_env = hardened_git_env();
+        match execute_shell_with_internal_env(
+            ws,
+            self.cfg,
+            args,
+            &git_env,
+            Some(remaining),
+            self.cancel,
+            mode,
+        )
+        .await
+        {
             ToolExecOutcome::Completed(out) if !out.is_error => Ok(out),
             other => Err(other),
         }
@@ -382,17 +417,33 @@ mod tests {
         let argv = hardened_git_argv(&["clone", "--local", ".", "/tmp/dst"]);
         for pair in [
             ["-c", "core.fsmonitor=false"],
-            ["-c", "core.hooksPath=/dev/null"],
+            ["-c", HOOKS_PATH_CONFIG],
             ["-c", "core.pager=cat"],
             ["-c", "diff.external="],
-            ["-c", "filter.*.smudge="],
+            ["-c", "protocol.ext.allow=never"],
+            ["-c", "core.sshCommand=false"],
         ] {
             assert!(
                 argv.windows(2).any(|w| w == pair),
                 "missing GitSpawn defense pair {pair:?} in {argv:?}"
             );
         }
+        assert!(
+            !argv.contains(&"filter.*.smudge="),
+            "no-op filter.*.smudge= must be removed"
+        );
         let clone_pos = argv.iter().position(|&a| a == "clone").expect("clone arg");
         assert!(clone_pos >= HARDENED_GIT_CONFIG_ARGS.len());
+
+        let env = hardened_git_env();
+        assert_eq!(
+            env.get("GIT_CONFIG_NOSYSTEM").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            env.get("GIT_CONFIG_GLOBAL").map(String::as_str),
+            Some(NULL_DEVICE)
+        );
+        assert_eq!(env.get("GIT_ATTR_NOSYSTEM").map(String::as_str), Some("1"));
     }
 }

@@ -732,16 +732,18 @@ async fn phase_ab_accept_edits_readonly_shell_dont_ask_and_doom_loop() {
         "{d_edit:?}"
     );
 
-    // 2. Direct-`argv` read-only commands (`git status --short`, `cargo fmt --all -- --check`)
-    //    are auto-allowed at L0 (0ms, 0 tokens); arbitrary string shell commands never qualify.
+    // 2. Direct-`argv` inert probes (`git --version`, `git rev-parse --is-inside-work-tree`,
+    //    `rustc --version`) are auto-allowed at L0 (0ms, 0 tokens); repo-config-reading commands
+    //    (`git status`, `cargo metadata`), file/search commands (`cat`, `rg`), and arbitrary string
+    //    shell commands escalate past L0.
     let d_git = client
         .evaluate(check_req(
             "shell",
-            json!({ "command": "git", "argv": ["status", "--short"] }),
+            json!({ "command": "git", "argv": ["--version"] }),
             false,
         ))
         .await
-        .expect("eval direct argv readonly shell");
+        .expect("eval direct argv inert probe");
     assert!(
         matches!(
             d_git,
@@ -752,6 +754,21 @@ async fn phase_ab_accept_edits_readonly_shell_dont_ask_and_doom_loop() {
         ),
         "{d_git:?}"
     );
+    for escalated_direct in [
+        json!({ "command": "git", "argv": ["status", "--short"] }),
+        json!({ "command": "cargo", "argv": ["metadata", "--no-deps"] }),
+        json!({ "command": "cat", "argv": ["src/lib.rs"] }),
+        json!({ "command": "rg", "argv": ["TODO", "crates/"] }),
+    ] {
+        let d_esc = client
+            .evaluate(check_req("shell", escalated_direct.clone(), false))
+            .await
+            .expect("eval escalated direct shell");
+        assert!(
+            matches!(d_esc, PermissionDecision::Deny { .. }),
+            "non-inert direct command `{escalated_direct}` must escalate past L0 (fail-closed without approval@1), got {d_esc:?}"
+        );
+    }
     for string_shell in [
         "git status --short && cargo fmt --all -- --check",
         "echo foo\\&echo INJECTED",
@@ -1200,15 +1217,15 @@ async fn auto_mode_llm_classifier_caches_safe_escalates_risky_with_reason_and_ha
     let client = PermissionContractClient::new(&app.root);
     assert_eq!(client.get_mode().await.unwrap(), PermissionMode::Auto);
 
-    // 1. L0 direct-`argv` read-only command passes at 0ms without invoking classifier or approval.
+    // 1. L0 direct-`argv` inert probe passes at 0ms without invoking classifier or approval.
     let d_ro = client
         .evaluate(check_req(
             "shell",
-            json!({ "command": "git", "argv": ["status", "--short"] }),
+            json!({ "command": "git", "argv": ["rev-parse", "--is-inside-work-tree"] }),
             false,
         ))
         .await
-        .expect("eval readonly");
+        .expect("eval inert probe");
     assert!(matches!(d_ro, PermissionDecision::Allow { .. }));
     assert_eq!(provider_calls.lock().len(), 0);
     assert_eq!(approval_seen.lock().len(), 0);

@@ -3,34 +3,16 @@
 
 use corin::core::run_blocking_io;
 use corin::core::CancelToken;
+use elfin_cli::editor::sanitize_terminal_text;
 use elfin_cli::{
-    apply_settings_to_args, bootstrap_app, default_home_elfin_dir, default_settings_path,
-    has_configured_api_key, load_settings_sync, required_api_key_env, restore_terminal_state,
-    CliArgs, CliParseOutcome, CliService, StdTerminalIo, TerminalIo,
+    apply_settings_to_args, bootstrap_app_with_cancel, default_home_elfin_dir,
+    default_settings_path, has_configured_api_key, load_settings_sync, required_api_key_env,
+    restore_terminal_state, CliArgs, CliParseOutcome, CliService, StdTerminalIo, TerminalIo,
 };
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
-
-fn is_dangerous_loader_env_var(key: &str) -> bool {
-    let upper = key.to_ascii_uppercase();
-    upper.starts_with("LD_") || upper.starts_with("DYLD_")
-}
-
-/// Strip dynamic-linker injection variables (`LD_*` / `DYLD_*`) early while the process is still
-/// single-threaded before Tokio spawns worker threads or child processes.
-fn scrub_loader_env_vars() {
-    let keys: Vec<std::ffi::OsString> = std::env::vars_os()
-        .filter_map(|(k, _)| {
-            let lossy = k.to_string_lossy();
-            is_dangerous_loader_env_var(&lossy).then_some(k)
-        })
-        .collect();
-    for key in keys {
-        std::env::remove_var(key);
-    }
-}
 
 /// Derive a safe absolute base directory for default sessions and audit logs without ever falling
 /// back to a relative CWD `.elfin/` directory inside an untrusted workspace.
@@ -49,41 +31,118 @@ fn resolve_default_state_base_dir(
         })
 }
 
-async fn wait_shutdown_signal() {
+/// Armed fatal termination signal listener (`SIGTERM` / `SIGHUP` on Unix).
+///
+/// Constructed BEFORE `bootstrap_app_with_cancel` so raw-mode startup prompts (`[trust?]`) are
+/// guaranteed to restore terminal state cleanly if terminated externally.
+struct FatalSignalListener {
     #[cfg(unix)]
-    {
-        use tokio::signal::unix::{signal, SignalKind};
-        let mut sigterm = signal(SignalKind::terminate()).ok();
-        let mut sighup = signal(SignalKind::hangup()).ok();
-        let term_fut = async {
-            if let Some(s) = sigterm.as_mut() {
-                let _ = s.recv().await;
-            } else {
-                std::future::pending::<()>().await;
+    sigterm: Option<tokio::signal::unix::Signal>,
+    #[cfg(unix)]
+    sighup: Option<tokio::signal::unix::Signal>,
+}
+
+impl FatalSignalListener {
+    fn arm() -> Self {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{signal, SignalKind};
+            Self {
+                sigterm: signal(SignalKind::terminate()).ok(),
+                sighup: signal(SignalKind::hangup()).ok(),
             }
-        };
-        let hup_fut = async {
-            if let Some(s) = sighup.as_mut() {
-                let _ = s.recv().await;
-            } else {
-                std::future::pending::<()>().await;
-            }
-        };
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
-            _ = term_fut => {}
-            _ = hup_fut => {}
+        }
+        #[cfg(not(unix))]
+        {
+            Self {}
         }
     }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
+
+    async fn recv(&mut self) {
+        #[cfg(unix)]
+        {
+            let term_fut = async {
+                if let Some(s) = self.sigterm.as_mut() {
+                    let _ = s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
+            let hup_fut = async {
+                if let Some(s) = self.sighup.as_mut() {
+                    let _ = s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
+            tokio::select! {
+                _ = term_fut => {}
+                _ = hup_fut => {}
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+/// Armed persistent `SIGINT` / console `Ctrl+C` listener.
+///
+/// Cancel-safe across `tokio::select!` iterations: in scripted mode it aborts the run with exit
+/// 130; in interactive mode it cancels only the active cooked prompt (`/settings`, `!cmd`) or
+/// turn instead of killing the entire REPL.
+struct CtrlCListener {
+    #[cfg(unix)]
+    sigint: Option<tokio::signal::unix::Signal>,
+    #[cfg(windows)]
+    ctrl_c: Option<tokio::signal::windows::CtrlC>,
+}
+
+impl CtrlCListener {
+    fn arm() -> Self {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{signal, SignalKind};
+            Self {
+                sigint: signal(SignalKind::interrupt()).ok(),
+            }
+        }
+        #[cfg(windows)]
+        {
+            Self {
+                ctrl_c: tokio::signal::windows::ctrl_c().ok(),
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            Self {}
+        }
+    }
+
+    async fn recv(&mut self) -> bool {
+        #[cfg(unix)]
+        {
+            if let Some(s) = self.sigint.as_mut() {
+                return s.recv().await.is_some();
+            }
+            std::future::pending::<bool>().await
+        }
+        #[cfg(windows)]
+        {
+            if let Some(s) = self.ctrl_c.as_mut() {
+                return s.recv().await.is_some();
+            }
+            std::future::pending::<bool>().await
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            tokio::signal::ctrl_c().await.is_ok()
+        }
     }
 }
 
 fn main() -> ExitCode {
-    scrub_loader_env_vars();
-
     let prev_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         restore_terminal_state();
@@ -118,11 +177,17 @@ async fn async_main() -> ExitCode {
         Ok(CliParseOutcome::InitSandbox(root)) => {
             return match elfin_cli::sandbox::initialize(Path::new(&root)) {
                 Ok(path) => {
-                    println!("Offline workspace ready at {}", path.display());
+                    println!(
+                        "Offline workspace ready at {}",
+                        sanitize_terminal_text(&path.display().to_string())
+                    );
                     ExitCode::SUCCESS
                 }
                 Err(err) => {
-                    eprintln!("Sandbox initialization failed: {err}");
+                    eprintln!(
+                        "Sandbox initialization failed: {}",
+                        sanitize_terminal_text(&err)
+                    );
                     ExitCode::FAILURE
                 }
             };
@@ -140,14 +205,17 @@ async fn async_main() -> ExitCode {
                     ExitCode::SUCCESS
                 }
                 Err(err) => {
-                    eprintln!("Sandbox command failed: {err}");
+                    eprintln!(
+                        "Sandbox command failed: {}",
+                        sanitize_terminal_text(&err.to_string())
+                    );
                     ExitCode::FAILURE
                 }
             };
         }
         Ok(CliParseOutcome::Run(args)) => *args,
         Err(err) => {
-            eprintln!("error: {err}");
+            eprintln!("error: {}", sanitize_terminal_text(&err));
             eprintln!("Run `elfin --help` for usage.");
             return ExitCode::from(2);
         }
@@ -163,16 +231,23 @@ async fn async_main() -> ExitCode {
         match run_blocking_io(CancelToken::new(), move |_| load_settings_sync(&sp_load)).await {
             Ok(Ok(loaded)) => {
                 if let Err(err) = apply_settings_to_args(&mut args, &loaded) {
-                    eprintln!("settings error ({}): {err}", sp.display());
+                    eprintln!(
+                        "settings error ({}): {}",
+                        sanitize_terminal_text(&sp.display().to_string()),
+                        sanitize_terminal_text(&err)
+                    );
                     return ExitCode::from(2);
                 }
             }
             Ok(Err(err)) => {
-                eprintln!("settings error: {err}");
+                eprintln!("settings error: {}", sanitize_terminal_text(&err));
                 return ExitCode::from(2);
             }
             Err(err) => {
-                eprintln!("settings error: {err:?}");
+                eprintln!(
+                    "settings error: {}",
+                    sanitize_terminal_text(&format!("{err:?}"))
+                );
                 return ExitCode::from(2);
             }
         }
@@ -211,26 +286,51 @@ async fn async_main() -> ExitCode {
                 .as_deref()
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|| "<ephemeral: no HOME/USERPROFILE>".to_string());
-            eprintln!(
-                "Missing {env_var} environment variable or saved api_key in `{settings_label}`."
-            );
-            eprintln!("Set $env:{env_var} = \"sk-...\" or run interactive `elfin` and use `/settings setup`.");
+            io.write_err_sanitized(&format!(
+                "Missing {env_var} environment variable or saved api_key in `{settings_label}`.\n\
+                 Set $env:{env_var} = \"sk-...\" or run interactive `elfin` and use `/settings setup`.\n"
+            ));
+            io.flush();
             return ExitCode::from(2);
         }
     }
 
-    let app = match bootstrap_app(&args, Arc::clone(&io)).await {
-        Ok(app) => app,
-        Err(err) => {
-            eprintln!("startup error: {err}");
-            return ExitCode::from(1);
+    // Arm fatal termination signals (`SIGTERM`/`SIGHUP`) and `Ctrl+C` BEFORE `bootstrap_app`
+    // so raw-mode startup prompts (`[trust?]`) restore terminal state cleanly if interrupted.
+    let mut fatal_signals = FatalSignalListener::arm();
+    let mut ctrl_c = CtrlCListener::arm();
+
+    let boot_cancel = CancelToken::new();
+    let boot_fut = bootstrap_app_with_cancel(&args, Arc::clone(&io), boot_cancel.clone());
+    tokio::pin!(boot_fut);
+    let app = tokio::select! {
+        res = &mut boot_fut => match res {
+            Ok(app) => app,
+            Err(err) => {
+                io.write_err_sanitized(&format!("startup error: {err}\n"));
+                io.flush();
+                return ExitCode::from(1);
+            }
+        },
+        _ = fatal_signals.recv() => {
+            boot_cancel.cancel();
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(3), &mut boot_fut).await;
+            restore_terminal_state();
+            return ExitCode::from(130);
+        }
+        _ = ctrl_c.recv() => {
+            boot_cancel.cancel();
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(3), &mut boot_fut).await;
+            restore_terminal_state();
+            return ExitCode::from(130);
         }
     };
 
     let cli = match CliService::of(&app.root) {
         Ok(svc) => svc,
         Err(err) => {
-            eprintln!("resolve cli@1 failed: {err}");
+            io.write_err_sanitized(&format!("resolve cli@1 failed: {err}\n"));
+            io.flush();
             app.close().await;
             return ExitCode::from(1);
         }
@@ -244,8 +344,14 @@ async fn async_main() -> ExitCode {
         tokio::pin!(run_fut);
         tokio::select! {
             summary = &mut run_fut => summary.exit_code,
-            _ = wait_shutdown_signal() => {
+            _ = fatal_signals.recv() => {
                 // The call token follows the actual run, including a session chosen by --continue.
+                cancel.cancel();
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(3), &mut run_fut).await;
+                restore_terminal_state();
+                130
+            }
+            _ = ctrl_c.recv() => {
                 cancel.cancel();
                 let _ = tokio::time::timeout(std::time::Duration::from_secs(3), &mut run_fut).await;
                 restore_terminal_state();
@@ -253,16 +359,26 @@ async fn async_main() -> ExitCode {
             }
         }
     } else {
-        let cancel = CancelToken::new();
-        let run_fut = cli.run_interactive_with_cancel(args.resume, cancel.clone());
+        let fatal_cancel = CancelToken::new();
+        let (sigint_tx, sigint_rx) = tokio::sync::watch::channel(0u64);
+        let run_fut =
+            cli.run_interactive_with_signals(args.resume, fatal_cancel.clone(), Some(sigint_rx));
         tokio::pin!(run_fut);
-        tokio::select! {
-            code = &mut run_fut => code,
-            _ = wait_shutdown_signal() => {
-                cancel.cancel();
-                let _ = tokio::time::timeout(std::time::Duration::from_secs(3), &mut run_fut).await;
-                restore_terminal_state();
-                130
+        loop {
+            tokio::select! {
+                code = &mut run_fut => break code,
+                _ = fatal_signals.recv() => {
+                    fatal_cancel.cancel();
+                    let _ = tokio::time::timeout(std::time::Duration::from_secs(3), &mut run_fut).await;
+                    restore_terminal_state();
+                    break 130;
+                }
+                got = ctrl_c.recv() => {
+                    if got {
+                        let next = sigint_tx.borrow().wrapping_add(1);
+                        let _ = sigint_tx.send(next);
+                    }
+                }
             }
         }
     };
@@ -275,18 +391,6 @@ async fn async_main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn dangerous_loader_env_var_matches_ld_and_dyld_case_insensitively() {
-        assert!(is_dangerous_loader_env_var("LD_PRELOAD"));
-        assert!(is_dangerous_loader_env_var("LD_LIBRARY_PATH"));
-        assert!(is_dangerous_loader_env_var("ld_audit"));
-        assert!(is_dangerous_loader_env_var("DYLD_INSERT_LIBRARIES"));
-        assert!(is_dangerous_loader_env_var("dyld_framework_path"));
-        assert!(!is_dangerous_loader_env_var("PATH"));
-        assert!(!is_dangerous_loader_env_var("ELFIN_SETTINGS_PATH"));
-        assert!(!is_dangerous_loader_env_var("OLD_VALUE"));
-    }
 
     #[test]
     fn resolve_default_state_base_dir_never_falls_back_to_relative_cwd() {

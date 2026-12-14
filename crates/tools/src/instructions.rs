@@ -2,7 +2,7 @@
 //! Only canonical paths inside the primary workspace contribute project context.
 use crate::sandbox::WorkspaceSandbox;
 use corin::core::sync::Mutex;
-use elfin_ir::{ToolExecutionScope, UserContent};
+use elfin_ir::{escape_xml_tags, ToolExecutionScope};
 use std::collections::BTreeSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -11,45 +11,13 @@ type Key = (String, String, PathBuf);
 #[derive(Default)]
 pub(crate) struct InstructionLedger(Mutex<BTreeSet<Key>>);
 
-fn escape_ascii_tag_ci(text: &str, needle_lower: &str) -> String {
-    debug_assert!(needle_lower.is_ascii());
-    let bytes = text.as_bytes();
-    let nlen = needle_lower.len();
-    if nlen == 0 || bytes.len() < nlen {
-        return text.to_string();
-    }
-    let needle = needle_lower.as_bytes();
-    let mut out = String::with_capacity(text.len());
-    let mut last = 0usize;
-    let mut i = 0usize;
-    while i + nlen <= bytes.len() {
-        if bytes[i..i + nlen]
-            .iter()
-            .zip(needle.iter())
-            .all(|(a, b)| a.to_ascii_lowercase() == *b)
-        {
-            out.push_str(&text[last..i]);
-            out.push_str("&lt;");
-            out.push_str(&text[i + 1..i + nlen]);
-            i += nlen;
-            last = i;
-        } else {
-            i += 1;
-        }
-    }
-    if last == 0 {
-        return text.to_string();
-    }
-    out.push_str(&text[last..]);
-    out
-}
-
 /// Escape closing instruction XML delimiters (`</project_instructions>`, `</project_context>`,
 /// `</rules>`) case-insensitively so repository markdown cannot break out of prompt framing.
 pub(crate) fn escape_instruction_xml_tags(text: &str) -> String {
-    let s1 = escape_ascii_tag_ci(text, "</project_instructions");
-    let s2 = escape_ascii_tag_ci(&s1, "</project_context");
-    escape_ascii_tag_ci(&s2, "</rules")
+    escape_xml_tags(
+        text,
+        &["</project_instructions", "</project_context", "</rules"],
+    )
 }
 
 /// Read one local policy file from a canonical directory, in precedence order.
@@ -108,7 +76,7 @@ impl InstructionLedger {
         run: &str,
         paths: &[String],
         delivery: &ToolExecutionScope,
-    ) -> Vec<UserContent> {
+    ) -> Vec<String> {
         let mut directories = BTreeSet::new();
         for raw in paths {
             let Ok(target) = sandbox.resolve_for_write(raw) else {
@@ -155,10 +123,13 @@ impl InstructionLedger {
                 }
                 bytes += block.len();
                 if bytes > 24000 {
-                    out.push(UserContent::text("[more project guidance remains; inspect the affected directories before editing]"));
+                    out.push(
+                        "[more project guidance remains; inspect the affected directories before editing]"
+                            .to_string(),
+                    );
                     return out;
                 }
-                out.push(UserContent::text(block));
+                out.push(block);
             }
         }
         out

@@ -1,6 +1,7 @@
 use super::core::CliService;
 use crate::commands::SettingsCommand;
 use crate::config::{validate_api_name, ProviderPreset, ResolvedUiMode};
+use crate::editor::sanitize_terminal_text;
 use crate::render::HeaderState;
 use crate::render::Renderer;
 use crate::settings::switch_settings_provider;
@@ -268,11 +269,17 @@ impl CliService {
     pub(crate) fn format_settings_summary(&self, settings: &CliSettings) -> String {
         let (provider_name, api, base_url, key_desc, model) =
             self.redacted_settings_fields(settings);
-        let path = self
-            .config
-            .settings_path
-            .as_deref()
-            .unwrap_or("(in-memory)");
+        let path = sanitize_terminal_text(
+            self.config
+                .settings_path
+                .as_deref()
+                .unwrap_or("(in-memory)"),
+        );
+        let provider_name = sanitize_terminal_text(&provider_name);
+        let api = sanitize_terminal_text(&api);
+        let base_url = sanitize_terminal_text(&base_url);
+        let key_desc = sanitize_terminal_text(&key_desc);
+        let model = sanitize_terminal_text(&model);
         format!(
             "settings ({path}):\n  provider: {provider_name}\n  api:      {api}\n  base_url: {base_url}\n  api_key:  {key_desc}\n  model:    {model}\n\n\
             Usage (changes apply immediately and save to settings.json):\n  \
@@ -290,11 +297,13 @@ impl CliService {
         &self,
         label: &str,
         current_display: &str,
+        cancel: CancelToken,
     ) -> Result<Option<String>, String> {
         self.io
-            .write_out(&format!("  {label} [{current_display}]: "));
+            .write_out_sanitized(&format!("  {label} [{current_display}]: "));
         self.io.flush();
-        match self.io.read_line(self.lifecycle_cancel.clone()).await? {
+        let prompt_cancel = CancelToken::link_all([&self.lifecycle_cancel, &cancel]);
+        match self.io.read_line(prompt_cancel).await? {
             Some(line) => {
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
@@ -311,15 +320,13 @@ impl CliService {
         &self,
         label: &str,
         current_display: &str,
+        cancel: CancelToken,
     ) -> Result<Option<String>, String> {
         self.io
-            .write_out(&format!("  {label} [{current_display}]: "));
+            .write_out_sanitized(&format!("  {label} [{current_display}]: "));
         self.io.flush();
-        match self
-            .io
-            .read_secret_line(self.lifecycle_cancel.clone())
-            .await?
-        {
+        let prompt_cancel = CancelToken::link_all([&self.lifecycle_cancel, &cancel]);
+        match self.io.read_secret_line(prompt_cancel).await? {
             Some(line) => {
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
@@ -333,16 +340,25 @@ impl CliService {
     }
 }
 
+pub(crate) struct SettingsSession<'a> {
+    pub(crate) active: &'a mut CliSettings,
+    pub(crate) runtime_api_key: &'a mut Option<String>,
+    pub(crate) current_model: &'a mut String,
+    pub(crate) header: &'a mut HeaderState,
+}
+
 impl CliService {
     pub(crate) async fn handle_settings(
         &self,
         cmd: SettingsCommand,
         renderer: &Renderer,
-        active_settings: &mut CliSettings,
-        runtime_api_key: &mut Option<String>,
-        current_model: &mut String,
-        header: &mut HeaderState,
+        session: &mut SettingsSession<'_>,
+        cancel: CancelToken,
     ) {
+        let active_settings = &mut *session.active;
+        let runtime_api_key = &mut *session.runtime_api_key;
+        let current_model = &mut *session.current_model;
+        let header = &mut *session.header;
         // Validate edits on a copy and only publish after provider update and persistence.
         let mut next = active_settings.clone();
         let (summary, clear_runtime) = match cmd {
@@ -398,7 +414,7 @@ impl CliService {
                         ];
                         match self
                             .io
-                            .select_menu("Elfin Settings", &items, self.lifecycle_cancel.clone())
+                            .select_menu("Elfin Settings", &items, cancel.clone())
                             .await
                         {
                             Ok(Some(idx)) => {
@@ -407,7 +423,13 @@ impl CliService {
                                 let mut clears_runtime_key = false;
                                 let prompt_res: Result<bool, String> = match idx {
                                     0 => {
-                                        match self.prompt_setting_field("base_url", &cur_url).await
+                                        match self
+                                            .prompt_setting_field(
+                                                "base_url",
+                                                &cur_url,
+                                                cancel.clone(),
+                                            )
+                                            .await
                                         {
                                             Ok(Some(v)) => {
                                                 next.base_url = Some(v);
@@ -418,7 +440,14 @@ impl CliService {
                                         }
                                     }
                                     1 => {
-                                        match self.prompt_secret_field("api_key", &cur_key).await {
+                                        match self
+                                            .prompt_secret_field(
+                                                "api_key",
+                                                &cur_key,
+                                                cancel.clone(),
+                                            )
+                                            .await
+                                        {
                                             Ok(Some(v)) => {
                                                 next.api_key = Some(v);
                                                 next.api_key_env = None;
@@ -430,7 +459,14 @@ impl CliService {
                                         }
                                     }
                                     2 => {
-                                        match self.prompt_setting_field("model", cur_model).await {
+                                        match self
+                                            .prompt_setting_field(
+                                                "model",
+                                                cur_model,
+                                                cancel.clone(),
+                                            )
+                                            .await
+                                        {
                                             Ok(Some(v)) => {
                                                 next.model = Some(v);
                                                 Ok(true)
@@ -440,7 +476,11 @@ impl CliService {
                                         }
                                     }
                                     3 => match self
-                                        .prompt_setting_field("provider", preset.name())
+                                        .prompt_setting_field(
+                                            "provider",
+                                            preset.name(),
+                                            cancel.clone(),
+                                        )
                                         .await
                                     {
                                         Ok(Some(v)) => match ProviderPreset::parse(&v) {
@@ -455,7 +495,10 @@ impl CliService {
                                         Ok(None) => Ok(false),
                                         Err(e) => Err(e),
                                     },
-                                    4 => match self.prompt_setting_field("api", cur_api).await {
+                                    4 => match self
+                                        .prompt_setting_field("api", cur_api, cancel.clone())
+                                        .await
+                                    {
                                         Ok(Some(v)) => match validate_api_name(&v) {
                                             Ok(()) => {
                                                 next.api = Some(v);
@@ -510,7 +553,7 @@ impl CliService {
                             }
                             Ok(None) => {
                                 if !changed {
-                                    self.io.write_out(&format!(
+                                    self.io.write_out_sanitized(&format!(
                                         "{}\n",
                                         self.format_settings_summary(&display_settings)
                                     ));
@@ -545,7 +588,7 @@ impl CliService {
                         self.io.write_err(&format!("{line}\n"));
                         self.io.flush();
                     } else {
-                        self.io.write_out(&format!(
+                        self.io.write_out_sanitized(&format!(
                             "{}\n",
                             self.format_settings_summary(&display_settings)
                         ));
@@ -595,13 +638,16 @@ impl CliService {
                     self.io
                         .write_out("Configure settings (press Enter to keep current value):\n");
                     self.io.flush();
-                    let url_res = self.prompt_setting_field("base_url", &cur_url).await;
+                    let url_res = self
+                        .prompt_setting_field("base_url", &cur_url, cancel.clone())
+                        .await;
                     let key_res = match url_res {
                         Ok(v) => {
                             if let Some(u) = v {
                                 next.base_url = Some(u);
                             }
-                            self.prompt_secret_field("api_key", &cur_key).await
+                            self.prompt_secret_field("api_key", &cur_key, cancel.clone())
+                                .await
                         }
                         Err(e) => Err(e),
                     };
@@ -612,7 +658,8 @@ impl CliService {
                                 next.api_key_env = None;
                                 clears_runtime_key = true;
                             }
-                            self.prompt_setting_field("model", cur_model).await
+                            self.prompt_setting_field("model", cur_model, cancel.clone())
+                                .await
                         }
                         Err(e) => Err(e),
                     };

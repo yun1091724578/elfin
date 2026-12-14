@@ -22,6 +22,19 @@ pub trait TerminalIo: Send + Sync {
     fn flush(&self);
     fn read_line(&self, cancel: CancelToken) -> BoxFuture<Result<Option<String>, String>>;
 
+    /// Write untrusted text to stdout after stripping ANSI/CSI/OSC escapes, bare CR, control
+    /// bytes, Bidi overrides, and Unicode Tag characters. Prefer this over raw [`Self::write_out`]
+    /// for all non-ANSI-styled output so terminal injection is prevented by construction.
+    fn write_out_sanitized(&self, text: &str) {
+        self.write_out(&sanitize_terminal_text(text));
+    }
+
+    /// Write untrusted text to stderr after stripping ANSI/CSI/OSC escapes, bare CR, control
+    /// bytes, Bidi overrides, and Unicode Tag characters.
+    fn write_err_sanitized(&self, text: &str) {
+        self.write_err(&sanitize_terminal_text(text));
+    }
+
     fn read_secret_line(&self, cancel: CancelToken) -> BoxFuture<Result<Option<String>, String>> {
         self.read_line(cancel)
     }
@@ -103,10 +116,17 @@ struct InterruptWatchPauseGuard {
 }
 
 impl InterruptWatchPauseGuard {
-    fn new(io: Arc<dyn TerminalIo>) -> Self {
+    async fn pause(io: Arc<dyn TerminalIo>, cancel: CancelToken) -> Self {
         io.set_interrupt_watch_paused(true);
-        io.wait_interrupt_watch_not_in_raw();
-        Self { io }
+        // Construct the RAII guard before awaiting so cancellation/drop always unpauses.
+        let guard = Self {
+            io: Arc::clone(&io),
+        };
+        let _ = run_blocking_io(cancel, move |_| {
+            io.wait_interrupt_watch_not_in_raw();
+        })
+        .await;
+        guard
     }
 }
 
@@ -547,7 +567,10 @@ impl ApprovalProvider for TerminalApprovalProvider {
                     reason: "interactive approval unavailable in --json mode (use --permission-mode bypass or --dangerously-skip-permissions)".to_string(),
                 });
             }
-            let _pause = InterruptWatchPauseGuard::new(Arc::clone(&io));
+            let _pause = InterruptWatchPauseGuard::pause(Arc::clone(&io), cancel.clone()).await;
+            if cancel.is_cancelled() {
+                return Err(EngineError::cancelled("approval prompt cancelled"));
+            }
             if let Some(preview) = format_approval_preview(&req.tool_name, &req.arguments) {
                 io.write_out(&format!("\n{preview}"));
             }

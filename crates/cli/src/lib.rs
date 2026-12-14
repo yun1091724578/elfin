@@ -19,8 +19,9 @@ pub mod sandbox_command;
 pub mod service;
 pub mod settings;
 pub mod tool_display;
+pub mod trust;
 
-pub use app::bootstrap_app;
+pub use app::{bootstrap_app, bootstrap_app_with_cancel};
 pub use config::{
     build_provider_config, build_provider_config_value, cli_help_text, has_configured_api_key,
     required_api_key_env, CliArgs, CliParseOutcome, CliPluginConfig, ProviderPreset,
@@ -32,7 +33,8 @@ pub use plugin::CliPlugin;
 pub use prompt::{
     build_dynamic_workspace_system_prompt, build_dynamic_workspace_system_prompt_with_hints,
     build_dynamic_workspace_system_prompt_with_read_dirs,
-    build_dynamic_workspace_system_prompt_with_trust, escape_project_instruction_tags,
+    build_dynamic_workspace_system_prompt_with_trust, build_root_project_guidance_block,
+    escape_project_instruction_tags, workspace_has_project_guidance_file,
 };
 pub use render::{HeaderState, TurnStats};
 pub use service::{
@@ -42,5 +44,5 @@ pub use service::{
 pub use settings::{
     apply_settings_to_args, build_live_provider_config, default_home_elfin_dir,
     default_settings_path, load_settings_sync, redact_api_key, save_settings_sync,
-    settings_match_target_scope, switch_settings_provider, trust, CliSettings,
+    settings_match_target_scope, switch_settings_provider, CliSettings,
 };

@@ -342,6 +342,13 @@ pub fn messages_prefix_fingerprint(messages: &[Message]) -> u64 {
                         }
                     }
                 }
+                if !tr.context_blocks.is_empty() {
+                    h.write_bytes(&[3]);
+                    h.write_u64(tr.context_blocks.len() as u64);
+                    for ctx in &tr.context_blocks {
+                        h.write_str(ctx);
+                    }
+                }
             }
         }
     }

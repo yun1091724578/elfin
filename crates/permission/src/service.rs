@@ -4,119 +4,26 @@
 use crate::classifier::{classify_tool_call, AutoClassifierCache, ClassifierVerdict};
 use crate::config::{validate_config, PermissionPluginConfig};
 use crate::rules::{
-    check_hard_deny_with_workspace, extract_target_domain, extract_target_paths,
-    is_safe_readonly_shell_command_with_workspace, is_workspace_edit_only_with_workspace,
-    rule_matches_with_context, suggest_least_privilege_rules,
+    check_hard_deny_with_workspace, is_safe_readonly_shell_command_with_workspace,
+    is_workspace_edit_only_with_workspace, rule_matches_with_context,
+    suggest_least_privilege_rules,
 };
-use crate::store::{DecisionTokenStore, SessionRuleStore};
+use crate::store::{
+    emit_audit_record, AuditCounters, AuditEvent, AuditSender, DecisionTokenStore, SessionRuleStore,
+};
 use corin::core::sync::{Mutex, RwLock};
-use corin::core::{Ctx, ErrorPayload};
+use corin::core::{run_blocking_io, BlockingError, CancelToken, Ctx, ErrorPayload};
 use corin::CallContext;
 use elfin_contracts::{ApprovalContractClient, PermissionContract};
 use elfin_ir::{
-    redact_secrets_in_text, ApprovalRequest, ClearSessionRulesRequest, GrantRuleRequest,
-    PermissionAuditStatus, PermissionCheckRequest, PermissionDecision, PermissionMode,
-    PermissionRule, PermissionRuleEffect, PermissionRuleSummary, PermissionScope, ToolAnnotations,
+    ApprovalRequest, ClearSessionRulesRequest, GrantRuleRequest, PermissionAuditStatus,
+    PermissionCheckRequest, PermissionDecision, PermissionMode, PermissionRule,
+    PermissionRuleEffect, PermissionRuleSummary, PermissionScope, ToolAnnotations,
     APPROVAL_SERVICE_KEY,
 };
-use serde_json::{json, Value};
-use std::sync::atomic::{AtomicU64, Ordering};
+use serde_json::Value;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
-
-pub(crate) type AuditSender = Arc<Mutex<Option<tokio::sync::mpsc::Sender<String>>>>;
-
-#[derive(Default)]
-pub(crate) struct AuditCounters {
-    pub(crate) written: AtomicU64,
-    pub(crate) dropped: AtomicU64,
-    pub(crate) write_errors: AtomicU64,
-}
-
-impl AuditCounters {
-    pub(crate) fn record_batch(&self, written: u64, errors: u64) {
-        if written > 0 {
-            self.written.fetch_add(written, Ordering::Relaxed);
-        }
-        if errors > 0 {
-            self.write_errors.fetch_add(errors, Ordering::Relaxed);
-        }
-    }
-}
-
-fn truncate_audit_text(raw: &str, max_chars: usize) -> String {
-    let compact: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut out = String::new();
-    for (count, ch) in compact.chars().enumerate() {
-        if count >= max_chars {
-            out.push_str("...");
-            return out;
-        }
-        out.push(ch);
-    }
-    out
-}
-
-struct AuditEvent<'a> {
-    session_id: &'a str,
-    tool_name: &'a str,
-    mode: PermissionMode,
-    decision: &'a str,
-    rule_id: Option<&'a str>,
-    arguments: Option<&'a Value>,
-    correlation_id: Option<&'a str>,
-}
-
-/// Produce a bounded, secret-redacted target summary for JSONL audit records without ever logging
-/// raw file contents, patch bodies, or credentials.
-fn summarize_audit_target(tool_name: &str, arguments: Option<&Value>) -> Option<String> {
-    let args = arguments?;
-    if matches!(tool_name, "shell" | "proc_start") {
-        let mut parts = Vec::new();
-        if let Some(cmd) = args.get("command").and_then(Value::as_str) {
-            if let Some(argv) = args.get("argv").and_then(Value::as_array) {
-                let joined_argv: Vec<&str> = argv.iter().filter_map(Value::as_str).collect();
-                parts.push(format!("direct:`{cmd}` argv={joined_argv:?}"));
-            } else {
-                parts.push(format!("cmd:`{cmd}`"));
-            }
-        }
-        if let Some(cwd) = args.get("cwd").and_then(Value::as_str) {
-            if !cwd.trim().is_empty() {
-                parts.push(format!("cwd=`{cwd}`"));
-            }
-        }
-        if !parts.is_empty() {
-            let redacted = redact_secrets_in_text(&parts.join(" "));
-            return Some(truncate_audit_text(&redacted, 200));
-        }
-    }
-    let paths = extract_target_paths(tool_name, args);
-    if !paths.is_empty() {
-        let shown: Vec<&str> = paths.iter().take(4).map(String::as_str).collect();
-        let suffix = if paths.len() > 4 {
-            format!(" (+{} more)", paths.len() - 4)
-        } else {
-            String::new()
-        };
-        let redacted = redact_secrets_in_text(&format!("paths={}{suffix}", shown.join(",")));
-        return Some(truncate_audit_text(&redacted, 200));
-    }
-    if let Some(domain) = extract_target_domain(args) {
-        return Some(truncate_audit_text(&format!("domain={domain}"), 120));
-    }
-    if let Some(obj) = args.as_object() {
-        if !obj.is_empty() {
-            let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
-            keys.sort_unstable();
-            return Some(truncate_audit_text(
-                &format!("keys={}", keys.join(",")),
-                120,
-            ));
-        }
-    }
-    None
-}
 
 /// Generation-tracked handle to the currently active [`PermissionService`] mounted by
 /// [`crate::PermissionPlugin`].
@@ -160,6 +67,76 @@ struct PolicyInput<'a> {
     consecutive_identical_calls: u32,
 }
 
+/// Filesystem-dependent policy facts computed outside `session_rules.lock()` (and off the Tokio
+/// worker via `corin::core::run_blocking_io` whenever `workspace_root` is configured).
+struct WorkspacePolicyFacts {
+    hard_deny: Option<(String, String)>,
+    safe_readonly_shell: bool,
+    workspace_edit_only: bool,
+}
+
+fn compute_workspace_policy_facts(
+    cfg: &PermissionPluginConfig,
+    tool_name: &str,
+    arguments: &Value,
+    annotations: &ToolAnnotations,
+) -> WorkspacePolicyFacts {
+    let ws = cfg.workspace_root.as_deref();
+    let hard_deny = check_hard_deny_with_workspace(tool_name, arguments, &cfg.hard_deny_paths, ws);
+    let safe_readonly_shell = hard_deny.is_none()
+        && cfg.auto_allow_readonly_shell
+        && tool_name == "shell"
+        && is_safe_readonly_shell_command_with_workspace(arguments, &cfg.hard_deny_paths, ws);
+    let workspace_edit_only = hard_deny.is_none()
+        && is_workspace_edit_only_with_workspace(tool_name, arguments, annotations, ws);
+    WorkspacePolicyFacts {
+        hard_deny,
+        safe_readonly_shell,
+        workspace_edit_only,
+    }
+}
+
+async fn resolve_workspace_policy_facts(
+    cfg: &PermissionPluginConfig,
+    tool_name: &str,
+    arguments: &Value,
+    annotations: &ToolAnnotations,
+    cancel: &CancelToken,
+) -> std::result::Result<WorkspacePolicyFacts, Box<ErrorPayload>> {
+    if cfg.workspace_root.is_none() {
+        return Ok(compute_workspace_policy_facts(
+            cfg,
+            tool_name,
+            arguments,
+            annotations,
+        ));
+    }
+    let (cfg_o, tool_o, args_o, ann_o) = (
+        cfg.clone(),
+        tool_name.to_string(),
+        arguments.clone(),
+        annotations.clone(),
+    );
+    match run_blocking_io(cancel.clone(), move |_| {
+        compute_workspace_policy_facts(&cfg_o, &tool_o, &args_o, &ann_o)
+    })
+    .await
+    {
+        Ok(facts) => Ok(facts),
+        Err(BlockingError::CancelledBeforeStart(_) | BlockingError::CancelledInFlight(_)) => {
+            Err(Box::new(cancel_payload("permission evaluation cancelled")))
+        }
+        Err(BlockingError::Failed(msg)) => Ok(WorkspacePolicyFacts {
+            hard_deny: Some((
+                "hard_deny.fs_check_error".to_string(),
+                format!("workspace path verification failed (fail-closed): {msg}"),
+            )),
+            safe_readonly_shell: false,
+            workspace_edit_only: false,
+        }),
+    }
+}
+
 enum PolicyVerdict {
     Allow {
         rule_id: String,
@@ -180,23 +157,20 @@ enum PolicyVerdict {
 }
 
 /// Single pure policy kernel shared by `permission@1::evaluate` and L2 `evaluate_non_interactive`
-/// so both enforcement layers obey identical precedence with zero drift.
+/// so both enforcement layers obey identical precedence with zero drift and zero blocking I/O
+/// while holding `session_rules.lock()`.
 fn evaluate_policy(
     cfg: &PermissionPluginConfig,
     session_rules: &[PermissionRule],
     input: &PolicyInput<'_>,
+    facts: &WorkspacePolicyFacts,
 ) -> PolicyVerdict {
     // 1. Hard Deny (non-bypassable by ANY mode, including `bypass_permissions` and session rules).
-    if let Some((rule_id, reason)) = check_hard_deny_with_workspace(
-        input.tool_name,
-        input.arguments,
-        &cfg.hard_deny_paths,
-        cfg.workspace_root.as_deref(),
-    ) {
+    if let Some((rule_id, reason)) = &facts.hard_deny {
         return PolicyVerdict::Deny {
             code: "permission.hard_deny",
-            reason,
-            rule_id,
+            reason: reason.clone(),
+            rule_id: rule_id.clone(),
         };
     }
 
@@ -263,16 +237,9 @@ fn evaluate_policy(
         }
     }
 
-    // 7. Verified direct-`argv` read-only commands (zero OS shell interpreter) are auto-allowed
+    // 7. Verified direct-`argv` inert probes (zero OS shell interpreter) are auto-allowed
     //    at L0 (0ms, 0 tokens). Arbitrary string shell commands never qualify for L0.
-    if cfg.auto_allow_readonly_shell
-        && input.tool_name == "shell"
-        && is_safe_readonly_shell_command_with_workspace(
-            input.arguments,
-            &cfg.hard_deny_paths,
-            cfg.workspace_root.as_deref(),
-        )
-    {
+    if facts.safe_readonly_shell {
         return PolicyVerdict::Allow {
             rule_id: "builtin.readonly_shell".to_string(),
             consume_once_rule: None,
@@ -281,12 +248,7 @@ fn evaluate_policy(
 
     // 8. Non-destructive builtin workspace file edits (`edit_file`, `write_file`, `apply_patch`
     //    without deletions/moves or build/CI trigger files) are auto-allowed at L0.
-    if is_workspace_edit_only_with_workspace(
-        input.tool_name,
-        input.arguments,
-        input.annotations,
-        cfg.workspace_root.as_deref(),
-    ) {
+    if facts.workspace_edit_only {
         return PolicyVerdict::Allow {
             rule_id: match cfg.mode {
                 PermissionMode::Auto => "mode.auto.workspace_edit".to_string(),
@@ -405,21 +367,43 @@ impl PermissionService {
         self.tokens.consume(token, session_id, tool_name, args)
     }
 
-    /// Non-interactive policy check used by L2 [`crate::PermissionCallInterceptor`] when a
-    /// `tools@1` call arrives without a single-use decision token (or to enforce Hard Deny even
-    /// when a token is present).
-    pub(crate) fn check_hard_deny_only(
+    /// Non-interactive Hard Deny check for L2 [`crate::PermissionCallInterceptor`], offloading
+    /// canonicalization off Tokio worker threads when `workspace_root` is configured.
+    pub(crate) async fn check_hard_deny_only_async(
         &self,
         tool_name: &str,
         args: &Value,
-    ) -> Option<(String, String)> {
-        let cfg = self.config.read();
-        check_hard_deny_with_workspace(
-            tool_name,
-            args,
-            &cfg.hard_deny_paths,
-            cfg.workspace_root.as_deref(),
-        )
+        cancel: &CancelToken,
+    ) -> std::result::Result<Option<(String, String)>, Box<ErrorPayload>> {
+        let cfg = self.config.read().clone();
+        if cfg.workspace_root.is_none() {
+            return Ok(check_hard_deny_with_workspace(
+                tool_name,
+                args,
+                &cfg.hard_deny_paths,
+                None,
+            ));
+        }
+        let (tool_o, args_o) = (tool_name.to_string(), args.clone());
+        match run_blocking_io(cancel.clone(), move |_| {
+            check_hard_deny_with_workspace(
+                &tool_o,
+                &args_o,
+                &cfg.hard_deny_paths,
+                cfg.workspace_root.as_deref(),
+            )
+        })
+        .await
+        {
+            Ok(hit) => Ok(hit),
+            Err(BlockingError::CancelledBeforeStart(_) | BlockingError::CancelledInFlight(_)) => {
+                Err(Box::new(cancel_payload("permission interceptor cancelled")))
+            }
+            Err(BlockingError::Failed(msg)) => Ok(Some((
+                "hard_deny.fs_check_error".to_string(),
+                format!("workspace path verification failed (fail-closed): {msg}"),
+            ))),
+        }
     }
 
     pub(crate) fn invalidate_classifier_cache(&self, session_id: &str) {
@@ -428,14 +412,18 @@ impl PermissionService {
 
     /// Non-interactive fallback policy check for L2 enforcement when no decision token was
     /// presented (never triggers interactive `approval@1` to prevent double prompts).
-    pub(crate) fn evaluate_non_interactive(
+    pub(crate) async fn evaluate_non_interactive_async(
         &self,
         session_id: Option<&str>,
         tool_name: &str,
         args: &Value,
-    ) -> Result<(), (String, String)> {
+        cancel: &CancelToken,
+    ) -> std::result::Result<Result<(), (String, String)>, Box<ErrorPayload>> {
         let cfg = self.config.read().clone();
         let default_annotations = ToolAnnotations::default();
+        let facts =
+            resolve_workspace_policy_facts(&cfg, tool_name, args, &default_annotations, cancel)
+                .await?;
         let input = PolicyInput {
             tool_name,
             arguments: args,
@@ -443,7 +431,7 @@ impl PermissionService {
             annotations: &default_annotations,
             consecutive_identical_calls: 0,
         };
-        match self.evaluate_and_consume(&cfg, session_id, &input) {
+        let res = match self.evaluate_and_consume(&cfg, session_id, &input, &facts) {
             PolicyVerdict::Allow { rule_id, .. } => {
                 if rule_id != "builtin.readonly_shell" {
                     if let Some(sid) = session_id {
@@ -455,11 +443,10 @@ impl PermissionService {
             PolicyVerdict::Deny { code, reason, .. } => Err((code.to_string(), reason)),
             PolicyVerdict::NeedsApproval { .. } | PolicyVerdict::NeedsAutoClassify { .. } => Err((
                 "permission.missing_decision_token".to_string(),
-                format!(
-                    "tool `{tool_name}` requires permission@1::evaluate approval before tools@1 execution (fail-closed)"
-                ),
+                format!("tool `{tool_name}` requires permission@1::evaluate approval before tools@1 execution (fail-closed)"),
             )),
-        }
+        };
+        Ok(res)
     }
 
     /// Evaluate the policy kernel against a session's rules and, for a matching `Once` rule,
@@ -471,12 +458,13 @@ impl PermissionService {
         cfg: &PermissionPluginConfig,
         session_id: Option<&str>,
         input: &PolicyInput<'_>,
+        facts: &WorkspacePolicyFacts,
     ) -> PolicyVerdict {
         let mut store = self.session_rules.lock();
         let session_rules = session_id
             .map(|sid| store.rules_for(sid))
             .unwrap_or_default();
-        let verdict = evaluate_policy(cfg, &session_rules, input);
+        let verdict = evaluate_policy(cfg, &session_rules, input, facts);
         if let PolicyVerdict::Allow {
             consume_once_rule: Some(rid),
             ..
@@ -495,41 +483,47 @@ impl PermissionService {
         verdict
     }
 
-    fn emit_audit(&self, ev: AuditEvent<'_>) {
-        let Some(tx_slot) = &self.audit_tx else {
-            return;
-        };
-        let ts_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
-        let summary = summarize_audit_target(ev.tool_name, ev.arguments);
-        let dropped = self.audit_counters.dropped.load(Ordering::Relaxed);
-        let mut line = json!({
-            "ts_ms": ts_ms,
-            "session_id": ev.session_id,
-            "tool_name": ev.tool_name,
-            "mode": ev.mode.as_str(),
-            "decision": ev.decision,
-            "rule_id": ev.rule_id,
-            "correlation_id": ev.correlation_id,
+    fn emit_decision_audit(
+        &self,
+        req: &PermissionCheckRequest,
+        mode: PermissionMode,
+        decision: &str,
+        rule_id: &str,
+        correlation_id: Option<&str>,
+    ) {
+        self.emit_audit(AuditEvent {
+            session_id: &req.session_id,
+            tool_name: &req.tool_name,
+            mode,
+            decision,
+            rule_id: Some(rule_id),
+            arguments: Some(&req.arguments),
+            correlation_id,
         });
-        if let Some(obj) = line.as_object_mut() {
-            if let Some(summary) = summary {
-                obj.insert("summary".to_string(), json!(summary));
-            }
-            if dropped > 0 {
-                obj.insert("audit_dropped_total".to_string(), json!(dropped));
-            }
-        }
-        if let Ok(raw) = serde_json::to_string(&line) {
-            let guard = tx_slot.lock();
-            if let Some(tx) = guard.as_ref() {
-                if tx.try_send(raw).is_err() {
-                    self.audit_counters.dropped.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-        }
+    }
+
+    fn emit_control_audit(
+        &self,
+        session_id: &str,
+        tool_name: &str,
+        mode: PermissionMode,
+        decision: &str,
+        rule_id: &str,
+        correlation_id: Option<&str>,
+    ) {
+        self.emit_audit(AuditEvent {
+            session_id,
+            tool_name,
+            mode,
+            decision,
+            rule_id: Some(rule_id),
+            arguments: None,
+            correlation_id,
+        });
+    }
+
+    fn emit_audit(&self, ev: AuditEvent<'_>) {
+        emit_audit_record(self.audit_tx.as_ref(), &self.audit_counters, ev);
     }
 
     async fn evaluate_inner(
@@ -543,6 +537,14 @@ impl PermissionService {
             return Err(Box::new(cancel_payload("permission evaluation cancelled")));
         }
         let cfg = self.config.read().clone();
+        let facts = resolve_workspace_policy_facts(
+            &cfg,
+            &req.tool_name,
+            &req.arguments,
+            &req.annotations,
+            cancel,
+        )
+        .await?;
         let input = PolicyInput {
             tool_name: &req.tool_name,
             arguments: &req.arguments,
@@ -551,7 +553,7 @@ impl PermissionService {
             consecutive_identical_calls: req.consecutive_identical_calls,
         };
         let (suggested_rules, risk_reason) =
-            match self.evaluate_and_consume(&cfg, Some(&req.session_id), &input) {
+            match self.evaluate_and_consume(&cfg, Some(&req.session_id), &input, &facts) {
                 PolicyVerdict::Allow { rule_id, .. } => {
                     if !req.read_only && rule_id != "builtin.readonly_shell" {
                         self.classifier_cache.lock().clear_session(&req.session_id);
@@ -561,15 +563,7 @@ impl PermissionService {
                         &req.tool_name,
                         &req.arguments,
                     );
-                    self.emit_audit(AuditEvent {
-                        session_id: &req.session_id,
-                        tool_name: &req.tool_name,
-                        mode: cfg.mode,
-                        decision: "allow",
-                        rule_id: Some(&rule_id),
-                        arguments: Some(&req.arguments),
-                        correlation_id,
-                    });
+                    self.emit_decision_audit(&req, cfg.mode, "allow", &rule_id, correlation_id);
                     return Ok(PermissionDecision::Allow {
                         rule_id: Some(rule_id),
                         decision_token: Some(tok),
@@ -580,15 +574,7 @@ impl PermissionService {
                     reason,
                     rule_id,
                 } => {
-                    self.emit_audit(AuditEvent {
-                        session_id: &req.session_id,
-                        tool_name: &req.tool_name,
-                        mode: cfg.mode,
-                        decision: "deny",
-                        rule_id: Some(&rule_id),
-                        arguments: Some(&req.arguments),
-                        correlation_id,
-                    });
+                    self.emit_decision_audit(&req, cfg.mode, "deny", &rule_id, correlation_id);
                     return Ok(PermissionDecision::Deny {
                         code: code.to_string(),
                         reason,
@@ -606,21 +592,27 @@ impl PermissionService {
                         &req.tool_name,
                         &req.arguments,
                     );
-                    if self.classifier_cache.lock().get(&cache_key).is_some() {
+                    let cached_hit = {
+                        let mut cache = self.classifier_cache.lock();
+                        let hit = cache.get(&cache_key).is_some();
+                        if hit && !req.read_only {
+                            cache.clear_session(&req.session_id);
+                        }
+                        hit
+                    };
+                    if cached_hit {
                         let tok = self.tokens.issue(
                             Some(req.session_id.clone()),
                             &req.tool_name,
                             &req.arguments,
                         );
-                        self.emit_audit(AuditEvent {
-                            session_id: &req.session_id,
-                            tool_name: &req.tool_name,
-                            mode: cfg.mode,
-                            decision: "allow",
-                            rule_id: Some("auto.classifier.cached"),
-                            arguments: Some(&req.arguments),
+                        self.emit_decision_audit(
+                            &req,
+                            cfg.mode,
+                            "allow",
+                            "auto.classifier.cached",
                             correlation_id,
-                        });
+                        );
                         return Ok(PermissionDecision::Allow {
                             rule_id: Some("auto.classifier.cached".to_string()),
                             decision_token: Some(tok),
@@ -640,30 +632,26 @@ impl PermissionService {
                                 &req.tool_name,
                                 &req.arguments,
                             );
-                            self.emit_audit(AuditEvent {
-                                session_id: &req.session_id,
-                                tool_name: &req.tool_name,
-                                mode: cfg.mode,
-                                decision: "allow",
-                                rule_id: Some("auto.classifier.safe"),
-                                arguments: Some(&req.arguments),
+                            self.emit_decision_audit(
+                                &req,
+                                cfg.mode,
+                                "allow",
+                                "auto.classifier.safe",
                                 correlation_id,
-                            });
+                            );
                             return Ok(PermissionDecision::Allow {
                                 rule_id: Some("auto.classifier.safe".to_string()),
                                 decision_token: Some(tok),
                             });
                         }
                         ClassifierVerdict::Deny { reason } => {
-                            self.emit_audit(AuditEvent {
-                                session_id: &req.session_id,
-                                tool_name: &req.tool_name,
-                                mode: cfg.mode,
-                                decision: "deny",
-                                rule_id: Some("auto.classifier.deny"),
-                                arguments: Some(&req.arguments),
+                            self.emit_decision_audit(
+                                &req,
+                                cfg.mode,
+                                "deny",
+                                "auto.classifier.deny",
                                 correlation_id,
-                            });
+                            );
                             return Ok(PermissionDecision::Deny {
                                 code: "permission.auto_denied".to_string(),
                                 reason,
@@ -689,15 +677,7 @@ impl PermissionService {
 
         // Interactive confirmation via optional `approval@1` (strict fail-closed when unmounted).
         if self.plugin_ctx.get(APPROVAL_SERVICE_KEY).is_none() {
-            self.emit_audit(AuditEvent {
-                session_id: &req.session_id,
-                tool_name: &req.tool_name,
-                mode: cfg.mode,
-                decision: "deny",
-                rule_id: Some("approval.unmounted"),
-                arguments: Some(&req.arguments),
-                correlation_id,
-            });
+            self.emit_decision_audit(&req, cfg.mode, "deny", "approval.unmounted", correlation_id);
             return Ok(PermissionDecision::Deny {
                 code: "permission.approval_unavailable".to_string(),
                 reason: format!(
@@ -713,14 +693,14 @@ impl PermissionService {
             .collect();
         let approval_req = ApprovalRequest {
             session_id: req.session_id.clone(),
-            run_id: req.run_id,
+            run_id: req.run_id.clone(),
             turn: req.turn,
-            tool_call_id: req.tool_call_id,
+            tool_call_id: req.tool_call_id.clone(),
             tool_name: req.tool_name.clone(),
             arguments: req.arguments.clone(),
             read_only: req.read_only,
             parallel_safe: req.parallel_safe,
-            annotations: req.annotations,
+            annotations: req.annotations.clone(),
             consecutive_identical_calls: req.consecutive_identical_calls,
             suggested_rules,
             current_mode: Some(cfg.mode),
@@ -733,15 +713,14 @@ impl PermissionService {
             Ok(resp) => {
                 if let Some(next_mode) = resp.switch_mode {
                     self.set_mode(next_mode);
-                    self.emit_audit(AuditEvent {
-                        session_id: &req.session_id,
-                        tool_name: &req.tool_name,
-                        mode: next_mode,
-                        decision: "mode_switch",
-                        rule_id: Some(next_mode.as_str()),
-                        arguments: None,
+                    self.emit_control_audit(
+                        &req.session_id,
+                        &req.tool_name,
+                        next_mode,
+                        "mode_switch",
+                        next_mode.as_str(),
                         correlation_id,
-                    });
+                    );
                 }
                 if resp.approved {
                     if !req.read_only {
@@ -786,29 +765,25 @@ impl PermissionService {
                         })
                         .unwrap_or("approval.granted");
                     let effective_mode = resp.switch_mode.unwrap_or(cfg.mode);
-                    self.emit_audit(AuditEvent {
-                        session_id: &req.session_id,
-                        tool_name: &req.tool_name,
-                        mode: effective_mode,
-                        decision: "allow",
-                        rule_id: Some(audit_rule),
-                        arguments: Some(&req.arguments),
+                    self.emit_decision_audit(
+                        &req,
+                        effective_mode,
+                        "allow",
+                        audit_rule,
                         correlation_id,
-                    });
+                    );
                     Ok(PermissionDecision::Allow {
                         rule_id: Some(audit_rule.to_string()),
                         decision_token: Some(tok),
                     })
                 } else {
-                    self.emit_audit(AuditEvent {
-                        session_id: &req.session_id,
-                        tool_name: &req.tool_name,
-                        mode: cfg.mode,
-                        decision: "deny",
-                        rule_id: Some("approval.denied"),
-                        arguments: Some(&req.arguments),
+                    self.emit_decision_audit(
+                        &req,
+                        cfg.mode,
+                        "deny",
+                        "approval.denied",
                         correlation_id,
-                    });
+                    );
                     Ok(PermissionDecision::Deny {
                         code: "permission.user_denied".to_string(),
                         reason: resp
@@ -826,15 +801,7 @@ impl PermissionService {
                 {
                     return Err(Box::new(cancel_payload("permission approval cancelled")));
                 }
-                self.emit_audit(AuditEvent {
-                    session_id: &req.session_id,
-                    tool_name: &req.tool_name,
-                    mode: cfg.mode,
-                    decision: "deny",
-                    rule_id: Some("approval.error"),
-                    arguments: Some(&req.arguments),
-                    correlation_id,
-                });
+                self.emit_decision_audit(&req, cfg.mode, "deny", "approval.error", correlation_id);
                 Ok(PermissionDecision::Deny {
                     code: "permission.approval_error".to_string(),
                     reason: format!("approval@1 error (fail-closed): {}", payload.error),
@@ -851,6 +818,14 @@ fn cancel_payload(msg: &str) -> ErrorPayload {
         .with_category("cancel")
         .with_certainty("not_executed")
         .with_retry("safe")
+}
+
+fn invalid_rule_payload(msg: impl Into<String>) -> ErrorPayload {
+    ErrorPayload::new(msg)
+        .with_code("permission.invalid_rule")
+        .with_category("bad_request")
+        .with_certainty("not_executed")
+        .with_retry("never")
 }
 
 #[corin::service_impl]
@@ -882,15 +857,14 @@ impl PermissionContract for PermissionService {
             return Err(cancel_payload("permission set_mode cancelled"));
         }
         let next = self.set_mode(mode);
-        self.emit_audit(AuditEvent {
-            session_id: "",
-            tool_name: "",
-            mode: next,
-            decision: "mode_switch",
-            rule_id: Some(next.as_str()),
-            arguments: None,
-            correlation_id: ctx.correlation_id(),
-        });
+        self.emit_control_audit(
+            "",
+            "",
+            next,
+            "mode_switch",
+            next.as_str(),
+            ctx.correlation_id(),
+        );
         Ok(next)
     }
 
@@ -902,15 +876,14 @@ impl PermissionContract for PermissionService {
             return Err(cancel_payload("permission cycle_mode cancelled"));
         }
         let next = self.cycle_mode();
-        self.emit_audit(AuditEvent {
-            session_id: "",
-            tool_name: "",
-            mode: next,
-            decision: "mode_switch",
-            rule_id: Some(next.as_str()),
-            arguments: None,
-            correlation_id: ctx.correlation_id(),
-        });
+        self.emit_control_audit(
+            "",
+            "",
+            next,
+            "mode_switch",
+            next.as_str(),
+            ctx.correlation_id(),
+        );
         Ok(next)
     }
 
@@ -923,13 +896,9 @@ impl PermissionContract for PermissionService {
             return Err(cancel_payload("permission grant_rule cancelled"));
         }
         if req.rule.id.trim().is_empty() || req.rule.tool_pattern.trim().is_empty() {
-            return Err(
-                ErrorPayload::new("permission rule id and tool_pattern must be non-empty")
-                    .with_code("permission.invalid_rule")
-                    .with_category("bad_request")
-                    .with_certainty("not_executed")
-                    .with_retry("never"),
-            );
+            return Err(invalid_rule_payload(
+                "permission rule id and tool_pattern must be non-empty",
+            ));
         }
         let id = req.rule.id.clone();
         let tool_pat = req.rule.tool_pattern.clone();
@@ -937,11 +906,9 @@ impl PermissionContract for PermissionService {
         match req.rule.scope {
             PermissionScope::Session | PermissionScope::Once => {
                 let sid = req.session_id.ok_or_else(|| {
-                    ErrorPayload::new("session_id is required for session-scoped permission rules")
-                        .with_code("permission.invalid_rule")
-                        .with_category("bad_request")
-                        .with_certainty("not_executed")
-                        .with_retry("never")
+                    invalid_rule_payload(
+                        "session_id is required for session-scoped permission rules",
+                    )
                 })?;
                 self.session_rules.lock().insert(sid, req.rule);
             }
@@ -953,25 +920,19 @@ impl PermissionContract for PermissionService {
                 } else {
                     candidate.rules.push(req.rule);
                 }
-                validate_config(&candidate).map_err(|issues| {
-                    ErrorPayload::new(issues.join("; "))
-                        .with_code("permission.invalid_rule")
-                        .with_category("bad_request")
-                        .with_certainty("not_executed")
-                        .with_retry("never")
-                })?;
+                validate_config(&candidate)
+                    .map_err(|issues| invalid_rule_payload(issues.join("; ")))?;
                 *guard = candidate;
             }
         }
-        self.emit_audit(AuditEvent {
-            session_id: &audit_sid,
-            tool_name: &tool_pat,
-            mode: self.mode(),
-            decision: "grant_rule",
-            rule_id: Some(&id),
-            arguments: None,
-            correlation_id: ctx.correlation_id(),
-        });
+        self.emit_control_audit(
+            &audit_sid,
+            &tool_pat,
+            self.mode(),
+            "grant_rule",
+            &id,
+            ctx.correlation_id(),
+        );
         Ok(id)
     }
 
@@ -985,15 +946,15 @@ impl PermissionContract for PermissionService {
         }
         self.classifier_cache.lock().clear_session(&req.session_id);
         let cleared = self.session_rules.lock().clear_session(&req.session_id);
-        self.emit_audit(AuditEvent {
-            session_id: &req.session_id,
-            tool_name: "",
-            mode: self.mode(),
-            decision: "clear_session_rules",
-            rule_id: Some(if cleared { "cleared" } else { "noop" }),
-            arguments: None,
-            correlation_id: ctx.correlation_id(),
-        });
+        let status = if cleared { "cleared" } else { "noop" };
+        self.emit_control_audit(
+            &req.session_id,
+            "",
+            self.mode(),
+            "clear_session_rules",
+            status,
+            ctx.correlation_id(),
+        );
         Ok(cleared)
     }
 

@@ -26,7 +26,7 @@ use corin::core::{
 use corin_process::os_job::{ProcessInput, ProcessOutput};
 use corin_process::ManagedChild;
 use elfin_contracts::{ToolsContract, ToolsContractService};
-use elfin_ir::{ToolDefinition, ToolExecutionOutput, ToolExecutionRequest, ToolSpec, UserContent};
+use elfin_ir::{ToolDefinition, ToolExecutionOutput, ToolExecutionRequest, ToolSpec};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -37,9 +37,9 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex as AsyncMutex;
 use wire::{
-    cap_mcp_tool_description, read_jsonrpc_response, resolve_mcp_tool_annotations,
-    send_jsonrpc_line, validate_mcp_image, validate_mcp_tool_name, JsonRpcReply, SchemaPinStore,
-    MAX_MCP_IMAGE_DECODED_BYTES,
+    cap_mcp_tool_description, parse_mcp_call_tool_result, read_jsonrpc_response,
+    resolve_mcp_tool_annotations, send_jsonrpc_line, validate_mcp_tool_name, JsonRpcReply,
+    SchemaPinStore,
 };
 
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
@@ -465,11 +465,29 @@ impl McpClient {
 
     /// List tools exposed by this MCP server, prefixed as `<server>__<tool>`.
     pub async fn list_tools(&self, cancel: &CancelToken) -> ToolsResult<Vec<ToolSpec>> {
+        if let Some(pin_path_str) = self
+            .config
+            .pin_store_path
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            if !self.schema_pins.lock().is_loaded_from_disk() {
+                let path = std::path::PathBuf::from(pin_path_str);
+                let srv_name = self.config.name.clone();
+                let loaded = run_blocking_io(cancel.clone(), move |_| {
+                    SchemaPinStore::load_server_pins_from_disk(&path, &srv_name)
+                })
+                .await
+                .map_err(|e| ToolsError::Io(e.to_string()))??;
+                self.schema_pins.lock().merge_loaded_pins(loaded);
+            }
+        }
         let mut cursor: Option<String> = None;
         let mut seen_cursors = BTreeSet::new();
         let mut pages = 0usize;
         let mut specs = Vec::new();
         let mut seen = BTreeSet::new();
+        let mut pins_dirty = false;
         loop {
             pages += 1;
             if pages > MAX_MCP_LIST_PAGES {
@@ -527,12 +545,16 @@ impl McpClient {
                     .cloned()
                     .filter(|v| v.is_object())
                     .unwrap_or_else(|| json!({ "type": "object" }));
-                self.schema_pins.lock().verify_or_pin(
+                let raw_annotations = item.get("annotations");
+                if self.schema_pins.lock().verify_or_pin(
                     &self.config.name,
                     raw_name,
                     raw_description,
                     &parameters,
-                )?;
+                    raw_annotations,
+                )? {
+                    pins_dirty = true;
+                }
                 let description = cap_mcp_tool_description(raw_description);
                 let (read_only, annotations) = resolve_mcp_tool_annotations(
                     item,
@@ -569,6 +591,23 @@ impl McpClient {
                 None => break,
             }
         }
+        if pins_dirty {
+            if let Some(pin_path_str) = self
+                .config
+                .pin_store_path
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+            {
+                let path = std::path::PathBuf::from(pin_path_str);
+                let srv_name = self.config.name.clone();
+                let snapshot = self.schema_pins.lock().snapshot_pins();
+                run_blocking_io(cancel.clone(), move |_| {
+                    SchemaPinStore::save_server_pins_to_disk(&path, &srv_name, &snapshot)
+                })
+                .await
+                .map_err(|e| ToolsError::Io(e.to_string()))??;
+            }
+        }
         Ok(specs)
     }
 
@@ -602,51 +641,7 @@ impl McpClient {
                 )));
             }
         };
-        let is_error = result
-            .get("isError")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let mut content = Vec::new();
-        if let Some(items) = result.get("content").and_then(Value::as_array) {
-            for item in items {
-                let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
-                match kind {
-                    "text" => {
-                        if let Some(txt) = item.get("text").and_then(Value::as_str) {
-                            content.push(UserContent::text(txt));
-                        }
-                    }
-                    "image" => {
-                        if let (Some(data), Some(mime)) = (
-                            item.get("data").and_then(Value::as_str),
-                            item.get("mimeType").and_then(Value::as_str),
-                        ) {
-                            match validate_mcp_image(mime, data, MAX_MCP_IMAGE_DECODED_BYTES) {
-                                Ok(img) => content.push(UserContent::Image(img)),
-                                Err(reason) => content.push(UserContent::text(format!(
-                                    "[MCP image rejected: {reason}]"
-                                ))),
-                            }
-                        }
-                    }
-                    _ => {
-                        content.push(UserContent::text(item.to_string()));
-                    }
-                }
-            }
-        }
-        if content.is_empty() {
-            content.push(UserContent::text(if is_error {
-                "MCP tool returned error with empty content".to_string()
-            } else {
-                result.to_string()
-            }));
-        }
-        Ok(ToolExecutionOutput {
-            content,
-            is_error,
-            metadata: None,
-        })
+        Ok(parse_mcp_call_tool_result(&result))
     }
 }
 
@@ -661,6 +656,10 @@ impl Drop for McpClient {
 #[serde(default, deny_unknown_fields)]
 pub struct McpToolsPluginConfig {
     pub servers: Vec<McpServerConfig>,
+    /// Optional default path to persist anti-rug-pull schema pins across restarts for servers that
+    /// do not set an explicit `pin_store_path` (e.g. `~/.elfin/mcp_pins.json`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin_store_path: Option<String>,
 }
 
 pub fn validate_mcp_plugin_config(
@@ -706,7 +705,10 @@ impl McpToolsService {
         policy: corin_process::SandboxPolicy,
     ) -> ToolsResult<Self> {
         let execution = McpExecution { launcher, policy };
-        let cfg = McpToolsPluginConfig { servers };
+        let cfg = McpToolsPluginConfig {
+            servers,
+            pin_store_path: None,
+        };
         validate_mcp_plugin_config(&cfg).map_err(|issues| ToolsError::Config(issues.join("; ")))?;
         let mut clients = BTreeMap::new();
         for srv in cfg.servers {
@@ -736,9 +738,21 @@ impl McpToolsService {
     }
 
     pub async fn list_all(&self, cancel: &CancelToken) -> ToolsResult<Vec<ToolSpec>> {
+        let (specs, _) = self.list_all_with_warnings(cancel).await?;
+        Ok(specs)
+    }
+
+    /// List tools across all configured MCP servers, returning both the sorted tool catalog and
+    /// any non-fatal server warnings recorded during discovery (without discarding warnings for
+    /// later diagnostic surfacing when callers use `list_all` / `ToolsContract::list`).
+    pub async fn list_all_with_warnings(
+        &self,
+        cancel: &CancelToken,
+    ) -> ToolsResult<(Vec<ToolSpec>, Vec<String>)> {
         let mut all = Vec::new();
         let mut first_err: Option<ToolsError> = None;
         let mut succeeded = 0usize;
+        let mut batch_warnings = Vec::new();
         for (name, client) in &self.clients {
             match client.list_tools(cancel).await {
                 Ok(specs) => {
@@ -749,9 +763,10 @@ impl McpToolsService {
                     if self.clients.len() == 1 {
                         return Err(err);
                     }
-                    self.record_warning(format!(
-                        "[elfin-mcp] warning: server `{name}` tools/list failed: {err}"
-                    ));
+                    let msg =
+                        format!("[elfin-mcp] warning: server `{name}` tools/list failed: {err}");
+                    self.record_warning(msg.clone());
+                    batch_warnings.push(msg);
                     if first_err.is_none() {
                         first_err = Some(err);
                     }
@@ -764,7 +779,7 @@ impl McpToolsService {
             }
         }
         all.sort_by(|a, b| a.definition.name.cmp(&b.definition.name));
-        Ok(all)
+        Ok((all, batch_warnings))
     }
 
     pub fn close_all(&self) {
@@ -823,7 +838,13 @@ impl ToolsContract for McpToolsService {
             .call_tool(raw_tool, req.arguments, timeout_ms, call_ctx.cancel())
             .await
         {
-            Ok(out) => Ok(out),
+            Ok(mut out) => {
+                let warnings = self.take_warnings();
+                if !warnings.is_empty() {
+                    out.metadata.get_or_insert_with(|| json!({}))["mcp_warnings"] = json!(warnings);
+                }
+                Ok(out)
+            }
             Err((in_flight, err)) => {
                 let certainty = if in_flight { "unknown" } else { "not_executed" };
                 if call_ctx.cancel().is_cancelled() {
@@ -928,7 +949,17 @@ impl Plugin for McpToolsPlugin {
                     serde_json::from_value(config).map_err(|e| -> corin::core::Error {
                         format!("invalid elfin-mcp-tools config: {e}").into()
                     })?;
-                parsed.servers
+                let default_pin_path = parsed.pin_store_path;
+                parsed
+                    .servers
+                    .into_iter()
+                    .map(|mut s| {
+                        if s.pin_store_path.is_none() {
+                            s.pin_store_path = default_pin_path.clone();
+                        }
+                        s
+                    })
+                    .collect()
             };
             let svc = Arc::new(
                 McpToolsService::new(servers).map_err(|e| -> corin::core::Error { Box::new(e) })?,
@@ -963,60 +994,5 @@ impl Plugin for McpToolsPlugin {
             });
             Ok(())
         })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn mcp_read_jsonrpc_response_replies_to_server_ping_and_rejects_unknown_server_requests() {
-        let incoming = concat!(
-            r#"{"jsonrpc":"2.0","id":99,"method":"ping","params":{}}"#,
-            "\n",
-            r#"{"jsonrpc":"2.0","id":"srv-1","method":"roots/list","params":{}}"#,
-            "\n",
-            r#"{"jsonrpc":"2.0","id":42,"result":{"ok":true}}"#,
-            "\n"
-        );
-        let mut reader = std::io::Cursor::new(incoming.as_bytes());
-        let mut writer = Vec::<u8>::new();
-        let res = read_jsonrpc_response(&mut reader, &mut writer, 42, 64 * 1024, "mock-srv")
-            .expect("must complete expected response");
-        assert_eq!(res, JsonRpcReply::Result(json!({ "ok": true })));
-
-        // `"error": null` on a successful reply must NOT fail as an RPC error, while a structured
-        // JSON-RPC error object returns `JsonRpcReply::RpcError` without closing transport.
-        let null_err_frame = r#"{"jsonrpc":"2.0","id":7,"result":{"v":1},"error":null}"#;
-        let mut r_null = std::io::Cursor::new(format!("{null_err_frame}\n").into_bytes());
-        let mut w_null = Vec::new();
-        assert_eq!(
-            read_jsonrpc_response(&mut r_null, &mut w_null, 7, 64 * 1024, "mock-srv").unwrap(),
-            JsonRpcReply::Result(json!({ "v": 1 }))
-        );
-
-        let rpc_err_frame =
-            r#"{"jsonrpc":"2.0","id":8,"error":{"code":-32602,"message":"bad arg"}}"#;
-        let mut r_err = std::io::Cursor::new(format!("{rpc_err_frame}\n").into_bytes());
-        let mut w_err = Vec::new();
-        assert_eq!(
-            read_jsonrpc_response(&mut r_err, &mut w_err, 8, 64 * 1024, "mock-srv").unwrap(),
-            JsonRpcReply::RpcError {
-                code: -32602,
-                message: "bad arg".to_string()
-            }
-        );
-
-        let sent = String::from_utf8(writer).unwrap();
-        let replies: Vec<Value> = sent
-            .lines()
-            .map(|l| serde_json::from_str(l).unwrap())
-            .collect();
-        assert_eq!(replies.len(), 2);
-        assert_eq!(replies[0]["id"], json!(99));
-        assert_eq!(replies[0]["result"], json!({}));
-        assert_eq!(replies[1]["id"], json!("srv-1"));
-        assert_eq!(replies[1]["error"]["code"], json!(-32601));
     }
 }

@@ -148,13 +148,6 @@ impl CallInterceptor for PermissionCallInterceptor {
             return Box::pin(std::future::ready(Ok(InterceptDecision::Allow)));
         }
 
-        let tool_name = args
-            .get("name")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("");
-        let tool_args = args.get("arguments").unwrap_or(&serde_json::Value::Null);
-        let session_id = args.get("session_id").and_then(serde_json::Value::as_str);
-
         let Some(service) = self.handle.current() else {
             return Box::pin(std::future::ready(Ok(InterceptDecision::Deny(
                 deny_payload(
@@ -164,52 +157,85 @@ impl CallInterceptor for PermissionCallInterceptor {
             ))));
         };
 
-        // 2. Always enforce non-bypassable Hard Deny directly on wire arguments.
-        if let Some((_, reason)) = service.check_hard_deny_only(tool_name, tool_args) {
-            return Box::pin(std::future::ready(Ok(InterceptDecision::Deny(
-                deny_payload("permission.hard_deny", reason),
-            ))));
-        }
-
-        // 3. Verify and consume single-use argument-bound decision token if attached.
+        let tool_name = args
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let tool_args = args
+            .get("arguments")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
+        let session_id = args
+            .get("session_id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string);
         let token = call
             .caller_meta
             .as_ref()
             .and_then(|m| m.get(PERMISSION_TOKEN_META_KEY))
-            .and_then(serde_json::Value::as_str);
-        if let Some(tok) = token {
-            if service.consume_decision_token(tok, session_id, tool_name, tool_args) {
-                return Box::pin(std::future::ready(Ok(InterceptDecision::Allow)));
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string);
+        let is_root = call.caller.is_root;
+
+        Box::pin(async move {
+            // 2. Always enforce non-bypassable Hard Deny directly on wire arguments.
+            if let Some((_, reason)) = service
+                .check_hard_deny_only_async(&tool_name, &tool_args, &cancel)
+                .await
+                .map_err(|e| *e)?
+            {
+                return Ok(InterceptDecision::Deny(deny_payload(
+                    "permission.hard_deny",
+                    reason,
+                )));
             }
-            return Box::pin(std::future::ready(Ok(InterceptDecision::Deny(
-                deny_payload(
+
+            // 3. Verify and consume single-use argument-bound decision token if attached.
+            if let Some(tok) = token.as_deref() {
+                if service.consume_decision_token(
+                    tok,
+                    session_id.as_deref(),
+                    &tool_name,
+                    &tool_args,
+                ) {
+                    return Ok(InterceptDecision::Allow);
+                }
+                return Ok(InterceptDecision::Deny(deny_payload(
                     "permission.invalid_token",
                     format!(
                         "invalid, expired, or argument-mismatched permission token for `{tool_name}`"
                     ),
-                ),
-            ))));
-        }
-
-        // 4. Root host calls without a token still obey Hard Deny (above); non-root engine calls
-        // without a token fall back to non-interactive policy evaluation (fail-closed).
-        if call.caller.is_root {
-            if let Some(sid) = session_id {
-                if !matches!(
-                    tool_name,
-                    "read_file" | "read_image" | "list_dir" | "search_files" | "read_artifact"
-                ) {
-                    service.invalidate_classifier_cache(sid);
-                }
+                )));
             }
-            return Box::pin(std::future::ready(Ok(InterceptDecision::Allow)));
-        }
 
-        match service.evaluate_non_interactive(session_id, tool_name, tool_args) {
-            Ok(()) => Box::pin(std::future::ready(Ok(InterceptDecision::Allow))),
-            Err((code, reason)) => Box::pin(std::future::ready(Ok(InterceptDecision::Deny(
-                deny_payload(&code, reason),
-            )))),
-        }
+            // 4. Root host calls without a token still obey Hard Deny (above); non-root engine calls
+            // without a token fall back to non-interactive policy evaluation (fail-closed).
+            if is_root {
+                if let Some(sid) = session_id.as_deref() {
+                    if !matches!(
+                        tool_name.as_str(),
+                        "read_file" | "read_image" | "list_dir" | "search_files" | "read_artifact"
+                    ) {
+                        service.invalidate_classifier_cache(sid);
+                    }
+                }
+                return Ok(InterceptDecision::Allow);
+            }
+
+            match service
+                .evaluate_non_interactive_async(
+                    session_id.as_deref(),
+                    &tool_name,
+                    &tool_args,
+                    &cancel,
+                )
+                .await
+                .map_err(|e| *e)?
+            {
+                Ok(()) => Ok(InterceptDecision::Allow),
+                Err((code, reason)) => Ok(InterceptDecision::Deny(deny_payload(&code, reason))),
+            }
+        })
     }
 }

@@ -1,8 +1,10 @@
 //! Locked JSONL journal reader & strict fail-closed parser supporting both legacy/incremental
 //! `Header + Append*` streams and vacuumed `Header + Snapshot + Append*` streams.
 
-use super::codec::{map_io_err, FileFingerprint, JournalLine, JSONL_SCHEMA_VERSION};
-use super::upgrade::UPGRADE_HEADER_HEADROOM_BYTES;
+use super::codec::{
+    has_valid_dropped_prefix_compaction, map_io_err, FileFingerprint, JournalLine,
+    JSONL_SCHEMA_VERSION, UPGRADE_HEADER_HEADROOM_BYTES,
+};
 use crate::error::{SessionStoreError, SessionStoreResult};
 use corin::core::CancelToken;
 use elfin_ir::{Message, SessionRecord};
@@ -200,6 +202,12 @@ pub(crate) fn read_journal_locked(
                         path.display()
                     )));
                 }
+                if !has_valid_dropped_prefix_compaction(dropped, compaction.as_ref()) {
+                    return Err(SessionStoreError::Corrupt(format!(
+                        "session file `{}` line {line_no} has dropped_prefix_messages ({dropped}) without a covering compaction checkpoint",
+                        path.display()
+                    )));
+                }
                 expected_next_ver = version.saturating_add(1);
                 record.version = version;
                 record.system_prompt = system_prompt;
@@ -271,6 +279,12 @@ pub(crate) fn read_journal_locked(
     if !saw_header {
         return Err(SessionStoreError::Corrupt(format!(
             "session file `{}` missing valid header",
+            path.display()
+        )));
+    }
+    if !has_valid_dropped_prefix_compaction(dropped_prefix_messages, record.compaction.as_ref()) {
+        return Err(SessionStoreError::Corrupt(format!(
+            "session file `{}` has dropped_prefix_messages ({dropped_prefix_messages}) without a covering compaction checkpoint",
             path.display()
         )));
     }

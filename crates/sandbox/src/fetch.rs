@@ -1,10 +1,10 @@
 //! Explicit host-only HTTPS artifact import. No listener or generic worker networking.
 use super::files::{create, digest, reject, relative, resolve, LIMIT};
 use corin_sandbox::WorkspaceLease;
+use elfin_fs::open_private_append;
 use reqwest::{Client, Url};
 use serde_json::{json, Value};
 use std::{
-    fs::OpenOptions,
     io::{self, Write},
     net::{IpAddr, SocketAddr},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -104,10 +104,7 @@ impl Request {
         name: String,
     ) -> io::Result<Self> {
         let root = home.root();
-        let mut audit = OpenOptions::new()
-            .append(true)
-            .create(true)
-            .open(root.join("fetch.jsonl"))?;
+        let mut audit = open_private_append(&root.join("fetch.jsonl"))?;
         let mut event = json!({"time":SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs(),"url_sha256":digest(raw.as_bytes())?,"target":name});
         let validated = (|| {
             relative(&name)?;

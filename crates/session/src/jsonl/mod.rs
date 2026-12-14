@@ -5,9 +5,9 @@
 
 mod artifacts;
 mod codec;
-mod fork;
-mod fs_util;
 mod index;
+mod meta_cache;
+mod ops_fork;
 mod reader;
 mod upgrade;
 mod vacuum;
@@ -22,56 +22,41 @@ pub use codec::{encode_session_filename, JSONL_SCHEMA_VERSION};
 use crate::config::{validate_config, SessionPluginConfig};
 pub use crate::error::{SessionStoreError, SessionStoreResult};
 use crate::lock::acquire_exclusive_lock;
-use codec::{encode_session_stem, map_io_err, FileFingerprint, JournalLineRef};
-use corin::core::sync::Mutex;
+use codec::{
+    create_exclusive_session_file, encode_session_lock_filename,
+    has_valid_dropped_prefix_compaction, map_io_err, valid_covered_until,
+    valid_covered_until_with_delta, validate_cached_covered_until, FileFingerprint, JournalLineRef,
+};
 use corin::core::CancelToken;
 use elfin_ir::{
     SessionAppend, SessionForkResponse, SessionPutArtifactResponse, SessionReadArtifactResponse,
     SessionRecord, SessionRepairResponse,
 };
+use meta_cache::{CacheWriteUpdate, SessionMetaCache};
+use ops_fork::{fork_session_with_cancel, ForkContext};
 use reader::{read_journal_locked, ParsedJournal};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fs::OpenOptions;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 use vacuum::{try_vacuum_and_commit, VacuumRequest};
 
-pub(super) struct CacheWriteUpdate<'a> {
-    pub(super) session_id: &'a str,
-    pub(super) path: &'a Path,
-    pub(super) instance: Option<u64>,
-    pub(super) version: u64,
-    pub(super) valid_prefix_bytes: usize,
-    pub(super) dropped_prefix_messages: usize,
-    pub(super) covered_until: usize,
-    pub(super) compaction_line_count: usize,
-}
-
-#[derive(Debug, Clone)]
-struct CachedSessionMeta {
-    instance: Option<u64>,
-    version: u64,
-    valid_prefix_bytes: usize,
-    dropped_prefix_messages: usize,
-    covered_until: usize,
-    compaction_line_count: usize,
-    fingerprint: FileFingerprint,
-}
-
 struct ExistingJournalState {
     version: u64,
     valid_prefix_bytes: usize,
+    message_count: usize,
     had_salvaged_tail: bool,
     instance: Option<u64>,
     dropped_prefix_messages: usize,
     covered_until: usize,
     compaction_line_count: usize,
+    last_vacuum_no_reclaim_len: Option<u64>,
     parsed: Option<ParsedJournal>,
 }
 
 /// Persistent per-session JSONL store protected by cross-process OS exclusive file locks
-/// (`LockFileEx` on Windows / `flock` on Unix) and lock-validated metadata caching so concurrent
+/// (`std::fs::File::try_lock()` via `elfin-fs`) and lock-validated metadata caching so concurrent
 /// processes, independent store instances, and process restarts share exact optimistic CAS
 /// (`expected_version`) consistency with O(1) common-case appends.
 pub struct JsonlSessionStore {
@@ -81,7 +66,9 @@ pub struct JsonlSessionStore {
     max_file_bytes: usize,
     max_session_artifacts: usize,
     max_session_artifact_bytes: usize,
-    meta_cache: Mutex<HashMap<String, CachedSessionMeta>>,
+    meta_cache: SessionMetaCache,
+    #[cfg(test)]
+    vacuum_read_count: std::sync::atomic::AtomicUsize,
 }
 
 impl JsonlSessionStore {
@@ -92,7 +79,7 @@ impl JsonlSessionStore {
         let raw_dir = PathBuf::from(&config.data_dir);
         if !raw_dir.exists() {
             if config.create_dir_if_missing {
-                fs_util::create_private_dir_all(&raw_dir).map_err(|e| {
+                elfin_fs::create_private_dir_all(&raw_dir).map_err(|e| {
                     SessionStoreError::Io(format!(
                         "failed to create session data_dir `{}`: {e}",
                         raw_dir.display()
@@ -124,7 +111,9 @@ impl JsonlSessionStore {
             max_file_bytes: config.max_session_file_bytes,
             max_session_artifacts: config.max_session_artifacts,
             max_session_artifact_bytes: config.max_session_artifact_bytes,
-            meta_cache: Mutex::new(HashMap::new()),
+            meta_cache: SessionMetaCache::new(),
+            #[cfg(test)]
+            vacuum_read_count: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
@@ -160,14 +149,14 @@ impl JsonlSessionStore {
                     parsed.valid_prefix_bytes = (fp.len as usize).saturating_sub(tail);
                 }
                 if !parsed.had_salvaged_tail {
-                    self.put_cache_from_parsed(session_id, &parsed, fp);
+                    self.meta_cache.put_from_parsed(session_id, &parsed, fp);
                 } else {
-                    self.drop_cache(session_id);
+                    self.meta_cache.drop_entry(session_id);
                 }
                 Ok(Some(parsed.record))
             }
             None => {
-                self.drop_cache(session_id);
+                self.meta_cache.drop_entry(session_id);
                 lock.release_and_prune_if_unused(&path);
                 Ok(None)
             }
@@ -192,7 +181,7 @@ impl JsonlSessionStore {
             if meta.is_file() && meta.len() == 0 {
                 std::fs::remove_file(&path)
                     .map_err(|e| map_io_err("remove empty session debris", &path, e))?;
-                self.drop_cache(session_id);
+                self.meta_cache.drop_entry(session_id);
                 lock.release_and_prune_if_unused(&path);
                 return Ok(SessionRepairResponse {
                     existed: true,
@@ -204,7 +193,7 @@ impl JsonlSessionStore {
         }
         match read_journal_locked(&path, session_id, self.max_file_bytes, true, cancel)? {
             None => {
-                self.drop_cache(session_id);
+                self.meta_cache.drop_entry(session_id);
                 lock.release_and_prune_if_unused(&path);
                 Ok(SessionRepairResponse {
                     existed: false,
@@ -215,7 +204,7 @@ impl JsonlSessionStore {
             }
             Some((parsed, fp)) => {
                 if !parsed.had_salvaged_tail {
-                    self.put_cache_from_parsed(session_id, &parsed, fp);
+                    self.meta_cache.put_from_parsed(session_id, &parsed, fp);
                     return Ok(SessionRepairResponse {
                         existed: true,
                         repaired: false,
@@ -244,13 +233,13 @@ impl JsonlSessionStore {
                 drop(file);
 
                 if let Ok(post_meta) = std::fs::metadata(&path) {
-                    self.put_cache_from_parsed(
+                    self.meta_cache.put_from_parsed(
                         session_id,
                         &parsed,
                         FileFingerprint::from_meta(&post_meta),
                     );
                 } else {
-                    self.drop_cache(session_id);
+                    self.meta_cache.drop_entry(session_id);
                 }
 
                 Ok(SessionRepairResponse {
@@ -307,20 +296,22 @@ impl JsonlSessionStore {
 
         let existing_state: Option<ExistingJournalState> = match stat_meta {
             None => {
-                self.drop_cache(session_id);
+                self.meta_cache.drop_entry(session_id);
                 None
             }
             Some(meta) => {
                 let fp = FileFingerprint::from_meta(&meta);
-                if let Some(cached) = self.get_matching_cache(session_id, &fp) {
+                if let Some(cached) = self.meta_cache.get_matching(session_id, &fp) {
                     Some(ExistingJournalState {
                         version: cached.version,
                         valid_prefix_bytes: cached.valid_prefix_bytes,
+                        message_count: cached.message_count,
                         had_salvaged_tail: false,
                         instance: cached.instance,
                         dropped_prefix_messages: cached.dropped_prefix_messages,
                         covered_until: cached.covered_until,
                         compaction_line_count: cached.compaction_line_count,
+                        last_vacuum_no_reclaim_len: cached.last_vacuum_no_reclaim_len,
                         parsed: None,
                     })
                 } else {
@@ -333,22 +324,25 @@ impl JsonlSessionStore {
                     )? {
                         Some((parsed, read_fp)) => {
                             if !parsed.had_salvaged_tail {
-                                self.put_cache_from_parsed(session_id, &parsed, read_fp);
+                                self.meta_cache
+                                    .put_from_parsed(session_id, &parsed, read_fp);
                             }
-                            let covered_until = vacuum::valid_covered_until(&parsed.record);
+                            let covered_until = valid_covered_until(&parsed.record);
                             Some(ExistingJournalState {
                                 version: parsed.record.version,
                                 valid_prefix_bytes: parsed.valid_prefix_bytes,
+                                message_count: parsed.record.messages.len(),
                                 had_salvaged_tail: parsed.had_salvaged_tail,
                                 instance: parsed.record.instance,
                                 dropped_prefix_messages: parsed.dropped_prefix_messages,
                                 covered_until,
                                 compaction_line_count: parsed.compaction_line_count,
+                                last_vacuum_no_reclaim_len: None,
                                 parsed: Some(parsed),
                             })
                         }
                         None => {
-                            self.drop_cache(session_id);
+                            self.meta_cache.drop_entry(session_id);
                             None
                         }
                     }
@@ -372,6 +366,22 @@ impl JsonlSessionStore {
             )));
         }
 
+        if let Some(st) = &existing_state {
+            if st.dropped_prefix_messages > 0 {
+                if let Some(new_cp) = &delta.set_compaction {
+                    if !has_valid_dropped_prefix_compaction(
+                        st.dropped_prefix_messages,
+                        new_cp.as_ref(),
+                    ) {
+                        return Err(SessionStoreError::BadRequest(format!(
+                            "cannot clear or shrink compaction below dropped_prefix_messages ({}) on vacuumed session `{session_id}`",
+                            st.dropped_prefix_messages
+                        )));
+                    }
+                }
+            }
+        }
+
         let new_version = expected_version.saturating_add(1);
         let append_line = JournalLineRef::Append {
             v: JSONL_SCHEMA_VERSION,
@@ -386,27 +396,54 @@ impl JsonlSessionStore {
         })?;
         append_json.push('\n');
 
-        let (new_valid_prefix_bytes, new_dropped, new_covered, new_compaction_lines) =
-            match existing_state {
-                Some(mut st) => {
-                    let next_bytes = st.valid_prefix_bytes.saturating_add(append_json.len());
-                    let vacuum_threshold = vacuum::vacuum_threshold_bytes(self.max_file_bytes);
-                    let delta_has_new_coverage = delta.set_compaction.as_ref().is_some_and(|opt| {
-                        opt.as_ref()
-                            .is_some_and(|cp| cp.covered_until > st.dropped_prefix_messages)
+        let (
+            new_valid_prefix_bytes,
+            new_message_count,
+            new_dropped,
+            new_covered,
+            new_compaction_lines,
+            new_no_reclaim_len,
+        ) = match existing_state {
+            Some(mut st) => {
+                let next_bytes = st.valid_prefix_bytes.saturating_add(append_json.len());
+                let vacuum_threshold = vacuum::vacuum_threshold_bytes(self.max_file_bytes);
+                let compaction_changed = delta.set_compaction.is_some();
+                let validated_delta_covered = delta
+                    .set_compaction
+                    .as_ref()
+                    .and_then(|opt| opt.as_ref())
+                    .map_or(0, |cp| {
+                        validate_cached_covered_until(cp, st.message_count, &delta.messages)
                     });
-                    let has_superseded_hint = st.covered_until > st.dropped_prefix_messages
-                        || st.compaction_line_count > 1
-                        || delta_has_new_coverage
-                        || (delta.set_compaction.is_some() && st.compaction_line_count >= 1);
+                let delta_has_new_coverage = validated_delta_covered > st.dropped_prefix_messages;
+                let has_superseded_hint = st.covered_until > st.dropped_prefix_messages
+                    || st.compaction_line_count > 1
+                    || delta_has_new_coverage
+                    || (compaction_changed && st.compaction_line_count >= 1);
 
-                    let should_try_vacuum = next_bytes > self.max_file_bytes
-                        || (next_bytes >= vacuum_threshold && has_superseded_hint);
+                // Once proactive (>= 75%) vacuum finds nothing reclaimable, skip futile full-file
+                // re-reads on subsequent in-bounds appends until a new compaction record arrives
+                // or the hard file-size cap is hit.
+                let suppressed_by_watermark = !compaction_changed
+                    && st
+                        .last_vacuum_no_reclaim_len
+                        .is_some_and(|wm| next_bytes as u64 >= wm);
+                let should_try_vacuum = next_bytes > self.max_file_bytes
+                    || (next_bytes >= vacuum_threshold
+                        && has_superseded_hint
+                        && !suppressed_by_watermark);
 
-                    if should_try_vacuum {
-                        let parsed = match st.parsed.take() {
-                            Some(p) => p,
-                            None => match read_journal_locked(
+                let mut vacuum_observed_covered: Option<usize> = None;
+                let mut vacuum_returned_no_reclaim = false;
+
+                if should_try_vacuum {
+                    let parsed = match st.parsed.take() {
+                        Some(p) => p,
+                        None => {
+                            #[cfg(test)]
+                            self.vacuum_read_count
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            match read_journal_locked(
                                 &path,
                                 session_id,
                                 self.max_file_bytes,
@@ -419,147 +456,166 @@ impl JsonlSessionStore {
                                         "session `{session_id}` vanished during journal vacuum"
                                     )))
                                 }
-                            },
-                        };
-                        if let Some(outcome) = try_vacuum_and_commit(VacuumRequest {
-                            path: &path,
-                            session_id,
-                            instance,
-                            new_version,
-                            parsed: &parsed,
-                            delta: &delta,
-                            next_append_bytes: next_bytes,
-                            max_file_bytes: self.max_file_bytes,
-                            preserve_modified: previous_activity,
-                            fsync: self.fsync,
-                            cancel,
-                        })? {
-                            self.update_cache_after_write(CacheWriteUpdate {
-                                session_id,
-                                path: &path,
-                                instance,
-                                version: new_version,
-                                valid_prefix_bytes: outcome.new_valid_prefix_bytes,
-                                dropped_prefix_messages: outcome.dropped_prefix_messages,
-                                covered_until: outcome.covered_until,
-                                compaction_line_count: outcome.compaction_line_count,
-                            });
-                            return Ok(new_version);
-                        }
-                    }
-
-                    if next_bytes > self.max_file_bytes {
-                        return Err(SessionStoreError::Io(format!(
-                            "session `{session_id}` would exceed max_session_file_bytes ({})",
-                            self.max_file_bytes
-                        )));
-                    }
-                    if st.had_salvaged_tail {
-                        let file = OpenOptions::new()
-                            .write(true)
-                            .open(&path)
-                            .map_err(|e| map_io_err("open for tail truncate", &path, e))?;
-                        file.set_len(st.valid_prefix_bytes as u64)
-                            .map_err(|e| map_io_err("truncate salvaged tail", &path, e))?;
-                    }
-                    let mut file = OpenOptions::new()
-                        .append(true)
-                        .open(&path)
-                        .map_err(|e| map_io_err("open for append", &path, e))?;
-                    let write_res = (|| -> std::io::Result<()> {
-                        file.write_all(append_json.as_bytes())?;
-                        if let Some(modified) = previous_activity {
-                            // Windows append-only handles lack FILE_WRITE_ATTRIBUTES.
-                            OpenOptions::new()
-                                .write(true)
-                                .open(&path)?
-                                .set_modified(modified)?;
-                        }
-                        if self.fsync {
-                            file.sync_data()?;
-                        }
-                        Ok(())
-                    })();
-                    if let Err(e) = write_res {
-                        if file.set_len(st.valid_prefix_bytes as u64).is_err() {
-                            drop(file);
-                            if let Ok(trunc_file) = OpenOptions::new().write(true).open(&path) {
-                                let _ = trunc_file.set_len(st.valid_prefix_bytes as u64);
                             }
                         }
-                        self.drop_cache(session_id);
-                        return Err(map_io_err("append journal line", &path, e));
+                    };
+                    if let Some(outcome) = try_vacuum_and_commit(VacuumRequest {
+                        path: &path,
+                        session_id,
+                        instance,
+                        new_version,
+                        parsed: &parsed,
+                        delta: &delta,
+                        next_append_bytes: next_bytes,
+                        max_file_bytes: self.max_file_bytes,
+                        preserve_modified: previous_activity,
+                        fsync: self.fsync,
+                        cancel,
+                    })? {
+                        self.meta_cache.update_after_write(CacheWriteUpdate {
+                            session_id,
+                            path: &path,
+                            instance,
+                            version: new_version,
+                            valid_prefix_bytes: outcome.new_valid_prefix_bytes,
+                            message_count: outcome.new_message_count,
+                            dropped_prefix_messages: outcome.dropped_prefix_messages,
+                            covered_until: outcome.covered_until,
+                            compaction_line_count: outcome.compaction_line_count,
+                            last_vacuum_no_reclaim_len: None,
+                        });
+                        return Ok(new_version);
                     }
+                    vacuum_observed_covered =
+                        Some(valid_covered_until_with_delta(&parsed.record, &delta));
+                    if next_bytes >= vacuum_threshold {
+                        vacuum_returned_no_reclaim = true;
+                    }
+                }
 
-                    let updated_covered = match &delta.set_compaction {
-                        Some(Some(cp)) => cp.covered_until,
+                if next_bytes > self.max_file_bytes {
+                    return Err(SessionStoreError::Io(format!(
+                        "session `{session_id}` would exceed max_session_file_bytes ({})",
+                        self.max_file_bytes
+                    )));
+                }
+                if st.had_salvaged_tail {
+                    let file = OpenOptions::new()
+                        .write(true)
+                        .open(&path)
+                        .map_err(|e| map_io_err("open for tail truncate", &path, e))?;
+                    file.set_len(st.valid_prefix_bytes as u64)
+                        .map_err(|e| map_io_err("truncate salvaged tail", &path, e))?;
+                }
+                let mut file = OpenOptions::new()
+                    .append(true)
+                    .open(&path)
+                    .map_err(|e| map_io_err("open for append", &path, e))?;
+                let write_res = (|| -> std::io::Result<()> {
+                    file.write_all(append_json.as_bytes())?;
+                    if let Some(modified) = previous_activity {
+                        // Windows append-only handles lack FILE_WRITE_ATTRIBUTES.
+                        OpenOptions::new()
+                            .write(true)
+                            .open(&path)?
+                            .set_modified(modified)?;
+                    }
+                    if self.fsync {
+                        file.sync_data()?;
+                    }
+                    Ok(())
+                })();
+                if let Err(e) = write_res {
+                    if file.set_len(st.valid_prefix_bytes as u64).is_err() {
+                        drop(file);
+                        if let Ok(trunc_file) = OpenOptions::new().write(true).open(&path) {
+                            let _ = trunc_file.set_len(st.valid_prefix_bytes as u64);
+                        }
+                    }
+                    self.meta_cache.drop_entry(session_id);
+                    return Err(map_io_err("append journal line", &path, e));
+                }
+
+                let updated_covered = if let Some(exact) = vacuum_observed_covered {
+                    exact
+                } else if let Some(parsed) = &st.parsed {
+                    valid_covered_until_with_delta(&parsed.record, &delta)
+                } else {
+                    match &delta.set_compaction {
+                        Some(Some(_)) => validated_delta_covered,
                         Some(None) => 0,
                         None => st.covered_until,
-                    };
-                    let updated_compaction_lines = st
-                        .compaction_line_count
-                        .saturating_add(usize::from(delta.set_compaction.is_some()));
-                    (
-                        next_bytes,
-                        st.dropped_prefix_messages,
-                        updated_covered,
-                        updated_compaction_lines,
-                    )
-                }
-                None => {
-                    let header = JournalLineRef::Header {
-                        instance,
-                        v: JSONL_SCHEMA_VERSION,
-                        session_id,
-                    };
-                    let mut header_json = serde_json::to_string(&header).map_err(|e| {
-                        SessionStoreError::Corrupt(format!(
-                            "failed to serialize session header: {e}"
-                        ))
-                    })?;
-                    header_json.push('\n');
-                    let total = header_json.len().saturating_add(append_json.len());
-                    if total > self.max_file_bytes {
-                        return Err(SessionStoreError::Io(format!(
-                    "initial write for session `{session_id}` exceeds max_session_file_bytes ({})",
-                    self.max_file_bytes
-                )));
                     }
-                    let mut buf = Vec::with_capacity(total);
-                    buf.extend_from_slice(header_json.as_bytes());
-                    buf.extend_from_slice(append_json.as_bytes());
-                    let stem = encode_session_stem(session_id);
-                    fs_util::create_exclusive_file(
-                        &self.data_dir,
-                        &stem,
-                        session_id,
-                        &path,
-                        &buf,
-                        self.fsync,
-                    )?;
-                    let covered = delta
-                        .set_compaction
-                        .as_ref()
-                        .and_then(|opt| opt.as_ref())
-                        .map_or(0, |cp| cp.covered_until);
-                    (
-                        total,
-                        0,
-                        covered,
-                        usize::from(delta.set_compaction.is_some()),
-                    )
+                };
+                let updated_compaction_lines = st
+                    .compaction_line_count
+                    .saturating_add(usize::from(compaction_changed));
+                let updated_no_reclaim_len = if vacuum_returned_no_reclaim {
+                    Some(next_bytes as u64)
+                } else if compaction_changed {
+                    None
+                } else {
+                    st.last_vacuum_no_reclaim_len
+                };
+                (
+                    next_bytes,
+                    st.message_count.saturating_add(delta.messages.len()),
+                    st.dropped_prefix_messages,
+                    updated_covered,
+                    updated_compaction_lines,
+                    updated_no_reclaim_len,
+                )
+            }
+            None => {
+                let header = JournalLineRef::Header {
+                    instance,
+                    v: JSONL_SCHEMA_VERSION,
+                    session_id,
+                };
+                let mut header_json = serde_json::to_string(&header).map_err(|e| {
+                    SessionStoreError::Corrupt(format!("failed to serialize session header: {e}"))
+                })?;
+                header_json.push('\n');
+                let total = header_json.len().saturating_add(append_json.len());
+                if total > self.max_file_bytes {
+                    return Err(SessionStoreError::Io(format!(
+                        "initial write for session `{session_id}` exceeds max_session_file_bytes ({})",
+                        self.max_file_bytes
+                    )));
                 }
-            };
+                let mut buf = Vec::with_capacity(total);
+                buf.extend_from_slice(header_json.as_bytes());
+                buf.extend_from_slice(append_json.as_bytes());
+                create_exclusive_session_file(session_id, &path, &buf, self.fsync)?;
+                let covered = delta
+                    .set_compaction
+                    .as_ref()
+                    .and_then(|opt| opt.as_ref())
+                    .map_or(0, |cp| {
+                        validate_cached_covered_until(cp, 0, &delta.messages)
+                    });
+                (
+                    total,
+                    delta.messages.len(),
+                    0,
+                    covered,
+                    usize::from(delta.set_compaction.is_some()),
+                    None,
+                )
+            }
+        };
 
-        self.update_cache_after_write(CacheWriteUpdate {
+        self.meta_cache.update_after_write(CacheWriteUpdate {
             session_id,
             path: &path,
             instance,
             version: new_version,
             valid_prefix_bytes: new_valid_prefix_bytes,
+            message_count: new_message_count,
             dropped_prefix_messages: new_dropped,
             covered_until: new_covered,
             compaction_line_count: new_compaction_lines,
+            last_vacuum_no_reclaim_len: new_no_reclaim_len,
         });
         Ok(new_version)
     }
@@ -575,7 +631,7 @@ impl JsonlSessionStore {
     ) -> SessionStoreResult<bool> {
         validate_session_id(session_id)?;
         let lock = acquire_exclusive_lock(&self.session_lock_path(session_id), cancel)?;
-        self.drop_cache(session_id);
+        self.meta_cache.drop_entry(session_id);
         let path = self.session_path(session_id);
         let removed = match std::fs::remove_file(&path) {
             Ok(()) => true,
@@ -610,6 +666,30 @@ impl JsonlSessionStore {
             target_session_id,
             up_to_message_count,
             &CancelToken::new(),
+        )
+    }
+
+    pub fn fork_with_cancel(
+        &self,
+        source_session_id: &str,
+        target_session_id: &str,
+        up_to_message_count: Option<usize>,
+        cancel: &CancelToken,
+    ) -> SessionStoreResult<SessionForkResponse> {
+        fork_session_with_cancel(
+            ForkContext {
+                data_dir: &self.data_dir,
+                fsync: self.fsync,
+                salvage_truncated_tail: self.salvage_truncated_tail,
+                max_file_bytes: self.max_file_bytes,
+                max_session_artifacts: self.max_session_artifacts,
+                max_session_artifact_bytes: self.max_session_artifact_bytes,
+                meta_cache: &self.meta_cache,
+                source_session_id,
+                target_session_id,
+                up_to_message_count,
+            },
+            cancel,
         )
     }
 
@@ -708,7 +788,7 @@ impl JsonlSessionStore {
                 }
                 Err(e) => return Err(map_io_err("stat idle session candidate", &victim_path, e)),
             }
-            self.drop_cache(&sid);
+            self.meta_cache.drop_entry(&sid);
             match std::fs::remove_file(&victim_path) {
                 Ok(()) => {
                     artifacts::remove_session_artifacts(&self.data_dir, &sid);
@@ -730,75 +810,7 @@ impl JsonlSessionStore {
     }
 
     fn session_lock_path(&self, session_id: &str) -> PathBuf {
-        self.data_dir
-            .join(format!("{}.lock", encode_session_stem(session_id)))
-    }
-
-    fn get_matching_cache(
-        &self,
-        session_id: &str,
-        fp: &FileFingerprint,
-    ) -> Option<CachedSessionMeta> {
-        let guard = self.meta_cache.lock();
-        guard
-            .get(session_id)
-            .filter(|entry| entry.fingerprint == *fp)
-            .cloned()
-    }
-
-    fn put_cache_from_parsed(
-        &self,
-        session_id: &str,
-        parsed: &ParsedJournal,
-        fingerprint: FileFingerprint,
-    ) {
-        self.put_cache(
-            session_id,
-            CachedSessionMeta {
-                instance: parsed.record.instance,
-                version: parsed.record.version,
-                valid_prefix_bytes: parsed.valid_prefix_bytes,
-                dropped_prefix_messages: parsed.dropped_prefix_messages,
-                covered_until: vacuum::valid_covered_until(&parsed.record),
-                compaction_line_count: parsed.compaction_line_count,
-                fingerprint,
-            },
-        );
-    }
-
-    pub(super) fn update_cache_after_write(&self, update: CacheWriteUpdate<'_>) {
-        if let Ok(post_meta) = std::fs::metadata(update.path) {
-            self.put_cache(
-                update.session_id,
-                CachedSessionMeta {
-                    version: update.version,
-                    instance: update.instance,
-                    valid_prefix_bytes: update.valid_prefix_bytes,
-                    dropped_prefix_messages: update.dropped_prefix_messages,
-                    covered_until: update.covered_until,
-                    compaction_line_count: update.compaction_line_count,
-                    fingerprint: FileFingerprint::from_meta(&post_meta),
-                },
-            );
-        } else {
-            self.drop_cache(update.session_id);
-        }
-    }
-
-    fn put_cache(&self, session_id: &str, entry: CachedSessionMeta) {
-        const MAX_META_CACHE_ENTRIES: usize = 4096;
-        let mut guard = self.meta_cache.lock();
-        if guard.len() >= MAX_META_CACHE_ENTRIES && !guard.contains_key(session_id) {
-            if let Some(victim) = guard.keys().next().cloned() {
-                guard.remove(&victim);
-            }
-        }
-        guard.insert(session_id.to_string(), entry);
-    }
-
-    fn drop_cache(&self, session_id: &str) {
-        let mut guard = self.meta_cache.lock();
-        guard.remove(session_id);
+        self.data_dir.join(encode_session_lock_filename(session_id))
     }
 
     pub fn put_artifact(
@@ -877,6 +889,21 @@ impl JsonlSessionStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use elfin_ir::{
+        AssistantMessage, CompactionCheckpoint, ContentBlock, Message, StopReason,
+        ToolResultMessage, Usage, UserContent,
+    };
+    use std::sync::atomic::Ordering;
+
+    fn cp(covered: usize, pruned: usize, summary: &str, ts: u64) -> CompactionCheckpoint {
+        CompactionCheckpoint {
+            covered_until: covered,
+            pruned_until: pruned,
+            summary: summary.to_string(),
+            created_at_ms: ts,
+            folded_min_bytes: None,
+        }
+    }
 
     #[test]
     fn lock_wait_honors_cooperative_cancellation() {
@@ -884,25 +911,143 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let cfg = SessionPluginConfig::new(dir.to_string_lossy()).with_fsync(false);
-        let s1 = JsonlSessionStore::open(&cfg).unwrap();
-        let s2 = JsonlSessionStore::open(&cfg).unwrap();
-
-        let lock_path = s1.session_lock_path("held-sess");
-        let _held = acquire_exclusive_lock(&lock_path, &CancelToken::new()).unwrap();
-
+        let (s1, s2) = (
+            JsonlSessionStore::open(&cfg).unwrap(),
+            JsonlSessionStore::open(&cfg).unwrap(),
+        );
+        let _held = acquire_exclusive_lock(&s1.session_lock_path("held-sess"), &CancelToken::new())
+            .unwrap();
         let cancel = CancelToken::new();
-        let cancel_trigger = cancel.clone();
+        let trigger = cancel.clone();
         let handle = std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(25));
-            cancel_trigger.cancel();
+            trigger.cancel();
         });
         let err = s2.load_with_cancel("held-sess", &cancel).unwrap_err();
         handle.join().unwrap();
-        assert!(
-            matches!(err, SessionStoreError::Cancelled(_)),
-            "expected Cancelled while waiting on held OS lock, got {err:?}"
-        );
+        assert!(matches!(err, SessionStoreError::Cancelled(_)), "{err:?}");
         drop(_held);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn no_repeated_vacuum_thrash_past_75_percent_when_nothing_is_reclaimable() {
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("elfin_no_thrash_{}_{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = SessionPluginConfig::new(dir.to_string_lossy())
+            .with_fsync(false)
+            .with_max_session_file_bytes(4096);
+        let store = JsonlSessionStore::open(&cfg).unwrap();
+
+        // 1. Out-of-bounds covered_until is validated to 0 before entering SessionMetaCache.
+        let mut oob = SessionAppend::default();
+        oob.messages.push(Message::user_text("hello"));
+        oob.set_compaction = Some(Some(cp(99, 0, "oob", 1)));
+        store.append("oob-covered", 0, oob).unwrap();
+        assert_eq!(
+            store
+                .meta_cache
+                .peek_raw("oob-covered")
+                .unwrap()
+                .covered_until,
+            0
+        );
+
+        // 2. Compaction landing on ToolResult past 75% returns Ok(None) once, records the
+        //    no-reclaim watermark, and subsequent appends skip futile full-file vacuum re-reads.
+        let sid = "thrash-guard";
+        let call = Message::Assistant(AssistantMessage {
+            content: vec![ContentBlock::ToolCall {
+                id: "tc1".into(),
+                name: "read_file".into(),
+                arguments: serde_json::json!({}),
+                raw_arguments: "{}".into(),
+                incomplete: false,
+                parse_error: None,
+            }],
+            api: elfin_ir::Api::OpenAiCompletions,
+            provider: "test".into(),
+            model: "test-model".into(),
+            stop_reason: StopReason::ToolUse,
+            usage: Usage::default(),
+            timestamp: 1,
+            error_message: None,
+            response_id: None,
+        });
+        let tool_res = Message::ToolResult(ToolResultMessage::new(
+            "tc1",
+            "read_file",
+            vec![UserContent::text("x".repeat(1250))],
+            false,
+            2,
+        ));
+        let mut ver = store
+            .append(
+                sid,
+                0,
+                SessionAppend {
+                    messages: vec![call, tool_res],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        ver = store
+            .append(
+                sid,
+                ver,
+                SessionAppend {
+                    messages: vec![Message::user_text("b".repeat(1350))],
+                    set_compaction: Some(Some(cp(1, 0, "lands-on-tool-result", 3))),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(std::fs::metadata(store.session_path(sid)).unwrap().len() >= 3072);
+        let reads = store.vacuum_read_count.load(Ordering::Relaxed);
+        assert_eq!(reads, 1);
+        let cached = store.meta_cache.peek_raw(sid).unwrap();
+        assert_eq!(cached.covered_until, 0);
+        assert!(cached.last_vacuum_no_reclaim_len.is_some());
+
+        for i in 0..5 {
+            ver = store
+                .append(
+                    sid,
+                    ver,
+                    SessionAppend {
+                        messages: vec![Message::user_text(format!("m{i}"))],
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+        }
+        assert_eq!(store.vacuum_read_count.load(Ordering::Relaxed), reads);
+
+        // 3. New valid compaction resets watermark and reclaims superseded history cleanly.
+        let before = std::fs::metadata(store.session_path(sid)).unwrap().len();
+        store
+            .append(
+                sid,
+                ver,
+                SessionAppend {
+                    set_compaction: Some(Some(cp(3, 3, "valid-summary", 4))),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let after = std::fs::metadata(store.session_path(sid)).unwrap().len();
+        assert!(after < before / 2, "before={before}, after={after}");
+        assert!(store
+            .meta_cache
+            .peek_raw(sid)
+            .unwrap()
+            .last_vacuum_no_reclaim_len
+            .is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -5,6 +5,9 @@
 
 pub use crate::context::{CompactionCheckpoint, CompactionStage};
 use crate::error::ProviderErrorKind;
+pub use crate::tool_result::{
+    ToolExecutionOutput, ToolExecutionScope, ToolOutputStreamKind, ToolStreamFrame,
+};
 use crate::types::{
     AssistantMessage, AssistantMessageEvent, ContentBlock, Context, Message, ModelRef, StopReason,
     ToolChoice, ToolDefinition, ToolResultMessage, Usage, UserContent, WireStreamOptions,
@@ -166,133 +169,6 @@ pub struct ToolExecutionRequest {
     /// Optional owning run ID for correlation and scoped resource tracking.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_id: Option<String>,
-}
-
-/// Fingerprints of intact context blocks in the actual provider projection.
-/// These identify observations, never capabilities or authorization.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
-pub struct ToolExecutionScope {
-    pub instance: Option<u64>,
-    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
-    pub visible: std::collections::BTreeSet<u64>,
-}
-
-impl ToolExecutionScope {
-    pub const PREFIX: &'static str = "[tool context] ";
-    pub fn is_context(block: &UserContent) -> bool {
-        matches!(block,UserContent::Text{text} if text.starts_with(Self::PREFIX))
-    }
-
-    /// Small intact pages fit the minimum tool budget with room for status.
-    /// Bind every page to its source revision so a changed file invalidates
-    /// all old receipts, even for pages whose bytes did not change.
-    pub fn pages(text: &str) -> Vec<String> {
-        const PAGE: usize = 704;
-        if text.len() <= PAGE {
-            return vec![format!("{}{text}", Self::PREFIX)];
-        }
-        let revision = Self::fingerprint(text);
-        let mut pages = Vec::new();
-        let mut offset = 0;
-        while offset < text.len() {
-            let end = text.floor_char_boundary((offset + PAGE).min(text.len()));
-            pages.push(format!(
-                "{}[{revision:016x} bytes {offset}..{end}/{}]\n{}",
-                Self::PREFIX,
-                text.len(),
-                &text[offset..end]
-            ));
-            offset = end;
-        }
-        pages
-    }
-
-    pub fn fingerprint(text: &str) -> u64 {
-        text.as_bytes()
-            .iter()
-            .fold(0xcbf29ce484222325u64, |acc, b| {
-                (acc ^ u64::from(*b)).wrapping_mul(0x100000001b3)
-            })
-    }
-    pub fn projected(instance: Option<u64>, messages: &[Message]) -> Self {
-        let mut scope = Self {
-            instance,
-            ..Self::default()
-        };
-        for msg in messages.iter().rev() {
-            if let Message::ToolResult(result) = msg {
-                for block in &result.content {
-                    if let crate::types::UserContent::Text { text } = block {
-                        if text.starts_with(Self::PREFIX) {
-                            scope.visible.insert(Self::fingerprint(text));
-                            if scope.visible.len() >= 512 {
-                                return scope;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        scope
-    }
-}
-
-/// Response payload returned by `tools@1::execute`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ToolExecutionOutput {
-    pub content: Vec<UserContent>,
-    #[serde(default)]
-    pub is_error: bool,
-    /// Optional structured tool metadata (e.g. `exit_code`, `duration_ms`, `timed_out`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub metadata: Option<Value>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ToolOutputStreamKind {
-    Stdout,
-    Stderr,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum ToolStreamFrame {
-    Delta {
-        stream: ToolOutputStreamKind,
-        delta: String,
-    },
-    Final {
-        output: ToolExecutionOutput,
-    },
-}
-
-impl ToolExecutionOutput {
-    pub fn ok_text(text: impl Into<String>) -> Self {
-        Self {
-            content: vec![UserContent::text(text)],
-            is_error: false,
-            metadata: None,
-        }
-    }
-
-    pub fn err_text(text: impl Into<String>) -> Self {
-        Self {
-            content: vec![UserContent::text(text)],
-            is_error: true,
-            metadata: None,
-        }
-    }
-
-    pub fn with_metadata(mut self, metadata: Value) -> Self {
-        self.metadata = Some(metadata);
-        self
-    }
-
-    pub fn with_details(mut self, details: &crate::tool_result::ToolResultDetails) -> Self {
-        self.metadata = serde_json::to_value(details).ok();
-        self
-    }
 }
 
 // ============================================================================

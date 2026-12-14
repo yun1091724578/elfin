@@ -153,13 +153,13 @@ fn make_tool_asst(id: &str) -> Message {
 }
 
 fn make_tr(id: &str, text: String) -> Message {
-    Message::ToolResult(ToolResultMessage {
-        tool_call_id: id.into(),
-        tool_name: "read_file".into(),
-        content: vec![UserContent::text(text)],
-        is_error: false,
-        timestamp: 2,
-    })
+    Message::ToolResult(ToolResultMessage::new(
+        id,
+        "read_file",
+        vec![UserContent::text(text)],
+        false,
+        2,
+    ))
 }
 
 #[tokio::test]
@@ -625,13 +625,13 @@ async fn context_stage2_preserves_pruned_watermark_without_rebound_and_summarize
             response_id: None,
             timestamp: (i as u64) * 2 + 1,
         }));
-        messages.push(Message::ToolResult(ToolResultMessage {
-            tool_call_id: call_id,
-            tool_name: "read_file".into(),
-            content: vec![UserContent::text(big_payload.clone())],
-            is_error: false,
-            timestamp: (i as u64) * 2 + 2,
-        }));
+        messages.push(Message::ToolResult(ToolResultMessage::new(
+            call_id,
+            "read_file",
+            vec![UserContent::text(big_payload.clone())],
+            false,
+            (i as u64) * 2 + 2,
+        )));
     }
 
     let policy = DefaultContextPolicy::new(ContextPolicyConfig {

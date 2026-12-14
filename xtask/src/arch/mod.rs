@@ -62,11 +62,27 @@ pub(crate) struct CrateRule {
 
 pub(crate) const CRATE_RULES: &[CrateRule] = &[
     CrateRule {
+        name: "elfin-fs",
+        dir_name: "fs-util",
+        crate_ident: "elfin_fs",
+        tier: 0,
+        allowed_deps_only: Some(&[]),
+        forbidden_deps: &[
+            "tokio",
+            "reqwest",
+            "corin",
+            "corin-core",
+            "serde",
+            "serde_json",
+        ],
+        forbidden_tokio_features: &["full"],
+    },
+    CrateRule {
         name: "elfin-ir",
         dir_name: "agent-ir",
         crate_ident: "elfin_ir",
         tier: 0,
-        allowed_deps_only: Some(&["serde", "serde_json", "thiserror"]),
+        allowed_deps_only: Some(&["serde", "serde_json", "thiserror", "zeroize", "base64"]),
         forbidden_deps: &["tokio", "reqwest", "corin", "corin-core"],
         forbidden_tokio_features: &["full"],
     },

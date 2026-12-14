@@ -234,32 +234,131 @@ fn write_raw_aware(is_stderr: bool, text: &str) {
 /// Write stdout text coordinated against an active `[steer]> ` prompt so `TurnRenderer` deltas
 /// never overwrite the user's live steer line mid-keystroke.
 pub(crate) fn write_stdout_coordinated(text: &str) {
-    let mut state = steer_output_gate().lock();
-    if state.steer_active {
-        push_deferred(&mut state, false, text);
-        return;
+    {
+        let mut state = steer_output_gate().lock();
+        if state.steer_active {
+            push_deferred(&mut state, false, text);
+            return;
+        }
     }
     write_raw_aware(false, text);
 }
 
 /// Write stderr text coordinated against an active `[steer]> ` prompt.
 pub(crate) fn write_stderr_coordinated(text: &str) {
-    let mut state = steer_output_gate().lock();
-    if state.steer_active {
-        push_deferred(&mut state, true, text);
-        return;
+    {
+        let mut state = steer_output_gate().lock();
+        if state.steer_active {
+            push_deferred(&mut state, true, text);
+            return;
+        }
     }
     write_raw_aware(true, text);
 }
 
 /// Flush stdout/stderr when no steer prompt currently owns the live line.
 pub(crate) fn flush_coordinated() {
-    let state = steer_output_gate().lock();
-    if state.steer_active {
+    let active = steer_output_gate().lock().steer_active;
+    if active {
         return;
     }
     let _ = io::stdout().flush();
     let _ = io::stderr().flush();
+}
+
+/// Strip any trailing incomplete ANSI/C1 escape sequence (CSI, OSC, DCS, APC, PM, SOS, or bare
+/// ESC) so truncating buffered output never emits a broken escape prefix to the terminal.
+fn strip_incomplete_trailing_escape(s: &str) -> &str {
+    if !s.bytes().any(|b| b == 0x1b || b == 0xc2) {
+        return s;
+    }
+    let mut iter = s.char_indices().peekable();
+    while let Some((start, ch)) = iter.next() {
+        if ch == '\x1b' {
+            match iter.peek().copied() {
+                Some((_, '[')) => {
+                    iter.next();
+                    let mut closed = false;
+                    for (_, c) in iter.by_ref() {
+                        if ('\x40'..='\x7e').contains(&c) {
+                            closed = true;
+                            break;
+                        }
+                    }
+                    if !closed {
+                        return &s[..start];
+                    }
+                }
+                Some((_, ']' | 'P' | '_' | '^' | 'X')) => {
+                    iter.next();
+                    let mut closed = false;
+                    while let Some((_, c)) = iter.next() {
+                        if c == '\x07' || c == '\u{9c}' {
+                            closed = true;
+                            break;
+                        }
+                        if c == '\x1b' && iter.peek().is_some_and(|&(_, next)| next == '\\') {
+                            iter.next();
+                            closed = true;
+                            break;
+                        }
+                    }
+                    if !closed {
+                        return &s[..start];
+                    }
+                }
+                Some((_, _)) => {
+                    iter.next();
+                }
+                None => return &s[..start],
+            }
+        } else if ch == '\u{9b}' {
+            let mut closed = false;
+            for (_, c) in iter.by_ref() {
+                if ('\x40'..='\x7e').contains(&c) {
+                    closed = true;
+                    break;
+                }
+            }
+            if !closed {
+                return &s[..start];
+            }
+        } else if matches!(ch, '\u{90}' | '\u{98}' | '\u{9d}' | '\u{9e}' | '\u{9f}') {
+            let mut closed = false;
+            while let Some((_, c)) = iter.next() {
+                if c == '\x07' || c == '\u{9c}' {
+                    closed = true;
+                    break;
+                }
+                if c == '\x1b' && iter.peek().is_some_and(|&(_, next)| next == '\\') {
+                    iter.next();
+                    closed = true;
+                    break;
+                }
+            }
+            if !closed {
+                return &s[..start];
+            }
+        }
+    }
+    s
+}
+
+fn truncate_safe_ansi_prefix(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let prefix = &text[..end];
+    let candidate = if let Some(nl) = prefix.rfind('\n') {
+        &prefix[..=nl]
+    } else {
+        prefix
+    };
+    strip_incomplete_trailing_escape(candidate)
 }
 
 fn push_deferred(state: &mut SteerOutputState, is_stderr: bool, text: &str) {
@@ -267,17 +366,13 @@ fn push_deferred(state: &mut SteerOutputState, is_stderr: bool, text: &str) {
         return;
     }
     let remain = MAX_DEFERRED_STEER_BYTES - state.deferred_bytes;
-    let slice = if text.len() <= remain {
-        text.to_string()
-    } else {
-        let mut end = remain;
-        while end > 0 && !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        text[..end].to_string()
-    };
-    state.deferred_bytes = state.deferred_bytes.saturating_add(slice.len());
-    state.deferred.push((is_stderr, slice));
+    let safe = truncate_safe_ansi_prefix(text, remain);
+    if safe.is_empty() {
+        state.deferred_bytes = MAX_DEFERRED_STEER_BYTES;
+        return;
+    }
+    state.deferred_bytes = state.deferred_bytes.saturating_add(safe.len());
+    state.deferred.push((is_stderr, safe.to_string()));
 }
 
 /// RAII guard active while `read_steer_line_crossterm` owns the terminal line.
@@ -289,8 +384,10 @@ pub(crate) struct SteerPromptGuard {
 
 impl SteerPromptGuard {
     pub(crate) fn enter(initial_draft: &str) -> Self {
-        let mut state = steer_output_gate().lock();
-        state.steer_active = true;
+        {
+            let mut state = steer_output_gate().lock();
+            state.steer_active = true;
+        }
         let mut out = io::stdout();
         let _ = write!(out, "\r\n[steer]> {initial_draft}");
         let _ = out.flush();
@@ -298,7 +395,6 @@ impl SteerPromptGuard {
     }
 
     pub(crate) fn write_live(&self, s: &str) {
-        let _state = steer_output_gate().lock();
         let mut out = io::stdout();
         let _ = write!(out, "{s}");
         let _ = out.flush();
@@ -311,17 +407,18 @@ impl Drop for SteerPromptGuard {
             return;
         }
         self.active = false;
-        let mut state = steer_output_gate().lock();
+        let queued = {
+            let mut state = steer_output_gate().lock();
+            state.steer_active = false;
+            state.deferred_bytes = 0;
+            std::mem::take(&mut state.deferred)
+        };
         let mut out = io::stdout();
         let _ = write!(out, "\r\n");
-        let _ = out.flush();
-        state.steer_active = false;
-        let queued = std::mem::take(&mut state.deferred);
-        state.deferred_bytes = 0;
         for (is_stderr, chunk) in queued {
             write_raw_aware(is_stderr, &chunk);
         }
-        let _ = io::stdout().flush();
+        let _ = out.flush();
         let _ = io::stderr().flush();
     }
 }
@@ -412,5 +509,27 @@ mod tests {
         assert_eq!(state.deferred[0], (false, "chunk-1".to_string()));
         assert_eq!(state.deferred[1], (true, "err-1".to_string()));
         assert_eq!(state.deferred_bytes, 12);
+    }
+
+    #[test]
+    fn push_deferred_never_slices_mid_ansi_escape_at_cap() {
+        // Multi-line chunk drops trailing partial line cleanly at newline boundary.
+        let mut state = SteerOutputState {
+            steer_active: true,
+            deferred_bytes: MAX_DEFERRED_STEER_BYTES - 12,
+            ..Default::default()
+        };
+        push_deferred(&mut state, false, "line1\n\x1b[31;1mred\x1b[0m\n");
+        assert_eq!(state.deferred, vec![(false, "line1\n".to_string())]);
+
+        // Single-line chunk with mid-CSI or mid-OSC at the cap strips the dangling escape prefix.
+        assert_eq!(truncate_safe_ansi_prefix("abc\x1b[31;1mdef", 8), "abc");
+        assert_eq!(truncate_safe_ansi_prefix("ok\x1b]0;title\x07end", 9), "ok");
+        assert_eq!(truncate_safe_ansi_prefix("hi\x1b[31m", 3), "hi");
+        assert_eq!(strip_incomplete_trailing_escape("hi\x1b"), "hi");
+        assert_eq!(
+            truncate_safe_ansi_prefix("ok\x1b[32mhi\x1b[0m", 14),
+            "ok\x1b[32mhi\x1b[0m"
+        );
     }
 }

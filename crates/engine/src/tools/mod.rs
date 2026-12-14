@@ -142,16 +142,11 @@ pub(crate) fn partition_barrier_segments(
                 last.calls.push(call.clone());
                 continue;
             }
-            segments.push(BarrierSegment {
-                parallel: true,
-                calls: vec![call.clone()],
-            });
-        } else {
-            segments.push(BarrierSegment {
-                parallel: false,
-                calls: vec![call.clone()],
-            });
         }
+        segments.push(BarrierSegment {
+            parallel,
+            calls: vec![call.clone()],
+        });
     }
     segments
 }
@@ -163,64 +158,90 @@ pub(crate) fn before_tool(
     call: &PendingCall,
     catalog: &FrozenToolCatalog,
 ) -> Option<ToolExecutionOutput> {
-    if let Some(parse_err) = &call.parse_error {
-        return Some(ToolExecutionOutput::err_text(format!(
+    let err = if let Some(parse_err) = &call.parse_error {
+        format!(
             "invalid JSON arguments for tool `{}`: {parse_err}",
             call.name
-        )));
-    }
-    if !catalog.service_available {
-        return Some(ToolExecutionOutput::err_text(format!(
+        )
+    } else if !catalog.service_available {
+        format!(
             "cannot execute tool `{}`: tools@1 service is not available",
             call.name
-        )));
-    }
-    if catalog.filtered_write_tools.contains(&call.name) {
-        return Some(ToolExecutionOutput::err_text(format!(
+        )
+    } else if catalog.filtered_write_tools.contains(&call.name) {
+        format!(
             "{TOOL_DENIED_PREFIX} tool `{}` is disabled in read_only_mode",
             call.name
-        )));
-    }
-    let Some(spec) = catalog.get(&call.name) else {
-        return Some(ToolExecutionOutput::err_text(format!(
-            "unknown tool `{}`",
-            call.name
-        )));
+        )
+    } else {
+        match catalog.get(&call.name) {
+            None => format!("unknown tool `{}`", call.name),
+            Some(spec) if catalog.read_only_mode && !spec.read_only => format!(
+                "{TOOL_DENIED_PREFIX} tool `{}` is not permitted in read_only_mode",
+                call.name
+            ),
+            Some(_) => return None,
+        }
     };
-    if catalog.read_only_mode && !spec.read_only {
-        return Some(ToolExecutionOutput::err_text(format!(
-            "{TOOL_DENIED_PREFIX} tool `{}` is not permitted in read_only_mode",
-            call.name
-        )));
-    }
-    None
+    Some(ToolExecutionOutput::err_text(err))
 }
 
-/// Maximum serialized byte size for `ToolExecutionOutput::metadata` forwarded on
-/// `AgentEvent::ToolCallFinished`. Enforced by [`after_tool`] so custom or MCP tools cannot
-/// bypass output budgets and bloat event streams.
 pub(crate) const MAX_TOOL_METADATA_BYTES: usize = 64 * 1024;
+const STREAM_REDACT_OVERLAP_BYTES: usize = 128;
+const STREAM_REDACT_MAX_BUFFER_BYTES: usize = 4096;
 
-/// Synchronous post-dispatch safety floor: redacts leaked credentials, enforces UTF-8 safe
-/// head+tail byte truncation, image payload bounds, and metadata size limits on tool outputs.
+/// Only trusted non-shell built-ins may attach typed `context_blocks`.
+fn is_trusted_context_block_tool(tool_name: &str, annotations: &elfin_ir::ToolAnnotations) -> bool {
+    annotations.source.as_deref() == Some("builtin")
+        && tool_name != "shell"
+        && !tool_name.starts_with("proc_")
+}
+
+/// `read_file` uses high-confidence redaction (safe for source code); all other tools use aggressive.
+pub(crate) fn redact_text_for_tool(tool_name: &str, text: &str) -> String {
+    if tool_name == "read_file" {
+        elfin_ir::redact_high_confidence_secrets(text)
+    } else {
+        elfin_ir::redact_secrets_in_text(text)
+    }
+}
+
+/// Single redaction & trust-boundary choke point run BEFORE `ToolPolicy::after_tool`.
+pub(crate) fn sanitize_tool_output(
+    tool_name: &str,
+    annotations: &elfin_ir::ToolAnnotations,
+    output: &mut ToolExecutionOutput,
+) {
+    if !is_trusted_context_block_tool(tool_name, annotations) {
+        output.context_blocks.clear();
+    }
+    redact_tool_output(tool_name, output);
+}
+
 pub(crate) fn after_tool(
+    tool_name: &str,
     mut output: ToolExecutionOutput,
     max_output_bytes: usize,
     max_image_bytes: usize,
 ) -> ToolExecutionOutput {
-    redact_tool_output(&mut output);
+    redact_tool_output(tool_name, &mut output);
+    finalize_tool_output(output, max_output_bytes, max_image_bytes)
+}
+
+pub(crate) fn finalize_tool_output(
+    mut output: ToolExecutionOutput,
+    max_output_bytes: usize,
+    max_image_bytes: usize,
+) -> ToolExecutionOutput {
     truncate_tool_output_with_limits(&mut output, max_output_bytes, max_image_bytes);
     cap_tool_metadata_bytes(&mut output.metadata, MAX_TOOL_METADATA_BYTES);
     output
 }
 
-fn redact_tool_output(output: &mut ToolExecutionOutput) {
+fn redact_tool_output(tool_name: &str, output: &mut ToolExecutionOutput) {
     for item in &mut output.content {
-        if elfin_ir::ToolExecutionScope::is_context(item) {
-            continue;
-        }
         if let UserContent::Text { text } = item {
-            let redacted = elfin_ir::redact_secrets_in_text(text);
+            let redacted = redact_text_for_tool(tool_name, text);
             if redacted != *text {
                 *text = redacted;
             }
@@ -228,6 +249,63 @@ fn redact_tool_output(output: &mut ToolExecutionOutput) {
     }
     if let Some(meta) = output.metadata.as_mut() {
         redact_json_strings(meta);
+    }
+}
+
+/// Rolling-overlap streaming delta redactor (~128B tail, bounded at 4 KiB) catching secrets
+/// split across chunk boundaries before emission.
+pub(crate) struct StreamingDeltaRedactor {
+    tool_name: String,
+    pending: String,
+}
+
+impl StreamingDeltaRedactor {
+    pub(crate) fn new(tool_name: impl Into<String>) -> Self {
+        Self {
+            tool_name: tool_name.into(),
+            pending: String::new(),
+        }
+    }
+
+    pub(crate) fn push(&mut self, chunk: &str) -> Option<String> {
+        if chunk.is_empty() {
+            return None;
+        }
+        self.pending.push_str(chunk);
+        if self.pending.len() <= STREAM_REDACT_OVERLAP_BYTES {
+            return None;
+        }
+        let target = floor_char_boundary(
+            &self.pending,
+            self.pending.len() - STREAM_REDACT_OVERLAP_BYTES,
+        );
+        let mut split = if let Some(nl) = self.pending[..target].rfind('\n') {
+            nl + 1
+        } else if self.pending.len() >= STREAM_REDACT_MAX_BUFFER_BYTES {
+            target
+        } else {
+            return None;
+        };
+        if self.pending.len() < STREAM_REDACT_MAX_BUFFER_BYTES {
+            let candidate = &self.pending[..split];
+            if let Some(begin) = candidate.rfind("-----BEGIN ") {
+                if !candidate.rfind("-----END ").is_some_and(|end| end > begin) {
+                    split = begin;
+                }
+            }
+        }
+        if split == 0 {
+            return None;
+        }
+        let emit_raw: String = self.pending.drain(..split).collect();
+        Some(redact_text_for_tool(&self.tool_name, &emit_raw))
+    }
+
+    pub(crate) fn flush(&mut self) -> Option<String> {
+        (!self.pending.is_empty()).then(|| {
+            let remaining = std::mem::take(&mut self.pending);
+            redact_text_for_tool(&self.tool_name, &remaining)
+        })
     }
 }
 
@@ -239,16 +317,8 @@ fn redact_json_strings(val: &mut Value) {
                 *s = redacted;
             }
         }
-        Value::Array(arr) => {
-            for item in arr {
-                redact_json_strings(item);
-            }
-        }
-        Value::Object(map) => {
-            for item in map.values_mut() {
-                redact_json_strings(item);
-            }
-        }
+        Value::Array(arr) => arr.iter_mut().for_each(redact_json_strings),
+        Value::Object(map) => map.values_mut().for_each(redact_json_strings),
         _ => {}
     }
 }
@@ -273,7 +343,12 @@ fn cap_tool_metadata_bytes(metadata: &mut Option<serde_json::Value>, max_bytes: 
 /// keeping trailing errors/stack traces visible).
 #[cfg(test)]
 pub(crate) fn truncate_tool_output(output: &mut ToolExecutionOutput, max_bytes: usize) {
-    truncate_content_blocks(&mut output.content, max_bytes, None);
+    truncate_content_and_context_blocks(
+        &mut output.content,
+        &mut output.context_blocks,
+        max_bytes,
+        None,
+    );
 }
 
 pub(crate) fn truncate_tool_output_with_limits(
@@ -281,12 +356,18 @@ pub(crate) fn truncate_tool_output_with_limits(
     max_text_bytes: usize,
     max_image_bytes: usize,
 ) {
-    truncate_content_blocks(&mut output.content, max_text_bytes, Some(max_image_bytes));
+    truncate_content_and_context_blocks(
+        &mut output.content,
+        &mut output.context_blocks,
+        max_text_bytes,
+        Some(max_image_bytes),
+    );
 }
 
 /// Deterministically enforce a turn-level total text byte cap across all `ToolResultMessage`s
 /// in model call order via water-filling: small tool outputs stay untouched while oversized
-/// outputs are trimmed with head+tail UTF-8 safe truncation.
+/// outputs are trimmed with head+tail UTF-8 safe truncation, preserving whole typed
+/// `context_blocks` cleanly without string-prefix checks.
 pub(crate) fn enforce_turn_tool_output_budget(
     results: &mut [ToolResultMessage],
     max_turn_bytes: usize,
@@ -296,7 +377,7 @@ pub(crate) fn enforce_turn_tool_output_budget(
     }
     let sizes: Vec<usize> = results
         .iter()
-        .map(|r| total_text_bytes(&r.content))
+        .map(ToolResultMessage::total_text_bytes)
         .collect();
     let total: usize = sizes.iter().copied().fold(0usize, usize::saturating_add);
     if total <= max_turn_bytes {
@@ -332,7 +413,8 @@ pub(crate) fn enforce_turn_tool_output_budget(
 
     for (pos, idx) in over_indices.into_iter().enumerate() {
         let cap = final_share.saturating_add(usize::from(pos < final_rem));
-        truncate_content_blocks(&mut results[idx].content, cap, None);
+        let tr = &mut results[idx];
+        truncate_content_and_context_blocks(&mut tr.content, &mut tr.context_blocks, cap, None);
     }
 }
 
@@ -346,8 +428,9 @@ fn total_text_bytes(content: &[UserContent]) -> usize {
         .fold(0usize, usize::saturating_add)
 }
 
-fn truncate_content_blocks(
+fn truncate_content_and_context_blocks(
     content: &mut Vec<UserContent>,
+    context_blocks: &mut Vec<String>,
     max_text_bytes: usize,
     max_image_bytes: Option<usize>,
 ) {
@@ -373,38 +456,38 @@ fn truncate_content_blocks(
         *content = checked;
     }
 
-    let text_bytes = total_text_bytes(content);
-    if text_bytes <= max_text_bytes {
+    let content_text_bytes = total_text_bytes(content);
+    let ctx_bytes: usize = context_blocks
+        .iter()
+        .map(String::len)
+        .fold(0usize, usize::saturating_add);
+    if content_text_bytes.saturating_add(ctx_bytes) <= max_text_bytes {
         return;
     }
 
-    // Keep receipts as independent blocks at both the per-call and turn
-    // boundaries. An omitted page remains discoverable on the next request.
-    let mut reserved = Vec::new();
-    let mut max_text_bytes = max_text_bytes;
+    // Preserve intact whole guidance pages from typed `context_blocks` at both the per-call and
+    // turn boundaries. An omitted overflow page remains discoverable on the next request.
+    let mut remaining_budget = max_text_bytes;
     let mut omitted_page = false;
-    content.retain(|item| {
-        if !elfin_ir::ToolExecutionScope::is_context(item) {
-            return true;
-        }
-        if let UserContent::Text { text } = item {
-            if !omitted_page && text.len() + 192 <= max_text_bytes {
-                max_text_bytes -= text.len();
-                reserved.push(item.clone());
+    if !context_blocks.is_empty() {
+        let mut kept_blocks = Vec::with_capacity(context_blocks.len());
+        for block in context_blocks.drain(..) {
+            if !omitted_page && block.len().saturating_add(192) <= remaining_budget {
+                remaining_budget -= block.len();
+                kept_blocks.push(block);
             } else {
                 omitted_page = true;
             }
         }
-        false
-    });
+        *context_blocks = kept_blocks;
+    }
     if omitted_page {
         content.push(UserContent::text(
             "\n[Partial guidance. Request remaining pages with a separate file call.]",
         ));
     }
     let text_bytes = total_text_bytes(content);
-    if text_bytes <= max_text_bytes {
-        content.extend(reserved);
+    if text_bytes <= remaining_budget {
         return;
     }
     let mut all_text = String::with_capacity(text_bytes);
@@ -416,9 +499,9 @@ fn truncate_content_blocks(
         }
     }
 
-    // Reserve budget for the truncation notice so total output stays within `max_text_bytes`.
+    // Reserve budget for the truncation notice so total output stays within `remaining_budget`.
     let max_notice_bytes = format!("[truncated: {text_bytes} bytes omitted]").len();
-    let content_budget = max_text_bytes.saturating_sub(max_notice_bytes.saturating_add(2));
+    let content_budget = remaining_budget.saturating_sub(max_notice_bytes.saturating_add(2));
     // Head+Tail split (40% head / 60% tail) keeps command preamble AND trailing errors/stack traces.
     let head_budget = (content_budget / 5).saturating_mul(2);
     let tail_budget = content_budget.saturating_sub(head_budget);
@@ -439,15 +522,14 @@ fn truncate_content_blocks(
         (false, true) => format!("{notice}\n{}", &all_text[tail_start..]),
         (false, false) => notice,
     };
-    if truncated_text.len() > max_text_bytes {
-        let cut = floor_char_boundary(&truncated_text, max_text_bytes);
+    if truncated_text.len() > remaining_budget {
+        let cut = floor_char_boundary(&truncated_text, remaining_budget);
         truncated_text.truncate(cut);
     }
 
     content.push(UserContent::Text {
         text: truncated_text,
     });
-    content.extend(reserved);
     content.extend(kept_images);
 }
 
@@ -482,13 +564,11 @@ fn compute_clamped_deadline(
     tool_timeout: Option<Duration>,
     wall_deadline: Option<tokio::time::Instant>,
 ) -> Option<tokio::time::Instant> {
-    let tool_dl = tool_timeout.map(|dur| tokio::time::Instant::now() + dur);
-    match (tool_dl, wall_deadline) {
-        (Some(t), Some(w)) => Some(t.min(w)),
-        (Some(t), None) => Some(t),
-        (None, Some(w)) => Some(w),
-        (None, None) => None,
-    }
+    tool_timeout
+        .map(|dur| tokio::time::Instant::now() + dur)
+        .into_iter()
+        .chain(wall_deadline)
+        .min()
 }
 
 /// Outcome of a single tool invocation: the canonical [`ToolResultMessage`] persisted to session
@@ -520,24 +600,40 @@ struct AuthorizedToolCall {
     args_rewritten: bool,
 }
 
+fn not_started_err(call: &PendingCall, reason: &str, clock: &dyn Clock) -> Box<ExecutedToolResult> {
+    Box::new(ExecutedToolResult::without_metadata(
+        make_not_started_result(call, reason, clock),
+    ))
+}
+
 fn deny_before_execution(
     env: &ToolExecEnv<'_>,
     call: &PendingCall,
     reason: String,
-) -> ExecutedToolResult {
+) -> Box<ExecutedToolResult> {
     let denied = ToolExecutionOutput::err_text(format!("{TOOL_DENIED_PREFIX} {reason}"));
-    let output = after_tool(denied, env.max_output_bytes, env.max_image_bytes);
-    build_tool_result(call, output, env.clock)
+    let output = after_tool(
+        &call.name,
+        denied,
+        env.max_output_bytes,
+        env.max_image_bytes,
+    );
+    Box::new(build_tool_result(call, output, env.clock))
 }
 
 async fn authorize_tool_call(
     env: &ToolExecEnv<'_>,
     call: &PendingCall,
     meta: ToolInvocationMeta,
-) -> Result<AuthorizedToolCall, ExecutedToolResult> {
+) -> Result<AuthorizedToolCall, Box<ExecutedToolResult>> {
     if let Some(rejected) = before_tool(call, env.catalog) {
-        let output = after_tool(rejected, env.max_output_bytes, env.max_image_bytes);
-        return Err(build_tool_result(call, output, env.clock));
+        let output = after_tool(
+            &call.name,
+            rejected,
+            env.max_output_bytes,
+            env.max_image_bytes,
+        );
+        return Err(Box::new(build_tool_result(call, output, env.clock)));
     }
 
     let spec = env.catalog.get(&call.name);
@@ -562,57 +658,36 @@ async fn authorize_tool_call(
     let deadline = compute_clamped_deadline(env.effective_timeout, env.wall_deadline);
     let mut args_rewritten = false;
 
+    let before_fut = env
+        .tool_policy
+        .before_tool(tool_ctx.clone(), tool_cancel.clone());
     let before_res = match deadline {
-        Some(dl) => match tokio::time::timeout_at(
-            dl,
-            env.tool_policy
-                .before_tool(tool_ctx.clone(), tool_cancel.clone()),
-        )
-        .await
-        {
+        Some(dl) => match tokio::time::timeout_at(dl, before_fut).await {
             Ok(res) => res,
             Err(_) => {
                 tool_cancel.cancel();
-                return Err(ExecutedToolResult::without_metadata(
-                    make_not_started_result(
-                        call,
-                        &format!(
-                            "tool `{}` approval/policy timed out before execution",
-                            call.name
-                        ),
-                        env.clock,
-                    ),
-                ));
+                let msg = format!(
+                    "tool `{}` approval/policy timed out before execution",
+                    call.name
+                );
+                return Err(not_started_err(call, &msg, env.clock));
             }
         },
-        None => {
-            env.tool_policy
-                .before_tool(tool_ctx.clone(), tool_cancel.clone())
-                .await
-        }
+        None => before_fut.await,
     };
     match before_res {
         Ok(ToolDecision::Allow) => {}
         Ok(ToolDecision::AllowWithArgs(new_args)) => {
-            if new_args != tool_ctx.arguments {
-                args_rewritten = true;
-            }
+            args_rewritten = new_args != tool_ctx.arguments;
             tool_ctx.arguments = new_args;
         }
-        Ok(ToolDecision::Deny { reason }) => {
-            return Err(deny_before_execution(env, call, reason));
-        }
+        Ok(ToolDecision::Deny { reason }) => return Err(deny_before_execution(env, call, reason)),
         Err(err) if err.kind == crate::error::EngineErrorKind::Cancelled => {
-            return Err(ExecutedToolResult::without_metadata(
-                make_not_started_result(
-                    call,
-                    &format!(
-                        "tool `{}` approval/policy cancelled before execution: {err}",
-                        call.name
-                    ),
-                    env.clock,
-                ),
-            ));
+            let msg = format!(
+                "tool `{}` approval/policy cancelled before execution: {err}",
+                call.name
+            );
+            return Err(not_started_err(call, &msg, env.clock));
         }
         Err(err) => {
             return Err(deny_before_execution(
@@ -639,8 +714,8 @@ async fn authorize_tool_call(
         };
         // Human approval wait time is bounded by `tool_cancel` (run cancel + wall_deadline),
         // not by per-tool execution timeout (`effective_timeout`), which starts after approval.
-        let perm_opts = CallOptions::new().with_cancel(tool_cancel.clone());
-        let perm_client = PermissionContractClient::new(env.ctx).with_options(perm_opts);
+        let perm_client = PermissionContractClient::new(env.ctx)
+            .with_options(CallOptions::new().with_cancel(tool_cancel.clone()));
         match perm_client.evaluate(perm_req).await {
             Ok(PermissionDecision::Allow { decision_token, .. }) => {
                 permission_token = decision_token;
@@ -650,9 +725,7 @@ async fn authorize_tool_call(
                 decision_token,
                 ..
             }) => {
-                if rewritten_args != tool_ctx.arguments {
-                    args_rewritten = true;
-                }
+                args_rewritten |= rewritten_args != tool_ctx.arguments;
                 tool_ctx.arguments = rewritten_args;
                 permission_token = decision_token;
             }
@@ -663,28 +736,18 @@ async fn authorize_tool_call(
                 let payload = corin::core::to_error_payload(err.as_ref());
                 if payload.category == "timeout" {
                     tool_cancel.cancel();
-                    return Err(ExecutedToolResult::without_metadata(
-                        make_not_started_result(
-                            call,
-                            &format!("tool `{}` permission check timed out", call.name),
-                            env.clock,
-                        ),
-                    ));
+                    let msg = format!("tool `{}` permission check timed out", call.name);
+                    return Err(not_started_err(call, &msg, env.clock));
                 }
                 if tool_cancel.is_cancelled()
                     || payload.category == "cancel"
                     || payload.code == "host_cancel"
                 {
-                    return Err(ExecutedToolResult::without_metadata(
-                        make_not_started_result(
-                            call,
-                            &format!(
-                                "tool `{}` permission check cancelled before execution: {}",
-                                call.name, payload.error
-                            ),
-                            env.clock,
-                        ),
-                    ));
+                    let msg = format!(
+                        "tool `{}` permission check cancelled before execution: {}",
+                        call.name, payload.error
+                    );
+                    return Err(not_started_err(call, &msg, env.clock));
                 }
                 return Err(deny_before_execution(
                     env,
@@ -714,7 +777,7 @@ pub(crate) async fn execute_single_tool_with_deltas(
 ) -> ExecutedToolResult {
     let auth = match authorize_tool_call(env, call, meta).await {
         Ok(auth) => auth,
-        Err(terminal) => return terminal,
+        Err(terminal) => return *terminal,
     };
 
     let scoped_ctx;
@@ -729,7 +792,7 @@ pub(crate) async fn execute_single_tool_with_deltas(
         None => env.ctx,
     };
 
-    let output = match invoke_tools_service(
+    let mut output = match invoke_tools_service(
         invoke_ctx,
         call,
         &auth.tool_ctx,
@@ -744,14 +807,15 @@ pub(crate) async fn execute_single_tool_with_deltas(
         Err(terminal_result) => return ExecutedToolResult::without_metadata(terminal_result),
     };
 
+    // Single redaction & trust-boundary choke point strictly BEFORE `ToolPolicy::after_tool`
+    // so spill-to-disk and all downstream observers receive already-sanitized outputs.
+    sanitize_tool_output(&call.name, &auth.tool_ctx.annotations, &mut output);
+
+    let after_fut = env
+        .tool_policy
+        .after_tool(auth.tool_ctx, output, auth.tool_cancel.clone());
     let after_res = match auth.deadline {
-        Some(dl) => match tokio::time::timeout_at(
-            dl,
-            env.tool_policy
-                .after_tool(auth.tool_ctx, output, auth.tool_cancel.clone()),
-        )
-        .await
-        {
+        Some(dl) => match tokio::time::timeout_at(dl, after_fut).await {
             Ok(res) => res,
             Err(_) => {
                 auth.tool_cancel.cancel();
@@ -761,18 +825,14 @@ pub(crate) async fn execute_single_tool_with_deltas(
                 )))
             }
         },
-        None => {
-            env.tool_policy
-                .after_tool(auth.tool_ctx, output, auth.tool_cancel)
-                .await
-        }
+        None => after_fut.await,
     };
     let mut output = match after_res {
         Ok(shaped) => shaped,
-        Err(err) => ToolExecutionOutput::err_text(format!(
+        Err(err) => ToolExecutionOutput::err_text(elfin_ir::redact_secrets_in_text(&format!(
             "{TOOL_OUTCOME_UNKNOWN_PREFIX} tool `{}` already executed, but post-policy failed (fail-closed): {err}; do not blindly repeat side-effecting calls",
             call.name
-        )),
+        ))),
     };
     if auth.args_rewritten {
         output.content.insert(
@@ -780,7 +840,7 @@ pub(crate) async fn execute_single_tool_with_deltas(
             UserContent::text(format!("{TOOL_ARGS_REWRITTEN_NOTICE}\n")),
         );
     }
-    let output = after_tool(output, env.max_output_bytes, env.max_image_bytes);
+    let output = finalize_tool_output(output, env.max_output_bytes, env.max_image_bytes);
     build_tool_result(call, output, env.clock)
 }
 
@@ -859,23 +919,42 @@ async fn invoke_tools_service(
     };
 
     let mut final_output: Option<ToolExecutionOutput> = None;
+    let mut stdout_redactor = StreamingDeltaRedactor::new(&call.name);
+    let mut stderr_redactor = StreamingDeltaRedactor::new(&call.name);
     let stream_fut = async {
         while let Some(item) = stream.next().await? {
             match decode_tool_stream_item(item) {
                 Some(DecodedToolItem::Delta { stream, delta }) => {
                     if let Some(tx) = delta_tx.as_ref() {
-                        let safe_delta = elfin_ir::redact_secrets_in_text(&delta);
-                        let _ =
-                            tx.try_send((call.id.clone(), call.name.clone(), stream, safe_delta));
+                        let redactor = match stream {
+                            ToolOutputStreamKind::Stdout => &mut stdout_redactor,
+                            ToolOutputStreamKind::Stderr => &mut stderr_redactor,
+                        };
+                        if let Some(safe_delta) = redactor.push(&delta) {
+                            let _ = tx.try_send((
+                                call.id.clone(),
+                                call.name.clone(),
+                                stream,
+                                safe_delta,
+                            ));
+                        }
                     }
                 }
-                Some(DecodedToolItem::Final(output)) => {
-                    final_output = Some(output);
-                }
+                Some(DecodedToolItem::Final(output)) => final_output = Some(output),
                 None => {
                     return Ok::<_, corin::core::Error>(Some(ToolExecutionOutput::err_text(
                         "tools@1::execute returned invalid stream item",
                     )));
+                }
+            }
+        }
+        if let Some(tx) = delta_tx.as_ref() {
+            for (kind, redactor) in [
+                (ToolOutputStreamKind::Stdout, &mut stdout_redactor),
+                (ToolOutputStreamKind::Stderr, &mut stderr_redactor),
+            ] {
+                if let Some(safe_delta) = redactor.flush() {
+                    let _ = tx.try_send((call.id.clone(), call.name.clone(), kind, safe_delta));
                 }
             }
         }
@@ -902,20 +981,14 @@ fn map_tools_rpc_error(
             "transport" | "protocol" | "lifecycle" | "cancel" | "timeout"
         );
         if is_infra_cat && payload.certainty == "unknown" {
-            return Err(make_error_result(
-                call,
-                format!(
-                    "{TOOL_OUTCOME_UNKNOWN_PREFIX} tool `{}` interrupted or outcome unknown ({err}); side effects may have partially occurred — verify current state before retrying",
-                    call.name
-                ),
-                clock,
-            ));
+            let msg = format!(
+                "{TOOL_OUTCOME_UNKNOWN_PREFIX} tool `{}` interrupted or outcome unknown ({err}); side effects may have partially occurred — verify current state before retrying",
+                call.name
+            );
+            return Err(make_error_result(call, msg, clock));
         } else if is_infra_cat && payload.certainty == "not_executed" {
-            return Err(make_not_started_result(
-                call,
-                &format!("tool `{}` did not execute ({err})", call.name),
-                clock,
-            ));
+            let msg = format!("tool `{}` did not execute ({err})", call.name);
+            return Err(make_not_started_result(call, &msg, clock));
         }
     }
     Ok(ToolExecutionOutput::err_text(format!(
@@ -929,14 +1002,16 @@ fn build_tool_result(
     output: ToolExecutionOutput,
     clock: &dyn Clock,
 ) -> ExecutedToolResult {
+    let message = ToolResultMessage::new(
+        call.id.clone(),
+        call.name.clone(),
+        output.content,
+        output.is_error,
+        clock.now_ms(),
+    )
+    .with_context_blocks(output.context_blocks);
     ExecutedToolResult {
-        message: ToolResultMessage {
-            tool_call_id: call.id.clone(),
-            tool_name: call.name.clone(),
-            content: output.content,
-            is_error: output.is_error,
-            timestamp: clock.now_ms(),
-        },
+        message,
         metadata: output.metadata,
     }
 }
@@ -959,26 +1034,23 @@ pub(crate) fn make_outcome_unknown_result(
     reason: &str,
     clock: &dyn Clock,
 ) -> ToolResultMessage {
-    let elapsed_ms = elapsed.as_millis();
-    make_error_result(
-        call,
-        format!(
-            "{TOOL_OUTCOME_UNKNOWN_PREFIX} tool aborted after {elapsed_ms}ms ({reason}); side effects may have partially occurred — verify current state before retrying"
-        ),
-        clock,
-    )
+    let ms = elapsed.as_millis();
+    let msg = format!(
+        "{TOOL_OUTCOME_UNKNOWN_PREFIX} tool aborted after {ms}ms ({reason}); side effects may have partially occurred — verify current state before retrying"
+    );
+    make_error_result(call, msg, clock)
 }
 
 fn make_error_result(call: &PendingCall, message: String, clock: &dyn Clock) -> ToolResultMessage {
-    ToolResultMessage {
-        tool_call_id: call.id.clone(),
-        tool_name: call.name.clone(),
-        content: vec![UserContent::text(elfin_ir::redact_secrets_in_text(
+    ToolResultMessage::new(
+        call.id.clone(),
+        call.name.clone(),
+        vec![UserContent::text(elfin_ir::redact_secrets_in_text(
             &message,
         ))],
-        is_error: true,
-        timestamp: clock.now_ms(),
-    }
+        true,
+        clock.now_ms(),
+    )
 }
 
 enum DecodedToolItem {
@@ -990,11 +1062,10 @@ enum DecodedToolItem {
 }
 
 fn decode_tool_stream_item(item: serde_json::Value) -> Option<DecodedToolItem> {
-    let is_stream_frame = matches!(
-        item.get("kind").and_then(serde_json::Value::as_str),
+    if matches!(
+        item.get("kind").and_then(Value::as_str),
         Some("delta" | "final")
-    );
-    if is_stream_frame {
+    ) {
         match serde_json::from_value::<ToolStreamFrame>(item).ok()? {
             ToolStreamFrame::Delta { stream, delta } => {
                 Some(DecodedToolItem::Delta { stream, delta })
@@ -1010,46 +1081,3 @@ fn decode_tool_stream_item(item: serde_json::Value) -> Option<DecodedToolItem> {
 
 #[cfg(test)]
 mod tests;
-
-#[cfg(test)]
-mod redaction_tests {
-    use super::*;
-
-    #[test]
-    fn after_tool_redacts_secrets_in_text_and_metadata_while_preserving_tool_context() {
-        let ctx_block = format!(
-            "{}keep verbatim guidance with OPENAI_API_KEY=realvalue987654321",
-            elfin_ir::ToolExecutionScope::PREFIX
-        );
-        let out = ToolExecutionOutput {
-            content: vec![
-                UserContent::text(
-                    "output: sk-proj-1234567890abcdef AKIAIOSFODNN7EXAMPLE DB_PASSWORD=supersecretpw",
-                ),
-                UserContent::text(ctx_block.clone()),
-            ],
-            is_error: false,
-            metadata: Some(serde_json::json!({
-                "stderr": "Authorization: Bearer my-secret-bearer-token",
-                "exit_code": 0
-            })),
-        };
-        let cleaned = after_tool(out, 4096, 4096);
-        let UserContent::Text { text: first } = &cleaned.content[0] else {
-            panic!("expected text");
-        };
-        assert!(!first.contains("sk-proj-1234567890abcdef"), "{first}");
-        assert!(!first.contains("AKIAIOSFODNN7EXAMPLE"), "{first}");
-        assert!(!first.contains("supersecretpw"), "{first}");
-        assert!(first.contains("DB_PASSWORD=[REDACTED]"), "{first}");
-
-        let UserContent::Text { text: second } = &cleaned.content[1] else {
-            panic!("expected context text");
-        };
-        assert_eq!(second, &ctx_block, "[tool context] block must stay intact");
-
-        let meta = cleaned.metadata.as_ref().unwrap();
-        assert_eq!(meta["stderr"], "Authorization: Bearer [REDACTED]");
-        assert_eq!(meta["exit_code"], 0);
-    }
-}

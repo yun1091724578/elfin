@@ -504,10 +504,61 @@ pub struct ToolResultMessage {
     pub tool_call_id: String,
     pub tool_name: String,
     pub content: Vec<UserContent>,
+    /// Trusted out-of-band context/guidance blocks injected alongside a tool result (e.g.
+    /// directory-scoped project guidance pages). Stored separately from untrusted `content`
+    /// so tool stdout/files can never spoof context receipts or bypass redaction/truncation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub context_blocks: Vec<String>,
     #[serde(default)]
     pub is_error: bool,
     #[serde(default = "now_ms")]
     pub timestamp: u64,
+}
+
+impl ToolResultMessage {
+    pub fn new(
+        tool_call_id: impl Into<String>,
+        tool_name: impl Into<String>,
+        content: Vec<UserContent>,
+        is_error: bool,
+        timestamp: u64,
+    ) -> Self {
+        Self {
+            tool_call_id: tool_call_id.into(),
+            tool_name: tool_name.into(),
+            content,
+            context_blocks: Vec::new(),
+            is_error,
+            timestamp,
+        }
+    }
+
+    pub fn with_context_blocks(mut self, blocks: Vec<String>) -> Self {
+        self.context_blocks = blocks;
+        self
+    }
+
+    pub fn has_context_blocks(&self) -> bool {
+        !self.context_blocks.is_empty()
+    }
+
+    /// Iterate over all text payloads (`content` text blocks followed by typed `context_blocks`).
+    pub fn all_text_blocks(&self) -> impl Iterator<Item = &str> {
+        self.content
+            .iter()
+            .filter_map(|c| match c {
+                UserContent::Text { text } => Some(text.as_str()),
+                UserContent::Image(_) => None,
+            })
+            .chain(self.context_blocks.iter().map(String::as_str))
+    }
+
+    /// Total UTF-8 byte count across `content` text blocks and typed `context_blocks`.
+    pub fn total_text_bytes(&self) -> usize {
+        self.all_text_blocks()
+            .map(str::len)
+            .fold(0usize, usize::saturating_add)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -563,6 +614,7 @@ impl Message {
             tool_call_id: tool_call_id.into(),
             tool_name: tool_name.into(),
             content: vec![UserContent::text(text)],
+            context_blocks: Vec::new(),
             is_error,
             timestamp: now_ms(),
         })

@@ -1,9 +1,7 @@
+use base64::Engine as _;
 use corin::core::sync::Mutex;
 use std::collections::HashMap;
-use std::fs::OpenOptions;
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
 pub(crate) fn default_true() -> bool {
@@ -18,7 +16,6 @@ pub(crate) const DEFAULT_READ_WINDOW_LINES: usize = 400;
 pub(crate) const DEFAULT_READ_WINDOW_BYTES: usize = 24 * 1024;
 /// Longest single source line rendered by `read_file` / `search_files` (minified files, lockfiles).
 pub(crate) const MAX_READ_LINE_BYTES: usize = 2000;
-pub(crate) static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FileReadStamp {
@@ -249,196 +246,39 @@ pub(crate) fn normalize_lf(s: &str) -> String {
     }
 }
 
-/// Write `data` to `target` atomically via a unique sibling temporary file + `sync_data` +
-/// platform atomic replace.
+/// Write `data` to `target` atomically via `elfin-fs`, preserving existing file permissions.
 pub(crate) fn atomic_write_file(target: &Path, data: &[u8]) -> std::io::Result<()> {
-    let parent = target.parent().ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "target path has no parent directory",
-        )
-    })?;
-    let pid = std::process::id();
-
-    let mut allocated = None;
-    for _ in 0..32 {
-        let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let candidate = parent.join(format!(".elfin_tmp.{pid}.{seq}"));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-        {
-            Ok(f) => {
-                allocated = Some((candidate, f));
-                break;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    let (tmp_path, mut tmp_file) = allocated.ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::AlreadyExists,
-            "failed to allocate unique atomic temp file",
-        )
-    })?;
-
-    let write_res = (|| -> std::io::Result<()> {
-        tmp_file.write_all(data)?;
-        tmp_file.sync_data()?;
-        Ok(())
-    })();
-    drop(tmp_file);
-
-    if let Err(e) = write_res {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(e);
-    }
-
-    if let Ok(existing_meta) = std::fs::metadata(target) {
-        if let Err(err) = std::fs::set_permissions(&tmp_path, existing_meta.permissions()) {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(err);
-        }
-    }
-
-    if let Err(e) = replace_file_atomically(&tmp_path, target) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(e);
-    }
-    Ok(())
+    elfin_fs::atomic_write_preserving_permissions(
+        target,
+        data,
+        elfin_fs::AtomicWriteOptions::durable(),
+    )
 }
 
-/// Crash-atomic exclusive file creation (`write_file` new-file path): writes to a sibling temp
-/// file, fsyncs, and publishes via `hard_link` so an existing file or concurrent creator is never
-/// silently overwritten (`AlreadyExists`). Falls back to `OpenOptions::create_new(true)` only when
-/// the filesystem does not support hard links (`Unsupported` / `PermissionDenied`).
+/// Crash-atomic exclusive file creation (`write_file` new-file path) via `elfin-fs`.
 pub(crate) fn create_new_file_atomically(target: &Path, data: &[u8]) -> std::io::Result<()> {
-    let parent = target.parent().ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "target path has no parent directory",
-        )
-    })?;
-    let pid = std::process::id();
-
-    let mut allocated = None;
-    for _ in 0..32 {
-        let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let candidate = parent.join(format!(".elfin_tmp.{pid}.{seq}"));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-        {
-            Ok(f) => {
-                allocated = Some((candidate, f));
-                break;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    let (tmp_path, mut tmp_file) = allocated.ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::AlreadyExists,
-            "failed to allocate unique atomic temp file",
-        )
-    })?;
-
-    let write_res = (|| -> std::io::Result<()> {
-        tmp_file.write_all(data)?;
-        tmp_file.sync_data()?;
-        Ok(())
-    })();
-    drop(tmp_file);
-
-    if let Err(e) = write_res {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(e);
-    }
-
-    match std::fs::hard_link(&tmp_path, target) {
-        Ok(()) => {
-            let _ = std::fs::remove_file(&tmp_path);
-            Ok(())
-        }
-        Err(e)
-            if matches!(
-                e.kind(),
-                std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
-            ) =>
-        {
-            let _ = std::fs::remove_file(&tmp_path);
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(target)?;
-            if let Err(io_err) = file.write_all(data).and_then(|_| file.sync_data()) {
-                drop(file);
-                let _ = std::fs::remove_file(target);
-                return Err(io_err);
-            }
-            Ok(())
-        }
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp_path);
-            Err(e)
-        }
-    }
-}
-
-#[cfg(unix)]
-fn replace_file_atomically(src: &Path, dst: &Path) -> std::io::Result<()> {
-    std::fs::rename(src, dst)
-}
-
-#[cfg(windows)]
-#[allow(unsafe_code)]
-fn replace_file_atomically(src: &Path, dst: &Path) -> std::io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-
-    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
-    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
-
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn MoveFileExW(
-            lp_existing_file_name: *const u16,
-            lp_new_file_name: *const u16,
-            dw_flags: u32,
-        ) -> i32;
-    }
-
-    let src_w: Vec<u16> = src
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    let dst_w: Vec<u16> = dst
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    // SAFETY: Both pointers are NUL-terminated UTF-16 paths valid for the duration of the call.
-    let ok = unsafe {
-        MoveFileExW(
-            src_w.as_ptr(),
-            dst_w.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    };
-    if ok == 0 {
-        Err(std::io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
+    elfin_fs::create_exclusive_file_atomic(target, data, true)
 }
 
 pub(crate) fn is_binary_bytes(bytes: &[u8]) -> bool {
     let probe_len = bytes.len().min(BINARY_PROBE_BYTES);
     memchr::memchr(0, &bytes[..probe_len]).is_some()
+}
+
+/// Detect supported raster image MIME types (`image/png`, `image/jpeg`, `image/gif`, `image/webp`)
+/// from magic-byte headers. Shared by `fs_tools::read` and `mcp::wire`.
+pub(crate) fn detect_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
 }
 
 pub(crate) fn truncate_line(line: &str, max_bytes: usize) -> &str {
@@ -452,29 +292,8 @@ pub(crate) fn truncate_line(line: &str, max_bytes: usize) -> &str {
     &line[..end]
 }
 
-const BASE64_TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
 pub(crate) fn encode_base64(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let b0 = chunk[0] as usize;
-        let b1 = chunk.get(1).copied().unwrap_or(0) as usize;
-        let b2 = chunk.get(2).copied().unwrap_or(0) as usize;
-        let triple = (b0 << 16) | (b1 << 8) | b2;
-        out.push(BASE64_TABLE[(triple >> 18) & 0x3F] as char);
-        out.push(BASE64_TABLE[(triple >> 12) & 0x3F] as char);
-        if chunk.len() > 1 {
-            out.push(BASE64_TABLE[(triple >> 6) & 0x3F] as char);
-        } else {
-            out.push('=');
-        }
-        if chunk.len() > 2 {
-            out.push(BASE64_TABLE[triple & 0x3F] as char);
-        } else {
-            out.push('=');
-        }
-    }
-    out
+    base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

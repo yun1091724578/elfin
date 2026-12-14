@@ -1,12 +1,13 @@
 //! Bounded LRU session rule store and single-use decision token store for `elfin-permission`.
 
-use crate::rules::hash_canonical_json;
+use crate::rules::{extract_target_domain, extract_target_paths, hash_canonical_json};
 use corin::core::sync::Mutex;
-use elfin_ir::{PermissionRule, PermissionRuleSummary};
-use serde_json::Value;
+use elfin_ir::{redact_secrets_in_text, PermissionMode, PermissionRule, PermissionRuleSummary};
+use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_PERMISSION_SESSIONS: usize = 4096;
 const MAX_DECISION_TOKENS: usize = 4096;
@@ -198,6 +199,141 @@ impl DecisionTokenStore {
             (Some(expected), Some(actual)) => expected == actual,
             (None, _) => true,
             (Some(_), None) => false,
+        }
+    }
+}
+
+pub(crate) type AuditSender = Arc<Mutex<Option<tokio::sync::mpsc::Sender<String>>>>;
+
+#[derive(Default)]
+pub(crate) struct AuditCounters {
+    pub(crate) written: AtomicU64,
+    pub(crate) dropped: AtomicU64,
+    pub(crate) write_errors: AtomicU64,
+}
+
+impl AuditCounters {
+    pub(crate) fn record_batch(&self, written: u64, errors: u64) {
+        if written > 0 {
+            self.written.fetch_add(written, Ordering::Relaxed);
+        }
+        if errors > 0 {
+            self.write_errors.fetch_add(errors, Ordering::Relaxed);
+        }
+    }
+}
+
+pub(crate) struct AuditEvent<'a> {
+    pub(crate) session_id: &'a str,
+    pub(crate) tool_name: &'a str,
+    pub(crate) mode: PermissionMode,
+    pub(crate) decision: &'a str,
+    pub(crate) rule_id: Option<&'a str>,
+    pub(crate) arguments: Option<&'a Value>,
+    pub(crate) correlation_id: Option<&'a str>,
+}
+
+fn truncate_audit_text(raw: &str, max_chars: usize) -> String {
+    let compact: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out = String::new();
+    for (count, ch) in compact.chars().enumerate() {
+        if count >= max_chars {
+            out.push_str("...");
+            return out;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Produce a bounded, secret-redacted target summary for JSONL audit records without ever logging
+/// raw file contents, patch bodies, or credentials.
+fn summarize_audit_target(tool_name: &str, arguments: Option<&Value>) -> Option<String> {
+    let args = arguments?;
+    if matches!(tool_name, "shell" | "proc_start") {
+        let mut parts = Vec::new();
+        if let Some(cmd) = args.get("command").and_then(Value::as_str) {
+            if let Some(argv) = args.get("argv").and_then(Value::as_array) {
+                let joined_argv: Vec<&str> = argv.iter().filter_map(Value::as_str).collect();
+                parts.push(format!("direct:`{cmd}` argv={joined_argv:?}"));
+            } else {
+                parts.push(format!("cmd:`{cmd}`"));
+            }
+        }
+        if let Some(cwd) = args.get("cwd").and_then(Value::as_str) {
+            if !cwd.trim().is_empty() {
+                parts.push(format!("cwd=`{cwd}`"));
+            }
+        }
+        if !parts.is_empty() {
+            let redacted = redact_secrets_in_text(&parts.join(" "));
+            return Some(truncate_audit_text(&redacted, 200));
+        }
+    }
+    let paths = extract_target_paths(tool_name, args);
+    if !paths.is_empty() {
+        let shown: Vec<&str> = paths.iter().take(4).map(String::as_str).collect();
+        let suffix = if paths.len() > 4 {
+            format!(" (+{} more)", paths.len() - 4)
+        } else {
+            String::new()
+        };
+        let redacted = redact_secrets_in_text(&format!("paths={}{suffix}", shown.join(",")));
+        return Some(truncate_audit_text(&redacted, 200));
+    }
+    if let Some(domain) = extract_target_domain(args) {
+        return Some(truncate_audit_text(&format!("domain={domain}"), 120));
+    }
+    if let Some(obj) = args.as_object() {
+        if !obj.is_empty() {
+            let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
+            keys.sort_unstable();
+            return Some(truncate_audit_text(
+                &format!("keys={}", keys.join(",")),
+                120,
+            ));
+        }
+    }
+    None
+}
+
+pub(crate) fn emit_audit_record(
+    audit_tx: Option<&AuditSender>,
+    counters: &AuditCounters,
+    ev: AuditEvent<'_>,
+) {
+    let Some(tx_slot) = audit_tx else {
+        return;
+    };
+    let ts_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let summary = summarize_audit_target(ev.tool_name, ev.arguments);
+    let dropped = counters.dropped.load(Ordering::Relaxed);
+    let mut line = json!({
+        "ts_ms": ts_ms,
+        "session_id": ev.session_id,
+        "tool_name": ev.tool_name,
+        "mode": ev.mode.as_str(),
+        "decision": ev.decision,
+        "rule_id": ev.rule_id,
+        "correlation_id": ev.correlation_id,
+    });
+    if let Some(obj) = line.as_object_mut() {
+        if let Some(summary) = summary {
+            obj.insert("summary".to_string(), json!(summary));
+        }
+        if dropped > 0 {
+            obj.insert("audit_dropped_total".to_string(), json!(dropped));
+        }
+    }
+    if let Ok(raw) = serde_json::to_string(&line) {
+        let guard = tx_slot.lock();
+        if let Some(tx) = guard.as_ref() {
+            if tx.try_send(raw).is_err() {
+                counters.dropped.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 }

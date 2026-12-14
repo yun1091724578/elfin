@@ -61,6 +61,10 @@ pub struct ToolsPluginConfig {
     /// `search_files` (never writable, deletable, or usable as `shell` `cwd`).
     #[serde(default)]
     pub extra_read_roots: Vec<String>,
+    /// Additional sensitive-path glob/prefix rules denied by [`crate::WorkspaceSandbox`] and
+    /// `search_files` alongside built-in sensitive paths (`.env`, `.git`, `.ssh`, `.aws`, `.gnupg`, `.netrc`).
+    #[serde(default)]
+    pub extra_deny_paths: Vec<String>,
     /// Whether the `shell` tool is registered and callable (default: `false`; explicit opt-in).
     pub enable_shell: bool,
     /// Host-declared starting revision for tasks explicitly requesting a commit.
@@ -86,6 +90,12 @@ pub struct ToolsPluginConfig {
     /// in allowlist mode.
     #[serde(default = "default_shell_env_allowlist")]
     pub shell_env_allowlist: Vec<String>,
+    /// Additional per-call `shell`/`proc_start` `env` override keys permitted beyond the built-in
+    /// safe positive allowlist (`NO_COLOR`, `TERM`, `LANG`, `LC_*`, `TZ`, `RUST_LOG`,
+    /// `RUST_BACKTRACE`, `FORCE_COLOR`, `CLICOLOR`, `CLICOLOR_FORCE`). Dynamic loader variables
+    /// (`LD_*`, `DYLD_*`) remain hard-blocked even if listed here.
+    #[serde(default)]
+    pub shell_env_override_allowlist: Vec<String>,
     /// Maximum file size in bytes readable by `read_file` and `search_files` (default: 2 MiB).
     pub max_file_bytes: usize,
     /// Maximum lines returned by a single `read_file` call (default: 500).
@@ -111,6 +121,7 @@ impl Default for ToolsPluginConfig {
         Self {
             workspace_root: None,
             extra_read_roots: Vec::new(),
+            extra_deny_paths: Vec::new(),
             enable_shell: false,
             commit_base: None,
             enable_write: true,
@@ -119,6 +130,7 @@ impl Default for ToolsPluginConfig {
             respect_gitignore: true,
             shell_inherit_all_env: false,
             shell_env_allowlist: default_shell_env_allowlist(),
+            shell_env_override_allowlist: Vec::new(),
             max_file_bytes: DEFAULT_MAX_FILE_BYTES,
             max_read_lines: DEFAULT_MAX_READ_LINES,
             max_search_results: DEFAULT_MAX_SEARCH_RESULTS,
@@ -297,6 +309,7 @@ pub(crate) fn tools_config_schema_properties() -> serde_json::Map<String, serde_
     serde_json::json!({
         "workspace_root": { "type": "string", "minLength": 1 },
         "extra_read_roots": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+        "extra_deny_paths": { "type": "array", "items": { "type": "string" } },
         "enable_shell": { "type": "boolean" },
         "project_instructions": { "type": "boolean" },
         "commit_base": { "type": ["string", "null"] },
@@ -305,6 +318,7 @@ pub(crate) fn tools_config_schema_properties() -> serde_json::Map<String, serde_
         "respect_gitignore": { "type": "boolean" },
         "shell_inherit_all_env": { "type": "boolean" },
         "shell_env_allowlist": { "type": "array", "items": { "type": "string" } },
+        "shell_env_override_allowlist": { "type": "array", "items": { "type": "string" } },
         "max_file_bytes": { "type": "integer", "minimum": 1024 },
         "max_read_lines": { "type": "integer", "minimum": 1 },
         "max_search_results": { "type": "integer", "minimum": 1 },

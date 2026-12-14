@@ -407,6 +407,7 @@ mod tests {
             tool_call_id: "tc1".to_string(),
             tool_name: name.to_string(),
             content: vec![UserContent::text(text)],
+            context_blocks: Vec::new(),
             is_error,
             timestamp: 1,
         }

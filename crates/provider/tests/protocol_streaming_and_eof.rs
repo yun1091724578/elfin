@@ -699,13 +699,13 @@ async fn eof_valid_events_empty_assistant_batch_responses_incomplete_and_tape_na
         Message::user_text("find rust"),
         Message::Assistant(asst_with_tool),
         Message::Assistant(empty_asst),
-        Message::ToolResult(ToolResultMessage {
-            tool_call_id: "call_keep".into(),
-            tool_name: "search".into(),
-            content: vec![UserContent::text("real search output")],
-            is_error: false,
-            timestamp: 1,
-        }),
+        Message::ToolResult(ToolResultMessage::new(
+            "call_keep",
+            "search",
+            vec![UserContent::text("real search output")],
+            false,
+            1,
+        )),
     ];
     let out_empty = transform_messages(&hist_empty, &target_anth);
     let trs_empty: Vec<&ToolResultMessage> = out_empty
@@ -740,13 +740,13 @@ async fn eof_valid_events_empty_assistant_batch_responses_incomplete_and_tape_na
     let hist_dup_one = vec![
         Message::user_text("run two"),
         Message::Assistant(asst_dup.clone()),
-        Message::ToolResult(ToolResultMessage {
-            tool_call_id: "dup".into(),
-            tool_name: "tool_a".into(),
-            content: vec![UserContent::text("first result")],
-            is_error: false,
-            timestamp: 1,
-        }),
+        Message::ToolResult(ToolResultMessage::new(
+            "dup",
+            "tool_a",
+            vec![UserContent::text("first result")],
+            false,
+            1,
+        )),
         Message::user_text("continue"),
     ];
     let out_dup_one = transform_messages(&hist_dup_one, &target_anth);
@@ -766,20 +766,20 @@ async fn eof_valid_events_empty_assistant_batch_responses_incomplete_and_tape_na
     let hist_dup_two = vec![
         Message::user_text("run two"),
         Message::Assistant(asst_dup),
-        Message::ToolResult(ToolResultMessage {
-            tool_call_id: "dup".into(),
-            tool_name: "tool_a".into(),
-            content: vec![UserContent::text("r1")],
-            is_error: false,
-            timestamp: 1,
-        }),
-        Message::ToolResult(ToolResultMessage {
-            tool_call_id: "dup".into(),
-            tool_name: "tool_b".into(),
-            content: vec![UserContent::text("r2")],
-            is_error: false,
-            timestamp: 2,
-        }),
+        Message::ToolResult(ToolResultMessage::new(
+            "dup",
+            "tool_a",
+            vec![UserContent::text("r1")],
+            false,
+            1,
+        )),
+        Message::ToolResult(ToolResultMessage::new(
+            "dup",
+            "tool_b",
+            vec![UserContent::text("r2")],
+            false,
+            2,
+        )),
     ];
     let out_dup_two = transform_messages(&hist_dup_two, &target_anth);
     let trs_dup_two: Vec<&ToolResultMessage> = out_dup_two

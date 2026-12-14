@@ -1,3 +1,5 @@
+use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
+use base64::Engine as _;
 use std::collections::BTreeMap;
 
 /// Redact credentials embedded in URLs (userinfo `user:pass@`, query parameters `?k=v`,
@@ -8,10 +10,6 @@ use std::collections::BTreeMap;
 /// backslash authority terminators like `https://user:pass@host\path`) so redaction stays
 /// aligned with WHATWG URL parsing even on unvalidated strings.
 pub fn redact_url(raw: &str) -> String {
-    // Strip leading/trailing whitespace (ASCII + Unicode), control characters (C0/DEL/C1),
-    // and BOM (U+FEFF), then remove all ASCII tab/LF/CR anywhere in the input (WHATWG URL
-    // preprocessing). This guarantees leading Unicode whitespace or control chars can never
-    // mask the scheme or cause redaction to diverge from config validation / URL parsing.
     let trimmed =
         raw.trim_matches(|c: char| c.is_whitespace() || c.is_control() || c == '\u{FEFF}');
     let cleaned: String = trimmed
@@ -54,8 +52,6 @@ fn redact_authority_userinfo(base: &str) -> String {
             }
             return base.to_string();
         }
-        // Handle schemeless `user:pass@host/path` strings safely without redacting paths
-        // like `models@latest`: require `:` strictly before `@` within the initial segment.
         let authority_end = base.find(['/', '\\']).unwrap_or(base.len());
         let authority = &base[..authority_end];
         if let Some(at_pos) = authority.rfind('@') {
@@ -75,10 +71,6 @@ fn redact_authority_userinfo(base: &str) -> String {
         scheme.to_ascii_lowercase().as_str(),
         "http" | "https" | "ws" | "wss" | "ftp"
     );
-    // For special schemes (http/https/ws/wss/ftp), WHATWG parses authority after `:` and any
-    // number of `/` or `\` characters (including 0, 1, or 2+). For non-special schemes, require
-    // an authority delimiter (`//` or `\\`) — unless it is a schemeless `user:pass@host` where
-    // `user` happened to look like a valid scheme identifier!
     if !is_special_scheme && sep_len < 2 {
         let authority_end = base.find(['/', '\\']).unwrap_or(base.len());
         let authority = &base[..authority_end];
@@ -133,16 +125,48 @@ pub fn redact_headers(headers: &BTreeMap<String, String>) -> BTreeMap<String, St
         .collect()
 }
 
-/// Redact echoed credentials (PEM private keys, URL userinfo/query tokens, `Bearer`/`Basic`
-/// auth tokens, JWTs, AWS keys, common API/package/cloud key prefixes, and sensitive env/config
-/// `KEY=value` assignments) from arbitrary text before surfacing, persisting, or logging.
+/// Redact ONLY high-confidence credentials — safe for ALL tool outputs including `read_file`
+/// source code without corrupting ordinary Rust/Python/JS code (`permission_token = decision_token;`)
+/// or English prose (`Basic TypeScript`, `Bearer Authentication`).
+///
+/// Redacts:
+/// - PEM private key blocks (`-----BEGIN ... PRIVATE KEY-----`);
+/// - Known vendor API/cloud/package key prefixes (`sk-ant-`, `sk-proj-`, `sk-`, `AIza`, `ghp_`,
+///   `gho_`, `github_pat_`, `ghs_`, `ghu_`, `ghr_`, `xoxb-`, `xoxp-`, `npm_`, `pypi-`, `hf_`,
+///   `glpat-`, `sk_live_`, `sk_test_`, `rk_live_`, `pk_live_`, `whsec_`, AWS `AKIA`/`ASIA`);
+/// - Base64url-verified JWTs whose header and payload decode to valid JSON objects;
+/// - All-scheme URLs carrying embedded `user:pass@host` credentials (including `postgres://`,
+///   `postgresql://`, `redis://`, `rediss://`, `mysql://`, `mongodb://`, `mongodb+srv://`,
+///   `amqp://`, `http(s)://`, `ws(s)://`) and sensitive query parameters;
+/// - Anchored HTTP `Authorization: Bearer ...` / `Authorization: Basic ...` headers (and
+///   base64-verified `Basic user:pass` credentials).
+pub fn redact_high_confidence_secrets(raw: &str) -> String {
+    redact_text_with_mode(raw, RedactionMode::HighConfidence)
+}
+
+/// Redact high-confidence secrets PLUS aggressive `KEY=value` and JSON/YAML secret assignments
+/// (`"api_key": "..."`, `api_key: ...`) for `shell`, MCP, logs, audit trails, error messages, and
+/// environment dumps — while still rejecting obvious code-identifier assignments such as
+/// `foo_token = bar_token;` or `apiToken = userToken;` and prose such as `Basic TypeScript` /
+/// `Bearer Authentication`.
 pub fn redact_secrets_in_text(raw: &str) -> String {
+    redact_text_with_mode(raw, RedactionMode::Aggressive)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RedactionMode {
+    HighConfidence,
+    Aggressive,
+}
+
+fn redact_text_with_mode(raw: &str, mode: RedactionMode) -> String {
     let mut out = String::with_capacity(raw.len());
     let bytes = raw.as_bytes();
     let mut i = 0usize;
 
     while i < raw.len() {
         let rest = &raw[i..];
+        let prev_is_word = i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
 
         // 1. PEM private key blocks (`-----BEGIN ... PRIVATE KEY-----` ... `-----END ...-----`)
         if rest.starts_with("-----BEGIN ") {
@@ -153,44 +177,52 @@ pub fn redact_secrets_in_text(raw: &str) -> String {
             }
         }
 
-        // 2. Embedded URLs (`http://`, `https://`, `ws://`, `wss://`)
-        if let Some(scheme_len) = ["https://", "http://", "wss://", "ws://"]
-            .iter()
-            .find_map(|p| {
-                rest.as_bytes()
-                    .get(..p.len())
-                    .is_some_and(|s| s.eq_ignore_ascii_case(p.as_bytes()))
-                    .then_some(p.len())
-            })
-        {
-            let _ = scheme_len;
-            let end = rest
-                .find(|c: char| {
-                    c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ')' | ']' | ',' | ';')
-                })
-                .unwrap_or(rest.len());
-            out.push_str(&redact_url(&rest[..end]));
-            i += end;
-            continue;
+        // 2. Embedded URLs across ALL schemes (`postgres://`, `postgresql://`, `redis://`,
+        //    `rediss://`, `mysql://`, `mongodb://`, `amqp://`, `http(s)://`, `ws(s)://`, etc.)
+        if !prev_is_word {
+            if let Some((url_len, scheme)) = match_embedded_url(rest) {
+                let url = &rest[..url_len];
+                let should_redact = match mode {
+                    RedactionMode::HighConfidence => {
+                        url_has_authority_userinfo(url) || url_has_sensitive_query(url)
+                    }
+                    RedactionMode::Aggressive => {
+                        url_has_authority_userinfo(url)
+                            || url_has_sensitive_query(url)
+                            || matches!(
+                                scheme.to_ascii_lowercase().as_str(),
+                                "http" | "https" | "ws" | "wss"
+                            )
+                    }
+                };
+                if should_redact {
+                    out.push_str(&redact_url(url));
+                } else {
+                    out.push_str(url);
+                }
+                i += url_len;
+                continue;
+            }
         }
 
-        let prev_is_word = i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
-
-        // 3. `Bearer <token>` (case-insensitive)
+        // 3. `Bearer <token>` (anchored `Authorization:` in HighConfidence; anchored OR
+        //    high-signal token in Aggressive — never redacting prose like `Bearer Authentication`)
         if !prev_is_word
             && rest.len() > 7
-            && rest
-                .as_bytes()
-                .get(..7)
+            && bytes
+                .get(i..i + 7)
                 .is_some_and(|s| s.eq_ignore_ascii_case(b"bearer "))
         {
             let after = &rest[7..];
-            let tok_len = after
-                .find(|c: char| {
-                    c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | ')' | ']' | '}')
-                })
-                .unwrap_or(after.len());
-            if tok_len >= 8 {
+            let tok_len = token_end(after);
+            let token = &after[..tok_len];
+            let anchored = has_authorization_header_anchor(&bytes[..i]);
+            let should_redact = if anchored {
+                is_redactable_anchored_auth_token(token)
+            } else {
+                mode == RedactionMode::Aggressive && is_likely_unanchored_bearer_token(token)
+            };
+            if should_redact {
                 out.push_str(&rest[..7]);
                 out.push_str("[REDACTED]");
                 i += 7 + tok_len;
@@ -198,22 +230,24 @@ pub fn redact_secrets_in_text(raw: &str) -> String {
             }
         }
 
-        // 4. `Basic <base64>` HTTP auth header (case-insensitive, avoiding prose false positives)
+        // 4. `Basic <base64>` HTTP auth header (anchored `Authorization:` OR verified base64
+        //    `user:pass` — never redacting prose like `Basic TypeScript` or `Basic Configuration`)
         if !prev_is_word
             && rest.len() > 6
-            && rest
-                .as_bytes()
-                .get(..6)
+            && bytes
+                .get(i..i + 6)
                 .is_some_and(|s| s.eq_ignore_ascii_case(b"basic "))
         {
             let after = &rest[6..];
-            let tok_len = after
-                .find(|c: char| {
-                    c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | ')' | ']' | '}')
-                })
-                .unwrap_or(after.len());
+            let tok_len = token_end(after);
             let token = &after[..tok_len];
-            if is_likely_basic_auth_token(&raw[..i], token) {
+            let anchored = has_authorization_header_anchor(&bytes[..i]);
+            let should_redact = if anchored {
+                is_redactable_anchored_basic_token(token)
+            } else {
+                decode_basic_credentials(token).is_some()
+            };
+            if should_redact {
                 out.push_str(&rest[..6]);
                 out.push_str("[REDACTED]");
                 i += 6 + tok_len;
@@ -222,9 +256,9 @@ pub fn redact_secrets_in_text(raw: &str) -> String {
         }
 
         if !prev_is_word {
-            // 5. JWT (`eyJ...\ .eyJ...\ .<sig>`)
+            // 5. Verified JWT (`eyJ<json>.eyJ<json>.<sig>`)
             if rest.starts_with("eyJ") {
-                if let Some(jwt_len) = match_jwt(rest) {
+                if let Some(jwt_len) = match_verified_jwt(rest) {
                     out.push_str("[REDACTED_JWT]");
                     i += jwt_len;
                     continue;
@@ -247,51 +281,31 @@ pub fn redact_secrets_in_text(raw: &str) -> String {
                 }
             }
 
-            // 7. Common API / GitHub / package / cloud / AI key prefixes at token boundaries
-            if let Some(pfx) = [
-                "sk-ant-",
-                "sk-proj-",
-                "sk_live_",
-                "sk_test_",
-                "rk_live_",
-                "pk_live_",
-                "github_pat_",
-                "glpat-",
-                "whsec_",
-                "pypi-",
-                "xoxb-",
-                "xoxp-",
-                "AIza",
-                "ghp_",
-                "gho_",
-                "ghs_",
-                "ghu_",
-                "ghr_",
-                "npm_",
-                "hf_",
-                "sk-",
-            ]
-            .iter()
-            .find(|p| rest.starts_with(*p))
-            {
-                let after = &rest[pfx.len()..];
-                let tok_len = after
-                    .bytes()
-                    .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-                    .count();
-                if tok_len >= 12 {
-                    out.push_str("[REDACTED_KEY]");
-                    i += pfx.len() + tok_len;
-                    continue;
-                }
-            }
-
-            // 8. Sensitive env/config key-value assignments (`*_API_KEY=`, `*_SECRET=`,
-            //    `*_TOKEN=`, `*_PASSWORD=`, `PASSWORD=`, `PRIVATE_KEY=`, etc.)
-            if let Some((consumed, replacement)) = match_sensitive_kv_assignment(rest) {
-                out.push_str(&replacement);
+            // 7. Known vendor API / GitHub / package / cloud / AI key prefixes
+            if let Some(consumed) = match_vendor_key_prefix(rest) {
+                out.push_str("[REDACTED_KEY]");
                 i += consumed;
                 continue;
+            }
+
+            // 8. Aggressive-mode structured assignments: `KEY=value`, JSON `"api_key": "..."`,
+            //    and YAML `api_key: ...` (never run in HighConfidence / `read_file` mode).
+            if mode == RedactionMode::Aggressive {
+                if let Some((consumed, replacement)) = match_sensitive_json_assignment(rest) {
+                    out.push_str(&replacement);
+                    i += consumed;
+                    continue;
+                }
+                if let Some((consumed, replacement)) = match_sensitive_kv_assignment(rest) {
+                    out.push_str(&replacement);
+                    i += consumed;
+                    continue;
+                }
+                if let Some((consumed, replacement)) = match_sensitive_yaml_assignment(rest) {
+                    out.push_str(&replacement);
+                    i += consumed;
+                    continue;
+                }
             }
         }
 
@@ -302,6 +316,262 @@ pub fn redact_secrets_in_text(raw: &str) -> String {
         i += ch.len_utf8();
     }
     out
+}
+
+fn token_end(s: &str) -> usize {
+    s.find(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '"' | '\'' | ',' | ';' | ')' | ']' | '}' | '`' | '<' | '>'
+            )
+    })
+    .unwrap_or(s.len())
+}
+
+fn match_embedded_url(rest: &str) -> Option<(usize, &str)> {
+    let b = rest.as_bytes();
+    let first = *b.first()?;
+    if !first.is_ascii_alphabetic() {
+        return None;
+    }
+    let max_scheme = b.len().min(24);
+    let mut scheme_len = 1usize;
+    while scheme_len < max_scheme {
+        let c = b[scheme_len];
+        if c.is_ascii_alphanumeric() || matches!(c, b'+' | b'-' | b'.') {
+            scheme_len += 1;
+        } else {
+            break;
+        }
+    }
+    if b.get(scheme_len..scheme_len + 3) != Some(b"://") {
+        return None;
+    }
+    let scheme = &rest[..scheme_len];
+    let after_sep = &rest[scheme_len + 3..];
+    if after_sep.is_empty()
+        || after_sep
+            .chars()
+            .next()
+            .is_none_or(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ')' | ']'))
+    {
+        return None;
+    }
+    let end = rest
+        .find(|c: char| {
+            c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ')' | ']' | ',' | ';' | '`')
+        })
+        .unwrap_or(rest.len());
+    Some((end, scheme))
+}
+
+fn url_has_authority_userinfo(url: &str) -> bool {
+    let Some((_, rest)) = url.split_once("://") else {
+        return false;
+    };
+    let authority_end = rest.find(['/', '\\', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    authority.rfind('@').is_some_and(|at| at > 0)
+}
+
+fn url_has_sensitive_query(url: &str) -> bool {
+    let without_frag = url.split('#').next().unwrap_or(url);
+    let Some((_, query)) = without_frag.split_once('?') else {
+        return false;
+    };
+    for pair in query.split('&') {
+        let Some((k, v)) = pair.split_once('=') else {
+            continue;
+        };
+        if v.is_empty() {
+            continue;
+        }
+        let lower = k.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "key"
+                | "api_key"
+                | "apikey"
+                | "token"
+                | "access_token"
+                | "auth"
+                | "auth_token"
+                | "secret"
+                | "password"
+                | "passwd"
+                | "pwd"
+                | "sig"
+                | "signature"
+                | "credential"
+                | "x-amz-security-token"
+                | "x-amz-credential"
+                | "x-amz-signature"
+        ) || lower.contains("secret")
+            || lower.contains("token")
+            || lower.contains("password")
+            || lower.ends_with("_key")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// O(1)-byte ASCII reverse scan checking whether `prefix_bytes` ends with an HTTP
+/// `Authorization:` / `Proxy-Authorization:` header (never slicing UTF-8 or allocating).
+fn has_authorization_header_anchor(prefix_bytes: &[u8]) -> bool {
+    let mut end = prefix_bytes.len();
+    let mut saw_delim = false;
+    let mut steps = 0usize;
+    while end > 0 && steps < 16 {
+        let b = prefix_bytes[end - 1];
+        if matches!(b, b' ' | b'\t' | b'"' | b'\'') {
+            end -= 1;
+            steps += 1;
+        } else if matches!(b, b':' | b'=') {
+            saw_delim = true;
+            end -= 1;
+            steps += 1;
+        } else {
+            break;
+        }
+    }
+    if !saw_delim {
+        return false;
+    }
+    const HEADERS: &[&[u8]] = &[b"proxy-authorization", b"authorization"];
+    for hdr in HEADERS {
+        if end >= hdr.len() && prefix_bytes[end - hdr.len()..end].eq_ignore_ascii_case(hdr) {
+            let before_ok = end == hdr.len()
+                || !(prefix_bytes[end - hdr.len() - 1].is_ascii_alphanumeric()
+                    || prefix_bytes[end - hdr.len() - 1] == b'_');
+            if before_ok {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_placeholder_token(token: &str) -> bool {
+    if token.starts_with(['$', '<', '[', '{']) {
+        return true;
+    }
+    let lower = token.to_ascii_lowercase();
+    [
+        "placeholder",
+        "changeme",
+        "your_",
+        "your-",
+        "example",
+        "dummy",
+        "redacted",
+        "replace_me",
+        "replace-me",
+        "not_set",
+        "not-set",
+        "unset",
+    ]
+    .iter()
+    .any(|p| lower.contains(p))
+}
+
+fn is_redactable_anchored_auth_token(token: &str) -> bool {
+    token.len() >= 8 && !is_placeholder_token(token)
+}
+
+fn is_redactable_anchored_basic_token(token: &str) -> bool {
+    token.len() >= 8
+        && !is_placeholder_token(token)
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_'))
+}
+
+fn is_likely_unanchored_bearer_token(token: &str) -> bool {
+    if token.len() < 8 || is_placeholder_token(token) {
+        return false;
+    }
+    // Reject pure ASCII alphabetic prose words like `Bearer Authentication`, `Bearer Token`,
+    // `Bearer Middleware`; require at least one digit or token delimiter (`-`, `_`, `.`, `+`, `/`, `=`).
+    token
+        .bytes()
+        .any(|b| b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.' | b'+' | b'/' | b'='))
+}
+
+/// Decode a candidate HTTP Basic auth base64 token via the locked `base64` crate and verify
+/// that it decodes to printable ASCII `user:pass` credentials.
+fn decode_basic_credentials(token: &str) -> Option<String> {
+    if token.len() < 8 {
+        return None;
+    }
+    if !token
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_'))
+    {
+        return None;
+    }
+    let bytes = if token.contains('=') {
+        STANDARD
+            .decode(token)
+            .or_else(|_| URL_SAFE.decode(token))
+            .ok()?
+    } else {
+        STANDARD_NO_PAD
+            .decode(token)
+            .or_else(|_| URL_SAFE_NO_PAD.decode(token))
+            .ok()?
+    };
+    let decoded = String::from_utf8(bytes).ok()?;
+    let (user, pass) = decoded.split_once(':')?;
+    if pass.is_empty() && user.is_empty() {
+        return None;
+    }
+    if !decoded
+        .bytes()
+        .all(|b| b.is_ascii_graphic() || b == b' ' || b == b'\t')
+    {
+        return None;
+    }
+    Some(decoded)
+}
+
+fn match_vendor_key_prefix(rest: &str) -> Option<usize> {
+    const VENDOR_PREFIXES: &[&str] = &[
+        "sk-ant-",
+        "sk-proj-",
+        "sk_live_",
+        "sk_test_",
+        "rk_live_",
+        "pk_live_",
+        "github_pat_",
+        "glpat-",
+        "whsec_",
+        "pypi-",
+        "xoxb-",
+        "xoxp-",
+        "AIza",
+        "ghp_",
+        "gho_",
+        "ghs_",
+        "ghu_",
+        "ghr_",
+        "npm_",
+        "hf_",
+        "sk-",
+    ];
+    let pfx = VENDOR_PREFIXES.iter().find(|p| rest.starts_with(**p))?;
+    let after = &rest[pfx.len()..];
+    let tok_len = after
+        .bytes()
+        .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        .count();
+    if tok_len >= 12 {
+        Some(pfx.len() + tok_len)
+    } else {
+        None
+    }
 }
 
 fn match_pem_private_key(rest: &str) -> Option<usize> {
@@ -322,7 +592,6 @@ fn match_pem_private_key(rest: &str) -> Option<usize> {
     }
     let body_start = "-----BEGIN ".len() + header_end + "-----".len();
     let tail = &rest[body_start..];
-    // Prefer exact matching `-----END <label>-----`, fallback to any `-----END ...PRIVATE KEY...-----`.
     let exact_end = format!("-----END {label}-----");
     if let Some(pos) = tail.find(&exact_end) {
         return Some(body_start + pos + exact_end.len());
@@ -335,7 +604,6 @@ fn match_pem_private_key(rest: &str) -> Option<usize> {
             }
         }
     }
-    // Truncated PEM block without END footer: consume base64/PEM-header lines until blank line or non-PEM line.
     let mut consumed = body_start;
     let mut saw_newline = false;
     for chunk in tail.split_inclusive('\n') {
@@ -364,9 +632,21 @@ fn match_pem_private_key(rest: &str) -> Option<usize> {
     Some(consumed)
 }
 
-fn match_jwt(rest: &str) -> Option<usize> {
+fn decode_b64url_json_object(segment: &str) -> bool {
+    let decoded = if segment.contains('=') {
+        URL_SAFE.decode(segment)
+    } else {
+        URL_SAFE_NO_PAD.decode(segment)
+    };
+    let Ok(bytes) = decoded else {
+        return false;
+    };
+    serde_json::from_slice::<serde_json::Value>(&bytes).is_ok_and(|v| v.is_object())
+}
+
+fn match_verified_jwt(rest: &str) -> Option<usize> {
     let b = rest.as_bytes();
-    let is_b64url = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_');
+    let is_b64url = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'=');
     let p1 = b.iter().take_while(|&&c| is_b64url(c)).count();
     if p1 < 10 || b.get(p1) != Some(&b'.') {
         return None;
@@ -396,97 +676,33 @@ fn match_jwt(rest: &str) -> Option<usize> {
     {
         return None;
     }
-    Some(total)
-}
-
-fn is_likely_basic_auth_token(prefix_before: &str, token: &str) -> bool {
-    if token.len() < 8 {
-        return false;
-    }
-    if !token
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_'))
-    {
-        return false;
-    }
-    let trimmed_prefix = prefix_before
-        .trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ':' | '='));
-    let lower_tail = trimmed_prefix
-        .get(trimmed_prefix.len().saturating_sub(24)..)
-        .unwrap_or(trimmed_prefix)
-        .to_ascii_lowercase();
-    if lower_tail.ends_with("authorization") || lower_tail.ends_with("proxy-authorization") {
-        return true;
-    }
-    if let Some(decoded) = decode_base64_ascii(token) {
-        if decoded.contains(':')
-            && decoded
-                .bytes()
-                .all(|b| b.is_ascii_graphic() || b == b' ' || b == b'\t')
-        {
-            return true;
-        }
-    }
-    let bytes = token.as_bytes();
-    let has_digit_or_sym = bytes
-        .iter()
-        .any(|&b| b.is_ascii_digit() || matches!(b, b'+' | b'/' | b'='));
-    let has_interior_upper = bytes[1..].iter().any(|b| b.is_ascii_uppercase());
-    let has_lower = bytes.iter().any(|b| b.is_ascii_lowercase());
-    has_digit_or_sym || (has_interior_upper && has_lower)
-}
-
-fn decode_base64_ascii(input: &str) -> Option<String> {
-    let b = input.as_bytes();
-    if b.is_empty() || b.len() % 4 == 1 {
+    let seg1 = &rest[..p1];
+    let seg2 = &rest[seg2_start..seg2_start + p2];
+    if !decode_b64url_json_object(seg1) || !decode_b64url_json_object(seg2) {
         return None;
     }
-    let val = |c: u8| -> Option<u8> {
-        match c {
-            b'A'..=b'Z' => Some(c - b'A'),
-            b'a'..=b'z' => Some(c - b'a' + 26),
-            b'0'..=b'9' => Some(c - b'0' + 52),
-            b'+' | b'-' => Some(62),
-            b'/' | b'_' => Some(63),
-            _ => None,
-        }
-    };
-    let mut out = Vec::with_capacity((b.len() * 3) / 4);
-    let mut i = 0usize;
-    while i < b.len() {
-        let rem = b.len() - i;
-        let c0 = val(b[i])?;
-        let c1 = val(*b.get(i + 1)?)?;
-        out.push((c0 << 2) | (c1 >> 4));
-        if rem == 2 {
-            break;
-        }
-        let b2 = b[i + 2];
-        if b2 == b'=' {
-            break;
-        }
-        let c2 = val(b2)?;
-        out.push((c1 << 4) | (c2 >> 2));
-        if rem == 3 {
-            break;
-        }
-        let b3 = b[i + 3];
-        if b3 == b'=' {
-            break;
-        }
-        let c3 = val(b3)?;
-        out.push((c2 << 6) | c3);
-        i += 4;
-    }
-    String::from_utf8(out).ok()
+    Some(total)
 }
 
 fn is_sensitive_env_key(key: &str) -> bool {
     let upper = key.to_ascii_uppercase();
     matches!(
         upper.as_str(),
-        "API_KEY" | "SECRET" | "SECRET_KEY" | "TOKEN" | "PASSWORD" | "PASSWD" | "PRIVATE_KEY"
+        "API_KEY"
+            | "APIKEY"
+            | "SECRET"
+            | "SECRET_KEY"
+            | "TOKEN"
+            | "ACCESS_TOKEN"
+            | "AUTH_TOKEN"
+            | "BEARER_TOKEN"
+            | "CLIENT_SECRET"
+            | "SIGNING_SECRET"
+            | "PASSWORD"
+            | "PASSWD"
+            | "PRIVATE_KEY"
     ) || upper.ends_with("_API_KEY")
+        || upper.ends_with("_APIKEY")
         || upper.ends_with("_SECRET")
         || upper.ends_with("_SECRET_KEY")
         || upper.ends_with("_TOKEN")
@@ -495,14 +711,72 @@ fn is_sensitive_env_key(key: &str) -> bool {
         || upper.ends_with("_PRIVATE_KEY")
 }
 
-fn is_likely_secret_assignment_value(val: &str, quoted: bool) -> bool {
+/// Returns `true` when an unquoted value clearly looks like a source-code variable, type name,
+/// or dotted property access (`decision_token`, `barToken`, `SecretString`, `config.api_key`)
+/// rather than a real credential with digits/delimiters/entropy.
+fn looks_like_code_identifier(key: &str, val: &str, has_spaces_around_op: bool) -> bool {
+    if match_verified_jwt(val).is_some() {
+        return false;
+    }
+    let b = val.as_bytes();
+    let Some(&first) = b.first() else {
+        return true;
+    };
+    // Dotted identifier chain such as `self.token`, `config.api_key`, `req.auth.token`.
+    if val.contains('.') {
+        let all_ident_parts = val.split('.').all(|part| {
+            let pb = part.as_bytes();
+            !pb.is_empty()
+                && (pb[0].is_ascii_alphabetic() || pb[0] == b'_')
+                && pb.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'_')
+        });
+        if all_ident_parts {
+            return true;
+        }
+    }
+    let has_digit = b.iter().any(u8::is_ascii_digit);
+    let has_symbol = b.iter().any(|c| !c.is_ascii_alphanumeric() && *c != b'_');
+    if has_digit || has_symbol {
+        return false;
+    }
+    // Pure lowercase snake_case identifier (e.g. `decision_token`, `bar_token`, `user_secret`):
+    if val.contains('_') && b.iter().all(|c| c.is_ascii_lowercase() || *c == b'_') {
+        return true;
+    }
+    // Pure ASCII alphabetic word with NO digits/symbols/underscores:
+    // - camelCase / PascalCase identifiers (`decisionToken`, `barToken`, `SecretString`) are code!
+    // - lowercase identifiers in spaced code assignments (`foo_token = someident`) or with
+    //   non-ALL_CAPS keys (`api_key: someident`) are code; tight ALL_CAPS env assignments like
+    //   `DB_PASSWORD=supersecretpw` still redact.
+    if first.is_ascii_alphabetic() && b.iter().all(u8::is_ascii_alphabetic) {
+        let has_upper = b.iter().any(u8::is_ascii_uppercase);
+        let has_lower = b.iter().any(u8::is_ascii_lowercase);
+        if has_upper && has_lower {
+            return true;
+        }
+        let key_is_all_caps_env = key
+            .bytes()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_');
+        if has_spaces_around_op || !key_is_all_caps_env {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_likely_secret_assignment_value(
+    key: &str,
+    val: &str,
+    quoted: bool,
+    has_spaces_around_op: bool,
+) -> bool {
     if val.len() < 8 {
         return false;
     }
-    if val.starts_with(['$', '<', '[', '{']) {
+    if is_placeholder_token(val) {
         return false;
     }
-    if val.contains("::") || val.contains("->") || (!quoted && val.contains('(')) {
+    if val.contains("::") || val.contains("->") || (!quoted && val.contains(['(', '<', '>'])) {
         return false;
     }
     let first = val.as_bytes()[0];
@@ -512,27 +786,83 @@ fn is_likely_secret_assignment_value(val: &str, quoted: bool) -> bool {
     if !quoted && val.len() < 16 && val.bytes().all(|b| b.is_ascii_digit()) {
         return false;
     }
-    let lower = val.to_ascii_lowercase();
-    if [
-        "placeholder",
-        "changeme",
-        "your_",
-        "your-",
-        "example",
-        "dummy",
-        "redacted",
-        "replace_me",
-        "replace-me",
-        "not_set",
-        "not-set",
-        "unset",
-    ]
-    .iter()
-    .any(|p| lower.contains(p))
-    {
+    if !quoted && looks_like_code_identifier(key, val, has_spaces_around_op) {
         return false;
     }
     true
+}
+
+fn scan_quoted_string(after_open_quote: &str, quote: char) -> (usize, bool) {
+    let mut end = 0usize;
+    let mut escaped = false;
+    let mut closed = false;
+    for (idx, ch) in after_open_quote.char_indices() {
+        if ch == '\n' || ch == '\r' {
+            end = idx;
+            break;
+        }
+        if escaped {
+            escaped = false;
+            end = idx + ch.len_utf8();
+            continue;
+        }
+        if ch == '\\' && quote == '"' {
+            escaped = true;
+            end = idx + 1;
+            continue;
+        }
+        if ch == quote {
+            end = idx;
+            closed = true;
+            break;
+        }
+        end = idx + ch.len_utf8();
+    }
+    (end, closed)
+}
+
+fn redact_assignment_value(
+    rest: &str,
+    pos: usize,
+    key: &str,
+    has_spaces: bool,
+    allow_unquoted: bool,
+    stop_hash: bool,
+) -> Option<(usize, String)> {
+    let prefix = &rest[..pos];
+    let after = &rest[pos..];
+    let first_val = *after.as_bytes().first()?;
+    if first_val == b'"' || first_val == b'\'' {
+        let quote = first_val as char;
+        let inner = &after[1..];
+        let (end, closed) = scan_quoted_string(inner, quote);
+        let val = &inner[..end];
+        if !is_likely_secret_assignment_value(key, val, true, has_spaces) {
+            return None;
+        }
+        let consumed = pos + 1 + end + usize::from(closed);
+        let replacement = if closed {
+            format!("{prefix}{quote}[REDACTED]{quote}")
+        } else {
+            format!("{prefix}{quote}[REDACTED]")
+        };
+        Some((consumed, replacement))
+    } else if allow_unquoted {
+        let val_len = after
+            .find(|c: char| {
+                c.is_whitespace()
+                    || matches!(c, ';' | ',' | ')' | ']' | '}' | '"' | '\'')
+                    || (stop_hash && c == '#')
+            })
+            .unwrap_or(after.len());
+        let val = &after[..val_len];
+        if !is_likely_secret_assignment_value(key, val, false, has_spaces) {
+            return None;
+        }
+        Some((pos + val_len, format!("{prefix}[REDACTED]")))
+    } else {
+        None
+    }
 }
 
 fn match_sensitive_kv_assignment(rest: &str) -> Option<(usize, String)> {
@@ -550,201 +880,85 @@ fn match_sensitive_kv_assignment(rest: &str) -> Option<(usize, String)> {
         return None;
     }
     let mut pos = key_len;
+    let spaces_before = b[pos..]
+        .iter()
+        .take_while(|&&c| matches!(c, b' ' | b'\t'))
+        .count();
+    pos += spaces_before;
+    if b.get(pos) != Some(&b'=') || matches!(b.get(pos + 1), Some(b'=' | b'>')) {
+        return None;
+    }
+    pos += 1;
+    let spaces_after = b[pos..]
+        .iter()
+        .take_while(|&&c| matches!(c, b' ' | b'\t'))
+        .count();
+    pos += spaces_after;
+    redact_assignment_value(
+        rest,
+        pos,
+        key,
+        spaces_before > 0 || spaces_after > 0,
+        true,
+        false,
+    )
+}
+
+fn match_sensitive_json_assignment(rest: &str) -> Option<(usize, String)> {
+    let b = rest.as_bytes();
+    let key_quote = *b.first()?;
+    if !matches!(key_quote, b'"' | b'\'') {
+        return None;
+    }
+    let after_open = &rest[1..];
+    let key_len = after_open
+        .as_bytes()
+        .iter()
+        .take_while(|&&c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+        .count();
+    if key_len == 0 || after_open.as_bytes().get(key_len) != Some(&key_quote) {
+        return None;
+    }
+    let norm_key = after_open[..key_len].replace('-', "_");
+    if !is_sensitive_env_key(&norm_key) {
+        return None;
+    }
+    let mut pos = 1 + key_len + 1;
     while pos < b.len() && matches!(b[pos], b' ' | b'\t') {
         pos += 1;
     }
-    if b.get(pos) != Some(&b'=') || b.get(pos + 1) == Some(&b'=') {
+    if b.get(pos) != Some(&b':') {
         return None;
     }
     pos += 1;
     while pos < b.len() && matches!(b[pos], b' ' | b'\t') {
         pos += 1;
     }
-    let prefix = &rest[..pos];
-    let after = &rest[pos..];
-    let first_val = *after.as_bytes().first()?;
-    if first_val == b'"' || first_val == b'\'' {
-        let quote = first_val as char;
-        let inner = &after[1..];
-        let mut end = 0usize;
-        let mut escaped = false;
-        let mut closed = false;
-        for (idx, ch) in inner.char_indices() {
-            if ch == '\n' || ch == '\r' {
-                end = idx;
-                break;
-            }
-            if escaped {
-                escaped = false;
-                end = idx + ch.len_utf8();
-                continue;
-            }
-            if ch == '\\' && quote == '"' {
-                escaped = true;
-                end = idx + 1;
-                continue;
-            }
-            if ch == quote {
-                end = idx;
-                closed = true;
-                break;
-            }
-            end = idx + ch.len_utf8();
-        }
-        let val = &inner[..end];
-        if !is_likely_secret_assignment_value(val, true) {
-            return None;
-        }
-        let consumed = pos + 1 + end + usize::from(closed);
-        let replacement = if closed {
-            format!("{prefix}{quote}[REDACTED]{quote}")
-        } else {
-            format!("{prefix}{quote}[REDACTED]")
-        };
-        Some((consumed, replacement))
-    } else {
-        let val_len = after
-            .find(|c: char| {
-                c.is_whitespace() || matches!(c, ';' | ',' | ')' | ']' | '}' | '"' | '\'')
-            })
-            .unwrap_or(after.len());
-        let val = &after[..val_len];
-        if !is_likely_secret_assignment_value(val, false) {
-            return None;
-        }
-        let consumed = pos + val_len;
-        Some((consumed, format!("{prefix}[REDACTED]")))
-    }
+    redact_assignment_value(rest, pos, &norm_key, false, false, false)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn redact_secrets_in_text_handles_multibyte_utf8_without_panicking() {
-        let inputs = [
-            "请求失败：认证无效 中文错误",
-            "🔑错误 Bearer secret-token-12345 结尾",
-            "上游返回：https://user:pass@example.com/v1?api_key=abc123 与 sk-ant-1234567890abcdef。",
-            "日本語エラー 🚀 bearer my-super-secret-token",
-            "末尾多字节字符测试：你好世界",
-        ];
-        for raw in inputs {
-            let redacted = redact_secrets_in_text(raw);
-            assert!(!redacted.contains("secret-token-12345"));
-            assert!(!redacted.contains("my-super-secret-token"));
-            assert!(!redacted.contains("pass@"));
-            assert!(!redacted.contains("abc123"));
-            assert!(!redacted.contains("sk-ant-1234567890abcdef"));
-        }
+fn match_sensitive_yaml_assignment(rest: &str) -> Option<(usize, String)> {
+    let b = rest.as_bytes();
+    let first = *b.first()?;
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return None;
     }
-
-    #[test]
-    fn redact_secrets_in_text_redacts_pem_private_keys() {
-        let pem = concat!(
-            "prefix\n",
-            "-----BEGIN RSA PRIVATE KEY-----\n",
-            "MIIEpAIBAAKCAQEA0Z3VS5JJcds3xfn/ygWyF8PbnGy0AHB7Mhg\n",
-            "abcdef1234567890+/==\n",
-            "-----END RSA PRIVATE KEY-----\n",
-            "suffix"
-        );
-        let out = redact_secrets_in_text(pem);
-        assert!(out.contains("[REDACTED_PRIVATE_KEY]"), "{out}");
-        assert!(!out.contains("MIIEpAIBAAKCAQEA"), "{out}");
-        assert!(
-            out.starts_with("prefix\n") && out.ends_with("\nsuffix"),
-            "{out}"
-        );
-
-        // Truncated PEM without END footer is also redacted.
-        let truncated =
-            "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmU=\n\nnext";
-        let out_trunc = redact_secrets_in_text(truncated);
-        assert!(out_trunc.contains("[REDACTED_PRIVATE_KEY]"), "{out_trunc}");
-        assert!(!out_trunc.contains("b3BlbnNzaC1rZXktdjE"), "{out_trunc}");
-        assert!(out_trunc.ends_with("next"), "{out_trunc}");
+    let key_len = b
+        .iter()
+        .take_while(|&&c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+        .count();
+    let norm_key = rest[..key_len].replace('-', "_");
+    if !is_sensitive_env_key(&norm_key) || b.get(key_len) != Some(&b':') {
+        return None;
     }
-
-    #[test]
-    fn redact_secrets_in_text_redacts_jwt_aws_github_basic_and_provider_tokens() {
-        let jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4ifQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
-        let out_jwt = redact_secrets_in_text(&format!("jwt {jwt};"));
-        assert!(out_jwt.contains("[REDACTED_JWT]"), "{out_jwt}");
-        assert!(!out_jwt.contains("SflKxwRJSMeKKF2QT4"), "{out_jwt}");
-        let out_jwt_kv = redact_secrets_in_text(&format!("token={jwt};"));
-        assert_eq!(out_jwt_kv, "token=[REDACTED];");
-
-        for aws in ["AKIAIOSFODNN7EXAMPLE", "ASIA1234567890ABCDEF"] {
-            let out = redact_secrets_in_text(&format!("aws={aws}"));
-            assert!(out.contains("[REDACTED_KEY]"), "{aws} -> {out}");
-            assert!(!out.contains(aws), "{aws} -> {out}");
-        }
-
-        for tok in [
-            "github_pat_11AAAAAA0123456789abcdef",
-            "ghs_1234567890abcdef1234",
-            "ghu_1234567890abcdef1234",
-            "ghr_1234567890abcdef1234",
-            "npm_1234567890abcdef1234",
-            "pypi-AgEIcHlwaS5vcmcCJDEyMzQ1Njc4",
-            "hf_abcdefghijklmnopqrstuvwxyz1234",
-            "glpat-1234567890abcdef1234",
-            "sk_live_1234567890abcdef1234",
-            "sk_test_1234567890abcdef1234",
-            "rk_live_1234567890abcdef1234",
-            "pk_live_1234567890abcdef1234",
-            "whsec_1234567890abcdef1234",
-        ] {
-            let out = redact_secrets_in_text(&format!("found {tok} here"));
-            assert_eq!(out, "found [REDACTED_KEY] here", "failed for {tok}");
-        }
-
-        // Basic auth headers redacted while prose stays untouched.
-        let basic_hdr = redact_secrets_in_text("Authorization: Basic dXNlcjpwYXNz");
-        assert_eq!(basic_hdr, "Authorization: Basic [REDACTED]");
-        let basic_standalone = redact_secrets_in_text("Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ==");
-        assert_eq!(basic_standalone, "Basic [REDACTED]");
-        let prose =
-            redact_secrets_in_text("Basic authentication is enabled in Basic Configuration.");
-        assert_eq!(
-            prose,
-            "Basic authentication is enabled in Basic Configuration."
-        );
+    // Require at least one horizontal space after `:` (never `::` or `://`).
+    let after_colon = key_len + 1;
+    let spaces = b[after_colon..]
+        .iter()
+        .take_while(|&&c| matches!(c, b' ' | b'\t'))
+        .count();
+    if spaces == 0 {
+        return None;
     }
-
-    #[test]
-    fn redact_secrets_in_text_redacts_sensitive_kv_without_false_positives() {
-        let env_dump = concat!(
-            "OPENAI_API_KEY=realvalue987654321\n",
-            "DB_PASSWORD=\"s3cr3t!pass#99\"\n",
-            "PASSWORD='my-super-password'\n",
-            "APP_SECRET=abcdef1234567890\n",
-            "SESSION_TOKEN=tok_9876543210abc\n",
-            "PRIVATE_KEY=deadbeefcafebabe0123\n",
-        );
-        let out = redact_secrets_in_text(env_dump);
-        assert!(out.contains("OPENAI_API_KEY=[REDACTED]"), "{out}");
-        assert!(out.contains("DB_PASSWORD=\"[REDACTED]\""), "{out}");
-        assert!(out.contains("PASSWORD='[REDACTED]'"), "{out}");
-        assert!(out.contains("APP_SECRET=[REDACTED]"), "{out}");
-        assert!(out.contains("SESSION_TOKEN=[REDACTED]"), "{out}");
-        assert!(out.contains("PRIVATE_KEY=[REDACTED]"), "{out}");
-        assert!(!out.contains("realvalue987654321"));
-        assert!(!out.contains("s3cr3t!pass#99"));
-        assert!(!out.contains("my-super-password"));
-
-        // Non-secret / placeholder / empty / short / env-ref / comparison values preserved.
-        let safe = concat!(
-            "MY_API_KEY=\n",
-            "MY_API_KEY=short\n",
-            "MY_API_KEY=your_api_key_here\n",
-            "MY_TOKEN=<placeholder-token>\n",
-            "MY_SECRET=$ENV_SECRET_REF\n",
-            "if MY_TOKEN == \"compare_value_1234\" {}\n",
-            "MAX_TOKEN=100000000\n",
-        );
-        assert_eq!(redact_secrets_in_text(safe), safe);
-    }
+    redact_assignment_value(rest, after_colon + spaces, &norm_key, true, true, true)
 }

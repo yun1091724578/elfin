@@ -1,12 +1,22 @@
 //! Bounded reads and host publication for an exclusively leased tree.
+use elfin_fs::{
+    atomic_rename, atomic_write_bytes, create_private_dir_all, open_private_create_new,
+    strip_verbatim_prefix, sync_parent_dir, AtomicWriteOptions, FileLockGuard,
+};
+use elfin_ir::path_policy::{
+    has_ntfs_ads_colon, is_windows_reserved_device_name, SensitivePathPolicy,
+};
 use elfin_tools::remote::wire::sha256_reader_hex;
 use std::{
     fs,
     io::{self, Read, Write},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 pub(super) const LIMIT: usize = 8 * 1024 * 1024;
+static PUBLISH_STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
+
 pub(super) fn reject(reason: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, reason)
 }
@@ -24,29 +34,20 @@ fn linked(meta: &fs::Metadata) -> bool {
     }
     meta.is_symlink()
 }
+
 pub(super) fn relative(name: &str) -> io::Result<()> {
     for part in name.split('/') {
-        let lower = part.to_ascii_lowercase();
-        let stem = lower.split('.').next().unwrap_or_default().trim_end();
+        let is_drive_prefix = part.len() == 2
+            && part.as_bytes()[0].is_ascii_alphabetic()
+            && part.as_bytes()[1] == b':';
         if part.is_empty()
             || part.ends_with([' ', '.'])
-            || part.contains(['\\', ':', '~'])
+            || part.contains(['\\', '~'])
+            || is_drive_prefix
+            || has_ntfs_ads_colon(part)
             || part.chars().any(char::is_control)
-            || matches!(stem, "con" | "prn" | "aux" | "nul" | "conin$" | "conout$")
-            || stem
-                .strip_prefix("com")
-                .or_else(|| stem.strip_prefix("lpt"))
-                .is_some_and(|n| {
-                    matches!(
-                        n,
-                        "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
-                    )
-                })
-            || matches!(
-                lower.as_str(),
-                ".git" | ".ssh" | ".aws" | ".gnupg" | ".env" | ".netrc"
-            )
-            || lower.starts_with(".env.")
+            || is_windows_reserved_device_name(part)
+            || SensitivePathPolicy::is_sensitive_component(part)
         {
             return Err(reject(
                 "unsafe path, use a relative file path with / separators",
@@ -127,46 +128,45 @@ pub(super) fn create(path: &Path, data: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-/// Publish host metadata only after a complete, synced write. The workspace lease
-/// serializes writers. A terminated process may leave its private stage behind.
-pub(super) fn save(path: &Path, data: &[u8]) -> io::Result<()> {
-    let nonce = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let tmp = path.with_file_name(format!(".host-{}-{nonce}", std::process::id()));
-    create(&tmp, data)?;
-    let result = fs::rename(&tmp, path);
-    if result.is_err() {
-        let _ = fs::remove_file(tmp);
+/// Create a brand-new host metadata or staging file exclusively with owner-only `0o600`
+/// permissions on Unix and durable `sync_all`.
+pub(super) fn create_private(path: &Path, data: &[u8]) -> io::Result<()> {
+    let mut file = open_private_create_new(path)?;
+    if let Err(e) = file.write_all(data).and_then(|_| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(path);
+        return Err(e);
     }
-    result
+    Ok(())
+}
+
+/// Publish host metadata only after a complete, synced write with private (`0o600` on Unix)
+/// permissions and Windows-resilient atomic replacement.
+pub(super) fn save(path: &Path, data: &[u8]) -> io::Result<()> {
+    atomic_write_bytes(path, data, AtomicWriteOptions::durable())
 }
 
 /// Serialize cooperating publishers across different sandboxes of the same user.
-/// Keep the lock file in place so competing open handles always refer to the same file.
-pub(super) fn project_guard(project: &Path) -> io::Result<fs::File> {
+/// Uses `elfin_fs::FileLockGuard` with owner-only `0o700`/`0o600` permissions on Unix and
+/// verbatim-prefix-normalized project keys so Windows `\\?\C:\...` and `C:\...` share one lock.
+pub(super) fn project_guard(project: &Path) -> io::Result<FileLockGuard> {
     let locks = std::env::home_dir()
         .ok_or_else(|| reject("missing user home for project lock"))?
         .join(".elfin")
         .join("locks");
-    fs::create_dir_all(&locks)?;
-    let key = digest(project.as_os_str().as_encoded_bytes())?;
-    let guard = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(locks.join(format!("publish-{key}.lock")))?;
-    guard
-        .try_lock()
-        .map_err(|e| io::Error::other(format!("project publication lock unavailable: {e}")))?;
-    Ok(guard)
+    create_private_dir_all(&locks)?;
+    let normalized = strip_verbatim_prefix(project);
+    let key = digest(normalized.as_os_str().as_encoded_bytes())?;
+    let lock_path = locks.join(format!("publish-{key}.lock"));
+    FileLockGuard::try_acquire(&lock_path)?
+        .ok_or_else(|| io::Error::other("project publication lock unavailable"))
 }
 
-/// Stage replacement next to the destination. Never truncate a concurrent edit in place.
+/// Stage replacement next to the destination using a process+sequence unique private temp file
+/// so concurrent threads in the same process never collide on `.elfin-stage-{pid}`.
 pub(super) fn publish(path: &Path, expected: Option<&[u8]>, next: Option<&[u8]>) -> io::Result<()> {
-    let tmp = path.with_file_name(format!(".elfin-stage-{}", std::process::id()));
+    let seq = PUBLISH_STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_file_name(format!(".elfin-stage-{}-{seq}", std::process::id()));
     publish_staged(path, expected, next, &tmp)
 }
 
@@ -187,17 +187,23 @@ pub(super) fn publish_staged(
         return Err(reject("read-only project file"));
     }
     let Some(bytes) = next else {
-        return fs::remove_file(path);
+        fs::remove_file(path)?;
+        let _ = sync_parent_dir(path);
+        return Ok(());
     };
     if expected.is_none() {
-        return create(path, bytes);
+        create(path, bytes)?;
+        let _ = sync_parent_dir(path);
+        return Ok(());
     }
     let permissions = path.metadata()?.permissions();
-    create(tmp, bytes)?;
+    create_private(tmp, bytes)?;
     let result = (|| {
         fs::set_permissions(tmp, permissions)?;
         verify()?;
-        fs::rename(tmp, path)
+        atomic_rename(tmp, path)?;
+        let _ = sync_parent_dir(path);
+        Ok(())
     })();
     if result.is_err() {
         let _ = fs::remove_file(tmp);
@@ -208,6 +214,8 @@ pub(super) fn publish_staged(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Arc, Barrier};
+
     #[test]
     fn paths_are_portable_and_confined() {
         for bad in [
@@ -217,14 +225,56 @@ mod tests {
             "a//b",
             "C:/tmp",
             "a:b",
+            "file.txt::$DATA",
             r"a\..\b",
             "x/CON.txt",
+            "x/CON .txt",
+            "x/COM\u{00B2}.rs",
             ".env.local",
+            ".env.",
             "a/.git/config",
+            "a/.git./config",
             "a/b.",
         ] {
             assert!(relative(bad).is_err(), "{bad}");
         }
         relative("src/中文.rs").unwrap();
+    }
+
+    #[test]
+    fn concurrent_publish_in_same_dir_never_collides_on_stage_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "elfin_sandbox_stage_race_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        create_private_dir_all(&dir).unwrap();
+        let count = 8usize;
+        let barrier = Arc::new(Barrier::new(count));
+        let mut handles = Vec::new();
+        for i in 0..count {
+            let file_path = dir.join(format!("file_{i}.txt"));
+            fs::write(&file_path, format!("old-{i}")).unwrap();
+            let b = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                let old = format!("old-{i}");
+                let new = format!("new-{i}");
+                publish(&file_path, Some(old.as_bytes()), Some(new.as_bytes())).unwrap();
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        for i in 0..count {
+            assert_eq!(
+                fs::read_to_string(dir.join(format!("file_{i}.txt"))).unwrap(),
+                format!("new-{i}")
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }

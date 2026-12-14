@@ -36,13 +36,13 @@ fn make_tool_asst(call_id: &str, name: &str) -> Message {
 }
 
 fn make_tr(call_id: &str, name: &str, body: String) -> Message {
-    Message::ToolResult(ToolResultMessage {
-        tool_call_id: call_id.to_string(),
-        tool_name: name.to_string(),
-        content: vec![UserContent::text(body)],
-        is_error: false,
-        timestamp: 2,
-    })
+    Message::ToolResult(ToolResultMessage::new(
+        call_id,
+        name,
+        vec![UserContent::text(body)],
+        false,
+        2,
+    ))
 }
 
 #[test]
@@ -197,13 +197,13 @@ async fn pinned_pruned_until_watermark_prevents_sliding_window_prefix_churn() {
             error_message: None,
             timestamp: i as u64,
         }));
-        msgs.push(Message::ToolResult(ToolResultMessage {
-            tool_call_id: format!("tc_{i}"),
-            tool_name: "read_file".into(),
-            content: vec![UserContent::text("A".repeat(1_400))],
-            is_error: false,
-            timestamp: i as u64,
-        }));
+        msgs.push(Message::ToolResult(ToolResultMessage::new(
+            format!("tc_{i}"),
+            "read_file",
+            vec![UserContent::text("A".repeat(1_400))],
+            false,
+            i as u64,
+        )));
     }
 
     let p1 = policy
@@ -250,13 +250,13 @@ async fn pinned_pruned_until_watermark_prevents_sliding_window_prefix_churn() {
             error_message: None,
             timestamp: step as u64,
         }));
-        msgs.push(Message::ToolResult(ToolResultMessage {
-            tool_call_id: format!("tc_{step}"),
-            tool_name: "read_file".into(),
-            content: vec![UserContent::text("ok")],
-            is_error: false,
-            timestamp: step as u64,
-        }));
+        msgs.push(Message::ToolResult(ToolResultMessage::new(
+            format!("tc_{step}"),
+            "read_file",
+            vec![UserContent::text("ok")],
+            false,
+            step as u64,
+        )));
 
         let next = policy
             .prepare_context(ContextView {
@@ -465,17 +465,65 @@ async fn usage_checkpoint_positive_calibration_and_sanity_bounds() {
 
 #[test]
 fn fold_tool_result_is_idempotent_on_already_pruned_marker() {
-    let mut tr = ToolResultMessage {
-        tool_call_id: "tc_1".into(),
-        tool_name: "read_file".into(),
-        content: vec![UserContent::text("A".repeat(512))],
-        is_error: false,
-        timestamp: 1,
-    };
+    let mut tr = ToolResultMessage::new(
+        "tc_1",
+        "read_file",
+        vec![UserContent::text("A".repeat(512))],
+        false,
+        1,
+    );
     assert!(crate::prune::fold_tool_result_with_artifact(&mut tr, 128, 64, false).is_some());
     let folded_once = tr.content.clone();
     assert!(crate::prune::fold_tool_result_with_artifact(&mut tr, 32, 64, false).is_none());
     assert_eq!(tr.content, folded_once);
+}
+
+#[test]
+fn prune_folds_content_while_preserving_typed_context_blocks_and_estimating_their_size() {
+    let guidance = "[project guidance: AGENTS.md]\nNever break receipts during microCompact.";
+    let mut tr = ToolResultMessage::new(
+        "tc_ctx",
+        "read_file",
+        vec![UserContent::text("A".repeat(1024))],
+        false,
+        10,
+    )
+    .with_context_blocks(vec![guidance.to_string()]);
+
+    let msg_with_ctx = Message::ToolResult(tr.clone());
+    let msg_without_ctx = Message::ToolResult(ToolResultMessage::new(
+        "tc_ctx",
+        "read_file",
+        vec![UserContent::text("A".repeat(1024))],
+        false,
+        10,
+    ));
+    let (bytes_with, toks_with) = crate::estimate::message_len_and_tokens(&msg_with_ctx);
+    let (bytes_without, toks_without) = crate::estimate::message_len_and_tokens(&msg_without_ctx);
+    assert_eq!(bytes_with, bytes_without + guidance.len());
+    assert!(toks_with > toks_without);
+    assert_eq!(
+        crate::estimate::estimate_message_tokens(&msg_with_ctx),
+        toks_with
+    );
+
+    // clone_with_fold folds tr.content while keeping tr.context_blocks 100% intact.
+    let cloned_folded = crate::prune::clone_with_fold(&msg_with_ctx, 128, 64, false);
+    let Message::ToolResult(cloned_tr) = &cloned_folded else {
+        panic!("expected ToolResult");
+    };
+    assert_eq!(cloned_tr.context_blocks, vec![guidance.to_string()]);
+    assert!(
+        matches!(&cloned_tr.content[0], UserContent::Text { text } if text.starts_with("[pruned old tool_result for `read_file`"))
+    );
+
+    // In-place fold_tool_result_with_artifact folds tr.content while keeping tr.context_blocks 100% intact.
+    assert!(crate::prune::fold_tool_result_with_artifact(&mut tr, 128, 64, false).is_some());
+    assert_eq!(tr.context_blocks, vec![guidance.to_string()]);
+    let scope = elfin_ir::ToolExecutionScope::projected(None, &[Message::ToolResult(tr)]);
+    assert!(scope
+        .visible
+        .contains(&elfin_ir::ToolExecutionScope::fingerprint(guidance)));
 }
 
 #[test]
@@ -739,16 +787,16 @@ fn shrink_extreme_messages_drops_signed_thinking_and_shrinks_folded_tool_results
             response_id: None,
             timestamp: 1,
         }),
-        Message::ToolResult(ToolResultMessage {
-            tool_call_id: "tc1".to_string(),
-            tool_name: "read_file".to_string(),
-            content: vec![UserContent::text(format!(
+        Message::ToolResult(ToolResultMessage::new(
+            "tc1",
+            "read_file",
+            vec![UserContent::text(format!(
                 "[pruned old tool_result for `read_file`]\n{}",
                 "Z".repeat(2000)
             ))],
-            is_error: false,
-            timestamp: 2,
-        }),
+            false,
+            2,
+        )),
     ];
 
     crate::prune::shrink_extreme_messages(&mut msgs, 256);

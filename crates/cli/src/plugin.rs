@@ -14,6 +14,7 @@ pub struct CliPlugin {
     runtime_api_key: Option<String>,
     provider_config_updater: Option<ProviderConfigUpdater>,
     shell_toggle: Option<ShellToggleFn>,
+    root_project_guidance: Option<String>,
 }
 
 impl CliPlugin {
@@ -44,6 +45,13 @@ impl CliPlugin {
     /// isolated (`--isolate-tools`), and composite tools plugins.
     pub fn with_shell_toggle(mut self, toggle: Option<ShellToggleFn>) -> Self {
         self.shell_toggle = toggle;
+        self
+    }
+
+    /// Inject trusted root workspace guidance (`AGENTS.md` / `CLAUDE.md`) delivered as non-system
+    /// user-level `UserContent` on the first turn of each session (keeping `system_prompt` pure).
+    pub fn with_root_project_guidance(mut self, guidance: Option<String>) -> Self {
+        self.root_project_guidance = guidance;
         self
     }
 }
@@ -97,6 +105,7 @@ impl Plugin for CliPlugin {
         let runtime_api_key = self.runtime_api_key.clone();
         let provider_config_updater = self.provider_config_updater.clone();
         let shell_toggle = self.shell_toggle.clone();
+        let root_project_guidance = self.root_project_guidance.clone();
         Box::pin(async move {
             let parsed: CliPluginConfig = if config.is_null() {
                 CliPluginConfig::default()
@@ -121,7 +130,8 @@ impl Plugin for CliPlugin {
                 .with_permission_client(permission_client)
                 .with_provider_config_updater(provider_config_updater)
                 .with_runtime_api_key(runtime_api_key)
-                .with_shell_toggle(shell_toggle);
+                .with_shell_toggle(shell_toggle)
+                .with_root_project_guidance(root_project_guidance);
             ctx.provide(CLI_SERVICE_KEY, Dyn::shared(Arc::new(service)))?;
             Ok(())
         })

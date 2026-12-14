@@ -1432,16 +1432,28 @@ async fn step1_session_ledger_streaming_read_ancestor_gitignore_diff_and_shell_e
         text_of(&bad_env)
     );
 
+    // Unallowlisted custom var is rejected by default positive allowlist.
+    let unallowlisted = svc
+        .execute(
+            exec_req(
+                "shell",
+                json!({ "command": "echo hi", "env": { "ELFIN_STEP1_TEST": "ok_value_42" } }),
+            ),
+            CancelToken::new(),
+        )
+        .await;
+    assert!(unallowlisted.is_error, "{}", text_of(&unallowlisted));
+
     let env_cmd = if cfg!(windows) {
-        "echo %ELFIN_STEP1_TEST%"
+        "echo %RUST_LOG%"
     } else {
-        "echo $ELFIN_STEP1_TEST"
+        "echo $RUST_LOG"
     };
     let ok_env = svc
         .execute(
             exec_req(
                 "shell",
-                json!({ "command": env_cmd, "env": { "ELFIN_STEP1_TEST": "ok_value_42" } }),
+                json!({ "command": env_cmd, "env": { "RUST_LOG": "ok_value_42" } }),
             ),
             CancelToken::new(),
         )
@@ -1877,16 +1889,14 @@ async fn legacy_request_cannot_silently_skip_local_guidance() {
     assert!(result.is_error && text_of(&result).contains("execution scope"));
     assert!(!dir.join("new.txt").exists());
     let mut scope = elfin_ir::ToolExecutionScope::default();
-    for block in result
-        .content
-        .iter()
-        .filter(|b| elfin_ir::ToolExecutionScope::is_context(b))
-    {
-        if let UserContent::Text { text } = block {
-            scope
-                .visible
-                .insert(elfin_ir::ToolExecutionScope::fingerprint(text));
-        }
+    assert!(
+        !result.context_blocks.is_empty(),
+        "project guidance must be returned in typed context_blocks"
+    );
+    for block in &result.context_blocks {
+        scope
+            .visible
+            .insert(elfin_ir::ToolExecutionScope::fingerprint(block));
     }
     request.scope = Some(scope);
     assert!(!svc.execute(request, CancelToken::new()).await.is_error);

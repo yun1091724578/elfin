@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/fs-util",
     "crates/agent-ir",
     "crates/contracts",
     "crates/context",
@@ -23,6 +24,7 @@ rust-version = "1.98.1"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
+elfin-fs = { path = "crates/fs-util" }
 elfin-ir = { path = "crates/agent-ir" }
 elfin-contracts = { path = "crates/contracts" }
 elfin-context = { path = "crates/context" }
@@ -43,6 +45,8 @@ futures-util = "0.3"
 bytes = "1"
 thiserror = "2"
 async-trait = "0.1"
+base64 = { version = "0.22.1", default-features = false, features = ["std"] }
+zeroize = { version = "1.9.2", default-features = false, features = ["alloc"] }
 crossterm = { version = "0.28", default-features = false, features = ["events", "windows", "bracketed-paste"] }
 
 [profile.dev]

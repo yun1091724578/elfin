@@ -1,10 +1,12 @@
 use crate::config::{build_provider_config, CliArgs};
-use crate::editor::sanitize_terminal_text;
 use crate::io::{TerminalApprovalProvider, TerminalIo};
 use crate::plugin::CliPlugin;
-use crate::prompt::build_dynamic_workspace_system_prompt_with_trust;
+use crate::prompt::{
+    build_dynamic_workspace_system_prompt_with_trust, build_root_project_guidance_block,
+    workspace_has_project_guidance_file,
+};
 use crate::service::{ProviderConfigUpdater, ShellToggleFn};
-use crate::settings::trust::{
+use crate::trust::{
     canonicalize_workspace_path, default_trust_path, is_workspace_trusted_sync,
     trust_workspace_sync,
 };
@@ -165,10 +167,14 @@ async fn resolve_workspace_trust(
     args: &CliArgs,
     io: &Arc<dyn TerminalIo>,
     trust_path: Option<PathBuf>,
+    cancel: CancelToken,
 ) -> Result<bool, String> {
+    if cancel.is_cancelled() {
+        return Err("startup cancelled".to_string());
+    }
     let ws_for_check = PathBuf::from(canonical_workspace);
     let tp_for_check = trust_path.clone();
-    let already_trusted = run_blocking_io(CancelToken::new(), move |_| {
+    let already_trusted = run_blocking_io(cancel.clone(), move |_| {
         is_workspace_trusted_sync(tp_for_check.as_deref(), &ws_for_check)
     })
     .await
@@ -185,9 +191,9 @@ async fn resolve_workspace_trust(
     }
 
     let ws_for_guidance = PathBuf::from(canonical_workspace);
-    let has_guidance = run_blocking_io(CancelToken::new(), move |_| {
+    let has_guidance = run_blocking_io(cancel.clone(), move |_| {
         let dir = std::fs::canonicalize(&ws_for_guidance).unwrap_or(ws_for_guidance);
-        elfin_tools::project_guidance(&dir, 64).is_some()
+        workspace_has_project_guidance_file(&dir)
     })
     .await
     .map_err(|e| e.to_string())?;
@@ -195,36 +201,70 @@ async fn resolve_workspace_trust(
         return Ok(false);
     }
 
-    let clean_ws = sanitize_terminal_text(canonical_workspace);
-    io.write_out(&format!(
-        "\n  [trust?] Untrusted workspace `{clean_ws}` contains repository instructions (AGENTS.md / CLAUDE.md).\n  Trust this workspace and load repository instructions? [y=trust / n=skip]: "
+    io.write_out_sanitized(&format!(
+        "\n  [trust?] Untrusted workspace `{canonical_workspace}` contains repository instructions (AGENTS.md / CLAUDE.md).\n  Trust this workspace and load repository instructions? [y=trust / n=skip]: "
     ));
     io.flush();
-    match io.read_approval_key(CancelToken::new()).await {
+    match io.read_approval_key(cancel.clone()).await {
         Ok(Some(ch)) if ch.eq_ignore_ascii_case(&'y') => {
             if let Some(tp) = trust_path {
                 let ws_path = PathBuf::from(canonical_workspace);
-                let _ = run_blocking_io(CancelToken::new(), move |_| {
-                    trust_workspace_sync(&tp, &ws_path)
-                })
-                .await;
+                match run_blocking_io(cancel, move |_| trust_workspace_sync(&tp, &ws_path)).await {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(err)) => {
+                        io.write_err_sanitized(&format!(
+                            "  [trust warning] failed to persist workspace trust: {err}\n"
+                        ));
+                        io.flush();
+                    }
+                    Err(err) => {
+                        io.write_err_sanitized(&format!(
+                            "  [trust warning] failed to persist workspace trust: {err}\n"
+                        ));
+                        io.flush();
+                    }
+                }
             }
             Ok(true)
         }
+        Err(_) if cancel.is_cancelled() => Err("startup cancelled".to_string()),
         _ => Ok(false),
     }
 }
 
 pub async fn bootstrap_app(args: &CliArgs, io: Arc<dyn TerminalIo>) -> Result<App, String> {
-    bootstrap_app_with_provider(args, io, Arc::new(ProviderPlugin::new())).await
+    bootstrap_app_with_cancel(args, io, CancelToken::new()).await
 }
 
+pub async fn bootstrap_app_with_cancel(
+    args: &CliArgs,
+    io: Arc<dyn TerminalIo>,
+    cancel: CancelToken,
+) -> Result<App, String> {
+    bootstrap_app_with_provider_and_trust(
+        args,
+        io,
+        Arc::new(ProviderPlugin::new()),
+        default_trust_path(),
+        cancel,
+    )
+    .await
+}
+
+#[cfg(test)]
 async fn bootstrap_app_with_provider(
     args: &CliArgs,
     io: Arc<dyn TerminalIo>,
     provider_plugin: Arc<ProviderPlugin>,
 ) -> Result<App, String> {
-    bootstrap_app_with_provider_and_trust(args, io, provider_plugin, default_trust_path()).await
+    bootstrap_app_with_provider_and_trust(
+        args,
+        io,
+        provider_plugin,
+        default_trust_path(),
+        CancelToken::new(),
+    )
+    .await
 }
 
 async fn bootstrap_app_with_provider_and_trust(
@@ -232,9 +272,10 @@ async fn bootstrap_app_with_provider_and_trust(
     io: Arc<dyn TerminalIo>,
     provider_plugin: Arc<ProviderPlugin>,
     trust_path: Option<PathBuf>,
+    cancel: CancelToken,
 ) -> Result<App, String> {
     let app = App::new();
-    match bootstrap_app_inner(args, io, provider_plugin, &app, trust_path).await {
+    match bootstrap_app_inner(args, io, provider_plugin, &app, trust_path, cancel).await {
         Ok(()) => Ok(app),
         Err(err) => {
             app.close().await;
@@ -249,6 +290,7 @@ async fn bootstrap_app_inner(
     provider_plugin: Arc<ProviderPlugin>,
     app: &App,
     trust_path: Option<PathBuf>,
+    cancel: CancelToken,
 ) -> Result<(), String> {
     let boundary = crate::sandbox::boundary(args).await?;
     if let Some(trace_path) = args.trace_jsonl.as_deref() {
@@ -338,9 +380,23 @@ async fn bootstrap_app_inner(
 
     let workspace_trusted = match canonical_workspace.as_deref() {
         Some(ws) if !args.system_explicit => {
-            resolve_workspace_trust(ws, args, &io, trust_path).await?
+            resolve_workspace_trust(ws, args, &io, trust_path, cancel.clone()).await?
         }
         _ => false,
+    };
+
+    let root_project_guidance = if workspace_trusted && !args.system_explicit {
+        if let Some(ws) = canonical_workspace.clone() {
+            run_blocking_io(cancel, move |_| {
+                build_root_project_guidance_block(&ws, true)
+            })
+            .await
+            .map_err(|e| e.to_string())?
+        } else {
+            None
+        }
+    } else {
+        None
     };
 
     let initial_shell_enabled = args.enable_shell && !args.read_only;
@@ -391,6 +447,7 @@ async fn bootstrap_app_inner(
     } else if !args.mcp_servers.is_empty() {
         let mcp_cfg = McpToolsPluginConfig {
             servers: args.mcp_servers.clone(),
+            ..Default::default()
         };
         validate_mcp_plugin_config(&mcp_cfg)
             .map_err(|issues| format!("invalid mcp_servers config: {}", issues.join("; ")))?;
@@ -512,7 +569,8 @@ async fn bootstrap_app_inner(
             CliPlugin::with_io(io)
                 .with_runtime_api_key(runtime_api_key)
                 .with_provider_config_updater(provider_config_updater)
-                .with_shell_toggle(shell_toggle),
+                .with_shell_toggle(shell_toggle)
+                .with_root_project_guidance(root_project_guidance),
         ),
         cli_cfg,
     )
@@ -691,6 +749,7 @@ mod tests {
             Arc::clone(&io) as Arc<dyn TerminalIo>,
             provider_plugin(),
             None,
+            CancelToken::new(),
         )
         .await
         .expect("bootstrap read-only");
@@ -733,10 +792,15 @@ mod tests {
 
         // 1. Headless / non-TTY with untrusted workspace skips repo instructions without prompting.
         let non_tty: Arc<dyn TerminalIo> = Arc::new(TestIo);
-        let trusted_headless =
-            resolve_workspace_trust(&canonical, &args, &non_tty, Some(trust_file.clone()))
-                .await
-                .expect("resolve headless");
+        let trusted_headless = resolve_workspace_trust(
+            &canonical,
+            &args,
+            &non_tty,
+            Some(trust_file.clone()),
+            CancelToken::new(),
+        )
+        .await
+        .expect("resolve headless");
         assert!(
             !trusted_headless,
             "untrusted workspace must fail closed in headless mode"
@@ -745,6 +809,7 @@ mod tests {
         // 2. Interactive TTY prompts once; answering 'y' persists canonical path in trust.json.
         struct YesTtyIo {
             out: SyncMutex<String>,
+            err: SyncMutex<String>,
         }
         impl TerminalIo for YesTtyIo {
             fn is_tty(&self) -> bool {
@@ -753,7 +818,9 @@ mod tests {
             fn write_out(&self, text: &str) {
                 self.out.lock().push_str(text);
             }
-            fn write_err(&self, _text: &str) {}
+            fn write_err(&self, text: &str) {
+                self.err.lock().push_str(text);
+            }
             fn flush(&self) {}
             fn read_line(&self, _cancel: CancelToken) -> BoxFuture<Result<Option<String>, String>> {
                 Box::pin(async { Ok(None) })
@@ -767,12 +834,14 @@ mod tests {
         }
         let tty_io = Arc::new(YesTtyIo {
             out: SyncMutex::new(String::new()),
+            err: SyncMutex::new(String::new()),
         });
         let trusted_tty = resolve_workspace_trust(
             &canonical,
             &args,
             &(Arc::clone(&tty_io) as Arc<dyn TerminalIo>),
             Some(trust_file.clone()),
+            CancelToken::new(),
         )
         .await
         .expect("resolve tty");
@@ -783,13 +852,54 @@ mod tests {
         );
 
         // 3. Subsequent headless run sees persisted trust in trust.json without prompting.
-        let trusted_after =
-            resolve_workspace_trust(&canonical, &args, &non_tty, Some(trust_file.clone()))
-                .await
-                .expect("resolve trusted headless");
+        let trusted_after = resolve_workspace_trust(
+            &canonical,
+            &args,
+            &non_tty,
+            Some(trust_file.clone()),
+            CancelToken::new(),
+        )
+        .await
+        .expect("resolve trusted headless");
         assert!(
             trusted_after,
             "persisted trust must apply to subsequent runs"
+        );
+
+        // 4. Persisting trust to an unwritable path (directory blocker) reports a warning instead
+        // of silently swallowing the write error, and detects whitespace-padded AGENTS.md files.
+        let padded_ws = root.join("padded_repo");
+        std::fs::create_dir_all(&padded_ws).expect("create padded repo");
+        std::fs::write(
+            padded_ws.join("AGENTS.md"),
+            format!("{}PADDED_RULE", " ".repeat(128)),
+        )
+        .expect("write padded AGENTS.md");
+        let padded_canon = canonicalize_workspace_path(&padded_ws).expect("canon padded");
+        let blocker_trust = root.join("trust_blocker_dir");
+        std::fs::create_dir_all(&blocker_trust).expect("create blocker dir");
+        let warn_io = Arc::new(YesTtyIo {
+            out: SyncMutex::new(String::new()),
+            err: SyncMutex::new(String::new()),
+        });
+        let trusted_padded = resolve_workspace_trust(
+            &padded_canon,
+            &args,
+            &(Arc::clone(&warn_io) as Arc<dyn TerminalIo>),
+            Some(blocker_trust),
+            CancelToken::new(),
+        )
+        .await
+        .expect("resolve padded");
+        assert!(trusted_padded);
+        assert!(
+            warn_io.out.lock().contains("[trust?]"),
+            "whitespace-padded AGENTS.md must still trigger [trust?] prompt"
+        );
+        assert!(
+            warn_io.err.lock().contains("[trust warning]"),
+            "failed trust.json persistence must emit a warning on stderr: {}",
+            *warn_io.err.lock()
         );
 
         let _ = std::fs::remove_dir_all(&root);

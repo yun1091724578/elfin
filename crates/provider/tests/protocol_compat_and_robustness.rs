@@ -69,13 +69,13 @@ fn batch2_responses_stateless_reasoning_skips_missing_or_empty_ciphertext() {
                 response_id: None,
                 timestamp: 1,
             }),
-            Message::ToolResult(ToolResultMessage {
-                tool_call_id: "fc_1".into(),
-                tool_name: "calc".into(),
-                content: vec![UserContent::text("2")],
-                is_error: false,
-                timestamp: 2,
-            }),
+            Message::ToolResult(ToolResultMessage::new(
+                "fc_1",
+                "calc",
+                vec![UserContent::text("2")],
+                false,
+                2,
+            )),
         ],
         ..Default::default()
     };
@@ -185,13 +185,13 @@ fn batch2_anthropic_filters_empty_text_and_rejects_empty_user_turn() {
                 response_id: None,
                 timestamp: 1,
             }),
-            Message::ToolResult(ToolResultMessage {
-                tool_call_id: "toolu_1".into(),
-                tool_name: "noop".into(),
-                content: vec![UserContent::text("")],
-                is_error: false,
-                timestamp: 2,
-            }),
+            Message::ToolResult(ToolResultMessage::new(
+                "toolu_1",
+                "noop",
+                vec![UserContent::text("")],
+                false,
+                2,
+            )),
         ],
         ..Default::default()
     };
@@ -583,10 +583,10 @@ fn responses_order_phase_tool_images_and_non_reasoning_default() {
                 response_id: None,
                 timestamp: 1,
             }),
-            Message::ToolResult(ToolResultMessage {
-                tool_call_id: "fc_1".to_string(),
-                tool_name: "screenshot".to_string(),
-                content: vec![
+            Message::ToolResult(ToolResultMessage::new(
+                "fc_1",
+                "screenshot",
+                vec![
                     UserContent::text("captured"),
                     UserContent::Image(ImageContent {
                         data: "AAAA".to_string(),
@@ -594,9 +594,9 @@ fn responses_order_phase_tool_images_and_non_reasoning_default() {
                         is_url: false,
                     }),
                 ],
-                is_error: false,
-                timestamp: 2,
-            }),
+                false,
+                2,
+            )),
         ],
         ..Default::default()
     };
@@ -1036,13 +1036,13 @@ async fn compat_merge_known_models_responses_strict_completions_decoder_and_erro
                 synthetic: false,
             },
             Message::Assistant(asst_tool),
-            Message::ToolResult(elfin_ir::ToolResultMessage {
-                tool_call_id: "call_1".into(),
-                tool_name: "read_file".into(),
-                content: vec![UserContent::text("ok")],
-                is_error: false,
-                timestamp: 2,
-            }),
+            Message::ToolResult(elfin_ir::ToolResultMessage::new(
+                "call_1",
+                "read_file",
+                vec![UserContent::text("ok")],
+                false,
+                2,
+            )),
         ],
         tools: vec![],
         tool_choice: None,

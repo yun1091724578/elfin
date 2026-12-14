@@ -143,9 +143,9 @@ impl ToolHandler for LedgerBlockingBuiltin {
                         } else {
                             "[TOOL_NOT_STARTED] No files changed. Review newly discovered project guidance before retrying."
                         };
-                        let mut out = ToolExecutionOutput::err_text(message)
+                        let out = ToolExecutionOutput::err_text(message)
+                            .with_context_blocks(changed)
                             .with_details(&elfin_ir::ToolResultDetails::ContextRequired);
-                        out.content.extend(changed);
                         return ToolExecOutcome::Completed(out);
                     }
                 }
@@ -159,7 +159,7 @@ impl ToolHandler for LedgerBlockingBuiltin {
                 if !is_write && !paths.is_empty() {
                     if let ToolExecOutcome::Completed(ref mut output) = outcome {
                         if !output.is_error {
-                            output.content.splice(0..0, observe());
+                            output.context_blocks.extend(observe());
                         }
                     }
                 }

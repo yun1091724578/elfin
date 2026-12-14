@@ -35,13 +35,13 @@ fn make_tool_asst(call_id: &str, name: &str) -> Message {
 }
 
 fn make_tr(call_id: &str, name: &str, body: String) -> Message {
-    Message::ToolResult(ToolResultMessage {
-        tool_call_id: call_id.to_string(),
-        tool_name: name.to_string(),
-        content: vec![UserContent::text(body)],
-        is_error: false,
-        timestamp: 20,
-    })
+    Message::ToolResult(ToolResultMessage::new(
+        call_id,
+        name,
+        vec![UserContent::text(body)],
+        false,
+        20,
+    ))
 }
 
 fn fnv1a_64(bytes: &[u8]) -> u64 {

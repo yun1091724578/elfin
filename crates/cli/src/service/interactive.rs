@@ -4,8 +4,8 @@ use crate::commands::{
 };
 use crate::config::{resolve_ui_mode, ResolvedUiMode};
 use crate::editor::{
-    append_history_sync, default_history_path, load_history_sync, sanitize_terminal_text,
-    scan_workspace_files_sync, should_record_history, PromptOutcome,
+    append_history_sync, default_history_path, load_history_sync, scan_workspace_files_sync,
+    should_record_history, PromptOutcome,
 };
 use crate::render::{HeaderState, Renderer};
 use corin::core::{run_blocking_io, CancelToken};
@@ -33,6 +33,40 @@ impl ConversationView {
         header.total_out = 0;
         header.total_cache_read = 0;
         renderer.folds().clear();
+    }
+}
+
+async fn run_cancellable_by_sigint<T, F>(
+    parent: &CancelToken,
+    sigint_rx: &mut Option<tokio::sync::watch::Receiver<u64>>,
+    f: impl FnOnce(CancelToken) -> F,
+) -> (T, bool)
+where
+    F: std::future::Future<Output = T>,
+{
+    if let Some(rx) = sigint_rx.as_mut() {
+        let _ = rx.borrow_and_update();
+    }
+    let action_cancel = parent.child();
+    let fut = f(action_cancel.clone());
+    tokio::pin!(fut);
+    let mut interrupted = false;
+    loop {
+        if let Some(rx) = sigint_rx.as_mut() {
+            tokio::select! {
+                res = &mut fut => return (res, interrupted),
+                changed = rx.changed() => {
+                    if changed.is_ok() {
+                        interrupted = true;
+                        action_cancel.cancel();
+                    } else {
+                        return (fut.await, interrupted);
+                    }
+                }
+            }
+        } else {
+            return (fut.await, false);
+        }
     }
 }
 
@@ -90,11 +124,25 @@ impl CliService {
     }
 
     pub async fn run_interactive(&self, resume: bool) -> u8 {
-        self.run_interactive_with_cancel(resume, CancelToken::new())
+        self.run_interactive_with_signals(resume, CancelToken::new(), None)
             .await
     }
 
     pub async fn run_interactive_with_cancel(&self, resume: bool, cancel: CancelToken) -> u8 {
+        self.run_interactive_with_signals(resume, cancel, None)
+            .await
+    }
+
+    /// Run the interactive REPL loop where `cancel` represents fatal shutdown (`SIGTERM`/`SIGHUP`
+    /// or lifecycle close) and `sigint_rx` delivers interactive `Ctrl+C` ticks that cancel only
+    /// the active cooked prompt, local quick shell (`!cmd`), or in-flight turn without terminating
+    /// the REPL.
+    pub async fn run_interactive_with_signals(
+        &self,
+        resume: bool,
+        cancel: CancelToken,
+        mut sigint_rx: Option<tokio::sync::watch::Receiver<u64>>,
+    ) -> u8 {
         let interactive_cancel = CancelToken::link_all([&self.lifecycle_cancel, &cancel]);
         let mut renderer = self.build_renderer(false);
         let mut session_id = match self.initial_session_id().await {
@@ -174,13 +222,19 @@ impl CliService {
                     renderer.render_info(&format!("resuming session `{session_id}`"));
                     let mut req = RunRequest::resume(&session_id);
                     req.read_only_mode = self.config.read_only;
-                    self.run_interactive_turn(
-                        &renderer,
-                        &current_model,
-                        req,
-                        &mut header,
-                        &mut view.reply,
-                        Some(interactive_cancel.clone()),
+                    let _ = run_cancellable_by_sigint(
+                        &interactive_cancel,
+                        &mut sigint_rx,
+                        |turn_cancel| {
+                            self.run_interactive_turn(
+                                &renderer,
+                                &current_model,
+                                req,
+                                &mut header,
+                                &mut view.reply,
+                                Some(turn_cancel),
+                            )
+                        },
                     )
                     .await;
                 }
@@ -210,25 +264,30 @@ impl CliService {
                 "perm: {}  |  Shift+Tab: switch  |  /permissions  |  Shift+Enter: newline  |  Tab: complete",
                 header.permission_mode.map_or("unknown", |mode| mode.label())
             );
-            let outcome = match self
-                .io
-                .read_prompt(
-                    &prefix,
-                    &mode_hint,
-                    &history,
-                    SLASH_COMMAND_CATALOG,
-                    &workspace_files,
-                    interactive_cancel.clone(),
-                )
-                .await
-            {
+            let (prompt_res, prompt_interrupted) =
+                run_cancellable_by_sigint(&interactive_cancel, &mut sigint_rx, |prompt_cancel| {
+                    self.io.read_prompt(
+                        &prefix,
+                        &mode_hint,
+                        &history,
+                        SLASH_COMMAND_CATALOG,
+                        &workspace_files,
+                        prompt_cancel,
+                    )
+                })
+                .await;
+            let outcome = match prompt_res {
                 Ok(o) => o,
                 Err(err) => {
                     if interactive_cancel.is_cancelled() {
                         return 130;
                     }
-                    renderer.render_error(&err);
-                    return 1;
+                    if prompt_interrupted {
+                        PromptOutcome::Interrupt
+                    } else {
+                        renderer.render_error(&err);
+                        return 1;
+                    }
                 }
             };
             let line = match outcome {
@@ -429,8 +488,11 @@ impl CliService {
                             .await
                         {
                             Ok(response) => {
-                                if response.deleted && del_id == session_id {
-                                    view.reset(&mut header, &renderer, &session_id);
+                                if response.deleted {
+                                    self.clear_guidance_delivered(&del_id);
+                                    if del_id == session_id {
+                                        view.reset(&mut header, &renderer, &session_id);
+                                    }
                                 }
                                 renderer.render_info(&format!(
                                     "delete `{del_id}`: deleted={}",
@@ -446,7 +508,15 @@ impl CliService {
                                 "nothing to copy yet (no assistant reply in this session)",
                             );
                         } else {
-                            match self.copy_to_clipboard(view.reply.clone()).await {
+                            let (copy_res, _) = run_cancellable_by_sigint(
+                                &interactive_cancel,
+                                &mut sigint_rx,
+                                |action_cancel| {
+                                    self.copy_to_clipboard(view.reply.clone(), action_cancel)
+                                },
+                            )
+                            .await;
+                            match copy_res {
                                 Ok(()) => renderer.render_info(&format!(
                                     "copied last reply ({} chars) to clipboard",
                                     view.reply.chars().count()
@@ -458,23 +528,33 @@ impl CliService {
                     SlashCommand::LocalShell {
                         cmd,
                         inject_context,
-                    } => match self.run_local_quick_shell(cmd.clone()).await {
-                        Ok(output) => {
-                            let body = format!("$ {cmd}\n{output}");
-                            if renderer.mode() != ResolvedUiMode::Json {
-                                let clean_body = sanitize_terminal_text(&body);
-                                self.io.write_out(&format!("{clean_body}\n"));
-                                self.io.flush();
+                    } => {
+                        let (shell_res, interrupted) = run_cancellable_by_sigint(
+                            &interactive_cancel,
+                            &mut sigint_rx,
+                            |action_cancel| self.run_local_quick_shell(cmd.clone(), action_cancel),
+                        )
+                        .await;
+                        match shell_res {
+                            Ok(output) => {
+                                let body = format!("$ {cmd}\n{output}");
+                                if renderer.mode() != ResolvedUiMode::Json {
+                                    self.io.write_out_sanitized(&format!("{body}\n"));
+                                    self.io.flush();
+                                }
+                                if inject_context {
+                                    view.pending.push(body);
+                                    renderer.render_info(
+                                        "attached command output to next prompt (use `!!cmd` for local-only)",
+                                    );
+                                }
                             }
-                            if inject_context {
-                                view.pending.push(body);
-                                renderer.render_info(
-                                    "attached command output to next prompt (use `!!cmd` for local-only)",
-                                );
+                            Err(_) if interrupted && !interactive_cancel.is_cancelled() => {
+                                renderer.render_info("command interrupted");
                             }
+                            Err(e) => renderer.render_error(&e),
                         }
-                        Err(e) => renderer.render_error(&e),
-                    },
+                    }
                     SlashCommand::Model(opt_model) => {
                         let chosen = match opt_model {
                             Some(id) => Some(id),
@@ -485,11 +565,27 @@ impl CliService {
                                     );
                                     None
                                 } else {
-                                    match self
-                                        .pick_model_interactive(&current_model, &active_settings)
-                                        .await
-                                    {
+                                    let (pick_res, interrupted) = run_cancellable_by_sigint(
+                                        &interactive_cancel,
+                                        &mut sigint_rx,
+                                        |action_cancel| {
+                                            self.pick_model_interactive(
+                                                &current_model,
+                                                &active_settings,
+                                                action_cancel,
+                                            )
+                                        },
+                                    )
+                                    .await;
+                                    match pick_res {
                                         Ok(sel) => sel,
+                                        Err(_)
+                                            if interrupted
+                                                && !interactive_cancel.is_cancelled() =>
+                                        {
+                                            renderer.render_info("model selection cancelled");
+                                            None
+                                        }
                                         Err(e) => {
                                             renderer.render_error(&e);
                                             None
@@ -523,15 +619,28 @@ impl CliService {
                         }
                     }
                     SlashCommand::Settings(cmd) => {
-                        self.handle_settings(
-                            cmd,
-                            &renderer,
-                            &mut active_settings,
-                            &mut runtime_api_key,
-                            &mut current_model,
-                            &mut header,
+                        let mut settings_session = super::settings_flow::SettingsSession {
+                            active: &mut active_settings,
+                            runtime_api_key: &mut runtime_api_key,
+                            current_model: &mut current_model,
+                            header: &mut header,
+                        };
+                        let (_, interrupted) = run_cancellable_by_sigint(
+                            &interactive_cancel,
+                            &mut sigint_rx,
+                            |action_cancel| {
+                                self.handle_settings(
+                                    cmd,
+                                    &renderer,
+                                    &mut settings_session,
+                                    action_cancel,
+                                )
+                            },
                         )
                         .await;
+                        if interrupted && !interactive_cancel.is_cancelled() {
+                            renderer.render_info("settings prompt cancelled");
+                        }
                     }
                     SlashCommand::Expand(arg) => {
                         self.handle_expand_command(&renderer, arg).await;
@@ -674,13 +783,19 @@ impl CliService {
                                 let mut req = RunRequest::user_text(&session_id, prompt);
                                 req.input.push(UserContent::Image(img));
                                 req.read_only_mode = self.config.read_only;
-                                self.run_interactive_turn(
-                                    &renderer,
-                                    &current_model,
-                                    req,
-                                    &mut header,
-                                    &mut view.reply,
-                                    Some(interactive_cancel.clone()),
+                                let _ = run_cancellable_by_sigint(
+                                    &interactive_cancel,
+                                    &mut sigint_rx,
+                                    |turn_cancel| {
+                                        self.run_interactive_turn(
+                                            &renderer,
+                                            &current_model,
+                                            req,
+                                            &mut header,
+                                            &mut view.reply,
+                                            Some(turn_cancel),
+                                        )
+                                    },
                                 )
                                 .await;
                             }
@@ -704,16 +819,19 @@ impl CliService {
             let mut req = RunRequest::user_text(&session_id, user_prompt);
             req.read_only_mode = self.config.read_only;
             req.provider_options.reasoning_effort = reasoning_effort;
-            last_exit_code = self
-                .run_interactive_turn(
-                    &renderer,
-                    &current_model,
-                    req,
-                    &mut header,
-                    &mut view.reply,
-                    Some(interactive_cancel.clone()),
-                )
+            let (code, _) =
+                run_cancellable_by_sigint(&interactive_cancel, &mut sigint_rx, |turn_cancel| {
+                    self.run_interactive_turn(
+                        &renderer,
+                        &current_model,
+                        req,
+                        &mut header,
+                        &mut view.reply,
+                        Some(turn_cancel),
+                    )
+                })
                 .await;
+            last_exit_code = code;
         }
         last_exit_code
     }

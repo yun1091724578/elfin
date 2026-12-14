@@ -483,13 +483,13 @@ async fn p1_context_policy_rejects_tool_result_checkpoint() {
             response_id: None,
             timestamp: 1,
         }),
-        Message::ToolResult(ToolResultMessage {
-            tool_call_id: "c1".into(),
-            tool_name: "t1".into(),
-            content: vec![UserContent::text("r1")],
-            is_error: false,
-            timestamp: 2,
-        }),
+        Message::ToolResult(ToolResultMessage::new(
+            "c1",
+            "t1",
+            vec![UserContent::text("r1")],
+            false,
+            2,
+        )),
         Message::user_text("u2"),
     ];
 
@@ -735,11 +735,7 @@ async fn p1_async_spill_offload_writes_and_respects_cancel() {
         risk_reason: None,
         switchable_modes: Vec::new(),
     };
-    let big = ToolExecutionOutput {
-        content: vec![elfin_engine::UserContent::text("x".repeat(4096))],
-        is_error: false,
-        metadata: None,
-    };
+    let big = ToolExecutionOutput::ok_text("x".repeat(4096));
 
     // 1. Pre-cancelled token skips blocking spill write gracefully
     let cancelled = CancelToken::new();

@@ -1392,13 +1392,13 @@ fn a8_deepseek_reasoning_content_scoped_to_current_user_turn() {
                     incomplete: false,
                 },
             ]),
-            Message::ToolResult(ToolResultMessage {
-                tool_call_id: "c0".to_string(),
-                tool_name: "read".to_string(),
-                content: vec![UserContent::text("file a")],
-                is_error: false,
-                timestamp: 2,
-            }),
+            Message::ToolResult(ToolResultMessage::new(
+                "c0",
+                "read",
+                vec![UserContent::text("file a")],
+                false,
+                2,
+            )),
             make_asst(vec![
                 ContentBlock::Thinking {
                     thinking: "old final thought".to_string(),
@@ -1435,13 +1435,13 @@ fn a8_deepseek_reasoning_content_scoped_to_current_user_turn() {
                     incomplete: false,
                 },
             ]),
-            Message::ToolResult(ToolResultMessage {
-                tool_call_id: "c1".to_string(),
-                tool_name: "read".to_string(),
-                content: vec![UserContent::text("file b")],
-                is_error: false,
-                timestamp: 3,
-            }),
+            Message::ToolResult(ToolResultMessage::new(
+                "c1",
+                "read",
+                vec![UserContent::text("file b")],
+                false,
+                3,
+            )),
         ],
         tools: vec![ToolDefinition {
             name: "read".to_string(),
@@ -1531,26 +1531,26 @@ fn a8b_deepseek_synthetic_user_marker_preserves_same_turn_reasoning_content() {
         messages: vec![
             Message::user_text("fix the bug"),
             make_asst("step 1 thought", "c1"),
-            Message::ToolResult(ToolResultMessage {
-                tool_call_id: "c1".to_string(),
-                tool_name: "edit".to_string(),
-                content: vec![UserContent::text("[TOOL_NOT_STARTED]")],
-                is_error: true,
-                timestamp: 2,
-            }),
+            Message::ToolResult(ToolResultMessage::new(
+                "c1",
+                "edit",
+                vec![UserContent::text("[TOOL_NOT_STARTED]")],
+                true,
+                2,
+            )),
             // Engine-injected synthetic recovery marker MUST NOT strip step 1's reasoning_content!
             Message::synthetic_user_text(
                 "<tool_call_truncated>retry smaller</tool_call_truncated>",
                 3,
             ),
             make_asst("step 2 thought", "c2"),
-            Message::ToolResult(ToolResultMessage {
-                tool_call_id: "c2".to_string(),
-                tool_name: "edit".to_string(),
-                content: vec![UserContent::text("ok")],
-                is_error: false,
-                timestamp: 4,
-            }),
+            Message::ToolResult(ToolResultMessage::new(
+                "c2",
+                "edit",
+                vec![UserContent::text("ok")],
+                false,
+                4,
+            )),
         ],
         tools: vec![ToolDefinition {
             name: "edit".to_string(),
@@ -1651,10 +1651,10 @@ fn openai_completions_preserves_tool_result_images_when_supported_and_marks_omit
         response_id: None,
         timestamp: 1,
     });
-    let tr_img = Message::ToolResult(ToolResultMessage {
-        tool_call_id: "call_img".to_string(),
-        tool_name: "read_image".to_string(),
-        content: vec![
+    let tr_img = Message::ToolResult(ToolResultMessage::new(
+        "call_img",
+        "read_image",
+        vec![
             UserContent::text("ok"),
             UserContent::Image(elfin_ir::ImageContent {
                 mime_type: "image/png".to_string(),
@@ -1662,16 +1662,16 @@ fn openai_completions_preserves_tool_result_images_when_supported_and_marks_omit
                 is_url: false,
             }),
         ],
-        is_error: false,
-        timestamp: 2,
-    });
-    let tr_txt = Message::ToolResult(ToolResultMessage {
-        tool_call_id: "call_txt".to_string(),
-        tool_name: "read_file".to_string(),
-        content: vec![UserContent::text("hello")],
-        is_error: false,
-        timestamp: 3,
-    });
+        false,
+        2,
+    ));
+    let tr_txt = Message::ToolResult(ToolResultMessage::new(
+        "call_txt",
+        "read_file",
+        vec![UserContent::text("hello")],
+        false,
+        3,
+    ));
 
     let ctx = Context {
         system_prompt: None,
@@ -1769,4 +1769,102 @@ fn openai_completions_suppresses_temperature_for_reasoning_and_fixed_temp_compat
         .build_request(&reasoning, &ctx, &opts, Some(&SecretString::new("sk-test")))
         .unwrap();
     assert!(built_reasoning.payload.get("temperature").is_none());
+}
+
+#[test]
+fn all_adapters_emit_typed_tool_result_context_blocks_alongside_content() {
+    let guidance = "[project guidance: AGENTS.md]\nUse elfin-fs for atomic writes.";
+    let make_ctx = |api: Api, provider: &str, model_id: &str| Context {
+        system_prompt: None,
+        messages: vec![
+            Message::user_text("read lib.rs"),
+            Message::Assistant(AssistantMessage {
+                content: vec![ContentBlock::ToolCall {
+                    id: "call_ctx_1".to_string(),
+                    name: "read_file".to_string(),
+                    arguments: json!({"path": "src/lib.rs"}),
+                    raw_arguments: r#"{"path":"src/lib.rs"}"#.to_string(),
+                    parse_error: None,
+                    incomplete: false,
+                }],
+                api,
+                provider: provider.to_string(),
+                model: model_id.to_string(),
+                usage: Usage::default(),
+                stop_reason: StopReason::ToolUse,
+                error_message: None,
+                response_id: None,
+                timestamp: 1,
+            }),
+            Message::ToolResult(
+                ToolResultMessage::new(
+                    "call_ctx_1",
+                    "read_file",
+                    vec![UserContent::text("fn main() {}")],
+                    false,
+                    2,
+                )
+                .with_context_blocks(vec![guidance.to_string()]),
+            ),
+        ],
+        tools: Vec::new(),
+        tool_choice: None,
+    };
+
+    // 1. OpenAI Completions
+    let oai_model = Model::openai_completions("gpt-4.1", "https://api.openai.com/v1");
+    let oai_built = OpenAiCompletionsAdapter
+        .build_request(
+            &oai_model,
+            &make_ctx(Api::OpenAiCompletions, "openai", "gpt-4.1"),
+            &StreamOptions::default(),
+            Some(&SecretString::new("sk-test")),
+        )
+        .unwrap();
+    let oai_tool_content = oai_built.payload["messages"][2]["content"]
+        .as_str()
+        .unwrap();
+    assert!(
+        oai_tool_content.contains("fn main() {}"),
+        "{oai_tool_content}"
+    );
+    assert!(oai_tool_content.contains(guidance), "{oai_tool_content}");
+
+    // 2. OpenAI Responses (string output)
+    let resp_model = Model::openai_responses("gpt-5.4", "https://api.openai.com/v1");
+    let resp_built = OpenAiResponsesAdapter
+        .build_request(
+            &resp_model,
+            &make_ctx(Api::OpenAiResponses, "openai", "gpt-5.4"),
+            &StreamOptions::default(),
+            Some(&SecretString::new("sk-test")),
+        )
+        .unwrap();
+    let resp_out = resp_built.payload["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["type"] == "function_call_output")
+        .unwrap()["output"]
+        .as_str()
+        .unwrap();
+    assert!(resp_out.contains("fn main() {}"), "{resp_out}");
+    assert!(resp_out.contains(guidance), "{resp_out}");
+
+    // 3. Anthropic Messages
+    let anth_model = Model::anthropic_messages("claude-sonnet-4-6", "https://api.anthropic.com");
+    let anth_built = AnthropicAdapter
+        .build_request(
+            &anth_model,
+            &make_ctx(Api::AnthropicMessages, "anthropic", "claude-sonnet-4-6"),
+            &StreamOptions::default(),
+            Some(&SecretString::new("sk-ant-test")),
+        )
+        .unwrap();
+    let anth_blocks = anth_built.payload["messages"][2]["content"][0]["content"]
+        .as_array()
+        .unwrap();
+    assert_eq!(anth_blocks.len(), 2, "{anth_blocks:?}");
+    assert_eq!(anth_blocks[0]["text"], "fn main() {}");
+    assert_eq!(anth_blocks[1]["text"], guidance);
 }

@@ -38,6 +38,7 @@ impl Drop for TempDir {
     }
 }
 
+#[cfg(unix)]
 fn count_lock_files(dir: &Path) -> usize {
     std::fs::read_dir(dir)
         .expect("read dir")
@@ -390,6 +391,151 @@ fn p0_corrupt_snapshot_lines_fail_closed() {
         store.load(sid3),
         Err(SessionStoreError::Corrupt(_))
     ));
+
+    // 4. Snapshot with dropped_prefix_messages > 0 and compaction: None must fail closed.
+    let sid4 = "snap-dropped-no-compaction";
+    let p4 = dir.path().join(encode_session_filename(sid4));
+    std::fs::write(
+        &p4,
+        format!(
+            "{{\"kind\":\"header\",\"v\":1,\"session_id\":\"{sid4}\"}}\n\
+             {{\"kind\":\"snapshot\",\"v\":1,\"version\":2,\"dropped_prefix_messages\":3,\"messages\":[]}}\n"
+        ),
+    )
+    .unwrap();
+    assert!(matches!(
+        store.load(sid4),
+        Err(SessionStoreError::Corrupt(_))
+    ));
+
+    // 5. Snapshot with dropped_prefix_messages > compaction.covered_until must fail closed.
+    let sid5 = "snap-dropped-under-covered";
+    let p5 = dir.path().join(encode_session_filename(sid5));
+    std::fs::write(
+        &p5,
+        format!(
+            "{{\"kind\":\"header\",\"v\":1,\"session_id\":\"{sid5}\"}}\n\
+             {{\"kind\":\"snapshot\",\"v\":1,\"version\":2,\"dropped_prefix_messages\":3,\"messages\":[],\
+               \"compaction\":{{\"covered_until\":2,\"summary\":\"too short\",\"created_at_ms\":1}}}}\n"
+        ),
+    )
+    .unwrap();
+    assert!(matches!(
+        store.load(sid5),
+        Err(SessionStoreError::Corrupt(_))
+    ));
+}
+
+#[test]
+fn p0_fork_rejects_truncating_vacuumed_session_before_compacted_boundary() {
+    let dir = TempDir::new("fork_vacuum_boundary");
+    let cfg = SessionPluginConfig::new(dir.path().to_string_lossy().into_owned())
+        .with_fsync(false)
+        .with_max_session_file_bytes(4096);
+    let store = JsonlSessionStore::open(&cfg).expect("open store");
+    let sid = "vacuumed-src";
+
+    // Build a vacuumed session with 6 total messages, dropped_prefix_messages = 3,
+    // covered_until = 3, and pruned_until = 5.
+    let mut ver = store
+        .append(
+            sid,
+            0,
+            SessionAppend {
+                messages: vec![
+                    Message::user_text("a".repeat(900)),
+                    Message::user_text("b".repeat(900)),
+                ],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    ver = store
+        .append(
+            sid,
+            ver,
+            SessionAppend {
+                messages: vec![
+                    Message::user_text("c".repeat(900)),
+                    Message::user_text("msg-3"),
+                    Message::user_text("msg-4"),
+                    Message::user_text("msg-5"),
+                ],
+                set_compaction: Some(Some(CompactionCheckpoint {
+                    covered_until: 3,
+                    pruned_until: 5,
+                    summary: "compacted turns 0..3".to_string(),
+                    created_at_ms: 42,
+                    folded_min_bytes: None,
+                })),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    // Push over 75% to trigger snapshot vacuum.
+    let _ver = store
+        .append(
+            sid,
+            ver,
+            SessionAppend {
+                messages: vec![Message::user_text("d".repeat(800))],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let raw = std::fs::read_to_string(store.session_path(sid)).unwrap();
+    assert!(
+        raw.contains("\"kind\":\"snapshot\"") && raw.contains("\"dropped_prefix_messages\":3"),
+        "expected vacuumed snapshot journal, got: {raw}"
+    );
+
+    // 1. Forking before dropped_prefix_messages / covered_until (limit=2) must fail closed with BadRequest.
+    let err_before_covered = store
+        .fork(sid, "fork-bad-covered", Some(2))
+        .expect_err("fork before covered_until must fail");
+    assert!(
+        matches!(err_before_covered, SessionStoreError::BadRequest(_)),
+        "expected BadRequest, got {err_before_covered:?}"
+    );
+    assert!(
+        !store.session_path("fork-bad-covered").exists(),
+        "rejected fork must leave zero target file debris"
+    );
+
+    // 2. Forking before pruned_until (limit=4, between covered_until=3 and pruned_until=5)
+    //    would drop compaction while dropped_prefix_messages=3 > 0; must fail with BadRequest.
+    let err_before_pruned = store
+        .fork(sid, "fork-bad-pruned", Some(4))
+        .expect_err("fork before pruned_until must fail");
+    assert!(
+        matches!(err_before_pruned, SessionStoreError::BadRequest(_)),
+        "expected BadRequest, got {err_before_pruned:?}"
+    );
+    assert!(!store.session_path("fork-bad-pruned").exists());
+
+    // 3. Forking at limit=0 produces a clean empty session (no tombstones, no compaction).
+    let empty_fork = store
+        .fork(sid, "fork-empty", Some(0))
+        .expect("fork at 0 must succeed cleanly");
+    assert_eq!(empty_fork.message_count, 0);
+    let empty_rec = store.load("fork-empty").unwrap().unwrap();
+    assert!(empty_rec.messages.is_empty());
+    assert!(empty_rec.compaction.is_none());
+
+    // 4. Forking at limit=5 (>= max(dropped, covered_until, pruned_until)) succeeds and reloads cleanly!
+    let valid_fork = store
+        .fork(sid, "fork-at-boundary", Some(5))
+        .expect("fork at boundary must succeed");
+    assert_eq!(valid_fork.message_count, 5);
+    let valid_rec = store.load("fork-at-boundary").unwrap().unwrap();
+    assert_eq!(valid_rec.messages.len(), 5);
+    assert_eq!(
+        valid_rec
+            .compaction
+            .as_ref()
+            .map(|c| (c.covered_until, c.pruned_until)),
+        Some((3, 5))
+    );
 }
 
 #[test]
@@ -665,12 +811,14 @@ fn p0_lock_sidecars_pruned_cleanly_and_safe_under_concurrency() {
     let cfg = SessionPluginConfig::new(dir.path().to_string_lossy().into_owned()).with_fsync(false);
     let store = Arc::new(JsonlSessionStore::open(&cfg).expect("open store"));
 
-    // Probing missing sessions leaves zero stray .lock files.
+    // Probing missing sessions leaves zero stray .lock files on Unix (Windows keeps 0-byte
+    // sidecars intentionally to avoid ERROR_DELETE_PENDING / ERROR_ACCESS_DENIED races).
     assert!(store.load("does-not-exist-1").unwrap().is_none());
     assert!(!store.contains("does-not-exist-2").unwrap());
+    #[cfg(unix)]
     assert_eq!(count_lock_files(dir.path()), 0);
 
-    // Append -> reset removes .lock sidecar cleanly.
+    // Append -> reset removes .lock sidecar cleanly on Unix.
     store
         .append(
             "ephemeral-1",
@@ -682,9 +830,10 @@ fn p0_lock_sidecars_pruned_cleanly_and_safe_under_concurrency() {
         )
         .unwrap();
     assert!(store.reset("ephemeral-1").unwrap());
+    #[cfg(unix)]
     assert_eq!(count_lock_files(dir.path()), 0);
 
-    // Evict idle removes victim's .lock sidecar cleanly.
+    // Evict idle removes victim's .lock sidecar cleanly on Unix.
     store
         .append(
             "evict-me",
@@ -696,6 +845,7 @@ fn p0_lock_sidecars_pruned_cleanly_and_safe_under_concurrency() {
         )
         .unwrap();
     assert!(store.evict_idle(&HashSet::new()).unwrap());
+    #[cfg(unix)]
     assert_eq!(count_lock_files(dir.path()), 0);
 
     // Multi-threaded append/reset/load/contains stress on shared session IDs must never hit
@@ -739,6 +889,7 @@ fn p0_lock_sidecars_pruned_cleanly_and_safe_under_concurrency() {
     }
     let _ = store.reset("hot-a").unwrap();
     let _ = store.reset("hot-b").unwrap();
+    #[cfg(unix)]
     assert_eq!(count_lock_files(dir.path()), 0);
 }
 

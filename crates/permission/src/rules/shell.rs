@@ -5,105 +5,12 @@
 //! inert-syntax gating) live in [`super::shell_lex`].
 
 use super::path::{
-    canonical_stays_in_workspace, compose_cwd_path, match_sensitive_path_with_workspace,
-    normalize_path_for_match,
+    compose_cwd_path, match_sensitive_path_with_workspace, normalize_path_for_match,
 };
 use super::shell_lex::{
     extract_shell_redirect_targets_with_forced, split_shell_subcommands_with_dialects,
     tokenize_shell_segment_with_dialect, ShellDialect,
 };
-
-/// Shared read-only path & flag validation context used by `rules::readonly`,
-/// `rules::readonly_git`, and `rules::readonly_search` (strictly acyclic downward tiering).
-pub(super) struct ReadOnlyCtx<'a> {
-    pub(super) cwd: Option<&'a str>,
-    pub(super) extra_deny_paths: &'a [String],
-    pub(super) workspace_root: Option<&'a str>,
-}
-
-impl ReadOnlyCtx<'_> {
-    pub(super) fn is_safe_path(&self, raw: &str) -> bool {
-        if !is_safe_workspace_relative_arg(raw) {
-            return false;
-        }
-        let composed = compose_cwd_path(self.cwd, raw);
-        if composed.is_empty() {
-            return true;
-        }
-        if composed.split('/').any(|seg| seg == "..") {
-            return false;
-        }
-        if match_sensitive_path_with_workspace(
-            &composed,
-            self.extra_deny_paths,
-            self.workspace_root,
-        )
-        .is_some()
-        {
-            return false;
-        }
-        canonical_stays_in_workspace(&composed, self.workspace_root)
-    }
-
-    pub(super) fn is_safe_git_arg(&self, raw: &str) -> bool {
-        let tok = raw.trim_matches(['"', '\'']);
-        if tok.is_empty() || tok.starts_with(['/', '\\', '~']) {
-            return false;
-        }
-        if tok.len() >= 2 && tok.as_bytes()[0].is_ascii_alphabetic() && tok.as_bytes()[1] == b':' {
-            return false;
-        }
-        if tok.contains(['$', '%', '*', '?', '[']) || tok.split(['/', '\\']).any(|seg| seg == "..")
-        {
-            return false;
-        }
-        if match_sensitive_arg_token(tok, self.cwd, self.extra_deny_paths, self.workspace_root)
-            .is_some()
-        {
-            return false;
-        }
-        if !tok.contains(':') && !tok.contains("..") {
-            let composed = compose_cwd_path(self.cwd, tok);
-            if !composed.is_empty() && !canonical_stays_in_workspace(&composed, self.workspace_root)
-            {
-                return false;
-            }
-        }
-        true
-    }
-}
-
-pub(super) fn is_safe_workspace_relative_arg(raw: &str) -> bool {
-    let tok = raw.trim_matches(['"', '\'']);
-    if tok.is_empty() {
-        return true;
-    }
-    if tok.starts_with(['/', '\\', '~']) {
-        return false;
-    }
-    if tok.len() >= 2 && tok.as_bytes()[0].is_ascii_alphabetic() && tok.as_bytes()[1] == b':' {
-        return false;
-    }
-    if tok.contains(['$', '%', '*', '?', '[']) {
-        return false;
-    }
-    !tok.split(['/', '\\']).any(|seg| seg == "..")
-}
-
-pub(super) fn short_cluster_allowed(tok: &str, allowed: &[char]) -> bool {
-    tok.starts_with('-')
-        && !tok.starts_with("--")
-        && tok.len() > 1
-        && tok[1..].chars().all(|c| allowed.contains(&c))
-}
-
-pub(super) fn is_ascii_digits(s: &str) -> bool {
-    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
-}
-
-pub(super) fn is_color_value(s: &str) -> bool {
-    matches!(s, "never" | "auto" | "always")
-}
 
 fn normalize_cmd_base(raw_tok: &str) -> String {
     let stripped = raw_tok

@@ -158,15 +158,17 @@ impl SessionJournal {
             return;
         }
         for (id, name) in missing {
-            self.record.messages.push(Message::ToolResult(ToolResultMessage {
-                tool_call_id: id,
-                tool_name: name,
-                content: vec![UserContent::text(format!(
-                    "{TOOL_OUTCOME_UNKNOWN_PREFIX} recovered after unexpected process interruption before tool result was persisted; verify current state before retrying"
-                ))],
-                is_error: true,
-                timestamp: clock.now_ms(),
-            }));
+            self.record
+                .messages
+                .push(Message::ToolResult(ToolResultMessage::new(
+                    id,
+                    name,
+                    vec![UserContent::text(format!(
+                        "{TOOL_OUTCOME_UNKNOWN_PREFIX} recovered after unexpected process interruption before tool result was persisted; verify current state before retrying"
+                    ))],
+                    true,
+                    clock.now_ms(),
+                )));
         }
         self.record.messages.push(Message::synthetic_user_text(
             "<turn_aborted reason=\"recovered_crash\">Previous turn ended unexpectedly before all tool results were persisted. Any tool marked TOOL_OUTCOME_UNKNOWN may have partially executed; verify current state before continuing.</turn_aborted>",

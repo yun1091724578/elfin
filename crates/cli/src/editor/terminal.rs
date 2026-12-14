@@ -514,12 +514,13 @@ pub fn read_single_approval_key_crossterm(cancel: &CancelToken) -> Result<Option
             let ctrl = modifiers.contains(KeyModifiers::CONTROL);
             let ch = match code {
                 KeyCode::Char('c') if ctrl => Some('n'),
-                KeyCode::Char(c) if !ctrl => Some(c),
+                KeyCode::Char(c) if !ctrl && !modifiers.contains(KeyModifiers::ALT) => Some(c),
                 KeyCode::Esc | KeyCode::Enter => Some('n'),
                 _ => None,
             };
             if let Some(c) = ch {
-                let _ = write!(out, "{c}\r\n");
+                let echo = sanitize_terminal_text(&c.to_string());
+                let _ = write!(out, "{echo}\r\n");
                 let _ = out.flush();
                 return Ok(Some(c));
             }
@@ -727,7 +728,7 @@ pub fn watch_interrupt_or_steer_crossterm(cancel: &CancelToken, sync: &LiveContr
             continue;
         }
         if raw_guard.is_none() {
-            match RawModeGuard::enter(false) {
+            match RawModeGuard::enter(true) {
                 Ok(g) => {
                     raw_guard = Some(g);
                     set_raw_flag(true);

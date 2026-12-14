@@ -1,6 +1,9 @@
 //! Immutable host baseline and captured content for single and grouped reviews.
-use super::files::{create, digest, read, read_sandbox_file, reject, required, resolve, save};
+use super::files::{
+    create, create_private, digest, read, read_sandbox_file, reject, required, resolve, save,
+};
 use corin_sandbox::WorkspaceLease;
+use elfin_fs::create_private_dir_all;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -125,9 +128,9 @@ pub(super) fn install(home: &WorkspaceLease, prepared: Import) -> io::Result<Val
             "import requires an empty workspace and no prior snapshot",
         ));
     }
-    fs::create_dir(&store)?;
+    create_private_dir_all(&store)?;
     for (hash, bytes) in &payloads {
-        create(&store.join(hash), bytes)?;
+        create_private(&store.join(hash), bytes)?;
     }
     for (name, hash) in &baseline.files {
         let target = resolve(home.workspace(), name, true)?;

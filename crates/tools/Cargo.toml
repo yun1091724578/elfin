@@ -7,8 +7,10 @@ license.workspace = true
 description = "Tier-1 workspace-sandboxed tools@1 plugin (read_file, edit_file, search_files, cancellable shell) for elfin"
 
 [dependencies]
+elfin-fs.workspace = true
 elfin-ir.workspace = true
 elfin-contracts.workspace = true
+base64.workspace = true
 corin.workspace = true
 corin-process = { workspace = true, features = ["tokio-worker"] }
 tokio.workspace = true

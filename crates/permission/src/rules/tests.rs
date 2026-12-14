@@ -43,7 +43,12 @@ fn command_prefix_rule_rejects_compound_bypass() {
     };
     let direct = json!({"command":"git","argv":["status","--short"]});
     assert!(rule_matches(&rule, "shell", &direct));
-    assert!(is_safe_readonly_shell_command(&direct, &[]));
+    // `git status` reads `.git/config` and is excluded from L0 auto-allow (escalates to L1/approval).
+    assert!(!is_safe_readonly_shell_command(&direct, &[]));
+    assert!(is_safe_readonly_shell_command(
+        &json!({"command":"git","argv":["--version"]}),
+        &[]
+    ));
     assert!(!rule_matches(
         &rule,
         "shell",
@@ -286,24 +291,31 @@ fn phase_ab_shell_redirects_powershell_hard_deny_readonly_classifier_and_suggest
         );
     }
 
-    // Direct `argv` read-only commands qualify for L0 auto-allow (zero OS shell interpreter).
+    // Direct `argv` genuinely inert non-config-reading probes qualify for L0 auto-allow.
     for (cmd, argv) in [
-        ("git", vec!["status", "--short"]),
-        ("git", vec!["diff", "--stat"]),
-        ("git", vec!["log", "-n", "5", "--oneline"]),
-        ("rg", vec!["TODO", "crates/"]),
-        ("ls", vec!["-la"]),
+        ("pwd", vec![]),
+        ("whoami", vec![]),
+        ("uname", vec!["-a"]),
+        ("date", vec!["-u"]),
+        ("echo", vec!["hello"]),
+        ("true", vec![]),
+        ("false", vec![]),
+        ("git", vec!["--version"]),
+        ("git", vec!["version"]),
+        ("git", vec!["rev-parse", "--is-inside-work-tree"]),
         ("rustc", vec!["--version"]),
         ("cargo", vec!["--version"]),
-        ("cargo", vec!["fmt", "--all", "--", "--check"]),
+        ("python", vec!["--version"]),
+        ("node", vec!["--version"]),
     ] {
         assert!(
             is_safe_readonly_shell_command(&json!({ "command": cmd, "argv": argv }), &[]),
-            "direct argv `{cmd} {argv:?}` should classify as safe read-only"
+            "inert direct argv `{cmd} {argv:?}` should classify as safe L0 probe"
         );
     }
     // String shell commands (including simple or compound ones) NEVER qualify for L0 auto-allow.
     for string_cmd in [
+        "git --version",
         "git status --short",
         "rg TODO crates/ | head -n 20",
         "echo foo\\&echo INJECTED_BACKSLASH",
@@ -315,43 +327,49 @@ fn phase_ab_shell_redirects_powershell_hard_deny_readonly_classifier_and_suggest
             "string shell command `{string_cmd}` must NEVER be auto-allowed at L0"
         );
     }
-    // Unsafe direct `argv` invocations are rejected at L0.
+    // File/search commands duplicating built-in tools and repo-config-reading git/cargo commands
+    // are excluded from L0 auto-allow (must escalate to L1 classifier / approval).
     for (cmd, argv) in [
-        ("git", vec!["-c", "core.sshCommand=evil", "status"]),
+        ("git", vec!["status", "--short"]),
+        ("git", vec!["diff", "--stat"]),
+        ("git", vec!["log", "-n", "5", "--oneline"]),
+        ("git", vec!["show", "HEAD"]),
+        ("git", vec!["blame", "Cargo.toml"]),
+        ("git", vec!["grep", "fn", "crates/"]),
+        ("git", vec!["-c", "core.sshCommand=evil", "--version"]),
         ("git", vec!["branch", "-D", "main"]),
-        ("git", vec!["diff", "--ext-diff"]),
-        ("git", vec!["log", "--output=out.txt"]),
-        ("git", vec!["grep", "--untracked", "SECRET"]),
-        ("cat", vec![".env"]),
+        ("cargo", vec!["metadata", "--no-deps", "--format-version=1"]),
+        ("cargo", vec!["tree", "--depth", "1"]),
+        ("cargo", vec!["fmt", "--all", "--", "--check"]),
         ("cargo", vec!["test"]),
+        ("cat", vec!["src/lib.rs"]),
+        ("cat", vec![".env"]),
+        ("ls", vec!["-la"]),
+        ("rg", vec!["TODO", "crates/"]),
+        ("grep", vec!["-n", "TODO", "Cargo.toml"]),
+        ("find", vec![".", "-maxdepth", "2"]),
+        ("head", vec!["-n", "20", "src/lib.rs"]),
+        ("tail", vec!["-n", "20", "src/lib.rs"]),
+        ("wc", vec!["-l", "src/lib.rs"]),
+        ("sort", vec!["a.txt"]),
+        ("tree", vec!["-L", "2"]),
+        ("file", vec!["src/lib.rs"]),
+        ("stat", vec!["src/lib.rs"]),
+        ("du", vec!["-sh", "."]),
+        ("cut", vec!["-d:", "-f1", "a.txt"]),
+        ("uniq", vec!["-c", "a.txt"]),
+        ("tr", vec!["a-z", "A-Z"]),
         ("rm", vec!["foo.txt"]),
-        ("sort", vec!["-o", "out.txt", "a.txt"]),
-        ("sort", vec!["--output=Cargo.toml", "a.txt"]),
-        ("rg", vec!["--pre", "sh", "foo", "crates/"]),
-        ("rg", vec!["--hidden", "SECRET", "."]),
-        ("rg", vec!["-.", "SECRET", "."]),
-        ("rg", vec!["--no-ignore", "SECRET", "."]),
-        ("rg", vec!["-uu", "SECRET", "."]),
-        ("grep", vec!["-r", "SECRET", "."]),
-        ("grep", vec!["-rn", "SECRET", "."]),
-        ("findstr", vec!["/s", "SECRET", "*"]),
         ("tool.bat", vec!["--version"]),
         ("tool.cmd", vec!["--version"]),
     ] {
         assert!(
             !is_safe_readonly_shell_command(&json!({ "command": cmd, "argv": argv }), &[]),
-            "unsafe direct argv `{cmd} {argv:?}` must NOT be L0 auto-allowed"
+            "non-inert direct argv `{cmd} {argv:?}` must NOT be L0 auto-allowed"
         );
     }
-    assert!(
-        !is_safe_readonly_shell_command(
-            &json!({ "command": "rg", "argv": ["TODO", "crates/"] }),
-            &["secrets.json".to_string()]
-        ),
-        "rg must escalate past L0 when custom extra_deny_paths are configured"
-    );
     assert!(!is_safe_readonly_shell_command(
-        &json!({ "command": "git", "argv": ["status"], "env": { "GIT_PAGER": "evil" } }),
+        &json!({ "command": "git", "argv": ["--version"], "env": { "GIT_PAGER": "evil" } }),
         &[]
     ));
 

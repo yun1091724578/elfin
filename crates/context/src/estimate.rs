@@ -139,6 +139,13 @@ pub(crate) fn estimate_user_content_tokens(content: &[UserContent]) -> usize {
         .fold(0usize, usize::saturating_add)
 }
 
+pub(crate) fn estimate_context_blocks_tokens(context_blocks: &[String]) -> usize {
+    context_blocks
+        .iter()
+        .map(|b| estimate_text_tokens(b))
+        .fold(0usize, usize::saturating_add)
+}
+
 pub(crate) fn estimate_message_tokens(msg: &Message) -> usize {
     match msg {
         Message::User { content, .. } => estimate_user_content_tokens(content),
@@ -165,7 +172,8 @@ pub(crate) fn estimate_message_tokens(msg: &Message) -> usize {
             })
             .fold(0usize, usize::saturating_add),
         Message::ToolResult(tr) => estimate_text_tokens(&tr.tool_name)
-            .saturating_add(estimate_user_content_tokens(&tr.content)),
+            .saturating_add(estimate_user_content_tokens(&tr.content))
+            .saturating_add(estimate_context_blocks_tokens(&tr.context_blocks)),
     }
 }
 
@@ -297,6 +305,10 @@ pub(crate) fn message_len_and_tokens(msg: &Message) -> (usize, usize) {
                         tokens = tokens.saturating_add(IMAGE_TOKEN_ESTIMATE);
                     }
                 }
+            }
+            for block in &tr.context_blocks {
+                bytes = bytes.saturating_add(block.len());
+                tokens = tokens.saturating_add(estimate_text_tokens(block));
             }
             (bytes, tokens)
         }
