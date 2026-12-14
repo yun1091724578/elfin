@@ -16,7 +16,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 pub const TOOL_DENIED_PREFIX: &str = "[TOOL_DENIED]";
-const DOOM_LOOP_WINDOW: usize = 24;
+const DOOM_LOOP_WINDOW: usize = 36;
+const DOOM_LOOP_MAX_PERIOD: usize = 6;
 const DEFAULT_MAX_SPILL_FILES: usize = 64;
 static SPILL_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
 static SPILL_PRUNE_LOCK: Mutex<()> = Mutex::const_new(());
@@ -347,10 +348,117 @@ fn prune_old_spill_files(dir: &Path, max_files: usize, keep_path: &Path) {
     }
 }
 
-/// O(1) trailing-window doom-loop detector counting consecutive immediately preceding identical
-/// calls (`A, A, A -> A`) OR period-2 oscillating cycles (`A, B, A, B, A, B -> A`) strictly prior
-/// to `current_call_id` (bounded to the last 24 tool calls since the most recent real non-synthetic
-/// user message).
+struct PriorToolCall {
+    name: String,
+    canonical_args: String,
+    edit_file_path: Option<String>,
+    is_error: bool,
+    error_signature: Option<String>,
+}
+
+fn is_file_edit_tool(tool_name: &str) -> bool {
+    matches!(
+        tool_name,
+        "edit_file"
+            | "write_file"
+            | "patch_file"
+            | "apply_patch"
+            | "str_replace_editor"
+            | "replace_file_content"
+            | "multi_replace_file_content"
+    )
+}
+
+fn extract_edit_file_path(tool_name: &str, args: &Value) -> Option<String> {
+    if !is_file_edit_tool(tool_name) {
+        return None;
+    }
+    let obj = args.as_object()?;
+    for key in ["path", "file_path", "target_file", "filename"] {
+        if let Some(raw) = obj.get(key).and_then(Value::as_str) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                let normalized = trimmed.replace('\\', "/");
+                let cleaned = normalized.trim_start_matches("./");
+                return Some(cleaned.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Normalize a tool error message into a stable signature for loop detection:
+/// lowercases, collapses whitespace, and replaces hex addresses and digit runs (line numbers,
+/// PIDs, timestamps, byte counts) with `#` so repeated identical errors with minor line/offset
+/// shifts still match.
+fn normalize_tool_error_signature(tr: &elfin_ir::ToolResultMessage) -> Option<String> {
+    if !tr.is_error {
+        return None;
+    }
+    let mut raw = String::new();
+    for item in &tr.content {
+        if let UserContent::Text { text } = item {
+            if !raw.is_empty() {
+                raw.push(' ');
+            }
+            let remaining = 256usize.saturating_sub(raw.len());
+            if remaining == 0 {
+                break;
+            }
+            let cut = crate::config::floor_char_boundary(text, remaining);
+            raw.push_str(&text[..cut]);
+        }
+    }
+    let mut norm = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    let mut prev_space = true;
+    while let Some(c) = chars.next() {
+        if c.is_whitespace() {
+            if !prev_space {
+                norm.push(' ');
+                prev_space = true;
+            }
+            continue;
+        }
+        prev_space = false;
+        if c == '0' && matches!(chars.peek(), Some('x' | 'X')) {
+            let _ = chars.next();
+            while matches!(chars.peek(), Some(h) if h.is_ascii_hexdigit()) {
+                let _ = chars.next();
+            }
+            if !norm.ends_with('#') {
+                norm.push('#');
+            }
+            continue;
+        }
+        if c.is_ascii_digit() {
+            while matches!(chars.peek(), Some(d) if d.is_ascii_digit()) {
+                let _ = chars.next();
+            }
+            if !norm.ends_with('#') {
+                norm.push('#');
+            }
+            continue;
+        }
+        for lc in c.to_lowercase() {
+            norm.push(lc);
+        }
+    }
+    let trimmed = norm.trim();
+    if trimmed.len() < 4 {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+/// Class-level trailing-window doom-loop detector over the last `DOOM_LOOP_WINDOW` tool calls
+/// since the most recent real non-synthetic user message, covering:
+/// 1. Period-1..6 repeating exact call cycles (`A, A, A -> A`, `A, B, A, B -> A`, ..., up to period 6);
+/// 2. Repeated edits/churn on the same file path without progress (failed edits or edit-then-error
+///    cycles on the same path);
+/// 3. Repeated identical normalized tool-error signatures for the same tool regardless of minor
+///    argument tweaks.
 pub fn count_consecutive_identical_calls(
     history: &[Message],
     current_call_id: &str,
@@ -361,14 +469,20 @@ pub fn count_consecutive_identical_calls(
         return 0;
     }
     let target = (tool_name.to_string(), canonical_json_string(arguments));
+    let target_edit_path = extract_edit_file_path(tool_name, arguments);
 
     let mut current_pos: Option<(usize, usize)> = None;
+    let mut tool_results: std::collections::HashMap<&str, &elfin_ir::ToolResultMessage> =
+        std::collections::HashMap::new();
     for (m_idx, msg) in history.iter().enumerate().rev() {
         match msg {
             Message::User {
                 synthetic: false, ..
             } => break,
-            Message::Assistant(asst) => {
+            Message::ToolResult(tr) => {
+                tool_results.entry(tr.tool_call_id.as_str()).or_insert(tr);
+            }
+            Message::Assistant(asst) if current_pos.is_none() => {
                 for (b_idx, block) in asst.content.iter().enumerate().rev() {
                     if let ContentBlock::ToolCall {
                         id,
@@ -382,15 +496,12 @@ pub fn count_consecutive_identical_calls(
                         }
                     }
                 }
-                if current_pos.is_some() {
-                    break;
-                }
             }
             _ => {}
         }
     }
 
-    let mut rev_prior: Vec<(String, String)> = Vec::with_capacity(DOOM_LOOP_WINDOW);
+    let mut rev_prior: Vec<PriorToolCall> = Vec::with_capacity(DOOM_LOOP_WINDOW);
     let start_msg = current_pos
         .map(|(m, _)| m)
         .unwrap_or_else(|| history.len().saturating_sub(1));
@@ -406,13 +517,21 @@ pub fn count_consecutive_identical_calls(
                 };
                 for block in asst.content[..max_block].iter().rev() {
                     if let ContentBlock::ToolCall {
+                        id,
                         name,
                         arguments: args,
                         incomplete: false,
                         ..
                     } = block
                     {
-                        rev_prior.push((name.clone(), canonical_json_string(args)));
+                        let tr = tool_results.get(id.as_str()).copied();
+                        rev_prior.push(PriorToolCall {
+                            name: name.clone(),
+                            canonical_args: canonical_json_string(args),
+                            edit_file_path: extract_edit_file_path(name, args),
+                            is_error: tr.is_some_and(|r| r.is_error),
+                            error_signature: tr.and_then(normalize_tool_error_signature),
+                        });
                         if rev_prior.len() >= DOOM_LOOP_WINDOW {
                             break;
                         }
@@ -426,32 +545,86 @@ pub fn count_consecutive_identical_calls(
         }
     }
 
-    // Period-1 consecutive identical calls: A, A, A -> A.
-    let mut streak_p1 = 0u32;
-    for call in &rev_prior {
-        if *call == target {
-            streak_p1 = streak_p1.saturating_add(1);
-        } else {
-            break;
+    // (a) Period-1..6 repeating exact call cycles.
+    let mut streak_cycle = 0u32;
+    let max_period = DOOM_LOOP_MAX_PERIOD.min(rev_prior.len());
+    for period in 1..=max_period {
+        let anchor = &rev_prior[period - 1];
+        if anchor.name != target.0 || anchor.canonical_args != target.1 {
+            continue;
         }
-    }
-
-    // Period-2 oscillation cycles: (A, B), (A, B), (A, B) -> A (where B != A).
-    let mut streak_p2 = 0u32;
-    if rev_prior.len() >= 2 && rev_prior[0] != target {
-        let other = &rev_prior[0];
-        let mut idx = 0;
-        while idx + 1 < rev_prior.len() {
-            if rev_prior[idx] == *other && rev_prior[idx + 1] == target {
-                streak_p2 = streak_p2.saturating_add(1);
-                idx += 2;
+        let mut repeats = 0u32;
+        let mut offset = 0usize;
+        while offset + period <= rev_prior.len() {
+            let matches_pattern = (0..period).all(|j| {
+                rev_prior[offset + j].name == rev_prior[j].name
+                    && rev_prior[offset + j].canonical_args == rev_prior[j].canonical_args
+            });
+            if matches_pattern {
+                repeats = repeats.saturating_add(1);
+                offset += period;
             } else {
                 break;
             }
         }
+        streak_cycle = streak_cycle.max(repeats);
     }
 
-    streak_p1.max(streak_p2)
+    // (b) Repeated edits/churn on the same file path without progress:
+    // count consecutive prior edits targeting `target_edit_path` where either the edit itself
+    // failed OR an intervening call failed with no succeeding edit to another file and no
+    // succeeding non-edit verification between edits.
+    let mut streak_file_churn = 0u32;
+    if let Some(ref target_path) = target_edit_path {
+        let mut saw_error_since_edit = false;
+        let mut saw_clean_verify = false;
+        for prior in &rev_prior {
+            match prior.edit_file_path.as_deref() {
+                Some(path) if path == target_path.as_str() => {
+                    if prior.is_error || (saw_error_since_edit && !saw_clean_verify) {
+                        streak_file_churn = streak_file_churn.saturating_add(1);
+                        saw_error_since_edit = false;
+                        saw_clean_verify = false;
+                    } else {
+                        break;
+                    }
+                }
+                Some(_) => {
+                    // Edited a different file -> real cross-file progress.
+                    break;
+                }
+                None => {
+                    if prior.is_error {
+                        saw_error_since_edit = true;
+                    } else if matches!(prior.name.as_str(), "shell" | "run_command" | "bash") {
+                        saw_clean_verify = true;
+                    }
+                }
+            }
+        }
+    }
+
+    // (c) Repeated identical normalized tool-error signatures for `tool_name` regardless of
+    // minor argument tweaks.
+    let mut streak_error_sig = 0u32;
+    let mut expected_sig: Option<&str> = None;
+    for prior in &rev_prior {
+        if prior.name != tool_name {
+            continue;
+        }
+        match (&expected_sig, prior.error_signature.as_deref()) {
+            (None, Some(sig)) => {
+                expected_sig = Some(sig);
+                streak_error_sig = 1;
+            }
+            (Some(exp), Some(sig)) if *exp == sig => {
+                streak_error_sig = streak_error_sig.saturating_add(1);
+            }
+            _ => break,
+        }
+    }
+
+    streak_cycle.max(streak_file_churn).max(streak_error_sig)
 }
 
 fn sanitize_filename_token(raw: &str) -> String {
@@ -559,6 +732,131 @@ mod tests {
         assert_eq!(
             count_consecutive_identical_calls(&history, "c5", "read_file", &json!({ "p": "a" })),
             2
+        );
+    }
+
+    fn tool_err(call_id: &str, name: &str, text: &str) -> Message {
+        Message::ToolResult(elfin_ir::ToolResultMessage::new(
+            call_id.to_string(),
+            name.to_string(),
+            vec![UserContent::text(text)],
+            true,
+            2,
+        ))
+    }
+
+    fn tool_ok(call_id: &str, name: &str, text: &str) -> Message {
+        Message::ToolResult(elfin_ir::ToolResultMessage::new(
+            call_id.to_string(),
+            name.to_string(),
+            vec![UserContent::text(text)],
+            false,
+            2,
+        ))
+    }
+
+    #[test]
+    fn doom_loop_detects_period3_to_6_cycles() {
+        let history = vec![
+            Message::user_text("go"),
+            tool_asst(&[("c1", "read_file", json!({ "p": "a" }))]),
+            tool_asst(&[("c2", "edit_file", json!({ "p": "a", "v": 1 }))]),
+            tool_asst(&[("c3", "shell", json!({ "cmd": "cargo check" }))]),
+            tool_asst(&[("c4", "read_file", json!({ "p": "a" }))]),
+            tool_asst(&[("c5", "edit_file", json!({ "p": "a", "v": 1 }))]),
+            tool_asst(&[("c6", "shell", json!({ "cmd": "cargo check" }))]),
+            tool_asst(&[("c7", "read_file", json!({ "p": "a" }))]),
+            tool_asst(&[("c8", "edit_file", json!({ "p": "a", "v": 1 }))]),
+            tool_asst(&[("c9", "shell", json!({ "cmd": "cargo check" }))]),
+            tool_asst(&[("c10", "read_file", json!({ "p": "a" }))]),
+        ];
+        assert_eq!(
+            count_consecutive_identical_calls(&history, "c10", "read_file", &json!({ "p": "a" })),
+            3
+        );
+    }
+
+    #[test]
+    fn doom_loop_detects_repeated_normalized_error_signatures_across_arg_tweaks() {
+        let history = vec![
+            Message::user_text("fix build"),
+            tool_asst(&[("c1", "shell", json!({ "cmd": "cargo test --a" }))]),
+            tool_err(
+                "c1",
+                "shell",
+                "error[E0425]: cannot find value `foo` at src/lib.rs:12:5 (pid 1001)",
+            ),
+            tool_asst(&[("c2", "shell", json!({ "cmd": "cargo test --b" }))]),
+            tool_err(
+                "c2",
+                "shell",
+                "error[E0425]: cannot find value `foo` at src/lib.rs:18:9 (pid 2042)",
+            ),
+            tool_asst(&[("c3", "shell", json!({ "cmd": "cargo test --c" }))]),
+            tool_err(
+                "c3",
+                "shell",
+                "error[E0425]: cannot find value `foo` at src/lib.rs:24:3 (pid 9999)",
+            ),
+            tool_asst(&[("c4", "shell", json!({ "cmd": "cargo test --d" }))]),
+        ];
+        assert_eq!(
+            count_consecutive_identical_calls(
+                &history,
+                "c4",
+                "shell",
+                &json!({ "cmd": "cargo test --d" })
+            ),
+            3
+        );
+    }
+
+    #[test]
+    fn doom_loop_detects_same_file_edit_churn_without_progress_and_allows_clean_edits() {
+        // Repeated failed/unprogressed edits on the same file path -> triggers streak 3.
+        let churn_history = vec![
+            Message::user_text("edit"),
+            tool_asst(&[(
+                "e1",
+                "edit_file",
+                json!({ "path": "./src/main.rs", "v": 1 }),
+            )]),
+            tool_err("e1", "edit_file", "old_text not found near line 10"),
+            tool_asst(&[("e2", "edit_file", json!({ "path": "src/main.rs", "v": 2 }))]),
+            tool_err("e2", "edit_file", "old_text mismatch at line 20"),
+            tool_asst(&[("e3", "edit_file", json!({ "path": "src\\main.rs", "v": 3 }))]),
+            tool_err("e3", "edit_file", "patch failed"),
+            tool_asst(&[("e4", "edit_file", json!({ "path": "src/main.rs", "v": 4 }))]),
+        ];
+        assert_eq!(
+            count_consecutive_identical_calls(
+                &churn_history,
+                "e4",
+                "edit_file",
+                &json!({ "path": "src/main.rs", "v": 4 })
+            ),
+            3
+        );
+
+        // Legitimate clean sequential edits to the same file must NOT false-positive.
+        let clean_history = vec![
+            Message::user_text("refactor"),
+            tool_asst(&[("e1", "edit_file", json!({ "path": "src/main.rs", "v": 1 }))]),
+            tool_ok("e1", "edit_file", "ok"),
+            tool_asst(&[("e2", "edit_file", json!({ "path": "src/main.rs", "v": 2 }))]),
+            tool_ok("e2", "edit_file", "ok"),
+            tool_asst(&[("e3", "edit_file", json!({ "path": "src/main.rs", "v": 3 }))]),
+            tool_ok("e3", "edit_file", "ok"),
+            tool_asst(&[("e4", "edit_file", json!({ "path": "src/main.rs", "v": 4 }))]),
+        ];
+        assert_eq!(
+            count_consecutive_identical_calls(
+                &clean_history,
+                "e4",
+                "edit_file",
+                &json!({ "path": "src/main.rs", "v": 4 })
+            ),
+            0
         );
     }
 

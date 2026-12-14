@@ -483,95 +483,48 @@ impl SseDecoder for OpenAiResponsesDecoder {
                     self.message.stop_reason = StopReason::Refusal;
                 }
             }
-            "response.reasoning_summary_text.delta" => {
+            "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
+                let is_raw = event_type == "response.reasoning_text.delta";
                 let output_index = payload
                     .get("output_index")
                     .and_then(|v| v.as_u64())
                     .unwrap_or(0) as usize;
-                let summary_index = payload
-                    .get("summary_index")
+                let part_field = if is_raw {
+                    "content_index"
+                } else {
+                    "summary_index"
+                };
+                let part_index = payload
+                    .get(part_field)
                     .and_then(|v| v.as_u64())
                     .unwrap_or(0) as usize;
                 if let Some(delta) = payload.get("delta").and_then(|v| v.as_str()) {
-                    if !delta.is_empty() {
-                        if let Some(idx) =
-                            self.ensure_thinking_slot(output_index, None, true, sink)?
-                        {
-                            if !self.is_slot_closed(idx) {
-                                let switched_summary = self
-                                    .reasoning_summary_indices
-                                    .get(&output_index)
-                                    .copied()
-                                    .is_some_and(|prev| prev != summary_index);
-                                if let Some(ContentBlock::Thinking { thinking, .. }) =
-                                    self.message.content.get_mut(idx)
-                                {
-                                    let emit_delta = if switched_summary && !thinking.is_empty() {
-                                        thinking.push_str("\n\n");
-                                        thinking.push_str(delta);
-                                        format!("\n\n{delta}")
-                                    } else {
-                                        thinking.push_str(delta);
-                                        delta.to_string()
-                                    };
-                                    self.reasoning_summary_indices
-                                        .insert(output_index, summary_index);
-                                    sink.push(AssistantMessageEvent::ThinkingDelta {
-                                        content_index: idx,
-                                        delta: emit_delta,
-                                    });
-                                }
-                            }
-                        }
-                    }
+                    self.apply_reasoning_text_delta(output_index, is_raw, part_index, delta, sink)?;
                 }
             }
-            "response.reasoning_summary_text.done" => {
+            "response.reasoning_summary_text.done" | "response.reasoning_text.done" => {
+                let is_raw = event_type == "response.reasoning_text.done";
                 let output_index = payload
                     .get("output_index")
                     .and_then(|v| v.as_u64())
                     .unwrap_or(0) as usize;
-                let summary_index = payload
-                    .get("summary_index")
+                let part_field = if is_raw {
+                    "content_index"
+                } else {
+                    "summary_index"
+                };
+                let part_index = payload
+                    .get(part_field)
                     .and_then(|v| v.as_u64())
                     .unwrap_or(0) as usize;
-                if let Some(full_summary) = payload
-                    .get("text")
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.is_empty())
-                {
-                    if let Some(idx) = self.ensure_thinking_slot(output_index, None, true, sink)? {
-                        if !self.is_slot_closed(idx) {
-                            let seen_same_summary =
-                                self.reasoning_summary_indices.get(&output_index).copied()
-                                    == Some(summary_index);
-                            let should_apply = !seen_same_summary
-                                || matches!(
-                                    self.message.content.get(idx),
-                                    Some(ContentBlock::Thinking { thinking, .. }) if thinking.is_empty()
-                                );
-                            if should_apply {
-                                if let Some(ContentBlock::Thinking { thinking, .. }) =
-                                    self.message.content.get_mut(idx)
-                                {
-                                    let emit_delta = if !thinking.is_empty() {
-                                        thinking.push_str("\n\n");
-                                        thinking.push_str(full_summary);
-                                        format!("\n\n{full_summary}")
-                                    } else {
-                                        thinking.push_str(full_summary);
-                                        full_summary.to_string()
-                                    };
-                                    self.reasoning_summary_indices
-                                        .insert(output_index, summary_index);
-                                    sink.push(AssistantMessageEvent::ThinkingDelta {
-                                        content_index: idx,
-                                        delta: emit_delta,
-                                    });
-                                }
-                            }
-                        }
-                    }
+                if let Some(full_text) = payload.get("text").and_then(|v| v.as_str()) {
+                    self.apply_reasoning_text_done(
+                        output_index,
+                        is_raw,
+                        part_index,
+                        full_text,
+                        sink,
+                    )?;
                 }
             }
             "response.function_call_arguments.delta" => {
@@ -880,35 +833,35 @@ impl SseDecoder for OpenAiResponsesDecoder {
                                     *item_id = Some(id.to_string());
                                 }
                                 if thinking.is_empty() {
-                                    if let Some(summary_arr) =
-                                        item.get("summary").and_then(|v| v.as_array())
-                                    {
-                                        let mut fallback_text = String::new();
-                                        for part in summary_arr {
-                                            if let Some(t) =
-                                                part.get("text").and_then(|v| v.as_str())
-                                            {
-                                                fallback_text.push_str(t);
+                                    let mut fallback_text = String::new();
+                                    for field in ["summary", "content"] {
+                                        if let Some(parts) =
+                                            item.get(field).and_then(|v| v.as_array())
+                                        {
+                                            for part in parts {
+                                                if let Some(t) =
+                                                    part.get("text").and_then(|v| v.as_str())
+                                                {
+                                                    fallback_text.push_str(t);
+                                                }
+                                            }
+                                            if !fallback_text.is_empty() {
+                                                break;
                                             }
                                         }
-                                        if !fallback_text.is_empty() {
-                                            thinking.push_str(&fallback_text);
-                                            if !self
-                                                .started_slots
-                                                .get(&idx)
-                                                .copied()
-                                                .unwrap_or(false)
-                                            {
-                                                self.started_slots.insert(idx, true);
-                                                sink.push(AssistantMessageEvent::ThinkingStart {
-                                                    content_index: idx,
-                                                });
-                                            }
-                                            sink.push(AssistantMessageEvent::ThinkingDelta {
+                                    }
+                                    if !fallback_text.is_empty() {
+                                        thinking.push_str(&fallback_text);
+                                        if !self.started_slots.get(&idx).copied().unwrap_or(false) {
+                                            self.started_slots.insert(idx, true);
+                                            sink.push(AssistantMessageEvent::ThinkingStart {
                                                 content_index: idx,
-                                                delta: fallback_text,
                                             });
                                         }
+                                        sink.push(AssistantMessageEvent::ThinkingDelta {
+                                            content_index: idx,
+                                            delta: fallback_text,
+                                        });
                                     }
                                 }
                             } else if let Some(ContentBlock::ToolCall { raw_arguments, .. }) =

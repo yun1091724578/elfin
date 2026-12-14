@@ -2,7 +2,10 @@ use crate::adapters::anthropic::AnthropicAdapter;
 use crate::adapters::openai_completions::OpenAiCompletionsAdapter;
 use crate::adapters::openai_responses::OpenAiResponsesAdapter;
 use crate::adapters::ApiAdapter;
-use crate::config::{expand_env_vars, resolve_api_key, ProviderPluginConfig};
+use crate::config::{
+    expand_and_validate_headers, expand_env_vars, merge_header_layers, resolve_api_key,
+    ProviderPluginConfig,
+};
 use crate::error::{ProviderError, ProviderErrorExt, ProviderErrorKind, Result};
 use crate::executor::{run_stream, CancelGroup, RunStreamParams, StreamLimits};
 use crate::secret::SecretString;
@@ -59,6 +62,8 @@ struct RegistryState {
     model_own_api: BTreeMap<String, Option<Api>>,
     /// Model-specific `base_url` override declared directly on each model alias (`None` = inherit provider).
     model_own_base_url: BTreeMap<String, Option<String>>,
+    /// Lowercased, env-expanded global extra headers applied at lowest precedence to all models.
+    global_extra_headers: BTreeMap<String, String>,
     /// Lowercased, env-expanded headers currently configured on each provider.
     provider_headers: BTreeMap<String, BTreeMap<String, String>>,
     /// Compatibility flags currently configured on each provider.
@@ -221,6 +226,8 @@ impl ProviderService {
                 format!("invalid provider config: {}", issues.join("; ")),
             ));
         }
+        let staged_global_headers =
+            expand_and_validate_headers(&cfg.extra_headers, "extra_headers")?;
         let mut staged_keys = BTreeMap::new();
         let mut staged_removed_keys = std::collections::BTreeSet::new();
         let mut staged_provider_endpoints = BTreeMap::new();
@@ -239,17 +246,8 @@ impl ProviderService {
             staged_provider_compat.insert(prov_name.clone(), prov.compat.clone());
             staged_provider_api.insert(prov_name.clone(), prov.api.clone());
             staged_provider_base_urls.insert(prov_name.clone(), prov.base_url.clone());
-            let mut expanded_headers = BTreeMap::new();
-            for (k, v) in &prov.headers {
-                let expanded = expand_env_vars(v)?;
-                crate::adapters::validate_custom_header(k, &expanded).map_err(|e| {
-                    ProviderError::new(
-                        ProviderErrorKind::Config,
-                        format!("provider `{prov_name}` header error: {}", e.message),
-                    )
-                })?;
-                expanded_headers.insert(k.to_ascii_lowercase(), expanded);
-            }
+            let expanded_headers =
+                expand_and_validate_headers(&prov.headers, &format!("provider `{prov_name}`"))?;
             staged_provider_headers.insert(prov_name.clone(), expanded_headers);
             let secret = if let Some(raw_key) = &prov.api_key {
                 let expanded = expand_env_vars(raw_key)?;
@@ -317,22 +315,12 @@ impl ProviderService {
                     )
                 })?;
 
-            let mut own_headers = BTreeMap::new();
-            for (k, v) in &m.headers {
-                let expanded = expand_env_vars(v)?;
-                crate::adapters::validate_custom_header(k, &expanded).map_err(|e| {
-                    ProviderError::new(
-                        ProviderErrorKind::Config,
-                        format!("model `{alias}` header error: {}", e.message),
-                    )
-                })?;
-                own_headers.insert(k.to_ascii_lowercase(), expanded);
-            }
-            let mut headers = staged_provider_headers
-                .get(&m.provider)
-                .cloned()
-                .unwrap_or_default();
-            headers.extend(own_headers.clone());
+            let own_headers = expand_and_validate_headers(&m.headers, &format!("model `{alias}`"))?;
+            let headers = merge_header_layers(
+                &staged_global_headers,
+                staged_provider_headers.get(&m.provider),
+                Some(&own_headers),
+            );
             staged_model_own_headers.insert(alias.clone(), own_headers);
             staged_model_own_compat.insert(alias.clone(), m.compat.clone());
             staged_model_own_api.insert(alias.clone(), m.api.clone());
@@ -367,19 +355,17 @@ impl ProviderService {
             staged_models.insert(alias.clone(), model);
         }
 
-        // Validate default_model and credential-to-endpoint binding before committing.
         let mut guard = write_state(&self.state);
-
         // 1. Existing model aliases that survive this `apply_config` must not point to a different
-        //    endpoint than an updated provider entry of the same name (otherwise a rotated provider
-        //    credential would be sent to the stale endpoint).
+        //    endpoint than an updated provider entry of the same name.
         for (alias, existing) in &guard.models {
             if staged_models.contains_key(alias) {
                 continue;
             }
-            if let Some(new_endpoint) = staged_provider_endpoints.get(&existing.provider) {
-                let existing_ep = crate::config::canonical_endpoint(&existing.base_url);
-                if existing_ep.as_deref() != Some(new_endpoint.as_str()) {
+            if let Some(new_ep) = staged_provider_endpoints.get(&existing.provider) {
+                if crate::config::canonical_endpoint(&existing.base_url).as_deref()
+                    != Some(new_ep.as_str())
+                {
                     return Err(ProviderError::new(
                         ProviderErrorKind::Config,
                         format!(
@@ -462,6 +448,7 @@ impl ProviderService {
         for removed in &staged_removed_keys {
             guard.provider_keys.remove(removed);
         }
+        guard.global_extra_headers = staged_global_headers;
         guard.provider_keys.extend(staged_keys);
         guard
             .provider_endpoints
@@ -487,11 +474,11 @@ impl ProviderService {
             };
             if ep_matches {
                 if let Some(existing_prov_headers) = guard.provider_headers.get(&staged.provider) {
-                    let mut merged = existing_prov_headers.clone();
-                    if let Some(own) = staged_model_own_headers.get(alias) {
-                        merged.extend(own.clone());
-                    }
-                    staged.headers = merged;
+                    staged.headers = merge_header_layers(
+                        &guard.global_extra_headers,
+                        Some(existing_prov_headers),
+                        staged_model_own_headers.get(alias),
+                    );
                 }
                 if let Some(existing_compat) = guard.provider_compat.get(&staged.provider) {
                     let own = staged_model_own_compat.get(alias).and_then(|c| c.as_ref());
@@ -502,6 +489,8 @@ impl ProviderService {
         }
         // Refresh inherited provider headers, compat, and api on surviving model aliases whose
         // provider was updated, preserving each alias's own explicit overrides.
+        let global_headers_snapshot = guard.global_extra_headers.clone();
+        let prov_headers_snapshot = guard.provider_headers.clone();
         let own_headers_snapshot = guard.model_own_headers.clone();
         let own_compat_snapshot = guard.model_own_compat.clone();
         let own_api_snapshot = guard.model_own_api.clone();
@@ -510,13 +499,14 @@ impl ProviderService {
             if staged_models.contains_key(alias) {
                 continue;
             }
-            if let Some(new_prov_headers) = staged_provider_headers.get(&existing.provider) {
-                let mut merged = new_prov_headers.clone();
-                if let Some(own) = own_headers_snapshot.get(alias) {
-                    merged.extend(own.clone());
-                }
-                existing.headers = merged;
-            }
+            let prov_hdrs = staged_provider_headers
+                .get(&existing.provider)
+                .or_else(|| prov_headers_snapshot.get(&existing.provider));
+            existing.headers = merge_header_layers(
+                &global_headers_snapshot,
+                prov_hdrs,
+                own_headers_snapshot.get(alias),
+            );
             if let Some(new_prov_compat) = staged_provider_compat.get(&existing.provider) {
                 let own_compat = own_compat_snapshot.get(alias).and_then(|c| c.as_ref());
                 existing.compat = crate::config::OpenAiCompatOverride::resolve(
@@ -615,12 +605,12 @@ impl ProviderService {
         &self,
         model_ref: impl Into<ModelRef>,
         context: Context,
-        options: StreamOptions,
+        mut options: StreamOptions,
     ) -> Result<AssistantMessageEventStream> {
         let model_ref = model_ref.into();
-        let (model, adapter, api_key, default_timeouts, default_retry, default_limits) = {
+        let (model, adapter, api_key, default_timeouts, default_retry, default_limits, tp) = {
             let guard = read_state(&self.state);
-            let (model, is_registered) = match model_ref {
+            let (model, is_registered, thinking_param) = match model_ref {
                 ModelRef::Alias(alias) => {
                     let m = guard.models.get(&alias).cloned().ok_or_else(|| {
                         ProviderError::new(
@@ -628,9 +618,13 @@ impl ProviderService {
                             format!("model alias `{alias}` is not registered"),
                         )
                     })?;
-                    (m, true)
+                    let tp = guard
+                        .model_own_compat
+                        .get(&alias)
+                        .and_then(|c| c.as_ref()?.thinking_enable_param.clone());
+                    (m, true, tp)
                 }
-                ModelRef::Inline(m) => (*m, false),
+                ModelRef::Inline(m) => (*m, false, None),
             };
             let adapter = guard
                 .adapters
@@ -669,8 +663,12 @@ impl ProviderService {
                 guard.default_timeouts,
                 guard.default_retry,
                 guard.default_limits,
+                thinking_param,
             )
         };
+        if options.thinking_enable_param.is_none() {
+            options.thinking_enable_param = tp;
+        }
 
         let timeouts = options.timeouts.unwrap_or(default_timeouts);
         crate::executor_policy::validate_timeouts(timeouts)?;

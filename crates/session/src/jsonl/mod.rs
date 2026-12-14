@@ -390,6 +390,7 @@ impl JsonlSessionStore {
             messages: &delta.messages,
             set_compaction: delta.set_compaction.as_ref(),
             set_usage_checkpoint: delta.set_usage_checkpoint.as_ref(),
+            set_recovery: delta.set_recovery.as_ref(),
         };
         let mut append_json = serde_json::to_string(&append_line).map_err(|e| {
             SessionStoreError::Corrupt(format!("failed to serialize session append: {e}"))

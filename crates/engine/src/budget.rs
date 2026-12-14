@@ -197,6 +197,13 @@ impl BudgetGuard {
         !self.is_aborted() && self.has_remaining_turn_budget() && self.has_remaining_cost_budget()
     }
 
+    /// Whether another LLM turn can start *after* the currently executing turn finishes.
+    pub(crate) fn can_continue_after_current_turn(&self) -> bool {
+        let next_turns = self.turns.saturating_add(1);
+        let turn_ok = self.limits.max_turns.is_none_or(|max| next_turns < max);
+        turn_ok && self.has_remaining_cost_budget() && !self.is_aborted()
+    }
+
     /// Record strictly observable, domain-agnostic tool execution facts (`non_read_only_calls`
     /// and `failed_tool_calls`). Never infers domain-specific verification semantics (e.g., an
     /// arbitrary `shell` exit code 0 is not assumed to verify prior edits).

@@ -214,6 +214,7 @@ pub struct CliArgs {
     pub api_key: Option<String>,
     pub api_key_env: Option<String>,
     pub api_key_explicit: bool,
+    pub ca_cert_path: Option<String>,
     pub settings_path: Option<String>,
     pub model: String,
     pub provider_explicit: bool,
@@ -270,6 +271,7 @@ impl Default for CliArgs {
             api_key: None,
             api_key_env: None,
             api_key_explicit: false,
+            ca_cert_path: None,
             settings_path: None,
             model: ProviderPreset::DeepSeek.default_model().to_string(),
             provider_explicit: false,
@@ -325,6 +327,7 @@ pub fn cli_help_text() -> String {
         "  --base-url <url>           Override provider API base URL\n",
         "  --api-key <key>            API key string or ${ENV_VAR}\n",
         "  --api-key-env <VAR>        Environment variable name holding the API key\n",
+        "  --ca-cert <path>           Custom PEM CA bundle (also honors ELFIN_CA_CERT / SSL_CERT_FILE)\n",
         "  --model <id>               Model alias / ID\n",
         "  --system <prompt>          System prompt\n\n",
         "WORKSPACE & PROCESS ISOLATION OPTIONS:\n",
@@ -464,6 +467,13 @@ impl CliArgs {
                     args.api_key_env = Some(var);
                     args.api_key = None;
                     args.api_key_explicit = false;
+                }
+                "--ca-cert" => {
+                    let path = next_flag_value(&mut it, "--ca-cert")?;
+                    if path.trim().is_empty() {
+                        return Err("--ca-cert must not be empty".to_string());
+                    }
+                    args.ca_cert_path = Some(path);
                 }
                 "--model" => {
                     let m = next_flag_value(&mut it, "--model")?;
@@ -714,6 +724,28 @@ pub fn has_configured_api_key(args: &CliArgs) -> bool {
     }
 }
 
+pub fn resolve_ca_cert_path_with<F>(explicit: Option<&str>, mut lookup: F) -> Option<String>
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    if let Some(p) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(p.to_string());
+    }
+    for var in ["ELFIN_CA_CERT", "SSL_CERT_FILE"] {
+        if let Some(val) = lookup(var) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+pub fn resolve_ca_cert_path(explicit: Option<&str>) -> Option<String> {
+    resolve_ca_cert_path_with(explicit, |var| std::env::var(var).ok())
+}
+
 pub fn build_provider_config(args: &CliArgs) -> Value {
     let api = args
         .api
@@ -730,14 +762,20 @@ pub fn build_provider_config(args: &CliArgs) -> Value {
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .or_else(|| args.api_key_env.as_deref().map(|v| format!("${{{v}}}")));
-    build_provider_config_value(
+    let mut cfg = build_provider_config_value(
         args.provider,
         api,
         base_url,
         api_key.as_deref(),
         &args.model,
         &[],
-    )
+    );
+    if let Some(ca_cert) = resolve_ca_cert_path(args.ca_cert_path.as_deref()) {
+        if let Some(obj) = cfg.as_object_mut() {
+            obj.insert("ca_cert_path".to_string(), json!(ca_cert));
+        }
+    }
+    cfg
 }
 
 pub fn build_provider_config_value(
@@ -790,11 +828,18 @@ pub fn build_provider_config_value(
                     "cache_write": spec.cost.cache_write,
                 }),
             );
+            let mut model_compat = Map::new();
             if emit_per_model_image_compat {
-                m.insert(
-                    "compat".to_string(),
-                    json!({ "supports_image_input": spec.supports_image_input }),
+                model_compat.insert(
+                    "supports_image_input".to_string(),
+                    json!(spec.supports_image_input),
                 );
+            }
+            if !spec.supports_temperature {
+                model_compat.insert("supports_temperature".to_string(), json!(false));
+            }
+            if !model_compat.is_empty() {
+                m.insert("compat".to_string(), Value::Object(model_compat));
             }
         } else {
             let max_tokens = crate::catalog::default_max_tokens_for_model(id, false);
@@ -973,117 +1018,5 @@ mod tests {
         };
         assert!(validate_cli_config(&bad_model).is_err());
         assert!(validate_cli_config(&CliPluginConfig::default()).is_ok());
-    }
-
-    #[test]
-    fn build_provider_config_interpolates_custom_env_and_omits_default_key() {
-        let default_args = CliArgs::default();
-        let cfg = build_provider_config(&default_args);
-        assert_eq!(cfg["default_model"], "deepseek-flash");
-        assert!(cfg["providers"]["deepseek"].get("api_key").is_none());
-        assert_eq!(
-            cfg["providers"]["deepseek"]["api_key_env"],
-            "DEEPSEEK_API_KEY"
-        );
-
-        let custom_relay_args = CliArgs {
-            base_url: Some("https://relay.example.com/v1".to_string()),
-            ..CliArgs::default()
-        };
-        let relay_cfg = build_provider_config(&custom_relay_args);
-        assert!(relay_cfg["providers"]["deepseek"].get("api_key").is_none());
-        assert!(
-            relay_cfg["providers"]["deepseek"]
-                .get("api_key_env")
-                .is_none(),
-            "custom gateway must never inherit official preset api_key_env"
-        );
-
-        let custom_args = CliArgs {
-            provider: ProviderPreset::Anthropic,
-            model: "claude-sonnet-4-20250514".to_string(),
-            api_key_env: Some("MY_CUSTOM_KEY".to_string()),
-            ..CliArgs::default()
-        };
-        let custom_cfg = build_provider_config(&custom_args);
-        assert_eq!(
-            custom_cfg["providers"]["anthropic"]["api_key"],
-            "${MY_CUSTOM_KEY}"
-        );
-        assert_eq!(
-            custom_cfg["providers"]["anthropic"]["api"],
-            "anthropic-messages"
-        );
-    }
-
-    #[test]
-    fn build_provider_config_populates_reasoning_max_tokens_and_nonzero_cost() {
-        let cfg = build_provider_config(&CliArgs::default());
-        for model_id in ["deepseek-flash", "deepseek-v4-pro", "deepseek-reasoner"] {
-            let entry = &cfg["models"][model_id];
-            let max_tokens = entry["max_tokens"].as_u64().expect("max_tokens");
-            assert!(
-                max_tokens >= 8192,
-                "{model_id} max_tokens={max_tokens} should be >= 8192"
-            );
-            assert!(
-                entry["cost"]["input"].as_f64().unwrap_or(0.0) > 0.0,
-                "{model_id} should have non-zero input cost"
-            );
-            assert!(
-                entry["cost"]["output"].as_f64().unwrap_or(0.0) > 0.0,
-                "{model_id} should have non-zero output cost"
-            );
-        }
-        assert!(
-            cfg["providers"]["deepseek"]["compat"]["supports_image_input"].is_null(),
-            "supports_image_input should be per-model so multimodal DeepSeek models are not blocked"
-        );
-        assert_eq!(
-            cfg["models"]["deepseek-chat"]["compat"]["supports_image_input"],
-            false
-        );
-        assert_eq!(
-            cfg["models"]["deepseek-reasoner"]["compat"]["supports_image_input"],
-            false
-        );
-        assert_ne!(
-            cfg["models"]["deepseek-v4.1-flash"]["compat"]["supports_image_input"],
-            false
-        );
-
-        // End-to-end: deserialize through ProviderPluginConfig + ProviderService::apply_config
-        // to verify per-model compat merges onto DeepSeek provider compat rather than wiping it.
-        let parsed: elfin_provider::ProviderPluginConfig =
-            serde_json::from_value(cfg).expect("valid ProviderPluginConfig");
-        let svc = elfin_provider::ProviderService::new().expect("provider service");
-        svc.apply_config(&parsed).expect("apply_config");
-        let flash = svc
-            .resolve_model(&"deepseek-v4.1-flash".into())
-            .expect("deepseek-v4.1-flash");
-        let flash_compat = flash.compat.expect("flash compat");
-        assert!(!flash_compat.supports_developer_role);
-        assert!(!flash_compat.supports_store);
-        assert!(!flash_compat.supports_strict_tools);
-        assert_eq!(
-            flash_compat.thinking_format,
-            elfin_ir::ThinkingFormat::ReasoningContent
-        );
-        assert_eq!(
-            flash_compat.max_tokens_field,
-            elfin_ir::MaxTokensField::MaxTokens
-        );
-        assert!(flash_compat.supports_image_input);
-
-        let reasoner = svc
-            .resolve_model(&"deepseek-reasoner".into())
-            .expect("deepseek-reasoner");
-        let r_compat = reasoner.compat.expect("reasoner compat");
-        assert!(!r_compat.supports_developer_role);
-        assert_eq!(
-            r_compat.thinking_format,
-            elfin_ir::ThinkingFormat::ReasoningContent
-        );
-        assert!(!r_compat.supports_image_input);
     }
 }

@@ -198,12 +198,18 @@ impl EventSink {
                 .and_then(|tx| tx.clone().try_reserve_owned().ok());
             if let Some(permit) = permit {
                 let env = self.wrap(pending.into_event());
+                self.notify_terminal_observers(&env).await;
                 permit.send(env);
             } else if self.event_tx.as_ref().is_some_and(|tx| !tx.is_closed()) {
                 // Channel is full (slow consumer), NOT closed: carry the coalesced delta
                 // losslessly via the non-blocking terminal `oneshot` bundle right before the
                 // terminal event so zero characters are ever dropped and `finish()` never blocks.
-                overflow_flushed_delta = Some(self.wrap(pending.into_event()));
+                let env = self.wrap(pending.into_event());
+                self.notify_terminal_observers(&env).await;
+                overflow_flushed_delta = Some(env);
+            } else if self.observers.iter().any(|o| o.wants_model_events()) {
+                let env = self.wrap(pending.into_event());
+                self.notify_terminal_observers(&env).await;
             }
         }
 
@@ -231,28 +237,7 @@ impl EventSink {
         // Notify read-only observers within a bounded timeout so fast listeners observe
         // deterministically before `run()` returns, while hung listeners can never deadlock
         // `App::close()` or cancellation.
-        if let Some(ctx) = self.ctx.as_ref() {
-            for (idx, obs) in self.observers.iter().enumerate() {
-                if tokio::time::timeout(
-                    TERMINAL_OBSERVER_TIMEOUT,
-                    obs.on_event(ctx, &terminal_envelope),
-                )
-                .await
-                .is_err()
-                {
-                    ctx.log(
-                        corin::core::Level::Warn,
-                        &format!(
-                            "observer[{idx}] timed out after {}ms during terminal settlement (session_id={}, run_id={}, seq={})",
-                            TERMINAL_OBSERVER_TIMEOUT.as_millis(),
-                            terminal_envelope.session_id,
-                            terminal_envelope.run_id,
-                            terminal_envelope.seq,
-                        ),
-                    );
-                }
-            }
-        }
+        self.notify_terminal_observers(&terminal_envelope).await;
 
         TerminalDelivery {
             terminal_event_tx: self.terminal_event_tx.take(),
@@ -285,7 +270,26 @@ impl EventSink {
         partial_arguments: Option<Value>,
         budget: &BudgetGuard,
     ) {
-        if self.event_tx.as_ref().is_none_or(|tx| tx.is_closed()) {
+        let tx_closed = self.event_tx.as_ref().is_none_or(|tx| tx.is_closed());
+        if tx_closed && self.observers.is_empty() {
+            return;
+        }
+        if tx_closed {
+            if !self.observers.iter().any(|o| o.wants_model_events()) {
+                return;
+            }
+            self.flush_pending_delta(budget).await;
+            let env = self.wrap(
+                PendingDelta {
+                    turn,
+                    content_index,
+                    kind,
+                    buffer: delta,
+                    partial_arguments,
+                }
+                .into_event(),
+            );
+            self.notify_observers(&env, budget).await;
             return;
         }
 
@@ -349,6 +353,36 @@ impl EventSink {
         }
     }
 
+    async fn notify_terminal_observers(&self, env: &AgentEventEnvelope) {
+        let Some(ctx) = self.ctx.as_ref() else {
+            return;
+        };
+        if self.observers.is_empty() {
+            return;
+        }
+        let is_model_event = matches!(env.event, AgentEvent::ModelEvent { .. });
+        for (idx, obs) in self.observers.iter().enumerate() {
+            if is_model_event && !obs.wants_model_events() {
+                continue;
+            }
+            if tokio::time::timeout(TERMINAL_OBSERVER_TIMEOUT, obs.on_event(ctx, env))
+                .await
+                .is_err()
+            {
+                ctx.log(
+                    corin::core::Level::Warn,
+                    &format!(
+                        "observer[{idx}] timed out after {}ms during terminal settlement (session_id={}, run_id={}, seq={})",
+                        TERMINAL_OBSERVER_TIMEOUT.as_millis(),
+                        env.session_id,
+                        env.run_id,
+                        env.seq,
+                    ),
+                );
+            }
+        }
+    }
+
     async fn notify_observers(&self, env: &AgentEventEnvelope, budget: &BudgetGuard) {
         let Some(ctx) = self.ctx.as_ref() else {
             return;
@@ -356,8 +390,11 @@ impl EventSink {
         if self.observers.is_empty() {
             return;
         }
-        let is_tool_finished = matches!(env.event, AgentEvent::ToolCallFinished { .. });
-        if budget.is_aborted() && !is_tool_finished {
+        let allow_on_abort = matches!(
+            env.event,
+            AgentEvent::ToolCallFinished { .. } | AgentEvent::TurnWithdrawn { .. }
+        );
+        if budget.is_aborted() && !allow_on_abort {
             return;
         }
         let is_model_event = matches!(env.event, AgentEvent::ModelEvent { .. });
@@ -368,7 +405,7 @@ impl EventSink {
             {
                 continue;
             }
-            if is_tool_finished {
+            if allow_on_abort {
                 if tokio::time::timeout(NON_TERMINAL_OBSERVER_TIMEOUT, obs.on_event(ctx, env))
                     .await
                     .is_err()
@@ -810,5 +847,87 @@ mod tests {
             }
             other => panic!("expected coalesced ToolCallDelta, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn event_sink_delivers_hot_deltas_to_observers_even_when_event_tx_closed() {
+        struct RecordingObserver {
+            deltas: corin::core::sync::Mutex<Vec<String>>,
+        }
+        impl RunObserver for RecordingObserver {
+            fn wants_model_events(&self) -> bool {
+                true
+            }
+            fn on_event<'a>(
+                &'a self,
+                _ctx: &'a Ctx,
+                envelope: &'a AgentEventEnvelope,
+            ) -> corin::core::BoxFuture<()> {
+                if let AgentEvent::ModelEvent {
+                    event: AssistantMessageEvent::TextDelta { delta, .. },
+                    ..
+                } = &envelope.event
+                {
+                    self.deltas.lock().push(delta.clone());
+                }
+                Box::pin(async {})
+            }
+        }
+
+        let app = corin::core::App::new();
+        let (tx, rx) = mpsc::channel(4);
+        drop(rx); // Close channel before emitting any hot deltas!
+        let (term_ev_tx, _term_ev_rx) = oneshot::channel();
+        let (term_res_tx, _term_res_rx) = oneshot::channel();
+        let budget = BudgetGuard::new(
+            TurnBudget::default(),
+            CancelToken::new(),
+            None,
+            crate::budget::SoftBudgetConfig::default(),
+        );
+        let obs = Arc::new(RecordingObserver {
+            deltas: corin::core::sync::Mutex::new(Vec::new()),
+        });
+        let mut sink = EventSink::new(
+            "s-obs".to_string(),
+            "r-obs".to_string(),
+            Arc::new(SeqClock(AtomicU64::new(1))),
+            tx,
+            term_ev_tx,
+            term_res_tx,
+        )
+        .with_observers(
+            app.root.clone(),
+            vec![Arc::clone(&obs) as Arc<dyn RunObserver>],
+        );
+
+        sink.emit(
+            AgentEvent::ModelEvent {
+                turn: 1,
+                event: AssistantMessageEvent::TextDelta {
+                    content_index: 0,
+                    delta: "hello ".to_string(),
+                },
+            },
+            &budget,
+        )
+        .await;
+        sink.emit(
+            AgentEvent::ModelEvent {
+                turn: 1,
+                event: AssistantMessageEvent::TextDelta {
+                    content_index: 0,
+                    delta: "observer".to_string(),
+                },
+            },
+            &budget,
+        )
+        .await;
+
+        assert_eq!(
+            obs.deltas.lock().as_slice(),
+            &["hello ".to_string(), "observer".to_string()]
+        );
+        app.close().await;
     }
 }

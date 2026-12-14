@@ -9,6 +9,9 @@ use elfin_ir::{
 /// which falsely turned a single 500 KiB screenshot into ~125k tokens).
 pub(crate) const IMAGE_TOKEN_ESTIMATE: usize = 1_600;
 
+/// Per-message role/framing overhead (chat-template markers, role headers, block delimiters).
+pub(crate) const MESSAGE_FRAMING_TOKENS: usize = 4;
+
 /// Maximum input budget rendered for LLM summarization (head 20% + tail 80% preserving recent
 /// turns and errors rather than dropping the tail).
 pub(crate) const SUMMARY_RENDER_MAX_BYTES: usize = 48_000;
@@ -42,10 +45,13 @@ pub(crate) fn tools_tokens(tools: &[ToolDefinition]) -> usize {
 }
 
 /// Language- and media-aware conservative token estimator:
-/// - ASCII text: ~4 bytes per token;
+/// - Plain ASCII prose: ~4 bytes per token; punctuation-dense code & JSON scale tighter (~3.0–3.3
+///   bytes/token) to avoid systematic under-estimation on diffs, ASTs, and tool schemas;
 /// - Non-ASCII text (CJK, emoji, multi-byte scripts): ~1.5 tokens per Unicode scalar so CJK is
 ///   never under-estimated by raw UTF-8 byte division;
-/// - Images: fixed conservative cost (`IMAGE_TOKEN_ESTIMATE`) instead of raw base64 byte length.
+/// - Images: fixed conservative cost (`IMAGE_TOKEN_ESTIMATE`) instead of raw base64 byte length;
+/// - Per-message framing overhead (`MESSAGE_FRAMING_TOKENS`) and opaque thinking signatures /
+///   encrypted reasoning blobs are included so turn-dense and reasoning sessions never drift.
 pub fn estimate_context_tokens(
     system_prompt: Option<&str>,
     messages: &[Message],
@@ -61,42 +67,52 @@ pub fn estimate_context_tokens(
     tokens
 }
 
+#[inline]
+fn estimate_token_counts(ascii_bytes: usize, ascii_punct: usize, non_ascii_chars: usize) -> usize {
+    let weighted_ascii = ascii_bytes.saturating_add(ascii_punct);
+    weighted_ascii
+        .div_ceil(4)
+        .saturating_add(non_ascii_chars.saturating_mul(3).div_ceil(2))
+}
+
 pub(crate) fn estimate_text_tokens(text: &str) -> usize {
     if text.is_ascii() {
-        return text.len().div_ceil(4);
+        let ascii_punct = text.bytes().filter(u8::is_ascii_punctuation).count();
+        return estimate_token_counts(text.len(), ascii_punct, 0);
     }
-    let bytes = text.as_bytes();
     let mut ascii_bytes = 0usize;
-    for &b in bytes {
+    let mut ascii_punct = 0usize;
+    for &b in text.as_bytes() {
         if b < 0x80 {
             ascii_bytes += 1;
+            if b.is_ascii_punctuation() {
+                ascii_punct += 1;
+            }
         }
     }
     let non_ascii_chars = text.chars().count().saturating_sub(ascii_bytes);
-    ascii_bytes
-        .div_ceil(4)
-        .saturating_add(non_ascii_chars.saturating_mul(3).div_ceil(2))
+    estimate_token_counts(ascii_bytes, ascii_punct, non_ascii_chars)
 }
 
 #[derive(Default)]
 struct JsonTokenByteCounter {
     bytes: usize,
     ascii_bytes: usize,
+    ascii_punct: usize,
     non_ascii_chars: usize,
 }
 
 impl std::io::Write for JsonTokenByteCounter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         self.bytes = self.bytes.saturating_add(buf.len());
-        if buf.is_ascii() {
-            self.ascii_bytes = self.ascii_bytes.saturating_add(buf.len());
-        } else {
-            for &b in buf {
-                if b < 0x80 {
-                    self.ascii_bytes += 1;
-                } else if (b & 0xC0) != 0x80 {
-                    self.non_ascii_chars += 1;
+        for &b in buf {
+            if b < 0x80 {
+                self.ascii_bytes += 1;
+                if b.is_ascii_punctuation() {
+                    self.ascii_punct += 1;
                 }
+            } else if (b & 0xC0) != 0x80 {
+                self.non_ascii_chars += 1;
             }
         }
         Ok(buf.len())
@@ -112,10 +128,11 @@ fn json_value_len_and_tokens(value: &serde_json::Value) -> (usize, usize) {
     if serde_json::to_writer(&mut counter, value).is_err() {
         return (0, 0);
     }
-    let tokens = counter
-        .ascii_bytes
-        .div_ceil(4)
-        .saturating_add(counter.non_ascii_chars.saturating_mul(3).div_ceil(2));
+    let tokens = estimate_token_counts(
+        counter.ascii_bytes,
+        counter.ascii_punct,
+        counter.non_ascii_chars,
+    );
     (counter.bytes, tokens)
 }
 
@@ -139,42 +156,8 @@ pub(crate) fn estimate_user_content_tokens(content: &[UserContent]) -> usize {
         .fold(0usize, usize::saturating_add)
 }
 
-pub(crate) fn estimate_context_blocks_tokens(context_blocks: &[String]) -> usize {
-    context_blocks
-        .iter()
-        .map(|b| estimate_text_tokens(b))
-        .fold(0usize, usize::saturating_add)
-}
-
 pub(crate) fn estimate_message_tokens(msg: &Message) -> usize {
-    match msg {
-        Message::User { content, .. } => estimate_user_content_tokens(content),
-        Message::Assistant(asst) => asst
-            .content
-            .iter()
-            .map(|b| match b {
-                ContentBlock::Text { text, .. } => estimate_text_tokens(text),
-                ContentBlock::Thinking { thinking, .. } => estimate_text_tokens(thinking),
-                ContentBlock::RedactedThinking { data } => data.len().div_ceil(4),
-                ContentBlock::ToolCall {
-                    name,
-                    raw_arguments,
-                    arguments,
-                    ..
-                } => {
-                    let args_tokens = if !raw_arguments.is_empty() {
-                        estimate_text_tokens(raw_arguments)
-                    } else {
-                        estimate_compact_json_tokens(arguments)
-                    };
-                    estimate_text_tokens(name).saturating_add(args_tokens)
-                }
-            })
-            .fold(0usize, usize::saturating_add),
-        Message::ToolResult(tr) => estimate_text_tokens(&tr.tool_name)
-            .saturating_add(estimate_user_content_tokens(&tr.content))
-            .saturating_add(estimate_context_blocks_tokens(&tr.context_blocks)),
-    }
+    message_len_and_tokens(msg).1
 }
 
 pub(crate) struct CalibrationInput<'a> {
@@ -239,7 +222,7 @@ pub(crate) fn message_len_and_tokens(msg: &Message) -> (usize, usize) {
     match msg {
         Message::User { content, .. } => {
             let mut bytes = 0usize;
-            let mut tokens = 0usize;
+            let mut tokens = MESSAGE_FRAMING_TOKENS;
             for item in content {
                 match item {
                     UserContent::Text { text } => {
@@ -256,16 +239,23 @@ pub(crate) fn message_len_and_tokens(msg: &Message) -> (usize, usize) {
         }
         Message::Assistant(asst) => {
             let mut bytes = 0usize;
-            let mut tokens = 0usize;
+            let mut tokens = MESSAGE_FRAMING_TOKENS;
             for block in &asst.content {
                 match block {
                     ContentBlock::Text { text, .. } => {
                         bytes = bytes.saturating_add(text.len());
                         tokens = tokens.saturating_add(estimate_text_tokens(text));
                     }
-                    ContentBlock::Thinking { thinking, .. } => {
-                        bytes = bytes.saturating_add(thinking.len());
-                        tokens = tokens.saturating_add(estimate_text_tokens(thinking));
+                    ContentBlock::Thinking {
+                        thinking,
+                        signature,
+                        ..
+                    } => {
+                        let sig_len = signature.as_deref().map_or(0, str::len);
+                        bytes = bytes.saturating_add(thinking.len()).saturating_add(sig_len);
+                        tokens = tokens
+                            .saturating_add(estimate_text_tokens(thinking))
+                            .saturating_add(sig_len.div_ceil(4));
                     }
                     ContentBlock::RedactedThinking { data } => {
                         bytes = bytes.saturating_add(data.len());
@@ -293,7 +283,8 @@ pub(crate) fn message_len_and_tokens(msg: &Message) -> (usize, usize) {
         }
         Message::ToolResult(tr) => {
             let mut bytes = tr.tool_name.len();
-            let mut tokens = estimate_text_tokens(&tr.tool_name);
+            let mut tokens =
+                MESSAGE_FRAMING_TOKENS.saturating_add(estimate_text_tokens(&tr.tool_name));
             for item in &tr.content {
                 match item {
                     UserContent::Text { text } => {

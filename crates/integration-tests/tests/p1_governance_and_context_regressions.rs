@@ -323,10 +323,12 @@ async fn p1_unified_deadline_before_tool_and_wrapped_error_source_and_spill_fall
     .expect("engine");
 
     let started = Instant::now();
-    let _res = svc
-        .run(RunRequest::user_text("s-timeout", "go"), None)
-        .await
-        .expect("run");
+    let mut req = RunRequest::user_text("s-timeout", "go");
+    req.budget = Some(elfin_ir::TurnBudget {
+        max_wall_time_ms: Some(80),
+        ..Default::default()
+    });
+    let _res = svc.run(req, None).await.expect("run");
     assert!(started.elapsed() < Duration::from_secs(1));
     let snap_t = svc.get_session("s-timeout").await.expect("get_session");
     assert!(snap_t.messages.iter().any(|m| match m {

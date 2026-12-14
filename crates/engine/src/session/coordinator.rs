@@ -17,6 +17,7 @@ use std::sync::Arc;
 struct ActiveRunState {
     run_cancel: CancelToken,
     steer_queue: VecDeque<Vec<UserContent>>,
+    steer_notify: Arc<tokio::sync::Notify>,
     max_steer_queue: usize,
     /// True while this run's session has not yet been created in `SessionStore`, allowing
     /// O(1) capacity admission without looping `store.contains()` under a synchronous mutex.
@@ -62,6 +63,7 @@ type Release =
 pub(crate) struct SessionCoordinator {
     release: Release,
     active: Mutex<HashMap<String, SessionSlot>>,
+    last_models: Mutex<HashMap<String, String>>,
     admission_gate: tokio::sync::Mutex<()>,
 }
 
@@ -70,8 +72,25 @@ impl SessionCoordinator {
         Self {
             release,
             active: Mutex::new(HashMap::new()),
+            last_models: Mutex::new(HashMap::new()),
             admission_gate: tokio::sync::Mutex::new(()),
         }
+    }
+
+    pub(crate) fn record_session_model(&self, session_id: &str, model_alias: &str) {
+        if !model_alias.trim().is_empty() {
+            self.last_models
+                .lock()
+                .insert(session_id.to_string(), model_alias.to_string());
+        }
+    }
+
+    pub(crate) fn last_session_model(&self, session_id: &str) -> Option<String> {
+        self.last_models.lock().get(session_id).cloned()
+    }
+
+    pub(crate) fn clear_session_model(&self, session_id: &str) {
+        self.last_models.lock().remove(session_id);
     }
 
     fn lock_active(&self) -> MutexGuard<'_, HashMap<String, SessionSlot>> {
@@ -120,6 +139,7 @@ impl SessionCoordinator {
                 SessionSlot::Running(ActiveRunState {
                     run_cancel,
                     steer_queue: VecDeque::new(),
+                    steer_notify: Arc::new(tokio::sync::Notify::new()),
                     max_steer_queue: max_steer_queue.max(1),
                     unpersisted: false,
                 }),
@@ -177,6 +197,7 @@ impl SessionCoordinator {
                 SessionSlot::Running(ActiveRunState {
                     run_cancel,
                     steer_queue: VecDeque::new(),
+                    steer_notify: Arc::new(tokio::sync::Notify::new()),
                     max_steer_queue: max_steer_queue.max(1),
                     unpersisted: !exists_in_store,
                 }),
@@ -210,18 +231,29 @@ impl SessionCoordinator {
         session_id: &str,
         content: Vec<UserContent>,
     ) -> EngineResult<SteerOutcome> {
-        let mut active = self.lock_active();
-        let Some(SessionSlot::Running(state)) = active.get_mut(session_id) else {
-            return Err(EngineError::session_not_found(session_id));
+        let (notify, queued) = {
+            let mut active = self.lock_active();
+            let Some(SessionSlot::Running(state)) = active.get_mut(session_id) else {
+                return Err(EngineError::session_not_found(session_id));
+            };
+            if state.steer_queue.len() >= state.max_steer_queue {
+                return Err(EngineError::queue_full(session_id, state.max_steer_queue));
+            }
+            state.steer_queue.push_back(content);
+            (Arc::clone(&state.steer_notify), state.steer_queue.len())
         };
-        if state.steer_queue.len() >= state.max_steer_queue {
-            return Err(EngineError::queue_full(session_id, state.max_steer_queue));
-        }
-        state.steer_queue.push_back(content);
+        notify.notify_one();
         Ok(SteerOutcome {
             accepted: true,
-            queued: state.steer_queue.len(),
+            queued,
         })
+    }
+
+    pub(crate) fn steer_notify(&self, session_id: &str) -> Option<Arc<tokio::sync::Notify>> {
+        match self.lock_active().get(session_id) {
+            Some(SessionSlot::Running(state)) => Some(Arc::clone(&state.steer_notify)),
+            _ => None,
+        }
     }
 
     pub(crate) fn has_pending_steer(&self, session_id: &str) -> bool {

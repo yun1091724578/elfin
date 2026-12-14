@@ -9,6 +9,7 @@ mod settle;
 mod state;
 mod tool_phase;
 mod turn;
+mod turn_context;
 
 pub(crate) use state::{FrozenRunPlan, RunState};
 
@@ -19,7 +20,8 @@ use crate::policy::EnginePolicies;
 use crate::run::journal::SessionJournal;
 use crate::run::settle::{settle_run, RunCounters, Settlement};
 use crate::run::tool_phase::{ToolPhaseConfig, ToolPhaseContext};
-use crate::run::turn::{prepare_run_resources, run_one_turn};
+use crate::run::turn::run_one_turn;
+use crate::run::turn_context::prepare_run_resources;
 use crate::session::{Clock, SessionCoordinator, SessionRunGuard, SessionStore};
 use crate::tools::FrozenToolCatalog;
 use corin::core::{CancelToken, Ctx};
@@ -89,6 +91,9 @@ impl RunExecution {
             compaction_level: 0,
             model_context_window: None,
             model_max_output_tokens: None,
+            model_reasoning: false,
+            active_model_key: None,
+            cached_request_fingerprint: None,
             strip_images: false,
             strip_reasoning: false,
             usage_checkpoint: None,

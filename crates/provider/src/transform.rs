@@ -398,13 +398,18 @@ pub fn transform_messages(messages: &[Message], target_model: &Model) -> Vec<Mes
                                     signature: signature.clone(),
                                     item_id: item_id.clone(),
                                 });
-                            } else if !thinking.trim().is_empty() {
-                                transformed_blocks.push(ContentBlock::Text {
-                                    text: thinking.clone(),
-                                    phase: None,
-                                    item_id: None,
-                                    is_refusal: false,
-                                });
+                            } else {
+                                let trimmed = thinking.trim();
+                                if !trimmed.is_empty() {
+                                    transformed_blocks.push(ContentBlock::Text {
+                                        text: format!(
+                                            "<previous_reasoning>\n{trimmed}\n</previous_reasoning>"
+                                        ),
+                                        phase: None,
+                                        item_id: None,
+                                        is_refusal: false,
+                                    });
+                                }
                             }
                         }
                         ContentBlock::RedactedThinking { data } => {

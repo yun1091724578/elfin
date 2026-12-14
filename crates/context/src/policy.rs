@@ -181,6 +181,9 @@ impl DefaultContextPolicy {
                                 session_id: &envelope.session_id,
                                 run_id: &envelope.run_id,
                                 model_alias: envelope.model_alias.as_deref(),
+                                model_max_output_tokens: envelope.model_max_output_tokens,
+                                model_reasoning: envelope.model_reasoning,
+                                summarizer_model: envelope.summarizer_model.as_deref(),
                                 ctx: &ctx,
                                 cancel: &cancel,
                                 emit_artifact_pointers,
@@ -241,6 +244,9 @@ impl DefaultContextPolicy {
                 session_id: view.session_id.to_string(),
                 run_id: view.run_id.to_string(),
                 model_alias: view.model_alias.map(str::to_string),
+                model_max_output_tokens: view.model_max_output_tokens,
+                model_reasoning: false,
+                summarizer_model: None,
                 system_prompt: view.system_prompt.map(str::to_string),
                 tools: view.tools.to_vec(),
                 tool_choice: view.tool_choice.cloned(),
@@ -296,6 +302,9 @@ impl DefaultContextPolicy {
                 session_id: req.session_id,
                 run_id: req.run_id,
                 model_alias: req.model_alias,
+                model_max_output_tokens: req.model_max_output_tokens,
+                model_reasoning: req.model_reasoning,
+                summarizer_model: req.summarizer_model,
                 system_prompt: req.system_prompt,
                 tools: req.tools,
                 tool_choice: req.tool_choice,
@@ -378,6 +387,9 @@ struct ProjectionEnvelope {
     session_id: String,
     run_id: String,
     model_alias: Option<String>,
+    model_max_output_tokens: Option<u32>,
+    model_reasoning: bool,
+    summarizer_model: Option<String>,
     system_prompt: Option<String>,
     tools: Vec<ToolDefinition>,
     tool_choice: Option<ToolChoice>,
@@ -725,6 +737,16 @@ fn sync_project_stage0_and_1(
         true
     };
 
+    let mut record_prune = |pruned: crate::prune::PruneOutcome| {
+        did_prune = true;
+        pending_artifacts.extend(pruned.artifacts.into_iter().map(|mut art| {
+            art.message_idx = base_offset + art.message_idx - usize::from(has_cp_prefix);
+            art
+        }));
+        let candidate_until = base_offset + pruned.last_folded_idx + 1 - usize::from(has_cp_prefix);
+        new_pruned_until = new_pruned_until.max(candidate_until.min(authoritative_messages.len()));
+    };
+
     if should_run_soft_prune {
         if let Some(pruned) = prune_old_tool_results(
             &mut working,
@@ -734,15 +756,7 @@ fn sync_project_stage0_and_1(
             preview_bytes,
             emit_artifact_pointers,
         ) {
-            did_prune = true;
-            pending_artifacts.extend(pruned.artifacts.into_iter().map(|mut art| {
-                art.message_idx = base_offset + art.message_idx - usize::from(has_cp_prefix);
-                art
-            }));
-            let candidate_until =
-                base_offset + pruned.last_folded_idx + 1 - usize::from(has_cp_prefix);
-            new_pruned_until =
-                new_pruned_until.max(candidate_until.min(authoritative_messages.len()));
+            record_prune(pruned);
         }
     }
 
@@ -791,15 +805,7 @@ fn sync_project_stage0_and_1(
             preview_bytes,
             emit_artifact_pointers,
         ) {
-            did_prune = true;
-            pending_artifacts.extend(pruned.artifacts.into_iter().map(|mut art| {
-                art.message_idx = base_offset + art.message_idx - usize::from(has_cp_prefix);
-                art
-            }));
-            let candidate_until =
-                base_offset + pruned.last_folded_idx + 1 - usize::from(has_cp_prefix);
-            new_pruned_until =
-                new_pruned_until.max(candidate_until.min(authoritative_messages.len()));
+            record_prune(pruned);
         }
         let est_after_aggressive_prune =
             calibrate_tokens(current.tokens.saturating_add(overhead_tokens));
@@ -900,6 +906,9 @@ struct HardCompactEnv<'a> {
     session_id: &'a str,
     run_id: &'a str,
     model_alias: Option<&'a str>,
+    model_max_output_tokens: Option<u32>,
+    model_reasoning: bool,
+    summarizer_model: Option<&'a str>,
     ctx: &'a Ctx,
     cancel: &'a CancelToken,
     emit_artifact_pointers: bool,
@@ -917,15 +926,6 @@ async fn finish_hard_compact(
     CompactionDecision,
     Option<Usage>,
 )> {
-    let HardCompactEnv {
-        session_id,
-        run_id,
-        model_alias,
-        ctx,
-        cancel,
-        emit_artifact_pointers,
-        preserve_checkpoint,
-    } = env;
     let HardCompactPlan {
         working,
         auth_tail,
@@ -942,15 +942,23 @@ async fn finish_hard_compact(
     } = plan;
     let prefix = &working[..cut_idx];
     let (summary_text, summarizer_usage, summarizer_degraded) = match summarizer {
-        Some(s) if !cancel.is_cancelled() => {
+        Some(_) if env.cancel.is_cancelled() => {
+            return Err(crate::error::ContextError::cancelled(
+                "compaction summarizer cancelled",
+            ));
+        }
+        Some(s) => {
             match s
                 .summarize_with_usage(SummarizeRequest {
-                    session_id,
-                    run_id,
-                    model_alias,
+                    session_id: env.session_id,
+                    run_id: env.run_id,
+                    model_alias: env.model_alias,
+                    model_max_output_tokens: env.model_max_output_tokens,
+                    model_reasoning: env.model_reasoning,
+                    summarizer_model: env.summarizer_model,
                     messages: prefix,
-                    ctx,
-                    cancel,
+                    ctx: env.ctx,
+                    cancel: env.cancel,
                 })
                 .await
             {
@@ -959,7 +967,7 @@ async fn finish_hard_compact(
                 _ => (deterministic_prefix_digest(prefix), None, true),
             }
         }
-        _ => (deterministic_prefix_digest(prefix), None, false),
+        None => (deterministic_prefix_digest(prefix), None, false),
     };
     let summary_ts = working.get(cut_idx).map(message_timestamp).unwrap_or(0);
     // Preserve Stage 1's folding watermark across both normal compaction and overflow recovery so
@@ -988,7 +996,7 @@ async fn finish_hard_compact(
     let mut tail_scan = HistoryScan::default();
     for (idx, msg) in auth_tail.into_iter().enumerate() {
         let out_msg = if idx < fold_count {
-            clone_with_fold(&msg, tail_fold_min_bytes, 160, emit_artifact_pointers)
+            clone_with_fold(&msg, tail_fold_min_bytes, 160, env.emit_artifact_pointers)
         } else {
             msg
         };
@@ -1013,7 +1021,7 @@ async fn finish_hard_compact(
             tail_keep_recent,
             tail_fold_min_bytes,
             160,
-            emit_artifact_pointers,
+            env.emit_artifact_pointers,
         ) {
             pending_artifacts.extend(pruned.artifacts.into_iter().map(|mut art| {
                 art.message_idx = new_covered_until.saturating_add(art.message_idx);
@@ -1033,7 +1041,7 @@ async fn finish_hard_compact(
                 .saturating_add(overhead_tokens);
         }
     }
-    if compaction_level >= 1 && !preserve_checkpoint && compacted_bytes >= orig_bytes {
+    if compaction_level >= 1 && !env.preserve_checkpoint && compacted_bytes >= orig_bytes {
         persist_cp = None;
         let step_budget = match compaction_level {
             1 => 1024,
@@ -1053,8 +1061,13 @@ async fn finish_hard_compact(
     pending_artifacts.retain(|art| {
         art.message_idx >= new_covered_until && art.message_idx < effective_pruned_until
     });
-    let failed =
-        persist_folded_artifacts_best_effort(ctx, cancel, session_id, pending_artifacts).await;
+    let failed = persist_folded_artifacts_best_effort(
+        env.ctx,
+        env.cancel,
+        env.session_id,
+        pending_artifacts,
+    )
+    .await;
     if !failed.ids.is_empty() {
         strip_failed_artifact_pointers(&mut compacted, &failed.ids);
         if let Some(earliest_failed) = failed.earliest_authoritative_idx {

@@ -16,6 +16,7 @@ pub const EVENT_AGENT_TOOL_FINISHED: &str = "agent/tool_finished";
 pub const EVENT_AGENT_STEER_APPLIED: &str = "agent/steer_applied";
 pub const EVENT_AGENT_CONTEXT_COMPACTED: &str = "agent/context_compacted";
 pub const EVENT_AGENT_CONTEXT_OVERFLOW_RETRY: &str = "agent/context_overflow_retry";
+pub const EVENT_AGENT_TURN_WITHDRAWN: &str = "agent/turn_withdrawn";
 pub const EVENT_AGENT_RUN_FINISHED: &str = "agent/run_finished";
 
 /// Read-only observer invoked whenever the engine emits a lifecycle (or model) event envelope.
@@ -99,6 +100,7 @@ impl RunObserver for CorinEventObserver {
             AgentEvent::SteerApplied { .. } => Some(EVENT_AGENT_STEER_APPLIED),
             AgentEvent::ContextCompacted { .. } => Some(EVENT_AGENT_CONTEXT_COMPACTED),
             AgentEvent::ContextOverflowRetry { .. } => Some(EVENT_AGENT_CONTEXT_OVERFLOW_RETRY),
+            AgentEvent::TurnWithdrawn { .. } => Some(EVENT_AGENT_TURN_WITHDRAWN),
             AgentEvent::RunCompleted { .. }
             | AgentEvent::RunBudgetExceeded { .. }
             | AgentEvent::RunCancelled { .. }

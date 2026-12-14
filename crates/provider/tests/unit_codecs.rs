@@ -184,14 +184,17 @@ fn transform_messages_preserves_same_model_and_converts_cross_provider() {
     }
 
     // 2. Cross provider (Anthropic -> OpenAI Completions):
-    //    - thinking downgraded to Text (no signature)
+    //    - thinking downgraded to Text wrapped in `<previous_reasoning>` (no signature)
     //    - redacted_thinking dropped
     //    - long_id normalized <= 40 chars consistently on both ToolCall and ToolResult
     let cross = transform_messages(&history, &gpt);
     let expected_id = normalize_tool_call_id(long_id, &Api::OpenAiCompletions);
     assert!(expected_id.len() <= 40);
     if let Message::Assistant(a) = &cross[1] {
-        assert!(matches!(&a.content[0], ContentBlock::Text { text, .. } if text == "let me check"));
+        assert!(matches!(
+            &a.content[0],
+            ContentBlock::Text { text, .. } if text == "<previous_reasoning>\nlet me check\n</previous_reasoning>"
+        ));
         assert!(!a
             .content
             .iter()
@@ -1538,7 +1541,9 @@ fn a8b_deepseek_synthetic_user_marker_preserves_same_turn_reasoning_content() {
                 true,
                 2,
             )),
-            // Engine-injected synthetic recovery marker MUST NOT strip step 1's reasoning_content!
+            // Emitted wire `role: "user"` recovery marker establishes a new wire user turn
+            // boundary, so step 1 (before it) drops `reasoning_content` while step 2 (after it)
+            // preserves its `reasoning_content` — staying 100% synchronized with server boundaries.
             Message::synthetic_user_text(
                 "<tool_call_truncated>retry smaller</tool_call_truncated>",
                 3,
@@ -1570,7 +1575,11 @@ fn a8b_deepseek_synthetic_user_marker_preserves_same_turn_reasoning_content() {
         )
         .unwrap();
     let msgs = built.payload["messages"].as_array().unwrap();
-    assert_eq!(msgs[1]["reasoning_content"], "step 1 thought");
+    assert!(
+        msgs[1].get("reasoning_content").is_none(),
+        "assistant before wire user boundary must drop reasoning_content: {:?}",
+        msgs[1]
+    );
     assert_eq!(msgs[4]["reasoning_content"], "step 2 thought");
 }
 

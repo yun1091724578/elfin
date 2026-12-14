@@ -87,6 +87,13 @@ pub struct ContextPrepareRequest {
     pub model_context_window: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_max_output_tokens: Option<u32>,
+    /// Whether the active target model is a reasoning model (guides summarizer reasoning
+    /// suppression and token budgeting during hard compaction).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub model_reasoning: bool,
+    /// Optional dedicated model alias used exclusively for compaction summarization calls.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summarizer_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_prompt: Option<String>,
     pub messages: Vec<Message>,
@@ -113,6 +120,14 @@ pub struct ContextPrepareResponse {
     /// Optional token/USD usage billed by an LLM compaction summarizer during `prepare`/`on_overflow`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summarizer_usage: Option<Usage>,
+}
+
+impl ContextPrepareResponse {
+    /// Returns `true` when hard compaction fell back from an LLM summarizer to the deterministic
+    /// prefix digest (SSOT delegated to `self.decision.summarizer_degraded`).
+    pub fn summarizer_degraded(&self) -> bool {
+        self.decision.summarizer_degraded
+    }
 }
 
 /// Wire request for `"context@1::on_overflow"`.

@@ -429,6 +429,8 @@ async fn corin_context_plugin_prepare_overflow_estimate_volatile_and_summarizer(
                 model_alias: Some("m".to_string()),
                 model_context_window: None,
                 model_max_output_tokens: None,
+                model_reasoning: false,
+                summarizer_model: None,
                 system_prompt: Some("sys".to_string()),
                 messages: msgs.clone(),
                 compaction_checkpoint: None,
@@ -462,6 +464,8 @@ async fn corin_context_plugin_prepare_overflow_estimate_volatile_and_summarizer(
                     model_alias: Some("m".to_string()),
                     model_context_window: None,
                     model_max_output_tokens: None,
+                    model_reasoning: false,
+                    summarizer_model: None,
                     system_prompt: Some("sys".to_string()),
                     messages: msgs,
                     compaction_checkpoint: None,
@@ -523,6 +527,8 @@ async fn folded_min_bytes_pinned_across_hot_reload_preserves_frozen_prefix() {
             model_alias: None,
             model_context_window: None,
             model_max_output_tokens: None,
+            model_reasoning: false,
+            summarizer_model: None,
             system_prompt: None,
             messages: msgs.clone(),
             compaction_checkpoint: None,
@@ -557,6 +563,8 @@ async fn folded_min_bytes_pinned_across_hot_reload_preserves_frozen_prefix() {
             model_alias: None,
             model_context_window: None,
             model_max_output_tokens: None,
+            model_reasoning: false,
+            summarizer_model: None,
             system_prompt: None,
             messages: msgs2,
             compaction_checkpoint: Some(cp),
@@ -731,4 +739,467 @@ async fn micro_compact_hysteresis_batches_prefix_advances_without_per_turn_thras
         "expected coarse batched advances (1..=4 across 12 turns), got {advance_count}"
     );
     app.close().await;
+}
+
+#[tokio::test]
+async fn reasoning_compaction_disables_reasoning_raises_budget_sets_cache_key_and_tracks_degradation(
+) {
+    use corin::core::sync::Mutex;
+    use corin::core::{BoxFuture, CallContext, Ctx, Dyn, ExternService};
+    use elfin_context::REASONING_MIN_SUMMARY_TOKENS;
+    use elfin_ir::{ModelRef, ProviderCallRequest};
+
+    struct CapturingProvider {
+        captured: Arc<Mutex<Vec<ProviderCallRequest>>>,
+        return_empty_text: bool,
+    }
+    impl ExternService for CapturingProvider {
+        fn service(&self) -> &str {
+            "provider"
+        }
+        fn version(&self) -> u32 {
+            1
+        }
+        fn methods(&self) -> Vec<String> {
+            vec!["complete".to_string()]
+        }
+        fn call(
+            &self,
+            _call_ctx: CallContext,
+            _method: String,
+            args: Config,
+        ) -> BoxFuture<corin::core::Result<Config>> {
+            let req: ProviderCallRequest = serde_json::from_value(args).expect("provider req");
+            self.captured.lock().push(req);
+            let empty = self.return_empty_text;
+            Box::pin(async move {
+                let content = if empty {
+                    vec![ContentBlock::Thinking {
+                        thinking: "reasoning consumed entire output budget".to_string(),
+                        signature: None,
+                        item_id: None,
+                    }]
+                } else {
+                    vec![ContentBlock::Text {
+                        text: "1. Goals\nKeep fixing\n4. Failed Approaches / Dead Ends\nTried X"
+                            .to_string(),
+                        phase: None,
+                        item_id: None,
+                        is_refusal: false,
+                    }]
+                };
+                let msg = AssistantMessage {
+                    content,
+                    api: Api::OpenAiCompletions,
+                    provider: "p".to_string(),
+                    model: "r1".to_string(),
+                    usage: Usage {
+                        input: 50,
+                        output: 20,
+                        total_tokens: 70,
+                        ..Usage::default()
+                    },
+                    stop_reason: StopReason::Stop,
+                    error_message: None,
+                    response_id: None,
+                    timestamp: 1,
+                };
+                Ok(serde_json::to_value(&msg).unwrap())
+            })
+        }
+    }
+
+    struct CapturingPlugin(Arc<CapturingProvider>);
+    impl Plugin for CapturingPlugin {
+        fn name(&self) -> &str {
+            "capturing-provider"
+        }
+        fn apply(&self, ctx: Ctx, _config: Config) -> BoxFuture<corin::core::Result<()>> {
+            let svc = Arc::clone(&self.0);
+            Box::pin(async move {
+                ctx.provide(
+                    "provider@1",
+                    Dyn::shared(Arc::clone(&svc)).with_adapter(svc),
+                )?;
+                Ok(())
+            })
+        }
+    }
+
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let app = App::new();
+    app.plugin(
+        Arc::new(CapturingPlugin(Arc::new(CapturingProvider {
+            captured: Arc::clone(&captured),
+            return_empty_text: false,
+        }))),
+        Config::Null,
+    )
+    .await
+    .unwrap();
+    app.plugin(
+        Arc::new(ContextPlugin::new()),
+        json!({
+            "soft_prune_tokens": 120,
+            "hard_compact_tokens": 240,
+            "keep_recent_tool_results": 1,
+            "keep_recent_messages": 2,
+            "folded_result_min_bytes": 128,
+            "auto_summarize": true
+        }),
+    )
+    .await
+    .unwrap();
+
+    let client = elfin_contracts::ContextContractClient::new(&app.root);
+    let msgs = vec![
+        Message::user_text("goal ".repeat(120)),
+        make_tool_asst("c1", "read_file"),
+        make_tr("c1", "read_file", "A".repeat(1_200)),
+        Message::user_text("step 2 ".repeat(120)),
+        Message::user_text("latest"),
+    ];
+
+    // 1. Reasoning model without dedicated summarizer_model: disable_reasoning=true, headroom >= 8192, stable cache_key, dead-ends section.
+    let r1 = client
+        .prepare(ContextPrepareRequest {
+            session_id: "sess-r1".to_string(),
+            run_id: "run-1".to_string(),
+            turn: 1,
+            model_alias: Some("deepseek-r1".to_string()),
+            model_context_window: Some(128_000),
+            model_max_output_tokens: Some(64_000),
+            model_reasoning: true,
+            summarizer_model: None,
+            system_prompt: Some("sys".to_string()),
+            messages: msgs.clone(),
+            compaction_checkpoint: None,
+            tools: Vec::new(),
+            tool_choice: None,
+            compaction_level: 0,
+            usage_checkpoint: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(r1.decision.stage, CompactionStage::HardCompact);
+    assert!(!r1.summarizer_degraded());
+
+    // 2. Reasoning model with smaller model_max_output_tokens caps summary max_tokens cleanly.
+    let _r2 = client
+        .prepare(ContextPrepareRequest {
+            session_id: "sess-r1".to_string(),
+            run_id: "run-2".to_string(),
+            turn: 2,
+            model_alias: Some("small-reasoner".to_string()),
+            model_context_window: Some(128_000),
+            model_max_output_tokens: Some(4_096),
+            model_reasoning: true,
+            summarizer_model: None,
+            system_prompt: Some("sys".to_string()),
+            messages: msgs.clone(),
+            compaction_checkpoint: None,
+            tools: Vec::new(),
+            tool_choice: None,
+            compaction_level: 0,
+            usage_checkpoint: None,
+        })
+        .await
+        .unwrap();
+
+    // 3. Dedicated summarizer_model preferred when configured.
+    let _r3 = client
+        .prepare(ContextPrepareRequest {
+            session_id: "sess-r1".to_string(),
+            run_id: "run-3".to_string(),
+            turn: 3,
+            model_alias: Some("deepseek-r1".to_string()),
+            model_context_window: Some(128_000),
+            model_max_output_tokens: Some(64_000),
+            model_reasoning: true,
+            summarizer_model: Some("deepseek-chat".to_string()),
+            system_prompt: Some("sys".to_string()),
+            messages: msgs.clone(),
+            compaction_checkpoint: None,
+            tools: Vec::new(),
+            tool_choice: None,
+            compaction_level: 0,
+            usage_checkpoint: None,
+        })
+        .await
+        .unwrap();
+
+    {
+        let reqs = captured.lock();
+        assert_eq!(reqs.len(), 3);
+        assert!(reqs[0].options.disable_reasoning);
+        assert_eq!(
+            reqs[0].options.max_tokens,
+            Some(REASONING_MIN_SUMMARY_TOKENS)
+        );
+        assert_eq!(
+            reqs[0].options.cache_key.as_deref(),
+            Some("compact:sess-r1")
+        );
+        assert!(reqs[0]
+            .context
+            .system_prompt
+            .as_deref()
+            .unwrap()
+            .contains("Failed Approaches / Dead Ends"));
+        assert_eq!(reqs[1].options.max_tokens, Some(4_096));
+        assert!(reqs[1].options.disable_reasoning);
+        assert!(matches!(
+            reqs[2].model.as_ref(),
+            Some(ModelRef::Alias(alias)) if alias == "deepseek-chat"
+        ));
+        assert_eq!(reqs[2].options.max_tokens, Some(2048));
+        assert_eq!(
+            reqs[2].options.cache_key.as_deref(),
+            Some("compact:sess-r1")
+        );
+    }
+    app.close().await;
+
+    // 4. Empty text (thinking-only) summarizer response degrades visibly (`summarizer_degraded = true`).
+    let app_deg = App::new();
+    app_deg
+        .plugin(
+            Arc::new(CapturingPlugin(Arc::new(CapturingProvider {
+                captured: Arc::new(Mutex::new(Vec::new())),
+                return_empty_text: true,
+            }))),
+            Config::Null,
+        )
+        .await
+        .unwrap();
+    app_deg
+        .plugin(
+            Arc::new(ContextPlugin::new()),
+            json!({
+                "soft_prune_tokens": 120,
+                "hard_compact_tokens": 240,
+                "keep_recent_tool_results": 1,
+                "keep_recent_messages": 2,
+                "folded_result_min_bytes": 128,
+                "auto_summarize": true
+            }),
+        )
+        .await
+        .unwrap();
+    let deg_client = elfin_contracts::ContextContractClient::new(&app_deg.root);
+    let deg_resp = deg_client
+        .prepare(ContextPrepareRequest {
+            session_id: "sess-deg".to_string(),
+            run_id: "run-deg".to_string(),
+            turn: 1,
+            model_alias: Some("deepseek-r1".to_string()),
+            model_context_window: None,
+            model_max_output_tokens: Some(64_000),
+            model_reasoning: true,
+            summarizer_model: None,
+            system_prompt: None,
+            messages: msgs,
+            compaction_checkpoint: None,
+            tools: Vec::new(),
+            tool_choice: None,
+            compaction_level: 0,
+            usage_checkpoint: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(deg_resp.decision.stage, CompactionStage::HardCompact);
+    assert!(
+        deg_resp.summarizer_degraded(),
+        "empty thinking-only summary must set summarizer_degraded = true"
+    );
+    app_deg.close().await;
+}
+
+#[tokio::test]
+async fn typed_context_blocks_survive_micro_compact_and_hard_compaction_untouched() {
+    let policy = DefaultContextPolicy::new(ContextPolicyConfig {
+        soft_prune_tokens: 400,
+        hard_compact_tokens: 1_500,
+        keep_recent_tool_results: 1,
+        keep_recent_messages: 3,
+        folded_result_min_bytes: 128,
+        max_overflow_retries: 2,
+    });
+    let app = App::new();
+    let cancel = CancelToken::new();
+
+    let guidance_old = "[project guidance: crates/a/AGENTS.md]\nNever touch legacy API.";
+    let guidance_tail = "[project guidance: crates/b/AGENTS.md]\nAlways run clippy.";
+    let mut msgs = vec![
+        Message::user_text("start"),
+        make_tool_asst("tc_1", "read_file"),
+        Message::ToolResult(
+            ToolResultMessage::new(
+                "tc_1",
+                "read_file",
+                vec![UserContent::text("A".repeat(1_200))],
+                false,
+                10,
+            )
+            .with_context_blocks(vec![guidance_old.to_string()]),
+        ),
+        make_tool_asst("tc_2", "read_file"),
+        Message::ToolResult(
+            ToolResultMessage::new(
+                "tc_2",
+                "read_file",
+                vec![UserContent::text("B".repeat(1_200))],
+                false,
+                20,
+            )
+            .with_context_blocks(vec![guidance_tail.to_string()]),
+        ),
+    ];
+
+    // Stage 1: microCompact folds tc_1 content while keeping its context_blocks intact.
+    let micro = policy
+        .prepare_context(ContextView {
+            session_id: "s-ctx-blocks",
+            run_id: "r1",
+            turn: 1,
+            model_alias: None,
+            model_context_window: None,
+            model_max_output_tokens: None,
+            system_prompt: None,
+            messages: &msgs,
+            compaction_checkpoint: None,
+            tools: &[],
+            tool_choice: None,
+            compaction_level: 0,
+            usage_checkpoint: None,
+            ctx: &app.root,
+            cancel: &cancel,
+        })
+        .await
+        .unwrap();
+    assert_eq!(micro.decision.stage, CompactionStage::MicroPrune);
+    let micro_cp = micro.new_checkpoint.expect("micro checkpoint");
+    let Message::ToolResult(folded_tr) = &micro.context.messages[2] else {
+        panic!("expected folded ToolResult");
+    };
+    assert_eq!(folded_tr.context_blocks, vec![guidance_old.to_string()]);
+    assert!(matches!(
+        &folded_tr.content[0],
+        UserContent::Text { text } if text.starts_with("[pruned old tool_result for `read_file`")
+    ));
+
+    // Grow history to trigger Stage 2 HardCompact while keeping tc_tail (with context_blocks) in tail.
+    for i in 3..6 {
+        msgs.push(Message::user_text(format!(
+            "turn {i} {}",
+            "U".repeat(1_400)
+        )));
+    }
+    msgs.push(make_tool_asst("tc_tail", "read_file"));
+    msgs.push(Message::ToolResult(
+        ToolResultMessage::new(
+            "tc_tail",
+            "read_file",
+            vec![UserContent::text("T".repeat(1_200))],
+            false,
+            99,
+        )
+        .with_context_blocks(vec![guidance_tail.to_string()]),
+    ));
+    msgs.push(Message::user_text("continue"));
+
+    let hard = policy
+        .prepare_context(ContextView {
+            session_id: "s-ctx-blocks",
+            run_id: "r1",
+            turn: 2,
+            model_alias: None,
+            model_context_window: None,
+            model_max_output_tokens: None,
+            system_prompt: None,
+            messages: &msgs,
+            compaction_checkpoint: Some(&micro_cp),
+            tools: &[],
+            tool_choice: None,
+            compaction_level: 0,
+            usage_checkpoint: None,
+            ctx: &app.root,
+            cancel: &cancel,
+        })
+        .await
+        .unwrap();
+    assert_eq!(hard.decision.stage, CompactionStage::HardCompact);
+    let tail_tr = hard
+        .context
+        .messages
+        .iter()
+        .find_map(|m| match m {
+            Message::ToolResult(tr) if tr.tool_call_id == "tc_tail" => Some(tr),
+            _ => None,
+        })
+        .expect("tc_tail must survive in hard-compacted tail");
+    assert_eq!(
+        tail_tr.context_blocks,
+        vec![guidance_tail.to_string()],
+        "typed context_blocks must survive hard compaction untouched"
+    );
+    app.close().await;
+}
+
+#[test]
+fn token_estimator_counts_thinking_signatures_framing_context_blocks_and_dense_code() {
+    use elfin_context::estimate_context_tokens;
+
+    let sig = "E".repeat(800);
+    let with_sig = Message::Assistant(AssistantMessage {
+        content: vec![ContentBlock::Thinking {
+            thinking: "ok".to_string(),
+            signature: Some(sig),
+            item_id: None,
+        }],
+        api: Api::OpenAiResponses,
+        provider: "openai".to_string(),
+        model: "o3".to_string(),
+        usage: Usage::default(),
+        stop_reason: StopReason::Stop,
+        error_message: None,
+        response_id: None,
+        timestamp: 1,
+    });
+    let without_sig = Message::Assistant(AssistantMessage {
+        content: vec![ContentBlock::Thinking {
+            thinking: "ok".to_string(),
+            signature: None,
+            item_id: None,
+        }],
+        api: Api::OpenAiResponses,
+        provider: "openai".to_string(),
+        model: "o3".to_string(),
+        usage: Usage::default(),
+        stop_reason: StopReason::Stop,
+        error_message: None,
+        response_id: None,
+        timestamp: 1,
+    });
+    assert_eq!(
+        estimate_context_tokens(None, &[with_sig], &[]),
+        estimate_context_tokens(None, &[without_sig], &[]) + 200
+    );
+
+    // Per-message role/framing overhead scales with message count even for empty messages.
+    let empty_1 = estimate_context_tokens(None, &[Message::user_text("")], &[]);
+    let empty_5 = estimate_context_tokens(None, &vec![Message::user_text(""); 5], &[]);
+    assert!(empty_1 >= 4, "expected >= 4 framing tokens, got {empty_1}");
+    assert_eq!(empty_5, empty_1 * 5);
+
+    // Punctuation-dense code / JSON estimates tighter chars/token than equal-length plain prose.
+    let code = r#"{"path":"src/lib.rs","fn":"pub fn f(x: &[u8]) -> Result<Vec<u8>, Err> { Ok(x.to_vec()) }"}"#
+        .repeat(4);
+    let prose = "a".repeat(code.len());
+    let code_tokens = estimate_context_tokens(None, &[Message::user_text(code)], &[]);
+    let prose_tokens = estimate_context_tokens(None, &[Message::user_text(prose)], &[]);
+    assert!(
+        code_tokens > prose_tokens,
+        "dense code/JSON ({code_tokens}) must exceed equal-length plain prose ({prose_tokens})"
+    );
 }

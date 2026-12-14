@@ -133,6 +133,7 @@ async fn t1_jsonl_incremental_append_cas_conflict_tri_state_prompt_and_listing()
                 messages: vec![Message::user_text("msg 1")],
                 set_compaction: None,
                 set_usage_checkpoint: None,
+                set_recovery: None,
             },
         )
         .unwrap();
@@ -156,6 +157,7 @@ async fn t1_jsonl_incremental_append_cas_conflict_tri_state_prompt_and_listing()
                 messages: vec![Message::user_text("msg 2")],
                 set_compaction: Some(Some(cp.clone())),
                 set_usage_checkpoint: None,
+                set_recovery: None,
             },
         )
         .unwrap();
@@ -177,6 +179,7 @@ async fn t1_jsonl_incremental_append_cas_conflict_tri_state_prompt_and_listing()
                 messages: vec![Message::user_text("msg 3")],
                 set_compaction: Some(None),
                 set_usage_checkpoint: None,
+                set_recovery: None,
             },
         )
         .unwrap();
@@ -202,6 +205,7 @@ async fn t1_jsonl_incremental_append_cas_conflict_tri_state_prompt_and_listing()
                 messages: vec![Message::user_text("stale write")],
                 set_compaction: None,
                 set_usage_checkpoint: None,
+                set_recovery: None,
             },
         )
         .unwrap_err();
@@ -217,6 +221,7 @@ async fn t1_jsonl_incremental_append_cas_conflict_tri_state_prompt_and_listing()
             messages: vec![Message::user_text("lowercase")],
             set_compaction: None,
             set_usage_checkpoint: None,
+            set_recovery: None,
         },
     )
     .unwrap();
@@ -229,6 +234,7 @@ async fn t1_jsonl_incremental_append_cas_conflict_tri_state_prompt_and_listing()
             messages: vec![Message::user_text("safe")],
             set_compaction: None,
             set_usage_checkpoint: None,
+            set_recovery: None,
         },
     )
     .unwrap();
@@ -278,6 +284,7 @@ async fn t2_fail_closed_config_corrupt_jsonl_and_opt_in_tail_salvage() {
                 messages: vec![Message::user_text("valid turn 1")],
                 set_compaction: None,
                 set_usage_checkpoint: None,
+                set_recovery: None,
             },
         )
         .unwrap();
@@ -344,6 +351,7 @@ async fn t2_fail_closed_config_corrupt_jsonl_and_opt_in_tail_salvage() {
                 messages: vec![Message::user_text("recovered turn 2")],
                 set_compaction: None,
                 set_usage_checkpoint: None,
+                set_recovery: None,
             },
         )
         .unwrap();
@@ -586,6 +594,7 @@ async fn t4_concurrent_multi_instance_cas_never_corrupts_and_call_cancel_propaga
                 messages: vec![Message::user_text("init")],
                 set_compaction: None,
                 set_usage_checkpoint: None,
+                set_recovery: None,
             },
         )
         .unwrap();
@@ -610,6 +619,7 @@ async fn t4_concurrent_multi_instance_cas_never_corrupts_and_call_cancel_propaga
                             messages: vec![Message::user_text(format!("w{worker_id}-s{step}"))],
                             set_compaction: None,
                             set_usage_checkpoint: None,
+                            set_recovery: None,
                         },
                     ) {
                         Ok(_) => break,
@@ -838,6 +848,7 @@ async fn t6_p0_jsonl_framing_concurrent_scan_and_oversized_header() {
                 messages: vec![Message::user_text("hello")],
                 set_compaction: None,
                 set_usage_checkpoint: None,
+                set_recovery: None,
             },
         )
         .unwrap();
@@ -864,6 +875,7 @@ async fn t6_p0_jsonl_framing_concurrent_scan_and_oversized_header() {
                 messages: vec![Message::user_text("recovered")],
                 set_compaction: None,
                 set_usage_checkpoint: None,
+                set_recovery: None,
             },
         )
         .unwrap();
@@ -883,6 +895,7 @@ async fn t6_p0_jsonl_framing_concurrent_scan_and_oversized_header() {
                 messages: vec![Message::user_text("one")],
                 set_compaction: None,
                 set_usage_checkpoint: None,
+                set_recovery: None,
             },
         )
         .unwrap();
@@ -910,6 +923,7 @@ async fn t6_p0_jsonl_framing_concurrent_scan_and_oversized_header() {
                 messages: vec![Message::user_text("two")],
                 set_compaction: None,
                 set_usage_checkpoint: None,
+                set_recovery: None,
             },
         )
         .unwrap();
@@ -957,6 +971,7 @@ async fn t6_p0_jsonl_framing_concurrent_scan_and_oversized_header() {
                         messages: vec![Message::user_text("x")],
                         set_compaction: None,
                         set_usage_checkpoint: None,
+                        set_recovery: None,
                     },
                 )
                 .unwrap();
@@ -1075,6 +1090,7 @@ async fn artifact_put_read_dedup_pagination_cleanup_and_usage_checkpoint_persist
                 messages: vec![Message::user_text("hello")],
                 set_compaction: None,
                 set_usage_checkpoint: Some(Some(uc.clone())),
+                set_recovery: None,
             },
         })
         .await
@@ -1200,6 +1216,7 @@ async fn artifact_put_read_dedup_pagination_cleanup_and_usage_checkpoint_persist
                 messages: vec![Message::user_text("evict me")],
                 set_compaction: None,
                 set_usage_checkpoint: None,
+                set_recovery: None,
             },
         })
         .await

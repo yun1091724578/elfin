@@ -31,5 +31,5 @@ pub use elfin_ir::{
     SessionAppend, SessionAppendRequest, SessionAppendResponse, SessionContainsRequest,
     SessionContainsResponse, SessionCountResponse, SessionEvictIdleRequest,
     SessionEvictIdleResponse, SessionListResponse, SessionLoadRequest, SessionRecord,
-    SessionResetRequest, SessionResetResponse, SESSION_SERVICE_KEY,
+    SessionRecoveryState, SessionResetRequest, SessionResetResponse, SESSION_SERVICE_KEY,
 };

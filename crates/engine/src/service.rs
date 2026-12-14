@@ -12,17 +12,19 @@ use crate::session::{
 };
 pub use crate::stream_bridge::EngineEventStream;
 use crate::stream_bridge::{drive_engine_contract_stream, EngineStreamDropGuard};
-use corin::core::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
+use corin::core::sync::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use corin::core::{
     current_correlation_id, CallContext, CancelToken, Ctx, ErrorPayload, Fiber, SpawnScopedError,
     StreamSink,
 };
 use elfin_contracts::EngineContract;
 use elfin_ir::{
-    CancelOutcome, CancelRequest, RunRequest, RunResult, SessionDeleteRequest,
-    SessionDeleteResponse, SessionForkRequest, SessionListResponse, SessionRequest,
-    SessionResetResponse, SessionSnapshot, SteerOutcome, SteerRequest,
+    AgentEvent, AgentEventEnvelope, CancelOutcome, CancelRequest, CompactionStage, Message,
+    RunRequest, RunResult, SessionDeleteRequest, SessionDeleteResponse, SessionForkRequest,
+    SessionListResponse, SessionRecord, SessionRequest, SessionResetResponse, SessionSnapshot,
+    SteerOutcome, SteerRequest, Usage, AGENT_EVENT_SCHEMA_VERSION,
 };
+use std::collections::HashMap;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
@@ -56,6 +58,7 @@ pub struct EngineService {
     clock: Arc<dyn Clock>,
     run_id_gen: Arc<dyn RunIdGenerator>,
     policies: EnginePolicies,
+    compaction_usage: Mutex<HashMap<String, Usage>>,
     pub(crate) run_prompt: Option<crate::RunPrompt>,
 }
 
@@ -145,8 +148,18 @@ impl EngineService {
             clock,
             run_id_gen,
             policies,
+            compaction_usage: Mutex::new(HashMap::new()),
             run_prompt: None,
         })
+    }
+
+    /// Cumulative token/cost usage billed by manual `/compact` summarizer calls for `session_id`.
+    pub fn session_compaction_usage(&self, session_id: &str) -> Usage {
+        self.compaction_usage
+            .lock()
+            .get(session_id)
+            .cloned()
+            .unwrap_or_default()
     }
 
     fn read_cfg(&self) -> RwLockReadGuard<'_, EnginePluginConfig> {
@@ -274,6 +287,10 @@ impl EngineService {
             .or_else(|| req.provider_options.correlation_id.clone());
 
         let effective_model = req.model.or(cfg.default_model);
+        if let Some(ref model_alias) = effective_model {
+            self.coordinator
+                .record_session_model(&req.session_id, model_alias);
+        }
         let effective_budget = req.budget.unwrap_or(cfg.default_budget);
         let effective_tool_timeout = req
             .tool_timeout_ms
@@ -436,37 +453,67 @@ impl EngineService {
             return Ok(format!("session `{session_id}` is empty"));
         }
         let cfg = self.config();
-        let live_default_model = if self.ctx.get(elfin_ir::PROVIDER_SERVICE_KEY).is_some() {
-            let client = elfin_contracts::ProviderContractClient::new(&self.ctx).with_options(
-                corin::core::CallOptions::new().with_cancel(store_ctx.cancel.clone()),
-            );
-            client
-                .list_models()
-                .await
-                .ok()
-                .and_then(|models| models.into_iter().find(|m| m.is_default).map(|m| m.alias))
-        } else {
-            None
+        let resolved_model = self
+            .resolve_compaction_model(session_id, &record, &cfg, &store_ctx.cancel)
+            .await;
+        let catalog = match crate::tools::snapshot_tool_catalog(
+            &self.ctx,
+            &store_ctx.cancel,
+            cfg.read_only_mode,
+        )
+        .await
+        {
+            Ok(cat) => cat,
+            Err(err) if err.kind == crate::error::EngineErrorKind::Cancelled => return Err(err),
+            Err(_) => crate::tools::FrozenToolCatalog::empty(false),
         };
-        let effective_model = live_default_model.or_else(|| cfg.default_model.clone());
         let view = crate::policy::ContextView {
             session_id,
             run_id: "manual-compact",
             turn: 1,
-            model_alias: effective_model.as_deref(),
-            model_context_window: None,
-            model_max_output_tokens: None,
+            model_alias: resolved_model.alias.as_deref(),
+            model_context_window: resolved_model.context_window,
+            model_max_output_tokens: resolved_model.max_output_tokens,
+            model_reasoning: resolved_model.reasoning,
+            summarizer_model: None,
             system_prompt: record.system_prompt.as_deref(),
             messages: &record.messages,
             compaction_checkpoint: record.compaction.as_ref(),
-            tools: &[],
+            tools: &catalog.definitions,
             tool_choice: None,
             compaction_level: 0,
-            usage_checkpoint: None,
+            usage_checkpoint: record.usage_checkpoint.as_ref(),
             ctx: &self.ctx,
             cancel: &store_ctx.cancel,
         };
         if let Some(prepared) = self.policies.context.compact_context(view).await? {
+            if let Some(usage) = &prepared.summarizer_usage {
+                let mut map = self.compaction_usage.lock();
+                map.entry(session_id.to_string())
+                    .or_default()
+                    .saturating_add_assign(usage);
+            }
+            let summarizer_degraded = prepared.summarizer_degraded();
+            if prepared.decision.stage != CompactionStage::None || prepared.new_checkpoint.is_some()
+            {
+                let env = AgentEventEnvelope {
+                    v: AGENT_EVENT_SCHEMA_VERSION,
+                    seq: 1,
+                    ts_ms: self.clock.now_ms(),
+                    session_id: session_id.to_string(),
+                    run_id: "manual-compact".to_string(),
+                    event: AgentEvent::ContextCompacted {
+                        turn: 1,
+                        stage: prepared.decision.stage,
+                        cut_at: prepared.decision.cut_at,
+                        tokens_before: prepared.decision.tokens_before,
+                        tokens_after: prepared.decision.tokens_after,
+                        compaction_level: prepared.decision.compaction_level,
+                        summarizer_degraded,
+                    },
+                };
+                self.notify_compaction_observers(&env).await;
+            }
             if let Some(cp) = prepared.new_checkpoint {
                 let delta = elfin_ir::SessionAppend {
                     instance: record.instance,
@@ -474,13 +521,33 @@ impl EngineService {
                     messages: Vec::new(),
                     set_compaction: Some(Some(cp.clone())),
                     set_usage_checkpoint: Some(None),
+                    set_recovery: None,
                 };
                 let _ = self
                     .store
                     .append_with_ctx(session_id, record.version, delta, &store_ctx)
                     .await?;
+                let degraded_note = if summarizer_degraded {
+                    ", summarizer degraded"
+                } else {
+                    ""
+                };
+                let usage_note = prepared
+                    .summarizer_usage
+                    .as_ref()
+                    .filter(|u| u.prompt_tokens() > 0 || u.output > 0 || u.cost.is_some())
+                    .map(|u| match u.cost.as_ref() {
+                        Some(c) if c.total.is_finite() && c.total > 0.0 => format!(
+                            ", summarizer {}in/{}out tok (${:.4})",
+                            u.prompt_tokens(),
+                            u.output,
+                            c.total
+                        ),
+                        _ => format!(", summarizer {}in/{}out tok", u.prompt_tokens(), u.output),
+                    })
+                    .unwrap_or_default();
                 return Ok(format!(
-                    "compacted `{session_id}`: {} -> {} tok (covered {} msgs)",
+                    "compacted `{session_id}`: {} -> {} tok (covered {} msgs{degraded_note}{usage_note})",
                     prepared.decision.tokens_before,
                     prepared.decision.tokens_after,
                     cp.covered_until
@@ -491,6 +558,120 @@ impl EngineService {
             "session `{session_id}` already compact ({} msgs)",
             record.messages.len()
         ))
+    }
+
+    async fn resolve_compaction_model(
+        &self,
+        session_id: &str,
+        record: &SessionRecord,
+        cfg: &EnginePluginConfig,
+        cancel: &CancelToken,
+    ) -> ResolvedCompactionModel {
+        let models = if self.ctx.get(elfin_ir::PROVIDER_SERVICE_KEY).is_some() {
+            let client = elfin_contracts::ProviderContractClient::new(&self.ctx)
+                .with_options(corin::core::CallOptions::new().with_cancel(cancel.clone()));
+            client.list_models().await.unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let recorded_alias = self.coordinator.last_session_model(session_id);
+        let last_assistant_model = record.messages.iter().rev().find_map(|m| match m {
+            Message::Assistant(asst) if !asst.model.trim().is_empty() => {
+                Some((asst.provider.as_str(), asst.model.as_str()))
+            }
+            _ => None,
+        });
+
+        let matched = if let Some(ref alias) = recorded_alias {
+            models
+                .iter()
+                .find(|m| m.alias == *alias || m.id == *alias)
+                .or_else(|| {
+                    last_assistant_model.and_then(|(prov, model_id)| {
+                        models
+                            .iter()
+                            .find(|m| m.provider == prov && m.id == model_id)
+                            .or_else(|| models.iter().find(|m| m.id == model_id))
+                    })
+                })
+        } else if let Some((prov, model_id)) = last_assistant_model {
+            models
+                .iter()
+                .find(|m| m.provider == prov && m.id == model_id)
+                .or_else(|| {
+                    models
+                        .iter()
+                        .find(|m| m.id == model_id || m.alias == model_id)
+                })
+        } else if let Some(ref def) = cfg.default_model {
+            models
+                .iter()
+                .find(|m| m.alias == *def || m.id == *def)
+                .or_else(|| models.iter().find(|m| m.is_default))
+                .or_else(|| (models.len() == 1).then(|| &models[0]))
+        } else {
+            models
+                .iter()
+                .find(|m| m.is_default)
+                .or_else(|| (models.len() == 1).then(|| &models[0]))
+        };
+
+        if let Some(m) = matched {
+            let mut context_window = (m.context_window > 0).then_some(m.context_window);
+            let mut max_output_tokens = (m.max_tokens > 0).then_some(m.max_tokens);
+            let mut reasoning = m.reasoning;
+            if context_window.is_none() || max_output_tokens.is_none() {
+                if let Some(spec) = elfin_ir::catalog::lookup_known_model(&m.id) {
+                    context_window.get_or_insert(spec.context_window);
+                    max_output_tokens.get_or_insert(spec.max_tokens);
+                    reasoning |= spec.reasoning;
+                }
+            }
+            return ResolvedCompactionModel {
+                alias: Some(m.alias.clone()),
+                context_window,
+                max_output_tokens,
+                reasoning,
+            };
+        }
+
+        let hint = recorded_alias
+            .or_else(|| last_assistant_model.map(|(_, id)| id.to_string()))
+            .or_else(|| cfg.default_model.clone())
+            .or_else(|| {
+                models
+                    .iter()
+                    .find(|m| m.is_default)
+                    .map(|m| m.alias.clone())
+            });
+        let known = hint
+            .as_deref()
+            .and_then(elfin_ir::catalog::lookup_known_model);
+        ResolvedCompactionModel {
+            alias: hint,
+            context_window: known.map(|s| s.context_window),
+            max_output_tokens: known.map(|s| s.max_tokens),
+            reasoning: known.is_some_and(|s| s.reasoning),
+        }
+    }
+
+    async fn notify_compaction_observers(&self, env: &AgentEventEnvelope) {
+        const COMPACT_OBSERVER_TIMEOUT: Duration = Duration::from_millis(250);
+        for (idx, obs) in self.policies.observers.iter().enumerate() {
+            if tokio::time::timeout(COMPACT_OBSERVER_TIMEOUT, obs.on_event(&self.ctx, env))
+                .await
+                .is_err()
+            {
+                self.ctx.log(
+                    corin::core::Level::Warn,
+                    &format!(
+                        "observer[{idx}] timed out after {}ms during manual compaction (session_id={})",
+                        COMPACT_OBSERVER_TIMEOUT.as_millis(),
+                        env.session_id,
+                    ),
+                );
+            }
+        }
     }
 
     /// Clear stored history for an idle `session_id` (fails closed with `SessionBusy` if running).
@@ -512,6 +693,8 @@ impl EngineService {
         self.coordinator
             .release_resources(session_id, &store_ctx)
             .await?;
+        self.coordinator.clear_session_model(session_id);
+        self.compaction_usage.lock().remove(session_id);
         self.store.reset_with_ctx(session_id, &store_ctx).await
     }
 
@@ -545,6 +728,8 @@ impl EngineService {
         self.coordinator
             .release_resources(session_id, &store_ctx)
             .await?;
+        self.coordinator.clear_session_model(session_id);
+        self.compaction_usage.lock().remove(session_id);
         self.store.delete_with_ctx(session_id, &store_ctx).await
     }
 
@@ -756,6 +941,13 @@ impl EngineContract for EngineService {
         }
         Ok(())
     }
+}
+
+struct ResolvedCompactionModel {
+    alias: Option<String>,
+    context_window: Option<u32>,
+    max_output_tokens: Option<u32>,
+    reasoning: bool,
 }
 
 fn opaque_session_cache_key(session_id: &str) -> String {

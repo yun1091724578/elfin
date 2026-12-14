@@ -24,8 +24,8 @@ pub mod trust;
 pub use app::{bootstrap_app, bootstrap_app_with_cancel};
 pub use config::{
     build_provider_config, build_provider_config_value, cli_help_text, has_configured_api_key,
-    required_api_key_env, CliArgs, CliParseOutcome, CliPluginConfig, ProviderPreset,
-    ResolvedUiMode, UiMode,
+    required_api_key_env, resolve_ca_cert_path, CliArgs, CliParseOutcome, CliPluginConfig,
+    ProviderPreset, ResolvedUiMode, UiMode,
 };
 pub use editor::restore_terminal_state;
 pub use io::{StdTerminalIo, TerminalApprovalProvider, TerminalIo};

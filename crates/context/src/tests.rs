@@ -1,6 +1,7 @@
 use crate::config::{effective_token_thresholds, ContextPolicyConfig};
 use crate::estimate::{
     estimate_context_tokens, estimate_text_tokens, measure_messages, IMAGE_TOKEN_ESTIMATE,
+    MESSAGE_FRAMING_TOKENS,
 };
 use crate::policy::{ContextPolicy, ContextView, DefaultContextPolicy};
 use crate::prune::{
@@ -99,7 +100,7 @@ fn token_estimator_uses_fixed_image_cost_and_cjk_weighting() {
         synthetic: false,
     };
     let img_tokens = estimate_context_tokens(None, &[img_msg], &[]);
-    assert_eq!(img_tokens, IMAGE_TOKEN_ESTIMATE);
+    assert_eq!(img_tokens, IMAGE_TOKEN_ESTIMATE + MESSAGE_FRAMING_TOKENS);
 
     let cjk = "中".repeat(100);
     let cjk_tokens = estimate_text_tokens(&cjk);
@@ -566,6 +567,21 @@ fn effective_token_thresholds_scale_down_on_small_windows_and_cap_on_1m_windows(
         effective_token_thresholds(&large_cfg, Some(1_048_576), Some(16_384));
     assert_eq!(soft_custom, 120_000);
     assert_eq!(hard_custom, 200_000);
+
+    // 128K/64K (DeepSeek-R1/V3.2) and 200K/64K (Claude 4) cap reserved_out at 20K (<= win/4).
+    assert_eq!(
+        effective_token_thresholds(&default_cfg, Some(128_000), Some(64_000)),
+        (59_400, 84_240)
+    );
+    assert_eq!(
+        effective_token_thresholds(&default_cfg, Some(200_000), Some(64_000)),
+        (99_000, 140_400)
+    );
+    // Small window with huge max_output caps reserved_out at win/4 (not win/2).
+    assert_eq!(
+        effective_token_thresholds(&default_cfg, Some(16_000), Some(64_000)),
+        (6_600, 9_360)
+    );
 }
 
 #[tokio::test]
@@ -656,6 +672,9 @@ async fn provider_context_summarizer_preserves_usage_and_cost() {
             session_id: "s1",
             run_id: "r1",
             model_alias: Some("m"),
+            model_max_output_tokens: None,
+            model_reasoning: false,
+            summarizer_model: None,
             messages: &msgs,
             ctx: &app.root,
             cancel: &cancel,
@@ -710,6 +729,11 @@ fn shrink_extreme_messages_strictly_shrinks_medium_text_tool_calls_and_redacted_
                 ContentBlock::RedactedThinking {
                     data: "R".repeat(2000),
                 },
+                ContentBlock::Thinking {
+                    thinking: "T".repeat(2000),
+                    signature: Some("sig_keep_for_tool_use".to_string()),
+                    item_id: None,
+                },
             ],
             api: Api::AnthropicMessages,
             provider: "anthropic".to_string(),
@@ -719,6 +743,19 @@ fn shrink_extreme_messages_strictly_shrinks_medium_text_tool_calls_and_redacted_
             error_message: None,
             response_id: None,
             timestamp: 1,
+        }),
+        Message::Assistant(AssistantMessage {
+            content: vec![ContentBlock::RedactedThinking {
+                data: "R".repeat(2000),
+            }],
+            api: Api::AnthropicMessages,
+            provider: "anthropic".to_string(),
+            model: "claude".to_string(),
+            usage: Usage::default(),
+            stop_reason: StopReason::Stop,
+            error_message: None,
+            response_id: None,
+            timestamp: 2,
         }),
     ];
     crate::prune::shrink_extreme_messages(&mut msgs, 1024);
@@ -743,16 +780,27 @@ fn shrink_extreme_messages_strictly_shrinks_medium_text_tool_calls_and_redacted_
         } else {
             panic!("expected compacted ToolCall");
         }
-        // At 1024B (`drop_images = false`), RedactedThinking is still kept.
-        assert_eq!(asst.content.len(), 2);
+        // Signed Thinking and RedactedThinking paired with ToolCall must NEVER be dropped.
+        assert_eq!(asst.content.len(), 3);
     }
     crate::prune::shrink_extreme_messages(&mut msgs, 512);
     if let Message::Assistant(asst) = &msgs[1] {
         assert_eq!(
             asst.content.len(),
-            1,
-            "oversized RedactedThinking must be dropped at <=512B overflow budget"
+            3,
+            "signed Thinking and RedactedThinking paired with ToolCall must stay intact at <=512B"
         );
+    }
+    if let Message::Assistant(asst) = &msgs[2] {
+        assert_eq!(
+            asst.content.len(),
+            1,
+            "non-tool-call assistant emptied by dropping RedactedThinking must keep a non-empty placeholder"
+        );
+        assert!(matches!(
+            &asst.content[0],
+            ContentBlock::Text { text, .. } if text == "[omitted oversized assistant content]"
+        ));
     }
 }
 
@@ -982,4 +1030,60 @@ async fn compact_context_preserves_checkpoint_without_magic_run_id() {
         "explicit compact_context must preserve checkpoint regardless of run_id"
     );
     app.close().await;
+}
+
+#[test]
+fn summary_render_preserves_tool_result_head_tail_and_parallel_tool_calls() {
+    let head = "artifact: art_0123456789abcdef\nStarting pytest suite...";
+    let tail = "FAILED tests/test_auth.py::test_token_refresh - AssertionError: expected 200";
+    let big_output = format!("{head}\n{}\n{tail}", "middle log line\n".repeat(200));
+    let mut calls = Vec::new();
+    for i in 1..=5 {
+        let path = format!("crates/mod_{i}/src/file_{i}.rs");
+        calls.push(ContentBlock::ToolCall {
+            id: format!("tc_{i}"),
+            name: "edit_file".to_string(),
+            arguments: serde_json::json!({ "path": path, "old_string": "foo", "new_string": "bar" }),
+            raw_arguments: format!(r#"{{"path":"{path}","old_string":"foo","new_string":"bar"}}"#),
+            parse_error: None,
+            incomplete: false,
+        });
+    }
+    let mut content = vec![ContentBlock::Text {
+        text: "Applying five parallel edits across workspace modules.".to_string(),
+        phase: None,
+        item_id: None,
+        is_refusal: false,
+    }];
+    content.extend(calls);
+    let msgs = vec![
+        Message::Assistant(AssistantMessage {
+            content,
+            api: Api::AnthropicMessages,
+            provider: "anthropic".to_string(),
+            model: "claude".to_string(),
+            usage: Usage::default(),
+            stop_reason: StopReason::ToolUse,
+            error_message: None,
+            response_id: None,
+            timestamp: 1,
+        }),
+        Message::ToolResult(ToolResultMessage::new(
+            "tc_1",
+            "shell",
+            vec![UserContent::text(big_output)],
+            true,
+            2,
+        )),
+    ];
+    let rendered = render_messages_for_summary(&msgs, 48_000);
+    assert!(rendered.contains("art_0123456789abcdef"), "{rendered}");
+    assert!(rendered.contains("test_token_refresh"), "{rendered}");
+    assert!(rendered.contains("B omitted"), "{rendered}");
+    for i in 1..=5 {
+        assert!(
+            rendered.contains(&format!("crates/mod_{i}/src/file_{i}.rs")),
+            "parallel tool call #{i} path dropped: {rendered}"
+        );
+    }
 }

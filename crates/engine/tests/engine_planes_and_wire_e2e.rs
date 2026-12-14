@@ -976,11 +976,11 @@ async fn t9c_steer_zero_loss_across_truncated_turn1_max_turns_stop_and_persist_e
 
         let gate = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
-        // Append #1: Turn-1 [User, Assistant], Append #2: apply_steers -> fail!
+        // Mid-stream steer interrupts Turn 1 immediately so Append #1 is `apply_steers` -> fail!
         let store = Arc::new(FailOnNthAppendStore {
             inner: InMemorySessionStore::new(),
             appends: AtomicUsize::new(0),
-            fail_on: 2,
+            fail_on: 1,
         });
         let app = App::new();
         app.plugin(

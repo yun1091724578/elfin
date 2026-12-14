@@ -21,6 +21,12 @@ pub struct PreparedContext {
     pub summarizer_usage: Option<elfin_ir::Usage>,
 }
 
+impl PreparedContext {
+    pub fn summarizer_degraded(&self) -> bool {
+        self.decision.summarizer_degraded
+    }
+}
+
 /// Immutable input snapshot handed to [`ContextPolicy`] before each `provider@1` turn.
 pub struct ContextView<'a> {
     pub session_id: &'a str,
@@ -29,6 +35,8 @@ pub struct ContextView<'a> {
     pub model_alias: Option<&'a str>,
     pub model_context_window: Option<u32>,
     pub model_max_output_tokens: Option<u32>,
+    pub model_reasoning: bool,
+    pub summarizer_model: Option<&'a str>,
     pub system_prompt: Option<&'a str>,
     pub messages: &'a [Message],
     pub compaction_checkpoint: Option<&'a CompactionCheckpoint>,
@@ -138,6 +146,8 @@ fn build_prepare_request(view: &ContextView<'_>) -> ContextPrepareRequest {
         model_alias: view.model_alias.map(str::to_string),
         model_context_window: view.model_context_window,
         model_max_output_tokens: view.model_max_output_tokens,
+        model_reasoning: view.model_reasoning,
+        summarizer_model: view.summarizer_model.map(str::to_string),
         system_prompt: view.system_prompt.map(str::to_string),
         messages: view.messages.to_vec(),
         compaction_checkpoint: view.compaction_checkpoint.cloned(),
@@ -310,13 +320,32 @@ pub(crate) fn sanitize_context_for_recovery(
     changed
 }
 
+struct CountingWriter(usize);
+
+impl std::io::Write for CountingWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn json_encoded_byte_len(val: &serde_json::Value) -> usize {
+    let mut counter = CountingWriter(0);
+    let _ = serde_json::to_writer(&mut counter, val);
+    counter.0
+}
+
 pub(crate) fn context_byte_size(ctx: &Context) -> usize {
     let mut bytes = ctx.system_prompt.as_deref().map_or(0, str::len);
     for tool in &ctx.tools {
         bytes = bytes
             .saturating_add(tool.name.len())
             .saturating_add(tool.description.len())
-            .saturating_add(tool.parameters.to_string().len());
+            .saturating_add(json_encoded_byte_len(&tool.parameters));
     }
     for msg in &ctx.messages {
         match msg {
@@ -356,7 +385,7 @@ pub(crate) fn context_byte_size(ctx: &Context) -> usize {
                             if !raw_arguments.is_empty() {
                                 bytes = bytes.saturating_add(raw_arguments.len());
                             } else {
-                                bytes = bytes.saturating_add(arguments.to_string().len());
+                                bytes = bytes.saturating_add(json_encoded_byte_len(arguments));
                             }
                         }
                     }

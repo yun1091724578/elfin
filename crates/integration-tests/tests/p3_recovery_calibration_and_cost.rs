@@ -301,6 +301,7 @@ async fn engine_recovers_from_cross_model_reasoning_signature_rejection() {
                 messages: vec![Message::user_text("old"), seed_msg],
                 set_compaction: None,
                 set_usage_checkpoint: None,
+                set_recovery: None,
             },
         )
         .await
@@ -636,7 +637,7 @@ async fn context_stage2_preserves_pruned_watermark_without_rebound_and_summarize
 
     let policy = DefaultContextPolicy::new(ContextPolicyConfig {
         soft_prune_tokens: 400,
-        hard_compact_tokens: 1200,
+        hard_compact_tokens: 1275,
         keep_recent_tool_results: 1,
         keep_recent_messages: 6,
         folded_result_min_bytes: 256,
@@ -788,6 +789,7 @@ async fn engine_recovers_from_anthropic_missing_thinking_block_when_reasoning_ef
                 messages: vec![Message::user_text("old"), plain_asst],
                 set_compaction: None,
                 set_usage_checkpoint: None,
+                set_recovery: None,
             },
         )
         .await
@@ -1212,6 +1214,7 @@ async fn summarizer_usage_is_billed_to_run_result_and_enforces_max_cost_usd() {
                     set_system_prompt: None,
                     set_compaction: None,
                     set_usage_checkpoint: None,
+                    set_recovery: None,
                 },
             )
             .await
@@ -1269,6 +1272,7 @@ async fn summarizer_usage_is_billed_to_run_result_and_enforces_max_cost_usd() {
                     set_system_prompt: None,
                     set_compaction: None,
                     set_usage_checkpoint: None,
+                    set_recovery: None,
                 },
             )
             .await

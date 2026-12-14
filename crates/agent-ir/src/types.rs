@@ -745,9 +745,9 @@ pub struct RetryConfig {
 impl Default for RetryConfig {
     fn default() -> Self {
         Self {
-            max_retries: 2,
-            initial_backoff: Duration::from_millis(500),
-            max_backoff: Duration::from_secs(10),
+            max_retries: 4,
+            initial_backoff: Duration::from_millis(1_000),
+            max_backoff: Duration::from_millis(30_000),
             retry_on_empty_response: true,
         }
     }
@@ -766,6 +766,10 @@ pub struct WireStreamOptions {
     pub temperature: Option<f32>,
     pub max_tokens: Option<u32>,
     pub reasoning_effort: Option<ReasoningEffort>,
+    /// Explicitly suppress reasoning/thinking parameters on the wire even when `model.reasoning`
+    /// is `true` (used by compaction summarization and `StripReasoning` recovery).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub disable_reasoning: bool,
     pub cache_retention: CacheRetention,
     pub headers: BTreeMap<String, String>,
     pub extra_body: BTreeMap<String, Value>,
@@ -786,6 +790,7 @@ impl fmt::Debug for WireStreamOptions {
             .field("temperature", &self.temperature)
             .field("max_tokens", &self.max_tokens)
             .field("reasoning_effort", &self.reasoning_effort)
+            .field("disable_reasoning", &self.disable_reasoning)
             .field("cache_retention", &self.cache_retention)
             .field("headers", &redact_headers(&self.headers))
             .field("extra_body", &self.extra_body)

@@ -163,8 +163,7 @@ fn build_plugin_config() -> ProviderPluginConfig {
             idle: Duration::from_secs(60),
             total: Duration::from_secs(180),
         }),
-        default_retry: None,
-        default_limits: None,
+        ..ProviderPluginConfig::default()
     }
 }
 

@@ -1,18 +1,24 @@
 //! Pluggable LLM compaction summarizer trait and default `"provider@1::complete"` client
 //! (structured first-time summary + incremental merge prompt for repeated compactions).
 
-use crate::config::DEFAULT_MAX_SUMMARY_TOKENS;
+use crate::config::{DEFAULT_MAX_SUMMARY_TOKENS, REASONING_MIN_SUMMARY_TOKENS};
 use crate::error::{ContextError, ContextResult};
 use crate::estimate::SUMMARY_RENDER_MAX_BYTES;
 use crate::prune::render_messages_for_summary;
 use corin::core::{BoxFuture, CallOptions, CancelToken, Ctx};
-use elfin_ir::{Context, Message, ModelRef, ProviderCallRequest, Usage, WireStreamOptions};
+use elfin_ir::{
+    messages_prefix_fingerprint, Context, Message, ModelRef, ProviderCallRequest, Usage,
+    WireStreamOptions,
+};
 
 /// Request handed to a [`ContextSummarizer`] when condensing older history prefix messages.
 pub struct SummarizeRequest<'a> {
     pub session_id: &'a str,
     pub run_id: &'a str,
     pub model_alias: Option<&'a str>,
+    pub model_max_output_tokens: Option<u32>,
+    pub model_reasoning: bool,
+    pub summarizer_model: Option<&'a str>,
     pub messages: &'a [Message],
     pub ctx: &'a Ctx,
     pub cancel: &'a CancelToken,
@@ -48,8 +54,9 @@ pub const DEFAULT_SUMMARY_PROMPT: &str = "Summarize the earlier agent conversati
 1. Goals: user objective and non-negotiable constraints.\n\
 2. Modified Files & State: exact file paths changed, created, or inspected and their current status.\n\
 3. Key Decisions: architectural/implementation choices and why.\n\
-4. Pending Work: remaining steps, open questions, or unresolved errors.\n\
-5. Verified Facts: commands/tests run and exact observed outcomes.\n\
+4. Failed Approaches / Dead Ends: attempted hypotheses, edits, or commands that failed and why (do not repeat these).\n\
+5. Pending Work: remaining steps, open questions, or unresolved errors.\n\
+6. Verified Facts: commands/tests run and exact observed outcomes.\n\
 Do not invent facts or drop concrete identifiers, file paths, or error messages.";
 
 /// Structured incremental merge prompt when compacting a prefix that already begins with `<context_summary>`.
@@ -57,9 +64,10 @@ pub const DEFAULT_INCREMENTAL_MERGE_PROMPT: &str = "Merge the existing <context_
 1. Goals\n\
 2. Modified Files & State\n\
 3. Key Decisions\n\
-4. Pending Work\n\
-5. Verified Facts\n\
-Preserve all still-relevant constraints, decisions, and file paths from the prior summary while incorporating newer progress and removing superseded items. Do not invent facts.";
+4. Failed Approaches / Dead Ends\n\
+5. Pending Work\n\
+6. Verified Facts\n\
+Preserve all still-relevant constraints, decisions, dead ends, and file paths from the prior summary while incorporating newer progress and removing superseded items. Do not invent facts.";
 
 fn prefix_has_prior_summary(messages: &[Message]) -> bool {
     matches!(
@@ -118,13 +126,48 @@ impl ContextSummarizer for ProviderContextSummarizer {
     ) -> BoxFuture<ContextResult<SummaryOutput>> {
         let ctx = req.ctx.clone();
         let cancel = req.cancel.clone();
-        let model = self
-            .model_alias
-            .clone()
-            .or_else(|| req.model_alias.map(str::to_string))
-            .map(ModelRef::Alias);
+        let dedicated_summarizer = req
+            .summarizer_model
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                self.model_alias
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            });
+        let using_different_model =
+            dedicated_summarizer.is_some_and(|s| Some(s) != req.model_alias);
+        let model = dedicated_summarizer
+            .or(req.model_alias)
+            .map(|s| ModelRef::Alias(s.to_string()));
         let digest_input = render_messages_for_summary(req.messages, SUMMARY_RENDER_MAX_BYTES);
-        let max_tokens = self.max_summary_tokens;
+        let disable_reasoning = req.model_reasoning;
+        let max_tokens = if using_different_model {
+            self.max_summary_tokens
+        } else {
+            let desired = if req.model_reasoning {
+                Some(
+                    self.max_summary_tokens
+                        .unwrap_or(DEFAULT_MAX_SUMMARY_TOKENS)
+                        .max(REASONING_MIN_SUMMARY_TOKENS),
+                )
+            } else {
+                self.max_summary_tokens
+            };
+            match (desired, req.model_max_output_tokens.filter(|&cap| cap > 0)) {
+                (Some(t), Some(cap)) => Some(t.min(cap)),
+                (other, _) => other,
+            }
+        };
+        let cache_key = if !req.session_id.trim().is_empty() {
+            Some(format!("compact:{}", req.session_id.trim()))
+        } else {
+            Some(format!(
+                "compact:{:016x}",
+                messages_prefix_fingerprint(req.messages)
+            ))
+        };
         let system_prompt = self.custom_prompt.clone().unwrap_or_else(|| {
             if prefix_has_prior_summary(req.messages) {
                 DEFAULT_INCREMENTAL_MERGE_PROMPT.to_string()
@@ -147,6 +190,8 @@ impl ContextSummarizer for ProviderContextSummarizer {
                 },
                 options: WireStreamOptions {
                     max_tokens,
+                    disable_reasoning,
+                    cache_key,
                     ..WireStreamOptions::default()
                 },
             };

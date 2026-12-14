@@ -20,6 +20,7 @@ struct StoredSession {
     messages: Vec<Message>,
     compaction: Option<elfin_ir::CompactionCheckpoint>,
     usage_checkpoint: Option<elfin_ir::UsageCheckpoint>,
+    recovery: elfin_ir::SessionRecoveryState,
     last_access_seq: AtomicU64,
 }
 
@@ -69,6 +70,7 @@ impl SessionStore for InMemorySessionStore {
                     messages: entry.messages.clone(),
                     compaction: entry.compaction.clone(),
                     usage_checkpoint: entry.usage_checkpoint.clone(),
+                    recovery: entry.recovery.clone(),
                 }
             });
             Ok(rec)
@@ -109,6 +111,9 @@ impl SessionStore for InMemorySessionStore {
                         if let Some(usage_checkpoint) = delta.set_usage_checkpoint {
                             entry.usage_checkpoint = usage_checkpoint;
                         }
+                        if let Some(recovery) = delta.set_recovery {
+                            entry.recovery = recovery;
+                        }
                         if !delta.messages.is_empty() {
                             entry.last_write_seq = seq;
                         }
@@ -130,6 +135,7 @@ impl SessionStore for InMemorySessionStore {
                         let system_prompt = delta.set_system_prompt.flatten();
                         let compaction = delta.set_compaction.flatten();
                         let usage_checkpoint = delta.set_usage_checkpoint.flatten();
+                        let recovery = delta.set_recovery.unwrap_or_default();
                         map.insert(
                             session_id,
                             StoredSession {
@@ -142,6 +148,7 @@ impl SessionStore for InMemorySessionStore {
                                 messages: delta.messages,
                                 compaction,
                                 usage_checkpoint,
+                                recovery,
                                 last_access_seq: AtomicU64::new(seq),
                             },
                         );
@@ -256,7 +263,7 @@ impl SessionStore for InMemorySessionStore {
                     format!("target session `{target_id}` already exists"),
                 ));
             }
-            let (system_prompt, mut messages, src_compaction) = {
+            let (system_prompt, mut messages, src_compaction, src_recovery) = {
                 let src = map.get(&src_id).ok_or_else(|| {
                     EngineError::bad_request(format!("source session `{src_id}` does not exist"))
                 })?;
@@ -264,6 +271,7 @@ impl SessionStore for InMemorySessionStore {
                     src.system_prompt.clone(),
                     src.messages.clone(),
                     src.compaction.clone(),
+                    src.recovery.clone(),
                 )
             };
             if let Some(limit) = up_to_message_count {
@@ -288,6 +296,7 @@ impl SessionStore for InMemorySessionStore {
                     messages,
                     compaction,
                     usage_checkpoint: None,
+                    recovery: src_recovery,
                     last_access_seq: AtomicU64::new(seq),
                 },
             );

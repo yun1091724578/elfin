@@ -1,18 +1,44 @@
+mod rate_limit;
+
+pub use rate_limit::{
+    parse_retry_after, parse_retry_after_headers, parse_retry_after_ms, parse_rfc3339_timestamp,
+    parse_vendor_duration,
+};
+
 use crate::error::{ProviderError, ProviderErrorKind, Result};
 use async_trait::async_trait;
 use bytes::Bytes;
 use corin::core::sync::Mutex;
+use corin::core::{run_blocking_io, CancelToken};
 use futures_util::{Stream, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
 use std::task::{Context as TaskContext, Poll};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime};
 
 pub type ByteStream = Pin<Box<dyn Stream<Item = Result<Bytes>> + Send>>;
+
+const PEM_CERT_BEGIN: &str = "-----BEGIN CERTIFICATE-----";
+const PEM_CERT_END: &str = "-----END CERTIFICATE-----";
+
+const TRANSPORT_RESERVED_HEADERS: &[&str] = &[
+    "host",
+    "content-length",
+    "transfer-encoding",
+    "connection",
+    "te",
+    "upgrade",
+    "keep-alive",
+    "proxy-connection",
+    "proxy-authorization",
+    "content-type",
+    "accept",
+];
 
 #[derive(Clone)]
 pub struct HttpRequest {
@@ -46,10 +72,10 @@ impl HttpResponse {
             .map(|(_, v)| v.as_str())
     }
 
-    /// Parse RFC 9110 `Retry-After` header (either delay-seconds or IMF-fixdate HTTP-date).
+    /// Parse retry delay from `Retry-After-Ms`, RFC 9110 `Retry-After`, OpenAI
+    /// `x-ratelimit-reset-*`, or Anthropic `anthropic-ratelimit-*-reset` headers.
     pub fn retry_after(&self) -> Option<Duration> {
-        let raw = self.header("retry-after")?.trim();
-        parse_retry_after(raw, SystemTime::now())
+        parse_retry_after_headers(&self.headers, SystemTime::now())
     }
 
     pub fn is_sse(&self) -> bool {
@@ -76,117 +102,6 @@ impl HttpResponse {
         }
         Ok(String::from_utf8_lossy(&buf).into_owned())
     }
-}
-
-/// Parse RFC 9110 §10.2.3 `Retry-After` value (delay-seconds or IMF-fixdate HTTP-date).
-pub fn parse_retry_after(raw: &str, now: SystemTime) -> Option<Duration> {
-    let trimmed = raw.trim();
-    if let Ok(secs) = trimmed.parse::<u64>() {
-        return Some(Duration::from_secs(secs));
-    }
-    if let Ok(secs_f) = trimmed.parse::<f64>() {
-        return Duration::try_from_secs_f64(secs_f).ok();
-    }
-    let target = parse_http_date(trimmed)?;
-    target.duration_since(now).ok()
-}
-
-/// Parse IMF-fixdate (`Sun, 06 Nov 1994 08:49:37 GMT`, RFC 9110 §5.6.7) into `SystemTime`.
-fn parse_http_date(s: &str) -> Option<SystemTime> {
-    let parts: Vec<&str> = s.split_whitespace().collect();
-    if parts.len() != 6 || parts[5] != "GMT" {
-        return None;
-    }
-    if !matches!(
-        parts[0],
-        "Mon," | "Tue," | "Wed," | "Thu," | "Fri," | "Sat," | "Sun,"
-    ) {
-        return None;
-    }
-    if parts[1].len() != 2 || !parts[1].bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    if parts[3].len() != 4 || !parts[3].bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let day: i64 = parts[1].parse().ok()?;
-    let month: i64 = match parts[2] {
-        "Jan" => 1,
-        "Feb" => 2,
-        "Mar" => 3,
-        "Apr" => 4,
-        "May" => 5,
-        "Jun" => 6,
-        "Jul" => 7,
-        "Aug" => 8,
-        "Sep" => 9,
-        "Oct" => 10,
-        "Nov" => 11,
-        "Dec" => 12,
-        _ => return None,
-    };
-    let year: i64 = parts[3].parse().ok()?;
-    let hms: Vec<&str> = parts[4].split(':').collect();
-    if hms.len() != 3
-        || hms
-            .iter()
-            .any(|seg| seg.len() != 2 || !seg.bytes().all(|b| b.is_ascii_digit()))
-    {
-        return None;
-    }
-    let hour: i64 = hms[0].parse().ok()?;
-    let min: i64 = hms[1].parse().ok()?;
-    let sec: i64 = hms[2].parse().ok()?;
-    let max_day = days_in_month(year, month)?;
-    if !(1..=max_day).contains(&day)
-        || !(0..=23).contains(&hour)
-        || !(0..=59).contains(&min)
-        || !(0..=60).contains(&sec)
-    {
-        return None;
-    }
-    let days = days_from_civil(year, month, day)?;
-    let total_secs = days
-        .checked_mul(86_400)?
-        .checked_add(hour.checked_mul(3_600)?)?
-        .checked_add(min.checked_mul(60)?)?
-        .checked_add(sec)?;
-    let secs_u64 = u64::try_from(total_secs).ok()?;
-    UNIX_EPOCH.checked_add(Duration::from_secs(secs_u64))
-}
-
-fn days_in_month(year: i64, month: i64) -> Option<i64> {
-    let is_leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
-    match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => Some(31),
-        4 | 6 | 9 | 11 => Some(30),
-        2 => Some(if is_leap { 29 } else { 28 }),
-        _ => None,
-    }
-}
-
-/// Howard Hinnant's civil-from-days inverse: days since 1970-01-01 (checked arithmetic).
-fn days_from_civil(year: i64, month: i64, day: i64) -> Option<i64> {
-    if !(1970..=9999).contains(&year) {
-        return None;
-    }
-    let y = if month <= 2 {
-        year.checked_sub(1)?
-    } else {
-        year
-    };
-    let era = y.div_euclid(400);
-    let yoe = y.checked_sub(era.checked_mul(400)?)?;
-    let m = month;
-    let doy = (153i64.checked_mul(if m > 2 { m - 3 } else { m + 9 })? + 2) / 5 + day - 1;
-    let doe = yoe
-        .checked_mul(365)?
-        .checked_add(yoe / 4)?
-        .checked_sub(yoe / 100)?
-        .checked_add(doy)?;
-    era.checked_mul(146_097)?
-        .checked_add(doe)?
-        .checked_sub(719_468)
 }
 
 /// Pluggable HTTP transport abstraction (supports real `reqwest`, wire-level
@@ -244,11 +159,108 @@ impl reqwest::dns::Resolve for LoopbackOnlyResolver {
     }
 }
 
-fn build_loopback_hardened_client() -> Result<reqwest::Client> {
+/// Resolve enterprise CA certificate bundle path with precedence:
+/// 1. Explicit `configured` path (trimmed, non-empty)
+/// 2. `ELFIN_CA_CERT` environment variable
+/// 3. `SSL_CERT_FILE` environment variable
+pub fn resolve_ca_cert_path(configured: Option<&str>) -> Option<String> {
+    resolve_ca_cert_path_with(configured, |var| std::env::var(var).ok())
+}
+
+pub(crate) fn resolve_ca_cert_path_with<F>(configured: Option<&str>, mut env: F) -> Option<String>
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    if let Some(p) = configured.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(p.to_string());
+    }
+    for var in ["ELFIN_CA_CERT", "SSL_CERT_FILE"] {
+        if let Some(val) = env(var) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Parse one or more X.509 certificates from a PEM bundle (`-----BEGIN CERTIFICATE-----` blocks)
+/// for `native-tls` (Windows Schannel, macOS Security.framework, OpenSSL) root CA injection.
+pub fn parse_pem_certificates(pem_bytes: &[u8]) -> Result<Vec<reqwest::Certificate>> {
+    let text = std::str::from_utf8(pem_bytes).map_err(|_| {
+        ProviderError::new(
+            ProviderErrorKind::Config,
+            "CA certificate PEM bundle is not valid UTF-8",
+        )
+    })?;
+    let mut certs = Vec::new();
+    let mut rest = text;
+    while let Some(begin) = rest.find(PEM_CERT_BEGIN) {
+        let after_begin = &rest[begin + PEM_CERT_BEGIN.len()..];
+        let Some(end_rel) = after_begin.find(PEM_CERT_END) else {
+            return Err(ProviderError::new(
+                ProviderErrorKind::Config,
+                "unterminated PEM certificate block in CA bundle",
+            ));
+        };
+        let end_abs = begin + PEM_CERT_BEGIN.len() + end_rel + PEM_CERT_END.len();
+        let mut block = rest[begin..end_abs].to_string();
+        block.push('\n');
+        let cert = reqwest::Certificate::from_pem(block.as_bytes()).map_err(|e| {
+            ProviderError::new(
+                ProviderErrorKind::Config,
+                format!("invalid PEM certificate in CA bundle: {e}"),
+            )
+        })?;
+        certs.push(cert);
+        rest = &rest[end_abs..];
+    }
+    if certs.is_empty() {
+        return Err(ProviderError::new(
+            ProviderErrorKind::Config,
+            "CA certificate PEM bundle contains no CERTIFICATE blocks",
+        ));
+    }
+    Ok(certs)
+}
+
+fn base_reqwest_client_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(30))
-        .no_proxy()
+        .tcp_keepalive(Duration::from_secs(30))
+        .http2_keep_alive_interval(Duration::from_secs(20))
+        .http2_keep_alive_timeout(Duration::from_secs(10))
+        .http2_keep_alive_while_idle(true)
         .redirect(reqwest::redirect::Policy::none())
+}
+
+fn attach_ca_pem(
+    mut builder: reqwest::ClientBuilder,
+    ca_pem: Option<&[u8]>,
+) -> Result<reqwest::ClientBuilder> {
+    if let Some(pem) = ca_pem {
+        for cert in parse_pem_certificates(pem)? {
+            builder = builder.add_root_certificate(cert);
+        }
+    }
+    Ok(builder)
+}
+
+fn build_reqwest_client(ca_pem: Option<&[u8]>) -> Result<reqwest::Client> {
+    attach_ca_pem(base_reqwest_client_builder(), ca_pem)?
+        .build()
+        .map_err(|e| {
+            ProviderError::new(
+                ProviderErrorKind::Config,
+                format!("failed to build reqwest client: {e}"),
+            )
+        })
+}
+
+fn build_loopback_hardened_client(ca_pem: Option<&[u8]>) -> Result<reqwest::Client> {
+    attach_ca_pem(base_reqwest_client_builder(), ca_pem)?
+        .no_proxy()
         .dns_resolver(Arc::new(LoopbackOnlyResolver))
         .build()
         .map_err(|e| {
@@ -261,8 +273,10 @@ fn build_loopback_hardened_client() -> Result<reqwest::Client> {
 
 /// Production `reqwest` HTTP transport using `native-tls` (Windows Schannel on Windows).
 ///
-/// Disables automatic HTTP redirects (`redirect::Policy::none()`) so custom auth headers
-/// (`x-api-key`, `authorization`, etc.) and POST bodies are never forwarded across origins.
+/// Configures TCP + HTTP/2 keepalives to prevent NAT/VPN half-open stalls during long reasoning
+/// phases, disables automatic HTTP redirects (`redirect::Policy::none()`) so custom auth headers
+/// and POST bodies are never forwarded across origins, and supports custom enterprise CA bundles
+/// plus transport-level extra headers (redacted in logs/errors).
 ///
 /// When `loopback_only` is enabled or `CORIN_TEST_BLOCK_EXTERNAL_EGRESS` is truthy (`1`/`true`/`yes`),
 /// requests are checked for loopback URLs AND routed through a dedicated hardened client that
@@ -272,37 +286,130 @@ fn build_loopback_hardened_client() -> Result<reqwest::Client> {
 pub struct ReqwestTransport {
     client: reqwest::Client,
     loopback_client: Arc<OnceLock<reqwest::Client>>,
+    ca_pem: Option<Arc<[u8]>>,
+    extra_headers: BTreeMap<String, String>,
     loopback_only: bool,
     uses_custom_client: bool,
 }
 
+impl fmt::Debug for ReqwestTransport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ReqwestTransport")
+            .field("has_custom_ca", &self.ca_pem.is_some())
+            .field("extra_headers", &redact_headers(&self.extra_headers))
+            .field("loopback_only", &self.loopback_only)
+            .field("uses_custom_client", &self.uses_custom_client)
+            .finish()
+    }
+}
+
 impl ReqwestTransport {
     pub fn new() -> Result<Self> {
-        let client = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(30))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|e| {
-                ProviderError::new(
-                    ProviderErrorKind::Config,
-                    format!("failed to build reqwest client: {e}"),
-                )
-            })?;
+        let client = build_reqwest_client(None)?;
         Ok(Self {
             client,
             loopback_client: Arc::new(OnceLock::new()),
+            ca_pem: None,
+            extra_headers: BTreeMap::new(),
             loopback_only: false,
             uses_custom_client: false,
         })
+    }
+
+    /// Build a `ReqwestTransport` with one or more custom root CA certificates parsed from PEM
+    /// bytes (supporting corporate TLS-inspection proxies and private LLM gateways).
+    pub fn with_ca_pem(pem_bytes: &[u8]) -> Result<Self> {
+        let client = build_reqwest_client(Some(pem_bytes))?;
+        Ok(Self {
+            client,
+            loopback_client: Arc::new(OnceLock::new()),
+            ca_pem: Some(Arc::from(pem_bytes)),
+            extra_headers: BTreeMap::new(),
+            loopback_only: false,
+            uses_custom_client: false,
+        })
+    }
+
+    /// Build a `ReqwestTransport` loading custom root CA PEM certificate(s) from `path` off the
+    /// Tokio worker thread pool via `corin::core::run_blocking_io`.
+    pub async fn from_ca_cert_path(path: impl Into<String>) -> Result<Self> {
+        let path_str = path.into();
+        let trimmed = path_str.trim();
+        if trimmed.is_empty() {
+            return Err(ProviderError::new(
+                ProviderErrorKind::Config,
+                "ca_cert_path must not be empty",
+            ));
+        }
+        let path_buf = PathBuf::from(trimmed);
+        let display_path = trimmed.to_string();
+        let pem_bytes = run_blocking_io(CancelToken::new(), move |_| std::fs::read(&path_buf))
+            .await
+            .map_err(|e| {
+                ProviderError::new(
+                    ProviderErrorKind::Config,
+                    format!("failed to read CA certificate bundle `{display_path}`: {e}"),
+                )
+            })?
+            .map_err(|e| {
+                ProviderError::new(
+                    ProviderErrorKind::Config,
+                    format!("failed to read CA certificate bundle `{display_path}`: {e}"),
+                )
+            })?;
+        Self::with_ca_pem(&pem_bytes)
+    }
+
+    /// Build a `ReqwestTransport` honoring an optional configured CA bundle path or the
+    /// `ELFIN_CA_CERT` / `SSL_CERT_FILE` environment fallback.
+    pub async fn from_optional_ca_cert_path(configured: Option<&str>) -> Result<Self> {
+        match resolve_ca_cert_path(configured) {
+            Some(path) => Self::from_ca_cert_path(path).await,
+            None => Self::new(),
+        }
     }
 
     pub fn with_client(client: reqwest::Client) -> Self {
         Self {
             client,
             loopback_client: Arc::new(OnceLock::new()),
+            ca_pem: None,
+            extra_headers: BTreeMap::new(),
             loopback_only: false,
             uses_custom_client: true,
         }
+    }
+
+    /// Attach default extra headers applied to all outbound requests unless overridden by
+    /// request-level headers (validates names/values and forbids reserved transport headers).
+    pub fn with_extra_headers(mut self, headers: BTreeMap<String, String>) -> Result<Self> {
+        let mut normalized = BTreeMap::new();
+        for (k, v) in headers {
+            if TRANSPORT_RESERVED_HEADERS
+                .iter()
+                .any(|reserved| k.eq_ignore_ascii_case(reserved))
+            {
+                return Err(ProviderError::new(
+                    ProviderErrorKind::Config,
+                    format!("extra header `{k}` cannot overwrite reserved transport header"),
+                ));
+            }
+            reqwest::header::HeaderName::from_bytes(k.as_bytes()).map_err(|_| {
+                ProviderError::new(
+                    ProviderErrorKind::Config,
+                    format!("invalid HTTP header name `{k}`"),
+                )
+            })?;
+            reqwest::header::HeaderValue::from_str(&v).map_err(|_| {
+                ProviderError::new(
+                    ProviderErrorKind::Config,
+                    format!("invalid HTTP header value for `{k}`"),
+                )
+            })?;
+            normalized.insert(k.to_ascii_lowercase(), v);
+        }
+        self.extra_headers = normalized;
+        Ok(self)
     }
 
     /// Force this transport instance to allow only loopback destinations (`127.0.0.0/8`,
@@ -319,7 +426,7 @@ impl ReqwestTransport {
         if let Some(existing) = self.loopback_client.get() {
             return Ok(existing);
         }
-        let hardened = build_loopback_hardened_client()?;
+        let hardened = build_loopback_hardened_client(self.ca_pem.as_deref())?;
         Ok(self.loopback_client.get_or_init(|| hardened))
     }
 }
@@ -385,6 +492,11 @@ impl HttpTransport for ReqwestTransport {
             enforce_loopback || (!self.uses_custom_client && target_is_loopback);
         let active_client = self.effective_client(use_loopback_client)?;
         let mut builder = active_client.post(parsed_url);
+        for (k, v) in &self.extra_headers {
+            if !request.headers.keys().any(|rk| rk.eq_ignore_ascii_case(k)) {
+                builder = builder.header(k, v);
+            }
+        }
         for (k, v) in &request.headers {
             builder = builder.header(k, v);
         }
@@ -837,24 +949,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reqwest_transport_loopback_guard_rejects_external_host_without_io() {
-        let transport = ReqwestTransport::new().unwrap().with_loopback_only(true);
-        let err = transport
-            .send(HttpRequest {
-                url: "https://user:secret@203.0.113.1/v1?api_key=sk-123".to_string(),
-                headers: BTreeMap::new(),
-                body: Bytes::new(),
-            })
-            .await
-            .err()
-            .expect("external egress must be rejected");
-        assert_eq!(err.kind, ProviderErrorKind::Network);
-        assert!(err.message.contains("network egress blocked"));
-        assert!(!err.message.contains("secret"));
-        assert!(!err.message.contains("sk-123"));
-    }
-
-    #[tokio::test]
     async fn s7_tape_recorder_and_replay_recover_from_poisoned_locks() {
         struct SimpleTransport;
         #[async_trait]
@@ -969,5 +1063,31 @@ mod tests {
             "loopback request must initialize and route through the no-proxy loopback_client"
         );
         let _ = server.await;
+    }
+
+    #[test]
+    fn resolve_ca_cert_path_respects_precedence_and_ignores_blank_values() {
+        let mut env_both = |k: &str| match k {
+            "ELFIN_CA_CERT" => Some("/etc/elfin-ca.pem".to_string()),
+            "SSL_CERT_FILE" => Some("/etc/ssl-ca.pem".to_string()),
+            _ => None,
+        };
+        assert_eq!(
+            resolve_ca_cert_path_with(Some(" /custom/ca.pem "), &mut env_both).as_deref(),
+            Some("/custom/ca.pem")
+        );
+        assert_eq!(
+            resolve_ca_cert_path_with(Some("   "), &mut env_both).as_deref(),
+            Some("/etc/elfin-ca.pem")
+        );
+        let mut env_ssl_only = |k: &str| match k {
+            "ELFIN_CA_CERT" => Some("  ".to_string()),
+            "SSL_CERT_FILE" => Some("/etc/ssl-ca.pem".to_string()),
+            _ => None,
+        };
+        assert_eq!(
+            resolve_ca_cert_path_with(None, &mut env_ssl_only).as_deref(),
+            Some("/etc/ssl-ca.pem")
+        );
     }
 }

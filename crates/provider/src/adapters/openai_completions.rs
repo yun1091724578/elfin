@@ -60,7 +60,13 @@ impl ApiAdapter for OpenAiCompletionsAdapter {
         )?;
 
         let transformed = transform_messages(&context.messages, model);
-        let mut wire_messages: Vec<Value> = Vec::new();
+
+        enum PendingWireItem<'a> {
+            Wire { value: Value, is_user: bool },
+            Assistant(&'a AssistantMessage),
+        }
+
+        let mut pending_items: Vec<PendingWireItem<'_>> = Vec::new();
 
         if let Some(sys) = &context.system_prompt {
             if !sys.is_empty() {
@@ -69,39 +75,39 @@ impl ApiAdapter for OpenAiCompletionsAdapter {
                 } else {
                     "system"
                 };
-                wire_messages.push(json!({ "role": role, "content": sys }));
+                pending_items.push(PendingWireItem::Wire {
+                    value: json!({ "role": role, "content": sys }),
+                    is_user: false,
+                });
             }
         }
 
-        // DeepSeek-style `reasoning_content` is only replayed for assistant turns inside the
-        // current real user turn (after the final non-synthetic `Message::User` boundary);
-        // engine-injected synthetic control markers (`<tool_call_truncated>`, `<turn_aborted>`,
-        // `<context_summary>`) do NOT discard same-turn reasoning traces.
-        let last_user_idx = transformed.iter().rposition(|m| {
-            matches!(
-                m,
-                Message::User {
-                    synthetic: false,
-                    ..
-                }
-            )
-        });
-
+        // Emit all wire messages first so DeepSeek-style `reasoning_content` replay is
+        // synchronized 100% against the actual emitted wire `role: "user"` boundaries
+        // (including `flush_pending_tool_images` synthetic user messages and all wire user turns).
         let mut pending_tool_images: Vec<(&str, &elfin_ir::ImageContent)> = Vec::new();
-        for (idx, msg) in transformed.iter().enumerate() {
+        for msg in &transformed {
             match msg {
                 Message::User { content, .. } => {
-                    flush_pending_tool_images(&mut wire_messages, &mut pending_tool_images);
-                    wire_messages.push(encode_user_message(content, compat.supports_image_input));
+                    if let Some(img_msg) = flush_pending_tool_images(&mut pending_tool_images) {
+                        pending_items.push(PendingWireItem::Wire {
+                            value: img_msg,
+                            is_user: true,
+                        });
+                    }
+                    pending_items.push(PendingWireItem::Wire {
+                        value: encode_user_message(content, compat.supports_image_input),
+                        is_user: true,
+                    });
                 }
                 Message::Assistant(asst) => {
-                    flush_pending_tool_images(&mut wire_messages, &mut pending_tool_images);
-                    let include_reasoning = last_user_idx.is_none_or(|u| idx > u);
-                    if let Some(v) =
-                        encode_assistant_message(asst, &compat, include_reasoning, model.reasoning)
-                    {
-                        wire_messages.push(v);
+                    if let Some(img_msg) = flush_pending_tool_images(&mut pending_tool_images) {
+                        pending_items.push(PendingWireItem::Wire {
+                            value: img_msg,
+                            is_user: true,
+                        });
                     }
+                    pending_items.push(PendingWireItem::Assistant(asst));
                 }
                 Message::ToolResult(tr) => {
                     let mut text =
@@ -121,15 +127,46 @@ impl ApiAdapter for OpenAiCompletionsAdapter {
                             }
                         }
                     }
-                    wire_messages.push(json!({
-                        "role": "tool",
-                        "tool_call_id": tr.tool_call_id,
-                        "content": text,
-                    }));
+                    pending_items.push(PendingWireItem::Wire {
+                        value: json!({
+                            "role": "tool",
+                            "tool_call_id": tr.tool_call_id,
+                            "content": text,
+                        }),
+                        is_user: false,
+                    });
                 }
             }
         }
-        flush_pending_tool_images(&mut wire_messages, &mut pending_tool_images);
+        if let Some(img_msg) = flush_pending_tool_images(&mut pending_tool_images) {
+            pending_items.push(PendingWireItem::Wire {
+                value: img_msg,
+                is_user: true,
+            });
+        }
+
+        let last_wire_user_pos = pending_items
+            .iter()
+            .rposition(|item| matches!(item, PendingWireItem::Wire { is_user: true, .. }));
+
+        let mut wire_messages: Vec<Value> = Vec::with_capacity(pending_items.len());
+        for (pos, item) in pending_items.into_iter().enumerate() {
+            match item {
+                PendingWireItem::Wire { value, .. } => wire_messages.push(value),
+                PendingWireItem::Assistant(asst) => {
+                    let include_reasoning =
+                        !options.disable_reasoning && last_wire_user_pos.is_none_or(|u| pos > u);
+                    if let Some(v) = encode_assistant_message(
+                        asst,
+                        &compat,
+                        include_reasoning,
+                        model.reasoning && !options.disable_reasoning,
+                    ) {
+                        wire_messages.push(v);
+                    }
+                }
+            }
+        }
 
         let mut body = Map::new();
         body.insert("model".to_string(), Value::String(model.id.clone()));
@@ -146,8 +183,9 @@ impl ApiAdapter for OpenAiCompletionsAdapter {
             body.insert("store".to_string(), Value::Bool(false));
         }
 
-        let reasoning_active = model.reasoning
-            || (options.reasoning_effort.is_some() && compat.supports_reasoning_effort);
+        let reasoning_active = !options.disable_reasoning
+            && (model.reasoning
+                || (options.reasoning_effort.is_some() && compat.supports_reasoning_effort));
         if let Some(temp) = options.temperature {
             // Fixed-temperature endpoints (`compat.supports_temperature == false`) and reasoning
             // models (e.g. OpenAI o1/o3/gpt-5, Moonshot kimi-k2.5/k3) reject explicit `temperature`.
@@ -162,13 +200,27 @@ impl ApiAdapter for OpenAiCompletionsAdapter {
             };
             body.insert(field.to_string(), json!(max_tokens));
         }
-        if let Some(effort) = options.reasoning_effort {
-            if compat.supports_reasoning_effort {
-                body.insert(
-                    "reasoning_effort".to_string(),
-                    Value::String(effort.as_openai_str().to_string()),
-                );
+        if !options.disable_reasoning {
+            if let Some(effort) = options.reasoning_effort {
+                if compat.supports_reasoning_effort {
+                    body.insert(
+                        "reasoning_effort".to_string(),
+                        Value::String(effort.as_openai_str().to_string()),
+                    );
+                }
             }
+        }
+        let thinking_enable_param = options
+            .thinking_enable_param
+            .as_deref()
+            .or_else(|| {
+                elfin_ir::catalog::lookup_known_model(&model.id)
+                    .and_then(|spec| spec.thinking_enable_param.as_deref())
+            })
+            .map(str::trim)
+            .filter(|p| !p.is_empty());
+        if let Some(param) = thinking_enable_param {
+            body.insert(param.to_string(), Value::Bool(reasoning_active));
         }
 
         if !context.tools.is_empty() {
@@ -338,12 +390,9 @@ fn encode_assistant_message(
     Some(Value::Object(obj))
 }
 
-fn flush_pending_tool_images(
-    wire_messages: &mut Vec<Value>,
-    pending: &mut Vec<(&str, &elfin_ir::ImageContent)>,
-) {
+fn flush_pending_tool_images(pending: &mut Vec<(&str, &elfin_ir::ImageContent)>) -> Option<Value> {
     if pending.is_empty() {
-        return;
+        return None;
     }
     let mut parts = Vec::with_capacity(1 + pending.len());
     parts.push(json!({
@@ -361,7 +410,7 @@ fn flush_pending_tool_images(
             "image_url": { "url": url }
         }));
     }
-    wire_messages.push(json!({ "role": "user", "content": parts }));
+    Some(json!({ "role": "user", "content": parts }))
 }
 
 fn flatten_user_content_text(content: &[UserContent], supports_image_input: bool) -> String {

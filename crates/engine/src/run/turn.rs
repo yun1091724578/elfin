@@ -1,158 +1,37 @@
-//! Single-turn `provider@1::stream` invocation, streaming `PartialAccumulator`, correlation
-//! scoping, and post-turn `RouteAction` execution (ADR 0002 §3 `turn.rs`).
+//! Single-turn `provider@1::stream` invocation, streaming `PartialAccumulator`, immediate
+//! mid-stream steer wakeup, `TurnWithdrawn` emission, persistent recovery, and post-turn
+//! `RouteAction` execution (ADR 0002 §3 `turn.rs`).
 
 use crate::budget::AbortReason;
-use crate::error::classify_provider_call_error;
-use crate::error::EngineError;
-use crate::policy::context::{
-    context_byte_size, sanitize_context_for_recovery, ContextView, PreparedContext,
-};
+use crate::error::{classify_provider_call_error, EngineError};
+use crate::policy::context::{context_byte_size, sanitize_context_for_recovery};
 use crate::policy::UsageCheckpoint;
 use crate::run::accumulator::PartialAccumulator;
-use crate::run::recovery::{
-    classify_provider_error_recovery, settle_overflow_retry, RecoveryDecision, RecoveryInput,
-};
+use crate::run::recovery::{classify_provider_error_recovery, RecoveryDecision, RecoveryInput};
 use crate::run::route::{
-    canonicalize_and_extract_tool_calls, classify_tool_call_shape, route_done_message,
+    canonicalize_and_extract_tool_calls_with_used, classify_tool_call_shape, route_done_message,
     strip_all_tool_calls, RouteAction,
 };
 use crate::run::settle::TurnDirective;
-use crate::run::state::{run_with_correlation, FrozenRunPlan, RunState};
+use crate::run::state::{FrozenRunPlan, RunState};
 use crate::run::tool_phase::{recover_truncated_tools, run_tool_phase, ToolPhaseContext};
-use crate::session::{Clock, SessionRunGuard};
+use crate::run::turn_context::{
+    add_partial_usage, assemble_context, record_partial_turn_usage, record_turn_usage,
+    retry_context_after_overflow, ContextStep, TurnContextEnv,
+};
+use crate::session::{Clock, SessionCoordinator, SessionRunGuard};
 use corin::core::{CallOptions, Ctx};
 use elfin_contracts::ProviderContractClient;
 use elfin_ir::{
-    context_request_fingerprint, messages_prefix_fingerprint, AgentEvent, AssistantMessage,
-    AssistantMessageEvent, BudgetExceededReason, CompactionStage, Context, ModelRef,
-    ProviderCallRequest, ProviderErrorKind, StopReason, ToolChoice, Usage, WireStreamOptions,
+    context_request_fingerprint, AgentEvent, AssistantMessage, AssistantMessageEvent,
+    BudgetExceededReason, CompactionStage, Context, ModelRef, ProviderCallRequest,
+    ProviderErrorKind, StopReason, WireStreamOptions,
 };
 
 /// Bounded grace window to observe the trailing transport-level `Err` frame after a provider
 /// already emitted a terminal `AssistantMessageEvent::Error`. Prevents a broken/stalled provider
 /// from hanging the run indefinitely when neither caller cancel nor wall deadline is configured.
 const ERROR_TRANSPORT_SETTLE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
-
-/// Best-effort query of `provider@1::list_models` to resolve the active model's
-/// `(context_window, max_output_tokens)` so context compaction scales with the model's real window.
-pub(crate) async fn prepare_run_resources(
-    ctx: &Ctx,
-    plan: &FrozenRunPlan,
-    state: &mut RunState,
-) -> std::result::Result<crate::tools::FrozenToolCatalog, Box<crate::run::settle::Settlement>> {
-    let catalog_res = tokio::select! {
-        biased;
-        _ = state.budget.cancelled() => {
-            return Err(Box::new(crate::run::settle::Settlement::cancelled(None, None)));
-        }
-        _ = state.budget.wait_wall_deadline() => {
-            return Err(Box::new(crate::run::settle::Settlement::budget_exceeded(
-                BudgetExceededReason::WallTime,
-                None,
-            )));
-        }
-        res = run_with_correlation(
-            plan.correlation_id.as_deref(),
-            crate::tools::snapshot_tool_catalog(
-                ctx,
-                state.budget.cancel_token(),
-                plan.read_only_mode,
-            ),
-        ) => res,
-    };
-    let catalog = catalog_res
-        .map_err(|err| Box::new(crate::run::settle::Settlement::failed(err, None, None)))?;
-    if let Some(resolve) = plan
-        .run_prompt
-        .clone()
-        .filter(|_| plan.requested_system_prompt.is_none())
-    {
-        let specs = catalog
-            .definitions
-            .iter()
-            .filter_map(|d| catalog.get(&d.name).cloned())
-            .collect();
-        let read_only = catalog.read_only_mode;
-        let cancel = state.budget.child_cancel();
-        let prompt = tokio::select! {
-            biased;
-            _ = state.budget.cancelled() => return Err(Box::new(crate::run::settle::Settlement::cancelled(None, None))),
-            _ = state.budget.wait_wall_deadline() => {
-                cancel.cancel();
-                return Err(Box::new(crate::run::settle::Settlement::budget_exceeded(BudgetExceededReason::WallTime, None)));
-            }
-            value = corin::core::run_blocking_io(cancel.clone(), move |_| resolve(specs, read_only)) => value,
-        }.map_err(|err| Box::new(crate::run::settle::Settlement::failed(
-            EngineError::protocol(format!("prepare run prompt: {err}")), None, None)))?;
-        state.journal.refresh_prompt(prompt);
-        state.usage_checkpoint = state.journal.usage_checkpoint().cloned();
-    }
-    let model = resolve_run_model(
-        ctx,
-        plan.model_alias.as_deref(),
-        plan.correlation_id.as_deref(),
-        &state.budget,
-    )
-    .await;
-    if plan.budget.max_cost_usd.is_some()
-        && !state.budget.is_aborted()
-        && !model.as_ref().is_some_and(|m| {
-            [m.cost.input, m.cost.output]
-                .into_iter()
-                .all(|v| v.is_finite() && v > 0.0)
-        })
-    {
-        return Err(Box::new(crate::run::settle::Settlement::failed(
-            EngineError::bad_request(
-                "USD budget requires known input and output pricing for the selected model",
-            ),
-            None,
-            None,
-        )));
-    }
-    if let Some(m) = model {
-        if m.context_window > 0 {
-            state.model_context_window = Some(m.context_window);
-        }
-        if m.max_tokens > 0 {
-            state.model_max_output_tokens = Some(m.max_tokens);
-        }
-    }
-    Ok(catalog)
-}
-
-async fn resolve_run_model(
-    ctx: &Ctx,
-    model_alias: Option<&str>,
-    correlation_id: Option<&str>,
-    budget: &crate::budget::BudgetGuard,
-) -> Option<elfin_ir::WireModelSummary> {
-    if budget.is_aborted() {
-        return None;
-    }
-    let mut call_opts = CallOptions::new().with_cancel(budget.cancel_token().clone());
-    if let Some(cid) = correlation_id {
-        call_opts = call_opts.with_correlation_id(cid);
-    }
-    let client = ProviderContractClient::new(ctx).with_options(call_opts);
-    let models = tokio::select! {
-        biased;
-        _ = budget.cancelled() => return None,
-        _ = budget.wait_wall_deadline() => return None,
-        res = client.list_models() => match res {
-            Ok(v) => v,
-            Err(_) => return None,
-        },
-    };
-    let matched = match model_alias {
-        Some(alias) => models.iter().find(|m| m.alias == alias),
-        None => models
-            .iter()
-            .find(|m| m.is_default)
-            .or_else(|| (models.len() == 1).then(|| &models[0])),
-    };
-    matched.cloned()
-}
 
 pub(crate) struct ProviderFailure {
     kind: ProviderErrorKind,
@@ -166,11 +45,21 @@ pub(crate) struct ProviderFailure {
 pub(crate) enum ProviderStreamOutcome {
     Done(AssistantMessage),
     ProviderError(ProviderFailure),
-    Cancelled { partial: Option<AssistantMessage> },
-    WallTimeExceeded,
+    Steered {
+        withdrawn_chars: usize,
+    },
+    Cancelled {
+        partial: Option<AssistantMessage>,
+        withdrawn_chars: usize,
+    },
+    WallTimeExceeded {
+        withdrawn_chars: usize,
+    },
 }
 
 pub(crate) struct TurnCallParams<'a> {
+    pub(crate) session_id: &'a str,
+    pub(crate) coordinator: &'a SessionCoordinator,
     pub(crate) model_alias: Option<&'a str>,
     pub(crate) provider_options: &'a WireStreamOptions,
     pub(crate) correlation_id: Option<&'a str>,
@@ -184,17 +73,23 @@ fn open_provider_stream(
     state: &RunState,
 ) -> std::result::Result<corin::core::AsyncStream, Box<ProviderStreamOutcome>> {
     if state.budget.is_cancelled() {
-        return Err(Box::new(ProviderStreamOutcome::Cancelled { partial: None }));
+        return Err(Box::new(ProviderStreamOutcome::Cancelled {
+            partial: None,
+            withdrawn_chars: 0,
+        }));
     }
     if state.budget.is_wall_time_expired() {
-        return Err(Box::new(ProviderStreamOutcome::WallTimeExceeded));
+        return Err(Box::new(ProviderStreamOutcome::WallTimeExceeded {
+            withdrawn_chars: 0,
+        }));
     }
     let mut effective_options = params.provider_options.clone();
     if effective_options.max_tokens.is_none() {
         effective_options.max_tokens = state.model_max_output_tokens;
     }
-    if state.strip_reasoning && effective_options.reasoning_effort.is_some() {
+    if state.strip_reasoning {
         effective_options.reasoning_effort = None;
+        effective_options.disable_reasoning = true;
     }
     let call_req = ProviderCallRequest {
         model: params.model_alias.map(|s| ModelRef::Alias(s.to_string())),
@@ -211,10 +106,13 @@ fn open_provider_stream(
         .stream(call_req);
     open_res.map_err(|err| {
         if state.budget.is_cancelled() {
-            return Box::new(ProviderStreamOutcome::Cancelled { partial: None });
+            return Box::new(ProviderStreamOutcome::Cancelled {
+                partial: None,
+                withdrawn_chars: 0,
+            });
         }
         if state.budget.is_wall_time_expired() {
-            return Box::new(ProviderStreamOutcome::WallTimeExceeded);
+            return Box::new(ProviderStreamOutcome::WallTimeExceeded { withdrawn_chars: 0 });
         }
         let (kind, msg, status, provider_code) = classify_provider_call_error(&err);
         Box::new(ProviderStreamOutcome::ProviderError(ProviderFailure {
@@ -235,10 +133,22 @@ pub(crate) async fn call_provider_turn(
     clock: &dyn Clock,
     state: &mut RunState,
 ) -> ProviderStreamOutcome {
+    let can_steer_interrupt = state.budget.can_continue_after_current_turn();
+    if can_steer_interrupt
+        && !state.budget.is_aborted()
+        && params.coordinator.has_pending_steer(params.session_id)
+    {
+        return ProviderStreamOutcome::Steered { withdrawn_chars: 0 };
+    }
+
     let mut provider_stream = match open_provider_stream(ctx, &params, context, state) {
         Ok(stream) => stream,
         Err(outcome) => return *outcome,
     };
+
+    let steer_notify = can_steer_interrupt
+        .then(|| params.coordinator.steer_notify(params.session_id))
+        .flatten();
 
     let mut acc = PartialAccumulator::default();
     let mut pending_error: Option<ProviderFailure> = None;
@@ -246,6 +156,20 @@ pub(crate) async fn call_provider_turn(
     let mut usage_recorded = false;
 
     loop {
+        if can_steer_interrupt
+            && pending_error.is_none()
+            && !state.budget.is_aborted()
+            && params.coordinator.has_pending_steer(params.session_id)
+        {
+            drop(provider_stream);
+            let withdrawn_chars = acc.streamed_text_chars();
+            let partial = acc.snapshot(StopReason::Aborted, clock);
+            if !usage_recorded {
+                add_partial_usage(state, &partial);
+            }
+            return ProviderStreamOutcome::Steered { withdrawn_chars };
+        }
+
         let next_item = tokio::select! {
             biased;
             _ = state.budget.cancelled() => {
@@ -253,22 +177,44 @@ pub(crate) async fn call_provider_turn(
                 if let Some(failure) = pending_error.take() {
                     return ProviderStreamOutcome::ProviderError(failure);
                 }
+                let withdrawn_chars = acc.streamed_text_chars();
                 let partial = acc.snapshot(StopReason::Aborted, clock);
                 if !usage_recorded {
                     add_partial_usage(state, &partial);
                 }
-                return ProviderStreamOutcome::Cancelled { partial };
+                return ProviderStreamOutcome::Cancelled {
+                    partial,
+                    withdrawn_chars,
+                };
             }
             _ = state.budget.wait_wall_deadline() => {
                 drop(provider_stream);
                 if let Some(failure) = pending_error.take() {
                     return ProviderStreamOutcome::ProviderError(failure);
                 }
+                let withdrawn_chars = acc.streamed_text_chars();
                 let partial = acc.snapshot(StopReason::Aborted, clock);
                 if !usage_recorded {
                     add_partial_usage(state, &partial);
                 }
-                return ProviderStreamOutcome::WallTimeExceeded;
+                return ProviderStreamOutcome::WallTimeExceeded { withdrawn_chars };
+            }
+            _ = async {
+                match (steer_notify.as_ref(), pending_error.is_none()) {
+                    (Some(notify), true) => notify.notified().await,
+                    _ => std::future::pending::<()>().await,
+                }
+            } => {
+                if params.coordinator.has_pending_steer(params.session_id) {
+                    drop(provider_stream);
+                    let withdrawn_chars = acc.streamed_text_chars();
+                    let partial = acc.snapshot(StopReason::Aborted, clock);
+                    if !usage_recorded {
+                        add_partial_usage(state, &partial);
+                    }
+                    return ProviderStreamOutcome::Steered { withdrawn_chars };
+                }
+                continue;
             }
             _ = async {
                 match error_settle_deadline {
@@ -433,13 +379,17 @@ async fn handle_provider_stream_item(
             } else {
                 StopReason::Error
             };
+            let withdrawn_chars = acc.streamed_text_chars();
             let partial = acc.snapshot(stop_reason, clock);
             if !*usage_recorded {
                 add_partial_usage(state, &partial);
                 *usage_recorded = true;
             }
             if state.budget.is_cancelled() {
-                return Some(ProviderStreamOutcome::Cancelled { partial });
+                return Some(ProviderStreamOutcome::Cancelled {
+                    partial,
+                    withdrawn_chars,
+                });
             }
             let (kind, msg, status, provider_code) = classify_provider_call_error(&err);
             Some(ProviderStreamOutcome::ProviderError(ProviderFailure {
@@ -454,9 +404,31 @@ async fn handle_provider_stream_item(
     }
 }
 
+async fn emit_turn_withdrawn_if_needed(
+    turn: u32,
+    reason: &str,
+    withdrawn_chars: usize,
+    state: &mut RunState,
+) {
+    if withdrawn_chars > 0 {
+        state
+            .sink
+            .emit(
+                AgentEvent::TurnWithdrawn {
+                    turn,
+                    reason: reason.to_string(),
+                    withdrawn_chars,
+                },
+                &state.budget,
+            )
+            .await;
+    }
+}
+
 /// Execute one full LLM turn: emit `TurnStarted`, project [`Context`] through [`ContextPolicy`],
 /// stream `provider@1::stream` (with bounded uncommitted `ContextLengthExceeded` compaction
-/// retries), and route the finished message via [`complete_turn`].
+/// retries and immediate mid-stream steer wakeup), and route the finished message via
+/// [`complete_turn`].
 pub(crate) async fn run_one_turn(
     plan: &FrozenRunPlan,
     env: &mut ToolPhaseContext<'_>,
@@ -469,11 +441,19 @@ pub(crate) async fn run_one_turn(
         .emit(AgentEvent::TurnStarted { turn }, &state.budget)
         .await;
 
+    let ctx_env = TurnContextEnv {
+        ctx: env.ctx,
+        catalog: env.catalog,
+        clock: env.clock,
+        policies: env.policies,
+    };
+
     let (mut context, mut sent_bytes, mut ephemeral_projection) =
-        match assemble_context(plan, env, turn, state).await {
+        match assemble_context(plan, &ctx_env, turn, state).await {
             ContextStep::Ready(mut prepared) => {
                 let is_ephemeral = prepared.decision.stage != CompactionStage::None
                     && prepared.new_checkpoint.is_none();
+                let summarizer_degraded = prepared.summarizer_degraded();
                 if let Some(cp) = prepared.new_checkpoint {
                     state.journal.stage_compaction_checkpoint(cp);
                     state.compaction_level = 0;
@@ -489,6 +469,7 @@ pub(crate) async fn run_one_turn(
                                 tokens_before: prepared.decision.tokens_before,
                                 tokens_after: prepared.decision.tokens_after,
                                 compaction_level: prepared.decision.compaction_level,
+                                summarizer_degraded,
                             },
                             &state.budget,
                         )
@@ -514,18 +495,22 @@ pub(crate) async fn run_one_turn(
         let sent_auth_len = state.journal.messages().len();
         let sent_covered_until = state.journal.compaction().map_or(0, |cp| cp.covered_until);
         let sent_pruned_until = state.journal.compaction().map_or(0, |cp| cp.pruned_until);
-        let sent_req_fp = context_request_fingerprint(
-            plan.model_alias.as_deref(),
-            state.journal.effective_system_prompt().as_deref(),
-            &env.catalog.definitions,
-            state.strip_images,
-            state.strip_reasoning,
-        );
-        let sent_prefix_fp = messages_prefix_fingerprint(state.journal.messages());
+        let sent_req_fp = state.cached_request_fingerprint.unwrap_or_else(|| {
+            context_request_fingerprint(
+                plan.model_alias.as_deref(),
+                state.journal.effective_system_prompt().as_deref(),
+                &env.catalog.definitions,
+                false,
+                false,
+            )
+        });
+        let sent_prefix_fp = state.journal.messages_prefix_fingerprint();
 
         let outcome = call_provider_turn(
             env.ctx,
             TurnCallParams {
+                session_id: &plan.session_id,
+                coordinator: env.coordinator,
                 model_alias: plan.model_alias.as_deref(),
                 provider_options: &plan.provider_options,
                 correlation_id: plan.correlation_id.as_deref(),
@@ -538,7 +523,11 @@ pub(crate) async fn run_one_turn(
         .await;
 
         match outcome {
-            ProviderStreamOutcome::Cancelled { partial } => {
+            ProviderStreamOutcome::Cancelled {
+                partial,
+                withdrawn_chars,
+            } => {
+                emit_turn_withdrawn_if_needed(turn, "cancelled", withdrawn_chars, state).await;
                 state
                     .journal
                     .append_turn_aborted_best_effort(
@@ -548,7 +537,9 @@ pub(crate) async fn run_one_turn(
                     .await;
                 return TurnDirective::Cancelled { partial };
             }
-            ProviderStreamOutcome::WallTimeExceeded => {
+            ProviderStreamOutcome::WallTimeExceeded { withdrawn_chars } => {
+                emit_turn_withdrawn_if_needed(turn, "wall_time_exceeded", withdrawn_chars, state)
+                    .await;
                 state
                     .journal
                     .append_turn_aborted_best_effort(
@@ -557,6 +548,37 @@ pub(crate) async fn run_one_turn(
                     )
                     .await;
                 return TurnDirective::BudgetExceeded(BudgetExceededReason::WallTime);
+            }
+            ProviderStreamOutcome::Steered { withdrawn_chars } => {
+                emit_turn_withdrawn_if_needed(turn, "steered", withdrawn_chars, state).await;
+                let steers = env.coordinator.drain_steers(&plan.session_id);
+                return match state
+                    .journal
+                    .apply_steers(steers, env.clock.as_ref(), &state.budget)
+                    .await
+                {
+                    Ok(appended) => {
+                        if !appended.is_empty() {
+                            state
+                                .sink
+                                .emit(
+                                    AgentEvent::SteerApplied {
+                                        turn,
+                                        messages: appended,
+                                    },
+                                    &state.budget,
+                                )
+                                .await;
+                        }
+                        state.budget.record_turn_completed();
+                        TurnDirective::Continue
+                    }
+                    Err(error) => {
+                        state
+                            .settle_journal_error(error, None, env.clock.as_ref())
+                            .await
+                    }
+                };
             }
             ProviderStreamOutcome::ProviderError(ProviderFailure {
                 kind,
@@ -585,7 +607,8 @@ pub(crate) async fn run_one_turn(
                         overflow_attempt,
                         strip_images: state.strip_images,
                         strip_reasoning: state.strip_reasoning,
-                        has_reasoning_effort: plan.provider_options.reasoning_effort.is_some(),
+                        has_reasoning_effort: plan.provider_options.reasoning_effort.is_some()
+                            || state.model_reasoning,
                     },
                     &mut context,
                 );
@@ -593,7 +616,7 @@ pub(crate) async fn run_one_turn(
                     RecoveryDecision::RetryOverflow { next_attempt } => {
                         match retry_context_after_overflow(
                             plan,
-                            env,
+                            &ctx_env,
                             turn,
                             base_compaction_level,
                             next_attempt,
@@ -609,6 +632,7 @@ pub(crate) async fn run_one_turn(
                                 new_bytes,
                             ))) => {
                                 overflow_attempt = used_attempt;
+                                let summarizer_degraded = prepared.summarizer_degraded();
                                 ephemeral_projection = prepared.decision.stage
                                     != CompactionStage::None
                                     && prepared.new_checkpoint.is_none();
@@ -640,6 +664,7 @@ pub(crate) async fn run_one_turn(
                                                 compaction_level: prepared
                                                     .decision
                                                     .compaction_level,
+                                                summarizer_degraded,
                                             },
                                             &state.budget,
                                         )
@@ -666,13 +691,20 @@ pub(crate) async fn run_one_turn(
                         state.compaction_level = 0;
                         state.usage_checkpoint = None;
                         state.journal.set_usage_checkpoint(None);
-                        let now_ms = env.clock.now_ms();
-                        state
-                            .journal
-                            .stage_synthetic_user_text(notice.to_string(), now_ms);
-                        context
-                            .messages
-                            .push(elfin_ir::Message::synthetic_user_text(notice, now_ms));
+                        if let Some(key) = state.active_model_key.clone() {
+                            let mut rec = state.journal.recovery().clone();
+                            rec.mark_strip_images(key);
+                            state.journal.set_recovery(rec);
+                        }
+                        if !state.journal.has_synthetic_notice(notice) {
+                            let now_ms = env.clock.now_ms();
+                            state
+                                .journal
+                                .stage_synthetic_user_text(notice.to_string(), now_ms);
+                            context
+                                .messages
+                                .push(elfin_ir::Message::synthetic_user_text(notice, now_ms));
+                        }
                         sent_bytes = context_byte_size(&context);
                         continue;
                     }
@@ -681,6 +713,11 @@ pub(crate) async fn run_one_turn(
                         state.compaction_level = 0;
                         state.usage_checkpoint = None;
                         state.journal.set_usage_checkpoint(None);
+                        if let Some(key) = state.active_model_key.clone() {
+                            let mut rec = state.journal.recovery().clone();
+                            rec.mark_strip_reasoning(key);
+                            state.journal.set_recovery(rec);
+                        }
                         sent_bytes = context_byte_size(&context);
                         continue;
                     }
@@ -711,11 +748,7 @@ pub(crate) async fn run_one_turn(
                 }
                 env.cfg.scope = std::sync::Arc::new(projected);
                 let prompt_toks = assistant_msg.usage.prompt_tokens();
-                if prompt_toks > 0
-                    && !ephemeral_projection
-                    && !state.strip_images
-                    && !state.strip_reasoning
-                {
+                if prompt_toks > 0 && !ephemeral_projection {
                     let uc = UsageCheckpoint {
                         measured_prompt_tokens: usize::try_from(prompt_toks).unwrap_or(usize::MAX),
                         authoritative_len: sent_auth_len,
@@ -739,185 +772,6 @@ pub(crate) async fn run_one_turn(
     }
 }
 
-fn effective_tool_choice(plan: &FrozenRunPlan, completed_turns: u32) -> Option<ToolChoice> {
-    match &plan.tool_choice {
-        Some(ToolChoice::Required | ToolChoice::Tool { .. }) if completed_turns > 0 => {
-            Some(ToolChoice::Auto)
-        }
-        other => other.clone(),
-    }
-}
-
-enum ContextStep<T> {
-    Ready(T),
-    Stop(Box<TurnDirective>),
-}
-
-/// Project authoritative history through [`ContextPolicy`] (normal or overflow retry), raced
-/// against run cancellation and wall-clock deadline so custom async summarizers never hang abort.
-async fn project_context_step(
-    plan: &FrozenRunPlan,
-    env: &ToolPhaseContext<'_>,
-    turn: u32,
-    compaction_level: u32,
-    overflow_attempt: Option<u32>,
-    state: &mut RunState,
-) -> ContextStep<Option<PreparedContext>> {
-    let tool_choice = effective_tool_choice(plan, state.budget.turns());
-    let sys = state.journal.effective_system_prompt();
-    let cancel = state.budget.child_cancel();
-    let view = ContextView {
-        session_id: &plan.session_id,
-        run_id: &plan.run_id,
-        turn,
-        model_alias: plan.model_alias.as_deref(),
-        model_context_window: state.model_context_window,
-        model_max_output_tokens: state.model_max_output_tokens,
-        system_prompt: sys.as_deref(),
-        messages: state.journal.messages(),
-        compaction_checkpoint: state.journal.compaction(),
-        tools: &env.catalog.definitions,
-        tool_choice: tool_choice.as_ref(),
-        compaction_level,
-        usage_checkpoint: state.usage_checkpoint.as_ref(),
-        ctx: env.ctx,
-        cancel: &cancel,
-    };
-    let fut: corin::core::BoxFuture<crate::error::EngineResult<Option<PreparedContext>>> =
-        match overflow_attempt {
-            None => {
-                let inner = env.policies.context.prepare_context(view);
-                Box::pin(async move { inner.await.map(Some) })
-            }
-            Some(attempt) => env.policies.context.on_context_overflow(view, attempt),
-        };
-    let res = tokio::select! {
-        biased;
-        _ = state.budget.cancelled() => {
-            cancel.cancel();
-            state
-                .journal
-                .append_turn_aborted_best_effort(
-                    AbortReason::Cancelled.turn_aborted_label(),
-                    env.clock.as_ref(),
-                )
-                .await;
-            return ContextStep::Stop(Box::new(TurnDirective::Cancelled { partial: None }));
-        }
-        _ = state.budget.wait_wall_deadline() => {
-            cancel.cancel();
-            state
-                .journal
-                .append_turn_aborted_best_effort(
-                    AbortReason::WallTime.turn_aborted_label(),
-                    env.clock.as_ref(),
-                )
-                .await;
-            return ContextStep::Stop(Box::new(TurnDirective::BudgetExceeded(
-                BudgetExceededReason::WallTime,
-            )));
-        }
-        out = fut => out,
-    };
-    match (overflow_attempt, res) {
-        (None, Ok(Some(prepared))) => {
-            if let Some(usage) = &prepared.summarizer_usage {
-                record_turn_usage(state, usage);
-                if state.budget.missing_metering() {
-                    return ContextStep::Stop(Box::new(TurnDirective::Failed {
-                        error: EngineError::protocol(
-                            "USD budget requires complete summarizer usage and cost",
-                        ),
-                        partial: None,
-                    }));
-                }
-                if !state.budget.has_remaining_cost_budget() {
-                    return ContextStep::Stop(Box::new(TurnDirective::BudgetExceeded(
-                        BudgetExceededReason::MaxCostUsd,
-                    )));
-                }
-            }
-            ContextStep::Ready(Some(prepared))
-        }
-        (None, Ok(None)) => ContextStep::Ready(None),
-        (None, Err(error)) => ContextStep::Stop(Box::new(TurnDirective::Failed {
-            error,
-            partial: None,
-        })),
-        (Some(_), Ok(Some(prepared))) => {
-            if let Some(usage) = &prepared.summarizer_usage {
-                record_turn_usage(state, usage);
-                if state.budget.missing_metering() {
-                    return ContextStep::Stop(Box::new(TurnDirective::Failed {
-                        error: EngineError::protocol(
-                            "USD budget requires complete summarizer usage and cost",
-                        ),
-                        partial: None,
-                    }));
-                }
-                if !state.budget.has_remaining_cost_budget() {
-                    return ContextStep::Stop(Box::new(TurnDirective::BudgetExceeded(
-                        BudgetExceededReason::MaxCostUsd,
-                    )));
-                }
-            }
-            ContextStep::Ready(Some(prepared))
-        }
-        (Some(_), Ok(None)) => ContextStep::Ready(None),
-        (Some(_), Err(_)) => ContextStep::Ready(None),
-    }
-}
-
-async fn assemble_context(
-    plan: &FrozenRunPlan,
-    env: &ToolPhaseContext<'_>,
-    turn: u32,
-    state: &mut RunState,
-) -> ContextStep<PreparedContext> {
-    let level = state.compaction_level;
-    match project_context_step(plan, env, turn, level, None, state).await {
-        ContextStep::Ready(Some(prepared)) => ContextStep::Ready(prepared),
-        ContextStep::Ready(None) => ContextStep::Stop(Box::new(TurnDirective::Failed {
-            error: EngineError::protocol("context policy returned empty context"),
-            partial: None,
-        })),
-        ContextStep::Stop(d) => ContextStep::Stop(d),
-    }
-}
-
-async fn retry_context_after_overflow(
-    plan: &FrozenRunPlan,
-    env: &ToolPhaseContext<'_>,
-    turn: u32,
-    base_compaction_level: u32,
-    mut attempt: u32,
-    prev_bytes: usize,
-    state: &mut RunState,
-) -> ContextStep<Option<(PreparedContext, u32, u32, usize)>> {
-    while attempt <= crate::run::recovery::MAX_OVERFLOW_RETRIES_HARD_CAP {
-        match project_context_step(plan, env, turn, base_compaction_level, Some(attempt), state)
-            .await
-        {
-            ContextStep::Ready(Some(mut prepared)) => {
-                sanitize_context_for_recovery(
-                    &mut prepared.context,
-                    state.strip_images,
-                    state.strip_reasoning,
-                );
-                if let Some((next_level, new_bytes)) =
-                    settle_overflow_retry(base_compaction_level, attempt, prev_bytes, &prepared)
-                {
-                    return ContextStep::Ready(Some((prepared, attempt, next_level, new_bytes)));
-                }
-                attempt = attempt.saturating_add(1);
-            }
-            ContextStep::Ready(None) => return ContextStep::Ready(None),
-            ContextStep::Stop(d) => return ContextStep::Stop(d),
-        }
-    }
-    ContextStep::Ready(None)
-}
-
 /// Execute the post-`Done` routing decision for a finished turn, delegating tool execution and
 /// truncated-tool recovery to [`crate::run::tool_phase`].
 async fn complete_turn(
@@ -927,8 +781,11 @@ async fn complete_turn(
     mut msg: AssistantMessage,
     state: &mut RunState,
 ) -> TurnDirective {
-    let (complete_calls, incomplete_names) =
-        canonicalize_and_extract_tool_calls(state.journal.messages(), turn, &mut msg);
+    let (complete_calls, incomplete_names) = canonicalize_and_extract_tool_calls_with_used(
+        state.journal.used_tool_call_ids(),
+        turn,
+        &mut msg,
+    );
     let shape = classify_tool_call_shape(&complete_calls, &incomplete_names);
 
     match route_done_message(msg.stop_reason, shape) {
@@ -1024,24 +881,5 @@ async fn persist_assistant_if_non_empty(
             .await
     } else {
         journal.flush_delta(budget).await
-    }
-}
-
-fn record_turn_usage(state: &mut RunState, usage: &Usage) {
-    state.cumulative_usage.saturating_add_assign(usage);
-    state.budget.record_usage_cost(usage);
-}
-
-fn record_partial_turn_usage(state: &mut RunState, usage: &Usage) {
-    state.cumulative_usage.saturating_add_assign(usage);
-    state.budget.record_partial_usage_cost(usage);
-}
-
-fn add_partial_usage(state: &mut RunState, partial: &Option<AssistantMessage>) {
-    if let Some(p) = partial {
-        let has_usage = p.usage.prompt_tokens() > 0 || p.usage.output > 0 || p.usage.cost.is_some();
-        if has_usage {
-            record_partial_turn_usage(state, &p.usage);
-        }
     }
 }

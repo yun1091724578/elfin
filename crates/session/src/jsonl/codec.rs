@@ -2,7 +2,10 @@
 //! [`super::JsonlSessionStore`].
 
 use crate::error::{SessionStoreError, SessionStoreResult};
-use elfin_ir::{CompactionCheckpoint, Message, SessionAppend, SessionRecord, UsageCheckpoint};
+use elfin_ir::{
+    CompactionCheckpoint, Message, SessionAppend, SessionRecord, SessionRecoveryState,
+    UsageCheckpoint,
+};
 use serde::{Deserialize, Serialize};
 use std::fs::{File, Metadata};
 use std::io::ErrorKind;
@@ -68,6 +71,8 @@ pub(crate) enum JournalLine {
         compaction: Option<CompactionCheckpoint>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         usage_checkpoint: Option<UsageCheckpoint>,
+        #[serde(default, skip_serializing_if = "SessionRecoveryState::is_empty")]
+        recovery: SessionRecoveryState,
     },
     Append {
         v: u16,
@@ -92,6 +97,8 @@ pub(crate) enum JournalLine {
             deserialize_with = "deserialize_explicit_option"
         )]
         set_usage_checkpoint: Option<Option<UsageCheckpoint>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        set_recovery: Option<SessionRecoveryState>,
     },
 }
 
@@ -117,6 +124,8 @@ pub(crate) enum JournalLineRef<'a> {
         compaction: Option<&'a CompactionCheckpoint>,
         #[serde(skip_serializing_if = "Option::is_none")]
         usage_checkpoint: Option<&'a UsageCheckpoint>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        recovery: Option<&'a SessionRecoveryState>,
     },
     Append {
         v: u16,
@@ -128,6 +137,8 @@ pub(crate) enum JournalLineRef<'a> {
         set_compaction: Option<&'a Option<CompactionCheckpoint>>,
         #[serde(skip_serializing_if = "Option::is_none")]
         set_usage_checkpoint: Option<&'a Option<UsageCheckpoint>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        set_recovery: Option<&'a SessionRecoveryState>,
     },
 }
 

@@ -297,6 +297,39 @@ async fn run_request(engine: &EngineContractClient, model: &str, mut req: RunReq
                     result.tool_name, result.tool_call_id
                 );
             }
+            AgentEvent::ContextCompacted {
+                stage,
+                tokens_before,
+                tokens_after,
+                summarizer_degraded,
+                ..
+            } => {
+                if printed_text || in_thinking {
+                    println!();
+                    in_thinking = false;
+                    printed_text = false;
+                }
+                let degraded = if summarizer_degraded {
+                    " (degraded digest fallback)"
+                } else {
+                    ""
+                };
+                println!(
+                    "  [context compacted: {stage:?}, {tokens_before} -> {tokens_after} tok{degraded}]"
+                );
+            }
+            AgentEvent::TurnWithdrawn {
+                turn,
+                reason,
+                withdrawn_chars,
+            } => {
+                if printed_text || in_thinking {
+                    println!();
+                    in_thinking = false;
+                    printed_text = false;
+                }
+                println!("  [withdrawn turn {turn}: {reason} ({withdrawn_chars} chars)]");
+            }
             AgentEvent::RunCompleted { result } => {
                 if printed_text || in_thinking {
                     println!();

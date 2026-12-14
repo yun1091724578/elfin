@@ -42,14 +42,14 @@
       "name": "openai",
       "display_name": "OpenAI",
       "official_hosts": ["api.openai.com", "openai.com"],
-      "model_prefixes": ["gpt-", "o1-", "o3-", "o4-"],
+      "model_prefixes": ["gpt-", "o1-", "o3-", "o3", "o4-"],
       "default_api": "openai-responses",
       "default_base_url": "https://api.openai.com/v1",
       "default_model": "gpt-4o",
       "default_api_key_env": "OPENAI_API_KEY",
       "default_context_window": 128000,
       "preload_models": [],
-      "picker_models": ["gpt-4o", "gpt-4.1", "o3-mini"],
+      "picker_models": ["gpt-5", "o3", "gpt-4o", "gpt-4.1", "o3-mini"],
       "compat_by_api": {},
       "per_model_image_input_compat_apis": [],
       "unknown_model_image_input": true
@@ -66,6 +66,8 @@
       "default_context_window": 200000,
       "preload_models": [],
       "picker_models": [
+        "claude-sonnet-4-5",
+        "claude-opus-4-5",
         "claude-sonnet-4-20250514",
         "claude-3-7-sonnet-20250219"
       ],
@@ -102,12 +104,13 @@
       "default_base_url": "https://api.moonshot.cn/v1",
       "default_model": "kimi-k2.5",
       "default_api_key_env": "MOONSHOT_API_KEY",
-      "default_context_window": 128000,
+      "default_context_window": 262144,
       "preload_models": [],
-      "picker_models": [],
+      "picker_models": ["kimi-k2.5"],
       "compat_by_api": {
         "openai-completions": {
-          "supports_temperature": false
+          "supports_temperature": false,
+          "thinking_format": "reasoning_content"
         }
       },
       "per_model_image_input_compat_apis": [],
@@ -180,12 +183,31 @@
       "supports_image_input": true
     },
     {
+      "id": "gpt-5",
+      "reasoning": true,
+      "context_window": 400000,
+      "max_tokens": 128000,
+      "cost": { "input": 1.25, "output": 10.00, "cache_read": 0.125, "cache_write": 0.0 },
+      "supports_image_input": true,
+      "supports_temperature": false
+    },
+    {
+      "id": "o3",
+      "reasoning": true,
+      "context_window": 200000,
+      "max_tokens": 100000,
+      "cost": { "input": 2.00, "output": 8.00, "cache_read": 0.50, "cache_write": 0.0 },
+      "supports_image_input": true,
+      "supports_temperature": false
+    },
+    {
       "id": "o3-mini",
       "reasoning": true,
       "context_window": 200000,
       "max_tokens": 16384,
       "cost": { "input": 1.10, "output": 4.40, "cache_read": 0.55, "cache_write": 0.0 },
-      "supports_image_input": false
+      "supports_image_input": false,
+      "supports_temperature": false
     },
     {
       "id": "o4-mini",
@@ -193,23 +215,44 @@
       "context_window": 200000,
       "max_tokens": 16384,
       "cost": { "input": 1.10, "output": 4.40, "cache_read": 0.275, "cache_write": 0.0 },
-      "supports_image_input": true
+      "supports_image_input": true,
+      "supports_temperature": false
+    },
+    {
+      "id": "claude-sonnet-4-5",
+      "reasoning": true,
+      "context_window": 200000,
+      "max_tokens": 64000,
+      "cost": { "input": 3.00, "output": 15.00, "cache_read": 0.30, "cache_write": 3.75 },
+      "supports_image_input": true,
+      "cache_write_1h_per_mtok": 6.00
+    },
+    {
+      "id": "claude-opus-4-5",
+      "reasoning": true,
+      "context_window": 200000,
+      "max_tokens": 64000,
+      "cost": { "input": 5.00, "output": 25.00, "cache_read": 0.50, "cache_write": 6.25 },
+      "supports_image_input": true,
+      "cache_write_1h_per_mtok": 10.00
     },
     {
       "id": "claude-sonnet-4-20250514",
       "reasoning": true,
       "context_window": 200000,
-      "max_tokens": 8192,
+      "max_tokens": 64000,
       "cost": { "input": 3.00, "output": 15.00, "cache_read": 0.30, "cache_write": 3.75 },
-      "supports_image_input": true
+      "supports_image_input": true,
+      "cache_write_1h_per_mtok": 6.00
     },
     {
       "id": "claude-3-7-sonnet-20250219",
       "reasoning": true,
       "context_window": 200000,
-      "max_tokens": 8192,
+      "max_tokens": 64000,
       "cost": { "input": 3.00, "output": 15.00, "cache_read": 0.30, "cache_write": 3.75 },
-      "supports_image_input": true
+      "supports_image_input": true,
+      "cache_write_1h_per_mtok": 6.00
     },
     {
       "id": "claude-3-5-sonnet-20241022",
@@ -218,6 +261,15 @@
       "max_tokens": 8192,
       "cost": { "input": 3.00, "output": 15.00, "cache_read": 0.30, "cache_write": 3.75 },
       "supports_image_input": true
+    },
+    {
+      "id": "kimi-k2.5",
+      "reasoning": true,
+      "context_window": 262144,
+      "max_tokens": 32768,
+      "cost": { "input": 0.60, "output": 2.50, "cache_read": 0.10, "cache_write": 0.0 },
+      "supports_image_input": true,
+      "supports_temperature": false
     }
   ]
 }

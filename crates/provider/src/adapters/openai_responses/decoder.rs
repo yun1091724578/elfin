@@ -26,7 +26,12 @@ pub(crate) struct OpenAiResponsesDecoder {
     /// Tool-call content indices explicitly marked `status: "incomplete"` on `output_item.done`.
     /// Must never be closed or emit `ToolCallEnd` on a subsequent `response.completed` or EOF.
     pub(crate) incomplete_tool_slots: std::collections::BTreeSet<usize>,
-    pub(crate) reasoning_summary_indices: BTreeMap<usize, usize>,
+    /// Tracks the last emitted `(is_raw_reasoning_text, part_index)` per `output_index` so
+    /// switching between summary parts or summary/raw parts inserts a clean `\n\n` separator.
+    pub(crate) reasoning_last_part: BTreeMap<usize, (bool, usize)>,
+    /// Tracks `(output_index, is_raw_reasoning_text, part_index)` segments that already received
+    /// streamed deltas or done text so `.done` never duplicates streamed deltas.
+    pub(crate) reasoning_seen_parts: std::collections::BTreeSet<(usize, bool, usize)>,
     pub(crate) last_omitted_tool_output_index: Option<usize>,
     pub(crate) saw_terminal: bool,
     pub(crate) response_incomplete: bool,
@@ -44,7 +49,8 @@ impl OpenAiResponsesDecoder {
             started_slots: BTreeMap::new(),
             closed_slots: BTreeMap::new(),
             incomplete_tool_slots: std::collections::BTreeSet::new(),
-            reasoning_summary_indices: BTreeMap::new(),
+            reasoning_last_part: BTreeMap::new(),
+            reasoning_seen_parts: std::collections::BTreeSet::new(),
             last_omitted_tool_output_index: None,
             saw_terminal: false,
             response_incomplete: false,
@@ -319,6 +325,98 @@ impl OpenAiResponsesDecoder {
             sink.push(AssistantMessageEvent::ThinkingStart { content_index: idx });
         }
         Ok(Some(idx))
+    }
+
+    pub(crate) fn apply_reasoning_text_delta(
+        &mut self,
+        output_index: usize,
+        is_raw: bool,
+        part_index: usize,
+        delta: &str,
+        sink: &mut DecoderSink,
+    ) -> Result<()> {
+        if delta.is_empty() {
+            return Ok(());
+        }
+        let Some(idx) = self.ensure_thinking_slot(output_index, None, true, sink)? else {
+            return Ok(());
+        };
+        if self.is_slot_closed(idx) {
+            return Ok(());
+        }
+        let part_key = (is_raw, part_index);
+        let switched_part = self
+            .reasoning_last_part
+            .get(&output_index)
+            .copied()
+            .is_some_and(|prev| prev != part_key);
+        if let Some(ContentBlock::Thinking { thinking, .. }) = self.message.content.get_mut(idx) {
+            let emit_delta = if switched_part && !thinking.is_empty() {
+                thinking.push_str("\n\n");
+                thinking.push_str(delta);
+                format!("\n\n{delta}")
+            } else {
+                thinking.push_str(delta);
+                delta.to_string()
+            };
+            self.reasoning_last_part.insert(output_index, part_key);
+            self.reasoning_seen_parts
+                .insert((output_index, is_raw, part_index));
+            sink.push(AssistantMessageEvent::ThinkingDelta {
+                content_index: idx,
+                delta: emit_delta,
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn apply_reasoning_text_done(
+        &mut self,
+        output_index: usize,
+        is_raw: bool,
+        part_index: usize,
+        full_text: &str,
+        sink: &mut DecoderSink,
+    ) -> Result<()> {
+        if full_text.is_empty() {
+            return Ok(());
+        }
+        let Some(idx) = self.ensure_thinking_slot(output_index, None, true, sink)? else {
+            return Ok(());
+        };
+        if self.is_slot_closed(idx) {
+            return Ok(());
+        }
+        let seen_same_part =
+            self.reasoning_seen_parts
+                .contains(&(output_index, is_raw, part_index));
+        let should_apply = !seen_same_part
+            || matches!(
+                self.message.content.get(idx),
+                Some(ContentBlock::Thinking { thinking, .. }) if thinking.is_empty()
+            );
+        if should_apply {
+            if let Some(ContentBlock::Thinking { thinking, .. }) = self.message.content.get_mut(idx)
+            {
+                let emit_delta = if !thinking.is_empty() {
+                    thinking.push_str("\n\n");
+                    thinking.push_str(full_text);
+                    format!("\n\n{full_text}")
+                } else {
+                    thinking.push_str(full_text);
+                    full_text.to_string()
+                };
+                self.reasoning_last_part
+                    .insert(output_index, (is_raw, part_index));
+                self.reasoning_seen_parts
+                    .insert((output_index, is_raw, part_index));
+                sink.push(AssistantMessageEvent::ThinkingDelta {
+                    content_index: idx,
+                    delta: emit_delta,
+                });
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn close_slot(&mut self, content_idx: usize, sink: &mut DecoderSink) {

@@ -44,8 +44,10 @@ pub use transform::{
     transform_messages, CanonicalJson,
 };
 pub use transport::{
-    parse_retry_after, HttpRequest, HttpResponse, HttpTransport, RecordedError, ReqwestTransport,
-    TapeEntry, TapeRecorder, TapeReplayTransport,
+    parse_pem_certificates, parse_retry_after, parse_retry_after_headers, parse_retry_after_ms,
+    parse_rfc3339_timestamp, parse_vendor_duration, resolve_ca_cert_path, HttpRequest,
+    HttpResponse, HttpTransport, RecordedError, ReqwestTransport, TapeEntry, TapeRecorder,
+    TapeReplayTransport,
 };
 pub use types::StreamLimits;
 pub use types::{

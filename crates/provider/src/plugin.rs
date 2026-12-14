@@ -1,10 +1,10 @@
-use crate::config::{validate_config_complete, ProviderPluginConfig};
+use crate::config::{expand_env_vars, validate_config_complete, ProviderPluginConfig};
 use crate::service::{ProviderService, PROVIDER_SERVICE_KEY};
-use crate::transport::HttpTransport;
+use crate::transport::{resolve_ca_cert_path, HttpTransport, ReqwestTransport};
 use corin::core::sync::RwLock;
 use corin::core::{BoxFuture, Config, Ctx, Plugin, ValidationError};
 use elfin_contracts::ProviderContractService;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 /// T1 Corin plugin that mounts [`ProviderService`] on key `"provider@1"` via
 /// [`ProviderContractService`].
@@ -22,12 +22,15 @@ pub const PROVIDER_VOLATILE_PATHS: &[&str] = &[
     "default_timeouts",
     "default_retry",
     "default_limits",
+    "extra_headers",
 ];
+
+type CachedDefaultTransport = Option<(Option<String>, Arc<dyn HttpTransport>)>;
 
 #[derive(Clone, Default)]
 pub struct ProviderPlugin {
     transport: Option<Arc<dyn HttpTransport>>,
-    default_transport: Arc<OnceLock<Arc<dyn HttpTransport>>>,
+    default_transport: Arc<RwLock<CachedDefaultTransport>>,
     mounted: corin::Mounted<ProviderService>,
     last_config: Arc<RwLock<ProviderPluginConfig>>,
 }
@@ -36,7 +39,7 @@ impl ProviderPlugin {
     pub fn new() -> Self {
         Self {
             transport: None,
-            default_transport: Arc::new(OnceLock::new()),
+            default_transport: Arc::new(RwLock::new(None)),
             mounted: Default::default(),
             last_config: Arc::new(RwLock::new(ProviderPluginConfig::default())),
         }
@@ -46,7 +49,7 @@ impl ProviderPlugin {
     pub fn with_transport(transport: Arc<dyn HttpTransport>) -> Self {
         Self {
             transport: Some(transport),
-            default_transport: Arc::new(OnceLock::new()),
+            default_transport: Arc::new(RwLock::new(None)),
             mounted: Default::default(),
             last_config: Arc::new(RwLock::new(ProviderPluginConfig::default())),
         }
@@ -84,7 +87,9 @@ impl Plugin for ProviderPlugin {
                     "default_model": { "type": ["string", "null"] },
                     "default_timeouts": { "type": "object" },
                     "default_retry": { "type": "object" },
-                    "default_limits": { "type": "object" }
+                    "default_limits": { "type": "object" },
+                    "ca_cert_path": { "type": ["string", "null"] },
+                    "extra_headers": { "type": "object" }
                 }
             })
             .to_string(),
@@ -171,6 +176,15 @@ impl Plugin for ProviderPlugin {
                         })?
                     };
                 }
+                "extra_headers" => {
+                    candidate.extra_headers = if val.is_null() {
+                        Default::default()
+                    } else {
+                        serde_json::from_value(val.clone()).map_err(|e| {
+                            format!("invalid volatile provider config `extra_headers`: {e}")
+                        })?
+                    };
+                }
                 other => {
                     return Err(format!("unknown volatile provider config path `{other}`").into());
                 }
@@ -191,28 +205,57 @@ impl Plugin for ProviderPlugin {
         let mounted = self.mounted.clone();
         let last_config = Arc::clone(&self.last_config);
         Box::pin(async move {
+            let parsed_cfg: Option<ProviderPluginConfig> = if config.is_null() {
+                None
+            } else {
+                Some(
+                    serde_json::from_value(config).map_err(|e| -> corin::core::Error {
+                        format!("invalid elfin-provider config: {e}").into()
+                    })?,
+                )
+            };
+
             let transport = match transport {
                 Some(t) => t,
                 None => {
-                    if let Some(existing) = default_transport.get() {
-                        Arc::clone(existing)
-                    } else {
-                        let created: Arc<dyn HttpTransport> = Arc::new(
-                            crate::transport::ReqwestTransport::new()
+                    let expanded_ca =
+                        match parsed_cfg.as_ref().and_then(|c| c.ca_cert_path.as_deref()) {
+                            Some(raw) => Some(
+                                expand_env_vars(raw)
+                                    .map_err(|e| -> corin::core::Error { e.to_string().into() })?,
+                            ),
+                            None => None,
+                        };
+                    let effective_ca = resolve_ca_cert_path(expanded_ca.as_deref());
+                    let cached = {
+                        let guard = default_transport.read();
+                        match guard.as_ref() {
+                            Some((key, existing)) if *key == effective_ca => {
+                                Some(Arc::clone(existing))
+                            }
+                            _ => None,
+                        }
+                    };
+                    match cached {
+                        Some(existing) => existing,
+                        None => {
+                            let created: Arc<dyn HttpTransport> = Arc::new(
+                                ReqwestTransport::from_optional_ca_cert_path(
+                                    expanded_ca.as_deref(),
+                                )
+                                .await
                                 .map_err(|e| -> corin::core::Error { e.to_string().into() })?,
-                        );
-                        Arc::clone(default_transport.get_or_init(|| created))
+                            );
+                            *default_transport.write() = Some((effective_ca, Arc::clone(&created)));
+                            created
+                        }
                     }
                 }
             };
             let service = Arc::new(ProviderService::with_ctx(&ctx, transport));
 
             let mut active_cfg = ProviderPluginConfig::default();
-            if !config.is_null() {
-                let parsed: ProviderPluginConfig =
-                    serde_json::from_value(config).map_err(|e| -> corin::core::Error {
-                        format!("invalid elfin-provider config: {e}").into()
-                    })?;
+            if let Some(parsed) = parsed_cfg {
                 service
                     .apply_config(&parsed)
                     .map_err(|e| -> corin::core::Error { e.to_string().into() })?;

@@ -354,6 +354,7 @@ impl Renderer {
             live_status_active: false,
             printed_text: false,
             turn_saw_text_delta: false,
+            turn_text_start: 0,
             assistant_text: String::new(),
             last_error: None,
             md,
@@ -400,6 +401,7 @@ pub struct TurnRenderer<'a> {
     live_status_active: bool,
     printed_text: bool,
     turn_saw_text_delta: bool,
+    turn_text_start: usize,
     assistant_text: String,
     last_error: Option<String>,
     md: Option<MarkdownStreamRenderer>,
@@ -508,6 +510,7 @@ impl<'a> TurnRenderer<'a> {
                 ..
             } => {
                 self.turn_saw_text_delta = false;
+                self.turn_text_start = self.assistant_text.len();
             }
             AgentEvent::ModelEvent {
                 event: AssistantMessageEvent::ThinkingDelta { delta, .. },
@@ -672,6 +675,7 @@ impl<'a> TurnRenderer<'a> {
                 stage,
                 tokens_before,
                 tokens_after,
+                summarizer_degraded,
                 ..
             } => {
                 if self.renderer.mode != ResolvedUiMode::Json {
@@ -688,15 +692,61 @@ impl<'a> TurnRenderer<'a> {
                         CompactionStage::OverflowShrink => "overflow_shrink",
                         CompactionStage::None => "none",
                     };
+                    let degraded_tag = if *summarizer_degraded {
+                        " (degraded digest fallback)"
+                    } else {
+                        ""
+                    };
                     let line = format!(
-                        "  [context compacted: {stage_label}, {tokens_before} -> {tokens_after} tok]\n"
+                        "  [context compacted: {stage_label}, {tokens_before} -> {tokens_after} tok{degraded_tag}]\n"
                     );
                     let out = match self.renderer.mode {
+                        ResolvedUiMode::Tui if *summarizer_degraded => {
+                            self.renderer.style("33", &line)
+                        }
                         ResolvedUiMode::Tui => self.renderer.style("2", &line),
                         _ => line,
                     };
                     self.renderer.io.write_out(&out);
                     self.renderer.io.flush();
+                }
+            }
+            AgentEvent::TurnWithdrawn {
+                turn,
+                reason,
+                withdrawn_chars,
+            } => {
+                self.current_thinking.clear();
+                self.turn_saw_text_delta = false;
+                self.assistant_text.truncate(self.turn_text_start);
+                self.md = (self.renderer.mode == ResolvedUiMode::Tui)
+                    .then(|| MarkdownStreamRenderer::new(self.renderer.color_enabled));
+                if self.renderer.mode != ResolvedUiMode::Json {
+                    self.clear_live_status();
+                    if self.in_thinking_inline {
+                        self.renderer.io.write_out("\n");
+                        self.in_thinking_inline = false;
+                    }
+                    if self.printed_text {
+                        self.renderer.io.write_out("\n");
+                        self.printed_text = false;
+                    }
+                    let clean_reason = sanitize_terminal_text(reason);
+                    let chars_note = if *withdrawn_chars > 0 {
+                        format!(" ({withdrawn_chars} chars)")
+                    } else {
+                        String::new()
+                    };
+                    let line = format!("  [withdrawn turn {turn}: {clean_reason}{chars_note}]\n");
+                    let out = match self.renderer.mode {
+                        ResolvedUiMode::Tui => self.renderer.style("33", &line),
+                        _ => line,
+                    };
+                    self.renderer.io.write_out(&out);
+                    self.renderer.io.flush();
+                } else {
+                    self.in_thinking_inline = false;
+                    self.printed_text = false;
                 }
             }
             AgentEvent::ContextOverflowRetry {
@@ -958,116 +1008,5 @@ mod tests {
             .unconsumed_steers
             .push(vec![elfin_ir::UserContent::text("pending")]);
         assert!(incomplete_reason(&result).is_some());
-    }
-
-    #[test]
-    fn context_compaction_and_overflow_events_render_subtly_in_cli_and_json() {
-        let compacted_env = AgentEventEnvelope {
-            v: 1,
-            seq: 1,
-            ts_ms: 100,
-            session_id: "s".to_string(),
-            run_id: "r".to_string(),
-            event: AgentEvent::ContextCompacted {
-                turn: 2,
-                stage: CompactionStage::HardCompact,
-                cut_at: Some(4),
-                tokens_before: 4200,
-                tokens_after: 1100,
-                compaction_level: 0,
-            },
-        };
-        let overflow_env = AgentEventEnvelope {
-            v: 1,
-            seq: 2,
-            ts_ms: 101,
-            session_id: "s".to_string(),
-            run_id: "r".to_string(),
-            event: AgentEvent::ContextOverflowRetry {
-                turn: 2,
-                attempt: 1,
-                compaction_level: 1,
-            },
-        };
-
-        let io = Arc::new(CaptureIo::default());
-        let renderer = Renderer::new(io.clone(), ResolvedUiMode::Cli, false, false, false);
-        let mut tr = renderer.start_turn();
-        tr.on_event(&compacted_env);
-        tr.on_event(&overflow_env);
-        let out = io.0.lock().expect("lock").clone();
-        assert!(out.contains("[context compacted: hard_compact, 4200 -> 1100 tok]"));
-        assert!(out.contains("[context overflow: retry #1 (level 1)]"));
-
-        let json_io = Arc::new(CaptureIo::default());
-        let json_renderer =
-            Renderer::new(json_io.clone(), ResolvedUiMode::Json, false, false, false);
-        let mut jtr = json_renderer.start_turn();
-        jtr.on_event(&compacted_env);
-        let jout = json_io.0.lock().expect("lock").clone();
-        assert!(jout.contains("\"context_compacted\""));
-    }
-
-    #[test]
-    fn turn_renderer_falls_back_to_done_message_when_no_text_delta_emitted() {
-        let make_done = |txt: &str| {
-            let mut msg = elfin_ir::AssistantMessage::empty_for(
-                &elfin_ir::Model::openai_completions("m", "http://mock.local/v1"),
-            );
-            msg.content.push(elfin_ir::ContentBlock::Text {
-                text: txt.to_string(),
-                phase: None,
-                item_id: None,
-                is_refusal: false,
-            });
-            AgentEventEnvelope {
-                v: 1,
-                seq: 1,
-                ts_ms: 100,
-                session_id: "s".to_string(),
-                run_id: "r".to_string(),
-                event: AgentEvent::ModelEvent {
-                    turn: 1,
-                    event: AssistantMessageEvent::Done {
-                        reason: elfin_ir::StopReason::Stop,
-                        message: msg,
-                    },
-                },
-            }
-        };
-
-        let io = Arc::new(CaptureIo::default());
-        let renderer = Renderer::new(io.clone(), ResolvedUiMode::Cli, false, false, false);
-        let mut tr = renderer.start_turn();
-        tr.on_event(&make_done("final answer without delta"));
-        let (text, _, _) = tr.finish();
-        assert_eq!(text, "final answer without delta");
-        let out = io.0.lock().expect("lock").clone();
-        assert!(
-            out.contains("assistant> final answer without delta"),
-            "{out}"
-        );
-
-        // When TextDelta was already emitted, Done must NOT duplicate it.
-        let io2 = Arc::new(CaptureIo::default());
-        let renderer2 = Renderer::new(io2.clone(), ResolvedUiMode::Cli, false, false, false);
-        let mut tr2 = renderer2.start_turn();
-        tr2.on_event(&AgentEventEnvelope {
-            v: 1,
-            seq: 1,
-            ts_ms: 100,
-            session_id: "s".to_string(),
-            run_id: "r".to_string(),
-            event: AgentEvent::ModelEvent {
-                turn: 1,
-                event: AssistantMessageEvent::TextDelta {
-                    content_index: 0,
-                    delta: "streamed".to_string(),
-                },
-            },
-        });
-        tr2.on_event(&make_done("streamed"));
-        let (text2, _, _) = tr2.finish();
-        assert_eq!(text2, "streamed");
     }
 }

@@ -369,6 +369,75 @@ pub type EngineResult<T> = std::result::Result<T, EngineError>;
 /// Canonical Corin service key for persistent/replaceable session storage (`session@1`).
 pub const SESSION_SERVICE_KEY: &str = "session@1";
 
+/// Per-session provider-recovery flags persisted across turns/runs and scoped to the active
+/// `provider:model` key so switching models automatically resets stale workarounds.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SessionRecoveryState {
+    /// Active `provider:model` key for which image inputs were rejected and must be stripped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strip_images_for: Option<String>,
+    /// Active `provider:model` key for which reasoning replay/parameters were rejected and must
+    /// be suppressed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strip_reasoning_for: Option<String>,
+}
+
+impl SessionRecoveryState {
+    pub fn is_empty(&self) -> bool {
+        self.strip_images_for.is_none() && self.strip_reasoning_for.is_none()
+    }
+
+    pub fn model_key(provider: &str, model_id: &str) -> String {
+        format!("{}:{}", provider.trim(), model_id.trim())
+    }
+
+    pub fn should_strip_images(&self, model_key: &str) -> bool {
+        !model_key.is_empty() && self.strip_images_for.as_deref() == Some(model_key)
+    }
+
+    pub fn should_strip_reasoning(&self, model_key: &str) -> bool {
+        !model_key.is_empty() && self.strip_reasoning_for.as_deref() == Some(model_key)
+    }
+
+    pub fn mark_strip_images(&mut self, model_key: impl Into<String>) {
+        let key = model_key.into();
+        if !key.is_empty() {
+            self.strip_images_for = Some(key);
+        }
+    }
+
+    pub fn mark_strip_reasoning(&mut self, model_key: impl Into<String>) {
+        let key = model_key.into();
+        if !key.is_empty() {
+            self.strip_reasoning_for = Some(key);
+        }
+    }
+
+    /// Clear any recovery flag recorded for a different `provider:model` key.
+    /// Returns `true` if at least one stale flag was cleared.
+    pub fn clear_if_model_changed(&mut self, active_model_key: &str) -> bool {
+        let mut changed = false;
+        if self
+            .strip_images_for
+            .as_deref()
+            .is_some_and(|k| k != active_model_key)
+        {
+            self.strip_images_for = None;
+            changed = true;
+        }
+        if self
+            .strip_reasoning_for
+            .as_deref()
+            .is_some_and(|k| k != active_model_key)
+        {
+            self.strip_reasoning_for = None;
+            changed = true;
+        }
+        changed
+    }
+}
+
 /// Persisted state of a single agent session, versioned for optimistic concurrency control (CAS).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SessionRecord {
@@ -389,6 +458,10 @@ pub struct SessionRecord {
     /// preserving calibrated context estimates immediately on Turn 1 of a resumed session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage_checkpoint: Option<crate::context::UsageCheckpoint>,
+    /// Optional persisted provider-recovery flags keyed by active `provider:model`, surviving
+    /// across turns/runs and auto-resetting cleanly on model switches.
+    #[serde(default, skip_serializing_if = "SessionRecoveryState::is_empty")]
+    pub recovery: SessionRecoveryState,
 }
 
 impl SessionRecord {
@@ -441,6 +514,10 @@ pub struct SessionAppend {
         deserialize_with = "deserialize_explicit_option"
     )]
     pub set_usage_checkpoint: Option<Option<crate::context::UsageCheckpoint>>,
+    /// When `Some(state)`, replaces the persisted provider-recovery state (`Some(Default)` clears
+    /// it); `None` (field omitted on wire) leaves the existing state untouched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set_recovery: Option<SessionRecoveryState>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -867,6 +944,18 @@ pub enum AgentEvent {
         tokens_before: usize,
         tokens_after: usize,
         compaction_level: u32,
+        /// `true` when LLM compaction summarization failed/returned empty and fell back to the
+        /// deterministic prefix digest.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        summarizer_degraded: bool,
+    },
+    /// Emitted when an in-flight turn's unpersisted streamed text is discarded (e.g. due to
+    /// cancellation or mid-stream steer), allowing UIs/observers to retract tentative output.
+    TurnWithdrawn {
+        turn: u32,
+        reason: String,
+        #[serde(default)]
+        withdrawn_chars: usize,
     },
     ContextOverflowRetry {
         turn: u32,

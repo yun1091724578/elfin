@@ -123,6 +123,9 @@ impl ApiAdapter for AnthropicAdapter {
                                 signature,
                                 ..
                             } => {
+                                if options.disable_reasoning {
+                                    continue;
+                                }
                                 if let Some(sig) = signature.as_deref().filter(|s| !s.is_empty()) {
                                     blocks.push(json!({
                                         "type": "thinking",
@@ -137,6 +140,9 @@ impl ApiAdapter for AnthropicAdapter {
                                 }
                             }
                             ContentBlock::RedactedThinking { data } => {
+                                if options.disable_reasoning {
+                                    continue;
+                                }
                                 blocks.push(json!({
                                     "type": "redacted_thinking",
                                     "data": data,
@@ -225,7 +231,12 @@ impl ApiAdapter for AnthropicAdapter {
 
         let adaptive = uses_adaptive_thinking(&model.id);
         let max_tokens = options.max_tokens.unwrap_or(model.max_tokens);
-        if let Some(effort) = options.reasoning_effort {
+        let effective_effort = if options.disable_reasoning {
+            None
+        } else {
+            options.reasoning_effort
+        };
+        if let Some(effort) = effective_effort {
             if adaptive {
                 // Claude 4.6+ / 5+ adaptive thinking: never inflate caller's max_tokens,
                 // and preserve native `xhigh` on 4.7+ / 5+ models.
@@ -281,7 +292,7 @@ impl ApiAdapter for AnthropicAdapter {
 
         if let Some(temp) = options.temperature {
             // Anthropic disallows explicit temperature when extended thinking is enabled.
-            if options.reasoning_effort.is_none() {
+            if effective_effort.is_none() {
                 body.insert("temperature".to_string(), json!(temp));
             }
         }
@@ -315,7 +326,7 @@ impl ApiAdapter for AnthropicAdapter {
         if let Some(choice) = resolve_tool_choice(&context.tools, context.tool_choice.as_ref())? {
             // Manual extended thinking (`type: "enabled"`) rejects forced tool_choice;
             // adaptive thinking models have per-model support and are passed through.
-            if options.reasoning_effort.is_some()
+            if effective_effort.is_some()
                 && !adaptive
                 && matches!(choice, ToolChoice::Required | ToolChoice::Tool { .. })
             {

@@ -163,6 +163,7 @@ pub(super) fn fork_session_with_cancel(
             surviving_messages: &messages[target_dropped..],
             compaction: kept_compaction.as_ref(),
             usage_checkpoint: None,
+            recovery: Some(&parsed_src.record.recovery),
         })?
     } else {
         let header = JournalLineRef::Header {
@@ -172,6 +173,8 @@ pub(super) fn fork_session_with_cancel(
         };
         let set_system_prompt = parsed_src.record.system_prompt.map(Some);
         let set_compaction = kept_compaction.clone().map(Some);
+        let set_recovery =
+            (!parsed_src.record.recovery.is_empty()).then_some(&parsed_src.record.recovery);
         let append = JournalLineRef::Append {
             v: JSONL_SCHEMA_VERSION,
             version: 1,
@@ -179,6 +182,7 @@ pub(super) fn fork_session_with_cancel(
             messages: &messages,
             set_compaction: set_compaction.as_ref(),
             set_usage_checkpoint: None,
+            set_recovery,
         };
         let mut buf = serde_json::to_vec(&header).map_err(|e| {
             SessionStoreError::Corrupt(format!("failed to serialize fork header: {e}"))

@@ -97,6 +97,9 @@ impl ApiAdapter for OpenAiResponsesAdapter {
                                 signature,
                                 item_id,
                             } => {
+                                if options.disable_reasoning {
+                                    continue;
+                                }
                                 // In stateless mode (`store: false`), OpenAI Responses requires
                                 // non-empty `encrypted_content` to replay a reasoning item; sending
                                 // an item with `id`/summary but no ciphertext triggers `item not found`.
@@ -334,7 +337,8 @@ impl ApiAdapter for OpenAiResponsesAdapter {
                 body.insert("instructions".to_string(), Value::String(sys.clone()));
             }
         }
-        let reasoning_active = model.reasoning || options.reasoning_effort.is_some();
+        let reasoning_active =
+            !options.disable_reasoning && (model.reasoning || options.reasoning_effort.is_some());
         if let Some(temp) = options.temperature {
             // Fixed-temperature endpoints and OpenAI reasoning models reject explicit `temperature`.
             if compat.supports_temperature && !reasoning_active {

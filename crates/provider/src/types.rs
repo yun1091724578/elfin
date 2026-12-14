@@ -46,6 +46,12 @@ pub struct StreamOptions {
     pub temperature: Option<f32>,
     pub max_tokens: Option<u32>,
     pub reasoning_effort: Option<ReasoningEffort>,
+    /// Explicitly suppress reasoning/thinking parameters and replayed reasoning blocks on the wire
+    /// even when `model.reasoning` is `true` (used by compaction summarization and `StripReasoning`).
+    pub disable_reasoning: bool,
+    /// Optional provider-specific body parameter name (e.g. `"enable_thinking"`) resolved from
+    /// model compat override or catalog spec to toggle reasoning on/off on OpenAI-compatible relays.
+    pub thinking_enable_param: Option<String>,
     pub cache_retention: CacheRetention,
     pub headers: BTreeMap<String, String>,
     pub extra_body: BTreeMap<String, Value>,
@@ -71,6 +77,8 @@ impl fmt::Debug for StreamOptions {
             .field("temperature", &self.temperature)
             .field("max_tokens", &self.max_tokens)
             .field("reasoning_effort", &self.reasoning_effort)
+            .field("disable_reasoning", &self.disable_reasoning)
+            .field("thinking_enable_param", &self.thinking_enable_param)
             .field("cache_retention", &self.cache_retention)
             .field("headers", &elfin_ir::redact_headers(&self.headers))
             .field("extra_body", &self.extra_body)
@@ -92,6 +100,8 @@ impl From<WireStreamOptions> for StreamOptions {
             temperature: w.temperature,
             max_tokens: w.max_tokens,
             reasoning_effort: w.reasoning_effort,
+            disable_reasoning: w.disable_reasoning,
+            thinking_enable_param: None,
             cache_retention: w.cache_retention,
             headers: w.headers,
             extra_body: w.extra_body,

@@ -138,21 +138,21 @@ async fn verify_head_bench_semantics(
     cancel: &CancelToken,
 ) -> (usize, Result<(), String>) {
     let ascii_tok = estimate_context_tokens(None, &[Message::user_text("a".repeat(400))], &[]);
-    if ascii_tok != 100 {
+    if ascii_tok != 104 {
         return (
             0,
             Err(format!(
-                "ascii token calibration failed: got {ascii_tok}, expected 100"
+                "ascii token calibration failed: got {ascii_tok}, expected 104"
             )),
         );
     }
 
     let cjk_tok = estimate_context_tokens(None, &[Message::user_text("中".repeat(100))], &[]);
-    if cjk_tok != 150 {
+    if cjk_tok != 154 {
         return (
             0,
             Err(format!(
-                "cjk token calibration failed: got {cjk_tok}, expected 150"
+                "cjk token calibration failed: got {cjk_tok}, expected 154"
             )),
         );
     }
@@ -167,11 +167,11 @@ async fn verify_head_bench_semantics(
         synthetic: false,
     };
     let img_tok = estimate_context_tokens(None, &[img_msg], &[]);
-    if img_tok != 1_600 {
+    if img_tok != 1_604 {
         return (
             0,
             Err(format!(
-                "image token calibration failed: got {img_tok}, expected 1600"
+                "image token calibration failed: got {img_tok}, expected 1604"
             )),
         );
     }

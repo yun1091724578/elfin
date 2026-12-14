@@ -14,7 +14,9 @@ use super::reader::ParsedJournal;
 use crate::error::{SessionStoreError, SessionStoreResult};
 use corin::core::CancelToken;
 use elfin_fs::{atomic_write_with_cancel, AtomicWriteOptions};
-use elfin_ir::{CompactionCheckpoint, Message, SessionAppend, UsageCheckpoint};
+use elfin_ir::{
+    CompactionCheckpoint, Message, SessionAppend, SessionRecoveryState, UsageCheckpoint,
+};
 use std::io::ErrorKind;
 use std::path::Path;
 use std::time::SystemTime;
@@ -33,6 +35,7 @@ pub(crate) struct SnapshotPayload<'a> {
     pub(crate) surviving_messages: &'a [Message],
     pub(crate) compaction: Option<&'a CompactionCheckpoint>,
     pub(crate) usage_checkpoint: Option<&'a UsageCheckpoint>,
+    pub(crate) recovery: Option<&'a SessionRecoveryState>,
 }
 
 /// Serialize a two-line `Header + Snapshot` journal buffer.
@@ -52,6 +55,7 @@ pub(crate) fn build_snapshot_journal_bytes(
         messages: payload.surviving_messages,
         compaction: payload.compaction,
         usage_checkpoint: payload.usage_checkpoint,
+        recovery: payload.recovery.filter(|r| !r.is_empty()),
     };
     let mut buf = serde_json::to_vec(&header).map_err(|e| {
         SessionStoreError::Corrupt(format!("failed to serialize snapshot header: {e}"))
@@ -109,6 +113,7 @@ pub(crate) fn try_vacuum_and_commit(
         Some(opt) => opt.as_ref(),
         None => record.usage_checkpoint.as_ref(),
     };
+    let effective_recovery = delta.set_recovery.as_ref().unwrap_or(&record.recovery);
 
     let valid_covered = valid_covered_until_with_delta(record, delta);
     let new_dropped = req.parsed.dropped_prefix_messages.max(valid_covered);
@@ -154,6 +159,7 @@ pub(crate) fn try_vacuum_and_commit(
         surviving_messages,
         compaction: effective_compaction,
         usage_checkpoint: effective_usage_checkpoint,
+        recovery: Some(effective_recovery),
     })?;
 
     if snapshot_bytes.len() > req.max_file_bytes {

@@ -11,11 +11,13 @@ pub const DEFAULT_KEEP_RECENT_MESSAGES: usize = 8;
 pub const DEFAULT_FOLDED_RESULT_MIN_BYTES: usize = 512;
 pub const DEFAULT_MAX_OVERFLOW_RETRIES: u32 = 2;
 pub const DEFAULT_MAX_SUMMARY_TOKENS: u32 = 2048;
+pub const REASONING_MIN_SUMMARY_TOKENS: u32 = 8_192;
 pub const MAX_OVERFLOW_RETRIES_HARD_CAP: u32 = 8;
 
 pub(crate) const SOFT_WINDOW_PERCENT: usize = 55;
 pub(crate) const HARD_WINDOW_PERCENT: usize = 78;
 pub(crate) const DEFAULT_RESERVED_OUTPUT_TOKENS: usize = 8_192;
+pub(crate) const MAX_RESERVED_OUTPUT_TOKENS: usize = 20_000;
 
 /// Configuration knobs for [`crate::DefaultContextPolicy`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -176,7 +178,8 @@ pub(crate) fn effective_token_thresholds(
     let win_usize = win as usize;
     let reserved_out = model_max_output_tokens
         .map_or(DEFAULT_RESERVED_OUTPUT_TOKENS, |m| m as usize)
-        .min(win_usize / 2);
+        .min(MAX_RESERVED_OUTPUT_TOKENS)
+        .min(win_usize / 4);
     let usable = win_usize.saturating_sub(reserved_out).max(1024);
     let soft_from_window = (usable * SOFT_WINDOW_PERCENT) / 100;
     let hard_from_window = ((usable * HARD_WINDOW_PERCENT) / 100).max(soft_from_window + 1);
@@ -201,6 +204,17 @@ pub(crate) fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
     let mut idx = max_bytes;
     while idx > 0 && !s.is_char_boundary(idx) {
         idx -= 1;
+    }
+    idx
+}
+
+pub(crate) fn ceil_char_boundary(s: &str, min_bytes: usize) -> usize {
+    if min_bytes >= s.len() {
+        return s.len();
+    }
+    let mut idx = min_bytes;
+    while idx < s.len() && !s.is_char_boundary(idx) {
+        idx += 1;
     }
     idx
 }

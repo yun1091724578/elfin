@@ -643,6 +643,8 @@ fn provider_config_schema_matches_config_struct_fields_and_roundtrips() {
         default_timeouts: Some(TimeoutConfig::default()),
         default_retry: Some(RetryConfig::default()),
         default_limits: Some(StreamLimits::default()),
+        ca_cert_path: Some("/etc/ssl/certs/corp-ca.pem".to_string()),
+        extra_headers: BTreeMap::from([("x-tenant".to_string(), "acme".to_string())]),
     };
     let serialized = serde_json::to_value(&full_cfg).expect("serialize ProviderPluginConfig");
     let struct_keys: BTreeSet<String> = serialized

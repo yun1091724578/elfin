@@ -117,6 +117,7 @@ const INTRA_CRATE_MODULE_TIERS: &[ModuleTierSpec] = &[
         subtree: false,
         tier: 2,
     },
+    mod_tier("agent-ir", "catalog", 2),
     mod_tier("agent-ir", "tool_result", 2),
     ModuleTierSpec {
         crate_dir: "agent-ir",
@@ -175,6 +176,7 @@ const INTRA_CRATE_MODULE_TIERS: &[ModuleTierSpec] = &[
         subtree: false,
         tier: 0,
     },
+    mod_tier("provider", "transport::rate_limit", 0),
     ModuleTierSpec {
         crate_dir: "provider",
         module_prefix: "sse",
@@ -306,6 +308,7 @@ const INTRA_CRATE_MODULE_TIERS: &[ModuleTierSpec] = &[
     mod_tier("engine", "policy", 5),
     mod_tier("engine", "session_cleanup", 7),
     mod_tier("engine", "event", 6),
+    mod_tier("engine", "tools::output", 5),
     mod_tier("engine", "tools", 6),
     mod_tier("engine", "tools::tests", 7),
     mod_tier("engine", "run::recovery", 7),
@@ -315,6 +318,7 @@ const INTRA_CRATE_MODULE_TIERS: &[ModuleTierSpec] = &[
     mod_tier("engine", "run::settle", 8),
     mod_tier("engine", "run::state", 9),
     mod_tier("engine", "run::tool_phase", 10),
+    mod_tier("engine", "run::turn_context", 10),
     mod_tier("engine", "run::turn", 11),
     mod_tier("engine", "run", 12),
     mod_tier("engine", "stream_bridge", 12),

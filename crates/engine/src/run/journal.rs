@@ -11,15 +11,15 @@
 
 use crate::budget::BudgetGuard;
 use crate::error::{EngineError, EngineResult};
-use crate::run::route::strip_incomplete_tool_calls;
+use crate::run::route::{collect_message_tool_call_ids, strip_incomplete_tool_calls};
 use crate::session::{
     Clock, SessionAppend, SessionCoordinator, SessionRecord, SessionStore, StoreCallCtx,
 };
 use crate::tools::{make_not_started_result, PendingCall, TOOL_OUTCOME_UNKNOWN_PREFIX};
 use corin::core::CancelToken;
 use elfin_ir::{
-    AssistantMessage, CompactionCheckpoint, ContentBlock, Message, ToolResultMessage,
-    UsageCheckpoint, UserContent,
+    messages_prefix_fingerprint, AssistantMessage, CompactionCheckpoint, ContentBlock, Message,
+    SessionRecoveryState, ToolResultMessage, UsageCheckpoint, UserContent,
 };
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -38,6 +38,9 @@ pub(crate) struct SessionJournal {
     system_prompt_dirty: bool,
     compaction_dirty: bool,
     usage_checkpoint_dirty: bool,
+    recovery_dirty: bool,
+    used_tool_call_ids: HashSet<String>,
+    cached_prefix_fp: Option<(usize, u64)>,
     last_committed_assistant: Option<AssistantMessage>,
     failed_steers: Vec<Vec<UserContent>>,
 }
@@ -63,6 +66,9 @@ impl SessionJournal {
             system_prompt_dirty: false,
             compaction_dirty: false,
             usage_checkpoint_dirty: false,
+            recovery_dirty: false,
+            used_tool_call_ids: HashSet::new(),
+            cached_prefix_fp: None,
             last_committed_assistant: None,
             failed_steers: Vec::new(),
         }
@@ -114,7 +120,16 @@ impl SessionJournal {
         }
         self.record.system_prompt = self.effective_system_prompt.clone();
         self.repair_trailing_orphan_tool_calls(clock);
+        self.rebuild_used_tool_call_ids();
+        self.cached_prefix_fp = None;
         Ok(())
+    }
+
+    fn rebuild_used_tool_call_ids(&mut self) {
+        self.used_tool_call_ids.clear();
+        for msg in &self.record.messages {
+            collect_message_tool_call_ids(msg, &mut self.used_tool_call_ids);
+        }
     }
 
     /// If a prior run crashed after persisting an `Assistant(ToolCall)` message but before its
@@ -197,6 +212,50 @@ impl SessionJournal {
         &self.record.messages
     }
 
+    pub(crate) fn used_tool_call_ids(&self) -> &HashSet<String> {
+        &self.used_tool_call_ids
+    }
+
+    /// Cached FNV-1a fingerprint over `self.record.messages` (avoids re-hashing unchanged
+    /// prefixes across overflow/recovery retries within the same turn).
+    pub(crate) fn messages_prefix_fingerprint(&mut self) -> u64 {
+        let len = self.record.messages.len();
+        if let Some((cached_len, fp)) = self.cached_prefix_fp {
+            if cached_len == len {
+                return fp;
+            }
+        }
+        let fp = messages_prefix_fingerprint(&self.record.messages);
+        self.cached_prefix_fp = Some((len, fp));
+        fp
+    }
+
+    pub(crate) fn recovery(&self) -> &SessionRecoveryState {
+        &self.record.recovery
+    }
+
+    pub(crate) fn set_recovery(&mut self, recovery: SessionRecoveryState) {
+        if self.record.recovery != recovery {
+            self.record.recovery = recovery;
+            self.recovery_dirty = true;
+        }
+    }
+
+    pub(crate) fn has_synthetic_notice(&self, notice: &str) -> bool {
+        self.record.messages.iter().any(|m| {
+            matches!(
+                m,
+                Message::User {
+                    synthetic: true,
+                    content,
+                    ..
+                } if content
+                    .iter()
+                    .any(|c| matches!(c, UserContent::Text { text } if text == notice))
+            )
+        })
+    }
+
     pub(crate) fn compaction(&self) -> Option<&CompactionCheckpoint> {
         self.record.compaction.as_ref()
     }
@@ -226,6 +285,7 @@ impl SessionJournal {
         self.record
             .messages
             .push(Message::user_content(content, timestamp));
+        self.cached_prefix_fp = None;
     }
 
     /// Stage a synthetic user notice (e.g. tail soft-budget reminder) in memory; persisted
@@ -234,6 +294,7 @@ impl SessionJournal {
         self.record
             .messages
             .push(Message::synthetic_user_text(text, timestamp));
+        self.cached_prefix_fp = None;
     }
 
     /// Commit an assistant message into history and flush all staged deltas to `SessionStore`.
@@ -247,6 +308,8 @@ impl SessionJournal {
         self.commit_assistant_in_memory(msg);
         if let Err(err) = self.flush_delta(budget).await {
             self.record.messages.truncate(prev_len);
+            self.rebuild_used_tool_call_ids();
+            self.cached_prefix_fp = None;
             self.last_committed_assistant = prev_last;
             return Err(err);
         }
@@ -303,16 +366,22 @@ impl SessionJournal {
 
         if let Err(err) = self.flush_delta(budget).await {
             self.record.messages.truncate(prev_len);
+            self.rebuild_used_tool_call_ids();
+            self.cached_prefix_fp = None;
             self.last_committed_assistant = prev_last;
             self.failed_steers.extend(steers);
             return Err(err);
         }
+        self.cached_prefix_fp = None;
 
         Ok((synthetic_results, appended_steers))
     }
 
     /// Stage ordered tool results in memory (to be flushed alongside steers or `<turn_aborted>`).
     pub(crate) fn stage_tool_results(&mut self, results: Vec<ToolResultMessage>) {
+        if !results.is_empty() {
+            self.cached_prefix_fp = None;
+        }
         for res in results {
             self.record.messages.push(Message::ToolResult(res));
         }
@@ -339,9 +408,11 @@ impl SessionJournal {
         }
         if let Err(err) = self.flush_delta(budget).await {
             self.record.messages.truncate(prev_len);
+            self.cached_prefix_fp = None;
             self.failed_steers.extend(steers);
             return Err(err);
         }
+        self.cached_prefix_fp = None;
         Ok(appended)
     }
 
@@ -403,10 +474,16 @@ impl SessionJournal {
         } else {
             None
         };
+        let set_recovery = if self.recovery_dirty {
+            Some(self.record.recovery.clone())
+        } else {
+            None
+        };
         if new_msgs.is_empty()
             && set_system_prompt.is_none()
             && set_compaction.is_none()
             && set_usage_checkpoint.is_none()
+            && set_recovery.is_none()
         {
             return Ok(());
         }
@@ -416,6 +493,7 @@ impl SessionJournal {
             messages: new_msgs,
             set_compaction,
             set_usage_checkpoint,
+            set_recovery,
         };
         let new_version = self
             .store
@@ -432,13 +510,17 @@ impl SessionJournal {
         self.system_prompt_dirty = false;
         self.compaction_dirty = false;
         self.usage_checkpoint_dirty = false;
+        self.recovery_dirty = false;
         self.coordinator.mark_session_persisted(&self.session_id);
         Ok(())
     }
 
     fn commit_assistant_in_memory(&mut self, msg: AssistantMessage) {
         self.last_committed_assistant = Some(msg.clone());
-        self.record.messages.push(Message::Assistant(msg));
+        let wrapped = Message::Assistant(msg);
+        collect_message_tool_call_ids(&wrapped, &mut self.used_tool_call_ids);
+        self.record.messages.push(wrapped);
+        self.cached_prefix_fp = None;
     }
 }
 

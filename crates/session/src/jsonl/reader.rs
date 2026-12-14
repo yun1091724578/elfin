@@ -177,6 +177,7 @@ pub(crate) fn read_journal_locked(
                 messages,
                 compaction,
                 usage_checkpoint,
+                recovery,
             } => {
                 if !saw_header || line_no != 2 {
                     return Err(SessionStoreError::Corrupt(format!(
@@ -216,6 +217,7 @@ pub(crate) fn read_journal_locked(
                 }
                 record.compaction = compaction;
                 record.usage_checkpoint = usage_checkpoint;
+                record.recovery = recovery;
                 dropped_prefix_messages = dropped;
                 record
                     .messages
@@ -236,6 +238,7 @@ pub(crate) fn read_journal_locked(
                 messages,
                 set_compaction,
                 set_usage_checkpoint,
+                set_recovery,
             } => {
                 if !saw_header {
                     return Err(SessionStoreError::Corrupt(format!(
@@ -267,6 +270,9 @@ pub(crate) fn read_journal_locked(
                 }
                 if let Some(uc) = set_usage_checkpoint {
                     record.usage_checkpoint = uc;
+                }
+                if let Some(recovery) = set_recovery {
+                    record.recovery = recovery;
                 }
                 record.messages.extend(messages);
             }

@@ -273,7 +273,7 @@ async fn run_long_horizon_in_ws(ws: &Path) -> Result<LongHorizonReport, String> 
                     "lh-model": {
                         "id": "lh-model",
                         "provider": "lh",
-                        "context_window": 10000,
+                        "context_window": 12000,
                         "max_tokens": 1000
                     }
                 },
@@ -317,12 +317,12 @@ async fn run_long_horizon_in_ws(ws: &Path) -> Result<LongHorizonReport, String> 
         .map(|spec| spec.definition)
         .collect();
     let tools_overhead_tokens = estimate_context_tokens(None, &[], &mounted_tools);
-    // Calibrate soft/hard thresholds against a fixed message-history budget (`3,200` / `5,750`
-    // tokens, matching the original 3,950 / 6,500 baseline when tool schemas were ~750 tokens) so
-    // adding new built-in tools to `elfin-tools` does not artificially shrink the history window
-    // under test.
-    const HISTORY_SOFT_PRUNE_BUDGET: usize = 3_200;
-    const HISTORY_HARD_COMPACT_BUDGET: usize = 5_750;
+    // Calibrate soft/hard thresholds against a fixed message-history budget (`3,800` / `6,600`
+    // tokens under the framing + punctuation-aware estimator, matching the original 3,950 / 6,500
+    // raw-byte baseline) so adding built-in tools or tightening code/JSON estimation does not
+    // artificially shrink the history window under test.
+    const HISTORY_SOFT_PRUNE_BUDGET: usize = 3_800;
+    const HISTORY_HARD_COMPACT_BUDGET: usize = 6_600;
     let soft_prune_tokens = tools_overhead_tokens.saturating_add(HISTORY_SOFT_PRUNE_BUDGET);
     let hard_compact_tokens = tools_overhead_tokens.saturating_add(HISTORY_HARD_COMPACT_BUDGET);
 

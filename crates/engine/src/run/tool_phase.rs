@@ -212,6 +212,17 @@ pub(crate) async fn run_tool_phase(
 ) -> TurnDirective {
     if let Some(reason) = state.budget.check_tool_batch(complete_calls.len()) {
         for call in &complete_calls {
+            state
+                .sink
+                .emit(
+                    AgentEvent::ToolCallStarted {
+                        turn,
+                        tool_call_id: call.id.clone(),
+                        name: call.name.clone(),
+                    },
+                    &state.budget,
+                )
+                .await;
             let rejected = ToolResultMessage::new(
                 call.id.clone(),
                 call.name.clone(),
@@ -604,7 +615,6 @@ async fn fill_dispatch_window(
         ) {
             Ok(handle) => {
                 started_at[idx] = Some(Instant::now());
-                state.budget.record_tool_dispatched();
                 in_flight.push(handle);
             }
             Err(_) => {
@@ -630,10 +640,12 @@ async fn handle_segment_selection(
             Some(reason)
         }
         Ok(Some((idx, Some(exec)))) => {
-            if !matches!(
+            let is_context_required = matches!(
                 elfin_ir::ToolResultDetails::from_metadata(exec.metadata.as_ref()),
                 Some(elfin_ir::ToolResultDetails::ContextRequired)
-            ) {
+            );
+            if exec.dispatched && !is_context_required {
+                state.budget.record_tool_dispatched();
                 state.budget.record_tool_outcome(
                     env.catalog
                         .get(&exec.message.tool_name)
@@ -818,6 +830,13 @@ async fn drain_in_flight_on_abort(
     if grace.is_zero() {
         while let Some(Some((idx, maybe_exec))) = in_flight.next().now_or_never() {
             if let Some(exec) = maybe_exec.filter(|e| retain_grace_result(&e.message)) {
+                let is_context_required = matches!(
+                    elfin_ir::ToolResultDetails::from_metadata(exec.metadata.as_ref()),
+                    Some(elfin_ir::ToolResultDetails::ContextRequired)
+                );
+                if exec.dispatched && !is_context_required {
+                    state.budget.record_tool_dispatched();
+                }
                 results[idx] = Some(exec.message.clone());
                 state
                     .sink
@@ -836,6 +855,13 @@ async fn drain_in_flight_on_abort(
         let _ = tokio::time::timeout(grace, async {
             while let Some((idx, maybe_exec)) = in_flight.next().await {
                 if let Some(exec) = maybe_exec.filter(|e| retain_grace_result(&e.message)) {
+                    let is_context_required = matches!(
+                        elfin_ir::ToolResultDetails::from_metadata(exec.metadata.as_ref()),
+                        Some(elfin_ir::ToolResultDetails::ContextRequired)
+                    );
+                    if exec.dispatched && !is_context_required {
+                        state.budget.record_tool_dispatched();
+                    }
                     results[idx] = Some(exec.message.clone());
                     state
                         .sink

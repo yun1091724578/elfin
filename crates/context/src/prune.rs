@@ -1,7 +1,7 @@
 //! Deterministic tool-output pruning (`microCompact`), safe exchange cuts, head+tail summary
 //! rendering, and extreme-overflow block shrinking.
 
-use crate::config::floor_char_boundary;
+use crate::config::{ceil_char_boundary, floor_char_boundary};
 use crate::estimate::{
     estimate_text_tokens, estimate_user_content_tokens, user_content_bytes, HistoryScan,
 };
@@ -398,6 +398,44 @@ pub(crate) fn deterministic_prefix_digest(prefix: &[Message]) -> String {
     }
 }
 
+const SUMMARY_TOOL_RESULT_HEAD_BYTES: usize = 300;
+const SUMMARY_TOOL_RESULT_TAIL_BYTES: usize = 900;
+const SUMMARY_TOOL_CALL_ARGS_BYTES: usize = 160;
+const SUMMARY_TOOL_CALLS_MAX_BYTES: usize = 1_600;
+
+fn utf8_head_tail(s: &str, head_bytes: usize, tail_bytes: usize) -> String {
+    if s.len() <= head_bytes.saturating_add(tail_bytes) {
+        return s.to_string();
+    }
+    let head_end = floor_char_boundary(s, head_bytes);
+    let tail_start = ceil_char_boundary(s, s.len().saturating_sub(tail_bytes));
+    if head_end >= tail_start {
+        return s.to_string();
+    }
+    let omitted = tail_start - head_end;
+    format!(
+        "{} [... {omitted}B omitted ...] {}",
+        &s[..head_end],
+        &s[tail_start..]
+    )
+}
+
+fn format_tool_calls_for_summary(tool_calls: &[String], max_bytes: usize) -> String {
+    let mut out = String::new();
+    for (idx, call) in tool_calls.iter().enumerate() {
+        let sep = if idx == 0 { "" } else { ", " };
+        let needed = sep.len() + call.len();
+        if !out.is_empty() && out.len() + needed > max_bytes {
+            let remaining = tool_calls.len() - idx;
+            out.push_str(&format!(", ... (+{remaining} more)"));
+            break;
+        }
+        out.push_str(sep);
+        out.push_str(call);
+    }
+    out
+}
+
 fn render_single_message_for_summary(msg: &Message) -> Option<String> {
     match msg {
         Message::User {
@@ -435,7 +473,10 @@ fn render_single_message_for_summary(msg: &Message) -> Option<String> {
                         } else {
                             arguments.to_string()
                         };
-                        Some(format!("{name}({})", utf8_prefix(&args_str, 240)))
+                        Some(format!(
+                            "{name}({})",
+                            utf8_prefix(&args_str, SUMMARY_TOOL_CALL_ARGS_BYTES)
+                        ))
                     }
                     _ => None,
                 })
@@ -445,12 +486,12 @@ fn render_single_message_for_summary(msg: &Message) -> Option<String> {
                 (false, true) => Some(format!("ASSISTANT: {}\n", utf8_prefix(&text, 600))),
                 (true, false) => Some(format!(
                     "ASSISTANT [calls: {}]\n",
-                    utf8_prefix(&tool_calls.join(", "), 400)
+                    format_tool_calls_for_summary(&tool_calls, SUMMARY_TOOL_CALLS_MAX_BYTES)
                 )),
                 (false, false) => Some(format!(
                     "ASSISTANT: {} [calls: {}]\n",
                     utf8_prefix(&text, 450),
-                    utf8_prefix(&tool_calls.join(", "), 200)
+                    format_tool_calls_for_summary(&tool_calls, SUMMARY_TOOL_CALLS_MAX_BYTES)
                 )),
             }
         }
@@ -468,7 +509,11 @@ fn render_single_message_for_summary(msg: &Message) -> Option<String> {
             Some(format!(
                 "TOOL({}){err_tag}: {}\n",
                 tr.tool_name,
-                utf8_prefix(&text, 600)
+                utf8_head_tail(
+                    &text,
+                    SUMMARY_TOOL_RESULT_HEAD_BYTES,
+                    SUMMARY_TOOL_RESULT_TAIL_BYTES
+                )
             ))
         }
     }
@@ -582,6 +627,10 @@ pub(crate) fn shrink_extreme_messages(messages: &mut [Message], max_block_bytes:
                 }
             }
             Message::Assistant(asst) => {
+                let has_tool_call = asst
+                    .content
+                    .iter()
+                    .any(|b| matches!(b, ContentBlock::ToolCall { .. }));
                 asst.content.retain_mut(|block| match block {
                     ContentBlock::Text { text, .. } => {
                         truncate_text_for_overflow(text, max_block_bytes);
@@ -592,10 +641,11 @@ pub(crate) fn shrink_extreme_messages(messages: &mut [Message], max_block_bytes:
                         signature,
                         ..
                     } if thinking.len() > max_block_bytes => {
-                        // Signed Anthropic thinking blocks cannot be mutated without invalidating
-                        // the cryptographic signature; drop them instead of triggering HTTP 400.
                         if signature.is_some() {
-                            false
+                            // Never drop signed thinking when paired with ToolCall(s):
+                            // Anthropic rejects tool_use turns missing their preceding
+                            // thinking/redacted_thinking block with HTTP 400.
+                            has_tool_call
                         } else {
                             truncate_text_for_overflow(thinking, max_block_bytes);
                             true
@@ -604,7 +654,9 @@ pub(crate) fn shrink_extreme_messages(messages: &mut [Message], max_block_bytes:
                     ContentBlock::RedactedThinking { data }
                         if drop_images && data.len() > max_block_bytes =>
                     {
-                        false
+                        // Preserve redacted_thinking on tool_use turns for the same Anthropic
+                        // wire invariant as signed thinking above.
+                        has_tool_call
                     }
                     ContentBlock::ToolCall {
                         arguments,
@@ -626,6 +678,14 @@ pub(crate) fn shrink_extreme_messages(messages: &mut [Message], max_block_bytes:
                     }
                     _ => true,
                 });
+                if asst.content.is_empty() {
+                    asst.content.push(ContentBlock::Text {
+                        text: "[omitted oversized assistant content]".to_string(),
+                        phase: None,
+                        item_id: None,
+                        is_refusal: false,
+                    });
+                }
             }
         }
     }

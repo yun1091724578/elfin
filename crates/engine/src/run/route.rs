@@ -91,28 +91,26 @@ pub(crate) fn classify_tool_call_shape(
     }
 }
 
-/// Extract complete `ToolCall`s and incomplete tool names from `msg`, guaranteeing that every
-/// retained `ToolCall` in authoritative engine history carries a non-empty, session-unique
-/// `tool_call_id` (mutating empty/whitespace/colliding IDs in lockstep on `msg` while preserving
-/// valid unique provider IDs verbatim for KV-cache stability).
-pub(crate) fn canonicalize_and_extract_tool_calls(
-    history: &[Message],
-    turn: u32,
-    msg: &mut AssistantMessage,
-) -> (Vec<PendingCall>, Vec<String>) {
-    let mut used_ids: HashSet<String> = HashSet::new();
-    for past in history {
-        if let Message::Assistant(asst) = past {
-            for block in &asst.content {
-                if let ContentBlock::ToolCall { id, incomplete, .. } = block {
-                    if !*incomplete && !id.is_empty() {
-                        used_ids.insert(id.clone());
-                    }
+pub(crate) fn collect_message_tool_call_ids(msg: &Message, out: &mut HashSet<String>) {
+    if let Message::Assistant(asst) = msg {
+        for block in &asst.content {
+            if let ContentBlock::ToolCall { id, incomplete, .. } = block {
+                if !*incomplete && !id.is_empty() {
+                    out.insert(id.clone());
                 }
             }
         }
     }
+}
 
+/// Incremental `O(msg.content.len())` variant reusing an incrementally tracked `existing_ids` set
+/// from `SessionJournal` instead of rescanning the full session history on every turn.
+pub(crate) fn canonicalize_and_extract_tool_calls_with_used(
+    existing_ids: &HashSet<String>,
+    turn: u32,
+    msg: &mut AssistantMessage,
+) -> (Vec<PendingCall>, Vec<String>) {
+    let mut turn_ids: HashSet<String> = HashSet::new();
     let mut complete = Vec::new();
     let mut incomplete_names = Vec::new();
     for block in &mut msg.content {
@@ -130,20 +128,22 @@ pub(crate) fn canonicalize_and_extract_tool_calls(
             } else {
                 let idx = complete.len();
                 let trimmed = id.trim();
-                let canonical_id =
-                    if !trimmed.is_empty() && trimmed == id.as_str() && used_ids.insert(id.clone())
-                    {
-                        id.clone()
+                let canonical_id = if !trimmed.is_empty()
+                    && trimmed == id.as_str()
+                    && !existing_ids.contains(id.as_str())
+                    && turn_ids.insert(id.clone())
+                {
+                    id.clone()
+                } else {
+                    let base = if trimmed.is_empty() {
+                        format!("call_t{turn}_{idx}")
                     } else {
-                        let base = if trimmed.is_empty() {
-                            format!("call_t{turn}_{idx}")
-                        } else {
-                            trimmed.to_string()
-                        };
-                        let unique = allocate_unique_call_id(&base, &mut used_ids);
-                        *id = unique.clone();
-                        unique
+                        trimmed.to_string()
                     };
+                    let unique = allocate_unique_call_id(&base, existing_ids, &mut turn_ids);
+                    *id = unique.clone();
+                    unique
+                };
                 complete.push(PendingCall {
                     index: idx,
                     id: canonical_id,
@@ -157,8 +157,12 @@ pub(crate) fn canonicalize_and_extract_tool_calls(
     (complete, incomplete_names)
 }
 
-fn allocate_unique_call_id(base: &str, used: &mut HashSet<String>) -> String {
-    if used.insert(base.to_string()) {
+fn allocate_unique_call_id(
+    base: &str,
+    existing: &HashSet<String>,
+    turn_ids: &mut HashSet<String>,
+) -> String {
+    if !existing.contains(base) && turn_ids.insert(base.to_string()) {
         return base.to_string();
     }
     let mut counter = 2u32;
@@ -167,7 +171,7 @@ fn allocate_unique_call_id(base: &str, used: &mut HashSet<String>) -> String {
         let prefix_len = SYNTHETIC_TOOL_CALL_ID_MAX_LEN.saturating_sub(suffix.len());
         let mut candidate: String = base.chars().take(prefix_len).collect();
         candidate.push_str(&suffix);
-        if used.insert(candidate.clone()) {
+        if !existing.contains(&candidate) && turn_ids.insert(candidate.clone()) {
             return candidate;
         }
         counter += 1;

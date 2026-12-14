@@ -11,6 +11,7 @@
 //! Strictly zero async runtime (`tokio`), zero HTTP (`reqwest`), and zero `corin-*`
 //! dependencies — enforced by `cargo xtask arch`.
 
+pub mod catalog;
 pub mod context;
 pub mod engine;
 pub mod error;
@@ -21,6 +22,12 @@ pub mod secret;
 pub mod tool_result;
 pub mod types;
 
+pub use catalog::{
+    all_known_models, all_provider_presets, catalog, default_max_tokens_for_model, host_matches,
+    is_safe_https_default_origin, lookup_known_model, lookup_provider_by_host,
+    lookup_provider_by_model, lookup_provider_preset, matches_official_host, parse_catalog_json,
+    KnownModelSpec, ModelCatalog, ProviderPresetSpec,
+};
 pub use context::{
     compute_artifact_id, context_request_fingerprint, messages_prefix_fingerprint,
     CompactionDecision, CompactionStage, ContextEstimateRequest, ContextEstimateResponse,
@@ -35,13 +42,13 @@ pub use engine::{
     SessionContainsResponse, SessionCountResponse, SessionDeleteRequest, SessionDeleteResponse,
     SessionEvictIdleRequest, SessionEvictIdleResponse, SessionForkRequest, SessionForkResponse,
     SessionListResponse, SessionLoadRequest, SessionPutArtifactRequest, SessionPutArtifactResponse,
-    SessionReadArtifactRequest, SessionReadArtifactResponse, SessionRecord, SessionRepairRequest,
-    SessionRepairResponse, SessionRequest, SessionResetRequest, SessionResetResponse,
-    SessionSlotState, SessionSnapshot, SteerOutcome, SteerRequest, ToolAnnotations,
-    ToolExecutionOutput, ToolExecutionRequest, ToolExecutionScope, ToolOutputStreamKind, ToolSpec,
-    ToolStreamFrame, TurnBudget, AGENT_EVENT_SCHEMA_VERSION, ENGINE_SERVICE_KEY,
-    MAX_ARTIFACT_BYTES, MAX_SAFE_TIMEOUT_MS, PROVIDER_SERVICE_KEY, SESSION_SERVICE_KEY,
-    TOOLS_SERVICE_KEY,
+    SessionReadArtifactRequest, SessionReadArtifactResponse, SessionRecord, SessionRecoveryState,
+    SessionRepairRequest, SessionRepairResponse, SessionRequest, SessionResetRequest,
+    SessionResetResponse, SessionSlotState, SessionSnapshot, SteerOutcome, SteerRequest,
+    ToolAnnotations, ToolExecutionOutput, ToolExecutionRequest, ToolExecutionScope,
+    ToolOutputStreamKind, ToolSpec, ToolStreamFrame, TurnBudget, AGENT_EVENT_SCHEMA_VERSION,
+    ENGINE_SERVICE_KEY, MAX_ARTIFACT_BYTES, MAX_SAFE_TIMEOUT_MS, PROVIDER_SERVICE_KEY,
+    SESSION_SERVICE_KEY, TOOLS_SERVICE_KEY,
 };
 pub use error::{EmptyResponseReason, ProviderError, ProviderErrorKind, Result, TimeoutPhase};
 pub use path_policy::{
@@ -175,6 +182,7 @@ mod tests {
                 messages: Vec::new(),
                 set_compaction: None,
                 set_usage_checkpoint: None,
+                set_recovery: None,
             },
             SessionAppend {
                 instance: None,
@@ -182,6 +190,7 @@ mod tests {
                 messages: Vec::new(),
                 set_compaction: Some(None),
                 set_usage_checkpoint: Some(None),
+                set_recovery: Some(SessionRecoveryState::default()),
             },
             SessionAppend {
                 instance: None,
@@ -195,6 +204,10 @@ mod tests {
                     folded_min_bytes: None,
                 })),
                 set_usage_checkpoint: None,
+                set_recovery: Some(SessionRecoveryState {
+                    strip_images_for: Some("openai:gpt-4o".to_string()),
+                    strip_reasoning_for: None,
+                }),
             },
         ] {
             let json = serde_json::to_string(&case).unwrap();

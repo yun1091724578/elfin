@@ -1,0 +1,223 @@
+use elfin_ir::{
+    catalog, default_max_tokens_for_model, lookup_known_model, lookup_provider_by_host,
+    lookup_provider_by_model, lookup_provider_preset, matches_official_host, parse_catalog_json,
+    AgentEvent, CompactionDecision, CompactionStage, Context, ContextPrepareRequest,
+    ContextPrepareResponse, Message, RetryConfig, SessionAppend, SessionRecord,
+    SessionRecoveryState, WireStreamOptions,
+};
+use std::time::Duration;
+
+#[test]
+fn retry_config_defaults_absorb_transient_upstream_spikes() {
+    let cfg = RetryConfig::default();
+    assert_eq!(cfg.max_retries, 4);
+    assert_eq!(cfg.initial_backoff, Duration::from_millis(1_000));
+    assert_eq!(cfg.max_backoff, Duration::from_millis(30_000));
+    assert!(cfg.retry_on_empty_response);
+
+    let decoded: RetryConfig = serde_json::from_str("{}").expect("empty retry json");
+    assert_eq!(decoded, cfg);
+}
+
+#[test]
+fn wire_stream_options_disable_reasoning_is_backward_compatible() {
+    let legacy: WireStreamOptions =
+        serde_json::from_str(r#"{"max_tokens":512}"#).expect("legacy WireStreamOptions");
+    assert!(!legacy.disable_reasoning);
+    let legacy_json = serde_json::to_string(&legacy).expect("serialize");
+    assert!(!legacy_json.contains("disable_reasoning"));
+
+    let opts = WireStreamOptions {
+        disable_reasoning: true,
+        max_tokens: Some(1024),
+        ..WireStreamOptions::default()
+    };
+    let json = serde_json::to_string(&opts).expect("serialize");
+    assert!(json.contains("\"disable_reasoning\":true"), "{json}");
+    let roundtrip: WireStreamOptions = serde_json::from_str(&json).expect("deserialize");
+    assert!(roundtrip.disable_reasoning);
+    assert_eq!(roundtrip.max_tokens, Some(1024));
+}
+
+#[test]
+fn context_prepare_ir_carries_reasoning_summarizer_and_degraded_flag() {
+    let legacy_req = r#"{
+        "session_id": "s1",
+        "run_id": "r1",
+        "turn": 2,
+        "messages": []
+    }"#;
+    let decoded: ContextPrepareRequest =
+        serde_json::from_str(legacy_req).expect("legacy ContextPrepareRequest");
+    assert!(!decoded.model_reasoning);
+    assert_eq!(decoded.summarizer_model, None);
+
+    let full = ContextPrepareRequest {
+        session_id: "s1".into(),
+        run_id: "r1".into(),
+        turn: 3,
+        model_alias: Some("coder".into()),
+        model_context_window: Some(262_144),
+        model_max_output_tokens: Some(32_768),
+        model_reasoning: true,
+        summarizer_model: Some("fast-summarizer".into()),
+        system_prompt: Some("sys".into()),
+        messages: vec![Message::user_text("hello")],
+        compaction_checkpoint: None,
+        tools: Vec::new(),
+        tool_choice: None,
+        compaction_level: 1,
+        usage_checkpoint: None,
+    };
+    let json = serde_json::to_string(&full).expect("serialize");
+    let roundtrip: ContextPrepareRequest = serde_json::from_str(&json).expect("deserialize");
+    assert_eq!(roundtrip, full);
+
+    let resp = ContextPrepareResponse {
+        context: Context::default(),
+        new_checkpoint: None,
+        decision: CompactionDecision {
+            stage: CompactionStage::HardCompact,
+            cut_at: Some(4),
+            tokens_before: 10_000,
+            tokens_after: 2_000,
+            compaction_level: 1,
+            summarizer_degraded: true,
+        },
+        summarizer_usage: None,
+    };
+    assert!(resp.summarizer_degraded());
+}
+
+#[test]
+fn session_recovery_state_persists_per_model_and_resets_on_switch() {
+    let key_a = SessionRecoveryState::model_key("moonshot", "kimi-k2.5");
+    let key_b = SessionRecoveryState::model_key("anthropic", "claude-sonnet-4-5");
+    assert_eq!(key_a, "moonshot:kimi-k2.5");
+
+    let mut recovery = SessionRecoveryState::default();
+    assert!(recovery.is_empty());
+    assert!(!recovery.should_strip_images(&key_a));
+    assert!(!recovery.should_strip_reasoning(&key_a));
+
+    recovery.mark_strip_images(key_a.clone());
+    recovery.mark_strip_reasoning(key_a.clone());
+    assert!(!recovery.is_empty());
+    assert!(recovery.should_strip_images(&key_a));
+    assert!(recovery.should_strip_reasoning(&key_a));
+    assert!(!recovery.should_strip_images(&key_b));
+    assert!(!recovery.should_strip_reasoning(&key_b));
+
+    assert!(!recovery.clear_if_model_changed(&key_a));
+    assert!(recovery.clear_if_model_changed(&key_b));
+    assert!(recovery.is_empty());
+
+    // Backward compatibility: legacy SessionRecord JSON without `recovery`.
+    let legacy_rec: SessionRecord =
+        serde_json::from_str(r#"{"version":3,"messages":[]}"#).expect("legacy SessionRecord");
+    assert!(legacy_rec.recovery.is_empty());
+    let serialized_empty = serde_json::to_string(&legacy_rec).expect("serialize");
+    assert!(!serialized_empty.contains("\"recovery\""));
+
+    let mut active_rec = legacy_rec;
+    active_rec.recovery.mark_strip_reasoning(key_a.clone());
+    let serialized = serde_json::to_string(&active_rec).expect("serialize");
+    assert!(serialized.contains("\"strip_reasoning_for\":\"moonshot:kimi-k2.5\""));
+    let decoded: SessionRecord = serde_json::from_str(&serialized).expect("deserialize");
+    assert_eq!(decoded.recovery, active_rec.recovery);
+
+    // SessionAppend `set_recovery` omitted vs explicit empty clear vs set.
+    let legacy_append: SessionAppend =
+        serde_json::from_str(r#"{"messages":[]}"#).expect("legacy append");
+    assert_eq!(legacy_append.set_recovery, None);
+    let clear_append = SessionAppend {
+        set_recovery: Some(SessionRecoveryState::default()),
+        ..SessionAppend::default()
+    };
+    let clear_json = serde_json::to_string(&clear_append).expect("serialize clear");
+    let clear_rt: SessionAppend = serde_json::from_str(&clear_json).expect("deserialize clear");
+    assert_eq!(clear_rt.set_recovery, Some(SessionRecoveryState::default()));
+}
+
+#[test]
+fn agent_events_context_compacted_degraded_and_turn_withdrawn_roundtrip() {
+    // Legacy ContextCompacted without `summarizer_degraded` deserializes as `false`.
+    let legacy_compacted = r#"{
+        "type": "context_compacted",
+        "turn": 2,
+        "stage": "hard_compact",
+        "cut_at": 6,
+        "tokens_before": 50000,
+        "tokens_after": 8000,
+        "compaction_level": 1
+    }"#;
+    let decoded: AgentEvent = serde_json::from_str(legacy_compacted).expect("legacy compacted");
+    assert_eq!(
+        decoded,
+        AgentEvent::ContextCompacted {
+            turn: 2,
+            stage: CompactionStage::HardCompact,
+            cut_at: Some(6),
+            tokens_before: 50_000,
+            tokens_after: 8_000,
+            compaction_level: 1,
+            summarizer_degraded: false,
+        }
+    );
+
+    let degraded = AgentEvent::ContextCompacted {
+        turn: 3,
+        stage: CompactionStage::HardCompact,
+        cut_at: Some(8),
+        tokens_before: 60_000,
+        tokens_after: 9_000,
+        compaction_level: 1,
+        summarizer_degraded: true,
+    };
+    let degraded_json = serde_json::to_string(&degraded).expect("serialize degraded");
+    assert!(degraded_json.contains("\"summarizer_degraded\":true"));
+    let degraded_rt: AgentEvent = serde_json::from_str(&degraded_json).expect("deserialize");
+    assert_eq!(degraded_rt, degraded);
+
+    // TurnWithdrawn retraction event (TOP-22).
+    let withdrawn = AgentEvent::TurnWithdrawn {
+        turn: 4,
+        reason: "steered mid-stream".to_string(),
+        withdrawn_chars: 184,
+    };
+    assert!(!withdrawn.is_terminal());
+    assert!(withdrawn.terminal_result().is_none());
+    let withdrawn_json = serde_json::to_string(&withdrawn).expect("serialize withdrawn");
+    assert!(withdrawn_json.contains("\"type\":\"turn_withdrawn\""));
+    let withdrawn_rt: AgentEvent = serde_json::from_str(&withdrawn_json).expect("deserialize");
+    assert_eq!(withdrawn_rt, withdrawn);
+}
+
+#[test]
+fn tier0_catalog_ssot_exports_presets_models_and_host_matching() {
+    assert!(!catalog().providers.is_empty());
+    assert_eq!(default_max_tokens_for_model("kimi-k2.5", true), 32_768);
+    assert_eq!(
+        default_max_tokens_for_model("claude-sonnet-4-20250514", true),
+        64_000
+    );
+    assert_eq!(default_max_tokens_for_model("unknown-model", true), 16_384);
+    assert_eq!(default_max_tokens_for_model("unknown-model", false), 8_192);
+    assert!(lookup_known_model("claude-opus-4-5").is_some());
+    assert!(lookup_known_model("gpt-5").is_some());
+    assert!(lookup_known_model("o3").is_some());
+    assert_eq!(
+        lookup_provider_by_host("api.moonshot.cn").map(|p| p.name.as_str()),
+        Some("moonshot")
+    );
+    assert_eq!(
+        lookup_provider_by_model("kimi-k2.5").map(|p| p.name.as_str()),
+        Some("moonshot")
+    );
+    let anthropic = lookup_provider_preset("anthropic").expect("anthropic");
+    assert!(matches_official_host(
+        anthropic,
+        "https://api.anthropic.com/v1"
+    ));
+    assert!(parse_catalog_json("{bad").is_err());
+}

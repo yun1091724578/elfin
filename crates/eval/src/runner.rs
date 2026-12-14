@@ -729,6 +729,7 @@ pub(crate) fn build_live_provider_config_with_alias(
     if is_reasoning {
         model_entry.insert("reasoning".to_string(), json!(true));
     }
+    let mut model_compat = serde_json::Map::new();
     if let Some(p) = preset {
         if p.per_model_image_input_compat_apis
             .iter()
@@ -737,11 +738,17 @@ pub(crate) fn build_live_provider_config_with_alias(
             let supports_img = known
                 .map(|s| s.supports_image_input)
                 .unwrap_or(p.unknown_model_image_input);
-            model_entry.insert(
-                "compat".to_string(),
-                json!({ "supports_image_input": supports_img }),
-            );
+            model_compat.insert("supports_image_input".to_string(), json!(supports_img));
         }
+    }
+    if known.is_some_and(|s| !s.supports_temperature) {
+        model_compat.insert("supports_temperature".to_string(), json!(false));
+    }
+    if !model_compat.is_empty() {
+        model_entry.insert(
+            "compat".to_string(),
+            serde_json::Value::Object(model_compat),
+        );
     }
     if let Some(spec) = known {
         model_entry.insert(

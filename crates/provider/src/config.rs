@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 /// Configuration schema accepted by `ProviderPlugin` via Corin `Config`.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ProviderPluginConfig {
     /// Named provider definitions (base_url, api_key, default headers, compat).
@@ -20,6 +20,30 @@ pub struct ProviderPluginConfig {
     pub default_retry: Option<RetryConfig>,
     /// Optional default streaming memory/framing limits for all requests on this service.
     pub default_limits: Option<StreamLimits>,
+    /// Optional path to a PEM CA certificate bundle (single or multi-cert) for corporate
+    /// TLS-inspection proxies or private LLM gateways. Supports `${ENV_VAR}` interpolation;
+    /// falls back to `ELFIN_CA_CERT` / `SSL_CERT_FILE` when omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_cert_path: Option<String>,
+    /// Optional global extra HTTP headers applied to outbound provider requests (lowest
+    /// precedence, overridden by provider/model/request headers; redacted in logs/errors).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra_headers: BTreeMap<String, String>,
+}
+
+impl fmt::Debug for ProviderPluginConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProviderPluginConfig")
+            .field("providers", &self.providers)
+            .field("models", &self.models)
+            .field("default_model", &self.default_model)
+            .field("default_timeouts", &self.default_timeouts)
+            .field("default_retry", &self.default_retry)
+            .field("default_limits", &self.default_limits)
+            .field("ca_cert_path", &self.ca_cert_path)
+            .field("extra_headers", &redact_headers(&self.extra_headers))
+            .finish()
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -78,6 +102,10 @@ pub struct OpenAiCompatOverride {
     pub supports_temperature: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_id_header: Option<String>,
+    /// Optional provider-specific body parameter name (e.g. `"enable_thinking"`) used to
+    /// toggle reasoning/thinking on or off on OpenAI-compatible endpoints.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking_enable_param: Option<String>,
 }
 
 impl OpenAiCompatOverride {
@@ -140,6 +168,7 @@ impl From<OpenAiCompat> for OpenAiCompatOverride {
             supports_image_input: Some(c.supports_image_input),
             supports_temperature: Some(c.supports_temperature),
             session_id_header: c.session_id_header,
+            thinking_enable_param: None,
         }
     }
 }
@@ -214,6 +243,19 @@ pub fn validate_config_static(cfg: &ProviderPluginConfig) -> std::result::Result
         }
     }
 
+    if let Some(ca_path) = &cfg.ca_cert_path {
+        let trimmed = ca_path.trim();
+        if trimmed.is_empty() {
+            issues.push("ca_cert_path: must not be empty".to_string());
+        } else if let Err(msg) = validate_env_placeholder_syntax(trimmed) {
+            issues.push(format!("ca_cert_path: {msg}"));
+        } else if has_control_chars_outside_placeholders(trimmed) {
+            issues.push("ca_cert_path: contains invalid control characters".to_string());
+        }
+    }
+
+    validate_config_headers(&cfg.extra_headers, "extra_headers", &mut issues);
+
     for (prov_name, prov) in &cfg.providers {
         if !is_valid_http_base_url(&prov.base_url) {
             issues.push(format!(
@@ -287,6 +329,22 @@ pub fn validate_config_static(cfg: &ProviderPluginConfig) -> std::result::Result
                 issues.push(format!(
                     "models.{alias}.compat.session_id_header: {}",
                     err.message
+                ));
+            }
+        }
+        if let Some(param) = m
+            .compat
+            .as_ref()
+            .and_then(|c| c.thinking_enable_param.as_deref())
+        {
+            let trimmed = param.trim();
+            if trimmed.is_empty() {
+                issues.push(format!(
+                    "models.{alias}.compat.thinking_enable_param: must not be empty"
+                ));
+            } else if crate::executor_policy::RESERVED_EXTRA_BODY_KEYS.contains(&trimmed) {
+                issues.push(format!(
+                    "models.{alias}.compat.thinking_enable_param: cannot overwrite protocol-reserved field `{trimmed}`"
                 ));
             }
         }
@@ -488,6 +546,42 @@ pub(crate) fn canonical_endpoint(url: &str) -> Option<String> {
     let port = parsed.port_or_known_default()?;
     let path = parsed.path().trim_end_matches('/');
     Some(format!("{}://{}:{}{}", parsed.scheme(), host, port, path))
+}
+
+/// Expand `${VAR}` placeholders and validate a custom header map (lowercased keys,
+/// non-reserved names, safe HTTP header values without echoing raw secrets in errors).
+pub(crate) fn expand_and_validate_headers(
+    headers: &BTreeMap<String, String>,
+    label: &str,
+) -> Result<BTreeMap<String, String>> {
+    let mut expanded = BTreeMap::new();
+    for (k, v) in headers {
+        let val = expand_env_vars(v)?;
+        crate::adapters::validate_custom_header(k, &val).map_err(|e| {
+            ProviderError::new(
+                ProviderErrorKind::Config,
+                format!("{label} header error: {}", e.message),
+            )
+        })?;
+        expanded.insert(k.to_ascii_lowercase(), val);
+    }
+    Ok(expanded)
+}
+
+/// Merge header layers in ascending precedence: global extra headers < provider headers < model own headers.
+pub(crate) fn merge_header_layers(
+    global: &BTreeMap<String, String>,
+    provider: Option<&BTreeMap<String, String>>,
+    own: Option<&BTreeMap<String, String>>,
+) -> BTreeMap<String, String> {
+    let mut merged = global.clone();
+    if let Some(p) = provider {
+        merged.extend(p.iter().map(|(k, v)| (k.clone(), v.clone())));
+    }
+    if let Some(o) = own {
+        merged.extend(o.iter().map(|(k, v)| (k.clone(), v.clone())));
+    }
+    merged
 }
 
 /// Expand `${VAR}` references using `std::env::var`.

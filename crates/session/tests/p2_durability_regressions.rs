@@ -397,6 +397,7 @@ fn initial_session_create_rejects_preexisting_file_without_overwriting() {
                 set_system_prompt: None,
                 set_compaction: None,
                 set_usage_checkpoint: None,
+                set_recovery: None,
             },
         )
         .expect("initial create by store A");
@@ -416,6 +417,7 @@ fn initial_session_create_rejects_preexisting_file_without_overwriting() {
                 set_system_prompt: None,
                 set_compaction: None,
                 set_usage_checkpoint: None,
+                set_recovery: None,
             },
         )
         .expect_err("expected Busy conflict when target file already exists");
@@ -518,4 +520,130 @@ fn legacy_load_pins_instance_across_reopen_and_rejects_stale_append() {
         ),
         Err(SessionStoreError::Busy(_))
     ));
+}
+
+#[test]
+fn recovery_state_persists_across_turns_reloads_vacuums_forks_and_legacy_journals() {
+    use elfin_ir::{CompactionCheckpoint, Message, SessionRecoveryState};
+
+    let dir = TempDir::new("session_recovery_persistence");
+    let cfg = SessionPluginConfig::new(dir.path().to_string_lossy().into_owned())
+        .with_fsync(false)
+        .with_max_session_file_bytes(4096);
+    let store = JsonlSessionStore::open(&cfg).expect("open store");
+
+    // 1. Legacy JSONL (no `recovery` / `set_recovery` fields) loads cleanly with empty recovery.
+    let legacy_id = "legacy-no-recovery";
+    let legacy_path = store.session_path(legacy_id);
+    std::fs::write(
+        &legacy_path,
+        concat!(
+            r#"{"kind":"header","v":1,"session_id":"legacy-no-recovery"}"#,
+            "\n",
+            r#"{"kind":"append","v":1,"version":1,"messages":[{"role":"user","content":[{"type":"text","text":"hi"}],"timestamp":1}]}"#,
+            "\n"
+        ),
+    )
+    .expect("write legacy jsonl");
+    let legacy_rec = store.load(legacy_id).unwrap().expect("legacy loaded");
+    assert!(legacy_rec.recovery.is_empty());
+
+    // 2. Multi-turn persistence & fresh-store reload.
+    let sid = "rec-main";
+    let mut rec_state = SessionRecoveryState::default();
+    let model_key = SessionRecoveryState::model_key("anthropic", "claude-sonnet-4");
+    rec_state.mark_strip_images(model_key.clone());
+    rec_state.mark_strip_reasoning(model_key);
+
+    let v1 = store
+        .append(
+            sid,
+            0,
+            SessionAppend {
+                messages: vec![
+                    Message::user_text("u1 ".repeat(300)),
+                    Message::user_text("u2 ".repeat(300)),
+                ],
+                set_recovery: Some(rec_state.clone()),
+                ..SessionAppend::default()
+            },
+        )
+        .unwrap();
+    let v2 = store
+        .append(
+            sid,
+            v1,
+            SessionAppend {
+                messages: vec![Message::user_text("u3 ".repeat(200))],
+                ..SessionAppend::default()
+            },
+        )
+        .unwrap();
+
+    let reloaded = JsonlSessionStore::open(&cfg)
+        .unwrap()
+        .load(sid)
+        .unwrap()
+        .expect("reloaded");
+    assert_eq!(reloaded.version, v2);
+    assert_eq!(reloaded.recovery, rec_state);
+
+    // 3. Fork of non-vacuumed session preserves recovery state.
+    store.fork(sid, "rec-fork-raw", None).unwrap();
+    let forked_raw = store.load("rec-fork-raw").unwrap().expect("forked raw");
+    assert_eq!(forked_raw.recovery, rec_state);
+
+    // 4. Vacuum into Header + Snapshot preserves recovery state across reloads.
+    let v3 = store
+        .append(
+            sid,
+            v2,
+            SessionAppend {
+                messages: vec![Message::user_text("u4 ".repeat(250))],
+                set_compaction: Some(Some(CompactionCheckpoint {
+                    covered_until: 3,
+                    pruned_until: 3,
+                    summary: "compacted summary".to_string(),
+                    created_at_ms: 42,
+                    folded_min_bytes: None,
+                })),
+                ..SessionAppend::default()
+            },
+        )
+        .unwrap();
+    let raw_after_vacuum = std::fs::read_to_string(store.session_path(sid)).unwrap();
+    assert!(
+        raw_after_vacuum.contains(r#""kind":"snapshot""#),
+        "expected vacuumed snapshot, got:\n{raw_after_vacuum}"
+    );
+    let after_vacuum = JsonlSessionStore::open(&cfg)
+        .unwrap()
+        .load(sid)
+        .unwrap()
+        .expect("reloaded vacuumed");
+    assert_eq!(after_vacuum.version, v3);
+    assert_eq!(after_vacuum.recovery, rec_state);
+
+    // 5. Fork of vacuumed session preserves recovery state.
+    store.fork(sid, "rec-fork-vac", None).unwrap();
+    let forked_vac = store.load("rec-fork-vac").unwrap().expect("forked vac");
+    assert_eq!(forked_vac.recovery, rec_state);
+
+    // 6. Explicit clear via `Some(SessionRecoveryState::default())` clears persisted state.
+    store
+        .append(
+            sid,
+            v3,
+            SessionAppend {
+                set_recovery: Some(SessionRecoveryState::default()),
+                ..SessionAppend::default()
+            },
+        )
+        .unwrap();
+    let cleared = JsonlSessionStore::open(&cfg)
+        .unwrap()
+        .load(sid)
+        .unwrap()
+        .expect("cleared");
+    assert!(cleared.recovery.is_empty());
 }
