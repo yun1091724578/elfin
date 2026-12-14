@@ -495,13 +495,13 @@ pub(crate) async fn run_one_turn(
         let sent_auth_len = state.journal.messages().len();
         let sent_covered_until = state.journal.compaction().map_or(0, |cp| cp.covered_until);
         let sent_pruned_until = state.journal.compaction().map_or(0, |cp| cp.pruned_until);
-        let sent_req_fp = state.cached_request_fingerprint.unwrap_or_else(|| {
+        let sent_req_fp = *state.cached_request_fingerprint.get_or_insert_with(|| {
             context_request_fingerprint(
                 plan.model_alias.as_deref(),
                 state.journal.effective_system_prompt().as_deref(),
                 &env.catalog.definitions,
-                false,
-                false,
+                state.strip_images,
+                state.strip_reasoning,
             )
         });
         let sent_prefix_fp = state.journal.messages_prefix_fingerprint();
@@ -690,6 +690,7 @@ pub(crate) async fn run_one_turn(
                         state.strip_images = true;
                         state.compaction_level = 0;
                         state.usage_checkpoint = None;
+                        state.cached_request_fingerprint = None;
                         state.journal.set_usage_checkpoint(None);
                         if let Some(key) = state.active_model_key.clone() {
                             let mut rec = state.journal.recovery().clone();
@@ -712,6 +713,7 @@ pub(crate) async fn run_one_turn(
                         state.strip_reasoning = true;
                         state.compaction_level = 0;
                         state.usage_checkpoint = None;
+                        state.cached_request_fingerprint = None;
                         state.journal.set_usage_checkpoint(None);
                         if let Some(key) = state.active_model_key.clone() {
                             let mut rec = state.journal.recovery().clone();

@@ -1,16 +1,30 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// Parse retry delay from standard and vendor-specific HTTP rate-limit headers.
+/// Parse retry delay from standard HTTP `Retry-After-Ms` / `Retry-After` headers and, when
+/// `status == 429`, vendor-specific rate-limit reset headers.
 ///
 /// Precedence:
-/// 1. `retry-after-ms` (sub-second millisecond precision, e.g. OpenAI / Azure)
-/// 2. `retry-after` (RFC 9110 delay-seconds or IMF-fixdate HTTP-date)
-/// 3. OpenAI `x-ratelimit-reset-requests` / `x-ratelimit-reset-tokens` (duration syntax like
-///    `500ms`, `1.5s`, `2m3s`, `1h2m3s`; takes the maximum when both are present)
-/// 4. Anthropic `anthropic-ratelimit-requests-reset` / `anthropic-ratelimit-tokens-reset`
-///    (RFC 3339 timestamp delta from `now`; takes the maximum when both are present)
-pub fn parse_retry_after_headers(
+/// 1. `retry-after-ms` (sub-second millisecond precision, e.g. OpenAI / Azure) — honored on any
+///    retryable response (including `429` and `503`).
+/// 2. `retry-after` (RFC 9110 delay-seconds or IMF-fixdate HTTP-date) — honored on any retryable
+///    response (including `429` and `503`).
+/// 3. **HTTP `429` only** — OpenAI `x-ratelimit-reset-requests` / `x-ratelimit-reset-tokens`
+///    (duration syntax like `500ms`, `1.5s`, `2m3s`, `1h2m3s`).
+/// 4. **HTTP `429` only** — Anthropic `anthropic-ratelimit-requests-reset` /
+///    `anthropic-ratelimit-tokens-reset` / `anthropic-ratelimit-input-tokens-reset` /
+///    `anthropic-ratelimit-output-tokens-reset` (RFC 3339 timestamp delta from `now`).
+///
+/// Vendor reset bucket selection:
+/// - Buckets whose matching `*-remaining` header is `0` are treated as exhausted; if any bucket is
+///   exhausted, ONLY exhausted buckets are considered (ignoring healthy buckets).
+/// - Buckets whose matching `*-remaining` header is `> 0` are healthy and ignored.
+/// - When no `*-remaining` header identifies an exhausted bucket, takes the `.min()` among
+///   unknown-remaining buckets with strictly positive durations (never blindly `.max()`).
+/// - `Duration::ZERO` from vendor reset headers (e.g. `"0s"`) is treated as `None` so callers fall
+///   back to normal exponential backoff instead of 0ms hot-spinning.
+pub fn parse_retry_after_headers_for_status(
+    status: u16,
     headers: &BTreeMap<String, String>,
     now: SystemTime,
 ) -> Option<Duration> {
@@ -24,24 +38,97 @@ pub fn parse_retry_after_headers(
             return Some(dur);
         }
     }
-    let openai_reset = ["x-ratelimit-reset-requests", "x-ratelimit-reset-tokens"]
-        .into_iter()
-        .filter_map(|name| find_header_ci(headers, name).and_then(parse_vendor_duration))
-        .max();
-    if openai_reset.is_some() {
-        return openai_reset;
+    if status != 429 {
+        return None;
     }
-    [
-        "anthropic-ratelimit-requests-reset",
-        "anthropic-ratelimit-tokens-reset",
-    ]
-    .into_iter()
-    .filter_map(|name| {
-        find_header_ci(headers, name)
-            .and_then(parse_rfc3339_timestamp)
-            .and_then(|target| target.duration_since(now).ok())
+    parse_vendor_rate_limit_headers(headers, now)
+}
+
+/// Parse retry delay assuming HTTP `429` (standard `Retry-After-*` + vendor rate-limit headers).
+pub fn parse_retry_after_headers(
+    headers: &BTreeMap<String, String>,
+    now: SystemTime,
+) -> Option<Duration> {
+    parse_retry_after_headers_for_status(429, headers, now)
+}
+
+fn select_vendor_reset_duration(
+    buckets: &[(&str, &str)],
+    headers: &BTreeMap<String, String>,
+    parse_reset: impl Fn(&str) -> Option<Duration>,
+) -> Option<Duration> {
+    let mut saw_exhausted = false;
+    let mut exhausted_max: Option<Duration> = None;
+    let mut unknown_min: Option<Duration> = None;
+
+    for &(reset_hdr, remaining_hdr) in buckets {
+        let remaining =
+            find_header_ci(headers, remaining_hdr).and_then(|v| v.trim().parse::<u64>().ok());
+        let reset_dur = find_header_ci(headers, reset_hdr)
+            .and_then(&parse_reset)
+            .filter(|d| !d.is_zero());
+        match remaining {
+            Some(0) => {
+                saw_exhausted = true;
+                if let Some(dur) = reset_dur {
+                    exhausted_max = Some(exhausted_max.map_or(dur, |cur| cur.max(dur)));
+                }
+            }
+            Some(_) => {
+                // Healthy bucket (`remaining > 0`): never use its reset window as retry delay.
+            }
+            None => {
+                if let Some(dur) = reset_dur {
+                    unknown_min = Some(unknown_min.map_or(dur, |cur| cur.min(dur)));
+                }
+            }
+        }
+    }
+
+    if saw_exhausted {
+        exhausted_max
+    } else {
+        unknown_min
+    }
+}
+
+fn parse_vendor_rate_limit_headers(
+    headers: &BTreeMap<String, String>,
+    now: SystemTime,
+) -> Option<Duration> {
+    const OPENAI_BUCKETS: &[(&str, &str)] = &[
+        (
+            "x-ratelimit-reset-requests",
+            "x-ratelimit-remaining-requests",
+        ),
+        ("x-ratelimit-reset-tokens", "x-ratelimit-remaining-tokens"),
+    ];
+    const ANTHROPIC_BUCKETS: &[(&str, &str)] = &[
+        (
+            "anthropic-ratelimit-requests-reset",
+            "anthropic-ratelimit-requests-remaining",
+        ),
+        (
+            "anthropic-ratelimit-tokens-reset",
+            "anthropic-ratelimit-tokens-remaining",
+        ),
+        (
+            "anthropic-ratelimit-input-tokens-reset",
+            "anthropic-ratelimit-input-tokens-remaining",
+        ),
+        (
+            "anthropic-ratelimit-output-tokens-reset",
+            "anthropic-ratelimit-output-tokens-remaining",
+        ),
+    ];
+
+    if let Some(dur) = select_vendor_reset_duration(OPENAI_BUCKETS, headers, parse_vendor_duration)
+    {
+        return Some(dur);
+    }
+    select_vendor_reset_duration(ANTHROPIC_BUCKETS, headers, |raw| {
+        parse_rfc3339_timestamp(raw).and_then(|target| target.duration_since(now).ok())
     })
-    .max()
 }
 
 fn find_header_ci<'a>(headers: &'a BTreeMap<String, String>, name: &str) -> Option<&'a str> {
@@ -148,6 +235,9 @@ pub fn parse_vendor_duration(raw: &str) -> Option<Duration> {
 /// or `2026-04-12T12:15:30+02:00`) into `SystemTime` using pure `std`.
 pub fn parse_rfc3339_timestamp(raw: &str) -> Option<SystemTime> {
     let s = raw.trim();
+    if !s.is_ascii() {
+        return None;
+    }
     let bytes = s.as_bytes();
     if bytes.len() < 20 {
         return None;

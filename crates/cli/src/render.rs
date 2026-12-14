@@ -505,7 +505,8 @@ impl<'a> TurnRenderer<'a> {
                 self.renderer
                     .render_info(&format!("{} steer(s) applied", messages.len()));
             }
-            AgentEvent::ModelEvent {
+            AgentEvent::TurnStarted { .. }
+            | AgentEvent::ModelEvent {
                 event: AssistantMessageEvent::Start { .. },
                 ..
             } => {
@@ -717,6 +718,7 @@ impl<'a> TurnRenderer<'a> {
                 withdrawn_chars,
             } => {
                 self.current_thinking.clear();
+                self.pending_tool_args.clear();
                 self.turn_saw_text_delta = false;
                 self.assistant_text.truncate(self.turn_text_start);
                 self.md = (self.renderer.mode == ResolvedUiMode::Tui)

@@ -71,7 +71,15 @@ fn deterministic_pruning_keeps_recent_and_folds_older_tool_results() {
         make_tr("c2", "search_files", "B".repeat(4000)),
     ];
     let mut totals = measure_messages(&msgs);
-    prune_old_tool_results(&mut msgs, &mut totals, 1, 512, 64, false);
+    prune_old_tool_results(
+        &mut msgs,
+        &mut totals,
+        1,
+        512,
+        64,
+        false,
+        crate::estimate::EstimateOptions::default(),
+    );
     let Message::ToolResult(old_tr) = &msgs[2] else {
         panic!("expected tool result");
     };

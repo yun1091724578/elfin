@@ -3,9 +3,67 @@
 
 use crate::config::{ceil_char_boundary, floor_char_boundary};
 use crate::estimate::{
-    estimate_text_tokens, estimate_user_content_tokens, user_content_bytes, HistoryScan,
+    estimate_text_tokens, estimate_user_content_tokens_with_options,
+    message_len_and_tokens_with_options, user_content_bytes, user_content_bytes_with_options,
+    EstimateOptions, HistoryScan,
 };
-use elfin_ir::{ContentBlock, Message, ToolResultMessage, UserContent};
+use elfin_ir::{CompactionCheckpoint, ContentBlock, Message, ToolResultMessage, UserContent};
+
+pub(crate) fn format_checkpoint_message(cp: &CompactionCheckpoint) -> Message {
+    Message::synthetic_user_text(
+        format!(
+            "<context_summary compacted_messages=\"{}\">\n{}\n</context_summary>",
+            cp.covered_until, cp.summary
+        ),
+        cp.created_at_ms,
+    )
+}
+
+/// Build the working message slice from `authoritative_messages[base_offset..]` in a single pass,
+/// folding any eligible `ToolResult` inside `base_offset..existing_pruned_until` on the fly so
+/// already-pruned multi-KB payloads are never cloned, while accumulating [`HistoryScan`] totals.
+pub(crate) fn build_working_and_scan(
+    authoritative_messages: &[Message],
+    valid_summary_cp: Option<&CompactionCheckpoint>,
+    base_offset: usize,
+    existing_pruned_until: usize,
+    min_fold_bytes: usize,
+    emit_artifact_pointers: bool,
+    estimate_opts: EstimateOptions,
+) -> (Vec<Message>, HistoryScan) {
+    let tail = &authoritative_messages[base_offset..];
+    let has_cp = valid_summary_cp.is_some();
+    let mut working = Vec::with_capacity(usize::from(has_cp) + tail.len());
+    let mut scan = HistoryScan::default();
+
+    if let Some(cp) = valid_summary_cp {
+        let cp_msg = format_checkpoint_message(cp);
+        let (bytes, tokens) = message_len_and_tokens_with_options(&cp_msg, estimate_opts);
+        scan.bytes = scan.bytes.saturating_add(bytes);
+        scan.tokens = scan.tokens.saturating_add(tokens);
+        working.push(cp_msg);
+    }
+
+    let fold_count = existing_pruned_until
+        .saturating_sub(base_offset)
+        .min(tail.len());
+    for (idx, msg) in tail.iter().enumerate() {
+        let out_msg = if idx < fold_count {
+            clone_with_fold(msg, min_fold_bytes, 160, emit_artifact_pointers)
+        } else {
+            msg.clone()
+        };
+        let (bytes, tokens) = message_len_and_tokens_with_options(&out_msg, estimate_opts);
+        scan.bytes = scan.bytes.saturating_add(bytes);
+        scan.tokens = scan.tokens.saturating_add(tokens);
+        if matches!(out_msg, Message::ToolResult(_)) {
+            scan.tool_results += 1;
+        }
+        working.push(out_msg);
+    }
+
+    (working, scan)
+}
 
 /// Raw tool-result payload captured when Stage 1 folds a `ToolResult` with artifact pointers
 /// enabled, so `DefaultContextPolicy` can best-effort persist it to `session@1::put_artifact`.
@@ -32,6 +90,7 @@ pub(crate) fn estimate_prunable_token_savings(
     min_fold_bytes: usize,
     preview_bytes: usize,
     emit_artifact_pointers: bool,
+    estimate_opts: EstimateOptions,
 ) -> usize {
     if total_tool_results <= keep_recent {
         return 0;
@@ -52,10 +111,12 @@ pub(crate) fn estimate_prunable_token_savings(
                 emit_artifact_pointers,
                 false,
             ) {
-                let before = estimate_text_tokens(&tr.tool_name)
-                    .saturating_add(estimate_user_content_tokens(&tr.content));
-                let after = estimate_text_tokens(&tr.tool_name)
-                    .saturating_add(estimate_user_content_tokens(&folded));
+                let before = estimate_text_tokens(&tr.tool_name).saturating_add(
+                    estimate_user_content_tokens_with_options(&tr.content, estimate_opts),
+                );
+                let after = estimate_text_tokens(&tr.tool_name).saturating_add(
+                    estimate_user_content_tokens_with_options(&folded, estimate_opts),
+                );
                 saved_tokens = saved_tokens.saturating_add(before.saturating_sub(after));
             }
         }
@@ -70,6 +131,7 @@ pub(crate) fn prune_old_tool_results(
     min_fold_bytes: usize,
     preview_bytes: usize,
     emit_artifact_pointers: bool,
+    estimate_opts: EstimateOptions,
 ) -> Option<PruneOutcome> {
     let tr_count = totals.tool_results;
     if tr_count <= keep_recent {
@@ -85,12 +147,13 @@ pub(crate) fn prune_old_tool_results(
         }
         if let Message::ToolResult(tr) = msg {
             seen += 1;
-            let before_tokens = estimate_text_tokens(&tr.tool_name)
-                .saturating_add(estimate_user_content_tokens(&tr.content));
+            let before_tokens = estimate_text_tokens(&tr.tool_name).saturating_add(
+                estimate_user_content_tokens_with_options(&tr.content, estimate_opts),
+            );
             let before_bytes = tr
                 .tool_name
                 .len()
-                .saturating_add(user_content_bytes(&tr.content));
+                .saturating_add(user_content_bytes_with_options(&tr.content, estimate_opts));
             if let Some(maybe_art) = fold_tool_result_with_artifact(
                 tr,
                 min_fold_bytes,
@@ -101,12 +164,13 @@ pub(crate) fn prune_old_tool_results(
                     art.message_idx = idx;
                     artifacts.push(art);
                 }
-                let after_tokens = estimate_text_tokens(&tr.tool_name)
-                    .saturating_add(estimate_user_content_tokens(&tr.content));
+                let after_tokens = estimate_text_tokens(&tr.tool_name).saturating_add(
+                    estimate_user_content_tokens_with_options(&tr.content, estimate_opts),
+                );
                 let after_bytes = tr
                     .tool_name
                     .len()
-                    .saturating_add(user_content_bytes(&tr.content));
+                    .saturating_add(user_content_bytes_with_options(&tr.content, estimate_opts));
                 totals.bytes = totals
                     .bytes
                     .saturating_sub(before_bytes)
@@ -625,6 +689,9 @@ pub(crate) fn shrink_extreme_messages(messages: &mut [Message], max_block_bytes:
                         }
                     }
                 }
+                for block in &mut tr.context_blocks {
+                    truncate_text_for_overflow(block, max_block_bytes);
+                }
             }
             Message::Assistant(asst) => {
                 let has_tool_call = asst
@@ -640,7 +707,11 @@ pub(crate) fn shrink_extreme_messages(messages: &mut [Message], max_block_bytes:
                         thinking,
                         signature,
                         ..
-                    } if thinking.len() > max_block_bytes => {
+                    } if thinking
+                        .len()
+                        .saturating_add(signature.as_deref().map_or(0, str::len))
+                        > max_block_bytes =>
+                    {
                         if signature.is_some() {
                             // Never drop signed thinking when paired with ToolCall(s):
                             // Anthropic rejects tool_use turns missing their preceding

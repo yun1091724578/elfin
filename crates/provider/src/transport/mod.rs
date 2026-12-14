@@ -1,32 +1,34 @@
 mod rate_limit;
+mod tls;
 
 pub use rate_limit::{
-    parse_retry_after, parse_retry_after_headers, parse_retry_after_ms, parse_rfc3339_timestamp,
-    parse_vendor_duration,
+    parse_retry_after, parse_retry_after_headers, parse_retry_after_headers_for_status,
+    parse_retry_after_ms, parse_rfc3339_timestamp, parse_vendor_duration,
 };
+pub use tls::{parse_pem_certificates, resolve_ca_cert_path, MAX_CA_CERT_BYTES};
 
 use crate::error::{ProviderError, ProviderErrorKind, Result};
 use async_trait::async_trait;
 use bytes::Bytes;
 use corin::core::sync::Mutex;
-use corin::core::{run_blocking_io, CancelToken};
 use futures_util::{Stream, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
-use std::net::{IpAddr, SocketAddr};
-use std::path::PathBuf;
+use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
 use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, SystemTime};
+use tls::{build_loopback_hardened_client, build_reqwest_client, read_ca_cert_file};
 
 pub type ByteStream = Pin<Box<dyn Stream<Item = Result<Bytes>> + Send>>;
 
-const PEM_CERT_BEGIN: &str = "-----BEGIN CERTIFICATE-----";
-const PEM_CERT_END: &str = "-----END CERTIFICATE-----";
-
-const TRANSPORT_RESERVED_HEADERS: &[&str] = &[
+/// Transport-framing and hop-by-hop HTTP headers that callers/configs may never overwrite via
+/// custom `headers` maps (prevents Host spoofing, request smuggling, proxy-auth tampering, and
+/// breaking SSE content negotiation). Single source of truth shared across `transport`,
+/// `adapters`, `config`, and `service`.
+pub(crate) const RESERVED_TRANSPORT_HEADERS: &[&str] = &[
     "host",
     "content-length",
     "transfer-encoding",
@@ -39,6 +41,32 @@ const TRANSPORT_RESERVED_HEADERS: &[&str] = &[
     "content-type",
     "accept",
 ];
+
+/// Auth headers forbidden in global `ProviderPluginConfig::extra_headers` /
+/// `ReqwestTransport::with_extra_headers` so global transport headers can never overwrite
+/// provider-scoped `resolved_api_key` or leak credentials across providers.
+pub(crate) const FORBIDDEN_GLOBAL_EXTRA_AUTH_HEADERS: &[&str] = &[
+    "authorization",
+    "x-api-key",
+    "api-key",
+    "proxy-authorization",
+];
+
+pub(crate) fn is_reserved_transport_header(name: &str) -> bool {
+    RESERVED_TRANSPORT_HEADERS
+        .iter()
+        .any(|reserved| name.eq_ignore_ascii_case(reserved))
+}
+
+pub(crate) fn is_forbidden_global_extra_auth_header(name: &str) -> bool {
+    FORBIDDEN_GLOBAL_EXTRA_AUTH_HEADERS
+        .iter()
+        .any(|auth| name.eq_ignore_ascii_case(auth))
+}
+
+pub(crate) fn is_forbidden_global_extra_header(name: &str) -> bool {
+    is_reserved_transport_header(name) || is_forbidden_global_extra_auth_header(name)
+}
 
 #[derive(Clone)]
 pub struct HttpRequest {
@@ -72,10 +100,10 @@ impl HttpResponse {
             .map(|(_, v)| v.as_str())
     }
 
-    /// Parse retry delay from `Retry-After-Ms`, RFC 9110 `Retry-After`, OpenAI
-    /// `x-ratelimit-reset-*`, or Anthropic `anthropic-ratelimit-*-reset` headers.
+    /// Parse retry delay from `Retry-After-Ms`, RFC 9110 `Retry-After`, and (only on HTTP `429`)
+    /// vendor OpenAI `x-ratelimit-reset-*` or Anthropic `anthropic-ratelimit-*-reset` headers.
     pub fn retry_after(&self) -> Option<Duration> {
-        parse_retry_after_headers(&self.headers, SystemTime::now())
+        parse_retry_after_headers_for_status(self.status, &self.headers, SystemTime::now())
     }
 
     pub fn is_sse(&self) -> bool {
@@ -121,154 +149,6 @@ pub trait HttpTransport: Send + Sync {
     ) -> Result<HttpResponse> {
         self.send(request).await
     }
-}
-
-/// DNS resolver used in loopback-only mode: resolves `localhost` directly to `[127.0.0.1, ::1]`
-/// without touching OS DNS or `/etc/hosts`, allows loopback IP literals, and blocks all other hosts.
-struct LoopbackOnlyResolver;
-
-impl reqwest::dns::Resolve for LoopbackOnlyResolver {
-    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
-        let host = name.as_str().to_string();
-        Box::pin(async move {
-            if host.eq_ignore_ascii_case("localhost") || host.eq_ignore_ascii_case("localhost.") {
-                let addrs = vec![
-                    SocketAddr::from(([127, 0, 0, 1], 0)),
-                    SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], 0)),
-                ];
-                return Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs);
-            }
-            if let Ok(ip) = host.parse::<IpAddr>() {
-                let is_loopback = match ip {
-                    IpAddr::V4(v4) => v4.is_loopback(),
-                    IpAddr::V6(v6) => {
-                        v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
-                    }
-                };
-                if is_loopback {
-                    return Ok(
-                        Box::new(std::iter::once(SocketAddr::new(ip, 0))) as reqwest::dns::Addrs
-                    );
-                }
-            }
-            Err(Box::new(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                format!("loopback-only DNS resolver blocked non-loopback host `{host}`"),
-            )) as Box<dyn std::error::Error + Send + Sync>)
-        })
-    }
-}
-
-/// Resolve enterprise CA certificate bundle path with precedence:
-/// 1. Explicit `configured` path (trimmed, non-empty)
-/// 2. `ELFIN_CA_CERT` environment variable
-/// 3. `SSL_CERT_FILE` environment variable
-pub fn resolve_ca_cert_path(configured: Option<&str>) -> Option<String> {
-    resolve_ca_cert_path_with(configured, |var| std::env::var(var).ok())
-}
-
-pub(crate) fn resolve_ca_cert_path_with<F>(configured: Option<&str>, mut env: F) -> Option<String>
-where
-    F: FnMut(&str) -> Option<String>,
-{
-    if let Some(p) = configured.map(str::trim).filter(|s| !s.is_empty()) {
-        return Some(p.to_string());
-    }
-    for var in ["ELFIN_CA_CERT", "SSL_CERT_FILE"] {
-        if let Some(val) = env(var) {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_string());
-            }
-        }
-    }
-    None
-}
-
-/// Parse one or more X.509 certificates from a PEM bundle (`-----BEGIN CERTIFICATE-----` blocks)
-/// for `native-tls` (Windows Schannel, macOS Security.framework, OpenSSL) root CA injection.
-pub fn parse_pem_certificates(pem_bytes: &[u8]) -> Result<Vec<reqwest::Certificate>> {
-    let text = std::str::from_utf8(pem_bytes).map_err(|_| {
-        ProviderError::new(
-            ProviderErrorKind::Config,
-            "CA certificate PEM bundle is not valid UTF-8",
-        )
-    })?;
-    let mut certs = Vec::new();
-    let mut rest = text;
-    while let Some(begin) = rest.find(PEM_CERT_BEGIN) {
-        let after_begin = &rest[begin + PEM_CERT_BEGIN.len()..];
-        let Some(end_rel) = after_begin.find(PEM_CERT_END) else {
-            return Err(ProviderError::new(
-                ProviderErrorKind::Config,
-                "unterminated PEM certificate block in CA bundle",
-            ));
-        };
-        let end_abs = begin + PEM_CERT_BEGIN.len() + end_rel + PEM_CERT_END.len();
-        let mut block = rest[begin..end_abs].to_string();
-        block.push('\n');
-        let cert = reqwest::Certificate::from_pem(block.as_bytes()).map_err(|e| {
-            ProviderError::new(
-                ProviderErrorKind::Config,
-                format!("invalid PEM certificate in CA bundle: {e}"),
-            )
-        })?;
-        certs.push(cert);
-        rest = &rest[end_abs..];
-    }
-    if certs.is_empty() {
-        return Err(ProviderError::new(
-            ProviderErrorKind::Config,
-            "CA certificate PEM bundle contains no CERTIFICATE blocks",
-        ));
-    }
-    Ok(certs)
-}
-
-fn base_reqwest_client_builder() -> reqwest::ClientBuilder {
-    reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(30))
-        .tcp_keepalive(Duration::from_secs(30))
-        .http2_keep_alive_interval(Duration::from_secs(20))
-        .http2_keep_alive_timeout(Duration::from_secs(10))
-        .http2_keep_alive_while_idle(true)
-        .redirect(reqwest::redirect::Policy::none())
-}
-
-fn attach_ca_pem(
-    mut builder: reqwest::ClientBuilder,
-    ca_pem: Option<&[u8]>,
-) -> Result<reqwest::ClientBuilder> {
-    if let Some(pem) = ca_pem {
-        for cert in parse_pem_certificates(pem)? {
-            builder = builder.add_root_certificate(cert);
-        }
-    }
-    Ok(builder)
-}
-
-fn build_reqwest_client(ca_pem: Option<&[u8]>) -> Result<reqwest::Client> {
-    attach_ca_pem(base_reqwest_client_builder(), ca_pem)?
-        .build()
-        .map_err(|e| {
-            ProviderError::new(
-                ProviderErrorKind::Config,
-                format!("failed to build reqwest client: {e}"),
-            )
-        })
-}
-
-fn build_loopback_hardened_client(ca_pem: Option<&[u8]>) -> Result<reqwest::Client> {
-    attach_ca_pem(base_reqwest_client_builder(), ca_pem)?
-        .no_proxy()
-        .dns_resolver(Arc::new(LoopbackOnlyResolver))
-        .build()
-        .map_err(|e| {
-            ProviderError::new(
-                ProviderErrorKind::Config,
-                format!("failed to build loopback-only reqwest client: {e}"),
-            )
-        })
 }
 
 /// Production `reqwest` HTTP transport using `native-tls` (Windows Schannel on Windows).
@@ -331,32 +211,10 @@ impl ReqwestTransport {
     }
 
     /// Build a `ReqwestTransport` loading custom root CA PEM certificate(s) from `path` off the
-    /// Tokio worker thread pool via `corin::core::run_blocking_io`.
+    /// Tokio worker thread pool via `corin::core::run_blocking_io` (capped at 16 MiB).
     pub async fn from_ca_cert_path(path: impl Into<String>) -> Result<Self> {
         let path_str = path.into();
-        let trimmed = path_str.trim();
-        if trimmed.is_empty() {
-            return Err(ProviderError::new(
-                ProviderErrorKind::Config,
-                "ca_cert_path must not be empty",
-            ));
-        }
-        let path_buf = PathBuf::from(trimmed);
-        let display_path = trimmed.to_string();
-        let pem_bytes = run_blocking_io(CancelToken::new(), move |_| std::fs::read(&path_buf))
-            .await
-            .map_err(|e| {
-                ProviderError::new(
-                    ProviderErrorKind::Config,
-                    format!("failed to read CA certificate bundle `{display_path}`: {e}"),
-                )
-            })?
-            .map_err(|e| {
-                ProviderError::new(
-                    ProviderErrorKind::Config,
-                    format!("failed to read CA certificate bundle `{display_path}`: {e}"),
-                )
-            })?;
+        let pem_bytes = read_ca_cert_file(&path_str).await?;
         Self::with_ca_pem(&pem_bytes)
     }
 
@@ -381,17 +239,16 @@ impl ReqwestTransport {
     }
 
     /// Attach default extra headers applied to all outbound requests unless overridden by
-    /// request-level headers (validates names/values and forbids reserved transport headers).
+    /// request-level headers (validates names/values and forbids reserved transport & auth headers).
     pub fn with_extra_headers(mut self, headers: BTreeMap<String, String>) -> Result<Self> {
         let mut normalized = BTreeMap::new();
         for (k, v) in headers {
-            if TRANSPORT_RESERVED_HEADERS
-                .iter()
-                .any(|reserved| k.eq_ignore_ascii_case(reserved))
-            {
+            if is_forbidden_global_extra_header(&k) {
                 return Err(ProviderError::new(
                     ProviderErrorKind::Config,
-                    format!("extra header `{k}` cannot overwrite reserved transport header"),
+                    format!(
+                        "extra header `{k}` cannot overwrite reserved transport or auth header"
+                    ),
                 ));
             }
             reqwest::header::HeaderName::from_bytes(k.as_bytes()).map_err(|_| {
@@ -1063,31 +920,5 @@ mod tests {
             "loopback request must initialize and route through the no-proxy loopback_client"
         );
         let _ = server.await;
-    }
-
-    #[test]
-    fn resolve_ca_cert_path_respects_precedence_and_ignores_blank_values() {
-        let mut env_both = |k: &str| match k {
-            "ELFIN_CA_CERT" => Some("/etc/elfin-ca.pem".to_string()),
-            "SSL_CERT_FILE" => Some("/etc/ssl-ca.pem".to_string()),
-            _ => None,
-        };
-        assert_eq!(
-            resolve_ca_cert_path_with(Some(" /custom/ca.pem "), &mut env_both).as_deref(),
-            Some("/custom/ca.pem")
-        );
-        assert_eq!(
-            resolve_ca_cert_path_with(Some("   "), &mut env_both).as_deref(),
-            Some("/etc/elfin-ca.pem")
-        );
-        let mut env_ssl_only = |k: &str| match k {
-            "ELFIN_CA_CERT" => Some("  ".to_string()),
-            "SSL_CERT_FILE" => Some("/etc/ssl-ca.pem".to_string()),
-            _ => None,
-        };
-        assert_eq!(
-            resolve_ca_cert_path_with(None, &mut env_ssl_only).as_deref(),
-            Some("/etc/ssl-ca.pem")
-        );
     }
 }

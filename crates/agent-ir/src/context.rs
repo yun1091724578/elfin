@@ -107,6 +107,10 @@ pub struct ContextPrepareRequest {
     pub compaction_level: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage_checkpoint: Option<UsageCheckpoint>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub strip_images: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub strip_reasoning: bool,
 }
 
 /// Wire response for `"context@1::prepare"`.

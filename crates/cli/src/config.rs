@@ -72,6 +72,7 @@ pub struct CliPluginConfig {
     pub api: Option<String>,
     pub base_url: Option<String>,
     pub api_key_env: Option<String>,
+    pub ca_cert_path: Option<String>,
     pub continue_latest: bool,
 }
 
@@ -94,6 +95,7 @@ impl Default for CliPluginConfig {
             api: None,
             base_url: None,
             api_key_env: None,
+            ca_cert_path: None,
             continue_latest: false,
         }
     }
@@ -142,6 +144,7 @@ pub fn cli_config_schema() -> String {
             "api": { "type": ["string", "null"] },
             "base_url": { "type": ["string", "null"] },
             "api_key_env": { "type": ["string", "null"] },
+            "ca_cert_path": { "type": ["string", "null"] },
             "continue_latest": { "type": "boolean" }
         }
     })
@@ -680,6 +683,7 @@ impl CliArgs {
             api: self.api.clone(),
             base_url: self.base_url.clone(),
             api_key_env: self.api_key_env.clone(),
+            ca_cert_path: self.ca_cert_path.clone(),
             continue_latest: self.continue_latest,
         }
     }

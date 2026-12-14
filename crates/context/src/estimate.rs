@@ -16,6 +16,14 @@ pub(crate) const MESSAGE_FRAMING_TOKENS: usize = 4;
 /// turns and errors rather than dropping the tail).
 pub(crate) const SUMMARY_RENDER_MAX_BYTES: usize = 48_000;
 
+/// Strip flags matching wire-level recovery sanitization so `estimate.rs` and `UsageCheckpoint`
+/// calibration never count stripped images or reasoning blocks as phantom prompt tokens.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct EstimateOptions {
+    pub(crate) strip_images: bool,
+    pub(crate) strip_reasoning: bool,
+}
+
 /// Running `(bytes, tokens, tool_result_count)` totals for a message slice.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct HistoryScan {
@@ -24,10 +32,18 @@ pub(crate) struct HistoryScan {
     pub(crate) tool_results: usize,
 }
 
+#[cfg(test)]
 pub(crate) fn measure_messages(messages: &[Message]) -> HistoryScan {
+    measure_messages_with_options(messages, EstimateOptions::default())
+}
+
+pub(crate) fn measure_messages_with_options(
+    messages: &[Message],
+    opts: EstimateOptions,
+) -> HistoryScan {
     let mut scan = HistoryScan::default();
     for msg in messages {
-        let (bytes, tokens) = message_len_and_tokens(msg);
+        let (bytes, tokens) = message_len_and_tokens_with_options(msg, opts);
         scan.bytes = scan.bytes.saturating_add(bytes);
         scan.tokens = scan.tokens.saturating_add(tokens);
         if matches!(msg, Message::ToolResult(_)) {
@@ -146,11 +162,15 @@ fn tool_tokens(tool: &ToolDefinition) -> usize {
         .saturating_add(estimate_compact_json_tokens(&tool.parameters))
 }
 
-pub(crate) fn estimate_user_content_tokens(content: &[UserContent]) -> usize {
+pub(crate) fn estimate_user_content_tokens_with_options(
+    content: &[UserContent],
+    opts: EstimateOptions,
+) -> usize {
     content
         .iter()
         .map(|c| match c {
             UserContent::Text { text } => estimate_text_tokens(text),
+            UserContent::Image(_) if opts.strip_images => 0,
             UserContent::Image(_) => IMAGE_TOKEN_ESTIMATE,
         })
         .fold(0usize, usize::saturating_add)
@@ -158,6 +178,10 @@ pub(crate) fn estimate_user_content_tokens(content: &[UserContent]) -> usize {
 
 pub(crate) fn estimate_message_tokens(msg: &Message) -> usize {
     message_len_and_tokens(msg).1
+}
+
+pub(crate) fn estimate_message_tokens_with_options(msg: &Message, opts: EstimateOptions) -> usize {
+    message_len_and_tokens_with_options(msg, opts).1
 }
 
 pub(crate) struct CalibrationInput<'a> {
@@ -170,6 +194,7 @@ pub(crate) struct CalibrationInput<'a> {
     pub system_prompt: Option<&'a str>,
     pub tools: &'a [ToolDefinition],
     pub authoritative_messages: &'a [Message],
+    pub estimate_opts: EstimateOptions,
 }
 
 pub(crate) fn resolve_calibrated_tokens(input: &CalibrationInput<'_>) -> usize {
@@ -183,6 +208,7 @@ pub(crate) fn resolve_calibrated_tokens(input: &CalibrationInput<'_>) -> usize {
         system_prompt,
         tools,
         authoritative_messages,
+        estimate_opts,
     } = *input;
     let Some(uc) = usage_checkpoint else {
         return heuristic_total;
@@ -195,7 +221,13 @@ pub(crate) fn resolve_calibrated_tokens(input: &CalibrationInput<'_>) -> usize {
     {
         return heuristic_total;
     }
-    let req_fp = context_request_fingerprint(model_alias, system_prompt, tools, false, false);
+    let req_fp = context_request_fingerprint(
+        model_alias,
+        system_prompt,
+        tools,
+        estimate_opts.strip_images,
+        estimate_opts.strip_reasoning,
+    );
     if uc.request_fingerprint != req_fp {
         return heuristic_total;
     }
@@ -206,7 +238,7 @@ pub(crate) fn resolve_calibrated_tokens(input: &CalibrationInput<'_>) -> usize {
 
     let delta_tokens = authoritative_messages[uc.authoritative_len..]
         .iter()
-        .map(estimate_message_tokens)
+        .map(|m| estimate_message_tokens_with_options(m, estimate_opts))
         .fold(0usize, usize::saturating_add);
     let heuristic_prefix = heuristic_total.saturating_sub(delta_tokens);
     let plausible = heuristic_prefix < 64
@@ -219,6 +251,13 @@ pub(crate) fn resolve_calibrated_tokens(input: &CalibrationInput<'_>) -> usize {
 }
 
 pub(crate) fn message_len_and_tokens(msg: &Message) -> (usize, usize) {
+    message_len_and_tokens_with_options(msg, EstimateOptions::default())
+}
+
+pub(crate) fn message_len_and_tokens_with_options(
+    msg: &Message,
+    opts: EstimateOptions,
+) -> (usize, usize) {
     match msg {
         Message::User { content, .. } => {
             let mut bytes = 0usize;
@@ -229,6 +268,7 @@ pub(crate) fn message_len_and_tokens(msg: &Message) -> (usize, usize) {
                         bytes = bytes.saturating_add(text.len());
                         tokens = tokens.saturating_add(estimate_text_tokens(text));
                     }
+                    UserContent::Image(_) if opts.strip_images => {}
                     UserContent::Image(img) => {
                         bytes = bytes.saturating_add(img.data.len());
                         tokens = tokens.saturating_add(IMAGE_TOKEN_ESTIMATE);
@@ -246,6 +286,7 @@ pub(crate) fn message_len_and_tokens(msg: &Message) -> (usize, usize) {
                         bytes = bytes.saturating_add(text.len());
                         tokens = tokens.saturating_add(estimate_text_tokens(text));
                     }
+                    ContentBlock::Thinking { .. } if opts.strip_reasoning => {}
                     ContentBlock::Thinking {
                         thinking,
                         signature,
@@ -257,6 +298,7 @@ pub(crate) fn message_len_and_tokens(msg: &Message) -> (usize, usize) {
                             .saturating_add(estimate_text_tokens(thinking))
                             .saturating_add(sig_len.div_ceil(4));
                     }
+                    ContentBlock::RedactedThinking { .. } if opts.strip_reasoning => {}
                     ContentBlock::RedactedThinking { data } => {
                         bytes = bytes.saturating_add(data.len());
                         tokens = tokens.saturating_add(data.len().div_ceil(4));
@@ -291,6 +333,7 @@ pub(crate) fn message_len_and_tokens(msg: &Message) -> (usize, usize) {
                         bytes = bytes.saturating_add(text.len());
                         tokens = tokens.saturating_add(estimate_text_tokens(text));
                     }
+                    UserContent::Image(_) if opts.strip_images => {}
                     UserContent::Image(img) => {
                         bytes = bytes.saturating_add(img.data.len());
                         tokens = tokens.saturating_add(IMAGE_TOKEN_ESTIMATE);
@@ -307,10 +350,18 @@ pub(crate) fn message_len_and_tokens(msg: &Message) -> (usize, usize) {
 }
 
 pub(crate) fn user_content_bytes(content: &[UserContent]) -> usize {
+    user_content_bytes_with_options(content, EstimateOptions::default())
+}
+
+pub(crate) fn user_content_bytes_with_options(
+    content: &[UserContent],
+    opts: EstimateOptions,
+) -> usize {
     content
         .iter()
         .map(|c| match c {
             UserContent::Text { text } => text.len(),
+            UserContent::Image(_) if opts.strip_images => 0,
             UserContent::Image(img) => img.data.len(),
         })
         .fold(0usize, usize::saturating_add)

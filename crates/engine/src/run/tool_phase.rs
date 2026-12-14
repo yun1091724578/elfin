@@ -2,7 +2,9 @@
 //! ADR 0002 §3 `tool_phase.rs`).
 
 use crate::budget::{AbortReason, BudgetGuard};
-use crate::policy::{count_consecutive_identical_calls, EnginePolicies, TOOL_DENIED_PREFIX};
+use crate::policy::{
+    count_consecutive_identical_calls_with_meta, EnginePolicies, TOOL_DENIED_PREFIX,
+};
 use crate::run::route::strip_incomplete_tool_calls;
 use crate::run::settle::TurnDirective;
 use crate::run::state::{run_with_correlation, FrozenRunPlan, RunState};
@@ -599,11 +601,12 @@ async fn fill_dispatch_window(
         }
 
         *next_idx += 1;
-        let consecutive = count_consecutive_identical_calls(
+        let consecutive = count_consecutive_identical_calls_with_meta(
             &state.journal.messages()[env.cfg.repeat_window_start..],
             &call.id,
             &call.name,
             &call.arguments,
+            |name| env.catalog.get(name).is_some_and(|spec| spec.read_only),
         );
         match spawn_tool_call(
             env,

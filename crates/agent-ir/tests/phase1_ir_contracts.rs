@@ -51,6 +51,11 @@ fn context_prepare_ir_carries_reasoning_summarizer_and_degraded_flag() {
         serde_json::from_str(legacy_req).expect("legacy ContextPrepareRequest");
     assert!(!decoded.model_reasoning);
     assert_eq!(decoded.summarizer_model, None);
+    assert!(!decoded.strip_images);
+    assert!(!decoded.strip_reasoning);
+    let legacy_rt_json = serde_json::to_string(&decoded).expect("serialize legacy");
+    assert!(!legacy_rt_json.contains("strip_images"));
+    assert!(!legacy_rt_json.contains("strip_reasoning"));
 
     let full = ContextPrepareRequest {
         session_id: "s1".into(),
@@ -68,8 +73,12 @@ fn context_prepare_ir_carries_reasoning_summarizer_and_degraded_flag() {
         tool_choice: None,
         compaction_level: 1,
         usage_checkpoint: None,
+        strip_images: true,
+        strip_reasoning: true,
     };
     let json = serde_json::to_string(&full).expect("serialize");
+    assert!(json.contains("\"strip_images\":true"), "{json}");
+    assert!(json.contains("\"strip_reasoning\":true"), "{json}");
     let roundtrip: ContextPrepareRequest = serde_json::from_str(&json).expect("deserialize");
     assert_eq!(roundtrip, full);
 
@@ -220,4 +229,35 @@ fn tier0_catalog_ssot_exports_presets_models_and_host_matching() {
         "https://api.anthropic.com/v1"
     ));
     assert!(parse_catalog_json("{bad").is_err());
+
+    // P1-9: o3-mini supports_image_input=false is honored via openai preset, and dead fields are rejected.
+    let openai = lookup_provider_preset("openai").expect("openai");
+    assert!(openai
+        .per_model_image_input_compat_apis
+        .iter()
+        .any(|a| a == "openai-responses"));
+    assert!(openai
+        .per_model_image_input_compat_apis
+        .iter()
+        .any(|a| a == "openai-completions"));
+    let o3_mini = lookup_known_model("o3-mini").expect("o3-mini");
+    assert!(!o3_mini.supports_image_input);
+    assert!(!o3_mini.supports_temperature);
+
+    let dead_field_json = r#"{
+        "providers": [{"name":"p","default_api":"openai-completions","default_api_key_env":"K"}],
+        "models": [{"id":"m","reasoning":true,"context_window":1000,"max_tokens":100,"cost":{},"cache_write_1h_per_mtok":6.0}]
+    }"#;
+    assert!(
+        parse_catalog_json(dead_field_json).is_err(),
+        "KnownModelSpec must reject dead/unknown fields"
+    );
+    let dead_param_json = r#"{
+        "providers": [{"name":"p","default_api":"openai-completions","default_api_key_env":"K"}],
+        "models": [{"id":"m","reasoning":true,"context_window":1000,"max_tokens":100,"cost":{},"thinking_enable_param":"enable_thinking"}]
+    }"#;
+    assert!(
+        parse_catalog_json(dead_param_json).is_err(),
+        "KnownModelSpec must reject dead thinking_enable_param field"
+    );
 }

@@ -438,6 +438,8 @@ async fn corin_context_plugin_prepare_overflow_estimate_volatile_and_summarizer(
                 tool_choice: None,
                 compaction_level: 0,
                 usage_checkpoint: None,
+                strip_images: false,
+                strip_reasoning: false,
             })
             .expect("prep req"),
         )
@@ -473,6 +475,8 @@ async fn corin_context_plugin_prepare_overflow_estimate_volatile_and_summarizer(
                     tool_choice: None,
                     compaction_level: 0,
                     usage_checkpoint: None,
+                    strip_images: false,
+                    strip_reasoning: false,
                 },
                 attempt: 1,
             })
@@ -536,6 +540,8 @@ async fn folded_min_bytes_pinned_across_hot_reload_preserves_frozen_prefix() {
             tool_choice: None,
             compaction_level: 0,
             usage_checkpoint: None,
+            strip_images: false,
+            strip_reasoning: false,
         })
         .await
         .expect("prepare 1");
@@ -572,6 +578,8 @@ async fn folded_min_bytes_pinned_across_hot_reload_preserves_frozen_prefix() {
             tool_choice: None,
             compaction_level: 0,
             usage_checkpoint: None,
+            strip_images: false,
+            strip_reasoning: false,
         })
         .await
         .expect("prepare 2");
@@ -878,6 +886,8 @@ async fn reasoning_compaction_disables_reasoning_raises_budget_sets_cache_key_an
             tool_choice: None,
             compaction_level: 0,
             usage_checkpoint: None,
+            strip_images: false,
+            strip_reasoning: false,
         })
         .await
         .unwrap();
@@ -902,6 +912,8 @@ async fn reasoning_compaction_disables_reasoning_raises_budget_sets_cache_key_an
             tool_choice: None,
             compaction_level: 0,
             usage_checkpoint: None,
+            strip_images: false,
+            strip_reasoning: false,
         })
         .await
         .unwrap();
@@ -924,6 +936,8 @@ async fn reasoning_compaction_disables_reasoning_raises_budget_sets_cache_key_an
             tool_choice: None,
             compaction_level: 0,
             usage_checkpoint: None,
+            strip_images: false,
+            strip_reasoning: false,
         })
         .await
         .unwrap();
@@ -1004,6 +1018,8 @@ async fn reasoning_compaction_disables_reasoning_raises_budget_sets_cache_key_an
             tool_choice: None,
             compaction_level: 0,
             usage_checkpoint: None,
+            strip_images: false,
+            strip_reasoning: false,
         })
         .await
         .unwrap();
@@ -1202,4 +1218,331 @@ fn token_estimator_counts_thinking_signatures_framing_context_blocks_and_dense_c
         code_tokens > prose_tokens,
         "dense code/JSON ({code_tokens}) must exceed equal-length plain prose ({prose_tokens})"
     );
+}
+
+#[tokio::test]
+async fn strip_aware_usage_checkpoint_avoids_phantom_image_and_reasoning_tokens() {
+    let app = App::new();
+    let plugin = Arc::new(ContextPlugin::new());
+    app.plugin(
+        Arc::clone(&plugin) as Arc<dyn corin::core::Plugin>,
+        json!({
+            "soft_prune_tokens": 50_000,
+            "hard_compact_tokens": 100_000,
+            "auto_summarize": false
+        }),
+    )
+    .await
+    .expect("mount context@1");
+    let svc = plugin.service().expect("svc");
+    let cancel = CancelToken::new();
+
+    // Prefix contains an image (1600 phantom tokens if unstripped) + signed reasoning (~1250 tokens).
+    let prefix_user = Message::User {
+        content: vec![
+            UserContent::text("hello"),
+            UserContent::Image(elfin_ir::ImageContent {
+                mime_type: "image/png".to_string(),
+                data: "A".repeat(4096),
+                is_url: false,
+            }),
+        ],
+        timestamp: 1,
+        synthetic: false,
+    };
+    let prefix_asst = Message::Assistant(AssistantMessage {
+        content: vec![
+            ContentBlock::Thinking {
+                thinking: "T".repeat(3000),
+                signature: Some("S".repeat(2000)),
+                item_id: None,
+            },
+            ContentBlock::RedactedThinking {
+                data: "R".repeat(2000),
+            },
+            ContentBlock::Text {
+                text: "done".to_string(),
+                phase: None,
+                item_id: None,
+                is_refusal: false,
+            },
+        ],
+        api: Api::AnthropicMessages,
+        provider: "anthropic".to_string(),
+        model: "claude".to_string(),
+        usage: Usage::default(),
+        stop_reason: StopReason::Stop,
+        error_message: None,
+        response_id: None,
+        timestamp: 2,
+    });
+    // Delta message also carries a huge image + reasoning block that will be stripped on the wire.
+    let delta_user = Message::User {
+        content: vec![
+            UserContent::text("next"),
+            UserContent::Image(elfin_ir::ImageContent {
+                mime_type: "image/png".to_string(),
+                data: "B".repeat(4096),
+                is_url: false,
+            }),
+        ],
+        timestamp: 3,
+        synthetic: false,
+    };
+    let msgs = vec![prefix_user.clone(), prefix_asst.clone(), delta_user];
+    let prefix_msgs = [prefix_user, prefix_asst];
+
+    // Upstream measured 30 prompt tokens because images & reasoning were stripped.
+    // Under strip-aware estimation, heuristic_prefix (~15) matches measured (30) within 4x
+    // plausibility, AND delta_user counts its stripped image as 0 tokens (~5 tokens total).
+    let uc_stripped = elfin_ir::UsageCheckpoint {
+        measured_prompt_tokens: 30,
+        authoritative_len: 2,
+        covered_until: 0,
+        pruned_until: 0,
+        compaction_level: 0,
+        request_fingerprint: elfin_ir::context_request_fingerprint(
+            Some("m"),
+            Some("sys"),
+            &[],
+            true,
+            true,
+        ),
+        prefix_fingerprint: elfin_ir::messages_prefix_fingerprint(&prefix_msgs),
+    };
+    let resp_stripped = svc
+        .prepare(
+            ContextPrepareRequest {
+                session_id: "s-strip".to_string(),
+                run_id: "r-strip".to_string(),
+                turn: 2,
+                model_alias: Some("m".to_string()),
+                model_context_window: None,
+                model_max_output_tokens: None,
+                model_reasoning: false,
+                summarizer_model: None,
+                system_prompt: Some("sys".to_string()),
+                messages: msgs.clone(),
+                compaction_checkpoint: None,
+                tools: Vec::new(),
+                tool_choice: None,
+                compaction_level: 0,
+                usage_checkpoint: Some(uc_stripped.clone()),
+                strip_images: true,
+                strip_reasoning: true,
+            },
+            &cancel,
+        )
+        .await
+        .expect("prepare stripped");
+    assert!(
+        resp_stripped.decision.tokens_before < 100,
+        "stripped calibration must count stripped images/reasoning as 0 tokens, got {}",
+        resp_stripped.decision.tokens_before
+    );
+    assert!(
+        resp_stripped.decision.tokens_before >= 30,
+        "must anchor on measured 30 prompt tokens + text delta, got {}",
+        resp_stripped.decision.tokens_before
+    );
+
+    // Without strip flags, the stripped UsageCheckpoint fingerprint must NOT match and heuristic
+    // includes full image (1600 * 2) + reasoning tokens.
+    let resp_unstripped = svc
+        .prepare(
+            ContextPrepareRequest {
+                session_id: "s-strip".to_string(),
+                run_id: "r-strip".to_string(),
+                turn: 2,
+                model_alias: Some("m".to_string()),
+                model_context_window: None,
+                model_max_output_tokens: None,
+                model_reasoning: false,
+                summarizer_model: None,
+                system_prompt: Some("sys".to_string()),
+                messages: msgs,
+                compaction_checkpoint: None,
+                tools: Vec::new(),
+                tool_choice: None,
+                compaction_level: 0,
+                usage_checkpoint: Some(uc_stripped),
+                strip_images: false,
+                strip_reasoning: false,
+            },
+            &cancel,
+        )
+        .await
+        .expect("prepare unstripped");
+    assert!(
+        resp_unstripped.decision.tokens_before > 3_500,
+        "unstripped estimate must include images & reasoning, got {}",
+        resp_unstripped.decision.tokens_before
+    );
+    app.close().await;
+}
+
+#[tokio::test]
+async fn overflow_shrink_stops_on_zero_progress_and_caps_signature_and_context_blocks() {
+    let app = App::new();
+    let plugin = Arc::new(ContextPlugin::new());
+    app.plugin(
+        Arc::clone(&plugin) as Arc<dyn corin::core::Plugin>,
+        json!({ "auto_summarize": false }),
+    )
+    .await
+    .expect("mount context@1");
+    let svc = plugin.service().expect("svc");
+    let cancel = CancelToken::new();
+
+    // Case 1: Indivisible signed Thinking + small ToolCall + tiny ToolResult.
+    // Anthropic requires keeping signed Thinking on ToolCall turns -> 0 shrink possible ->
+    // `on_overflow` must return `prepared: None` instead of emitting futile `OverflowShrink`.
+    let indivisible_msgs = vec![
+        Message::Assistant(AssistantMessage {
+            content: vec![
+                ContentBlock::Thinking {
+                    thinking: "T".repeat(2000),
+                    signature: Some("S".repeat(2000)),
+                    item_id: None,
+                },
+                ContentBlock::ToolCall {
+                    id: "tc1".to_string(),
+                    name: "read_file".to_string(),
+                    arguments: json!({"path": "a.rs"}),
+                    raw_arguments: r#"{"path":"a.rs"}"#.to_string(),
+                    parse_error: None,
+                    incomplete: false,
+                },
+            ],
+            api: Api::AnthropicMessages,
+            provider: "anthropic".to_string(),
+            model: "claude".to_string(),
+            usage: Usage::default(),
+            stop_reason: StopReason::ToolUse,
+            error_message: None,
+            response_id: None,
+            timestamp: 1,
+        }),
+        Message::ToolResult(ToolResultMessage::new(
+            "tc1",
+            "read_file",
+            vec![UserContent::text("ok")],
+            false,
+            2,
+        )),
+    ];
+    let ov_none = svc
+        .on_overflow(
+            ContextOverflowRequest {
+                prepare: ContextPrepareRequest {
+                    session_id: "s-ov-zero".to_string(),
+                    run_id: "r-ov-zero".to_string(),
+                    turn: 1,
+                    model_alias: None,
+                    model_context_window: None,
+                    model_max_output_tokens: None,
+                    model_reasoning: true,
+                    summarizer_model: None,
+                    system_prompt: None,
+                    messages: indivisible_msgs,
+                    compaction_checkpoint: None,
+                    tools: Vec::new(),
+                    tool_choice: None,
+                    compaction_level: 0,
+                    usage_checkpoint: None,
+                    strip_images: false,
+                    strip_reasoning: false,
+                },
+                attempt: 1,
+            },
+            &cancel,
+        )
+        .await
+        .expect("on_overflow zero progress");
+    assert!(
+        ov_none.prepared.is_none(),
+        "0-progress overflow shrink must return None rather than burning futile OverflowShrink retries"
+    );
+
+    // Case 2: Non-tool-call Assistant with tiny thinking text + huge signature, plus ToolResult
+    // with oversized context_blocks -> extreme overflow shrinks both cleanly.
+    let shrinkable_msgs = vec![
+        Message::Assistant(AssistantMessage {
+            content: vec![
+                ContentBlock::Thinking {
+                    thinking: "ok".to_string(),
+                    signature: Some("SIG".repeat(1000)),
+                    item_id: None,
+                },
+                ContentBlock::Text {
+                    text: "done".to_string(),
+                    phase: None,
+                    item_id: None,
+                    is_refusal: false,
+                },
+            ],
+            api: Api::AnthropicMessages,
+            provider: "anthropic".to_string(),
+            model: "claude".to_string(),
+            usage: Usage::default(),
+            stop_reason: StopReason::Stop,
+            error_message: None,
+            response_id: None,
+            timestamp: 1,
+        }),
+        Message::ToolResult(
+            ToolResultMessage::new("tc2", "read_file", vec![UserContent::text("ok")], false, 2)
+                .with_context_blocks(vec!["G".repeat(3000)]),
+        ),
+    ];
+    let ov_shrunk = svc
+        .on_overflow(
+            ContextOverflowRequest {
+                prepare: ContextPrepareRequest {
+                    session_id: "s-ov-shrink".to_string(),
+                    run_id: "r-ov-shrink".to_string(),
+                    turn: 1,
+                    model_alias: None,
+                    model_context_window: None,
+                    model_max_output_tokens: None,
+                    model_reasoning: true,
+                    summarizer_model: None,
+                    system_prompt: None,
+                    messages: shrinkable_msgs,
+                    compaction_checkpoint: None,
+                    tools: Vec::new(),
+                    tool_choice: None,
+                    compaction_level: 0,
+                    usage_checkpoint: None,
+                    strip_images: false,
+                    strip_reasoning: false,
+                },
+                attempt: 1,
+            },
+            &cancel,
+        )
+        .await
+        .expect("on_overflow shrinkable")
+        .prepared
+        .expect("expected shrunk prepared context");
+    assert_eq!(ov_shrunk.decision.stage, CompactionStage::OverflowShrink);
+    let Message::Assistant(asst) = &ov_shrunk.context.messages[0] else {
+        panic!("expected assistant");
+    };
+    assert!(
+        !asst
+            .content
+            .iter()
+            .any(|b| matches!(b, ContentBlock::Thinking { .. })),
+        "thinking block with huge signature (> budget) on non-tool turn must be dropped"
+    );
+    let Message::ToolResult(tr) = &ov_shrunk.context.messages[1] else {
+        panic!("expected tool result");
+    };
+    assert!(
+        tr.context_blocks[0].len() <= 1024,
+        "oversized context_blocks must be capped during extreme overflow shrink, got {}B",
+        tr.context_blocks[0].len()
+    );
+    app.close().await;
 }

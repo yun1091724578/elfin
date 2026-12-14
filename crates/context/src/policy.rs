@@ -1,25 +1,27 @@
 //! Core [`ContextPolicy`] projection pipeline: KV-cache-friendly [`CompactionCheckpoint`]
 //! prefix freezing, deterministic `microCompact`, head+tail summarization, and overflow recovery.
 
+use crate::artifacts::{persist_folded_artifacts_best_effort, strip_failed_artifact_pointers};
 use crate::config::{effective_token_thresholds, ContextPolicyConfig};
 use crate::error::ContextResult;
 use crate::estimate::{
-    estimate_text_tokens, measure_messages, message_len_and_tokens, message_timestamp,
-    resolve_calibrated_tokens, tools_tokens, CalibrationInput, HistoryScan,
+    estimate_text_tokens, measure_messages_with_options, message_len_and_tokens_with_options,
+    message_timestamp, resolve_calibrated_tokens, tools_tokens, CalibrationInput, EstimateOptions,
+    HistoryScan,
 };
 use crate::prune::{
-    clone_with_fold, deterministic_prefix_digest, estimate_prunable_token_savings,
-    find_safe_compaction_cut, prune_old_tool_results, shrink_extreme_messages, FoldedArtifact,
+    build_working_and_scan, clone_with_fold, deterministic_prefix_digest,
+    estimate_prunable_token_savings, find_safe_compaction_cut, format_checkpoint_message,
+    prune_old_tool_results, shrink_extreme_messages, FoldedArtifact,
 };
 pub use crate::summarizer::{
     ContextSummarizer, ProviderContextSummarizer, SummarizeRequest, SummaryOutput,
     DEFAULT_INCREMENTAL_MERGE_PROMPT, DEFAULT_SUMMARY_PROMPT,
 };
-use corin::core::{BoxFuture, CallOptions, CancelToken, Ctx};
+use corin::core::{BoxFuture, CancelToken, Ctx};
 use elfin_ir::{
     CompactionCheckpoint, CompactionDecision, CompactionStage, Context, ContextPrepareRequest,
-    Message, SessionPutArtifactRequest, ToolChoice, ToolDefinition, Usage, UsageCheckpoint,
-    SESSION_SERVICE_KEY,
+    Message, ToolChoice, ToolDefinition, Usage, UsageCheckpoint, SESSION_SERVICE_KEY,
 };
 use std::sync::Arc;
 
@@ -228,6 +230,7 @@ impl DefaultContextPolicy {
                 model_alias: view.model_alias,
                 emit_artifact_pointers,
                 preserve_checkpoint,
+                estimate_opts: EstimateOptions::default(),
             },
         );
         let verbatim_messages = if matches!(
@@ -280,6 +283,10 @@ impl DefaultContextPolicy {
         cancel: &CancelToken,
     ) -> BoxFuture<ContextResult<PreparedContext>> {
         let emit_artifact_pointers = plugin_ctx.get(SESSION_SERVICE_KEY).is_some();
+        let estimate_opts = EstimateOptions {
+            strip_images: req.strip_images,
+            strip_reasoning: req.strip_reasoning,
+        };
         let sync_res = sync_project_stage0_and_1(
             &self.config,
             SyncProjectInput {
@@ -294,6 +301,7 @@ impl DefaultContextPolicy {
                 model_alias: req.model_alias.as_deref(),
                 emit_artifact_pointers,
                 preserve_checkpoint,
+                estimate_opts,
             },
         );
         self.finish_projection(
@@ -329,7 +337,14 @@ impl DefaultContextPolicy {
         }
         let escalated = req.compaction_level.saturating_add(attempt);
         let fut = self.prepare_owned_with_mode(req, escalated, false, plugin_ctx, cancel);
-        Box::pin(async move { fut.await.map(Some) })
+        Box::pin(async move {
+            let prepared = fut.await?;
+            if prepared.decision.stage == CompactionStage::None && prepared.new_checkpoint.is_none()
+            {
+                return Ok(None);
+            }
+            Ok(Some(prepared))
+        })
     }
 
     pub(crate) fn compact_owned(
@@ -360,7 +375,14 @@ impl ContextPolicy for DefaultContextPolicy {
         }
         let escalated = view.compaction_level.saturating_add(attempt);
         let fut = self.run_projection(view, escalated, false);
-        Box::pin(async move { fut.await.map(Some) })
+        Box::pin(async move {
+            let prepared = fut.await?;
+            if prepared.decision.stage == CompactionStage::None && prepared.new_checkpoint.is_none()
+            {
+                return Ok(None);
+            }
+            Ok(Some(prepared))
+        })
     }
 
     fn compact_context(
@@ -371,16 +393,6 @@ impl ContextPolicy for DefaultContextPolicy {
         let fut = self.run_projection(view, level, true);
         Box::pin(async move { fut.await.map(Some) })
     }
-}
-
-fn format_checkpoint_message(cp: &CompactionCheckpoint) -> Message {
-    Message::synthetic_user_text(
-        format!(
-            "<context_summary compacted_messages=\"{}\">\n{}\n</context_summary>",
-            cp.covered_until, cp.summary
-        ),
-        cp.created_at_ms,
-    )
 }
 
 struct ProjectionEnvelope {
@@ -409,6 +421,7 @@ struct SyncProjectInput<'a> {
     model_alias: Option<&'a str>,
     emit_artifact_pointers: bool,
     preserve_checkpoint: bool,
+    estimate_opts: EstimateOptions,
 }
 
 enum SyncProjected {
@@ -435,136 +448,12 @@ struct HardCompactPlan {
     hard_tokens: usize,
     compaction_level: u32,
     pending_artifacts: Vec<FoldedArtifact>,
+    estimate_opts: EstimateOptions,
 }
 
 enum SyncProjectionOutcome {
     Ready(SyncProjected),
     NeedsHardCompact(Box<HardCompactPlan>),
-}
-
-struct FailedArtifacts {
-    ids: Vec<String>,
-    earliest_authoritative_idx: Option<usize>,
-}
-
-/// Persist newly folded artifacts to `session@1::put_artifact`, returning the deterministic
-/// `artifact_id`s and earliest authoritative message index of any entries that failed to persist
-/// so callers can strip dangling pointers and preserve retry opportunities on transient I/O errors.
-async fn persist_folded_artifacts_best_effort(
-    ctx: &Ctx,
-    cancel: &CancelToken,
-    session_id: &str,
-    artifacts: Vec<FoldedArtifact>,
-) -> FailedArtifacts {
-    if artifacts.is_empty() {
-        return FailedArtifacts {
-            ids: Vec::new(),
-            earliest_authoritative_idx: None,
-        };
-    }
-    if cancel.is_cancelled() || ctx.get(SESSION_SERVICE_KEY).is_none() {
-        let earliest = artifacts.iter().map(|a| a.message_idx).min();
-        return FailedArtifacts {
-            ids: artifacts
-                .iter()
-                .map(|a| elfin_ir::compute_artifact_id(&a.tool_name, &a.content))
-                .collect(),
-            earliest_authoritative_idx: earliest,
-        };
-    }
-    let client = elfin_contracts::SessionContractClient::new(ctx);
-    let mut ids = Vec::new();
-    let mut earliest: Option<usize> = None;
-    for art in artifacts {
-        let expected_id = elfin_ir::compute_artifact_id(&art.tool_name, &art.content);
-        if cancel.is_cancelled() {
-            ids.push(expected_id);
-            earliest = Some(earliest.map_or(art.message_idx, |cur| cur.min(art.message_idx)));
-            continue;
-        }
-        let res = client
-            .clone()
-            .with_options(CallOptions::new().with_cancel(cancel.clone()))
-            .put_artifact(SessionPutArtifactRequest {
-                session_id: session_id.to_string(),
-                tool_name: art.tool_name,
-                content: art.content,
-            })
-            .await;
-        if res.is_err() {
-            ids.push(expected_id);
-            earliest = Some(earliest.map_or(art.message_idx, |cur| cur.min(art.message_idx)));
-        }
-    }
-    FailedArtifacts {
-        ids,
-        earliest_authoritative_idx: earliest,
-    }
-}
-
-fn strip_failed_artifact_pointers(messages: &mut [Message], failed_ids: &[String]) {
-    if failed_ids.is_empty() {
-        return;
-    }
-    for msg in messages {
-        if let Message::ToolResult(tr) = msg {
-            for item in &mut tr.content {
-                if let elfin_ir::UserContent::Text { text } = item {
-                    for id in failed_ids {
-                        let needle = format!(") -> artifact: {id}; preview: ");
-                        if text.contains(&needle) {
-                            *text = text.replacen(&needle, "): ", 1);
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// Build the working message slice from `authoritative_messages[base_offset..]` in a single pass,
-/// folding any eligible `ToolResult` inside `base_offset..existing_pruned_until` on the fly so
-/// already-pruned multi-KB payloads are never cloned, while accumulating [`HistoryScan`] totals.
-fn build_working_and_scan(
-    authoritative_messages: &[Message],
-    valid_summary_cp: Option<&CompactionCheckpoint>,
-    base_offset: usize,
-    existing_pruned_until: usize,
-    min_fold_bytes: usize,
-    emit_artifact_pointers: bool,
-) -> (Vec<Message>, HistoryScan) {
-    let tail = &authoritative_messages[base_offset..];
-    let has_cp = valid_summary_cp.is_some();
-    let mut working = Vec::with_capacity(usize::from(has_cp) + tail.len());
-    let mut scan = HistoryScan::default();
-
-    if let Some(cp) = valid_summary_cp {
-        let cp_msg = format_checkpoint_message(cp);
-        let (bytes, tokens) = message_len_and_tokens(&cp_msg);
-        scan.bytes = scan.bytes.saturating_add(bytes);
-        scan.tokens = scan.tokens.saturating_add(tokens);
-        working.push(cp_msg);
-    }
-
-    let fold_count = existing_pruned_until
-        .saturating_sub(base_offset)
-        .min(tail.len());
-    for (idx, msg) in tail.iter().enumerate() {
-        let out_msg = if idx < fold_count {
-            clone_with_fold(msg, min_fold_bytes, 160, emit_artifact_pointers)
-        } else {
-            msg.clone()
-        };
-        let (bytes, tokens) = message_len_and_tokens(&out_msg);
-        scan.bytes = scan.bytes.saturating_add(bytes);
-        scan.tokens = scan.tokens.saturating_add(tokens);
-        if matches!(out_msg, Message::ToolResult(_)) {
-            scan.tool_results += 1;
-        }
-        working.push(out_msg);
-    }
-
-    (working, scan)
 }
 
 fn sync_project_stage0_and_1(
@@ -583,6 +472,7 @@ fn sync_project_stage0_and_1(
         model_alias,
         emit_artifact_pointers,
         preserve_checkpoint,
+        estimate_opts,
     } = input;
 
     // 0. Build the working view starting from any valid persisted summary checkpoint so earlier
@@ -615,7 +505,7 @@ fn sync_project_stage0_and_1(
 
     let precomputed =
         if compaction_level == 0 && !has_cp_prefix && existing_pruned_until <= base_offset {
-            let measured = measure_messages(authoritative_messages);
+            let measured = measure_messages_with_options(authoritative_messages, estimate_opts);
             let calibrated = resolve_calibrated_tokens(&CalibrationInput {
                 heuristic_total: measured.tokens.saturating_add(overhead_tokens),
                 usage_checkpoint,
@@ -626,6 +516,7 @@ fn sync_project_stage0_and_1(
                 system_prompt,
                 tools,
                 authoritative_messages,
+                estimate_opts,
             });
             if calibrated <= soft_tokens {
                 return SyncProjectionOutcome::Ready(SyncProjected::Verbatim(CompactionDecision {
@@ -652,6 +543,7 @@ fn sync_project_stage0_and_1(
                 existing_pruned_until,
                 frozen_fold_min_bytes,
                 emit_artifact_pointers,
+                estimate_opts,
             );
             let calibrated = resolve_calibrated_tokens(&CalibrationInput {
                 heuristic_total: measured.tokens.saturating_add(overhead_tokens),
@@ -663,6 +555,7 @@ fn sync_project_stage0_and_1(
                 system_prompt,
                 tools,
                 authoritative_messages,
+                estimate_opts,
             });
             (working, measured, calibrated)
         }
@@ -731,6 +624,7 @@ fn sync_project_stage0_and_1(
             min_fold_bytes,
             preview_bytes,
             emit_artifact_pointers,
+            estimate_opts,
         );
         reclaimable >= min_reclaim_tokens
     } else {
@@ -755,6 +649,7 @@ fn sync_project_stage0_and_1(
             min_fold_bytes,
             preview_bytes,
             emit_artifact_pointers,
+            estimate_opts,
         ) {
             record_prune(pruned);
         }
@@ -804,6 +699,7 @@ fn sync_project_stage0_and_1(
             min_fold_bytes,
             preview_bytes,
             emit_artifact_pointers,
+            estimate_opts,
         ) {
             record_prune(pruned);
         }
@@ -860,6 +756,7 @@ fn sync_project_stage0_and_1(
             hard_tokens,
             compaction_level,
             pending_artifacts,
+            estimate_opts,
         }));
     }
 
@@ -873,17 +770,32 @@ fn sync_project_stage0_and_1(
     };
     let mut cut_at = did_prune.then_some(new_pruned_until);
     if compaction_level >= 1 && !preserve_checkpoint && cur_bytes >= orig_bytes {
-        let step_budget = match compaction_level {
+        let mut step_budget = match compaction_level {
             1 => 1024,
             2 => 512,
             3 => 256,
             _ => 128,
         };
-        shrink_extreme_messages(&mut working, step_budget);
-        stage = CompactionStage::OverflowShrink;
-        cut_at = None;
+        let before_bytes = cur_bytes;
+        let before_tokens = current.tokens;
+        loop {
+            shrink_extreme_messages(&mut working, step_budget);
+            let after_scan = measure_messages_with_options(&working, estimate_opts);
+            if after_scan.bytes < before_bytes || after_scan.tokens < before_tokens {
+                stage = CompactionStage::OverflowShrink;
+                cut_at = None;
+                break;
+            }
+            if step_budget <= 128 {
+                // Zero progress even at the most aggressive extreme-overflow budget (e.g.
+                // indivisible signed Thinking + ToolCall turn required by Anthropic): leave
+                // stage unchanged so overflow retry stops instead of burning futile retries.
+                break;
+            }
+            step_budget = (step_budget / 2).max(128);
+        }
     }
-    let tokens_after = measure_messages(&working)
+    let tokens_after = measure_messages_with_options(&working, estimate_opts)
         .tokens
         .saturating_add(overhead_tokens);
     SyncProjectionOutcome::Ready(SyncProjected::Owned(
@@ -939,6 +851,7 @@ async fn finish_hard_compact(
         hard_tokens,
         compaction_level,
         mut pending_artifacts,
+        estimate_opts,
     } = plan;
     let prefix = &working[..cut_idx];
     let (summary_text, summarizer_usage, summarizer_degraded) = match summarizer {
@@ -991,7 +904,7 @@ async fn finish_hard_compact(
         .min(auth_tail.len());
     let mut compacted = Vec::with_capacity(1 + auth_tail.len());
     let cp_msg = format_checkpoint_message(&new_cp);
-    let (cp_bytes, cp_tokens) = message_len_and_tokens(&cp_msg);
+    let (cp_bytes, cp_tokens) = message_len_and_tokens_with_options(&cp_msg, estimate_opts);
     compacted.push(cp_msg);
     let mut tail_scan = HistoryScan::default();
     for (idx, msg) in auth_tail.into_iter().enumerate() {
@@ -1000,7 +913,7 @@ async fn finish_hard_compact(
         } else {
             msg
         };
-        let (bytes, tokens) = message_len_and_tokens(&out_msg);
+        let (bytes, tokens) = message_len_and_tokens_with_options(&out_msg, estimate_opts);
         tail_scan.bytes = tail_scan.bytes.saturating_add(bytes);
         tail_scan.tokens = tail_scan.tokens.saturating_add(tokens);
         if matches!(out_msg, Message::ToolResult(_)) {
@@ -1022,6 +935,7 @@ async fn finish_hard_compact(
             tail_fold_min_bytes,
             160,
             env.emit_artifact_pointers,
+            estimate_opts,
         ) {
             pending_artifacts.extend(pruned.artifacts.into_iter().map(|mut art| {
                 art.message_idx = new_covered_until.saturating_add(art.message_idx);
@@ -1034,7 +948,8 @@ async fn finish_hard_compact(
                 cp.folded_min_bytes = Some(tail_fold_min_bytes);
                 compacted[0] = format_checkpoint_message(cp);
             }
-            let (cp_bytes_after, cp_tokens_after) = message_len_and_tokens(&compacted[0]);
+            let (cp_bytes_after, cp_tokens_after) =
+                message_len_and_tokens_with_options(&compacted[0], estimate_opts);
             compacted_bytes = cp_bytes_after.saturating_add(tail_scan.bytes);
             compacted_tokens = cp_tokens_after
                 .saturating_add(tail_scan.tokens)
@@ -1050,10 +965,10 @@ async fn finish_hard_compact(
             _ => 128,
         };
         shrink_extreme_messages(&mut compacted[1..], step_budget);
-        if measure_messages(&compacted).bytes >= orig_bytes {
+        if measure_messages_with_options(&compacted, estimate_opts).bytes >= orig_bytes {
             shrink_extreme_messages(&mut compacted[..1], step_budget);
         }
-        compacted_tokens = measure_messages(&compacted)
+        compacted_tokens = measure_messages_with_options(&compacted, estimate_opts)
             .tokens
             .saturating_add(overhead_tokens);
     }

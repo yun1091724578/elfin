@@ -51,7 +51,7 @@
       "preload_models": [],
       "picker_models": ["gpt-5", "o3", "gpt-4o", "gpt-4.1", "o3-mini"],
       "compat_by_api": {},
-      "per_model_image_input_compat_apis": [],
+      "per_model_image_input_compat_apis": ["openai-responses", "openai-completions"],
       "unknown_model_image_input": true
     },
     {
@@ -72,7 +72,7 @@
         "claude-3-7-sonnet-20250219"
       ],
       "compat_by_api": {},
-      "per_model_image_input_compat_apis": [],
+      "per_model_image_input_compat_apis": ["openai-responses", "openai-completions"],
       "unknown_model_image_input": true
     },
     {
@@ -110,7 +110,8 @@
       "compat_by_api": {
         "openai-completions": {
           "supports_temperature": false,
-          "thinking_format": "reasoning_content"
+          "thinking_format": "reasoning_content",
+          "thinking_enable_param": "thinking"
         }
       },
       "per_model_image_input_compat_apis": [],
@@ -224,8 +225,7 @@
       "context_window": 200000,
       "max_tokens": 64000,
       "cost": { "input": 3.00, "output": 15.00, "cache_read": 0.30, "cache_write": 3.75 },
-      "supports_image_input": true,
-      "cache_write_1h_per_mtok": 6.00
+      "supports_image_input": true
     },
     {
       "id": "claude-opus-4-5",
@@ -233,8 +233,7 @@
       "context_window": 200000,
       "max_tokens": 64000,
       "cost": { "input": 5.00, "output": 25.00, "cache_read": 0.50, "cache_write": 6.25 },
-      "supports_image_input": true,
-      "cache_write_1h_per_mtok": 10.00
+      "supports_image_input": true
     },
     {
       "id": "claude-sonnet-4-20250514",
@@ -242,8 +241,7 @@
       "context_window": 200000,
       "max_tokens": 64000,
       "cost": { "input": 3.00, "output": 15.00, "cache_read": 0.30, "cache_write": 3.75 },
-      "supports_image_input": true,
-      "cache_write_1h_per_mtok": 6.00
+      "supports_image_input": true
     },
     {
       "id": "claude-3-7-sonnet-20250219",
@@ -251,8 +249,7 @@
       "context_window": 200000,
       "max_tokens": 64000,
       "cost": { "input": 3.00, "output": 15.00, "cache_read": 0.30, "cache_write": 3.75 },
-      "supports_image_input": true,
-      "cache_write_1h_per_mtok": 6.00
+      "supports_image_input": true
     },
     {
       "id": "claude-3-5-sonnet-20241022",

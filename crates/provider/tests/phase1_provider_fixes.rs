@@ -3,14 +3,15 @@ use bytes::Bytes;
 use corin::core::App;
 use elfin_provider::sse::SseEvent;
 use elfin_provider::{
-    parse_pem_certificates, parse_retry_after_headers, parse_retry_after_ms,
-    parse_rfc3339_timestamp, parse_vendor_duration, transform_messages, AnthropicAdapter, Api,
-    ApiAdapter, AssistantMessage, AssistantMessageEvent, ContentBlock, Context, DecoderSink,
-    HttpRequest, HttpResponse, HttpTransport, ImageContent, MaxTokensField, Message, Model,
-    OpenAiCompat, OpenAiCompletionsAdapter, OpenAiResponsesAdapter, ProviderErrorKind,
-    ProviderPlugin, ProviderPluginConfig, ProviderService, ReasoningEffort, ReqwestTransport,
-    SecretString, StopReason, StreamOptions, ThinkingFormat, ToolChoice, ToolDefinition,
-    ToolResultMessage, Usage, UserContent, WireStreamOptions,
+    parse_pem_certificates, parse_retry_after_headers, parse_retry_after_headers_for_status,
+    parse_retry_after_ms, parse_rfc3339_timestamp, parse_vendor_duration, transform_messages,
+    validate_config_complete, validate_config_static, AnthropicAdapter, Api, ApiAdapter,
+    AssistantMessage, AssistantMessageEvent, ContentBlock, Context, DecoderSink, HttpRequest,
+    HttpResponse, HttpTransport, ImageContent, MaxTokensField, Message, Model, OpenAiCompat,
+    OpenAiCompletionsAdapter, OpenAiResponsesAdapter, ProviderErrorKind, ProviderPlugin,
+    ProviderPluginConfig, ProviderService, ReasoningEffort, ReqwestTransport, RetryConfig,
+    SecretString, StopReason, StreamOptions, ThinkingFormat, TimeoutConfig, ToolChoice,
+    ToolDefinition, ToolResultMessage, Usage, UserContent, WireStreamOptions, MAX_CA_CERT_BYTES,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -106,6 +107,8 @@ fn top14_vendor_rate_limit_headers_parse_ms_openai_durations_and_anthropic_rfc33
     assert_eq!(parse_vendor_duration("invalid"), None);
     assert_eq!(parse_vendor_duration("12"), None);
 
+    // Without `*-remaining` headers, vendor reset headers take `.min()` among strictly positive
+    // durations (never blindly `.max()` across healthy + exhausted buckets).
     let mut openai_h = BTreeMap::new();
     openai_h.insert(
         "x-ratelimit-reset-requests".to_string(),
@@ -114,10 +117,10 @@ fn top14_vendor_rate_limit_headers_parse_ms_openai_durations_and_anthropic_rfc33
     openai_h.insert("x-ratelimit-reset-tokens".to_string(), "2m3s".to_string());
     assert_eq!(
         parse_retry_after_headers(&openai_h, now),
-        Some(Duration::from_secs(123))
+        Some(Duration::from_millis(500))
     );
 
-    // 3. Anthropic RFC 3339 timestamps (UTC Z, fractional seconds, timezone offset, max of pair).
+    // 3. Anthropic RFC 3339 timestamps (UTC Z, fractional seconds, timezone offset, min without remaining).
     let mut anth_h = BTreeMap::new();
     anth_h.insert(
         "anthropic-ratelimit-requests-reset".to_string(),
@@ -129,7 +132,7 @@ fn top14_vendor_rate_limit_headers_parse_ms_openai_durations_and_anthropic_rfc33
     );
     assert_eq!(
         parse_retry_after_headers(&anth_h, now),
-        Some(Duration::from_secs(12))
+        Some(Duration::from_millis(5_250))
     );
 
     // Past RFC 3339 timestamp yields None.
@@ -461,9 +464,13 @@ fn top06_disable_reasoning_on_openai_responses_and_anthropic() {
             Some(&SecretString::new("sk-test")),
         )
         .unwrap();
-    assert!(disabled.payload.get("reasoning").is_none());
+    // P1-6: On OpenAI reasoning models (`o3`/`gpt-5`), `disable_reasoning: true` emits minimal
+    // `"low"` effort (omitting `"summary"` and `"include"`) instead of omitting `"reasoning"`
+    // (which would default upstream to `"medium"`), and never re-enables `temperature`.
+    assert_eq!(disabled.payload["reasoning"], json!({ "effort": "low" }));
+    assert!(disabled.payload["reasoning"].get("summary").is_none());
     assert!(disabled.payload.get("include").is_none());
-    assert!(disabled.payload.get("temperature").is_some());
+    assert!(disabled.payload.get("temperature").is_none());
     assert!(
         !disabled.payload["input"]
             .as_array()
@@ -872,12 +879,14 @@ fn top22_openai_responses_decodes_reasoning_text_delta_done_and_mixed_parts() {
         .iter()
         .any(|e| matches!(e, AssistantMessageEvent::ThinkingDelta { delta, .. } if delta == "done-only thought")));
 
-    // Case 3: summary_text + raw reasoning_text in the same reasoning item do not collide.
+    // Case 3: Dual reasoning streams (`reasoning_summary_text` + `reasoning_text`) for the same
+    // `output_index` lock to the first active stream and NEVER concatenate/duplicate both.
     let mut dec3 = OpenAiResponsesAdapter.new_decoder(&model);
     let mut sink3 = DecoderSink::default();
     for raw in [
         r#"{"type":"response.reasoning_summary_text.delta","output_index":0,"summary_index":0,"delta":"summary bit"}"#,
         r#"{"type":"response.reasoning_text.delta","output_index":0,"content_index":0,"delta":"raw bit"}"#,
+        r#"{"type":"response.reasoning_text.done","output_index":0,"content_index":0,"text":"raw bit"}"#,
         r#"{"type":"response.completed","response":{"status":"completed"}}"#,
     ] {
         dec3.on_event(
@@ -893,7 +902,32 @@ fn top22_openai_responses_decodes_reasoning_text_delta_done_and_mixed_parts() {
     let (msg3, _) = dec3.finish();
     assert!(matches!(
         &msg3.content[0],
-        ContentBlock::Thinking { thinking, .. } if thinking == "summary bit\n\nraw bit"
+        ContentBlock::Thinking { thinking, .. } if thinking == "summary bit"
+    ));
+
+    // And when `reasoning_text` arrives first, subsequent `reasoning_summary_text` is ignored.
+    let mut dec4 = OpenAiResponsesAdapter.new_decoder(&model);
+    let mut sink4 = DecoderSink::default();
+    for raw in [
+        r#"{"type":"response.reasoning_text.delta","output_index":0,"content_index":0,"delta":"raw first"}"#,
+        r#"{"type":"response.reasoning_summary_text.delta","output_index":0,"summary_index":0,"delta":"summary echo"}"#,
+        r#"{"type":"response.reasoning_summary_text.done","output_index":0,"summary_index":0,"text":"summary echo"}"#,
+        r#"{"type":"response.completed","response":{"status":"completed"}}"#,
+    ] {
+        dec4.on_event(
+            &SseEvent {
+                event: None,
+                data: raw.to_string(),
+                id: None,
+            },
+            &mut sink4,
+        )
+        .unwrap();
+    }
+    let (msg4, _) = dec4.finish();
+    assert!(matches!(
+        &msg4.content[0],
+        ContentBlock::Thinking { thinking, .. } if thinking == "raw first"
     ));
 }
 
@@ -913,4 +947,610 @@ async fn reqwest_transport_loopback_guard_rejects_external_host_without_io() {
     assert!(err.message.contains("network egress blocked"));
     assert!(!err.message.contains("secret"));
     assert!(!err.message.contains("sk-123"));
+}
+
+// ============================================================================
+// Phase 1.5 Regressions: P0-3, P0-5, P1-1, P1-2, P1-6, P1-7, P1-9
+// ============================================================================
+
+#[tokio::test]
+async fn p0_3_and_p1_1_rate_limit_status_buckets_zero_and_utf8_safety() {
+    let now = parse_rfc3339_timestamp("2026-04-12T10:00:00Z").expect("valid base time");
+
+    // P1-1: Multibyte UTF-8 characters inside RFC 3339 timestamps must return None, never panic.
+    assert_eq!(parse_rfc3339_timestamp("2026-04-12T10:15:3éZ"), None);
+    assert_eq!(parse_rfc3339_timestamp("2026-04-12T10:1é:30Z"), None);
+    assert_eq!(parse_rfc3339_timestamp("2026-04-12T10:15:30Ｚ"), None);
+
+    // P0-3.1: Vendor rate-limit reset headers are honored ONLY on HTTP 429; ignored on 500/502/503/529.
+    let vendor_only = BTreeMap::from([
+        (
+            "x-ratelimit-remaining-requests".to_string(),
+            "0".to_string(),
+        ),
+        ("x-ratelimit-reset-requests".to_string(), "45s".to_string()),
+    ]);
+    assert_eq!(
+        parse_retry_after_headers_for_status(429, &vendor_only, now),
+        Some(Duration::from_secs(45))
+    );
+    for status in [200, 500, 502, 503, 529] {
+        assert_eq!(
+            parse_retry_after_headers_for_status(status, &vendor_only, now),
+            None,
+            "vendor reset headers must be ignored on HTTP {status}"
+        );
+        let resp = HttpResponse {
+            status,
+            headers: vendor_only.clone(),
+            body: Box::pin(futures_util::stream::empty()),
+        };
+        assert_eq!(
+            resp.retry_after(),
+            None,
+            "HttpResponse::retry_after must ignore vendor headers on HTTP {status}"
+        );
+    }
+
+    // Standard RFC `Retry-After` & `Retry-After-Ms` remain honored on BOTH 429 and 503.
+    let std_503 = BTreeMap::from([
+        ("Retry-After".to_string(), "3".to_string()),
+        ("x-ratelimit-reset-requests".to_string(), "90s".to_string()),
+    ]);
+    assert_eq!(
+        parse_retry_after_headers_for_status(503, &std_503, now),
+        Some(Duration::from_secs(3))
+    );
+    assert_eq!(
+        parse_retry_after_headers_for_status(429, &std_503, now),
+        Some(Duration::from_secs(3))
+    );
+    let std_ms_503 = BTreeMap::from([("Retry-After-Ms".to_string(), "350".to_string())]);
+    assert_eq!(
+        parse_retry_after_headers_for_status(503, &std_ms_503, now),
+        Some(Duration::from_millis(350))
+    );
+
+    // P0-3.2: Pick ONLY exhausted buckets (`remaining == 0`), never healthy buckets (`remaining > 0`).
+    let exhausted_req_healthy_tok = BTreeMap::from([
+        (
+            "x-ratelimit-remaining-requests".to_string(),
+            "0".to_string(),
+        ),
+        (
+            "x-ratelimit-reset-requests".to_string(),
+            "750ms".to_string(),
+        ),
+        (
+            "x-ratelimit-remaining-tokens".to_string(),
+            "99000".to_string(),
+        ),
+        ("x-ratelimit-reset-tokens".to_string(), "5m".to_string()),
+    ]);
+    assert_eq!(
+        parse_retry_after_headers_for_status(429, &exhausted_req_healthy_tok, now),
+        Some(Duration::from_millis(750))
+    );
+
+    // All buckets healthy (`remaining > 0`) -> None (fall back to exponential backoff).
+    let all_healthy = BTreeMap::from([
+        (
+            "x-ratelimit-remaining-requests".to_string(),
+            "50".to_string(),
+        ),
+        ("x-ratelimit-reset-requests".to_string(), "1m".to_string()),
+        (
+            "x-ratelimit-remaining-tokens".to_string(),
+            "50000".to_string(),
+        ),
+        ("x-ratelimit-reset-tokens".to_string(), "2m".to_string()),
+    ]);
+    assert_eq!(
+        parse_retry_after_headers_for_status(429, &all_healthy, now),
+        None
+    );
+
+    // P0-3.3: `Duration::ZERO` from vendor reset headers (`"0s"`) yields `None` so executor falls
+    // back to normal exponential backoff instead of 0ms hot-spinning.
+    let zero_vendor = BTreeMap::from([
+        (
+            "x-ratelimit-remaining-requests".to_string(),
+            "0".to_string(),
+        ),
+        ("x-ratelimit-reset-requests".to_string(), "0s".to_string()),
+        (
+            "x-ratelimit-remaining-tokens".to_string(),
+            "1000".to_string(),
+        ),
+        ("x-ratelimit-reset-tokens".to_string(), "3m".to_string()),
+    ]);
+    assert_eq!(
+        parse_retry_after_headers_for_status(429, &zero_vendor, now),
+        None
+    );
+    let zero_unknown =
+        BTreeMap::from([("x-ratelimit-reset-requests".to_string(), "0s".to_string())]);
+    assert_eq!(
+        parse_retry_after_headers_for_status(429, &zero_unknown, now),
+        None
+    );
+
+    // P0-3.4: Anthropic `input-tokens` and `output-tokens` reset headers with `-remaining == 0`.
+    let anth_input = BTreeMap::from([
+        (
+            "anthropic-ratelimit-requests-remaining".to_string(),
+            "40".to_string(),
+        ),
+        (
+            "anthropic-ratelimit-requests-reset".to_string(),
+            "2026-04-12T10:01:00Z".to_string(),
+        ),
+        (
+            "anthropic-ratelimit-input-tokens-remaining".to_string(),
+            "0".to_string(),
+        ),
+        (
+            "anthropic-ratelimit-input-tokens-reset".to_string(),
+            "2026-04-12T10:00:08Z".to_string(),
+        ),
+    ]);
+    assert_eq!(
+        parse_retry_after_headers_for_status(429, &anth_input, now),
+        Some(Duration::from_secs(8))
+    );
+    assert_eq!(
+        parse_retry_after_headers_for_status(529, &anth_input, now),
+        None
+    );
+
+    let anth_output = BTreeMap::from([
+        (
+            "anthropic-ratelimit-output-tokens-remaining".to_string(),
+            "0".to_string(),
+        ),
+        (
+            "anthropic-ratelimit-output-tokens-reset".to_string(),
+            "2026-04-12T10:00:04Z".to_string(),
+        ),
+        (
+            "anthropic-ratelimit-tokens-remaining".to_string(),
+            "10000".to_string(),
+        ),
+        (
+            "anthropic-ratelimit-tokens-reset".to_string(),
+            "2026-04-12T10:02:00Z".to_string(),
+        ),
+    ]);
+    assert_eq!(
+        parse_retry_after_headers_for_status(429, &anth_output, now),
+        Some(Duration::from_secs(4))
+    );
+
+    // End-to-end executor: HTTP 503 carrying a huge vendor `x-ratelimit-reset-requests: 10m` must
+    // ignore the vendor header and retry via normal backoff instead of failing fast!
+    struct Flaky503WithVendorHeaders {
+        attempts: Arc<std::sync::atomic::AtomicUsize>,
+    }
+    #[async_trait]
+    impl HttpTransport for Flaky503WithVendorHeaders {
+        async fn send(&self, _req: HttpRequest) -> elfin_provider::Result<HttpResponse> {
+            let n = self
+                .attempts
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n == 0 {
+                return Ok(HttpResponse {
+                    status: 503,
+                    headers: BTreeMap::from([
+                        (
+                            "x-ratelimit-remaining-requests".to_string(),
+                            "0".to_string(),
+                        ),
+                        ("x-ratelimit-reset-requests".to_string(), "10m".to_string()),
+                    ]),
+                    body: Box::pin(futures_util::stream::iter(vec![Ok(Bytes::from_static(
+                        b"service unavailable",
+                    ))])),
+                });
+            }
+            Ok(HttpResponse {
+                status: 200,
+                headers: BTreeMap::from([(
+                    "content-type".to_string(),
+                    "text/event-stream".to_string(),
+                )]),
+                body: Box::pin(futures_util::stream::iter(vec![
+                    Ok(Bytes::from_static(
+                        b"data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"recovered\"},\"finish_reason\":\"stop\"}]}\n\n",
+                    )),
+                    Ok(Bytes::from_static(b"data: [DONE]\n\n")),
+                ])),
+            })
+        }
+    }
+
+    let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let svc = ProviderService::with_transport(Arc::new(Flaky503WithVendorHeaders {
+        attempts: Arc::clone(&attempts),
+    }));
+    svc.register_model(
+        "m",
+        Model::openai_completions("gpt-4o", "http://127.0.0.1/v1"),
+    );
+    let msg = svc
+        .complete(
+            "m",
+            Context {
+                messages: vec![Message::user_text("ping")],
+                ..Default::default()
+            },
+            StreamOptions {
+                retry: Some(RetryConfig {
+                    max_retries: 2,
+                    initial_backoff: Duration::from_millis(5),
+                    max_backoff: Duration::from_millis(50),
+                    retry_on_empty_response: false,
+                }),
+                timeouts: Some(TimeoutConfig {
+                    first_chunk: Duration::from_secs(2),
+                    idle: Duration::from_secs(2),
+                    total: Duration::from_secs(5),
+                }),
+                ..StreamOptions::default()
+            },
+        )
+        .await
+        .expect("503 with vendor reset header must ignore vendor reset and retry via backoff");
+    assert_eq!(msg.text(), "recovered");
+    assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+    svc.close().await;
+}
+
+#[tokio::test]
+async fn p0_5_extra_headers_forbids_auth_overwrite_and_applies_to_register_model() {
+    // 1. All auth headers are rejected in `ProviderPluginConfig::extra_headers` and
+    //    `ReqwestTransport::with_extra_headers`.
+    for auth_hdr in [
+        "Authorization",
+        "authorization",
+        "X-Api-Key",
+        "api-key",
+        "Proxy-Authorization",
+    ] {
+        let cfg: ProviderPluginConfig = serde_json::from_value(json!({
+            "extra_headers": {
+                auth_hdr: "Bearer leaked-or-override"
+            }
+        }))
+        .unwrap();
+        assert!(
+            validate_config_static(&cfg).is_err(),
+            "validate_config_static must reject `{auth_hdr}` in global extra_headers"
+        );
+        assert!(
+            validate_config_complete(&cfg).is_err(),
+            "validate_config_complete must reject `{auth_hdr}` in global extra_headers"
+        );
+        let svc = ProviderService::with_transport(Arc::new(CaptureTransport {
+            requests: Arc::new(Mutex::new(Vec::new())),
+        }));
+        assert_eq!(
+            svc.apply_config(&cfg).unwrap_err().kind,
+            ProviderErrorKind::Config,
+            "apply_config must reject `{auth_hdr}` in global extra_headers"
+        );
+        svc.close().await;
+
+        assert_eq!(
+            ReqwestTransport::new()
+                .unwrap()
+                .with_extra_headers(BTreeMap::from([(
+                    auth_hdr.to_string(),
+                    "secret".to_string()
+                )]))
+                .unwrap_err()
+                .kind,
+            ProviderErrorKind::Config,
+            "ReqwestTransport::with_extra_headers must reject `{auth_hdr}`"
+        );
+    }
+
+    // 2. Global `extra_headers` applies consistently to models added via `register_model`,
+    //    without overwriting provider `resolved_api_key` or model-own headers.
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let svc = ProviderService::with_transport(Arc::new(CaptureTransport {
+        requests: Arc::clone(&captured),
+    }));
+    let cfg: ProviderPluginConfig = serde_json::from_value(json!({
+        "extra_headers": {
+            "X-Global-Org": "org-1",
+            "X-Shared": "from-global"
+        },
+        "providers": {
+            "oai": {
+                "api": "openai-completions",
+                "base_url": "http://mock.local/v1",
+                "api_key": "sk-provider-key"
+            }
+        },
+        "models": {
+            "cfg-model": { "provider": "oai", "id": "gpt-4o" }
+        }
+    }))
+    .unwrap();
+    svc.apply_config(&cfg).unwrap();
+
+    let mut dynamic = Model::openai_completions("gpt-4o-mini", "http://mock.local/v1");
+    dynamic.provider = "oai".to_string();
+    dynamic
+        .headers
+        .insert("X-Shared".to_string(), "from-register-model".to_string());
+    svc.register_model("dyn-model", dynamic);
+
+    svc.complete(
+        "dyn-model",
+        Context {
+            messages: vec![Message::user_text("hi")],
+            ..Default::default()
+        },
+        StreamOptions::default(),
+    )
+    .await
+    .unwrap();
+
+    {
+        let reqs = captured.lock().unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(
+            reqs[0].headers.get("authorization").map(String::as_str),
+            Some("Bearer sk-provider-key"),
+            "provider resolved_api_key must stay intact"
+        );
+        assert_eq!(
+            reqs[0].headers.get("x-global-org").map(String::as_str),
+            Some("org-1"),
+            "register_model must inherit active global extra_headers"
+        );
+        assert_eq!(
+            reqs[0].headers.get("x-shared").map(String::as_str),
+            Some("from-register-model"),
+            "model own headers must override global extra_headers"
+        );
+    }
+    svc.close().await;
+}
+
+#[tokio::test]
+async fn p1_2_pem_ca_loader_handles_latin1_comments_trusted_cert_and_16mib_cap() {
+    // 1. Non-UTF-8 (Latin-1) comments outside PEM blocks must parse cleanly (Mozilla/OS CA bundles).
+    let mut latin1_bundle = Vec::new();
+    latin1_bundle.extend_from_slice(b"# NetLock Arany (Class Gold) F\xf5tan\xfas\xedtv\xe1ny\n");
+    latin1_bundle.extend_from_slice(TEST_CA_PEM.as_bytes());
+    latin1_bundle.extend_from_slice(b"\n# T\xdcRKTRUST Elektronik Sertifika\n");
+    let parsed_latin1 =
+        parse_pem_certificates(&latin1_bundle).expect("Latin-1 commented CA bundle must parse");
+    assert_eq!(parsed_latin1.len(), 1);
+
+    // 2. `-----BEGIN TRUSTED CERTIFICATE-----` .. `-----END TRUSTED CERTIFICATE-----` works cleanly.
+    let trusted_pem = TEST_CA_PEM
+        .replace(
+            "-----BEGIN CERTIFICATE-----",
+            "-----BEGIN TRUSTED CERTIFICATE-----",
+        )
+        .replace(
+            "-----END CERTIFICATE-----",
+            "-----END TRUSTED CERTIFICATE-----",
+        );
+    let mut mixed_bundle = Vec::new();
+    mixed_bundle.extend_from_slice(b"# Latin-1 header \xe9\xf6\n");
+    mixed_bundle.extend_from_slice(trusted_pem.as_bytes());
+    mixed_bundle.extend_from_slice(b"\n");
+    mixed_bundle.extend_from_slice(TEST_CA_PEM.as_bytes());
+    let parsed_mixed = parse_pem_certificates(&mixed_bundle)
+        .expect("mixed TRUSTED CERTIFICATE + CERTIFICATE bundle must parse");
+    assert_eq!(parsed_mixed.len(), 2);
+
+    // 3. Size cap (16 MiB) is enforced both in-memory and on-disk via `from_ca_cert_path`.
+    let oversized = vec![b'#'; MAX_CA_CERT_BYTES + 1];
+    assert_eq!(
+        parse_pem_certificates(&oversized).unwrap_err().kind,
+        ProviderErrorKind::Config
+    );
+
+    let tmp_dir =
+        std::env::temp_dir().join(format!("elfin-provider-ca-p12-test-{}", std::process::id()));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let latin1_path = tmp_dir.join("latin1-bundle.pem");
+    std::fs::write(&latin1_path, &mixed_bundle).unwrap();
+    let loaded = ReqwestTransport::from_ca_cert_path(latin1_path.to_string_lossy().to_string())
+        .await
+        .expect("from_ca_cert_path must load Latin-1 + TRUSTED CERTIFICATE bundle");
+    assert!(format!("{loaded:?}").contains("has_custom_ca: true"));
+
+    let big_path = tmp_dir.join("oversized-bundle.pem");
+    std::fs::write(&big_path, &oversized).unwrap();
+    let big_err = ReqwestTransport::from_ca_cert_path(big_path.to_string_lossy().to_string())
+        .await
+        .unwrap_err();
+    assert_eq!(big_err.kind, ProviderErrorKind::Config);
+    assert!(big_err.message.contains("exceeds maximum allowed size"));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn p1_6_and_p1_9_structured_thinking_disable_temperature_guard_and_o3_mini_images() {
+    // 1. OpenAI Completions: structured `thinking: { "type": "disabled" | "enabled" }` (e.g.
+    //    Moonshot kimi-k2.5) + `supports_temperature == false` stays enforced when disable_reasoning=true.
+    let mut kimi = Model::openai_completions("kimi-k2.5", "https://api.moonshot.cn/v1");
+    kimi.provider = "moonshot".to_string();
+    kimi.reasoning = true;
+    kimi.compat = Some(OpenAiCompat {
+        supports_temperature: false,
+        thinking_format: ThinkingFormat::ReasoningContent,
+        thinking_enable_param: Some("thinking".to_string()),
+        ..OpenAiCompat::default()
+    });
+    let ctx = Context {
+        messages: vec![Message::user_text("summarize")],
+        ..Default::default()
+    };
+
+    let kimi_on = OpenAiCompletionsAdapter
+        .build_request(
+            &kimi,
+            &ctx,
+            &StreamOptions {
+                temperature: Some(0.2),
+                ..StreamOptions::default()
+            },
+            Some(&SecretString::new("sk-kimi")),
+        )
+        .unwrap();
+    assert_eq!(kimi_on.payload["thinking"], json!({ "type": "enabled" }));
+    assert!(kimi_on.payload.get("temperature").is_none());
+
+    let kimi_off = OpenAiCompletionsAdapter
+        .build_request(
+            &kimi,
+            &ctx,
+            &StreamOptions {
+                disable_reasoning: true,
+                temperature: Some(0.2),
+                ..StreamOptions::default()
+            },
+            Some(&SecretString::new("sk-kimi")),
+        )
+        .unwrap();
+    assert_eq!(kimi_off.payload["thinking"], json!({ "type": "disabled" }));
+    assert!(
+        kimi_off.payload.get("temperature").is_none(),
+        "supports_temperature=false must NEVER be re-enabled when disable_reasoning=true"
+    );
+
+    // 2. OpenAI Responses: non-reasoning model with supports_temperature=false still omits
+    //    temperature even with disable_reasoning=true; reasoning model emits effort=low.
+    let mut fixed_temp_non_reason =
+        Model::openai_responses("custom-fixed", "https://api.openai.com/v1");
+    fixed_temp_non_reason.reasoning = false;
+    fixed_temp_non_reason.compat = Some(OpenAiCompat {
+        supports_temperature: false,
+        ..OpenAiCompat::default()
+    });
+    let fixed_built = OpenAiResponsesAdapter
+        .build_request(
+            &fixed_temp_non_reason,
+            &ctx,
+            &StreamOptions {
+                disable_reasoning: true,
+                temperature: Some(0.3),
+                ..StreamOptions::default()
+            },
+            Some(&SecretString::new("sk-test")),
+        )
+        .unwrap();
+    assert!(fixed_built.payload.get("reasoning").is_none());
+    assert!(fixed_built.payload.get("temperature").is_none());
+
+    // 3. P1-9: o3-mini with supports_image_input=false omits input_image parts cleanly.
+    let mut o3_mini = Model::openai_responses("o3-mini", "https://api.openai.com/v1");
+    o3_mini.reasoning = true;
+    o3_mini.compat = Some(OpenAiCompat {
+        supports_image_input: false,
+        supports_temperature: false,
+        ..OpenAiCompat::default()
+    });
+    let img_ctx = Context {
+        messages: vec![Message::user_content(
+            vec![
+                UserContent::text("describe"),
+                UserContent::Image(ImageContent {
+                    data: "aGVsbG8=".to_string(),
+                    mime_type: "image/png".to_string(),
+                    is_url: false,
+                }),
+            ],
+            1,
+        )],
+        ..Default::default()
+    };
+    let o3_built = OpenAiResponsesAdapter
+        .build_request(
+            &o3_mini,
+            &img_ctx,
+            &StreamOptions::default(),
+            Some(&SecretString::new("sk-test")),
+        )
+        .unwrap();
+    let user_parts = o3_built.payload["input"][0]["content"].as_array().unwrap();
+    assert!(
+        !user_parts.iter().any(|p| p["type"] == "input_image"),
+        "o3-mini with supports_image_input=false must omit input_image parts"
+    );
+}
+
+#[test]
+fn p1_7_openai_responses_omitted_output_index_tracks_active_reasoning_and_done_prefers_raw() {
+    let model = Model::openai_responses("gpt-5", "https://api.openai.com/v1");
+
+    // 1. Omitted `output_index` on reasoning deltas/done/output_item.done after a tool call at
+    //    `output_index = 0` must target the active reasoning slot (`output_index = 1`), NOT `0`.
+    let mut dec = OpenAiResponsesAdapter.new_decoder(&model);
+    let mut sink = DecoderSink::default();
+    let events = [
+        r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"call_0","name":"ping"}}"#,
+        r#"{"type":"response.function_call_arguments.delta","output_index":0,"delta":"{}"}"#,
+        r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","call_id":"call_0","name":"ping"}}"#,
+        r#"{"type":"response.output_item.added","item":{"type":"reasoning","id":"rs_after_tool"}}"#,
+        r#"{"type":"response.reasoning_text.delta","delta":"step 1 "}"#,
+        r#"{"type":"response.reasoning_text.delta","delta":"step 2"}"#,
+        r#"{"type":"response.reasoning_summary_text.delta","delta":"duplicate summary ignored"}"#,
+        r#"{"type":"response.output_item.done","item":{"type":"reasoning","id":"rs_after_tool","encrypted_content":"enc_after"}}"#,
+        r#"{"type":"response.completed","response":{"status":"completed"}}"#,
+    ];
+    for raw in events {
+        dec.on_event(
+            &SseEvent {
+                event: None,
+                data: raw.to_string(),
+                id: None,
+            },
+            &mut sink,
+        )
+        .unwrap();
+    }
+    let (msg, done) = dec.finish();
+    assert!(done);
+    assert_eq!(msg.content.len(), 2);
+    assert!(matches!(&msg.content[0], ContentBlock::ToolCall { id, .. } if id == "call_0"));
+    assert!(matches!(
+        &msg.content[1],
+        ContentBlock::Thinking { thinking, signature: Some(sig), item_id: Some(id) }
+            if thinking == "step 1 step 2" && sig == "enc_after" && id == "rs_after_tool"
+    ));
+
+    // 2. Done-only `output_item.done` carrying BOTH `content` and `summary` prefers raw `content`
+    //    without concatenating/duplicating both.
+    let mut dec2 = OpenAiResponsesAdapter.new_decoder(&model);
+    let mut sink2 = DecoderSink::default();
+    for raw in [
+        r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","id":"rs_done","encrypted_content":"enc_2","summary":[{"type":"summary_text","text":"short summary"}],"content":[{"type":"reasoning_text","text":"raw part 1"},{"type":"reasoning_text","text":"raw part 2"}]}}"#,
+        r#"{"type":"response.completed","response":{"status":"completed"}}"#,
+    ] {
+        dec2.on_event(
+            &SseEvent {
+                event: None,
+                data: raw.to_string(),
+                id: None,
+            },
+            &mut sink2,
+        )
+        .unwrap();
+    }
+    let (msg2, done2) = dec2.finish();
+    assert!(done2);
+    assert_eq!(msg2.content.len(), 1);
+    assert!(matches!(
+        &msg2.content[0],
+        ContentBlock::Thinking { thinking, signature: Some(sig), .. }
+            if thinking == "raw part 1\n\nraw part 2" && sig == "enc_2"
+    ));
 }

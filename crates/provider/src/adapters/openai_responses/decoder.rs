@@ -26,12 +26,17 @@ pub(crate) struct OpenAiResponsesDecoder {
     /// Tool-call content indices explicitly marked `status: "incomplete"` on `output_item.done`.
     /// Must never be closed or emit `ToolCallEnd` on a subsequent `response.completed` or EOF.
     pub(crate) incomplete_tool_slots: std::collections::BTreeSet<usize>,
-    /// Tracks the last emitted `(is_raw_reasoning_text, part_index)` per `output_index` so
-    /// switching between summary parts or summary/raw parts inserts a clean `\n\n` separator.
-    pub(crate) reasoning_last_part: BTreeMap<usize, (bool, usize)>,
-    /// Tracks `(output_index, is_raw_reasoning_text, part_index)` segments that already received
-    /// streamed deltas or done text so `.done` never duplicates streamed deltas.
-    pub(crate) reasoning_seen_parts: std::collections::BTreeSet<(usize, bool, usize)>,
+    /// Locks each reasoning `output_index` to the first non-empty stream kind (`true` = raw
+    /// `reasoning_text`, `false` = `reasoning_summary_text`) so servers streaming both never
+    /// concatenate/duplicate both into a single merged `Thinking` block.
+    pub(crate) reasoning_stream_kind: BTreeMap<usize, bool>,
+    /// Tracks the last emitted `part_index` per `output_index` within its locked stream kind so
+    /// switching between parts inserts a clean `\n\n` separator.
+    pub(crate) reasoning_last_part: BTreeMap<usize, usize>,
+    /// Tracks `(output_index, part_index)` segments within the locked stream kind that already
+    /// received streamed deltas or done text so `.done` never duplicates streamed deltas.
+    pub(crate) reasoning_seen_parts: std::collections::BTreeSet<(usize, usize)>,
+    pub(crate) active_reasoning_output_index: Option<usize>,
     pub(crate) last_omitted_tool_output_index: Option<usize>,
     pub(crate) saw_terminal: bool,
     pub(crate) response_incomplete: bool,
@@ -49,8 +54,10 @@ impl OpenAiResponsesDecoder {
             started_slots: BTreeMap::new(),
             closed_slots: BTreeMap::new(),
             incomplete_tool_slots: std::collections::BTreeSet::new(),
+            reasoning_stream_kind: BTreeMap::new(),
             reasoning_last_part: BTreeMap::new(),
             reasoning_seen_parts: std::collections::BTreeSet::new(),
+            active_reasoning_output_index: None,
             last_omitted_tool_output_index: None,
             saw_terminal: false,
             response_incomplete: false,
@@ -80,6 +87,33 @@ impl OpenAiResponsesDecoder {
             .max()
             .unwrap_or(0);
         max_out.saturating_add(1)
+    }
+
+    pub(crate) fn resolve_omitted_reasoning_output_index(&self) -> usize {
+        if let Some(oi) = self.active_reasoning_output_index {
+            if let Some(&idx) = self.output_slots.get(&oi) {
+                if !self.is_slot_closed(idx)
+                    && matches!(
+                        self.message.content.get(idx),
+                        Some(ContentBlock::Thinking { .. })
+                    )
+                {
+                    return oi;
+                }
+            }
+        }
+        self.output_slots
+            .iter()
+            .rev()
+            .find(|(_, &idx)| {
+                !self.is_slot_closed(idx)
+                    && matches!(
+                        self.message.content.get(idx),
+                        Some(ContentBlock::Thinking { .. })
+                    )
+            })
+            .map(|(&oi, _)| oi)
+            .unwrap_or_else(|| self.allocate_omitted_output_index())
     }
 
     pub(crate) fn resolve_omitted_tool_output_index(&self) -> usize {
@@ -317,6 +351,9 @@ impl OpenAiResponsesDecoder {
             self.output_slots.insert(output_index, idx);
             idx
         };
+        if !self.is_slot_closed(idx) {
+            self.active_reasoning_output_index = Some(output_index);
+        }
         if emit_start
             && !self.is_slot_closed(idx)
             && !self.started_slots.get(&idx).copied().unwrap_or(false)
@@ -344,12 +381,16 @@ impl OpenAiResponsesDecoder {
         if self.is_slot_closed(idx) {
             return Ok(());
         }
-        let part_key = (is_raw, part_index);
+        if let Some(&locked_raw) = self.reasoning_stream_kind.get(&output_index) {
+            if locked_raw != is_raw {
+                return Ok(());
+            }
+        }
         let switched_part = self
             .reasoning_last_part
             .get(&output_index)
             .copied()
-            .is_some_and(|prev| prev != part_key);
+            .is_some_and(|prev| prev != part_index);
         if let Some(ContentBlock::Thinking { thinking, .. }) = self.message.content.get_mut(idx) {
             let emit_delta = if switched_part && !thinking.is_empty() {
                 thinking.push_str("\n\n");
@@ -359,9 +400,9 @@ impl OpenAiResponsesDecoder {
                 thinking.push_str(delta);
                 delta.to_string()
             };
-            self.reasoning_last_part.insert(output_index, part_key);
-            self.reasoning_seen_parts
-                .insert((output_index, is_raw, part_index));
+            self.reasoning_stream_kind.insert(output_index, is_raw);
+            self.reasoning_last_part.insert(output_index, part_index);
+            self.reasoning_seen_parts.insert((output_index, part_index));
             sink.push(AssistantMessageEvent::ThinkingDelta {
                 content_index: idx,
                 delta: emit_delta,
@@ -387,9 +428,14 @@ impl OpenAiResponsesDecoder {
         if self.is_slot_closed(idx) {
             return Ok(());
         }
-        let seen_same_part =
-            self.reasoning_seen_parts
-                .contains(&(output_index, is_raw, part_index));
+        if let Some(&locked_raw) = self.reasoning_stream_kind.get(&output_index) {
+            if locked_raw != is_raw {
+                return Ok(());
+            }
+        }
+        let seen_same_part = self
+            .reasoning_seen_parts
+            .contains(&(output_index, part_index));
         let should_apply = !seen_same_part
             || matches!(
                 self.message.content.get(idx),
@@ -406,10 +452,9 @@ impl OpenAiResponsesDecoder {
                     thinking.push_str(full_text);
                     full_text.to_string()
                 };
-                self.reasoning_last_part
-                    .insert(output_index, (is_raw, part_index));
-                self.reasoning_seen_parts
-                    .insert((output_index, is_raw, part_index));
+                self.reasoning_stream_kind.insert(output_index, is_raw);
+                self.reasoning_last_part.insert(output_index, part_index);
+                self.reasoning_seen_parts.insert((output_index, part_index));
                 sink.push(AssistantMessageEvent::ThinkingDelta {
                     content_index: idx,
                     delta: emit_delta,
@@ -429,6 +474,13 @@ impl OpenAiResponsesDecoder {
         // instead of emitting `TextDelta` after `TextEnd`.
         self.split_content_slots
             .retain(|_, idx| *idx != content_idx);
+        if self
+            .active_reasoning_output_index
+            .and_then(|oi| self.output_slots.get(&oi).copied())
+            == Some(content_idx)
+        {
+            self.active_reasoning_output_index = None;
+        }
         let was_started = self
             .started_slots
             .get(&content_idx)

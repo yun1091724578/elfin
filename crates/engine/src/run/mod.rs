@@ -150,7 +150,8 @@ impl RunExecution {
             return self.fail(err).await;
         }
 
-        match prepare_run_resources(&self.ctx, &self.plan, &mut self.state).await {
+        match prepare_run_resources(&self.ctx, &self.coordinator, &self.plan, &mut self.state).await
+        {
             Ok(cat) => self.catalog = cat,
             Err(settlement) => return self.finish(*settlement).await,
         }
@@ -220,6 +221,10 @@ impl RunExecution {
     }
 
     async fn finish(mut self, settlement: Settlement) {
+        self.state
+            .journal
+            .flush_recovery_terminal_best_effort()
+            .await;
         let failed_steers = self.state.journal.take_failed_steers();
         let counters = RunCounters {
             session_id: self.plan.session_id,

@@ -9,6 +9,7 @@
 //! Also exposes [`DefaultContextPolicy`] and [`estimate_context_tokens`] directly for zero-copy
 //! offline evaluation harnesses (`elfin-eval`).
 
+mod artifacts;
 pub mod config;
 pub mod error;
 pub mod estimate;

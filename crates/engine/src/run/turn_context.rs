@@ -9,13 +9,13 @@ use crate::policy::EnginePolicies;
 use crate::run::recovery::settle_overflow_retry;
 use crate::run::settle::{Settlement, TurnDirective};
 use crate::run::state::{run_with_correlation, FrozenRunPlan, RunState};
-use crate::session::Clock;
+use crate::session::{Clock, SessionCoordinator};
 use crate::tools::FrozenToolCatalog;
 use corin::core::{CallOptions, Ctx};
 use elfin_contracts::ProviderContractClient;
 use elfin_ir::{
-    context_request_fingerprint, AssistantMessage, BudgetExceededReason, SessionRecoveryState,
-    ToolChoice, Usage,
+    context_request_fingerprint, AssistantMessage, BudgetExceededReason, Message,
+    SessionRecoveryState, ToolChoice, Usage,
 };
 use std::sync::Arc;
 
@@ -36,6 +36,7 @@ pub(crate) enum ContextStep<T> {
 /// `SessionRecoveryState` keyed by `provider:model`, and precompute the request fingerprint.
 pub(crate) async fn prepare_run_resources(
     ctx: &Ctx,
+    coordinator: &SessionCoordinator,
     plan: &FrozenRunPlan,
     state: &mut RunState,
 ) -> std::result::Result<FrozenToolCatalog, Box<Settlement>> {
@@ -91,16 +92,20 @@ pub(crate) async fn prepare_run_resources(
         state.journal.refresh_prompt(prompt);
         state.usage_checkpoint = state.journal.usage_checkpoint().cloned();
     }
-    let model = resolve_run_model(
+    let resolved = resolve_run_model(
         ctx,
         plan.model_alias.as_deref(),
         plan.correlation_id.as_deref(),
         &state.budget,
     )
     .await;
+    let model = match &resolved {
+        ResolvedRunModel::Found(m) => Some(m.as_ref()),
+        ResolvedRunModel::NotFound | ResolvedRunModel::TransientError => None,
+    };
     if plan.budget.max_cost_usd.is_some()
         && !state.budget.is_aborted()
-        && !model.as_ref().is_some_and(|m| {
+        && !model.is_some_and(|m| {
             [m.cost.input, m.cost.output]
                 .into_iter()
                 .all(|v| v.is_finite() && v > 0.0)
@@ -114,42 +119,105 @@ pub(crate) async fn prepare_run_resources(
             None,
         )));
     }
-    let active_model_key = if let Some(m) = model {
-        if m.context_window > 0 {
-            state.model_context_window = Some(m.context_window);
-        }
-        if m.max_tokens > 0 {
-            state.model_max_output_tokens = Some(m.max_tokens);
-        }
-        state.model_reasoning = m.reasoning;
-        if state.model_context_window.is_none() || state.model_max_output_tokens.is_none() {
-            if let Some(spec) = elfin_ir::catalog::lookup_known_model(&m.id) {
-                state
-                    .model_context_window
-                    .get_or_insert(spec.context_window);
-                state.model_max_output_tokens.get_or_insert(spec.max_tokens);
+    let transient_list_error = matches!(resolved, ResolvedRunModel::TransientError);
+    let active_model_key = match resolved {
+        ResolvedRunModel::Found(m) => {
+            if m.context_window > 0 {
+                state.model_context_window = Some(m.context_window);
             }
-        }
-        if !m.provider.trim().is_empty() || !m.id.trim().is_empty() {
-            SessionRecoveryState::model_key(&m.provider, &m.id)
-        } else {
-            SessionRecoveryState::model_key("", &m.alias)
-        }
-    } else {
-        if let Some(alias) = plan.model_alias.as_deref() {
-            if let Some(spec) = elfin_ir::catalog::lookup_known_model(alias) {
-                state.model_context_window = Some(spec.context_window);
-                state.model_max_output_tokens = Some(spec.max_tokens);
-                state.model_reasoning = spec.reasoning;
+            if m.max_tokens > 0 {
+                state.model_max_output_tokens = Some(m.max_tokens);
             }
+            state.model_reasoning = m.reasoning;
+            if state.model_context_window.is_none() || state.model_max_output_tokens.is_none() {
+                if let Some(spec) = elfin_ir::catalog::lookup_known_model(&m.id) {
+                    state
+                        .model_context_window
+                        .get_or_insert(spec.context_window);
+                    state.model_max_output_tokens.get_or_insert(spec.max_tokens);
+                }
+            }
+            let key = if !m.provider.trim().is_empty() || !m.id.trim().is_empty() {
+                SessionRecoveryState::model_key(&m.provider, &m.id)
+            } else {
+                SessionRecoveryState::model_key("", &m.alias)
+            };
+            coordinator.record_active_model_key(
+                &plan.session_id,
+                plan.model_alias.as_deref(),
+                &key,
+            );
+            key
         }
-        SessionRecoveryState::model_key("", plan.model_alias.as_deref().unwrap_or("default"))
+        ResolvedRunModel::TransientError => {
+            if let Some(alias) = plan.model_alias.as_deref() {
+                if let Some(spec) = elfin_ir::catalog::lookup_known_model(alias) {
+                    state.model_context_window = Some(spec.context_window);
+                    state.model_max_output_tokens = Some(spec.max_tokens);
+                    state.model_reasoning = spec.reasoning;
+                }
+            }
+            // On transient `list_models()` failure, preserve the previously resolved
+            // `provider:model` key instead of flipping to `:alias` and wiping recovery /
+            // `UsageCheckpoint`.
+            coordinator
+                .cached_active_model_key(&plan.session_id, plan.model_alias.as_deref())
+                .or_else(|| {
+                    let alias_unchanged = match (
+                        coordinator.last_session_model(&plan.session_id),
+                        plan.model_alias.as_deref(),
+                    ) {
+                        (Some(prev), Some(curr)) => prev == curr,
+                        _ => true,
+                    };
+                    if !alias_unchanged {
+                        return None;
+                    }
+                    state
+                        .journal
+                        .messages()
+                        .iter()
+                        .rev()
+                        .find_map(|msg| match msg {
+                            Message::Assistant(asst)
+                                if !asst.provider.trim().is_empty()
+                                    || !asst.model.trim().is_empty() =>
+                            {
+                                Some(SessionRecoveryState::model_key(&asst.provider, &asst.model))
+                            }
+                            _ => None,
+                        })
+                        .or_else(|| {
+                            let rec = state.journal.recovery();
+                            rec.strip_images_for
+                                .clone()
+                                .or_else(|| rec.strip_reasoning_for.clone())
+                        })
+                })
+                .unwrap_or_else(|| {
+                    SessionRecoveryState::model_key(
+                        "",
+                        plan.model_alias.as_deref().unwrap_or("default"),
+                    )
+                })
+        }
+        ResolvedRunModel::NotFound => {
+            if let Some(alias) = plan.model_alias.as_deref() {
+                if let Some(spec) = elfin_ir::catalog::lookup_known_model(alias) {
+                    state.model_context_window = Some(spec.context_window);
+                    state.model_max_output_tokens = Some(spec.max_tokens);
+                    state.model_reasoning = spec.reasoning;
+                }
+            }
+            SessionRecoveryState::model_key("", plan.model_alias.as_deref().unwrap_or("default"))
+        }
     };
 
     // Hydrate persisted provider-recovery flags for the active `provider:model` key, clearing
-    // stale workarounds (and any stale UsageCheckpoint from the previous model) on model switch.
+    // stale workarounds (and any stale UsageCheckpoint from the previous model) on confirmed
+    // model switch (never on transient `list_models()` failure).
     let mut rec = state.journal.recovery().clone();
-    if rec.clear_if_model_changed(&active_model_key) {
+    if !transient_list_error && rec.clear_if_model_changed(&active_model_key) {
         state.journal.set_recovery(rec.clone());
         state.journal.set_usage_checkpoint(None);
         state.usage_checkpoint = None;
@@ -159,16 +227,22 @@ pub(crate) async fn prepare_run_resources(
     state.active_model_key = Some(active_model_key);
 
     // Precompute the request-envelope fingerprint once per run (tool schemas and system prompt
-    // are frozen for the rest of the run). Uses `(false, false)` to match `context@1` calibration.
+    // are frozen for the rest of the run; invalidated in `turn.rs` if recovery toggles strip flags).
     state.cached_request_fingerprint = Some(context_request_fingerprint(
         plan.model_alias.as_deref(),
         state.journal.effective_system_prompt().as_deref(),
         &catalog.definitions,
-        false,
-        false,
+        state.strip_images,
+        state.strip_reasoning,
     ));
 
     Ok(catalog)
+}
+
+enum ResolvedRunModel {
+    Found(Box<elfin_ir::WireModelSummary>),
+    NotFound,
+    TransientError,
 }
 
 async fn resolve_run_model(
@@ -176,9 +250,9 @@ async fn resolve_run_model(
     model_alias: Option<&str>,
     correlation_id: Option<&str>,
     budget: &BudgetGuard,
-) -> Option<elfin_ir::WireModelSummary> {
+) -> ResolvedRunModel {
     if budget.is_aborted() {
-        return None;
+        return ResolvedRunModel::TransientError;
     }
     let mut call_opts = CallOptions::new().with_cancel(budget.cancel_token().clone());
     if let Some(cid) = correlation_id {
@@ -187,11 +261,11 @@ async fn resolve_run_model(
     let client = ProviderContractClient::new(ctx).with_options(call_opts);
     let models = tokio::select! {
         biased;
-        _ = budget.cancelled() => return None,
-        _ = budget.wait_wall_deadline() => return None,
+        _ = budget.cancelled() => return ResolvedRunModel::TransientError,
+        _ = budget.wait_wall_deadline() => return ResolvedRunModel::TransientError,
         res = client.list_models() => match res {
             Ok(v) => v,
-            Err(_) => return None,
+            Err(_) => return ResolvedRunModel::TransientError,
         },
     };
     let matched = match model_alias {
@@ -201,7 +275,10 @@ async fn resolve_run_model(
             .find(|m| m.is_default)
             .or_else(|| (models.len() == 1).then(|| &models[0])),
     };
-    matched.cloned()
+    match matched {
+        Some(m) => ResolvedRunModel::Found(Box::new(m.clone())),
+        None => ResolvedRunModel::NotFound,
+    }
 }
 
 fn effective_tool_choice(plan: &FrozenRunPlan, completed_turns: u32) -> Option<ToolChoice> {
@@ -242,6 +319,8 @@ async fn project_context_step(
         tool_choice: tool_choice.as_ref(),
         compaction_level,
         usage_checkpoint: state.usage_checkpoint.as_ref(),
+        strip_images: state.strip_images,
+        strip_reasoning: state.strip_reasoning,
         ctx: env.ctx,
         cancel: &cancel,
     };

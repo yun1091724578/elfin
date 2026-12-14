@@ -8,7 +8,10 @@ use elfin_cli::config::{
 };
 use elfin_cli::io::TerminalIo;
 use elfin_cli::render::Renderer;
+use elfin_cli::settings::{build_live_provider_config, CliSettings};
+use elfin_cli::{CliPlugin, CliService};
 use elfin_engine::{AgentEvent, AgentEventEnvelope, AssistantMessageEvent, CompactionStage};
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 #[derive(Default)]
@@ -513,4 +516,262 @@ fn turn_renderer_falls_back_to_done_message_when_no_text_delta_emitted() {
     tr2.on_event(&make_done("streamed"));
     let (text2, _, _) = tr2.finish();
     assert_eq!(text2, "streamed");
+}
+
+#[test]
+fn turn_withdrawn_without_start_preserves_prior_turn_text_and_clears_pending_tool_args() {
+    let io = Arc::new(CaptureIo::default());
+    let renderer = Renderer::new(io.clone(), ResolvedUiMode::Cli, false, false, false);
+    let mut tr = renderer.start_turn();
+
+    let env = |seq: u64, event: AgentEvent| AgentEventEnvelope {
+        v: 1,
+        seq,
+        ts_ms: 100 + seq,
+        session_id: "s".to_string(),
+        run_id: "r".to_string(),
+        event,
+    };
+
+    // Turn 1 emits TextDelta directly after TurnStarted (no AssistantMessageEvent::Start).
+    tr.on_event(&env(1, AgentEvent::TurnStarted { turn: 1 }));
+    tr.on_event(&env(
+        2,
+        AgentEvent::ModelEvent {
+            turn: 1,
+            event: AssistantMessageEvent::TextDelta {
+                content_index: 0,
+                delta: "Turn 1 committed. ".to_string(),
+            },
+        },
+    ));
+
+    // Turn 2 emits TextDelta + ToolCallEnd WITHOUT AssistantMessageEvent::Start, then gets withdrawn.
+    tr.on_event(&env(3, AgentEvent::TurnStarted { turn: 2 }));
+    tr.on_event(&env(
+        4,
+        AgentEvent::ModelEvent {
+            turn: 2,
+            event: AssistantMessageEvent::TextDelta {
+                content_index: 0,
+                delta: "Turn 2 withdrawn draft".to_string(),
+            },
+        },
+    ));
+    tr.on_event(&env(
+        5,
+        AgentEvent::ModelEvent {
+            turn: 2,
+            event: AssistantMessageEvent::ToolCallEnd {
+                content_index: 1,
+                id: "tc_stale".to_string(),
+                name: "read_file".to_string(),
+                arguments: serde_json::json!({ "path": "withdrawn_secret.rs" }),
+                raw_arguments: r#"{"path":"withdrawn_secret.rs"}"#.to_string(),
+                parse_error: None,
+            },
+        },
+    ));
+    tr.on_event(&env(
+        6,
+        AgentEvent::TurnWithdrawn {
+            turn: 2,
+            reason: "steered".to_string(),
+            withdrawn_chars: 22,
+        },
+    ));
+
+    // Turn 3 emits final text; even if a tool result reuses the old id, stale pending_tool_args were cleared.
+    tr.on_event(&env(7, AgentEvent::TurnStarted { turn: 3 }));
+    tr.on_event(&env(
+        8,
+        AgentEvent::ModelEvent {
+            turn: 3,
+            event: AssistantMessageEvent::TextDelta {
+                content_index: 0,
+                delta: "Turn 3 final.".to_string(),
+            },
+        },
+    ));
+    tr.on_event(&env(
+        9,
+        AgentEvent::ToolCallFinished {
+            turn: 3,
+            result: elfin_ir::ToolResultMessage::new(
+                "tc_stale",
+                "read_file",
+                vec![elfin_ir::UserContent::text("ok")],
+                false,
+                200,
+            ),
+            metadata: None,
+        },
+    ));
+
+    let (text, _, err) = tr.finish();
+    assert!(err.is_none());
+    assert_eq!(
+        text, "Turn 1 committed. Turn 3 final.",
+        "TurnWithdrawn without Start must NEVER truncate Turn 1's committed text"
+    );
+    let out = io.0.lock().expect("lock").clone();
+    assert!(
+        !out.contains("withdrawn_secret.rs"),
+        "pending_tool_args must be cleared on TurnWithdrawn: {out}"
+    );
+    assert!(
+        renderer
+            .folds()
+            .snapshot()
+            .iter()
+            .all(|item| !item.body.contains("withdrawn_secret.rs")),
+        "withdrawn tool arguments must not leak into subsequent tool fold entries"
+    );
+}
+
+struct ScriptedIo {
+    lines: Mutex<VecDeque<String>>,
+    out: Mutex<String>,
+    err: Mutex<String>,
+}
+
+impl ScriptedIo {
+    fn new(lines: &[&str]) -> Self {
+        Self {
+            lines: Mutex::new(lines.iter().map(|s| (*s).to_string()).collect()),
+            out: Mutex::new(String::new()),
+            err: Mutex::new(String::new()),
+        }
+    }
+}
+
+impl TerminalIo for ScriptedIo {
+    fn is_tty(&self) -> bool {
+        false
+    }
+    fn write_out(&self, text: &str) {
+        self.out.lock().expect("lock").push_str(text);
+    }
+    fn write_err(&self, text: &str) {
+        self.err.lock().expect("lock").push_str(text);
+    }
+    fn flush(&self) {}
+    fn read_line(
+        &self,
+        _cancel: corin::core::CancelToken,
+    ) -> corin::core::BoxFuture<Result<Option<String>, String>> {
+        let next = self.lines.lock().expect("lock").pop_front();
+        Box::pin(async move { Ok(next) })
+    }
+}
+
+#[tokio::test]
+async fn ca_cert_flag_survives_live_settings_hot_reload() {
+    let CliParseOutcome::Run(args) = CliArgs::parse_from([
+        "--ca-cert".into(),
+        "/etc/ssl/corp-proxy.pem".into(),
+        "--provider".into(),
+        "openai".into(),
+        "--model".into(),
+        "gpt-4o".into(),
+    ])
+    .expect("parse args") else {
+        panic!("expected Run outcome");
+    };
+    let plugin_cfg = args.to_plugin_config();
+    assert_eq!(
+        plugin_cfg.ca_cert_path.as_deref(),
+        Some("/etc/ssl/corp-proxy.pem")
+    );
+
+    let live_cfg = build_live_provider_config(
+        &CliSettings {
+            provider: Some("openai".into()),
+            model: Some("gpt-4.1-mini".into()),
+            ..CliSettings::default()
+        },
+        &[],
+        plugin_cfg.ca_cert_path.as_deref(),
+    )
+    .expect("build_live_provider_config");
+    assert_eq!(
+        live_cfg.ca_cert_path.as_deref(),
+        Some("/etc/ssl/corp-proxy.pem")
+    );
+
+    // End-to-end through CliPlugin + /settings model & /settings base_url hot-reload.
+    let app = corin::core::App::new();
+    let replay = Arc::new(elfin_provider::TapeReplayTransport::new(Vec::new()));
+    app.plugin(
+        Arc::new(elfin_provider::ProviderPlugin::with_transport(replay)),
+        serde_json::json!({
+            "providers": {
+                "openai": { "api": "openai-completions", "base_url": "http://mock.local/v1", "api_key": "k" }
+            },
+            "models": { "gpt-4o": { "id": "gpt-4o", "provider": "openai" } },
+            "default_model": "gpt-4o"
+        }),
+    )
+    .await
+    .expect("mount provider");
+    app.plugin(
+        Arc::new(elfin_engine::EnginePlugin::new()),
+        serde_json::json!({ "default_model": "gpt-4o", "approval_mode": "allow_all" }),
+    )
+    .await
+    .expect("mount engine");
+
+    let captured_updates: Arc<Mutex<Vec<elfin_provider::ProviderPluginConfig>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let cap_clone = Arc::clone(&captured_updates);
+    let updater: elfin_cli::ProviderConfigUpdater = Arc::new(move |cfg| {
+        let cap = Arc::clone(&cap_clone);
+        Box::pin(async move {
+            cap.lock().expect("lock").push(cfg);
+            Ok(())
+        })
+    });
+
+    let io = Arc::new(ScriptedIo::new(&[
+        "/settings model gpt-4.1-mini",
+        "/settings base_url https://gateway.corp.local/v1",
+        "/exit",
+    ]));
+    let mut cli_cfg_val = serde_json::to_value(plugin_cfg).expect("serialize CliPluginConfig");
+    cli_cfg_val["mode"] = serde_json::json!("cli");
+    cli_cfg_val["color"] = serde_json::json!(false);
+    cli_cfg_val["settings_path"] = serde_json::Value::Null;
+
+    app.plugin(
+        Arc::new(
+            CliPlugin::with_io(Arc::clone(&io) as Arc<dyn TerminalIo>)
+                .with_provider_config_updater(Some(updater)),
+        ),
+        cli_cfg_val,
+    )
+    .await
+    .expect("mount cli");
+
+    let cli = CliService::of(&app.root).expect("cli service");
+    let code = cli.run_interactive(false).await;
+    assert_eq!(code, 0, "stderr={}", io.err.lock().expect("lock"));
+
+    let updates = captured_updates.lock().expect("lock").clone();
+    assert_eq!(updates.len(), 2, "expected 2 live settings reloads");
+    assert_eq!(updates[0].default_model.as_deref(), Some("gpt-4.1-mini"));
+    assert_eq!(
+        updates[0].ca_cert_path.as_deref(),
+        Some("/etc/ssl/corp-proxy.pem"),
+        "/settings model must preserve --ca-cert"
+    );
+    assert_eq!(
+        updates[1].ca_cert_path.as_deref(),
+        Some("/etc/ssl/corp-proxy.pem"),
+        "/settings base_url must preserve --ca-cert"
+    );
+    assert_eq!(
+        updates[1].providers["openai"].base_url,
+        "https://gateway.corp.local/v1"
+    );
+    app.close().await;
 }

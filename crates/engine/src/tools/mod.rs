@@ -400,7 +400,22 @@ async fn authorize_tool_call(
         // not by per-tool execution timeout (`effective_timeout`), which starts after approval.
         let perm_client = PermissionContractClient::new(env.ctx)
             .with_options(CallOptions::new().with_cancel(tool_cancel.clone()));
-        match perm_client.evaluate(perm_req).await {
+        let perm_fut = perm_client.evaluate(perm_req);
+        let perm_res = match env.wall_deadline {
+            Some(dl) => match tokio::time::timeout_at(dl, perm_fut).await {
+                Ok(res) => res,
+                Err(_) => {
+                    tool_cancel.cancel();
+                    let msg = format!(
+                        "tool `{}` permission check timed out before execution",
+                        call.name
+                    );
+                    return Err(not_started_err(call, &msg, env.clock));
+                }
+            },
+            None => perm_fut.await,
+        };
+        match perm_res {
             Ok(PermissionDecision::Allow { decision_token, .. }) => {
                 permission_token = decision_token;
             }

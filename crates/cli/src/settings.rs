@@ -1,4 +1,6 @@
-use crate::config::{build_provider_config_value, validate_api_name, CliArgs, ProviderPreset};
+use crate::config::{
+    build_provider_config_value, resolve_ca_cert_path, validate_api_name, CliArgs, ProviderPreset,
+};
 use elfin_fs::{atomic_write_bytes, AtomicWriteOptions, FileLockGuard};
 use elfin_provider::ProviderPluginConfig;
 use serde::{Deserialize, Serialize};
@@ -262,6 +264,7 @@ pub fn apply_settings_to_args(args: &mut CliArgs, settings: &CliSettings) -> Res
 pub fn build_live_provider_config(
     settings: &CliSettings,
     existing_aliases: &[String],
+    ca_cert_path: Option<&str>,
 ) -> Result<ProviderPluginConfig, String> {
     let preset = match settings
         .provider
@@ -311,7 +314,7 @@ pub fn build_live_provider_config(
                 .map(|var| format!("${{{var}}}"))
         });
 
-    let val = build_provider_config_value(
+    let mut val = build_provider_config_value(
         preset,
         api,
         base_url,
@@ -319,6 +322,11 @@ pub fn build_live_provider_config(
         model,
         existing_aliases,
     );
+    if let Some(ca_cert) = resolve_ca_cert_path(ca_cert_path) {
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("ca_cert_path".to_string(), serde_json::json!(ca_cert));
+        }
+    }
     serde_json::from_value::<ProviderPluginConfig>(val)
         .map_err(|e| format!("invalid provider settings: {e}"))
 }

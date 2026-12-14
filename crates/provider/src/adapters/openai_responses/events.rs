@@ -488,7 +488,8 @@ impl SseDecoder for OpenAiResponsesDecoder {
                 let output_index = payload
                     .get("output_index")
                     .and_then(|v| v.as_u64())
-                    .unwrap_or(0) as usize;
+                    .map(|v| v as usize)
+                    .unwrap_or_else(|| self.resolve_omitted_reasoning_output_index());
                 let part_field = if is_raw {
                     "content_index"
                 } else {
@@ -507,7 +508,8 @@ impl SseDecoder for OpenAiResponsesDecoder {
                 let output_index = payload
                     .get("output_index")
                     .and_then(|v| v.as_u64())
-                    .unwrap_or(0) as usize;
+                    .map(|v| v as usize)
+                    .unwrap_or_else(|| self.resolve_omitted_reasoning_output_index());
                 let part_field = if is_raw {
                     "content_index"
                 } else {
@@ -594,25 +596,20 @@ impl SseDecoder for OpenAiResponsesDecoder {
                     .map(|v| v as usize)
                     .unwrap_or_else(|| match explicit_item_type {
                         Some("function_call") => self.resolve_omitted_tool_output_index(),
-                        Some("reasoning") => self
-                            .output_slots
-                            .iter()
-                            .rev()
-                            .find(|(_, &idx)| {
-                                !self.is_slot_closed(idx)
-                                    && matches!(
-                                        self.message.content.get(idx),
-                                        Some(ContentBlock::Thinking { .. })
-                                    )
-                            })
-                            .map(|(&oi, _)| oi)
-                            .unwrap_or(0),
+                        Some("reasoning") => self.resolve_omitted_reasoning_output_index(),
                         None if self
                             .last_omitted_tool_output_index
                             .and_then(|oi| self.output_slots.get(&oi).copied())
                             .is_some_and(|idx| !self.is_slot_closed(idx)) =>
                         {
                             self.resolve_omitted_tool_output_index()
+                        }
+                        None if self
+                            .active_reasoning_output_index
+                            .and_then(|oi| self.output_slots.get(&oi).copied())
+                            .is_some_and(|idx| !self.is_slot_closed(idx)) =>
+                        {
+                            self.resolve_omitted_reasoning_output_index()
                         }
                         _ => 0,
                     });
@@ -833,15 +830,22 @@ impl SseDecoder for OpenAiResponsesDecoder {
                                     *item_id = Some(id.to_string());
                                 }
                                 if thinking.is_empty() {
+                                    // Prefer raw reasoning `content` over `summary` and pick ONLY
+                                    // one stream so `output_item.done` never duplicates both.
                                     let mut fallback_text = String::new();
-                                    for field in ["summary", "content"] {
+                                    for field in ["content", "summary"] {
                                         if let Some(parts) =
                                             item.get(field).and_then(|v| v.as_array())
                                         {
                                             for part in parts {
-                                                if let Some(t) =
-                                                    part.get("text").and_then(|v| v.as_str())
+                                                if let Some(t) = part
+                                                    .get("text")
+                                                    .and_then(|v| v.as_str())
+                                                    .filter(|s| !s.is_empty())
                                                 {
+                                                    if !fallback_text.is_empty() {
+                                                        fallback_text.push_str("\n\n");
+                                                    }
                                                     fallback_text.push_str(t);
                                                 }
                                             }

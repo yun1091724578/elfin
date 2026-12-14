@@ -339,9 +339,16 @@ impl ApiAdapter for OpenAiResponsesAdapter {
         }
         let reasoning_active =
             !options.disable_reasoning && (model.reasoning || options.reasoning_effort.is_some());
+        let emit_minimal_reasoning =
+            options.disable_reasoning && model.reasoning && compat.supports_reasoning_effort;
+        let catalog_supports_temperature = elfin_ir::catalog::lookup_known_model(&model.id)
+            .is_none_or(|spec| spec.supports_temperature);
+        let effective_supports_temperature =
+            compat.supports_temperature && catalog_supports_temperature;
         if let Some(temp) = options.temperature {
-            // Fixed-temperature endpoints and OpenAI reasoning models reject explicit `temperature`.
-            if compat.supports_temperature && !reasoning_active {
+            // Fixed-temperature endpoints and OpenAI reasoning models reject explicit `temperature`,
+            // including when `disable_reasoning` lowers reasoning effort to `"low"`.
+            if effective_supports_temperature && !reasoning_active && !emit_minimal_reasoning {
                 body.insert("temperature".to_string(), json!(temp));
             }
         }
@@ -365,6 +372,10 @@ impl ApiAdapter for OpenAiResponsesAdapter {
                 "include".to_string(),
                 json!(["reasoning.encrypted_content"]),
             );
+        } else if emit_minimal_reasoning {
+            // Omitting `"reasoning"` on OpenAI reasoning models (`o3`/`gpt-5`) defaults upstream
+            // to `"medium"` effort; emit minimal `"low"` effort without `"summary"` or `"include"`.
+            body.insert("reasoning".to_string(), json!({ "effort": "low" }));
         }
 
         if !context.tools.is_empty() {

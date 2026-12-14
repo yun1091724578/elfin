@@ -55,6 +55,7 @@ pub struct ProviderPresetSpec {
 
 /// Declarative well-known model specification from `catalog/models.json`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct KnownModelSpec {
     pub id: String,
     pub reasoning: bool,
@@ -65,12 +66,6 @@ pub struct KnownModelSpec {
     pub supports_image_input: bool,
     #[serde(default = "default_true")]
     pub supports_temperature: bool,
-    /// Optional provider-specific body parameter used to toggle reasoning/thinking on or off.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub thinking_enable_param: Option<String>,
-    /// Optional 1-hour extended prompt-cache write price (USD per million tokens).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cache_write_1h_per_mtok: Option<f64>,
 }
 
 /// Parsed declarative catalog containing all provider presets and known model specifications.
@@ -371,6 +366,12 @@ mod tests {
                 .and_then(Value::as_bool),
             Some(false)
         );
+        assert_eq!(
+            moonshot_compat
+                .get("thinking_enable_param")
+                .and_then(Value::as_str),
+            Some("thinking")
+        );
         let kimi = lookup_known_model("kimi-k2.5").expect("kimi-k2.5");
         assert!(kimi.reasoning);
         assert_eq!(kimi.context_window, 262_144);
@@ -387,8 +388,22 @@ mod tests {
             let spec = lookup_known_model(id).expect(id);
             assert_eq!(spec.max_tokens, 64_000, "{id} max_tokens");
             assert!(spec.reasoning, "{id} reasoning");
-            assert!(spec.cache_write_1h_per_mtok.is_some(), "{id} 1h cache");
         }
+
+        // OpenAI preset wires per-model supports_image_input so o3-mini's false is honored.
+        let openai = lookup_provider_preset("openai").expect("openai");
+        assert!(openai
+            .per_model_image_input_compat_apis
+            .iter()
+            .any(|a| a == "openai-responses"));
+        assert!(openai
+            .per_model_image_input_compat_apis
+            .iter()
+            .any(|a| a == "openai-completions"));
+        assert!(openai.unknown_model_image_input);
+        let o3_mini = lookup_known_model("o3-mini").expect("o3-mini");
+        assert!(!o3_mini.supports_image_input);
+        assert!(!o3_mini.supports_temperature);
 
         // Frontier OpenAI models.
         let gpt5 = lookup_known_model("gpt-5").expect("gpt-5");

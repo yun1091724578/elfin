@@ -186,10 +186,14 @@ impl ApiAdapter for OpenAiCompletionsAdapter {
         let reasoning_active = !options.disable_reasoning
             && (model.reasoning
                 || (options.reasoning_effort.is_some() && compat.supports_reasoning_effort));
+        let catalog_supports_temperature = elfin_ir::catalog::lookup_known_model(&model.id)
+            .is_none_or(|spec| spec.supports_temperature);
+        let effective_supports_temperature =
+            compat.supports_temperature && catalog_supports_temperature;
         if let Some(temp) = options.temperature {
-            // Fixed-temperature endpoints (`compat.supports_temperature == false`) and reasoning
+            // Fixed-temperature endpoints (`supports_temperature == false`) and active reasoning
             // models (e.g. OpenAI o1/o3/gpt-5, Moonshot kimi-k2.5/k3) reject explicit `temperature`.
-            if compat.supports_temperature && !reasoning_active {
+            if effective_supports_temperature && !reasoning_active {
                 body.insert("temperature".to_string(), json!(temp));
             }
         }
@@ -213,14 +217,25 @@ impl ApiAdapter for OpenAiCompletionsAdapter {
         let thinking_enable_param = options
             .thinking_enable_param
             .as_deref()
-            .or_else(|| {
-                elfin_ir::catalog::lookup_known_model(&model.id)
-                    .and_then(|spec| spec.thinking_enable_param.as_deref())
-            })
+            .or(compat.thinking_enable_param.as_deref())
             .map(str::trim)
             .filter(|p| !p.is_empty());
         if let Some(param) = thinking_enable_param {
-            body.insert(param.to_string(), Value::Bool(reasoning_active));
+            if param == "thinking" {
+                if model.reasoning
+                    || options.disable_reasoning
+                    || options.thinking_enable_param.is_some()
+                {
+                    let mode = if reasoning_active {
+                        "enabled"
+                    } else {
+                        "disabled"
+                    };
+                    body.insert(param.to_string(), json!({ "type": mode }));
+                }
+            } else {
+                body.insert(param.to_string(), Value::Bool(reasoning_active));
+            }
         }
 
         if !context.tools.is_empty() {

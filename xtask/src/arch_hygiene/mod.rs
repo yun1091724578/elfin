@@ -152,6 +152,7 @@ const INTRA_CRATE_MODULE_TIERS: &[ModuleTierSpec] = &[
     mod_tier("context", "config", 1),
     mod_tier("context", "estimate", 2),
     mod_tier("context", "prune", 3),
+    mod_tier("context", "artifacts", 4),
     mod_tier("context", "summarizer", 4),
     mod_tier("context", "policy", 5),
     mod_tier("context", "service", 6),
@@ -177,6 +178,7 @@ const INTRA_CRATE_MODULE_TIERS: &[ModuleTierSpec] = &[
         tier: 0,
     },
     mod_tier("provider", "transport::rate_limit", 0),
+    mod_tier("provider", "transport::tls", 0),
     ModuleTierSpec {
         crate_dir: "provider",
         module_prefix: "sse",
@@ -301,6 +303,7 @@ const INTRA_CRATE_MODULE_TIERS: &[ModuleTierSpec] = &[
         tier: 2,
     },
     mod_tier("engine", "budget", 2),
+    mod_tier("engine", "policy::doom_loop", 2),
     mod_tier("engine", "policy::context", 3),
     mod_tier("engine", "policy::observer", 3),
     mod_tier("engine", "policy::tool", 3),

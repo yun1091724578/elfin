@@ -1539,6 +1539,8 @@ async fn recoverable_micro_compact_spills_to_session_and_recovers_via_read_artif
             tool_choice: None,
             compaction_level: 0,
             usage_checkpoint: None,
+            strip_images: false,
+            strip_reasoning: false,
         })
         .await
         .expect("context prepare");
@@ -1575,6 +1577,8 @@ async fn recoverable_micro_compact_spills_to_session_and_recovers_via_read_artif
             tool_choice: None,
             compaction_level: 0,
             usage_checkpoint: None,
+            strip_images: false,
+            strip_reasoning: false,
         })
         .await
         .expect("context prepare turn 2");

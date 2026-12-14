@@ -64,6 +64,7 @@ pub(crate) struct SessionCoordinator {
     release: Release,
     active: Mutex<HashMap<String, SessionSlot>>,
     last_models: Mutex<HashMap<String, String>>,
+    last_active_model_keys: Mutex<HashMap<String, (Option<String>, String)>>,
     admission_gate: tokio::sync::Mutex<()>,
 }
 
@@ -73,6 +74,7 @@ impl SessionCoordinator {
             release,
             active: Mutex::new(HashMap::new()),
             last_models: Mutex::new(HashMap::new()),
+            last_active_model_keys: Mutex::new(HashMap::new()),
             admission_gate: tokio::sync::Mutex::new(()),
         }
     }
@@ -89,8 +91,38 @@ impl SessionCoordinator {
         self.last_models.lock().get(session_id).cloned()
     }
 
+    pub(crate) fn record_active_model_key(
+        &self,
+        session_id: &str,
+        model_alias: Option<&str>,
+        model_key: &str,
+    ) {
+        if !model_key.trim().is_empty() {
+            self.last_active_model_keys.lock().insert(
+                session_id.to_string(),
+                (model_alias.map(str::to_string), model_key.to_string()),
+            );
+        }
+    }
+
+    pub(crate) fn cached_active_model_key(
+        &self,
+        session_id: &str,
+        model_alias: Option<&str>,
+    ) -> Option<String> {
+        let guard = self.last_active_model_keys.lock();
+        guard.get(session_id).and_then(|(cached_alias, key)| {
+            if cached_alias.as_deref() == model_alias {
+                Some(key.clone())
+            } else {
+                None
+            }
+        })
+    }
+
     pub(crate) fn clear_session_model(&self, session_id: &str) {
         self.last_models.lock().remove(session_id);
+        self.last_active_model_keys.lock().remove(session_id);
     }
 
     fn lock_active(&self) -> MutexGuard<'_, HashMap<String, SessionSlot>> {
@@ -436,6 +468,7 @@ impl SessionCoordinator {
         if !store.delete_with_ctx(&victim.session_id, ctx).await? {
             return Err(EngineError::session_busy(&victim.session_id));
         }
+        self.clear_session_model(&victim.session_id);
         Ok(())
     }
 

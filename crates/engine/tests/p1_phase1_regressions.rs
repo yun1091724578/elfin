@@ -905,3 +905,840 @@ async fn top05_compact_session_falls_back_to_catalog_lookup_known_model() {
     );
     app.close().await;
 }
+
+// ============================================================================
+// P1-3 & P0-4: Learned recovery flags flush even when the recovery retry fails
+// (without committing uncommitted Turn-1 user input), and strip flags thread
+// into `ContextView` & `UsageCheckpoint.request_fingerprint`.
+// ============================================================================
+#[tokio::test]
+async fn p1_3_and_p0_4_recovery_flushes_on_failed_retry_and_threads_strip_flags() {
+    struct SeqTransport {
+        responses: Mutex<std::collections::VecDeque<(u16, String)>>,
+        requests: Arc<Mutex<Vec<Value>>>,
+    }
+
+    #[async_trait]
+    impl HttpTransport for SeqTransport {
+        async fn send(&self, req: HttpRequest) -> elfin_provider::Result<HttpResponse> {
+            if let Ok(v) = serde_json::from_slice::<Value>(&req.body) {
+                self.requests.lock().push(v);
+            }
+            let (status, body) = self
+                .responses
+                .lock()
+                .pop_front()
+                .unwrap_or((500, r#"{"error":{"message":"exhausted"}}"#.to_string()));
+            let mut headers = BTreeMap::new();
+            headers.insert(
+                "content-type".to_string(),
+                if status == 200 {
+                    "text/event-stream".to_string()
+                } else {
+                    "application/json".to_string()
+                },
+            );
+            let stream = futures_util::stream::iter(vec![Ok(Bytes::from(body))]);
+            Ok(HttpResponse {
+                status,
+                headers,
+                body: Box::pin(stream),
+            })
+        }
+    }
+
+    struct StripCapturePolicy {
+        seen: Arc<Mutex<Vec<(bool, bool)>>>,
+    }
+    impl ContextPolicy for StripCapturePolicy {
+        fn prepare_context(
+            &self,
+            view: ContextView<'_>,
+        ) -> BoxFuture<EngineResult<PreparedContext>> {
+            self.seen
+                .lock()
+                .push((view.strip_images, view.strip_reasoning));
+            let ctx = Context {
+                system_prompt: view.system_prompt.map(str::to_string),
+                messages: view.messages.to_vec(),
+                tools: view.tools.to_vec(),
+                tool_choice: view.tool_choice.cloned(),
+            };
+            Box::pin(async move {
+                Ok(PreparedContext {
+                    context: ctx,
+                    new_checkpoint: None,
+                    decision: CompactionDecision::default(),
+                    summarizer_usage: None,
+                })
+            })
+        }
+    }
+
+    let ok_sse = concat!(
+        "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":42,\"completion_tokens\":5}}\n\n",
+        "data: [DONE]\n\n"
+    )
+    .to_string();
+
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let transport = Arc::new(SeqTransport {
+        responses: Mutex::new(std::collections::VecDeque::from([
+            // Run 1 attempt 1: image rejected (400) -> learns strip_images
+            (
+                400,
+                r#"{"error":{"message":"image input not supported by this model"}}"#.to_string(),
+            ),
+            // Run 1 retry: fails permanently with 403 -> TurnDirective::Failed
+            (
+                403,
+                r#"{"error":{"message":"forbidden after recovery"}}"#.to_string(),
+            ),
+            // Run 2: must strip image upfront (1 request) and succeed!
+            (200, ok_sse),
+        ])),
+        requests: Arc::clone(&requests),
+    });
+
+    let app = App::new();
+    app.plugin(
+        Arc::new(ProviderPlugin::with_transport(transport)),
+        json!({
+            "providers": {
+                "oai": {
+                    "api": "openai-completions",
+                    "api_key": "k",
+                    "base_url": "https://api.example.com/v1"
+                }
+            },
+            "models": {
+                "nv": {
+                    "id": "no-vision",
+                    "api": "openai-completions",
+                    "provider": "oai",
+                    "base_url": "https://api.example.com/v1",
+                    "reasoning": false
+                }
+            },
+            "default_model": "nv"
+        }),
+    )
+    .await
+    .unwrap();
+
+    let store = Arc::new(InMemorySessionStore::new());
+    let seen_strip = Arc::new(Mutex::new(Vec::new()));
+    let engine = mount_engine(
+        &app,
+        EnginePlugin::new()
+            .with_session_store(Arc::clone(&store) as Arc<dyn SessionStore>)
+            .with_context_policy(Arc::new(StripCapturePolicy {
+                seen: Arc::clone(&seen_strip),
+            })),
+        allow_all_cfg(),
+    )
+    .await;
+
+    let img = UserContent::Image(ImageContent {
+        mime_type: "image/png".to_string(),
+        data: "iVBORw0KGgo=".to_string(),
+        is_url: false,
+    });
+
+    // Run 1 fails on recovery retry -> learned recovery flag MUST persist, while uncommitted
+    // Turn-1 user input must NOT be flushed!
+    let mut r1 = RunRequest::user_text("s-rec-fail", "see");
+    r1.input.push(img.clone());
+    r1.model = Some("nv".to_string());
+    let res1 = engine.run(r1, None).await.unwrap();
+    assert_eq!(res1.status, RunStatus::Failed);
+    let rec1 = store.load("s-rec-fail").await.unwrap().unwrap();
+    assert!(
+        rec1.recovery.should_strip_images("oai:no-vision"),
+        "recovery_dirty must flush even when recovery retry fails"
+    );
+    assert!(
+        rec1.messages.is_empty(),
+        "failed Turn 1 must not flush uncommitted user messages, got {}",
+        rec1.messages.len()
+    );
+
+    // Run 2 hydrates persisted strip_images -> passes strip_images=true into ContextView AND
+    // computes strip-aware UsageCheckpoint.request_fingerprint!
+    requests.lock().clear();
+    let mut r2 = RunRequest::user_text("s-rec-fail", "see again");
+    r2.input.push(img);
+    r2.model = Some("nv".to_string());
+    let res2 = engine.run(r2, None).await.unwrap();
+    assert_eq!(res2.status, RunStatus::Completed);
+    assert_eq!(
+        requests.lock().len(),
+        1,
+        "Run 2 must strip upfront with zero 400 retry"
+    );
+    assert_eq!(
+        *seen_strip.lock(),
+        vec![(false, false), (true, false)],
+        "Run 2 ContextView must receive strip_images=true"
+    );
+    let rec2 = store.load("s-rec-fail").await.unwrap().unwrap();
+    let uc = rec2
+        .usage_checkpoint
+        .expect("Run 2 must persist UsageCheckpoint");
+    let expected_fp = elfin_ir::context_request_fingerprint(Some("nv"), None, &[], true, false);
+    assert_eq!(
+        uc.request_fingerprint, expected_fp,
+        "UsageCheckpoint request_fingerprint must reflect active strip_images=true"
+    );
+    app.close().await;
+}
+
+// ============================================================================
+// P2 fixes: (a) compaction observers fire ONLY after CAS append succeeds;
+// (b) explicit ProviderPlugin `reasoning: false` is never overridden by catalog;
+// (c) LRU eviction clears `compaction_usage` & `last_models`;
+// (d) `permission@1::evaluate` honors `wall_deadline`.
+// ============================================================================
+#[tokio::test]
+async fn p2_compact_observer_order_reasoning_false_and_lru_eviction_cleanup() {
+    struct FailAppendStore {
+        inner: InMemorySessionStore,
+        fail_next_append: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl SessionStore for FailAppendStore {
+        fn load(
+            &self,
+            session_id: &str,
+        ) -> BoxFuture<EngineResult<Option<elfin_ir::SessionRecord>>> {
+            self.inner.load(session_id)
+        }
+        fn append(
+            &self,
+            session_id: &str,
+            expected_version: u64,
+            delta: SessionAppend,
+        ) -> BoxFuture<EngineResult<u64>> {
+            if self.fail_next_append.swap(false, Ordering::SeqCst) {
+                return Box::pin(async {
+                    Err(elfin_engine::EngineError::session_busy(
+                        "simulated CAS conflict",
+                    ))
+                });
+            }
+            self.inner.append(session_id, expected_version, delta)
+        }
+        fn reset(&self, session_id: &str) -> BoxFuture<EngineResult<()>> {
+            self.inner.reset(session_id)
+        }
+        fn session_count(&self) -> BoxFuture<EngineResult<usize>> {
+            self.inner.session_count()
+        }
+        fn idle_candidate(
+            &self,
+            protected: &std::collections::HashSet<String>,
+        ) -> BoxFuture<EngineResult<Option<String>>> {
+            self.inner.idle_candidate(protected)
+        }
+        fn list_sessions_with_ctx(
+            &self,
+            call_ctx: &elfin_engine::StoreCallCtx,
+        ) -> BoxFuture<EngineResult<Vec<String>>> {
+            self.inner.list_sessions_with_ctx(call_ctx)
+        }
+        fn delete_with_ctx(
+            &self,
+            session_id: &str,
+            call_ctx: &elfin_engine::StoreCallCtx,
+        ) -> BoxFuture<EngineResult<bool>> {
+            self.inner.delete_with_ctx(session_id, call_ctx)
+        }
+    }
+
+    struct AlwaysCompactPolicy {
+        captured_reasoning: Arc<Mutex<Option<bool>>>,
+    }
+    impl ContextPolicy for AlwaysCompactPolicy {
+        fn prepare_context(
+            &self,
+            view: ContextView<'_>,
+        ) -> BoxFuture<EngineResult<PreparedContext>> {
+            let ctx = Context {
+                system_prompt: view.system_prompt.map(str::to_string),
+                messages: view.messages.to_vec(),
+                tools: view.tools.to_vec(),
+                tool_choice: view.tool_choice.cloned(),
+            };
+            Box::pin(async move {
+                Ok(PreparedContext {
+                    context: ctx,
+                    new_checkpoint: None,
+                    decision: CompactionDecision::default(),
+                    summarizer_usage: None,
+                })
+            })
+        }
+        fn compact_context(
+            &self,
+            view: ContextView<'_>,
+        ) -> BoxFuture<EngineResult<Option<PreparedContext>>> {
+            *self.captured_reasoning.lock() = Some(view.model_reasoning);
+            let ctx = Context {
+                system_prompt: view.system_prompt.map(str::to_string),
+                messages: view.messages.to_vec(),
+                tools: view.tools.to_vec(),
+                tool_choice: view.tool_choice.cloned(),
+            };
+            Box::pin(async move {
+                Ok(Some(PreparedContext {
+                    context: ctx,
+                    new_checkpoint: Some(CompactionCheckpoint {
+                        covered_until: 1,
+                        pruned_until: 1,
+                        summary: "sum".to_string(),
+                        created_at_ms: 1,
+                        folded_min_bytes: None,
+                    }),
+                    decision: CompactionDecision {
+                        stage: CompactionStage::HardCompact,
+                        cut_at: Some(1),
+                        tokens_before: 100,
+                        tokens_after: 10,
+                        compaction_level: 1,
+                        summarizer_degraded: false,
+                    },
+                    summarizer_usage: Some(Usage {
+                        input: 50,
+                        output: 10,
+                        ..Usage::default()
+                    }),
+                }))
+            })
+        }
+    }
+
+    struct CountCompactedObserver {
+        count: Arc<AtomicUsize>,
+    }
+    impl RunObserver for CountCompactedObserver {
+        fn on_event(&self, _ctx: &Ctx, env: &AgentEventEnvelope) -> BoxFuture<()> {
+            if matches!(env.event, AgentEvent::ContextCompacted { .. }) {
+                self.count.fetch_add(1, Ordering::SeqCst);
+            }
+            Box::pin(async {})
+        }
+    }
+
+    struct O3NoThinkProvider;
+    #[corin::service_impl]
+    impl elfin_contracts::ProviderContract for O3NoThinkProvider {
+        async fn complete(
+            &self,
+            _call_ctx: corin::CallContext,
+            _req: elfin_ir::ProviderCallRequest,
+        ) -> Result<AssistantMessage, corin::core::ErrorPayload> {
+            Err(corin::core::ErrorPayload::new("unused"))
+        }
+        async fn list_models(
+            &self,
+            _call_ctx: corin::CallContext,
+        ) -> Result<Vec<elfin_ir::WireModelSummary>, corin::core::ErrorPayload> {
+            Ok(vec![elfin_ir::WireModelSummary {
+                alias: "o3-no-think".to_string(),
+                id: "o3".to_string(),
+                name: "o3".to_string(),
+                api: Api::OpenAiCompletions,
+                provider: "oai".to_string(),
+                base_url: "https://api.example.com/v1".to_string(),
+                reasoning: false,
+                context_window: 0,
+                max_tokens: 0,
+                cost: elfin_ir::ModelCost::default(),
+                compat: None,
+                is_default: true,
+            }])
+        }
+        async fn stream(
+            &self,
+            _call_ctx: corin::CallContext,
+            _req: elfin_ir::ProviderCallRequest,
+            sink: corin::core::StreamSink,
+        ) -> Result<(), corin::core::ErrorPayload> {
+            let msg = AssistantMessage {
+                content: vec![ContentBlock::Text {
+                    text: "reply".to_string(),
+                    phase: None,
+                    item_id: None,
+                    is_refusal: false,
+                }],
+                api: Api::OpenAiCompletions,
+                provider: "oai".to_string(),
+                model: "o3".to_string(),
+                usage: Usage {
+                    input: 10,
+                    output: 5,
+                    total_tokens: 15,
+                    ..Usage::default()
+                },
+                stop_reason: StopReason::Stop,
+                error_message: None,
+                response_id: None,
+                timestamp: 1,
+            };
+            let _ = sink
+                .send(
+                    serde_json::to_value(elfin_ir::AssistantMessageEvent::Done {
+                        reason: StopReason::Stop,
+                        message: msg,
+                    })
+                    .unwrap(),
+                )
+                .await;
+            sink.close();
+            Ok(())
+        }
+    }
+    struct O3NoThinkPlugin;
+    impl corin::core::Plugin for O3NoThinkPlugin {
+        fn name(&self) -> &'static str {
+            "test-o3-no-think-provider"
+        }
+        fn provision(&self) -> Vec<String> {
+            vec![elfin_ir::PROVIDER_SERVICE_KEY.to_string()]
+        }
+        fn apply(
+            &self,
+            ctx: Ctx,
+            _config: corin::core::Config,
+        ) -> BoxFuture<corin::core::Result<()>> {
+            Box::pin(async move {
+                let _ = elfin_contracts::ProviderContractService::provide(
+                    &ctx,
+                    Arc::new(O3NoThinkProvider),
+                )?;
+                Ok(())
+            })
+        }
+    }
+
+    let app = App::new();
+    app.plugin(Arc::new(O3NoThinkPlugin), json!({}))
+        .await
+        .unwrap();
+
+    let fail_next = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let store = Arc::new(FailAppendStore {
+        inner: InMemorySessionStore::new(),
+        fail_next_append: Arc::clone(&fail_next),
+    });
+    let captured_reasoning = Arc::new(Mutex::new(None));
+    let compact_events = Arc::new(AtomicUsize::new(0));
+    let engine = mount_engine(
+        &app,
+        EnginePlugin::new()
+            .with_session_store(store)
+            .with_context_policy(Arc::new(AlwaysCompactPolicy {
+                captured_reasoning: Arc::clone(&captured_reasoning),
+            }))
+            .with_observer(Arc::new(CountCompactedObserver {
+                count: Arc::clone(&compact_events),
+            })),
+        json!({
+            "approval_mode": "allow_all",
+            "max_sessions": 1,
+            "session_eviction": "lru_idle"
+        }),
+    )
+    .await;
+
+    // Run s1 so it is persisted.
+    let res1 = engine
+        .run(RunRequest::user_text("s1", "hello"), None)
+        .await
+        .unwrap();
+    assert_eq!(res1.status, RunStatus::Completed);
+
+    // 1. CAS append fails during manual compact -> observer MUST NOT be notified!
+    fail_next.store(true, Ordering::SeqCst);
+    assert!(engine.compact_session("s1").await.is_err());
+    assert_eq!(
+        compact_events.load(Ordering::SeqCst),
+        0,
+        "compaction observer must not fire when CAS append fails"
+    );
+    assert_eq!(
+        *captured_reasoning.lock(),
+        Some(false),
+        "explicit ProviderPlugin reasoning=false must not be overridden by catalog"
+    );
+
+    // 2. CAS append succeeds -> observer fires once and compaction_usage is recorded.
+    let _ = engine.compact_session("s1").await.unwrap();
+    assert_eq!(compact_events.load(Ordering::SeqCst), 1);
+    assert!(engine.session_compaction_usage("s1").input > 0);
+
+    // 3. Running s2 with max_sessions=1 evicts s1 -> s1's compaction_usage is cleared!
+    let res2 = engine
+        .run(RunRequest::user_text("s2", "evict s1"), None)
+        .await
+        .unwrap();
+    assert_eq!(res2.status, RunStatus::Completed);
+    assert_eq!(
+        engine.session_compaction_usage("s1"),
+        Usage::default(),
+        "LRU eviction must clear compaction_usage for evicted victim"
+    );
+
+    app.close().await;
+}
+
+#[tokio::test]
+async fn p2_permission_evaluate_honors_wall_deadline() {
+    struct HangingPermissionService;
+    #[corin::service_impl]
+    impl elfin_contracts::PermissionContract for HangingPermissionService {
+        async fn evaluate(
+            &self,
+            _call_ctx: corin::CallContext,
+            _req: elfin_ir::PermissionCheckRequest,
+        ) -> Result<elfin_ir::PermissionDecision, corin::core::ErrorPayload> {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            Ok(elfin_ir::PermissionDecision::Allow {
+                decision_token: None,
+                rule_id: None,
+            })
+        }
+        async fn get_mode(
+            &self,
+            _call_ctx: corin::CallContext,
+        ) -> Result<elfin_ir::PermissionMode, corin::core::ErrorPayload> {
+            Ok(elfin_ir::PermissionMode::default())
+        }
+        async fn set_mode(
+            &self,
+            _call_ctx: corin::CallContext,
+            mode: elfin_ir::PermissionMode,
+        ) -> Result<elfin_ir::PermissionMode, corin::core::ErrorPayload> {
+            Ok(mode)
+        }
+        async fn cycle_mode(
+            &self,
+            _call_ctx: corin::CallContext,
+        ) -> Result<elfin_ir::PermissionMode, corin::core::ErrorPayload> {
+            Ok(elfin_ir::PermissionMode::default())
+        }
+        async fn grant_rule(
+            &self,
+            _call_ctx: corin::CallContext,
+            _req: elfin_ir::GrantRuleRequest,
+        ) -> Result<String, corin::core::ErrorPayload> {
+            Ok("r1".to_string())
+        }
+        async fn clear_session_rules(
+            &self,
+            _call_ctx: corin::CallContext,
+            _req: elfin_ir::ClearSessionRulesRequest,
+        ) -> Result<bool, corin::core::ErrorPayload> {
+            Ok(true)
+        }
+        async fn list_rules(
+            &self,
+            _call_ctx: corin::CallContext,
+        ) -> Result<Vec<elfin_ir::PermissionRuleSummary>, corin::core::ErrorPayload> {
+            Ok(Vec::new())
+        }
+        async fn audit_status(
+            &self,
+            _call_ctx: corin::CallContext,
+        ) -> Result<elfin_ir::PermissionAuditStatus, corin::core::ErrorPayload> {
+            Ok(elfin_ir::PermissionAuditStatus {
+                enabled: false,
+                path: None,
+                written: 0,
+                dropped: 0,
+                write_errors: 0,
+            })
+        }
+    }
+
+    struct HangingPermissionPlugin;
+    impl corin::core::Plugin for HangingPermissionPlugin {
+        fn name(&self) -> &'static str {
+            "test-hanging-perm"
+        }
+        fn provision(&self) -> Vec<String> {
+            vec![elfin_ir::PERMISSION_SERVICE_KEY.to_string()]
+        }
+        fn apply(
+            &self,
+            ctx: Ctx,
+            _config: corin::core::Config,
+        ) -> BoxFuture<corin::core::Result<()>> {
+            Box::pin(async move {
+                let _ = elfin_contracts::PermissionContractService::provide(
+                    &ctx,
+                    Arc::new(HangingPermissionService),
+                )?;
+                Ok(())
+            })
+        }
+    }
+
+    let app = App::new();
+    let replay = Arc::new(TapeReplayTransport::new(vec![openai_tool_calls_tape(
+        &[("c1", "write_file", r#"{"path":"a.txt"}"#)],
+        "tool_calls",
+        10,
+        5,
+    )]));
+    app.plugin(
+        Arc::new(ProviderPlugin::with_transport(replay)),
+        provider_cfg_oai(),
+    )
+    .await
+    .unwrap();
+    let tools = Arc::new(MockToolsService {
+        specs: vec![ToolSpec {
+            definition: tool_def("write_file"),
+            read_only: false,
+            parallel_safe: false,
+            annotations: elfin_ir::ToolAnnotations::default(),
+            usage_hint: None,
+        }],
+        list_calls: Arc::new(AtomicUsize::new(0)),
+        exec: Arc::new(|_| Box::pin(async { Ok(ToolExecutionOutput::ok_text("ok")) })),
+    });
+    app.plugin(Arc::new(MockToolsPlugin { svc: tools }), json!({}))
+        .await
+        .unwrap();
+    app.plugin(Arc::new(HangingPermissionPlugin), json!({}))
+        .await
+        .unwrap();
+    let engine = mount_engine(&app, EnginePlugin::new(), allow_all_cfg()).await;
+
+    let mut req = RunRequest::user_text("s-perm-dl", "write");
+    req.budget = Some(TurnBudget {
+        max_wall_time_ms: Some(150),
+        ..TurnBudget::default()
+    });
+    let started = std::time::Instant::now();
+    let res = engine.run(req, None).await.unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "permission@1::evaluate must honor wall_deadline, elapsed={:?}",
+        started.elapsed()
+    );
+    assert_eq!(res.status, RunStatus::BudgetExceeded);
+    assert_eq!(
+        res.budget_reason,
+        Some(elfin_ir::BudgetExceededReason::WallTime)
+    );
+    app.close().await;
+}
+
+#[tokio::test]
+async fn p2_transient_list_models_failure_preserves_recovery_and_usage_checkpoint() {
+    struct FlakyListProvider {
+        fail_list: Arc<std::sync::atomic::AtomicBool>,
+        seen_strip: Arc<Mutex<Vec<bool>>>,
+    }
+
+    #[corin::service_impl]
+    impl elfin_contracts::ProviderContract for FlakyListProvider {
+        async fn complete(
+            &self,
+            _call_ctx: corin::CallContext,
+            _req: elfin_ir::ProviderCallRequest,
+        ) -> Result<AssistantMessage, corin::core::ErrorPayload> {
+            Err(corin::core::ErrorPayload::new("unused"))
+        }
+
+        async fn list_models(
+            &self,
+            _call_ctx: corin::CallContext,
+        ) -> Result<Vec<elfin_ir::WireModelSummary>, corin::core::ErrorPayload> {
+            if self.fail_list.load(Ordering::SeqCst) {
+                return Err(corin::core::ErrorPayload::new(
+                    "transient list_models timeout",
+                ));
+            }
+            Ok(vec![elfin_ir::WireModelSummary {
+                alias: "nv".to_string(),
+                id: "no-vision".to_string(),
+                name: "no-vision".to_string(),
+                api: Api::OpenAiCompletions,
+                provider: "oai".to_string(),
+                base_url: "https://api.example.com/v1".to_string(),
+                reasoning: false,
+                context_window: 128_000,
+                max_tokens: 4_096,
+                cost: elfin_ir::ModelCost::default(),
+                compat: None,
+                is_default: true,
+            }])
+        }
+
+        async fn stream(
+            &self,
+            _call_ctx: corin::CallContext,
+            req: elfin_ir::ProviderCallRequest,
+            sink: corin::core::StreamSink,
+        ) -> Result<(), corin::core::ErrorPayload> {
+            let has_image = req.context.messages.iter().any(|m| match m {
+                Message::User { content, .. } => {
+                    content.iter().any(|c| matches!(c, UserContent::Image(_)))
+                }
+                _ => false,
+            });
+            self.seen_strip.lock().push(!has_image);
+            let msg = AssistantMessage {
+                content: vec![ContentBlock::Text {
+                    text: "ok".to_string(),
+                    phase: None,
+                    item_id: None,
+                    is_refusal: false,
+                }],
+                api: Api::OpenAiCompletions,
+                provider: "oai".to_string(),
+                model: "no-vision".to_string(),
+                usage: Usage {
+                    input: 100,
+                    output: 5,
+                    total_tokens: 105,
+                    ..Usage::default()
+                },
+                stop_reason: StopReason::Stop,
+                error_message: None,
+                response_id: None,
+                timestamp: 1,
+            };
+            let _ = sink
+                .send(
+                    serde_json::to_value(elfin_ir::AssistantMessageEvent::Done {
+                        reason: StopReason::Stop,
+                        message: msg,
+                    })
+                    .unwrap(),
+                )
+                .await;
+            sink.close();
+            Ok(())
+        }
+    }
+
+    struct FlakyProviderPlugin(Arc<FlakyListProvider>);
+    impl corin::core::Plugin for FlakyProviderPlugin {
+        fn name(&self) -> &'static str {
+            "test-flaky-list-provider"
+        }
+        fn provision(&self) -> Vec<String> {
+            vec![elfin_ir::PROVIDER_SERVICE_KEY.to_string()]
+        }
+        fn apply(
+            &self,
+            ctx: Ctx,
+            _config: corin::core::Config,
+        ) -> BoxFuture<corin::core::Result<()>> {
+            let provider = Arc::clone(&self.0);
+            Box::pin(async move {
+                let _ = elfin_contracts::ProviderContractService::provide(&ctx, provider)?;
+                Ok(())
+            })
+        }
+    }
+
+    let fail_list = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen_strip = Arc::new(Mutex::new(Vec::new()));
+    let provider = Arc::new(FlakyListProvider {
+        fail_list: Arc::clone(&fail_list),
+        seen_strip: Arc::clone(&seen_strip),
+    });
+
+    let app = App::new();
+    app.plugin(Arc::new(FlakyProviderPlugin(provider)), json!({}))
+        .await
+        .unwrap();
+
+    let store = Arc::new(InMemorySessionStore::new());
+    let mut initial_rec = elfin_ir::SessionRecoveryState::default();
+    initial_rec.mark_strip_images("oai:no-vision");
+    let uc = elfin_ir::UsageCheckpoint {
+        measured_prompt_tokens: 100,
+        authoritative_len: 1,
+        covered_until: 0,
+        pruned_until: 0,
+        compaction_level: 0,
+        request_fingerprint: elfin_ir::context_request_fingerprint(
+            Some("nv"),
+            None,
+            &[],
+            true,
+            false,
+        ),
+        prefix_fingerprint: 123,
+    };
+    store
+        .append(
+            "s-flaky",
+            0,
+            SessionAppend {
+                instance: None,
+                set_system_prompt: None,
+                messages: vec![Message::user_text("seed")],
+                set_compaction: None,
+                set_usage_checkpoint: Some(Some(uc)),
+                set_recovery: Some(initial_rec),
+            },
+        )
+        .await
+        .unwrap();
+
+    let engine = mount_engine(
+        &app,
+        EnginePlugin::new().with_session_store(Arc::clone(&store) as Arc<dyn SessionStore>),
+        allow_all_cfg(),
+    )
+    .await;
+
+    let img = UserContent::Image(ImageContent {
+        mime_type: "image/png".to_string(),
+        data: "iVBORw0KGgo=".to_string(),
+        is_url: false,
+    });
+
+    // Run 1 succeeds with list_models() healthy -> caches `oai:no-vision`.
+    let mut r1 = RunRequest::user_text("s-flaky", "turn1");
+    r1.input.push(img.clone());
+    r1.model = Some("nv".to_string());
+    assert_eq!(
+        engine.run(r1, None).await.unwrap().status,
+        RunStatus::Completed
+    );
+
+    // Now simulate transient list_models() failure on Run 2 -> must preserve `oai:no-vision`
+    // recovery flag and NOT wipe persisted recovery / UsageCheckpoint!
+    fail_list.store(true, Ordering::SeqCst);
+    let mut r2 = RunRequest::user_text("s-flaky", "turn2");
+    r2.input.push(img);
+    r2.model = Some("nv".to_string());
+    assert_eq!(
+        engine.run(r2, None).await.unwrap().status,
+        RunStatus::Completed
+    );
+
+    assert_eq!(
+        *seen_strip.lock(),
+        vec![true, true],
+        "images must stay stripped during transient list_models() failure"
+    );
+    let rec = store.load("s-flaky").await.unwrap().unwrap();
+    assert!(
+        rec.recovery.should_strip_images("oai:no-vision"),
+        "transient list_models() failure must NOT wipe persisted recovery state"
+    );
+    assert!(
+        rec.usage_checkpoint.is_some(),
+        "transient list_models() failure must NOT wipe UsageCheckpoint"
+    );
+    app.close().await;
+}

@@ -440,6 +440,37 @@ impl SessionJournal {
         let _ = self.flush_delta_with_ctx(&store_ctx).await;
     }
 
+    /// Best-effort terminal metadata-only flush for `recovery_dirty` (and any matching invalidated
+    /// `usage_checkpoint`) when a run terminates without committing new messages (e.g. a recovery
+    /// retry failed with cost cap, overflow exhaustion, or 429/5xx). Never flushes uncommitted
+    /// staged messages, preserving pure deferred append-only Turn-1 failure semantics.
+    pub(crate) async fn flush_recovery_terminal_best_effort(&mut self) {
+        if !self.recovery_dirty {
+            return;
+        }
+        let delta = SessionAppend {
+            instance: self.record.instance,
+            set_system_prompt: None,
+            messages: Vec::new(),
+            set_compaction: None,
+            set_usage_checkpoint: self
+                .usage_checkpoint_dirty
+                .then(|| self.record.usage_checkpoint.clone()),
+            set_recovery: Some(self.record.recovery.clone()),
+        };
+        let store_ctx = StoreCallCtx::terminal(&self.lifecycle_cancel);
+        if let Ok(new_version) = self
+            .store
+            .append_with_ctx(&self.session_id, self.persisted_version, delta, &store_ctx)
+            .await
+        {
+            self.persisted_version = new_version;
+            self.recovery_dirty = false;
+            self.usage_checkpoint_dirty = false;
+            self.coordinator.mark_session_persisted(&self.session_id);
+        }
+    }
+
     pub(crate) fn usage_checkpoint(&self) -> Option<&UsageCheckpoint> {
         self.record.usage_checkpoint.as_ref()
     }

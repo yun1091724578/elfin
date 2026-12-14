@@ -8,6 +8,7 @@
 
 pub mod approval;
 pub mod context;
+mod doom_loop;
 pub mod observer;
 pub mod tool;
 
@@ -29,7 +30,8 @@ pub use observer::{
     EVENT_AGENT_TURN_WITHDRAWN,
 };
 pub use tool::{
-    canonical_json_string, count_consecutive_identical_calls, AllowAllToolPolicy, ApprovalDecision,
+    canonical_json_string, count_consecutive_identical_calls,
+    count_consecutive_identical_calls_with_meta, AllowAllToolPolicy, ApprovalDecision,
     ApprovalProvider, GovernedToolPolicy, ToolCallContext, ToolDecision, ToolPolicy,
     TOOL_DENIED_PREFIX,
 };

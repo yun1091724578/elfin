@@ -171,8 +171,10 @@ impl CliService {
             .collect_provider_aliases(&next_effective, carry_for_next)
             .await?;
 
-        let prev_provider_cfg = build_live_provider_config(&prev_effective, &prev_aliases).ok();
-        let provider_cfg = build_live_provider_config(&next_effective, &next_aliases)?;
+        let ca_cert = self.config.ca_cert_path.as_deref();
+        let prev_provider_cfg =
+            build_live_provider_config(&prev_effective, &prev_aliases, ca_cert).ok();
+        let provider_cfg = build_live_provider_config(&next_effective, &next_aliases, ca_cert)?;
         let effective_model = provider_cfg
             .default_model
             .clone()

@@ -44,6 +44,8 @@ pub struct ContextView<'a> {
     pub tool_choice: Option<&'a ToolChoice>,
     pub compaction_level: u32,
     pub usage_checkpoint: Option<&'a UsageCheckpoint>,
+    pub strip_images: bool,
+    pub strip_reasoning: bool,
     pub ctx: &'a Ctx,
     pub cancel: &'a CancelToken,
 }
@@ -155,6 +157,8 @@ fn build_prepare_request(view: &ContextView<'_>) -> ContextPrepareRequest {
         tool_choice: view.tool_choice.cloned(),
         compaction_level: view.compaction_level,
         usage_checkpoint: view.usage_checkpoint.cloned(),
+        strip_images: view.strip_images,
+        strip_reasoning: view.strip_reasoning,
     }
 }
 

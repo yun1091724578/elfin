@@ -74,6 +74,13 @@ pub struct OpenAiCompat {
     /// OpenAI-compatible gateways that support sticky routing (e.g. `"x-session-id"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id_header: Option<String>,
+    /// Optional provider-specific body parameter name used to toggle reasoning/thinking on or off
+    /// on OpenAI-compatible endpoints:
+    /// - `"thinking"` emits a structured object `{ "type": "enabled" | "disabled" }` (Moonshot
+    ///   Kimi, Zhipu GLM, Volcano Ark, etc.).
+    /// - Any other name (e.g. `"enable_thinking"`) emits a boolean `true` / `false` (Qwen/vLLM).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_enable_param: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -93,6 +100,7 @@ impl Default for OpenAiCompat {
             supports_image_input: true,
             supports_temperature: true,
             session_id_header: None,
+            thinking_enable_param: None,
         }
     }
 }

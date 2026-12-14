@@ -1,9 +1,12 @@
 use crate::error::{ProviderError, ProviderErrorKind, Result};
 use crate::secret::SecretString;
-use crate::transport::{redact_headers, redact_url};
+use crate::transport::{
+    is_forbidden_global_extra_auth_header, is_forbidden_global_extra_header,
+    is_reserved_transport_header, redact_headers, redact_url,
+};
 use crate::types::{Api, Model, ModelCost, OpenAiCompat, RetryConfig, StreamLimits, TimeoutConfig};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 /// Configuration schema accepted by `ProviderPlugin` via Corin `Config`.
@@ -142,6 +145,9 @@ impl OpenAiCompatOverride {
         if let Some(v) = &self.session_id_header {
             out.session_id_header = Some(v.clone());
         }
+        if let Some(v) = &self.thinking_enable_param {
+            out.thinking_enable_param = Some(v.clone());
+        }
         out
     }
 
@@ -168,7 +174,7 @@ impl From<OpenAiCompat> for OpenAiCompatOverride {
             supports_image_input: Some(c.supports_image_input),
             supports_temperature: Some(c.supports_temperature),
             session_id_header: c.session_id_header,
-            thinking_enable_param: None,
+            thinking_enable_param: c.thinking_enable_param,
         }
     }
 }
@@ -254,7 +260,7 @@ pub fn validate_config_static(cfg: &ProviderPluginConfig) -> std::result::Result
         }
     }
 
-    validate_config_headers(&cfg.extra_headers, "extra_headers", &mut issues);
+    validate_global_extra_headers(&cfg.extra_headers, "extra_headers", &mut issues);
 
     for (prov_name, prov) in &cfg.providers {
         if !is_valid_http_base_url(&prov.base_url) {
@@ -298,6 +304,17 @@ pub fn validate_config_static(cfg: &ProviderPluginConfig) -> std::result::Result
                 ));
             }
         }
+        if let Some(param) = prov
+            .compat
+            .as_ref()
+            .and_then(|c| c.thinking_enable_param.as_deref())
+        {
+            validate_thinking_enable_param(
+                param,
+                &format!("providers.{prov_name}.compat.thinking_enable_param"),
+                &mut issues,
+            );
+        }
         validate_config_headers(
             &prov.headers,
             &format!("providers.{prov_name}.headers"),
@@ -337,16 +354,11 @@ pub fn validate_config_static(cfg: &ProviderPluginConfig) -> std::result::Result
             .as_ref()
             .and_then(|c| c.thinking_enable_param.as_deref())
         {
-            let trimmed = param.trim();
-            if trimmed.is_empty() {
-                issues.push(format!(
-                    "models.{alias}.compat.thinking_enable_param: must not be empty"
-                ));
-            } else if crate::executor_policy::RESERVED_EXTRA_BODY_KEYS.contains(&trimmed) {
-                issues.push(format!(
-                    "models.{alias}.compat.thinking_enable_param: cannot overwrite protocol-reserved field `{trimmed}`"
-                ));
-            }
+            validate_thinking_enable_param(
+                param,
+                &format!("models.{alias}.compat.thinking_enable_param"),
+                &mut issues,
+            );
         }
         validate_config_headers(&m.headers, &format!("models.{alias}.headers"), &mut issues);
 
@@ -433,15 +445,49 @@ fn validate_model_cost(cost: &ModelCost, prefix: &str, issues: &mut Vec<String>)
     }
 }
 
+fn validate_thinking_enable_param(param: &str, path: &str, issues: &mut Vec<String>) {
+    let trimmed = param.trim();
+    if trimmed.is_empty() {
+        issues.push(format!("{path}: must not be empty"));
+    } else if crate::executor_policy::RESERVED_EXTRA_BODY_KEYS.contains(&trimmed) {
+        issues.push(format!(
+            "{path}: cannot overwrite protocol-reserved field `{trimmed}`"
+        ));
+    }
+}
+
 fn validate_config_headers(
     headers: &BTreeMap<String, String>,
     prefix: &str,
     issues: &mut Vec<String>,
 ) {
+    validate_config_headers_inner(headers, prefix, false, issues);
+}
+
+fn validate_global_extra_headers(
+    headers: &BTreeMap<String, String>,
+    prefix: &str,
+    issues: &mut Vec<String>,
+) {
+    validate_config_headers_inner(headers, prefix, true, issues);
+}
+
+fn validate_config_headers_inner(
+    headers: &BTreeMap<String, String>,
+    prefix: &str,
+    forbid_auth: bool,
+    issues: &mut Vec<String>,
+) {
     for (k, v) in headers {
-        if crate::adapters::is_reserved_transport_header(k) {
+        if is_reserved_transport_header(k) {
             issues.push(format!(
                 "{prefix}.{k}: cannot overwrite reserved transport header"
+            ));
+            continue;
+        }
+        if forbid_auth && is_forbidden_global_extra_auth_header(k) {
+            issues.push(format!(
+                "{prefix}.{k}: global extra_headers cannot set auth header `{k}`"
             ));
             continue;
         }
@@ -568,13 +614,46 @@ pub(crate) fn expand_and_validate_headers(
     Ok(expanded)
 }
 
+/// Expand `${VAR}` placeholders and validate a global `extra_headers` map (lowercased keys,
+/// non-reserved transport & non-auth header names, safe HTTP header values).
+pub(crate) fn expand_and_validate_global_extra_headers(
+    headers: &BTreeMap<String, String>,
+    label: &str,
+) -> Result<BTreeMap<String, String>> {
+    let mut expanded = BTreeMap::new();
+    for (k, v) in headers {
+        if is_forbidden_global_extra_header(k) {
+            return Err(ProviderError::new(
+                ProviderErrorKind::Config,
+                format!(
+                    "{label} header error: global extra_headers cannot set reserved transport or auth header `{k}`"
+                ),
+            ));
+        }
+        let val = expand_env_vars(v)?;
+        crate::adapters::validate_custom_header(k, &val).map_err(|e| {
+            ProviderError::new(
+                ProviderErrorKind::Config,
+                format!("{label} header error: {}", e.message),
+            )
+        })?;
+        expanded.insert(k.to_ascii_lowercase(), val);
+    }
+    Ok(expanded)
+}
+
 /// Merge header layers in ascending precedence: global extra headers < provider headers < model own headers.
+/// Never allows auth/reserved headers from `global` to leak into `model.headers` or overwrite provider auth.
 pub(crate) fn merge_header_layers(
     global: &BTreeMap<String, String>,
     provider: Option<&BTreeMap<String, String>>,
     own: Option<&BTreeMap<String, String>>,
 ) -> BTreeMap<String, String> {
-    let mut merged = global.clone();
+    let mut merged: BTreeMap<String, String> = global
+        .iter()
+        .filter(|(k, _)| !is_forbidden_global_extra_header(k))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
     if let Some(p) = provider {
         merged.extend(p.iter().map(|(k, v)| (k.clone(), v.clone())));
     }
@@ -582,6 +661,188 @@ pub(crate) fn merge_header_layers(
         merged.extend(o.iter().map(|(k, v)| (k.clone(), v.clone())));
     }
     merged
+}
+
+#[derive(Clone)]
+pub(crate) struct ProviderKeyEntry {
+    pub(crate) secret: Option<SecretString>,
+    pub(crate) env_var: Option<String>,
+    /// Canonical endpoint (`scheme://host:port/path`) bound when configured via `apply_config`.
+    /// `None` only for explicit programmatic `register_api_key`.
+    pub(crate) bound_endpoint: Option<String>,
+}
+
+pub(crate) struct StagedConfig {
+    pub(crate) global_headers: BTreeMap<String, String>,
+    pub(crate) keys: BTreeMap<String, ProviderKeyEntry>,
+    pub(crate) removed_keys: BTreeSet<String>,
+    pub(crate) provider_endpoints: BTreeMap<String, String>,
+    pub(crate) provider_headers: BTreeMap<String, BTreeMap<String, String>>,
+    pub(crate) provider_compat: BTreeMap<String, Option<OpenAiCompat>>,
+    pub(crate) provider_api: BTreeMap<String, Api>,
+    pub(crate) provider_base_urls: BTreeMap<String, String>,
+    pub(crate) models: BTreeMap<String, Model>,
+    pub(crate) model_own_headers: BTreeMap<String, BTreeMap<String, String>>,
+    pub(crate) model_own_compat: BTreeMap<String, Option<OpenAiCompatOverride>>,
+    pub(crate) model_own_api: BTreeMap<String, Option<Api>>,
+    pub(crate) model_own_base_url: BTreeMap<String, Option<String>>,
+}
+
+/// Validate and stage a `ProviderPluginConfig` (expanding `${ENV_VAR}` placeholders) into pure
+/// registry deltas without mutating any live service state.
+pub(crate) fn stage_config(cfg: &ProviderPluginConfig) -> Result<StagedConfig> {
+    if let Err(issues) = validate_config_static(cfg) {
+        return Err(ProviderError::new(
+            ProviderErrorKind::Config,
+            format!("invalid provider config: {}", issues.join("; ")),
+        ));
+    }
+    let global_headers =
+        expand_and_validate_global_extra_headers(&cfg.extra_headers, "extra_headers")?;
+    let mut keys = BTreeMap::new();
+    let mut removed_keys = BTreeSet::new();
+    let mut provider_endpoints = BTreeMap::new();
+    let mut provider_headers = BTreeMap::new();
+    let mut provider_compat = BTreeMap::new();
+    let mut provider_api = BTreeMap::new();
+    let mut provider_base_urls = BTreeMap::new();
+
+    for (prov_name, prov) in &cfg.providers {
+        let endpoint = canonical_endpoint(&prov.base_url).ok_or_else(|| {
+            ProviderError::new(
+                ProviderErrorKind::Config,
+                format!("provider `{prov_name}` has invalid base_url"),
+            )
+        })?;
+        provider_endpoints.insert(prov_name.clone(), endpoint.clone());
+        provider_compat.insert(prov_name.clone(), prov.compat.clone());
+        provider_api.insert(prov_name.clone(), prov.api.clone());
+        provider_base_urls.insert(prov_name.clone(), prov.base_url.clone());
+        let expanded_headers =
+            expand_and_validate_headers(&prov.headers, &format!("provider `{prov_name}`"))?;
+        provider_headers.insert(prov_name.clone(), expanded_headers);
+        let secret = if let Some(raw_key) = &prov.api_key {
+            let expanded = expand_env_vars(raw_key)?;
+            if reqwest::header::HeaderValue::from_str(&expanded).is_err() {
+                return Err(ProviderError::new(
+                    ProviderErrorKind::Config,
+                    format!(
+                        "provider `{prov_name}` api_key contains invalid HTTP header characters"
+                    ),
+                ));
+            }
+            Some(SecretString::new(expanded))
+        } else {
+            None
+        };
+        let env_var = prov
+            .api_key_env
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string);
+        if secret.is_some() || env_var.is_some() {
+            keys.insert(
+                prov_name.clone(),
+                ProviderKeyEntry {
+                    secret,
+                    env_var,
+                    bound_endpoint: Some(endpoint),
+                },
+            );
+        } else {
+            removed_keys.insert(prov_name.clone());
+        }
+    }
+
+    let mut models = BTreeMap::new();
+    let mut model_own_headers = BTreeMap::new();
+    let mut model_own_compat = BTreeMap::new();
+    let mut model_own_api = BTreeMap::new();
+    let mut model_own_base_url = BTreeMap::new();
+
+    for (alias, m) in &cfg.models {
+        let prov = cfg.providers.get(&m.provider);
+        let api = m
+            .api
+            .clone()
+            .or_else(|| prov.map(|p| p.api.clone()))
+            .ok_or_else(|| {
+                ProviderError::new(
+                    ProviderErrorKind::Config,
+                    format!(
+                        "model `{alias}` references unknown provider `{}` without specifying `api`",
+                        m.provider
+                    ),
+                )
+            })?;
+        let base_url = m
+            .base_url
+            .clone()
+            .or_else(|| prov.map(|p| p.base_url.clone()))
+            .ok_or_else(|| {
+                ProviderError::new(
+                    ProviderErrorKind::Config,
+                    format!(
+                        "model `{alias}` references unknown provider `{}` without specifying `base_url`",
+                        m.provider
+                    ),
+                )
+            })?;
+
+        let own_headers = expand_and_validate_headers(&m.headers, &format!("model `{alias}`"))?;
+        let headers = merge_header_layers(
+            &global_headers,
+            provider_headers.get(&m.provider),
+            Some(&own_headers),
+        );
+        model_own_headers.insert(alias.clone(), own_headers);
+        model_own_compat.insert(alias.clone(), m.compat.clone());
+        model_own_api.insert(alias.clone(), m.api.clone());
+        model_own_base_url.insert(alias.clone(), m.base_url.clone());
+
+        let compat =
+            OpenAiCompatOverride::resolve(m.compat.as_ref(), prov.and_then(|p| p.compat.as_ref()));
+        let wire_id = m.id.clone().unwrap_or_else(|| alias.clone());
+        let name = m.name.clone().unwrap_or_else(|| wire_id.clone());
+
+        let default_reasoning = matches!(api, Api::AnthropicMessages);
+        let default_ctx_window = match api {
+            Api::AnthropicMessages => 200_000,
+            _ => 128_000,
+        };
+
+        let model = Model {
+            id: wire_id,
+            name,
+            api,
+            provider: m.provider.clone(),
+            base_url,
+            reasoning: m.reasoning.unwrap_or(default_reasoning),
+            context_window: m.context_window.unwrap_or(default_ctx_window),
+            max_tokens: m.max_tokens.unwrap_or(8_192),
+            cost: m.cost,
+            headers,
+            compat,
+        };
+        models.insert(alias.clone(), model);
+    }
+
+    Ok(StagedConfig {
+        global_headers,
+        keys,
+        removed_keys,
+        provider_endpoints,
+        provider_headers,
+        provider_compat,
+        provider_api,
+        provider_base_urls,
+        models,
+        model_own_headers,
+        model_own_compat,
+        model_own_api,
+        model_own_base_url,
+    })
 }
 
 /// Expand `${VAR}` references using `std::env::var`.

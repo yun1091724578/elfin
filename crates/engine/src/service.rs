@@ -58,7 +58,7 @@ pub struct EngineService {
     clock: Arc<dyn Clock>,
     run_id_gen: Arc<dyn RunIdGenerator>,
     policies: EnginePolicies,
-    compaction_usage: Mutex<HashMap<String, Usage>>,
+    compaction_usage: Arc<Mutex<HashMap<String, Usage>>>,
     pub(crate) run_prompt: Option<crate::RunPrompt>,
 }
 
@@ -130,6 +130,8 @@ impl EngineService {
             .fiber_opt()
             .map(|fiber| Arc::downgrade(&fiber))
             .unwrap_or_default();
+        let compaction_usage = Arc::new(Mutex::new(HashMap::new()));
+        let compaction_usage_for_release = Arc::clone(&compaction_usage);
         Ok(Self {
             ctx: ctx.clone(),
             owner_fiber,
@@ -140,15 +142,22 @@ impl EngineService {
                 let host = ctx.clone();
                 Arc::new(move |id, store| {
                     let host = host.clone();
+                    let compaction_usage = Arc::clone(&compaction_usage_for_release);
                     Box::pin(async move {
-                        crate::session_cleanup::release_session_resources(&host, &id, &store).await
+                        let res =
+                            crate::session_cleanup::release_session_resources(&host, &id, &store)
+                                .await;
+                        if res.is_ok() {
+                            compaction_usage.lock().remove(&id);
+                        }
+                        res
                     })
                 })
             })),
             clock,
             run_id_gen,
             policies,
-            compaction_usage: Mutex::new(HashMap::new()),
+            compaction_usage,
             run_prompt: None,
         })
     }
@@ -467,6 +476,16 @@ impl EngineService {
             Err(err) if err.kind == crate::error::EngineErrorKind::Cancelled => return Err(err),
             Err(_) => crate::tools::FrozenToolCatalog::empty(false),
         };
+        let (strip_images, strip_reasoning) =
+            resolved_model
+                .model_key
+                .as_deref()
+                .map_or((false, false), |key| {
+                    (
+                        record.recovery.should_strip_images(key),
+                        record.recovery.should_strip_reasoning(key),
+                    )
+                });
         let view = crate::policy::ContextView {
             session_id,
             run_id: "manual-compact",
@@ -483,6 +502,8 @@ impl EngineService {
             tool_choice: None,
             compaction_level: 0,
             usage_checkpoint: record.usage_checkpoint.as_ref(),
+            strip_images,
+            strip_reasoning,
             ctx: &self.ctx,
             cancel: &store_ctx.cancel,
         };
@@ -494,26 +515,24 @@ impl EngineService {
                     .saturating_add_assign(usage);
             }
             let summarizer_degraded = prepared.summarizer_degraded();
-            if prepared.decision.stage != CompactionStage::None || prepared.new_checkpoint.is_some()
-            {
-                let env = AgentEventEnvelope {
-                    v: AGENT_EVENT_SCHEMA_VERSION,
-                    seq: 1,
-                    ts_ms: self.clock.now_ms(),
-                    session_id: session_id.to_string(),
-                    run_id: "manual-compact".to_string(),
-                    event: AgentEvent::ContextCompacted {
-                        turn: 1,
-                        stage: prepared.decision.stage,
-                        cut_at: prepared.decision.cut_at,
-                        tokens_before: prepared.decision.tokens_before,
-                        tokens_after: prepared.decision.tokens_after,
-                        compaction_level: prepared.decision.compaction_level,
-                        summarizer_degraded,
-                    },
-                };
-                self.notify_compaction_observers(&env).await;
-            }
+            let compaction_event = (prepared.decision.stage != CompactionStage::None
+                || prepared.new_checkpoint.is_some())
+            .then(|| AgentEventEnvelope {
+                v: AGENT_EVENT_SCHEMA_VERSION,
+                seq: 1,
+                ts_ms: self.clock.now_ms(),
+                session_id: session_id.to_string(),
+                run_id: "manual-compact".to_string(),
+                event: AgentEvent::ContextCompacted {
+                    turn: 1,
+                    stage: prepared.decision.stage,
+                    cut_at: prepared.decision.cut_at,
+                    tokens_before: prepared.decision.tokens_before,
+                    tokens_after: prepared.decision.tokens_after,
+                    compaction_level: prepared.decision.compaction_level,
+                    summarizer_degraded,
+                },
+            });
             if let Some(cp) = prepared.new_checkpoint {
                 let delta = elfin_ir::SessionAppend {
                     instance: record.instance,
@@ -527,6 +546,9 @@ impl EngineService {
                     .store
                     .append_with_ctx(session_id, record.version, delta, &store_ctx)
                     .await?;
+                if let Some(env) = compaction_event.as_ref() {
+                    self.notify_compaction_observers(env).await;
+                }
                 let degraded_note = if summarizer_degraded {
                     ", summarizer degraded"
                 } else {
@@ -552,6 +574,9 @@ impl EngineService {
                     prepared.decision.tokens_after,
                     cp.covered_until
                 ));
+            }
+            if let Some(env) = compaction_event.as_ref() {
+                self.notify_compaction_observers(env).await;
             }
         }
         Ok(format!(
@@ -619,16 +644,21 @@ impl EngineService {
         if let Some(m) = matched {
             let mut context_window = (m.context_window > 0).then_some(m.context_window);
             let mut max_output_tokens = (m.max_tokens > 0).then_some(m.max_tokens);
-            let mut reasoning = m.reasoning;
+            let reasoning = m.reasoning;
             if context_window.is_none() || max_output_tokens.is_none() {
                 if let Some(spec) = elfin_ir::catalog::lookup_known_model(&m.id) {
                     context_window.get_or_insert(spec.context_window);
                     max_output_tokens.get_or_insert(spec.max_tokens);
-                    reasoning |= spec.reasoning;
                 }
             }
+            let model_key = if !m.provider.trim().is_empty() || !m.id.trim().is_empty() {
+                elfin_ir::SessionRecoveryState::model_key(&m.provider, &m.id)
+            } else {
+                elfin_ir::SessionRecoveryState::model_key("", &m.alias)
+            };
             return ResolvedCompactionModel {
                 alias: Some(m.alias.clone()),
+                model_key: Some(model_key),
                 context_window,
                 max_output_tokens,
                 reasoning,
@@ -647,8 +677,15 @@ impl EngineService {
         let known = hint
             .as_deref()
             .and_then(elfin_ir::catalog::lookup_known_model);
+        let fallback_key = last_assistant_model
+            .map(|(prov, id)| elfin_ir::SessionRecoveryState::model_key(prov, id))
+            .or_else(|| {
+                hint.as_deref()
+                    .map(|h| elfin_ir::SessionRecoveryState::model_key("", h))
+            });
         ResolvedCompactionModel {
             alias: hint,
+            model_key: fallback_key,
             context_window: known.map(|s| s.context_window),
             max_output_tokens: known.map(|s| s.max_tokens),
             reasoning: known.is_some_and(|s| s.reasoning),
@@ -945,6 +982,7 @@ impl EngineContract for EngineService {
 
 struct ResolvedCompactionModel {
     alias: Option<String>,
+    model_key: Option<String>,
     context_window: Option<u32>,
     max_output_tokens: Option<u32>,
     reasoning: bool,

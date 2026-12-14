@@ -5,6 +5,7 @@ pub mod openai_responses;
 use crate::error::{ProviderError, ProviderErrorKind, Result};
 use crate::secret::SecretString;
 use crate::sse::SseEvent;
+pub(crate) use crate::transport::is_reserved_transport_header;
 use crate::transport::{redact_headers, redact_url};
 use crate::types::{
     Api, AssistantMessage, AssistantMessageEvent, Context, Model, StreamOptions, ToolChoice,
@@ -13,29 +14,6 @@ use crate::types::{
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fmt;
-
-/// Transport-framing and hop-by-hop HTTP headers that callers/configs may never overwrite via
-/// custom `headers` maps (prevents Host spoofing, request smuggling, proxy-auth tampering, and
-/// breaking SSE content negotiation).
-pub(crate) const RESERVED_TRANSPORT_HEADERS: &[&str] = &[
-    "host",
-    "content-length",
-    "transfer-encoding",
-    "connection",
-    "te",
-    "upgrade",
-    "keep-alive",
-    "proxy-connection",
-    "proxy-authorization",
-    "content-type",
-    "accept",
-];
-
-pub(crate) fn is_reserved_transport_header(name: &str) -> bool {
-    RESERVED_TRANSPORT_HEADERS
-        .iter()
-        .any(|reserved| name.eq_ignore_ascii_case(reserved))
-}
 
 /// Validate a custom HTTP header name and value without echoing sensitive header values in errors.
 pub(crate) fn validate_custom_header(name: &str, value: &str) -> Result<()> {
