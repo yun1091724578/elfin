@@ -107,6 +107,7 @@ pub struct HeaderState {
     pub isolated_tools: bool,
     pub read_only: bool,
     pub permission_mode: Option<elfin_ir::PermissionMode>,
+    pub ca_cert: Option<(String, elfin_provider::CaCertSource)>,
     pub total_turns: u32,
     pub total_in: u64,
     pub total_out: u64,
@@ -206,6 +207,13 @@ impl Renderer {
                 self.io.write_out(&format!(
                     "elfin cli | model={model} | session={session_id} | perm={perm} | workspace={ws}{iso}{ro}\n"
                 ));
+                if let Some((path, src)) = &state.ca_cert {
+                    let clean_ca = sanitize_terminal_text(path);
+                    self.io.write_out(&format!(
+                        "  [tls] custom CA: {clean_ca} (source: {})\n",
+                        src.label()
+                    ));
+                }
                 self.io.write_out(
                     "Commands: /help | /expand | /permissions | /settings | /model <id> | /thinking | /mode <tui|cli|auto> | /clear | /new | /sessions | /fork <id> | /delete <id> | /exit\n\n",
                 );
@@ -241,9 +249,17 @@ impl Renderer {
                 let line1 = crate::tool_display::clamp_banner_line(&line1, max_inner);
                 let line2 = crate::tool_display::clamp_banner_line(&line2, max_inner);
                 let line3 = crate::tool_display::clamp_banner_line(line3, max_inner);
+                let ca_line = state.ca_cert.as_ref().map(|(path, src)| {
+                    let clean_ca = sanitize_terminal_text(path);
+                    crate::tool_display::clamp_banner_line(
+                        &format!("custom CA: {clean_ca} (source: {})", src.label()),
+                        max_inner,
+                    )
+                });
                 let width = display_width(&line1)
                     .max(display_width(&line2))
                     .max(display_width(&line3))
+                    .max(ca_line.as_deref().map(display_width).unwrap_or(0))
                     .max(display_width(title))
                     + 2;
                 let top_fill = width.saturating_sub(display_width(title));
@@ -257,6 +273,9 @@ impl Renderer {
                 self.io.write_out("\n");
                 self.io.write_out(&self.style("1;36", &top));
                 self.io.write_out(&pad(&line1));
+                if let Some(ca) = &ca_line {
+                    self.io.write_out(&self.style("33", &pad(ca)));
+                }
                 self.io.write_out(&self.style("2", &pad(&line2)));
                 self.io.write_out(&self.style("2", &pad(&line3)));
                 self.io.write_out(&self.style("1;36", &bot));

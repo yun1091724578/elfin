@@ -1,11 +1,14 @@
 mod rate_limit;
-mod tls;
+pub mod tls;
 
 pub use rate_limit::{
     parse_retry_after, parse_retry_after_headers, parse_retry_after_headers_for_status,
     parse_retry_after_ms, parse_rfc3339_timestamp, parse_vendor_duration,
 };
-pub use tls::{parse_pem_certificates, resolve_ca_cert_path, MAX_CA_CERT_BYTES};
+pub use tls::{
+    parse_pem_certificates, resolve_ca_cert_path, resolve_ca_cert_path_with,
+    resolve_ca_cert_with_source, resolve_ca_cert_with_source_from, CaCertSource, MAX_CA_CERT_BYTES,
+};
 
 use crate::error::{ProviderError, ProviderErrorKind, Result};
 use async_trait::async_trait;
@@ -445,8 +448,13 @@ impl From<RecordedError> for ProviderError {
     }
 }
 
-/// A single recorded wire-level HTTP/SSE exchange (request & response secrets redacted,
-/// transport send/stream errors preserved for faithful replay).
+/// A single recorded wire-level HTTP/SSE exchange.
+///
+/// Request URL, request/response headers, and JSON string leaves inside `request_body` are
+/// secret-redacted at recording time. Raw SSE response `chunks` are kept verbatim for lossless
+/// deterministic wire replay (and transport send/stream errors are preserved); call
+/// [`TapeEntry::redact_for_export`] to scrub response chunks and error strings before exporting
+/// or sharing a tape.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TapeEntry {
     pub url: String,
@@ -464,14 +472,74 @@ pub struct TapeEntry {
     pub stream_error: Option<RecordedError>,
 }
 
+impl TapeEntry {
+    /// Return a scrubbed copy suitable for external export or bug reports: redacts URL,
+    /// request/response headers, `request_body` JSON string leaves, response wire `chunks`,
+    /// and any recorded error messages via `elfin_ir::redact_secrets_in_text`.
+    pub fn redact_for_export(&self) -> Self {
+        let scrub_err = |err: &RecordedError| {
+            let mut copy = err.clone();
+            copy.message = elfin_ir::redact_secrets_in_text(&copy.message);
+            copy
+        };
+        Self {
+            url: redact_url(&self.url),
+            request_headers: redact_headers(&self.request_headers),
+            request_body: redact_request_body(&self.request_body),
+            status: self.status,
+            response_headers: redact_headers(&self.response_headers),
+            chunks: self
+                .chunks
+                .iter()
+                .map(|c| {
+                    let text = String::from_utf8_lossy(c);
+                    elfin_ir::redact_secrets_in_text(&text).into_bytes()
+                })
+                .collect(),
+            send_error: self.send_error.as_ref().map(scrub_err),
+            stream_error: self.stream_error.as_ref().map(scrub_err),
+        }
+    }
+}
+
 pub(crate) use elfin_ir::redact::{redact_headers, redact_url};
+
+fn redact_json_string_leaves(val: &mut serde_json::Value) {
+    match val {
+        serde_json::Value::String(s) => {
+            *s = elfin_ir::redact_secrets_in_text(s);
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                redact_json_string_leaves(item);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for value in map.values_mut() {
+                redact_json_string_leaves(value);
+            }
+        }
+        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {}
+    }
+}
+
+fn redact_request_body(raw: &str) -> String {
+    if let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(raw) {
+        redact_json_string_leaves(&mut parsed);
+        if let Ok(serialized) = serde_json::to_string(&parsed) {
+            return serialized;
+        }
+    }
+    elfin_ir::redact_secrets_in_text(raw)
+}
 
 /// Default maximum response bytes recorded per `TapeEntry` (64 MiB) to prevent OOM on
 /// unbounded heartbeat/comment floods.
 pub const DEFAULT_MAX_TAPE_ENTRY_BYTES: usize = 64 * 1024 * 1024;
 
-/// Wraps any `HttpTransport` and records exact request payloads, redacted headers,
-/// raw response byte chunks, and transport failures for debugging or deterministic replay.
+/// Wraps any `HttpTransport` and records secret-redacted URLs, headers, and `request_body`
+/// JSON string leaves alongside verbatim wire response byte chunks and transport failures for
+/// debugging or deterministic replay.
 pub struct TapeRecorder {
     inner: Arc<dyn HttpTransport>,
     entries: Arc<Mutex<Vec<TapeEntry>>>,
@@ -524,10 +592,11 @@ impl HttpTransport for TapeRecorder {
                 None
             } else {
                 let idx = guard.len();
+                let raw_body = String::from_utf8_lossy(&request.body);
                 guard.push(TapeEntry {
                     url: redact_url(&request.url),
                     request_headers: redact_headers(&request.headers),
-                    request_body: String::from_utf8_lossy(&request.body).into_owned(),
+                    request_body: redact_request_body(&raw_body),
                     status: 0,
                     response_headers: BTreeMap::new(),
                     chunks: Vec::new(),

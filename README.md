@@ -77,7 +77,7 @@ $plan.files | ConvertTo-Json -Depth 8
 
 - **`auto`（默认）**：自动放行只读工具、工作区内文件编辑与已验证的只读命令；灰区命令/后台进程由 L1 模型风险分类器实时判别，高风险或分类器异常时 fail-closed 退回人工审批；
 - **`accept-edits`**：自动放行工作区内文件编辑与只读工具，其余写/删除/命令操作均弹人工审批；
-- **`bypass`（`--permission-mode bypass` / `--dangerously-skip-permissions`）**：跳过人工审批，但仍保留防系统销毁与敏感凭据路径硬底线。
+- **`bypass`（`--permission-mode bypass` / `--dangerously-skip-permissions`）**：跳过人工审批，仍保留针对直接文件路径与显式命令模式的词法硬底线（防系统销毁、下载直管解释器与敏感凭据路径）；若需隔离任意子进程或解释器（如 `python -c`、`node -e`）访问宿主凭据，必须使用 `--sandbox`（OS 沙箱）。
 
 底层 `EnginePluginConfig` 仍默认 `ApprovalMode::FailClosedWrites`、`ToolsPluginConfig` 默认 `enable_shell: false`；交互式 `elfin` CLI 默认开启工作区工具与 `shell`，并可在运行期按 `Shift+Tab`、`/permissions` 或审批弹窗快捷项（`e`/`b`）实时切换模式。通过独立二进制 `elfin`（`elfin-cli` / `cli@1`）运行（TTY 自动启用 ANSI TUI，管道/脚本自动切换纯文本 CLI 或 `--json` NDJSON）：
 

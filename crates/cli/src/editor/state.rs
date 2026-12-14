@@ -610,15 +610,12 @@ pub fn append_history_sync(path: &Path, entry: &str) {
     if !should_record_history(entry) {
         return;
     }
+    let scrubbed = elfin_ir::redact_secrets_in_text(entry.trim());
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        let _ = std::fs::create_dir_all(parent);
+        let _ = elfin_fs::create_private_dir_all(parent);
     }
-    if let Ok(encoded) = serde_json::to_string(entry.trim()) {
-        if let Ok(mut file) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-        {
+    if let Ok(encoded) = serde_json::to_string(&scrubbed) {
+        if let Ok(mut file) = elfin_fs::open_private_append(path) {
             let _ = writeln!(file, "{encoded}");
         }
     }

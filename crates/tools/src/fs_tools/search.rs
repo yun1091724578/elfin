@@ -121,11 +121,6 @@ fn exec_search_files_inner(
         Ok(p) => p,
         Err(e) => return Ok(ToolExecutionOutput::err_text(e.to_string())),
     };
-    if sandbox.is_sensitive_canonical(&start_path) {
-        return Ok(ToolExecutionOutput::err_text(format!(
-            "access to protected path `{start_raw}` is blocked by sensitive-file policy"
-        )));
-    }
     let max_results = parsed
         .max_results
         .unwrap_or(if parsed.test_symbols.is_some() {

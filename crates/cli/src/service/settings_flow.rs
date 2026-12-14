@@ -268,7 +268,26 @@ impl CliService {
         (preset.name().to_string(), api, base_url, key_desc, model)
     }
 
+    pub(crate) fn format_ca_cert_setting(
+        resolved: Option<(std::path::PathBuf, elfin_provider::CaCertSource)>,
+    ) -> String {
+        match resolved {
+            Some((path, src)) => format!("{} ({})", path.display(), src.label()),
+            None => "(system default)".to_string(),
+        }
+    }
+
     pub(crate) fn format_settings_summary(&self, settings: &CliSettings) -> String {
+        let resolved_ca =
+            elfin_provider::resolve_ca_cert_with_source(self.config.ca_cert_path.as_deref());
+        self.format_settings_summary_with_ca(settings, resolved_ca)
+    }
+
+    pub(crate) fn format_settings_summary_with_ca(
+        &self,
+        settings: &CliSettings,
+        resolved_ca: Option<(std::path::PathBuf, elfin_provider::CaCertSource)>,
+    ) -> String {
         let (provider_name, api, base_url, key_desc, model) =
             self.redacted_settings_fields(settings);
         let path = sanitize_terminal_text(
@@ -282,8 +301,9 @@ impl CliService {
         let base_url = sanitize_terminal_text(&base_url);
         let key_desc = sanitize_terminal_text(&key_desc);
         let model = sanitize_terminal_text(&model);
+        let ca_desc = sanitize_terminal_text(&Self::format_ca_cert_setting(resolved_ca));
         format!(
-            "settings ({path}):\n  provider: {provider_name}\n  api:      {api}\n  base_url: {base_url}\n  api_key:  {key_desc}\n  model:    {model}\n\n\
+            "settings ({path}):\n  provider: {provider_name}\n  api:      {api}\n  base_url: {base_url}\n  api_key:  {key_desc}\n  model:    {model}\n  ca_cert:  {ca_desc}\n\n\
             Usage (changes apply immediately and save to settings.json):\n  \
             /settings setup                  Interactive wizard (base_url, api_key, model)\n  \
             /settings base_url <url>         Set API base URL\n  \
@@ -578,6 +598,13 @@ impl CliService {
                     if renderer.mode() == ResolvedUiMode::Json {
                         let (provider, api, base_url, api_key, model) =
                             self.redacted_settings_fields(&display_settings);
+                        let resolved_ca = elfin_provider::resolve_ca_cert_with_source(
+                            self.config.ca_cert_path.as_deref(),
+                        );
+                        let ca_cert = resolved_ca
+                            .as_ref()
+                            .map(|(p, _)| p.to_string_lossy().into_owned());
+                        let ca_cert_source = resolved_ca.as_ref().map(|(_, s)| s.label());
                         let line = serde_json::json!({
                             "type": "cli_settings",
                             "provider": provider,
@@ -585,6 +612,8 @@ impl CliService {
                             "base_url": base_url,
                             "api_key": api_key,
                             "model": model,
+                            "ca_cert": ca_cert,
+                            "ca_cert_source": ca_cert_source,
                         })
                         .to_string();
                         self.io.write_err(&format!("{line}\n"));
@@ -762,5 +791,38 @@ impl CliService {
             }
             Err(e) => renderer.render_error(&e),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use elfin_provider::CaCertSource;
+    use std::path::PathBuf;
+
+    #[test]
+    fn n3_format_ca_cert_setting_surfaces_all_sources_and_default() {
+        assert_eq!(CliService::format_ca_cert_setting(None), "(system default)");
+        assert_eq!(
+            CliService::format_ca_cert_setting(Some((
+                PathBuf::from("/corp/root.pem"),
+                CaCertSource::Explicit
+            ))),
+            "/corp/root.pem (--ca-cert)"
+        );
+        assert_eq!(
+            CliService::format_ca_cert_setting(Some((
+                PathBuf::from("/env/elfin.pem"),
+                CaCertSource::ElfinCaCertEnv
+            ))),
+            "/env/elfin.pem (ELFIN_CA_CERT)"
+        );
+        assert_eq!(
+            CliService::format_ca_cert_setting(Some((
+                PathBuf::from("/ambient/ssl.pem"),
+                CaCertSource::SslCertFileEnv
+            ))),
+            "/ambient/ssl.pem (SSL_CERT_FILE)"
+        );
     }
 }

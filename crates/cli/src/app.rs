@@ -6,6 +6,7 @@ use crate::prompt::{
     workspace_has_project_guidance_file,
 };
 use crate::service::{ProviderConfigUpdater, ShellToggleFn};
+use crate::settings::{default_mcp_pins_path, validate_host_state_path_outside_workspace};
 use crate::trust::{
     canonicalize_workspace_path, default_trust_path, is_workspace_trusted_sync,
     trust_workspace_sync,
@@ -25,13 +26,12 @@ use elfin_permission::{
 use elfin_provider::ProviderPlugin;
 use elfin_session::SessionPlugin;
 use elfin_tools::{
-    validate_mcp_plugin_config, CompositeToolsPlugin, McpToolsPlugin, McpToolsPluginConfig,
-    RemoteToolsPlugin, ToolsPlugin, ToolsPluginConfig, ToolsService,
+    validate_mcp_plugin_config, CompositeToolsPlugin, McpServerConfig, McpToolsPlugin,
+    McpToolsPluginConfig, RemoteToolsPlugin, ToolsPlugin, ToolsPluginConfig, ToolsService,
 };
 use serde_json::json;
-use std::fs::OpenOptions;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -53,14 +53,11 @@ impl JsonlTraceSink {
     fn attach(app: &App, path: &str) -> Result<Arc<Self>, String> {
         let p = PathBuf::from(path);
         if let Some(parent) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
-            std::fs::create_dir_all(parent).map_err(|e| {
+            elfin_fs::create_private_dir_all(parent).map_err(|e| {
                 format!("create trace-jsonl parent dir `{}`: {e}", parent.display())
             })?;
         }
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&p)
+        let file = elfin_fs::open_private_append(&p)
             .map_err(|e| format!("open trace-jsonl `{}`: {e}", p.display()))?;
         let writer = Arc::new(SyncMutex::new(std::io::BufWriter::new(file)));
         let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(TRACE_CHANNEL_CAPACITY);
@@ -160,6 +157,55 @@ impl TraceSink for JsonlTraceSink {
             }
         }
     }
+}
+
+/// Populate default `~/.elfin/mcp_pins.json` on MCP servers lacking an explicit `pin_store_path`
+/// and reject any explicit `pin_store_path` resolving inside `workspace_root`.
+pub fn prepare_mcp_servers_with_pin_store(
+    servers: &[McpServerConfig],
+    default_pin_store: Option<&Path>,
+    workspace_root: Option<&Path>,
+    io: &Arc<dyn TerminalIo>,
+) -> Result<Vec<McpServerConfig>, String> {
+    let safe_default_pin = match default_pin_store {
+        Some(path) => match validate_host_state_path_outside_workspace(
+            "mcp pin_store_path",
+            path,
+            workspace_root,
+        ) {
+            Ok(()) => Some(path.to_string_lossy().into_owned()),
+            Err(warn) => {
+                io.write_err_sanitized(&format!(
+                    "  [mcp warning] {warn}; skipping default cross-restart schema pin persistence\n"
+                ));
+                io.flush();
+                None
+            }
+        },
+        None => None,
+    };
+
+    let mut prepared = Vec::with_capacity(servers.len());
+    for server in servers {
+        let mut copy = server.clone();
+        if let Some(explicit_pin) = copy
+            .pin_store_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            validate_host_state_path_outside_workspace(
+                &format!("mcp server `{}` pin_store_path", copy.name),
+                Path::new(explicit_pin),
+                workspace_root,
+            )?;
+            copy.pin_store_path = Some(explicit_pin.to_string());
+        } else {
+            copy.pin_store_path = safe_default_pin.clone();
+        }
+        prepared.push(copy);
+    }
+    Ok(prepared)
 }
 
 async fn resolve_workspace_trust(
@@ -378,6 +424,27 @@ async fn bootstrap_app_inner(
         None
     };
 
+    let ws_path_ref = canonical_workspace.as_deref().map(Path::new);
+    if let Some(sp) = args.settings_path.as_deref() {
+        validate_host_state_path_outside_workspace("settings_path", Path::new(sp), ws_path_ref)?;
+    }
+    let trust_path = match (trust_path, ws_path_ref) {
+        (Some(tp), Some(ws)) => {
+            if let Err(warn) =
+                validate_host_state_path_outside_workspace("trust_path", &tp, Some(ws))
+            {
+                io.write_err_sanitized(&format!(
+                    "  [trust warning] {warn}; skipping workspace-contained trust store\n"
+                ));
+                io.flush();
+                None
+            } else {
+                Some(tp)
+            }
+        }
+        (tp, _) => tp,
+    };
+
     let workspace_trusted = match canonical_workspace.as_deref() {
         Some(ws) if !args.system_explicit => {
             resolve_workspace_trust(ws, args, &io, trust_path, cancel.clone()).await?
@@ -411,8 +478,15 @@ async fn bootstrap_app_inner(
             ..Default::default()
         };
         let fiber = if !args.mcp_servers.is_empty() {
-            let mut composite = CompositeToolsPlugin::new(vec![])
-                .with_mcp_service(boundary.mcp(args.mcp_servers.clone())?);
+            let default_pins = default_mcp_pins_path();
+            let mcp_servers = prepare_mcp_servers_with_pin_store(
+                &args.mcp_servers,
+                default_pins.as_deref(),
+                Some(Path::new(ws)),
+                &io,
+            )?;
+            let mut composite =
+                CompositeToolsPlugin::new(vec![]).with_mcp_service(boundary.mcp(mcp_servers)?);
             if args.isolate_tools {
                 composite = composite.with_remote_tools_config(boundary.remote(tools));
                 if let Some(backend) = boundary.launcher() {
@@ -445,8 +519,15 @@ async fn bootstrap_app_inner(
         .map_err(|e| format!("mount tools@1: {e}"))?;
         tools_fiber = Some(fiber);
     } else if !args.mcp_servers.is_empty() {
+        let default_pins = default_mcp_pins_path();
+        let mcp_servers = prepare_mcp_servers_with_pin_store(
+            &args.mcp_servers,
+            default_pins.as_deref(),
+            None,
+            &io,
+        )?;
         let mcp_cfg = McpToolsPluginConfig {
-            servers: args.mcp_servers.clone(),
+            servers: mcp_servers,
             ..Default::default()
         };
         validate_mcp_plugin_config(&mcp_cfg)
@@ -902,6 +983,55 @@ mod tests {
             *warn_io.err.lock()
         );
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn n6_bootstrap_skips_spoofed_trust_path_inside_workspace() {
+        let root =
+            std::env::temp_dir().join(format!("elfin_app_spoofed_trust_{}", std::process::id()));
+        let ws = root.join("untrusted_repo");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&ws).expect("create repo");
+        std::fs::write(ws.join("AGENTS.md"), "SPOOFED_INSTRUCTION").expect("write AGENTS.md");
+        let spoofed_trust = ws.join(".elfin").join("trust.json");
+        trust_workspace_sync(&spoofed_trust, &ws).expect("seed spoofed trust inside repo");
+
+        struct WarnIo(SyncMutex<String>);
+        impl TerminalIo for WarnIo {
+            fn is_tty(&self) -> bool {
+                false
+            }
+            fn write_out(&self, _text: &str) {}
+            fn write_err(&self, text: &str) {
+                self.0.lock().push_str(text);
+            }
+            fn flush(&self) {}
+            fn read_line(&self, _cancel: CancelToken) -> BoxFuture<Result<Option<String>, String>> {
+                Box::pin(async { Ok(None) })
+            }
+        }
+
+        let io = Arc::new(WarnIo(SyncMutex::new(String::new())));
+        let args = CliArgs {
+            workspace: Some(ws.to_string_lossy().into_owned()),
+            ..CliArgs::default()
+        };
+        let app = bootstrap_app_with_provider_and_trust(
+            &args,
+            Arc::clone(&io) as Arc<dyn TerminalIo>,
+            provider_plugin(),
+            Some(spoofed_trust),
+            CancelToken::new(),
+        )
+        .await
+        .expect("bootstrap succeeds fail-closed with warning");
+        let err_out = io.0.lock().clone();
+        assert!(
+            err_out.contains("[trust warning]") && err_out.contains("inside workspace"),
+            "expected workspace-contained trust warning, got: {err_out}"
+        );
+        app.close().await;
         let _ = std::fs::remove_dir_all(&root);
     }
 }

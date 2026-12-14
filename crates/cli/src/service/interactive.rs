@@ -11,6 +11,75 @@ use crate::render::{HeaderState, Renderer};
 use corin::core::{run_blocking_io, CancelToken};
 use elfin_engine::{RunRequest, UserContent};
 
+/// Maximum output bytes attached to the next prompt from a `!cmd` local quick shell run (32 KiB).
+pub(crate) const MAX_LOCAL_SHELL_ATTACH_BYTES: usize = 32 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LocalShellAttachment {
+    pub(crate) text: String,
+    pub(crate) secrets_redacted: bool,
+    pub(crate) truncated: bool,
+}
+
+fn floor_char_boundary(s: &str, idx: usize) -> usize {
+    let mut i = idx.min(s.len());
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+fn ceil_char_boundary(s: &str, idx: usize) -> usize {
+    let mut i = idx.min(s.len());
+    while i < s.len() && !s.is_char_boundary(i) {
+        i += 1;
+    }
+    i
+}
+
+fn cap_head_tail_utf8(text: &str, max_bytes: usize) -> (String, bool) {
+    if text.len() <= max_bytes {
+        return (text.to_string(), false);
+    }
+    if max_bytes < 64 {
+        let end = floor_char_boundary(text, max_bytes);
+        return (text[..end].to_string(), true);
+    }
+    let marker_reserve = 64usize;
+    let budget = max_bytes.saturating_sub(marker_reserve);
+    let head_budget = budget / 2;
+    let tail_budget = budget - head_budget;
+    let head_end = floor_char_boundary(text, head_budget);
+    let tail_start = ceil_char_boundary(text, text.len().saturating_sub(tail_budget));
+    let omitted = tail_start.saturating_sub(head_end);
+    (
+        format!(
+            "{}\n... [truncated {omitted} bytes] ...\n{}",
+            &text[..head_end],
+            &text[tail_start..]
+        ),
+        true,
+    )
+}
+
+/// Redact secrets from both `cmd` and `output` and cap attached output bytes before injecting
+/// local `!cmd` shell context into the next LLM turn.
+pub(crate) fn format_local_shell_attachment(
+    cmd: &str,
+    output: &str,
+    max_output_bytes: usize,
+) -> LocalShellAttachment {
+    let redacted_cmd = elfin_ir::redact_secrets_in_text(cmd);
+    let redacted_output = elfin_ir::redact_secrets_in_text(output);
+    let secrets_redacted = redacted_cmd != cmd || redacted_output != output;
+    let (capped_output, truncated) = cap_head_tail_utf8(&redacted_output, max_output_bytes);
+    LocalShellAttachment {
+        text: format!("$ {redacted_cmd}\n{capped_output}"),
+        secrets_redacted,
+        truncated,
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 enum PermissionAction {
     SetMode(PermissionMode),
@@ -161,6 +230,9 @@ impl CliService {
         let perm_mode = self
             .permission_snapshot(&renderer, &mut permission_error)
             .await;
+        let ca_cert =
+            elfin_provider::resolve_ca_cert_with_source(self.config.ca_cert_path.as_deref())
+                .map(|(path, src)| (path.to_string_lossy().into_owned(), src));
         let mut header = HeaderState {
             model: current_model.clone(),
             session_id: session_id.clone(),
@@ -169,6 +241,7 @@ impl CliService {
             isolated_tools: self.config.isolated_tools,
             read_only: self.config.read_only,
             permission_mode: perm_mode,
+            ca_cert,
             total_turns: 0,
             total_in: 0,
             total_out: 0,
@@ -324,7 +397,7 @@ impl CliService {
                 continue;
             }
             if should_record_history(trimmed) {
-                history.push(trimmed.to_string());
+                history.push(elfin_ir::redact_secrets_in_text(trimmed));
             }
             if let Some(hp) = history_path.clone() {
                 let entry = trimmed.to_string();
@@ -537,16 +610,36 @@ impl CliService {
                         .await;
                         match shell_res {
                             Ok(output) => {
-                                let body = format!("$ {cmd}\n{output}");
+                                let display_body = format!("$ {cmd}\n{output}");
                                 if renderer.mode() != ResolvedUiMode::Json {
-                                    self.io.write_out_sanitized(&format!("{body}\n"));
+                                    self.io.write_out_sanitized(&format!("{display_body}\n"));
                                     self.io.flush();
                                 }
                                 if inject_context {
-                                    view.pending.push(body);
-                                    renderer.render_info(
-                                        "attached command output to next prompt (use `!!cmd` for local-only)",
+                                    let attachment = format_local_shell_attachment(
+                                        &cmd,
+                                        &output,
+                                        MAX_LOCAL_SHELL_ATTACH_BYTES,
                                     );
+                                    view.pending.push(attachment.text);
+                                    let notice = match (
+                                        attachment.secrets_redacted,
+                                        attachment.truncated,
+                                    ) {
+                                        (true, true) => {
+                                            "attached command output to next prompt (secrets redacted and output truncated before attaching to next turn; use `!!cmd` for local-only)"
+                                        }
+                                        (true, false) => {
+                                            "attached command output to next prompt (secrets redacted before attaching to next turn; use `!!cmd` for local-only)"
+                                        }
+                                        (false, true) => {
+                                            "attached command output to next prompt (output truncated before attaching to next turn; use `!!cmd` for local-only)"
+                                        }
+                                        (false, false) => {
+                                            "attached command output to next prompt (use `!!cmd` for local-only)"
+                                        }
+                                    };
+                                    renderer.render_info(notice);
                                 }
                             }
                             Err(_) if interrupted && !interactive_cancel.is_cancelled() => {
@@ -907,5 +1000,39 @@ impl CliService {
             }
         }
         renderer.render_info(&lines.join("\n"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn m3_local_shell_attachment_redacts_cmd_and_output_and_caps_utf8_size() {
+        let cmd = "curl -H 'Authorization: Bearer tok_secret_1234567890' https://alice:pw@api.local/v1?key=xyz";
+        let output = "API_KEY=sk-proj-1234567890abcdef123456\nsafe output line";
+        let att = format_local_shell_attachment(cmd, output, MAX_LOCAL_SHELL_ATTACH_BYTES);
+        assert!(att.secrets_redacted);
+        assert!(!att.truncated);
+        assert!(!att.text.contains("tok_secret_1234567890"));
+        assert!(!att.text.contains("alice:pw"));
+        assert!(!att.text.contains("sk-proj-1234567890abcdef123456"));
+        assert!(att.text.contains("safe output line"));
+
+        // Oversized multi-byte UTF-8 output is capped via head+tail truncation without panicking.
+        let huge = format!("HEAD_MARKER_{}_TAIL_MARKER", "中".repeat(20_000));
+        let capped = format_local_shell_attachment("echo big", &huge, MAX_LOCAL_SHELL_ATTACH_BYTES);
+        assert!(!capped.secrets_redacted);
+        assert!(capped.truncated);
+        assert!(capped.text.contains("HEAD_MARKER_"));
+        assert!(capped.text.contains("_TAIL_MARKER"));
+        assert!(capped.text.contains("truncated"));
+        let (_, attached_out) = capped.text.split_once('\n').expect("cmd + output newline");
+        assert!(
+            attached_out.len() <= MAX_LOCAL_SHELL_ATTACH_BYTES,
+            "attached output {} exceeds cap {}",
+            attached_out.len(),
+            MAX_LOCAL_SHELL_ATTACH_BYTES
+        );
     }
 }

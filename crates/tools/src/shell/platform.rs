@@ -453,6 +453,56 @@ pub(crate) fn build_invocation_command(
     }
 }
 
+fn is_cwd_path_entry(entry: &Path) -> bool {
+    if entry.as_os_str().is_empty() {
+        return true;
+    }
+    match entry.to_str() {
+        Some(s) => {
+            let trimmed = s.trim().trim_matches('"').trim();
+            trimmed.is_empty()
+                || Path::new(trimmed)
+                    .components()
+                    .all(|c| matches!(c, std::path::Component::CurDir))
+        }
+        None => false,
+    }
+}
+
+pub(crate) fn sanitize_path_env_value(raw: &std::ffi::OsStr) -> std::ffi::OsString {
+    let kept: Vec<PathBuf> = std::env::split_paths(raw)
+        .filter(|entry| !is_cwd_path_entry(entry))
+        .collect();
+    if let Ok(joined) = std::env::join_paths(&kept) {
+        return joined;
+    }
+    let sep = if cfg!(windows) { ";" } else { ":" };
+    let mut out = std::ffi::OsString::new();
+    for (idx, p) in kept.iter().enumerate() {
+        if idx > 0 {
+            out.push(sep);
+        }
+        out.push(p.as_os_str());
+    }
+    out
+}
+
+fn strip_cwd_from_command_path(cmd: &mut Command) {
+    let path_entries: Vec<(std::ffi::OsString, std::ffi::OsString)> = cmd
+        .get_envs()
+        .filter_map(|(k, v)| {
+            if k.to_str().is_some_and(|s| s.eq_ignore_ascii_case("PATH")) {
+                v.map(|val| (k.to_os_string(), sanitize_path_env_value(val)))
+            } else {
+                None
+            }
+        })
+        .collect();
+    for (k, sanitized) in path_entries {
+        cmd.env(k, sanitized);
+    }
+}
+
 /// Same execution envelope as shell mode, with no command-line interpretation.
 pub(crate) fn build_direct_command(
     executable: &str,
@@ -477,6 +527,7 @@ pub(crate) fn build_direct_command(
         cmd.process_group(0);
     }
     apply_shell_env(&mut cmd, cfg, extra_env);
+    strip_cwd_from_command_path(&mut cmd);
     cmd
 }
 

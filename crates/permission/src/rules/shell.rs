@@ -97,9 +97,7 @@ fn check_hard_deny_tokens(tokens: &[&str]) -> Option<String> {
             .iter()
             .any(|t| matches!(*t, "-r" | "-recurse" | "-rec"));
         let has_force = rest.iter().any(|t| matches!(*t, "-f" | "-fo" | "-force"));
-        let has_dangerous_target = rest
-            .iter()
-            .any(|t| is_root_or_home_target(t.trim_matches(['"', '\''])));
+        let has_dangerous_target = rest.iter().any(|t| is_catastrophic_delete_target(t));
         if has_recurse && has_force && has_dangerous_target {
             return Some(
                 "destructive PowerShell recursive delete (`Remove-Item -Recurse -Force`) is blocked by hard-deny policy"
@@ -110,10 +108,7 @@ fn check_hard_deny_tokens(tokens: &[&str]) -> Option<String> {
     if matches!(first, "del" | "erase" | "rd" | "rmdir") {
         let has_s = rest.iter().any(|t| *t == "/s" || t.contains("/s/"));
         let has_q = rest.iter().any(|t| *t == "/q" || t.contains("/q"));
-        let has_dangerous_target = rest.iter().any(|t| {
-            let target = t.trim_matches(['"', '\'']);
-            is_root_or_home_target(target) || matches!(target, "*" | "*.*")
-        });
+        let has_dangerous_target = rest.iter().any(|t| is_catastrophic_delete_target(t));
         if has_s && has_q && has_dangerous_target {
             return Some(
                 "destructive Windows recursive delete (`del/rd /s /q`) is blocked by hard-deny policy"
@@ -148,14 +143,13 @@ fn check_hard_deny_tokens(tokens: &[&str]) -> Option<String> {
                 }
                 continue;
             }
-            let trimmed_target = t.trim_matches(['"', '\'']);
-            if is_root_or_home_target(trimmed_target) {
+            if is_catastrophic_delete_target(t) {
                 has_dangerous_target = true;
             }
         }
         if has_recursive && has_force && has_dangerous_target {
             return Some(
-                "destructive root/home recursive delete (`rm -rf`) is blocked by hard-deny policy"
+                "destructive root/home/wildcard recursive delete (`rm -rf`) is blocked by hard-deny policy"
                     .to_string(),
             );
         }
@@ -566,17 +560,14 @@ fn check_hard_deny_shell_payload(
 
     let has_downloader = seg_heads
         .iter()
-        .any(|(_, stem)| matches!(stem.as_str(), "curl" | "wget"));
-    let has_shell_sink = seg_heads.iter().any(|(_, stem)| {
-        matches!(
-            stem.as_str(),
-            "sh" | "bash" | "zsh" | "dash" | "pwsh" | "powershell"
-        )
-    });
-    if has_downloader && has_shell_sink {
+        .any(|(_, stem)| matches!(stem.as_str(), "curl" | "wget") || is_ps_download_head(stem));
+    let has_interpreter_sink = seg_heads
+        .iter()
+        .any(|(_, stem)| is_download_exec_interpreter_sink(stem));
+    if has_downloader && has_interpreter_sink {
         return Some((
             "hard_deny.shell".to_string(),
-            "piping remote download directly into a shell interpreter is blocked by hard-deny policy"
+            "piping remote download directly into a shell or script interpreter is blocked by hard-deny policy"
                 .to_string(),
         ));
     }
@@ -631,27 +622,80 @@ fn check_hard_deny_shell_payload(
     None
 }
 
-fn is_root_or_home_target(target: &str) -> bool {
+const DOWNLOAD_EXEC_INTERPRETER_SINKS: &[&str] = &[
+    "sh",
+    "bash",
+    "zsh",
+    "dash",
+    "ash",
+    "ksh",
+    "fish",
+    "pwsh",
+    "powershell",
+    "cmd",
+    "python",
+    "python3",
+    "node",
+    "deno",
+    "bun",
+    "ruby",
+    "perl",
+    "php",
+];
+
+fn is_download_exec_interpreter_sink(stem: &str) -> bool {
+    DOWNLOAD_EXEC_INTERPRETER_SINKS.contains(&stem)
+        || stem
+            .strip_prefix("python3.")
+            .is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Unified cross-OS catastrophic recursive-delete target predicate shared by `rm`, `del`/`erase`,
+/// `rd`/`rmdir`, and `Remove-Item`/`ri` (blocking `*`, `*.*`, `./*`, `.\*`, `.`, `..`, root
+/// drives, and home/system directories while allowing scoped targets like `rm -rf tmp`).
+fn is_catastrophic_delete_target(raw_target: &str) -> bool {
+    let trimmed = raw_target.trim().trim_matches(['"', '\'']).trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let norm = trimmed.replace('\\', "/").to_ascii_lowercase();
+    let without_trailing_slashes = norm.trim_end_matches('/');
+    if without_trailing_slashes.is_empty() || matches!(without_trailing_slashes, "." | ".." | "./.")
+    {
+        return true;
+    }
     if matches!(
-        target,
-        "/" | "//"
+        norm.as_str(),
+        "*" | "*.*"
+            | "./*"
+            | "./*.*"
+            | "../*"
+            | "../*.*"
             | "/."
             | "/*"
-            | "\\"
-            | "\\*"
             | "~"
+            | "~/"
             | "~/*"
             | "$home"
+            | "$home/"
             | "$home/*"
+            | "${home}"
+            | "${home}/"
+            | "${home}/*"
             | "%userprofile%"
+            | "%userprofile%/"
+            | "%userprofile%/*"
+            | "$env:userprofile"
+            | "$env:userprofile/"
+            | "$env:userprofile/*"
             | "/etc"
             | "/etc/*"
     ) {
         return true;
     }
-    let bytes = target.as_bytes();
+    let bytes = norm.as_bytes();
     bytes.len() >= 2
         && bytes[0].is_ascii_alphabetic()
         && bytes[1] == b':'
-        && matches!(&target[2..], "" | "\\" | "/" | "\\*" | "/*")
+        && matches!(&norm[2..], "" | "/" | "/*" | "/*.*" | "/." | ".")
 }

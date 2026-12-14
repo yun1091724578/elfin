@@ -7,7 +7,8 @@ use elfin_cli::editor::sanitize_terminal_text;
 use elfin_cli::{
     apply_settings_to_args, bootstrap_app_with_cancel, default_home_elfin_dir,
     default_settings_path, has_configured_api_key, load_settings_sync, required_api_key_env,
-    restore_terminal_state, CliArgs, CliParseOutcome, CliService, StdTerminalIo, TerminalIo,
+    restore_terminal_state, validate_host_state_path_outside_workspace, CliArgs, CliParseOutcome,
+    CliService, StdTerminalIo, TerminalIo,
 };
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
@@ -221,11 +222,27 @@ async fn async_main() -> ExitCode {
         }
     };
 
-    let settings_path = args
+    let explicit_settings = args.settings_path.is_some();
+    let mut settings_path = args
         .settings_path
         .clone()
         .map(PathBuf::from)
         .or_else(default_settings_path);
+    if let (Some(sp), Some(ws)) = (settings_path.as_ref(), args.workspace.as_deref()) {
+        if let Err(err) =
+            validate_host_state_path_outside_workspace("settings_path", sp, Some(Path::new(ws)))
+        {
+            if explicit_settings {
+                eprintln!("settings error: {}", sanitize_terminal_text(&err));
+                return ExitCode::from(2);
+            }
+            eprintln!(
+                "settings warning: {} (skipping workspace-contained settings.json)",
+                sanitize_terminal_text(&err)
+            );
+            settings_path = None;
+        }
+    }
     if let Some(sp) = settings_path.as_ref() {
         let sp_load = sp.clone();
         match run_blocking_io(CancelToken::new(), move |_| load_settings_sync(&sp_load)).await {

@@ -1,10 +1,10 @@
 use crate::config::{
     build_provider_config_value, resolve_ca_cert_path, validate_api_name, CliArgs, ProviderPreset,
 };
-use elfin_fs::{atomic_write_bytes, AtomicWriteOptions, FileLockGuard};
+use elfin_fs::{atomic_write_bytes, sidecar_lock_path, AtomicWriteOptions, FileLockGuard};
 use elfin_provider::ProviderPluginConfig;
 use serde::{Deserialize, Serialize};
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsStr;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -75,6 +75,51 @@ pub fn default_settings_path() -> Option<PathBuf> {
     )
 }
 
+pub(crate) fn default_mcp_pins_path_from(
+    override_path: Option<&str>,
+    userprofile: Option<&OsStr>,
+    home: Option<&OsStr>,
+) -> Option<PathBuf> {
+    if let Some(trimmed) = override_path.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(PathBuf::from(trimmed));
+    }
+    default_home_elfin_dir_from(userprofile, home).map(|dir| dir.join("mcp_pins.json"))
+}
+
+/// Resolve the default MCP schema pin store path (`~/.elfin/mcp_pins.json` or
+/// `ELFIN_MCP_PINS_PATH`) when an absolute home directory exists, enabling cross-restart
+/// anti-rug-pull pinning by default without ever falling back to relative CWD.
+pub fn default_mcp_pins_path() -> Option<PathBuf> {
+    let override_path = std::env::var("ELFIN_MCP_PINS_PATH").ok();
+    let userprofile = std::env::var_os("USERPROFILE");
+    let home = std::env::var_os("HOME");
+    default_mcp_pins_path_from(
+        override_path.as_deref(),
+        userprofile.as_deref(),
+        home.as_deref(),
+    )
+}
+
+/// Reject host-state paths (`pin_store_path`, `settings_path`, `trust_path`) that resolve inside
+/// `workspace_root` (including via symlinks or relative paths) so an untrusted workspace cannot
+/// spoof or overwrite host-owned security state.
+pub fn validate_host_state_path_outside_workspace(
+    label: &str,
+    state_path: &Path,
+    workspace_root: Option<&Path>,
+) -> Result<(), String> {
+    if let Some(ws) = workspace_root {
+        if elfin_fs::is_path_inside_root(ws, state_path) {
+            return Err(format!(
+                "host state `{label}` path `{}` must not resolve inside workspace `{}`",
+                state_path.display(),
+                ws.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub fn load_settings_sync(path: &Path) -> Result<CliSettings, String> {
     match std::fs::read_to_string(path) {
         Ok(raw) => serde_json::from_str::<CliSettings>(&raw)
@@ -84,21 +129,12 @@ pub fn load_settings_sync(path: &Path) -> Result<CliSettings, String> {
     }
 }
 
-fn settings_lock_path(path: &Path) -> PathBuf {
-    let mut name = path
-        .file_name()
-        .map(|n| n.to_os_string())
-        .unwrap_or_else(|| OsString::from("settings.json"));
-    name.push(".lock");
-    path.with_file_name(name)
-}
-
 pub fn save_settings_sync(path: &Path, settings: &CliSettings) -> Result<(), String> {
     let mut json = serde_json::to_string_pretty(settings)
         .map_err(|e| format!("failed to serialize settings: {e}"))?;
     json.push('\n');
 
-    let lock_path = settings_lock_path(path);
+    let lock_path = sidecar_lock_path(path);
     let _lock = FileLockGuard::acquire_blocking(&lock_path, SETTINGS_LOCK_TIMEOUT, || false)
         .map_err(|e| format!("failed to lock settings `{}`: {e}", path.display()))?;
     atomic_write_bytes(path, json.as_bytes(), AtomicWriteOptions::durable())
@@ -561,5 +597,58 @@ mod tests {
             default_settings_path_from(Some("/explicit/settings.json"), None, None),
             Some(PathBuf::from("/explicit/settings.json"))
         );
+    }
+
+    #[test]
+    fn n6_default_mcp_pins_path_and_workspace_boundary_validation() {
+        assert_eq!(default_mcp_pins_path_from(None, None, None), None);
+        assert_eq!(
+            default_mcp_pins_path_from(None, Some(OsStr::new(".")), Some(OsStr::new("./home"))),
+            None
+        );
+
+        let abs_home = std::env::temp_dir();
+        assert_eq!(
+            default_mcp_pins_path_from(None, Some(abs_home.as_os_str()), None),
+            Some(abs_home.join(".elfin").join("mcp_pins.json"))
+        );
+        assert_eq!(
+            default_mcp_pins_path_from(Some(" /custom/pins.json "), None, None),
+            Some(PathBuf::from("/custom/pins.json"))
+        );
+
+        let root = std::env::temp_dir().join(format!("elfin_n6_boundary_{}", std::process::id()));
+        let ws = root.join("repo");
+        let outside = root.join("home_elfin");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        assert!(validate_host_state_path_outside_workspace(
+            "pin_store_path",
+            &ws.join("mcp_pins.json"),
+            Some(&ws),
+        )
+        .is_err());
+        assert!(validate_host_state_path_outside_workspace(
+            "settings_path",
+            &ws.join(".elfin").join("settings.json"),
+            Some(&ws),
+        )
+        .is_err());
+        assert!(validate_host_state_path_outside_workspace(
+            "trust_path",
+            &outside.join("trust.json"),
+            Some(&ws),
+        )
+        .is_ok());
+        assert!(validate_host_state_path_outside_workspace(
+            "pin_store_path",
+            &outside.join("mcp_pins.json"),
+            None,
+        )
+        .is_ok());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

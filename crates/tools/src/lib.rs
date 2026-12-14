@@ -55,8 +55,9 @@ pub use error::ToolExecOutcome;
 pub use error::{ToolsError, ToolsResult};
 pub use fs_tools::load_image_from_path;
 pub use mcp::{
-    validate_mcp_plugin_config, validate_mcp_server_config, McpClient, McpServerConfig,
-    McpToolsPlugin, McpToolsPluginConfig, McpToolsService,
+    validate_mcp_pin_store_path, validate_mcp_plugin_config, validate_mcp_server_config,
+    validate_mcp_server_config_with_workspace, McpClient, McpServerConfig, McpToolsPlugin,
+    McpToolsPluginConfig, McpToolsService,
 };
 pub use plugin::ToolsPlugin;
 pub use registry::{typed_tool, ToolHandler, ToolHandlerContext, TypedTool, TypedToolAdapter};

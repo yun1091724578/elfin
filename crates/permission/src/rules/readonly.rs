@@ -192,6 +192,21 @@ pub fn is_safe_readonly_shell_command(arguments: &Value, extra_deny_paths: &[Str
     is_safe_readonly_shell_command_with_workspace(arguments, extra_deny_paths, None)
 }
 
+/// Returns the lowercase stem of `cmd` ONLY if `cmd` is a bare executable name
+/// (`^[A-Za-z0-9_-]+(\.exe)?$` — no `/`, `\`, `:`, `..`, or leading `.`).
+fn bare_inert_probe_name(cmd: &str) -> Option<String> {
+    let lower = cmd.to_ascii_lowercase();
+    let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
+    if stem.is_empty()
+        || !stem
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return None;
+    }
+    Some(stem.to_string())
+}
+
 /// Workspace-aware variant of [`is_safe_readonly_shell_command`] that also verifies `cwd` stays
 /// inside `workspace_root` and outside sensitive directories.
 pub fn is_safe_readonly_shell_command_with_workspace(
@@ -267,12 +282,9 @@ pub fn is_safe_readonly_shell_command_with_workspace(
         }
     }
 
-    let base_owned = cmd
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(cmd)
-        .to_ascii_lowercase();
-    let base = base_owned.strip_suffix(".exe").unwrap_or(&base_owned);
+    let Some(base) = bare_inert_probe_name(cmd) else {
+        return false;
+    };
 
     let Some(entry) = INERT_PROBES.iter().find(|e| e.binary == base) else {
         return false;

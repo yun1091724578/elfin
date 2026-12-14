@@ -728,27 +728,10 @@ pub fn has_configured_api_key(args: &CliArgs) -> bool {
     }
 }
 
-pub fn resolve_ca_cert_path_with<F>(explicit: Option<&str>, mut lookup: F) -> Option<String>
-where
-    F: FnMut(&str) -> Option<String>,
-{
-    if let Some(p) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
-        return Some(p.to_string());
-    }
-    for var in ["ELFIN_CA_CERT", "SSL_CERT_FILE"] {
-        if let Some(val) = lookup(var) {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_string());
-            }
-        }
-    }
-    None
-}
-
-pub fn resolve_ca_cert_path(explicit: Option<&str>) -> Option<String> {
-    resolve_ca_cert_path_with(explicit, |var| std::env::var(var).ok())
-}
+pub use elfin_provider::transport::tls::{
+    resolve_ca_cert_path, resolve_ca_cert_path_with, resolve_ca_cert_with_source,
+    resolve_ca_cert_with_source_from, CaCertSource,
+};
 
 pub fn build_provider_config(args: &CliArgs) -> Value {
     let api = args

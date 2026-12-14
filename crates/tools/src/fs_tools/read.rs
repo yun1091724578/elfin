@@ -978,6 +978,9 @@ fn collect_list_dir_entries(
         }
         let raw_rel = sandbox.rel_to_owning_root(&child);
         let child_rel = sandbox.rel_to_owning_root(&canon_child);
+        if sandbox.is_sensitive_rel(&raw_rel) || sandbox.is_sensitive_canonical(&canon_child) {
+            continue;
+        }
         let is_dir = canon_child.is_dir();
         if is_dir && ignore_dirs.contains(name) {
             continue;

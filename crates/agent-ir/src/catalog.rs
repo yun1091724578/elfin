@@ -8,6 +8,7 @@ use crate::types::ModelCost;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::OnceLock;
 
 const EMBEDDED_CATALOG_JSON: &str = include_str!("../../../catalog/models.json");
@@ -197,11 +198,12 @@ pub fn lookup_provider_by_model(model: &str) -> Option<&'static ProviderPresetSp
 }
 
 fn is_valid_hostname(host: &str) -> bool {
-    if host.is_empty() || host.starts_with('.') || host.ends_with('.') {
+    if host.is_empty() || host.len() > 253 || host.starts_with('.') || host.ends_with('.') {
         return false;
     }
     for label in host.split('.') {
         if label.is_empty()
+            || label.len() > 63
             || label.starts_with('-')
             || label.ends_with('-')
             || !label
@@ -214,14 +216,65 @@ fn is_valid_hostname(host: &str) -> bool {
     true
 }
 
-/// Extract the lowercase host from `base_url` only when it is a canonical HTTPS URL on the
-/// default port (implicit or `:443`) with no whitespace, control characters, backslashes, or
-/// embedded URL userinfo (`user:pass@`).
-fn extract_safe_https_host(base_url: &str) -> Option<String> {
+fn is_whatwg_numeric_label(label: &str) -> bool {
+    if label.is_empty() {
+        return false;
+    }
+    if label.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    if let Some(hex) = label
+        .strip_prefix("0x")
+        .or_else(|| label.strip_prefix("0X"))
+    {
+        return hex.is_empty() || hex.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    false
+}
+
+fn is_forbidden_ipv4(ip: Ipv4Addr) -> bool {
+    ip.is_loopback()
+        || ip.octets()[0] == 0
+        || ip.is_link_local()
+        || ip.is_broadcast()
+        || ip.is_multicast()
+}
+
+fn is_forbidden_ipv6(ip: Ipv6Addr) -> bool {
+    if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {
+        return true;
+    }
+    if (ip.segments()[0] & 0xffc0) == 0xfe80 {
+        return true;
+    }
+    if let Some(v4) = ip.to_ipv4_mapped().or_else(|| ip.to_ipv4()) {
+        if is_forbidden_ipv4(v4) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Extract the canonical lowercase host from `base_url` ONLY when it is a safe default-origin
+/// HTTPS URL suitable for ambient credential lookup (`N1`/`N2` SSOT across `elfin-ir`,
+/// `elfin-provider`, `elfin-cli`, and `elfin-eval`):
+/// - requires canonical `https://` scheme on default port (implicit or `:443`);
+/// - rejects whitespace, control characters, BOM, backslashes, URL fragments (`#`),
+///   query-before-host (`https://?host`), and embedded userinfo (`@`, including `https://@host`);
+/// - rejects trailing DNS root dot (`api.openai.com.`), `localhost`, and `*.localhost`;
+/// - parses bracketed IPv6 strictly via [`Ipv6Addr`] and rejects loopback (`::1`), unspecified
+///   (`::`), link-local (`fe80::/10`), multicast, and IPv4-mapped/compatible forbidden addresses;
+/// - parses IPv4 strictly via [`Ipv4Addr`], rejects WHATWG numeric IPv4 shorthands (decimal
+///   `2130706433`, hex `0x7f000001`, octal `0177.0.0.1`, 2/3-part `127.1` / `127.0.1`), and
+///   rejects loopback (`127.0.0.0/8`), unspecified (`0.0.0.0/8`), link-local (`169.254.0.0/16`),
+///   broadcast, and multicast addresses.
+pub fn extract_safe_https_host(base_url: &str) -> Option<String> {
     if base_url.is_empty()
         || base_url
             .chars()
             .any(|c| c.is_whitespace() || c.is_control() || c == '\u{FEFF}')
+        || base_url.contains('#')
+        || base_url.contains('\\')
     {
         return None;
     }
@@ -230,22 +283,20 @@ fn extract_safe_https_host(base_url: &str) -> Option<String> {
         return None;
     }
     let rest = &base_url[8..];
-    if rest.is_empty() || rest.starts_with('/') {
+    if rest.is_empty() || rest.starts_with('/') || rest.starts_with('?') {
         return None;
     }
-    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority_end = rest.find(['/', '?']).unwrap_or(rest.len());
     let authority = &rest[..authority_end];
-    if authority.is_empty() || authority.contains('\\') || authority.contains('@') {
+    if authority.is_empty() || authority.contains('@') {
         return None;
     }
+
     let (host, port_opt) = if let Some(after_open) = authority.strip_prefix('[') {
         let close = after_open.find(']')?;
-        let ipv6 = &after_open[..close];
-        if ipv6.is_empty()
-            || !ipv6
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
-        {
+        let ipv6_raw = &after_open[..close];
+        let ipv6: Ipv6Addr = ipv6_raw.parse().ok()?;
+        if is_forbidden_ipv6(ipv6) {
             return None;
         }
         let trailing = &after_open[close + 1..];
@@ -254,26 +305,40 @@ fn extract_safe_https_host(base_url: &str) -> Option<String> {
         } else {
             Some(trailing.strip_prefix(':')?)
         };
-        (format!("[{}]", ipv6.to_ascii_lowercase()), port)
-    } else if let Some((h, p)) = authority.split_once(':') {
-        if p.contains(':') {
-            return None;
-        }
-        if !is_valid_hostname(h) {
-            return None;
-        }
-        (h.to_ascii_lowercase(), Some(p))
+        (format!("[{ipv6}]"), port)
     } else {
-        if !is_valid_hostname(authority) {
+        if authority.contains('[') || authority.contains(']') {
             return None;
         }
-        (authority.to_ascii_lowercase(), None)
+        let (host_raw, port) = if let Some((h, p)) = authority.split_once(':') {
+            if p.contains(':') {
+                return None;
+            }
+            (h, Some(p))
+        } else {
+            (authority, None)
+        };
+        if !is_valid_hostname(host_raw) {
+            return None;
+        }
+        let host = host_raw.to_ascii_lowercase();
+        if host == "localhost" || host.ends_with(".localhost") {
+            return None;
+        }
+        if let Ok(ipv4) = host.parse::<Ipv4Addr>() {
+            if is_forbidden_ipv4(ipv4) {
+                return None;
+            }
+            (ipv4.to_string(), port)
+        } else if host.rsplit('.').next().is_some_and(is_whatwg_numeric_label) {
+            return None;
+        } else {
+            (host, port)
+        }
     };
+
     if let Some(port_str) = port_opt {
-        if port_str.is_empty()
-            || !port_str.bytes().all(|b| b.is_ascii_digit())
-            || port_str.parse::<u16>().ok() != Some(443)
-        {
+        if port_str != "443" {
             return None;
         }
     }
@@ -458,6 +523,91 @@ mod tests {
         assert_eq!(
             lookup_provider_by_host("api.moonshot.ai").map(|p| p.name.as_str()),
             Some("moonshot")
+        );
+
+        // Hardened N1/N2 origin-gate edge cases.
+        for allowed in [
+            "https://api.openai.com/v1",
+            "https://api.openai.com:443/v1",
+            "https://api.deepseek.com/v1",
+            "https://my-gateway.internal/v1",
+            "https://llm.corp.local/v1",
+            "https://gateway-01.corp.example/v1",
+            "https://10.0.0.5/v1",
+            "https://[2001:db8::1]/v1",
+            "https://[2001:db8::1]:443/v1",
+        ] {
+            assert!(
+                is_safe_https_default_origin(allowed),
+                "`{allowed}` must be accepted as a safe HTTPS default origin"
+            );
+        }
+
+        for rejected in [
+            // Scheme, userinfo, whitespace, controls, fragments, query-before-host, non-443 ports.
+            "http://api.openai.com/v1",
+            "https://@host",
+            "https://@api.openai.com/v1",
+            "https://user@api.openai.com/v1",
+            "https://user:pass@api.openai.com/v1",
+            " https://api.openai.com/v1",
+            "https://api.openai.com/v1\n",
+            "https://api.openai.com/v1#frag",
+            "https://?api.openai.com/v1",
+            "https://api.openai.com:8443/v1",
+            "https://api.openai.com:0443/v1",
+            "https://api.openai.com:/v1",
+            // Trailing DNS root dot.
+            "https://api.openai.com./v1",
+            "https://api.openai.com.:443/v1",
+            // Localhost and subdomains.
+            "https://localhost/v1",
+            "https://LOCALHOST/v1",
+            "https://api.localhost/v1",
+            "https://localhost./v1",
+            // IPv4 loopback, unspecified (0.0.0.0/8), link-local (169.254.0.0/16), broadcast.
+            "https://127.0.0.1/v1",
+            "https://127.0.0.1:443/v1",
+            "https://127.255.255.254/v1",
+            "https://0.0.0.0/v1",
+            "https://0.1.2.3/v1",
+            "https://169.254.169.254/v1",
+            "https://255.255.255.255/v1",
+            // WHATWG numeric IPv4 shorthands (decimal, hex, octal, 2/3-part).
+            "https://2130706433/v1",
+            "https://0x7f000001/v1",
+            "https://0X7F000001/v1",
+            "https://0177.0.0.1/v1",
+            "https://0x7f.0.0.1/v1",
+            "https://127.1/v1",
+            "https://127.0.1/v1",
+            "https://169.254.43518/v1",
+            "https://0/v1",
+            // Malformed and forbidden IPv6 (loopback, unspecified, link-local, IPv4-mapped).
+            "https://[::1::1]/v1",
+            "https://[::1]/v1",
+            "https://[0:0:0:0:0:0:0:1]/v1",
+            "https://[::]/v1",
+            "https://[fe80::1]/v1",
+            "https://[febf::1]/v1",
+            "https://[::ffff:127.0.0.1]/v1",
+            "https://[::ffff:7f00:1]/v1",
+            "https://[::ffff:169.254.169.254]/v1",
+            "https://[::ffff:0.0.0.0]/v1",
+            "https://[::127.0.0.1]/v1",
+            "https://[fe80::1%25eth0]/v1",
+            "https://[2001:db8::1]:8443/v1",
+        ] {
+            assert!(
+                !is_safe_https_default_origin(rejected),
+                "`{rejected}` must be rejected as an unsafe origin"
+            );
+        }
+
+        assert!(!matches_official_host(openai, "https://api.openai.com./v1"));
+        assert_eq!(
+            extract_safe_https_host("https://API.DeepSeek.com:443/v1"),
+            Some("api.deepseek.com".to_string())
         );
     }
 

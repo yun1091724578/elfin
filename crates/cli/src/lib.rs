@@ -24,7 +24,8 @@ pub mod trust;
 pub use app::{bootstrap_app, bootstrap_app_with_cancel};
 pub use config::{
     build_provider_config, build_provider_config_value, cli_help_text, has_configured_api_key,
-    required_api_key_env, resolve_ca_cert_path, CliArgs, CliParseOutcome, CliPluginConfig,
+    required_api_key_env, resolve_ca_cert_path, resolve_ca_cert_with_source,
+    resolve_ca_cert_with_source_from, CaCertSource, CliArgs, CliParseOutcome, CliPluginConfig,
     ProviderPreset, ResolvedUiMode, UiMode,
 };
 pub use editor::restore_terminal_state;
@@ -43,6 +44,7 @@ pub use service::{
 };
 pub use settings::{
     apply_settings_to_args, build_live_provider_config, default_home_elfin_dir,
-    default_settings_path, load_settings_sync, redact_api_key, save_settings_sync,
-    settings_match_target_scope, switch_settings_provider, CliSettings,
+    default_mcp_pins_path, default_settings_path, load_settings_sync, redact_api_key,
+    save_settings_sync, settings_match_target_scope, switch_settings_provider,
+    validate_host_state_path_outside_workspace, CliSettings,
 };

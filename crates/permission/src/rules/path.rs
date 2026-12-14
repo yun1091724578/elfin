@@ -6,41 +6,61 @@
 
 pub use elfin_ir::{normalize_lexical_path as normalize_path_for_match, wildcard_match};
 
+pub(crate) use elfin_ir::is_absolute_or_home_like_path as is_absolute_like_path;
 use elfin_ir::{SensitivePathMatchKind, SensitivePathPolicy};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
-/// Maximum symlink hops followed when resolving dangling/non-existent paths (prevents both
-/// 1-hop dangling symlink bypasses and infinite symlink loops).
-const MAX_SYMLINK_HOPS: usize = 8;
+struct ExecutionTriggerCategory {
+    _category: &'static str,
+    patterns: &'static [&'static str],
+}
 
-/// Execution-triggering build/CI/toolchain basenames excluded from L0 auto-allow edits.
-const EXECUTION_TRIGGER_BASENAMES: &[&str] = &[
-    "build.rs",
-    "makefile",
-    "gnumakefile",
-    "cargo.toml",
-    "package.json",
-    "pyproject.toml",
-    "setup.py",
-    "setup.cfg",
-    "conftest.py",
-    "justfile",
-    ".justfile",
-    "taskfile.yml",
-    "taskfile.yaml",
-];
-
-/// Execution-triggering build/CI/toolchain path patterns excluded from L0 auto-allow edits.
-const EXECUTION_TRIGGER_PATH_PATTERNS: &[&str] = &[
-    ".cargo/config",
-    "*/.cargo/config",
-    ".cargo/config.toml",
-    "*/.cargo/config.toml",
-    ".github/workflows/*",
-    "*/.github/workflows/*",
-    ".vscode/tasks.json",
-    "*/.vscode/tasks.json",
+/// Categorized L0-exclusion catalog of execution-triggering build, CI/CD, hooks, environment,
+/// and editor/toolchain configuration files excluded from L0 auto-allow edits.
+const EXECUTION_TRIGGER_FILES: &[ExecutionTriggerCategory] = &[
+    ExecutionTriggerCategory {
+        _category: "build_and_toolchain",
+        patterns: &[
+            "build.rs",
+            "makefile",
+            "gnumakefile",
+            "cargo.toml",
+            ".cargo/config",
+            ".cargo/config.toml",
+            "package.json",
+            "pyproject.toml",
+            "setup.py",
+            "setup.cfg",
+            "conftest.py",
+            "justfile",
+            ".justfile",
+            "taskfile.yml",
+            "taskfile.yaml",
+        ],
+    },
+    ExecutionTriggerCategory {
+        _category: "ci_cd",
+        patterns: &[
+            ".github/workflows/*",
+            ".gitlab-ci.yml",
+            "jenkinsfile",
+            ".circleci/*",
+            "azure-pipelines.*",
+            ".travis.yml",
+        ],
+    },
+    ExecutionTriggerCategory {
+        _category: "hooks_and_env",
+        patterns: &[
+            ".husky/*",
+            ".pre-commit-config.yaml",
+            ".envrc",
+            ".npmrc",
+            ".vscode/tasks.json",
+            ".vscode/settings.json",
+        ],
+    },
 ];
 
 const PATH_LIKE_ARG_KEYS: &[&str] = &[
@@ -60,15 +80,6 @@ const PATH_LIKE_ARG_KEYS: &[&str] = &[
     "dir",
     "directory",
 ];
-
-pub(crate) fn is_absolute_like_path(raw: &str) -> bool {
-    let t = raw.trim();
-    if t.starts_with(['/', '\\', '~']) {
-        return true;
-    }
-    let bytes = t.as_bytes();
-    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
-}
 
 /// Compose an optional normalized `cwd` with a relative `raw_path`, returning a normalized path.
 pub(crate) fn compose_cwd_path(cwd: Option<&str>, raw_path: &str) -> String {
@@ -107,116 +118,13 @@ pub(crate) fn match_sensitive_path(
     }
 }
 
-enum AncestorStep {
-    Canonical(PathBuf),
-    Symlink {
-        link_path: PathBuf,
-        tail: Vec<std::ffi::OsString>,
-    },
-    ResolvedWithTail(PathBuf),
-}
-
-fn inspect_ancestors(candidate: &Path) -> Option<AncestorStep> {
-    if let Ok(canon) = std::fs::canonicalize(candidate) {
-        return Some(AncestorStep::Canonical(canon));
-    }
-    if candidate
-        .symlink_metadata()
-        .is_ok_and(|m| m.file_type().is_symlink())
-    {
-        return Some(AncestorStep::Symlink {
-            link_path: candidate.to_path_buf(),
-            tail: Vec::new(),
-        });
-    }
-    let mut pending: Vec<std::ffi::OsString> = Vec::new();
-    let mut cur = candidate;
-    while let Some(name) = cur.file_name() {
-        pending.push(name.to_os_string());
-        let Some(parent) = cur.parent() else {
-            break;
-        };
-        if parent.as_os_str().is_empty() {
-            break;
-        }
-        if let Ok(canon_parent) = std::fs::canonicalize(parent) {
-            let mut out = canon_parent;
-            for seg in pending.into_iter().rev() {
-                out.push(seg);
-            }
-            return Some(AncestorStep::ResolvedWithTail(out));
-        }
-        if parent
-            .symlink_metadata()
-            .is_ok_and(|m| m.file_type().is_symlink())
-        {
-            pending.reverse();
-            return Some(AncestorStep::Symlink {
-                link_path: parent.to_path_buf(),
-                tail: pending,
-            });
-        }
-        cur = parent;
-    }
-    None
-}
-
-fn resolve_path_with_ancestors(candidate: &Path) -> Option<PathBuf> {
-    let mut current = candidate.to_path_buf();
-    let mut hops = 0usize;
-    loop {
-        match inspect_ancestors(&current)? {
-            AncestorStep::Canonical(canon) => return Some(canon),
-            AncestorStep::ResolvedWithTail(resolved) => {
-                if resolved
-                    .symlink_metadata()
-                    .is_ok_and(|m| m.file_type().is_symlink())
-                {
-                    if hops >= MAX_SYMLINK_HOPS {
-                        return None;
-                    }
-                    hops += 1;
-                    let link_target = std::fs::read_link(&resolved).ok()?;
-                    current = if link_target.is_absolute() {
-                        link_target
-                    } else if let Some(parent) = resolved.parent() {
-                        parent.join(link_target)
-                    } else {
-                        link_target
-                    };
-                    continue;
-                }
-                return Some(resolved);
-            }
-            AncestorStep::Symlink { link_path, tail } => {
-                if hops >= MAX_SYMLINK_HOPS {
-                    return None;
-                }
-                hops += 1;
-                let link_target = std::fs::read_link(&link_path).ok()?;
-                let mut next = if link_target.is_absolute() {
-                    link_target
-                } else if let Some(parent) = link_path.parent() {
-                    parent.join(link_target)
-                } else {
-                    link_target
-                };
-                for seg in tail {
-                    next.push(seg);
-                }
-                current = next;
-            }
-        }
-    }
-}
-
 fn resolve_canonical_candidates(norm_path: &str, workspace_root: &str) -> Vec<String> {
     let ws_trimmed = workspace_root.trim();
     if ws_trimmed.is_empty() || norm_path.is_empty() {
         return Vec::new();
     }
     let ws_canon = match std::fs::canonicalize(ws_trimmed) {
-        Ok(p) => p,
+        Ok(p) => elfin_fs::strip_verbatim_prefix(&p),
         Err(_) => return Vec::new(),
     };
     let candidate = if Path::new(norm_path).is_absolute() {
@@ -224,7 +132,9 @@ fn resolve_canonical_candidates(norm_path: &str, workspace_root: &str) -> Vec<St
     } else {
         ws_canon.join(norm_path)
     };
-    let Some(resolved) = resolve_path_with_ancestors(&candidate) else {
+    let Some(resolved) =
+        elfin_fs::resolve_path_with_ancestors(&candidate, elfin_fs::DEFAULT_MAX_SYMLINK_HOPS)
+    else {
         return Vec::new();
     };
     let mut out = Vec::with_capacity(2);
@@ -248,18 +158,11 @@ pub(crate) fn canonical_stays_in_workspace(norm_path: &str, workspace_root: Opti
     let Some(ws_trimmed) = workspace_root.map(str::trim).filter(|s| !s.is_empty()) else {
         return true;
     };
-    let Ok(ws_canon) = std::fs::canonicalize(ws_trimmed) else {
+    let ws = Path::new(ws_trimmed);
+    if std::fs::canonicalize(ws).is_err() {
         return false;
-    };
-    let candidate = if Path::new(norm_path).is_absolute() {
-        PathBuf::from(norm_path)
-    } else {
-        ws_canon.join(norm_path)
-    };
-    match resolve_path_with_ancestors(&candidate) {
-        Some(resolved) => resolved.starts_with(&ws_canon),
-        None => false,
     }
+    elfin_fs::canonical_stays_within_root(ws, Path::new(norm_path))
 }
 
 /// Check sensitive-path Hard Deny both lexically and after canonicalizing symlinks/ancestors
@@ -287,18 +190,28 @@ pub(crate) fn match_sensitive_path_with_workspace(
     None
 }
 
-fn is_execution_trigger_path_lexical(norm_path: &str) -> bool {
+fn matches_root_or_nested_pattern(pattern: &str, lower_path: &str) -> bool {
+    if wildcard_match(pattern, lower_path) {
+        return true;
+    }
+    for (idx, b) in lower_path.bytes().enumerate() {
+        if b == b'/' && wildcard_match(pattern, &lower_path[idx + 1..]) {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn is_execution_trigger_path_lexical(norm_path: &str) -> bool {
     let lower = norm_path.to_ascii_lowercase();
     if lower.is_empty() {
         return false;
     }
-    let basename = lower.rsplit('/').next().unwrap_or(&lower);
-    if EXECUTION_TRIGGER_BASENAMES.contains(&basename) {
-        return true;
-    }
-    EXECUTION_TRIGGER_PATH_PATTERNS
-        .iter()
-        .any(|pat| wildcard_match(pat, &lower))
+    EXECUTION_TRIGGER_FILES.iter().any(|cat| {
+        cat.patterns
+            .iter()
+            .any(|pat| matches_root_or_nested_pattern(pat, &lower))
+    })
 }
 
 /// Returns `true` if `norm_path` (or its canonical symlink target inside `workspace_root`) is an
@@ -329,16 +242,16 @@ pub fn extract_target_path(args: &Value) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-/// Extract all candidate target paths from tool JSON arguments (collecting every path-like key
-/// such as `path`, `cwd`, `file`, `filepath`, `target`, `destination`, plus for `apply_patch`
-/// every `*** Add File:` / `*** Update File:` / `*** Delete File:` / `*** Move to:` target).
-pub fn extract_target_paths(tool_name: &str, args: &Value) -> Vec<String> {
+/// Extract raw (pre-normalization) candidate target paths from tool JSON arguments so boundary
+/// checks can reject absolute, home-tilde, drive-relative, and verbatim/UNC paths before lexical
+/// normalization strips prefixes.
+pub(crate) fn extract_raw_target_paths(tool_name: &str, args: &Value) -> Vec<String> {
     let mut out = Vec::new();
     for key in PATH_LIKE_ARG_KEYS {
         if let Some(raw) = args.get(*key).and_then(Value::as_str) {
-            let norm = normalize_path_for_match(raw);
-            if !norm.is_empty() && !out.contains(&norm) {
-                out.push(norm);
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && !out.iter().any(|s| s == trimmed) {
+                out.push(trimmed.to_string());
             }
         }
     }
@@ -354,15 +267,54 @@ pub fn extract_target_paths(tool_name: &str, args: &Value) -> Vec<String> {
                     .or_else(|| line.strip_prefix("*** Delete File:"))
                     .or_else(|| line.strip_prefix("*** Move to:"));
                 if let Some(p) = raw {
-                    let norm = normalize_path_for_match(p);
-                    if !norm.is_empty() && !out.contains(&norm) {
-                        out.push(norm);
+                    let trimmed = p.trim();
+                    if !trimmed.is_empty() && !out.iter().any(|s| s == trimmed) {
+                        out.push(trimmed.to_string());
                     }
                 }
             }
         }
     }
     out
+}
+
+/// Extract all candidate target paths from tool JSON arguments (collecting every path-like key
+/// such as `path`, `cwd`, `file`, `filepath`, `target`, `destination`, plus for `apply_patch`
+/// every `*** Add File:` / `*** Update File:` / `*** Delete File:` / `*** Move to:` target).
+pub fn extract_target_paths(tool_name: &str, args: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in extract_raw_target_paths(tool_name, args) {
+        let norm = normalize_path_for_match(&raw);
+        if !norm.is_empty() && !out.contains(&norm) {
+            out.push(norm);
+        }
+    }
+    out
+}
+
+/// Returns `true` only when the tool invocation has at least one target path and EVERY raw and
+/// normalized target path is strictly workspace-relative (not absolute, home-tilde, drive-relative,
+/// UNC/verbatim, or `..`-escaping) and canonically stays within `workspace_root` (when set).
+pub(crate) fn all_targets_stay_in_workspace(
+    tool_name: &str,
+    args: &Value,
+    workspace_root: Option<&str>,
+) -> bool {
+    let raw_targets = extract_raw_target_paths(tool_name, args);
+    if raw_targets.is_empty()
+        || raw_targets
+            .iter()
+            .any(|raw| elfin_ir::is_absolute_or_home_like_path(raw))
+    {
+        return false;
+    }
+    let targets = extract_target_paths(tool_name, args);
+    !targets.is_empty()
+        && targets.iter().all(|t| {
+            !elfin_ir::is_absolute_or_home_like_path(t)
+                && !t.split('/').any(|s| s == "..")
+                && canonical_stays_in_workspace(t, workspace_root)
+        })
 }
 
 /// Extract optional target domain/host from network tool arguments (`domain`, `host`, or `url`).

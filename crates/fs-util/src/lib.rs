@@ -7,7 +7,8 @@
 //! - Private-permission (`0o700` dir / `0o600` file on Unix) creation helpers;
 //! - Crash-safe atomic writes, exclusive atomic creation, and Windows-resilient atomic renames;
 //! - Zero-`unsafe` cross-process OS exclusive file locks via `std::fs::File::try_lock()`;
-//! - Cross-platform Windows verbatim path prefix stripping (`\\?\UNC\...` / `\\?\C:\...`).
+//! - Cross-platform Windows verbatim path prefix stripping (`\\?\UNC\...` / `\\?\C:\...`),
+//!   canonical ancestor/symlink containment helpers, and deterministic `.lock` sidecar paths.
 //!
 //! Strictly zero external crate dependencies — enforced by `cargo xtask arch`.
 
@@ -22,7 +23,10 @@ pub use atomic::{
     sync_parent_dir, AtomicWriteOptions, RenameRetryPolicy,
 };
 pub use lock::{FileLockGuard, LockAcquireError};
-pub use path::{strip_verbatim_prefix, strip_verbatim_prefix_str};
+pub use path::{
+    canonical_stays_within_root, is_path_inside_root, resolve_path_with_ancestors,
+    sidecar_lock_path, strip_verbatim_prefix, strip_verbatim_prefix_str, DEFAULT_MAX_SYMLINK_HOPS,
+};
 pub use private::{
     create_private_dir_all, create_private_temp_file, open_private_append, open_private_create_new,
     open_private_read_write,
@@ -353,5 +357,238 @@ mod tests {
             .expect_err("directory path must fail with Io");
         assert!(matches!(dir_err, LockAcquireError::Io { .. }));
         assert!(std::error::Error::source(&dir_err).is_some());
+    }
+
+    #[test]
+    fn sidecar_lock_path_preserves_extensions_and_handles_edge_cases() {
+        assert_eq!(
+            sidecar_lock_path(Path::new("/home/alice/.elfin/mcp_pins.json")),
+            PathBuf::from("/home/alice/.elfin/mcp_pins.json.lock")
+        );
+        assert_eq!(
+            sidecar_lock_path(Path::new("/home/alice/.elfin/trust.json")),
+            PathBuf::from("/home/alice/.elfin/trust.json.lock")
+        );
+        assert_eq!(
+            sidecar_lock_path(Path::new("settings.json")),
+            PathBuf::from("settings.json.lock")
+        );
+        assert_eq!(
+            sidecar_lock_path(Path::new("session")),
+            PathBuf::from("session.lock")
+        );
+        assert_eq!(sidecar_lock_path(Path::new("")), PathBuf::from(".lock"));
+        assert_eq!(sidecar_lock_path(Path::new("/")), PathBuf::from("/.lock"));
+    }
+
+    #[test]
+    fn resolve_path_with_ancestors_handles_missing_children_traversal_and_rejects_invalid() {
+        let root = TempDir::new("resolve_ancestors");
+        let existing_sub = root.path.join("existing");
+        create_private_dir_all(&existing_sub).unwrap();
+
+        let canon_root = resolve_path_with_ancestors(&root.path, DEFAULT_MAX_SYMLINK_HOPS)
+            .expect("existing root must resolve");
+        assert!(
+            !canon_root.to_string_lossy().starts_with(r"\\?\"),
+            "resolved path must strip verbatim prefix: {}",
+            canon_root.display()
+        );
+
+        let missing = root
+            .path
+            .join("existing")
+            .join("missing_dir")
+            .join("new.txt");
+        let resolved_missing =
+            resolve_path_with_ancestors(&missing, DEFAULT_MAX_SYMLINK_HOPS).unwrap();
+        assert_eq!(
+            resolved_missing,
+            canon_root
+                .join("existing")
+                .join("missing_dir")
+                .join("new.txt")
+        );
+
+        // Parent traversal through non-existent directory collapses lexically without skipping root.
+        let collapsed = root
+            .path
+            .join("existing")
+            .join("missing_dir")
+            .join("..")
+            .join("sibling.txt");
+        let resolved_collapsed =
+            resolve_path_with_ancestors(&collapsed, DEFAULT_MAX_SYMLINK_HOPS).unwrap();
+        assert_eq!(
+            resolved_collapsed,
+            canon_root.join("existing").join("sibling.txt")
+        );
+
+        // Invalid inputs fail closed.
+        assert!(resolve_path_with_ancestors(Path::new(""), DEFAULT_MAX_SYMLINK_HOPS).is_none());
+        assert!(
+            resolve_path_with_ancestors(Path::new("C:foo"), DEFAULT_MAX_SYMLINK_HOPS).is_none()
+        );
+        assert!(resolve_path_with_ancestors(Path::new("a\0b"), DEFAULT_MAX_SYMLINK_HOPS).is_none());
+    }
+
+    #[test]
+    fn canonical_stays_within_root_and_is_path_inside_root_enforce_containment() {
+        let parent = TempDir::new("containment_parent");
+        let ws = parent.path.join("workspace");
+        let ws_sibling = parent.path.join("workspace_evil");
+        let outside = parent.path.join("host_state");
+        create_private_dir_all(&ws).unwrap();
+        create_private_dir_all(&ws_sibling).unwrap();
+        create_private_dir_all(&outside).unwrap();
+
+        let nested_file = ws.join("src").join("lib.rs");
+        create_private_dir_all(nested_file.parent().unwrap()).unwrap();
+        std::fs::write(&nested_file, b"// ok\n").unwrap();
+
+        // Legitimate inside paths (existing, missing, relative, root itself).
+        assert!(canonical_stays_within_root(&ws, &ws));
+        assert!(canonical_stays_within_root(&ws, &nested_file));
+        assert!(canonical_stays_within_root(
+            &ws,
+            &ws.join("nonexistent").join("deep").join("file.txt")
+        ));
+        assert!(canonical_stays_within_root(&ws, Path::new("src/lib.rs")));
+        assert!(canonical_stays_within_root(
+            &ws,
+            Path::new("src/../src/missing.rs")
+        ));
+        assert!(canonical_stays_within_root(&ws, Path::new(".")));
+
+        // Escapes, sibling prefix traps, tilde, drive-relative, and empty inputs must be rejected.
+        assert!(!canonical_stays_within_root(&ws, Path::new("")));
+        assert!(!canonical_stays_within_root(Path::new(""), &nested_file));
+        assert!(!canonical_stays_within_root(&ws, Path::new("~")));
+        assert!(!canonical_stays_within_root(&ws, Path::new("~/secret")));
+        assert!(!canonical_stays_within_root(&ws, Path::new(r"~\secret")));
+        assert!(!canonical_stays_within_root(&ws, Path::new("C:foo")));
+        assert!(!canonical_stays_within_root(&ws, Path::new("c:sub\\file")));
+        assert!(!canonical_stays_within_root(&ws, Path::new("C:")));
+        assert!(!canonical_stays_within_root(&ws, Path::new("../outside")));
+        assert!(!canonical_stays_within_root(
+            &ws,
+            Path::new("src/../../workspace_evil/file.txt")
+        ));
+        assert!(!canonical_stays_within_root(
+            &ws,
+            &ws.join("missing").join("..").join("..").join("host_state")
+        ));
+        assert!(!canonical_stays_within_root(
+            &ws,
+            &ws_sibling.join("file.txt")
+        ));
+        assert!(!canonical_stays_within_root(
+            &ws,
+            &outside.join("trust.json")
+        ));
+
+        // Host-state boundary helper (N6): detects workspace-contained paths and allows external.
+        assert!(is_path_inside_root(&ws, &ws));
+        assert!(is_path_inside_root(&ws, &ws.join("mcp_pins.json")));
+        assert!(is_path_inside_root(
+            &ws,
+            &ws.join(".elfin").join("trust.json")
+        ));
+        assert!(!is_path_inside_root(&ws, &outside.join("trust.json")));
+        assert!(!is_path_inside_root(&ws, &ws_sibling.join("settings.json")));
+        assert!(!is_path_inside_root(&ws, Path::new("~")));
+        assert!(!is_path_inside_root(&ws, Path::new("C:trust.json")));
+
+        #[cfg(windows)]
+        {
+            // Case-insensitive matching on Windows, including non-existent subdirectories.
+            let upper_ws = PathBuf::from(ws.to_string_lossy().to_ascii_uppercase());
+            assert!(canonical_stays_within_root(
+                &ws,
+                &upper_ws.join("NEW_DIR").join("child.txt")
+            ));
+            assert!(is_path_inside_root(
+                &ws,
+                &upper_ws.join(".ELFIN").join("settings.json")
+            ));
+            let missing_root = parent.path.join("NotYetCreated");
+            let missing_cand = parent
+                .path
+                .join("notyetcreated")
+                .join("sub")
+                .join("file.txt");
+            assert!(canonical_stays_within_root(&missing_root, &missing_cand));
+            assert!(is_path_inside_root(&missing_root, &missing_cand));
+        }
+    }
+
+    #[test]
+    fn symlink_escape_loop_and_hop_limit_fail_closed() {
+        let parent = TempDir::new("symlink_safety");
+        let ws = parent.path.join("ws");
+        let outside = parent.path.join("outside");
+        create_private_dir_all(&ws).unwrap();
+        create_private_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.txt"), b"secret").unwrap();
+
+        #[cfg(unix)]
+        let try_symlink_dir = |src: &Path, dst: &Path| std::os::unix::fs::symlink(src, dst);
+        #[cfg(windows)]
+        let try_symlink_dir = |src: &Path, dst: &Path| std::os::windows::fs::symlink_dir(src, dst);
+
+        let escape_link = ws.join("escape");
+        if let Err(err) = try_symlink_dir(&outside, &escape_link) {
+            #[cfg(windows)]
+            if err.kind() == ErrorKind::PermissionDenied || err.raw_os_error() == Some(1314) {
+                return;
+            }
+            panic!("failed to create test symlink: {err}");
+        }
+
+        // Symlink pointing outside root must be rejected (both existing and missing children).
+        assert!(!canonical_stays_within_root(
+            &ws,
+            &escape_link.join("secret.txt")
+        ));
+        assert!(!canonical_stays_within_root(
+            &ws,
+            &escape_link.join("nonexistent_new.txt")
+        ));
+        assert!(!canonical_stays_within_root(
+            &ws,
+            Path::new("escape/secret.txt")
+        ));
+
+        // Symlink outside root pointing into root is detected by is_path_inside_root.
+        let inbound_link = outside.join("into_ws");
+        try_symlink_dir(&ws, &inbound_link).unwrap();
+        assert!(is_path_inside_root(
+            &ws,
+            &inbound_link.join("mcp_pins.json")
+        ));
+
+        // Symlink loop must fail closed with None / false.
+        let loop_a = ws.join("loop_a");
+        let loop_b = ws.join("loop_b");
+        try_symlink_dir(&loop_b, &loop_a).unwrap();
+        try_symlink_dir(&loop_a, &loop_b).unwrap();
+        assert!(resolve_path_with_ancestors(&loop_a, DEFAULT_MAX_SYMLINK_HOPS).is_none());
+        assert!(!canonical_stays_within_root(&ws, &loop_a));
+
+        // Hop limit enforcement: chain of 3 hops succeeds at limit 3, fails closed at limit 2.
+        let target_dir = ws.join("real_target");
+        create_private_dir_all(&target_dir).unwrap();
+        let hop1 = ws.join("hop1");
+        let hop2 = ws.join("hop2");
+        let hop3 = ws.join("hop3");
+        try_symlink_dir(&target_dir, &hop1).unwrap();
+        try_symlink_dir(&hop1, &hop2).unwrap();
+        try_symlink_dir(&hop2, &hop3).unwrap();
+        assert!(resolve_path_with_ancestors(&hop3, 2).is_none());
+        let resolved = resolve_path_with_ancestors(&hop3, 3).expect("3 hops should fit limit 3");
+        assert_eq!(
+            resolved,
+            resolve_path_with_ancestors(&target_dir, 0).unwrap()
+        );
     }
 }

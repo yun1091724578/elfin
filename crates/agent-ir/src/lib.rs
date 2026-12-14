@@ -23,10 +23,10 @@ pub mod tool_result;
 pub mod types;
 
 pub use catalog::{
-    all_known_models, all_provider_presets, catalog, default_max_tokens_for_model, host_matches,
-    is_safe_https_default_origin, lookup_known_model, lookup_provider_by_host,
-    lookup_provider_by_model, lookup_provider_preset, matches_official_host, parse_catalog_json,
-    KnownModelSpec, ModelCatalog, ProviderPresetSpec,
+    all_known_models, all_provider_presets, catalog, default_max_tokens_for_model,
+    extract_safe_https_host, host_matches, is_safe_https_default_origin, lookup_known_model,
+    lookup_provider_by_host, lookup_provider_by_model, lookup_provider_preset,
+    matches_official_host, parse_catalog_json, KnownModelSpec, ModelCatalog, ProviderPresetSpec,
 };
 pub use context::{
     compute_artifact_id, context_request_fingerprint, messages_prefix_fingerprint,
@@ -52,10 +52,10 @@ pub use engine::{
 };
 pub use error::{EmptyResponseReason, ProviderError, ProviderErrorKind, Result, TimeoutPhase};
 pub use path_policy::{
-    canonical_json_string, escape_xml_tags, has_ntfs_ads_colon, is_windows_reserved_device_name,
-    normalize_lexical_path, to_canonical_json_vec, wildcard_match, CanonicalJson,
-    SensitivePathMatch, SensitivePathMatchKind, SensitivePathPolicy,
-    BUILTIN_SENSITIVE_PATH_PATTERNS,
+    canonical_json_string, escape_xml_tags, has_ntfs_ads_colon, is_absolute_or_home_like_path,
+    is_windows_reserved_device_name, normalize_lexical_path, path_glob_match,
+    to_canonical_json_vec, wildcard_match, CanonicalJson, SensitivePathMatch,
+    SensitivePathMatchKind, SensitivePathPolicy, BUILTIN_SENSITIVE_PATH_PATTERNS,
 };
 pub use permission::{
     ApprovalRequest, ApprovalResponse, ClearSessionRulesRequest, GrantRuleRequest,

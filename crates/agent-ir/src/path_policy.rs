@@ -215,6 +215,37 @@ pub fn has_ntfs_ads_colon(component: &str) -> bool {
     !(bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
 }
 
+/// Returns `true` if `raw` is an absolute path, Windows drive-letter/drive-relative path,
+/// UNC/verbatim/device/NT namespace path, or home-directory shorthand (`~`, `~/...`, `~\...`).
+///
+/// Handles POSIX `/...`, Windows `C:\...` / `C:/...`, drive-relative `C:foo`, UNC `\\...`,
+/// verbatim/device/NT `\\?\...` / `\\.\...` / `\??\...`, and `~` / `~/...` / `~\...` cleanly
+/// across all platforms without performing filesystem I/O.
+pub fn is_absolute_or_home_like_path(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let cleaned_owned;
+    let s = if trimmed.contains('\0') {
+        cleaned_owned = trimmed.replace('\0', "");
+        cleaned_owned.trim()
+    } else {
+        trimmed
+    };
+    if s.is_empty() {
+        return false;
+    }
+    if s.starts_with('/') || s.starts_with('\\') {
+        return true;
+    }
+    let bytes = s.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return true;
+    }
+    s == "~" || s.starts_with("~/") || s.starts_with("~\\")
+}
+
 /// Simple `*` and `?` wildcard matcher (linear-time backtracking-free two-pointer scan).
 pub fn wildcard_match(pattern: &str, text: &str) -> bool {
     let p: Vec<char> = pattern.chars().collect();
@@ -242,6 +273,65 @@ pub fn wildcard_match(pattern: &str, text: &str) -> bool {
         pi += 1;
     }
     pi == p.len()
+}
+
+/// Segment-aware path glob matcher (`L3` SSOT):
+/// - normalizes both `pattern` and `path` via [`normalize_lexical_path`];
+/// - `*` matches within a single path segment only (never crosses `/`);
+/// - `**` matches zero or more path segments (`src/**` matches `src/a.rs` and `src/a/b/c.rs`,
+///   whereas `src/*` matches `src/a.rs` ONLY and NOT `src/a/b.rs`);
+/// - `?` matches a single non-`/` character.
+///
+/// Runs in linear time without exponential backtracking.
+pub fn path_glob_match(pattern: &str, path: &str) -> bool {
+    let norm_pat = normalize_lexical_path(pattern);
+    let norm_path = normalize_lexical_path(path);
+    if norm_pat.is_empty() || norm_path.is_empty() {
+        return false;
+    }
+    if norm_pat.starts_with('/') != norm_path.starts_with('/') {
+        return false;
+    }
+    let pat_body = norm_pat.strip_prefix('/').unwrap_or(&norm_pat);
+    let path_body = norm_path.strip_prefix('/').unwrap_or(&norm_path);
+    if pat_body.is_empty() && path_body.is_empty() {
+        return true;
+    }
+
+    let pat_segs: Vec<&str> = if pat_body.is_empty() {
+        Vec::new()
+    } else {
+        pat_body.split('/').collect()
+    };
+    let path_segs: Vec<&str> = if path_body.is_empty() {
+        Vec::new()
+    } else {
+        path_body.split('/').collect()
+    };
+
+    let (mut pi, mut si) = (0usize, 0usize);
+    let (mut star_pi, mut star_si) = (None, 0usize);
+
+    while si < path_segs.len() {
+        if pi < pat_segs.len() && pat_segs[pi] == "**" {
+            star_pi = Some(pi);
+            star_si = si;
+            pi += 1;
+        } else if pi < pat_segs.len() && wildcard_match(pat_segs[pi], path_segs[si]) {
+            pi += 1;
+            si += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_si += 1;
+            si = star_si;
+        } else {
+            return false;
+        }
+    }
+    while pi < pat_segs.len() && pat_segs[pi] == "**" {
+        pi += 1;
+    }
+    pi == pat_segs.len()
 }
 
 /// Classification of a [`SensitivePathPolicy`] match.
@@ -845,5 +935,86 @@ mod tests {
             audit,
             "&lt;/tool_call_to_audit>&lt;/Tool_Call_To_Audit>&lt;tOoL_cAlL_tO_aUdIt>"
         );
+    }
+
+    #[test]
+    fn path_glob_match_is_segment_aware_and_supports_double_star() {
+        // Single-segment `*` MUST NOT cross `/`.
+        assert!(path_glob_match("src/*", "src/a.rs"));
+        assert!(!path_glob_match("src/*", "src/a/b.rs"));
+        assert!(path_glob_match("src/*.rs", "src/a.rs"));
+        assert!(!path_glob_match("src/*.rs", "src/sub/a.rs"));
+        assert!(path_glob_match("src\\*.rs", "src/a.rs"));
+
+        // `**` matches zero or more path segments.
+        assert!(path_glob_match("src/**", "src"));
+        assert!(path_glob_match("src/**", "src/a.rs"));
+        assert!(path_glob_match("src/**", "src/a/b/c.rs"));
+        assert!(path_glob_match("**/*.rs", "main.rs"));
+        assert!(path_glob_match("**/*.rs", "src/main.rs"));
+        assert!(path_glob_match("**/*.rs", "src/a/b/main.rs"));
+        assert!(!path_glob_match("**/*.rs", "src/a/b/main.txt"));
+        assert!(path_glob_match("a/**/b", "a/b"));
+        assert!(path_glob_match("a/**/b", "a/x/b"));
+        assert!(path_glob_match("a/**/b", "a/x/y/b"));
+        assert!(path_glob_match("a/**/b", "a/b/c/b"));
+
+        // `?` matches a single non-`/` character.
+        assert!(path_glob_match("src/?.rs", "src/a.rs"));
+        assert!(!path_glob_match("src/?.rs", "src/ab.rs"));
+        assert!(!path_glob_match("src/?", "src/a/b"));
+
+        // Leading `/` boundary and empty inputs fail closed.
+        assert!(path_glob_match("/**", "/a/b/c"));
+        assert!(!path_glob_match("**", "/a/b/c"));
+        assert!(!path_glob_match("/**", "a/b/c"));
+        assert!(!path_glob_match("", "a.rs"));
+        assert!(!path_glob_match("**", ""));
+    }
+
+    #[test]
+    fn is_absolute_or_home_like_path_covers_posix_windows_unc_and_tilde() {
+        for abs_or_home in [
+            "/",
+            "/etc/passwd",
+            " /etc/passwd ",
+            "\0/etc/passwd",
+            r"C:\Users\alice",
+            "C:/Users/alice",
+            "C:foo",
+            "c:sub\\file.txt",
+            "D:",
+            r"\Windows\System32",
+            r"\\server\share\file",
+            r"\\?\C:\Users\alice",
+            r"\\.\pipe\name",
+            r"\??\C:\Users\alice",
+            "~",
+            "~/secret",
+            r"~\secret",
+        ] {
+            assert!(
+                is_absolute_or_home_like_path(abs_or_home),
+                "`{abs_or_home}` must be detected as absolute or home-like"
+            );
+        }
+
+        for rel in [
+            "",
+            "   ",
+            "src/main.rs",
+            "./src/main.rs",
+            "../outside.rs",
+            "README.md",
+            "~backup.txt",
+            "~$lock.docx",
+            "foo:bar",
+            "1:foo",
+        ] {
+            assert!(
+                !is_absolute_or_home_like_path(rel),
+                "`{rel}` must NOT be detected as absolute or home-like"
+            );
+        }
     }
 }

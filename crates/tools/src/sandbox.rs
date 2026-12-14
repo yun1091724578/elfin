@@ -99,19 +99,37 @@ impl WorkspaceSandbox {
     }
 
     /// Returns `true` if `canonical_path` (checked relative to its owning sandbox root, and also
-    /// lexically when residing under an `extra_read_root`) matches this sandbox's
-    /// [`SensitivePathPolicy`].
+    /// lexically with verbatim `\\?\` stripped when residing under an `extra_read_root`) matches
+    /// this sandbox's [`SensitivePathPolicy`].
     pub fn is_sensitive_canonical(&self, canonical_path: &Path) -> bool {
         let own_rel = self.rel_to_owning_root(canonical_path);
-        if self.sensitive_policy.is_sensitive(&own_rel) {
+        if !own_rel.is_empty() && self.sensitive_policy.is_sensitive(&own_rel) {
             return true;
         }
         if !canonical_path.starts_with(&self.canonical_root) {
+            let stripped = elfin_fs::strip_verbatim_prefix(canonical_path);
             return self
                 .sensitive_policy
-                .is_sensitive(&canonical_path.to_string_lossy());
+                .is_sensitive(&stripped.to_string_lossy());
         }
         false
+    }
+
+    fn ensure_not_sensitive(
+        &self,
+        raw: &str,
+        candidate: &Path,
+        resolved: &Path,
+    ) -> ToolsResult<()> {
+        let cand_rel = self.rel_to_owning_root(candidate);
+        if (!cand_rel.is_empty() && self.sensitive_policy.is_sensitive(&cand_rel))
+            || self.is_sensitive_canonical(resolved)
+        {
+            return Err(ToolsError::SandboxViolation(format!(
+                "access to protected path `{raw}` is blocked by sensitive-file policy"
+            )));
+        }
+        Ok(())
     }
 
     pub fn root(&self) -> &Path {
@@ -160,7 +178,8 @@ impl WorkspaceSandbox {
 
     /// Resolve an existing file or directory path for **read-only** tools (`read_file`,
     /// `read_image`, `list_dir`, `search_files`), allowing paths inside `workspace_root` or any
-    /// explicitly configured `extra_read_roots` while blocking traversal/symlink escapes.
+    /// explicitly configured `extra_read_roots` while blocking traversal/symlink escapes and
+    /// sensitive paths.
     pub fn resolve_existing_for_read(&self, raw: &str) -> ToolsResult<PathBuf> {
         let candidate = self.prepare_candidate(raw, true)?;
         let canonical = std::fs::canonicalize(&candidate)
@@ -171,6 +190,7 @@ impl WorkspaceSandbox {
                 self.canonical_root.display()
             )));
         }
+        self.ensure_not_sensitive(raw, &candidate, &canonical)?;
         Ok(canonical)
     }
 
@@ -186,6 +206,7 @@ impl WorkspaceSandbox {
                 self.canonical_root.display()
             )));
         }
+        self.ensure_not_sensitive(raw, &candidate, &canonical)?;
         Ok(canonical)
     }
 
@@ -223,6 +244,7 @@ impl WorkspaceSandbox {
                 for seg in pending.into_iter().rev() {
                     resolved.push(seg);
                 }
+                self.ensure_not_sensitive(raw, &candidate, &resolved)?;
                 return Ok(resolved);
             }
             let name = cur.file_name().ok_or_else(|| {
@@ -274,7 +296,9 @@ impl WorkspaceSandbox {
                 self.canonical_root.display()
             )));
         }
-        Ok(parent_canon.join(file_name))
+        let target = parent_canon.join(file_name);
+        self.ensure_not_sensitive(raw, &candidate, &target)?;
+        Ok(target)
     }
 
     /// Format a canonical in-sandbox path as a clean `/` relative path for workspace files, or

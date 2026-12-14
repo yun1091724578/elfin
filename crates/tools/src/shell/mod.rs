@@ -918,4 +918,60 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn h2_direct_exec_path_sanitizer_strips_empty_and_dot_cwd_entries() {
+        let sep = if cfg!(windows) { ";" } else { ":" };
+        let good_a = if cfg!(windows) {
+            r"C:\Windows\System32"
+        } else {
+            "/usr/bin"
+        };
+        let good_b = if cfg!(windows) {
+            r"C:\Tools\bin"
+        } else {
+            "/bin"
+        };
+        let dirty = format!("{sep}.{sep}./{sep}.\\{sep}{good_a}{sep}{sep}{good_b}{sep}");
+        let cleaned = platform::sanitize_path_env_value(std::ffi::OsStr::new(&dirty));
+        let entries: Vec<std::path::PathBuf> = std::env::split_paths(&cleaned).collect();
+        assert_eq!(
+            entries,
+            vec![
+                std::path::PathBuf::from(good_a),
+                std::path::PathBuf::from(good_b)
+            ]
+        );
+
+        let (temps, out_f, err_f) = platform::TempOutputFiles::create().expect("temp files");
+        let cfg = ToolsPluginConfig {
+            shell_env_allowlist: vec!["PATH".to_string()],
+            ..Default::default()
+        };
+        let mut extra_env = BTreeMap::new();
+        extra_env.insert("PATH".to_string(), dirty);
+        let cmd = platform::build_direct_command(
+            "git",
+            &["--version".to_string()],
+            &std::env::temp_dir(),
+            &cfg,
+            &extra_env,
+            out_f,
+            err_f,
+        );
+        let child_path = cmd
+            .get_envs()
+            .find(|(k, _)| k.to_str().is_some_and(|s| s.eq_ignore_ascii_case("PATH")))
+            .and_then(|(_, v)| v)
+            .expect("PATH must remain set on direct command");
+        let child_entries: Vec<std::path::PathBuf> = std::env::split_paths(child_path).collect();
+        assert_eq!(
+            child_entries,
+            vec![
+                std::path::PathBuf::from(good_a),
+                std::path::PathBuf::from(good_b)
+            ]
+        );
+        drop(temps);
+    }
 }

@@ -4,9 +4,9 @@
 use crate::classifier::{classify_tool_call, AutoClassifierCache, ClassifierVerdict};
 use crate::config::{validate_config, PermissionPluginConfig};
 use crate::rules::{
-    check_hard_deny_with_workspace, is_safe_readonly_shell_command_with_workspace,
-    is_workspace_edit_only_with_workspace, rule_matches_with_context,
-    suggest_least_privilege_rules,
+    all_targets_stay_in_workspace, check_hard_deny_with_workspace,
+    is_safe_readonly_shell_command_with_workspace, is_workspace_edit_only_with_workspace,
+    rule_matches_with_context, suggest_least_privilege_rules,
 };
 use crate::store::{
     emit_audit_record, AuditCounters, AuditEvent, AuditSender, DecisionTokenStore, SessionRuleStore,
@@ -73,6 +73,7 @@ struct WorkspacePolicyFacts {
     hard_deny: Option<(String, String)>,
     safe_readonly_shell: bool,
     workspace_edit_only: bool,
+    targets_stay_in_workspace: bool,
 }
 
 fn compute_workspace_policy_facts(
@@ -89,10 +90,13 @@ fn compute_workspace_policy_facts(
         && is_safe_readonly_shell_command_with_workspace(arguments, &cfg.hard_deny_paths, ws);
     let workspace_edit_only = hard_deny.is_none()
         && is_workspace_edit_only_with_workspace(tool_name, arguments, annotations, ws);
+    let targets_stay_in_workspace =
+        hard_deny.is_none() && all_targets_stay_in_workspace(tool_name, arguments, ws);
     WorkspacePolicyFacts {
         hard_deny,
         safe_readonly_shell,
         workspace_edit_only,
+        targets_stay_in_workspace,
     }
 }
 
@@ -133,6 +137,7 @@ async fn resolve_workspace_policy_facts(
             )),
             safe_readonly_shell: false,
             workspace_edit_only: false,
+            targets_stay_in_workspace: false,
         }),
     }
 }
@@ -262,6 +267,7 @@ fn evaluate_policy(
     // 9. Matching session / static Allow rules.
     for rule in session_rules.iter().chain(cfg.rules.iter()) {
         if rule.effect == PermissionRuleEffect::Allow
+            && (rule.path_glob.is_none() || facts.targets_stay_in_workspace)
             && rule_matches_with_context(rule, input.tool_name, input.arguments, input.annotations)
         {
             let consume_once_rule = (rule.scope == PermissionScope::Once).then(|| rule.id.clone());

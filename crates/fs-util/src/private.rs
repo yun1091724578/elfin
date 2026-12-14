@@ -1,4 +1,19 @@
 //! Owner-only private directory (`0o700` on Unix) and file (`0o600` on Unix) primitives.
+//!
+//! # Platform Security Model
+//!
+//! - **Unix**: Newly created directories are created with mode `0o700` (`DirBuilderExt::mode`) and
+//!   newly created files with mode `0o600` (`OpenOptionsExt::mode`), subject to process `umask`
+//!   (which can only tighten permissions, never widen them). Pre-existing paths keep their current
+//!   mode.
+//! - **Windows**: Relies on the inherited NTFS DACL of the parent directory (typically under the
+//!   current user's `%USERPROFILE%` / `%LOCALAPPDATA%` hierarchy, which restricts access to the
+//!   owning user, `SYSTEM`, and `Administrators`). Because `elfin-fs` is a Tier-0 pure-`std` crate
+//!   enforcing `#![forbid(unsafe_code)]` with zero external crate dependencies, it intentionally
+//!   does not invoke Win32 `SECURITY_DESCRIPTOR` / `SetNamedSecurityInfoW` FFI directly; explicit
+//!   per-path Windows NTFS DACL hardening is deferred to the Phase 3 audited OS ACL module.
+//!   Callers storing sensitive host state on Windows must place files under a private user-profile
+//!   directory and reject workspace-contained paths (see [`crate::is_path_inside_root`]).
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind};

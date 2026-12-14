@@ -8,6 +8,7 @@ mod shell_lex;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use path::all_targets_stay_in_workspace;
 pub use path::{
     extract_target_domain, extract_target_path, extract_target_paths, normalize_path_for_match,
     wildcard_match,
@@ -15,10 +16,12 @@ pub use path::{
 pub use readonly::{is_safe_readonly_shell_command, is_safe_readonly_shell_command_with_workspace};
 pub use shell_lex::{extract_shell_redirect_targets, split_shell_subcommands};
 
-use elfin_ir::{PermissionRule, PermissionRuleEffect, PermissionScope, ToolAnnotations};
+use elfin_ir::{
+    path_glob_match, PermissionRule, PermissionRuleEffect, PermissionScope, ToolAnnotations,
+};
 use path::{
-    compose_cwd_path, is_absolute_like_path, is_execution_trigger_path_with_workspace,
-    match_sensitive_path_with_workspace,
+    compose_cwd_path, is_absolute_like_path, is_execution_trigger_path_lexical,
+    is_execution_trigger_path_with_workspace, match_sensitive_path_with_workspace,
 };
 use serde_json::Value;
 use shell::{
@@ -142,12 +145,14 @@ pub fn is_workspace_edit_only_with_workspace(
     if annotations.open_world || annotations.source.as_deref() != Some("builtin") {
         return false;
     }
+    if !all_targets_stay_in_workspace(tool_name, arguments, workspace_root) {
+        return false;
+    }
     let targets = extract_target_paths(tool_name, arguments);
     if targets.is_empty()
-        || targets.iter().any(|t| {
-            t.split('/').any(|s| s == "..")
-                || is_execution_trigger_path_with_workspace(t, workspace_root)
-        })
+        || targets
+            .iter()
+            .any(|t| is_execution_trigger_path_with_workspace(t, workspace_root))
     {
         return false;
     }
@@ -245,20 +250,24 @@ pub fn suggest_least_privilege_rules(
     }
 
     let targets = extract_target_paths(tool_name, arguments);
-    if !targets.is_empty() && !targets.iter().any(|t| t.split('/').any(|s| s == "..")) {
-        if let Some(glob) = common_directory_glob(&targets) {
-            let scope_tag = short_scope_hash(&glob);
-            out.push(PermissionRule {
-                id: format!("suggest.{tool_name}.path.{scope_tag:08x}"),
-                effect: PermissionRuleEffect::Allow,
-                scope: PermissionScope::Session,
-                tool_pattern: tool_name.to_string(),
-                path_glob: Some(glob),
-                command_prefix: None,
-                source_pattern: annotations.source.clone(),
-                domain_glob: None,
-                reason: Some("allow matching workspace path scope for this session".to_string()),
-            });
+    if !targets.is_empty() {
+        if all_targets_stay_in_workspace(tool_name, arguments, None) {
+            if let Some(glob) = least_privilege_path_scope(tool_name, &targets) {
+                let scope_tag = short_scope_hash(&glob);
+                out.push(PermissionRule {
+                    id: format!("suggest.{tool_name}.path.{scope_tag:08x}"),
+                    effect: PermissionRuleEffect::Allow,
+                    scope: PermissionScope::Session,
+                    tool_pattern: tool_name.to_string(),
+                    path_glob: Some(glob),
+                    command_prefix: None,
+                    source_pattern: annotations.source.clone(),
+                    domain_glob: None,
+                    reason: Some(
+                        "allow matching workspace path scope for this session".to_string(),
+                    ),
+                });
+            }
         }
     } else if let Some(src) = annotations.source.as_deref() {
         if src.starts_with("mcp:") {
@@ -279,6 +288,21 @@ pub fn suggest_least_privilege_rules(
         }
     }
     out
+}
+
+fn least_privilege_path_scope(tool_name: &str, targets: &[String]) -> Option<String> {
+    if targets.len() == 1 {
+        return Some(targets[0].clone());
+    }
+    if tool_name == "delete_file" || targets.iter().any(|t| is_execution_trigger_path_lexical(t)) {
+        return None;
+    }
+    let glob = common_directory_glob(targets)?;
+    if targets.iter().all(|t| path_glob_match(&glob, t)) {
+        Some(glob)
+    } else {
+        None
+    }
 }
 
 fn common_directory_glob(paths: &[String]) -> Option<String> {
@@ -322,6 +346,18 @@ pub fn rule_matches_with_context(
     arguments: &Value,
     annotations: &ToolAnnotations,
 ) -> bool {
+    rule_matches_with_workspace(rule, tool_name, arguments, annotations, None)
+}
+
+/// Workspace-aware variant of [`rule_matches_with_context`] that also verifies `Allow`
+/// `path_glob` targets canonically remain inside `workspace_root` when configured.
+pub fn rule_matches_with_workspace(
+    rule: &PermissionRule,
+    tool_name: &str,
+    arguments: &Value,
+    annotations: &ToolAnnotations,
+    workspace_root: Option<&str>,
+) -> bool {
     if !wildcard_match(&rule.tool_pattern, tool_name) {
         return false;
     }
@@ -346,17 +382,13 @@ pub fn rule_matches_with_context(
         if targets.is_empty() {
             return false;
         }
-        let norm_glob = normalize_path_for_match(glob);
         if rule.effect == PermissionRuleEffect::Allow {
-            if !targets.iter().all(|target| {
-                !target.split('/').any(|seg| seg == "..") && wildcard_match(&norm_glob, target)
-            }) {
+            if !all_targets_stay_in_workspace(tool_name, arguments, workspace_root)
+                || !targets.iter().all(|target| path_glob_match(glob, target))
+            {
                 return false;
             }
-        } else if !targets
-            .iter()
-            .any(|target| wildcard_match(&norm_glob, target))
-        {
+        } else if !targets.iter().any(|target| path_glob_match(glob, target)) {
             return false;
         }
     }

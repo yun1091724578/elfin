@@ -439,6 +439,27 @@ impl Plugin for CompositeToolsPlugin {
             .is_some_and(|s| s.has_plugin_ctx());
         let local_service = self.local_service.clone();
         Box::pin(async move {
+            let workspace_root_for_mcp: Option<std::path::PathBuf> = local_service
+                .as_ref()
+                .map(|s| s.sandbox().root().to_path_buf())
+                .or_else(|| {
+                    remote_config
+                        .as_ref()
+                        .and_then(|r| r.tools.workspace_root.as_deref())
+                        .map(std::path::PathBuf::from)
+                });
+            if let Some(ws_root) = workspace_root_for_mcp {
+                let mcps = mcp_services.clone();
+                corin::core::run_blocking_io(corin::core::CancelToken::new(), move |_| {
+                    for mcp in &mcps {
+                        mcp.validate_pin_stores_outside_workspace(&ws_root)?;
+                    }
+                    Ok::<(), crate::ToolsError>(())
+                })
+                .await
+                .map_err(|e| -> corin::core::Error { e.to_string().into() })?
+                .map_err(|e| -> corin::core::Error { Box::new(e) })?;
+            }
             if let Some(local) = local_service.as_ref() {
                 ToolsService::attach_local_lifecycle(local, &ctx)?;
             }

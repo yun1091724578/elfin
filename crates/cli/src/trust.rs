@@ -5,9 +5,10 @@
 //! exists or cannot be parsed.
 
 use crate::settings::default_home_elfin_dir;
-use elfin_fs::{atomic_write_bytes, strip_verbatim_prefix, AtomicWriteOptions, FileLockGuard};
+use elfin_fs::{
+    atomic_write_bytes, sidecar_lock_path, strip_verbatim_prefix, AtomicWriteOptions, FileLockGuard,
+};
 use serde::{Deserialize, Serialize};
-use std::ffi::OsString;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -29,15 +30,6 @@ impl Default for WorkspaceTrustStore {
             trusted_paths: Vec::new(),
         }
     }
-}
-
-fn trust_lock_path(path: &Path) -> PathBuf {
-    let mut name = path
-        .file_name()
-        .map(|n| n.to_os_string())
-        .unwrap_or_else(|| OsString::from("trust.json"));
-    name.push(".lock");
-    path.with_file_name(name)
 }
 
 pub fn default_trust_path() -> Option<PathBuf> {
@@ -90,7 +82,7 @@ fn save_trust_store_unlocked(path: &Path, store: &WorkspaceTrustStore) -> Result
 }
 
 pub fn save_trust_store_sync(path: &Path, store: &WorkspaceTrustStore) -> Result<(), String> {
-    let lock_path = trust_lock_path(path);
+    let lock_path = sidecar_lock_path(path);
     let _lock = FileLockGuard::acquire_blocking(&lock_path, TRUST_LOCK_TIMEOUT, || false)
         .map_err(|e| format!("failed to lock trust store `{}`: {e}", path.display()))?;
     save_trust_store_unlocked(path, store)
@@ -126,7 +118,7 @@ pub fn is_workspace_trusted_sync(trust_path: Option<&Path>, workspace: &Path) ->
 
 pub fn trust_workspace_sync(trust_path: &Path, workspace: &Path) -> Result<String, String> {
     let canon = canonicalize_workspace_path(workspace)?;
-    let lock_path = trust_lock_path(trust_path);
+    let lock_path = sidecar_lock_path(trust_path);
     let _lock = FileLockGuard::acquire_blocking(&lock_path, TRUST_LOCK_TIMEOUT, || false)
         .map_err(|e| format!("failed to lock trust store `{}`: {e}", trust_path.display()))?;
     let mut store = load_trust_store_sync(trust_path)?;
@@ -142,7 +134,7 @@ pub fn trust_workspace_sync(trust_path: &Path, workspace: &Path) -> Result<Strin
 pub fn untrust_workspace_sync(trust_path: &Path, workspace: &Path) -> Result<bool, String> {
     let canon = canonicalize_workspace_path(workspace)?;
     let target = normalize_trust_key(&canon);
-    let lock_path = trust_lock_path(trust_path);
+    let lock_path = sidecar_lock_path(trust_path);
     let _lock = FileLockGuard::acquire_blocking(&lock_path, TRUST_LOCK_TIMEOUT, || false)
         .map_err(|e| format!("failed to lock trust store `{}`: {e}", trust_path.display()))?;
     let mut store = load_trust_store_sync(trust_path)?;

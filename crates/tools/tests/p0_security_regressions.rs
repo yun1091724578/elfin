@@ -248,3 +248,233 @@ async fn top02_verification_gitspawn_defense_neutralizes_repo_fsmonitor_and_hook
         "malicious core.fsmonitor / post-checkout hook must NOT execute during baseline_commit"
     );
 }
+
+#[tokio::test]
+async fn m2_workspace_sandbox_blocks_sensitive_files_uniformly_across_all_tools() {
+    let ws = TempDir::new("m2_sensitive_ssot");
+    std::fs::create_dir_all(ws.0.join(".git")).unwrap();
+    std::fs::create_dir_all(ws.0.join(".ssh")).unwrap();
+    std::fs::create_dir_all(ws.0.join("src")).unwrap();
+    std::fs::write(ws.0.join(".env"), "SECRET_TOKEN=hunter2\n").unwrap();
+    std::fs::write(
+        ws.0.join(".git").join("config"),
+        "[core]\n\trepositoryformatversion = 0\n",
+    )
+    .unwrap();
+    std::fs::write(ws.0.join(".ssh").join("id_rsa"), "PRIVATE KEY").unwrap();
+    // Valid minimal 8-byte PNG header planted inside `.env.png` to test `read_image`.
+    std::fs::write(
+        ws.0.join(".env.png"),
+        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR",
+    )
+    .unwrap();
+    std::fs::write(ws.0.join("src").join("ok.txt"), "safe\n").unwrap();
+
+    let cfg = ToolsPluginConfig::default()
+        .with_workspace_root(ws.0.to_string_lossy().to_string())
+        .with_write(true)
+        .with_shell(true);
+    let svc = ToolsService::new(cfg).expect("tools service");
+
+    // 1. read_file blocked on .env & .git/config
+    for path in [".env", ".git/config", ".ssh/id_rsa"] {
+        let out = svc
+            .execute(
+                exec_req("read_file", json!({ "path": path })),
+                CancelToken::new(),
+            )
+            .await;
+        assert!(out.is_error, "M2: read_file must block `{path}`");
+        assert!(
+            !text_of(&out).contains("hunter2") && !text_of(&out).contains("PRIVATE KEY"),
+            "M2: read_file must not leak `{path}`"
+        );
+    }
+
+    // 2. read_image blocked on .env.png
+    let img_out = svc
+        .execute(
+            exec_req("read_image", json!({ "path": ".env.png" })),
+            CancelToken::new(),
+        )
+        .await;
+    assert!(img_out.is_error, "M2: read_image must block `.env.png`");
+
+    // 3. write_file blocked on .env, .env.new, and .git/hooks/pre-commit
+    for path in [".env", ".env.new", ".git/hooks/pre-commit"] {
+        let out = svc
+            .execute(
+                exec_req("write_file", json!({ "path": path, "content": "pwned\n" })),
+                CancelToken::new(),
+            )
+            .await;
+        assert!(out.is_error, "M2: write_file must block `{path}`");
+    }
+    assert!(!ws.0.join(".env.new").exists());
+
+    // 4. edit_file blocked on .env & .git/config
+    for path in [".env", ".git/config"] {
+        let out = svc
+            .execute(
+                exec_req(
+                    "edit_file",
+                    json!({
+                        "path": path,
+                        "edits": [{ "old_text": "a", "new_text": "b" }]
+                    }),
+                ),
+                CancelToken::new(),
+            )
+            .await;
+        assert!(out.is_error, "M2: edit_file must block `{path}`");
+    }
+
+    // 5. apply_patch blocked on .env & .git/config (Add / Update / Delete)
+    for patch in [
+        "*** Begin Patch\n*** Add File: .env.added\n+X=1\n*** End Patch",
+        "*** Begin Patch\n*** Delete File: .env\n*** End Patch",
+        "*** Begin Patch\n*** Update File: .git/config\n@@\n-[core]\n+[evil]\n*** End Patch",
+    ] {
+        let out = svc
+            .execute(
+                exec_req("apply_patch", json!({ "patch": patch })),
+                CancelToken::new(),
+            )
+            .await;
+        assert!(out.is_error, "M2: apply_patch must block sensitive patch");
+    }
+    assert!(ws.0.join(".env").exists());
+
+    // 6. delete_file blocked on .env & .git/config
+    for path in [".env", ".git/config"] {
+        let out = svc
+            .execute(
+                exec_req("delete_file", json!({ "path": path })),
+                CancelToken::new(),
+            )
+            .await;
+        assert!(out.is_error, "M2: delete_file must block `{path}`");
+    }
+    assert!(ws.0.join(".env").exists());
+    assert!(ws.0.join(".git").join("config").exists());
+
+    // 7. list_dir hides sensitive entries even with `include_hidden: true` AND blocks direct `.git`/`.ssh`
+    let list_root = svc
+        .execute(
+            exec_req(
+                "list_dir",
+                json!({ "path": ".", "include_hidden": true, "max_depth": 2 }),
+            ),
+            CancelToken::new(),
+        )
+        .await;
+    assert!(!list_root.is_error, "list_dir on root must succeed");
+    let list_text = text_of(&list_root);
+    assert!(list_text.contains("src/"));
+    for hidden in [".env", ".git", ".ssh"] {
+        assert!(
+            !list_text.contains(hidden),
+            "M2: list_dir must hide sensitive entry `{hidden}`: {list_text}"
+        );
+    }
+    let list_git = svc
+        .execute(
+            exec_req("list_dir", json!({ "path": ".git" })),
+            CancelToken::new(),
+        )
+        .await;
+    assert!(list_git.is_error, "M2: list_dir on `.git` must fail closed");
+
+    // 8. shell `cwd` targeting `.git` or `.ssh` blocked by WorkspaceSandbox::resolve_existing
+    for bad_cwd in [".git", ".ssh"] {
+        let out = svc
+            .execute(
+                exec_req(
+                    "shell",
+                    json!({ "command": "echo", "argv": ["ok"], "cwd": bad_cwd }),
+                ),
+                CancelToken::new(),
+            )
+            .await;
+        assert!(out.is_error, "M2: shell cwd `{bad_cwd}` must be blocked");
+    }
+}
+
+#[test]
+fn n6_mcp_pin_store_path_must_be_absolute_and_outside_workspace() {
+    use elfin_tools::{
+        validate_mcp_plugin_config, validate_mcp_server_config,
+        validate_mcp_server_config_with_workspace, McpServerConfig, McpToolsPluginConfig,
+    };
+
+    let ws = TempDir::new("n6_mcp_ws");
+    let host_state = TempDir::new("n6_mcp_host");
+
+    let base_cfg = |pin: &str| McpServerConfig {
+        name: "demo".to_string(),
+        command: "python".to_string(),
+        pin_store_path: Some(pin.to_string()),
+        workspace_root: Some(ws.0.to_string_lossy().to_string()),
+        ..McpServerConfig::default()
+    };
+
+    // Relative and home-tilde pin store paths must be rejected.
+    for rel in [
+        ".elfin/mcp_pins.json",
+        "mcp_pins.json",
+        "~/mcp_pins.json",
+        "   ",
+    ] {
+        assert!(
+            validate_mcp_server_config(&base_cfg(rel)).is_err(),
+            "N6: non-absolute/empty pin_store_path `{rel}` must be rejected"
+        );
+    }
+
+    // Absolute pin store path inside workspace_root (direct or `..`-collapsed) must be rejected.
+    let inside_direct = ws.0.join(".elfin").join("mcp_pins.json");
+    assert!(
+        validate_mcp_server_config(&base_cfg(&inside_direct.to_string_lossy())).is_err(),
+        "N6: workspace-inside pin_store_path must be rejected"
+    );
+    let inside_via_dotdot = host_state
+        .0
+        .join("..")
+        .join(ws.0.file_name().unwrap())
+        .join("pins.json");
+    assert!(
+        validate_mcp_server_config_with_workspace(
+            &McpServerConfig {
+                name: "demo".to_string(),
+                command: "python".to_string(),
+                pin_store_path: Some(inside_via_dotdot.to_string_lossy().to_string()),
+                ..McpServerConfig::default()
+            },
+            Some(&ws.0),
+        )
+        .is_err(),
+        "N6: dotdot path resolving inside workspace_root must be rejected"
+    );
+
+    // Plugin-level default pin_store_path inside workspace_root must also be rejected.
+    let plugin_cfg = McpToolsPluginConfig {
+        servers: vec![McpServerConfig {
+            name: "demo".to_string(),
+            command: "python".to_string(),
+            ..McpServerConfig::default()
+        }],
+        pin_store_path: Some(inside_direct.to_string_lossy().to_string()),
+        workspace_root: Some(ws.0.to_string_lossy().to_string()),
+    };
+    assert!(
+        validate_mcp_plugin_config(&plugin_cfg).is_err(),
+        "N6: plugin-level workspace-inside pin_store_path must be rejected"
+    );
+
+    // Absolute pin store path outside workspace_root must be accepted.
+    let outside = host_state.0.join("mcp_pins.json");
+    assert!(
+        validate_mcp_server_config(&base_cfg(&outside.to_string_lossy())).is_ok(),
+        "N6: absolute host-state pin_store_path outside workspace must succeed"
+    );
+}

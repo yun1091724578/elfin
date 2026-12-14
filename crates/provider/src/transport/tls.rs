@@ -22,30 +22,78 @@ const PEM_TRUSTED_CERT_BEGIN: &[u8] = b"-----BEGIN TRUSTED CERTIFICATE-----";
 const PEM_TRUSTED_CERT_END: &[u8] = b"-----END TRUSTED CERTIFICATE-----";
 const PEM_ANY_BEGIN_PREFIX: &[u8] = b"-----BEGIN ";
 
+/// Provenance of an active custom CA certificate bundle path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaCertSource {
+    Explicit,
+    ElfinCaCertEnv,
+    SslCertFileEnv,
+}
+
+impl CaCertSource {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Explicit => "--ca-cert",
+            Self::ElfinCaCertEnv => "ELFIN_CA_CERT",
+            Self::SslCertFileEnv => "SSL_CERT_FILE",
+        }
+    }
+}
+
+/// Deterministic CA certificate path & source resolution with precedence:
+/// 1. Explicit `explicit` path (trimmed, non-empty) -> [`CaCertSource::Explicit`]
+/// 2. `ELFIN_CA_CERT` (`elfin_env`) -> [`CaCertSource::ElfinCaCertEnv`]
+/// 3. `SSL_CERT_FILE` (`ssl_env`) -> [`CaCertSource::SslCertFileEnv`]
+pub fn resolve_ca_cert_with_source_from(
+    explicit: Option<&str>,
+    elfin_env: Option<&str>,
+    ssl_env: Option<&str>,
+) -> Option<(PathBuf, CaCertSource)> {
+    if let Some(p) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some((PathBuf::from(p), CaCertSource::Explicit));
+    }
+    if let Some(p) = elfin_env.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some((PathBuf::from(p), CaCertSource::ElfinCaCertEnv));
+    }
+    if let Some(p) = ssl_env.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some((PathBuf::from(p), CaCertSource::SslCertFileEnv));
+    }
+    None
+}
+
+/// Resolve enterprise CA certificate bundle path and its provenance from process environment
+/// with precedence: explicit > `ELFIN_CA_CERT` > `SSL_CERT_FILE`.
+pub fn resolve_ca_cert_with_source(explicit: Option<&str>) -> Option<(PathBuf, CaCertSource)> {
+    if let Some(found) = resolve_ca_cert_with_source_from(explicit, None, None) {
+        return Some(found);
+    }
+    let elfin_env = std::env::var("ELFIN_CA_CERT").ok();
+    let ssl_env = std::env::var("SSL_CERT_FILE").ok();
+    resolve_ca_cert_with_source_from(None, elfin_env.as_deref(), ssl_env.as_deref())
+}
+
 /// Resolve enterprise CA certificate bundle path with precedence:
 /// 1. Explicit `configured` path (trimmed, non-empty)
 /// 2. `ELFIN_CA_CERT` environment variable
 /// 3. `SSL_CERT_FILE` environment variable
 pub fn resolve_ca_cert_path(configured: Option<&str>) -> Option<String> {
-    resolve_ca_cert_path_with(configured, |var| std::env::var(var).ok())
+    resolve_ca_cert_with_source(configured).map(|(p, _)| p.to_string_lossy().into_owned())
 }
 
-pub(crate) fn resolve_ca_cert_path_with<F>(configured: Option<&str>, mut env: F) -> Option<String>
+pub fn resolve_ca_cert_path_with<F>(configured: Option<&str>, mut env: F) -> Option<String>
 where
     F: FnMut(&str) -> Option<String>,
 {
-    if let Some(p) = configured.map(str::trim).filter(|s| !s.is_empty()) {
-        return Some(p.to_string());
+    if let Some((p, _)) = resolve_ca_cert_with_source_from(configured, None, None) {
+        return Some(p.to_string_lossy().into_owned());
     }
-    for var in ["ELFIN_CA_CERT", "SSL_CERT_FILE"] {
-        if let Some(val) = env(var) {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_string());
-            }
-        }
+    let elfin_env = env("ELFIN_CA_CERT");
+    if let Some((p, _)) = resolve_ca_cert_with_source_from(None, elfin_env.as_deref(), None) {
+        return Some(p.to_string_lossy().into_owned());
     }
-    None
+    let ssl_env = env("SSL_CERT_FILE");
+    resolve_ca_cert_with_source_from(None, None, ssl_env.as_deref())
+        .map(|(p, _)| p.to_string_lossy().into_owned())
 }
 
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {

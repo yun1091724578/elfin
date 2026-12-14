@@ -394,13 +394,38 @@ impl SchemaPinStore {
         Ok(parsed.servers.get(server_name).cloned().unwrap_or_default())
     }
 
-    /// Atomically persist `server_name`'s pinned hashes into `path` via `elfin_fs::atomic_write_bytes`
+    /// Atomically persist `server_name`'s pinned hashes into `path` under a cross-process
+    /// sidecar OS exclusive lock (`elfin_fs::FileLockGuard`) via `elfin_fs::atomic_write_bytes`
     /// (blocking I/O; call inside `corin::core::run_blocking_io`).
+    ///
+    /// Re-reads on-disk state under lock, merges per-tool pins without dropping sibling tools or
+    /// servers, and **fails closed** if an existing on-disk pin for `(server_name, tool)` has a
+    /// conflicting SHA-256 hash.
     pub(crate) fn save_server_pins_to_disk(
         path: &Path,
         server_name: &str,
         pins: &BTreeMap<String, String>,
     ) -> ToolsResult<()> {
+        const PIN_STORE_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            elfin_fs::create_private_dir_all(parent).map_err(|e| {
+                ToolsError::Io(format!(
+                    "failed to create MCP schema pin store directory `{}`: {e}",
+                    parent.display()
+                ))
+            })?;
+        }
+        let lock_path = elfin_fs::sidecar_lock_path(path);
+        let _lock_guard =
+            elfin_fs::FileLockGuard::acquire_blocking(&lock_path, PIN_STORE_LOCK_TIMEOUT, || false)
+                .map_err(|e| {
+                    ToolsError::Io(format!(
+                        "failed to acquire exclusive lock for MCP schema pin store `{}`: {e}",
+                        path.display()
+                    ))
+                })?;
+
         let mut file_data = match std::fs::read_to_string(path) {
             Ok(s) => serde_json::from_str::<PersistedPinFile>(&s).map_err(|e| {
                 ToolsError::Protocol(format!(
@@ -416,16 +441,21 @@ impl SchemaPinStore {
                 )));
             }
         };
-        file_data
+        let server_entry = file_data
             .servers
-            .insert(server_name.to_string(), pins.clone());
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            elfin_fs::create_private_dir_all(parent).map_err(|e| {
-                ToolsError::Io(format!(
-                    "failed to create MCP schema pin store directory `{}`: {e}",
-                    parent.display()
-                ))
-            })?;
+            .entry(server_name.to_string())
+            .or_default();
+        for (tool_name, new_hash) in pins {
+            if let Some(existing_hash) = server_entry.get(tool_name) {
+                if existing_hash != new_hash {
+                    return Err(ToolsError::Protocol(format!(
+                        "MCP schema pin conflict for server `{server_name}` tool `{tool_name}` in `{}`: existing sha256 `{existing_hash}` conflicts with `{new_hash}` (fail-closed)",
+                        path.display()
+                    )));
+                }
+            } else {
+                server_entry.insert(tool_name.clone(), new_hash.clone());
+            }
         }
         let encoded = serde_json::to_vec_pretty(&file_data).map_err(|e| {
             ToolsError::Protocol(format!("failed to serialize MCP schema pins: {e}"))
@@ -758,5 +788,66 @@ mod tests {
             panic!("expected truncation notice");
         };
         assert!(tail.contains("truncated 4 additional non-text/image"));
+    }
+
+    #[test]
+    fn n4_locked_pin_store_merges_concurrent_writes_and_fails_closed_on_conflict() {
+        let dir =
+            std::env::temp_dir().join(format!("elfin_mcp_pins_n4_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let pin_path = dir.join("mcp_pins.json");
+
+        // Concurrent writers saving distinct tools to the same server & sibling servers must
+        // serialize via FileLockGuard and merge without losing any entry.
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(6));
+        let mut handles = Vec::new();
+        for idx in 0..6usize {
+            let path_clone = pin_path.clone();
+            let bar = std::sync::Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                let mut map = BTreeMap::new();
+                map.insert(format!("tool_{idx}"), format!("sha256_hash_{idx:02}"));
+                bar.wait();
+                SchemaPinStore::save_server_pins_to_disk(&path_clone, "shared_srv", &map)
+                    .expect("concurrent non-conflicting pin merge must succeed");
+            }));
+        }
+        for h in handles {
+            h.join().expect("writer thread joined");
+        }
+
+        let merged =
+            SchemaPinStore::load_server_pins_from_disk(&pin_path, "shared_srv").expect("load");
+        assert_eq!(merged.len(), 6, "all 6 concurrent tool pins must survive");
+        for idx in 0..6usize {
+            assert_eq!(
+                merged.get(&format!("tool_{idx}")).map(String::as_str),
+                Some(format!("sha256_hash_{idx:02}").as_str())
+            );
+        }
+
+        // Re-saving identical hash is idempotent.
+        let mut same = BTreeMap::new();
+        same.insert("tool_0".to_string(), "sha256_hash_00".to_string());
+        SchemaPinStore::save_server_pins_to_disk(&pin_path, "shared_srv", &same)
+            .expect("identical pin save must succeed");
+
+        // Saving a conflicting SHA-256 hash for an existing `(server, tool)` must FAIL CLOSED
+        // and leave the original on-disk pin untouched.
+        let mut conflicting = BTreeMap::new();
+        conflicting.insert("tool_0".to_string(), "attacker_rug_pull_hash".to_string());
+        let err = SchemaPinStore::save_server_pins_to_disk(&pin_path, "shared_srv", &conflicting)
+            .expect_err("conflicting hash must fail closed");
+        assert!(err.to_string().contains("conflict"), "{err}");
+
+        let after =
+            SchemaPinStore::load_server_pins_from_disk(&pin_path, "shared_srv").expect("reload");
+        assert_eq!(
+            after.get("tool_0").map(String::as_str),
+            Some("sha256_hash_00"),
+            "original on-disk pin must remain intact after rejected conflict"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

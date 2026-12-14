@@ -1,6 +1,14 @@
-//! Cross-platform Windows verbatim path normalization helpers.
+//! Cross-platform Windows verbatim path normalization, canonical ancestor/symlink path
+//! containment, and deterministic sidecar lock path helpers.
 
-use std::path::{Path, PathBuf};
+use std::collections::VecDeque;
+use std::ffi::{OsStr, OsString};
+use std::io::ErrorKind;
+use std::path::{Component, Path, PathBuf};
+
+/// Default maximum symlink/junction hops followed by [`canonical_stays_within_root`] and
+/// [`is_path_inside_root`].
+pub const DEFAULT_MAX_SYMLINK_HOPS: usize = 8;
 
 /// Strip Windows verbatim path prefixes (`\\?\UNC\...` -> `\\...`, `\\?\C:\...` -> `C:\...`)
 /// cleanly across platforms without altering non-verbatim paths.
@@ -14,7 +22,6 @@ pub fn strip_verbatim_prefix(path: &Path) -> PathBuf {
 
     #[cfg(windows)]
     {
-        use std::ffi::OsString;
         use std::os::windows::ffi::{OsStrExt, OsStringExt};
 
         let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
@@ -54,6 +61,350 @@ pub fn strip_verbatim_prefix_str(raw: &str) -> String {
     } else {
         raw.to_string()
     }
+}
+
+/// Deterministic `<filename>.lock` sidecar lock path helper shared across persisted host state
+/// (`mcp_pins.json`, `trust.json`, `settings.json`, session files).
+///
+/// Preserves existing file extensions (`trust.json` -> `trust.json.lock`) and non-UTF-8 file
+/// names losslessly.
+pub fn sidecar_lock_path(path: &Path) -> PathBuf {
+    if let Some(file_name) = path.file_name() {
+        let mut lock_name = file_name.to_os_string();
+        lock_name.push(".lock");
+        path.with_file_name(lock_name)
+    } else if path.as_os_str().is_empty() {
+        PathBuf::from(".lock")
+    } else {
+        path.join(".lock")
+    }
+}
+
+/// Resolve `path` component-by-component, chasing symlinks (and Windows directory junctions) up to
+/// `max_symlink_hops` and preserving missing child segments under the deepest existing canonical
+/// ancestor.
+///
+/// Returns a non-verbatim canonicalized [`PathBuf`] on success, or fails closed with `None` when
+/// `path` is empty, contains NUL bytes, uses drive-relative syntax (`C:foo`), hits a symlink
+/// loop / exceeds `max_symlink_hops`, or has an unresolvable root/ancestor.
+pub fn resolve_path_with_ancestors(path: &Path, max_symlink_hops: usize) -> Option<PathBuf> {
+    if path.as_os_str().is_empty() || has_nul_byte(path) || is_drive_relative_path(path) {
+        return None;
+    }
+
+    let stripped = strip_verbatim_prefix(path);
+    let anchored = if stripped.is_absolute() {
+        stripped
+    } else {
+        let cwd = strip_verbatim_prefix(&std::env::current_dir().ok()?);
+        cwd.join(stripped)
+    };
+
+    let mut queue = VecDeque::new();
+    push_components_front(&mut queue, &anchored);
+
+    let mut resolved = PathBuf::new();
+    let mut root_anchored = false;
+    let mut hops = 0usize;
+
+    while let Some(comp) = queue.pop_front() {
+        match comp {
+            OwnedComponent::Prefix(prefix) => {
+                resolved.push(prefix);
+                root_anchored = false;
+            }
+            OwnedComponent::RootDir => {
+                resolved.push(Component::RootDir.as_os_str());
+                let canon_root = std::fs::canonicalize(&resolved).ok()?;
+                resolved = strip_verbatim_prefix(&canon_root);
+                root_anchored = true;
+            }
+            OwnedComponent::CurDir => {}
+            OwnedComponent::ParentDir => {
+                if !root_anchored {
+                    return None;
+                }
+                resolved.pop();
+            }
+            OwnedComponent::Normal(seg) => {
+                if !root_anchored {
+                    return None;
+                }
+                let next = resolved.join(&seg);
+                match std::fs::symlink_metadata(&next) {
+                    Ok(meta) if is_reparse_link(&next, &meta) => {
+                        if hops >= max_symlink_hops {
+                            return None;
+                        }
+                        hops += 1;
+                        let target = strip_verbatim_prefix(&std::fs::read_link(&next).ok()?);
+                        if target.as_os_str().is_empty()
+                            || has_nul_byte(&target)
+                            || is_drive_relative_path(&target)
+                        {
+                            return None;
+                        }
+                        if target.is_absolute() {
+                            resolved.clear();
+                            root_anchored = false;
+                            push_components_front(&mut queue, &target);
+                        } else {
+                            if matches!(target.components().next(), Some(Component::RootDir)) {
+                                let prefix_only = resolved
+                                    .components()
+                                    .next()
+                                    .filter(|c| matches!(c, Component::Prefix(_)))
+                                    .map(|c| PathBuf::from(c.as_os_str()));
+                                resolved.clear();
+                                root_anchored = false;
+                                if let Some(pfx) = prefix_only {
+                                    resolved = pfx;
+                                }
+                            }
+                            push_components_front(&mut queue, &target);
+                        }
+                    }
+                    Ok(_) => {
+                        let canon = std::fs::canonicalize(&next).ok()?;
+                        resolved = strip_verbatim_prefix(&canon);
+                    }
+                    Err(err) if err.kind() == ErrorKind::NotFound => {
+                        resolved = next;
+                    }
+                    Err(_) => return None,
+                }
+            }
+        }
+    }
+
+    if !root_anchored || resolved.as_os_str().is_empty() {
+        return None;
+    }
+    Some(resolved)
+}
+
+/// Returns `true` ONLY when `candidate` resolves inside `root` via
+/// [`resolve_path_with_ancestors`] (`max_symlink_hops = 8`).
+///
+/// Relative `candidate` paths are anchored to `root` before resolution. Unexpanded home-tilde
+/// paths (`~`, `~/...`, `~\...`), Windows drive-relative paths (`C:foo`), parent traversals
+/// escaping `root`, symlink escapes/loops, and unresolvable paths all fail closed with `false`.
+/// Component prefix matching is case-insensitive on Windows.
+pub fn canonical_stays_within_root(root: &Path, candidate: &Path) -> bool {
+    if root.as_os_str().is_empty()
+        || candidate.as_os_str().is_empty()
+        || is_home_tilde_path(root)
+        || is_home_tilde_path(candidate)
+        || is_drive_relative_path(root)
+        || is_drive_relative_path(candidate)
+    {
+        return false;
+    }
+
+    let Some(canonical_root) = resolve_path_with_ancestors(root, DEFAULT_MAX_SYMLINK_HOPS) else {
+        return false;
+    };
+
+    let stripped_candidate = strip_verbatim_prefix(candidate);
+    let anchored_candidate = if stripped_candidate.is_absolute() {
+        stripped_candidate
+    } else {
+        canonical_root.join(stripped_candidate)
+    };
+
+    let Some(canonical_candidate) =
+        resolve_path_with_ancestors(&anchored_candidate, DEFAULT_MAX_SYMLINK_HOPS)
+    else {
+        return false;
+    };
+
+    path_starts_with_platform(&canonical_candidate, &canonical_root)
+}
+
+/// Returns `true` if `candidate` resolves inside `root` (including equal to `root`).
+///
+/// Intended for host-state boundary enforcement (rejecting workspace-contained paths for
+/// `mcp_pins.json`, `trust.json`, `settings.json`, etc.). Unlike [`canonical_stays_within_root`],
+/// a relative `candidate` is resolved against the current process working directory (matching OS
+/// file open semantics) rather than anchored to `root`.
+pub fn is_path_inside_root(root: &Path, candidate: &Path) -> bool {
+    if root.as_os_str().is_empty()
+        || candidate.as_os_str().is_empty()
+        || is_home_tilde_path(root)
+        || is_home_tilde_path(candidate)
+        || is_drive_relative_path(root)
+        || is_drive_relative_path(candidate)
+    {
+        return false;
+    }
+
+    let Some(canonical_root) = resolve_path_with_ancestors(root, DEFAULT_MAX_SYMLINK_HOPS) else {
+        return false;
+    };
+    let Some(canonical_candidate) =
+        resolve_path_with_ancestors(candidate, DEFAULT_MAX_SYMLINK_HOPS)
+    else {
+        return false;
+    };
+
+    path_starts_with_platform(&canonical_candidate, &canonical_root)
+}
+
+#[derive(Debug, Clone)]
+enum OwnedComponent {
+    Prefix(OsString),
+    RootDir,
+    CurDir,
+    ParentDir,
+    Normal(OsString),
+}
+
+fn push_components_front(queue: &mut VecDeque<OwnedComponent>, path: &Path) {
+    let comps: Vec<OwnedComponent> = path
+        .components()
+        .map(|c| match c {
+            Component::Prefix(p) => OwnedComponent::Prefix(p.as_os_str().to_os_string()),
+            Component::RootDir => OwnedComponent::RootDir,
+            Component::CurDir => OwnedComponent::CurDir,
+            Component::ParentDir => OwnedComponent::ParentDir,
+            Component::Normal(n) => OwnedComponent::Normal(n.to_os_string()),
+        })
+        .collect();
+    for comp in comps.into_iter().rev() {
+        queue.push_front(comp);
+    }
+}
+
+fn has_nul_byte(path: &Path) -> bool {
+    if let Some(s) = path.to_str() {
+        return s.contains('\0');
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        path.as_os_str().as_bytes().contains(&0)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        path.as_os_str().encode_wide().any(|u| u == 0)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        false
+    }
+}
+
+fn is_home_tilde_path(path: &Path) -> bool {
+    if path.components().next() == Some(Component::Normal(OsStr::new("~"))) {
+        return true;
+    }
+    path.to_str().is_some_and(|raw| {
+        let trimmed = raw.trim();
+        trimmed == "~" || trimmed.starts_with("~/") || trimmed.starts_with("~\\")
+    })
+}
+
+fn is_drive_relative_path(path: &Path) -> bool {
+    if let Some(raw) = path.to_str() {
+        let bytes = raw.trim().as_bytes();
+        if bytes.len() >= 2
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && !matches!(bytes.get(2), Some(b'/' | b'\\'))
+        {
+            return true;
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::path::Prefix;
+        let mut comps = path.components();
+        if let Some(Component::Prefix(prefix)) = comps.next() {
+            if matches!(prefix.kind(), Prefix::Disk(_))
+                && !matches!(comps.next(), Some(Component::RootDir))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_reparse_link(path: &Path, meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return std::fs::read_link(path).is_ok();
+        }
+    }
+    let _ = path;
+    false
+}
+
+fn path_starts_with_platform(candidate: &Path, root: &Path) -> bool {
+    #[cfg(not(windows))]
+    {
+        candidate.starts_with(root)
+    }
+    #[cfg(windows)]
+    {
+        let mut root_it = root.components();
+        let mut cand_it = candidate.components();
+        loop {
+            match (root_it.next(), cand_it.next()) {
+                (None, _) => return true,
+                (Some(_), None) => return false,
+                (Some(r), Some(c)) => {
+                    if !component_eq_windows_ci(r, c) {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn component_eq_windows_ci(a: Component<'_>, b: Component<'_>) -> bool {
+    if a == b {
+        return true;
+    }
+    match (a, b) {
+        (Component::Prefix(pa), Component::Prefix(pb)) => {
+            os_str_eq_windows_ci(pa.as_os_str(), pb.as_os_str())
+        }
+        (Component::Normal(na), Component::Normal(nb)) => os_str_eq_windows_ci(na, nb),
+        (Component::RootDir, Component::RootDir)
+        | (Component::CurDir, Component::CurDir)
+        | (Component::ParentDir, Component::ParentDir) => true,
+        _ => false,
+    }
+}
+
+#[cfg(windows)]
+fn os_str_eq_windows_ci(a: &OsStr, b: &OsStr) -> bool {
+    if let (Some(sa), Some(sb)) = (a.to_str(), b.to_str()) {
+        if sa.is_ascii() && sb.is_ascii() {
+            return sa.eq_ignore_ascii_case(sb);
+        }
+        return sa.to_lowercase() == sb.to_lowercase();
+    }
+    use std::os::windows::ffi::OsStrExt;
+    let wa: Vec<u16> = a
+        .encode_wide()
+        .map(U16AsciiExt::to_ascii_lowercase_u16)
+        .collect();
+    let wb: Vec<u16> = b
+        .encode_wide()
+        .map(U16AsciiExt::to_ascii_lowercase_u16)
+        .collect();
+    wa == wb
 }
 
 #[cfg(windows)]

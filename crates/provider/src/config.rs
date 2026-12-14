@@ -920,17 +920,5 @@ pub fn resolve_api_key(
         .map(SecretString::new)
 }
 
-/// Returns `true` only when `base_url` uses HTTPS on the standard port (443 or implicit)
-/// without embedded URL credentials (`user:pass@`), making it safe for ambient env-var key lookup.
-pub fn is_safe_https_default_origin(base_url: &str) -> bool {
-    if !is_valid_http_base_url(base_url) {
-        return false;
-    }
-    let Ok(parsed) = reqwest::Url::parse(base_url) else {
-        return false;
-    };
-    parsed.scheme() == "https"
-        && parsed.port().is_none_or(|p| p == 443)
-        && parsed.username().is_empty()
-        && parsed.password().is_none()
-}
+/// Single source of truth for safe default-origin HTTPS validation (re-exported from `elfin-ir`).
+pub use elfin_ir::catalog::is_safe_https_default_origin;

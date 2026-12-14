@@ -7,6 +7,7 @@ use elfin_ir::MAX_SAFE_TIMEOUT_MS;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
+    path::Path,
     process::{Command, Stdio},
     sync::Arc,
 };
@@ -65,9 +66,13 @@ pub struct McpServerConfig {
     #[serde(default)]
     pub trust_read_only_annotations: bool,
     /// Optional path to persist anti-rug-pull tool schema pins across restarts (e.g.
-    /// `~/.elfin/mcp_pins.json`).
+    /// `~/.elfin/mcp_pins.json`). Must be absolute and strictly outside `workspace_root`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pin_store_path: Option<String>,
+    /// Optional workspace root used to verify that `pin_store_path` stays outside the untrusted
+    /// workspace tree (host-state isolation).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_root: Option<String>,
 }
 
 impl Default for McpServerConfig {
@@ -87,11 +92,55 @@ impl Default for McpServerConfig {
             active_process_limit: None,
             trust_read_only_annotations: false,
             pin_store_path: None,
+            workspace_root: None,
         }
     }
 }
 
+/// Validate a configured MCP schema `pin_store_path`: must be non-empty, NUL-free, strictly
+/// absolute, resolvable without symlink loops, and strictly outside `workspace_root` (when set).
+pub fn validate_mcp_pin_store_path(
+    raw_pin_path: &str,
+    workspace_root: Option<&Path>,
+) -> std::result::Result<(), String> {
+    let trimmed = raw_pin_path.trim();
+    if trimmed.is_empty() {
+        return Err("pin_store_path must be non-empty when set".to_string());
+    }
+    if trimmed.contains('\0') {
+        return Err("pin_store_path must not contain NUL bytes".to_string());
+    }
+    let pin_path = Path::new(trimmed);
+    if !pin_path.is_absolute() {
+        return Err(format!(
+            "pin_store_path `{trimmed}` must be an absolute host-state path outside the workspace"
+        ));
+    }
+    if elfin_fs::resolve_path_with_ancestors(pin_path, elfin_fs::DEFAULT_MAX_SYMLINK_HOPS).is_none()
+    {
+        return Err(format!(
+            "pin_store_path `{trimmed}` could not be resolved safely (fail-closed)"
+        ));
+    }
+    if let Some(ws) = workspace_root.filter(|p| !p.as_os_str().is_empty()) {
+        if elfin_fs::is_path_inside_root(ws, pin_path) {
+            return Err(format!(
+                "pin_store_path `{trimmed}` must not reside inside workspace root `{}`",
+                ws.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub fn validate_mcp_server_config(cfg: &McpServerConfig) -> std::result::Result<(), Vec<String>> {
+    validate_mcp_server_config_with_workspace(cfg, cfg.workspace_root.as_deref().map(Path::new))
+}
+
+pub fn validate_mcp_server_config_with_workspace(
+    cfg: &McpServerConfig,
+    workspace_root: Option<&Path>,
+) -> std::result::Result<(), Vec<String>> {
     let mut issues = Vec::new();
     if cfg.name.trim().is_empty() {
         issues.push("mcp server `name` must be non-empty".to_string());
@@ -133,6 +182,27 @@ pub fn validate_mcp_server_config(cfg: &McpServerConfig) -> std::result::Result<
             "mcp server `{}` max_frame_bytes must be in 1024..={MAX_ALLOWED_FRAME_BYTES}",
             cfg.name
         ));
+    }
+    if let Some(pin_path) = cfg.pin_store_path.as_deref() {
+        let effective_ws = workspace_root
+            .or_else(|| cfg.workspace_root.as_deref().map(Path::new))
+            .or_else(|| {
+                cfg.cwd
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(Path::new)
+            });
+        if let Err(msg) = validate_mcp_pin_store_path(pin_path, effective_ws) {
+            issues.push(format!("mcp server `{}` {msg}", cfg.name));
+        } else if let (Some(ws), Some(cfg_ws)) =
+            (workspace_root, cfg.workspace_root.as_deref().map(Path::new))
+        {
+            if ws != cfg_ws {
+                if let Err(msg) = validate_mcp_pin_store_path(pin_path, Some(cfg_ws)) {
+                    issues.push(format!("mcp server `{}` {msg}", cfg.name));
+                }
+            }
+        }
     }
     if issues.is_empty() {
         Ok(())
