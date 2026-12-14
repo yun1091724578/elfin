@@ -1,0 +1,604 @@
+//! Rootless Bubblewrap (`/usr/bin/bwrap`) in-place workspace OS sandbox backend for Linux.
+//!
+//! Zero `unsafe` code and zero raw `.spawn()` calls: process creation is delegated to
+//! `corin_process::sandbox::launch_managed(..., &DefaultProcessLauncher, ...)`.
+//!
+//! Pure argv construction (`build_bwrap_args`) is compiled on all platforms so mount topology and
+//! sensitive-path masking order are unit-tested even on Windows/macOS CI.
+
+use super::config::InPlaceSandboxConfig;
+use super::policy::{SensitiveTarget, SensitiveTargetKind};
+use elfin_ir::{SandboxEnforcementLevel, SandboxModeKind, SandboxNetworkMode, SandboxStatusReport};
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+
+/// Pinned Bubblewrap binary path on Linux hosts (never resolved from `PATH`).
+pub const BWRAP_BINARY: &str = "/usr/bin/bwrap";
+
+/// Declarative launch specification translated into `/usr/bin/bwrap` CLI arguments.
+#[derive(Debug, Clone)]
+pub struct BwrapLaunchSpec {
+    pub workspace_root: PathBuf,
+    pub workspace_git_dir_exists: bool,
+    pub private_tmp: PathBuf,
+    pub denied_file_sentinel: PathBuf,
+    pub denied_dir_sentinel: PathBuf,
+    pub home_dir: Option<PathBuf>,
+    pub toolchain_dirs: Vec<PathBuf>,
+    pub extra_read_dirs: Vec<PathBuf>,
+    pub sensitive_targets: Vec<SensitiveTarget>,
+    pub network_mode: SandboxNetworkMode,
+    pub env: Vec<(OsString, OsString)>,
+    pub cwd: PathBuf,
+    pub program: OsString,
+    pub args: Vec<OsString>,
+}
+
+/// Build the security-ordered `/usr/bin/bwrap` argument vector for an in-place workspace launch.
+///
+/// Mount precedence order (later mounts override earlier mounts in Linux VFS):
+/// 1. Unshare namespaces + `--cap-drop ALL` (prevents `CAP_DAC_OVERRIDE` from bypassing `0o000`);
+/// 2. Optional `--unshare-net` when `SandboxNetworkMode::Disabled`;
+/// 3. `--ro-bind / /`, `--proc /proc`, `--dev /dev`, `--bind <private_tmp> /tmp`;
+/// 4. `--tmpfs $HOME` (default-deny all home secrets: `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.elfin`);
+/// 5. Selective `--ro-bind` of discovered toolchain directories;
+/// 6. `--bind <workspace> <workspace>` (writable workspace, works even inside `$HOME`);
+/// 7. `--ro-bind` for `extra_read_dirs` and `<workspace>/.git`;
+/// 8. LAST: `--ro-bind <0o000 sentinel>` over every scanned sensitive file and directory.
+pub fn build_bwrap_args(spec: &BwrapLaunchSpec) -> Vec<OsString> {
+    let mut argv: Vec<OsString> = Vec::with_capacity(64);
+    let push = |out: &mut Vec<OsString>, s: &str| out.push(OsString::from(s));
+    let push_path = |out: &mut Vec<OsString>, p: &Path| out.push(p.as_os_str().to_os_string());
+
+    for flag in [
+        "--unshare-user",
+        "--unshare-pid",
+        "--unshare-ipc",
+        "--unshare-uts",
+        "--unshare-cgroup-try",
+        "--disable-userns",
+        "--cap-drop",
+        "ALL",
+        "--new-session",
+        "--die-with-parent",
+    ] {
+        push(&mut argv, flag);
+    }
+
+    if matches!(spec.network_mode, SandboxNetworkMode::Disabled) {
+        push(&mut argv, "--unshare-net");
+    }
+
+    push(&mut argv, "--ro-bind");
+    push(&mut argv, "/");
+    push(&mut argv, "/");
+
+    push(&mut argv, "--proc");
+    push(&mut argv, "/proc");
+
+    push(&mut argv, "--dev");
+    push(&mut argv, "/dev");
+
+    push(&mut argv, "--bind");
+    push_path(&mut argv, &spec.private_tmp);
+    push(&mut argv, "/tmp");
+
+    if let Some(home) = &spec.home_dir {
+        if home != Path::new("/") && !home.as_os_str().is_empty() {
+            push(&mut argv, "--tmpfs");
+            push_path(&mut argv, home);
+        }
+    }
+
+    for dir in &spec.toolchain_dirs {
+        if is_bwrap_reserved_mount(dir) || is_home_root(dir, spec.home_dir.as_deref()) {
+            continue;
+        }
+        push(&mut argv, "--ro-bind");
+        push_path(&mut argv, dir);
+        push_path(&mut argv, dir);
+    }
+
+    push(&mut argv, "--bind");
+    push_path(&mut argv, &spec.workspace_root);
+    push_path(&mut argv, &spec.workspace_root);
+
+    for dir in &spec.extra_read_dirs {
+        if is_bwrap_reserved_mount(dir) || is_home_root(dir, spec.home_dir.as_deref()) {
+            continue;
+        }
+        push(&mut argv, "--ro-bind");
+        push_path(&mut argv, dir);
+        push_path(&mut argv, dir);
+    }
+
+    if spec.workspace_git_dir_exists {
+        let git_dir = posix_join(&spec.workspace_root, ".git");
+        push(&mut argv, "--ro-bind");
+        argv.push(git_dir.clone());
+        argv.push(git_dir);
+    }
+
+    // Mounted LAST so 0o000 sentinels take highest precedence over the writable workspace bind.
+    // Skip escaping/dangling symlinks (`target.escapes_workspace`) because `bwrap --ro-bind`
+    // resolves destination symlinks and fails with ENOENT on dangling or `--tmpfs $HOME`-masked
+    // targets (while home secrets are already hidden by `--tmpfs $HOME`).
+    for target in &spec.sensitive_targets {
+        if target.escapes_workspace {
+            continue;
+        }
+        let sentinel = match target.kind {
+            SensitiveTargetKind::File => &spec.denied_file_sentinel,
+            SensitiveTargetKind::Directory => &spec.denied_dir_sentinel,
+        };
+        push(&mut argv, "--ro-bind");
+        push_path(&mut argv, sentinel);
+        push_path(&mut argv, &target.lexical_path);
+
+        if let Some(canon) = &target.canonical_path {
+            if canon != &target.lexical_path {
+                push(&mut argv, "--ro-bind");
+                push_path(&mut argv, sentinel);
+                push_path(&mut argv, canon);
+            }
+        }
+    }
+
+    push(&mut argv, "--clearenv");
+    for (k, v) in &spec.env {
+        push(&mut argv, "--setenv");
+        argv.push(k.clone());
+        argv.push(v.clone());
+    }
+
+    push(&mut argv, "--chdir");
+    push_path(&mut argv, &spec.cwd);
+
+    push(&mut argv, "--");
+    argv.push(spec.program.clone());
+    argv.extend(spec.args.iter().cloned());
+
+    argv
+}
+
+fn posix_join(base: &Path, child: &str) -> OsString {
+    let mut s = base.as_os_str().to_os_string();
+    let needs_sep = base.to_str().is_none_or(|t| !t.ends_with('/'));
+    if needs_sep {
+        s.push("/");
+    }
+    s.push(child);
+    s
+}
+
+fn is_bwrap_reserved_mount(path: &Path) -> bool {
+    matches!(path.to_str(), Some("/" | "/proc" | "/dev" | "/tmp"))
+}
+
+fn is_home_root(path: &Path, home_dir: Option<&Path>) -> bool {
+    home_dir.is_some_and(|home| path == home)
+}
+
+/// Build the honest [`SandboxStatusReport`] for the Linux `bwrap` backend.
+pub fn status_report_for_config(config: &InPlaceSandboxConfig) -> SandboxStatusReport {
+    let network_isolated = matches!(config.network_mode, SandboxNetworkMode::Disabled);
+    let mut gaps = Vec::new();
+    let enforcement = if network_isolated {
+        SandboxEnforcementLevel::Full
+    } else {
+        gaps.push("network_unrestricted".to_string());
+        SandboxEnforcementLevel::Partial
+    };
+    SandboxStatusReport {
+        mode: SandboxModeKind::InPlaceWorkspace,
+        backend: "linux-bwrap".to_string(),
+        enforcement,
+        network_isolated,
+        sensitive_paths_masked: true,
+        memory_limit_bytes: config.memory_limit_bytes.map(|n| n as u64),
+        max_processes: config.active_process_limit,
+        gaps,
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod runtime {
+    use super::{build_bwrap_args, status_report_for_config, BwrapLaunchSpec, BWRAP_BINARY};
+    use crate::inplace::config::InPlaceSandboxConfig;
+    use crate::inplace::policy::{
+        build_filtered_child_env, resolve_sandbox_cwd, SensitivePathScanner, ToolchainDiscovery,
+    };
+    use corin_process::sandbox::{
+        launch_managed, DefaultProcessLauncher, SandboxCapabilities, SandboxPolicy,
+    };
+    use corin_process::{JobLimits, ManagedChild};
+    use elfin_fs::create_private_dir_all;
+    use elfin_ir::{SandboxNetworkMode, SandboxStatusReport};
+    use elfin_tools::ShellStdio;
+    use std::fs::{self, Permissions};
+    use std::io;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, Instant};
+
+    static SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
+    const PREFLIGHT_TIMEOUT: Duration = Duration::from_millis(500);
+
+    #[derive(Debug)]
+    pub struct LinuxInPlaceBackend {
+        config: InPlaceSandboxConfig,
+        canonical_workspace: PathBuf,
+        runtime_dir: PathBuf,
+        private_tmp: PathBuf,
+        denied_file: PathBuf,
+        denied_dir: PathBuf,
+        home_dir: Option<PathBuf>,
+        toolchain_dirs: Vec<PathBuf>,
+        sanitized_extra_read_dirs: Vec<PathBuf>,
+        scanner: SensitivePathScanner,
+    }
+
+    impl LinuxInPlaceBackend {
+        pub fn open(config: InPlaceSandboxConfig) -> io::Result<Self> {
+            config.validate()?;
+            let canonical_workspace = config.workspace_root.canonicalize()?;
+            if !canonical_workspace.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "workspace root is not a directory: {}",
+                        canonical_workspace.display()
+                    ),
+                ));
+            }
+            preflight_bwrap()?;
+
+            let seq = SESSION_SEQ.fetch_add(1, Ordering::Relaxed);
+            let runtime_dir =
+                std::env::temp_dir().join(format!("elfin-sbx-linux-{}-{seq}", std::process::id()));
+            let private_tmp = runtime_dir.join("tmp");
+            let denied_file = runtime_dir.join("denied_file");
+            let denied_dir = runtime_dir.join("denied_dir");
+
+            create_private_dir_all(&private_tmp)?;
+            create_private_dir_all(&denied_dir)?;
+            fs::File::create_new(&denied_file)?;
+            fs::set_permissions(&denied_file, Permissions::from_mode(0o000))?;
+            fs::set_permissions(&denied_dir, Permissions::from_mode(0o000))?;
+
+            let home_dir = std::env::home_dir().map(|p| p.canonicalize().unwrap_or(p));
+            let toolchain_dirs = ToolchainDiscovery::discover_default(
+                &canonical_workspace,
+                &[],
+                &config.extra_deny_paths,
+                false,
+            );
+            let sanitized_extra_read_dirs = ToolchainDiscovery::sanitize_extra_read_dirs(
+                &canonical_workspace,
+                &config.extra_read_dirs,
+                &config.extra_deny_paths,
+                home_dir.as_deref(),
+                false,
+            );
+            let scanner = SensitivePathScanner::new(&config.extra_deny_paths);
+            // Initial scan confirms workspace is readable before returning success.
+            let _ = scanner.scan_workspace(&canonical_workspace)?;
+
+            Ok(Self {
+                config,
+                canonical_workspace,
+                runtime_dir,
+                private_tmp,
+                denied_file,
+                denied_dir,
+                home_dir,
+                toolchain_dirs,
+                sanitized_extra_read_dirs,
+                scanner,
+            })
+        }
+
+        pub fn canonical_workspace(&self) -> &Path {
+            &self.canonical_workspace
+        }
+
+        pub fn config(&self) -> &InPlaceSandboxConfig {
+            &self.config
+        }
+
+        pub fn status_report(&self) -> SandboxStatusReport {
+            status_report_for_config(&self.config)
+        }
+
+        pub fn supported_capabilities(&self, policy: &SandboxPolicy) -> SandboxCapabilities {
+            let network_isolated = matches!(self.config.network_mode, SandboxNetworkMode::Disabled);
+            SandboxCapabilities {
+                env_filtered: true,
+                process_tree_isolated: true,
+                resource_limits_applied: false,
+                no_new_privs: true,
+                ui_isolated: false,
+                network_isolated: network_isolated || !policy.deny_network,
+                fs_isolated: true,
+            }
+        }
+
+        pub fn launch_child(
+            &self,
+            cmd: &Command,
+            stdio: Option<ShellStdio>,
+            policy: &SandboxPolicy,
+            _limits: JobLimits,
+        ) -> io::Result<(ManagedChild, SandboxCapabilities)> {
+            let caps = self.supported_capabilities(policy);
+            policy
+                .validate_against(caps)
+                .map_err(|e| io::Error::new(io::ErrorKind::Unsupported, e))?;
+
+            let cwd = resolve_sandbox_cwd(cmd, &self.canonical_workspace)?;
+            let sensitive_targets = self.scanner.scan_workspace(&self.canonical_workspace)?;
+            let env = build_filtered_child_env(cmd, Path::new("/tmp"));
+
+            let spec = BwrapLaunchSpec {
+                workspace_root: self.canonical_workspace.clone(),
+                workspace_git_dir_exists: self.canonical_workspace.join(".git").is_dir(),
+                private_tmp: self.private_tmp.clone(),
+                denied_file_sentinel: self.denied_file.clone(),
+                denied_dir_sentinel: self.denied_dir.clone(),
+                home_dir: self.home_dir.clone(),
+                toolchain_dirs: self.toolchain_dirs.clone(),
+                extra_read_dirs: self.sanitized_extra_read_dirs.clone(),
+                sensitive_targets,
+                network_mode: self.config.network_mode.clone(),
+                env,
+                cwd,
+                program: cmd.get_program().to_os_string(),
+                args: cmd.get_args().map(|a| a.to_os_string()).collect(),
+            };
+
+            let mut wrapper = Command::new(BWRAP_BINARY);
+            wrapper
+                .env_clear()
+                .current_dir("/")
+                .args(build_bwrap_args(&spec));
+            match stdio {
+                Some(s) => {
+                    match s.stdin {
+                        Some(f) => {
+                            wrapper.stdin(Stdio::from(f));
+                        }
+                        None => {
+                            wrapper.stdin(Stdio::null());
+                        }
+                    }
+                    wrapper
+                        .stdout(Stdio::from(s.stdout))
+                        .stderr(Stdio::from(s.stderr));
+                }
+                None => {
+                    wrapper
+                        .stdin(Stdio::piped())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::piped());
+                }
+            }
+
+            let wrapper_policy = SandboxPolicy::default().with_deny_privilege_escalation(true);
+            let (child, _) = launch_managed(
+                &mut wrapper,
+                &DefaultProcessLauncher,
+                &wrapper_policy,
+                JobLimits::default(),
+            )?;
+            Ok((child, caps))
+        }
+    }
+
+    impl Drop for LinuxInPlaceBackend {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.denied_file, Permissions::from_mode(0o600));
+            let _ = fs::set_permissions(&self.denied_dir, Permissions::from_mode(0o700));
+            let _ = fs::remove_dir_all(&self.runtime_dir);
+        }
+    }
+
+    fn preflight_bwrap() -> io::Result<()> {
+        if !Path::new(BWRAP_BINARY).is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Linux in-place OS sandbox requires `/usr/bin/bwrap` (install bubblewrap or pass `--sandbox-mode off`)",
+            ));
+        }
+        let mut probe = Command::new(BWRAP_BINARY);
+        probe
+            .env_clear()
+            .current_dir("/")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .args([
+                "--unshare-user",
+                "--unshare-net",
+                "--cap-drop",
+                "ALL",
+                "--ro-bind",
+                "/",
+                "/",
+                "/bin/true",
+            ]);
+        let (mut child, _) = launch_managed(
+            &mut probe,
+            &DefaultProcessLauncher,
+            &SandboxPolicy::default(),
+            JobLimits::default(),
+        )
+        .map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!(
+                    "failed to start `/usr/bin/bwrap` preflight probe: {e} (check bubblewrap installation or pass `--sandbox-mode off`)"
+                ),
+            )
+        })?;
+
+        let deadline = Instant::now() + PREFLIGHT_TIMEOUT;
+        loop {
+            if let Some(status) = child.try_wait()? {
+                if status.success() {
+                    return Ok(());
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    format!(
+                        "`/usr/bin/bwrap` rootless user-namespace preflight failed ({status}); check `kernel.apparmor_restrict_unprivileged_userns` / WSL1 restrictions or pass `--sandbox-mode off`"
+                    ),
+                ));
+            }
+            if Instant::now() >= deadline {
+                child.terminate_and_reap();
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "`/usr/bin/bwrap` preflight probe timed out after 500ms (pass `--sandbox-mode off` if user namespaces are unavailable)",
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub use runtime::LinuxInPlaceBackend;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_spec(network_mode: SandboxNetworkMode) -> BwrapLaunchSpec {
+        BwrapLaunchSpec {
+            workspace_root: PathBuf::from("/home/dev/repo"),
+            workspace_git_dir_exists: true,
+            private_tmp: PathBuf::from("/tmp/elfin-sbx-1/tmp"),
+            denied_file_sentinel: PathBuf::from("/tmp/elfin-sbx-1/denied_file"),
+            denied_dir_sentinel: PathBuf::from("/tmp/elfin-sbx-1/denied_dir"),
+            home_dir: Some(PathBuf::from("/home/dev")),
+            toolchain_dirs: vec![PathBuf::from("/home/dev/.cargo")],
+            extra_read_dirs: vec![PathBuf::from("/opt/sdk")],
+            sensitive_targets: vec![
+                SensitiveTarget {
+                    lexical_path: PathBuf::from("/home/dev/repo/.env"),
+                    canonical_path: Some(PathBuf::from("/home/dev/repo/.env")),
+                    kind: SensitiveTargetKind::File,
+                    escapes_workspace: false,
+                },
+                SensitiveTarget {
+                    lexical_path: PathBuf::from("/home/dev/repo/.git/hooks"),
+                    canonical_path: Some(PathBuf::from("/home/dev/repo/.git/hooks")),
+                    kind: SensitiveTargetKind::Directory,
+                    escapes_workspace: false,
+                },
+            ],
+            network_mode,
+            env: vec![(OsString::from("TMPDIR"), OsString::from("/tmp"))],
+            cwd: PathBuf::from("/home/dev/repo"),
+            program: OsString::from("python3"),
+            args: vec![OsString::from("-c"), OsString::from("print(1)")],
+        }
+    }
+
+    #[test]
+    fn bwrap_argv_enforces_security_mount_precedence_and_cap_drop_all() {
+        let argv: Vec<String> = build_bwrap_args(&sample_spec(SandboxNetworkMode::Disabled))
+            .into_iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+
+        let cap_drop_pos = argv.iter().position(|a| a == "--cap-drop").unwrap();
+        assert_eq!(argv[cap_drop_pos + 1], "ALL");
+        assert!(argv.contains(&"--unshare-net".to_string()));
+        assert!(argv.contains(&"--disable-userns".to_string()));
+
+        let tmpfs_home_pos = argv.iter().position(|a| a == "--tmpfs").unwrap();
+        assert_eq!(argv[tmpfs_home_pos + 1], "/home/dev");
+
+        let ws_bind_pos = argv
+            .windows(3)
+            .position(|w| w == ["--bind", "/home/dev/repo", "/home/dev/repo"])
+            .unwrap();
+        let git_ro_pos = argv
+            .windows(3)
+            .position(|w| w == ["--ro-bind", "/home/dev/repo/.git", "/home/dev/repo/.git"])
+            .unwrap();
+        let env_mask_pos = argv
+            .windows(3)
+            .position(|w| {
+                w == [
+                    "--ro-bind",
+                    "/tmp/elfin-sbx-1/denied_file",
+                    "/home/dev/repo/.env",
+                ]
+            })
+            .unwrap();
+        let hooks_mask_pos = argv
+            .windows(3)
+            .position(|w| {
+                w == [
+                    "--ro-bind",
+                    "/tmp/elfin-sbx-1/denied_dir",
+                    "/home/dev/repo/.git/hooks",
+                ]
+            })
+            .unwrap();
+
+        assert!(tmpfs_home_pos < ws_bind_pos);
+        assert!(ws_bind_pos < git_ro_pos);
+        assert!(git_ro_pos < env_mask_pos);
+        assert!(env_mask_pos < hooks_mask_pos);
+    }
+
+    #[test]
+    fn bwrap_argv_omits_unshare_net_only_for_host_unrestricted_and_reports_partial() {
+        let argv: Vec<String> =
+            build_bwrap_args(&sample_spec(SandboxNetworkMode::HostUnrestricted))
+                .into_iter()
+                .map(|s| s.to_string_lossy().into_owned())
+                .collect();
+        assert!(!argv.contains(&"--unshare-net".to_string()));
+
+        let cfg = InPlaceSandboxConfig::new(PathBuf::from("/home/dev/repo"))
+            .with_network_mode(SandboxNetworkMode::HostUnrestricted);
+        let report = status_report_for_config(&cfg);
+        assert_eq!(report.backend, "linux-bwrap");
+        assert_eq!(report.enforcement, SandboxEnforcementLevel::Partial);
+        assert!(!report.network_isolated);
+        assert_eq!(report.gaps, vec!["network_unrestricted".to_string()]);
+    }
+
+    #[test]
+    fn bwrap_argv_skips_home_root_extra_read_and_escaping_symlink_targets() {
+        let mut spec = sample_spec(SandboxNetworkMode::Disabled);
+        spec.extra_read_dirs.push(PathBuf::from("/home/dev"));
+        spec.extra_read_dirs.push(PathBuf::from("/"));
+        spec.sensitive_targets.push(SensitiveTarget {
+            lexical_path: PathBuf::from("/home/dev/repo/.env.dangling"),
+            canonical_path: None,
+            kind: SensitiveTargetKind::File,
+            escapes_workspace: true,
+        });
+        let argv: Vec<String> = build_bwrap_args(&spec)
+            .into_iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            !argv
+                .windows(3)
+                .any(|w| w == ["--ro-bind", "/home/dev", "/home/dev"]),
+            "must never re-expose $HOME via --ro-bind after --tmpfs $HOME: {argv:?}"
+        );
+        assert!(
+            !argv.iter().any(|a| a.ends_with(".env.dangling")),
+            "must skip escaping/dangling symlinks in bwrap --ro-bind: {argv:?}"
+        );
+    }
+}

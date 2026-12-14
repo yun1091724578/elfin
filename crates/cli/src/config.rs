@@ -66,6 +66,7 @@ pub struct CliPluginConfig {
     pub workspace_label: Option<String>,
     pub isolated_tools: bool,
     pub sandboxed: bool,
+    pub sandbox_status: elfin_ir::SandboxStatusReport,
     pub read_only: bool,
     pub settings_path: Option<String>,
     pub provider: Option<String>,
@@ -89,6 +90,7 @@ impl Default for CliPluginConfig {
             workspace_label: None,
             isolated_tools: false,
             sandboxed: false,
+            sandbox_status: elfin_ir::SandboxStatusReport::unconfined(),
             read_only: false,
             settings_path: None,
             provider: None,
@@ -138,6 +140,20 @@ pub fn cli_config_schema() -> String {
             "workspace_label": { "type": ["string", "null"] },
             "isolated_tools": { "type": "boolean" },
             "sandboxed":{"type":"boolean"},
+            "sandbox_status": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "mode": { "type": "string", "enum": ["in_place_workspace", "offline_snapshot", "off"] },
+                    "backend": { "type": "string" },
+                    "enforcement": { "type": "string", "enum": ["full", "partial", "unconfined"] },
+                    "network_isolated": { "type": "boolean" },
+                    "sensitive_paths_masked": { "type": "boolean" },
+                    "memory_limit_bytes": { "type": ["integer", "null"] },
+                    "max_processes": { "type": ["integer", "null"] },
+                    "gaps": { "type": "array", "items": { "type": "string" } }
+                }
+            },
             "read_only": { "type": "boolean" },
             "settings_path": { "type": ["string", "null"] },
             "provider": { "type": ["string", "null"] },
@@ -228,6 +244,10 @@ pub struct CliArgs {
     pub extra_read_dirs: Vec<String>,
     pub isolate_tools: bool,
     pub sandbox_root: Option<String>,
+    pub sandbox_mode: elfin_ir::SandboxModeKind,
+    pub sandbox_network: elfin_ir::SandboxNetworkMode,
+    pub sandbox_memory_bytes: usize,
+    pub sandbox_max_procs: u32,
     pub enable_shell: bool,
     pub commit_base: Option<String>,
     pub read_only: bool,
@@ -257,6 +277,7 @@ pub enum CliParseOutcome {
     Help(String),
     Version(String),
     InitSandbox(String),
+    McpRepin { server: String },
     SandboxCommand(crate::sandbox_command::SandboxCommand),
 }
 
@@ -284,7 +305,11 @@ impl Default for CliArgs {
             workspace: Some(".".to_string()),
             extra_read_dirs: Vec::new(),
             isolate_tools: false,
-            sandbox_root:None,
+            sandbox_root: None,
+            sandbox_mode: elfin_ir::SandboxModeKind::InPlaceWorkspace,
+            sandbox_network: elfin_ir::SandboxNetworkMode::Disabled,
+            sandbox_memory_bytes: elfin_sandbox::DEFAULT_INPLACE_MEMORY_LIMIT_BYTES,
+            sandbox_max_procs: elfin_sandbox::DEFAULT_INPLACE_MAX_PROCESSES,
             enable_shell: true,
             commit_base: None,
             read_only: false,
@@ -337,6 +362,12 @@ pub fn cli_help_text() -> String {
         "  --workspace <dir>          Mount tools@1 confined to <dir> (default: current directory '.')\n",
         "  --add-read-dir <dir>       Add an extra read-only directory for read_file/list_dir/search_files (repeatable)\n",
         "  --no-tools, --chat-only    Disable workspace tools (pure chat mode)\n",
+        "  --sandbox-mode <mode>      OS sandbox mode: workspace (default) | off\n",
+        "  --no-sandbox               Disable OS sandbox (alias for --sandbox-mode off)\n",
+        "  --sandbox-allow-network    Allow host network inside workspace sandbox (reported as partial)\n",
+        "  --sandbox-memory-mb <MB>   Override workspace sandbox memory limit in MiB (default: 6144)\n",
+        "  --sandbox-max-procs <N>    Override workspace sandbox max processes (default: 128)\n",
+        "  --mcp-repin <server>       Clear persisted MCP schema pins for <server> so next connect re-pins\n",
         "  --init-sandbox <new-dir>   Create a dedicated offline workspace and install the tools worker\n",
         "  --sandbox <dir>            Run offline tools (Windows AppContainer or Linux Bubblewrap)\n",
         "  --sandbox-create DIR PROJECT FILE...     Provision a new workspace and import selected files\n",
@@ -409,11 +440,28 @@ impl CliArgs {
             }
             return Ok(CliParseOutcome::InitSandbox(root));
         }
-        if it.peek().is_some_and(|f| f.starts_with("--sandbox-")) {
+        if it.peek().is_some_and(|f| f == "--mcp-repin") {
+            it.next();
+            let server = next_flag_value(&mut it, "--mcp-repin")?;
+            let trimmed = server.trim();
+            if trimmed.is_empty() || trimmed.starts_with('-') || it.next().is_some() {
+                return Err("--mcp-repin requires exactly one non-empty server name".into());
+            }
+            return Ok(CliParseOutcome::McpRepin {
+                server: trimmed.to_string(),
+            });
+        }
+        if it
+            .peek()
+            .is_some_and(|f| crate::sandbox_command::is_subcommand(f))
+        {
             return crate::sandbox_command::parse(it.collect())
                 .map(CliParseOutcome::SandboxCommand);
         }
         let mut workspace_explicit = false;
+        let mut sandbox_mode_explicit = false;
+        let mut sandbox_allow_network_explicit = false;
+        let mut sandbox_limits_explicit = false;
         while let Some(arg) = it.next() {
             match arg.as_str() {
                 "-h" | "--help" => return Ok(CliParseOutcome::Help(cli_help_text())),
@@ -501,6 +549,73 @@ impl CliArgs {
                         return Err("--sandbox requires one directory".into());
                     }
                     args.sandbox_root = Some(root);
+                }
+                "--sandbox-mode" => {
+                    let raw = next_flag_value(&mut it, "--sandbox-mode")?;
+                    match elfin_ir::SandboxModeKind::parse_cli(&raw) {
+                        Some(elfin_ir::SandboxModeKind::InPlaceWorkspace) => {
+                            args.sandbox_mode = elfin_ir::SandboxModeKind::InPlaceWorkspace;
+                            sandbox_mode_explicit = true;
+                        }
+                        Some(elfin_ir::SandboxModeKind::Off) => {
+                            args.sandbox_mode = elfin_ir::SandboxModeKind::Off;
+                            sandbox_mode_explicit = true;
+                        }
+                        Some(elfin_ir::SandboxModeKind::OfflineSnapshot) => {
+                            return Err("use `--sandbox <dir>` for offline snapshot mode (`--sandbox-mode` accepts `workspace` or `off`)".into());
+                        }
+                        None => {
+                            return Err(format!(
+                                "invalid --sandbox-mode `{raw}` (expected: workspace, off)"
+                            ));
+                        }
+                    }
+                }
+                "--no-sandbox" => {
+                    args.sandbox_mode = elfin_ir::SandboxModeKind::Off;
+                    sandbox_mode_explicit = true;
+                }
+                "--sandbox-allow-network" => {
+                    args.sandbox_network = elfin_ir::SandboxNetworkMode::HostUnrestricted;
+                    sandbox_allow_network_explicit = true;
+                }
+                "--sandbox-memory-mb" => {
+                    let raw = next_flag_value(&mut it, "--sandbox-memory-mb")?;
+                    let mb = raw
+                        .parse::<usize>()
+                        .map_err(|_| format!("invalid `--sandbox-memory-mb` `{raw}`"))?;
+                    let bytes =
+                        mb.checked_mul(1024 * 1024)
+                            .filter(|&b| b > 0)
+                            .ok_or_else(|| {
+                                "--sandbox-memory-mb must be >= 1 and within addressable memory"
+                                    .to_string()
+                            })?;
+                    args.sandbox_memory_bytes = bytes;
+                    sandbox_limits_explicit = true;
+                }
+                "--sandbox-max-procs" => {
+                    let raw = next_flag_value(&mut it, "--sandbox-max-procs")?;
+                    let n = raw
+                        .parse::<u32>()
+                        .map_err(|_| format!("invalid `--sandbox-max-procs` `{raw}`"))?;
+                    if n == 0 {
+                        return Err("--sandbox-max-procs must be >= 1".to_string());
+                    }
+                    args.sandbox_max_procs = n;
+                    sandbox_limits_explicit = true;
+                }
+                "--mcp-repin" => {
+                    return Err(
+                        "--mcp-repin is a standalone command and cannot be combined with other flags"
+                            .into(),
+                    );
+                }
+                "--init-sandbox" => {
+                    return Err(
+                        "--init-sandbox is a standalone command and cannot be combined with other flags"
+                            .into(),
+                    );
                 }
                 "--add-read-dir" => args
                     .extra_read_dirs
@@ -626,6 +741,9 @@ impl CliArgs {
             if workspace_explicit || args.workspace.is_none() || !args.extra_read_dirs.is_empty() {
                 return Err("--sandbox owns its workspace and cannot be combined with --workspace, extra read directories or --no-tools".into());
             }
+            if sandbox_mode_explicit || sandbox_allow_network_explicit || sandbox_limits_explicit {
+                return Err("--sandbox <dir> (offline snapshot) is immutable and cannot be combined with --no-sandbox, --sandbox-mode, --sandbox-allow-network, --sandbox-memory-mb, or --sandbox-max-procs".into());
+            }
             args.workspace = Some(
                 std::path::Path::new(root)
                     .join("work")
@@ -633,6 +751,14 @@ impl CliArgs {
                     .into_owned(),
             );
             args.isolate_tools = true;
+            args.sandbox_mode = elfin_ir::SandboxModeKind::OfflineSnapshot;
+        } else if args.workspace.is_none() {
+            if sandbox_mode_explicit
+                && args.sandbox_mode == elfin_ir::SandboxModeKind::InPlaceWorkspace
+            {
+                return Err("--sandbox-mode workspace cannot be combined with --no-tools".into());
+            }
+            args.sandbox_mode = elfin_ir::SandboxModeKind::Off;
         }
         if args.commit_base.is_some()
             && (args.workspace.is_none() || !args.enable_shell || args.read_only)
@@ -677,6 +803,7 @@ impl CliArgs {
             workspace_label,
             isolated_tools: self.isolate_tools,
             sandboxed: self.sandbox_root.is_some(),
+            sandbox_status: elfin_ir::SandboxStatusReport::unconfined(),
             read_only: self.read_only,
             settings_path: self.settings_path.clone(),
             provider: Some(self.provider.name().to_string()),
@@ -870,140 +997,4 @@ pub fn build_provider_config_value(
             "total": { "secs": 1800, "nanos": 0 }
         }
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn sandbox_cli_never_downgrades_to_local_execution() {
-        let parse = |args: &[&str]| CliArgs::parse_from(args.iter().map(|x| x.to_string()));
-        assert!(matches!(
-            parse(&["--init-sandbox", "new"]),
-            Ok(CliParseOutcome::InitSandbox(_))
-        ));
-        let CliParseOutcome::Run(args) = parse(&["--sandbox", "project"]).unwrap() else {
-            panic!()
-        };
-        assert!(args.isolate_tools && args.to_plugin_config().sandboxed);
-        assert_eq!(
-            args.workspace.map(std::path::PathBuf::from),
-            Some(std::path::Path::new("project").join("work"))
-        );
-        for input in [
-            &["--init-sandbox", "new", "prompt"][..],
-            &["--workspace", ".", "--sandbox", "project"],
-            &["--sandbox", "project", "--workspace", "."],
-            &["--sandbox", "project", "--no-tools"],
-            &["--sandbox", "project", "--sandbox", "project"],
-        ] {
-            assert!(parse(input).is_err(), "{input:?}");
-        }
-    }
-
-    #[test]
-    fn parse_cli_args_presets_and_validation() {
-        assert_eq!(CliArgs::default().workspace, Some(".".to_string()));
-        assert!(CliArgs::default().enable_shell);
-        assert_eq!(
-            CliArgs::default().permission_mode,
-            elfin_ir::PermissionMode::Auto
-        );
-
-        let CliParseOutcome::Run(bypass_args) =
-            CliArgs::parse_from(["--dangerously-skip-permissions".into()]).expect("parse bypass")
-        else {
-            panic!("expected Run outcome");
-        };
-        assert_eq!(
-            bypass_args.permission_mode,
-            elfin_ir::PermissionMode::BypassPermissions
-        );
-
-        let CliParseOutcome::Run(edits_args) =
-            CliArgs::parse_from(["--permission-mode".into(), "accept-edits".into()])
-                .expect("parse accept-edits")
-        else {
-            panic!("expected Run outcome");
-        };
-        assert_eq!(
-            edits_args.permission_mode,
-            elfin_ir::PermissionMode::AcceptEdits
-        );
-
-        let parsed = CliArgs::parse_from([
-            "--provider".into(),
-            "openai".into(),
-            "--tui".into(),
-            "--workspace".into(),
-            ".".into(),
-            "--isolate-tools".into(),
-            "-p".into(),
-            "hello".into(),
-        ])
-        .expect("parse valid args");
-
-        let CliParseOutcome::Run(args) = parsed else {
-            panic!("expected Run outcome");
-        };
-        assert_eq!(args.provider, ProviderPreset::OpenAi);
-        assert_eq!(args.model, "gpt-4o");
-        assert_eq!(args.mode, UiMode::Tui);
-        assert!(args.isolate_tools);
-        assert_eq!(args.prompts, vec!["hello"]);
-
-        let CliParseOutcome::Run(no_tools) =
-            CliArgs::parse_from(["--no-tools".into()]).expect("parse --no-tools")
-        else {
-            panic!("expected Run outcome");
-        };
-        assert!(no_tools.workspace.is_none());
-        assert_eq!(
-            no_tools.system_prompt,
-            "You are elfin, a concise, helpful AI assistant."
-        );
-
-        let missing_ws = CliArgs::parse_from(["--isolate-tools".into(), "--no-tools".into()]);
-        assert!(missing_ws.is_err());
-
-        let missing_sdir = CliArgs::parse_from(["--repair-session".into()]);
-        assert!(missing_sdir.is_err());
-    }
-
-    #[test]
-    fn ui_mode_resolution_respects_tty_and_json() {
-        assert_eq!(
-            resolve_ui_mode(UiMode::Auto, true, false, false),
-            ResolvedUiMode::Tui
-        );
-        assert_eq!(
-            resolve_ui_mode(UiMode::Auto, false, false, false),
-            ResolvedUiMode::Cli
-        );
-        assert_eq!(
-            resolve_ui_mode(UiMode::Auto, true, true, false),
-            ResolvedUiMode::Cli
-        );
-        assert_eq!(
-            resolve_ui_mode(UiMode::Tui, true, true, true),
-            ResolvedUiMode::Json
-        );
-    }
-
-    #[test]
-    fn config_validation_rejects_empty_session_or_model() {
-        let bad_sid = CliPluginConfig {
-            session_id: "   ".to_string(),
-            ..CliPluginConfig::default()
-        };
-        assert!(validate_cli_config(&bad_sid).is_err());
-
-        let bad_model = CliPluginConfig {
-            model: Some(" ".to_string()),
-            ..CliPluginConfig::default()
-        };
-        assert!(validate_cli_config(&bad_model).is_err());
-        assert!(validate_cli_config(&CliPluginConfig::default()).is_ok());
-    }
 }

@@ -1,0 +1,285 @@
+//! Default in-place workspace OS sandbox backends (`linux-bwrap`, `macos-seatbelt`,
+//! `windows-appcontainer`) implementing both Corin [`ProcessLauncher`] and `elfin-tools`
+//! [`ShellSandboxLauncher`].
+
+pub mod config;
+pub mod linux;
+pub mod macos;
+pub mod policy;
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+mod windows_acl;
+
+pub use config::{
+    InPlaceSandboxConfig, DEFAULT_INPLACE_MAX_PROCESSES, DEFAULT_INPLACE_MEMORY_LIMIT_BYTES,
+};
+pub use linux::{build_bwrap_args, BwrapLaunchSpec, BWRAP_BINARY};
+pub use macos::{render_sbpl_profile, SeatbeltPolicySpec, SANDBOX_EXEC_BINARY};
+pub use policy::{
+    SensitivePathScanner, SensitiveTarget, SensitiveTargetKind, ToolchainDiscovery,
+    ToolchainDiscoveryInputs,
+};
+
+use corin::core::sync::Mutex as SyncMutex;
+use corin_process::sandbox::{
+    launch_managed, LaunchedProcess, ProcessLauncher, SandboxCapabilities, SandboxPolicy,
+};
+use corin_process::{JobLimits, ManagedChild};
+use elfin_ir::SandboxStatusReport;
+use elfin_tools::{ShellExecutionBoundary, ShellSandboxLauncher, ShellStdio};
+use std::io;
+use std::path::Path;
+use std::process::Command;
+use std::sync::Arc;
+
+#[derive(Debug)]
+enum PlatformBackend {
+    #[cfg(windows)]
+    Windows(windows::WindowsInPlaceBackend),
+    #[cfg(target_os = "linux")]
+    Linux(linux::LinuxInPlaceBackend),
+    #[cfg(target_os = "macos")]
+    Macos(macos::MacosInPlaceBackend),
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    Unsupported,
+}
+
+/// Active OS-enforced in-place workspace sandbox supporting both piped worker/MCP launches
+/// ([`ProcessLauncher`]) and explicit temp-file shell launches ([`ShellSandboxLauncher`]).
+#[derive(Debug)]
+pub struct InPlaceWorkspaceSandbox {
+    backend: PlatformBackend,
+}
+
+impl InPlaceWorkspaceSandbox {
+    /// Open and preflight the native OS in-place sandbox for `config.workspace_root`.
+    ///
+    /// Blocking filesystem/preflight/ACL work; async callers should invoke this inside
+    /// `corin::core::run_blocking_io` (see [`crate::ToolBoundary::open_in_place`]).
+    pub fn open(config: InPlaceSandboxConfig) -> io::Result<Self> {
+        #[cfg(windows)]
+        {
+            Ok(Self {
+                backend: PlatformBackend::Windows(windows::WindowsInPlaceBackend::open(config)?),
+            })
+        }
+        #[cfg(target_os = "linux")]
+        {
+            Ok(Self {
+                backend: PlatformBackend::Linux(linux::LinuxInPlaceBackend::open(config)?),
+            })
+        }
+        #[cfg(target_os = "macos")]
+        {
+            Ok(Self {
+                backend: PlatformBackend::Macos(macos::MacosInPlaceBackend::open(config)?),
+            })
+        }
+        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+        {
+            let _ = config;
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "in-place OS sandbox requires Windows, Linux, or macOS (pass `--sandbox-mode off` on unsupported platforms)",
+            ))
+        }
+    }
+
+    pub fn workspace_root(&self) -> &Path {
+        match &self.backend {
+            #[cfg(windows)]
+            PlatformBackend::Windows(b) => b.canonical_workspace(),
+            #[cfg(target_os = "linux")]
+            PlatformBackend::Linux(b) => b.canonical_workspace(),
+            #[cfg(target_os = "macos")]
+            PlatformBackend::Macos(b) => b.canonical_workspace(),
+            #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+            PlatformBackend::Unsupported => Path::new(""),
+        }
+    }
+
+    pub fn config(&self) -> &InPlaceSandboxConfig {
+        match &self.backend {
+            #[cfg(windows)]
+            PlatformBackend::Windows(b) => b.config(),
+            #[cfg(target_os = "linux")]
+            PlatformBackend::Linux(b) => b.config(),
+            #[cfg(target_os = "macos")]
+            PlatformBackend::Macos(b) => b.config(),
+            #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+            PlatformBackend::Unsupported => unreachable!("open rejects unsupported targets"),
+        }
+    }
+
+    pub fn policy(&self) -> SandboxPolicy {
+        self.config().sandbox_policy(self.workspace_root())
+    }
+
+    pub fn job_limits(&self) -> JobLimits {
+        self.config().job_limits()
+    }
+
+    pub fn status_report(&self) -> SandboxStatusReport {
+        match &self.backend {
+            #[cfg(windows)]
+            PlatformBackend::Windows(b) => b.status_report(),
+            #[cfg(target_os = "linux")]
+            PlatformBackend::Linux(b) => b.status_report(),
+            #[cfg(target_os = "macos")]
+            PlatformBackend::Macos(b) => b.status_report(),
+            #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+            PlatformBackend::Unsupported => SandboxStatusReport::unconfined(),
+        }
+    }
+
+    /// Build a [`ShellExecutionBoundary`] wired to this sandbox for `elfin-tools`.
+    pub fn shell_boundary(self: &Arc<Self>) -> ShellExecutionBoundary {
+        ShellExecutionBoundary::new(
+            Arc::clone(self) as Arc<dyn ShellSandboxLauncher>,
+            self.policy(),
+            self.job_limits(),
+        )
+    }
+
+    fn launch_with_stdio(
+        &self,
+        cmd: &Command,
+        stdio: Option<ShellStdio>,
+        policy: &SandboxPolicy,
+        limits: JobLimits,
+    ) -> io::Result<(ManagedChild, SandboxCapabilities)> {
+        match &self.backend {
+            #[cfg(windows)]
+            PlatformBackend::Windows(b) => b.launch_child_suspended(cmd, stdio, policy, limits),
+            #[cfg(target_os = "linux")]
+            PlatformBackend::Linux(b) => b.launch_child(cmd, stdio, policy, limits),
+            #[cfg(target_os = "macos")]
+            PlatformBackend::Macos(b) => b.launch_child(cmd, stdio, policy, limits),
+            #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+            PlatformBackend::Unsupported => {
+                let _ = (cmd, stdio, policy, limits);
+                Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "in-place OS sandbox unavailable",
+                ))
+            }
+        }
+    }
+}
+
+impl ProcessLauncher for InPlaceWorkspaceSandbox {
+    fn name(&self) -> &str {
+        match &self.backend {
+            #[cfg(windows)]
+            PlatformBackend::Windows(_) => "windows-appcontainer",
+            #[cfg(target_os = "linux")]
+            PlatformBackend::Linux(_) => "linux-bwrap",
+            #[cfg(target_os = "macos")]
+            PlatformBackend::Macos(_) => "macos-seatbelt",
+            #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+            PlatformBackend::Unsupported => "unsupported",
+        }
+    }
+
+    fn supported_capabilities(&self, policy: &SandboxPolicy) -> SandboxCapabilities {
+        match &self.backend {
+            #[cfg(windows)]
+            PlatformBackend::Windows(b) => b.supported_capabilities(policy),
+            #[cfg(target_os = "linux")]
+            PlatformBackend::Linux(b) => b.supported_capabilities(policy),
+            #[cfg(target_os = "macos")]
+            PlatformBackend::Macos(b) => b.supported_capabilities(policy),
+            #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+            PlatformBackend::Unsupported => {
+                let _ = policy;
+                SandboxCapabilities::default()
+            }
+        }
+    }
+
+    fn spawn(&self, _cmd: &mut Command, _policy: &SandboxPolicy) -> io::Result<LaunchedProcess> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "use launch_managed or spawn_shell on InPlaceWorkspaceSandbox",
+        ))
+    }
+
+    fn spawn_managed(
+        &self,
+        cmd: &mut Command,
+        policy: &SandboxPolicy,
+        limits: JobLimits,
+    ) -> io::Result<(ManagedChild, SandboxCapabilities)> {
+        self.launch_with_stdio(cmd, None, policy, limits)
+    }
+}
+
+/// One-shot adapter routing explicit [`ShellStdio`] through Corin's [`launch_managed`] so
+/// Windows suspended AppContainer children are validated and activated uniformly.
+#[derive(Debug)]
+struct ShellStdioAdapter<'a> {
+    sandbox: &'a InPlaceWorkspaceSandbox,
+    stdio: SyncMutex<Option<ShellStdio>>,
+}
+
+impl ProcessLauncher for ShellStdioAdapter<'_> {
+    fn name(&self) -> &str {
+        self.sandbox.name()
+    }
+
+    fn supported_capabilities(&self, policy: &SandboxPolicy) -> SandboxCapabilities {
+        self.sandbox.supported_capabilities(policy)
+    }
+
+    fn spawn(&self, _cmd: &mut Command, _policy: &SandboxPolicy) -> io::Result<LaunchedProcess> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "use launch_managed on ShellStdioAdapter",
+        ))
+    }
+
+    fn spawn_managed(
+        &self,
+        cmd: &mut Command,
+        policy: &SandboxPolicy,
+        limits: JobLimits,
+    ) -> io::Result<(ManagedChild, SandboxCapabilities)> {
+        let stdio = self.stdio.lock().take();
+        self.sandbox.launch_with_stdio(cmd, stdio, policy, limits)
+    }
+}
+
+impl ShellSandboxLauncher for InPlaceWorkspaceSandbox {
+    fn spawn_shell(
+        &self,
+        cmd: &mut Command,
+        stdio: ShellStdio,
+        policy: &SandboxPolicy,
+        limits: &JobLimits,
+    ) -> io::Result<ManagedChild> {
+        let adapter = ShellStdioAdapter {
+            sandbox: self,
+            stdio: SyncMutex::new(Some(stdio)),
+        };
+        launch_managed(cmd, &adapter, policy, *limits).map(|(child, _)| child)
+    }
+
+    fn enforcement_report(&self) -> SandboxStatusReport {
+        self.status_report()
+    }
+}
+
+/// Remove standing per-workspace OS sandbox ACLs (Windows AppContainer SID ACEs).
+/// No-op on Unix backends which do not persist ACLs onto workspace files.
+pub fn cleanup_workspace_acls(workspace: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        windows_acl::cleanup_workspace_acls_windows(workspace)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = workspace;
+        Ok(())
+    }
+}

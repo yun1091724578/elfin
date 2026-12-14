@@ -8,6 +8,7 @@ use crate::error::{ToolExecOutcome, ToolsError, ToolsResult};
 use crate::fs_tools::ReadLedger;
 use crate::registry::{ToolHandler, ToolHandlerContext, ToolRegistry};
 use crate::sandbox::WorkspaceSandbox;
+use crate::shell::sandbox_seam::ShellExecutionBoundary;
 use crate::shell::{BackgroundProcessRegistry, OUTPUT_SUPERVISOR_INTERVAL};
 use crate::wire_dispatch::{cancel_payload, send_final_stream_frame};
 use corin::core::sync::RwLock;
@@ -25,6 +26,7 @@ pub struct ToolsService {
     config: Arc<RwLock<ToolsPluginConfig>>,
     sandbox: Arc<WorkspaceSandbox>,
     bg_procs: Arc<BackgroundProcessRegistry>,
+    shell_sandbox: Arc<RwLock<Option<ShellExecutionBoundary>>>,
     reads: Arc<ReadLedger>,
     checks: crate::checks::CheckHistory,
     instructions: Arc<crate::instructions::InstructionLedger>,
@@ -40,6 +42,7 @@ impl ToolsService {
             .with_extra_deny_paths(config.extra_deny_paths.clone());
         let read_ledger = Arc::new(ReadLedger::default());
         let bg_procs = Arc::new(BackgroundProcessRegistry::default());
+        let shell_sandbox = Arc::new(RwLock::new(None));
         let plugin_ctx = Arc::new(RwLock::new(None));
         let mut registry = ToolRegistry::default();
         let instructions = Arc::new(crate::instructions::InstructionLedger::default());
@@ -49,18 +52,45 @@ impl ToolsService {
             &read_ledger,
             &instructions,
             &bg_procs,
+            &shell_sandbox,
             &plugin_ctx,
         );
         Ok(Self {
             config: Arc::new(RwLock::new(config)),
             sandbox: Arc::new(sandbox),
             bg_procs,
+            shell_sandbox,
             reads: read_ledger,
             checks: Default::default(),
             instructions,
             registry: Arc::new(registry),
             plugin_ctx,
         })
+    }
+
+    /// Attach an OS sandbox execution boundary for `shell` and `proc_start` child processes.
+    pub fn with_shell_sandbox(self, boundary: ShellExecutionBoundary) -> Self {
+        *self.shell_sandbox.write() = Some(boundary);
+        self
+    }
+
+    /// Update or clear the OS sandbox execution boundary for `shell` and `proc_start`.
+    pub fn set_shell_sandbox(&self, boundary: Option<ShellExecutionBoundary>) {
+        *self.shell_sandbox.write() = boundary;
+    }
+
+    /// Inspect the currently attached shell OS sandbox execution boundary, if any.
+    pub fn shell_sandbox(&self) -> Option<ShellExecutionBoundary> {
+        self.shell_sandbox.read().clone()
+    }
+
+    /// Report the active OS sandbox status for `shell` and `proc_start` on this service.
+    pub fn shell_sandbox_report(&self) -> elfin_ir::SandboxStatusReport {
+        self.shell_sandbox
+            .read()
+            .as_ref()
+            .map(ShellExecutionBoundary::enforcement_report)
+            .unwrap_or_else(elfin_ir::SandboxStatusReport::unconfined)
     }
 
     /// Register a lightweight custom [`ToolHandler`] on this service.

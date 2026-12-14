@@ -107,6 +107,7 @@ pub struct HeaderState {
     pub isolated_tools: bool,
     pub read_only: bool,
     pub permission_mode: Option<elfin_ir::PermissionMode>,
+    pub sandbox_status: elfin_ir::SandboxStatusReport,
     pub ca_cert: Option<(String, elfin_provider::CaCertSource)>,
     pub total_turns: u32,
     pub total_in: u64,
@@ -204,8 +205,9 @@ impl Renderer {
                 };
                 let ro = if state.read_only { " | read-only" } else { "" };
                 let perm = state.permission_mode.map_or("unknown", |mode| mode.label());
+                let sandbox_badge = sanitize_terminal_text(&state.sandbox_status.summary_badge());
                 self.io.write_out(&format!(
-                    "elfin cli | model={model} | session={session_id} | perm={perm} | workspace={ws}{iso}{ro}\n"
+                    "elfin cli | model={model} | session={session_id} | perm={perm} | {sandbox_badge} | workspace={ws}{iso}{ro}\n"
                 ));
                 if let Some((path, src)) = &state.ca_cert {
                     let clean_ca = sanitize_terminal_text(path);
@@ -247,6 +249,10 @@ impl Renderer {
                     .map(|(w, _)| usize::from(w).saturating_sub(4).max(36))
                     .unwrap_or(usize::MAX);
                 let line1 = crate::tool_display::clamp_banner_line(&line1, max_inner);
+                let sandbox_line = crate::tool_display::clamp_banner_line(
+                    &sanitize_terminal_text(&state.sandbox_status.summary_badge()),
+                    max_inner,
+                );
                 let line2 = crate::tool_display::clamp_banner_line(&line2, max_inner);
                 let line3 = crate::tool_display::clamp_banner_line(line3, max_inner);
                 let ca_line = state.ca_cert.as_ref().map(|(path, src)| {
@@ -257,6 +263,7 @@ impl Renderer {
                     )
                 });
                 let width = display_width(&line1)
+                    .max(display_width(&sandbox_line))
                     .max(display_width(&line2))
                     .max(display_width(&line3))
                     .max(ca_line.as_deref().map(display_width).unwrap_or(0))
@@ -269,10 +276,17 @@ impl Renderer {
                     let len = display_width(s);
                     format!("│ {s}{}│\n", " ".repeat(width.saturating_sub(len)))
                 };
+                let sandbox_color = match state.sandbox_status.enforcement {
+                    elfin_ir::SandboxEnforcementLevel::Full => "32",
+                    elfin_ir::SandboxEnforcementLevel::Partial
+                    | elfin_ir::SandboxEnforcementLevel::Unconfined => "33",
+                };
                 self.io.write_out(&render_logo(self.color_enabled));
                 self.io.write_out("\n");
                 self.io.write_out(&self.style("1;36", &top));
                 self.io.write_out(&pad(&line1));
+                self.io
+                    .write_out(&self.style(sandbox_color, &pad(&sandbox_line)));
                 if let Some(ca) = &ca_line {
                     self.io.write_out(&self.style("33", &pad(ca)));
                 }

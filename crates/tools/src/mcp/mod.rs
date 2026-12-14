@@ -46,6 +46,23 @@ use wire::{
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 pub const MAX_MCP_LIST_PAGES: usize = 64;
 
+/// Clear persisted anti-rug-pull schema pins for a single MCP `server_name` in the pin store at
+/// `path`, leaving all sibling servers intact and allowing the server's upgraded tool schemas to
+/// be re-pinned on next launch (`elfin --mcp-repin <server>`).
+///
+/// Performs blocking locked file I/O; async callers should invoke this inside
+/// `corin::core::run_blocking_io`. Returns the number of removed tool pins (`0` if the file or
+/// server entry does not exist).
+pub fn repin_mcp_server_on_disk(path: &std::path::Path, server_name: &str) -> ToolsResult<usize> {
+    let trimmed = server_name.trim();
+    if trimmed.is_empty() {
+        return Err(ToolsError::Config(
+            "mcp server `name` must be non-empty".to_string(),
+        ));
+    }
+    SchemaPinStore::clear_server_pins_on_disk(path, trimmed)
+}
+
 struct McpSession {
     child: Arc<SyncMutex<ManagedChild>>,
     stdin: BufWriter<ProcessInput>,

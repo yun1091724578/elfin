@@ -11,9 +11,10 @@
 
 use super::platform::{
     build_invocation_command, decode_shell_bytes, disk_safety_cap_bytes, format_partial_streams,
-    launch_managed_shell, read_delta_chunk_with_eof, resolve_shell_cwd, resolve_shell_program,
-    temp_files_total_bytes, validate_shell_invocation, ShellInvocation, TempOutputFiles,
+    read_delta_chunk_with_eof, resolve_shell_cwd, resolve_shell_program, temp_files_total_bytes,
+    validate_shell_invocation, ShellInvocation, TempOutputFiles,
 };
+use super::sandbox_seam::{launch_shell_with_boundary, ShellExecutionBoundary, ShellStdio};
 use crate::config::ToolsPluginConfig;
 use crate::error::ToolExecOutcome;
 use crate::sandbox::WorkspaceSandbox;
@@ -457,6 +458,7 @@ pub(crate) async fn exec_proc_start(
     sandbox: &WorkspaceSandbox,
     cfg: &ToolsPluginConfig,
     registry: &Arc<BackgroundProcessRegistry>,
+    shell_sandbox: Option<&ShellExecutionBoundary>,
     session_id: Option<&str>,
     args: Value,
     cancel: &CancelToken,
@@ -503,6 +505,7 @@ pub(crate) async fn exec_proc_start(
     }
 
     let sandbox_owned = sandbox.clone();
+    let shell_sandbox_owned = shell_sandbox.cloned();
     let cwd_arg = parsed.cwd;
     let spawn_argv = parsed.argv;
     let spawn_cfg = cfg.clone();
@@ -520,10 +523,13 @@ pub(crate) async fn exec_proc_start(
                 env: &spawn_env,
             },
             &spawn_cfg,
-            out_file,
-            err_file,
         );
-        let child = launch_managed_shell(&mut cmd)
+        let stdio = ShellStdio {
+            stdin: None,
+            stdout: out_file,
+            stderr: err_file,
+        };
+        let child = launch_shell_with_boundary(&mut cmd, stdio, shell_sandbox_owned.as_ref())
             .map_err(|e| format!("failed to spawn background process: {e}"))?;
         Ok::<_, String>((temp_files, child, cwd_rel))
     })

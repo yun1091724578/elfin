@@ -193,6 +193,44 @@ async fn async_main() -> ExitCode {
                 }
             };
         }
+        Ok(CliParseOutcome::McpRepin { server }) => {
+            let Some(pins_path) = elfin_cli::default_mcp_pins_path() else {
+                eprintln!(
+                    "MCP repin failed: cannot resolve default pin store path (set HOME/USERPROFILE or ELFIN_MCP_PINS_PATH)"
+                );
+                return ExitCode::FAILURE;
+            };
+            let pins_for_io = pins_path.clone();
+            let server_for_io = server.clone();
+            return match run_blocking_io(CancelToken::new(), move |_| {
+                elfin_tools::repin_mcp_server_on_disk(&pins_for_io, &server_for_io)
+            })
+            .await
+            {
+                Ok(Ok(removed)) => {
+                    println!(
+                        "Cleared {removed} pinned tool schema(s) for MCP server `{}` in {}",
+                        sanitize_terminal_text(&server),
+                        sanitize_terminal_text(&pins_path.display().to_string())
+                    );
+                    ExitCode::SUCCESS
+                }
+                Ok(Err(err)) => {
+                    eprintln!(
+                        "MCP repin failed: {}",
+                        sanitize_terminal_text(&err.to_string())
+                    );
+                    ExitCode::FAILURE
+                }
+                Err(err) => {
+                    eprintln!(
+                        "MCP repin failed: {}",
+                        sanitize_terminal_text(&format!("{err:?}"))
+                    );
+                    ExitCode::FAILURE
+                }
+            };
+        }
         Ok(CliParseOutcome::SandboxCommand(command)) => {
             return match elfin_cli::sandbox::admin::execute(command).await {
                 Ok(value) => {

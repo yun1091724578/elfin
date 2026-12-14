@@ -1,5 +1,6 @@
 //! Conservative signals about captured output. Never issue a verdict or retry.
 use elfin_ir::TestOutputSignal::{self, FailureSummary, NoTests, TestsReported};
+use elfin_ir::{SandboxEnforcementLevel, SandboxStatusReport};
 
 pub(super) fn observe(stdout: &str, stderr: &str) -> Option<TestOutputSignal> {
     strongest(stdout.lines().chain(stderr.lines())).map(|(signal, _)| signal)
@@ -77,6 +78,79 @@ fn summary(line: &str) -> Option<TestOutputSignal> {
     observed
 }
 
+/// Emit a concise, backend-aware hint when a non-zero command exit under an active OS sandbox
+/// looks like a kernel-enforced filesystem or network denial (`PermissionError`, `Access is
+/// denied`, `EACCES`, `EROFS`, or network-blocked failure).
+pub(crate) fn sandbox_denial_hint(
+    exit_code: i32,
+    stdout: &str,
+    stderr: &str,
+    report: &SandboxStatusReport,
+) -> Option<String> {
+    if exit_code == 0 || report.enforcement == SandboxEnforcementLevel::Unconfined {
+        return None;
+    }
+    let backend = report.backend.trim();
+    let backend_label = if backend.is_empty() {
+        "os-sandbox"
+    } else {
+        backend
+    };
+    let combined = format!("{stdout}\n{stderr}").to_lowercase();
+    if report.network_isolated && looks_like_sandbox_network_denial(&combined) {
+        return Some(format!(
+            "\n[hint: blocked by OS sandbox ({backend_label}, net=off) — outbound network access is disabled; retry without network or run with `--sandbox-allow-network` if network access is explicitly required]"
+        ));
+    }
+    if looks_like_sandbox_fs_denial(&combined) {
+        return Some(format!(
+            "\n[hint: blocked by OS sandbox ({backend_label}) — writes are confined to the workspace and sensitive paths (.env*, .git/config, .git/hooks, home secrets) are protected]"
+        ));
+    }
+    None
+}
+
+fn looks_like_sandbox_network_denial(combined_lower: &str) -> bool {
+    const NEEDLES: &[&str] = &[
+        "network is unreachable",
+        "enetunreach",
+        "host is unreachable",
+        "ehostunreach",
+        "temporary failure in name resolution",
+        "could not resolve host",
+        "name or service not known",
+        "getaddrinfo failed",
+        "winerror 10013",
+        "wsaeacces",
+        "no such host is known",
+        "failed to establish a new connection",
+        "network access is blocked",
+        "socket.gaierror",
+    ];
+    NEEDLES.iter().any(|needle| combined_lower.contains(needle))
+}
+
+fn looks_like_sandbox_fs_denial(combined_lower: &str) -> bool {
+    const NEEDLES: &[&str] = &[
+        "permissionerror",
+        "permission denied",
+        "access is denied",
+        "拒绝访问",
+        "eacces",
+        "eperm",
+        "operation not permitted",
+        "erofs",
+        "read-only file system",
+        "read only file system",
+        "readonly file system",
+        "winerror 5",
+        "os error 5",
+        "os error 13",
+        "os error 30",
+    ];
+    NEEDLES.iter().any(|needle| combined_lower.contains(needle))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -121,5 +195,65 @@ mod tests {
         ] {
             assert_eq!(observe(s, ""), None);
         }
+    }
+
+    #[test]
+    fn sandbox_denial_hint_recognizes_fs_and_network_denials_only_when_sandbox_active() {
+        let active = SandboxStatusReport {
+            mode: elfin_ir::SandboxModeKind::InPlaceWorkspace,
+            backend: "windows-appcontainer".to_string(),
+            enforcement: SandboxEnforcementLevel::Full,
+            network_isolated: true,
+            sensitive_paths_masked: true,
+            memory_limit_bytes: None,
+            max_processes: None,
+            gaps: Vec::new(),
+        };
+        let unconfined = SandboxStatusReport::unconfined();
+
+        assert_eq!(
+            sandbox_denial_hint(0, "", "PermissionError: [Errno 13]", &active),
+            None
+        );
+        assert_eq!(
+            sandbox_denial_hint(1, "", "PermissionError: [Errno 13]", &unconfined),
+            None
+        );
+
+        for sample in [
+            "PermissionError: [WinError 5] Access is denied: '.env'",
+            "open: EACCES permission denied",
+            "touch: cannot touch '/etc/foo': Read-only file system (EROFS)",
+            "拒绝访问。",
+        ] {
+            let hint = sandbox_denial_hint(1, "", sample, &active)
+                .unwrap_or_else(|| panic!("expected fs denial hint for `{sample}`"));
+            assert!(hint.contains("windows-appcontainer"), "{hint}");
+            assert!(hint.contains("OS sandbox"), "{hint}");
+        }
+
+        let net_hint = sandbox_denial_hint(
+            1,
+            "",
+            "curl: (6) Could not resolve host: example.com",
+            &active,
+        )
+        .expect("network denial hint");
+        assert!(net_hint.contains("net=off"), "{net_hint}");
+        assert!(net_hint.contains("windows-appcontainer"), "{net_hint}");
+
+        let mut partial_net_on = active.clone();
+        partial_net_on.network_isolated = false;
+        partial_net_on.enforcement = SandboxEnforcementLevel::Partial;
+        assert_eq!(
+            sandbox_denial_hint(
+                1,
+                "",
+                "curl: (6) Could not resolve host: example.com",
+                &partial_net_on
+            ),
+            None,
+            "network hint must not fire when network_isolated is false"
+        );
     }
 }

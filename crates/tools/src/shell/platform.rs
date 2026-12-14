@@ -3,12 +3,12 @@
 
 use crate::config::ToolsPluginConfig;
 use crate::sandbox::WorkspaceSandbox;
-use corin_process::{apply_filtered_env, JobLimits, ManagedChild};
+use corin_process::apply_filtered_env;
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Once;
 use std::time::{Duration, SystemTime};
@@ -171,17 +171,6 @@ impl Drop for TempOutputFiles {
             let _ = std::fs::remove_file(p);
         }
     }
-}
-
-/// The shell inherits the worker token. Each command also gets its own managed tree.
-pub(crate) fn launch_managed_shell(cmd: &mut Command) -> std::io::Result<ManagedChild> {
-    corin_process::sandbox::launch_managed(
-        cmd,
-        &corin_process::DefaultProcessLauncher,
-        &corin_process::SandboxPolicy::default(),
-        JobLimits::default(),
-    )
-    .map(|(child, _)| child)
 }
 
 pub(crate) fn disk_safety_cap_bytes(max_output_bytes: usize) -> u64 {
@@ -430,6 +419,7 @@ fn apply_shell_env(
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
+    strip_relative_from_command_path(cmd, cfg.shell_inherit_all_env);
 }
 
 pub(crate) struct ShellInvocation<'a> {
@@ -443,35 +433,47 @@ pub(crate) struct ShellInvocation<'a> {
 pub(crate) fn build_invocation_command(
     inv: ShellInvocation<'_>,
     cfg: &ToolsPluginConfig,
-    stdout: File,
-    stderr: File,
 ) -> Command {
     if let Some(argv) = inv.argv {
-        build_direct_command(inv.command, argv, inv.cwd, cfg, inv.env, stdout, stderr)
+        build_direct_command(inv.command, argv, inv.cwd, cfg, inv.env)
     } else {
-        build_shell_command(inv.command, inv.cwd, cfg, inv.env, stdout, stderr)
+        build_shell_command(inv.command, inv.cwd, cfg, inv.env)
     }
 }
 
-fn is_cwd_path_entry(entry: &Path) -> bool {
+fn is_strict_absolute_path(path: &Path) -> bool {
+    if !path.is_absolute() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        matches!(
+            path.components().next(),
+            Some(std::path::Component::Prefix(_))
+        ) && path.has_root()
+    }
+    #[cfg(not(windows))]
+    {
+        path.has_root()
+    }
+}
+
+fn is_absolute_path_entry(entry: &Path) -> bool {
     if entry.as_os_str().is_empty() {
-        return true;
+        return false;
     }
     match entry.to_str() {
         Some(s) => {
             let trimmed = s.trim().trim_matches('"').trim();
-            trimmed.is_empty()
-                || Path::new(trimmed)
-                    .components()
-                    .all(|c| matches!(c, std::path::Component::CurDir))
+            !trimmed.is_empty() && is_strict_absolute_path(Path::new(trimmed))
         }
-        None => false,
+        None => is_strict_absolute_path(entry),
     }
 }
 
 pub(crate) fn sanitize_path_env_value(raw: &std::ffi::OsStr) -> std::ffi::OsString {
     let kept: Vec<PathBuf> = std::env::split_paths(raw)
-        .filter(|entry| !is_cwd_path_entry(entry))
+        .filter(|entry| is_absolute_path_entry(entry))
         .collect();
     if let Ok(joined) = std::env::join_paths(&kept) {
         return joined;
@@ -487,8 +489,8 @@ pub(crate) fn sanitize_path_env_value(raw: &std::ffi::OsStr) -> std::ffi::OsStri
     out
 }
 
-fn strip_cwd_from_command_path(cmd: &mut Command) {
-    let path_entries: Vec<(std::ffi::OsString, std::ffi::OsString)> = cmd
+fn strip_relative_from_command_path(cmd: &mut Command, inherit_all: bool) {
+    let mut path_entries: Vec<(std::ffi::OsString, std::ffi::OsString)> = cmd
         .get_envs()
         .filter_map(|(k, v)| {
             if k.to_str().is_some_and(|s| s.eq_ignore_ascii_case("PATH")) {
@@ -498,6 +500,13 @@ fn strip_cwd_from_command_path(cmd: &mut Command) {
             }
         })
         .collect();
+    if path_entries.is_empty() && inherit_all {
+        for (k, v) in std::env::vars_os() {
+            if k.to_str().is_some_and(|s| s.eq_ignore_ascii_case("PATH")) {
+                path_entries.push((k, sanitize_path_env_value(&v)));
+            }
+        }
+    }
     for (k, sanitized) in path_entries {
         cmd.env(k, sanitized);
     }
@@ -510,24 +519,17 @@ pub(crate) fn build_direct_command(
     cwd: &Path,
     cfg: &ToolsPluginConfig,
     extra_env: &BTreeMap<String, String>,
-    stdout: File,
-    stderr: File,
 ) -> Command {
     let mut cmd = Command::new(executable);
     #[cfg(windows)]
     let cwd = elfin_fs::strip_verbatim_prefix(cwd);
-    cmd.args(argv)
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .stdout(stdout)
-        .stderr(stderr);
+    cmd.args(argv).current_dir(cwd);
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
     apply_shell_env(&mut cmd, cfg, extra_env);
-    strip_cwd_from_command_path(&mut cmd);
     cmd
 }
 
@@ -537,8 +539,6 @@ pub(crate) fn build_shell_command(
     cwd: &Path,
     cfg: &ToolsPluginConfig,
     extra_env: &BTreeMap<String, String>,
-    stdout: File,
-    stderr: File,
 ) -> Command {
     use std::os::windows::process::CommandExt;
     let clean_cwd = elfin_fs::strip_verbatim_prefix(cwd);
@@ -563,10 +563,7 @@ pub(crate) fn build_shell_command(
             c
         }
     };
-    cmd.current_dir(clean_cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(stdout))
-        .stderr(Stdio::from(stderr));
+    cmd.current_dir(clean_cwd);
     apply_shell_env(&mut cmd, cfg, extra_env);
     cmd
 }
@@ -577,8 +574,6 @@ pub(crate) fn build_shell_command(
     cwd: &Path,
     cfg: &ToolsPluginConfig,
     extra_env: &BTreeMap<String, String>,
-    stdout: File,
-    stderr: File,
 ) -> Command {
     use std::os::unix::process::CommandExt;
     let prog = resolve_shell_program(cfg);
@@ -599,11 +594,7 @@ pub(crate) fn build_shell_command(
             c
         }
     };
-    cmd.current_dir(cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(stdout))
-        .stderr(Stdio::from(stderr))
-        .process_group(0);
+    cmd.current_dir(cwd).process_group(0);
     apply_shell_env(&mut cmd, cfg, extra_env);
     cmd
 }
@@ -695,10 +686,10 @@ pub(crate) mod win_os {
         let console_cp = unsafe { GetConsoleOutputCP() };
         let acp = unsafe { GetACP() };
         // Only accept strict multi-byte decoding (no unconditional lossy fallback over non-UTF-8
-        // codepages, which would garble partially valid UTF-8 lines into mojibake).
-        if console_cp == CP_UTF8 {
-            return None;
-        }
+        // codepages, which would garble partially valid UTF-8 lines into mojibake). Even when the
+        // parent console uses UTF-8 (`CP_UTF8`), detached `CREATE_NO_WINDOW` `cmd.exe` children
+        // still emit errors in the system ANSI/OEM codepage (`acp`, e.g. CP936 GBK), so try `acp`
+        // after `console_cp` (which `decode_codepage` skips when `CP_UTF8`).
         if let Some(s) = decode_codepage(bytes, console_cp, true) {
             return Some(s);
         }
@@ -801,6 +792,7 @@ pub(crate) fn format_shell_output(
     stderr: &str,
     direct: bool,
     signal: Option<elfin_ir::TestOutputSignal>,
+    sandbox_report: Option<&elfin_ir::SandboxStatusReport>,
 ) -> String {
     let scope = if direct {
         "process"
@@ -825,8 +817,14 @@ pub(crate) fn format_shell_output(
         out.push_str("\n--- stderr ---\n");
         out.push_str(stderr.trim_end_matches(['\r', '\n']));
     }
-    if let Some(exit_code) = exit_code.filter(|_| !direct) {
-        out.push_str(&shell_exit_hint(exit_code, stdout, stderr));
+    if let Some(exit_code) = exit_code {
+        if let Some(hint) = sandbox_report.and_then(|report| {
+            super::diagnostics::sandbox_denial_hint(exit_code, stdout, stderr, report)
+        }) {
+            out.push_str(&hint);
+        } else if !direct {
+            out.push_str(&shell_exit_hint(exit_code, stdout, stderr));
+        }
     }
     out
 }

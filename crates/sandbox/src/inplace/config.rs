@@ -1,0 +1,167 @@
+//! Configuration and defaults for the Phase 3A in-place workspace OS sandbox.
+
+use corin_process::{JobLimits, SandboxPolicy};
+use elfin_ir::SandboxNetworkMode;
+use std::io;
+use std::path::{Path, PathBuf};
+
+/// Default memory limit for in-place workspace sandbox child processes (6 GiB).
+pub const DEFAULT_INPLACE_MEMORY_LIMIT_BYTES: usize = 6 * 1024 * 1024 * 1024;
+
+/// Default maximum active process count inside an in-place workspace sandbox.
+pub const DEFAULT_INPLACE_MAX_PROCESSES: u32 = 128;
+
+/// Configuration for [`crate::InPlaceWorkspaceSandbox`] and [`crate::ToolBoundary::open_in_place`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InPlaceSandboxConfig {
+    pub workspace_root: PathBuf,
+    pub extra_read_dirs: Vec<PathBuf>,
+    pub extra_deny_paths: Vec<String>,
+    pub network_mode: SandboxNetworkMode,
+    pub memory_limit_bytes: Option<usize>,
+    pub active_process_limit: Option<u32>,
+}
+
+impl InPlaceSandboxConfig {
+    /// Construct a default in-place workspace sandbox configuration for `workspace_root`:
+    /// - network disabled at the OS kernel layer;
+    /// - 6 GiB memory cap;
+    /// - 128 active processes cap;
+    /// - no extra read roots or extra deny patterns beyond built-ins.
+    pub fn new(workspace_root: PathBuf) -> Self {
+        Self {
+            workspace_root,
+            extra_read_dirs: Vec::new(),
+            extra_deny_paths: Vec::new(),
+            network_mode: SandboxNetworkMode::Disabled,
+            memory_limit_bytes: Some(DEFAULT_INPLACE_MEMORY_LIMIT_BYTES),
+            active_process_limit: Some(DEFAULT_INPLACE_MAX_PROCESSES),
+        }
+    }
+
+    pub fn with_extra_read_dirs(mut self, extra_read_dirs: Vec<PathBuf>) -> Self {
+        self.extra_read_dirs = extra_read_dirs;
+        self
+    }
+
+    pub fn with_extra_deny_paths(mut self, extra_deny_paths: Vec<String>) -> Self {
+        self.extra_deny_paths = extra_deny_paths;
+        self
+    }
+
+    pub fn with_network_mode(mut self, network_mode: SandboxNetworkMode) -> Self {
+        self.network_mode = network_mode;
+        self
+    }
+
+    pub fn with_memory_limit_bytes(mut self, memory_limit_bytes: Option<usize>) -> Self {
+        self.memory_limit_bytes = memory_limit_bytes;
+        self
+    }
+
+    pub fn with_active_process_limit(mut self, active_process_limit: Option<u32>) -> Self {
+        self.active_process_limit = active_process_limit;
+        self
+    }
+
+    /// Validate configuration invariants before opening any OS sandbox backend.
+    pub fn validate(&self) -> io::Result<()> {
+        if self.workspace_root.as_os_str().is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "in-place sandbox workspace_root must not be empty",
+            ));
+        }
+        if matches!(self.network_mode, SandboxNetworkMode::LoopbackProxy { .. }) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "SandboxNetworkMode::LoopbackProxy is reserved for Phase 3B and is not supported in Phase 3A",
+            ));
+        }
+        if self.memory_limit_bytes == Some(0) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "in-place sandbox memory_limit_bytes must be > 0 when set",
+            ));
+        }
+        if self.active_process_limit == Some(0) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "in-place sandbox active_process_limit must be > 0 when set",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Convert configured resource limits into Corin [`JobLimits`].
+    pub fn job_limits(&self) -> JobLimits {
+        JobLimits {
+            job_memory_limit_bytes: self.memory_limit_bytes,
+            active_process_limit: self.active_process_limit,
+        }
+    }
+
+    /// Build the strict Corin [`SandboxPolicy`] matching this in-place configuration.
+    pub fn sandbox_policy(&self, canonical_workspace: &Path) -> SandboxPolicy {
+        SandboxPolicy::strict()
+            .with_deny_network(matches!(self.network_mode, SandboxNetworkMode::Disabled))
+            .with_deny_ui_access(cfg!(windows))
+            .with_deny_privilege_escalation(cfg!(target_os = "linux"))
+            .with_writable_paths([canonical_workspace.to_path_buf()])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_config_uses_realistic_limits_and_blocks_network() {
+        let cfg = InPlaceSandboxConfig::new(PathBuf::from("/workspace"));
+        assert_eq!(
+            cfg.memory_limit_bytes,
+            Some(DEFAULT_INPLACE_MEMORY_LIMIT_BYTES)
+        );
+        assert_eq!(
+            cfg.active_process_limit,
+            Some(DEFAULT_INPLACE_MAX_PROCESSES)
+        );
+        assert_eq!(cfg.network_mode, SandboxNetworkMode::Disabled);
+        assert!(cfg.validate().is_ok());
+
+        let policy = cfg.sandbox_policy(Path::new("/workspace"));
+        assert!(policy.deny_network);
+        assert_eq!(policy.writable_paths, vec![PathBuf::from("/workspace")]);
+    }
+
+    #[test]
+    fn loopback_proxy_and_zero_limits_are_rejected_fail_closed() {
+        let proxy_cfg = InPlaceSandboxConfig::new(PathBuf::from("/workspace")).with_network_mode(
+            SandboxNetworkMode::LoopbackProxy {
+                listen_addr: "127.0.0.1:8080".into(),
+            },
+        );
+        let err = proxy_cfg.validate().expect_err("loopback proxy rejected");
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+
+        let zero_mem =
+            InPlaceSandboxConfig::new(PathBuf::from("/workspace")).with_memory_limit_bytes(Some(0));
+        assert_eq!(
+            zero_mem.validate().unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+
+        let zero_proc = InPlaceSandboxConfig::new(PathBuf::from("/workspace"))
+            .with_active_process_limit(Some(0));
+        assert_eq!(
+            zero_proc.validate().unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+
+        let empty_ws = InPlaceSandboxConfig::new(PathBuf::new());
+        assert_eq!(
+            empty_ws.validate().unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
+}

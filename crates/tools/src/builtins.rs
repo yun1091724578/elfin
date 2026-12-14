@@ -16,7 +16,7 @@ use crate::registry::{ToolHandler, ToolHandlerContext, ToolRegistry};
 use crate::sandbox::WorkspaceSandbox;
 use crate::shell::{
     exec_proc_kill, exec_proc_poll, exec_proc_start, proc_kill_spec, proc_poll_spec,
-    proc_start_spec, shell_spec, BackgroundProcessRegistry,
+    proc_start_spec, sandbox_seam::ShellExecutionBoundary, shell_spec, BackgroundProcessRegistry,
 };
 use crate::write_tool::{delete_file_spec, exec_delete_file, exec_write_file, write_file_spec};
 use corin::core::sync::RwLock;
@@ -175,7 +175,9 @@ impl ToolHandler for LedgerBlockingBuiltin {
 }
 
 /// Async streaming `shell` built-in.
-struct ShellBuiltin;
+struct ShellBuiltin {
+    shell_sandbox: Arc<RwLock<Option<ShellExecutionBoundary>>>,
+}
 
 impl ToolHandler for ShellBuiltin {
     fn spec(&self, cfg: &ToolsPluginConfig) -> ToolSpec {
@@ -192,10 +194,12 @@ impl ToolHandler for ShellBuiltin {
         args: Value,
         cancel: CancelToken,
     ) -> BoxFuture<ToolExecOutcome> {
+        let shell_sandbox = self.shell_sandbox.read().clone();
         Box::pin(async move {
             crate::verification::execute(
                 &ctx.sandbox,
                 &ctx.config,
+                shell_sandbox.as_ref(),
                 args,
                 ctx.timeout_ms,
                 &cancel,
@@ -217,6 +221,7 @@ enum BgProcKind {
 struct BgProcBuiltin {
     kind: BgProcKind,
     bg_procs: Arc<BackgroundProcessRegistry>,
+    shell_sandbox: Arc<RwLock<Option<ShellExecutionBoundary>>>,
 }
 
 impl ToolHandler for BgProcBuiltin {
@@ -240,12 +245,22 @@ impl ToolHandler for BgProcBuiltin {
     ) -> BoxFuture<ToolExecOutcome> {
         let kind = self.kind;
         let bg_procs = Arc::clone(&self.bg_procs);
+        let shell_sandbox = self.shell_sandbox.read().clone();
         Box::pin(async move {
             let owner = ctx.resource_owner();
             let sid = owner.as_deref();
             match kind {
                 BgProcKind::Start => {
-                    exec_proc_start(&ctx.sandbox, &ctx.config, &bg_procs, sid, args, &cancel).await
+                    exec_proc_start(
+                        &ctx.sandbox,
+                        &ctx.config,
+                        &bg_procs,
+                        shell_sandbox.as_ref(),
+                        sid,
+                        args,
+                        &cancel,
+                    )
+                    .await
                 }
                 BgProcKind::Poll => {
                     exec_proc_poll(&ctx.config, &bg_procs, sid, args, &cancel).await
@@ -318,6 +333,7 @@ pub(crate) fn register_all_builtins(
     read_ledger: &Arc<ReadLedger>,
     instructions: &Arc<crate::instructions::InstructionLedger>,
     bg_procs: &Arc<BackgroundProcessRegistry>,
+    shell_sandbox: &Arc<RwLock<Option<ShellExecutionBoundary>>>,
     plugin_ctx: &Arc<RwLock<Option<Ctx>>>,
 ) {
     // Stateless read-only built-ins.
@@ -365,13 +381,19 @@ pub(crate) fn register_all_builtins(
     }
 
     // Shell and managed background-process built-ins.
-    registry.register_builtin(cfg, Arc::new(ShellBuiltin));
+    registry.register_builtin(
+        cfg,
+        Arc::new(ShellBuiltin {
+            shell_sandbox: Arc::clone(shell_sandbox),
+        }),
+    );
     for kind in [BgProcKind::Start, BgProcKind::Poll, BgProcKind::Kill] {
         registry.register_builtin(
             cfg,
             Arc::new(BgProcBuiltin {
                 kind,
                 bg_procs: Arc::clone(bg_procs),
+                shell_sandbox: Arc::clone(shell_sandbox),
             }),
         );
     }

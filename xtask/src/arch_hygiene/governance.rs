@@ -21,16 +21,29 @@ pub(crate) struct TooManyArgsExemption {
 
 /// Crates allowed to use `#![deny(unsafe_code)]` instead of `#![forbid(unsafe_code)]` solely
 /// because they contain explicitly audited OS FFI in `UNSAFE_ALLOW_SITES`.
-pub(crate) const UNSAFE_DENY_CRATES: &[&str] = &["elfin-tools"];
+pub(crate) const UNSAFE_DENY_CRATES: &[&str] = &["elfin-tools", "elfin-sandbox"];
 
 /// Liveness-pinned allowlist for every `#[allow(unsafe_code)]` attribute in production code
 /// (`crates/*/src/**`, excluding `#[cfg(test)]`). Adding a new site or leaving a stale entry
 /// fails `xtask arch` immediately.
-pub(crate) const UNSAFE_ALLOW_SITES: &[UnsafeAllowEntry] = &[UnsafeAllowEntry {
-    file: "crates/tools/src/shell/platform.rs",
-    count: 1,
-    reason: "Audited Windows console codepage FFI (GetConsoleOutputCP/GetACP/MultiByteToWideChar)",
-}];
+pub(crate) const UNSAFE_ALLOW_SITES: &[UnsafeAllowEntry] = &[
+    UnsafeAllowEntry {
+        file: "crates/tools/src/shell/platform.rs",
+        count: 1,
+        reason:
+            "Audited Windows console codepage FFI (GetConsoleOutputCP/GetACP/MultiByteToWideChar)",
+    },
+    UnsafeAllowEntry {
+        file: "crates/sandbox/src/inplace/windows_acl.rs",
+        count: 1,
+        reason: "Audited Win32 NTFS ACL and AppContainer profile SID management FFI",
+    },
+    UnsafeAllowEntry {
+        file: "crates/sandbox/src/inplace/windows.rs",
+        count: 1,
+        reason: "Audited Win32 AppContainer CreateProcessW and token verification FFI",
+    },
+];
 
 /// Liveness-pinned high-water-mark ratchet for `#[allow(clippy::too_many_arguments)]` in
 /// production code (`crates/*/src/**`, excluding `#[cfg(test)]`). All legacy exemptions have been

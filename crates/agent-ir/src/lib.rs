@@ -18,6 +18,7 @@ pub mod error;
 pub mod path_policy;
 pub mod permission;
 pub mod redact;
+pub mod sandbox_types;
 pub mod secret;
 pub mod tool_result;
 pub mod types;
@@ -56,6 +57,7 @@ pub use path_policy::{
     is_windows_reserved_device_name, normalize_lexical_path, path_glob_match,
     to_canonical_json_vec, wildcard_match, CanonicalJson, SensitivePathMatch,
     SensitivePathMatchKind, SensitivePathPolicy, BUILTIN_SENSITIVE_PATH_PATTERNS,
+    SAFE_ENV_TEMPLATE_FILENAMES,
 };
 pub use permission::{
     ApprovalRequest, ApprovalResponse, ClearSessionRulesRequest, GrantRuleRequest,
@@ -65,6 +67,9 @@ pub use permission::{
 };
 pub use redact::{
     redact_headers, redact_high_confidence_secrets, redact_secrets_in_text, redact_url,
+};
+pub use sandbox_types::{
+    SandboxEnforcementLevel, SandboxModeKind, SandboxNetworkMode, SandboxStatusReport,
 };
 pub use secret::{serialize_wire_opt, SecretString};
 pub use tool_result::{DeliverySnapshot, TestOutputSignal, ToolResultDetails};

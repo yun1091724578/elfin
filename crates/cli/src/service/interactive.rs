@@ -241,6 +241,7 @@ impl CliService {
             isolated_tools: self.config.isolated_tools,
             read_only: self.config.read_only,
             permission_mode: perm_mode,
+            sandbox_status: self.config.sandbox_status.clone(),
             ca_cert,
             total_turns: 0,
             total_in: 0,

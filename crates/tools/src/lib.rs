@@ -39,6 +39,9 @@ pub mod service;
 mod shell;
 mod verification;
 pub use shell::run_terminal_command;
+pub use shell::sandbox_seam::{
+    DefaultShellLauncher, ShellExecutionBoundary, ShellSandboxLauncher, ShellStdio,
+};
 pub use verification::GIT_CHECK_GUIDANCE;
 pub(crate) mod wire_dispatch;
 mod write_tool;
@@ -55,9 +58,9 @@ pub use error::ToolExecOutcome;
 pub use error::{ToolsError, ToolsResult};
 pub use fs_tools::load_image_from_path;
 pub use mcp::{
-    validate_mcp_pin_store_path, validate_mcp_plugin_config, validate_mcp_server_config,
-    validate_mcp_server_config_with_workspace, McpClient, McpServerConfig, McpToolsPlugin,
-    McpToolsPluginConfig, McpToolsService,
+    repin_mcp_server_on_disk, validate_mcp_pin_store_path, validate_mcp_plugin_config,
+    validate_mcp_server_config, validate_mcp_server_config_with_workspace, McpClient,
+    McpServerConfig, McpToolsPlugin, McpToolsPluginConfig, McpToolsService,
 };
 pub use plugin::ToolsPlugin;
 pub use registry::{typed_tool, ToolHandler, ToolHandlerContext, TypedTool, TypedToolAdapter};

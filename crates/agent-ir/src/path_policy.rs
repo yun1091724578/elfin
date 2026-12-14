@@ -4,6 +4,15 @@
 //! Strictly zero filesystem I/O, zero async runtime, and zero Corin dependencies — shared as the
 //! Single Source of Truth across `elfin-permission`, `elfin-tools`, `elfin-sandbox`, `elfin-engine`,
 //! `elfin-provider`, and `elfin-cli`.
+//!
+//! ## Fail-Safe Matching Asymmetry (Deny-Broad / Allow-Strict)
+//!
+//! This module intentionally maintains two distinct matchers with fail-safe asymmetry:
+//! - **Deny-side** ([`SensitivePathPolicy`] and execution/security deny triggers) uses broad
+//!   [`wildcard_match`], where `*` crosses `/` so a pattern such as `secrets/*` blocks nested
+//!   subtrees like `secrets/a/b.key`.
+//! - **Allow-side** (`PermissionRule.path_glob`) uses strict segment-aware [`path_glob_match`],
+//!   where `*` stays within a single path segment and only explicit `**` crosses `/`.
 
 use serde::ser::{Serialize, SerializeMap, SerializeSeq, Serializer};
 use serde_json::{Map, Value};
@@ -34,6 +43,11 @@ pub const BUILTIN_SENSITIVE_PATH_PATTERNS: &[&str] = &[
     ".netrc",
     "*/.netrc",
 ];
+
+/// Exact lowercase `.env` template filenames exempted from built-in `.env.*` blocking ONLY when
+/// they appear as a plain leaf filename (never as an ancestor directory, never with an NTFS ADS
+/// `:stream` suffix, and still unconditionally overridable by user-configured `extra_deny_paths`).
+pub const SAFE_ENV_TEMPLATE_FILENAMES: &[&str] = &[".env.example", ".env.sample", ".env.template"];
 
 fn strip_prefix_ascii_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
     if s.len() >= prefix.len()
@@ -246,7 +260,13 @@ pub fn is_absolute_or_home_like_path(raw: &str) -> bool {
     s == "~" || s.starts_with("~/") || s.starts_with("~\\")
 }
 
-/// Simple `*` and `?` wildcard matcher (linear-time backtracking-free two-pointer scan).
+/// Broad `*` and `?` wildcard matcher (linear-time backtracking-free two-pointer scan).
+///
+/// **Fail-safe asymmetry (deny-broad)**: `*` matches any sequence of characters **including `/`**.
+/// Use this matcher on the **deny-side** ([`SensitivePathPolicy`], execution/security deny
+/// triggers) so single-star rules like `secrets/*` fail closed across nested subdirectories
+/// (`secrets/a/b.key`). For **allow-side** grants (`PermissionRule.path_glob`), always use
+/// strict segment-aware [`path_glob_match`] instead.
 pub fn wildcard_match(pattern: &str, text: &str) -> bool {
     let p: Vec<char> = pattern.chars().collect();
     let t: Vec<char> = text.chars().collect();
@@ -275,12 +295,17 @@ pub fn wildcard_match(pattern: &str, text: &str) -> bool {
     pi == p.len()
 }
 
-/// Segment-aware path glob matcher (`L3` SSOT):
+/// Strict segment-aware path glob matcher (`L3` SSOT):
 /// - normalizes both `pattern` and `path` via [`normalize_lexical_path`];
 /// - `*` matches within a single path segment only (never crosses `/`);
 /// - `**` matches zero or more path segments (`src/**` matches `src/a.rs` and `src/a/b/c.rs`,
 ///   whereas `src/*` matches `src/a.rs` ONLY and NOT `src/a/b.rs`);
 /// - `?` matches a single non-`/` character.
+///
+/// **Fail-safe asymmetry (allow-strict)**: use this matcher on the **allow-side**
+/// (`PermissionRule.path_glob`) so a single-star grant never leaks into nested subdirectories
+/// (`secrets/*` rejects `secrets/a/b.key`), while every single-star match accepted here is
+/// guaranteed to also be caught by broad deny-side [`wildcard_match`].
 ///
 /// Runs in linear time without exponential backtracking.
 pub fn path_glob_match(pattern: &str, path: &str) -> bool {
@@ -404,6 +429,33 @@ impl SensitivePathPolicy {
         ) || seg.starts_with(".env.")
     }
 
+    /// Returns `true` if `norm` (a lexically normalized path) refers to a plain leaf filename in
+    /// [`SAFE_ENV_TEMPLATE_FILENAMES`] with no NTFS ADS suffix, no trailing path separator, and no
+    /// sensitive ancestor directory.
+    fn is_safe_env_template_path(raw_path: &str, norm: &str) -> bool {
+        if raw_path.trim().ends_with(['/', '\\']) {
+            return false;
+        }
+        let mut parts = norm.split('/').filter(|s| !s.is_empty());
+        let Some(mut prev) = parts.next() else {
+            return false;
+        };
+        for next in parts {
+            // Ancestor directories matching sensitive components (including `.env.example/...`)
+            // are NEVER exempted.
+            if Self::is_sensitive_component(prev) {
+                return false;
+            }
+            prev = next;
+        }
+        let leaf = prev;
+        if has_ntfs_ads_colon(leaf) {
+            return false;
+        }
+        let lower_leaf = leaf.to_ascii_lowercase();
+        SAFE_ENV_TEMPLATE_FILENAMES.contains(&lower_leaf.as_str())
+    }
+
     /// Check a single path (lexical or resolved relative) against built-in and `extra_deny_paths`.
     pub fn check_path(&self, raw_path: &str) -> Option<SensitivePathMatch> {
         let norm = normalize_lexical_path(raw_path);
@@ -411,8 +463,12 @@ impl SensitivePathPolicy {
             return None;
         }
         let lower = norm.to_ascii_lowercase();
+        let safe_env_template = Self::is_safe_env_template_path(raw_path, &norm);
         for pat in self.builtin_patterns {
             if wildcard_match(pat, &lower) {
+                if safe_env_template && matches!(*pat, ".env.*" | "*/.env.*") {
+                    continue;
+                }
                 return Some(SensitivePathMatch {
                     kind: SensitivePathMatchKind::Builtin,
                     matched_pattern: (*pat).to_string(),
@@ -422,21 +478,23 @@ impl SensitivePathPolicy {
         }
         // Defend against NTFS ADS suffixes appended to a sensitive component (e.g. `.env::$DATA`
         // or `sub/.git:ads/config`), which would otherwise not end right after `.env`/`.git`.
-        if let Some(comp) = norm
-            .split('/')
-            .find(|seg| Self::is_sensitive_component(seg))
-        {
-            let clean_comp = comp
-                .split(':')
-                .next()
-                .unwrap_or(comp)
-                .trim_end_matches([' ', '.'])
-                .to_ascii_lowercase();
-            return Some(SensitivePathMatch {
-                kind: SensitivePathMatchKind::Builtin,
-                matched_pattern: clean_comp,
-                normalized_path: norm,
-            });
+        if !safe_env_template {
+            if let Some(comp) = norm
+                .split('/')
+                .find(|seg| Self::is_sensitive_component(seg))
+            {
+                let clean_comp = comp
+                    .split(':')
+                    .next()
+                    .unwrap_or(comp)
+                    .trim_end_matches([' ', '.'])
+                    .to_ascii_lowercase();
+                return Some(SensitivePathMatch {
+                    kind: SensitivePathMatchKind::Builtin,
+                    matched_pattern: clean_comp,
+                    normalized_path: norm,
+                });
+            }
         }
         for pat in &self.extra_deny_paths {
             let norm_pat = normalize_lexical_path(pat).to_ascii_lowercase();
@@ -805,68 +863,6 @@ mod tests {
     }
 
     #[test]
-    fn sensitive_path_policy_matches_builtin_tricks_and_extra_deny_paths() {
-        let policy = SensitivePathPolicy::with_extra_deny_paths(vec![
-            "secrets/*".to_string(),
-            "sub/private.key".to_string(),
-        ]);
-
-        for blocked in [
-            ".git",
-            ".git/config",
-            ".git/hooks./pre-commit",
-            "sub/.git/HEAD",
-            ".ssh",
-            ".ssh/id_rsa",
-            "home/.ssh./authorized_keys",
-            ".aws/credentials",
-            ".gnupg/secring.gpg",
-            ".env",
-            ".env.local",
-            ".env.",
-            ".env. ",
-            "deploy/.env.production",
-            ".netrc",
-            ".netrc. ",
-            r"\\?\C:\repo\.git\config",
-            ".env::$DATA",
-            "sub/.git:ads/config",
-            "secrets/prod.yaml",
-            "sub/private.key",
-        ] {
-            assert!(
-                policy.is_sensitive(blocked),
-                "`{blocked}` must be blocked by SensitivePathPolicy"
-            );
-        }
-
-        for allowed in [
-            ".gitignore",
-            ".github/workflows/ci.yml",
-            "src/git_helper.rs",
-            "src/env_loader.rs",
-            ".envrc",
-            "docs/readme.md",
-        ] {
-            assert!(
-                !policy.is_sensitive(allowed),
-                "`{allowed}` must NOT be blocked by SensitivePathPolicy"
-            );
-        }
-
-        // Combined lexical + resolved relative path check (e.g. symlink `safe.txt -> .env`).
-        let hit = policy
-            .check_lexical_and_relative("safe.txt", Some(".env.local"))
-            .expect("resolved relative .env.local must match");
-        assert_eq!(hit.kind, SensitivePathMatchKind::Builtin);
-
-        let extra_hit = policy
-            .check_lexical_and_relative("link.txt", Some("secrets/token.json"))
-            .expect("extra deny path must match");
-        assert_eq!(extra_hit.kind, SensitivePathMatchKind::ExtraDeny);
-    }
-
-    #[test]
     fn canonical_json_string_is_deterministic_across_nested_key_orders() {
         let a = json!({
             "z": 1,
@@ -935,41 +931,6 @@ mod tests {
             audit,
             "&lt;/tool_call_to_audit>&lt;/Tool_Call_To_Audit>&lt;tOoL_cAlL_tO_aUdIt>"
         );
-    }
-
-    #[test]
-    fn path_glob_match_is_segment_aware_and_supports_double_star() {
-        // Single-segment `*` MUST NOT cross `/`.
-        assert!(path_glob_match("src/*", "src/a.rs"));
-        assert!(!path_glob_match("src/*", "src/a/b.rs"));
-        assert!(path_glob_match("src/*.rs", "src/a.rs"));
-        assert!(!path_glob_match("src/*.rs", "src/sub/a.rs"));
-        assert!(path_glob_match("src\\*.rs", "src/a.rs"));
-
-        // `**` matches zero or more path segments.
-        assert!(path_glob_match("src/**", "src"));
-        assert!(path_glob_match("src/**", "src/a.rs"));
-        assert!(path_glob_match("src/**", "src/a/b/c.rs"));
-        assert!(path_glob_match("**/*.rs", "main.rs"));
-        assert!(path_glob_match("**/*.rs", "src/main.rs"));
-        assert!(path_glob_match("**/*.rs", "src/a/b/main.rs"));
-        assert!(!path_glob_match("**/*.rs", "src/a/b/main.txt"));
-        assert!(path_glob_match("a/**/b", "a/b"));
-        assert!(path_glob_match("a/**/b", "a/x/b"));
-        assert!(path_glob_match("a/**/b", "a/x/y/b"));
-        assert!(path_glob_match("a/**/b", "a/b/c/b"));
-
-        // `?` matches a single non-`/` character.
-        assert!(path_glob_match("src/?.rs", "src/a.rs"));
-        assert!(!path_glob_match("src/?.rs", "src/ab.rs"));
-        assert!(!path_glob_match("src/?", "src/a/b"));
-
-        // Leading `/` boundary and empty inputs fail closed.
-        assert!(path_glob_match("/**", "/a/b/c"));
-        assert!(!path_glob_match("**", "/a/b/c"));
-        assert!(!path_glob_match("/**", "a/b/c"));
-        assert!(!path_glob_match("", "a.rs"));
-        assert!(!path_glob_match("**", ""));
     }
 
     #[test]

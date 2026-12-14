@@ -496,6 +496,9 @@ async fn bootstrap_app_inner(
                 composite = composite.with_local_service(Arc::new(
                     ToolsService::new(tools).map_err(|e| format!("init local tools@1: {e}"))?,
                 ));
+                if let Some(sbx) = boundary.shell_sandbox() {
+                    composite = composite.with_shell_sandbox(sbx);
+                }
             }
             app.plugin(
                 Arc::new(composite),
@@ -510,8 +513,12 @@ async fn bootstrap_app_inner(
             let config = serde_json::to_value(boundary.remote(tools)).map_err(|e| e.to_string())?;
             app.plugin(Arc::new(plugin), config).await
         } else {
+            let mut plugin = ToolsPlugin::new();
+            if let Some(sbx) = boundary.shell_sandbox() {
+                plugin = plugin.with_shell_sandbox(sbx);
+            }
             app.plugin(
-                Arc::new(ToolsPlugin::new()),
+                Arc::new(plugin),
                 serde_json::to_value(tools).map_err(|e| e.to_string())?,
             )
             .await
@@ -639,8 +646,10 @@ async fn bootstrap_app_inner(
         .await
         .map_err(|e| format!("mount engine@1: {e}"))?;
 
-    let cli_cfg = serde_json::to_value(args.to_plugin_config())
-        .map_err(|e| format!("serialize cli@1 config: {e}"))?;
+    let mut plugin_cfg = args.to_plugin_config();
+    plugin_cfg.sandbox_status = boundary.status_report();
+    let cli_cfg =
+        serde_json::to_value(plugin_cfg).map_err(|e| format!("serialize cli@1 config: {e}"))?;
     let runtime_api_key = args
         .api_key_explicit
         .then(|| args.api_key.clone())

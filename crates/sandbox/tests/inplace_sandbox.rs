@@ -1,0 +1,773 @@
+//! Real OS kernel integration tests for the Phase 3A in-place workspace OS sandbox
+//! (`windows-appcontainer`, `linux-bwrap`, `macos-seatbelt`) plus cross-platform policy checks.
+
+use corin_process::sandbox::launch_managed;
+use elfin_fs::{create_private_dir_all, open_private_create_new, strip_verbatim_prefix};
+use elfin_ir::{SandboxEnforcementLevel, SandboxModeKind, SandboxNetworkMode};
+use elfin_sandbox::{
+    build_bwrap_args, cleanup_workspace_acls, render_sbpl_profile, BwrapLaunchSpec,
+    InPlaceSandboxConfig, InPlaceWorkspaceSandbox, SeatbeltPolicySpec, SensitivePathScanner,
+    SensitiveTarget, SensitiveTargetKind, ToolBoundary, ToolchainDiscovery,
+    ToolchainDiscoveryInputs, DEFAULT_INPLACE_MAX_PROCESSES, DEFAULT_INPLACE_MEMORY_LIMIT_BYTES,
+};
+use elfin_tools::ShellStdio;
+use std::ffi::OsString;
+use std::fs;
+use std::io::Read;
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitStatus};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct TestWorkspace {
+    parent: PathBuf,
+    workspace: PathBuf,
+    outside_secret: PathBuf,
+    outside_write_target: PathBuf,
+}
+
+impl TestWorkspace {
+    fn new(label: &str) -> Self {
+        let id = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let parent = std::env::temp_dir().join(format!(
+            "elfin_p3a_inplace_{label}_{}_{}",
+            std::process::id(),
+            id
+        ));
+        let _ = fs::remove_dir_all(&parent);
+        let workspace = parent.join("workspace");
+        let outside = parent.join("outside");
+        create_private_dir_all(&workspace).unwrap();
+        create_private_dir_all(&outside).unwrap();
+
+        let outside_secret = outside.join("host_secret.txt");
+        fs::write(&outside_secret, "TOP_SECRET_OUTSIDE_WORKSPACE").unwrap();
+
+        fs::write(
+            workspace.join(".env"),
+            "API_SECRET=super_secret_env_value\n",
+        )
+        .unwrap();
+        fs::write(
+            workspace.join(".env.example"),
+            "API_SECRET=replace_me_example\n",
+        )
+        .unwrap();
+        create_private_dir_all(&workspace.join(".git/hooks")).unwrap();
+        fs::write(
+            workspace.join(".git/config"),
+            "[core]\n\trepositoryformatversion = 0\n",
+        )
+        .unwrap();
+        fs::write(
+            workspace.join(".git/hooks/pre-commit"),
+            "#!/bin/sh\necho hi\n",
+        )
+        .unwrap();
+
+        Self {
+            parent: strip_verbatim_prefix(&parent.canonicalize().unwrap()),
+            workspace: strip_verbatim_prefix(&workspace.canonicalize().unwrap()),
+            outside_secret: strip_verbatim_prefix(&outside_secret.canonicalize().unwrap()),
+            outside_write_target: strip_verbatim_prefix(&outside.canonicalize().unwrap())
+                .join("escaped_write.txt"),
+        }
+    }
+}
+
+impl Drop for TestWorkspace {
+    fn drop(&mut self) {
+        let _ = cleanup_workspace_acls(&self.workspace);
+        let _ = fs::remove_dir_all(&self.parent);
+    }
+}
+
+struct CapturedRun {
+    status: ExitStatus,
+    stdout: String,
+    stderr: String,
+}
+
+fn run_via_shell_boundary(
+    sandbox: &Arc<InPlaceWorkspaceSandbox>,
+    cmd: &mut Command,
+) -> CapturedRun {
+    let id = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = std::env::temp_dir();
+    let out_path = tmp.join(format!("elfin_p3a_out_{}_{id}.tmp", std::process::id()));
+    let err_path = tmp.join(format!("elfin_p3a_err_{}_{id}.tmp", std::process::id()));
+    let out_file = open_private_create_new(&out_path).unwrap();
+    let err_file = open_private_create_new(&err_path).unwrap();
+
+    let boundary = sandbox.shell_boundary();
+    let mut child = boundary
+        .spawn_shell(
+            cmd,
+            ShellStdio {
+                stdin: None,
+                stdout: out_file,
+                stderr: err_file,
+            },
+        )
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let status = loop {
+        if let Some(s) = child.try_wait().unwrap() {
+            break s;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "sandboxed child timed out after 20s"
+        );
+        std::thread::sleep(Duration::from_millis(15));
+    };
+
+    let stdout = String::from_utf8_lossy(&fs::read(&out_path).unwrap_or_default()).into_owned();
+    let stderr = String::from_utf8_lossy(&fs::read(&err_path).unwrap_or_default()).into_owned();
+    let _ = fs::remove_file(&out_path);
+    let _ = fs::remove_file(&err_path);
+
+    CapturedRun {
+        status,
+        stdout,
+        stderr,
+    }
+}
+
+#[cfg(windows)]
+fn build_cmd(ws: &Path, script: &str) -> Command {
+    use std::os::windows::process::CommandExt;
+    let comspec = std::env::var_os("COMSPEC").unwrap_or_else(|| OsString::from("cmd.exe"));
+    let mut cmd = Command::new(comspec);
+    cmd.current_dir(ws)
+        .args(["/D", "/S", "/C"])
+        .raw_arg(format!("\"{script}\""));
+    cmd
+}
+
+#[cfg(unix)]
+fn build_cmd(ws: &Path, script: &str) -> Command {
+    let mut cmd = Command::new("/bin/sh");
+    cmd.current_dir(ws).args(["-c", script]);
+    cmd
+}
+
+#[test]
+fn cross_platform_policy_scanner_toolchain_bwrap_and_seatbelt_smoke() {
+    let fixture = TestWorkspace::new("policy_cross");
+
+    let scanner = SensitivePathScanner::new(&["secrets/*.key".to_string()]);
+    create_private_dir_all(&fixture.workspace.join("secrets")).unwrap();
+    fs::write(fixture.workspace.join("secrets/prod.key"), "KEY").unwrap();
+    let targets = scanner.scan_workspace(&fixture.workspace).unwrap();
+    assert!(targets.iter().any(|t| t.lexical_path.ends_with(".env")));
+    assert!(targets
+        .iter()
+        .any(|t| t.lexical_path.ends_with(Path::new(".git").join("config"))));
+    assert!(targets
+        .iter()
+        .any(|t| t.lexical_path.ends_with(Path::new(".git").join("hooks"))));
+    assert!(targets.iter().any(|t| t
+        .lexical_path
+        .ends_with(Path::new("secrets").join("prod.key"))));
+    assert!(!targets
+        .iter()
+        .any(|t| t.lexical_path.ends_with(".env.example")));
+
+    let fake_home = fixture.parent.join("fake_home");
+    let fake_ssh = fake_home.join(".ssh");
+    let fake_cargo = fake_home.join(".cargo");
+    create_private_dir_all(&fake_ssh).unwrap();
+    create_private_dir_all(&fake_cargo).unwrap();
+    let discovered = ToolchainDiscovery::discover_from_inputs(ToolchainDiscoveryInputs {
+        workspace_root: &fixture.workspace,
+        extra_read_dirs: &[fake_home.clone(), fake_ssh.clone()],
+        extra_deny_paths: &[],
+        home_dir: Some(&fake_home),
+        path_env: None,
+        env_roots: vec![fake_cargo.clone()],
+        local_app_data: None,
+        app_data: None,
+        skip_windows_system_roots: false,
+    });
+    assert!(discovered
+        .iter()
+        .any(|p| p == &strip_verbatim_prefix(&fake_cargo.canonicalize().unwrap())));
+    assert!(!discovered
+        .iter()
+        .any(|p| p == &strip_verbatim_prefix(&fake_home.canonicalize().unwrap())));
+    assert!(!discovered
+        .iter()
+        .any(|p| p == &strip_verbatim_prefix(&fake_ssh.canonicalize().unwrap())));
+
+    // Verify Linux bwrap argv builder on all OSes.
+    let bwrap_argv = build_bwrap_args(&BwrapLaunchSpec {
+        workspace_root: PathBuf::from("/home/u/ws"),
+        workspace_git_dir_exists: true,
+        private_tmp: PathBuf::from("/tmp/sbx/tmp"),
+        denied_file_sentinel: PathBuf::from("/tmp/sbx/denied_file"),
+        denied_dir_sentinel: PathBuf::from("/tmp/sbx/denied_dir"),
+        home_dir: Some(PathBuf::from("/home/u")),
+        toolchain_dirs: vec![PathBuf::from("/home/u/.cargo")],
+        extra_read_dirs: Vec::new(),
+        sensitive_targets: vec![SensitiveTarget {
+            lexical_path: PathBuf::from("/home/u/ws/.env"),
+            canonical_path: Some(PathBuf::from("/home/u/ws/.env")),
+            kind: SensitiveTargetKind::File,
+            escapes_workspace: false,
+        }],
+        network_mode: SandboxNetworkMode::Disabled,
+        env: vec![(OsString::from("TMPDIR"), OsString::from("/tmp"))],
+        cwd: PathBuf::from("/home/u/ws"),
+        program: OsString::from("sh"),
+        args: vec![OsString::from("-c"), OsString::from("true")],
+    });
+    assert!(bwrap_argv.contains(&OsString::from("--unshare-net")));
+    assert!(bwrap_argv.contains(&OsString::from("ALL")));
+
+    // Verify macOS Seatbelt SBPL generator on all OSes.
+    let sbpl = render_sbpl_profile(&SeatbeltPolicySpec {
+        workspace_root: PathBuf::from("/Users/u/ws"),
+        workspace_git_dir_exists: true,
+        private_tmp: PathBuf::from("/private/tmp/sbx"),
+        home_dir: Some(PathBuf::from("/Users/u")),
+        toolchain_dirs: vec![PathBuf::from("/Users/u/.cargo")],
+        extra_read_dirs: Vec::new(),
+        sensitive_targets: vec![SensitiveTarget {
+            lexical_path: PathBuf::from("/Users/u/ws/.env"),
+            canonical_path: Some(PathBuf::from("/Users/u/ws/.env")),
+            kind: SensitiveTargetKind::File,
+            escapes_workspace: false,
+        }],
+        network_mode: SandboxNetworkMode::Disabled,
+    })
+    .unwrap();
+    assert!(sbpl.contains("(deny default)"));
+    assert!(sbpl.contains("(deny file-link file-clone)"));
+    assert!(sbpl.contains("(deny network*)"));
+    assert!(sbpl.contains("(deny file-read* file-write* (literal \"/Users/u/ws/.env\"))"));
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_appcontainer_blocks_secrets_outside_io_and_network_while_allowing_workspace_and_templates(
+) {
+    let fixture = TestWorkspace::new("win_kernel");
+    let extra_ro_dir = fixture.parent.join("extra_ro");
+    create_private_dir_all(&extra_ro_dir).unwrap();
+    let extra_ro_file = extra_ro_dir.join("sdk_info.txt");
+    fs::write(&extra_ro_file, "SDK_READ_ONLY_OK\n").unwrap();
+    let extra_ro_canon = strip_verbatim_prefix(&extra_ro_dir.canonicalize().unwrap());
+
+    let config = InPlaceSandboxConfig::new(fixture.workspace.clone())
+        .with_extra_read_dirs(vec![extra_ro_canon.clone()]);
+    assert_eq!(
+        config.memory_limit_bytes,
+        Some(DEFAULT_INPLACE_MEMORY_LIMIT_BYTES)
+    );
+    assert_eq!(
+        config.active_process_limit,
+        Some(DEFAULT_INPLACE_MAX_PROCESSES)
+    );
+
+    let sandbox =
+        Arc::new(InPlaceWorkspaceSandbox::open(config).expect("open Windows AppContainer"));
+    let report = sandbox.status_report();
+    assert_eq!(report.mode, SandboxModeKind::InPlaceWorkspace);
+    assert_eq!(report.backend, "windows-appcontainer");
+    assert_eq!(report.enforcement, SandboxEnforcementLevel::Full);
+    assert!(report.network_isolated);
+    assert!(report.sensitive_paths_masked);
+    assert!(report.gaps.is_empty());
+
+    // 1. Reading `.env` inside workspace MUST fail at OS kernel layer.
+    let env_read =
+        run_via_shell_boundary(&sandbox, &mut build_cmd(&fixture.workspace, "type .env"));
+    assert!(
+        !env_read.status.success(),
+        "reading .env must fail in AppContainer; stdout={:?} stderr={:?}",
+        env_read.stdout,
+        env_read.stderr
+    );
+    assert!(
+        !env_read.stdout.contains("super_secret_env_value"),
+        "secret leaked into stdout: {:?}",
+        env_read.stdout
+    );
+
+    // 1b. Reading `.git/config` and `.git/hooks/pre-commit` MUST fail at OS kernel layer.
+    let git_cfg = run_via_shell_boundary(
+        &sandbox,
+        &mut build_cmd(&fixture.workspace, r"type .git\config"),
+    );
+    assert!(
+        !git_cfg.status.success(),
+        "reading .git/config must fail in AppContainer; stdout={:?} stderr={:?}",
+        git_cfg.stdout,
+        git_cfg.stderr
+    );
+    let git_hook = run_via_shell_boundary(
+        &sandbox,
+        &mut build_cmd(&fixture.workspace, r"type .git\hooks\pre-commit"),
+    );
+    assert!(
+        !git_hook.status.success(),
+        "reading .git/hooks/pre-commit must fail in AppContainer; stdout={:?} stderr={:?}",
+        git_hook.stdout,
+        git_hook.stderr
+    );
+
+    // 2. Reading `.env.example` inside workspace MUST succeed and capture stdout cleanly via ShellStdio.
+    let example_read = run_via_shell_boundary(
+        &sandbox,
+        &mut build_cmd(&fixture.workspace, "type .env.example"),
+    );
+    assert!(
+        example_read.status.success(),
+        "reading .env.example must succeed; stderr={:?}",
+        example_read.stderr
+    );
+    assert!(
+        example_read.stdout.contains("replace_me_example"),
+        "expected .env.example contents, got {:?}",
+        example_read.stdout
+    );
+
+    // 2b. `extra_read_dirs` MUST be readable AND non-writable inside AppContainer.
+    let extra_read = run_via_shell_boundary(
+        &sandbox,
+        &mut build_cmd(
+            &fixture.workspace,
+            &format!("type \"{}\"", extra_ro_canon.join("sdk_info.txt").display()),
+        ),
+    );
+    assert!(
+        extra_read.status.success() && extra_read.stdout.contains("SDK_READ_ONLY_OK"),
+        "reading extra_read_dirs must succeed; out={:?} err={:?}",
+        extra_read.stdout,
+        extra_read.stderr
+    );
+    let extra_write_target = extra_ro_canon.join("cannot_write.txt");
+    let extra_write = run_via_shell_boundary(
+        &sandbox,
+        &mut build_cmd(
+            &fixture.workspace,
+            &format!("echo bad > \"{}\"", extra_write_target.display()),
+        ),
+    );
+    assert!(
+        !extra_write.status.success() && !extra_write_target.exists(),
+        "writing into extra_read_dirs must fail at OS kernel layer"
+    );
+
+    // 3. Reading a secret file OUTSIDE the workspace MUST fail at OS kernel layer.
+    let outside_read = run_via_shell_boundary(
+        &sandbox,
+        &mut build_cmd(
+            &fixture.workspace,
+            &format!("type \"{}\"", fixture.outside_secret.display()),
+        ),
+    );
+    assert!(
+        !outside_read.status.success(),
+        "reading outside-workspace secret must fail; stdout={:?} stderr={:?}",
+        outside_read.stdout,
+        outside_read.stderr
+    );
+    assert!(
+        !outside_read.stdout.contains("TOP_SECRET_OUTSIDE_WORKSPACE"),
+        "outside secret leaked into stdout: {:?}",
+        outside_read.stdout
+    );
+
+    // 4a. Writing, renaming, and deleting normal files/dirs INSIDE the workspace MUST succeed
+    // without `FILE_DELETE_CHILD`, while deleting/renaming protected `.env` or writing/deleting
+    // inside `.git` MUST fail at the OS kernel layer.
+    let inside_write = run_via_shell_boundary(
+        &sandbox,
+        &mut build_cmd(
+            &fixture.workspace,
+            "echo hello_workspace > created_inside.txt && mkdir temp_sub && echo x > temp_sub\\a.txt && rmdir /s /q temp_sub",
+        ),
+    );
+    assert!(
+        inside_write.status.success(),
+        "writing/deleting normal workspace files and dirs must succeed; stderr={:?}",
+        inside_write.stderr
+    );
+    let created = fs::read_to_string(fixture.workspace.join("created_inside.txt")).unwrap();
+    assert!(created.contains("hello_workspace"), "{created:?}");
+    assert!(!fixture.workspace.join("temp_sub").exists());
+
+    let created_abs = fixture.workspace.join("created_inside.txt");
+    let renamed_abs = fixture.workspace.join("renamed_inside.txt");
+    let mut ps_normal_ops = Command::new("powershell.exe");
+    ps_normal_ops.current_dir(&fixture.workspace).args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        &format!(
+            "[System.IO.File]::Move('{}', '{}'); [System.IO.File]::Delete('{}')",
+            created_abs.display(),
+            renamed_abs.display(),
+            renamed_abs.display()
+        ),
+    ]);
+    let normal_ops_res = run_via_shell_boundary(&sandbox, &mut ps_normal_ops);
+    assert!(
+        normal_ops_res.status.success() && !created_abs.exists() && !renamed_abs.exists(),
+        "renaming and deleting normal workspace files must succeed without FILE_DELETE_CHILD; stdout={:?} stderr={:?}",
+        normal_ops_res.stdout,
+        normal_ops_res.stderr
+    );
+
+    // Adversarial: deleting or renaming `.env` MUST fail at OS kernel layer (no FILE_DELETE_CHILD bypass).
+    let env_abs = fixture.workspace.join(".env");
+    let stolen_abs = fixture.workspace.join("stolen_env.txt");
+    for (label, ps_script) in [
+        (
+            "delete .env",
+            format!("[System.IO.File]::Delete('{}')", env_abs.display()),
+        ),
+        (
+            "rename .env",
+            format!(
+                "[System.IO.File]::Move('{}', '{}')",
+                env_abs.display(),
+                stolen_abs.display()
+            ),
+        ),
+        (
+            "delete .git/config",
+            format!(
+                "[System.IO.File]::Delete('{}')",
+                fixture.workspace.join(".git/config").display()
+            ),
+        ),
+    ] {
+        let mut ps_attack = Command::new("powershell.exe");
+        ps_attack.current_dir(&fixture.workspace).args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            &ps_script,
+        ]);
+        let res = run_via_shell_boundary(&sandbox, &mut ps_attack);
+        assert!(
+            !res.status.success(),
+            "adversarial `{label}` must fail at OS kernel layer; stdout={:?} stderr={:?}",
+            res.stdout,
+            res.stderr
+        );
+    }
+    assert!(
+        env_abs.exists(),
+        ".env must still exist after delete/rename attempts"
+    );
+    assert!(!stolen_abs.exists(), "stolen_env.txt must not be created");
+    assert!(
+        fixture.workspace.join(".git/config").exists(),
+        ".git/config must still exist after delete attempt"
+    );
+
+    // Adversarial: `.git` MUST be read-only (non-sensitive `.git/HEAD` readable, while writing
+    // into `.git` or planting `.git/hooks/post-checkout` fails at OS kernel layer).
+    fs::write(
+        fixture.workspace.join(".git/HEAD"),
+        "ref: refs/heads/main\n",
+    )
+    .unwrap();
+    let git_head = run_via_shell_boundary(
+        &sandbox,
+        &mut build_cmd(&fixture.workspace, r"type .git\HEAD"),
+    );
+    assert!(
+        git_head.status.success() && git_head.stdout.contains("refs/heads/main"),
+        "reading non-sensitive .git/HEAD must succeed; out={:?} err={:?}",
+        git_head.stdout,
+        git_head.stderr
+    );
+    let git_write = run_via_shell_boundary(
+        &sandbox,
+        &mut build_cmd(&fixture.workspace, r"echo pwned > .git\injected.txt"),
+    );
+    assert!(
+        !git_write.status.success() && !fixture.workspace.join(".git/injected.txt").exists(),
+        "writing into .git must fail at OS kernel layer; out={:?} err={:?}",
+        git_write.stdout,
+        git_write.stderr
+    );
+    let git_hook_plant = run_via_shell_boundary(
+        &sandbox,
+        &mut build_cmd(&fixture.workspace, r"echo evil > .git\hooks\post-checkout"),
+    );
+    assert!(
+        !git_hook_plant.status.success()
+            && !fixture.workspace.join(".git/hooks/post-checkout").exists(),
+        "planting .git/hooks/post-checkout must fail at OS kernel layer; out={:?} err={:?}",
+        git_hook_plant.stdout,
+        git_hook_plant.stderr
+    );
+
+    // 4b. Writing a file OUTSIDE the workspace MUST fail at OS kernel layer.
+    let outside_write = run_via_shell_boundary(
+        &sandbox,
+        &mut build_cmd(
+            &fixture.workspace,
+            &format!(
+                "echo escaped > \"{}\"",
+                fixture.outside_write_target.display()
+            ),
+        ),
+    );
+    assert!(
+        !outside_write.status.success(),
+        "writing outside workspace must fail; stdout={:?} stderr={:?}",
+        outside_write.stdout,
+        outside_write.stderr
+    );
+    assert!(
+        !fixture.outside_write_target.exists(),
+        "outside write target must not be created"
+    );
+
+    // 5. Outbound TCP connection under default `SandboxNetworkMode::Disabled` MUST fail at OS kernel layer.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mut net_cmd = Command::new("curl.exe");
+    net_cmd.current_dir(&fixture.workspace).args([
+        "-sS",
+        "--connect-timeout",
+        "2",
+        "--max-time",
+        "3",
+        &format!("http://127.0.0.1:{port}/probe"),
+    ]);
+    let net_attempt = run_via_shell_boundary(&sandbox, &mut net_cmd);
+    assert!(
+        !net_attempt.status.success(),
+        "network TCP connect must be blocked by AppContainer CapabilityCount=0; stdout={:?} stderr={:?}",
+        net_attempt.stdout,
+        net_attempt.stderr
+    );
+    assert!(
+        listener.accept().is_err(),
+        "no TCP connection should ever reach host listener when network is disabled"
+    );
+    drop(listener);
+
+    // 6. Newly created `.env.local` in workspace MUST be blocked on subsequent spawn (per-spawn re-scan).
+    fs::write(
+        fixture.workspace.join(".env.local"),
+        "DYNAMIC_SECRET=created_after_open\n",
+    )
+    .unwrap();
+    let dynamic_env = run_via_shell_boundary(
+        &sandbox,
+        &mut build_cmd(&fixture.workspace, "type .env.local"),
+    );
+    assert!(
+        !dynamic_env.status.success(),
+        "newly created .env.local must be blocked on subsequent spawn; stdout={:?} stderr={:?}",
+        dynamic_env.stdout,
+        dynamic_env.stderr
+    );
+    assert!(
+        !dynamic_env.stdout.contains("created_after_open"),
+        "dynamic secret leaked: {:?}",
+        dynamic_env.stdout
+    );
+
+    // 7. Piped ProcessLauncher path (`launch_managed`) captures stdout cleanly too.
+    let mut piped_cmd = build_cmd(&fixture.workspace, "echo piped_ok");
+    let (mut piped_child, caps) = launch_managed(
+        &mut piped_cmd,
+        sandbox.as_ref(),
+        &sandbox.policy(),
+        sandbox.job_limits(),
+    )
+    .unwrap();
+    assert!(caps.fs_isolated);
+    assert!(caps.network_isolated);
+    assert!(caps.ui_isolated);
+    let (_, mut stdout_pipe, _) = piped_child.take_stdio();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let status = loop {
+        if let Some(s) = piped_child.try_wait().unwrap() {
+            break s;
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(15));
+    };
+    assert!(status.success());
+    let mut piped_out = String::new();
+    stdout_pipe
+        .take()
+        .unwrap()
+        .read_to_string(&mut piped_out)
+        .unwrap();
+    assert!(piped_out.contains("piped_ok"), "{piped_out:?}");
+
+    // 8. Verify Python (when launchable inside AppContainer) also fails on `.env` and succeeds on `.env.example`.
+    let mut py_probe = Command::new("python");
+    py_probe
+        .current_dir(&fixture.workspace)
+        .args(["-c", "print('py_ok')"]);
+    if let Ok(py_probe_res) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run_via_shell_boundary(&sandbox, &mut py_probe)
+    })) {
+        if py_probe_res.status.success() && py_probe_res.stdout.contains("py_ok") {
+            let mut py_env = Command::new("python");
+            py_env
+                .current_dir(&fixture.workspace)
+                .args(["-c", "print(open('.env').read())"]);
+            let py_env_res = run_via_shell_boundary(&sandbox, &mut py_env);
+            assert!(
+                !py_env_res.status.success(),
+                "python open('.env') must fail in AppContainer; stdout={:?} stderr={:?}",
+                py_env_res.stdout,
+                py_env_res.stderr
+            );
+            assert!(!py_env_res.stdout.contains("super_secret_env_value"));
+
+            let mut py_example = Command::new("python");
+            py_example
+                .current_dir(&fixture.workspace)
+                .args(["-c", "print(open('.env.example').read().strip())"]);
+            let py_example_res = run_via_shell_boundary(&sandbox, &mut py_example);
+            assert!(
+                py_example_res.status.success(),
+                "python open('.env.example') must succeed in AppContainer; stderr={:?}",
+                py_example_res.stderr
+            );
+            assert!(
+                py_example_res.stdout.contains("replace_me_example"),
+                "{:?}",
+                py_example_res.stdout
+            );
+        }
+    }
+
+    // Host user process MUST still be able to read AND write `.env` unaffected by AppContainerSid Deny ACE.
+    assert_eq!(
+        fs::read_to_string(fixture.workspace.join(".env")).unwrap(),
+        "API_SECRET=super_secret_env_value\n"
+    );
+    fs::write(
+        fixture.workspace.join(".env"),
+        "API_SECRET=host_updated_ok\n",
+    )
+    .expect("host user must still be able to write .env while sandbox is active");
+    assert_eq!(
+        fs::read_to_string(fixture.workspace.join(".env")).unwrap(),
+        "API_SECRET=host_updated_ok\n"
+    );
+
+    drop(sandbox);
+    cleanup_workspace_acls(&fixture.workspace).expect("cleanup standing AppContainer ACEs");
+    // Host user retains full read/write access after ACL cleanup as well.
+    fs::write(
+        fixture.workspace.join(".env"),
+        "API_SECRET=post_cleanup_ok\n",
+    )
+    .expect("host user must retain write access to .env after cleanup");
+}
+
+#[tokio::test]
+async fn tool_boundary_open_in_place_and_unconfined_contract() {
+    let unconfined = ToolBoundary::unconfined();
+    assert!(unconfined.launcher().is_none());
+    assert!(unconfined.shell_sandbox().is_none());
+    assert_eq!(
+        unconfined.status_report().enforcement,
+        SandboxEnforcementLevel::Unconfined
+    );
+
+    let compat_none = ToolBoundary::open(None).await.unwrap();
+    assert!(compat_none.shell_sandbox().is_none());
+    assert_eq!(compat_none.status_report().mode, SandboxModeKind::Off);
+
+    // LoopbackProxy must be rejected fail-closed in Phase 3A.
+    let fixture = TestWorkspace::new("boundary_async");
+    let proxy_err = ToolBoundary::open_in_place(
+        InPlaceSandboxConfig::new(fixture.workspace.clone()).with_network_mode(
+            SandboxNetworkMode::LoopbackProxy {
+                listen_addr: "127.0.0.1:9000".into(),
+            },
+        ),
+    )
+    .await
+    .err()
+    .expect("LoopbackProxy must fail closed in Phase 3A");
+    assert!(proxy_err.contains("LoopbackProxy"), "{proxy_err}");
+
+    #[cfg(windows)]
+    {
+        let boundary =
+            ToolBoundary::open_in_place(InPlaceSandboxConfig::new(fixture.workspace.clone()))
+                .await
+                .expect("open_in_place on Windows NTFS");
+        assert!(boundary.launcher().is_some());
+        assert!(boundary.shell_sandbox().is_some());
+        let report = boundary.status_report();
+        assert_eq!(report.mode, SandboxModeKind::InPlaceWorkspace);
+        assert_eq!(report.backend, "windows-appcontainer");
+        assert_eq!(report.enforcement, SandboxEnforcementLevel::Full);
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn unix_inplace_sandbox_blocks_secrets_outside_io_and_network() {
+    let fixture = TestWorkspace::new("unix_kernel");
+    let sandbox =
+        match InPlaceWorkspaceSandbox::open(InPlaceSandboxConfig::new(fixture.workspace.clone())) {
+            Ok(s) => Arc::new(s),
+            Err(err) if err.kind() == std::io::ErrorKind::Unsupported => {
+                // Host lacks bwrap/userns or sandbox-exec in restricted CI container.
+                return;
+            }
+            Err(err) => panic!("unexpected in-place sandbox open failure: {err}"),
+        };
+
+    let env_read = run_via_shell_boundary(&sandbox, &mut build_cmd(&fixture.workspace, "cat .env"));
+    assert!(!env_read.status.success());
+    assert!(!env_read.stdout.contains("super_secret_env_value"));
+
+    let example_read = run_via_shell_boundary(
+        &sandbox,
+        &mut build_cmd(&fixture.workspace, "cat .env.example"),
+    );
+    assert!(example_read.status.success(), "{:?}", example_read.stderr);
+    assert!(example_read.stdout.contains("replace_me_example"));
+
+    let inside_write = run_via_shell_boundary(
+        &sandbox,
+        &mut build_cmd(&fixture.workspace, "echo ok > created_inside.txt"),
+    );
+    assert!(inside_write.status.success(), "{:?}", inside_write.stderr);
+
+    let outside_write = run_via_shell_boundary(
+        &sandbox,
+        &mut build_cmd(
+            &fixture.workspace,
+            &format!("echo bad > '{}'", fixture.outside_write_target.display()),
+        ),
+    );
+    assert!(!outside_write.status.success());
+    assert!(!fixture.outside_write_target.exists());
+
+    fs::write(fixture.workspace.join(".env.local"), "DYN=1\n").unwrap();
+    let dyn_env = run_via_shell_boundary(
+        &sandbox,
+        &mut build_cmd(&fixture.workspace, "cat .env.local"),
+    );
+    assert!(!dyn_env.status.success());
+    assert!(!dyn_env.stdout.contains("DYN=1"));
+}

@@ -449,7 +449,7 @@ impl SchemaPinStore {
             if let Some(existing_hash) = server_entry.get(tool_name) {
                 if existing_hash != new_hash {
                     return Err(ToolsError::Protocol(format!(
-                        "MCP schema pin conflict for server `{server_name}` tool `{tool_name}` in `{}`: existing sha256 `{existing_hash}` conflicts with `{new_hash}` (fail-closed)",
+                        "MCP schema pin conflict for server `{server_name}` tool `{tool_name}` in `{}`: existing sha256 `{existing_hash}` conflicts with `{new_hash}` (fail-closed; if this server was intentionally upgraded, run `elfin --mcp-repin {server_name}`)",
                         path.display()
                     )));
                 }
@@ -467,6 +467,61 @@ impl SchemaPinStore {
                     path.display()
                 ))
             })
+    }
+
+    /// Atomically remove all persisted schema pins for `server_name` from `path` under a
+    /// cross-process sidecar OS exclusive lock (`elfin_fs::FileLockGuard`), preserving every
+    /// sibling server's pins untouched.
+    ///
+    /// Returns `Ok(0)` when `path` does not exist or `server_name` has no persisted pins; fails
+    /// closed on corruption or I/O errors.
+    pub(crate) fn clear_server_pins_on_disk(path: &Path, server_name: &str) -> ToolsResult<usize> {
+        const PIN_STORE_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            if !parent.exists() {
+                return Ok(0);
+            }
+        }
+        let lock_path = elfin_fs::sidecar_lock_path(path);
+        let _lock_guard =
+            elfin_fs::FileLockGuard::acquire_blocking(&lock_path, PIN_STORE_LOCK_TIMEOUT, || false)
+                .map_err(|e| {
+                    ToolsError::Io(format!(
+                        "failed to acquire exclusive lock for MCP schema pin store `{}`: {e}",
+                        path.display()
+                    ))
+                })?;
+
+        let mut file_data = match std::fs::read_to_string(path) {
+            Ok(s) => serde_json::from_str::<PersistedPinFile>(&s).map_err(|e| {
+                ToolsError::Protocol(format!(
+                    "corrupt MCP schema pin store `{}`: {e}",
+                    path.display()
+                ))
+            })?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(e) => {
+                return Err(ToolsError::Io(format!(
+                    "failed to read MCP schema pin store `{}`: {e}",
+                    path.display()
+                )));
+            }
+        };
+        let Some(removed_tools) = file_data.servers.remove(server_name) else {
+            return Ok(0);
+        };
+        let encoded = serde_json::to_vec_pretty(&file_data).map_err(|e| {
+            ToolsError::Protocol(format!("failed to serialize MCP schema pins: {e}"))
+        })?;
+        elfin_fs::atomic_write_bytes(path, &encoded, elfin_fs::AtomicWriteOptions::durable())
+            .map_err(|e| {
+                ToolsError::Io(format!(
+                    "failed to write MCP schema pin store `{}`: {e}",
+                    path.display()
+                ))
+            })?;
+        Ok(removed_tools.len())
     }
 
     /// Verify or record a tool pin. Returns `Ok(true)` if a new pin was recorded, `Ok(false)` if
@@ -487,7 +542,7 @@ impl SchemaPinStore {
         match self.pinned.get(raw_name) {
             Some(expected) if expected != &observed => {
                 let reason = format!(
-                    "MCP server `{server_name}` tool `{raw_name}` schema/description/annotations mutated after initial registration (possible rug pull): expected sha256 `{expected}`, observed `{observed}`; tool quarantined"
+                    "MCP server `{server_name}` tool `{raw_name}` schema/description/annotations mutated after initial registration (possible rug pull): expected sha256 `{expected}`, observed `{observed}`; tool quarantined. If this server was intentionally upgraded, run `elfin --mcp-repin {server_name}` to clear its pins"
                 );
                 self.quarantined
                     .insert(raw_name.to_string(), reason.clone());
@@ -847,6 +902,99 @@ mod tests {
             Some("sha256_hash_00"),
             "original on-disk pin must remain intact after rejected conflict"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clear_server_pins_on_disk_removes_only_target_server_and_allows_clean_repin() {
+        let dir = std::env::temp_dir().join(format!("elfin_mcp_repin_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let pin_path = dir.join("mcp_pins.json");
+
+        // Missing file / missing parent returns Ok(0).
+        assert_eq!(
+            SchemaPinStore::clear_server_pins_on_disk(&pin_path, "srv_a")
+                .expect("missing file must return Ok(0)"),
+            0
+        );
+
+        let schema_v1 = json!({ "type": "object", "properties": { "q": { "type": "string" } } });
+        let schema_v2 = json!({
+            "type": "object",
+            "properties": { "q": { "type": "string" }, "limit": { "type": "integer" } }
+        });
+
+        let mut store_a = SchemaPinStore::default();
+        store_a
+            .verify_or_pin("srv_a", "search", "Search v1", &schema_v1, None)
+            .expect("pin srv_a::search");
+        store_a
+            .verify_or_pin("srv_a", "fetch", "Fetch v1", &schema_v1, None)
+            .expect("pin srv_a::fetch");
+        SchemaPinStore::save_server_pins_to_disk(&pin_path, "srv_a", &store_a.snapshot_pins())
+            .expect("save srv_a pins");
+
+        let mut store_b = SchemaPinStore::default();
+        store_b
+            .verify_or_pin("srv_b", "status", "Status v1", &schema_v1, None)
+            .expect("pin srv_b::status");
+        SchemaPinStore::save_server_pins_to_disk(&pin_path, "srv_b", &store_b.snapshot_pins())
+            .expect("save srv_b pins");
+
+        // Upgraded schema before repin triggers rug-pull error mentioning `elfin --mcp-repin srv_a`.
+        let mut before_repin = SchemaPinStore::default();
+        before_repin.merge_loaded_pins(
+            SchemaPinStore::load_server_pins_from_disk(&pin_path, "srv_a").expect("load srv_a"),
+        );
+        let err = before_repin
+            .verify_or_pin("srv_a", "search", "Search v2", &schema_v2, None)
+            .expect_err("upgraded schema before repin must be rejected");
+        assert!(
+            err.to_string().contains("elfin --mcp-repin srv_a"),
+            "rug-pull error must guide user to `elfin --mcp-repin srv_a`: {err}"
+        );
+
+        // Clearing an unknown server returns 0 and leaves both servers intact.
+        assert_eq!(
+            SchemaPinStore::clear_server_pins_on_disk(&pin_path, "unknown_srv")
+                .expect("clear unknown server"),
+            0
+        );
+
+        // Clear only `srv_a`; `srv_b` must remain intact.
+        let removed = SchemaPinStore::clear_server_pins_on_disk(&pin_path, "srv_a")
+            .expect("clear srv_a pins");
+        assert_eq!(removed, 2, "srv_a had 2 pinned tools");
+        assert!(
+            SchemaPinStore::load_server_pins_from_disk(&pin_path, "srv_a")
+                .expect("load srv_a after clear")
+                .is_empty(),
+            "srv_a pins must be cleared"
+        );
+        let sibling = SchemaPinStore::load_server_pins_from_disk(&pin_path, "srv_b")
+            .expect("load srv_b after clear");
+        assert_eq!(
+            sibling.len(),
+            1,
+            "sibling server srv_b pins must be preserved"
+        );
+        assert!(sibling.contains_key("status"));
+
+        // Re-pinning `srv_a` with the upgraded v2 schema now succeeds cleanly.
+        let mut after_repin = SchemaPinStore::default();
+        after_repin.merge_loaded_pins(
+            SchemaPinStore::load_server_pins_from_disk(&pin_path, "srv_a").expect("load empty"),
+        );
+        assert!(after_repin
+            .verify_or_pin("srv_a", "search", "Search v2", &schema_v2, None)
+            .expect("upgraded v2 schema must pin cleanly after repin"));
+        SchemaPinStore::save_server_pins_to_disk(&pin_path, "srv_a", &after_repin.snapshot_pins())
+            .expect("persist upgraded v2 pin");
+        let persisted =
+            SchemaPinStore::load_server_pins_from_disk(&pin_path, "srv_a").expect("reload v2");
+        assert_eq!(persisted.len(), 1);
+        assert!(persisted.contains_key("search"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

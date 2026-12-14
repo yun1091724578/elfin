@@ -3,6 +3,7 @@ use crate::config::{
     ToolsPluginConfig, TOOLS_VOLATILE_PATHS,
 };
 use crate::service::{ToolsService, TOOLS_SERVICE_KEY};
+use crate::shell::sandbox_seam::ShellExecutionBoundary;
 use corin::core::{BoxFuture, Config, Ctx, Plugin, ValidationError};
 use elfin_contracts::ToolsContractService;
 use elfin_ir::SESSION_SERVICE_KEY;
@@ -11,6 +12,7 @@ use std::sync::Arc;
 /// Corin Tier-1 plugin mounting [`ToolsService`] on service key `"tools@1"`.
 pub struct ToolsPlugin {
     mounted: corin::Mounted<ToolsService>,
+    shell_sandbox: Option<ShellExecutionBoundary>,
 }
 
 impl Default for ToolsPlugin {
@@ -23,7 +25,14 @@ impl ToolsPlugin {
     pub fn new() -> Self {
         Self {
             mounted: Default::default(),
+            shell_sandbox: None,
         }
+    }
+
+    /// Attach an OS sandbox execution boundary for `shell` and `proc_start` child processes.
+    pub fn with_shell_sandbox(mut self, boundary: ShellExecutionBoundary) -> Self {
+        self.shell_sandbox = Some(boundary);
+        self
     }
 
     /// Host-side control-plane handle to the currently mounted [`ToolsService`].
@@ -93,6 +102,7 @@ impl Plugin for ToolsPlugin {
 
     fn apply(&self, ctx: Ctx, config: Config) -> BoxFuture<corin::core::Result<()>> {
         let mounted = self.mounted.clone();
+        let shell_sandbox = self.shell_sandbox.clone();
         Box::pin(async move {
             let parsed: ToolsPluginConfig = if config.is_null() {
                 ToolsPluginConfig::default()
@@ -101,11 +111,13 @@ impl Plugin for ToolsPlugin {
                     format!("invalid elfin-tools config: {e}").into()
                 })?
             };
-            let service = Arc::new(
-                ToolsService::new(parsed)
-                    .map_err(|e| -> corin::core::Error { Box::new(e) })?
-                    .with_ctx(ctx.clone()),
-            );
+            let mut svc = ToolsService::new(parsed)
+                .map_err(|e| -> corin::core::Error { Box::new(e) })?
+                .with_ctx(ctx.clone());
+            if let Some(boundary) = shell_sandbox {
+                svc = svc.with_shell_sandbox(boundary);
+            }
+            let service = Arc::new(svc);
             ToolsContractService::provide(&ctx, Arc::clone(&service))?;
             ToolsService::attach_local_lifecycle(&service, &ctx)?;
             mounted.publish(&ctx, service)?;

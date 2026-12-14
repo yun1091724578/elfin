@@ -45,6 +45,21 @@ pub fn format_output(value: &serde_json::Value, pretty: bool) -> String {
     }
 }
 
+pub(crate) fn is_subcommand(flag: &str) -> bool {
+    matches!(
+        flag,
+        "--sandbox-create"
+            | "--sandbox-status"
+            | "--sandbox-plan"
+            | "--sandbox-apply"
+            | "--sandbox-rollback"
+            | "--sandbox-accept"
+            | "--sandbox-import"
+            | "--sandbox-diff"
+            | "--sandbox-fetch"
+    )
+}
+
 pub(crate) fn parse(args: Vec<String>) -> Result<SandboxCommand, String> {
     if args
         .iter()

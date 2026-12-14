@@ -5,6 +5,7 @@ use crate::config::{apply_volatile_tools_config, TOOLS_VOLATILE_PATHS};
 use crate::mcp::McpToolsService;
 use crate::remote::{build_remote_tools_service, RemoteToolsConfig, RemoteToolsService};
 use crate::service::{ArtifactToolsDelegate, ToolsService, TOOLS_SERVICE_KEY};
+use crate::shell::sandbox_seam::ShellExecutionBoundary;
 use crate::wire_dispatch::{corin_error_to_payload, protocol_payload, send_final_stream_frame};
 use corin::core::sync::RwLock;
 use corin::core::{
@@ -314,6 +315,7 @@ pub struct CompositeToolsPlugin {
     delegates: Vec<DelegateEntry>,
     mcp_services: Vec<Arc<McpToolsService>>,
     local_service: Option<Arc<ToolsService>>,
+    shell_sandbox: Option<ShellExecutionBoundary>,
     remote_config: Option<RemoteToolsConfig>,
     launcher: Option<Arc<dyn corin_process::ProcessLauncher>>,
     mounted_remote: corin::Mounted<RemoteToolsService>,
@@ -331,6 +333,7 @@ impl CompositeToolsPlugin {
                 .collect(),
             mcp_services: Vec::new(),
             local_service: None,
+            shell_sandbox: None,
             remote_config: None,
             launcher: None,
             mounted_remote: Default::default(),
@@ -347,11 +350,24 @@ impl CompositeToolsPlugin {
 
     /// Attach a local in-process [`ToolsService`] delegate and enable `apply_volatile` forwarding.
     pub fn with_local_service(mut self, svc: Arc<ToolsService>) -> Self {
+        if let Some(boundary) = self.shell_sandbox.clone() {
+            svc.set_shell_sandbox(Some(boundary));
+        }
         self.local_service = Some(Arc::clone(&svc));
         self.delegates.push(DelegateEntry {
             service: ToolsContractService::adapter(svc),
             required: true,
         });
+        self
+    }
+
+    /// Attach an OS sandbox execution boundary to the local [`ToolsService`] delegate (if present)
+    /// for `shell` and `proc_start` child processes.
+    pub fn with_shell_sandbox(mut self, boundary: ShellExecutionBoundary) -> Self {
+        if let Some(local) = self.local_service.as_ref() {
+            local.set_shell_sandbox(Some(boundary.clone()));
+        }
+        self.shell_sandbox = Some(boundary);
         self
     }
 
@@ -438,6 +454,7 @@ impl Plugin for CompositeToolsPlugin {
             .as_ref()
             .is_some_and(|s| s.has_plugin_ctx());
         let local_service = self.local_service.clone();
+        let shell_sandbox = self.shell_sandbox.clone();
         Box::pin(async move {
             let workspace_root_for_mcp: Option<std::path::PathBuf> = local_service
                 .as_ref()
@@ -461,6 +478,9 @@ impl Plugin for CompositeToolsPlugin {
                 .map_err(|e| -> corin::core::Error { Box::new(e) })?;
             }
             if let Some(local) = local_service.as_ref() {
+                if let Some(boundary) = shell_sandbox.as_ref() {
+                    local.set_shell_sandbox(Some(boundary.clone()));
+                }
                 ToolsService::attach_local_lifecycle(local, &ctx)?;
             }
             if let Some(rcfg) = remote_config {

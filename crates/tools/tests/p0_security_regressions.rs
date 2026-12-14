@@ -478,3 +478,274 @@ fn n6_mcp_pin_store_path_must_be_absolute_and_outside_workspace() {
         "N6: absolute host-state pin_store_path outside workspace must succeed"
     );
 }
+
+#[derive(Debug)]
+struct RecordingShellLauncher {
+    calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    saw_stdin: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    saw_deny_network: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    saw_mem_limit: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    report: elfin_ir::SandboxStatusReport,
+}
+
+impl RecordingShellLauncher {
+    fn new(report: elfin_ir::SandboxStatusReport) -> Self {
+        Self {
+            calls: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            saw_stdin: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            saw_deny_network: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            saw_mem_limit: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            report,
+        }
+    }
+}
+
+impl elfin_tools::ProcessLauncher for RecordingShellLauncher {
+    fn name(&self) -> &str {
+        "recording-shell-sandbox"
+    }
+
+    fn supported_capabilities(
+        &self,
+        policy: &elfin_tools::SandboxPolicy,
+    ) -> elfin_tools::SandboxCapabilities {
+        elfin_tools::DefaultShellLauncher.supported_capabilities(policy)
+    }
+
+    fn spawn(
+        &self,
+        cmd: &mut std::process::Command,
+        policy: &elfin_tools::SandboxPolicy,
+    ) -> std::io::Result<corin_process::LaunchedProcess> {
+        elfin_tools::DefaultShellLauncher.spawn(cmd, policy)
+    }
+
+    fn spawn_managed(
+        &self,
+        cmd: &mut std::process::Command,
+        policy: &elfin_tools::SandboxPolicy,
+        limits: elfin_tools::JobLimits,
+    ) -> std::io::Result<(
+        corin_process::ManagedChild,
+        elfin_tools::SandboxCapabilities,
+    )> {
+        elfin_tools::DefaultShellLauncher.spawn_managed(cmd, policy, limits)
+    }
+}
+
+impl elfin_tools::ShellSandboxLauncher for RecordingShellLauncher {
+    fn spawn_shell(
+        &self,
+        cmd: &mut std::process::Command,
+        stdio: elfin_tools::ShellStdio,
+        policy: &elfin_tools::SandboxPolicy,
+        limits: &elfin_tools::JobLimits,
+    ) -> std::io::Result<corin_process::ManagedChild> {
+        use std::sync::atomic::Ordering;
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        if stdio.stdin.is_some() {
+            self.saw_stdin.store(true, Ordering::SeqCst);
+        }
+        if policy.deny_network {
+            self.saw_deny_network.store(true, Ordering::SeqCst);
+        }
+        if let Some(mem) = limits.job_memory_limit_bytes {
+            self.saw_mem_limit.store(mem, Ordering::SeqCst);
+        }
+        // Delegate actual execution to DefaultShellLauncher with advisory policy so the test
+        // runs on any host without requiring OS-specific sandbox privileges.
+        elfin_tools::DefaultShellLauncher.spawn_shell(
+            cmd,
+            stdio,
+            &elfin_tools::SandboxPolicy::default(),
+            &elfin_tools::JobLimits::default(),
+        )
+    }
+
+    fn enforcement_report(&self) -> elfin_ir::SandboxStatusReport {
+        self.report.clone()
+    }
+}
+
+#[tokio::test]
+async fn p3a_shell_sandbox_seam_routes_shell_and_proc_start_and_surfaces_denial_hints() {
+    use elfin_ir::{SandboxEnforcementLevel, SandboxModeKind, SandboxStatusReport};
+    use elfin_tools::{
+        CompositeToolsPlugin, DefaultShellLauncher, JobLimits, SandboxPolicy,
+        ShellExecutionBoundary, ShellSandboxLauncher, ToolsPlugin,
+    };
+    use std::sync::atomic::Ordering;
+    use std::sync::Arc;
+
+    assert_eq!(
+        DefaultShellLauncher.enforcement_report(),
+        SandboxStatusReport::unconfined()
+    );
+
+    let ws = TempDir::new("p3a_shell_seam");
+    let report = SandboxStatusReport {
+        mode: SandboxModeKind::InPlaceWorkspace,
+        backend: "test-os-sandbox".to_string(),
+        enforcement: SandboxEnforcementLevel::Full,
+        network_isolated: true,
+        sensitive_paths_masked: true,
+        memory_limit_bytes: Some(512 * 1024 * 1024),
+        max_processes: Some(32),
+        gaps: Vec::new(),
+    };
+    let recorder = Arc::new(RecordingShellLauncher::new(report.clone()));
+    let boundary = ShellExecutionBoundary::new(
+        Arc::clone(&recorder) as Arc<dyn ShellSandboxLauncher>,
+        SandboxPolicy::default().with_deny_network(true),
+        JobLimits {
+            job_memory_limit_bytes: Some(512 * 1024 * 1024),
+            active_process_limit: Some(32),
+        },
+    );
+
+    let cfg = ToolsPluginConfig::default()
+        .with_workspace_root(ws.0.to_string_lossy().to_string())
+        .with_shell(true);
+    let svc = ToolsService::new(cfg.clone())
+        .expect("tools service")
+        .with_shell_sandbox(boundary.clone());
+    assert_eq!(svc.shell_sandbox_report(), report);
+
+    // 1. `shell` (with stdin) routes through `ShellSandboxLauncher::spawn_shell`.
+    #[cfg(windows)]
+    let ok_cmd = "echo SANDBOX_SEAM_OK";
+    #[cfg(unix)]
+    let ok_cmd = "echo SANDBOX_SEAM_OK";
+    let shell_out = svc
+        .execute(
+            exec_req(
+                "shell",
+                json!({ "command": ok_cmd, "stdin": "hello-stdin\n" }),
+            ),
+            CancelToken::new(),
+        )
+        .await;
+    assert!(!shell_out.is_error, "shell failed: {}", text_of(&shell_out));
+    assert!(text_of(&shell_out).contains("SANDBOX_SEAM_OK"));
+    assert_eq!(recorder.calls.load(Ordering::SeqCst), 1);
+    assert!(
+        recorder.saw_stdin.load(Ordering::SeqCst),
+        "stdin File must be forwarded via ShellStdio"
+    );
+    assert!(recorder.saw_deny_network.load(Ordering::SeqCst));
+    assert_eq!(
+        recorder.saw_mem_limit.load(Ordering::SeqCst),
+        512 * 1024 * 1024
+    );
+
+    // 2. Non-zero exit emitting PermissionError surfaces backend-aware sandbox denial hint.
+    #[cfg(windows)]
+    let deny_cmd = "echo PermissionError: Access is denied 1>&2 & exit /b 1";
+    #[cfg(unix)]
+    let deny_cmd = "echo 'PermissionError: Access is denied' >&2; exit 1";
+    let deny_out = svc
+        .execute(
+            exec_req("shell", json!({ "command": deny_cmd })),
+            CancelToken::new(),
+        )
+        .await;
+    assert!(deny_out.is_error);
+    let deny_text = text_of(&deny_out);
+    assert!(
+        deny_text.contains("blocked by OS sandbox (test-os-sandbox)"),
+        "expected backend-aware sandbox denial hint, got: {deny_text}"
+    );
+    assert_eq!(recorder.calls.load(Ordering::SeqCst), 2);
+
+    // 3. `proc_start` also routes through `ShellSandboxLauncher::spawn_shell`.
+    #[cfg(windows)]
+    let bg_cmd = "echo BG_SEAM_OK";
+    #[cfg(unix)]
+    let bg_cmd = "echo BG_SEAM_OK";
+    let bg_start = svc
+        .execute(
+            exec_req("proc_start", json!({ "command": bg_cmd })),
+            CancelToken::new(),
+        )
+        .await;
+    assert!(
+        !bg_start.is_error,
+        "proc_start failed: {}",
+        text_of(&bg_start)
+    );
+    assert_eq!(recorder.calls.load(Ordering::SeqCst), 3);
+    let proc_id = bg_start
+        .metadata
+        .as_ref()
+        .and_then(|m| m["proc_id"].as_str())
+        .expect("proc_id")
+        .to_string();
+    let _ = svc
+        .execute(
+            exec_req("proc_kill", json!({ "proc_id": proc_id })),
+            CancelToken::new(),
+        )
+        .await;
+
+    // 4. `ToolsPlugin::with_shell_sandbox` threads the boundary into the mounted `ToolsService`.
+    let app = corin::core::App::new();
+    let plugin = Arc::new(ToolsPlugin::new().with_shell_sandbox(boundary.clone()));
+    app.plugin(
+        Arc::clone(&plugin) as Arc<dyn corin::core::Plugin>,
+        serde_json::to_value(&cfg).expect("serialize cfg"),
+    )
+    .await
+    .expect("mount ToolsPlugin");
+    let mounted_svc = plugin.service().expect("mounted ToolsService");
+    assert_eq!(mounted_svc.shell_sandbox_report(), report);
+    app.close().await;
+
+    // 5. `CompositeToolsPlugin::with_shell_sandbox` threads the boundary regardless of call order.
+    let local_before = Arc::new(ToolsService::new(cfg.clone()).expect("local svc before"));
+    let _comp1 = CompositeToolsPlugin::new(vec![])
+        .with_local_service(Arc::clone(&local_before))
+        .with_shell_sandbox(boundary.clone());
+    assert_eq!(local_before.shell_sandbox_report(), report);
+
+    let local_after = Arc::new(ToolsService::new(cfg).expect("local svc after"));
+    let _comp2 = CompositeToolsPlugin::new(vec![])
+        .with_shell_sandbox(boundary)
+        .with_local_service(Arc::clone(&local_after));
+    assert_eq!(local_after.shell_sandbox_report(), report);
+}
+
+#[test]
+fn p3a_repin_mcp_server_on_disk_public_api_handles_empty_missing_and_selective_clear() {
+    let dir = TempDir::new("p3a_mcp_repin");
+    let pin_path = dir.0.join("mcp_pins.json");
+
+    // Empty server name rejected.
+    assert!(elfin_tools::repin_mcp_server_on_disk(&pin_path, "   ").is_err());
+
+    // Missing pin file returns Ok(0).
+    assert_eq!(
+        elfin_tools::repin_mcp_server_on_disk(&pin_path, "alpha").expect("missing file"),
+        0
+    );
+
+    // Seed two servers and selectively clear only `alpha`.
+    std::fs::write(
+        &pin_path,
+        serde_json::to_string_pretty(&json!({
+            "servers": {
+                "alpha": { "t1": "aaa", "t2": "bbb" },
+                "beta": { "t3": "ccc" }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let removed = elfin_tools::repin_mcp_server_on_disk(&pin_path, "alpha").expect("repin alpha");
+    assert_eq!(removed, 2);
+
+    let remaining: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&pin_path).unwrap()).unwrap();
+    assert!(remaining["servers"].get("alpha").is_none());
+    assert_eq!(remaining["servers"]["beta"]["t3"], json!("ccc"));
+}

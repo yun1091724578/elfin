@@ -6,9 +6,18 @@
 
 基于 Corin 的模块化 AI Agent 运行时。Corin 1.4.0 由 Cargo 从 crates.io 获取，构建方式见 [CONTRIBUTING.md](CONTRIBUTING.md)。
 
-## 离线工具沙箱
+## 默认工作区 OS 沙箱与离线快照子模式
 
-`--isolate-tools` 保留原有独立进程故障隔离。显式传入 `--sandbox` 后，工具、Shell 子进程与 MCP 使用同一专用工作区。宿主负责调用模型、处理提示和会话，仍可访问网络。权限审批继续生效。严格模式禁用宿主快速 Shell、额外读取目录和 MCP 自定义工作目录或环境。MCP 仅支持已放在 `bin` 中的可信原生程序，配置只写文件名。
+启用工作区工具时，Elfin **默认开启原地工作区 OS 沙箱（`--sandbox-mode workspace`）**，由内核边界隔离 `shell`、`proc_start`、T3 工具子进程（`--isolate-tools`）及 MCP 子进程（Windows 使用 AppContainer + Job Object，Linux 使用 Bubblewrap，macOS 使用 Seatbelt）：
+
+- **默认收敛**：仅当前工作区与会话私有临时目录可写，默认禁用网络访问、屏蔽工作区内敏感凭据路径（如 `.env`、私钥与云凭据，保留 `.env.example` 等安全模板），并施加默认 6 GiB 内存 / 128 进程上限（可用 `--sandbox-memory-mb <MB>`、`--sandbox-max-procs <N>` 调整）。
+- **诚实可观测**：启动横幅与 `/settings show` 始终展示真实内核执行状态与降级缺口（`SandboxStatusReport::summary_badge()`）；使用 `--sandbox-allow-network` 放开网络时将诚实标注为 `partial: network_unrestricted`。
+- **Fail-Closed 与显式退出**：宿主不支持 OS 沙箱时直接失败并说明原因，不会静默退化；如需显式关闭 OS 沙箱，必须传入 `--no-sandbox` 或 `--sandbox-mode off`（`--no-tools` 纯对话模式默认关闭）。
+- **MCP Schema Pin 维护**：运行 `elfin --mcp-repin <server>` 可清除持久化 pin 文件中指定 MCP server 的工具摘要记录，供下次连接重新固定。
+
+### 离线快照沙箱（`--sandbox <dir>` 子模式）
+
+`--isolate-tools` 保留原有独立进程故障隔离。显式传入 `--sandbox <dir>` 进入不可变的离线快照子模式：工具、Shell 子进程与 MCP 使用同一专用隔离副本，不可与 `--no-sandbox`、`--sandbox-mode` 或 `--sandbox-allow-network` 组合。宿主负责调用模型、处理提示和会话，仍可访问网络。权限审批继续生效。严格模式禁用宿主快速 Shell、额外读取目录和 MCP 自定义工作目录或环境。MCP 仅支持已放在 `bin` 中的可信原生程序，配置只写文件名。
 
 ### 从创建沙箱到第二次修改
 
@@ -77,7 +86,7 @@ $plan.files | ConvertTo-Json -Depth 8
 
 - **`auto`（默认）**：自动放行只读工具、工作区内文件编辑与已验证的只读命令；灰区命令/后台进程由 L1 模型风险分类器实时判别，高风险或分类器异常时 fail-closed 退回人工审批；
 - **`accept-edits`**：自动放行工作区内文件编辑与只读工具，其余写/删除/命令操作均弹人工审批；
-- **`bypass`（`--permission-mode bypass` / `--dangerously-skip-permissions`）**：跳过人工审批，仍保留针对直接文件路径与显式命令模式的词法硬底线（防系统销毁、下载直管解释器与敏感凭据路径）；若需隔离任意子进程或解释器（如 `python -c`、`node -e`）访问宿主凭据，必须使用 `--sandbox`（OS 沙箱）。
+- **`bypass`（`--permission-mode bypass` / `--dangerously-skip-permissions`）**：跳过人工审批，仍保留针对直接文件路径与显式命令模式的词法硬底线（防系统销毁、下载直管解释器与敏感凭据路径），并继续受默认工作区 OS 沙箱内核边界约束（除非显式传入 `--no-sandbox`）；若需进一步与宿主原项目解耦审阅合入，可使用 `--sandbox <dir>`（离线快照子模式）。
 
 底层 `EnginePluginConfig` 仍默认 `ApprovalMode::FailClosedWrites`、`ToolsPluginConfig` 默认 `enable_shell: false`；交互式 `elfin` CLI 默认开启工作区工具与 `shell`，并可在运行期按 `Shift+Tab`、`/permissions` 或审批弹窗快捷项（`e`/`b`）实时切换模式。通过独立二进制 `elfin`（`elfin-cli` / `cli@1`）运行（TTY 自动启用 ANSI TUI，管道/脚本自动切换纯文本 CLI 或 `--json` NDJSON）：
 
@@ -189,7 +198,7 @@ Shell 元数据的 `truncated` 表明输出流发生裁剪或未完整读取。�
 - **受管并发**：异步任务全部经 `Ctx::spawn_scoped` 绑定到所属 fiber 生命周期，生产源码裸 `spawn` 受 `xtask arch` 白名单守卫。
 - **流式终态**：Provider 流以唯一 `Done` 或 `Error`（含 `partial`）领域事件结算；`Error` 后还必须以结构化传输 `Err` 关闭，不得将错误事件后的 EOF 当作成功。Engine 的 `RunFailed` / `RunCancelled` 仍是领域终态，传输错误单独通过流 `Err` 传播。
 - **同步原语纪律与锁序审计（`corin` ADR 0016）**：所有 T1 插件与宿主生产代码统一使用 `corin::core::sync::{Mutex, RwLock, Condvar}`（毒化不传播，调试构建与 `--release --features corin/lock-audit` 自动检测跨锁类反转与同锁类无序嵌套）；测试跨任务握手禁止边沿触发的 `notify_waiters()`，统一采用电平触发 `Latch`；两条规则均由 `xtask arch` 硬门禁守护。
-- **T3 进程隔离边界**。默认的 `RemoteToolsPlugin` 提供故障域、资源上限与凭据隔离。离线工具沙箱需要通过 `--sandbox` 显式启用。
+- **OS 沙箱与 T3 进程隔离边界**。启用工作区工具时默认开启原地工作区 OS 沙箱（`--sandbox-mode workspace`，可通过 `--no-sandbox` / `--sandbox-mode off` 显式关闭）；`RemoteToolsPlugin`（`--isolate-tools`）额外提供独立进程故障域与凭据隔离；离线快照沙箱通过 `--sandbox <dir>` 显式启用。
 
 ## 构建与门禁
 

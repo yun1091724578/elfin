@@ -1,0 +1,864 @@
+#![allow(unsafe_code)]
+//! Audited Win32 unelevated AppContainer in-place workspace OS sandbox backend.
+//!
+//! Launches children suspended inside a per-workspace Win32 AppContainer with explicit
+//! `PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES` and `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`, attaches
+//! them to a Corin Win32 Job Object (`ManagedChild::attach_suspended`) with UI restrictions and
+//! configured RAM/process limits, verifies `TokenAppContainerSid`, and resumes via `launch_managed`.
+
+use super::config::InPlaceSandboxConfig;
+use super::policy::{
+    build_filtered_child_env, resolve_sandbox_cwd, SensitivePathScanner, ToolchainDiscovery,
+};
+use super::windows_acl::{
+    apply_sensitive_deny_aces, apply_toolchain_rx_aces, encode_wide, ensure_allow_ace,
+    ensure_appcontainer_profile, ensure_readonly_carveout_ace, validate_ntfs_fixed_volume,
+    workspace_profile_name, AclRollbackGuard, LocalBuffer, OwnedSid, DIR_INHERIT_FLAGS,
+    WORKSPACE_RWX_MASK,
+};
+use corin_process::os_job::SuspendedChild;
+use corin_process::{JobLimits, ManagedChild, SandboxCapabilities, SandboxPolicy};
+use elfin_fs::{create_private_dir_all, strip_verbatim_prefix};
+use elfin_ir::{SandboxEnforcementLevel, SandboxModeKind, SandboxNetworkMode, SandboxStatusReport};
+use elfin_tools::ShellStdio;
+use std::ffi::{c_void, OsStr, OsString};
+use std::fs::{self, File, OpenOptions};
+use std::io;
+use std::mem::{size_of, zeroed};
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use windows_sys::Win32::Foundation::{
+    DuplicateHandle, SetHandleInformation, DUPLICATE_SAME_ACCESS, HANDLE, HANDLE_FLAG_INHERIT,
+};
+use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+use windows_sys::Win32::Security::Isolation::GetAppContainerFolderPath;
+use windows_sys::Win32::Security::{
+    CreateWellKnownSid, EqualSid, GetTokenInformation, TokenAppContainerSid,
+    WinCapabilityInternetClientSid, WinCapabilityPrivateNetworkClientServerSid, PSID,
+    SECURITY_CAPABILITIES, SID_AND_ATTRIBUTES, TOKEN_APPCONTAINER_INFORMATION,
+    TOKEN_INFORMATION_CLASS, TOKEN_QUERY,
+};
+use windows_sys::Win32::System::Pipes::CreatePipe;
+use windows_sys::Win32::System::Threading::{
+    CreateProcessW, DeleteProcThreadAttributeList, GetCurrentProcess,
+    InitializeProcThreadAttributeList, OpenProcessToken, UpdateProcThreadAttribute,
+    CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT,
+    LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+    PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, STARTF_USESTDHANDLES, STARTUPINFOEXW,
+};
+
+const SE_GROUP_ENABLED: u32 = 0x0000_0004;
+const MAX_WELL_KNOWN_SID_SIZE: usize = 68;
+
+static SESSION_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Active Windows AppContainer in-place workspace sandbox backend.
+#[derive(Debug)]
+pub struct WindowsInPlaceBackend {
+    config: InPlaceSandboxConfig,
+    canonical_workspace: PathBuf,
+    sid: Arc<OwnedSid>,
+    private_tmp: PathBuf,
+    scanner: SensitivePathScanner,
+}
+
+impl WindowsInPlaceBackend {
+    pub fn open(config: InPlaceSandboxConfig) -> io::Result<Self> {
+        config.validate()?;
+        let canonical_workspace = strip_verbatim_prefix(&config.workspace_root.canonicalize()?);
+        if !canonical_workspace.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "workspace root is not a directory: {}",
+                    canonical_workspace.display()
+                ),
+            ));
+        }
+
+        validate_ntfs_fixed_volume(&canonical_workspace)?;
+        let profile_name = workspace_profile_name(&canonical_workspace)?;
+        let sid = Arc::new(ensure_appcontainer_profile(&profile_name)?);
+
+        let mut rollback = AclRollbackGuard::new(sid.as_psid());
+
+        // 1. Standing inheritable Modify (RWX + DELETE, no WRITE_DAC/WRITE_OWNER) on workspace root.
+        if ensure_allow_ace(
+            &canonical_workspace,
+            sid.as_psid(),
+            WORKSPACE_RWX_MASK,
+            DIR_INHERIT_FLAGS,
+        )? {
+            rollback.record(canonical_workspace.clone());
+        }
+
+        // 2. Read-only carve-out on `.git` (matching Linux `--ro-bind .git` & macOS
+        // `(deny file-write* .git)`) followed by explicit Deny ACEs on every scanned sensitive path.
+        let scanner = SensitivePathScanner::new(&config.extra_deny_paths);
+        protect_git_dir_readonly(
+            &canonical_workspace,
+            sid.as_psid(),
+            scanner.policy(),
+            Some(&mut rollback),
+        )?;
+        let sensitive_targets = scanner.scan_workspace(&canonical_workspace)?;
+        apply_sensitive_deny_aces(&sensitive_targets, sid.as_psid(), Some(&mut rollback))?;
+
+        // 3. Idempotent RX ACEs on discovered user-profile toolchain roots (bounded by entry
+        // budget so giant SDK trees never stall startup) and explicit `extra_read_dirs`.
+        let discovered_toolchains = ToolchainDiscovery::discover_default(
+            &canonical_workspace,
+            &[],
+            &config.extra_deny_paths,
+            true,
+        );
+        apply_toolchain_rx_aces(
+            &discovered_toolchains,
+            sid.as_psid(),
+            scanner.policy(),
+            true,
+            &mut rollback,
+        );
+        if !config.extra_read_dirs.is_empty() {
+            let home = std::env::home_dir();
+            let explicit_reads = ToolchainDiscovery::sanitize_extra_read_dirs(
+                &canonical_workspace,
+                &config.extra_read_dirs,
+                &config.extra_deny_paths,
+                home.as_deref(),
+                true,
+            );
+            apply_toolchain_rx_aces(
+                &explicit_reads,
+                sid.as_psid(),
+                scanner.policy(),
+                false,
+                &mut rollback,
+            );
+        }
+
+        // 4. Private per-session temp directory granted RWX for AppContainerSid.
+        let private_tmp = create_private_session_temp(&sid)?;
+
+        rollback.commit();
+
+        Ok(Self {
+            config,
+            canonical_workspace,
+            sid,
+            private_tmp,
+            scanner,
+        })
+    }
+
+    pub fn canonical_workspace(&self) -> &Path {
+        &self.canonical_workspace
+    }
+
+    pub fn config(&self) -> &InPlaceSandboxConfig {
+        &self.config
+    }
+
+    pub fn status_report(&self) -> SandboxStatusReport {
+        let network_isolated = matches!(self.config.network_mode, SandboxNetworkMode::Disabled);
+        let mut gaps = Vec::new();
+        let enforcement = if network_isolated {
+            SandboxEnforcementLevel::Full
+        } else {
+            gaps.push("network_unrestricted".to_string());
+            SandboxEnforcementLevel::Partial
+        };
+        SandboxStatusReport {
+            mode: SandboxModeKind::InPlaceWorkspace,
+            backend: "windows-appcontainer".to_string(),
+            enforcement,
+            network_isolated,
+            sensitive_paths_masked: true,
+            memory_limit_bytes: self.config.memory_limit_bytes.map(|n| n as u64),
+            max_processes: self.config.active_process_limit,
+            gaps,
+        }
+    }
+
+    pub fn supported_capabilities(&self, policy: &SandboxPolicy) -> SandboxCapabilities {
+        let network_isolated = matches!(self.config.network_mode, SandboxNetworkMode::Disabled);
+        SandboxCapabilities {
+            env_filtered: true,
+            process_tree_isolated: true,
+            resource_limits_applied: true,
+            no_new_privs: false,
+            ui_isolated: true,
+            network_isolated: network_isolated || !policy.deny_network,
+            fs_isolated: true,
+        }
+    }
+
+    /// Re-scan workspace sensitive files, apply any newly needed explicit Deny ACEs, and launch
+    /// the child process suspended inside the AppContainer attached to a Corin Win32 Job Object.
+    pub fn launch_child_suspended(
+        &self,
+        cmd: &Command,
+        stdio: Option<ShellStdio>,
+        policy: &SandboxPolicy,
+        limits: JobLimits,
+    ) -> io::Result<(ManagedChild, SandboxCapabilities)> {
+        let caps = self.supported_capabilities(policy);
+        policy
+            .validate_against(caps)
+            .map_err(|e| io::Error::new(io::ErrorKind::Unsupported, e))?;
+
+        let cwd = resolve_sandbox_cwd(cmd, &self.canonical_workspace)?;
+        protect_git_dir_readonly(
+            &self.canonical_workspace,
+            self.sid.as_psid(),
+            self.scanner.policy(),
+            None,
+        )?;
+        let sensitive_targets = self.scanner.scan_workspace(&self.canonical_workspace)?;
+        apply_sensitive_deny_aces(&sensitive_targets, self.sid.as_psid(), None)?;
+
+        let mut env_pairs = build_filtered_child_env(cmd, &self.private_tmp);
+        ensure_appcontainer_local_app_data(&mut env_pairs, self.sid.as_psid())?;
+        let exe = resolve_windows_executable(cmd.get_program(), &env_pairs)?;
+        let suspended = create_appcontainer_process(AppContainerLaunchParams {
+            sid: Arc::clone(&self.sid),
+            network_mode: &self.config.network_mode,
+            exe: &exe,
+            cmd,
+            cwd: &cwd,
+            env_pairs: &env_pairs,
+            stdio,
+        })?;
+        let managed = ManagedChild::attach_suspended(suspended, limits, true)?;
+        Ok((managed, caps))
+    }
+}
+
+impl Drop for WindowsInPlaceBackend {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.private_tmp);
+    }
+}
+
+fn protect_git_dir_readonly(
+    canonical_workspace: &Path,
+    sid: PSID,
+    policy: &elfin_ir::SensitivePathPolicy,
+    rollback: Option<&mut AclRollbackGuard>,
+) -> io::Result<()> {
+    // If `.git` itself is explicitly denied by `extra_deny_paths`, let `apply_sensitive_deny_aces`
+    // apply full Deny instead of read-only RX.
+    if policy
+        .check_path(".git")
+        .is_some_and(|hit| hit.kind == elfin_ir::SensitivePathMatchKind::ExtraDeny)
+    {
+        return Ok(());
+    }
+    let git_dir = canonical_workspace.join(".git");
+    let Ok(meta) = git_dir.symlink_metadata() else {
+        return Ok(());
+    };
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    if !meta.is_dir()
+        || meta.file_type().is_symlink()
+        || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    {
+        return Ok(());
+    }
+    if ensure_readonly_carveout_ace(&git_dir, sid)? {
+        if let Some(rb) = rollback {
+            rb.record(git_dir);
+        }
+    }
+    Ok(())
+}
+
+fn create_private_session_temp(sid: &OwnedSid) -> io::Result<PathBuf> {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .filter(|s| !s.is_empty())
+        .map(|v| PathBuf::from(v).join("Temp"))
+        .unwrap_or_else(std::env::temp_dir);
+    let seq = SESSION_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = base.join(format!("elfin-sbx-{}-{seq}", std::process::id()));
+    create_private_dir_all(&dir)?;
+    let canon = strip_verbatim_prefix(&dir.canonicalize()?);
+    if let Err(err) = ensure_allow_ace(&canon, sid.as_psid(), WORKSPACE_RWX_MASK, DIR_INHERIT_FLAGS)
+    {
+        let _ = fs::remove_dir_all(&canon);
+        return Err(err);
+    }
+    Ok(canon)
+}
+
+fn ok_bool(v: i32) -> io::Result<()> {
+    if v == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+struct ProcThreadAttributes {
+    storage: Vec<usize>,
+}
+
+impl ProcThreadAttributes {
+    fn new(count: u32) -> io::Result<Self> {
+        let mut len = 0usize;
+        // SAFETY: Querying required byte size for `count` attributes.
+        unsafe {
+            InitializeProcThreadAttributeList(null_mut(), count, 0, &mut len);
+            if len == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let mut storage = vec![0usize; len.div_ceil(size_of::<usize>())];
+            ok_bool(InitializeProcThreadAttributeList(
+                storage.as_mut_ptr().cast(),
+                count,
+                0,
+                &mut len,
+            ))?;
+            Ok(Self { storage })
+        }
+    }
+
+    fn ptr(&mut self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
+        self.storage.as_mut_ptr().cast()
+    }
+
+    unsafe fn set<T>(&mut self, key: u32, data: &T) -> io::Result<()> {
+        ok_bool(UpdateProcThreadAttribute(
+            self.ptr(),
+            0,
+            key as usize,
+            std::ptr::from_ref(data).cast(),
+            size_of::<T>(),
+            null_mut(),
+            null(),
+        ))
+    }
+}
+
+impl Drop for ProcThreadAttributes {
+    fn drop(&mut self) {
+        // SAFETY: `self.storage` holds an initialized attribute list.
+        unsafe {
+            DeleteProcThreadAttributeList(self.ptr());
+        }
+    }
+}
+
+fn create_inheritable_pipe(child_is_reader: bool) -> io::Result<(OwnedHandle, OwnedHandle)> {
+    let (mut r, mut w) = (null_mut(), null_mut());
+    // SAFETY: `CreatePipe` populates `r` and `w` on success; ownership transfers to `OwnedHandle`.
+    unsafe {
+        ok_bool(CreatePipe(&mut r, &mut w, null(), 0))?;
+        let r = OwnedHandle::from_raw_handle(r);
+        let w = OwnedHandle::from_raw_handle(w);
+        let (child_end, parent_end) = if child_is_reader { (r, w) } else { (w, r) };
+        ok_bool(SetHandleInformation(
+            child_end.as_raw_handle(),
+            HANDLE_FLAG_INHERIT,
+            HANDLE_FLAG_INHERIT,
+        ))?;
+        Ok((child_end, parent_end))
+    }
+}
+
+fn duplicate_inheritable(handle: HANDLE) -> io::Result<OwnedHandle> {
+    let mut dup: HANDLE = null_mut();
+    // SAFETY: Duplicates an existing valid handle into the current process with `bInheritHandle = 1`.
+    unsafe {
+        let cur = GetCurrentProcess();
+        ok_bool(DuplicateHandle(
+            cur,
+            handle,
+            cur,
+            &mut dup,
+            0,
+            1,
+            DUPLICATE_SAME_ACCESS,
+        ))?;
+        Ok(OwnedHandle::from_raw_handle(dup))
+    }
+}
+
+fn open_inheritable_nul_reader() -> io::Result<OwnedHandle> {
+    let nul = OpenOptions::new().read(true).open("NUL")?;
+    duplicate_inheritable(nul.as_raw_handle())
+}
+
+struct PreparedStdio {
+    child_stdin: OwnedHandle,
+    child_stdout: OwnedHandle,
+    child_stderr: OwnedHandle,
+    parent_stdin: Option<File>,
+    parent_stdout: Option<File>,
+    parent_stderr: Option<File>,
+}
+
+fn prepare_stdio(stdio: Option<ShellStdio>) -> io::Result<PreparedStdio> {
+    match stdio {
+        Some(shell_stdio) => {
+            let child_stdin = match shell_stdio.stdin {
+                Some(ref f) => duplicate_inheritable(f.as_raw_handle())?,
+                None => open_inheritable_nul_reader()?,
+            };
+            let child_stdout = duplicate_inheritable(shell_stdio.stdout.as_raw_handle())?;
+            let child_stderr = duplicate_inheritable(shell_stdio.stderr.as_raw_handle())?;
+            Ok(PreparedStdio {
+                child_stdin,
+                child_stdout,
+                child_stderr,
+                parent_stdin: None,
+                parent_stdout: None,
+                parent_stderr: None,
+            })
+        }
+        None => {
+            let (child_stdin, parent_stdin) = create_inheritable_pipe(true)?;
+            let (child_stdout, parent_stdout) = create_inheritable_pipe(false)?;
+            let (child_stderr, parent_stderr) = create_inheritable_pipe(false)?;
+            Ok(PreparedStdio {
+                child_stdin,
+                child_stdout,
+                child_stderr,
+                parent_stdin: Some(File::from(parent_stdin)),
+                parent_stdout: Some(File::from(parent_stdout)),
+                parent_stderr: Some(File::from(parent_stderr)),
+            })
+        }
+    }
+}
+
+fn create_well_known_capability_sid(well_known: i32) -> io::Result<Vec<u8>> {
+    let mut buf = vec![0u8; MAX_WELL_KNOWN_SID_SIZE];
+    let mut size = buf.len() as u32;
+    // SAFETY: `buf` has capacity `size` and receives a well-known capability SID.
+    unsafe {
+        ok_bool(CreateWellKnownSid(
+            well_known,
+            null_mut(),
+            buf.as_mut_ptr().cast(),
+            &mut size,
+        ))?;
+    }
+    buf.truncate(size as usize);
+    Ok(buf)
+}
+
+fn sid_to_string(sid: PSID) -> io::Result<String> {
+    let mut ptr = null_mut();
+    // SAFETY: `sid` is a valid Win32 SID; `ptr` is freed via `LocalBuffer`.
+    unsafe {
+        ok_bool(ConvertSidToStringSidW(sid, &mut ptr))?;
+        let _guard = LocalBuffer(ptr.cast());
+        let mut n = 0usize;
+        while *ptr.add(n) != 0 {
+            n += 1;
+        }
+        Ok(String::from_utf16_lossy(std::slice::from_raw_parts(ptr, n)))
+    }
+}
+
+fn profile_local_app_data(sid: PSID) -> io::Result<PathBuf> {
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CoTaskMemFree(ptr: *mut c_void);
+    }
+    let mut path = null_mut();
+    let sid_wide = encode_wide(sid_to_string(sid)?)?;
+    // SAFETY: `sid_wide` is NUL-terminated; `path` is freed with `CoTaskMemFree`.
+    unsafe {
+        let status = GetAppContainerFolderPath(sid_wide.as_ptr(), &mut path);
+        if status < 0 || path.is_null() {
+            return Err(io::Error::other(format!(
+                "cannot locate AppContainer storage folder (0x{:08x})",
+                status as u32
+            )));
+        }
+        let mut n = 0usize;
+        while *path.add(n) != 0 {
+            n += 1;
+        }
+        let profile = PathBuf::from(OsString::from_wide(std::slice::from_raw_parts(path, n)));
+        CoTaskMemFree(path.cast());
+        profile
+            .ancestors()
+            .find(|p| {
+                p.file_name()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("Packages"))
+            })
+            .and_then(Path::parent)
+            .map(Path::to_owned)
+            .ok_or_else(|| io::Error::other("invalid AppContainer storage folder path"))
+    }
+}
+
+fn ensure_appcontainer_local_app_data(
+    env_pairs: &mut Vec<(OsString, OsString)>,
+    sid: PSID,
+) -> io::Result<()> {
+    let storage = profile_local_app_data(sid)?;
+    if let Some((_, existing)) = env_pairs.iter_mut().find(|(k, _)| {
+        k.to_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case("LOCALAPPDATA"))
+    }) {
+        *existing = storage.into_os_string();
+    } else {
+        env_pairs.push((OsString::from("LOCALAPPDATA"), storage.into_os_string()));
+    }
+    Ok(())
+}
+
+fn encode_env_block(pairs: &[(OsString, OsString)]) -> io::Result<Vec<u16>> {
+    let mut sorted = pairs.to_vec();
+    sorted.sort_by(|(a, _), (b, _)| {
+        a.to_string_lossy()
+            .to_ascii_uppercase()
+            .cmp(&b.to_string_lossy().to_ascii_uppercase())
+    });
+    let mut block = Vec::new();
+    for (k, v) in sorted {
+        let kw: Vec<u16> = k.encode_wide().collect();
+        let vw: Vec<u16> = v.encode_wide().collect();
+        if kw.contains(&0) || vw.contains(&0) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "embedded NUL in child environment variable",
+            ));
+        }
+        block.extend_from_slice(&kw);
+        block.push(b'=' as u16);
+        block.extend_from_slice(&vw);
+        block.push(0);
+    }
+    block.push(0);
+    Ok(block)
+}
+
+fn is_cmd_exe(exe: &Path) -> bool {
+    exe.file_name()
+        .and_then(OsStr::to_str)
+        .is_some_and(|n| n.eq_ignore_ascii_case("cmd.exe") || n.eq_ignore_ascii_case("cmd"))
+}
+
+fn push_msvcrt_quoted_arg(line: &mut Vec<u16>, arg: &OsStr) -> io::Result<()> {
+    line.push(b'"' as u16);
+    let mut slashes = 0usize;
+    for ch in arg.encode_wide() {
+        if ch == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "embedded NUL in child argument",
+            ));
+        }
+        if ch == b'\\' as u16 {
+            slashes += 1;
+            continue;
+        }
+        let count = if ch == b'"' as u16 {
+            slashes * 2 + 1
+        } else {
+            slashes
+        };
+        line.extend(std::iter::repeat_n(b'\\' as u16, count));
+        slashes = 0;
+        line.push(ch);
+    }
+    line.extend(std::iter::repeat_n(b'\\' as u16, slashes * 2));
+    line.push(b'"' as u16);
+    Ok(())
+}
+
+fn build_windows_command_line(exe: &Path, cmd: &Command) -> io::Result<Vec<u16>> {
+    let mut line = Vec::new();
+    push_msvcrt_quoted_arg(&mut line, exe.as_os_str())?;
+    let cmd_mode = is_cmd_exe(exe);
+    let mut after_cmd_exec_flag = false;
+
+    for arg in cmd.get_args() {
+        line.push(b' ' as u16);
+        if cmd_mode && after_cmd_exec_flag {
+            // Preserve `cmd.exe /C` / `/K` raw command payload without MSVCRT `\"` mangling.
+            let wide: Vec<u16> = arg.encode_wide().collect();
+            if wide.contains(&0) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "embedded NUL in cmd.exe argument",
+                ));
+            }
+            line.extend_from_slice(&wide);
+            after_cmd_exec_flag = false;
+            continue;
+        }
+        if cmd_mode {
+            if let Some(s) = arg.to_str() {
+                if s.eq_ignore_ascii_case("/C") || s.eq_ignore_ascii_case("/K") {
+                    line.extend(arg.encode_wide());
+                    after_cmd_exec_flag = true;
+                    continue;
+                }
+                if s.starts_with('/') && !s.contains([' ', '\t', '"']) {
+                    line.extend(arg.encode_wide());
+                    continue;
+                }
+            }
+        }
+        push_msvcrt_quoted_arg(&mut line, arg)?;
+    }
+
+    line.push(0);
+    Ok(line)
+}
+
+fn resolve_windows_executable(
+    program: &OsStr,
+    env_pairs: &[(OsString, OsString)],
+) -> io::Result<PathBuf> {
+    let raw = Path::new(program);
+    let pathext_val = env_pairs
+        .iter()
+        .find(|(k, _)| {
+            k.to_str()
+                .is_some_and(|s| s.eq_ignore_ascii_case("PATHEXT"))
+        })
+        .map(|(_, v)| v.clone())
+        .or_else(|| std::env::var_os("PATHEXT"))
+        .unwrap_or_else(|| OsString::from(".EXE;.COM;.BAT;.CMD"));
+    let exts: Vec<String> = pathext_val
+        .to_string_lossy()
+        .split(';')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    if raw.is_absolute() || raw.components().count() > 1 {
+        if let Some(found) = try_resolve_candidate(raw, &exts) {
+            return Ok(strip_verbatim_prefix(&found));
+        }
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("executable not found: {}", raw.display()),
+        ));
+    }
+
+    let path_val = env_pairs
+        .iter()
+        .find(|(k, _)| k.to_str().is_some_and(|s| s.eq_ignore_ascii_case("PATH")))
+        .map(|(_, v)| v.clone())
+        .or_else(|| std::env::var_os("PATH"))
+        .unwrap_or_default();
+
+    for dir in std::env::split_paths(&path_val) {
+        if !dir.is_absolute() {
+            continue;
+        }
+        if let Some(found) = try_resolve_candidate(&dir.join(raw), &exts) {
+            return Ok(strip_verbatim_prefix(&found));
+        }
+    }
+
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        format!(
+            "executable `{}` not found on absolute PATH entries",
+            raw.display()
+        ),
+    ))
+}
+
+fn try_resolve_candidate(candidate: &Path, exts: &[String]) -> Option<PathBuf> {
+    if candidate.is_file() {
+        return Some(
+            candidate
+                .canonicalize()
+                .unwrap_or_else(|_| candidate.to_path_buf()),
+        );
+    }
+    if candidate.extension().is_none() {
+        for ext in exts {
+            let mut os = candidate.as_os_str().to_os_string();
+            os.push(ext);
+            let with_ext = PathBuf::from(os);
+            if with_ext.is_file() {
+                return Some(with_ext.canonicalize().unwrap_or(with_ext));
+            }
+        }
+    }
+    None
+}
+
+fn open_process_token(process: HANDLE) -> io::Result<OwnedHandle> {
+    let mut raw: HANDLE = null_mut();
+    // SAFETY: `process` is a valid handle owned by the caller; `raw` is wrapped in `OwnedHandle`.
+    unsafe {
+        ok_bool(OpenProcessToken(process, TOKEN_QUERY, &mut raw))?;
+        Ok(OwnedHandle::from_raw_handle(raw))
+    }
+}
+
+fn get_token_info(handle: &OwnedHandle, class: TOKEN_INFORMATION_CLASS) -> io::Result<Vec<usize>> {
+    let mut len = 0u32;
+    // SAFETY: First call queries required size; second fills aligned buffer.
+    unsafe {
+        GetTokenInformation(handle.as_raw_handle(), class, null_mut(), 0, &mut len);
+        if len == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut data = vec![0usize; (len as usize).div_ceil(size_of::<usize>())];
+        ok_bool(GetTokenInformation(
+            handle.as_raw_handle(),
+            class,
+            data.as_mut_ptr().cast(),
+            len,
+            &mut len,
+        ))?;
+        Ok(data)
+    }
+}
+
+struct AppContainerLaunchParams<'a> {
+    sid: Arc<OwnedSid>,
+    network_mode: &'a SandboxNetworkMode,
+    exe: &'a Path,
+    cmd: &'a Command,
+    cwd: &'a Path,
+    env_pairs: &'a [(OsString, OsString)],
+    stdio: Option<ShellStdio>,
+}
+
+fn create_appcontainer_process(params: AppContainerLaunchParams<'_>) -> io::Result<SuspendedChild> {
+    let AppContainerLaunchParams {
+        sid,
+        network_mode,
+        exe,
+        cmd,
+        cwd,
+        env_pairs,
+        stdio,
+    } = params;
+    let mut cap_sid_buffers: Vec<Vec<u8>> = Vec::new();
+    let mut cap_attrs: Vec<SID_AND_ATTRIBUTES> = Vec::new();
+    match network_mode {
+        SandboxNetworkMode::Disabled => {}
+        SandboxNetworkMode::HostUnrestricted => {
+            let inet = create_well_known_capability_sid(WinCapabilityInternetClientSid)?;
+            let priv_net =
+                create_well_known_capability_sid(WinCapabilityPrivateNetworkClientServerSid)?;
+            cap_sid_buffers.push(inet);
+            cap_sid_buffers.push(priv_net);
+            for buf in &mut cap_sid_buffers {
+                cap_attrs.push(SID_AND_ATTRIBUTES {
+                    Sid: buf.as_mut_ptr().cast(),
+                    Attributes: SE_GROUP_ENABLED,
+                });
+            }
+        }
+        SandboxNetworkMode::LoopbackProxy { .. } => {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "SandboxNetworkMode::LoopbackProxy is not supported in Phase 3A",
+            ));
+        }
+    }
+
+    let security = SECURITY_CAPABILITIES {
+        AppContainerSid: sid.as_psid(),
+        Capabilities: if cap_attrs.is_empty() {
+            null_mut()
+        } else {
+            cap_attrs.as_mut_ptr()
+        },
+        CapabilityCount: cap_attrs.len() as u32,
+        Reserved: 0,
+    };
+
+    let prepared = prepare_stdio(stdio)?;
+    let handles = [
+        prepared.child_stdin.as_raw_handle(),
+        prepared.child_stdout.as_raw_handle(),
+        prepared.child_stderr.as_raw_handle(),
+    ];
+
+    let mut attrs = ProcThreadAttributes::new(2)?;
+    let mut line = build_windows_command_line(exe, cmd)?;
+    let env_block = encode_env_block(env_pairs)?;
+    let wide_cwd = encode_wide(cwd)?;
+    let wide_app = encode_wide(exe)?;
+
+    // SAFETY: `security`, `cap_attrs`, `cap_sid_buffers`, `handles`, `attrs`, `line`, `env_block`,
+    // `wide_cwd`, and `wide_app` all stay pinned and live until after `CreateProcessW` returns.
+    unsafe {
+        attrs.set(PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, &security)?;
+        attrs.set(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &handles)?;
+
+        let mut start: STARTUPINFOEXW = zeroed();
+        start.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+        start.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        start.StartupInfo.hStdInput = handles[0];
+        start.StartupInfo.hStdOutput = handles[1];
+        start.StartupInfo.hStdError = handles[2];
+        start.lpAttributeList = attrs.ptr();
+
+        let mut info = zeroed();
+        ok_bool(CreateProcessW(
+            wide_app.as_ptr(),
+            line.as_mut_ptr(),
+            null(),
+            null(),
+            1,
+            EXTENDED_STARTUPINFO_PRESENT
+                | CREATE_SUSPENDED
+                | CREATE_UNICODE_ENVIRONMENT
+                | CREATE_NO_WINDOW,
+            env_block.as_ptr().cast(),
+            wide_cwd.as_ptr(),
+            &start.StartupInfo,
+            &mut info,
+        ))
+        .map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("AppContainer CreateProcessW `{}`: {e}", exe.display()),
+            )
+        })?;
+
+        let child = SuspendedChild {
+            process: OwnedHandle::from_raw_handle(info.hProcess),
+            thread: OwnedHandle::from_raw_handle(info.hThread),
+            pid: info.dwProcessId,
+            stdin: prepared.parent_stdin,
+            stdout: prepared.parent_stdout,
+            stderr: prepared.parent_stderr,
+            lease: Some(Arc::clone(&sid) as Arc<dyn Send + Sync>),
+        };
+
+        drop(attrs);
+        drop(prepared.child_stdin);
+        drop(prepared.child_stdout);
+        drop(prepared.child_stderr);
+        drop(cap_attrs);
+        drop(cap_sid_buffers);
+
+        // Verify the suspended process actually received our exact AppContainer SID.
+        let tok = open_process_token(child.process.as_raw_handle())?;
+        let token_ac = get_token_info(&tok, TokenAppContainerSid)?;
+        let actual_sid =
+            (*token_ac.as_ptr().cast::<TOKEN_APPCONTAINER_INFORMATION>()).TokenAppContainer;
+        if actual_sid.is_null() || EqualSid(actual_sid, sid.as_psid()) == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "launched child process did not receive expected AppContainer SID",
+            ));
+        }
+
+        Ok(child)
+    }
+}

@@ -20,6 +20,7 @@
 mod bg;
 pub(crate) mod diagnostics;
 mod platform;
+pub(crate) mod sandbox_seam;
 use crate::config::ToolsPluginConfig;
 use crate::error::ToolExecOutcome;
 use crate::sandbox::WorkspaceSandbox;
@@ -30,17 +31,18 @@ pub(crate) use bg::{
 use corin::core::{run_blocking_io, BlockingError, CancelToken, PushOutcome, StreamSink};
 use corin_process::ManagedChild;
 use elfin_ir::{
-    ToolDefinition, ToolExecutionOutput, ToolOutputStreamKind, ToolResultDetails, ToolSpec,
-    ToolStreamFrame, MAX_SAFE_TIMEOUT_MS,
+    SandboxStatusReport, ToolDefinition, ToolExecutionOutput, ToolOutputStreamKind,
+    ToolResultDetails, ToolSpec, ToolStreamFrame, MAX_SAFE_TIMEOUT_MS,
 };
 use platform::{
     build_invocation_command, decode_shell_bytes, disk_safety_cap_bytes, format_partial_streams,
-    format_shell_output, launch_managed_shell, read_bounded_file, read_delta_chunk,
-    resolve_shell_cwd, resolve_shell_program, temp_files_total_bytes, validate_shell_invocation,
-    ShellInvocation, TempOutputFiles, MAX_SHELL_STDIN_BYTES,
+    format_shell_output, read_bounded_file, read_delta_chunk, resolve_shell_cwd,
+    resolve_shell_program, temp_files_total_bytes, validate_shell_invocation, ShellInvocation,
+    TempOutputFiles, MAX_SHELL_STDIN_BYTES,
 };
 #[cfg(test)]
 use platform::{shell_exit_hint, split_streamable_chunk};
+use sandbox_seam::{launch_shell_with_boundary, ShellExecutionBoundary, ShellStdio};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -150,11 +152,14 @@ pub async fn run_terminal_command(
         ..Default::default()
     };
     match exec_shell_with_sink(
-        &sandbox,
-        &cfg,
+        ShellRunContext {
+            sandbox: &sandbox,
+            cfg: &cfg,
+            shell_sandbox: None,
+            cancel: &cancel,
+        },
         json!({"command":command}),
         None,
-        &cancel,
         None,
     )
     .await
@@ -179,20 +184,24 @@ pub async fn run_terminal_command(
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct ShellRunContext<'a> {
+    pub(crate) sandbox: &'a WorkspaceSandbox,
+    pub(crate) cfg: &'a ToolsPluginConfig,
+    pub(crate) shell_sandbox: Option<&'a ShellExecutionBoundary>,
+    pub(crate) cancel: &'a CancelToken,
+}
+
 pub(crate) async fn exec_shell_with_sink(
-    sandbox: &WorkspaceSandbox,
-    cfg: &ToolsPluginConfig,
+    run_ctx: ShellRunContext<'_>,
     args: Value,
     request_timeout_ms: Option<u64>,
-    cancel: &CancelToken,
     sink: Option<&StreamSink>,
 ) -> ToolExecOutcome {
     execute_shell(
-        sandbox,
-        cfg,
+        run_ctx,
         args,
         request_timeout_ms,
-        cancel,
         ShellOutput::Display(sink),
     )
     .await
@@ -205,34 +214,28 @@ pub(crate) enum ShellOutput<'a> {
 }
 
 pub(crate) async fn execute_shell(
-    sandbox: &WorkspaceSandbox,
-    cfg: &ToolsPluginConfig,
+    run_ctx: ShellRunContext<'_>,
     args: Value,
     request_timeout_ms: Option<u64>,
-    cancel: &CancelToken,
     mode: ShellOutput<'_>,
 ) -> ToolExecOutcome {
-    execute_shell_with_internal_env(
-        sandbox,
-        cfg,
-        args,
-        &BTreeMap::new(),
-        request_timeout_ms,
-        cancel,
-        mode,
-    )
-    .await
+    execute_shell_with_internal_env(run_ctx, args, &BTreeMap::new(), request_timeout_ms, mode).await
 }
 
 pub(crate) async fn execute_shell_with_internal_env(
-    sandbox: &WorkspaceSandbox,
-    cfg: &ToolsPluginConfig,
+    run_ctx: ShellRunContext<'_>,
     args: Value,
     internal_env: &BTreeMap<String, String>,
     request_timeout_ms: Option<u64>,
-    cancel: &CancelToken,
     mode: ShellOutput<'_>,
 ) -> ToolExecOutcome {
+    let ShellRunContext {
+        sandbox,
+        cfg,
+        shell_sandbox,
+        cancel,
+    } = run_ctx;
+    let sandbox_report = shell_sandbox.map(ShellExecutionBoundary::enforcement_report);
     let sink = match mode {
         ShellOutput::Display(sink) => sink,
         ShellOutput::Stdout => None,
@@ -303,6 +306,7 @@ pub(crate) async fn execute_shell_with_internal_env(
 
     let cfg_owned = cfg.clone();
     let sandbox_owned = sandbox.clone();
+    let shell_sandbox_owned = shell_sandbox.cloned();
     let cwd_arg = parsed.cwd;
     let mut extra_env = parsed.env;
     for (k, v) in internal_env {
@@ -344,25 +348,31 @@ pub(crate) async fn execute_shell_with_internal_env(
                 env: &extra_env,
             },
             &cfg_owned,
-            stdout_file,
-            stderr_file,
         );
-        if let Some(stdin_payload) = stdin_arg.as_deref() {
+        let stdin_file = if let Some(stdin_payload) = stdin_arg.as_deref() {
             match temp_files.attach_stdin(stdin_payload.as_bytes()) {
-                Ok(stdin_file) => {
-                    cmd.stdin(std::process::Stdio::from(stdin_file));
-                }
+                Ok(f) => Some(f),
                 Err(e) => {
                     return SpawnOutcome::Failed(format!(
                         "failed to stage shell stdin payload: {e}"
                     ));
                 }
             }
-        }
-        let mut guard = match launch_managed_shell(&mut cmd) {
-            Ok(g) => g,
-            Err(e) => return SpawnOutcome::Failed(format!("failed to spawn shell command: {e}")),
+        } else {
+            None
         };
+        let stdio = ShellStdio {
+            stdin: stdin_file,
+            stdout: stdout_file,
+            stderr: stderr_file,
+        };
+        let mut guard =
+            match launch_shell_with_boundary(&mut cmd, stdio, shell_sandbox_owned.as_ref()) {
+                Ok(g) => g,
+                Err(e) => {
+                    return SpawnOutcome::Failed(format!("failed to spawn shell command: {e}"))
+                }
+            };
         if task_cancel.is_cancelled() {
             guard.terminate_and_reap();
             drop(temp_files);
@@ -444,7 +454,15 @@ pub(crate) async fn execute_shell_with_internal_env(
                 }
                 let streams =
                     collect_outputs_offloaded(None, temp_files, max_output_bytes, tail_only).await;
-                return completed_process(status, shell_prog, cwd_rel, started, streams, mode);
+                return completed_process(
+                    status,
+                    shell_prog,
+                    cwd_rel,
+                    started,
+                    streams,
+                    mode,
+                    sandbox_report.as_ref(),
+                );
             }
             Ok(None) => {
                 if let Some(max_temp_bytes) =
@@ -490,7 +508,15 @@ pub(crate) async fn execute_shell_with_internal_env(
                     }
                     let streams =
                         collect_outputs_offloaded(None, temp_files, max_output_bytes, tail_only).await;
-                    return completed_process(status,shell_prog,cwd_rel,started,streams,mode);
+                    return completed_process(
+                        status,
+                        shell_prog,
+                        cwd_rel,
+                        started,
+                        streams,
+                        mode,
+                        sandbox_report.as_ref(),
+                    );
                 }
                 let (stdout, stderr, _) =
                     collect_outputs_offloaded(Some(guard), temp_files, max_output_bytes, tail_only).await;
@@ -535,6 +561,7 @@ fn completed_process(
     started: Instant,
     (stdout, stderr, truncated): (String, String, bool),
     mode: ShellOutput<'_>,
+    sandbox_report: Option<&SandboxStatusReport>,
 ) -> ToolExecOutcome {
     let exit_code = status.code();
     let test_signal = diagnostics::observe(&stdout, &stderr);
@@ -553,6 +580,7 @@ fn completed_process(
             &stderr,
             program == "direct",
             test_signal,
+            sandbox_report,
         ),
     };
     let output = if status.success() {
@@ -920,7 +948,7 @@ mod tests {
     }
 
     #[test]
-    fn h2_direct_exec_path_sanitizer_strips_empty_and_dot_cwd_entries() {
+    fn h2_path_sanitizer_strips_all_relative_entries_for_direct_and_shell_commands() {
         let sep = if cfg!(windows) { ";" } else { ":" };
         let good_a = if cfg!(windows) {
             r"C:\Windows\System32"
@@ -932,46 +960,60 @@ mod tests {
         } else {
             "/bin"
         };
-        let dirty = format!("{sep}.{sep}./{sep}.\\{sep}{good_a}{sep}{sep}{good_b}{sep}");
+        let dirty = [
+            "",
+            ".",
+            "./",
+            ".\\",
+            "./bin",
+            "bin",
+            "../tools",
+            "node_modules/.bin",
+            "C:foo",
+            "\\bin",
+            good_a,
+            "",
+            good_b,
+            "",
+        ]
+        .join(sep);
         let cleaned = platform::sanitize_path_env_value(std::ffi::OsStr::new(&dirty));
         let entries: Vec<std::path::PathBuf> = std::env::split_paths(&cleaned).collect();
-        assert_eq!(
-            entries,
-            vec![
-                std::path::PathBuf::from(good_a),
-                std::path::PathBuf::from(good_b)
-            ]
-        );
+        let expected = vec![
+            std::path::PathBuf::from(good_a),
+            std::path::PathBuf::from(good_b),
+        ];
+        assert_eq!(entries, expected);
 
-        let (temps, out_f, err_f) = platform::TempOutputFiles::create().expect("temp files");
         let cfg = ToolsPluginConfig {
             shell_env_allowlist: vec!["PATH".to_string()],
             ..Default::default()
         };
         let mut extra_env = BTreeMap::new();
         extra_env.insert("PATH".to_string(), dirty);
-        let cmd = platform::build_direct_command(
+
+        let direct_cmd = platform::build_direct_command(
             "git",
             &["--version".to_string()],
             &std::env::temp_dir(),
             &cfg,
             &extra_env,
-            out_f,
-            err_f,
         );
-        let child_path = cmd
-            .get_envs()
-            .find(|(k, _)| k.to_str().is_some_and(|s| s.eq_ignore_ascii_case("PATH")))
-            .and_then(|(_, v)| v)
-            .expect("PATH must remain set on direct command");
-        let child_entries: Vec<std::path::PathBuf> = std::env::split_paths(child_path).collect();
-        assert_eq!(
-            child_entries,
-            vec![
-                std::path::PathBuf::from(good_a),
-                std::path::PathBuf::from(good_b)
-            ]
-        );
-        drop(temps);
+        let shell_cmd =
+            platform::build_shell_command("echo ok", &std::env::temp_dir(), &cfg, &extra_env);
+
+        for (label, cmd) in [("direct", direct_cmd), ("shell", shell_cmd)] {
+            let child_path = cmd
+                .get_envs()
+                .find(|(k, _)| k.to_str().is_some_and(|s| s.eq_ignore_ascii_case("PATH")))
+                .and_then(|(_, v)| v)
+                .unwrap_or_else(|| panic!("PATH must remain set on {label} command"));
+            let child_entries: Vec<std::path::PathBuf> =
+                std::env::split_paths(child_path).collect();
+            assert_eq!(
+                child_entries, expected,
+                "{label} command must strip all relative PATH entries"
+            );
+        }
     }
 }

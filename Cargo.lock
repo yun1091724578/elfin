@@ -362,6 +362,7 @@ name = "elfin-sandbox"
 version = "0.1.0"
 dependencies = [
  "corin",
+ "corin-process",
  "corin-sandbox",
  "elfin-fs",
  "elfin-ir",
@@ -370,6 +371,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

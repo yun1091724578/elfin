@@ -6,7 +6,7 @@ use crate::{
     sandbox::WorkspaceSandbox,
     shell::{
         compute_effective_timeout_ms, exec_shell_with_sink, execute_shell_with_internal_env,
-        ShellOutput,
+        sandbox_seam::ShellExecutionBoundary, ShellOutput, ShellRunContext,
     },
 };
 use corin::core::{run_blocking_io, CancelToken, StreamSink};
@@ -67,10 +67,20 @@ fn fail(reason: impl Into<String>) -> ToolExecOutcome {
 
 struct Check<'a> {
     cfg: &'a ToolsPluginConfig,
+    shell_sandbox: Option<&'a ShellExecutionBoundary>,
     cancel: &'a CancelToken,
     deadline: Instant,
 }
 impl Check<'_> {
+    fn shell_ctx<'a>(&'a self, ws: &'a WorkspaceSandbox) -> ShellRunContext<'a> {
+        ShellRunContext {
+            sandbox: ws,
+            cfg: self.cfg,
+            shell_sandbox: self.shell_sandbox,
+            cancel: self.cancel,
+        }
+    }
+
     fn remaining(&self) -> Result<u64, ToolExecOutcome> {
         let ms = self
             .deadline
@@ -93,12 +103,10 @@ impl Check<'_> {
         let args = json!({"command":"git","argv":argv,"timeout_ms":remaining});
         let git_env = hardened_git_env();
         match execute_shell_with_internal_env(
-            ws,
-            self.cfg,
+            self.shell_ctx(ws),
             args,
             &git_env,
             Some(remaining),
-            self.cancel,
             mode,
         )
         .await
@@ -161,15 +169,9 @@ impl Check<'_> {
             ]);
             self.git(&copy, &checkout_argv, ShellOutput::Display(None))
                 .await?;
-            let result = exec_shell_with_sink(
-                &copy,
-                self.cfg,
-                args,
-                Some(self.remaining()?),
-                self.cancel,
-                sink,
-            )
-            .await;
+            let result =
+                exec_shell_with_sink(self.shell_ctx(&copy), args, Some(self.remaining()?), sink)
+                    .await;
             Ok(result)
         }
         .await;
@@ -212,7 +214,7 @@ impl Check<'_> {
             Err(out) => return out,
         };
         let mut result =
-            exec_shell_with_sink(ws, self.cfg, args, Some(remaining), self.cancel, sink).await;
+            exec_shell_with_sink(self.shell_ctx(ws), args, Some(remaining), sink).await;
         if let ToolExecOutcome::Completed(out) = &mut result {
             crate::comparison::attach(hash, &baseline, out);
             if let Some(base) = self
@@ -299,11 +301,18 @@ fn annotate(out: &mut ToolExecutionOutput, key: &str, value: Value, note: String
 pub(crate) async fn execute(
     ws: &WorkspaceSandbox,
     cfg: &ToolsPluginConfig,
+    shell_sandbox: Option<&ShellExecutionBoundary>,
     mut args: Value,
     timeout: Option<u64>,
     cancel: &CancelToken,
     sink: Option<&StreamSink>,
 ) -> ToolExecOutcome {
+    let run_ctx = ShellRunContext {
+        sandbox: ws,
+        cfg,
+        shell_sandbox,
+        cancel,
+    };
     let mut modes = ["baseline_commit", "delivery_base", "compare_commit"]
         .into_iter()
         .filter_map(|key| args.as_object_mut()?.remove(key).map(|value| (key, value)));
@@ -312,7 +321,7 @@ pub(crate) async fn execute(
         return fail("choose only one Git check mode");
     }
     if mode.is_none() && cfg.commit_base.is_none() {
-        return exec_shell_with_sink(ws, cfg, args, timeout, cancel, sink).await;
+        return exec_shell_with_sink(run_ctx, args, timeout, sink).await;
     }
     let ms = compute_effective_timeout_ms(
         cfg.default_shell_timeout_ms,
@@ -322,6 +331,7 @@ pub(crate) async fn execute(
     );
     let check = Check {
         cfg,
+        shell_sandbox,
         cancel,
         deadline: Instant::now() + Duration::from_millis(ms),
     };
@@ -333,7 +343,7 @@ pub(crate) async fn execute(
             .as_object()
             .is_some_and(|env| env.keys().any(git_env));
     let Some((key, value)) = mode else {
-        let mut result = exec_shell_with_sink(ws, cfg, args, timeout, cancel, sink).await;
+        let mut result = exec_shell_with_sink(run_ctx, args, timeout, sink).await;
         if let (Some(base), ToolExecOutcome::Completed(out)) =
             (cfg.commit_base.as_deref(), &mut result)
         {
@@ -388,7 +398,7 @@ pub(crate) async fn execute(
         }
         return result;
     }
-    let mut result = exec_shell_with_sink(ws, cfg, args, timeout, cancel, sink).await;
+    let mut result = exec_shell_with_sink(run_ctx, args, timeout, sink).await;
     if let ToolExecOutcome::Completed(out) = &mut result {
         check.attach_delivery(ws, hash, out).await;
     }
