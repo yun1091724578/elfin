@@ -18,6 +18,11 @@ const DEFAULT_MAX_APPROVAL_SESSIONS: usize = 4096;
 
 /// Fail-closed `"approval@1"` implementation with per-session tool allowlists (`"*"` = all tools
 /// in that session) and an optional interactive fallback [`ApprovalProvider`].
+///
+/// Legacy shim retained through Phase 3.5 Wave 3 for downstream `cli`/`eval`/`integration-tests`
+/// compilation; scheduled for removal in Wave 4 once callers migrate to
+/// `elfin_contracts::ApprovalProvider` + `elfin_permission::ApprovalPlugin`.
+#[doc(hidden)]
 #[derive(Default)]
 pub struct SessionApprovalService {
     rules: RwLock<HashMap<String, HashSet<String>>>,
@@ -181,7 +186,12 @@ impl ApprovalContract for SessionApprovalService {
     }
 }
 
-/// Corin T1 plugin mounting [`SessionApprovalService`] on `"approval@1"`.
+/// Corin T1 plugin mounting `SessionApprovalService` on `"approval@1"`.
+///
+/// Legacy shim retained through Phase 3.5 Wave 3 for downstream `cli`/`eval`/`integration-tests`
+/// compilation; scheduled for removal in Wave 4 once callers migrate to
+/// `elfin_contracts::ApprovalProvider` + `elfin_permission::ApprovalPlugin`.
+#[doc(hidden)]
 pub struct SessionApprovalPlugin {
     service: Arc<SessionApprovalService>,
 }

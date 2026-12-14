@@ -5,26 +5,14 @@ use crate::config::{CliArgs, CliParseOutcome};
 pub use crate::sandbox_command::{
     normalize_allow_domain, parse_allow_preset, validate_credential_spec,
 };
-use crate::sandbox_command::{
-    parse_credential_spec, parse_internal_proxy_bridge_parts, validate_proxy_flag_combination,
-    ParsedCredentialSpec,
-};
-use corin::core::{run_blocking_io, CancelToken, Fiber};
-use elfin_ir::{SandboxModeKind, SandboxNetworkMode, SandboxStatusReport, SecretString};
+use crate::sandbox_command::{parse_internal_proxy_bridge_parts, validate_proxy_flag_combination};
+use corin::core::{run_blocking_io, CancelToken};
+use elfin_host::{HostSandboxSpec, HostStackError};
+use elfin_ir::{SandboxModeKind, SandboxNetworkMode, SandboxStatusReport};
 pub use elfin_sandbox::{admin, initialize};
-use elfin_sandbox::{
-    CredentialPreset, CredentialRoute, EgressProxyPolicy, InPlaceSandboxConfig, ToolBoundary,
-};
-use std::collections::BTreeSet;
+use elfin_sandbox::{EgressProxyPolicy, InPlaceSandboxConfig, SandboxError};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-
-/// Opened host sandbox boundary along with optional non-secret proxy summary metadata.
-pub(crate) struct OpenedBoundary {
-    pub(crate) boundary: ToolBoundary,
-    pub(crate) proxy_summary: Option<String>,
-}
 
 /// Returns `true` if any Phase 3B egress proxy or credential broker flag is configured.
 pub(crate) fn has_proxy_policy_flags(args: &CliArgs) -> bool {
@@ -73,101 +61,17 @@ where
     }
 }
 
-/// Build and validate an [`EgressProxyPolicy`] from `args`, reading real credential secrets from
-/// host environment variables wrapped in [`SecretString`] at startup.
+/// Build and validate an [`EgressProxyPolicy`] from `args` via `elfin_host::resolve_proxy_policy`,
+/// reading real credential secrets from host environment variables into `SecretString` at startup.
 ///
 /// Returns `Ok(None)` when no proxy domains, presets, or credential routes were configured.
 pub fn build_proxy_policy(args: &CliArgs) -> Result<Option<EgressProxyPolicy>, String> {
-    if !has_proxy_policy_flags(args) {
-        return Ok(None);
-    }
-
-    let mut normalized_domains = Vec::with_capacity(args.sandbox_allow_domains.len());
-    for raw in &args.sandbox_allow_domains {
-        normalized_domains.push(normalize_allow_domain(raw)?);
-    }
-
-    let mut presets = Vec::with_capacity(args.sandbox_allow_presets.len());
-    for raw in &args.sandbox_allow_presets {
-        let preset = CredentialPreset::parse(raw).ok_or_else(|| {
-            format!(
-                "invalid --sandbox-allow-preset `{raw}` (expected: rust, node, python, or github)"
-            )
-        })?;
-        presets.push(preset);
-    }
-
-    let mut routes = Vec::with_capacity(args.sandbox_credentials.len());
-    let mut seen_ids = BTreeSet::new();
-    for spec_raw in &args.sandbox_credentials {
-        let parsed = parse_credential_spec(spec_raw)?;
-        let route = match parsed {
-            ParsedCredentialSpec::Preset { preset, env_var } => {
-                let secret = read_host_secret_env(preset.as_str(), &env_var)?;
-                preset.default_credential_route(secret)
-            }
-            ParsedCredentialSpec::Explicit {
-                id,
-                origin,
-                env_var,
-                auth_header,
-                auth_prefix,
-            } => {
-                let secret = read_host_secret_env(&id, &env_var)?;
-                CredentialRoute::new(id, origin, auth_header, auth_prefix, secret)
-            }
-        };
-        if !seen_ids.insert(route.id.clone()) {
-            return Err(format!(
-                "duplicate --sandbox-credential route id `{}`",
-                route.id
-            ));
-        }
-        routes.push(route);
-    }
-
-    let policy = EgressProxyPolicy::new()
-        .with_presets(presets)
-        .with_allowed_domains(normalized_domains)
-        .with_credential_routes(routes);
-    policy
-        .validate()
-        .map_err(|e| format!("invalid egress proxy policy: {e}"))?;
-    Ok(Some(policy))
-}
-
-fn read_host_secret_env(route_label: &str, env_var: &str) -> Result<SecretString, String> {
-    let val = std::env::var(env_var).map_err(|_| {
-        format!(
-            "--sandbox-credential for `{route_label}` requires host environment variable `{env_var}` to be set"
-        )
-    })?;
-    if val.is_empty() {
-        return Err(format!(
-            "--sandbox-credential for `{route_label}` requires non-empty host environment variable `{env_var}`"
-        ));
-    }
-    if val.contains(['\r', '\n', '\0']) {
-        return Err(format!(
-            "--sandbox-credential host environment variable `{env_var}` must not contain CR, LF, or NUL"
-        ));
-    }
-    Ok(SecretString::new(val))
-}
-
-/// Format concise, secret-free proxy summary metadata for CLI/TUI banners and `/settings show`.
-pub(crate) fn format_proxy_summary(allowed_domains: usize, broker_routes: usize) -> String {
-    let dom_word = if allowed_domains == 1 {
-        "domain"
-    } else {
-        "domains"
-    };
-    let route_word = if broker_routes == 1 {
-        "broker route"
-    } else {
-        "broker routes"
-    };
-    format!("proxy={allowed_domains} {dom_word}, {broker_routes} {route_word}")
+    elfin_host::resolve_proxy_policy(
+        &args.sandbox_allow_domains,
+        &args.sandbox_allow_presets,
+        &args.sandbox_credentials,
+    )
+    .map_err(Into::into)
 }
 
 /// Format the honest sandbox status badge, appending concise proxy/broker counts when active.
@@ -191,22 +95,27 @@ pub async fn run_enable_loopback(workspace: &Path) -> Result<String, String> {
                 "Enabled Windows AppContainer loopback exemption for `{}` (SID: {sid}).",
                 ws.display()
             )),
-            Err(err) => {
-                let msg = err.to_string();
-                if msg.contains("CheckNetIsolation LoopbackExempt") {
-                    Err(msg)
-                } else if let Ok(sid) = elfin_sandbox::workspace_appcontainer_sid_string(&ws) {
-                    Err(format!(
-                        "{msg}\nTo enable manually from an Administrator shell, run:\n  CheckNetIsolation LoopbackExempt -a -p={sid}"
-                    ))
-                } else {
-                    Err(msg)
-                }
-            }
+            Err(err) => Err(format_enable_loopback_error(&ws, &err)),
         }
     })
     .await
     .map_err(|e| format!("failed to run loopback exemption setup: {e:?}"))?
+}
+
+fn format_enable_loopback_error(workspace: &Path, err: &SandboxError) -> String {
+    if err.loopback_exemption_command().is_some()
+        || err.is_unsupported_host()
+        || err.is_unsafe_workspace_root()
+    {
+        return err.to_string();
+    }
+    if let Ok(sid) = elfin_sandbox::workspace_appcontainer_sid_string(workspace) {
+        format!(
+            "{err}\nTo enable manually from an Administrator shell, run:\n  CheckNetIsolation LoopbackExempt -a -p={sid}"
+        )
+    } else {
+        err.to_string()
+    }
 }
 
 /// Execute `--internal-proxy-bridge <unix-socket> -- <program> [args...]`, returning child exit code.
@@ -231,10 +140,8 @@ pub async fn run_internal_proxy_bridge(
     Ok(exit_u8)
 }
 
-pub(crate) async fn open_boundary(
-    args: &CliArgs,
-    fiber: Arc<Fiber>,
-) -> Result<OpenedBoundary, String> {
+/// Translate parsed [`CliArgs`] into a validated [`HostSandboxSpec`] for `elfin_host::mount_host_stack`.
+pub(crate) fn build_host_sandbox_spec(args: &CliArgs) -> Result<HostSandboxSpec, String> {
     if let Some(root) = &args.sandbox_root {
         if !args.isolate_tools
             || !args.extra_read_dirs.is_empty()
@@ -245,63 +152,86 @@ pub(crate) async fn open_boundary(
         {
             return Err("invalid offline sandbox workspace, isolation, or network settings".into());
         }
-        let boundary = ToolBoundary::open_offline(root.clone()).await?;
-        return Ok(OpenedBoundary {
-            boundary,
-            proxy_summary: None,
-        });
+        return Ok(HostSandboxSpec::offline(root.clone()));
     }
 
     validate_proxy_cli_flags(args, false)?;
 
     if let Some(ws) = args.workspace.as_deref() {
         if args.sandbox_mode == SandboxModeKind::InPlaceWorkspace {
-            let mut cfg = InPlaceSandboxConfig::new(PathBuf::from(ws))
+            let cfg = InPlaceSandboxConfig::new(PathBuf::from(ws))
                 .with_extra_read_dirs(args.extra_read_dirs.iter().map(PathBuf::from).collect())
                 .with_network_mode(args.sandbox_network.clone())
                 .with_memory_limit_bytes(Some(args.sandbox_memory_bytes))
                 .with_active_process_limit(Some(args.sandbox_max_procs))
-                .with_allow_windows_advisory_proxy(args.sandbox_allow_advisory_proxy);
-
-            if let Some(policy) = build_proxy_policy(args)? {
-                let summary = format_proxy_summary(
-                    policy.allowed_domains.len(),
-                    policy.credential_routes.len(),
-                );
-                cfg = cfg.with_proxy_bridge_binary(std::env::current_exe().ok());
-                let boundary = ToolBoundary::open_in_place_with_proxy(cfg, policy, fiber)
-                    .await
-                    .map_err(format_open_in_place_error)?;
-                return Ok(OpenedBoundary {
-                    boundary,
-                    proxy_summary: Some(summary),
-                });
-            }
-
-            let boundary = ToolBoundary::open_in_place(cfg)
-                .await
-                .map_err(format_open_in_place_error)?;
-            return Ok(OpenedBoundary {
-                boundary,
-                proxy_summary: None,
-            });
+                .with_allow_windows_advisory_proxy(args.sandbox_allow_advisory_proxy)
+                .with_proxy_bridge_binary(std::env::current_exe().ok());
+            let policy = build_proxy_policy(args)?;
+            return Ok(HostSandboxSpec::in_place(cfg, policy));
         }
     }
 
-    Ok(OpenedBoundary {
-        boundary: ToolBoundary::unconfined(),
-        proxy_summary: None,
-    })
+    Ok(HostSandboxSpec::Unconfined)
 }
 
-fn format_open_in_place_error(err: String) -> String {
-    if err.contains("--sandbox-mode off")
-        || err.contains("--no-sandbox")
-        || err.contains("--sandbox-allow-advisory-proxy")
-        || err.contains("--sandbox-enable-loopback")
-    {
-        err
-    } else {
-        format!("{err}. Pass `--sandbox-mode off` or `--no-sandbox` to run without OS sandboxing")
+/// Format [`HostStackError`] into actionable CLI diagnostics using structured [`SandboxError`]
+/// classification instead of ad-hoc substring matching.
+pub(crate) fn format_host_stack_error(err: HostStackError) -> String {
+    match err {
+        HostStackError::Sandbox(ref sbx_err) => format_sandbox_error(sbx_err),
+        other => other.to_string(),
+    }
+}
+
+fn format_sandbox_error(err: &SandboxError) -> String {
+    if err.loopback_exemption_command().is_some() {
+        return err.to_string();
+    }
+    if err.is_unsupported_host() || err.is_unsafe_workspace_root() {
+        return format!(
+            "{err}. Pass `--sandbox-mode off` or `--no-sandbox` to run without OS sandboxing"
+        );
+    }
+    match err {
+        SandboxError::ProxyStartup(_) | SandboxError::Io(_) => format!(
+            "{err}. Pass `--sandbox-mode off` or `--no-sandbox` to run without OS sandboxing"
+        ),
+        SandboxError::InvalidConfig(_) => err.to_string(),
+        SandboxError::UnsafeWorkspaceRoot { .. }
+        | SandboxError::UnsupportedHost(_)
+        | SandboxError::WindowsLoopbackExemptionRequired { .. } => err.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn structured_sandbox_error_formatting_avoids_string_matching() {
+        let loopback =
+            SandboxError::windows_loopback_required("S-1-15-2-9999", "requires loopback exemption");
+        let formatted_loopback = format_host_stack_error(HostStackError::Sandbox(loopback));
+        assert_eq!(formatted_loopback, "requires loopback exemption");
+        assert!(!formatted_loopback.contains("--sandbox-mode off"));
+
+        let unsup = SandboxError::UnsupportedHost("missing bwrap".into());
+        let formatted_unsup = format_host_stack_error(HostStackError::Sandbox(unsup));
+        assert!(formatted_unsup.contains("missing bwrap"));
+        assert!(formatted_unsup.contains("--sandbox-mode off"));
+
+        let unsafe_ws = SandboxError::UnsafeWorkspaceRoot {
+            path: PathBuf::from("/"),
+            reason: "filesystem root".into(),
+        };
+        let formatted_unsafe = format_host_stack_error(HostStackError::Sandbox(unsafe_ws));
+        assert!(formatted_unsafe.contains("filesystem root"));
+        assert!(formatted_unsafe.contains("--no-sandbox"));
+
+        let invalid = SandboxError::InvalidConfig("bad config".into());
+        assert_eq!(
+            format_host_stack_error(HostStackError::Sandbox(invalid)),
+            "bad config"
+        );
     }
 }

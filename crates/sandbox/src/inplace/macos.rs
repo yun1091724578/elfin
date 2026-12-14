@@ -7,19 +7,37 @@
 //! macOS policy regressions are caught even on Windows/Linux CI.
 
 use super::config::{parse_loopback_listen_addr, InPlaceSandboxConfig};
-use super::policy::{SensitiveTarget, SensitiveTargetKind, HOME_SECRET_FILES, HOME_SECRET_SUBDIRS};
+use super::policy::{
+    SensitiveTarget, SensitiveTargetKind, WorkspaceGitKind, HOME_SECRET_FILES, HOME_SECRET_SUBDIRS,
+};
 use elfin_ir::{SandboxEnforcementLevel, SandboxModeKind, SandboxNetworkMode, SandboxStatusReport};
+use std::collections::BTreeSet;
 use std::io;
 use std::path::{Path, PathBuf};
 
 /// Pinned macOS Seatbelt binary path (never resolved from `PATH`).
 pub const SANDBOX_EXEC_BINARY: &str = "/usr/bin/sandbox-exec";
 
+/// Built-in SBPL POSIX-ERE sensitive path regexes blocking sensitive files/dirs regardless of
+/// directory renames (`mv sub sub2` cannot evade pattern-based SBPL denies).
+const BUILTIN_SBPL_DENY_REGEXES: &[&str] = &[
+    r"/\.[Ee][Nn][Vv](/.*)?$",
+    r"/\.[Ss][Ss][Hh](/.*)?$",
+    r"/\.[Aa][Ww][Ss](/.*)?$",
+    r"/\.[Gg][Nn][Uu][Pp][Gg](/.*)?$",
+    r"/\.[Nn][Ee][Tt][Rr][Cc](/.*)?$",
+    r"/\.[Gg][Ii][Tt]/[Hh][Oo][Oo][Kk][Ss](/.*)?$",
+    r"/\.[Gg][Ii][Tt]/[Cc][Oo][Nn][Ff][Ii][Gg](/.*)?$",
+    r"/\.[Cc][Aa][Rr][Gg][Oo]/[Cc][Rr][Ee][Dd][Ee][Nn][Tt][Ii][Aa][Ll][Ss](/.*)?$",
+    r"/\.[Cc][Aa][Rr][Gg][Oo]/[Cc][Rr][Ee][Dd][Ee][Nn][Tt][Ii][Aa][Ll][Ss]\.[Tt][Oo][Mm][Ll](/.*)?$",
+    r"/\.[Pp][Oo][Ee][Tt][Rr][Yy]/[Aa][Uu][Tt][Hh]\.[Tt][Oo][Mm][Ll](/.*)?$",
+];
+
 /// Declarative specification compiled into an SBPL `(version 1)` profile.
 #[derive(Debug, Clone)]
 pub struct SeatbeltPolicySpec {
     pub workspace_root: PathBuf,
-    pub workspace_git_dir_exists: bool,
+    pub workspace_git: WorkspaceGitKind,
     pub private_tmp: PathBuf,
     pub home_dir: Option<PathBuf>,
     pub toolchain_dirs: Vec<PathBuf>,
@@ -128,9 +146,22 @@ pub fn render_sbpl_profile(spec: &SeatbeltPolicySpec) -> io::Result<String> {
     // Anti-bypass: prevent hardlink / APFS clone aliasing of sensitive files.
     out.push_str("(deny file-link file-clone)\n");
 
-    if spec.workspace_git_dir_exists {
-        let git = posix_join_str(&spec.workspace_root, ".git")?;
-        out.push_str(&format!("(deny file-write* (subpath \"{git}\"))\n"));
+    match spec.workspace_git {
+        WorkspaceGitKind::Directory => {
+            let git = posix_join_str(&spec.workspace_root, ".git")?;
+            out.push_str(&format!("(deny file-write* (subpath \"{git}\"))\n"));
+        }
+        WorkspaceGitKind::File => {
+            let git = posix_join_str(&spec.workspace_root, ".git")?;
+            out.push_str(&format!("(deny file-write* (literal \"{git}\"))\n"));
+        }
+        WorkspaceGitKind::Symlink => {
+            let git = posix_join_str(&spec.workspace_root, ".git")?;
+            out.push_str(&format!(
+                "(deny file-read* file-write* (literal \"{git}\"))\n"
+            ));
+        }
+        WorkspaceGitKind::Absent => {}
     }
 
     match &spec.network_mode {
@@ -162,6 +193,45 @@ pub fn render_sbpl_profile(spec: &SeatbeltPolicySpec) -> io::Result<String> {
         }
     }
 
+    // Pattern-based built-in sensitive path denies (defeats ancestor-directory `mv`/`rename`
+    // evasion even for newly created or relocated subtrees, while exempting safe `.env` templates).
+    for pattern in BUILTIN_SBPL_DENY_REGEXES {
+        let escaped = sbpl_escape_str(pattern)?;
+        out.push_str(&format!(
+            "(deny file-read* file-write* (regex \"{escaped}\"))\n"
+        ));
+    }
+    let env_wildcard = sbpl_escape_str(r"/\.[Ee][Nn][Vv]\.[^/]+(/.*)?$")?;
+    let safe_env_tpl = sbpl_escape_str(
+        r"/\.[Ee][Nn][Vv]\.([Ee][Xx][Aa][Mm][Pp][Ll][Ee]|[Ss][Aa][Mm][Pp][Ll][Ee]|[Tt][Ee][Mm][Pp][Ll][Aa][Tt][Ee])$",
+    )?;
+    out.push_str(&format!(
+        "(deny file-read* file-write* (require-all (regex \"{env_wildcard}\") (require-not (regex \"{safe_env_tpl}\"))))\n"
+    ));
+
+    // Lock every ancestor directory strictly between `workspace_root` and each scanned sensitive
+    // target against unlink/rename (`mv sub sub2` cannot evade literal/subpath denies on custom
+    // `extra_deny_paths` or scanned targets).
+    let mut locked_ancestors: BTreeSet<PathBuf> = BTreeSet::new();
+    for target in &spec.sensitive_targets {
+        collect_strict_ancestors_within_workspace(
+            &spec.workspace_root,
+            &target.lexical_path,
+            &mut locked_ancestors,
+        );
+        if let Some(canon) = &target.canonical_path {
+            collect_strict_ancestors_within_workspace(
+                &spec.workspace_root,
+                canon,
+                &mut locked_ancestors,
+            );
+        }
+    }
+    for ancestor in &locked_ancestors {
+        let esc = sbpl_escape_path(ancestor)?;
+        out.push_str(&format!("(deny file-write-unlink (literal \"{esc}\"))\n"));
+    }
+
     for target in &spec.sensitive_targets {
         let pred = match target.kind {
             SensitiveTargetKind::File => "literal",
@@ -184,19 +254,46 @@ pub fn render_sbpl_profile(spec: &SeatbeltPolicySpec) -> io::Result<String> {
     Ok(out)
 }
 
+fn collect_strict_ancestors_within_workspace(
+    workspace_root: &Path,
+    target: &Path,
+    out: &mut BTreeSet<PathBuf>,
+) {
+    let mut current = target.parent();
+    while let Some(dir) = current {
+        if dir == workspace_root || !dir.starts_with(workspace_root) {
+            break;
+        }
+        out.insert(dir.to_path_buf());
+        current = dir.parent();
+    }
+}
+
 /// Build the honest [`SandboxStatusReport`] for the macOS Seatbelt backend.
 pub fn status_report_for_config(config: &InPlaceSandboxConfig) -> SandboxStatusReport {
+    status_report_for_config_with_scan(config, false)
+}
+
+/// Build the honest [`SandboxStatusReport`] for the macOS Seatbelt backend including scan truncation.
+pub fn status_report_for_config_with_scan(
+    config: &InPlaceSandboxConfig,
+    scan_truncated: bool,
+) -> SandboxStatusReport {
     let network_isolated = matches!(
         config.network_mode,
         SandboxNetworkMode::Disabled | SandboxNetworkMode::LoopbackProxy { .. }
     );
     let mut gaps = Vec::new();
-    let enforcement = if network_isolated {
+    let mut enforcement = if network_isolated {
         SandboxEnforcementLevel::Full
     } else {
         gaps.push("network_unrestricted".to_string());
         SandboxEnforcementLevel::Partial
     };
+    if scan_truncated {
+        gaps.push("sensitive_scan_truncated".to_string());
+        enforcement = SandboxEnforcementLevel::Partial;
+    }
     SandboxStatusReport {
         mode: SandboxModeKind::InPlaceWorkspace,
         backend: "macos-seatbelt".to_string(),
@@ -212,28 +309,31 @@ pub fn status_report_for_config(config: &InPlaceSandboxConfig) -> SandboxStatusR
 #[cfg(target_os = "macos")]
 mod runtime {
     use super::{
-        render_sbpl_profile, status_report_for_config, SeatbeltPolicySpec, SANDBOX_EXEC_BINARY,
+        render_sbpl_profile, status_report_for_config_with_scan, SeatbeltPolicySpec,
+        SANDBOX_EXEC_BINARY,
     };
+    use crate::error::SandboxError;
     use crate::inplace::config::InPlaceSandboxConfig;
     use crate::inplace::policy::{
-        apply_host_injected_env, build_filtered_child_env, resolve_sandbox_cwd,
-        SensitivePathScanner, ToolchainDiscovery,
+        apply_host_injected_env, build_filtered_child_env, inspect_workspace_git,
+        random_hex_128_unix, resolve_sandbox_cwd, validate_workspace_root, SensitivePathScanner,
+        ToolchainDiscovery, WorkspaceGitKind,
     };
+    use corin::core::sync::RwLock;
     use corin_process::sandbox::{
         launch_managed, DefaultProcessLauncher, SandboxCapabilities, SandboxPolicy,
     };
     use corin_process::{JobLimits, ManagedChild};
-    use elfin_fs::create_private_dir_all;
+    use elfin_fs::{create_unique_private_dir_with_rng, user_home_dir};
     use elfin_ir::{SandboxNetworkMode, SandboxStatusReport};
     use elfin_tools::ShellStdio;
     use std::fs;
     use std::io;
     use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
 
-    static SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
     const PREFLIGHT_TIMEOUT: Duration = Duration::from_millis(500);
 
     #[derive(Debug)]
@@ -243,32 +343,30 @@ mod runtime {
         private_tmp: PathBuf,
         home_dir: Option<PathBuf>,
         toolchain_dirs: Vec<PathBuf>,
-        sanitized_extra_read_dirs: Vec<PathBuf>,
+        sanitized_extra_read_dirs: RwLock<Vec<PathBuf>>,
         scanner: SensitivePathScanner,
+        scan_truncated: AtomicBool,
     }
 
     impl MacosInPlaceBackend {
-        pub fn open(config: InPlaceSandboxConfig) -> io::Result<Self> {
+        pub fn open(config: InPlaceSandboxConfig) -> Result<Self, SandboxError> {
             config.validate()?;
-            let canonical_workspace = config.workspace_root.canonicalize()?;
-            if !canonical_workspace.is_dir() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!(
-                        "workspace root is not a directory: {}",
-                        canonical_workspace.display()
-                    ),
+            let canonical_workspace = validate_workspace_root(&config.workspace_root)?;
+            if inspect_workspace_git(&canonical_workspace) == WorkspaceGitKind::Symlink {
+                return Err(SandboxError::InvalidConfig(
+                    "refusing to open sandbox: workspace `.git` is a symlink".into(),
                 ));
             }
             preflight_seatbelt()?;
 
-            let seq = SESSION_SEQ.fetch_add(1, Ordering::Relaxed);
-            let raw_tmp =
-                std::env::temp_dir().join(format!("elfin-sbx-macos-{}-{seq}", std::process::id()));
-            create_private_dir_all(&raw_tmp)?;
+            let raw_tmp = create_unique_private_dir_with_rng(
+                &std::env::temp_dir(),
+                "elfin-sbx-macos",
+                random_hex_128_unix,
+            )?;
             let private_tmp = raw_tmp.canonicalize()?;
 
-            let home_dir = std::env::home_dir().map(|p| p.canonicalize().unwrap_or(p));
+            let home_dir = user_home_dir().map(|p| p.canonicalize().unwrap_or(p));
             let toolchain_dirs = ToolchainDiscovery::discover_default(
                 &canonical_workspace,
                 &[],
@@ -283,7 +381,7 @@ mod runtime {
                 false,
             );
             let scanner = SensitivePathScanner::new(&config.extra_deny_paths);
-            let _ = scanner.scan_workspace(&canonical_workspace)?;
+            let initial_scan = scanner.scan(&canonical_workspace)?;
 
             Ok(Self {
                 config,
@@ -291,8 +389,9 @@ mod runtime {
                 private_tmp,
                 home_dir,
                 toolchain_dirs,
-                sanitized_extra_read_dirs,
+                sanitized_extra_read_dirs: RwLock::new(sanitized_extra_read_dirs),
                 scanner,
+                scan_truncated: AtomicBool::new(initial_scan.truncated),
             })
         }
 
@@ -304,8 +403,30 @@ mod runtime {
             &self.config
         }
 
+        pub fn ensure_extra_read_dir(&self, dir: &Path) -> Result<bool, SandboxError> {
+            let safe = ToolchainDiscovery::sanitize_extra_read_dirs(
+                &self.canonical_workspace,
+                &[dir.to_path_buf()],
+                &self.config.extra_deny_paths,
+                self.home_dir.as_deref(),
+                false,
+            );
+            let Some(canon) = safe.into_iter().next() else {
+                return Ok(false);
+            };
+            let mut guard = self.sanitized_extra_read_dirs.write();
+            if !guard.iter().any(|existing| existing == &canon) {
+                guard.push(canon);
+                return Ok(true);
+            }
+            Ok(false)
+        }
+
         pub fn status_report(&self) -> SandboxStatusReport {
-            status_report_for_config(&self.config)
+            status_report_for_config_with_scan(
+                &self.config,
+                self.scan_truncated.load(Ordering::Relaxed),
+            )
         }
 
         pub fn supported_capabilities(&self, policy: &SandboxPolicy) -> SandboxCapabilities {
@@ -336,19 +457,29 @@ mod runtime {
                 .validate_against(caps)
                 .map_err(|e| io::Error::new(io::ErrorKind::Unsupported, e))?;
 
+            let workspace_git = inspect_workspace_git(&self.canonical_workspace);
+            if workspace_git == WorkspaceGitKind::Symlink {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "refusing to launch sandbox: workspace `.git` is a symlink",
+                ));
+            }
+
             let cwd = resolve_sandbox_cwd(cmd, &self.canonical_workspace)?;
-            let sensitive_targets = self.scanner.scan_workspace(&self.canonical_workspace)?;
+            let scan = self.scanner.scan(&self.canonical_workspace)?;
+            self.scan_truncated.store(scan.truncated, Ordering::Relaxed);
             let mut env = build_filtered_child_env(cmd, &self.private_tmp);
             apply_host_injected_env(&mut env, &self.config.proxy_env_vars);
 
+            let extra_read_dirs = self.sanitized_extra_read_dirs.read().clone();
             let profile = render_sbpl_profile(&SeatbeltPolicySpec {
                 workspace_root: self.canonical_workspace.clone(),
-                workspace_git_dir_exists: self.canonical_workspace.join(".git").is_dir(),
+                workspace_git,
                 private_tmp: self.private_tmp.clone(),
                 home_dir: self.home_dir.clone(),
                 toolchain_dirs: self.toolchain_dirs.clone(),
-                extra_read_dirs: self.sanitized_extra_read_dirs.clone(),
-                sensitive_targets,
+                extra_read_dirs,
+                sensitive_targets: scan.targets,
                 network_mode: self.config.network_mode.clone(),
             })?;
 
@@ -402,11 +533,10 @@ mod runtime {
         }
     }
 
-    fn preflight_seatbelt() -> io::Result<()> {
+    fn preflight_seatbelt() -> Result<(), SandboxError> {
         if !Path::new(SANDBOX_EXEC_BINARY).is_file() {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "macOS in-place OS sandbox requires `/usr/bin/sandbox-exec` (pass `--sandbox-mode off` if unavailable)",
+            return Err(SandboxError::UnsupportedHost(
+                "macOS in-place OS sandbox requires `/usr/bin/sandbox-exec` (pass `--sandbox-mode off` if unavailable)".into(),
             ));
         }
         let mut probe = Command::new(SANDBOX_EXEC_BINARY);
@@ -429,18 +559,14 @@ mod runtime {
                 if status.success() {
                     return Ok(());
                 }
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    format!(
-                        "`/usr/bin/sandbox-exec` preflight failed ({status}); pass `--sandbox-mode off` if Seatbelt is unavailable"
-                    ),
-                ));
+                return Err(SandboxError::UnsupportedHost(format!(
+                    "`/usr/bin/sandbox-exec` preflight failed ({status}); pass `--sandbox-mode off` if Seatbelt is unavailable"
+                )));
             }
             if Instant::now() >= deadline {
                 child.terminate_and_reap();
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "`/usr/bin/sandbox-exec` preflight probe timed out after 500ms",
+                return Err(SandboxError::UnsupportedHost(
+                    "`/usr/bin/sandbox-exec` preflight probe timed out after 500ms".into(),
                 ));
             }
             std::thread::sleep(Duration::from_millis(5));
@@ -458,10 +584,10 @@ mod tests {
     fn sample_spec(network_mode: SandboxNetworkMode) -> SeatbeltPolicySpec {
         SeatbeltPolicySpec {
             workspace_root: PathBuf::from("/Users/dev/project"),
-            workspace_git_dir_exists: true,
+            workspace_git: WorkspaceGitKind::Directory,
             private_tmp: PathBuf::from("/private/tmp/elfin-sbx-1"),
             home_dir: Some(PathBuf::from("/Users/dev")),
-            toolchain_dirs: vec![PathBuf::from("/Users/dev/.cargo")],
+            toolchain_dirs: vec![PathBuf::from("/Users/dev/.cargo/bin")],
             extra_read_dirs: vec![PathBuf::from("/opt/extra")],
             sensitive_targets: vec![
                 SensitiveTarget {
@@ -473,6 +599,14 @@ mod tests {
                 SensitiveTarget {
                     lexical_path: PathBuf::from("/Users/dev/project/.env.link"),
                     canonical_path: Some(PathBuf::from("/Users/dev/project/secrets/real.env")),
+                    kind: SensitiveTargetKind::File,
+                    escapes_workspace: false,
+                },
+                SensitiveTarget {
+                    lexical_path: PathBuf::from("/Users/dev/project/nested/sub/custom.secret"),
+                    canonical_path: Some(PathBuf::from(
+                        "/Users/dev/project/nested/sub/custom.secret",
+                    )),
                     kind: SensitiveTargetKind::File,
                     escapes_workspace: false,
                 },
@@ -517,6 +651,66 @@ mod tests {
         assert!(deny_ssh < deny_env);
         assert!(deny_env < deny_env_canon);
         assert!(deny_env_canon < deny_hooks);
+
+        // P0 #2: pattern-based regex denies + safe `.env` template exemption + ancestor unlink locks.
+        assert!(
+            sbpl.contains(r#"(deny file-read* file-write* (regex "/\\.[Ee][Nn][Vv](/.*)?$"))"#),
+            "{sbpl}"
+        );
+        assert!(
+            sbpl.contains("(require-all (regex \"/\\\\.[Ee][Nn][Vv]\\\\.[^/]+(/.*)?$\") (require-not (regex \"/\\\\.[Ee][Nn][Vv]\\\\.([Ee][Xx][Aa][Mm][Pp][Ll][Ee]|[Ss][Aa][Mm][Pp][Ll][Ee]|[Tt][Ee][Mm][Pp][Ll][Aa][Tt][Ee])$\")))"),
+            "{sbpl}"
+        );
+        assert!(
+            sbpl.contains(r#"(deny file-read* file-write* (regex "/\\.[Cc][Aa][Rr][Gg][Oo]/[Cc][Rr][Ee][Dd][Ee][Nn][Tt][Ii][Aa][Ll][Ss]\\.[Tt][Oo][Mm][Ll](/.*)?$"))"#),
+            "{sbpl}"
+        );
+        assert!(
+            sbpl.contains(r#"(deny file-read* file-write* (regex "/\\.[Pp][Oo][Ee][Tt][Rr][Yy]/[Aa][Uu][Tt][Hh]\\.[Tt][Oo][Mm][Ll](/.*)?$"))"#),
+            "{sbpl}"
+        );
+        assert!(
+            sbpl.contains("(deny file-write-unlink (literal \"/Users/dev/project/secrets\"))"),
+            "{sbpl}"
+        );
+        assert!(
+            sbpl.contains("(deny file-write-unlink (literal \"/Users/dev/project/nested\"))"),
+            "{sbpl}"
+        );
+        assert!(
+            sbpl.contains("(deny file-write-unlink (literal \"/Users/dev/project/nested/sub\"))"),
+            "{sbpl}"
+        );
+        // Workspace root itself must NOT be unlink-locked by strict-ancestor collector.
+        assert!(
+            !sbpl.contains("(deny file-write-unlink (literal \"/Users/dev/project\"))"),
+            "{sbpl}"
+        );
+    }
+
+    #[test]
+    fn sbpl_protects_regular_git_file_masks_git_symlink_and_reports_truncation() {
+        let mut file_git = sample_spec(SandboxNetworkMode::Disabled);
+        file_git.workspace_git = WorkspaceGitKind::File;
+        let sbpl_file = render_sbpl_profile(&file_git).unwrap();
+        assert!(
+            sbpl_file.contains("(deny file-write* (literal \"/Users/dev/project/.git\"))"),
+            "{sbpl_file}"
+        );
+
+        let mut link_git = sample_spec(SandboxNetworkMode::Disabled);
+        link_git.workspace_git = WorkspaceGitKind::Symlink;
+        let sbpl_link = render_sbpl_profile(&link_git).unwrap();
+        assert!(
+            sbpl_link
+                .contains("(deny file-read* file-write* (literal \"/Users/dev/project/.git\"))"),
+            "{sbpl_link}"
+        );
+
+        let cfg = InPlaceSandboxConfig::new(PathBuf::from("/Users/dev/project"));
+        let trunc = status_report_for_config_with_scan(&cfg, true);
+        assert_eq!(trunc.enforcement, SandboxEnforcementLevel::Partial);
+        assert!(trunc.gaps.contains(&"sensitive_scan_truncated".to_string()));
     }
 
     #[test]

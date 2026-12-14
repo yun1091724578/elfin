@@ -1,10 +1,12 @@
 //! Configuration and defaults for the Phase 3A in-place workspace OS sandbox.
 
+use crate::error::SandboxError;
 use corin_process::{JobLimits, SandboxPolicy};
-use elfin_ir::SandboxNetworkMode;
+use elfin_fs::{strip_verbatim_prefix, user_home_dir};
+use elfin_ir::{normalize_lexical_path, SandboxNetworkMode};
 use std::io;
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 /// Default memory limit for in-place workspace sandbox child processes (6 GiB).
 pub const DEFAULT_INPLACE_MEMORY_LIMIT_BYTES: usize = 6 * 1024 * 1024 * 1024;
@@ -98,26 +100,29 @@ impl InPlaceSandboxConfig {
     }
 
     /// Validate configuration invariants before opening any OS sandbox backend.
-    pub fn validate(&self) -> io::Result<()> {
+    pub fn validate(&self) -> Result<(), SandboxError> {
         if self.workspace_root.as_os_str().is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "in-place sandbox workspace_root must not be empty",
+            return Err(SandboxError::InvalidConfig(
+                "in-place sandbox workspace_root must not be empty".into(),
             ));
         }
+        check_workspace_root_not_unsafe(
+            &self.workspace_root,
+            user_home_dir().as_deref(),
+            &std::env::temp_dir(),
+        )?;
         if let SandboxNetworkMode::LoopbackProxy { listen_addr } = &self.network_mode {
-            let _ = parse_loopback_listen_addr(listen_addr)?;
+            let _ = parse_loopback_listen_addr(listen_addr)
+                .map_err(|e| SandboxError::InvalidConfig(e.to_string()))?;
         }
         if self.memory_limit_bytes == Some(0) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "in-place sandbox memory_limit_bytes must be > 0 when set",
+            return Err(SandboxError::InvalidConfig(
+                "in-place sandbox memory_limit_bytes must be > 0 when set".into(),
             ));
         }
         if self.active_process_limit == Some(0) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "in-place sandbox active_process_limit must be > 0 when set",
+            return Err(SandboxError::InvalidConfig(
+                "in-place sandbox active_process_limit must be > 0 when set".into(),
             ));
         }
         Ok(())
@@ -161,6 +166,72 @@ pub fn parse_loopback_listen_addr(listen_addr: &str) -> io::Result<SocketAddr> {
         ));
     }
     Ok(addr)
+}
+
+fn canonical_or_stripped(path: &Path) -> PathBuf {
+    path.canonicalize()
+        .map(|p| strip_verbatim_prefix(&p))
+        .unwrap_or_else(|_| strip_verbatim_prefix(path))
+}
+
+fn paths_equal_platform(a: &Path, b: &Path) -> bool {
+    let a_s = strip_verbatim_prefix(a);
+    let b_s = strip_verbatim_prefix(b);
+    if cfg!(windows) {
+        normalize_lexical_path(&a_s.to_string_lossy())
+            .eq_ignore_ascii_case(&normalize_lexical_path(&b_s.to_string_lossy()))
+    } else {
+        a_s == b_s
+    }
+}
+
+fn is_root_only(path: &Path) -> bool {
+    if path.as_os_str().is_empty() {
+        return true;
+    }
+    let stripped = strip_verbatim_prefix(path);
+    !stripped
+        .components()
+        .any(|c| matches!(c, Component::Normal(_)))
+}
+
+/// Fail-closed validation rejecting filesystem/drive roots, `$HOME`/`%USERPROFILE%`, and the
+/// system temporary directory (`std::env::temp_dir()`) as `workspace_root` (comparing
+/// canonicalized paths whenever resolvable).
+pub(crate) fn check_workspace_root_not_unsafe(
+    workspace_root: &Path,
+    home_dir: Option<&Path>,
+    temp_dir: &Path,
+) -> Result<(), SandboxError> {
+    let canon_ws = canonical_or_stripped(workspace_root);
+    if is_root_only(workspace_root) || is_root_only(&canon_ws) {
+        return Err(SandboxError::UnsafeWorkspaceRoot {
+            path: canon_ws,
+            reason: "filesystem or drive root cannot be used as sandbox workspace_root".into(),
+        });
+    }
+    if let Some(home) = home_dir {
+        let canon_home = canonical_or_stripped(home);
+        if paths_equal_platform(&canon_ws, &canon_home) {
+            return Err(SandboxError::UnsafeWorkspaceRoot {
+                path: canon_ws,
+                reason:
+                    "user home directory ($HOME / %USERPROFILE%) cannot be used as sandbox workspace_root"
+                        .into(),
+            });
+        }
+    }
+    if !temp_dir.as_os_str().is_empty() {
+        let canon_tmp = canonical_or_stripped(temp_dir);
+        if paths_equal_platform(&canon_ws, &canon_tmp) {
+            return Err(SandboxError::UnsafeWorkspaceRoot {
+                path: canon_ws,
+                reason: "system temporary directory cannot be used as sandbox workspace_root"
+                    .into(),
+            });
+        }
+    }
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -330,27 +401,53 @@ mod tests {
             let err = proxy_cfg
                 .validate()
                 .expect_err(&format!("non-loopback `{bad_addr}` must fail closed"));
-            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(err.io_error_kind(), io::ErrorKind::InvalidInput);
         }
 
         let zero_mem =
             InPlaceSandboxConfig::new(PathBuf::from("/workspace")).with_memory_limit_bytes(Some(0));
         assert_eq!(
-            zero_mem.validate().unwrap_err().kind(),
+            zero_mem.validate().unwrap_err().io_error_kind(),
             io::ErrorKind::InvalidInput
         );
 
         let zero_proc = InPlaceSandboxConfig::new(PathBuf::from("/workspace"))
             .with_active_process_limit(Some(0));
         assert_eq!(
-            zero_proc.validate().unwrap_err().kind(),
+            zero_proc.validate().unwrap_err().io_error_kind(),
             io::ErrorKind::InvalidInput
         );
 
         let empty_ws = InPlaceSandboxConfig::new(PathBuf::new());
         assert_eq!(
-            empty_ws.validate().unwrap_err().kind(),
+            empty_ws.validate().unwrap_err().io_error_kind(),
             io::ErrorKind::InvalidInput
         );
+    }
+
+    #[test]
+    fn unsafe_workspace_root_rejects_fs_root_home_and_temp_dir() {
+        let fs_root = if cfg!(windows) {
+            PathBuf::from(r"C:\")
+        } else {
+            PathBuf::from("/")
+        };
+        assert!(matches!(
+            InPlaceSandboxConfig::new(fs_root).validate(),
+            Err(SandboxError::UnsafeWorkspaceRoot { .. })
+        ));
+        assert!(matches!(
+            InPlaceSandboxConfig::new(std::env::temp_dir()).validate(),
+            Err(SandboxError::UnsafeWorkspaceRoot { .. })
+        ));
+        if let Some(home) = user_home_dir() {
+            assert!(matches!(
+                InPlaceSandboxConfig::new(home).validate(),
+                Err(SandboxError::UnsafeWorkspaceRoot { .. })
+            ));
+        }
+        // A dedicated subdirectory inside temp_dir remains valid.
+        let sub_tmp = std::env::temp_dir().join("elfin_valid_subdir_check");
+        assert!(InPlaceSandboxConfig::new(sub_tmp).validate().is_ok());
     }
 }

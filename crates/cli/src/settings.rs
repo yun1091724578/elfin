@@ -4,7 +4,6 @@ use crate::config::{
 use elfin_fs::{atomic_write_bytes, sidecar_lock_path, AtomicWriteOptions, FileLockGuard};
 use elfin_provider::ProviderPluginConfig;
 use serde::{Deserialize, Serialize};
-use std::ffi::OsStr;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -32,58 +31,43 @@ pub struct CliSettings {
     pub mcp_servers: Vec<elfin_tools::McpServerConfig>,
 }
 
-fn default_home_elfin_dir_from(
-    userprofile: Option<&OsStr>,
-    home: Option<&OsStr>,
-) -> Option<PathBuf> {
-    userprofile
-        .filter(|v| !v.is_empty())
-        .or_else(|| home.filter(|v| !v.is_empty()))
-        .map(PathBuf::from)
+fn default_home_elfin_dir_from(home_dir: Option<PathBuf>) -> Option<PathBuf> {
+    home_dir
         .filter(|p| p.is_absolute())
         .map(|home_dir| home_dir.join(".elfin"))
 }
 
 pub fn default_home_elfin_dir() -> Option<PathBuf> {
-    let userprofile = std::env::var_os("USERPROFILE");
-    let home = std::env::var_os("HOME");
-    default_home_elfin_dir_from(userprofile.as_deref(), home.as_deref())
+    default_home_elfin_dir_from(elfin_fs::user_home_dir())
 }
 
 fn default_settings_path_from(
     override_path: Option<&str>,
-    userprofile: Option<&OsStr>,
-    home: Option<&OsStr>,
+    home_dir: Option<PathBuf>,
 ) -> Option<PathBuf> {
     if let Some(trimmed) = override_path.map(str::trim).filter(|s| !s.is_empty()) {
         return Some(PathBuf::from(trimmed));
     }
-    default_home_elfin_dir_from(userprofile, home).map(|dir| dir.join("settings.json"))
+    default_home_elfin_dir_from(home_dir).map(|dir| dir.join("settings.json"))
 }
 
 /// Resolve the default settings file path from `ELFIN_SETTINGS_PATH` or an absolute
-/// `USERPROFILE`/`HOME` directory. Returns `None` (fail-closed ephemeral mode) when no explicit
-/// path or absolute home directory exists — never falls back to relative CWD `.elfin/settings.json`.
+/// home directory via `elfin_fs::user_home_dir()`. Returns `None` (fail-closed ephemeral mode)
+/// when no explicit path or absolute home directory exists — never falls back to relative CWD
+/// `.elfin/settings.json`.
 pub fn default_settings_path() -> Option<PathBuf> {
     let override_path = std::env::var("ELFIN_SETTINGS_PATH").ok();
-    let userprofile = std::env::var_os("USERPROFILE");
-    let home = std::env::var_os("HOME");
-    default_settings_path_from(
-        override_path.as_deref(),
-        userprofile.as_deref(),
-        home.as_deref(),
-    )
+    default_settings_path_from(override_path.as_deref(), elfin_fs::user_home_dir())
 }
 
 pub(crate) fn default_mcp_pins_path_from(
     override_path: Option<&str>,
-    userprofile: Option<&OsStr>,
-    home: Option<&OsStr>,
+    home_dir: Option<PathBuf>,
 ) -> Option<PathBuf> {
     if let Some(trimmed) = override_path.map(str::trim).filter(|s| !s.is_empty()) {
         return Some(PathBuf::from(trimmed));
     }
-    default_home_elfin_dir_from(userprofile, home).map(|dir| dir.join("mcp_pins.json"))
+    default_home_elfin_dir_from(home_dir).map(|dir| dir.join("mcp_pins.json"))
 }
 
 /// Resolve the default MCP schema pin store path (`~/.elfin/mcp_pins.json` or
@@ -91,13 +75,7 @@ pub(crate) fn default_mcp_pins_path_from(
 /// anti-rug-pull pinning by default without ever falling back to relative CWD.
 pub fn default_mcp_pins_path() -> Option<PathBuf> {
     let override_path = std::env::var("ELFIN_MCP_PINS_PATH").ok();
-    let userprofile = std::env::var_os("USERPROFILE");
-    let home = std::env::var_os("HOME");
-    default_mcp_pins_path_from(
-        override_path.as_deref(),
-        userprofile.as_deref(),
-        home.as_deref(),
-    )
+    default_mcp_pins_path_from(override_path.as_deref(), elfin_fs::user_home_dir())
 }
 
 /// Reject host-state paths (`pin_store_path`, `settings_path`, `trust_path`) that resolve inside
@@ -151,9 +129,8 @@ pub fn redact_api_key(raw: &str) -> String {
     }
     let chars: Vec<char> = trimmed.chars().collect();
     if chars.len() >= 12 {
-        let head: String = chars.iter().take(5).collect();
         let tail: String = chars.iter().skip(chars.len() - 4).collect();
-        format!("{head}...{tail}")
+        format!("****{tail}")
     } else {
         "****".to_string()
     }
@@ -377,7 +354,8 @@ mod tests {
         assert_eq!(redact_api_key("   "), "(not set)");
         assert_eq!(redact_api_key("${DEEPSEEK_API_KEY}"), "${DEEPSEEK_API_KEY}");
         assert_eq!(redact_api_key("short"), "****");
-        assert_eq!(redact_api_key("sk-1234567890abcd"), "sk-12...abcd");
+        assert_eq!(redact_api_key("sk-1234567890abcd"), "****abcd");
+        assert!(!redact_api_key("sk-1234567890abcd").contains("sk-12"));
     }
 
     #[test]
@@ -577,43 +555,47 @@ mod tests {
 
     #[test]
     fn default_settings_path_fails_closed_without_absolute_home_or_override() {
-        assert_eq!(default_settings_path_from(None, None, None), None);
+        assert_eq!(default_settings_path_from(None, None), None);
         assert_eq!(
-            default_settings_path_from(Some("   "), Some(OsStr::new("")), Some(OsStr::new(""))),
+            default_settings_path_from(Some("   "), Some(PathBuf::from(""))),
             None
         );
         // Relative HOME/USERPROFILE must NEVER fall back to CWD `.elfin/settings.json`.
         assert_eq!(
-            default_settings_path_from(None, Some(OsStr::new(".")), Some(OsStr::new("./home"))),
+            default_settings_path_from(None, Some(PathBuf::from("."))),
+            None
+        );
+        assert_eq!(
+            default_settings_path_from(None, Some(PathBuf::from("./home"))),
             None
         );
 
         let abs_home = std::env::temp_dir();
         assert_eq!(
-            default_settings_path_from(None, Some(abs_home.as_os_str()), None),
+            default_settings_path_from(None, Some(abs_home.clone())),
             Some(abs_home.join(".elfin").join("settings.json"))
         );
         assert_eq!(
-            default_settings_path_from(Some("/explicit/settings.json"), None, None),
+            default_settings_path_from(Some("/explicit/settings.json"), None),
             Some(PathBuf::from("/explicit/settings.json"))
         );
     }
 
     #[test]
     fn n6_default_mcp_pins_path_and_workspace_boundary_validation() {
-        assert_eq!(default_mcp_pins_path_from(None, None, None), None);
+        assert_eq!(default_mcp_pins_path_from(None, None), None);
         assert_eq!(
-            default_mcp_pins_path_from(None, Some(OsStr::new(".")), Some(OsStr::new("./home"))),
+            default_mcp_pins_path_from(None, Some(PathBuf::from("./home"))),
             None
         );
 
         let abs_home = std::env::temp_dir();
         assert_eq!(
-            default_mcp_pins_path_from(None, Some(abs_home.as_os_str()), None),
+            default_mcp_pins_path_from(None, Some(abs_home.clone())),
             Some(abs_home.join(".elfin").join("mcp_pins.json"))
         );
         assert_eq!(
-            default_mcp_pins_path_from(Some(" /custom/pins.json "), None, None),
+            default_mcp_pins_path_from(Some(" /custom/pins.json "), None),
             Some(PathBuf::from("/custom/pins.json"))
         );
 

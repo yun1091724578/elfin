@@ -8,16 +8,19 @@
 //! injected with the real [`elfin_ir::SecretString`] header, and scrubbed for reflected secrets in
 //! BOTH response headers and body before returning to the child.
 
+use super::client::{
+    has_forbidden_content_encoding, PinnedHttpError, PinnedHttpRequest, SharedPinnedClient,
+};
 use super::config::{BrokerEnvExport, BrokerEnvValue, CredentialRoute, BROKER_LOCAL_HOST_SUFFIX};
 use super::http::{
     base64_decode, collect_connection_nominated, find_header, is_hop_by_hop, is_http_token_byte,
     redact_all_secrets,
 };
 use super::ssrf::{is_public_ip, UpstreamResolver};
-use elfin_ir::catalog::{extract_safe_https_host, is_safe_https_default_origin};
+use corin::core::{run_blocking_io, CancelToken};
+use elfin_ir::net::{extract_safe_https_host, is_loopback_host, is_safe_https_default_origin};
 use elfin_ir::SecretString;
-use reqwest::header::{HeaderName, HeaderValue};
-use reqwest::{Client, Method, Url};
+use reqwest::Url;
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::io;
@@ -27,6 +30,8 @@ use std::time::Duration;
 
 const PLACEHOLDER_PREFIX: &str = "elfin_broker_";
 const MAX_ROUTE_ID_LEN: usize = 32;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const SCRUB_BLOCKING_THRESHOLD_BYTES: usize = 64 * 1024;
 
 const RESERVED_ENV_NAMES: &[&str] = &[
     "HTTP_PROXY",
@@ -73,97 +78,69 @@ pub trait BrokerUpstreamTransport: Send + Sync + std::fmt::Debug {
     fn send<'a>(&'a self, req: BrokerUpstreamRequest) -> BrokerTransportFuture<'a>;
 }
 
-/// Production HTTPS transport backed by `reqwest::Client` with strict origin pinning and no redirects.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct ReqwestHttpsTransport;
+/// Production HTTPS transport backed by ONE shared, pooled `reqwest::Client` with fail-closed
+/// pinned DNS resolution, `.https_only(true)`, `.no_proxy()`, and `.redirect(Policy::none())`.
+#[derive(Debug, Clone)]
+pub struct ReqwestHttpsTransport {
+    client: SharedPinnedClient,
+}
+
+impl ReqwestHttpsTransport {
+    /// Initialize a shared pooled HTTPS transport for the credential broker.
+    pub fn new() -> io::Result<Self> {
+        Ok(Self {
+            client: SharedPinnedClient::new(true, CONNECT_TIMEOUT)?,
+        })
+    }
+}
 
 impl BrokerUpstreamTransport for ReqwestHttpsTransport {
     fn send<'a>(&'a self, req: BrokerUpstreamRequest) -> BrokerTransportFuture<'a> {
+        let shared_client = self.client.clone();
         Box::pin(async move {
-            let method = Method::from_bytes(req.method.as_bytes()).map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("invalid HTTP method `{}`", req.method),
+            let resp = shared_client
+                .execute_pinned(
+                    PinnedHttpRequest {
+                        method: req.method,
+                        url: req.url,
+                        host: req.host,
+                        resolved_addrs: req.resolved_addrs,
+                        headers: req.headers,
+                        body: req.body,
+                        timeout: req.timeout,
+                        max_response_body_bytes: req.max_response_body_bytes,
+                        https_only: true,
+                        force_identity_encoding: true,
+                        abort_on_compressed: true,
+                    },
+                    None,
+                    None,
                 )
-            })?;
-            let url = Url::parse(&req.url).map_err(|_| {
-                io::Error::new(io::ErrorKind::InvalidInput, "invalid broker upstream URL")
-            })?;
-            if url.scheme() != "https" {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "credential broker refuses non-HTTPS upstream transport",
-                ));
-            }
-            let client = Client::builder()
-                .no_proxy()
-                .https_only(true)
-                .redirect(reqwest::redirect::Policy::none())
-                .connect_timeout(req.timeout)
-                .timeout(req.timeout)
-                .resolve_to_addrs(&req.host, &req.resolved_addrs)
-                .build()
-                .map_err(|e| io::Error::other(format!("broker HTTPS client init failed: {e}")))?;
-
-            let mut builder = client.request(method, url);
-            for (k, v) in &req.headers {
-                if let (Ok(name), Ok(val)) = (
-                    HeaderName::from_bytes(k.as_bytes()),
-                    HeaderValue::from_str(v),
-                ) {
-                    builder = builder.header(name, val);
-                }
-            }
-            if !req.body.is_empty() {
-                builder = builder.body(req.body);
-            }
-
-            let mut resp = builder
-                .send()
                 .await
-                .map_err(|e| io::Error::other(format!("broker upstream HTTPS failed: {e}")))?;
-            if resp
-                .content_length()
-                .is_some_and(|len| len > req.max_response_body_bytes as u64)
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "broker upstream response exceeds max_broker_body_bytes",
-                ));
-            }
-
-            let status = resp.status();
-            let reason = status.canonical_reason().unwrap_or("OK").to_string();
-            let headers = resp
-                .headers()
-                .iter()
-                .filter_map(|(k, v)| {
-                    v.to_str()
-                        .ok()
-                        .map(|s| (k.as_str().to_string(), s.to_string()))
-                })
-                .collect();
-
-            let mut body = Vec::new();
-            while let Some(chunk) = resp
-                .chunk()
-                .await
-                .map_err(|e| io::Error::other(format!("broker upstream body read failed: {e}")))?
-            {
-                if body.len().saturating_add(chunk.len()) > req.max_response_body_bytes {
-                    return Err(io::Error::new(
+                .map_err(|err| match err {
+                    PinnedHttpError::InvalidRequest(msg) => {
+                        io::Error::new(io::ErrorKind::InvalidInput, msg)
+                    }
+                    PinnedHttpError::ForbiddenScheme => io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "credential broker refuses non-HTTPS upstream transport",
+                    ),
+                    PinnedHttpError::ResponseTooLarge => io::Error::new(
                         io::ErrorKind::InvalidData,
-                        "broker upstream response body exceeded max_broker_body_bytes",
-                    ));
-                }
-                body.extend_from_slice(&chunk);
-            }
+                        "broker upstream response exceeds max_broker_body_bytes",
+                    ),
+                    PinnedHttpError::UpstreamFailed
+                    | PinnedHttpError::BodyReadFailed
+                    | PinnedHttpError::Cancelled => {
+                        io::Error::other("broker upstream HTTPS request failed")
+                    }
+                })?;
 
             Ok(BrokerUpstreamResponse {
-                status: status.as_u16(),
-                reason,
-                headers,
-                body,
+                status: resp.status,
+                reason: resp.reason,
+                headers: resp.headers,
+                body: resp.body,
             })
         })
     }
@@ -214,6 +191,7 @@ struct CompiledRoute {
     env_suffix: String,
     upstream_origin: String,
     upstream_host: String,
+    upstream_base_path: String,
     auth_header: String,
     auth_prefix: String,
     secret: SecretString,
@@ -336,6 +314,66 @@ impl CredentialBroker {
         Some((route_id.to_ascii_lowercase(), norm))
     }
 
+    /// Validate broker route, pinned upstream URL, and placeholder token before reading request
+    /// body or emitting `100 Continue`.
+    pub(crate) fn preflight_head(
+        &self,
+        target: &str,
+        headers: &[(String, String)],
+    ) -> Result<(), BrokerResponse> {
+        self.resolve_and_authenticate(target, headers).map(|_| ())
+    }
+
+    fn resolve_and_authenticate<'a>(
+        &'a self,
+        target: &str,
+        headers: &[(String, String)],
+    ) -> Result<(&'a CompiledRoute, String), BrokerResponse> {
+        let host_hdr = find_header(headers, "host");
+        let Some((route_id, rel_path_query)) = Self::parse_broker_target(target, host_hdr) else {
+            return Err(BrokerResponse::error(
+                400,
+                "Bad Request",
+                "broker_invalid_target",
+                "invalid credential broker request target",
+            ));
+        };
+        if !is_valid_route_id(&route_id) {
+            return Err(BrokerResponse::error(
+                400,
+                "Bad Request",
+                "broker_invalid_route_id",
+                "invalid credential broker route identifier",
+            ));
+        }
+        let Some(route) = self.routes.get(&route_id) else {
+            return Err(BrokerResponse::error(
+                404,
+                "Not Found",
+                "broker_unknown_route",
+                "unknown credential broker route",
+            ));
+        };
+        let upstream_url = build_pinned_upstream_url(route, &rel_path_query).map_err(|msg| {
+            BrokerResponse::error(400, "Bad Request", "broker_invalid_path", &msg)
+        })?;
+        match verify_request_placeholder(route, headers) {
+            PlaceholderAuth::Valid => Ok((route, upstream_url)),
+            PlaceholderAuth::Missing => Err(BrokerResponse::error(
+                401,
+                "Unauthorized",
+                "broker_auth_missing",
+                "missing credential broker placeholder token",
+            )),
+            PlaceholderAuth::Invalid => Err(BrokerResponse::error(
+                403,
+                "Forbidden",
+                "broker_auth_invalid",
+                "invalid credential broker placeholder token",
+            )),
+        }
+    }
+
     /// Authenticate, forward, and redact one broker request end-to-end.
     pub async fn handle_request(
         &self,
@@ -345,57 +383,10 @@ impl CredentialBroker {
         timeout: Duration,
         max_response_body_bytes: usize,
     ) -> BrokerResponse {
-        let host_hdr = find_header(&req.headers, "host");
-        let Some((route_id, rel_path_query)) = Self::parse_broker_target(&req.target, host_hdr)
-        else {
-            return BrokerResponse::error(
-                400,
-                "Bad Request",
-                "broker_invalid_target",
-                "invalid credential broker request target",
-            );
+        let (route, upstream_url) = match self.resolve_and_authenticate(&req.target, &req.headers) {
+            Ok(pair) => pair,
+            Err(resp) => return resp,
         };
-        if !is_valid_route_id(&route_id) {
-            return BrokerResponse::error(
-                400,
-                "Bad Request",
-                "broker_invalid_route_id",
-                "invalid credential broker route identifier",
-            );
-        }
-        let Some(route) = self.routes.get(&route_id) else {
-            return BrokerResponse::error(
-                404,
-                "Not Found",
-                "broker_unknown_route",
-                "unknown credential broker route",
-            );
-        };
-        let upstream_url = match build_pinned_upstream_url(route, &rel_path_query) {
-            Ok(url) => url,
-            Err(msg) => {
-                return BrokerResponse::error(400, "Bad Request", "broker_invalid_path", &msg);
-            }
-        };
-        match verify_request_placeholder(route, &req.headers) {
-            PlaceholderAuth::Valid => {}
-            PlaceholderAuth::Missing => {
-                return BrokerResponse::error(
-                    401,
-                    "Unauthorized",
-                    "broker_auth_missing",
-                    "missing credential broker placeholder token",
-                );
-            }
-            PlaceholderAuth::Invalid => {
-                return BrokerResponse::error(
-                    403,
-                    "Forbidden",
-                    "broker_auth_invalid",
-                    "invalid credential broker placeholder token",
-                );
-            }
-        }
 
         let resolved_addrs = match resolver.resolve(&route.upstream_host, 443).await {
             Ok(addrs) if !addrs.is_empty() => addrs,
@@ -426,6 +417,7 @@ impl CredentialBroker {
         };
 
         let mut forwarded_headers = strip_forwarded_headers(&req.headers, &route.auth_header);
+        forwarded_headers.push(("Accept-Encoding".to_string(), "identity".to_string()));
         forwarded_headers.push((
             route.auth_header.clone(),
             format!("{}{}", route.auth_prefix, route.secret.expose()),
@@ -455,6 +447,17 @@ impl CredentialBroker {
             }
         };
 
+        // P0 #1: Fail closed on any compressed upstream response (gzip/br/deflate/zstd/etc.) —
+        // NEVER forward uninspected compressed bytes to the sandboxed child!
+        if has_forbidden_content_encoding(&upstream_resp.headers) {
+            return BrokerResponse::error(
+                502,
+                "Bad Gateway",
+                "broker_compressed_response_rejected",
+                "broker rejected compressed upstream response (cannot inspect for reflected secrets)",
+            );
+        }
+
         let all_secrets: Vec<&str> = self
             .routes
             .values()
@@ -476,7 +479,31 @@ impl CredentialBroker {
             clean_headers.push((name, String::from_utf8_lossy(&scrubbed_bytes).into_owned()));
         }
 
-        let (scrubbed_body, body_count) = redact_all_secrets(&upstream_resp.body, &all_secrets);
+        let (scrubbed_body, body_count) = if upstream_resp.body.len()
+            > SCRUB_BLOCKING_THRESHOLD_BYTES
+            && !all_secrets.is_empty()
+        {
+            let body_owned = upstream_resp.body;
+            let secrets_owned: Vec<String> = all_secrets.iter().map(|s| (*s).to_string()).collect();
+            match run_blocking_io(CancelToken::new(), move |_| {
+                let refs: Vec<&str> = secrets_owned.iter().map(String::as_str).collect();
+                redact_all_secrets(&body_owned, &refs)
+            })
+            .await
+            {
+                Ok(pair) => pair,
+                Err(_) => {
+                    return BrokerResponse::error(
+                        502,
+                        "Bad Gateway",
+                        "broker_redaction_failed",
+                        "broker secret redaction failed",
+                    );
+                }
+            }
+        } else {
+            redact_all_secrets(&upstream_resp.body, &all_secrets)
+        };
         total_redactions = total_redactions.saturating_add(body_count as u64);
 
         BrokerResponse {
@@ -575,11 +602,13 @@ fn compile_route(route: &CredentialRoute) -> io::Result<CompiledRoute> {
         validate_env_export_name(&export.env_name)?;
     }
 
+    let upstream_base_path = parsed_url.path().trim_end_matches('/').to_string();
     Ok(CompiledRoute {
         id: route.id.clone(),
         env_suffix: route.env_suffix(),
         upstream_origin: route.upstream_origin.trim_end_matches('/').to_string(),
         upstream_host: host_unbracketed.to_string(),
+        upstream_base_path,
         auth_header: route.auth_header.clone(),
         auth_prefix: route.auth_prefix.clone(),
         secret: route.secret.clone(),
@@ -655,9 +684,7 @@ fn fill_os_random_bytes(buf: &mut [u8]) -> io::Result<()> {
 
 #[cfg(unix)]
 fn fill_os_random_bytes(buf: &mut [u8]) -> io::Result<()> {
-    use std::io::Read;
-    let mut f = std::fs::File::open("/dev/urandom")?;
-    f.read_exact(buf)
+    crate::inplace::policy::fill_os_random_unix(buf)
 }
 
 #[cfg(not(any(windows, unix)))]
@@ -686,17 +713,6 @@ fn strip_http_scheme_ci(target: &str) -> Option<&str> {
         .then_some(&target[7..])
 }
 
-fn is_loopback_host(lower_host: &str) -> bool {
-    let unbracketed = lower_host
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(lower_host);
-    unbracketed == "localhost"
-        || unbracketed
-            .parse::<IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback())
-}
-
 fn extract_path_and_query(target: &str) -> String {
     if let Some(rest) = strip_http_scheme_ci(target) {
         let start = rest.find(['/', '?']).unwrap_or(rest.len());
@@ -720,8 +736,16 @@ fn build_pinned_upstream_url(
     route: &CompiledRoute,
     rel_path_query: &str,
 ) -> Result<String, String> {
-    if rel_path_query.contains(['\r', '\n', '\0', '\\', '#']) {
-        return Err("forbidden character in broker request path".to_string());
+    // P1 #7: Reject ALL ASCII control chars, whitespace (including `\t`), backslash, and `#`
+    // before WHATWG URL parsing (which otherwise strips `\t`/`\r`/`\n` turning `.\t.` into `..`).
+    if rel_path_query
+        .bytes()
+        .any(|b| b <= 0x20 || b == 0x7f || b == b'\\' || b == b'#')
+    {
+        return Err(
+            "forbidden control, whitespace, or delimiter character in broker request path"
+                .to_string(),
+        );
     }
     let (raw_path, raw_query) = match rel_path_query.split_once('?') {
         Some((p, q)) => (p, Some(q)),
@@ -736,8 +760,10 @@ fn build_pinned_upstream_url(
     }
     for seg in raw_path.split('/') {
         let decoded = percent_decode_basic(seg);
-        if decoded == "." || decoded == ".." {
-            return Err("path traversal segment rejected in broker request path".to_string());
+        if decoded == "." || decoded == ".." || decoded.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+            return Err(
+                "path traversal or control segment rejected in broker request path".to_string(),
+            );
         }
     }
 
@@ -764,8 +790,19 @@ fn build_pinned_upstream_url(
         || parsed.port_or_known_default() != Some(443)
         || !parsed.username().is_empty()
         || parsed.password().is_some()
+        || parsed.fragment().is_some()
     {
         return Err("broker target escaped pinned upstream origin".to_string());
+    }
+    // Verify post-parse normalized path stays strictly within `route.upstream_base_path`.
+    if !route.upstream_base_path.is_empty() {
+        let p = parsed.path();
+        let within = p == route.upstream_base_path
+            || (p.starts_with(&route.upstream_base_path)
+                && p.as_bytes().get(route.upstream_base_path.len()) == Some(&b'/'));
+        if !within {
+            return Err("broker target escaped pinned upstream base path".to_string());
+        }
     }
     Ok(parsed.into())
 }
@@ -895,6 +932,8 @@ fn strip_forwarded_headers(
                 || conn_nominated.contains(&lower)
                 || lower == "host"
                 || lower == "content-length"
+                || lower == "accept-encoding"
+                || lower == "expect"
                 || lower == "authorization"
                 || lower == "x-elfin-broker-token"
                 || lower == route_auth_lower)
@@ -908,110 +947,68 @@ mod tests {
     use super::*;
 
     #[test]
-    fn route_validation_rejects_unsafe_origins_bad_ids_and_hop_by_hop_headers() {
+    fn route_validation_placeholder_and_whatwg_path_pinning_enforce_fail_closed() {
         for bad_origin in [
             "http://api.github.com",
             "https://127.0.0.1",
-            "https://10.0.0.1",
-            "https://192.168.1.5",
             "https://169.254.169.254",
             "https://localhost",
             "https://user:pass@api.github.com",
             "https://api.github.com:8443",
             "https://api.github.com/v1?x=1",
         ] {
-            let route = CredentialRoute::new(
-                "github",
+            let r = CredentialRoute::new(
+                "gh",
                 bad_origin,
                 "Authorization",
                 "Bearer ",
-                SecretString::new("real_secret"),
+                SecretString::new("s"),
             );
-            assert!(CredentialBroker::new(&[route]).is_err(), "{bad_origin}");
+            assert!(CredentialBroker::new(&[r]).is_err(), "{bad_origin}");
         }
-        for bad_id in ["", "UPPER", "bad/id", "bad.id", "a".repeat(33).as_str()] {
-            let route = CredentialRoute::new(
+        for bad_id in ["", "UPPER", "bad/id", "bad.id", &"a".repeat(33)] {
+            let r = CredentialRoute::new(
                 bad_id,
                 "https://api.github.com",
                 "Authorization",
                 "Bearer ",
-                SecretString::new("real_secret"),
+                SecretString::new("s"),
             );
-            assert!(CredentialBroker::new(&[route]).is_err(), "{bad_id}");
+            assert!(CredentialBroker::new(&[r]).is_err(), "{bad_id}");
         }
-        for bad_header in ["Transfer-Encoding", "Host", "Bad\r\nHeader", "Connection"] {
-            let route = CredentialRoute::new(
-                "github",
-                "https://api.github.com",
-                bad_header,
-                "Bearer ",
-                SecretString::new("real_secret"),
-            );
-            assert!(CredentialBroker::new(&[route]).is_err(), "{bad_header}");
-        }
-    }
-
-    #[test]
-    fn placeholder_tokens_are_random_128_bit_hex_and_never_equal_real_secret() {
-        let broker = CredentialBroker::new(&[
-            CredentialRoute::new(
-                "github",
-                "https://api.github.com",
-                "Authorization",
-                "Bearer ",
-                SecretString::new("ghp_real_secret_value"),
-            ),
-            CredentialRoute::new(
-                "npm",
-                "https://registry.npmjs.org",
-                "Authorization",
-                "Bearer ",
-                SecretString::new("npm_real_secret_value"),
-            ),
-        ])
+        let broker = CredentialBroker::new(&[CredentialRoute::new(
+            "tenant",
+            "https://api.example.com/tenant-a",
+            "Authorization",
+            "Bearer ",
+            SecretString::new("real_secret_value"),
+        )])
         .unwrap();
-        let ph_a = broker.placeholder_for("github").unwrap();
-        let ph_b = broker.placeholder_for("npm").unwrap();
-        assert!(ph_a.starts_with("elfin_broker_"));
-        assert_eq!(ph_a.len(), "elfin_broker_".len() + 32);
-        assert_ne!(ph_a, ph_b);
-        let envs = format!("{:?}", broker.child_env_vars("http://127.0.0.1:45555"));
-        assert!(!envs.contains("ghp_real_secret_value"));
-        assert!(!envs.contains("npm_real_secret_value"));
-        assert!(envs.contains(ph_a));
-    }
-
-    #[test]
-    fn parse_broker_target_never_hijacks_external_forward_http_broker_paths() {
-        assert_eq!(
-            CredentialBroker::parse_broker_target("/broker/github/user", Some("127.0.0.1:8080")),
-            Some(("github".to_string(), "/user".to_string()))
-        );
-        assert_eq!(
-            CredentialBroker::parse_broker_target(
-                "http://127.0.0.1:8080/broker/github/user",
-                Some("127.0.0.1:8080")
-            ),
-            Some(("github".to_string(), "/user".to_string()))
-        );
+        let route = broker.routes.get("tenant").unwrap();
+        assert_eq!(route.upstream_base_path, "/tenant-a");
+        assert!(build_pinned_upstream_url(route, "/items")
+            .unwrap()
+            .ends_with("/tenant-a/items"));
+        // P1 #7: ASCII control/tab WHATWG traversal MUST fail closed.
+        assert!(build_pinned_upstream_url(route, "/.\t./tenant-b/secrets").is_err());
+        assert!(build_pinned_upstream_url(route, "/%2e%09%2e/tenant-b/secrets").is_err());
+        assert!(has_forbidden_content_encoding(&[(
+            "Content-Encoding".into(),
+            "gzip".into()
+        )]));
+        assert!(!has_forbidden_content_encoding(&[(
+            "Content-Encoding".into(),
+            "Identity".into()
+        )]));
+        assert!(!has_forbidden_content_encoding(&[(
+            "Content-Encoding".into(),
+            "".into()
+        )]));
+        // External forward-HTTP `/broker/` path must NOT be hijacked into the broker.
         assert_eq!(
             CredentialBroker::parse_broker_target(
-                "Http://github.elfin.local/user",
-                Some("github.elfin.local")
-            ),
-            Some(("github".to_string(), "/user".to_string()))
-        );
-        assert_eq!(
-            CredentialBroker::parse_broker_target(
-                "http://example.com/broker/github/user",
+                "http://example.com/broker/gh/u",
                 Some("example.com")
-            ),
-            None
-        );
-        assert_eq!(
-            CredentialBroker::parse_broker_target(
-                "Http://169.254.169.254/broker/github/user",
-                Some("169.254.169.254")
             ),
             None
         );

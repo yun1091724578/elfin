@@ -8,18 +8,20 @@
 
 use super::config::{build_windows_command_line, encode_windows_env_block, InPlaceSandboxConfig};
 use super::policy::{
-    apply_host_injected_env, build_filtered_child_env, resolve_sandbox_cwd, SensitivePathScanner,
-    ToolchainDiscovery,
+    apply_host_injected_env, build_filtered_child_env, inspect_workspace_git, resolve_sandbox_cwd,
+    validate_workspace_root, SensitivePathScanner, ToolchainDiscovery, WorkspaceGitKind,
 };
 use super::windows_acl::{
     apply_sensitive_deny_aces, apply_toolchain_rx_aces, derive_appcontainer_sid, encode_wide,
     ensure_allow_ace, ensure_appcontainer_profile, ensure_readonly_carveout_ace,
-    validate_ntfs_fixed_volume, workspace_profile_name, AclRollbackGuard, LocalBuffer, OwnedSid,
-    DIR_INHERIT_FLAGS, WORKSPACE_RWX_MASK,
+    ensure_readonly_file_carveout_ace, random_hex_128, validate_ntfs_fixed_volume,
+    workspace_profile_name, AclRollbackGuard, LocalBuffer, OwnedSid, DIR_INHERIT_FLAGS,
+    TOOLCHAIN_RX_MASK, WORKSPACE_RWX_MASK,
 };
+use crate::error::SandboxError;
 use corin_process::os_job::SuspendedChild;
 use corin_process::{JobLimits, ManagedChild, SandboxCapabilities, SandboxPolicy};
-use elfin_fs::{create_private_dir_all, strip_verbatim_prefix};
+use elfin_fs::{create_unique_private_dir_with_rng, strip_verbatim_prefix, user_home_dir};
 use elfin_ir::{SandboxEnforcementLevel, SandboxModeKind, SandboxNetworkMode, SandboxStatusReport};
 use elfin_tools::ShellStdio;
 use std::ffi::{c_void, OsStr, OsString};
@@ -31,7 +33,7 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use windows_sys::Win32::Foundation::{
     DuplicateHandle, SetHandleInformation, DUPLICATE_SAME_ACCESS, ERROR_ACCESS_DENIED,
@@ -60,8 +62,6 @@ use windows_sys::Win32::System::Threading::{
 const SE_GROUP_ENABLED: u32 = 0x0000_0004;
 const MAX_WELL_KNOWN_SID_SIZE: usize = 68;
 
-static SESSION_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
-
 /// Active Windows AppContainer in-place workspace sandbox backend.
 #[derive(Debug)]
 pub struct WindowsInPlaceBackend {
@@ -71,23 +71,21 @@ pub struct WindowsInPlaceBackend {
     loopback_exempt: bool,
     private_tmp: PathBuf,
     scanner: SensitivePathScanner,
+    scan_truncated: AtomicBool,
 }
 
 impl WindowsInPlaceBackend {
-    pub fn open(config: InPlaceSandboxConfig) -> io::Result<Self> {
+    pub fn open(config: InPlaceSandboxConfig) -> Result<Self, SandboxError> {
         config.validate()?;
-        let canonical_workspace = strip_verbatim_prefix(&config.workspace_root.canonicalize()?);
-        if !canonical_workspace.is_dir() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "workspace root is not a directory: {}",
-                    canonical_workspace.display()
-                ),
-            ));
-        }
+        let canonical_workspace = validate_workspace_root(&config.workspace_root)?;
 
-        validate_ntfs_fixed_volume(&canonical_workspace)?;
+        validate_ntfs_fixed_volume(&canonical_workspace).map_err(|err| {
+            if err.kind() == io::ErrorKind::Unsupported {
+                SandboxError::UnsupportedHost(err.to_string())
+            } else {
+                SandboxError::Io(err)
+            }
+        })?;
         let profile_name = workspace_profile_name(&canonical_workspace)?;
         let sid = Arc::new(ensure_appcontainer_profile(&profile_name)?);
 
@@ -101,12 +99,12 @@ impl WindowsInPlaceBackend {
             }
             if !exempt && !config.allow_windows_advisory_proxy {
                 let sid_str = sid_to_string(sid.as_psid())?;
-                return Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        format!(
-                            "Windows AppContainer loopback proxy requires one-time loopback exemption for SID {sid_str}; run elevated `CheckNetIsolation LoopbackExempt -a -p={sid_str}` or `--sandbox-enable-loopback`, or opt into advisory mode via `--sandbox-allow-advisory-proxy`"
-                        ),
-                    ));
+                return Err(SandboxError::windows_loopback_required(
+                    sid_str.clone(),
+                    format!(
+                        "Windows AppContainer loopback proxy requires one-time loopback exemption for SID {sid_str}; run elevated `CheckNetIsolation LoopbackExempt -a -p={sid_str}` or `--sandbox-enable-loopback`, or opt into advisory mode via `--sandbox-allow-advisory-proxy`"
+                    ),
+                ));
             }
             exempt
         } else {
@@ -125,17 +123,17 @@ impl WindowsInPlaceBackend {
             rollback.record(canonical_workspace.clone());
         }
 
-        // 2. Read-only carve-out on `.git` (matching Linux `--ro-bind .git` & macOS
-        // `(deny file-write* .git)`) followed by explicit Deny ACEs on every scanned sensitive path.
+        // 2. Read-only carve-out on `.git` (dir OR regular file; refuse symlinks) followed by
+        // explicit Deny ACEs on every scanned sensitive path.
         let scanner = SensitivePathScanner::new(&config.extra_deny_paths);
-        protect_git_dir_readonly(
+        protect_git_entry_readonly(
             &canonical_workspace,
             sid.as_psid(),
             scanner.policy(),
             Some(&mut rollback),
         )?;
-        let sensitive_targets = scanner.scan_workspace(&canonical_workspace)?;
-        apply_sensitive_deny_aces(&sensitive_targets, sid.as_psid(), Some(&mut rollback))?;
+        let scan = scanner.scan(&canonical_workspace)?;
+        apply_sensitive_deny_aces(&scan.targets, sid.as_psid(), Some(&mut rollback))?;
 
         // 3. Idempotent RX ACEs on discovered user-profile toolchain roots (bounded by entry
         // budget so giant SDK trees never stall startup) and explicit `extra_read_dirs`.
@@ -153,7 +151,7 @@ impl WindowsInPlaceBackend {
             &mut rollback,
         );
         if !config.extra_read_dirs.is_empty() {
-            let home = std::env::home_dir();
+            let home = user_home_dir();
             let explicit_reads = ToolchainDiscovery::sanitize_extra_read_dirs(
                 &canonical_workspace,
                 &config.extra_read_dirs,
@@ -170,7 +168,7 @@ impl WindowsInPlaceBackend {
             );
         }
 
-        // 4. Private per-session temp directory granted RWX for AppContainerSid.
+        // 4. Atomic CSPRNG private per-session temp directory granted RWX for AppContainerSid.
         let private_tmp = create_private_session_temp(&sid)?;
 
         rollback.commit();
@@ -182,6 +180,7 @@ impl WindowsInPlaceBackend {
             loopback_exempt,
             private_tmp,
             scanner,
+            scan_truncated: AtomicBool::new(scan.truncated),
         })
     }
 
@@ -193,12 +192,34 @@ impl WindowsInPlaceBackend {
         &self.config
     }
 
+    pub fn ensure_extra_read_dir(&self, dir: &Path) -> Result<bool, SandboxError> {
+        let home = user_home_dir();
+        let safe = ToolchainDiscovery::sanitize_extra_read_dirs(
+            &self.canonical_workspace,
+            &[dir.to_path_buf()],
+            &self.config.extra_deny_paths,
+            home.as_deref(),
+            true,
+        );
+        let Some(canon) = safe.into_iter().next() else {
+            return Ok(false);
+        };
+        Ok(ensure_allow_ace(
+            &canon,
+            self.sid.as_psid(),
+            TOOLCHAIN_RX_MASK,
+            DIR_INHERIT_FLAGS,
+        )?)
+    }
+
     pub fn status_report(&self) -> SandboxStatusReport {
-        let (enforcement, network_isolated, gaps) = match self.config.network_mode {
+        let (mut enforcement, network_isolated, mut gaps) = match self.config.network_mode {
             SandboxNetworkMode::Disabled => (SandboxEnforcementLevel::Full, true, Vec::new()),
-            SandboxNetworkMode::LoopbackProxy { .. } if self.loopback_exempt => {
-                (SandboxEnforcementLevel::Full, true, Vec::new())
-            }
+            SandboxNetworkMode::LoopbackProxy { .. } if self.loopback_exempt => (
+                SandboxEnforcementLevel::Full,
+                true,
+                vec!["windows_loopback_exemption_all_ports".to_string()],
+            ),
             SandboxNetworkMode::LoopbackProxy { .. } => (
                 SandboxEnforcementLevel::Partial,
                 false,
@@ -213,6 +234,10 @@ impl WindowsInPlaceBackend {
                 vec!["network_unrestricted".to_string()],
             ),
         };
+        if self.scan_truncated.load(Ordering::Relaxed) {
+            gaps.push("sensitive_scan_truncated".to_string());
+            enforcement = SandboxEnforcementLevel::Partial;
+        }
         SandboxStatusReport {
             mode: SandboxModeKind::InPlaceWorkspace,
             backend: "windows-appcontainer".to_string(),
@@ -257,14 +282,15 @@ impl WindowsInPlaceBackend {
             .map_err(|e| io::Error::new(io::ErrorKind::Unsupported, e))?;
 
         let cwd = resolve_sandbox_cwd(cmd, &self.canonical_workspace)?;
-        protect_git_dir_readonly(
+        protect_git_entry_readonly(
             &self.canonical_workspace,
             self.sid.as_psid(),
             self.scanner.policy(),
             None,
         )?;
-        let sensitive_targets = self.scanner.scan_workspace(&self.canonical_workspace)?;
-        apply_sensitive_deny_aces(&sensitive_targets, self.sid.as_psid(), None)?;
+        let scan = self.scanner.scan(&self.canonical_workspace)?;
+        self.scan_truncated.store(scan.truncated, Ordering::Relaxed);
+        apply_sensitive_deny_aces(&scan.targets, self.sid.as_psid(), None)?;
 
         let mut env_pairs = build_filtered_child_env(cmd, &self.private_tmp);
         apply_host_injected_env(&mut env_pairs, &self.config.proxy_env_vars);
@@ -291,7 +317,7 @@ impl Drop for WindowsInPlaceBackend {
     }
 }
 
-fn protect_git_dir_readonly(
+fn protect_git_entry_readonly(
     canonical_workspace: &Path,
     sid: PSID,
     policy: &elfin_ir::SensitivePathPolicy,
@@ -305,34 +331,37 @@ fn protect_git_dir_readonly(
     {
         return Ok(());
     }
-    let git_dir = canonical_workspace.join(".git");
-    let Ok(meta) = git_dir.symlink_metadata() else {
-        return Ok(());
-    };
-    use std::os::windows::fs::MetadataExt;
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-    if !meta.is_dir()
-        || meta.file_type().is_symlink()
-        || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-    {
-        return Ok(());
-    }
-    if ensure_readonly_carveout_ace(&git_dir, sid)? {
-        if let Some(rb) = rollback {
-            rb.record(git_dir);
+    let git_path = canonical_workspace.join(".git");
+    match inspect_workspace_git(canonical_workspace) {
+        WorkspaceGitKind::Absent => Ok(()),
+        WorkspaceGitKind::Directory => {
+            let mut_res = ensure_readonly_carveout_ace(&git_path, sid)?;
+            if let Some(rb) = rollback {
+                rb.record_mutation(git_path, mut_res);
+            }
+            Ok(())
         }
+        WorkspaceGitKind::File => {
+            let mut_res = ensure_readonly_file_carveout_ace(&git_path, sid)?;
+            if let Some(rb) = rollback {
+                rb.record_mutation(git_path, mut_res);
+            }
+            Ok(())
+        }
+        WorkspaceGitKind::Symlink => Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "refusing to protect or follow workspace `.git` symlink/reparse point",
+        )),
     }
-    Ok(())
 }
 
 fn create_private_session_temp(sid: &OwnedSid) -> io::Result<PathBuf> {
     let base = std::env::var_os("LOCALAPPDATA")
         .filter(|s| !s.is_empty())
         .map(|v| PathBuf::from(v).join("Temp"))
+        .filter(|p| p.is_dir())
         .unwrap_or_else(std::env::temp_dir);
-    let seq = SESSION_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let dir = base.join(format!("elfin-sbx-{}-{seq}", std::process::id()));
-    create_private_dir_all(&dir)?;
+    let dir = create_unique_private_dir_with_rng(&base, "elfin-sbx-win", random_hex_128)?;
     let canon = strip_verbatim_prefix(&dir.canonicalize()?);
     if let Err(err) = ensure_allow_ace(&canon, sid.as_psid(), WORKSPACE_RWX_MASK, DIR_INHERIT_FLAGS)
     {
@@ -923,21 +952,29 @@ pub fn is_workspace_loopback_exempt_windows(workspace: &Path) -> io::Result<bool
 }
 
 /// Register the deterministic per-workspace AppContainer SID in Windows WFP loopback exemptions.
-pub fn enable_workspace_loopback_exemption_windows(workspace: &Path) -> io::Result<String> {
-    let canonical_ws = strip_verbatim_prefix(&workspace.canonicalize()?);
-    validate_ntfs_fixed_volume(&canonical_ws)?;
+pub fn enable_workspace_loopback_exemption_windows(
+    workspace: &Path,
+) -> Result<String, SandboxError> {
+    let canonical_ws = validate_workspace_root(workspace)?;
+    validate_ntfs_fixed_volume(&canonical_ws).map_err(|err| {
+        if err.kind() == io::ErrorKind::Unsupported {
+            SandboxError::UnsupportedHost(err.to_string())
+        } else {
+            SandboxError::Io(err)
+        }
+    })?;
     let sid = ensure_appcontainer_profile(&workspace_profile_name(&canonical_ws)?)?;
     let sid_str = sid_to_string(sid.as_psid())?;
     try_add_appcontainer_loopback_exemption(sid.as_psid()).map_err(|err| {
         if err.kind() == io::ErrorKind::PermissionDenied {
-            io::Error::new(
-                io::ErrorKind::PermissionDenied,
+            SandboxError::windows_loopback_required(
+                sid_str.clone(),
                 format!(
                     "enabling Windows AppContainer loopback exemption requires Administrator privileges; re-run elevated or execute: CheckNetIsolation LoopbackExempt -a -p={sid_str}"
                 ),
             )
         } else {
-            err
+            SandboxError::Io(err)
         }
     })?;
     Ok(sid_str)

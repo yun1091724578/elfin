@@ -3,8 +3,8 @@ use crate::adapters::openai_completions::OpenAiCompletionsAdapter;
 use crate::adapters::openai_responses::OpenAiResponsesAdapter;
 use crate::adapters::ApiAdapter;
 use crate::config::{
-    merge_header_layers, resolve_api_key, stage_config, ProviderKeyEntry, ProviderPluginConfig,
-    StagedConfig,
+    merge_header_layers, resolve_api_key, stage_config, ProviderPluginConfig, RegisteredModel,
+    RegisteredProvider, StagedConfig,
 };
 use crate::error::{ProviderError, ProviderErrorExt, ProviderErrorKind, Result};
 use crate::executor::{run_stream, CancelGroup, RunStreamParams, StreamLimits};
@@ -12,8 +12,7 @@ use crate::secret::SecretString;
 use crate::stream::AssistantMessageEventStream;
 use crate::transport::{HttpTransport, ReqwestTransport};
 use crate::types::{
-    Api, AssistantMessage, Context, Model, ModelRef, OpenAiCompat, RetryConfig, StreamOptions,
-    TimeoutConfig,
+    AssistantMessage, Context, Model, ModelRef, RetryConfig, StreamOptions, TimeoutConfig,
 };
 use corin::core::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use corin::core::{
@@ -23,7 +22,7 @@ use corin::core::{
 use corin::CallContext;
 use elfin_contracts::ProviderContract;
 use elfin_ir::{ProviderCallRequest, WireModelSummary};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Weak};
 
 pub const PROVIDER_SERVICE_KEY: &str = "provider@1";
@@ -43,30 +42,10 @@ fn lock_batch(lock: &Mutex<CancelToken>) -> MutexGuard<'_, CancelToken> {
 #[derive(Default)]
 struct RegistryState {
     adapters: BTreeMap<String, Arc<dyn ApiAdapter>>,
-    models: BTreeMap<String, Model>,
-    /// Model-specific headers declared directly on each model alias (excluding provider-inherited headers),
-    /// so rotating or removing provider-level headers cleanly refreshes surviving aliases.
-    model_own_headers: BTreeMap<String, BTreeMap<String, String>>,
-    /// Model-specific `compat` override declared directly on each model alias (`None` = inherit provider).
-    model_own_compat: BTreeMap<String, Option<crate::config::OpenAiCompatOverride>>,
-    /// Model-specific `api` override declared directly on each model alias (`None` = inherit provider).
-    model_own_api: BTreeMap<String, Option<Api>>,
-    /// Model-specific `base_url` override declared directly on each model alias (`None` = inherit provider).
-    model_own_base_url: BTreeMap<String, Option<String>>,
+    providers: BTreeMap<String, RegisteredProvider>,
+    models: BTreeMap<String, RegisteredModel>,
     /// Lowercased, env-expanded global extra headers applied at lowest precedence to all models.
     global_extra_headers: BTreeMap<String, String>,
-    /// Lowercased, env-expanded headers currently configured on each provider.
-    provider_headers: BTreeMap<String, BTreeMap<String, String>>,
-    /// Compatibility flags currently configured on each provider.
-    provider_compat: BTreeMap<String, Option<OpenAiCompat>>,
-    /// Wire API currently configured on each provider.
-    provider_api: BTreeMap<String, Api>,
-    /// Raw `base_url` (preserving query parameters) currently configured on each provider.
-    provider_base_urls: BTreeMap<String, String>,
-    /// Canonical endpoint (`scheme://host:port/path`) currently configured on each provider,
-    /// used to ensure incremental model updates only inherit provider headers for matching endpoints.
-    provider_endpoints: BTreeMap<String, String>,
-    provider_keys: BTreeMap<String, ProviderKeyEntry>,
     default_model: Option<String>,
     default_timeouts: TimeoutConfig,
     default_retry: RetryConfig,
@@ -208,23 +187,65 @@ impl ProviderService {
         prev.cancel();
     }
 
-    /// Atomically validate and apply a `ProviderPluginConfig` (expanding `${ENV_VAR}` placeholders).
+    /// Atomically validate and replace the entire provider/model/default registry snapshot from
+    /// `cfg` (expanding `${ENV_VAR}` placeholders).
+    ///
+    /// Unlike [`Self::apply_config`] (which performs additive incremental merges), `replace_config`
+    /// completely drops removed providers (including their `SecretString` API keys, `api_key_env`,
+    /// headers, and bound endpoints), drops removed model aliases, clears `default_model` when
+    /// unset, and resets omitted defaults cleanly while preserving registered wire adapters.
+    /// If validation or env expansion fails, no changes are committed.
+    pub fn replace_config(&self, cfg: &ProviderPluginConfig) -> Result<()> {
+        let StagedConfig {
+            global_headers,
+            providers,
+            models,
+        } = stage_config(cfg)?;
+
+        for (alias, staged) in &models {
+            if let Some(prov) = providers.get(&staged.model.provider) {
+                if let Some(bound_ep) = prov.effective_credential_or_header_endpoint() {
+                    let staged_ep = crate::config::canonical_endpoint(&staged.model.base_url);
+                    if staged_ep.as_deref() != Some(bound_ep) {
+                        return Err(ProviderError::new(
+                            ProviderErrorKind::Config,
+                            format!(
+                                "model alias `{alias}` endpoint differs from provider `{}` credential/header endpoint",
+                                staged.model.provider
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+        if let Some(dm) = &cfg.default_model {
+            if !models.contains_key(dm) {
+                return Err(ProviderError::new(
+                    ProviderErrorKind::Config,
+                    format!("default_model `{dm}` is not defined in config"),
+                ));
+            }
+        }
+
+        let mut guard = write_state(&self.state);
+        guard.providers = providers;
+        guard.models = models;
+        guard.global_extra_headers = global_headers;
+        guard.default_model = cfg.default_model.clone();
+        guard.default_timeouts = cfg.default_timeouts.unwrap_or_default();
+        guard.default_retry = cfg.default_retry.unwrap_or_default();
+        guard.default_limits = cfg.default_limits.unwrap_or_default();
+        Ok(())
+    }
+
+    /// Atomically validate and apply a `ProviderPluginConfig` (expanding `${ENV_VAR}` placeholders)
+    /// as an additive update onto the existing registry.
     /// If any provider or model entry is invalid, no partial changes are committed to the registry.
     pub fn apply_config(&self, cfg: &ProviderPluginConfig) -> Result<()> {
         let StagedConfig {
             global_headers: staged_global_headers,
-            keys: staged_keys,
-            removed_keys: staged_removed_keys,
-            provider_endpoints: staged_provider_endpoints,
-            provider_headers: staged_provider_headers,
-            provider_compat: staged_provider_compat,
-            provider_api: staged_provider_api,
-            provider_base_urls: staged_provider_base_urls,
+            providers: staged_providers,
             models: mut staged_models,
-            model_own_headers: staged_model_own_headers,
-            model_own_compat: staged_model_own_compat,
-            model_own_api: staged_model_own_api,
-            model_own_base_url: staged_model_own_base_url,
         } = stage_config(cfg)?;
 
         let mut guard = write_state(&self.state);
@@ -234,15 +255,18 @@ impl ProviderService {
             if staged_models.contains_key(alias) {
                 continue;
             }
-            if let Some(new_ep) = staged_provider_endpoints.get(&existing.provider) {
-                if crate::config::canonical_endpoint(&existing.base_url).as_deref()
-                    != Some(new_ep.as_str())
+            if let Some(new_ep) = staged_providers
+                .get(&existing.model.provider)
+                .and_then(|p| p.endpoint.as_deref())
+            {
+                if crate::config::canonical_endpoint(&existing.model.base_url).as_deref()
+                    != Some(new_ep)
                 {
                     return Err(ProviderError::new(
                         ProviderErrorKind::Config,
                         format!(
                             "provider `{}` endpoint changed while existing model alias `{alias}` still points to a different endpoint; update `{alias}` in the same config",
-                            existing.provider
+                            existing.model.provider
                         ),
                     ));
                 }
@@ -250,45 +274,21 @@ impl ProviderService {
         }
 
         // 2. Staged models that override `base_url` to a different endpoint than their provider's
-        //    configured credentials (`api_key` or non-empty provider `headers`) cannot inherit them.
+        //    configured credentials (`api_key` / `api_key_env`) or non-empty `headers` cannot inherit them.
         for (alias, staged) in &staged_models {
-            let staged_ep = crate::config::canonical_endpoint(&staged.base_url);
-            let effective_key_ep = staged_keys
-                .get(&staged.provider)
-                .and_then(|k| k.bound_endpoint.as_deref())
-                .or_else(|| {
-                    if staged_removed_keys.contains(&staged.provider) {
-                        None
-                    } else {
-                        guard
-                            .provider_keys
-                            .get(&staged.provider)
-                            .and_then(|k| k.bound_endpoint.as_deref())
-                    }
-                });
-            let effective_headers_ep = match staged_provider_headers.get(&staged.provider) {
-                Some(h) if !h.is_empty() => staged_provider_endpoints
-                    .get(&staged.provider)
-                    .map(String::as_str),
-                Some(_) => None,
-                None => guard
-                    .provider_headers
-                    .get(&staged.provider)
-                    .filter(|h| !h.is_empty())
-                    .and_then(|_| {
-                        guard
-                            .provider_endpoints
-                            .get(&staged.provider)
-                            .map(String::as_str)
-                    }),
-            };
-            if let Some(bound_ep) = effective_key_ep.or(effective_headers_ep) {
+            let staged_ep = crate::config::canonical_endpoint(&staged.model.base_url);
+            let effective_prov = staged_providers
+                .get(&staged.model.provider)
+                .or_else(|| guard.providers.get(&staged.model.provider));
+            if let Some(bound_ep) =
+                effective_prov.and_then(RegisteredProvider::effective_credential_or_header_endpoint)
+            {
                 if staged_ep.as_deref() != Some(bound_ep) {
                     return Err(ProviderError::new(
                         ProviderErrorKind::Config,
                         format!(
                             "model alias `{alias}` endpoint differs from provider `{}` credential/header endpoint",
-                            staged.provider
+                            staged.model.provider
                         ),
                     ));
                 }
@@ -317,89 +317,69 @@ impl ProviderService {
         if let Some(dm) = &cfg.default_model {
             guard.default_model = Some(dm.clone());
         }
-        for removed in &staged_removed_keys {
-            guard.provider_keys.remove(removed);
-        }
         guard.global_extra_headers = staged_global_headers;
-        guard.provider_keys.extend(staged_keys);
-        guard
-            .provider_endpoints
-            .extend(staged_provider_endpoints.clone());
-        guard
-            .provider_headers
-            .extend(staged_provider_headers.clone());
-        guard.provider_compat.extend(staged_provider_compat.clone());
-        guard.provider_api.extend(staged_provider_api.clone());
-        guard
-            .provider_base_urls
-            .extend(staged_provider_base_urls.clone());
+        let updated_providers: BTreeSet<String> = staged_providers.keys().cloned().collect();
+        guard.providers.extend(staged_providers);
+
+        let state = &mut *guard;
         // Inherit previously configured provider-level headers and compat for staged models that
         // reference an existing provider omitted from this incremental `apply_config`, provided endpoints match.
-        for (alias, staged) in &mut staged_models {
-            if staged_provider_headers.contains_key(&staged.provider) {
+        for staged in staged_models.values_mut() {
+            if updated_providers.contains(&staged.model.provider) {
                 continue;
             }
-            let staged_ep = crate::config::canonical_endpoint(&staged.base_url);
-            let ep_matches = match guard.provider_endpoints.get(&staged.provider) {
-                Some(bound_ep) => staged_ep.as_deref() == Some(bound_ep.as_str()),
-                None => true,
-            };
-            if ep_matches {
-                if let Some(existing_prov_headers) = guard.provider_headers.get(&staged.provider) {
-                    staged.headers = merge_header_layers(
-                        &guard.global_extra_headers,
-                        Some(existing_prov_headers),
-                        staged_model_own_headers.get(alias),
+            if let Some(existing_prov) = state.providers.get(&staged.model.provider) {
+                let staged_ep = crate::config::canonical_endpoint(&staged.model.base_url);
+                let ep_matches = match existing_prov.endpoint.as_deref() {
+                    Some(bound_ep) => staged_ep.as_deref() == Some(bound_ep),
+                    None => true,
+                };
+                if ep_matches {
+                    staged.model.headers = merge_header_layers(
+                        &state.global_extra_headers,
+                        Some(&existing_prov.headers),
+                        Some(&staged.own_headers),
                     );
-                }
-                if let Some(existing_compat) = guard.provider_compat.get(&staged.provider) {
-                    let own = staged_model_own_compat.get(alias).and_then(|c| c.as_ref());
-                    staged.compat =
-                        crate::config::OpenAiCompatOverride::resolve(own, existing_compat.as_ref());
+                    staged.model.compat = crate::config::OpenAiCompatOverride::resolve(
+                        staged.own_compat.as_ref(),
+                        existing_prov.compat.as_ref(),
+                    );
                 }
             }
         }
-        // Refresh inherited provider headers, compat, and api on surviving model aliases whose
-        // provider was updated, preserving each alias's own explicit overrides.
-        let global_headers_snapshot = guard.global_extra_headers.clone();
-        let prov_headers_snapshot = guard.provider_headers.clone();
-        let own_headers_snapshot = guard.model_own_headers.clone();
-        let own_compat_snapshot = guard.model_own_compat.clone();
-        let own_api_snapshot = guard.model_own_api.clone();
-        let own_base_url_snapshot = guard.model_own_base_url.clone();
-        for (alias, existing) in &mut guard.models {
+
+        // Refresh inherited provider headers, compat, api, and base_url on surviving model aliases
+        // whose provider was updated, preserving each alias's own explicit overrides.
+        for (alias, existing) in &mut state.models {
             if staged_models.contains_key(alias) {
                 continue;
             }
-            let prov_hdrs = staged_provider_headers
-                .get(&existing.provider)
-                .or_else(|| prov_headers_snapshot.get(&existing.provider));
-            existing.headers = merge_header_layers(
-                &global_headers_snapshot,
-                prov_hdrs,
-                own_headers_snapshot.get(alias),
+            let prov = state.providers.get(&existing.model.provider);
+            existing.model.headers = merge_header_layers(
+                &state.global_extra_headers,
+                prov.map(|p| &p.headers),
+                Some(&existing.own_headers),
             );
-            if let Some(new_prov_compat) = staged_provider_compat.get(&existing.provider) {
-                let own_compat = own_compat_snapshot.get(alias).and_then(|c| c.as_ref());
-                existing.compat = crate::config::OpenAiCompatOverride::resolve(
-                    own_compat,
-                    new_prov_compat.as_ref(),
-                );
-            }
-            if let Some(new_prov_api) = staged_provider_api.get(&existing.provider) {
-                let own_api = own_api_snapshot.get(alias).and_then(|a| a.clone());
-                existing.api = own_api.unwrap_or_else(|| new_prov_api.clone());
-            }
-            if let Some(new_prov_url) = staged_provider_base_urls.get(&existing.provider) {
-                let own_url = own_base_url_snapshot.get(alias).and_then(|u| u.clone());
-                existing.base_url = own_url.unwrap_or_else(|| new_prov_url.clone());
+            if updated_providers.contains(&existing.model.provider) {
+                if let Some(p) = prov {
+                    existing.model.compat = crate::config::OpenAiCompatOverride::resolve(
+                        existing.own_compat.as_ref(),
+                        p.compat.as_ref(),
+                    );
+                    if let Some(new_api) = &p.api {
+                        existing.model.api =
+                            existing.own_api.clone().unwrap_or_else(|| new_api.clone());
+                    }
+                    if let Some(new_url) = &p.base_url {
+                        existing.model.base_url = existing
+                            .own_base_url
+                            .clone()
+                            .unwrap_or_else(|| new_url.clone());
+                    }
+                }
             }
         }
-        guard.model_own_headers.extend(staged_model_own_headers);
-        guard.model_own_compat.extend(staged_model_own_compat);
-        guard.model_own_api.extend(staged_model_own_api);
-        guard.model_own_base_url.extend(staged_model_own_base_url);
-        guard.models.extend(staged_models);
+        state.models.extend(staged_models);
 
         Ok(())
     }
@@ -420,23 +400,25 @@ impl ProviderService {
         let own_base_url = Some(model.base_url.clone());
         let mut guard = write_state(&self.state);
         model.headers = merge_header_layers(&guard.global_extra_headers, None, Some(&own_headers));
-        guard.model_own_headers.insert(alias.clone(), own_headers);
-        guard.model_own_compat.insert(alias.clone(), own_compat);
-        guard.model_own_api.insert(alias.clone(), own_api);
-        guard.model_own_base_url.insert(alias.clone(), own_base_url);
-        guard.models.insert(alias, model);
+        guard.models.insert(
+            alias,
+            RegisteredModel {
+                model,
+                own_headers,
+                own_compat,
+                own_api,
+                own_base_url,
+            },
+        );
     }
 
     /// Dynamically register a provider-level API key.
     pub fn register_api_key(&self, provider: impl Into<String>, key: SecretString) {
-        write_state(&self.state).provider_keys.insert(
-            provider.into(),
-            ProviderKeyEntry {
-                secret: Some(key),
-                env_var: None,
-                bound_endpoint: None,
-            },
-        );
+        let mut guard = write_state(&self.state);
+        let entry = guard.providers.entry(provider.into()).or_default();
+        entry.api_key = Some(key);
+        entry.api_key_env = None;
+        entry.bound_endpoint = None;
     }
 
     /// Dynamically register a custom wire protocol adapter.
@@ -451,7 +433,7 @@ impl ProviderService {
         read_state(&self.state)
             .models
             .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
+            .map(|(k, v)| (k.clone(), v.model.clone()))
             .collect()
     }
 
@@ -462,7 +444,7 @@ impl ProviderService {
             ModelRef::Alias(alias) => read_state(&self.state)
                 .models
                 .get(alias)
-                .cloned()
+                .map(|entry| entry.model.clone())
                 .ok_or_else(|| {
                     ProviderError::new(
                         ProviderErrorKind::ModelNotFound,
@@ -470,6 +452,19 @@ impl ProviderService {
                     )
                 }),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_provider(&self, provider: &str) -> bool {
+        read_state(&self.state).providers.contains_key(provider)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_provider_api_key(&self, provider: &str) -> bool {
+        read_state(&self.state)
+            .providers
+            .get(provider)
+            .is_some_and(|p| p.api_key.is_some())
     }
 
     /// Start a streaming LLM call and return a typed `AssistantMessageEventStream`.
@@ -490,12 +485,16 @@ impl ProviderService {
             let guard = read_state(&self.state);
             let (model, is_registered) = match model_ref {
                 ModelRef::Alias(alias) => {
-                    let m = guard.models.get(&alias).cloned().ok_or_else(|| {
-                        ProviderError::new(
-                            ProviderErrorKind::ModelNotFound,
-                            format!("model alias `{alias}` is not registered"),
-                        )
-                    })?;
+                    let m = guard
+                        .models
+                        .get(&alias)
+                        .map(|entry| entry.model.clone())
+                        .ok_or_else(|| {
+                            ProviderError::new(
+                                ProviderErrorKind::ModelNotFound,
+                                format!("model alias `{alias}` is not registered"),
+                            )
+                        })?;
                     (m, true)
                 }
                 ModelRef::Inline(m) => (*m, false),
@@ -512,14 +511,15 @@ impl ProviderService {
                 })?;
             let api_key = if is_registered {
                 let model_ep = crate::config::canonical_endpoint(&model.base_url);
-                let bound_entry = guard.provider_keys.get(&model.provider).filter(|entry| {
-                    match entry.bound_endpoint.as_deref() {
+                let bound_entry = guard
+                    .providers
+                    .get(&model.provider)
+                    .filter(|entry| match entry.bound_endpoint.as_deref() {
                         Some(bound) => model_ep.as_deref() == Some(bound),
                         None => true,
-                    }
-                });
-                let configured_key = bound_entry.and_then(|e| e.secret.as_ref());
-                let configured_env = bound_entry.and_then(|e| e.env_var.as_deref());
+                    });
+                let configured_key = bound_entry.and_then(|e| e.api_key.as_ref());
+                let configured_env = bound_entry.and_then(|e| e.api_key_env.as_deref());
                 resolve_api_key(
                     options.api_key.as_ref(),
                     configured_key,
@@ -732,7 +732,10 @@ async fn drive_provider_stream(
     sink: StreamSink,
 ) -> std::result::Result<(), Box<ErrorPayload>> {
     let fallback_model = match &model_ref {
-        ModelRef::Alias(alias) => read_state(&svc.state).models.get(alias).cloned(),
+        ModelRef::Alias(alias) => read_state(&svc.state)
+            .models
+            .get(alias)
+            .map(|entry| entry.model.clone()),
         ModelRef::Inline(m) => Some((**m).clone()),
     };
     let mut stream = match svc.stream(model_ref, context, options) {

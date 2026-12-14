@@ -351,62 +351,7 @@ pub(crate) fn context_byte_size(ctx: &Context) -> usize {
             .saturating_add(tool.description.len())
             .saturating_add(json_encoded_byte_len(&tool.parameters));
     }
-    for msg in &ctx.messages {
-        match msg {
-            Message::User { content, .. } => {
-                for item in content {
-                    match item {
-                        UserContent::Text { text } => bytes = bytes.saturating_add(text.len()),
-                        UserContent::Image(img) => bytes = bytes.saturating_add(img.data.len()),
-                    }
-                }
-            }
-            Message::Assistant(asst) => {
-                for block in &asst.content {
-                    match block {
-                        ContentBlock::Text { text, .. } => {
-                            bytes = bytes.saturating_add(text.len());
-                        }
-                        ContentBlock::Thinking {
-                            thinking,
-                            signature,
-                            ..
-                        } => {
-                            bytes = bytes
-                                .saturating_add(thinking.len())
-                                .saturating_add(signature.as_deref().map_or(0, str::len));
-                        }
-                        ContentBlock::RedactedThinking { data } => {
-                            bytes = bytes.saturating_add(data.len());
-                        }
-                        ContentBlock::ToolCall {
-                            name,
-                            raw_arguments,
-                            arguments,
-                            ..
-                        } => {
-                            bytes = bytes.saturating_add(name.len());
-                            if !raw_arguments.is_empty() {
-                                bytes = bytes.saturating_add(raw_arguments.len());
-                            } else {
-                                bytes = bytes.saturating_add(json_encoded_byte_len(arguments));
-                            }
-                        }
-                    }
-                }
-            }
-            Message::ToolResult(tr) => {
-                bytes = bytes.saturating_add(tr.tool_name.len());
-                for item in &tr.content {
-                    match item {
-                        UserContent::Text { text } => bytes = bytes.saturating_add(text.len()),
-                        UserContent::Image(img) => bytes = bytes.saturating_add(img.data.len()),
-                    }
-                }
-            }
-        }
-    }
-    bytes
+    bytes.saturating_add(elfin_ir::messages_content_byte_size(&ctx.messages))
 }
 
 #[cfg(test)]
@@ -432,5 +377,27 @@ mod tests {
         assert_eq!(payload.certainty, "not_executed");
         assert_eq!(payload.retry, "safe");
         assert_eq!(payload.detail, serde_json::json!({"operation": "prepare"}));
+    }
+
+    #[test]
+    fn context_byte_size_tracks_tool_result_context_blocks() {
+        let make_ctx = |block: &str| Context {
+            system_prompt: Some("sys".to_string()),
+            messages: vec![Message::ToolResult(
+                elfin_ir::ToolResultMessage::new(
+                    "c1",
+                    "read_file",
+                    vec![UserContent::text("ok")],
+                    false,
+                    1,
+                )
+                .with_context_blocks(vec![block.to_string()]),
+            )],
+            tools: Vec::new(),
+            tool_choice: None,
+        };
+        let before = context_byte_size(&make_ctx(&"g".repeat(2048)));
+        let after = context_byte_size(&make_ctx(&"g".repeat(128)));
+        assert_eq!(before - after, 2048 - 128);
     }
 }

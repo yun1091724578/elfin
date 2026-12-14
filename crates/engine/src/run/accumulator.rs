@@ -299,6 +299,7 @@ fn count_blocks_text_chars<'a>(blocks: impl Iterator<Item = &'a ContentBlock>) -
         .map(|block| match block {
             ContentBlock::Text { text, .. } => text.chars().count(),
             ContentBlock::Thinking { thinking, .. } => thinking.chars().count(),
+            ContentBlock::ToolCall { raw_arguments, .. } => raw_arguments.chars().count(),
             _ => 0,
         })
         .fold(0usize, usize::saturating_add)
@@ -397,6 +398,28 @@ mod tests {
             &snap.content[2],
             ContentBlock::ToolCall { raw_arguments, .. } if raw_arguments == "{\"k\":1}"
         ));
-        assert_eq!(acc.streamed_text_chars(), "high-1024high-2048".len());
+        assert_eq!(
+            acc.streamed_text_chars(),
+            "high-1024high-2048{\"k\":1}".len()
+        );
+    }
+
+    #[test]
+    fn accumulator_counts_tool_call_raw_arguments_for_turn_withdrawn() {
+        let mut acc = PartialAccumulator::default();
+        acc.on_event(&AssistantMessageEvent::ToolCallStart {
+            content_index: 0,
+            id: "c1".to_string(),
+            name: "read_file".to_string(),
+        });
+        acc.on_event(&AssistantMessageEvent::ToolCallDelta {
+            content_index: 0,
+            delta: "{\"path\":\"src/lib.rs\"}".to_string(),
+            partial_arguments: Some(json!({ "path": "src/lib.rs" })),
+        });
+        assert_eq!(
+            acc.streamed_text_chars(),
+            "{\"path\":\"src/lib.rs\"}".chars().count()
+        );
     }
 }

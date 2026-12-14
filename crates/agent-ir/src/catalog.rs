@@ -4,11 +4,11 @@
 //! vendor presets, pricing, context windows, and compatibility profiles never drift across crates.
 //! Pure value/lookup module: zero I/O, zero async, zero HTTP/reqwest, zero Corin dependencies.
 
+pub use crate::net::{extract_safe_https_host, host_matches, is_safe_https_default_origin};
 use crate::types::ModelCost;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::OnceLock;
 
 const EMBEDDED_CATALOG_JSON: &str = include_str!("../../../catalog/models.json");
@@ -158,17 +158,6 @@ pub fn lookup_provider_preset(name: &str) -> Option<&'static ProviderPresetSpec>
         .find(|p| p.name.eq_ignore_ascii_case(trimmed))
 }
 
-/// Returns `true` when `host` equals `domain` or is a strict subdomain (`*.domain`),
-/// comparing case-insensitively.
-pub fn host_matches(host: &str, domain: &str) -> bool {
-    let h = host.trim().to_ascii_lowercase();
-    let d = domain.trim().to_ascii_lowercase();
-    if h.is_empty() || d.is_empty() {
-        return false;
-    }
-    h == d || (h.len() > d.len() && h.ends_with(&d) && h.as_bytes()[h.len() - d.len() - 1] == b'.')
-}
-
 /// Look up a declarative provider preset whose `official_hosts` matches `host`
 /// (exact host or subdomain match).
 pub fn lookup_provider_by_host(host: &str) -> Option<&'static ProviderPresetSpec> {
@@ -197,160 +186,6 @@ pub fn lookup_provider_by_model(model: &str) -> Option<&'static ProviderPresetSp
     })
 }
 
-fn is_valid_hostname(host: &str) -> bool {
-    if host.is_empty() || host.len() > 253 || host.starts_with('.') || host.ends_with('.') {
-        return false;
-    }
-    for label in host.split('.') {
-        if label.is_empty()
-            || label.len() > 63
-            || label.starts_with('-')
-            || label.ends_with('-')
-            || !label
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        {
-            return false;
-        }
-    }
-    true
-}
-
-fn is_whatwg_numeric_label(label: &str) -> bool {
-    if label.is_empty() {
-        return false;
-    }
-    if label.bytes().all(|b| b.is_ascii_digit()) {
-        return true;
-    }
-    if let Some(hex) = label
-        .strip_prefix("0x")
-        .or_else(|| label.strip_prefix("0X"))
-    {
-        return hex.is_empty() || hex.bytes().all(|b| b.is_ascii_hexdigit());
-    }
-    false
-}
-
-fn is_forbidden_ipv4(ip: Ipv4Addr) -> bool {
-    ip.is_loopback()
-        || ip.octets()[0] == 0
-        || ip.is_link_local()
-        || ip.is_broadcast()
-        || ip.is_multicast()
-}
-
-fn is_forbidden_ipv6(ip: Ipv6Addr) -> bool {
-    if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {
-        return true;
-    }
-    if (ip.segments()[0] & 0xffc0) == 0xfe80 {
-        return true;
-    }
-    if let Some(v4) = ip.to_ipv4_mapped().or_else(|| ip.to_ipv4()) {
-        if is_forbidden_ipv4(v4) {
-            return true;
-        }
-    }
-    false
-}
-
-/// Extract the canonical lowercase host from `base_url` ONLY when it is a safe default-origin
-/// HTTPS URL suitable for ambient credential lookup (`N1`/`N2` SSOT across `elfin-ir`,
-/// `elfin-provider`, `elfin-cli`, and `elfin-eval`):
-/// - requires canonical `https://` scheme on default port (implicit or `:443`);
-/// - rejects whitespace, control characters, BOM, backslashes, URL fragments (`#`),
-///   query-before-host (`https://?host`), and embedded userinfo (`@`, including `https://@host`);
-/// - rejects trailing DNS root dot (`api.openai.com.`), `localhost`, and `*.localhost`;
-/// - parses bracketed IPv6 strictly via [`Ipv6Addr`] and rejects loopback (`::1`), unspecified
-///   (`::`), link-local (`fe80::/10`), multicast, and IPv4-mapped/compatible forbidden addresses;
-/// - parses IPv4 strictly via [`Ipv4Addr`], rejects WHATWG numeric IPv4 shorthands (decimal
-///   `2130706433`, hex `0x7f000001`, octal `0177.0.0.1`, 2/3-part `127.1` / `127.0.1`), and
-///   rejects loopback (`127.0.0.0/8`), unspecified (`0.0.0.0/8`), link-local (`169.254.0.0/16`),
-///   broadcast, and multicast addresses.
-pub fn extract_safe_https_host(base_url: &str) -> Option<String> {
-    if base_url.is_empty()
-        || base_url
-            .chars()
-            .any(|c| c.is_whitespace() || c.is_control() || c == '\u{FEFF}')
-        || base_url.contains('#')
-        || base_url.contains('\\')
-    {
-        return None;
-    }
-    let prefix = base_url.get(..8)?;
-    if !prefix.eq_ignore_ascii_case("https://") {
-        return None;
-    }
-    let rest = &base_url[8..];
-    if rest.is_empty() || rest.starts_with('/') || rest.starts_with('?') {
-        return None;
-    }
-    let authority_end = rest.find(['/', '?']).unwrap_or(rest.len());
-    let authority = &rest[..authority_end];
-    if authority.is_empty() || authority.contains('@') {
-        return None;
-    }
-
-    let (host, port_opt) = if let Some(after_open) = authority.strip_prefix('[') {
-        let close = after_open.find(']')?;
-        let ipv6_raw = &after_open[..close];
-        let ipv6: Ipv6Addr = ipv6_raw.parse().ok()?;
-        if is_forbidden_ipv6(ipv6) {
-            return None;
-        }
-        let trailing = &after_open[close + 1..];
-        let port = if trailing.is_empty() {
-            None
-        } else {
-            Some(trailing.strip_prefix(':')?)
-        };
-        (format!("[{ipv6}]"), port)
-    } else {
-        if authority.contains('[') || authority.contains(']') {
-            return None;
-        }
-        let (host_raw, port) = if let Some((h, p)) = authority.split_once(':') {
-            if p.contains(':') {
-                return None;
-            }
-            (h, Some(p))
-        } else {
-            (authority, None)
-        };
-        if !is_valid_hostname(host_raw) {
-            return None;
-        }
-        let host = host_raw.to_ascii_lowercase();
-        if host == "localhost" || host.ends_with(".localhost") {
-            return None;
-        }
-        if let Ok(ipv4) = host.parse::<Ipv4Addr>() {
-            if is_forbidden_ipv4(ipv4) {
-                return None;
-            }
-            (ipv4.to_string(), port)
-        } else if host.rsplit('.').next().is_some_and(is_whatwg_numeric_label) {
-            return None;
-        } else {
-            (host, port)
-        }
-    };
-
-    if let Some(port_str) = port_opt {
-        if port_str != "443" {
-            return None;
-        }
-    }
-    Some(host)
-}
-
-/// Returns `true` only when `base_url` uses canonical HTTPS on the standard port (443 or implicit)
-/// without embedded URL credentials (`user:pass@`), making it safe for ambient env-var key lookup.
-pub fn is_safe_https_default_origin(base_url: &str) -> bool {
-    extract_safe_https_host(base_url).is_some()
-}
-
 /// Returns `true` when `base_url` uses a safe default HTTPS origin whose host matches one of
 /// `spec.official_hosts` (exact host or subdomain match).
 pub fn matches_official_host(spec: &ProviderPresetSpec, base_url: &str) -> bool {
@@ -362,16 +197,79 @@ pub fn matches_official_host(spec: &ProviderPresetSpec, base_url: &str) -> bool 
         .any(|allowed| host_matches(&host, allowed))
 }
 
+fn find_exact_known_model(id: &str) -> Option<&'static KnownModelSpec> {
+    catalog()
+        .models
+        .iter()
+        .find(|spec| spec.id.eq_ignore_ascii_case(id))
+}
+
+fn strip_dated_model_suffix(id: &str) -> Option<&str> {
+    let b = id.as_bytes();
+    let n = b.len();
+    // `-YYYYMMDD` (e.g. `claude-sonnet-4-5-20250929`, `gpt-5-20250807`)
+    if n > 9 && b[n - 9] == b'-' && b[n - 8..].iter().all(u8::is_ascii_digit) {
+        return Some(&id[..n - 9]);
+    }
+    // `-YYYY-MM-DD` (e.g. `gpt-4o-2024-08-06`, `gpt-4.1-2025-04-14`)
+    if n > 11
+        && b[n - 11] == b'-'
+        && b[n - 10..n - 6].iter().all(u8::is_ascii_digit)
+        && b[n - 6] == b'-'
+        && b[n - 5..n - 3].iter().all(u8::is_ascii_digit)
+        && b[n - 3] == b'-'
+        && b[n - 2..].iter().all(u8::is_ascii_digit)
+    {
+        return Some(&id[..n - 11]);
+    }
+    None
+}
+
+fn lookup_known_model_normalized(candidate: &str) -> Option<&'static KnownModelSpec> {
+    if candidate.is_empty() {
+        return None;
+    }
+    if let Some(spec) = find_exact_known_model(candidate) {
+        return Some(spec);
+    }
+    let without_tag = candidate
+        .split_once(':')
+        .map_or(candidate, |(base, _)| base);
+    if without_tag != candidate {
+        if let Some(spec) = find_exact_known_model(without_tag) {
+            return Some(spec);
+        }
+    }
+    if let Some(undated) = strip_dated_model_suffix(without_tag) {
+        if let Some(spec) = find_exact_known_model(undated) {
+            return Some(spec);
+        }
+    }
+    None
+}
+
 /// Look up catalog metadata for a known model ID (case-insensitive).
+///
+/// Exact matches always have highest priority. When an exact match is not found, retries on:
+/// 1. the suffix after the first `/` for OpenRouter-style `provider/model` identifiers
+///    (e.g. `openai/gpt-5`, `anthropic/claude-sonnet-4-5`);
+/// 2. stripping trailing variant tags (e.g. `:free`) and/or dated snapshot suffixes
+///    (`-YYYYMMDD`, `-YYYY-MM-DD`).
 pub fn lookup_known_model(model_id: &str) -> Option<&'static KnownModelSpec> {
     let trimmed = model_id.trim();
     if trimmed.is_empty() {
         return None;
     }
-    catalog()
-        .models
-        .iter()
-        .find(|spec| spec.id.eq_ignore_ascii_case(trimmed))
+    if let Some(spec) = find_exact_known_model(trimmed) {
+        return Some(spec);
+    }
+    if let Some((_, after_slash)) = trimmed.split_once('/') {
+        let suffix = after_slash.trim();
+        if let Some(spec) = lookup_known_model_normalized(suffix) {
+            return Some(spec);
+        }
+    }
+    lookup_known_model_normalized(trimmed)
 }
 
 /// Resolve default `max_tokens` for a model ID using the catalog, falling back to `16_384`
@@ -533,9 +431,9 @@ mod tests {
             "https://my-gateway.internal/v1",
             "https://llm.corp.local/v1",
             "https://gateway-01.corp.example/v1",
-            "https://10.0.0.5/v1",
-            "https://[2001:db8::1]/v1",
-            "https://[2001:db8::1]:443/v1",
+            "https://1.1.1.1/v1",
+            "https://[2606:4700:4700::1111]/v1",
+            "https://[2606:4700:4700::1111]:443/v1",
         ] {
             assert!(
                 is_safe_https_default_origin(allowed),
@@ -565,7 +463,11 @@ mod tests {
             "https://LOCALHOST/v1",
             "https://api.localhost/v1",
             "https://localhost./v1",
-            // IPv4 loopback, unspecified (0.0.0.0/8), link-local (169.254.0.0/16), broadcast.
+            // Non-public IPv4 (RFC 1918, CGNAT, loopback, unspecified, link-local, broadcast).
+            "https://10.0.0.5/v1",
+            "https://172.16.0.1/v1",
+            "https://192.168.1.1/v1",
+            "https://100.64.0.1/v1",
             "https://127.0.0.1/v1",
             "https://127.0.0.1:443/v1",
             "https://127.255.255.254/v1",
@@ -577,26 +479,30 @@ mod tests {
             "https://2130706433/v1",
             "https://0x7f000001/v1",
             "https://0X7F000001/v1",
+            "https://0x7f.1/v1",
             "https://0177.0.0.1/v1",
             "https://0x7f.0.0.1/v1",
             "https://127.1/v1",
             "https://127.0.1/v1",
             "https://169.254.43518/v1",
             "https://0/v1",
-            // Malformed and forbidden IPv6 (loopback, unspecified, link-local, IPv4-mapped).
+            // Malformed and non-public IPv6 (loopback, unspecified, ULA, doc, link-local, mapped).
             "https://[::1::1]/v1",
             "https://[::1]/v1",
             "https://[0:0:0:0:0:0:0:1]/v1",
             "https://[::]/v1",
+            "https://[fc00::1]/v1",
             "https://[fe80::1]/v1",
             "https://[febf::1]/v1",
+            "https://[2001:db8::1]/v1",
+            "https://[2001:db8::1]:443/v1",
             "https://[::ffff:127.0.0.1]/v1",
             "https://[::ffff:7f00:1]/v1",
             "https://[::ffff:169.254.169.254]/v1",
             "https://[::ffff:0.0.0.0]/v1",
             "https://[::127.0.0.1]/v1",
             "https://[fe80::1%25eth0]/v1",
-            "https://[2001:db8::1]:8443/v1",
+            "https://[2606:4700:4700::1111]:8443/v1",
         ] {
             assert!(
                 !is_safe_https_default_origin(rejected),
@@ -609,6 +515,48 @@ mod tests {
             extract_safe_https_host("https://API.DeepSeek.com:443/v1"),
             Some("api.deepseek.com".to_string())
         );
+    }
+
+    #[test]
+    fn lookup_known_model_resolves_openrouter_prefixed_tagged_and_dated_ids() {
+        let gpt5 = lookup_known_model("openai/gpt-5").expect("openai/gpt-5");
+        assert_eq!(gpt5.id, "gpt-5");
+        assert!(gpt5.reasoning);
+        assert_eq!(gpt5.context_window, 400_000);
+
+        let sonnet =
+            lookup_known_model("anthropic/claude-sonnet-4-5").expect("anthropic/claude-sonnet-4-5");
+        assert_eq!(sonnet.id, "claude-sonnet-4-5");
+        assert_eq!(sonnet.max_tokens, 64_000);
+
+        // OpenRouter `:free` tag and dated snapshot suffixes resolve cleanly.
+        assert_eq!(
+            lookup_known_model("openai/gpt-5:free").map(|m| m.id.as_str()),
+            Some("gpt-5")
+        );
+        assert_eq!(
+            lookup_known_model("anthropic/claude-sonnet-4-5-20250929").map(|m| m.id.as_str()),
+            Some("claude-sonnet-4-5")
+        );
+        assert_eq!(
+            lookup_known_model("openai/gpt-4o-2024-08-06:free").map(|m| m.id.as_str()),
+            Some("gpt-4o")
+        );
+        assert_eq!(
+            lookup_known_model("deepseek-chat:free").map(|m| m.id.as_str()),
+            Some("deepseek-chat")
+        );
+        // Exact catalog entry always wins over suffix stripping.
+        assert_eq!(
+            lookup_known_model("claude-sonnet-4-20250514").map(|m| m.id.as_str()),
+            Some("claude-sonnet-4-20250514")
+        );
+        assert_eq!(
+            lookup_known_model("anthropic/claude-sonnet-4-20250514").map(|m| m.id.as_str()),
+            Some("claude-sonnet-4-20250514")
+        );
+        assert!(lookup_known_model("openai/").is_none());
+        assert!(lookup_known_model("unknown/nonexistent-model").is_none());
     }
 
     #[test]

@@ -8,8 +8,9 @@ use elfin_sandbox::{
     build_bwrap_args, cleanup_workspace_acls, is_public_ip, render_sbpl_profile, BrokerEnvExport,
     BrokerTransportFuture, BrokerUpstreamRequest, BrokerUpstreamResponse, BrokerUpstreamTransport,
     BwrapLaunchSpec, CredentialPreset, CredentialRoute, EgressProxyPolicy, HostEgressProxy,
-    InPlaceSandboxConfig, ProductionDnsResolver, ResolveFuture, SeatbeltPolicySpec,
-    SensitiveTarget, SensitiveTargetKind, ToolBoundary, UpstreamResolver, BROKER_REDACTED_MARKER,
+    InPlaceSandboxConfig, ProductionDnsResolver, ResolveFuture, SandboxError, SandboxPlugin,
+    SeatbeltPolicySpec, SensitiveTarget, SensitiveTargetKind, ToolBoundary, UpstreamResolver,
+    WorkspaceGitKind, BROKER_REDACTED_MARKER,
 };
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -297,7 +298,7 @@ async fn credential_broker_injects_secret_blocks_bad_tokens_and_redacts_reflecte
         .into_bytes(),
     });
 
-    let resolver =
+    let resolver: Arc<dyn UpstreamResolver> =
         StaticResolver::allow_local("api.github.com", "140.82.121.6:443".parse().unwrap());
     let policy = EgressProxyPolicy::new().with_credential_route(route);
     let proxy = HostEgressProxy::start_with_hooks(
@@ -353,10 +354,11 @@ async fn credential_broker_injects_secret_blocks_bad_tokens_and_redacts_reflecte
     .await;
     assert!(unknown.starts_with("HTTP/1.1 404 Not Found"), "{unknown}");
 
-    // 4. Path traversal -> 400.
+    // 4. Path traversal (including P1 #7 WHATWG `\t` tab traversal) -> 400.
     for bad_path in [
         "/broker/github/../secret",
         "/broker/github/%2e%2e/secret",
+        "/broker/github/.\t./tenant-b/secrets",
         "/broker/github//evil.com/x",
         "/broker/github/@evil.com/x",
     ] {
@@ -366,14 +368,30 @@ async fn credential_broker_injects_secret_blocks_bad_tokens_and_redacts_reflecte
         let resp = send_raw_http(proxy.listen_addr(), req.as_bytes()).await;
         assert!(
             resp.starts_with("HTTP/1.1 400 Bad Request"),
-            "path={bad_path} {resp}"
+            "path={bad_path:?} {resp}"
         );
     }
     assert!(transport.take_recorded().is_empty());
 
-    // 5. Valid placeholder token via Bearer -> injects real secret, strips placeholder, scrubs echoed secret!
+    // 4b. Duplicate Host header -> 400.
+    let dup_host = send_raw_http(
+        proxy.listen_addr(),
+        format!(
+            "GET /broker/github/user HTTP/1.1\r\nHost: 127.0.0.1\r\nHost: evil.example\r\nX-Elfin-Broker-Token: {placeholder}\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .await;
+    assert!(
+        dup_host.starts_with("HTTP/1.1 400 Bad Request"),
+        "{dup_host}"
+    );
+    assert!(transport.take_recorded().is_empty());
+
+    // 5. Valid placeholder token via Bearer + client `Accept-Encoding: gzip` -> strips gzip,
+    //    forces `Accept-Encoding: identity`, injects real secret, strips placeholder, scrubs echoed secret!
     let ok_req = format!(
-        "GET /broker/github/user?tab=repos HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {placeholder}\r\nX-Elfin-Broker-Token: {placeholder}\r\nX-Custom-Client: keep-me\r\n\r\n"
+        "GET /broker/github/user?tab=repos HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept-Encoding: gzip, br\r\nAuthorization: Bearer {placeholder}\r\nX-Elfin-Broker-Token: {placeholder}\r\nX-Custom-Client: keep-me\r\n\r\n"
     );
     let ok_resp = send_raw_http(proxy.listen_addr(), ok_req.as_bytes()).await;
     assert!(ok_resp.starts_with("HTTP/1.1 200 OK"), "{ok_resp}");
@@ -395,6 +413,14 @@ async fn credential_broker_injects_secret_blocks_bad_tokens_and_redacts_reflecte
     let recorded = transport.take_recorded();
     assert_eq!(recorded.len(), 1);
     assert_eq!(recorded[0].url, "https://api.github.com/user?tab=repos");
+    // P0 #1 (a): Client `Accept-Encoding: gzip, br` stripped and replaced with `identity`.
+    let ae_vals: Vec<&str> = recorded[0]
+        .headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("accept-encoding"))
+        .map(|(_, v)| v.as_str())
+        .collect();
+    assert_eq!(ae_vals, vec!["identity"], "{:?}", recorded[0].headers);
     assert!(recorded[0]
         .headers
         .iter()
@@ -447,11 +473,116 @@ async fn credential_broker_injects_secret_blocks_bad_tokens_and_redacts_reflecte
     app.close().await;
 }
 
+#[tokio::test]
+async fn broker_rejects_compressed_upstream_handles_100_continue_and_scrubs_large_bodies() {
+    let app = App::new();
+    let real_secret = "ghp_CompressedBypassSecretToken99999!";
+
+    // 1. P0 #1 (b): Upstream returning `Content-Encoding: gzip` MUST fail closed with 502 and ZERO secret bytes!
+    let gzip_transport = RecordingBrokerTransport::new(BrokerUpstreamResponse {
+        status: 200,
+        reason: "OK".into(),
+        headers: vec![
+            ("Content-Type".into(), "application/json".into()),
+            ("Content-Encoding".into(), "gzip".into()),
+        ],
+        body: format!("simulated-gzip-payload-with-{real_secret}").into_bytes(),
+    });
+    let resolver: Arc<dyn UpstreamResolver> =
+        StaticResolver::allow_local("api.github.com", "140.82.121.6:443".parse().unwrap());
+    let policy = EgressProxyPolicy::new().with_credential_route(CredentialRoute::new(
+        "github",
+        "https://api.github.com",
+        "Authorization",
+        "Bearer ",
+        SecretString::new(real_secret),
+    ));
+    let proxy = HostEgressProxy::start_with_hooks(
+        policy.clone(),
+        app.root_fiber(),
+        None,
+        Arc::clone(&resolver),
+        Some(Arc::clone(&gzip_transport) as Arc<dyn BrokerUpstreamTransport>),
+    )
+    .await
+    .unwrap();
+    let ph = proxy.broker_placeholder("github").unwrap().to_string();
+
+    let resp = send_raw_http(
+        proxy.listen_addr(),
+        format!(
+            "GET /broker/github/user HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept-Encoding: gzip\r\nX-Elfin-Broker-Token: {ph}\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .await;
+    assert!(resp.starts_with("HTTP/1.1 502 Bad Gateway"), "{resp}");
+    assert!(
+        resp.contains("X-Elfin-Sandbox-Block: broker_compressed_response_rejected"),
+        "{resp}"
+    );
+    assert!(!resp.contains(real_secret), "secret leaked in 502: {resp}");
+    assert!(!resp.contains("simulated-gzip-payload"), "{resp}");
+    assert_eq!(proxy.stats().broker_requests_denied, 1);
+    assert_eq!(proxy.stats().broker_requests_allowed, 0);
+    proxy.shutdown();
+
+    // 2. P2: `Expect: 100-continue` replies `100 Continue`, strips `Expect` upstream, and large
+    //    (> 64 KiB) upstream body redaction runs cleanly offloaded on blocking I/O pool!
+    let large_body = format!("{}{real_secret}{}", "x".repeat(70_000), "y".repeat(4_096));
+    let large_transport = RecordingBrokerTransport::new(BrokerUpstreamResponse {
+        status: 200,
+        reason: "OK".into(),
+        headers: vec![("Content-Type".into(), "text/plain".into())],
+        body: large_body.into_bytes(),
+    });
+    let proxy2 = HostEgressProxy::start_with_hooks(
+        policy,
+        app.root_fiber(),
+        None,
+        resolver,
+        Some(Arc::clone(&large_transport) as Arc<dyn BrokerUpstreamTransport>),
+    )
+    .await
+    .unwrap();
+    let ph2 = proxy2.broker_placeholder("github").unwrap().to_string();
+
+    let mut stream = TcpStream::connect(proxy2.listen_addr()).await.unwrap();
+    let head = format!(
+        "POST /broker/github/upload HTTP/1.1\r\nHost: 127.0.0.1\r\nExpect: 100-continue\r\nContent-Length: 11\r\nX-Elfin-Broker-Token: {ph2}\r\n\r\n"
+    );
+    stream.write_all(head.as_bytes()).await.unwrap();
+    stream.flush().await.unwrap();
+    let mut interim = [0u8; 25];
+    stream.read_exact(&mut interim).await.unwrap();
+    assert_eq!(&interim, b"HTTP/1.1 100 Continue\r\n\r\n");
+
+    stream.write_all(b"hello-world").await.unwrap();
+    stream.flush().await.unwrap();
+    let mut final_buf = Vec::new();
+    stream.read_to_end(&mut final_buf).await.unwrap();
+    let final_str = String::from_utf8_lossy(&final_buf);
+    assert!(final_str.starts_with("HTTP/1.1 200 OK"), "{final_str}");
+    assert!(!final_str.contains(real_secret));
+    assert!(final_str.contains(BROKER_REDACTED_MARKER));
+
+    let rec = large_transport.take_recorded();
+    assert_eq!(rec.len(), 1);
+    assert_eq!(rec[0].body, b"hello-world");
+    assert!(!rec[0]
+        .headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("expect")));
+
+    proxy2.shutdown();
+    app.close().await;
+}
+
 #[test]
 fn cross_os_linux_bwrap_and_macos_sbpl_loopback_proxy_specs() {
     let bwrap = build_bwrap_args(&BwrapLaunchSpec {
         workspace_root: PathBuf::from("/home/dev/ws"),
-        workspace_git_dir_exists: true,
+        workspace_git: WorkspaceGitKind::Directory,
         private_tmp: PathBuf::from("/tmp/sbx/tmp"),
         denied_file_sentinel: PathBuf::from("/tmp/sbx/denied_file"),
         denied_dir_sentinel: PathBuf::from("/tmp/sbx/denied_dir"),
@@ -505,7 +636,7 @@ fn cross_os_linux_bwrap_and_macos_sbpl_loopback_proxy_specs() {
 
     let sbpl = render_sbpl_profile(&SeatbeltPolicySpec {
         workspace_root: PathBuf::from("/Users/dev/ws"),
-        workspace_git_dir_exists: true,
+        workspace_git: WorkspaceGitKind::Directory,
         private_tmp: PathBuf::from("/private/tmp/sbx"),
         home_dir: Some(PathBuf::from("/Users/dev")),
         toolchain_dirs: vec![PathBuf::from("/Users/dev/.cargo")],
@@ -567,7 +698,8 @@ async fn windows_live_loopback_probe_strict_fail_closed_and_advisory_proxy_env_i
             CredentialPreset::Github.default_credential_route(SecretString::new(real_secret)),
         );
 
-    // 2. If unelevated & non-exempt, strict LoopbackProxy MUST fail closed with CheckNetIsolation guidance.
+    // 2. If unelevated & non-exempt, strict LoopbackProxy MUST fail closed with structured
+    //    `SandboxError::WindowsLoopbackExemptionRequired` containing CheckNetIsolation guidance.
     if !exempt {
         let strict_err = ToolBoundary::open_in_place_with_proxy(
             InPlaceSandboxConfig::new(ws.clone()),
@@ -578,16 +710,25 @@ async fn windows_live_loopback_probe_strict_fail_closed_and_advisory_proxy_env_i
         .err()
         .expect("strict LoopbackProxy must fail closed when non-exempt");
         assert!(
-            strict_err.contains(&format!("CheckNetIsolation LoopbackExempt -a -p={sid_str}")),
-            "{strict_err}"
+            matches!(
+                &strict_err,
+                SandboxError::WindowsLoopbackExemptionRequired { sid, command, .. }
+                    if sid == &sid_str && command == &format!("CheckNetIsolation LoopbackExempt -a -p={sid_str}")
+            ),
+            "expected structured WindowsLoopbackExemptionRequired, got {strict_err:?}"
+        );
+        let strict_msg = strict_err.to_string();
+        assert!(
+            strict_msg.contains(&format!("CheckNetIsolation LoopbackExempt -a -p={sid_str}")),
+            "{strict_msg}"
         );
         assert!(
-            strict_err.contains("--sandbox-enable-loopback"),
-            "{strict_err}"
+            strict_msg.contains("--sandbox-enable-loopback"),
+            "{strict_msg}"
         );
         assert!(
-            strict_err.contains("--sandbox-allow-advisory-proxy"),
-            "{strict_err}"
+            strict_msg.contains("--sandbox-allow-advisory-proxy"),
+            "{strict_msg}"
         );
     }
 
@@ -598,6 +739,27 @@ async fn windows_live_loopback_probe_strict_fail_closed_and_advisory_proxy_env_i
     let boundary = ToolBoundary::open_in_place_with_proxy(cfg, policy, app.root_fiber())
         .await
         .expect("advisory LoopbackProxy must open cleanly");
+
+    // Verify `ToolBoundary::remote` forwards proxy + `ELFIN_BROKER_*` vars into shell_env_allowlist.
+    let remote_cfg = boundary.remote(elfin_tools::ToolsPluginConfig::default());
+    assert!(
+        remote_cfg
+            .tools
+            .shell_env_allowlist
+            .iter()
+            .any(|v| v == "HTTP_PROXY"),
+        "{:?}",
+        remote_cfg.tools.shell_env_allowlist
+    );
+    assert!(
+        remote_cfg
+            .tools
+            .shell_env_allowlist
+            .iter()
+            .any(|v| v == "ELFIN_BROKER_*"),
+        "{:?}",
+        remote_cfg.tools.shell_env_allowlist
+    );
 
     let report = boundary.status_report();
     if !exempt {
@@ -613,7 +775,10 @@ async fn windows_live_loopback_probe_strict_fail_closed_and_advisory_proxy_env_i
     } else {
         assert_eq!(report.enforcement, SandboxEnforcementLevel::Full);
         assert!(report.network_isolated);
-        assert!(report.gaps.is_empty());
+        assert_eq!(
+            report.gaps,
+            vec!["windows_loopback_exemption_all_ports".to_string()]
+        );
     }
 
     let proxy_addr = boundary.proxy_addr().expect("proxy addr present");
@@ -679,8 +844,12 @@ async fn windows_live_loopback_probe_strict_fail_closed_and_advisory_proxy_env_i
     );
 
     assert!(boundary.proxy_stats().is_some());
-    boundary.shutdown();
-    drop(boundary);
+    let plugin = SandboxPlugin::new(Arc::new(boundary));
+    let _sbx_fiber = app
+        .plugin(Arc::new(plugin.clone()), corin::core::Config::Null)
+        .await
+        .expect("mount SandboxPlugin");
+    assert!(plugin.boundary().is_some());
     app.close().await;
 
     let _ = cleanup_workspace_acls(&ws);

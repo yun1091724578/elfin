@@ -65,8 +65,10 @@ pub(crate) async fn release_session_resources(
             )
             .await,
         );
-    }
-    if supports(APPROVAL_SERVICE_KEY, "clear_session_rules") {
+    } else if supports(APPROVAL_SERVICE_KEY, "clear_session_rules") {
+        // Legacy fallback only when permission@1 is not mounted; under ADR 0005,
+        // permission@1 is the sole session-rule store and approval@1 is stateless
+        // (with approval@1::clear_session_rules denied by host RBAC).
         let client = crate::policy::ApprovalContractClient::new(ctx).with_options(options());
         record(
             settle(

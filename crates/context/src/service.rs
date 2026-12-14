@@ -171,23 +171,7 @@ async fn prepare_with_policy(
     req: ContextPrepareRequest,
     cancel: &CancelToken,
 ) -> ContextResult<ContextPrepareResponse> {
-    let view = ContextView {
-        session_id: &req.session_id,
-        run_id: &req.run_id,
-        turn: req.turn,
-        model_alias: req.model_alias.as_deref(),
-        model_context_window: req.model_context_window,
-        model_max_output_tokens: req.model_max_output_tokens,
-        system_prompt: req.system_prompt.as_deref(),
-        messages: &req.messages,
-        compaction_checkpoint: req.compaction_checkpoint.as_ref(),
-        tools: &req.tools,
-        tool_choice: req.tool_choice.as_ref(),
-        compaction_level: req.compaction_level,
-        usage_checkpoint: req.usage_checkpoint.as_ref(),
-        ctx: plugin_ctx,
-        cancel,
-    };
+    let view = ContextView::from_request(&req, plugin_ctx, cancel);
     let prepared = policy.prepare_context(view).await?;
     Ok(to_prepare_response(prepared))
 }
@@ -198,24 +182,7 @@ async fn on_overflow_with_policy(
     req: ContextOverflowRequest,
     cancel: &CancelToken,
 ) -> ContextResult<ContextOverflowResponse> {
-    let p = &req.prepare;
-    let view = ContextView {
-        session_id: &p.session_id,
-        run_id: &p.run_id,
-        turn: p.turn,
-        model_alias: p.model_alias.as_deref(),
-        model_context_window: p.model_context_window,
-        model_max_output_tokens: p.model_max_output_tokens,
-        system_prompt: p.system_prompt.as_deref(),
-        messages: &p.messages,
-        compaction_checkpoint: p.compaction_checkpoint.as_ref(),
-        tools: &p.tools,
-        tool_choice: p.tool_choice.as_ref(),
-        compaction_level: p.compaction_level,
-        usage_checkpoint: p.usage_checkpoint.as_ref(),
-        ctx: plugin_ctx,
-        cancel,
-    };
+    let view = ContextView::from_request(&req.prepare, plugin_ctx, cancel);
     let prepared = policy.on_context_overflow(view, req.attempt).await?;
     Ok(ContextOverflowResponse {
         prepared: prepared.map(to_prepare_response),
@@ -228,23 +195,7 @@ async fn compact_with_policy(
     req: ContextPrepareRequest,
     cancel: &CancelToken,
 ) -> ContextResult<ContextOverflowResponse> {
-    let view = ContextView {
-        session_id: &req.session_id,
-        run_id: &req.run_id,
-        turn: req.turn,
-        model_alias: req.model_alias.as_deref(),
-        model_context_window: req.model_context_window,
-        model_max_output_tokens: req.model_max_output_tokens,
-        system_prompt: req.system_prompt.as_deref(),
-        messages: &req.messages,
-        compaction_checkpoint: req.compaction_checkpoint.as_ref(),
-        tools: &req.tools,
-        tool_choice: req.tool_choice.as_ref(),
-        compaction_level: req.compaction_level,
-        usage_checkpoint: req.usage_checkpoint.as_ref(),
-        ctx: plugin_ctx,
-        cancel,
-    };
+    let view = ContextView::from_request(&req, plugin_ctx, cancel);
     let prepared = policy.compact_context(view).await?;
     Ok(ContextOverflowResponse {
         prepared: prepared.map(to_prepare_response),

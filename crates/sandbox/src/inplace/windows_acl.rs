@@ -10,10 +10,11 @@
 //! - Explicitly checks existing DACLs before mutating so repeated runs take an O(1) fast-path skip.
 
 use super::policy::{
-    is_drive_or_fs_root, is_sensitive_or_home_secret, is_user_home_root, is_windows_system_root,
-    workspace_identity_hex, SensitivePathScanner, SensitiveTarget, SensitiveTargetKind,
+    encode_hex_lower, inspect_workspace_git, is_drive_or_fs_root, is_sensitive_or_home_secret,
+    is_user_home_root, is_windows_system_root, workspace_identity_hex, SensitivePathScanner,
+    SensitiveTarget, SensitiveTargetKind, WorkspaceGitKind,
 };
-use elfin_fs::strip_verbatim_prefix;
+use elfin_fs::{strip_verbatim_prefix, user_home_dir};
 use elfin_ir::SensitivePathPolicy;
 use std::ffi::{c_void, OsStr};
 use std::io;
@@ -147,6 +148,13 @@ pub fn fill_os_random(buf: &mut [u8]) -> io::Result<()> {
     Ok(())
 }
 
+/// Generate a 128-bit lowercase hexadecimal CSPRNG token via Windows CNG (`BCryptGenRandom`).
+pub fn random_hex_128() -> io::Result<String> {
+    let mut raw = [0u8; 16];
+    fill_os_random(&mut raw)?;
+    Ok(encode_hex_lower(&raw))
+}
+
 /// Encode an `OsStr` as NUL-terminated UTF-16, rejecting embedded NUL code units.
 pub fn encode_wide(s: impl AsRef<OsStr>) -> io::Result<Vec<u16>> {
     let mut out: Vec<u16> = s.as_ref().encode_wide().collect();
@@ -262,10 +270,18 @@ pub fn derive_appcontainer_sid(profile_name: &str) -> io::Result<OwnedSid> {
     Ok(OwnedSid(sid))
 }
 
+/// Describes whether an ACL call modified the target DACL and whether it newly added
+/// `SE_DACL_PROTECTED` (so rollback never strips pre-existing user DACL protection).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AclMutation {
+    pub modified: bool,
+    pub added_dacl_protection: bool,
+}
+
 /// Tracks newly added ACEs during setup and rolls them back in reverse order unless committed.
 pub struct AclRollbackGuard {
     sid: PSID,
-    touched: Vec<PathBuf>,
+    touched: Vec<(PathBuf, bool)>,
     committed: bool,
 }
 
@@ -279,7 +295,13 @@ impl AclRollbackGuard {
     }
 
     pub fn record(&mut self, path: PathBuf) {
-        self.touched.push(path);
+        self.touched.push((path, false));
+    }
+
+    pub fn record_mutation(&mut self, path: PathBuf, mutation: AclMutation) {
+        if mutation.modified {
+            self.touched.push((path, mutation.added_dacl_protection));
+        }
     }
 
     pub fn commit(mut self) {
@@ -292,10 +314,32 @@ impl Drop for AclRollbackGuard {
         if self.committed {
             return;
         }
-        for path in self.touched.iter().rev() {
-            let _ = revoke_sid_aces(path, self.sid);
+        for (path, restore_unprotected) in self.touched.iter().rev() {
+            let _ = revoke_sid_aces_with_protection(path, self.sid, *restore_unprotected);
         }
     }
+}
+
+fn query_file_dacl(wide_path: &[u16]) -> io::Result<(*mut ACL, LocalBuffer)> {
+    let mut dacl: *mut ACL = null_mut();
+    let mut sd: *mut c_void = null_mut();
+    // SAFETY: `wide_path` is NUL-terminated; `sd` owns `dacl` and is freed via `LocalBuffer`.
+    let status = unsafe {
+        GetNamedSecurityInfoW(
+            wide_path.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            null_mut(),
+            null_mut(),
+            &mut dacl,
+            null_mut(),
+            &mut sd,
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return Err(io::Error::from_raw_os_error(status as i32));
+    }
+    Ok((dacl, LocalBuffer(sd)))
 }
 
 /// Apply an idempotent explicit `GRANT_ACCESS` ACE for `sid` on `path`.
@@ -308,32 +352,12 @@ pub fn ensure_allow_ace(path: &Path, sid: PSID, mask: u32, inheritance: u32) -> 
         ));
     }
     let wide_path = encode_wide(strip_verbatim_prefix(path))?;
-    let mut dacl: *mut ACL = null_mut();
-    let mut sd: *mut c_void = null_mut();
-    // SAFETY: `wide_path` is NUL-terminated; `sd` is freed via `LocalBuffer`.
-    let status = unsafe {
-        GetNamedSecurityInfoW(
-            wide_path.as_ptr(),
-            SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION,
-            null_mut(),
-            null_mut(),
-            &mut dacl,
-            null_mut(),
-            &mut sd,
-        )
-    };
-    if status != ERROR_SUCCESS {
-        return Err(io::Error::from_raw_os_error(status as i32));
-    }
-    let _sd_guard = LocalBuffer(sd);
+    let (dacl, _sd_guard) = query_file_dacl(&wide_path)?;
 
     if dacl_has_explicit_allow(dacl, sid, mask, inheritance as u8) {
         return Ok(false);
     }
 
-    // Use `SET_ACCESS` so any stale over-privileged explicit ACE for `sid` (e.g. carrying
-    // `FILE_DELETE_CHILD`) is replaced cleanly without touching any other trustee's ACEs.
     let ea = build_explicit_access(sid, mask, SET_ACCESS, inheritance);
     apply_explicit_access(&wide_path, dacl, &ea)?;
     Ok(true)
@@ -341,9 +365,23 @@ pub fn ensure_allow_ace(path: &Path, sid: PSID, mask: u32, inheritance: u32) -> 
 
 /// Apply an idempotent read-only (`TOOLCHAIN_RX_MASK`) carve-out for `AppContainerSid` on a
 /// workspace-internal directory such as `.git`, preventing the AppContainer from inheriting
-/// workspace write/delete permissions into `.git` (matching Linux `--ro-bind .git` and macOS
-/// `(deny file-write* (subpath ".git"))`) while keeping host user ACEs 100% intact.
-pub fn ensure_readonly_carveout_ace(path: &Path, sid: PSID) -> io::Result<bool> {
+/// workspace write/delete permissions into `.git` while keeping host user ACEs 100% intact.
+pub fn ensure_readonly_carveout_ace(path: &Path, sid: PSID) -> io::Result<AclMutation> {
+    ensure_readonly_carveout_ace_with_inherit(path, sid, DIR_INHERIT_FLAGS)
+}
+
+/// Apply an idempotent read-only (`TOOLCHAIN_RX_MASK`) carve-out for `AppContainerSid` on a
+/// workspace-internal regular file (such as a Git worktree/submodule `.git` file) WITHOUT
+/// `DIR_INHERIT_FLAGS`.
+pub fn ensure_readonly_file_carveout_ace(path: &Path, sid: PSID) -> io::Result<AclMutation> {
+    ensure_readonly_carveout_ace_with_inherit(path, sid, 0)
+}
+
+fn ensure_readonly_carveout_ace_with_inherit(
+    path: &Path,
+    sid: PSID,
+    inherit: u32,
+) -> io::Result<AclMutation> {
     if is_drive_or_fs_root(path) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -354,31 +392,14 @@ pub fn ensure_readonly_carveout_ace(path: &Path, sid: PSID) -> io::Result<bool> 
         ));
     }
     let wide_path = encode_wide(strip_verbatim_prefix(path))?;
-    let mut dacl: *mut ACL = null_mut();
-    let mut sd: *mut c_void = null_mut();
-    // SAFETY: `wide_path` is NUL-terminated; `sd` is freed via `LocalBuffer`.
-    let status = unsafe {
-        GetNamedSecurityInfoW(
-            wide_path.as_ptr(),
-            SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION,
-            null_mut(),
-            null_mut(),
-            &mut dacl,
-            null_mut(),
-            &mut sd,
-        )
-    };
-    if status != ERROR_SUCCESS {
-        return Err(io::Error::from_raw_os_error(status as i32));
-    }
-    let _sd_guard = LocalBuffer(sd);
+    let (dacl, sd_guard) = query_file_dacl(&wide_path)?;
 
-    if is_sd_dacl_protected(sd)
-        && dacl_has_explicit_allow(dacl, sid, TOOLCHAIN_RX_MASK, DIR_INHERIT_FLAGS as u8)
+    let was_protected = is_sd_dacl_protected(sd_guard.0);
+    if was_protected
+        && dacl_has_explicit_allow(dacl, sid, TOOLCHAIN_RX_MASK, inherit as u8)
         && !dacl_has_write_or_delete_allow_for_sid(dacl, sid)
     {
-        return Ok(false);
+        return Ok(AclMutation::default());
     }
 
     if !dacl.is_null() {
@@ -399,14 +420,17 @@ pub fn ensure_readonly_carveout_ace(path: &Path, sid: PSID) -> io::Result<bool> 
         }
     }
 
-    let ea = build_explicit_access(sid, TOOLCHAIN_RX_MASK, GRANT_ACCESS, DIR_INHERIT_FLAGS);
+    let ea = build_explicit_access(sid, TOOLCHAIN_RX_MASK, GRANT_ACCESS, inherit);
     apply_explicit_access_with_info(
         &wide_path,
         dacl,
         &ea,
         DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
     )?;
-    Ok(true)
+    Ok(AclMutation {
+        modified: true,
+        added_dacl_protection: !was_protected,
+    })
 }
 
 /// Apply an idempotent AppContainer isolation carve-out on a sensitive workspace target:
@@ -423,7 +447,7 @@ pub fn ensure_readonly_carveout_ace(path: &Path, sid: PSID) -> io::Result<bool> 
 /// while leaving normal host user processes 100% unaffected.
 ///
 /// Returns `Ok(true)` if the DACL was modified, `Ok(false)` on O(1) fast-path skip.
-pub fn ensure_deny_ace(path: &Path, sid: PSID, is_dir: bool) -> io::Result<bool> {
+pub fn ensure_deny_ace(path: &Path, sid: PSID, is_dir: bool) -> io::Result<AclMutation> {
     if is_drive_or_fs_root(path) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -434,32 +458,15 @@ pub fn ensure_deny_ace(path: &Path, sid: PSID, is_dir: bool) -> io::Result<bool>
         ));
     }
     let wide_path = encode_wide(strip_verbatim_prefix(path))?;
-    let mut dacl: *mut ACL = null_mut();
-    let mut sd: *mut c_void = null_mut();
-    // SAFETY: `wide_path` is NUL-terminated; `sd` is freed via `LocalBuffer`.
-    let status = unsafe {
-        GetNamedSecurityInfoW(
-            wide_path.as_ptr(),
-            SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION,
-            null_mut(),
-            null_mut(),
-            &mut dacl,
-            null_mut(),
-            &mut sd,
-        )
-    };
-    if status != ERROR_SUCCESS {
-        return Err(io::Error::from_raw_os_error(status as i32));
-    }
-    let _sd_guard = LocalBuffer(sd);
+    let (dacl, sd_guard) = query_file_dacl(&wide_path)?;
 
     let inherit = if is_dir { DIR_INHERIT_FLAGS } else { 0 };
-    if is_sd_dacl_protected(sd)
+    let was_protected = is_sd_dacl_protected(sd_guard.0);
+    if was_protected
         && !dacl_has_any_allow_for_sid(dacl, sid)
         && dacl_has_explicit_deny(dacl, sid, inherit as u8)
     {
-        return Ok(false);
+        return Ok(AclMutation::default());
     }
 
     // Remove ALL existing ACEs (inherited or explicit) matching `AppContainerSid` ONLY, keeping
@@ -491,7 +498,10 @@ pub fn ensure_deny_ace(path: &Path, sid: PSID, is_dir: bool) -> io::Result<bool>
         &ea,
         DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
     )?;
-    Ok(true)
+    Ok(AclMutation {
+        modified: true,
+        added_dacl_protection: !was_protected,
+    })
 }
 
 /// Apply explicit Deny ACEs for `AppContainerSid` on all scanned workspace sensitive targets.
@@ -504,10 +514,9 @@ pub fn apply_sensitive_deny_aces(
     for target in targets {
         let is_dir = target.kind == SensitiveTargetKind::Directory;
         if let Some(canon) = &target.canonical_path {
-            if ensure_deny_ace(canon, sid, is_dir)? {
-                if let Some(rb) = rollback.as_deref_mut() {
-                    rb.record(canon.clone());
-                }
+            let mut_res = ensure_deny_ace(canon, sid, is_dir)?;
+            if let Some(rb) = rollback.as_deref_mut() {
+                rb.record_mutation(canon.clone(), mut_res);
             }
         }
         if !target.escapes_workspace
@@ -515,10 +524,10 @@ pub fn apply_sensitive_deny_aces(
                 .canonical_path
                 .as_ref()
                 .is_none_or(|c| c != &target.lexical_path)
-            && ensure_deny_ace(&target.lexical_path, sid, is_dir)?
         {
+            let mut_res = ensure_deny_ace(&target.lexical_path, sid, is_dir)?;
             if let Some(rb) = rollback.as_deref_mut() {
-                rb.record(target.lexical_path.clone());
+                rb.record_mutation(target.lexical_path.clone(), mut_res);
             }
         }
     }
@@ -539,7 +548,7 @@ pub fn apply_toolchain_rx_aces(
     enforce_entry_budget: bool,
     rollback: &mut AclRollbackGuard,
 ) {
-    let home = std::env::home_dir();
+    let home = user_home_dir();
     let app_pkg_sid = create_all_app_packages_sid().ok();
     for dir in dirs {
         if !dir.is_dir()
@@ -591,25 +600,9 @@ fn path_already_has_rx_for_sid(path: &Path, sid: PSID, allow_inherited: bool) ->
     let Ok(wide_path) = encode_wide(strip_verbatim_prefix(path)) else {
         return false;
     };
-    let mut dacl: *mut ACL = null_mut();
-    let mut sd: *mut c_void = null_mut();
-    // SAFETY: `wide_path` is NUL-terminated; `sd` is freed by `LocalBuffer`.
-    let status = unsafe {
-        GetNamedSecurityInfoW(
-            wide_path.as_ptr(),
-            SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION,
-            null_mut(),
-            null_mut(),
-            &mut dacl,
-            null_mut(),
-            &mut sd,
-        )
-    };
-    if status != ERROR_SUCCESS {
+    let Ok((dacl, _sd_guard)) = query_file_dacl(&wide_path) else {
         return false;
-    }
-    let _sd_guard = LocalBuffer(sd);
+    };
     dacl_has_allow(
         dacl,
         sid,
@@ -642,31 +635,22 @@ fn dir_entries_within_budget(root: &Path, budget: usize) -> bool {
 }
 
 /// Remove ALL explicit (non-inherited) Allow and Deny ACEs for `sid` from `path`, leaving every
-/// other trustee (Owner, Users, Administrators, SYSTEM, Everyone) untouched.
+/// other trustee (Owner, Users, Administrators, SYSTEM, Everyone) AND any pre-existing
+/// `SE_DACL_PROTECTED` protection state untouched.
 pub fn revoke_sid_aces(path: &Path, sid: PSID) -> io::Result<bool> {
+    revoke_sid_aces_with_protection(path, sid, false)
+}
+
+fn revoke_sid_aces_with_protection(
+    path: &Path,
+    sid: PSID,
+    restore_unprotected: bool,
+) -> io::Result<bool> {
     if is_drive_or_fs_root(path) || !path.exists() {
         return Ok(false);
     }
     let wide_path = encode_wide(strip_verbatim_prefix(path))?;
-    let mut dacl: *mut ACL = null_mut();
-    let mut sd: *mut c_void = null_mut();
-    // SAFETY: `wide_path` is NUL-terminated; `sd` owns `dacl` and is released via `LocalBuffer`.
-    let status = unsafe {
-        GetNamedSecurityInfoW(
-            wide_path.as_ptr(),
-            SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION,
-            null_mut(),
-            null_mut(),
-            &mut dacl,
-            null_mut(),
-            &mut sd,
-        )
-    };
-    if status != ERROR_SUCCESS {
-        return Err(io::Error::from_raw_os_error(status as i32));
-    }
-    let _sd_guard = LocalBuffer(sd);
+    let (dacl, sd_guard) = query_file_dacl(&wide_path)?;
     if dacl.is_null() {
         return Ok(false);
     }
@@ -678,12 +662,12 @@ pub fn revoke_sid_aces(path: &Path, sid: PSID) -> io::Result<bool> {
             indices_to_delete.push(idx);
         }
     }
-    // Never touch the DACL (or clear `PROTECTED_DACL`) on files/directories that carry zero
-    // explicit ACEs for our `AppContainerSid` — preserves user-protected private DACLs untouched.
+    // Never touch the DACL on files/directories that carry zero explicit ACEs for our
+    // `AppContainerSid` — preserves user-protected private DACLs untouched.
     if indices_to_delete.is_empty() {
         return Ok(false);
     }
-    let was_protected = is_sd_dacl_protected(sd);
+    let was_protected = is_sd_dacl_protected(sd_guard.0);
 
     // Delete in reverse index order so earlier indices remain valid.
     for idx in indices_to_delete.into_iter().rev() {
@@ -693,7 +677,10 @@ pub fn revoke_sid_aces(path: &Path, sid: PSID) -> io::Result<bool> {
         }
     }
 
-    let sec_info = if was_protected {
+    // Only clear `SE_DACL_PROTECTED` when an in-flight rollback explicitly knows Elfin itself
+    // transitioned the DACL from unprotected -> protected; standalone cleanup preserves existing
+    // `SE_DACL_PROTECTED` (host user/Admin/SYSTEM ACEs remain explicit and intact).
+    let sec_info = if restore_unprotected && was_protected {
         DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION
     } else {
         DACL_SECURITY_INFORMATION
@@ -717,14 +704,18 @@ pub fn revoke_sid_aces(path: &Path, sid: PSID) -> io::Result<bool> {
     Ok(true)
 }
 
-/// Remove standing `AppContainerSid` ACEs from `workspace` and its scanned sensitive files/dirs.
-pub fn cleanup_workspace_acls_windows(workspace: &Path) -> io::Result<()> {
+/// Remove standing `AppContainerSid` ACEs from `workspace`, its `.git` entry (dir or regular file),
+/// and all scanned sensitive files/dirs including `extra_deny_paths`.
+pub fn cleanup_workspace_acls_windows_with_extra_denies(
+    workspace: &Path,
+    extra_deny_paths: &[String],
+) -> io::Result<()> {
     let canonical_ws = strip_verbatim_prefix(&workspace.canonicalize()?);
     validate_ntfs_fixed_volume(&canonical_ws)?;
     let profile_name = workspace_profile_name(&canonical_ws)?;
     let sid = derive_appcontainer_sid(&profile_name)?;
 
-    let scanner = SensitivePathScanner::new(&[]);
+    let scanner = SensitivePathScanner::new(extra_deny_paths);
     if let Ok(targets) = scanner.scan_workspace(&canonical_ws) {
         for target in targets {
             if let Some(canon) = &target.canonical_path {
@@ -735,12 +726,11 @@ pub fn cleanup_workspace_acls_windows(workspace: &Path) -> io::Result<()> {
             }
         }
     }
-    let git_dir = canonical_ws.join(".git");
-    if git_dir
-        .symlink_metadata()
-        .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
-    {
-        let _ = revoke_sid_aces(&git_dir, sid.as_psid());
+    if matches!(
+        inspect_workspace_git(&canonical_ws),
+        WorkspaceGitKind::Directory | WorkspaceGitKind::File
+    ) {
+        let _ = revoke_sid_aces(&canonical_ws.join(".git"), sid.as_psid());
     }
     let _ = revoke_sid_aces(&canonical_ws, sid.as_psid())?;
     Ok(())

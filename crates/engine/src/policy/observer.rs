@@ -39,7 +39,10 @@ pub trait RunObserver: Send + Sync {
     fn on_event<'a>(&'a self, ctx: &'a Ctx, envelope: &'a AgentEventEnvelope) -> BoxFuture<()>;
 }
 
-/// Built-in observer dispatching read-only `agent/*` lifecycle events onto Corin `Ctx::emit`.
+/// Opt-in built-in observer dispatching read-only `agent/*` lifecycle events onto Corin `Ctx::emit`.
+///
+/// Enable via [`crate::EnginePluginConfig::emit_corin_events`],
+/// [`crate::EnginePlugin::with_corin_events`], or [`crate::EnginePlugin::with_observer`].
 ///
 /// - By default skips hot per-token `AgentEvent::ModelEvent` deltas (`include_model_events = false`)
 ///   so the Corin event bus is never flooded with token-level broadcasts.

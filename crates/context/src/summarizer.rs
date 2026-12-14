@@ -126,6 +126,7 @@ impl ContextSummarizer for ProviderContextSummarizer {
     ) -> BoxFuture<ContextResult<SummaryOutput>> {
         let ctx = req.ctx.clone();
         let cancel = req.cancel.clone();
+        let req_model_alias = req.model_alias.map(str::trim).filter(|s| !s.is_empty());
         let dedicated_summarizer = req
             .summarizer_model
             .map(str::trim)
@@ -137,29 +138,13 @@ impl ContextSummarizer for ProviderContextSummarizer {
                     .filter(|s| !s.is_empty())
             });
         let using_different_model =
-            dedicated_summarizer.is_some_and(|s| Some(s) != req.model_alias);
-        let model = dedicated_summarizer
-            .or(req.model_alias)
-            .map(|s| ModelRef::Alias(s.to_string()));
+            dedicated_summarizer.is_some_and(|s| Some(s) != req_model_alias);
+        let effective_alias = dedicated_summarizer.or(req_model_alias).map(str::to_string);
+        let model = effective_alias.clone().map(ModelRef::Alias);
         let digest_input = render_messages_for_summary(req.messages, SUMMARY_RENDER_MAX_BYTES);
-        let disable_reasoning = req.model_reasoning;
-        let max_tokens = if using_different_model {
-            self.max_summary_tokens
-        } else {
-            let desired = if req.model_reasoning {
-                Some(
-                    self.max_summary_tokens
-                        .unwrap_or(DEFAULT_MAX_SUMMARY_TOKENS)
-                        .max(REASONING_MIN_SUMMARY_TOKENS),
-                )
-            } else {
-                self.max_summary_tokens
-            };
-            match (desired, req.model_max_output_tokens.filter(|&cap| cap > 0)) {
-                (Some(t), Some(cap)) => Some(t.min(cap)),
-                (other, _) => other,
-            }
-        };
+        let max_summary_tokens = self.max_summary_tokens;
+        let req_model_reasoning = req.model_reasoning;
+        let req_model_max_output_tokens = req.model_max_output_tokens.filter(|&cap| cap > 0);
         let cache_key = if !req.session_id.trim().is_empty() {
             Some(format!("compact:{}", req.session_id.trim()))
         } else {
@@ -180,6 +165,33 @@ impl ContextSummarizer for ProviderContextSummarizer {
             if cancel.is_cancelled() {
                 return Err(ContextError::cancelled("compaction summarizer cancelled"));
             }
+            let (effective_reasoning, effective_max_output) = if using_different_model {
+                resolve_dedicated_summarizer_caps(
+                    &ctx,
+                    &cancel,
+                    effective_alias.as_deref().unwrap_or_default(),
+                )
+                .await
+            } else {
+                (req_model_reasoning, req_model_max_output_tokens)
+            };
+            if cancel.is_cancelled() {
+                return Err(ContextError::cancelled("compaction summarizer cancelled"));
+            }
+            let disable_reasoning = effective_reasoning;
+            let desired = if effective_reasoning {
+                Some(
+                    max_summary_tokens
+                        .unwrap_or(DEFAULT_MAX_SUMMARY_TOKENS)
+                        .max(REASONING_MIN_SUMMARY_TOKENS),
+                )
+            } else {
+                max_summary_tokens
+            };
+            let max_tokens = match (desired, effective_max_output.filter(|&cap| cap > 0)) {
+                (Some(t), Some(cap)) => Some(t.min(cap)),
+                (other, _) => other,
+            };
             let call_req = ProviderCallRequest {
                 model,
                 context: Context {
@@ -216,4 +228,41 @@ impl ContextSummarizer for ProviderContextSummarizer {
             })
         })
     }
+}
+
+/// Resolve `(reasoning, max_output_tokens)` for a dedicated summarizer model distinct from the
+/// main chat model, checking `provider@1::list_models()` first (covers custom registered aliases),
+/// then `elfin_ir::catalog::lookup_known_model`, and safely defaulting to `(false, None)` when
+/// unknown so we never conflate the main chat model's reasoning flag with a dedicated summarizer.
+async fn resolve_dedicated_summarizer_caps(
+    ctx: &Ctx,
+    cancel: &CancelToken,
+    effective_model: &str,
+) -> (bool, Option<u32>) {
+    if effective_model.is_empty() {
+        return (false, None);
+    }
+    if let Ok(models) = elfin_contracts::ProviderContractClient::new(ctx)
+        .with_options(CallOptions::new().with_cancel(cancel.clone()))
+        .list_models()
+        .await
+    {
+        if let Some(found) = models
+            .iter()
+            .find(|m| m.alias == effective_model)
+            .or_else(|| models.iter().find(|m| m.id == effective_model))
+        {
+            return (
+                found.reasoning,
+                (found.max_tokens > 0).then_some(found.max_tokens),
+            );
+        }
+    }
+    if let Some(spec) = elfin_ir::catalog::lookup_known_model(effective_model) {
+        return (
+            spec.reasoning,
+            (spec.max_tokens > 0).then_some(spec.max_tokens),
+        );
+    }
+    (false, None)
 }

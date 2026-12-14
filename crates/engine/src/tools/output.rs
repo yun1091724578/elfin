@@ -6,35 +6,73 @@ use elfin_ir::{ToolExecutionOutput, ToolResultMessage, UserContent};
 use serde_json::Value;
 
 pub(crate) const MAX_TOOL_METADATA_BYTES: usize = 64 * 1024;
-const STREAM_REDACT_OVERLAP_BYTES: usize = 128;
+const STREAM_REDACT_OVERLAP_BYTES: usize = 512;
 const STREAM_REDACT_MAX_BUFFER_BYTES: usize = 4096;
+/// Tail bytes retained while suppressing a multi-chunk PEM private key body so a split
+/// `-----END ...-----` footer (`<= 78` bytes) is always matched across chunk boundaries.
+const PEM_END_TAIL_BYTES: usize = 128;
 
-/// Only trusted non-shell built-ins may attach typed `context_blocks`.
-fn is_trusted_context_block_tool(tool_name: &str, annotations: &elfin_ir::ToolAnnotations) -> bool {
-    annotations.source.as_deref() == Some("builtin")
-        && tool_name != "shell"
-        && !tool_name.starts_with("proc_")
+/// Secret redaction profile selected from tool metadata (`read_only` + [`elfin_ir::ToolAnnotations`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RedactionProfile {
+    /// High-confidence secret redaction for local read-only built-ins (preserves ordinary source
+    /// code assignments such as `let permission_token = decision_token;`).
+    HighConfidence,
+    /// Full aggressive secret redaction for shell/process, mutating, open-world, MCP, and unknown tools.
+    Full,
 }
 
-/// `read_file` uses high-confidence redaction (safe for source code); all other tools use aggressive.
-pub(crate) fn redact_text_for_tool(tool_name: &str, text: &str) -> String {
-    if tool_name == "read_file" {
-        elfin_ir::redact_high_confidence_secrets(text)
+fn is_shell_or_process_tool(tool_name: &str) -> bool {
+    tool_name == "shell" || tool_name.starts_with("proc_")
+}
+
+/// Only trusted local non-shell built-ins may attach typed `context_blocks`.
+fn is_trusted_context_block_tool(tool_name: &str, annotations: &elfin_ir::ToolAnnotations) -> bool {
+    annotations.source.as_deref() == Some("builtin")
+        && !annotations.open_world
+        && !is_shell_or_process_tool(tool_name)
+}
+
+/// Classify the redaction profile from tool metadata (`read_only_hint` + `annotations`), keeping
+/// shell/process, mutating, open-world, MCP, and unknown tools on full aggressive redaction.
+pub(crate) fn redaction_profile_for_tool(
+    tool_name: &str,
+    read_only_hint: Option<bool>,
+    annotations: Option<&elfin_ir::ToolAnnotations>,
+) -> RedactionProfile {
+    if is_shell_or_process_tool(tool_name) {
+        return RedactionProfile::Full;
+    }
+    let is_read_only = read_only_hint.unwrap_or(false);
+    let is_local_builtin = annotations.is_some_and(|ann| {
+        ann.source.as_deref() == Some("builtin") && !ann.open_world && !ann.destructive
+    });
+    if is_read_only && is_local_builtin {
+        RedactionProfile::HighConfidence
     } else {
-        elfin_ir::redact_secrets_in_text(text)
+        RedactionProfile::Full
+    }
+}
+
+pub(crate) fn redact_text_with_profile(profile: RedactionProfile, text: &str) -> String {
+    match profile {
+        RedactionProfile::HighConfidence => elfin_ir::redact_high_confidence_secrets(text),
+        RedactionProfile::Full => elfin_ir::redact_secrets_in_text(text),
     }
 }
 
 /// Single redaction & trust-boundary choke point run BEFORE `ToolPolicy::after_tool`.
 pub(crate) fn sanitize_tool_output(
     tool_name: &str,
+    read_only_hint: Option<bool>,
     annotations: &elfin_ir::ToolAnnotations,
     output: &mut ToolExecutionOutput,
 ) {
     if !is_trusted_context_block_tool(tool_name, annotations) {
         output.context_blocks.clear();
     }
-    redact_tool_output(tool_name, output);
+    let profile = redaction_profile_for_tool(tool_name, read_only_hint, Some(annotations));
+    redact_tool_output(profile, output);
 }
 
 pub(crate) fn after_tool(
@@ -43,7 +81,8 @@ pub(crate) fn after_tool(
     max_output_bytes: usize,
     max_image_bytes: usize,
 ) -> ToolExecutionOutput {
-    redact_tool_output(tool_name, &mut output);
+    let profile = redaction_profile_for_tool(tool_name, None, None);
+    redact_tool_output(profile, &mut output);
     finalize_tool_output(output, max_output_bytes, max_image_bytes)
 }
 
@@ -57,13 +96,19 @@ pub(crate) fn finalize_tool_output(
     output
 }
 
-fn redact_tool_output(tool_name: &str, output: &mut ToolExecutionOutput) {
+fn redact_tool_output(profile: RedactionProfile, output: &mut ToolExecutionOutput) {
     for item in &mut output.content {
         if let UserContent::Text { text } = item {
-            let redacted = redact_text_for_tool(tool_name, text);
+            let redacted = redact_text_with_profile(profile, text);
             if redacted != *text {
                 *text = redacted;
             }
+        }
+    }
+    for block in &mut output.context_blocks {
+        let redacted = elfin_ir::redact_secrets_in_text(block);
+        if redacted != *block {
+            *block = redacted;
         }
     }
     if let Some(meta) = output.metadata.as_mut() {
@@ -71,18 +116,127 @@ fn redact_tool_output(tool_name: &str, output: &mut ToolExecutionOutput) {
     }
 }
 
-/// Rolling-overlap streaming delta redactor (~128B tail, bounded at 4 KiB) catching secrets
-/// split across chunk boundaries before emission.
+/// Locate the first complete `-----BEGIN ... PRIVATE KEY-----` header in `s`, returning
+/// `(begin_byte, header_end_byte)`. Returns `None` if no private-key PEM header is present or if
+/// a candidate header at the tail is still incomplete.
+fn find_pem_private_key_begin(s: &str) -> Option<(usize, usize)> {
+    const PREFIX: &str = "-----BEGIN ";
+    const SUFFIX: &str = "-----";
+    let mut offset = 0usize;
+    while let Some(rel) = s[offset..].find(PREFIX) {
+        let begin = offset + rel;
+        let after_begin = &s[begin + PREFIX.len()..];
+        let label_end = after_begin.find(SUFFIX)?;
+        let header_end = begin + PREFIX.len() + label_end + SUFFIX.len();
+        if label_end > 0 && label_end <= 64 {
+            let label = &after_begin[..label_end];
+            let valid_label = label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b' ' | b'-'));
+            if valid_label && label.to_ascii_uppercase().contains("PRIVATE KEY") {
+                return Some((begin, header_end));
+            }
+        }
+        offset = header_end;
+    }
+    None
+}
+
+/// Locate the end of the first complete `-----END ...-----` PEM footer in `s`, returning the byte
+/// index immediately following the closing `-----`.
+fn find_pem_end(s: &str) -> Option<usize> {
+    const PREFIX: &str = "-----END ";
+    const SUFFIX: &str = "-----";
+    let mut offset = 0usize;
+    while let Some(rel) = s[offset..].find(PREFIX) {
+        let start = offset + rel;
+        let after_end = &s[start + PREFIX.len()..];
+        let label_end = after_end.find(SUFFIX)?;
+        let end_finish = start + PREFIX.len() + label_end + SUFFIX.len();
+        if label_end > 0 && label_end <= 64 {
+            let label = &after_end[..label_end];
+            let valid_label = label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b' ' | b'-'));
+            if valid_label {
+                return Some(end_finish);
+            }
+        }
+        offset = end_finish;
+    }
+    None
+}
+
+fn is_unsafe_space_split(bytes: &[u8], space_idx: usize) -> bool {
+    let mut end = space_idx;
+    while end > 0 && matches!(bytes[end - 1], b' ' | b'\t') {
+        end -= 1;
+    }
+    if end == 0 {
+        return false;
+    }
+    if matches!(bytes[end - 1], b':' | b'=') {
+        return true;
+    }
+    for kw in [b"bearer".as_slice(), b"basic".as_slice()] {
+        if end >= kw.len() && bytes[end - kw.len()..end].eq_ignore_ascii_case(kw) {
+            let before_ok = end == kw.len()
+                || !(bytes[end - kw.len() - 1].is_ascii_alphanumeric()
+                    || bytes[end - kw.len() - 1] == b'_');
+            if before_ok {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Find a safe split offset `<= target` on a long single line (no `\n`), preferring whitespace
+/// and JSON/structural delimiters so long secrets (164B `sk-proj-*`, 200-800B JWTs,
+/// `Authorization: Bearer ...`, JSON key/value pairs) are never bisected across flush boundaries.
+fn find_safe_line_split(s: &str, target: usize) -> Option<usize> {
+    let bytes = &s.as_bytes()[..target];
+    let mut i = bytes.len();
+    while i > 0 {
+        i -= 1;
+        let b = bytes[i];
+        if matches!(
+            b,
+            b'\n' | b',' | b';' | b'{' | b'}' | b'[' | b']' | b'(' | b')' | b'<' | b'>'
+        ) {
+            return Some(i + 1);
+        }
+        if matches!(b, b' ' | b'\t' | b'\r') && !is_unsafe_space_split(bytes, i) {
+            return Some(i + 1);
+        }
+    }
+    for i in (0..bytes.len()).rev() {
+        if matches!(bytes[i], b'"' | b'\'' | b':' | b'=') {
+            return Some(i + 1);
+        }
+    }
+    None
+}
+
+/// Rolling-overlap streaming delta redactor (512B tail, stateful PEM private-key suppression,
+/// and delimiter-aware long-line splitting) catching secrets split across chunk boundaries
+/// without leaking multi-KiB PEM bodies or bisecting long tokens/JWTs.
 pub(crate) struct StreamingDeltaRedactor {
-    tool_name: String,
+    profile: RedactionProfile,
     pending: String,
+    in_pem_block: bool,
 }
 
 impl StreamingDeltaRedactor {
-    pub(crate) fn new(tool_name: impl Into<String>) -> Self {
+    pub(crate) fn new(
+        tool_name: &str,
+        read_only_hint: Option<bool>,
+        annotations: Option<&elfin_ir::ToolAnnotations>,
+    ) -> Self {
         Self {
-            tool_name: tool_name.into(),
+            profile: redaction_profile_for_tool(tool_name, read_only_hint, annotations),
             pending: String::new(),
+            in_pem_block: false,
         }
     }
 
@@ -91,39 +245,72 @@ impl StreamingDeltaRedactor {
             return None;
         }
         self.pending.push_str(chunk);
-        if self.pending.len() <= STREAM_REDACT_OVERLAP_BYTES {
-            return None;
-        }
-        let target = floor_char_boundary(
-            &self.pending,
-            self.pending.len() - STREAM_REDACT_OVERLAP_BYTES,
-        );
-        let mut split = if let Some(nl) = self.pending[..target].rfind('\n') {
-            nl + 1
-        } else if self.pending.len() >= STREAM_REDACT_MAX_BUFFER_BYTES {
-            target
-        } else {
-            return None;
-        };
-        if self.pending.len() < STREAM_REDACT_MAX_BUFFER_BYTES {
-            let candidate = &self.pending[..split];
-            if let Some(begin) = candidate.rfind("-----BEGIN ") {
-                if !candidate.rfind("-----END ").is_some_and(|end| end > begin) {
-                    split = begin;
+        let mut emitted = String::new();
+
+        loop {
+            if self.in_pem_block {
+                if let Some(end_finish) = find_pem_end(&self.pending) {
+                    self.pending.drain(..end_finish);
+                    self.in_pem_block = false;
+                    continue;
                 }
+                if self.pending.len() > PEM_END_TAIL_BYTES {
+                    let drop_to =
+                        floor_char_boundary(&self.pending, self.pending.len() - PEM_END_TAIL_BYTES);
+                    self.pending.drain(..drop_to);
+                }
+                break;
             }
+
+            if let Some((begin, header_end)) = find_pem_private_key_begin(&self.pending) {
+                if begin > 0 {
+                    let prefix: String = self.pending.drain(..begin).collect();
+                    emitted.push_str(&redact_text_with_profile(self.profile, &prefix));
+                }
+                self.pending.drain(..(header_end - begin));
+                emitted.push_str("[REDACTED_PRIVATE_KEY]");
+                self.in_pem_block = true;
+                continue;
+            }
+
+            if self.pending.len() <= STREAM_REDACT_OVERLAP_BYTES {
+                break;
+            }
+            let target = floor_char_boundary(
+                &self.pending,
+                self.pending.len() - STREAM_REDACT_OVERLAP_BYTES,
+            );
+            let split = if let Some(nl) = self.pending[..target].rfind('\n') {
+                nl + 1
+            } else if self.pending.len() >= STREAM_REDACT_MAX_BUFFER_BYTES {
+                find_safe_line_split(&self.pending, target).unwrap_or(target)
+            } else {
+                break;
+            };
+            if split == 0 {
+                break;
+            }
+            let emit_raw: String = self.pending.drain(..split).collect();
+            emitted.push_str(&redact_text_with_profile(self.profile, &emit_raw));
         }
-        if split == 0 {
-            return None;
-        }
-        let emit_raw: String = self.pending.drain(..split).collect();
-        Some(redact_text_for_tool(&self.tool_name, &emit_raw))
+
+        (!emitted.is_empty()).then_some(emitted)
     }
 
     pub(crate) fn flush(&mut self) -> Option<String> {
+        if self.in_pem_block {
+            if let Some(end_finish) = find_pem_end(&self.pending) {
+                self.pending.drain(..end_finish);
+                self.in_pem_block = false;
+            } else {
+                self.pending.clear();
+                self.in_pem_block = false;
+                return None;
+            }
+        }
         (!self.pending.is_empty()).then(|| {
             let remaining = std::mem::take(&mut self.pending);
-            redact_text_for_tool(&self.tool_name, &remaining)
+            redact_text_with_profile(self.profile, &remaining)
         })
     }
 }

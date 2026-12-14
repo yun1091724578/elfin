@@ -1,4 +1,6 @@
-use elfin_ir::{redact_high_confidence_secrets, redact_secrets_in_text};
+use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
+use base64::Engine as _;
+use elfin_ir::{redact_high_confidence_secrets, redact_known_secrets, redact_secrets_in_text};
 
 #[test]
 fn redact_secrets_in_text_handles_multibyte_utf8_without_panicking() {
@@ -226,4 +228,102 @@ fn cjk_prefix_before_many_basic_occurrences_runs_in_linear_time() {
     }
     let out = redact_secrets_in_text(&big);
     assert_eq!(out, big);
+}
+
+#[test]
+fn redact_known_secrets_scrubs_raw_percent_base64_json_and_html_variants() {
+    let secret = "sk-live/a+b=c<d>&\"e'\\f";
+    let raw = secret.as_bytes();
+
+    // 1. Full percent-encoding (upper & lower)
+    let full_upper: String = raw.iter().map(|b| format!("%{b:02X}")).collect();
+    let full_lower: String = raw.iter().map(|b| format!("%{b:02x}")).collect();
+
+    // 2. Partial RFC 3986 percent-encoding (upper & lower)
+    let partial_pct = |upper: bool| -> String {
+        let mut s = String::new();
+        for &b in raw {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                s.push(b as char);
+            } else if upper {
+                s.push_str(&format!("%{b:02X}"));
+            } else {
+                s.push_str(&format!("%{b:02x}"));
+            }
+        }
+        s
+    };
+    let part_upper = partial_pct(true);
+    let part_lower = partial_pct(false);
+
+    // 3. All 4 base64 variants
+    let b64_std = STANDARD.encode(raw);
+    let b64_std_np = STANDARD_NO_PAD.encode(raw);
+    let b64_url = URL_SAFE.encode(raw);
+    let b64_url_np = URL_SAFE_NO_PAD.encode(raw);
+
+    // 4. JSON-escaped variants (`\/`, `\\`, `\"`, `\u002b`, `\u003d`, `\u002f`, `\u003c`, `\u003e`)
+    let json_slash = r#"sk-live\/a+b=c<d>&\"e'\\f"#;
+    let json_u_lower = r#"sk-live\u002fa\u002bb\u003dc\u003cd\u003e\u0026\"e'\\f"#;
+    let json_u_upper = r#"sk-live\u002Fa\u002Bb\u003Dc\u003Cd\u003E\u0026\"e'\\f"#;
+    let json_partial_u = r#"sk-live/a\u002bb\u003dc\u003cd\u003e\u0026\"e'\\f"#;
+
+    // 5. HTML-escaped variants (hex upper/lower & decimal)
+    let html_hex = "sk-live&#x2F;a+b=c&lt;d&gt;&amp;&quot;e&#x27;\\f";
+    let html_dec = "sk-live&#47;a+b=c&lt;d&gt;&amp;&quot;e&#39;\\f";
+    let html_std = "sk-live/a+b=c&lt;d&gt;&amp;&quot;e&#x27;\\f";
+
+    let payload = [
+        format!("raw={secret}"),
+        format!("fu={full_upper}"),
+        format!("fl={full_lower}"),
+        format!("pu={part_upper}"),
+        format!("pl={part_lower}"),
+        format!("b1={b64_std}"),
+        format!("b2={b64_std_np}"),
+        format!("b3={b64_url}"),
+        format!("b4={b64_url_np}"),
+        format!("js={json_slash}"),
+        format!("jul={json_u_lower}"),
+        format!("juu={json_u_upper}"),
+        format!("jpu={json_partial_u}"),
+        format!("hh={html_hex}"),
+        format!("hd={html_dec}"),
+        format!("hs={html_std}"),
+        "safe=ok中文".to_string(),
+    ]
+    .join(" | ");
+
+    let (scrubbed, count) = redact_known_secrets(&payload, &[secret, "x", ""], "[REDACTED]");
+    assert_eq!(count, 16, "unexpected replacement count in:\n{scrubbed}");
+    assert_eq!(scrubbed.matches("[REDACTED]").count(), 16, "{scrubbed}");
+    assert!(scrubbed.ends_with("| safe=ok中文"), "{scrubbed}");
+    for needle in [
+        secret,
+        &full_upper,
+        &full_lower,
+        &part_upper,
+        &part_lower,
+        &b64_std,
+        &b64_std_np,
+        &b64_url,
+        &b64_url_np,
+        json_slash,
+        json_u_lower,
+        json_u_upper,
+        json_partial_u,
+        html_hex,
+        html_dec,
+        html_std,
+    ] {
+        assert!(
+            !scrubbed.contains(needle),
+            "leaked `{needle}` in:\n{scrubbed}"
+        );
+    }
+
+    // Secrets shorter than 4 bytes are ignored to prevent corrupting ordinary text.
+    let (untouched, zero) = redact_known_secrets("abc def a", &["a", "ab", "abc"], "[X]");
+    assert_eq!(untouched, "abc def a");
+    assert_eq!(zero, 0);
 }

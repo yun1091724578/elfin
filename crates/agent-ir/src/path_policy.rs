@@ -17,6 +17,32 @@
 use serde::ser::{Serialize, SerializeMap, SerializeSeq, Serializer};
 use serde_json::{Map, Value};
 
+/// Home-directory secret subdirectories that must NEVER be exposed read-only as toolchains or
+/// extra roots across Linux, macOS, and Windows sandboxes.
+pub const HOME_SECRET_SUBDIRS: &[&str] = &[
+    ".ssh",
+    ".aws",
+    ".gnupg",
+    ".elfin",
+    ".kube",
+    ".docker",
+    ".config/gh",
+    ".config/gcloud",
+    ".azure",
+];
+
+/// Home-directory secret files blocked explicitly across OS sandbox layers.
+pub const HOME_SECRET_FILES: &[&str] = &[
+    ".netrc",
+    ".docker/config.json",
+    ".cargo/credentials",
+    ".cargo/credentials.toml",
+    ".poetry/auth.toml",
+    ".npmrc",
+    ".pypirc",
+    ".git-credentials",
+];
+
 /// Built-in sensitive path patterns denied unconditionally (aligned across permission Hard Deny,
 /// workspace search filtering, and sandbox relative-path validation).
 pub const BUILTIN_SENSITIVE_PATH_PATTERNS: &[&str] = &[
@@ -40,8 +66,24 @@ pub const BUILTIN_SENSITIVE_PATH_PATTERNS: &[&str] = &[
     ".gnupg/*",
     "*/.gnupg",
     "*/.gnupg/*",
+    ".elfin",
+    ".elfin/*",
+    "*/.elfin",
+    "*/.elfin/*",
+    ".kube",
+    ".kube/*",
+    "*/.kube",
+    "*/.kube/*",
     ".netrc",
     "*/.netrc",
+    ".docker/config.json",
+    "*/.docker/config.json",
+    ".cargo/credentials",
+    "*/.cargo/credentials",
+    ".cargo/credentials.toml",
+    "*/.cargo/credentials.toml",
+    ".poetry/auth.toml",
+    "*/.poetry/auth.toml",
 ];
 
 /// Exact lowercase `.env` template filenames exempted from built-in `.env.*` blocking ONLY when
@@ -406,8 +448,8 @@ impl SensitivePathPolicy {
     }
 
     /// Returns `true` if a single path component is a built-in sensitive directory or file
-    /// (`.git`, `.ssh`, `.aws`, `.gnupg`, `.netrc`, `.env`, `.env.*`), stripping NUL bytes,
-    /// NTFS ADS suffixes, and Windows trailing dots/spaces first.
+    /// (`.git`, `.ssh`, `.aws`, `.gnupg`, `.elfin`, `.kube`, `.netrc`, `.env`, `.env.*`),
+    /// stripping NUL bytes, NTFS ADS suffixes, and Windows trailing dots/spaces first.
     pub fn is_sensitive_component(component: &str) -> bool {
         let stripped_nul = if component.contains('\0') {
             component.replace('\0', "")
@@ -425,7 +467,7 @@ impl SensitivePathPolicy {
         }
         matches!(
             seg.as_str(),
-            ".git" | ".ssh" | ".aws" | ".gnupg" | ".netrc" | ".env"
+            ".git" | ".ssh" | ".aws" | ".gnupg" | ".elfin" | ".kube" | ".netrc" | ".env"
         ) || seg.starts_with(".env.")
     }
 
@@ -463,9 +505,33 @@ impl SensitivePathPolicy {
             return None;
         }
         let lower = norm.to_ascii_lowercase();
+        let ads_stripped = if lower.split('/').any(has_ntfs_ads_colon) {
+            Some(
+                lower
+                    .split('/')
+                    .map(|seg| {
+                        if has_ntfs_ads_colon(seg) {
+                            seg.split(':')
+                                .next()
+                                .unwrap_or("")
+                                .trim_end_matches([' ', '.'])
+                        } else {
+                            seg
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("/"),
+            )
+        } else {
+            None
+        };
         let safe_env_template = Self::is_safe_env_template_path(raw_path, &norm);
         for pat in self.builtin_patterns {
-            if wildcard_match(pat, &lower) {
+            if wildcard_match(pat, &lower)
+                || ads_stripped
+                    .as_deref()
+                    .is_some_and(|clean| wildcard_match(pat, clean))
+            {
                 if safe_env_template && matches!(*pat, ".env.*" | "*/.env.*") {
                     continue;
                 }

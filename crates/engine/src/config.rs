@@ -153,6 +153,10 @@ pub struct EnginePluginConfig {
     /// Optional directory for spilling oversized tool outputs (`GovernedToolPolicy::with_spill`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spill_dir: Option<String>,
+    /// When `true`, attaches the built-in [`crate::CorinEventObserver`] so lifecycle `agent/*`
+    /// events are emitted onto Corin `Ctx::emit` (default: `false` so production runs do not
+    /// dual-emit every lifecycle event when no bus subscribers are attached).
+    pub emit_corin_events: bool,
 }
 
 impl Default for EnginePluginConfig {
@@ -183,6 +187,7 @@ impl Default for EnginePluginConfig {
             soft_budget_warn_pct: DEFAULT_SOFT_BUDGET_WARN_PCT,
             soft_budget_final_pct: DEFAULT_SOFT_BUDGET_FINAL_PCT,
             spill_dir: None,
+            emit_corin_events: false,
         }
     }
 }

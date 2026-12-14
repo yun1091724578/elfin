@@ -7,123 +7,47 @@ use crate::prompt::{
 };
 use crate::service::{ProviderConfigUpdater, ShellToggleFn};
 use crate::settings::{default_mcp_pins_path, validate_host_state_path_outside_workspace};
-use crate::trust::{
-    canonicalize_workspace_path, default_trust_path, is_workspace_trusted_sync,
-    trust_workspace_sync,
-};
-use corin::core::sync::Mutex as SyncMutex;
-use corin::core::{
-    run_blocking_io, set_method_allow_list_for, App, CancelToken, Disposable, Outcome, Plugin,
-    TraceRecord, TraceSink,
-};
-use elfin_context::ContextPlugin;
-use elfin_contracts::SessionContractClient;
-use elfin_engine::{EnginePlugin, SessionApprovalPlugin, SessionApprovalService};
-use elfin_ir::SessionRepairRequest;
-use elfin_permission::{
-    build_default_method_allow_list, PermissionCallInterceptor, PermissionPlugin,
-};
+use crate::trust::{default_trust_path, is_workspace_trusted_sync, trust_workspace_sync};
+use corin::core::{run_blocking_io, App, CancelToken, Outcome, Plugin, TraceRecord, TraceSink};
+use elfin_contracts::{ApprovalProvider, SessionContractClient};
+use elfin_engine::EnginePlugin;
+use elfin_host::{close_app_on_error, mount_host_stack, HostStackConfig, JsonlBatchWriter};
+use elfin_ir::{SessionAppendRequest, SessionRepairRequest};
+use elfin_permission::PermissionPluginConfig;
 use elfin_provider::ProviderPlugin;
-use elfin_session::SessionPlugin;
-use elfin_tools::{
-    validate_mcp_plugin_config, CompositeToolsPlugin, McpServerConfig, McpToolsPlugin,
-    McpToolsPluginConfig, RemoteToolsPlugin, ToolsPlugin, ToolsPluginConfig, ToolsService,
-};
+use elfin_tools::{McpServerConfig, ToolsPluginConfig};
 use serde_json::json;
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 const TRACE_CHANNEL_CAPACITY: usize = 2048;
 
 /// Non-blocking, bounded JSONL [`TraceSink`] recording every governed Corin RPC hop when
-/// `--trace-jsonl` is set.
-///
-/// `TraceSink::record` runs synchronously on Tokio worker threads, so it never performs disk I/O
-/// inline: it enqueues serialized lines into a bounded channel (`try_send`, fail-bounded drop count
-/// on saturation) drained by a fiber-scoped writer task via `run_blocking_io`, and flushes cleanly
-/// when `App::close()` drops the sender in its root disposer.
+/// `--trace-jsonl` is set, backed by [`elfin_host::JsonlBatchWriter`] (`run_tracked_blocking_io`).
 struct JsonlTraceSink {
-    tx: SyncMutex<Option<tokio::sync::mpsc::Sender<String>>>,
-    dropped: AtomicU64,
+    writer: JsonlBatchWriter,
 }
 
 impl JsonlTraceSink {
-    fn attach(app: &App, path: &str) -> Result<Arc<Self>, String> {
+    async fn attach(app: &App, path: &str) -> Result<Arc<Self>, String> {
         let p = PathBuf::from(path);
-        if let Some(parent) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
-            elfin_fs::create_private_dir_all(parent).map_err(|e| {
-                format!("create trace-jsonl parent dir `{}`: {e}", parent.display())
-            })?;
-        }
-        let file = elfin_fs::open_private_append(&p)
-            .map_err(|e| format!("open trace-jsonl `{}`: {e}", p.display()))?;
-        let writer = Arc::new(SyncMutex::new(std::io::BufWriter::new(file)));
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(TRACE_CHANNEL_CAPACITY);
-        let sink = Arc::new(Self {
-            tx: SyncMutex::new(Some(tx)),
-            dropped: AtomicU64::new(0),
-        });
+        let p_init = p.clone();
+        run_blocking_io(CancelToken::new(), move |_| -> Result<(), String> {
+            if let Some(parent) = p_init.parent().filter(|d| !d.as_os_str().is_empty()) {
+                elfin_fs::create_private_dir_all(parent).map_err(|e| {
+                    format!("create trace-jsonl parent dir `{}`: {e}", parent.display())
+                })?;
+            }
+            let _ = elfin_fs::open_private_append(&p_init)
+                .map_err(|e| format!("open trace-jsonl `{}`: {e}", p_init.display()))?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| format!("init trace-jsonl `{path}`: {e}"))??;
 
-        let sink_for_dispose = Arc::clone(&sink);
-        app.root.effect(move |_| {
-            Disposable::sync(move || {
-                let _ = sink_for_dispose.tx.lock().take();
-            })
-        });
-
-        let writer_task = Arc::clone(&writer);
-        app.root_fiber()
-            .spawn_scoped(|cancel| async move {
-                loop {
-                    let first = tokio::select! {
-                        biased;
-                        msg = rx.recv() => match msg {
-                            Some(line) => line,
-                            None => break,
-                        },
-                        _ = cancel.cancelled() => {
-                            let mut tail = Vec::new();
-                            while let Ok(line) = rx.try_recv() {
-                                tail.push(line);
-                            }
-                            if !tail.is_empty() {
-                                let w = Arc::clone(&writer_task);
-                                let _ = run_blocking_io(CancelToken::new(), move |_| {
-                                    let mut guard = w.lock();
-                                    for line in tail {
-                                        let _ = writeln!(guard, "{line}");
-                                    }
-                                    let _ = guard.flush();
-                                })
-                                .await;
-                            }
-                            break;
-                        }
-                    };
-                    let mut batch = Vec::with_capacity(32);
-                    batch.push(first);
-                    while batch.len() < 128 {
-                        match rx.try_recv() {
-                            Ok(line) => batch.push(line),
-                            Err(_) => break,
-                        }
-                    }
-                    let w = Arc::clone(&writer_task);
-                    let _ = run_blocking_io(CancelToken::new(), move |_| {
-                        let mut guard = w.lock();
-                        for line in batch {
-                            let _ = writeln!(guard, "{line}");
-                        }
-                        let _ = guard.flush();
-                    })
-                    .await;
-                }
-            })
+        let writer = JsonlBatchWriter::try_spawn(&app.root_fiber(), p, TRACE_CHANNEL_CAPACITY)
             .map_err(|e| format!("spawn trace-jsonl writer task: {e}"))?;
-
-        Ok(sink)
+        Ok(Arc::new(Self { writer }))
     }
 }
 
@@ -147,14 +71,8 @@ impl TraceSink for JsonlTraceSink {
             "outcome": outcome_kind,
             "error_code": error_code,
         });
-        let Ok(raw) = serde_json::to_string(&line) else {
-            return;
-        };
-        let guard = self.tx.lock();
-        if let Some(tx) = guard.as_ref() {
-            if tx.try_send(raw).is_err() {
-                self.dropped.fetch_add(1, Ordering::Relaxed);
-            }
+        if let Ok(raw) = serde_json::to_string(&line) {
+            let _ = self.writer.try_send_line(raw);
         }
     }
 }
@@ -321,13 +239,8 @@ async fn bootstrap_app_with_provider_and_trust(
     cancel: CancelToken,
 ) -> Result<App, String> {
     let app = App::new();
-    match bootstrap_app_inner(args, io, provider_plugin, &app, trust_path, cancel).await {
-        Ok(()) => Ok(app),
-        Err(err) => {
-            app.close().await;
-            Err(err)
-        }
-    }
+    let res = bootstrap_app_inner(args, io, provider_plugin, &app, trust_path, cancel).await;
+    close_app_on_error(app, res).await
 }
 
 async fn bootstrap_app_inner(
@@ -338,22 +251,12 @@ async fn bootstrap_app_inner(
     trust_path: Option<PathBuf>,
     cancel: CancelToken,
 ) -> Result<(), String> {
-    let opened = crate::sandbox::open_boundary(args, app.root_fiber()).await?;
-    let proxy_summary = opened.proxy_summary;
-    let boundary = Arc::new(opened.boundary);
-    let boundary_for_dispose = Arc::clone(&boundary);
-    app.root.effect(move |_| {
-        Disposable::sync(move || {
-            boundary_for_dispose.shutdown();
-        })
-    });
     if let Some(trace_path) = args.trace_jsonl.as_deref() {
-        let sink = JsonlTraceSink::attach(app, trace_path)?;
+        let sink = JsonlTraceSink::attach(app, trace_path).await?;
         app.set_trace_sink(sink);
     }
 
-    // L1: Default-deny service/method RBAC keyed on unforgeable CallerIdentity (ADR 0005).
-    set_method_allow_list_for(app, Some(build_default_method_allow_list()));
+    let sandbox_spec = crate::sandbox::build_host_sandbox_spec(args)?;
 
     let provider_cfg = build_provider_config(args);
     let provider_fiber = app
@@ -372,18 +275,138 @@ async fn bootstrap_app_inner(
         })
     }));
 
-    if let Some(sdir) = args.session_dir.as_deref() {
+    let canonical_workspace: Option<PathBuf> = match args.workspace.clone() {
+        Some(ws) => {
+            let resolved = run_blocking_io(CancelToken::new(), move |_| {
+                let path = std::fs::canonicalize(&ws).unwrap_or_else(|_| PathBuf::from(ws));
+                elfin_fs::strip_verbatim_prefix(&path)
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+            Some(resolved)
+        }
+        None => None,
+    };
+    let canonical_workspace_str = canonical_workspace
+        .as_ref()
+        .map(|p| p.to_string_lossy().into_owned());
+    let ws_path_ref = canonical_workspace.as_deref();
+
+    if let Some(sp) = args.settings_path.as_deref() {
+        validate_host_state_path_outside_workspace("settings_path", Path::new(sp), ws_path_ref)?;
+    }
+    let trust_path = match (trust_path, ws_path_ref) {
+        (Some(tp), Some(ws)) => {
+            if let Err(warn) =
+                validate_host_state_path_outside_workspace("trust_path", &tp, Some(ws))
+            {
+                io.write_err_sanitized(&format!(
+                    "  [trust warning] {warn}; skipping workspace-contained trust store\n"
+                ));
+                io.flush();
+                None
+            } else {
+                Some(tp)
+            }
+        }
+        (tp, _) => tp,
+    };
+
+    let workspace_trusted = match canonical_workspace_str.as_deref() {
+        Some(ws) if !args.system_explicit => {
+            resolve_workspace_trust(ws, args, &io, trust_path, cancel.clone()).await?
+        }
+        _ => false,
+    };
+
+    let root_project_guidance = if workspace_trusted && !args.system_explicit {
+        if let Some(ws) = canonical_workspace_str.clone() {
+            run_blocking_io(cancel, move |_| {
+                build_root_project_guidance_block(&ws, true)
+            })
+            .await
+            .map_err(|e| e.to_string())?
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let resolved_session_dir: Option<PathBuf> = if let Some(sdir) = args.session_dir.as_deref() {
         let base = PathBuf::from(sdir);
-        let root = args.workspace.as_ref().map(PathBuf::from);
+        let root = canonical_workspace.clone();
         let dir = run_blocking_io(CancelToken::new(), move |_| {
             elfin_session::workspace::workspace_directory(&base, root.as_deref())
         })
         .await
         .map_err(|e| e.to_string())?
         .map_err(|e| format!("resolve session workspace: {e}"))?;
-        app.plugin(Arc::new(SessionPlugin::new()), json!({ "data_dir": dir }))
-            .await
-            .map_err(|e| format!("mount session@1: {e}"))?;
+        Some(dir)
+    } else {
+        None
+    };
+
+    let initial_shell_enabled = args.enable_shell && !args.read_only;
+    let (tools_config, mcp_servers) = if let Some(ws) = canonical_workspace_str.as_deref() {
+        let tools = ToolsPluginConfig {
+            workspace_root: Some(ws.to_owned()),
+            extra_read_roots: args.extra_read_dirs.clone(),
+            enable_shell: initial_shell_enabled,
+            commit_base: args.commit_base.clone(),
+            project_instructions: !args.system_explicit && workspace_trusted,
+            ..Default::default()
+        };
+        let servers = if !args.mcp_servers.is_empty() {
+            let default_pins = default_mcp_pins_path();
+            prepare_mcp_servers_with_pin_store(
+                &args.mcp_servers,
+                default_pins.as_deref(),
+                Some(Path::new(ws)),
+                &io,
+            )?
+        } else {
+            Vec::new()
+        };
+        (Some(tools), servers)
+    } else {
+        // `--no-tools` passes `tools_config: None`, cleanly skipping both local tools and MCP.
+        (None, Vec::new())
+    };
+
+    let permission_config = PermissionPluginConfig {
+        mode: args.permission_mode,
+        workspace_root: canonical_workspace_str.clone(),
+        audit_jsonl_path: args.audit_log_path.clone(),
+        ..Default::default()
+    };
+    let approval_provider: Arc<dyn ApprovalProvider> = Arc::new(
+        TerminalApprovalProvider::new_with_json(Arc::clone(&io), args.json_output),
+    );
+
+    let host_handle = mount_host_stack(
+        app,
+        HostStackConfig {
+            workspace: canonical_workspace,
+            sandbox: sandbox_spec,
+            rbac_enforced: true,
+            permission_mode: args.permission_mode,
+            permission_config,
+            approval_provider: Some(approval_provider),
+            tools_config,
+            isolate_tools: args.isolate_tools,
+            mcp_servers,
+            mcp_pin_store_path: None,
+            mount_context: true,
+            context_config: json!({}),
+            session_dir: resolved_session_dir,
+            ephemeral_session_dir: false,
+        },
+    )
+    .await
+    .map_err(crate::sandbox::format_host_stack_error)?;
+
+    if let Some(sdir) = args.session_dir.as_deref() {
         if let Some(source) = args.import_legacy_session.clone() {
             let base = sdir.to_owned();
             let delta = run_blocking_io(CancelToken::new(), move |_| {
@@ -393,7 +416,7 @@ async fn bootstrap_app_inner(
             .map_err(|e| e.to_string())?
             .map_err(|e| format!("read legacy session: {e}"))?;
             SessionContractClient::new(&app.root)
-                .append(elfin_ir::SessionAppendRequest {
+                .append(SessionAppendRequest {
                     session_id: args.session_id.clone(),
                     expected_version: 0,
                     delta,
@@ -421,143 +444,10 @@ async fn bootstrap_app_inner(
         }
     }
 
-    let canonical_workspace: Option<String> = if let Some(ws) = args.workspace.clone() {
-        let resolved = run_blocking_io(CancelToken::new(), move |_| {
-            canonicalize_workspace_path(std::path::Path::new(&ws)).unwrap_or(ws)
-        })
-        .await
-        .map_err(|e| e.to_string())?;
-        Some(resolved)
-    } else {
-        None
-    };
-
-    let ws_path_ref = canonical_workspace.as_deref().map(Path::new);
-    if let Some(sp) = args.settings_path.as_deref() {
-        validate_host_state_path_outside_workspace("settings_path", Path::new(sp), ws_path_ref)?;
-    }
-    let trust_path = match (trust_path, ws_path_ref) {
-        (Some(tp), Some(ws)) => {
-            if let Err(warn) =
-                validate_host_state_path_outside_workspace("trust_path", &tp, Some(ws))
-            {
-                io.write_err_sanitized(&format!(
-                    "  [trust warning] {warn}; skipping workspace-contained trust store\n"
-                ));
-                io.flush();
-                None
-            } else {
-                Some(tp)
-            }
-        }
-        (tp, _) => tp,
-    };
-
-    let workspace_trusted = match canonical_workspace.as_deref() {
-        Some(ws) if !args.system_explicit => {
-            resolve_workspace_trust(ws, args, &io, trust_path, cancel.clone()).await?
-        }
-        _ => false,
-    };
-
-    let root_project_guidance = if workspace_trusted && !args.system_explicit {
-        if let Some(ws) = canonical_workspace.clone() {
-            run_blocking_io(cancel, move |_| {
-                build_root_project_guidance_block(&ws, true)
-            })
-            .await
-            .map_err(|e| e.to_string())?
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-
-    let initial_shell_enabled = args.enable_shell && !args.read_only;
-    let mut tools_fiber: Option<Arc<corin::core::Fiber>> = None;
-    if let Some(ws) = canonical_workspace.as_deref() {
-        let tools = ToolsPluginConfig {
-            workspace_root: Some(ws.to_owned()),
-            extra_read_roots: args.extra_read_dirs.clone(),
-            enable_shell: initial_shell_enabled,
-            commit_base: args.commit_base.clone(),
-            project_instructions: !args.system_explicit && workspace_trusted,
-            ..Default::default()
-        };
-        let fiber = if !args.mcp_servers.is_empty() {
-            let default_pins = default_mcp_pins_path();
-            let mcp_servers = prepare_mcp_servers_with_pin_store(
-                &args.mcp_servers,
-                default_pins.as_deref(),
-                Some(Path::new(ws)),
-                &io,
-            )?;
-            let mut composite =
-                CompositeToolsPlugin::new(vec![]).with_mcp_service(boundary.mcp(mcp_servers)?);
-            if args.isolate_tools {
-                composite = composite.with_remote_tools_config(boundary.remote(tools));
-                if let Some(backend) = boundary.launcher() {
-                    composite = composite.with_launcher(backend);
-                }
-            } else {
-                composite = composite.with_local_service(Arc::new(
-                    ToolsService::new(tools).map_err(|e| format!("init local tools@1: {e}"))?,
-                ));
-                if let Some(sbx) = boundary.shell_sandbox() {
-                    composite = composite.with_shell_sandbox(sbx);
-                }
-            }
-            app.plugin(
-                Arc::new(composite),
-                json!({"enable_shell":initial_shell_enabled}),
-            )
-            .await
-        } else if args.isolate_tools {
-            let mut plugin = RemoteToolsPlugin::new();
-            if let Some(backend) = boundary.launcher() {
-                plugin = plugin.with_launcher(backend);
-            }
-            let config = serde_json::to_value(boundary.remote(tools)).map_err(|e| e.to_string())?;
-            app.plugin(Arc::new(plugin), config).await
-        } else {
-            let mut plugin = ToolsPlugin::new();
-            if let Some(sbx) = boundary.shell_sandbox() {
-                plugin = plugin.with_shell_sandbox(sbx);
-            }
-            app.plugin(
-                Arc::new(plugin),
-                serde_json::to_value(tools).map_err(|e| e.to_string())?,
-            )
-            .await
-        }
-        .map_err(|e| format!("mount tools@1: {e}"))?;
-        tools_fiber = Some(fiber);
-    } else if !args.mcp_servers.is_empty() {
-        let default_pins = default_mcp_pins_path();
-        let mcp_servers = prepare_mcp_servers_with_pin_store(
-            &args.mcp_servers,
-            default_pins.as_deref(),
-            None,
-            &io,
-        )?;
-        let mcp_cfg = McpToolsPluginConfig {
-            servers: mcp_servers,
-            ..Default::default()
-        };
-        validate_mcp_plugin_config(&mcp_cfg)
-            .map_err(|issues| format!("invalid mcp_servers config: {}", issues.join("; ")))?;
-        app.plugin(
-            Arc::new(McpToolsPlugin::new()),
-            serde_json::to_value(mcp_cfg).map_err(|e| e.to_string())?,
-        )
-        .await
-        .map_err(|e| format!("mount mcp tools@1: {e}"))?;
-    }
     let shell_toggle: Option<ShellToggleFn> = if args.read_only {
         None
     } else {
-        tools_fiber.map(|fiber| {
+        host_handle.tools_fiber.clone().map(|fiber| {
             let toggle: ShellToggleFn = Arc::new(move || {
                 let fiber = Arc::clone(&fiber);
                 Box::pin(async move {
@@ -580,42 +470,7 @@ async fn bootstrap_app_inner(
         })
     };
 
-    let approval_svc = Arc::new(SessionApprovalService::with_fallback(Arc::new(
-        TerminalApprovalProvider::new_with_json(Arc::clone(&io), args.json_output),
-    )));
-    app.plugin(
-        Arc::new(SessionApprovalPlugin::new(approval_svc)),
-        json!({}),
-    )
-    .await
-    .map_err(|e| format!("mount approval@1: {e}"))?;
-
-    // Tier-1 permission@1 policy plugin + L2 PermissionCallInterceptor (ADR 0005).
-    // Permission state, 3-mode posture (`auto` default / `accept_edits` / `bypass_permissions`),
-    // Auto Mode LLM risk classification, and mode switching all live exclusively inside
-    // `permission@1`; `cli@1` communicates with it strictly via `PermissionContractClient` RPCs.
-    let perm_plugin = Arc::new(PermissionPlugin::new());
-    let _ = app.add_call_interceptor(Arc::new(PermissionCallInterceptor::from_handle(
-        perm_plugin.service_handle(),
-    )));
-    let mut perm_cfg = json!({
-        "mode": args.permission_mode,
-        "workspace_root": canonical_workspace,
-    });
-    if let (Some(obj), Some(audit_path)) =
-        (perm_cfg.as_object_mut(), args.audit_log_path.as_deref())
-    {
-        obj.insert("audit_jsonl_path".to_string(), json!(audit_path));
-    }
-    app.plugin(Arc::clone(&perm_plugin) as Arc<dyn Plugin>, perm_cfg)
-        .await
-        .map_err(|e| format!("mount permission@1: {e}"))?;
-
-    app.plugin(Arc::new(ContextPlugin::new()), json!({}))
-        .await
-        .map_err(|e| format!("mount context@1: {e}"))?;
-
-    let workspace = canonical_workspace.filter(|_| !args.system_explicit);
+    let workspace = canonical_workspace_str.filter(|_| !args.system_explicit);
     let extras = args.extra_read_dirs.clone();
     let fixed = args.system_prompt.clone();
     let engine = EnginePlugin::new().with_run_prompt(Arc::new(move |tools, read_only| {
@@ -655,8 +510,8 @@ async fn bootstrap_app_inner(
         .map_err(|e| format!("mount engine@1: {e}"))?;
 
     let mut plugin_cfg = args.to_plugin_config();
-    plugin_cfg.sandbox_status = boundary.status_report();
-    plugin_cfg.sandbox_proxy_summary = proxy_summary;
+    plugin_cfg.sandbox_status = host_handle.sandbox_status();
+    plugin_cfg.sandbox_proxy_summary = host_handle.proxy_summary.clone();
     let cli_cfg =
         serde_json::to_value(plugin_cfg).map_err(|e| format!("serialize cli@1 config: {e}"))?;
     let runtime_api_key = args
@@ -682,6 +537,8 @@ async fn bootstrap_app_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::trust::canonicalize_workspace_path;
+    use corin::core::sync::Mutex as SyncMutex;
     use corin::core::BoxFuture;
     use elfin_provider::TapeReplayTransport;
     use elfin_tools::McpServerConfig;

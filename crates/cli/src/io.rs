@@ -8,9 +8,8 @@ use crate::markdown::sanitize_terminal_text;
 use corin::core::sync::{Condvar, Mutex};
 use corin::core::{run_blocking_io, BlockingError};
 use corin::core::{BoxFuture, CancelToken};
-use elfin_engine::{
-    ApprovalDecision, ApprovalProvider, EngineError, EngineResult, ToolCallContext,
-};
+use elfin_contracts::{approval_cancelled_error, ApprovalDecision, ApprovalProvider};
+use elfin_ir::ApprovalRequest;
 use std::io::{self, IsTerminal};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -553,14 +552,14 @@ impl TerminalApprovalProvider {
 impl ApprovalProvider for TerminalApprovalProvider {
     fn approve(
         &self,
-        req: ToolCallContext,
+        req: ApprovalRequest,
         cancel: CancelToken,
-    ) -> BoxFuture<EngineResult<ApprovalDecision>> {
+    ) -> BoxFuture<Result<ApprovalDecision, corin::core::ErrorPayload>> {
         let io = Arc::clone(&self.io);
         let json_mode = self.json_mode;
         Box::pin(async move {
             if cancel.is_cancelled() {
-                return Err(EngineError::cancelled("approval prompt cancelled"));
+                return Err(approval_cancelled_error("approval prompt cancelled"));
             }
             if json_mode {
                 return Ok(ApprovalDecision::Deny {
@@ -569,7 +568,7 @@ impl ApprovalProvider for TerminalApprovalProvider {
             }
             let _pause = InterruptWatchPauseGuard::pause(Arc::clone(&io), cancel.clone()).await;
             if cancel.is_cancelled() {
-                return Err(EngineError::cancelled("approval prompt cancelled"));
+                return Err(approval_cancelled_error("approval prompt cancelled"));
             }
             if let Some(preview) = format_approval_preview(&req.tool_name, &req.arguments) {
                 io.write_out(&format!("\n{preview}"));
@@ -660,7 +659,7 @@ impl ApprovalProvider for TerminalApprovalProvider {
                 }),
                 Err(msg) => {
                     if cancel.is_cancelled() {
-                        Err(EngineError::cancelled(msg))
+                        Err(approval_cancelled_error(msg))
                     } else {
                         Ok(ApprovalDecision::Deny {
                             reason: format!("stdin read failed (fail-closed): {msg}"),
@@ -786,7 +785,7 @@ mod tests {
             }
         }
 
-        let mk_shell_ctx = || ToolCallContext {
+        let mk_shell_ctx = || ApprovalRequest {
             session_id: "s1".to_string(),
             run_id: "r1".to_string(),
             turn: 1,

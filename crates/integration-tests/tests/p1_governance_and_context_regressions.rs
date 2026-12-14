@@ -518,6 +518,10 @@ async fn p1_context_policy_rejects_tool_result_checkpoint() {
             model_alias: None,
             model_context_window: Some(128_000),
             model_max_output_tokens: Some(4_096),
+            model_reasoning: false,
+            summarizer_model: None,
+            strip_images: false,
+            strip_reasoning: false,
             ctx: &app.root,
             cancel: &CancelToken::new(),
         })

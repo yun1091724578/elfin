@@ -134,6 +134,8 @@ pub struct Renderer {
     color_enabled: bool,
     show_thinking: bool,
     show_metrics: bool,
+    sandbox_status: Option<elfin_ir::SandboxStatusReport>,
+    sandbox_proxy_summary: Option<String>,
     folds: FoldStore,
 }
 
@@ -151,7 +153,44 @@ impl Renderer {
             color_enabled,
             show_thinking,
             show_metrics,
+            sandbox_status: None,
+            sandbox_proxy_summary: None,
             folds: FoldStore::new(),
+        }
+    }
+
+    /// Attach active sandbox posture metadata for `--json` `run_started` events and headless `-p`
+    /// degraded-sandbox warnings.
+    pub fn with_sandbox_context(
+        mut self,
+        status: elfin_ir::SandboxStatusReport,
+        proxy_summary: Option<String>,
+    ) -> Self {
+        self.sandbox_status = Some(status);
+        self.sandbox_proxy_summary = proxy_summary;
+        self
+    }
+
+    /// In non-JSON headless `-p` mode, emit a single-line warning on stderr whenever the active
+    /// sandbox enforcement is degraded (`Partial` or `Unconfined`).
+    pub fn render_headless_sandbox_warning(&self) {
+        if self.mode == ResolvedUiMode::Json {
+            return;
+        }
+        let Some(status) = self.sandbox_status.as_ref() else {
+            return;
+        };
+        if matches!(
+            status.enforcement,
+            elfin_ir::SandboxEnforcementLevel::Partial
+                | elfin_ir::SandboxEnforcementLevel::Unconfined
+        ) {
+            let badge =
+                crate::sandbox::format_sandbox_badge(status, self.sandbox_proxy_summary.as_deref());
+            let detail = badge.strip_prefix("sandbox: ").unwrap_or(&badge);
+            self.io
+                .write_err_sanitized(&format!("[elfin] warning: sandbox={detail}\n"));
+            self.io.flush();
         }
     }
 
@@ -192,10 +231,26 @@ impl Renderer {
         }
     }
 
+    fn style_tui(&self, code: &str, text: &str) -> String {
+        if self.mode == ResolvedUiMode::Tui {
+            self.style(code, text)
+        } else {
+            text.to_string()
+        }
+    }
+
     pub fn render_banner(&self, state: &HeaderState) {
+        if self.mode == ResolvedUiMode::Json {
+            return;
+        }
         let model = sanitize_terminal_text(&state.model);
         let session_id = sanitize_terminal_text(&state.session_id);
         let ws = sanitize_terminal_text(state.workspace.as_deref().unwrap_or("none"));
+        let perm = state.permission_mode.map_or("unknown", |mode| mode.label());
+        let sandbox_badge = sanitize_terminal_text(&crate::sandbox::format_sandbox_badge(
+            &state.sandbox_status,
+            state.sandbox_proxy_summary.as_deref(),
+        ));
         match self.mode {
             ResolvedUiMode::Json => {}
             ResolvedUiMode::Cli => {
@@ -205,11 +260,6 @@ impl Renderer {
                     ""
                 };
                 let ro = if state.read_only { " | read-only" } else { "" };
-                let perm = state.permission_mode.map_or("unknown", |mode| mode.label());
-                let sandbox_badge = sanitize_terminal_text(&crate::sandbox::format_sandbox_badge(
-                    &state.sandbox_status,
-                    state.sandbox_proxy_summary.as_deref(),
-                ));
                 self.io.write_out(&format!(
                     "elfin cli | model={model} | session={session_id} | perm={perm} | {sandbox_badge} | workspace={ws}{iso}{ro}\n"
                 ));
@@ -236,11 +286,9 @@ impl Renderer {
                 } else {
                     ""
                 };
-                let perm = state.permission_mode.map_or("unknown", |mode| mode.label());
                 let title = " elfin ";
                 let line1 = format!(
-                    "model: {model}  |  session: {session_id}  |  perm: {perm}  |  tools: {} ({ws}){ro_tag}",
-                    tools_tag
+                    "model: {model}  |  session: {session_id}  |  perm: {perm}  |  tools: {tools_tag} ({ws}){ro_tag}"
                 );
                 let hit = cache_hit_display(state.total_in, state.total_cache_read);
                 let line2 = format!(
@@ -253,13 +301,8 @@ impl Renderer {
                     .map(|(w, _)| usize::from(w).saturating_sub(4).max(36))
                     .unwrap_or(usize::MAX);
                 let line1 = crate::tool_display::clamp_banner_line(&line1, max_inner);
-                let sandbox_line = crate::tool_display::clamp_banner_line(
-                    &sanitize_terminal_text(&crate::sandbox::format_sandbox_badge(
-                        &state.sandbox_status,
-                        state.sandbox_proxy_summary.as_deref(),
-                    )),
-                    max_inner,
-                );
+                let sandbox_line =
+                    crate::tool_display::clamp_banner_line(&sandbox_badge, max_inner);
                 let line2 = crate::tool_display::clamp_banner_line(&line2, max_inner);
                 let line3 = crate::tool_display::clamp_banner_line(line3, max_inner);
                 let ca_line = state.ca_cert.as_ref().map(|(path, src)| {
@@ -514,9 +557,56 @@ impl<'a> TurnRenderer<'a> {
         }
     }
 
+    fn emit_text_chunk(&mut self, text: &str) {
+        if self.renderer.mode == ResolvedUiMode::Json {
+            return;
+        }
+        self.finish_thinking_block();
+        self.clear_live_status();
+        let chunk = match self.md.as_mut() {
+            Some(md) => md.push(text),
+            None => sanitize_terminal_text(text),
+        };
+        self.emit_assistant_chunk(&chunk);
+    }
+
+    fn flush_output_before_block(&mut self) {
+        self.finish_thinking_block();
+        self.clear_live_status();
+        self.flush_markdown();
+        if self.printed_text {
+            self.renderer.io.write_out("\n");
+            self.printed_text = false;
+        }
+    }
+
+    fn format_json_envelope(&self, envelope: &AgentEventEnvelope) -> Option<String> {
+        if !matches!(envelope.event, AgentEvent::RunStarted { .. }) {
+            return serde_json::to_string(envelope).ok();
+        }
+        let mut val = serde_json::to_value(envelope).ok()?;
+        if let Some(ev) = val
+            .get_mut("event")
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            if let Some(status) = self.renderer.sandbox_status.as_ref() {
+                if let Ok(status_val) = serde_json::to_value(status) {
+                    ev.insert("sandbox_status".to_string(), status_val);
+                }
+            }
+            if let Some(summary) = self.renderer.sandbox_proxy_summary.as_deref() {
+                ev.insert(
+                    "sandbox_proxy_summary".to_string(),
+                    serde_json::Value::String(summary.to_string()),
+                );
+            }
+        }
+        serde_json::to_string(&val).ok()
+    }
+
     pub fn on_event(&mut self, envelope: &AgentEventEnvelope) {
         if self.renderer.mode == ResolvedUiMode::Json {
-            if let Ok(line) = serde_json::to_string(envelope) {
+            if let Some(line) = self.format_json_envelope(envelope) {
                 self.renderer.io.write_out(&format!("{line}\n"));
                 self.renderer.io.flush();
             }
@@ -566,19 +656,15 @@ impl<'a> TurnRenderer<'a> {
                     if self.renderer.show_thinking {
                         self.clear_live_status();
                         if !self.in_thinking_inline {
-                            let hdr = match self.renderer.mode {
-                                ResolvedUiMode::Tui => self.renderer.style("2;3", "\n[thinking] "),
-                                _ => "\n[thinking] ".to_string(),
-                            };
-                            self.renderer.io.write_out(&hdr);
+                            self.renderer
+                                .io
+                                .write_out(&self.renderer.style_tui("2;3", "\n[thinking] "));
                             self.in_thinking_inline = true;
                         }
                         let clean_delta = sanitize_terminal_text(delta);
-                        let chunk = match self.renderer.mode {
-                            ResolvedUiMode::Tui => self.renderer.style("2;3", &clean_delta),
-                            _ => clean_delta,
-                        };
-                        self.renderer.io.write_out(&chunk);
+                        self.renderer
+                            .io
+                            .write_out(&self.renderer.style_tui("2;3", &clean_delta));
                         self.renderer.io.flush();
                     } else if self.renderer.mode == ResolvedUiMode::Tui {
                         let chars = self.current_thinking.chars().count();
@@ -601,17 +687,7 @@ impl<'a> TurnRenderer<'a> {
                 self.stats.text_deltas += 1;
                 self.turn_saw_text_delta = true;
                 self.assistant_text.push_str(delta);
-                if self.renderer.mode != ResolvedUiMode::Json {
-                    self.finish_thinking_block();
-                    self.clear_live_status();
-                    if let Some(md) = self.md.as_mut() {
-                        let chunk = md.push(delta);
-                        self.emit_assistant_chunk(&chunk);
-                    } else {
-                        let clean = sanitize_terminal_text(delta);
-                        self.emit_assistant_chunk(&clean);
-                    }
-                }
+                self.emit_text_chunk(delta);
             }
             AgentEvent::ModelEvent {
                 event: AssistantMessageEvent::Done { message, .. },
@@ -624,17 +700,7 @@ impl<'a> TurnRenderer<'a> {
                             self.ttft = Some(self.started.elapsed());
                         }
                         self.assistant_text.push_str(&fallback);
-                        if self.renderer.mode != ResolvedUiMode::Json {
-                            self.finish_thinking_block();
-                            self.clear_live_status();
-                            if let Some(md) = self.md.as_mut() {
-                                let chunk = md.push(&fallback);
-                                self.emit_assistant_chunk(&chunk);
-                            } else {
-                                let clean = sanitize_terminal_text(&fallback);
-                                self.emit_assistant_chunk(&clean);
-                            }
-                        }
+                        self.emit_text_chunk(&fallback);
                     }
                 }
                 self.turn_saw_text_delta = false;
@@ -649,13 +715,7 @@ impl<'a> TurnRenderer<'a> {
             }
             AgentEvent::ToolCallStarted { name, .. } => {
                 if self.renderer.mode != ResolvedUiMode::Json {
-                    self.finish_thinking_block();
-                    self.clear_live_status();
-                    self.flush_markdown();
-                    if self.printed_text {
-                        self.renderer.io.write_out("\n");
-                        self.printed_text = false;
-                    }
+                    self.flush_output_before_block();
                     if self.renderer.mode == ResolvedUiMode::Tui {
                         let clean_name = sanitize_terminal_text(name);
                         let status = self
@@ -720,13 +780,7 @@ impl<'a> TurnRenderer<'a> {
                 ..
             } => {
                 if self.renderer.mode != ResolvedUiMode::Json {
-                    self.finish_thinking_block();
-                    self.clear_live_status();
-                    self.flush_markdown();
-                    if self.printed_text {
-                        self.renderer.io.write_out("\n");
-                        self.printed_text = false;
-                    }
+                    self.flush_output_before_block();
                     let stage_label = match stage {
                         CompactionStage::MicroPrune => "micro_prune",
                         CompactionStage::HardCompact => "hard_compact",
@@ -741,14 +795,10 @@ impl<'a> TurnRenderer<'a> {
                     let line = format!(
                         "  [context compacted: {stage_label}, {tokens_before} -> {tokens_after} tok{degraded_tag}]\n"
                     );
-                    let out = match self.renderer.mode {
-                        ResolvedUiMode::Tui if *summarizer_degraded => {
-                            self.renderer.style("33", &line)
-                        }
-                        ResolvedUiMode::Tui => self.renderer.style("2", &line),
-                        _ => line,
-                    };
-                    self.renderer.io.write_out(&out);
+                    let code = if *summarizer_degraded { "33" } else { "2" };
+                    self.renderer
+                        .io
+                        .write_out(&self.renderer.style_tui(code, &line));
                     self.renderer.io.flush();
                 }
             }
@@ -780,11 +830,9 @@ impl<'a> TurnRenderer<'a> {
                         String::new()
                     };
                     let line = format!("  [withdrawn turn {turn}: {clean_reason}{chars_note}]\n");
-                    let out = match self.renderer.mode {
-                        ResolvedUiMode::Tui => self.renderer.style("33", &line),
-                        _ => line,
-                    };
-                    self.renderer.io.write_out(&out);
+                    self.renderer
+                        .io
+                        .write_out(&self.renderer.style_tui("33", &line));
                     self.renderer.io.flush();
                 } else {
                     self.in_thinking_inline = false;
@@ -797,21 +845,13 @@ impl<'a> TurnRenderer<'a> {
                 ..
             } => {
                 if self.renderer.mode != ResolvedUiMode::Json {
-                    self.finish_thinking_block();
-                    self.clear_live_status();
-                    self.flush_markdown();
-                    if self.printed_text {
-                        self.renderer.io.write_out("\n");
-                        self.printed_text = false;
-                    }
+                    self.flush_output_before_block();
                     let line = format!(
                         "  [context overflow: retry #{attempt} (level {compaction_level})]\n"
                     );
-                    let out = match self.renderer.mode {
-                        ResolvedUiMode::Tui => self.renderer.style("33", &line),
-                        _ => line,
-                    };
-                    self.renderer.io.write_out(&out);
+                    self.renderer
+                        .io
+                        .write_out(&self.renderer.style_tui("33", &line));
                     self.renderer.io.flush();
                 }
             }
@@ -822,13 +862,7 @@ impl<'a> TurnRenderer<'a> {
                     self.last_error = Some(reason.clone());
                 }
                 if self.renderer.mode != ResolvedUiMode::Json {
-                    self.finish_thinking_block();
-                    self.clear_live_status();
-                    self.flush_markdown();
-                    if self.printed_text {
-                        self.renderer.io.write_out("\n");
-                        self.printed_text = false;
-                    }
+                    self.flush_output_before_block();
                     if let Some(reason) = incomplete {
                         self.renderer.render_error(&reason);
                     } else if self.renderer.show_metrics {
@@ -856,11 +890,9 @@ impl<'a> TurnRenderer<'a> {
                             result.usage.cache_read,
                             cache_hit
                         );
-                        let line = match self.renderer.mode {
-                            ResolvedUiMode::Tui => self.renderer.style("2", &summary),
-                            _ => summary,
-                        };
-                        self.renderer.io.write_out(&line);
+                        self.renderer
+                            .io
+                            .write_out(&self.renderer.style_tui("2", &summary));
                     }
                     self.renderer.io.flush();
                 }
@@ -870,19 +902,11 @@ impl<'a> TurnRenderer<'a> {
                     sanitize_terminal_text(&format!("{:?}: {}", error.kind, error.message));
                 self.last_error = Some(err_msg.clone());
                 if self.renderer.mode != ResolvedUiMode::Json {
-                    self.finish_thinking_block();
-                    self.clear_live_status();
-                    self.flush_markdown();
-                    if self.printed_text {
-                        self.renderer.io.write_out("\n");
-                        self.printed_text = false;
-                    }
+                    self.flush_output_before_block();
                     let line = format!("  [failed | {err_msg}]\n");
-                    let out = match self.renderer.mode {
-                        ResolvedUiMode::Tui => self.renderer.style("1;31", &line),
-                        _ => line,
-                    };
-                    self.renderer.io.write_err(&out);
+                    self.renderer
+                        .io
+                        .write_err(&self.renderer.style_tui("1;31", &line));
                     self.renderer.io.flush();
                 }
             }
@@ -915,14 +939,8 @@ impl<'a> TurnRenderer<'a> {
 
     pub fn finish(mut self) -> (String, TurnStats, Option<String>) {
         if self.renderer.mode != ResolvedUiMode::Json {
-            self.finish_thinking_block();
-            self.clear_live_status();
-            self.flush_markdown();
-            if self.printed_text {
-                self.renderer.io.write_out("\n");
-                self.renderer.io.flush();
-                self.printed_text = false;
-            }
+            self.flush_output_before_block();
+            self.renderer.io.flush();
         }
         (self.assistant_text, self.stats, self.last_error)
     }

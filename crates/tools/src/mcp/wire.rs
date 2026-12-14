@@ -3,8 +3,8 @@
 use crate::error::{ToolsError, ToolsResult};
 use crate::fs_tools::common::detect_image_mime;
 use base64::Engine as _;
-use corin_process::wire::sha256_reader_hex;
 use corin_process::{read_bounded_line, BoundedLine};
+use elfin_fs::sha256_bytes_hex;
 use elfin_ir::{
     canonical_json_string, ImageContent, ToolAnnotations, ToolExecutionOutput, UserContent,
 };
@@ -332,7 +332,7 @@ pub(crate) fn compute_mcp_tool_schema_sha256(
         annotations.unwrap_or(&Value::Null)
     ]);
     let canonical = canonical_json_string(&payload);
-    sha256_reader_hex(canonical.as_bytes()).unwrap_or_default()
+    sha256_bytes_hex(canonical.as_bytes())
 }
 
 /// On-disk JSON representation of persisted MCP tool schema pins (e.g. `~/.elfin/mcp_pins.json`),
@@ -632,13 +632,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sha256_via_corin_process_matches_nist_vectors() {
+    fn sha256_via_elfin_fs_matches_nist_vectors() {
         assert_eq!(
-            sha256_reader_hex(&b""[..]).unwrap(),
+            sha256_bytes_hex(b""),
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
         );
         assert_eq!(
-            sha256_reader_hex(&b"abc"[..]).unwrap(),
+            sha256_bytes_hex(b"abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
     }

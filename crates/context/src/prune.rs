@@ -4,8 +4,8 @@
 use crate::config::{ceil_char_boundary, floor_char_boundary};
 use crate::estimate::{
     estimate_text_tokens, estimate_user_content_tokens_with_options,
-    message_len_and_tokens_with_options, user_content_bytes, user_content_bytes_with_options,
-    EstimateOptions, HistoryScan,
+    message_len_and_tokens_with_options, tool_result_len_and_tokens, user_content_bytes,
+    EstimateOptions, HistoryScan, MESSAGE_FRAMING_TOKENS,
 };
 use elfin_ir::{CompactionCheckpoint, ContentBlock, Message, ToolResultMessage, UserContent};
 
@@ -111,12 +111,19 @@ pub(crate) fn estimate_prunable_token_savings(
                 emit_artifact_pointers,
                 false,
             ) {
-                let before = estimate_text_tokens(&tr.tool_name).saturating_add(
-                    estimate_user_content_tokens_with_options(&tr.content, estimate_opts),
-                );
-                let after = estimate_text_tokens(&tr.tool_name).saturating_add(
-                    estimate_user_content_tokens_with_options(&folded, estimate_opts),
-                );
+                let (_, before) = tool_result_len_and_tokens(tr, estimate_opts);
+                let context_block_tokens = tr
+                    .context_blocks
+                    .iter()
+                    .map(|b| estimate_text_tokens(b))
+                    .fold(0usize, usize::saturating_add);
+                let after = MESSAGE_FRAMING_TOKENS
+                    .saturating_add(estimate_text_tokens(&tr.tool_name))
+                    .saturating_add(estimate_user_content_tokens_with_options(
+                        &folded,
+                        estimate_opts,
+                    ))
+                    .saturating_add(context_block_tokens);
                 saved_tokens = saved_tokens.saturating_add(before.saturating_sub(after));
             }
         }
@@ -147,13 +154,7 @@ pub(crate) fn prune_old_tool_results(
         }
         if let Message::ToolResult(tr) = msg {
             seen += 1;
-            let before_tokens = estimate_text_tokens(&tr.tool_name).saturating_add(
-                estimate_user_content_tokens_with_options(&tr.content, estimate_opts),
-            );
-            let before_bytes = tr
-                .tool_name
-                .len()
-                .saturating_add(user_content_bytes_with_options(&tr.content, estimate_opts));
+            let (before_bytes, before_tokens) = tool_result_len_and_tokens(tr, estimate_opts);
             if let Some(maybe_art) = fold_tool_result_with_artifact(
                 tr,
                 min_fold_bytes,
@@ -164,13 +165,7 @@ pub(crate) fn prune_old_tool_results(
                     art.message_idx = idx;
                     artifacts.push(art);
                 }
-                let after_tokens = estimate_text_tokens(&tr.tool_name).saturating_add(
-                    estimate_user_content_tokens_with_options(&tr.content, estimate_opts),
-                );
-                let after_bytes = tr
-                    .tool_name
-                    .len()
-                    .saturating_add(user_content_bytes_with_options(&tr.content, estimate_opts));
+                let (after_bytes, after_tokens) = tool_result_len_and_tokens(tr, estimate_opts);
                 totals.bytes = totals
                     .bytes
                     .saturating_sub(before_bytes)

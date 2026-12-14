@@ -17,7 +17,10 @@ pub mod provider;
 pub mod session;
 pub mod tools;
 
-pub use approval::{ApprovalContract, ApprovalContractClient, ApprovalContractService};
+pub use approval::{
+    approval_cancelled_error, ApprovalContract, ApprovalContractClient, ApprovalContractService,
+    ApprovalDecision, ApprovalProvider,
+};
 pub use context::{ContextContract, ContextContractClient, ContextContractService};
 pub use engine::{EngineContract, EngineContractClient, EngineContractService};
 pub use permission::{PermissionContract, PermissionContractClient, PermissionContractService};

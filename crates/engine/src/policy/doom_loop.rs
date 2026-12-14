@@ -440,6 +440,11 @@ where
         if !prior.read_only && prior.succeeded {
             break;
         }
+        if !prior.succeeded && !prior.is_error {
+            // Skip unresolved in-flight prior siblings from the same parallel batch so later
+            // siblings cannot bypass an active error-signature doom-loop block.
+            continue;
+        }
         if prior.name != tool_name || prior.error_scope != target_error_scope {
             continue;
         }
@@ -855,6 +860,67 @@ mod tests {
                 is_ro,
             ),
             0
+        );
+    }
+
+    #[test]
+    fn doom_loop_blocks_both_parallel_siblings_after_three_identical_errors() {
+        let is_ro = |name: &str| name == "read_file";
+        let history = vec![
+            Message::user_text("read missing file"),
+            tool_asst(&[(
+                "r1",
+                "read_file",
+                json!({ "path": "missing.rs", "offset": 1 }),
+            )]),
+            tool_err("r1", "read_file", "No such file or directory: missing.rs"),
+            tool_asst(&[(
+                "r2",
+                "read_file",
+                json!({ "path": "missing.rs", "offset": 2 }),
+            )]),
+            tool_err("r2", "read_file", "No such file or directory: missing.rs"),
+            tool_asst(&[(
+                "r3",
+                "read_file",
+                json!({ "path": "missing.rs", "offset": 3 }),
+            )]),
+            tool_err("r3", "read_file", "No such file or directory: missing.rs"),
+            // Parallel batch [call1, call2]: neither has a ToolResult yet when dispatched.
+            tool_asst(&[
+                (
+                    "call1",
+                    "read_file",
+                    json!({ "path": "missing.rs", "offset": 4 }),
+                ),
+                (
+                    "call2",
+                    "read_file",
+                    json!({ "path": "missing.rs", "offset": 5 }),
+                ),
+            ]),
+        ];
+        assert_eq!(
+            count_consecutive_identical_calls_with_meta(
+                &history,
+                "call1",
+                "read_file",
+                &json!({ "path": "missing.rs", "offset": 4 }),
+                is_ro,
+            ),
+            3,
+            "first parallel sibling must observe 3 prior identical errors"
+        );
+        assert_eq!(
+            count_consecutive_identical_calls_with_meta(
+                &history,
+                "call2",
+                "read_file",
+                &json!({ "path": "missing.rs", "offset": 5 }),
+                is_ro,
+            ),
+            3,
+            "second parallel sibling must NOT bypass doom-loop due to unresolved in-flight call1"
         );
     }
 }

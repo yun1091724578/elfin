@@ -468,14 +468,18 @@ impl EvalRunner {
                                 .await
                             {
                                 Ok(rep) if rep.message_count > 0 => {
-                                    let _ = engine
+                                    if let Err(e) = engine
                                         .delete_session_with(
                                             elfin_ir::SessionDeleteRequest {
                                                 session_id: "eval-fork".to_string(),
                                             },
                                             CallOptions::new(),
                                         )
-                                        .await;
+                                        .await
+                                    {
+                                        failure_reasons
+                                            .push(format!("delete_session(eval-fork) failed: {e}"));
+                                    }
                                 }
                                 Ok(rep) => {
                                     failure_reasons.push(format!(

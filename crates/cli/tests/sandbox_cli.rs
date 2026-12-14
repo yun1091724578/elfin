@@ -1113,3 +1113,295 @@ async fn phase3b_bootstrap_proxy_and_credential_broker_keep_secrets_host_only_an
     let _ = cleanup_workspace_acls(&ws);
     let _ = std::fs::remove_dir_all(&ws);
 }
+
+#[test]
+fn catalog_providers_openrouter_and_moonshot_parse_and_help_deduplicates_sandbox_flags() {
+    let CliParseOutcome::Run(or_args) =
+        parse(&["--provider", "openrouter"]).expect("parse openrouter")
+    else {
+        panic!("expected Run outcome");
+    };
+    assert_eq!(or_args.provider, ProviderPreset::OpenRouter);
+    assert_eq!(or_args.model, "openai/gpt-4o");
+    let or_cfg = elfin_cli::build_provider_config(&or_args);
+    assert_eq!(
+        or_cfg["providers"]["openrouter"]["base_url"],
+        "https://openrouter.ai/api/v1"
+    );
+    assert_eq!(
+        or_cfg["providers"]["openrouter"]["api_key_env"],
+        "OPENROUTER_API_KEY"
+    );
+
+    let CliParseOutcome::Run(ms_args) = parse(&["--provider", "moonshot"]).expect("parse moonshot")
+    else {
+        panic!("expected Run outcome");
+    };
+    assert_eq!(ms_args.provider, ProviderPreset::Moonshot);
+    assert_eq!(ms_args.model, "kimi-k2.5");
+    let ms_cfg = elfin_cli::build_provider_config(&ms_args);
+    assert_eq!(
+        ms_cfg["providers"]["moonshot"]["base_url"],
+        "https://api.moonshot.cn/v1"
+    );
+    assert_eq!(
+        ms_cfg["providers"]["moonshot"]["api_key_env"],
+        "MOONSHOT_API_KEY"
+    );
+
+    let help = cli_help_text();
+    assert_eq!(
+        help.matches("--sandbox-apply ").count(),
+        1,
+        "--sandbox-apply must appear once in --help:\n{help}"
+    );
+    assert_eq!(
+        help.matches("--sandbox-rollback ").count(),
+        1,
+        "--sandbox-rollback must appear once in --help:\n{help}"
+    );
+    assert!(help.contains("openrouter") && help.contains("moonshot"));
+}
+
+#[tokio::test]
+async fn wave4b_no_tools_skips_mcp_and_bootstrap_mounts_elfin_host_stack() {
+    // 1. `--no-tools` passes `tools_config: None` to `mount_host_stack`, cleanly skipping MCP.
+    let io_no_tools = Arc::new(ScriptedIo::new(&[]));
+    let args_no_tools = CliArgs {
+        workspace: None,
+        sandbox_mode: SandboxModeKind::Off,
+        mcp_servers: vec![elfin_tools::McpServerConfig {
+            name: "bad__name".to_string(),
+            command: "unused".to_string(),
+            ..Default::default()
+        }],
+        ephemeral_session: true,
+        no_audit_log: true,
+        ..CliArgs::default()
+    };
+    let app_no_tools = bootstrap_app(
+        &args_no_tools,
+        Arc::clone(&io_no_tools) as Arc<dyn TerminalIo>,
+    )
+    .await
+    .expect("--no-tools must skip mounting unsandboxed MCP servers");
+    assert!(
+        app_no_tools.root.get(elfin_ir::TOOLS_SERVICE_KEY).is_none(),
+        "--no-tools must not mount tools@1"
+    );
+    assert!(app_no_tools
+        .root
+        .get(elfin_ir::APPROVAL_SERVICE_KEY)
+        .is_some());
+    assert!(app_no_tools
+        .root
+        .get(elfin_ir::PERMISSION_SERVICE_KEY)
+        .is_some());
+    assert!(app_no_tools
+        .root
+        .get(elfin_ir::CONTEXT_SERVICE_KEY)
+        .is_some());
+
+    // Stateless Tier-1 ApprovalPlugin from elfin-host rejects legacy allow_session_tool RPCs.
+    let legacy_err = elfin_contracts::ApprovalContractClient::new(&app_no_tools.root)
+        .allow_session_tool("s1".into(), "shell".into())
+        .await
+        .expect_err("legacy allow_session_tool must fail on stateless ApprovalPlugin");
+    assert_eq!(
+        corin::core::to_error_payload(legacy_err.as_ref()).code,
+        elfin_permission::ERROR_CODE_APPROVAL_RULES_MOVED
+    );
+    app_no_tools.close().await;
+
+    // 2. Real workspace bootstrap via elfin-host wires tools@1, permission@1, context@1, cli@1.
+    let ws = unique_temp_dir("wave4b_host_stack");
+    let io_ws = Arc::new(ScriptedIo::new(&[]));
+    let args_ws = CliArgs {
+        workspace: Some(ws.to_string_lossy().into_owned()),
+        sandbox_mode: SandboxModeKind::Off,
+        ephemeral_session: true,
+        no_audit_log: true,
+        ..CliArgs::default()
+    };
+    let app_ws = bootstrap_app(&args_ws, Arc::clone(&io_ws) as Arc<dyn TerminalIo>)
+        .await
+        .expect("bootstrap_app via elfin-host must succeed");
+    assert!(app_ws.root.get(elfin_ir::TOOLS_SERVICE_KEY).is_some());
+    assert!(app_ws.root.get(elfin_ir::PERMISSION_SERVICE_KEY).is_some());
+    assert!(app_ws.root.get(elfin_ir::CONTEXT_SERVICE_KEY).is_some());
+    assert!(CliService::of(&app_ws.root).is_ok());
+    app_ws.close().await;
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+#[tokio::test]
+async fn wave4b_headless_degraded_sandbox_warning_and_json_run_started_sandbox_status() {
+    use elfin_engine::EnginePlugin;
+    use elfin_provider::{ProviderPlugin, TapeEntry, TapeReplayTransport};
+    use std::collections::BTreeMap;
+
+    let make_tape = || {
+        let f1 = format!(
+            "data: {}\n\n",
+            json!({
+                "id": "chatcmpl-sbx",
+                "choices": [{
+                    "index": 0,
+                    "delta": { "content": "ok" },
+                    "finish_reason": "stop"
+                }],
+                "usage": { "prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7 }
+            })
+        );
+        let mut headers = BTreeMap::new();
+        headers.insert("content-type".to_string(), "text/event-stream".to_string());
+        TapeEntry {
+            url: "https://mock.local/v1/chat/completions".to_string(),
+            request_headers: BTreeMap::new(),
+            request_body: String::new(),
+            status: 200,
+            response_headers: headers,
+            chunks: vec![f1.into_bytes(), b"data: [DONE]\n\n".to_vec()],
+            send_error: None,
+            stream_error: None,
+        }
+    };
+    let provider_cfg = || {
+        json!({
+            "default_model": "mock-chat",
+            "providers": {
+                "mock": {
+                    "api": "openai-completions",
+                    "base_url": "https://mock.local/v1",
+                    "api_key": "test-key"
+                }
+            },
+            "models": {
+                "mock-chat": {
+                    "provider": "mock",
+                    "id": "mock-chat",
+                    "context_window": 32000,
+                    "max_tokens": 4096
+                }
+            }
+        })
+    };
+
+    let partial_status = SandboxStatusReport {
+        mode: SandboxModeKind::InPlaceWorkspace,
+        backend: "windows-appcontainer".to_string(),
+        enforcement: SandboxEnforcementLevel::Partial,
+        network_isolated: false,
+        sensitive_paths_masked: true,
+        memory_limit_bytes: Some(DEFAULT_INPLACE_MEMORY_LIMIT_BYTES as u64),
+        max_processes: Some(DEFAULT_INPLACE_MAX_PROCESSES),
+        gaps: vec!["network_unrestricted".to_string()],
+    };
+
+    // 1. Headless `-p` (non-JSON) with Partial sandbox emits one-line warning to stderr.
+    let io_cli = Arc::new(ScriptedIo::new(&[]));
+    let app_cli = App::new();
+    app_cli
+        .plugin(
+            Arc::new(ProviderPlugin::with_transport(Arc::new(
+                TapeReplayTransport::new(vec![make_tape()]),
+            ))),
+            provider_cfg(),
+        )
+        .await
+        .unwrap();
+    app_cli
+        .plugin(
+            Arc::new(EnginePlugin::new()),
+            json!({ "default_model": "mock-chat", "approval_mode": "allow_all" }),
+        )
+        .await
+        .unwrap();
+    app_cli
+        .plugin(
+            Arc::new(elfin_cli::CliPlugin::with_io(
+                Arc::clone(&io_cli) as Arc<dyn TerminalIo>
+            )),
+            serde_json::to_value(CliPluginConfig {
+                mode: UiMode::Cli,
+                model: Some("mock-chat".to_string()),
+                color: false,
+                sandbox_status: partial_status.clone(),
+                ..CliPluginConfig::default()
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let cli_text = CliService::of(&app_cli.root).unwrap();
+    let res_text = cli_text.run_scripted(&["hi".to_string()], false).await;
+    assert_eq!(res_text.exit_code, 0);
+    let stderr_text = io_cli.err.lock().expect("lock").clone();
+    assert!(
+        stderr_text.contains("[elfin] warning: sandbox=")
+            && stderr_text.contains("network_unrestricted"),
+        "expected degraded sandbox warning on stderr, got: {stderr_text:?}"
+    );
+    app_cli.close().await;
+
+    // 2. Headless `--json` includes `sandbox_status` and `sandbox_proxy_summary` in `run_started`.
+    let io_json = Arc::new(ScriptedIo::new(&[]));
+    let app_json = App::new();
+    app_json
+        .plugin(
+            Arc::new(ProviderPlugin::with_transport(Arc::new(
+                TapeReplayTransport::new(vec![make_tape()]),
+            ))),
+            provider_cfg(),
+        )
+        .await
+        .unwrap();
+    app_json
+        .plugin(
+            Arc::new(EnginePlugin::new()),
+            json!({ "default_model": "mock-chat", "approval_mode": "allow_all" }),
+        )
+        .await
+        .unwrap();
+    app_json
+        .plugin(
+            Arc::new(elfin_cli::CliPlugin::with_io(
+                Arc::clone(&io_json) as Arc<dyn TerminalIo>
+            )),
+            serde_json::to_value(CliPluginConfig {
+                mode: UiMode::Headless,
+                json_output: true,
+                model: Some("mock-chat".to_string()),
+                color: false,
+                sandbox_status: partial_status.clone(),
+                sandbox_proxy_summary: Some("proxy=1 domain, 0 broker routes".to_string()),
+                ..CliPluginConfig::default()
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let cli_json = CliService::of(&app_json.root).unwrap();
+    let res_json = cli_json.run_scripted(&["hi".to_string()], false).await;
+    assert_eq!(res_json.exit_code, 0);
+    let stdout_json = io_json.out.lock().expect("lock").clone();
+    let run_started_line = stdout_json
+        .lines()
+        .find_map(|line| {
+            let v: serde_json::Value = serde_json::from_str(line).ok()?;
+            (v["event"]["type"] == "run_started").then_some((line, v))
+        })
+        .expect("run_started NDJSON event must be emitted");
+    assert_eq!(
+        run_started_line.1["event"]["sandbox_status"]["enforcement"],
+        "partial"
+    );
+    assert_eq!(
+        run_started_line.1["event"]["sandbox_proxy_summary"],
+        "proxy=1 domain, 0 broker routes"
+    );
+    // Must still deserialize cleanly as AgentEventEnvelope.
+    let _: elfin_ir::AgentEventEnvelope =
+        serde_json::from_str(run_started_line.0).expect("valid AgentEventEnvelope");
+    app_json.close().await;
+}

@@ -21,8 +21,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 /// - Buckets whose matching `*-remaining` header is `> 0` are healthy and ignored.
 /// - When no `*-remaining` header identifies an exhausted bucket, takes the `.min()` among
 ///   unknown-remaining buckets with strictly positive durations (never blindly `.max()`).
-/// - `Duration::ZERO` from vendor reset headers (e.g. `"0s"`) is treated as `None` so callers fall
-///   back to normal exponential backoff instead of 0ms hot-spinning.
+/// - `Duration::ZERO` from `Retry-After`, `Retry-After-Ms`, or vendor reset headers (e.g. `"0"`,
+///   `"0.0"`, `"0s"`) is treated as `None` so callers fall back to normal exponential backoff
+///   instead of 0ms hot-spinning.
 pub fn parse_retry_after_headers_for_status(
     status: u16,
     headers: &BTreeMap<String, String>,
@@ -138,36 +139,40 @@ fn find_header_ci<'a>(headers: &'a BTreeMap<String, String>, name: &str) -> Opti
         .map(|(_, v)| v.as_str())
 }
 
-/// Parse `Retry-After-Ms` header value (non-negative integer or floating-point milliseconds).
+/// Parse `Retry-After-Ms` header value (strictly positive integer or floating-point milliseconds).
 pub fn parse_retry_after_ms(raw: &str) -> Option<Duration> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
     if let Ok(ms) = trimmed.parse::<u64>() {
-        return Some(Duration::from_millis(ms));
+        return (ms > 0).then(|| Duration::from_millis(ms));
     }
     let ms_f = trimmed.parse::<f64>().ok()?;
-    if !ms_f.is_finite() || ms_f < 0.0 {
+    if !ms_f.is_finite() || ms_f <= 0.0 {
         return None;
     }
-    Duration::try_from_secs_f64(ms_f / 1_000.0).ok()
+    Duration::try_from_secs_f64(ms_f / 1_000.0)
+        .ok()
+        .filter(|d| !d.is_zero())
 }
 
-/// Parse RFC 9110 §10.2.3 `Retry-After` value (delay-seconds or IMF-fixdate HTTP-date).
+/// Parse RFC 9110 §10.2.3 `Retry-After` value (strictly positive delay-seconds or future IMF-fixdate HTTP-date).
 pub fn parse_retry_after(raw: &str, now: SystemTime) -> Option<Duration> {
     let trimmed = raw.trim();
     if let Ok(secs) = trimmed.parse::<u64>() {
-        return Some(Duration::from_secs(secs));
+        return (secs > 0).then(|| Duration::from_secs(secs));
     }
     if let Ok(secs_f) = trimmed.parse::<f64>() {
-        if secs_f.is_finite() && secs_f >= 0.0 {
-            return Duration::try_from_secs_f64(secs_f).ok();
+        if secs_f.is_finite() && secs_f > 0.0 {
+            return Duration::try_from_secs_f64(secs_f)
+                .ok()
+                .filter(|d| !d.is_zero());
         }
         return None;
     }
     let target = parse_http_date(trimmed)?;
-    target.duration_since(now).ok()
+    target.duration_since(now).ok().filter(|d| !d.is_zero())
 }
 
 /// Parse OpenAI-style compound rate-limit reset duration strings such as `500ms`, `1.5s`,

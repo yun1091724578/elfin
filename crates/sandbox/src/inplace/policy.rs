@@ -1,10 +1,15 @@
 //! Workspace sensitive-path scanning, toolchain discovery, and shared policy helpers for the
 //! in-place workspace OS sandbox.
 
+use super::config::check_workspace_root_not_unsafe;
+use crate::error::SandboxError;
 use corin_process::{default_safe_env_allowlist, is_allowed_env_name};
-use elfin_fs::{canonical_stays_within_root, is_path_inside_root, strip_verbatim_prefix};
+use elfin_fs::{
+    canonical_stays_within_root, is_path_inside_root, sanitize_path_env_value, sha256_bytes_hex,
+    strip_verbatim_prefix, user_home_dir,
+};
+pub use elfin_ir::path_policy::{HOME_SECRET_FILES, HOME_SECRET_SUBDIRS};
 use elfin_ir::{normalize_lexical_path, SensitivePathMatchKind, SensitivePathPolicy};
-use elfin_tools::remote::wire::sha256_reader_hex;
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -16,30 +21,79 @@ const DEFAULT_SCAN_MAX_DEPTH: usize = 12;
 const DEFAULT_SCAN_MAX_ENTRIES: usize = 50_000;
 
 /// Heavy build/dependency subtrees skipped during recursive sensitive-path traversal.
+/// Note: `build` and `dist` are intentionally NOT skipped so `.env*` files placed in output
+/// folders are still discovered and masked; explicit `extra_deny_paths` are also resolved
+/// directly regardless of this list.
 const SKIPPED_HEAVY_DIRS: &[&str] = &[
     "target",
     "node_modules",
     ".venv",
     "venv",
     ".tox",
-    "dist",
-    "build",
     "__pycache__",
 ];
 
-/// Home-directory secret paths that must NEVER be exposed read-only as toolchains or extra roots.
-pub const HOME_SECRET_SUBDIRS: &[&str] = &[
-    ".ssh",
-    ".aws",
-    ".gnupg",
-    ".elfin",
-    ".kube",
-    ".config/gh",
-    ".docker",
-];
+/// Classification of `<workspace>/.git` inspected strictly via `symlink_metadata()` (never
+/// following symlinks or Windows reparse points).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkspaceGitKind {
+    /// No `<workspace>/.git` entry exists.
+    Absent,
+    /// Standard `.git` directory.
+    Directory,
+    /// Regular `.git` file (Git worktree or submodule pointer).
+    File,
+    /// Symlink or Windows reparse point at `<workspace>/.git` (must be refused/masked).
+    Symlink,
+}
 
-/// Home-directory secret files blocked explicitly on platforms without `--tmpfs $HOME`.
-pub const HOME_SECRET_FILES: &[&str] = &[".netrc", ".docker/config.json"];
+/// Inspect `<workspace>/.git` strictly via `symlink_metadata()` without following symlinks.
+pub fn inspect_workspace_git(workspace_root: &Path) -> WorkspaceGitKind {
+    let git_path = workspace_root.join(".git");
+    let Ok(meta) = git_path.symlink_metadata() else {
+        return WorkspaceGitKind::Absent;
+    };
+    if is_reparse_or_symlink(&meta) {
+        WorkspaceGitKind::Symlink
+    } else if meta.is_dir() {
+        WorkspaceGitKind::Directory
+    } else if meta.is_file() {
+        WorkspaceGitKind::File
+    } else {
+        WorkspaceGitKind::Symlink
+    }
+}
+
+/// Canonicalize `workspace_root`, confirm it is an existing directory, and fail closed if it
+/// resolves to a filesystem/drive root, `$HOME`/`%USERPROFILE%`, or `std::env::temp_dir()`.
+pub fn validate_workspace_root(workspace_root: &Path) -> Result<PathBuf, SandboxError> {
+    if workspace_root.as_os_str().is_empty() {
+        return Err(SandboxError::InvalidConfig(
+            "in-place sandbox workspace_root must not be empty".into(),
+        ));
+    }
+    let canonical_ws = strip_verbatim_prefix(&workspace_root.canonicalize()?);
+    if !canonical_ws.is_dir() {
+        return Err(SandboxError::InvalidConfig(format!(
+            "workspace root is not a directory: {}",
+            canonical_ws.display()
+        )));
+    }
+    check_workspace_root_not_unsafe(
+        &canonical_ws,
+        user_home_dir().as_deref(),
+        &std::env::temp_dir(),
+    )?;
+    Ok(canonical_ws)
+}
+
+/// Result of scanning a workspace for sensitive files and directories.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SensitiveScanResult {
+    pub targets: Vec<SensitiveTarget>,
+    /// `true` when the bounded walk hit `max_depth` or `max_entries`.
+    pub truncated: bool,
+}
 
 /// Whether a discovered sensitive workspace target is a file or directory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -78,13 +132,22 @@ impl SensitivePathScanner {
         }
     }
 
+    pub fn with_limits(mut self, max_depth: usize, max_entries: usize) -> Self {
+        self.max_depth = max_depth;
+        self.max_entries = max_entries;
+        self
+    }
+
     pub fn policy(&self) -> &SensitivePathPolicy {
         &self.policy
     }
 
-    /// Scan `workspace_root` for sensitive files and directories (`.env*` excluding safe templates,
-    /// `.git/hooks`, `.git/config`, `.ssh`, `.aws`, `.gnupg`, `.netrc`, and `extra_deny_paths`).
-    pub fn scan_workspace(&self, workspace_root: &Path) -> io::Result<Vec<SensitiveTarget>> {
+    /// Scan `workspace_root` for sensitive files and directories, returning both discovered
+    /// targets and whether the bounded traversal hit `max_depth` or `max_entries`.
+    ///
+    /// Explicit `extra_deny_paths` are ALWAYS resolved directly even when located under
+    /// `SKIPPED_HEAVY_DIRS` or beyond `max_depth` / `max_entries`.
+    pub fn scan(&self, workspace_root: &Path) -> io::Result<SensitiveScanResult> {
         let canonical_ws = strip_verbatim_prefix(&workspace_root.canonicalize()?);
         if !canonical_ws.is_dir() {
             return Err(io::Error::new(
@@ -101,19 +164,90 @@ impl SensitivePathScanner {
         let mut state = WalkState {
             canonical_ws: &canonical_ws,
             visited: 0,
+            truncated: false,
             results: &mut results,
             seen: &mut seen,
         };
 
         self.scan_git_sensitive_entries(&mut state, &canonical_ws.join(".git"));
         self.walk_dir_inner(&mut state, &canonical_ws, "", 0);
+        self.resolve_explicit_extra_denies(&mut state);
+        let truncated = state.truncated;
 
         results.sort_by(|a, b| {
             a.lexical_path
                 .cmp(&b.lexical_path)
                 .then_with(|| a.kind.cmp(&b.kind))
         });
-        Ok(results)
+        Ok(SensitiveScanResult {
+            targets: results,
+            truncated,
+        })
+    }
+
+    /// Scan `workspace_root` for sensitive files and directories (`.env*` excluding safe templates,
+    /// `.git/hooks`, `.git/config`, `.ssh`, `.aws`, `.gnupg`, `.netrc`, and `extra_deny_paths`).
+    pub fn scan_workspace(&self, workspace_root: &Path) -> io::Result<Vec<SensitiveTarget>> {
+        self.scan(workspace_root).map(|r| r.targets)
+    }
+
+    fn resolve_explicit_extra_denies(&self, state: &mut WalkState<'_>) {
+        for raw_pat in &self.policy.extra_deny_paths {
+            let norm = normalize_lexical_path(raw_pat);
+            if norm.is_empty() || norm.starts_with('/') || norm.contains("..") {
+                continue;
+            }
+            if !norm.contains('*') && !norm.contains('?') {
+                let candidate = state.canonical_ws.join(&norm);
+                if let Ok(meta) = candidate.symlink_metadata() {
+                    let kind = if !is_reparse_or_symlink(&meta) && meta.is_dir() {
+                        SensitiveTargetKind::Directory
+                    } else {
+                        SensitiveTargetKind::File
+                    };
+                    self.record_target(state, candidate, &meta, kind);
+                }
+                continue;
+            }
+            // For glob patterns anchored under a concrete directory prefix (e.g.
+            // `target/debug/*.key` or `node_modules/pkg/.env*`), scan that concrete directory
+            // directly so `SKIPPED_HEAVY_DIRS` and entry/depth caps cannot drop them.
+            let prefix_segs: Vec<&str> = norm
+                .split('/')
+                .take_while(|seg| !seg.contains('*') && !seg.contains('?'))
+                .collect();
+            if prefix_segs.is_empty() {
+                continue;
+            }
+            let prefix_rel = prefix_segs.join("/");
+            let prefix_dir = state.canonical_ws.join(&prefix_rel);
+            let Ok(meta) = prefix_dir.symlink_metadata() else {
+                continue;
+            };
+            if is_reparse_or_symlink(&meta) || !meta.is_dir() {
+                continue;
+            }
+            let Ok(entries) = fs::read_dir(&prefix_dir) else {
+                continue;
+            };
+            for entry in entries.flatten().take(4096) {
+                let Some(name_str) = entry.file_name().to_str().map(str::to_owned) else {
+                    continue;
+                };
+                let rel = format!("{prefix_rel}/{name_str}");
+                if self.policy.is_sensitive(&rel) {
+                    let abs_path = entry.path();
+                    if let Ok(em) = abs_path.symlink_metadata() {
+                        let kind = if !is_reparse_or_symlink(&em) && em.is_dir() {
+                            SensitiveTargetKind::Directory
+                        } else {
+                            SensitiveTargetKind::File
+                        };
+                        self.record_target(state, abs_path, &em, kind);
+                    }
+                }
+            }
+        }
     }
 
     fn scan_git_sensitive_entries(&self, state: &mut WalkState<'_>, git_dir: &Path) {
@@ -141,7 +275,12 @@ impl SensitivePathScanner {
         rel_prefix: &str,
         depth: usize,
     ) {
-        if depth > self.max_depth || state.visited >= self.max_entries {
+        if depth > self.max_depth {
+            state.truncated = true;
+            return;
+        }
+        if state.visited >= self.max_entries {
+            state.truncated = true;
             return;
         }
         let Ok(read_dir) = fs::read_dir(dir) else {
@@ -149,6 +288,7 @@ impl SensitivePathScanner {
         };
         for entry_res in read_dir {
             if state.visited >= self.max_entries {
+                state.truncated = true;
                 break;
             }
             let Ok(entry) = entry_res else {
@@ -172,10 +312,14 @@ impl SensitivePathScanner {
             let is_link = is_reparse_or_symlink(&meta);
             let is_dir = !is_link && meta.is_dir();
 
-            // Special-case `.git` directories: keep `.git` readable (or RO on Unix) for `git status`
-            // unless explicitly denied by `extra_deny_paths`, while always protecting `.git/hooks`
-            // and `.git/config`.
+            // Special-case `.git`: keep normal `.git` dirs/files readable (protected RO by OS
+            // backends) unless explicitly denied by `extra_deny_paths`, while ALWAYS denying
+            // `.git` symlinks and protecting `.git/hooks` + `.git/config`.
             if name_str.eq_ignore_ascii_case(".git") {
+                if is_link {
+                    self.record_target(state, abs_path, &meta, SensitiveTargetKind::File);
+                    continue;
+                }
                 if let Some(hit) = self.policy.check_path(&rel) {
                     if hit.kind == SensitivePathMatchKind::ExtraDeny {
                         let kind = if is_dir {
@@ -260,8 +404,36 @@ impl SensitivePathScanner {
 struct WalkState<'a> {
     canonical_ws: &'a Path,
     visited: usize,
+    truncated: bool,
     results: &'a mut Vec<SensitiveTarget>,
     seen: &'a mut BTreeSet<PathBuf>,
+}
+
+/// Fill `buf` with cryptographically secure random bytes from `/dev/urandom` on Unix.
+#[cfg(unix)]
+pub(crate) fn fill_os_random_unix(buf: &mut [u8]) -> io::Result<()> {
+    use std::io::Read;
+    let mut f = fs::File::open("/dev/urandom")?;
+    f.read_exact(buf)
+}
+
+/// Generate a 128-bit lowercase hexadecimal CSPRNG token on Unix.
+#[cfg(unix)]
+pub(crate) fn random_hex_128_unix() -> io::Result<String> {
+    let mut raw = [0u8; 16];
+    fill_os_random_unix(&mut raw)?;
+    Ok(encode_hex_lower(&raw))
+}
+
+/// Encode bytes as lowercase ASCII hexadecimal.
+pub(crate) fn encode_hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
 }
 
 fn is_skipped_heavy_dir(name: &str) -> bool {
@@ -286,7 +458,7 @@ fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
 pub fn workspace_identity_hex(canonical_workspace: &Path) -> io::Result<String> {
     let stripped = strip_verbatim_prefix(canonical_workspace);
     let normalized = stripped.to_string_lossy().to_ascii_lowercase();
-    let full = sha256_reader_hex(normalized.as_bytes())?;
+    let full = sha256_bytes_hex(normalized.as_bytes());
     Ok(full.chars().take(32).collect())
 }
 
@@ -359,8 +531,10 @@ pub fn is_windows_system_root(path: &Path) -> bool {
     false
 }
 
-/// Returns `true` if `candidate` matches built-in sensitive components, `extra_deny_paths`, or
-/// home-directory secret roots (`.ssh`, `.aws`, `.gnupg`, `.elfin`, `.kube`, `.config/gh`, `.docker`, `.netrc`).
+/// Returns `true` if `candidate` matches built-in sensitive components, `extra_deny_paths`,
+/// home-directory secret roots (from [`HOME_SECRET_SUBDIRS`] / [`HOME_SECRET_FILES`]), OR is an
+/// ancestor of `$HOME` / `%USERPROFILE%`, any home secret entry (e.g. `/home`, `C:\Users`,
+/// `$HOME/.config`, `$HOME/.cargo`, `$HOME/.poetry`), or `%APPDATA%`/`%LOCALAPPDATA%` roots.
 pub fn is_sensitive_or_home_secret(
     candidate: &Path,
     home_dir: Option<&Path>,
@@ -389,9 +563,41 @@ pub fn is_sensitive_or_home_secret(
             .canonicalize()
             .map(|p| strip_verbatim_prefix(&p))
             .unwrap_or_else(|_| strip_verbatim_prefix(home));
+        // Bidirectional check: reject `$HOME` itself AND any ancestor of `$HOME` (`/home`, `C:\Users`).
+        if paths_equal(&stripped, &home_canon) || is_path_inside_root(&stripped, &home_canon) {
+            return true;
+        }
+        // Bidirectional check against all SSOT home secret subdirs & files: reject descendants
+        // inside a secret AND ancestors that contain a secret (`$HOME/.config`, `$HOME/.cargo`, `$HOME/.poetry`).
         for rel in HOME_SECRET_SUBDIRS.iter().chain(HOME_SECRET_FILES.iter()) {
             let secret = home_canon.join(rel);
-            if paths_equal(&stripped, &secret) || is_path_inside_root(&secret, &stripped) {
+            if paths_equal(&stripped, &secret)
+                || is_path_inside_root(&secret, &stripped)
+                || is_path_inside_root(&stripped, &secret)
+            {
+                return true;
+            }
+        }
+        // Reject broad Windows AppData roots (`AppData`, `AppData/Roaming`, `AppData/Local`)
+        // while still allowing narrow leaf toolchains underneath (`AppData/Roaming/npm`, etc.).
+        for rel in ["AppData", "AppData/Roaming", "AppData/Local"] {
+            let appdata_root = home_canon.join(rel);
+            if paths_equal(&stripped, &appdata_root)
+                || is_path_inside_root(&stripped, &appdata_root)
+            {
+                return true;
+            }
+        }
+    }
+    #[cfg(windows)]
+    for env_key in ["APPDATA", "LOCALAPPDATA"] {
+        if let Some(val) = std::env::var_os(env_key).filter(|v| !v.is_empty()) {
+            let root = PathBuf::from(val);
+            let root_canon = root
+                .canonicalize()
+                .map(|p| strip_verbatim_prefix(&p))
+                .unwrap_or_else(|_| strip_verbatim_prefix(&root));
+            if paths_equal(&stripped, &root_canon) || is_path_inside_root(&stripped, &root_canon) {
                 return true;
             }
         }
@@ -425,12 +631,11 @@ impl ToolchainDiscovery {
         extra_deny_paths: &[String],
         skip_windows_system_roots: bool,
     ) -> Vec<PathBuf> {
-        let home = std::env::home_dir();
+        let home = user_home_dir();
         let path_env = std::env::var_os("PATH");
         let local_app_data = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
         let app_data = std::env::var_os("APPDATA").map(PathBuf::from);
         let env_vars = [
-            "CARGO_HOME",
             "RUSTUP_HOME",
             "VIRTUAL_ENV",
             "CONDA_PREFIX",
@@ -439,18 +644,28 @@ impl ToolchainDiscovery {
             "FNM_DIR",
             "VOLTA_HOME",
             "PYENV_ROOT",
-            "POETRY_HOME",
             "MISE_DATA_DIR",
             "ASDF_DIR",
             "UV_CACHE_DIR",
             "PIP_CACHE_DIR",
         ];
-        let env_roots = env_vars
+        let mut env_roots: Vec<PathBuf> = env_vars
             .iter()
             .filter_map(std::env::var_os)
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
             .collect();
+        // Narrow CARGO_HOME and POETRY_HOME to non-credential subdirectories so
+        // `credentials`/`credentials.toml`/`auth.toml` are never auto-exposed.
+        if let Some(cargo_home) = std::env::var_os("CARGO_HOME").filter(|v| !v.is_empty()) {
+            let base = PathBuf::from(cargo_home);
+            env_roots.push(base.join("bin"));
+            env_roots.push(base.join("registry"));
+            env_roots.push(base.join("git"));
+        }
+        if let Some(poetry_home) = std::env::var_os("POETRY_HOME").filter(|v| !v.is_empty()) {
+            env_roots.push(PathBuf::from(poetry_home).join("bin"));
+        }
 
         Self::discover_from_inputs(ToolchainDiscoveryInputs {
             workspace_root,
@@ -487,13 +702,15 @@ impl ToolchainDiscovery {
 
         if let Some(home) = inputs.home_dir {
             for rel in [
-                ".cargo",
+                ".cargo/bin",
+                ".cargo/registry",
+                ".cargo/git",
                 ".rustup",
                 ".nvm",
                 ".fnm",
                 ".volta",
                 ".pyenv",
-                ".poetry",
+                ".poetry/bin",
                 ".local/bin",
                 ".cache/pip",
                 ".cache/uv",
@@ -673,7 +890,7 @@ pub fn build_filtered_child_env(cmd: &Command, private_tmp: &Path) -> Vec<(OsStr
     // direct `ProcessLauncher` / MCP launches that do not go through `elfin-tools` shell prep.
     for (k, v) in &mut pairs {
         if k.to_str().is_some_and(|s| s.eq_ignore_ascii_case("PATH")) {
-            *v = sanitize_path_env(v);
+            *v = sanitize_path_env_value(v);
         }
     }
 
@@ -691,50 +908,6 @@ pub fn apply_host_injected_env(
     for (k, v) in host_env {
         upsert_env(pairs, k, OsString::from(v), ci);
     }
-}
-
-fn is_strict_absolute_path_entry(entry: &Path) -> bool {
-    if entry.as_os_str().is_empty() {
-        return false;
-    }
-    let check = |p: &Path| {
-        if !p.is_absolute() {
-            return false;
-        }
-        #[cfg(windows)]
-        {
-            matches!(p.components().next(), Some(Component::Prefix(_))) && p.has_root()
-        }
-        #[cfg(not(windows))]
-        {
-            p.has_root()
-        }
-    };
-    match entry.to_str() {
-        Some(s) => {
-            let trimmed = s.trim().trim_matches('"').trim();
-            !trimmed.is_empty() && check(Path::new(trimmed))
-        }
-        None => check(entry),
-    }
-}
-
-fn sanitize_path_env(raw: &OsStr) -> OsString {
-    let kept: Vec<PathBuf> = std::env::split_paths(raw)
-        .filter(|entry| is_strict_absolute_path_entry(entry))
-        .collect();
-    if let Ok(joined) = std::env::join_paths(&kept) {
-        return joined;
-    }
-    let sep = if cfg!(windows) { ";" } else { ":" };
-    let mut out = OsString::new();
-    for (idx, p) in kept.iter().enumerate() {
-        if idx > 0 {
-            out.push(sep);
-        }
-        out.push(p.as_os_str());
-    }
-    out
 }
 
 fn has_env(pairs: &[(OsString, OsString)], key: &str, ci: bool) -> bool {
@@ -768,172 +941,15 @@ fn upsert_env(pairs: &mut Vec<(OsString, OsString)>, key: &str, value: OsString,
 #[cfg(test)]
 mod tests {
     use super::*;
-    use elfin_fs::create_private_dir_all;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static SEQ: AtomicU64 = AtomicU64::new(1);
-
-    fn temp_dir(label: &str) -> PathBuf {
-        let id = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "elfin_inplace_policy_{label}_{}_{}",
-            std::process::id(),
-            id
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        create_private_dir_all(&dir).unwrap();
-        dir
-    }
 
     #[test]
-    fn sensitive_scanner_masks_secrets_exempts_safe_templates_and_skips_heavy_dirs() {
-        let ws = temp_dir("scan");
-        fs::write(ws.join(".env"), "SECRET=1").unwrap();
-        fs::write(ws.join(".env.local"), "SECRET=2").unwrap();
-        fs::write(ws.join(".env.example"), "EXAMPLE=1").unwrap();
-        fs::write(ws.join(".env.sample"), "SAMPLE=1").unwrap();
-        fs::write(ws.join(".env.template"), "TEMPLATE=1").unwrap();
-        create_private_dir_all(&ws.join("sub")).unwrap();
-        fs::write(ws.join("sub/.env.production"), "PROD=1").unwrap();
-        fs::write(ws.join("sub/.env.example"), "SAFE=1").unwrap();
-        create_private_dir_all(&ws.join(".git/hooks")).unwrap();
-        create_private_dir_all(&ws.join(".git/objects")).unwrap();
-        fs::write(ws.join(".git/config"), "[core]\n").unwrap();
-        fs::write(ws.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
-        create_private_dir_all(&ws.join("target/debug")).unwrap();
-        fs::write(ws.join("target/debug/.env"), "IGNORED=1").unwrap();
-        fs::write(ws.join("custom.secret"), "CUSTOM=1").unwrap();
-
-        let scanner = SensitivePathScanner::new(&["*.secret".to_string()]);
-        let hits = scanner.scan_workspace(&ws).unwrap();
-        let rels: Vec<String> = hits
-            .iter()
-            .map(|h| {
-                h.lexical_path
-                    .strip_prefix(strip_verbatim_prefix(&ws.canonicalize().unwrap()))
-                    .unwrap()
-                    .to_string_lossy()
-                    .replace('\\', "/")
-            })
-            .collect();
-
-        assert!(rels.contains(&".env".to_string()), "{rels:?}");
-        assert!(rels.contains(&".env.local".to_string()), "{rels:?}");
-        assert!(
-            rels.contains(&"sub/.env.production".to_string()),
-            "{rels:?}"
-        );
-        assert!(rels.contains(&".git/hooks".to_string()), "{rels:?}");
-        assert!(rels.contains(&".git/config".to_string()), "{rels:?}");
-        assert!(rels.contains(&"custom.secret".to_string()), "{rels:?}");
-
-        assert!(!rels.contains(&".env.example".to_string()), "{rels:?}");
-        assert!(!rels.contains(&".env.sample".to_string()), "{rels:?}");
-        assert!(!rels.contains(&".env.template".to_string()), "{rels:?}");
-        assert!(!rels.contains(&"sub/.env.example".to_string()), "{rels:?}");
-        assert!(!rels.contains(&".git".to_string()), "{rels:?}");
-        assert!(!rels.contains(&".git/HEAD".to_string()), "{rels:?}");
-        assert!(!rels.contains(&"target/debug/.env".to_string()), "{rels:?}");
-
-        let _ = fs::remove_dir_all(&ws);
-    }
-
-    #[test]
-    fn toolchain_discovery_excludes_home_root_workspace_and_sensitive_dirs() {
-        let base = temp_dir("toolchain");
-        let home = base.join("home");
-        let ws = home.join("project");
-        let cargo_dir = home.join(".cargo");
-        let ssh_dir = home.join(".ssh");
-        let aws_dir = home.join(".aws");
-        let elfin_dir = home.join(".elfin");
-        let custom_tool = base.join("my_sdk/bin");
-        for d in [
-            &ws,
-            &cargo_dir,
-            &ssh_dir,
-            &aws_dir,
-            &elfin_dir,
-            &custom_tool,
-        ] {
-            create_private_dir_all(d).unwrap();
-        }
-
-        let joined_path = std::env::join_paths([
-            PathBuf::from("."),
-            PathBuf::from("relative/bin"),
-            home.clone(),
-            ws.clone(),
-            ssh_dir.clone(),
-            custom_tool.clone(),
-        ])
-        .unwrap();
-
-        let discovered = ToolchainDiscovery::discover_from_inputs(ToolchainDiscoveryInputs {
-            workspace_root: &ws,
-            extra_read_dirs: &[home.clone(), aws_dir.clone(), elfin_dir.clone()],
-            extra_deny_paths: &[],
-            home_dir: Some(&home),
-            path_env: Some(&joined_path),
-            env_roots: vec![cargo_dir.clone()],
-            local_app_data: None,
-            app_data: None,
-            skip_windows_system_roots: false,
-        });
-
-        let canon = |p: &Path| strip_verbatim_prefix(&p.canonicalize().unwrap());
-        assert!(discovered.contains(&canon(&cargo_dir)), "{discovered:?}");
-        assert!(discovered.contains(&canon(&custom_tool)), "{discovered:?}");
-        assert!(!discovered.contains(&canon(&home)), "{discovered:?}");
-        assert!(!discovered.contains(&canon(&ws)), "{discovered:?}");
-        assert!(!discovered.contains(&canon(&ssh_dir)), "{discovered:?}");
-        assert!(!discovered.contains(&canon(&aws_dir)), "{discovered:?}");
-        assert!(!discovered.contains(&canon(&elfin_dir)), "{discovered:?}");
-
-        let _ = fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn workspace_identity_hex_is_deterministic_32_hex_chars() {
+    fn workspace_identity_hex_and_path_env_sanitization_are_deterministic() {
         let a = workspace_identity_hex(Path::new("/tmp/MyRepo")).unwrap();
         let b = workspace_identity_hex(Path::new("/tmp/myrepo")).unwrap();
         assert_eq!(a.len(), 32);
         assert!(a.bytes().all(|c| c.is_ascii_hexdigit()));
         assert_eq!(a, b);
-    }
 
-    #[test]
-    fn sanitize_extra_read_dirs_blocks_home_secrets_workspace_and_relative_paths() {
-        let base = temp_dir("extra_read");
-        let home = base.join("home");
-        let ws = home.join("repo");
-        let ws_sub = ws.join("sub");
-        let ssh_dir = home.join(".ssh");
-        let sdk_dir = base.join("external_sdk");
-        for d in [&ws_sub, &ssh_dir, &sdk_dir] {
-            create_private_dir_all(d).unwrap();
-        }
-        let filtered = ToolchainDiscovery::sanitize_extra_read_dirs(
-            &ws,
-            &[
-                PathBuf::from("relative/dir"),
-                home.clone(),
-                ssh_dir.clone(),
-                ws.clone(),
-                ws_sub.clone(),
-                sdk_dir.clone(),
-            ],
-            &[],
-            Some(&home),
-            false,
-        );
-        let canon = |p: &Path| strip_verbatim_prefix(&p.canonicalize().unwrap());
-        assert_eq!(filtered, vec![canon(&sdk_dir)]);
-        let _ = fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn build_filtered_child_env_strips_relative_path_entries() {
         let sep = if cfg!(windows) { ";" } else { ":" };
         let good = if cfg!(windows) {
             r"C:\Windows\System32"

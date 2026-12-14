@@ -1,9 +1,11 @@
 use elfin_ir::{
     catalog, default_max_tokens_for_model, lookup_known_model, lookup_provider_by_host,
-    lookup_provider_by_model, lookup_provider_preset, matches_official_host, parse_catalog_json,
-    AgentEvent, CompactionDecision, CompactionStage, Context, ContextPrepareRequest,
-    ContextPrepareResponse, Message, RetryConfig, SessionAppend, SessionRecord,
-    SessionRecoveryState, WireStreamOptions,
+    lookup_provider_by_model, lookup_provider_preset, matches_official_host,
+    message_content_byte_size, messages_content_byte_size, parse_catalog_json, AgentEvent, Api,
+    AssistantMessage, CompactionDecision, CompactionStage, ContentBlock, Context,
+    ContextPrepareRequest, ContextPrepareResponse, ImageContent, Message, RetryConfig,
+    SessionAppend, SessionRecord, SessionRecoveryState, StopReason, ToolResultMessage, Usage,
+    UserContent, WireStreamOptions,
 };
 use std::time::Duration;
 
@@ -259,5 +261,86 @@ fn tier0_catalog_ssot_exports_presets_models_and_host_matching() {
     assert!(
         parse_catalog_json(dead_param_json).is_err(),
         "KnownModelSpec must reject dead thinking_enable_param field"
+    );
+}
+
+#[test]
+fn message_content_byte_size_counts_all_carriers_including_tool_context_blocks() {
+    let user = Message::user_content(
+        vec![
+            UserContent::text("hello"),
+            UserContent::Image(ImageContent {
+                data: "YWJjZA==".to_string(),
+                mime_type: "image/png".to_string(),
+                is_url: false,
+            }),
+        ],
+        1,
+    );
+    assert_eq!(message_content_byte_size(&user), 5 + 8);
+
+    let asst = Message::Assistant(AssistantMessage {
+        content: vec![
+            ContentBlock::Text {
+                text: "reply".to_string(),
+                phase: None,
+                item_id: None,
+                is_refusal: false,
+            },
+            ContentBlock::Thinking {
+                thinking: "plan".to_string(),
+                signature: Some("sig".to_string()),
+                item_id: None,
+            },
+            ContentBlock::RedactedThinking {
+                data: "opaque".to_string(),
+            },
+            ContentBlock::ToolCall {
+                id: "call_1".to_string(),
+                name: "read_file".to_string(),
+                arguments: serde_json::json!({"path": "a.rs"}),
+                raw_arguments: String::new(),
+                parse_error: None,
+                incomplete: false,
+            },
+            ContentBlock::ToolCall {
+                id: "call_2".to_string(),
+                name: "sh".to_string(),
+                arguments: serde_json::Value::Null,
+                raw_arguments: r#"{"cmd":"ls"}"#.to_string(),
+                parse_error: None,
+                incomplete: false,
+            },
+        ],
+        api: Api::OpenAiResponses,
+        provider: "openai".to_string(),
+        model: "gpt-5".to_string(),
+        usage: Usage::default(),
+        stop_reason: StopReason::ToolUse,
+        error_message: None,
+        response_id: None,
+        timestamp: 2,
+    });
+    let expected_asst =
+        5 + 4 + 3 + 6 + 9 + r#"{"path":"a.rs"}"#.len() + 2 + r#"{"cmd":"ls"}"#.len();
+    assert_eq!(message_content_byte_size(&asst), expected_asst);
+
+    let tr = Message::ToolResult(
+        ToolResultMessage::new(
+            "call_1",
+            "read_file",
+            vec![UserContent::text("file-body")],
+            false,
+            3,
+        )
+        .with_context_blocks(vec!["trusted-guidance".to_string(), "rule-2".to_string()]),
+    );
+    let expected_tr =
+        "read_file".len() + "file-body".len() + "trusted-guidance".len() + "rule-2".len();
+    assert_eq!(message_content_byte_size(&tr), expected_tr);
+
+    assert_eq!(
+        messages_content_byte_size(&[user, asst, tr]),
+        (5 + 8) + expected_asst + expected_tr
     );
 }

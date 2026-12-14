@@ -60,6 +60,19 @@ pub(crate) struct ForkSessionParams<'a> {
 type Release =
     Arc<dyn Fn(String, StoreCallCtx) -> corin::core::BoxFuture<EngineResult<()>> + Send + Sync>;
 
+/// Cap on per-session cached model metadata maps (matching `SessionMetaCache`) so persistent
+/// stores never accumulate unbounded entries across thousands of historical sessions.
+const MAX_CACHED_SESSION_ENTRIES: usize = 4096;
+
+fn bounded_insert<V>(map: &mut HashMap<String, V>, key: &str, value: V, cap: usize) {
+    if map.len() >= cap && !map.contains_key(key) {
+        if let Some(victim) = map.keys().next().cloned() {
+            map.remove(&victim);
+        }
+    }
+    map.insert(key.to_string(), value);
+}
+
 pub(crate) struct SessionCoordinator {
     release: Release,
     active: Mutex<HashMap<String, SessionSlot>>,
@@ -81,9 +94,13 @@ impl SessionCoordinator {
 
     pub(crate) fn record_session_model(&self, session_id: &str, model_alias: &str) {
         if !model_alias.trim().is_empty() {
-            self.last_models
-                .lock()
-                .insert(session_id.to_string(), model_alias.to_string());
+            let mut guard = self.last_models.lock();
+            bounded_insert(
+                &mut guard,
+                session_id,
+                model_alias.to_string(),
+                MAX_CACHED_SESSION_ENTRIES,
+            );
         }
     }
 
@@ -98,9 +115,12 @@ impl SessionCoordinator {
         model_key: &str,
     ) {
         if !model_key.trim().is_empty() {
-            self.last_active_model_keys.lock().insert(
-                session_id.to_string(),
+            let mut guard = self.last_active_model_keys.lock();
+            bounded_insert(
+                &mut guard,
+                session_id,
                 (model_alias.map(str::to_string), model_key.to_string()),
+                MAX_CACHED_SESSION_ENTRIES,
             );
         }
     }
@@ -789,5 +809,36 @@ mod tests {
         let _run = admit().await.unwrap();
         assert!(!store.contains("old").await.unwrap());
         assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn model_caches_stay_bounded_at_4096_entries() {
+        let coord = SessionCoordinator::new(Arc::new(|_, _| Box::pin(async { Ok(()) })));
+        for i in 0..(MAX_CACHED_SESSION_ENTRIES + 256) {
+            let sid = format!("sess-{i}");
+            coord.record_session_model(&sid, "m1");
+            coord.record_active_model_key(&sid, Some("m1"), "p:m1");
+        }
+        assert_eq!(coord.last_models.lock().len(), MAX_CACHED_SESSION_ENTRIES);
+        assert_eq!(
+            coord.last_active_model_keys.lock().len(),
+            MAX_CACHED_SESSION_ENTRIES
+        );
+        // Updating an already-cached session must not evict another entry or exceed the cap.
+        let latest = format!("sess-{}", MAX_CACHED_SESSION_ENTRIES + 255);
+        coord.record_session_model(&latest, "m2");
+        coord.record_active_model_key(&latest, Some("m2"), "p:m2");
+        assert_eq!(coord.last_models.lock().len(), MAX_CACHED_SESSION_ENTRIES);
+        assert_eq!(
+            coord.last_active_model_keys.lock().len(),
+            MAX_CACHED_SESSION_ENTRIES
+        );
+        assert_eq!(coord.last_session_model(&latest).as_deref(), Some("m2"));
+        assert_eq!(
+            coord
+                .cached_active_model_key(&latest, Some("m2"))
+                .as_deref(),
+            Some("p:m2")
+        );
     }
 }

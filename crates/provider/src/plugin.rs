@@ -193,7 +193,7 @@ impl Plugin for ProviderPlugin {
         if let Err(issues) = validate_config_complete(&candidate) {
             return Err(format!("invalid elfin-provider config: {}", issues.join("; ")).into());
         }
-        svc.apply_config(&candidate)
+        svc.replace_config(&candidate)
             .map_err(|e| -> corin::core::Error { e.to_string().into() })?;
         *self.last_config.write() = candidate;
         Ok(())
@@ -358,6 +358,77 @@ mod tests {
             .await
             .expect("list_models after failed update");
         assert_eq!(models_after_err.len(), 2);
+
+        app.close().await;
+    }
+
+    #[tokio::test]
+    async fn apply_volatile_drops_removed_provider_keys_model_aliases_and_default_model() {
+        let app = App::new();
+        let plugin = ProviderPlugin::new();
+        let initial = json!({
+            "providers": {
+                "p1": {
+                    "api": "openai-completions",
+                    "base_url": "https://api.example.com/v1",
+                    "api_key": "sk-secret-p1-removed"
+                },
+                "p2": {
+                    "api": "openai-completions",
+                    "base_url": "https://api.openai.com/v1",
+                    "api_key": "sk-secret-p2-kept"
+                }
+            },
+            "models": {
+                "m1": { "provider": "p1", "id": "gpt-4o" },
+                "m2": { "provider": "p2", "id": "gpt-4o-mini" }
+            },
+            "default_model": "m1"
+        });
+        let fiber = app
+            .plugin(Arc::new(plugin.clone()), initial)
+            .await
+            .expect("mount");
+        let svc = plugin.service().expect("mounted service");
+        assert!(svc.has_provider("p1"));
+        assert!(svc.has_provider_api_key("p1"));
+        assert!(svc.has_provider_api_key("p2"));
+        assert_eq!(svc.list_models().len(), 2);
+
+        // Remove provider `p1`, model `m1`, and unset `default_model` via volatile hot-reload.
+        let shrunk = json!({
+            "providers": {
+                "p2": {
+                    "api": "openai-completions",
+                    "base_url": "https://api.openai.com/v1",
+                    "api_key": "sk-secret-p2-kept"
+                }
+            },
+            "models": {
+                "m2": { "provider": "p2", "id": "gpt-4o-mini" }
+            },
+            "default_model": null
+        });
+        fiber.update(shrunk).await.expect("volatile removal update");
+
+        assert!(
+            !svc.has_provider("p1"),
+            "removed provider entry must be dropped from RegistryState"
+        );
+        assert!(
+            !svc.has_provider_api_key("p1"),
+            "removed provider SecretString key must be dropped from memory"
+        );
+        assert!(svc.has_provider_api_key("p2"));
+        assert!(svc.resolve_model(&"m1".into()).is_err());
+        assert_eq!(svc.list_models().len(), 1);
+        assert_eq!(svc.list_models()[0].0, "m2");
+
+        // `default_model` was cleared so omitted-model wire requests must fail instead of using stale `m1`.
+        let client = ProviderContractClient::new(&app.root);
+        let models = client.list_models().await.expect("list_models");
+        assert_eq!(models.len(), 1);
+        assert!(!models[0].is_default);
 
         app.close().await;
     }

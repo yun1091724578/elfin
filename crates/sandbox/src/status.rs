@@ -6,7 +6,8 @@ use super::{
     worker::trusted_worker,
 };
 use corin_sandbox::WorkspaceLease;
-use elfin_tools::{remote::wire::sha256_file_hex, WORKER_BINARY_NAME};
+use elfin_fs::sha256_file_hex;
+use elfin_tools::WORKER_BINARY_NAME;
 use serde_json::{json, Value};
 use std::{io, path::Path};
 

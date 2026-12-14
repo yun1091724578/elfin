@@ -944,11 +944,17 @@ async fn t6_p0_jsonl_framing_concurrent_scan_and_oversized_header() {
         SessionStoreError::Corrupt(_)
     ));
 
-    // 4. Oversized header without newline fails cleanly with Corrupt in list_sessions.
+    // 4. Oversized header without newline is skipped during resilient list_sessions (while direct
+    //    load still fails explicitly with Corrupt).
     let big_hdr_path = strict_svc.session_path("s-big-hdr");
     std::fs::write(&big_hdr_path, vec![b'x'; 8192]).unwrap();
+    let listed = strict_svc
+        .list_sessions()
+        .expect("list_sessions must isolate corrupt oversized header");
+    assert!(!listed.iter().any(|id| id == "s-big-hdr"));
+    assert!(!strict_svc.take_scan_warnings().is_empty());
     assert!(matches!(
-        strict_svc.list_sessions().unwrap_err(),
+        strict_svc.load("s-big-hdr").unwrap_err(),
         SessionStoreError::Corrupt(_)
     ));
     let _ = std::fs::remove_file(&big_hdr_path);

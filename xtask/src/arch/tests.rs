@@ -255,8 +255,9 @@ fn crate_dag_guard_enforces_engine_tier2_service_decoupling() {
             "elfin-permission" => (&["elfin-ir","elfin-contracts"], &[]),
             "elfin-engine" => (&["elfin-ir","corin"], &["elfin-provider","elfin-tools","elfin-session"]),
             "elfin-sandbox" => (&["elfin-tools","corin-sandbox"], &[]),
-            "elfin-cli" => (&["elfin-ir","elfin-provider","elfin-tools","elfin-session","elfin-engine","elfin-sandbox"],&[]),
-            "elfin-eval" => (&["elfin-ir","elfin-provider","elfin-tools","elfin-session","elfin-engine"],&[]),
+            "elfin-host" => (&["elfin-ir","elfin-fs","elfin-contracts","elfin-context","elfin-permission","elfin-tools","elfin-session","elfin-sandbox","corin"], &[]),
+            "elfin-cli" => (&["elfin-ir","elfin-provider","elfin-tools","elfin-session","elfin-engine","elfin-sandbox","elfin-host"],&[]),
+            "elfin-eval" => (&["elfin-ir","elfin-provider","elfin-tools","elfin-session","elfin-engine","elfin-host"],&[]),
             "elfin-integration-tests" => (&[], &["elfin-engine","elfin-tools"]),
             _ => (&[],&[]),
         };
@@ -743,6 +744,7 @@ fn sandbox_backend_is_injected_by_the_host_only() {
         "elfin-engine",
         "elfin-tools",
         "elfin-permission",
+        "elfin-host",
         "elfin-cli",
         "elfin-sandbox",
     ] {

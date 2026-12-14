@@ -1,0 +1,478 @@
+mod common;
+
+use async_trait::async_trait;
+use bytes::Bytes;
+use common::{mount_engine, openai_text_tape, provider_cfg_oai, Latch};
+use corin::core::{App, BoxFuture};
+use elfin_engine::{
+    AgentEvent, AgentEventEnvelope, CompactionDecision, CompactionStage, Context, ContextPolicy,
+    ContextView, EnginePlugin, EngineResult, Message, PreparedContext, RunRequest, RunStatus,
+    SteerRequest, TurnBudget, UserContent, EVENT_AGENT_ANY, EVENT_AGENT_RUN_FINISHED,
+    EVENT_AGENT_RUN_STARTED, EVENT_AGENT_TURN_STARTED,
+};
+use elfin_provider::{
+    HttpRequest, HttpResponse, HttpTransport, ProviderPlugin, TapeReplayTransport,
+};
+use futures_util::StreamExt;
+use serde_json::json;
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+// ============================================================================
+// 1. Pre-stream steer MUST NOT call record_turn_completed() when 0 LLM calls occurred
+// ============================================================================
+#[tokio::test]
+async fn pre_stream_steer_does_not_consume_turn_budget() {
+    struct PausingContextPolicy {
+        entered: Arc<Latch>,
+        release: Arc<Latch>,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl ContextPolicy for PausingContextPolicy {
+        fn prepare_context(
+            &self,
+            view: ContextView<'_>,
+        ) -> BoxFuture<EngineResult<PreparedContext>> {
+            let call_idx = self.calls.fetch_add(1, Ordering::SeqCst);
+            let entered = Arc::clone(&self.entered);
+            let release = Arc::clone(&self.release);
+            let context = Context {
+                system_prompt: view.system_prompt.map(str::to_string),
+                messages: view.messages.to_vec(),
+                tools: view.tools.to_vec(),
+                tool_choice: view.tool_choice.cloned(),
+            };
+            let level = view.compaction_level;
+            Box::pin(async move {
+                if call_idx == 0 {
+                    entered.open();
+                    release.wait().await;
+                }
+                Ok(PreparedContext {
+                    context,
+                    new_checkpoint: None,
+                    decision: CompactionDecision {
+                        stage: CompactionStage::None,
+                        cut_at: None,
+                        tokens_before: 0,
+                        tokens_after: 0,
+                        compaction_level: level,
+                        summarizer_degraded: false,
+                    },
+                    summarizer_usage: None,
+                })
+            })
+        }
+    }
+
+    struct CountingTransport {
+        calls: Arc<AtomicUsize>,
+        bodies: Arc<Mutex<Vec<String>>>,
+    }
+
+    #[async_trait]
+    impl HttpTransport for CountingTransport {
+        async fn send(&self, req: HttpRequest) -> elfin_provider::Result<HttpResponse> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.bodies
+                .lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(&req.body).to_string());
+            let mut h = BTreeMap::new();
+            h.insert("content-type".to_string(), "text/event-stream".to_string());
+            let body = "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"answered with steer\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+            Ok(HttpResponse {
+                status: 200,
+                headers: h,
+                body: Box::pin(futures_util::stream::iter(vec![Ok(Bytes::from_static(
+                    body.as_bytes(),
+                ))])),
+            })
+        }
+    }
+
+    let entered = Arc::new(Latch::new());
+    let release = Arc::new(Latch::new());
+    let provider_calls = Arc::new(AtomicUsize::new(0));
+    let bodies = Arc::new(Mutex::new(Vec::<String>::new()));
+
+    let app = App::new();
+    app.plugin(
+        Arc::new(ProviderPlugin::with_transport(Arc::new(
+            CountingTransport {
+                calls: Arc::clone(&provider_calls),
+                bodies: Arc::clone(&bodies),
+            },
+        ))),
+        provider_cfg_oai(),
+    )
+    .await
+    .unwrap();
+
+    let engine = mount_engine(
+        &app,
+        EnginePlugin::new().with_context_policy(Arc::new(PausingContextPolicy {
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+            calls: Arc::new(AtomicUsize::new(0)),
+        })),
+        json!({ "approval_mode": "allow_all" }),
+    )
+    .await;
+
+    let mut req = RunRequest::user_text("pre-steer-1", "initial question");
+    req.budget = Some(TurnBudget {
+        max_turns: Some(1),
+        max_tool_calls: Some(10),
+        max_wall_time_ms: None,
+        max_cost_usd: None,
+    });
+    let mut stream = engine.run_stream(req, None).await.unwrap();
+
+    // Wait until turn 1 is inside prepare_context (BEFORE open_provider_stream), enqueue steer,
+    // then release prepare_context. Zero LLM calls have occurred yet.
+    entered.wait().await;
+    engine
+        .steer(SteerRequest::user_text(
+            "pre-steer-1",
+            "pivot before first llm call",
+        ))
+        .unwrap();
+    release.open();
+
+    let mut saw_steer_applied = false;
+    let mut saw_withdrawn = false;
+    while let Some(ev) = stream.next().await {
+        match ev.event {
+            AgentEvent::SteerApplied { .. } => saw_steer_applied = true,
+            AgentEvent::TurnWithdrawn { .. } => saw_withdrawn = true,
+            _ => {}
+        }
+    }
+    let res = stream.result().await.unwrap();
+
+    assert_eq!(res.status, RunStatus::Completed);
+    assert_eq!(
+        res.turns, 1,
+        "pre-stream steer with 0 LLM calls must NOT burn a turn"
+    );
+    assert_eq!(provider_calls.load(Ordering::SeqCst), 1);
+    assert!(saw_steer_applied);
+    assert!(!saw_withdrawn);
+    assert_eq!(res.final_message.unwrap().text(), "answered with steer");
+    {
+        let sent = bodies.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert!(
+            sent[0].contains("pivot before first llm call"),
+            "first LLM call must include the pre-stream steer: {}",
+            sent[0]
+        );
+    }
+    let snap = engine.get_session("pre-steer-1").await.unwrap();
+    assert!(snap.messages.iter().any(|m| matches!(
+        m,
+        Message::User { content, .. }
+            if matches!(content.first(), Some(UserContent::Text { text }) if text == "pivot before first llm call")
+    )));
+    app.close().await;
+}
+
+// ============================================================================
+// 2. Tool-call-only stream emits TurnWithdrawn with non-zero withdrawn_chars
+// ============================================================================
+#[tokio::test]
+async fn tool_call_only_stream_steer_and_cancel_emit_turn_withdrawn() {
+    struct ToolOnlyRunawayTransport {
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl HttpTransport for ToolOnlyRunawayTransport {
+        async fn send(&self, _req: HttpRequest) -> elfin_provider::Result<HttpResponse> {
+            let idx = self.calls.fetch_add(1, Ordering::SeqCst);
+            let mut h = BTreeMap::new();
+            h.insert("content-type".to_string(), "text/event-stream".to_string());
+            if idx == 0 || idx == 2 {
+                // Emit ONLY tool_calls delta (no text or thinking), then stall forever.
+                let chunk = Bytes::from_static(
+                    b"data: {\"id\":\"tc1\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"src/lib.rs\\\"}\"}}]}}]}\n\n",
+                );
+                let body = futures_util::stream::once(async move { Ok(chunk) })
+                    .chain(futures_util::stream::pending());
+                Ok(HttpResponse {
+                    status: 200,
+                    headers: h,
+                    body: Box::pin(body),
+                })
+            } else {
+                let done = "data: {\"id\":\"tc2\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"pivoted ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                Ok(HttpResponse {
+                    status: 200,
+                    headers: h,
+                    body: Box::pin(futures_util::stream::iter(vec![Ok(Bytes::from_static(
+                        done.as_bytes(),
+                    ))])),
+                })
+            }
+        }
+    }
+
+    let app = App::new();
+    app.plugin(
+        Arc::new(ProviderPlugin::with_transport(Arc::new(
+            ToolOnlyRunawayTransport {
+                calls: Arc::new(AtomicUsize::new(0)),
+            },
+        ))),
+        provider_cfg_oai(),
+    )
+    .await
+    .unwrap();
+    let engine = mount_engine(
+        &app,
+        EnginePlugin::new(),
+        json!({ "approval_mode": "allow_all" }),
+    )
+    .await;
+    let expected_arg_chars = r#"{"path":"src/lib.rs"}"#.chars().count();
+
+    // Part A: Mid-stream steer during tool-call-only stream emits TurnWithdrawn with non-zero chars.
+    let mut st = engine
+        .run_stream(RunRequest::user_text("tc-steer", "go"), None)
+        .await
+        .unwrap();
+    let mut steered = false;
+    let mut withdrawn = None;
+    let res = tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(ev) = st.next().await {
+            match ev.event {
+                AgentEvent::ModelEvent {
+                    event: elfin_ir::AssistantMessageEvent::ToolCallDelta { .. },
+                    ..
+                } if !steered => {
+                    steered = true;
+                    engine
+                        .steer(SteerRequest::user_text("tc-steer", "stop calling tools"))
+                        .unwrap();
+                }
+                AgentEvent::TurnWithdrawn {
+                    turn,
+                    reason,
+                    withdrawn_chars,
+                } => {
+                    withdrawn = Some((turn, reason, withdrawn_chars));
+                }
+                _ => {}
+            }
+        }
+        st.result().await.unwrap()
+    })
+    .await
+    .expect("tool-call-only steer must interrupt promptly");
+
+    assert_eq!(res.status, RunStatus::Completed);
+    assert_eq!(res.final_message.unwrap().text(), "pivoted ok");
+    assert_eq!(
+        withdrawn,
+        Some((1, "steered".to_string(), expected_arg_chars))
+    );
+
+    // Part B: Mid-stream cancel during tool-call-only stream also emits TurnWithdrawn.
+    let mut st2 = engine
+        .run_stream(RunRequest::user_text("tc-cancel", "go2"), None)
+        .await
+        .unwrap();
+    let mut cancelled = false;
+    let mut withdrawn2 = None;
+    let res2 = tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(ev) = st2.next().await {
+            match ev.event {
+                AgentEvent::ModelEvent {
+                    event: elfin_ir::AssistantMessageEvent::ToolCallDelta { .. },
+                    ..
+                } if !cancelled => {
+                    cancelled = true;
+                    engine.cancel("tc-cancel").unwrap();
+                }
+                AgentEvent::TurnWithdrawn {
+                    turn,
+                    reason,
+                    withdrawn_chars,
+                } => {
+                    withdrawn2 = Some((turn, reason, withdrawn_chars));
+                }
+                _ => {}
+            }
+        }
+        st2.result().await.unwrap()
+    })
+    .await
+    .expect("tool-call-only cancel must interrupt promptly");
+
+    assert_eq!(res2.status, RunStatus::Cancelled);
+    assert_eq!(
+        withdrawn2,
+        Some((1, "cancelled".to_string(), expected_arg_chars))
+    );
+    app.close().await;
+}
+
+// ============================================================================
+// 3. CorinEventObserver is opt-in (disabled by default; enabled via config or builder)
+// ============================================================================
+#[tokio::test]
+async fn corin_event_observer_is_opt_in_by_default_and_works_when_enabled() {
+    // Subcase A: Default config (`emit_corin_events = false`) emits ZERO Corin bus events.
+    {
+        let replay = Arc::new(TapeReplayTransport::new(vec![openai_text_tape(
+            "silent bus",
+            "stop",
+            5,
+            5,
+        )]));
+        let app = App::new();
+        app.plugin(
+            Arc::new(ProviderPlugin::with_transport(replay)),
+            provider_cfg_oai(),
+        )
+        .await
+        .unwrap();
+        let engine = mount_engine(
+            &app,
+            EnginePlugin::new(),
+            json!({ "approval_mode": "allow_all" }),
+        )
+        .await;
+
+        let bus_count = Arc::new(AtomicUsize::new(0));
+        for topic in [
+            EVENT_AGENT_ANY,
+            EVENT_AGENT_RUN_STARTED,
+            EVENT_AGENT_TURN_STARTED,
+            EVENT_AGENT_RUN_FINISHED,
+        ] {
+            let count = Arc::clone(&bus_count);
+            app.root.on(topic, move |_| {
+                let count = Arc::clone(&count);
+                Box::pin(async move {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    None
+                })
+            });
+        }
+
+        let res = engine
+            .run(RunRequest::user_text("opt-out-default", "hi"), None)
+            .await
+            .unwrap();
+        assert_eq!(res.status, RunStatus::Completed);
+        assert_eq!(
+            bus_count.load(Ordering::SeqCst),
+            0,
+            "default EnginePlugin must NOT emit Corin bus events unless opted in"
+        );
+        app.close().await;
+    }
+
+    // Subcase B: Opt-in via `EnginePluginConfig::emit_corin_events = true`.
+    {
+        let replay = Arc::new(TapeReplayTransport::new(vec![openai_text_tape(
+            "opted in via cfg",
+            "stop",
+            5,
+            5,
+        )]));
+        let app = App::new();
+        app.plugin(
+            Arc::new(ProviderPlugin::with_transport(replay)),
+            provider_cfg_oai(),
+        )
+        .await
+        .unwrap();
+        let engine = mount_engine(
+            &app,
+            EnginePlugin::new(),
+            json!({ "approval_mode": "allow_all", "emit_corin_events": true }),
+        )
+        .await;
+
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        for topic in [
+            EVENT_AGENT_RUN_STARTED,
+            EVENT_AGENT_TURN_STARTED,
+            EVENT_AGENT_RUN_FINISHED,
+        ] {
+            let seen = Arc::clone(&seen);
+            app.root.on(topic, move |call| {
+                let seen = Arc::clone(&seen);
+                Box::pin(async move {
+                    let _ = call.args[0]
+                        .downcast::<AgentEventEnvelope>()
+                        .expect("AgentEventEnvelope");
+                    seen.lock().unwrap().push(topic.to_string());
+                    None
+                })
+            });
+        }
+
+        let res = engine
+            .run(RunRequest::user_text("opt-in-cfg", "hi"), None)
+            .await
+            .unwrap();
+        assert_eq!(res.status, RunStatus::Completed);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![
+                EVENT_AGENT_RUN_STARTED,
+                EVENT_AGENT_TURN_STARTED,
+                EVENT_AGENT_RUN_FINISHED,
+            ]
+        );
+        app.close().await;
+    }
+
+    // Subcase C: Opt-in via `EnginePlugin::new().with_corin_events(true)`.
+    {
+        let replay = Arc::new(TapeReplayTransport::new(vec![openai_text_tape(
+            "opted in via builder",
+            "stop",
+            5,
+            5,
+        )]));
+        let app = App::new();
+        app.plugin(
+            Arc::new(ProviderPlugin::with_transport(replay)),
+            provider_cfg_oai(),
+        )
+        .await
+        .unwrap();
+        let engine = mount_engine(
+            &app,
+            EnginePlugin::new().with_corin_events(true),
+            json!({ "approval_mode": "allow_all" }),
+        )
+        .await;
+
+        let any_count = Arc::new(AtomicUsize::new(0));
+        let any_in = Arc::clone(&any_count);
+        app.root.on(EVENT_AGENT_ANY, move |_| {
+            let any_in = Arc::clone(&any_in);
+            Box::pin(async move {
+                any_in.fetch_add(1, Ordering::SeqCst);
+                None
+            })
+        });
+
+        let res = engine
+            .run(RunRequest::user_text("opt-in-builder", "hi"), None)
+            .await
+            .unwrap();
+        assert_eq!(res.status, RunStatus::Completed);
+        assert_eq!(any_count.load(Ordering::SeqCst), 3);
+        app.close().await;
+    }
+}

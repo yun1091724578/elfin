@@ -1,12 +1,12 @@
 //! Bounded reads and host publication for an exclusively leased tree.
 use elfin_fs::{
     atomic_rename, atomic_write_bytes, create_private_dir_all, open_private_create_new,
-    strip_verbatim_prefix, sync_parent_dir, AtomicWriteOptions, FileLockGuard,
+    sha256_bytes_hex, strip_verbatim_prefix, sync_parent_dir, user_home_dir, AtomicWriteOptions,
+    FileLockGuard,
 };
 use elfin_ir::path_policy::{
     has_ntfs_ads_colon, is_windows_reserved_device_name, SensitivePathPolicy,
 };
-use elfin_tools::remote::wire::sha256_reader_hex;
 use std::{
     fs,
     io::{self, Read, Write},
@@ -21,7 +21,7 @@ pub(super) fn reject(reason: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, reason)
 }
 pub(super) fn digest(bytes: &[u8]) -> io::Result<String> {
-    sha256_reader_hex(bytes)
+    Ok(sha256_bytes_hex(bytes))
 }
 
 fn linked(meta: &fs::Metadata) -> bool {
@@ -150,7 +150,7 @@ pub(super) fn save(path: &Path, data: &[u8]) -> io::Result<()> {
 /// Uses `elfin_fs::FileLockGuard` with owner-only `0o700`/`0o600` permissions on Unix and
 /// verbatim-prefix-normalized project keys so Windows `\\?\C:\...` and `C:\...` share one lock.
 pub(super) fn project_guard(project: &Path) -> io::Result<FileLockGuard> {
-    let locks = std::env::home_dir()
+    let locks = user_home_dir()
         .ok_or_else(|| reject("missing user home for project lock"))?
         .join(".elfin")
         .join("locks");

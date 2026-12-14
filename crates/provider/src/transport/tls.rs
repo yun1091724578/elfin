@@ -232,25 +232,21 @@ impl reqwest::dns::Resolve for LoopbackOnlyResolver {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
         let host = name.as_str().to_string();
         Box::pin(async move {
-            if host.eq_ignore_ascii_case("localhost") || host.eq_ignore_ascii_case("localhost.") {
+            if elfin_ir::net::is_loopback_host(&host) {
+                let bare = host
+                    .strip_prefix('[')
+                    .and_then(|s| s.strip_suffix(']'))
+                    .unwrap_or(&host);
+                if let Ok(ip) = bare.parse::<IpAddr>() {
+                    return Ok(
+                        Box::new(std::iter::once(SocketAddr::new(ip, 0))) as reqwest::dns::Addrs
+                    );
+                }
                 let addrs = vec![
                     SocketAddr::from(([127, 0, 0, 1], 0)),
                     SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], 0)),
                 ];
                 return Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs);
-            }
-            if let Ok(ip) = host.parse::<IpAddr>() {
-                let is_loopback = match ip {
-                    IpAddr::V4(v4) => v4.is_loopback(),
-                    IpAddr::V6(v6) => {
-                        v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
-                    }
-                };
-                if is_loopback {
-                    return Ok(
-                        Box::new(std::iter::once(SocketAddr::new(ip, 0))) as reqwest::dns::Addrs
-                    );
-                }
             }
             Err(Box::new(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,

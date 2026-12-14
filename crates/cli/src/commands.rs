@@ -62,7 +62,7 @@ slash_commands! {
     ("/settings base_url ", "/settings base_url <url>", "Set and persist base_url"),
     ("/settings api_key ", "/settings api_key <key>", "Set and persist api_key (or ${ENV_VAR})"),
     ("/settings model ", "/settings model <id>", "Set and persist default model"),
-    ("/settings provider ", "/settings provider <name>", "Set provider (deepseek|openai|anthropic)"),
+    ("/settings provider ", "/settings provider <name>", "Set provider (deepseek|openai|anthropic|openrouter|moonshot)"),
     ("/settings api ", "/settings api <wire>", "Set wire api"),
     ("/settings clear_key", "/settings clear_key", "Clear saved api_key"),
     ("/permissions", "/permissions [mode|rules|clear]", "Switch mode (auto|accept-edits|bypass), inspect rules/audit, or clear session rules"),

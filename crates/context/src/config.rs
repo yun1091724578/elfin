@@ -177,12 +177,15 @@ pub(crate) fn effective_token_thresholds(
     };
     let win_usize = win as usize;
     let reserved_out = model_max_output_tokens
+        .filter(|&m| m > 0)
         .map_or(DEFAULT_RESERVED_OUTPUT_TOKENS, |m| m as usize)
         .min(MAX_RESERVED_OUTPUT_TOKENS)
         .min(win_usize / 4);
-    let usable = win_usize.saturating_sub(reserved_out).max(1024);
-    let soft_from_window = (usable * SOFT_WINDOW_PERCENT) / 100;
-    let hard_from_window = ((usable * HARD_WINDOW_PERCENT) / 100).max(soft_from_window + 1);
+    let usable = win_usize.saturating_sub(reserved_out).min(win_usize);
+    let soft_from_window = ((usable * SOFT_WINDOW_PERCENT) / 100).max(1).min(win_usize);
+    let hard_from_window = ((usable * HARD_WINDOW_PERCENT) / 100)
+        .max(soft_from_window.saturating_add(1))
+        .min(win_usize);
 
     let soft = if cfg.soft_prune_tokens == DEFAULT_SOFT_PRUNE_TOKENS {
         soft_from_window.min(MAX_AUTO_SOFT_PRUNE_TOKENS)

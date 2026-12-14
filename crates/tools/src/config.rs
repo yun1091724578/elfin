@@ -1,7 +1,9 @@
 use crate::error::{ToolsError, ToolsResult};
 use elfin_ir::MAX_SAFE_TIMEOUT_MS;
 use serde::{Deserialize, Serialize};
+use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
+use std::process::Command;
 
 pub const DEFAULT_MAX_FILE_BYTES: usize = 2 * 1024 * 1024;
 pub const DEFAULT_MAX_READ_LINES: usize = 500;
@@ -85,9 +87,10 @@ pub struct ToolsPluginConfig {
     /// When `false`, `shell` clears the environment and only forwards safe allowlisted variables.
     #[serde(default)]
     pub shell_inherit_all_env: bool,
-    /// Environment variable names forwarded to `shell` when `shell_inherit_all_env` is `false`.
-    /// Sensitive names containing `KEY`, `TOKEN`, `SECRET`, `PASSWORD`, etc. are always stripped
-    /// in allowlist mode.
+    /// Environment variable names or trailing-`*` prefixes (for example `"ELFIN_BROKER_*"`)
+    /// forwarded to `shell` when `shell_inherit_all_env` is `false`. Hard-secret names containing
+    /// `SECRET`, `PASSWORD`, `API_KEY`, `ACCESS_TOKEN`, etc. remain blocked in allowlist mode
+    /// (host-injected `ELFIN_BROKER_*` placeholder/URL vars are exempt when explicitly allowlisted).
     #[serde(default = "default_shell_env_allowlist")]
     pub shell_env_allowlist: Vec<String>,
     /// Additional per-call `shell`/`proc_start` `env` override keys permitted beyond the built-in
@@ -378,4 +381,238 @@ pub(crate) fn apply_volatile_tools_config(
         }
     }
     Ok(())
+}
+
+fn matches_env_prefix(key: &str, prefix: &str) -> bool {
+    if cfg!(windows) {
+        key.len() >= prefix.len()
+            && key.is_char_boundary(prefix.len())
+            && key[..prefix.len()].eq_ignore_ascii_case(prefix)
+    } else {
+        key.starts_with(prefix)
+    }
+}
+
+/// Check whether a parent environment variable `name` may be forwarded to a child shell under
+/// `allowlist`.
+///
+/// Supports exact matches (delegating to `corin_process::is_allowed_env_name`) and trailing-`*`
+/// prefix patterns (e.g. `"ELFIN_BROKER_*"` for host-injected broker URLs/placeholder tokens).
+/// Bare `"*"` is rejected fail-closed, and non-`ELFIN_BROKER_*` prefix matches still enforce
+/// `corin_process`'s hard-secret blocklist.
+pub(crate) fn is_shell_env_allowed(name: &OsStr, allowlist: &[String]) -> bool {
+    if corin_process::is_allowed_env_name(name, allowlist) {
+        return true;
+    }
+    let Some(key) = name.to_str() else {
+        return false;
+    };
+    let matched = allowlist.iter().any(|allowed| {
+        if let Some(prefix) = allowed.strip_suffix('*') {
+            !prefix.is_empty() && matches_env_prefix(key, prefix)
+        } else if cfg!(windows) {
+            allowed.eq_ignore_ascii_case(key)
+        } else {
+            allowed == key
+        }
+    });
+    if !matched {
+        return false;
+    }
+    if matches_env_prefix(key, "ELFIN_BROKER_") {
+        return true;
+    }
+    corin_process::is_allowed_env_name(name, &[key.to_string()])
+}
+
+/// Apply `ToolsPluginConfig::shell_env_allowlist` (including trailing-`*` prefix patterns) onto
+/// `cmd` when `inherit_all` is `false`.
+pub(crate) fn apply_shell_filtered_env(cmd: &mut Command, inherit_all: bool, allowlist: &[String]) {
+    apply_shell_filtered_env_from_iter(cmd, inherit_all, allowlist, std::env::vars_os());
+}
+
+fn apply_shell_filtered_env_from_iter(
+    cmd: &mut Command,
+    inherit_all: bool,
+    allowlist: &[String],
+    vars: impl IntoIterator<Item = (OsString, OsString)>,
+) {
+    if inherit_all {
+        return;
+    }
+    cmd.env_clear();
+    for (k, v) in vars {
+        if is_shell_env_allowed(&k, allowlist) {
+            cmd.env(k, v);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn shell_env_allowlist_forwards_explicit_proxy_and_broker_vars_without_leaking_defaults() {
+        let parent_env: Vec<(OsString, OsString)> = [
+            ("PATH", "/usr/bin"),
+            ("HTTP_PROXY", "http://127.0.0.1:41234"),
+            ("HTTPS_PROXY", "http://127.0.0.1:41234"),
+            ("ALL_PROXY", "http://127.0.0.1:41234"),
+            ("NO_PROXY", "localhost,127.0.0.1"),
+            ("http_proxy", "http://127.0.0.1:41234"),
+            ("https_proxy", "http://127.0.0.1:41234"),
+            ("all_proxy", "http://127.0.0.1:41234"),
+            ("no_proxy", "localhost,127.0.0.1"),
+            (
+                "ELFIN_BROKER_URL_GITHUB",
+                "http://127.0.0.1:41234/broker/github",
+            ),
+            (
+                "ELFIN_BROKER_TOKEN_GITHUB",
+                "elfin_broker_0123456789abcdef0123456789abcdef",
+            ),
+            (
+                "ELFIN_BROKER_URL_SECRET_ROUTE",
+                "http://127.0.0.1:41234/broker/secret_route",
+            ),
+            (
+                "GITHUB_TOKEN",
+                "elfin_broker_0123456789abcdef0123456789abcdef",
+            ),
+            (
+                "CARGO_REGISTRY_TOKEN",
+                "elfin_broker_abcdef0123456789abcdef0123456789",
+            ),
+            ("DEEPSEEK_API_KEY", "sk-real-host-secret"),
+            ("AWS_SECRET_ACCESS_KEY", "aws-real-secret"),
+            ("ARBITRARY_HOST_VAR", "host-only-value"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (OsString::from(k), OsString::from(v)))
+        .collect();
+
+        // 1. Default unconfined allowlist MUST NOT leak host proxy, broker, or arbitrary vars.
+        let default_allow = default_shell_env_allowlist();
+        let mut default_cmd = Command::new("echo");
+        apply_shell_filtered_env_from_iter(
+            &mut default_cmd,
+            false,
+            &default_allow,
+            parent_env.clone(),
+        );
+        let default_envs: BTreeMap<String, String> = default_cmd
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_str()?.to_string(), v?.to_str()?.to_string())))
+            .collect();
+        assert_eq!(
+            default_envs.get("PATH").map(String::as_str),
+            Some("/usr/bin")
+        );
+        for stripped in [
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "NO_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+            "no_proxy",
+            "ELFIN_BROKER_URL_GITHUB",
+            "ELFIN_BROKER_TOKEN_GITHUB",
+            "ELFIN_BROKER_URL_SECRET_ROUTE",
+            "GITHUB_TOKEN",
+            "CARGO_REGISTRY_TOKEN",
+            "DEEPSEEK_API_KEY",
+            "AWS_SECRET_ACCESS_KEY",
+            "ARBITRARY_HOST_VAR",
+        ] {
+            assert!(
+                !default_envs.contains_key(stripped),
+                "default allowlist must not leak `{stripped}`"
+            );
+        }
+
+        // 2. Explicit proxy + `ELFIN_BROKER_*` + active broker export names pass through cleanly,
+        //    while host secrets and unallowlisted vars remain stripped.
+        let mut isolated_allow = default_shell_env_allowlist();
+        isolated_allow.extend(
+            [
+                "HTTP_PROXY",
+                "HTTPS_PROXY",
+                "ALL_PROXY",
+                "NO_PROXY",
+                "http_proxy",
+                "https_proxy",
+                "all_proxy",
+                "no_proxy",
+                "ELFIN_BROKER_*",
+                "GITHUB_TOKEN",
+                "CARGO_REGISTRY_TOKEN",
+            ]
+            .into_iter()
+            .map(String::from),
+        );
+        let mut isolated_cmd = Command::new("echo");
+        apply_shell_filtered_env_from_iter(&mut isolated_cmd, false, &isolated_allow, parent_env);
+        let isolated_envs: BTreeMap<String, String> = isolated_cmd
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_str()?.to_string(), v?.to_str()?.to_string())))
+            .collect();
+        let has_env = |key: &str| {
+            isolated_envs.keys().any(|k| {
+                if cfg!(windows) {
+                    k.eq_ignore_ascii_case(key)
+                } else {
+                    k == key
+                }
+            })
+        };
+        for expected in [
+            "PATH",
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "NO_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+            "no_proxy",
+            "ELFIN_BROKER_URL_GITHUB",
+            "ELFIN_BROKER_TOKEN_GITHUB",
+            "ELFIN_BROKER_URL_SECRET_ROUTE",
+            "GITHUB_TOKEN",
+            "CARGO_REGISTRY_TOKEN",
+        ] {
+            assert!(
+                is_shell_env_allowed(OsStr::new(expected), &isolated_allow),
+                "explicit sandbox allowlist must accept `{expected}`"
+            );
+            assert!(
+                has_env(expected),
+                "explicit sandbox allowlist must forward `{expected}`"
+            );
+        }
+        assert!(!isolated_envs.contains_key("DEEPSEEK_API_KEY"));
+        assert!(!isolated_envs.contains_key("AWS_SECRET_ACCESS_KEY"));
+        assert!(!isolated_envs.contains_key("ARBITRARY_HOST_VAR"));
+
+        // 3. Bare `*` fails closed; non-broker prefix still blocks hard secrets.
+        assert!(!is_shell_env_allowed(OsStr::new("ANY_VAR"), &["*".into()]));
+        let app_prefix = vec!["MY_APP_*".to_string()];
+        assert!(is_shell_env_allowed(OsStr::new("MY_APP_MODE"), &app_prefix));
+        assert!(!is_shell_env_allowed(
+            OsStr::new("MY_APP_API_KEY"),
+            &app_prefix
+        ));
+        assert!(!is_shell_env_allowed(
+            OsStr::new("MY_APP_SECRET"),
+            &app_prefix
+        ));
+        assert!(!is_shell_env_allowed(
+            OsStr::new("MY_APP_PASSWORD"),
+            &app_prefix
+        ));
+    }
 }

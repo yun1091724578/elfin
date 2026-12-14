@@ -1,19 +1,22 @@
 //! End-to-end integration tests for `elfin-eval --prod-stack` (Phase 3B Stage 2).
 
 use corin::core::{App, BoxFuture, Config, Ctx, Plugin};
-use elfin_contracts::ToolsContractClient;
+use elfin_contracts::{PermissionContractClient, ToolsContractClient};
 use elfin_eval::{
-    apply_prod_stack_engine_defaults, builtin_golden_suite, mount_prod_stack_on_app,
-    parse_prod_stack_args, EvalReport, EvalRunner, ProdStackOptions,
+    apply_prod_stack_engine_defaults, builtin_golden_suite, grant_eval_fail_closed_write_ask_rule,
+    mount_prod_stack_on_app, parse_prod_stack_args, try_parse_internal_proxy_bridge_os, EvalReport,
+    EvalRunner, ProdStackOptions,
 };
 use elfin_ir::{
-    PermissionMode, SandboxEnforcementLevel, SandboxModeKind, ToolExecutionRequest, UserContent,
-    APPROVAL_SERVICE_KEY, CONTEXT_SERVICE_KEY, PERMISSION_SERVICE_KEY, SESSION_SERVICE_KEY,
-    TOOLS_SERVICE_KEY,
+    PermissionCheckRequest, PermissionDecision, PermissionMode, SandboxEnforcementLevel,
+    SandboxModeKind, ToolAnnotations, ToolExecutionRequest, UserContent, APPROVAL_SERVICE_KEY,
+    CONTEXT_SERVICE_KEY, PERMISSION_SERVICE_KEY, SESSION_SERVICE_KEY, TOOLS_SERVICE_KEY,
 };
 use elfin_tools::ToolsPluginConfig;
 use serde_json::json;
+use std::ffi::OsString;
 use std::path::PathBuf;
+use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -88,7 +91,7 @@ fn prod_stack_cli_parsing_and_fail_closed_validation() {
     assert!(!opts.allow_advisory_proxy);
     assert_eq!(rest, vec!["--json"]);
 
-    // 3. Explicit sub-flags with repeatable domains and presets
+    // 3. Explicit sub-flags with repeatable domains (including wildcard parity with CLI) and presets
     let (opts, rest) = parse_prod_stack_args([
         "--prod-stack".into(),
         "--prod-sandbox-mode".into(),
@@ -98,20 +101,22 @@ fn prod_stack_cli_parsing_and_fail_closed_validation() {
         "--prod-allow-domain".into(),
         "api.github.com".into(),
         "--prod-allow-domain".into(),
-        "crates.io".into(),
+        "*.npmjs.org".into(),
         "--prod-allow-preset".into(),
         "rust".into(),
         "--prod-allow-preset".into(),
         "python".into(),
         "--prod-allow-advisory-proxy".into(),
+        "--prod-isolate-tools".into(),
     ])
     .expect("full prod-stack flags");
     assert!(opts.enabled);
     assert_eq!(opts.sandbox_mode, SandboxModeKind::InPlaceWorkspace);
     assert_eq!(opts.permission_mode, PermissionMode::AcceptEdits);
-    assert_eq!(opts.allow_domains, vec!["api.github.com", "crates.io"]);
+    assert_eq!(opts.allow_domains, vec!["api.github.com", "npmjs.org"]);
     assert_eq!(opts.allow_presets, vec!["rust", "python"]);
     assert!(opts.allow_advisory_proxy);
+    assert!(opts.isolate_tools);
     assert!(rest.is_empty());
 
     // 4. --prod-sandbox-mode off + --prod-permission-mode auto
@@ -134,6 +139,7 @@ fn prod_stack_cli_parsing_and_fail_closed_validation() {
         vec!["--prod-allow-domain", "crates.io"],
         vec!["--prod-allow-preset", "rust"],
         vec!["--prod-allow-advisory-proxy"],
+        vec!["--prod-isolate-tools"],
     ] {
         let err = parse_prod_stack_args(bad_args.iter().map(|s| (*s).to_string()))
             .expect_err(&format!("must reject {bad_args:?} without --prod-stack"));
@@ -149,7 +155,10 @@ fn prod_stack_cli_parsing_and_fail_closed_validation() {
         vec!["--prod-stack", "--prod-sandbox-mode", "bogus"],
         vec!["--prod-stack", "--prod-permission-mode", "bogus"],
         vec!["--prod-stack", "--prod-allow-preset", "unknown"],
-        vec!["--prod-stack", "--prod-allow-domain", "*.github.com"],
+        vec!["--prod-stack", "--prod-allow-domain", "*.com"],
+        vec!["--prod-stack", "--prod-allow-domain", "*"],
+        vec!["--prod-stack", "--prod-allow-domain", "localhost"],
+        vec!["--prod-stack", "--prod-allow-domain", "127.0.0.1"],
         vec![
             "--prod-stack",
             "--prod-sandbox-mode",
@@ -404,4 +413,165 @@ async fn golden_eval_runner_passes_with_prod_stack_and_emits_report_json() {
 
     let decoded: EvalReport = serde_json::from_str(&raw).expect("round-trip EvalReport");
     assert_eq!(decoded.prod_stack, report.prod_stack);
+}
+
+#[test]
+fn elfin_eval_help_exits_zero_with_prod_stack_usage() {
+    let bin = env!("CARGO_BIN_EXE_elfin-eval");
+    for flag in ["--help", "-h"] {
+        let out = Command::new(bin)
+            .arg(flag)
+            .output()
+            .expect("spawn elfin-eval --help");
+        assert!(
+            out.status.success(),
+            "expected exit 0 for `{flag}`, got {:?} stderr={}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        for required in [
+            "--prod-stack",
+            "--prod-sandbox-mode",
+            "--prod-permission-mode",
+            "--prod-allow-domain",
+            "--prod-allow-preset",
+            "--prod-allow-advisory-proxy",
+            "--prod-isolate-tools",
+        ] {
+            assert!(
+                stdout.contains(required),
+                "expected `{flag}` usage output to mention `{required}`, got:\n{stdout}"
+            );
+        }
+    }
+}
+
+#[test]
+fn internal_proxy_bridge_arg_parsing_matches_cli_contract() {
+    // Non-bridge invocations return None so normal CLI parsing proceeds untouched.
+    assert!(try_parse_internal_proxy_bridge_os([
+        OsString::from("--prod-stack"),
+        OsString::from("--json")
+    ])
+    .is_none());
+    assert!(try_parse_internal_proxy_bridge_os(std::iter::empty()).is_none());
+
+    // Valid invocation parses socket, program, and passthrough args intact.
+    let parsed = try_parse_internal_proxy_bridge_os([
+        OsString::from("--internal-proxy-bridge"),
+        OsString::from("/run/elfin/proxy.sock"),
+        OsString::from("--"),
+        OsString::from("/bin/sh"),
+        OsString::from("-c"),
+        OsString::from("echo ok"),
+    ])
+    .expect("must intercept --internal-proxy-bridge")
+    .expect("valid bridge args");
+    assert_eq!(parsed.unix_socket, PathBuf::from("/run/elfin/proxy.sock"));
+    assert_eq!(parsed.program, OsString::from("/bin/sh"));
+    assert_eq!(
+        parsed.args,
+        vec![OsString::from("-c"), OsString::from("echo ok")]
+    );
+
+    // Fail-closed on malformed invocations.
+    for bad in [
+        vec!["--internal-proxy-bridge"],
+        vec!["--internal-proxy-bridge", ""],
+        vec!["--internal-proxy-bridge", "--", "/bin/sh"],
+        vec!["--internal-proxy-bridge", "/tmp/p.sock"],
+        vec!["--internal-proxy-bridge", "/tmp/p.sock", "/bin/sh"],
+        vec!["--internal-proxy-bridge", "/tmp/p.sock", "--"],
+        vec!["--internal-proxy-bridge", "/tmp/p.sock", "--", ""],
+    ] {
+        let res = try_parse_internal_proxy_bridge_os(bad.iter().map(OsString::from))
+            .expect("must intercept --internal-proxy-bridge");
+        assert!(
+            res.is_err(),
+            "expected error for malformed bridge args {bad:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn grant_eval_fail_closed_write_ask_rule_allows_reads_and_gates_writes() {
+    let ws = ProdStackTestWorkspace::new("fail_closed_scope");
+    let app = App::new();
+    let mut opts = ProdStackOptions::enabled_defaults();
+    opts.sandbox_mode = SandboxModeKind::Off;
+    opts.permission_mode = PermissionMode::AcceptEdits;
+    let tools_cfg = ToolsPluginConfig {
+        enable_shell: true,
+        ..Default::default()
+    };
+
+    let guard = mount_prod_stack_on_app(&app, &ws.workspace, &opts, tools_cfg, None)
+        .await
+        .expect("mount prod-stack");
+    grant_eval_fail_closed_write_ask_rule(&app, "eval-session")
+        .await
+        .expect("grant fail-closed write ask rules");
+
+    let perm = PermissionContractClient::new(&app.root);
+
+    // Read-only tools MUST NOT be gated by grant_eval_fail_closed_write_ask_rule.
+    for (tool, args) in [
+        ("read_file", json!({ "path": ".env.example" })),
+        ("search_files", json!({ "query": "example" })),
+        ("list_dir", json!({ "path": "." })),
+    ] {
+        let decision = perm
+            .evaluate(PermissionCheckRequest {
+                session_id: "eval-session".into(),
+                run_id: "r1".into(),
+                turn: 1,
+                tool_call_id: format!("tc-{tool}"),
+                tool_name: tool.into(),
+                arguments: args,
+                read_only: true,
+                parallel_safe: true,
+                annotations: ToolAnnotations::default(),
+                consecutive_identical_calls: 0,
+            })
+            .await
+            .expect("evaluate read-only tool");
+        assert!(
+            matches!(decision, PermissionDecision::Allow { .. }),
+            "read-only tool `{tool}` must NOT be gated by fail-closed write ask rule, got {decision:?}"
+        );
+    }
+
+    // Mutating/write tools MUST be gated through approval@1::decide (denied fail-closed).
+    for (tool, args) in [
+        ("write_file", json!({ "path": "out.txt", "content": "hi" })),
+        (
+            "edit_file",
+            json!({ "path": ".env.example", "old_text": "123", "new_text": "456" }),
+        ),
+        ("shell", json!({ "command": "echo hi" })),
+    ] {
+        let decision = perm
+            .evaluate(PermissionCheckRequest {
+                session_id: "eval-session".into(),
+                run_id: "r1".into(),
+                turn: 1,
+                tool_call_id: format!("tc-{tool}"),
+                tool_name: tool.into(),
+                arguments: args,
+                read_only: false,
+                parallel_safe: false,
+                annotations: ToolAnnotations::default(),
+                consecutive_identical_calls: 0,
+            })
+            .await
+            .expect("evaluate write tool");
+        assert!(
+            matches!(decision, PermissionDecision::Deny { .. }),
+            "write tool `{tool}` MUST be gated by fail-closed write ask rule under deny_all approval@1, got {decision:?}"
+        );
+    }
+
+    app.close().await;
+    drop(guard);
 }

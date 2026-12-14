@@ -11,6 +11,7 @@ members = [
     "crates/session",
     "crates/engine",
     "crates/sandbox",
+    "crates/host",
     "crates/cli",
     "crates/eval",
     "crates/integration-tests",
@@ -34,6 +35,7 @@ elfin-tools = { path = "crates/tools" }
 elfin-session = { path = "crates/session" }
 elfin-sandbox = { path = "crates/sandbox" }
 elfin-engine = { path = "crates/engine" }
+elfin-host = { path = "crates/host" }
 corin = "1.4.0"
 corin-process = "1.4.0"
 corin-sandbox = "1.4.0"

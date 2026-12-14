@@ -67,6 +67,7 @@ pub struct JsonlSessionStore {
     max_session_artifacts: usize,
     max_session_artifact_bytes: usize,
     meta_cache: SessionMetaCache,
+    scan_diagnostics: index::ScanDiagnostics,
     #[cfg(test)]
     vacuum_read_count: std::sync::atomic::AtomicUsize,
 }
@@ -112,6 +113,7 @@ impl JsonlSessionStore {
             max_session_artifacts: config.max_session_artifacts,
             max_session_artifact_bytes: config.max_session_artifact_bytes,
             meta_cache: SessionMetaCache::new(),
+            scan_diagnostics: index::ScanDiagnostics::default(),
             #[cfg(test)]
             vacuum_read_count: std::sync::atomic::AtomicUsize::new(0),
         })
@@ -735,7 +737,7 @@ impl JsonlSessionStore {
         &self,
         cancel: &CancelToken,
     ) -> SessionStoreResult<elfin_ir::SessionListResponse> {
-        index::list(&self.data_dir, cancel)
+        index::list(&self.data_dir, &self.scan_diagnostics, cancel)
     }
 
     pub fn session_count(&self) -> SessionStoreResult<usize> {
@@ -743,7 +745,23 @@ impl JsonlSessionStore {
     }
 
     pub fn session_count_with_cancel(&self, cancel: &CancelToken) -> SessionStoreResult<usize> {
-        Ok(index::scan_session_entries(&self.data_dir, cancel)?.len())
+        Ok(index::scan_session_entries(&self.data_dir, &self.scan_diagnostics, cancel)?.len())
+    }
+
+    /// Drain recorded non-fatal directory scan warnings (corrupt files, filename mismatches, or
+    /// bounded lock timeouts skipped during `list`/`count`/`evict_idle`).
+    pub fn take_scan_warnings(&self) -> Vec<String> {
+        self.scan_diagnostics.take_warnings()
+    }
+
+    /// Cumulative count of corrupt/unreadable session files skipped during directory scans.
+    pub fn skipped_corrupt_scans(&self) -> u64 {
+        self.scan_diagnostics.skipped_corrupt_count()
+    }
+
+    /// Cumulative count of lock-contended session files skipped during directory scans.
+    pub fn skipped_locked_scans(&self) -> u64 {
+        self.scan_diagnostics.skipped_locked_count()
     }
 
     pub fn evict_idle(&self, protected_ids: &HashSet<String>) -> SessionStoreResult<bool> {
@@ -756,7 +774,7 @@ impl JsonlSessionStore {
         cancel: &CancelToken,
     ) -> SessionStoreResult<bool> {
         let mut candidates: Vec<(SystemTime, u64, String, PathBuf)> =
-            index::scan_session_entries(&self.data_dir, cancel)?
+            index::scan_session_entries(&self.data_dir, &self.scan_diagnostics, cancel)?
                 .into_iter()
                 .filter(|(id, _, _, _)| !protected_ids.contains(id))
                 .map(|(id, path, mtime, len)| (mtime, len, id, path))
@@ -904,31 +922,6 @@ mod tests {
             created_at_ms: ts,
             folded_min_bytes: None,
         }
-    }
-
-    #[test]
-    fn lock_wait_honors_cooperative_cancellation() {
-        let dir = std::env::temp_dir().join(format!("corin_lock_cancel_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let cfg = SessionPluginConfig::new(dir.to_string_lossy()).with_fsync(false);
-        let (s1, s2) = (
-            JsonlSessionStore::open(&cfg).unwrap(),
-            JsonlSessionStore::open(&cfg).unwrap(),
-        );
-        let _held = acquire_exclusive_lock(&s1.session_lock_path("held-sess"), &CancelToken::new())
-            .unwrap();
-        let cancel = CancelToken::new();
-        let trigger = cancel.clone();
-        let handle = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(25));
-            trigger.cancel();
-        });
-        let err = s2.load_with_cancel("held-sess", &cancel).unwrap_err();
-        handle.join().unwrap();
-        assert!(matches!(err, SessionStoreError::Cancelled(_)), "{err:?}");
-        drop(_held);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

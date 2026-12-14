@@ -921,3 +921,89 @@ pub struct WireModelSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compat: Option<OpenAiCompat>,
 }
+
+struct CountingWriter(usize);
+
+impl std::io::Write for CountingWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn json_encoded_byte_len(val: &Value) -> usize {
+    let mut counter = CountingWriter(0);
+    let _ = serde_json::to_writer(&mut counter, val);
+    counter.0
+}
+
+fn user_content_byte_size(items: &[UserContent]) -> usize {
+    items.iter().fold(0usize, |acc, item| {
+        let len = match item {
+            UserContent::Text { text } => text.len(),
+            UserContent::Image(img) => img.data.len(),
+        };
+        acc.saturating_add(len)
+    })
+}
+
+/// Count total payload bytes carried by a single [`Message`] across ALL text/media carriers:
+/// - `User`: text blocks + image payload bytes;
+/// - `Assistant`: text + thinking + thinking signature + redacted thinking + `ToolCall` name &
+///   arguments (`raw_arguments` when present, otherwise compact JSON-encoded `arguments`);
+/// - `ToolResult`: `tool_name` + `content` (text/images) + typed `context_blocks`.
+pub fn message_content_byte_size(msg: &Message) -> usize {
+    match msg {
+        Message::User { content, .. } => user_content_byte_size(content),
+        Message::Assistant(asst) => asst.content.iter().fold(0usize, |acc, block| {
+            let len = match block {
+                ContentBlock::Text { text, .. } => text.len(),
+                ContentBlock::Thinking {
+                    thinking,
+                    signature,
+                    ..
+                } => thinking
+                    .len()
+                    .saturating_add(signature.as_deref().map_or(0, str::len)),
+                ContentBlock::RedactedThinking { data } => data.len(),
+                ContentBlock::ToolCall {
+                    name,
+                    raw_arguments,
+                    arguments,
+                    ..
+                } => {
+                    let args_len = if !raw_arguments.is_empty() {
+                        raw_arguments.len()
+                    } else {
+                        json_encoded_byte_len(arguments)
+                    };
+                    name.len().saturating_add(args_len)
+                }
+            };
+            acc.saturating_add(len)
+        }),
+        Message::ToolResult(tr) => {
+            let ctx_bytes = tr
+                .context_blocks
+                .iter()
+                .map(String::len)
+                .fold(0usize, usize::saturating_add);
+            tr.tool_name
+                .len()
+                .saturating_add(user_content_byte_size(&tr.content))
+                .saturating_add(ctx_bytes)
+        }
+    }
+}
+
+/// Count total payload bytes across a slice of [`Message`]s using [`message_content_byte_size`]
+/// with saturating arithmetic.
+pub fn messages_content_byte_size(msgs: &[Message]) -> usize {
+    msgs.iter()
+        .map(message_content_byte_size)
+        .fold(0usize, usize::saturating_add)
+}

@@ -3,7 +3,6 @@
 
 use crate::config::ToolsPluginConfig;
 use crate::sandbox::WorkspaceSandbox;
-use corin_process::apply_filtered_env;
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -415,7 +414,11 @@ fn apply_shell_env(
     cfg: &ToolsPluginConfig,
     extra_env: &BTreeMap<String, String>,
 ) {
-    apply_filtered_env(cmd, cfg.shell_inherit_all_env, &cfg.shell_env_allowlist);
+    crate::config::apply_shell_filtered_env(
+        cmd,
+        cfg.shell_inherit_all_env,
+        &cfg.shell_env_allowlist,
+    );
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
@@ -441,53 +444,7 @@ pub(crate) fn build_invocation_command(
     }
 }
 
-fn is_strict_absolute_path(path: &Path) -> bool {
-    if !path.is_absolute() {
-        return false;
-    }
-    #[cfg(windows)]
-    {
-        matches!(
-            path.components().next(),
-            Some(std::path::Component::Prefix(_))
-        ) && path.has_root()
-    }
-    #[cfg(not(windows))]
-    {
-        path.has_root()
-    }
-}
-
-fn is_absolute_path_entry(entry: &Path) -> bool {
-    if entry.as_os_str().is_empty() {
-        return false;
-    }
-    match entry.to_str() {
-        Some(s) => {
-            let trimmed = s.trim().trim_matches('"').trim();
-            !trimmed.is_empty() && is_strict_absolute_path(Path::new(trimmed))
-        }
-        None => is_strict_absolute_path(entry),
-    }
-}
-
-pub(crate) fn sanitize_path_env_value(raw: &std::ffi::OsStr) -> std::ffi::OsString {
-    let kept: Vec<PathBuf> = std::env::split_paths(raw)
-        .filter(|entry| is_absolute_path_entry(entry))
-        .collect();
-    if let Ok(joined) = std::env::join_paths(&kept) {
-        return joined;
-    }
-    let sep = if cfg!(windows) { ";" } else { ":" };
-    let mut out = std::ffi::OsString::new();
-    for (idx, p) in kept.iter().enumerate() {
-        if idx > 0 {
-            out.push(sep);
-        }
-        out.push(p.as_os_str());
-    }
-    out
-}
+pub(crate) use elfin_fs::sanitize_path_env_value;
 
 fn strip_relative_from_command_path(cmd: &mut Command, inherit_all: bool) {
     let mut path_entries: Vec<(std::ffi::OsString, std::ffi::OsString)> = cmd

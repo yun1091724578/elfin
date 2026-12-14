@@ -47,6 +47,7 @@ pub(crate) enum ProviderStreamOutcome {
     ProviderError(ProviderFailure),
     Steered {
         withdrawn_chars: usize,
+        llm_called: bool,
     },
     Cancelled {
         partial: Option<AssistantMessage>,
@@ -134,11 +135,11 @@ pub(crate) async fn call_provider_turn(
     state: &mut RunState,
 ) -> ProviderStreamOutcome {
     let can_steer_interrupt = state.budget.can_continue_after_current_turn();
-    if can_steer_interrupt
-        && !state.budget.is_aborted()
-        && params.coordinator.has_pending_steer(params.session_id)
-    {
-        return ProviderStreamOutcome::Steered { withdrawn_chars: 0 };
+    if !state.budget.is_aborted() && params.coordinator.has_pending_steer(params.session_id) {
+        return ProviderStreamOutcome::Steered {
+            withdrawn_chars: 0,
+            llm_called: false,
+        };
     }
 
     let mut provider_stream = match open_provider_stream(ctx, &params, context, state) {
@@ -167,7 +168,10 @@ pub(crate) async fn call_provider_turn(
             if !usage_recorded {
                 add_partial_usage(state, &partial);
             }
-            return ProviderStreamOutcome::Steered { withdrawn_chars };
+            return ProviderStreamOutcome::Steered {
+                withdrawn_chars,
+                llm_called: true,
+            };
         }
 
         let next_item = tokio::select! {
@@ -212,7 +216,10 @@ pub(crate) async fn call_provider_turn(
                     if !usage_recorded {
                         add_partial_usage(state, &partial);
                     }
-                    return ProviderStreamOutcome::Steered { withdrawn_chars };
+                    return ProviderStreamOutcome::Steered {
+                        withdrawn_chars,
+                        llm_called: true,
+                    };
                 }
                 continue;
             }
@@ -549,7 +556,10 @@ pub(crate) async fn run_one_turn(
                     .await;
                 return TurnDirective::BudgetExceeded(BudgetExceededReason::WallTime);
             }
-            ProviderStreamOutcome::Steered { withdrawn_chars } => {
+            ProviderStreamOutcome::Steered {
+                withdrawn_chars,
+                llm_called,
+            } => {
                 emit_turn_withdrawn_if_needed(turn, "steered", withdrawn_chars, state).await;
                 let steers = env.coordinator.drain_steers(&plan.session_id);
                 return match state
@@ -570,7 +580,9 @@ pub(crate) async fn run_one_turn(
                                 )
                                 .await;
                         }
-                        state.budget.record_turn_completed();
+                        if llm_called {
+                            state.budget.record_turn_completed();
+                        }
                         TurnDirective::Continue
                     }
                     Err(error) => {

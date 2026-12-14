@@ -6,16 +6,16 @@
 use super::broker::{
     BrokerRequest, BrokerUpstreamTransport, CredentialBroker, ReqwestHttpsTransport,
 };
+use super::client::{PinnedHttpError, PinnedHttpRequest, SharedPinnedClient};
 use super::config::{EgressProxyPolicy, ProxyStatsSnapshot};
 use super::http::{
-    collect_connection_nominated, find_header, is_hop_by_hop, parse_connect_authority,
-    read_http_head, read_request_body, write_http_response, write_simple_response, BodyReadError,
-    HeadParseError, ParsedHttpHead,
+    collect_connection_nominated, expects_100_continue, find_header, is_hop_by_hop,
+    parse_connect_authority, read_http_head, read_request_body, relay_with_idle_timeout,
+    write_http_response, write_simple_response, BodyReadError, HeadParseError, ParsedHttpHead,
 };
 use super::ssrf::{ProductionDnsResolver, UpstreamResolver};
-use corin::core::{CancelToken, Fiber};
-use reqwest::header::{HeaderName, HeaderValue};
-use reqwest::{Client, Method, Url};
+use corin::core::{run_blocking_io, CancelToken, Fiber};
+use reqwest::Url;
 use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -78,6 +78,7 @@ struct ProxyShared {
     broker: CredentialBroker,
     resolver: Arc<dyn UpstreamResolver>,
     broker_transport: Arc<dyn BrokerUpstreamTransport>,
+    forward_client: SharedPinnedClient,
     stats: ProxyStatsAtomic,
     shutdown: CancelToken,
 }
@@ -119,9 +120,15 @@ impl HostEgressProxy {
         broker_transport: Option<Arc<dyn BrokerUpstreamTransport>>,
     ) -> io::Result<Arc<Self>> {
         policy.validate()?;
-        let broker = CredentialBroker::new(&policy.credential_routes)?;
-        let transport: Arc<dyn BrokerUpstreamTransport> =
-            broker_transport.unwrap_or_else(|| Arc::new(ReqwestHttpsTransport));
+        let routes = policy.credential_routes.clone();
+        let broker = run_blocking_io(CancelToken::new(), move |_| CredentialBroker::new(&routes))
+            .await
+            .map_err(|e| io::Error::other(e.to_string()))??;
+        let transport: Arc<dyn BrokerUpstreamTransport> = match broker_transport {
+            Some(custom) => custom,
+            None => Arc::new(ReqwestHttpsTransport::new()?),
+        };
+        let forward_client = SharedPinnedClient::new(false, CONNECT_TIMEOUT)?;
 
         let tcp_listener = TcpListener::bind("127.0.0.1:0").await?;
         let listen_addr = tcp_listener.local_addr()?;
@@ -131,6 +138,7 @@ impl HostEgressProxy {
             broker,
             resolver,
             broker_transport: transport,
+            forward_client,
             stats: ProxyStatsAtomic::default(),
             shutdown: CancelToken::new(),
         });
@@ -245,6 +253,21 @@ impl Drop for HostEgressProxy {
     }
 }
 
+fn spawn_client_connection<S>(
+    stream: S,
+    fiber: &Arc<Fiber>,
+    shared: &Arc<ProxyShared>,
+    permit: tokio::sync::OwnedSemaphorePermit,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let conn_shared = Arc::clone(shared);
+    let _ = fiber.spawn_scoped(move |conn_cancel| async move {
+        let _permit = permit;
+        handle_client_connection(stream, conn_shared, conn_cancel).await;
+    });
+}
+
 fn spawn_tcp_accept_loop(
     listener: TcpListener,
     fiber: Arc<Fiber>,
@@ -255,30 +278,23 @@ fn spawn_tcp_accept_loop(
     fiber
         .spawn_scoped(move |cancel| async move {
             loop {
-                let accepted = tokio::select! {
+                let Ok((stream, _)) = (tokio::select! {
                     biased;
                     () = cancel.cancelled() => break,
                     () = shared.shutdown.cancelled() => break,
                     res = listener.accept() => res,
+                }) else {
+                    break;
                 };
-                let (stream, _) = match accepted {
-                    Ok(pair) => pair,
-                    Err(_) => break,
-                };
-                let permit = tokio::select! {
+                let Ok(permit) = (tokio::select! {
                     biased;
                     () = cancel.cancelled() => break,
                     () = shared.shutdown.cancelled() => break,
-                    res = Arc::clone(&semaphore).acquire_owned() => match res {
-                        Ok(p) => p,
-                        Err(_) => break,
-                    },
+                    res = Arc::clone(&semaphore).acquire_owned() => res,
+                }) else {
+                    break;
                 };
-                let conn_shared = Arc::clone(&shared);
-                let _ = conn_fiber.spawn_scoped(move |conn_cancel| async move {
-                    let _permit = permit;
-                    handle_client_connection(stream, conn_shared, conn_cancel).await;
-                });
+                spawn_client_connection(stream, &conn_fiber, &shared, permit);
             }
         })
         .map_err(|e| io::Error::other(format!("failed to spawn TCP proxy accept loop: {e}")))
@@ -289,10 +305,24 @@ async fn bind_private_unix_socket(dir: &Path) -> io::Result<(tokio::net::UnixLis
     use std::os::unix::fs::PermissionsExt;
 
     let dir_owned = dir.to_path_buf();
-    let sock_path = corin::core::run_blocking_io(CancelToken::new(), move |_| -> io::Result<_> {
-        elfin_fs::create_private_dir_all(&dir_owned)?;
+    let sock_path = run_blocking_io(CancelToken::new(), move |_| -> io::Result<_> {
+        match std::fs::symlink_metadata(&dir_owned) {
+            Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {
+                std::fs::set_permissions(&dir_owned, std::fs::Permissions::from_mode(0o700))?;
+            }
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "refusing to bind proxy Unix socket inside symlink or non-directory",
+                ));
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                elfin_fs::create_private_dir_all(&dir_owned)?;
+            }
+            Err(err) => return Err(err),
+        }
         let sock = dir_owned.join("proxy.sock");
-        if sock.exists() {
+        if sock.symlink_metadata().is_ok() {
             let _ = std::fs::remove_file(&sock);
         }
         Ok(sock)
@@ -322,30 +352,23 @@ fn spawn_unix_accept_loop(
     fiber
         .spawn_scoped(move |cancel| async move {
             loop {
-                let accepted = tokio::select! {
+                let Ok((stream, _)) = (tokio::select! {
                     biased;
                     () = cancel.cancelled() => break,
                     () = shared.shutdown.cancelled() => break,
                     res = listener.accept() => res,
+                }) else {
+                    break;
                 };
-                let (stream, _) = match accepted {
-                    Ok(pair) => pair,
-                    Err(_) => break,
-                };
-                let permit = tokio::select! {
+                let Ok(permit) = (tokio::select! {
                     biased;
                     () = cancel.cancelled() => break,
                     () = shared.shutdown.cancelled() => break,
-                    res = Arc::clone(&semaphore).acquire_owned() => match res {
-                        Ok(p) => p,
-                        Err(_) => break,
-                    },
+                    res = Arc::clone(&semaphore).acquire_owned() => res,
+                }) else {
+                    break;
                 };
-                let conn_shared = Arc::clone(&shared);
-                let _ = conn_fiber.spawn_scoped(move |conn_cancel| async move {
-                    let _permit = permit;
-                    handle_client_connection(stream, conn_shared, conn_cancel).await;
-                });
+                spawn_client_connection(stream, &conn_fiber, &shared, permit);
             }
         })
         .map_err(|e| io::Error::other(format!("failed to spawn Unix proxy accept loop: {e}")))
@@ -586,12 +609,7 @@ async fn handle_connect<S>(
 
     shared.stats.connect_allowed.fetch_add(1, Ordering::Relaxed);
     let idle = Duration::from_secs(shared.policy.idle_timeout_secs);
-    let _ = tokio::select! {
-        biased;
-        () = cancel.cancelled() => Ok(Ok((0, 0))),
-        () = shared.shutdown.cancelled() => Ok(Ok((0, 0))),
-        res = tokio::time::timeout(idle, tokio::io::copy_bidirectional(stream, &mut upstream)) => res,
-    };
+    relay_with_idle_timeout(stream, &mut upstream, idle, cancel, &shared.shutdown).await;
 }
 
 async fn handle_broker_request<S>(
@@ -602,6 +620,26 @@ async fn handle_broker_request<S>(
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
+    if let Err(resp) = shared.broker.preflight_head(&head.target, &head.headers) {
+        shared
+            .stats
+            .broker_requests_denied
+            .fetch_add(1, Ordering::Relaxed);
+        let _ =
+            write_http_response(stream, resp.status, &resp.reason, &resp.headers, &resp.body).await;
+        return;
+    }
+    if expects_100_continue(&head.headers)
+        && head.body_prefix.is_empty()
+        && (stream
+            .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
+            .await
+            .is_err()
+            || stream.flush().await.is_err())
+    {
+        return;
+    }
+
     let idle = Duration::from_secs(shared.policy.idle_timeout_secs);
     let body = match read_request_body(
         stream,
@@ -797,6 +835,16 @@ async fn handle_http_forward<S>(
     };
 
     let idle = Duration::from_secs(shared.policy.idle_timeout_secs);
+    if expects_100_continue(&head.headers)
+        && head.body_prefix.is_empty()
+        && (stream
+            .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
+            .await
+            .is_err()
+            || stream.flush().await.is_err())
+    {
+        return;
+    }
     let body = match read_request_body(
         stream,
         &head.headers,
@@ -832,72 +880,77 @@ async fn handle_http_forward<S>(
         Err(BodyReadError::Cancelled) => return,
     };
 
-    let Ok(method) = Method::from_bytes(head.method.as_bytes()) else {
-        shared
-            .stats
-            .malformed_requests
-            .fetch_add(1, Ordering::Relaxed);
-        let _ = write_simple_response(
-            stream,
-            400,
-            "Bad Request",
-            "malformed_method",
-            "invalid HTTP method",
-        )
-        .await;
-        return;
-    };
-
-    let Ok(client) = Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(CONNECT_TIMEOUT)
-        .timeout(idle)
-        .resolve_to_addrs(host, &addrs)
-        .build()
-    else {
-        let _ = write_simple_response(
-            stream,
-            502,
-            "Bad Gateway",
-            "forward_client_failed",
-            "failed to initialize HTTP forward client",
-        )
-        .await;
-        return;
-    };
-
-    let mut builder = client.request(method, url);
     let conn_nominated = collect_connection_nominated(&head.headers);
-    for (k, v) in &head.headers {
-        let lower = k.to_ascii_lowercase();
-        if is_hop_by_hop(&lower)
-            || conn_nominated.contains(&lower)
-            || lower == "host"
-            || lower == "content-length"
-        {
-            continue;
-        }
-        if let (Ok(name), Ok(val)) = (
-            HeaderName::from_bytes(k.as_bytes()),
-            HeaderValue::from_str(v),
-        ) {
-            builder = builder.header(name, val);
-        }
-    }
-    if !body.is_empty() {
-        builder = builder.body(body);
-    }
+    let forward_headers: Vec<(String, String)> = head
+        .headers
+        .iter()
+        .filter(|(k, _)| {
+            let lower = k.to_ascii_lowercase();
+            !(is_hop_by_hop(&lower)
+                || conn_nominated.contains(&lower)
+                || lower == "host"
+                || lower == "content-length"
+                || lower == "expect")
+        })
+        .cloned()
+        .collect();
 
-    let sent = tokio::select! {
-        biased;
-        () = cancel.cancelled() => return,
-        () = shared.shutdown.cancelled() => return,
-        res = builder.send() => res,
-    };
-    let mut resp = match sent {
+    let host_owned = host.to_string();
+    let resp = match shared
+        .forward_client
+        .execute_pinned(
+            PinnedHttpRequest {
+                method: head.method,
+                url: url.into(),
+                host: host_owned,
+                resolved_addrs: addrs,
+                headers: forward_headers,
+                body,
+                timeout: idle,
+                max_response_body_bytes: shared.policy.max_broker_body_bytes,
+                https_only: false,
+                force_identity_encoding: false,
+                abort_on_compressed: false,
+            },
+            Some(cancel),
+            Some(&shared.shutdown),
+        )
+        .await
+    {
         Ok(r) => r,
-        Err(_) => {
+        Err(PinnedHttpError::Cancelled) => return,
+        Err(PinnedHttpError::InvalidRequest(msg)) => {
+            shared
+                .stats
+                .malformed_requests
+                .fetch_add(1, Ordering::Relaxed);
+            let _ =
+                write_simple_response(stream, 400, "Bad Request", "malformed_method", msg).await;
+            return;
+        }
+        Err(PinnedHttpError::ResponseTooLarge) => {
+            let _ = write_simple_response(
+                stream,
+                502,
+                "Bad Gateway",
+                "forward_response_too_large",
+                "HTTP forward upstream response exceeded body cap",
+            )
+            .await;
+            return;
+        }
+        Err(PinnedHttpError::BodyReadFailed) => {
+            let _ = write_simple_response(
+                stream,
+                502,
+                "Bad Gateway",
+                "forward_body_read_failed",
+                "HTTP forward upstream body read failed",
+            )
+            .await;
+            return;
+        }
+        Err(PinnedHttpError::UpstreamFailed | PinnedHttpError::ForbiddenScheme) => {
             let _ = write_simple_response(
                 stream,
                 502,
@@ -910,34 +963,9 @@ async fn handle_http_forward<S>(
         }
     };
 
-    if resp
-        .content_length()
-        .is_some_and(|len| len > shared.policy.max_broker_body_bytes as u64)
-    {
-        let _ = write_simple_response(
-            stream,
-            502,
-            "Bad Gateway",
-            "forward_response_too_large",
-            "HTTP forward upstream response exceeded body cap",
-        )
-        .await;
-        return;
-    }
-
-    let status = resp.status();
-    let reason = status.canonical_reason().unwrap_or("OK").to_string();
-    let raw_resp_headers: Vec<(String, String)> = resp
-        .headers()
-        .iter()
-        .filter_map(|(k, v)| {
-            v.to_str()
-                .ok()
-                .map(|s| (k.as_str().to_string(), s.to_string()))
-        })
-        .collect();
-    let resp_conn_nominated = collect_connection_nominated(&raw_resp_headers);
-    let resp_headers: Vec<(String, String)> = raw_resp_headers
+    let resp_conn_nominated = collect_connection_nominated(&resp.headers);
+    let resp_headers: Vec<(String, String)> = resp
+        .headers
         .into_iter()
         .filter(|(k, _)| {
             let lower = k.to_ascii_lowercase();
@@ -947,47 +975,8 @@ async fn handle_http_forward<S>(
         })
         .collect();
 
-    let mut resp_body = Vec::new();
-    loop {
-        let next = tokio::select! {
-            biased;
-            () = cancel.cancelled() => return,
-            () = shared.shutdown.cancelled() => return,
-            res = resp.chunk() => res,
-        };
-        match next {
-            Ok(Some(chunk)) => {
-                if resp_body.len().saturating_add(chunk.len()) > shared.policy.max_broker_body_bytes
-                {
-                    let _ = write_simple_response(
-                        stream,
-                        502,
-                        "Bad Gateway",
-                        "forward_response_too_large",
-                        "HTTP forward upstream response exceeded body cap",
-                    )
-                    .await;
-                    return;
-                }
-                resp_body.extend_from_slice(&chunk);
-            }
-            Ok(None) => break,
-            Err(_) => {
-                let _ = write_simple_response(
-                    stream,
-                    502,
-                    "Bad Gateway",
-                    "forward_body_read_failed",
-                    "HTTP forward upstream body read failed",
-                )
-                .await;
-                return;
-            }
-        }
-    }
-
     shared.stats.forward_allowed.fetch_add(1, Ordering::Relaxed);
-    let _ = write_http_response(stream, status.as_u16(), &reason, &resp_headers, &resp_body).await;
+    let _ = write_http_response(stream, resp.status, &resp.reason, &resp_headers, &resp.body).await;
 }
 
 async fn connect_pinned_addrs(

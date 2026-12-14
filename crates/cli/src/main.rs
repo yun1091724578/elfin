@@ -203,18 +203,29 @@ async fn async_main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         Ok(CliParseOutcome::InitSandbox(root)) => {
-            return match elfin_cli::sandbox::initialize(Path::new(&root)) {
-                Ok(path) => {
+            return match run_blocking_io(CancelToken::new(), move |_| {
+                elfin_cli::sandbox::initialize(Path::new(&root))
+            })
+            .await
+            {
+                Ok(Ok(path)) => {
                     println!(
                         "Offline workspace ready at {}",
                         sanitize_terminal_text(&path.display().to_string())
                     );
                     ExitCode::SUCCESS
                 }
-                Err(err) => {
+                Ok(Err(err)) => {
                     eprintln!(
                         "Sandbox initialization failed: {}",
                         sanitize_terminal_text(&err)
+                    );
+                    ExitCode::FAILURE
+                }
+                Err(err) => {
+                    eprintln!(
+                        "Sandbox initialization failed: {}",
+                        sanitize_terminal_text(&format!("{err:?}"))
                     );
                     ExitCode::FAILURE
                 }
@@ -235,24 +246,12 @@ async fn async_main() -> ExitCode {
                 }
             };
         }
-        Ok(CliParseOutcome::InternalProxyBridge {
-            unix_socket,
-            program,
-            args,
-        }) => {
-            return match elfin_cli::sandbox::run_internal_proxy_bridge(
-                &unix_socket,
-                &program,
-                &args,
-            )
-            .await
-            {
-                Ok(code) => ExitCode::from(code),
-                Err(err) => {
-                    eprintln!("error: {}", sanitize_terminal_text(&err));
-                    ExitCode::FAILURE
-                }
-            };
+        Ok(CliParseOutcome::InternalProxyBridge { .. }) => {
+            debug_assert!(
+                false,
+                "--internal-proxy-bridge is intercepted via args_os()"
+            );
+            return ExitCode::from(2);
         }
         Ok(CliParseOutcome::McpRepin { server }) => {
             let Some(pins_path) = elfin_cli::default_mcp_pins_path() else {

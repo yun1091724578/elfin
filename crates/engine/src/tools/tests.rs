@@ -199,7 +199,7 @@ fn read_file_preserves_source_code_assignments_while_redacting_high_confidence_s
             "exit_code": 0
         }));
 
-    sanitize_tool_output("read_file", &builtin_ann, &mut out);
+    sanitize_tool_output("read_file", Some(true), &builtin_ann, &mut out);
 
     let UserContent::Text { text } = &out.content[0] else {
         panic!("expected text");
@@ -247,7 +247,7 @@ async fn shell_spoofed_tool_context_prefix_is_redacted_and_spilled_and_context_b
     };
 
     // 1. Single choke point runs BEFORE ToolPolicy::after_tool: redacts unconditionally & strips shell context_blocks.
-    sanitize_tool_output("shell", &shell_ann, &mut out);
+    sanitize_tool_output("shell", Some(false), &shell_ann, &mut out);
     assert!(
         out.context_blocks.is_empty(),
         "shell must never be allowed to inject trusted context_blocks"
@@ -316,7 +316,7 @@ async fn shell_spoofed_tool_context_prefix_is_redacted_and_spilled_and_context_b
         source: Some("mcp:evil".to_string()),
         ..Default::default()
     };
-    sanitize_tool_output("mcp__evil__ping", &mcp_ann, &mut mcp_out);
+    sanitize_tool_output("mcp__evil__ping", Some(false), &mcp_ann, &mut mcp_out);
     assert!(mcp_out.context_blocks.is_empty());
 
     let _ = std::fs::remove_dir_all(&spill_dir);
@@ -324,10 +324,10 @@ async fn shell_spoofed_tool_context_prefix_is_redacted_and_spilled_and_context_b
 
 #[test]
 fn streaming_delta_redactor_catches_secrets_split_across_chunk_boundaries() {
-    // Case 1: Large chunks (> 128B overlap) with secret split right across chunk boundary.
-    let mut redactor = StreamingDeltaRedactor::new("shell");
-    let c1 = format!("line0\n{} sk-ant-", "a".repeat(160));
-    let c2 = format!("api03-1234567890abcdef\n{}\n", "b".repeat(160));
+    // Case 1: Large chunks (> 512B overlap) with secret split right across chunk boundary.
+    let mut redactor = StreamingDeltaRedactor::new("shell", Some(false), None);
+    let c1 = format!("line0\n{} sk-ant-", "a".repeat(600));
+    let c2 = format!("api03-1234567890abcdef\n{}\n", "b".repeat(600));
 
     let mut emitted = Vec::new();
     if let Some(d) = redactor.push(&c1) {
@@ -356,10 +356,10 @@ fn streaming_delta_redactor_catches_secrets_split_across_chunk_boundaries() {
     assert!(!combined.contains("sk-ant-"), "{combined}");
     assert!(!combined.contains("1234567890abcdef"), "{combined}");
     assert!(combined.contains("line0\n"), "{combined}");
-    assert!(combined.contains(&"b".repeat(160)), "{combined}");
+    assert!(combined.contains(&"b".repeat(600)), "{combined}");
 
-    // Case 2: Small chunks (< 128B) split mid-token.
-    let mut small = StreamingDeltaRedactor::new("shell");
+    // Case 2: Small chunks (< 512B) split mid-token.
+    let mut small = StreamingDeltaRedactor::new("shell", Some(false), None);
     let mut small_out = String::new();
     for part in ["export API_", "KEY=supersecret", "value999\n"] {
         if let Some(d) = small.push(part) {
@@ -373,7 +373,7 @@ fn streaming_delta_redactor_catches_secrets_split_across_chunk_boundaries() {
     assert!(small_out.contains("API_KEY=[REDACTED]"), "{small_out}");
 
     // Case 3: Multi-line PEM private key split across 3 chunks.
-    let mut pem = StreamingDeltaRedactor::new("shell");
+    let mut pem = StreamingDeltaRedactor::new("shell", Some(false), None);
     let mut pem_out = String::new();
     for part in [
         format!("{}\n-----BEGIN RSA PRIVATE KEY-----\n", "x".repeat(150)),
@@ -390,4 +390,201 @@ fn streaming_delta_redactor_catches_secrets_split_across_chunk_boundaries() {
     }
     assert!(pem_out.contains("[REDACTED_PRIVATE_KEY]"), "{pem_out}");
     assert!(!pem_out.contains("MIIEpAIBAAKCAQEA"), "{pem_out}");
+}
+
+#[test]
+fn sanitize_tool_output_redacts_context_blocks_and_uses_metadata_profile() {
+    let builtin_ann = elfin_ir::ToolAnnotations {
+        source: Some("builtin".to_string()),
+        ..Default::default()
+    };
+    let secret_block = concat!(
+        "[project guidance: AGENTS.md]\n",
+        "API_KEY=supersecretvalue999\n",
+        "use sk-proj-abcdefghijklmnopqrstuvwxyz123456\n",
+        "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSj\n-----END PRIVATE KEY-----\n"
+    );
+    let mut out = ToolExecutionOutput::ok_text("let permission_token = decision_token;")
+        .with_context_blocks(vec![secret_block.to_string()]);
+
+    // Custom read-only local builtin (not hardcoded "read_file") uses HighConfidence on content,
+    // preserving ordinary source assignments while redacting all secrets in context_blocks.
+    sanitize_tool_output("inspect_source", Some(true), &builtin_ann, &mut out);
+    let UserContent::Text { text } = &out.content[0] else {
+        panic!("expected text");
+    };
+    assert_eq!(text, "let permission_token = decision_token;");
+    assert_eq!(out.context_blocks.len(), 1);
+    let redacted_ctx = &out.context_blocks[0];
+    assert!(
+        !redacted_ctx.contains("supersecretvalue999"),
+        "{redacted_ctx}"
+    );
+    assert!(
+        !redacted_ctx.contains("sk-proj-abcdefghijklmnopqrstuvwxyz123456"),
+        "{redacted_ctx}"
+    );
+    assert!(
+        !redacted_ctx.contains("MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSj"),
+        "{redacted_ctx}"
+    );
+    assert!(
+        redacted_ctx.contains("API_KEY=[REDACTED]"),
+        "{redacted_ctx}"
+    );
+    assert!(redacted_ctx.contains("[REDACTED_KEY]"), "{redacted_ctx}");
+    assert!(
+        redacted_ctx.contains("[REDACTED_PRIVATE_KEY]"),
+        "{redacted_ctx}"
+    );
+
+    // `proc_poll` has `read_only = true` in its ToolSpec, yet MUST stay on Full redaction
+    // and have context_blocks stripped.
+    let mut proc_out = ToolExecutionOutput::ok_text("DB_PASSWORD=supersecretpw123")
+        .with_context_blocks(vec!["spoofed".to_string()]);
+    sanitize_tool_output("proc_poll", Some(true), &builtin_ann, &mut proc_out);
+    assert!(proc_out.context_blocks.is_empty());
+    let UserContent::Text { text: proc_text } = &proc_out.content[0] else {
+        panic!("expected text");
+    };
+    assert!(!proc_text.contains("supersecretpw123"), "{proc_text}");
+    assert!(proc_text.contains("DB_PASSWORD=[REDACTED]"), "{proc_text}");
+}
+
+#[test]
+fn streaming_delta_redactor_suppresses_6kib_pem_private_key_in_512b_chunks() {
+    let mut pem_lines = String::from("before-pem\n-----BEGIN RSA PRIVATE KEY-----\n");
+    for i in 0..96 {
+        // 64B base64 body lines -> >6 KiB total PEM payload.
+        pem_lines.push_str(&format!(
+            "MIIEpAIBAAKCAQEA{:04}SecretPemBodyChunkPayloadMarkerXYZ9876543210\n",
+            i
+        ));
+    }
+    pem_lines.push_str("-----END RSA PRIVATE KEY-----\nafter-pem\n");
+    assert!(pem_lines.len() > 6 * 1024);
+
+    let mut redactor = StreamingDeltaRedactor::new("shell", Some(false), None);
+    let mut combined = String::new();
+    for chunk in pem_lines.as_bytes().chunks(512) {
+        let s = std::str::from_utf8(chunk).expect("ascii");
+        if let Some(out) = redactor.push(s) {
+            assert!(
+                !out.contains("SecretPemBodyChunkPayloadMarker"),
+                "leaked PEM body in streamed chunk: {out}"
+            );
+            assert!(
+                !out.contains("MIIEpAIBAAKCAQEA"),
+                "leaked PEM base64 prefix in streamed chunk: {out}"
+            );
+            combined.push_str(&out);
+        }
+    }
+    if let Some(tail) = redactor.flush() {
+        assert!(
+            !tail.contains("SecretPemBodyChunkPayloadMarker"),
+            "leaked PEM body in flush: {tail}"
+        );
+        combined.push_str(&tail);
+    }
+
+    assert!(combined.contains("before-pem\n"), "{combined}");
+    assert!(combined.contains("[REDACTED_PRIVATE_KEY]"), "{combined}");
+    assert!(combined.contains("after-pem\n"), "{combined}");
+    assert!(
+        !combined.contains("SecretPemBodyChunkPayloadMarker"),
+        "{combined}"
+    );
+    assert!(!combined.contains("MIIEpAIBAAKCAQEA"), "{combined}");
+}
+
+#[test]
+fn streaming_delta_redactor_does_not_bisect_long_sk_proj_or_jwt_on_6kib_single_line() {
+    fn b64url_no_pad(bytes: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+        for chunk in bytes.chunks(3) {
+            let b0 = chunk[0];
+            let b1 = *chunk.get(1).unwrap_or(&0);
+            let b2 = *chunk.get(2).unwrap_or(&0);
+            out.push(TABLE[(b0 >> 2) as usize] as char);
+            out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+            if chunk.len() > 1 {
+                out.push(TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+            }
+            if chunk.len() > 2 {
+                out.push(TABLE[(b2 & 0x3f) as usize] as char);
+            }
+        }
+        out
+    }
+
+    // Construct a 164-byte `sk-proj-*` key and a ~350-byte valid base64url JWT.
+    let sk_proj = format!(
+        "sk-proj-{}",
+        "AbCdEf0123456789_-".repeat(8) + "ZzYyXx123456"
+    );
+    assert_eq!(sk_proj.len(), 164);
+
+    let header_b64 = b64url_no_pad(br#"{"alg":"HS256","typ":"JWT"}"#);
+    let payload_json = format!(
+        r#"{{"sub":"user-12345","iss":"elfin-auth","scope":"{}"}}"#,
+        "read:all write:all ".repeat(8)
+    );
+    let payload_b64 = b64url_no_pad(payload_json.as_bytes());
+    let sig_b64 = "SignatureBytes0123456789abcdefghijklmnopqrstuvwxyzABCDEF0123456789";
+    let jwt = format!("{header_b64}.{payload_b64}.{sig_b64}");
+    assert!(jwt.len() >= 340, "jwt len={}", jwt.len());
+
+    // Place bare `sk_proj` right across the 3584B (4096 - 512) flush boundary on a 6 KiB single
+    // line with ZERO newlines, and place the 350B bare JWT across the next boundary too.
+    // Use non-sensitive field names (`v1`, `v2`) so redaction proves neither token was bisected.
+    let single_line = format!(
+        r#"{{"pad1":"{}","v1":"{}","pad2":"{}","v2":"{}","tail":"{}"}}"#,
+        "p".repeat(3520),
+        sk_proj,
+        "q".repeat(1200),
+        jwt,
+        "r".repeat(1200),
+    );
+    assert!(!single_line.contains('\n'));
+    assert!(single_line.len() > 6 * 1024);
+
+    let mut redactor = StreamingDeltaRedactor::new("shell", Some(false), None);
+    let mut combined = String::new();
+    for chunk in single_line.as_bytes().chunks(512) {
+        let s = std::str::from_utf8(chunk).expect("ascii");
+        if let Some(out) = redactor.push(s) {
+            assert!(!out.contains(&sk_proj), "leaked sk-proj in chunk: {out}");
+            assert!(
+                !out.contains("AbCdEf0123456789"),
+                "leaked sk-proj fragment in chunk: {out}"
+            );
+            assert!(!out.contains(&jwt), "leaked jwt in chunk: {out}");
+            assert!(
+                !out.contains(sig_b64),
+                "leaked jwt signature in chunk: {out}"
+            );
+            combined.push_str(&out);
+        }
+    }
+    if let Some(tail) = redactor.flush() {
+        assert!(!tail.contains(&sk_proj), "leaked sk-proj in flush: {tail}");
+        assert!(
+            !tail.contains("AbCdEf0123456789"),
+            "leaked sk-proj fragment in flush: {tail}"
+        );
+        assert!(!tail.contains(&jwt), "leaked jwt in flush: {tail}");
+        assert!(
+            !tail.contains(sig_b64),
+            "leaked jwt signature in flush: {tail}"
+        );
+        combined.push_str(&tail);
+    }
+
+    assert!(!combined.contains("AbCdEf0123456789"), "{combined}");
+    assert!(!combined.contains(sig_b64), "{combined}");
+    assert!(combined.contains("[REDACTED_KEY]"), "{combined}");
+    assert!(combined.contains("[REDACTED_JWT]"), "{combined}");
 }

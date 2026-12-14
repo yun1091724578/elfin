@@ -1,6 +1,6 @@
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
 use base64::Engine as _;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Redact credentials embedded in URLs (userinfo `user:pass@`, query parameters `?k=v`,
 /// and `#fragment`) for safe exposure in model summaries, Debug logs, and recorded Tapes.
@@ -388,26 +388,11 @@ fn url_has_sensitive_query(url: &str) -> bool {
             continue;
         }
         let lower = k.to_ascii_lowercase();
-        if matches!(
-            lower.as_str(),
-            "key"
-                | "api_key"
-                | "apikey"
-                | "token"
-                | "access_token"
-                | "auth"
-                | "auth_token"
-                | "secret"
-                | "password"
-                | "passwd"
-                | "pwd"
-                | "sig"
-                | "signature"
-                | "credential"
-                | "x-amz-security-token"
-                | "x-amz-credential"
-                | "x-amz-signature"
-        ) || lower.contains("secret")
+        const SENSITIVE_QUERY_KEYS: &str = "key api_key apikey token access_token auth auth_token \
+            secret password passwd pwd sig signature credential x-amz-security-token \
+            x-amz-credential x-amz-signature";
+        if SENSITIVE_QUERY_KEYS.split(' ').any(|k| k == lower)
+            || lower.contains("secret")
             || lower.contains("token")
             || lower.contains("password")
             || lower.ends_with("_key")
@@ -459,22 +444,9 @@ fn is_placeholder_token(token: &str) -> bool {
         return true;
     }
     let lower = token.to_ascii_lowercase();
-    [
-        "placeholder",
-        "changeme",
-        "your_",
-        "your-",
-        "example",
-        "dummy",
-        "redacted",
-        "replace_me",
-        "replace-me",
-        "not_set",
-        "not-set",
-        "unset",
-    ]
-    .iter()
-    .any(|p| lower.contains(p))
+    const PLACEHOLDERS: &str = "placeholder changeme your_ your- example dummy redacted \
+        replace_me replace-me not_set not-set unset";
+    PLACEHOLDERS.split(' ').any(|p| lower.contains(p))
 }
 
 fn is_redactable_anchored_auth_token(token: &str) -> bool {
@@ -538,30 +510,9 @@ fn decode_basic_credentials(token: &str) -> Option<String> {
 }
 
 fn match_vendor_key_prefix(rest: &str) -> Option<usize> {
-    const VENDOR_PREFIXES: &[&str] = &[
-        "sk-ant-",
-        "sk-proj-",
-        "sk_live_",
-        "sk_test_",
-        "rk_live_",
-        "pk_live_",
-        "github_pat_",
-        "glpat-",
-        "whsec_",
-        "pypi-",
-        "xoxb-",
-        "xoxp-",
-        "AIza",
-        "ghp_",
-        "gho_",
-        "ghs_",
-        "ghu_",
-        "ghr_",
-        "npm_",
-        "hf_",
-        "sk-",
-    ];
-    let pfx = VENDOR_PREFIXES.iter().find(|p| rest.starts_with(**p))?;
+    const VENDOR_PREFIXES: &str = "sk-ant- sk-proj- sk_live_ sk_test_ rk_live_ pk_live_ \
+        github_pat_ glpat- whsec_ pypi- xoxb- xoxp- AIza ghp_ gho_ ghs_ ghu_ ghr_ npm_ hf_ sk-";
+    let pfx = VENDOR_PREFIXES.split(' ').find(|p| rest.starts_with(p))?;
     let after = &rest[pfx.len()..];
     let tok_len = after
         .bytes()
@@ -685,30 +636,12 @@ fn match_verified_jwt(rest: &str) -> Option<usize> {
 }
 
 fn is_sensitive_env_key(key: &str) -> bool {
+    const EXACT_KEYS: &str = "API_KEY APIKEY SECRET SECRET_KEY TOKEN ACCESS_TOKEN AUTH_TOKEN \
+        BEARER_TOKEN CLIENT_SECRET SIGNING_SECRET PASSWORD PASSWD PRIVATE_KEY";
+    const SUFFIX_KEYS: &str =
+        "_API_KEY _APIKEY _SECRET _SECRET_KEY _TOKEN _PASSWORD _PASSWD _PRIVATE_KEY";
     let upper = key.to_ascii_uppercase();
-    matches!(
-        upper.as_str(),
-        "API_KEY"
-            | "APIKEY"
-            | "SECRET"
-            | "SECRET_KEY"
-            | "TOKEN"
-            | "ACCESS_TOKEN"
-            | "AUTH_TOKEN"
-            | "BEARER_TOKEN"
-            | "CLIENT_SECRET"
-            | "SIGNING_SECRET"
-            | "PASSWORD"
-            | "PASSWD"
-            | "PRIVATE_KEY"
-    ) || upper.ends_with("_API_KEY")
-        || upper.ends_with("_APIKEY")
-        || upper.ends_with("_SECRET")
-        || upper.ends_with("_SECRET_KEY")
-        || upper.ends_with("_TOKEN")
-        || upper.ends_with("_PASSWORD")
-        || upper.ends_with("_PASSWD")
-        || upper.ends_with("_PRIVATE_KEY")
+    EXACT_KEYS.split(' ').any(|k| k == upper) || SUFFIX_KEYS.split(' ').any(|s| upper.ends_with(s))
 }
 
 /// Returns `true` when an unquoted value clearly looks like a source-code variable, type name,
@@ -961,4 +894,141 @@ fn match_sensitive_yaml_assignment(rest: &str) -> Option<(usize, String)> {
         return None;
     }
     redact_assignment_value(rest, after_colon + spaces, &norm_key, true, true, true)
+}
+
+fn percent_encode_secret(input: &[u8], upper: bool, encode_all: bool, space_plus: bool) -> String {
+    let hex = if upper {
+        b"0123456789ABCDEF"
+    } else {
+        b"0123456789abcdef"
+    };
+    let mut out = String::with_capacity(input.len() * 3);
+    for &b in input {
+        if !encode_all && (b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~')) {
+            out.push(b as char);
+        } else if !encode_all && space_plus && b == b' ' {
+            out.push('+');
+        } else {
+            out.push('%');
+            out.push(hex[(b >> 4) as usize] as char);
+            out.push(hex[(b & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
+fn json_escape_secret(s: &str, slash_mode: u8, unicode_mode: u8, upper: bool) -> String {
+    let mut out = String::with_capacity(s.len() + 16);
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '/' if slash_mode == 1 => out.push_str("\\/"),
+            '/' if slash_mode == 2 => out.push_str(if upper { "\\u002F" } else { "\\u002f" }),
+            '+' if unicode_mode >= 2 => out.push_str(if upper { "\\u002B" } else { "\\u002b" }),
+            '=' if unicode_mode >= 2 => out.push_str(if upper { "\\u003D" } else { "\\u003d" }),
+            '<' if unicode_mode >= 1 => out.push_str(if upper { "\\u003C" } else { "\\u003c" }),
+            '>' if unicode_mode >= 1 => out.push_str(if upper { "\\u003E" } else { "\\u003e" }),
+            '&' if unicode_mode >= 1 => out.push_str("\\u0026"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn html_escape_secret(s: &str, apos: &str, slash: Option<&str>) -> String {
+    let mut out = String::with_capacity(s.len() + 16);
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str(apos),
+            '/' => out.push_str(slash.unwrap_or("/")),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Scrub all reflected occurrences of known `secrets` (each `>= 4` bytes) from `text`, replacing
+/// every match with `replacement` and returning `(scrubbed_text, total_replacements)`.
+///
+/// Covers raw, full and RFC 3986 percent-encoded (upper/lowercase), all 4 `base64` encodings
+/// (`STANDARD`, `STANDARD_NO_PAD`, `URL_SAFE`, `URL_SAFE_NO_PAD`), JSON-escaped (`\/`, `\\`, `\"`,
+/// `\u002f`/`\u002F`, `\u002b`/`\u002B`, `\u003d`/`\u003D`, `\u003c`/`\u003C`, `\u003e`/`\u003E`,
+/// `\u0026`), and HTML-escaped (`&amp;`, `&lt;`, `&gt;`, `&quot;`, `&#x27;`, `&#x2F;`, `&#39;`,
+/// `&#47;`) variants, deduplicated and matched longest-first in a single UTF-8-safe pass.
+pub fn redact_known_secrets(text: &str, secrets: &[&str], replacement: &str) -> (String, usize) {
+    if text.is_empty() || secrets.is_empty() {
+        return (text.to_string(), 0);
+    }
+    let mut set = BTreeSet::new();
+    for &secret in secrets {
+        if secret.len() < 4 {
+            continue;
+        }
+        let raw = secret.as_bytes();
+        set.insert(secret.to_string());
+        for (upper, encode_all) in [(true, true), (false, true), (true, false), (false, false)] {
+            set.insert(percent_encode_secret(raw, upper, encode_all, false));
+        }
+        if raw.contains(&b' ') {
+            set.insert(percent_encode_secret(raw, true, false, true));
+            set.insert(percent_encode_secret(raw, false, false, true));
+        }
+        set.insert(STANDARD.encode(raw));
+        set.insert(STANDARD_NO_PAD.encode(raw));
+        set.insert(URL_SAFE.encode(raw));
+        set.insert(URL_SAFE_NO_PAD.encode(raw));
+        for (sm, um, up) in [
+            (0, 0, false),
+            (1, 0, false),
+            (0, 1, false),
+            (0, 1, true),
+            (2, 2, false),
+            (2, 2, true),
+            (0, 2, false),
+            (0, 2, true),
+        ] {
+            set.insert(json_escape_secret(secret, sm, um, up));
+        }
+        for (apos, slash) in [
+            ("&#x27;", Some("&#x2F;")),
+            ("&#x27;", Some("&#x2f;")),
+            ("&#39;", Some("&#47;")),
+            ("&#x27;", None),
+            ("&#39;", None),
+        ] {
+            set.insert(html_escape_secret(secret, apos, slash));
+        }
+    }
+    let mut variants: Vec<String> = set.into_iter().filter(|v| !v.is_empty()).collect();
+    if variants.is_empty() {
+        return (text.to_string(), 0);
+    }
+    variants.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    let mut out = String::with_capacity(text.len());
+    let (mut i, mut count) = (0usize, 0usize);
+    while i < text.len() {
+        let rest = &text[i..];
+        if let Some(len) = variants
+            .iter()
+            .find_map(|v| rest.starts_with(v).then_some(v.len()))
+        {
+            out.push_str(replacement);
+            i += len;
+            count += 1;
+        } else if let Some(ch) = rest.chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    (out, count)
 }

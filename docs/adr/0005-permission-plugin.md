@@ -26,5 +26,6 @@
 3. **宿主双层强执与防重放令牌**
    - **L1（`MethodAllowList`）**：宿主在 `&App` 上按不可伪造的 `CallerIdentity` 限制谁能调用 `tools@1`、`session@1`、`provider@1` 与 `permission@1`。
    - **L2（`PermissionCallInterceptor`）**：拦截所有 `tools@1::{execute, execute_stream}`，要求调用携带由 `permission@1::evaluate` 签发、绑定 `(session_id, tool_name, canonical_args_hash)` 且带 TTL 的单次消费决策令牌；缺失、过期、篡改或重放均 fail-closed 拒绝。
-4. **无状态 `approval@1` UI 通道**
-   - `TerminalApprovalProvider` 不再维护本地会话放行表；用户选择一次放行、最小权限建议规则（`p`）、整会话放行（`a`）或切换模式（`e`/`b`）均通过结构化 `ApprovalResponse`（`granted_rule` / `switch_mode`）回传给 `permission@1` 统一落账。
+4. **Tier-1 无状态 `approval@1` UI 通道（`elfin-permission::ApprovalPlugin`）**
+   - `StatelessApprovalService` 与 `ApprovalPlugin`（插件 ID `"elfin-approval"`，提供 `approval@1`）落位在 Tier-1 `elfin-permission` 内，直接委托给 Tier-0 `elfin_contracts::ApprovalProvider`（无提供方时默认 fail-closed 拒绝），彻底消除此前将 `SessionApprovalService` 嵌在 Tier-2 `elfin-engine` 导致的层级倒置。
+   - `StatelessApprovalService` 与 `TerminalApprovalProvider` 均**不维护**本地会话放行表（历史遗留的 `allow_session_tool` / `clear_session_rules` RPC 显式返回 `APPROVAL_RULES_MOVED` 错误，避免隐式双套状态）；用户选择一次放行、最小权限建议规则（`p`）、整会话放行（`a`）或切换模式（`e`/`b`）均通过结构化 `ApprovalResponse`（`granted_rule` / `switch_mode`）回传给 `permission@1` 统一落账。

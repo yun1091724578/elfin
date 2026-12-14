@@ -9,6 +9,10 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 const READ_CHUNK_BYTES: usize = 4096;
+/// Bounded total deadline for reading an incoming HTTP request head (Slowloris defense).
+pub(crate) const HEAD_READ_DEADLINE: Duration = Duration::from_secs(10);
+/// Bounded total deadline for reading a buffered HTTP request body (Slowloris defense).
+pub(crate) const BODY_READ_DEADLINE: Duration = Duration::from_secs(60);
 
 pub(crate) const HOP_BY_HOP_HEADERS: &[&str] = &[
     "connection",
@@ -21,9 +25,6 @@ pub(crate) const HOP_BY_HOP_HEADERS: &[&str] = &[
     "transfer-encoding",
     "upgrade",
 ];
-
-const B64_STANDARD: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-const B64_URL_SAFE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
 pub(crate) struct ParsedHttpHead {
     pub method: String,
@@ -77,6 +78,12 @@ pub(crate) fn find_header<'a>(
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case(lower_name))
         .map(|(_, v)| v.as_str())
+}
+
+pub(crate) fn expects_100_continue(headers: &[(String, String)]) -> bool {
+    headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("expect") && v.trim().eq_ignore_ascii_case("100-continue")
+    })
 }
 
 pub(crate) fn collect_connection_nominated(headers: &[(String, String)]) -> BTreeSet<String> {
@@ -134,6 +141,7 @@ where
 {
     let mut buf = Vec::with_capacity(1024);
     let mut chunk = [0u8; READ_CHUNK_BYTES];
+    let deadline = tokio::time::Instant::now() + timeout.min(HEAD_READ_DEADLINE);
 
     let header_end = loop {
         if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
@@ -146,7 +154,7 @@ where
             biased;
             () = cancel.cancelled() => return Err(HeadParseError::Eof),
             () = shutdown.cancelled() => return Err(HeadParseError::Eof),
-            res = tokio::time::timeout(timeout, stream.read(&mut chunk)) => res,
+            res = tokio::time::timeout_at(deadline, stream.read(&mut chunk)) => res,
         };
         match read_res {
             Ok(Ok(0)) => {
@@ -199,6 +207,11 @@ pub(crate) fn parse_http_head_bytes(
         .next()
         .filter(|s| !s.is_empty())
         .ok_or(HeadParseError::Malformed("missing HTTP request target"))?;
+    if target.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return Err(HeadParseError::Malformed(
+            "control character or whitespace in HTTP request target",
+        ));
+    }
     let version = parts
         .next()
         .ok_or(HeadParseError::Malformed("missing HTTP version"))?;
@@ -211,6 +224,7 @@ pub(crate) fn parse_http_head_bytes(
     let mut headers = Vec::new();
     let mut saw_content_length: Option<u64> = None;
     let mut saw_transfer_encoding = false;
+    let mut saw_host = false;
 
     for line in lines {
         if line.is_empty() {
@@ -231,6 +245,12 @@ pub(crate) fn parse_http_head_bytes(
             return Err(HeadParseError::Malformed("invalid HTTP header name"));
         }
         let val = val_raw.trim();
+        if name.eq_ignore_ascii_case("host") {
+            if saw_host {
+                return Err(HeadParseError::Malformed("duplicate Host headers rejected"));
+            }
+            saw_host = true;
+        }
         if name.eq_ignore_ascii_case("content-length") {
             if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
                 return Err(HeadParseError::Malformed("invalid Content-Length header"));
@@ -284,13 +304,14 @@ pub(crate) async fn read_request_body<S>(
 where
     S: AsyncRead + Unpin,
 {
+    let deadline = tokio::time::Instant::now() + timeout.min(BODY_READ_DEADLINE);
     if let Some(te) = find_header(headers, "transfer-encoding") {
         if !te.eq_ignore_ascii_case("chunked") {
             return Err(BodyReadError::Malformed(
                 "unsupported Transfer-Encoding (only chunked supported)",
             ));
         }
-        return read_chunked_body(stream, buf, max_body_bytes, timeout, cancel, shutdown).await;
+        return read_chunked_body(stream, buf, max_body_bytes, deadline, cancel, shutdown).await;
     }
 
     let Some(cl_raw) = find_header(headers, "content-length") else {
@@ -313,7 +334,7 @@ where
             biased;
             () = cancel.cancelled() => return Err(BodyReadError::Cancelled),
             () = shutdown.cancelled() => return Err(BodyReadError::Cancelled),
-            r = tokio::time::timeout(timeout, stream.read(&mut chunk[..to_read])) => r,
+            r = tokio::time::timeout_at(deadline, stream.read(&mut chunk[..to_read])) => r,
         };
         match res {
             Ok(Ok(0)) => return Err(BodyReadError::Malformed("truncated request body")),
@@ -328,7 +349,7 @@ async fn read_chunked_body<S>(
     stream: &mut S,
     mut raw: Vec<u8>,
     max_body_bytes: usize,
-    timeout: Duration,
+    deadline: tokio::time::Instant,
     cancel: &CancelToken,
     shutdown: &CancelToken,
 ) -> Result<Vec<u8>, BodyReadError>
@@ -352,7 +373,7 @@ where
                 biased;
                 () = cancel.cancelled() => return Err(BodyReadError::Cancelled),
                 () = shutdown.cancelled() => return Err(BodyReadError::Cancelled),
-                r = tokio::time::timeout(timeout, stream.read(&mut tmp)) => r,
+                r = tokio::time::timeout_at(deadline, stream.read(&mut tmp)) => r,
             };
             match res {
                 Ok(Ok(0)) => return Err(BodyReadError::Malformed("truncated chunked header")),
@@ -390,7 +411,7 @@ where
                 biased;
                 () = cancel.cancelled() => return Err(BodyReadError::Cancelled),
                 () = shutdown.cancelled() => return Err(BodyReadError::Cancelled),
-                r = tokio::time::timeout(timeout, stream.read(&mut tmp)) => r,
+                r = tokio::time::timeout_at(deadline, stream.read(&mut tmp)) => r,
             };
             match res {
                 Ok(Ok(0)) => return Err(BodyReadError::Malformed("truncated chunked payload")),
@@ -461,9 +482,71 @@ pub(crate) async fn write_http_response<W: AsyncWrite + Unpin>(
     stream.flush().await
 }
 
-/// Scrub every occurrence of `secret` (raw, percent-encoded upper/lower, standard base64
-/// padded/unpadded, and URL-safe base64 padded/unpadded) from `input`, replacing matches with
-/// [`BROKER_REDACTED_MARKER`]. Returns `(redacted_bytes, replacement_count)`.
+/// Bidirectional async stream relay enforcing a true per-chunk idle timeout (reset on every
+/// read/write activity) plus cooperative cancellation.
+pub(crate) async fn relay_with_idle_timeout<A, B>(
+    client: &mut A,
+    upstream: &mut B,
+    idle: Duration,
+    cancel: &CancelToken,
+    shutdown: &CancelToken,
+) where
+    A: AsyncRead + AsyncWrite + Unpin,
+    B: AsyncRead + AsyncWrite + Unpin,
+{
+    let (mut cr, mut cw) = tokio::io::split(client);
+    let (mut ur, mut uw) = tokio::io::split(upstream);
+    let mut c2u = [0u8; 8192];
+    let mut u2c = [0u8; 8192];
+    let (mut c_eof, mut u_eof) = (false, false);
+    let idle_sleep = tokio::time::sleep(idle);
+    tokio::pin!(idle_sleep);
+
+    while !(c_eof && u_eof) {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => break,
+            () = shutdown.cancelled() => break,
+            () = &mut idle_sleep => break,
+            res = cr.read(&mut c2u), if !c_eof => match res {
+                Ok(0) => {
+                    c_eof = true;
+                    let _ = uw.shutdown().await;
+                }
+                Ok(n) => {
+                    idle_sleep.as_mut().reset(tokio::time::Instant::now() + idle);
+                    match tokio::time::timeout(idle, uw.write_all(&c2u[..n])).await {
+                        Ok(Ok(())) if uw.flush().await.is_ok() => {
+                            idle_sleep.as_mut().reset(tokio::time::Instant::now() + idle);
+                        }
+                        _ => break,
+                    }
+                }
+                Err(_) => break,
+            },
+            res = ur.read(&mut u2c), if !u_eof => match res {
+                Ok(0) => {
+                    u_eof = true;
+                    let _ = cw.shutdown().await;
+                }
+                Ok(n) => {
+                    idle_sleep.as_mut().reset(tokio::time::Instant::now() + idle);
+                    match tokio::time::timeout(idle, cw.write_all(&u2c[..n])).await {
+                        Ok(Ok(())) if cw.flush().await.is_ok() => {
+                            idle_sleep.as_mut().reset(tokio::time::Instant::now() + idle);
+                        }
+                        _ => break,
+                    }
+                }
+                Err(_) => break,
+            },
+        }
+    }
+}
+
+/// Scrub every reflected occurrence of `secret` (raw, full and partial percent-encoded
+/// upper/lower, all 4 base64 variants, JSON-escaped, and HTML-escaped) from `input`, delegating
+/// directly to [`elfin_ir::redact_known_secrets`]. Returns `(redacted_bytes, replacement_count)`.
 pub fn redact_secret_variants(input: &[u8], secret: &str) -> (Vec<u8>, usize) {
     if secret.is_empty() || input.is_empty() {
         return (input.to_vec(), 0);
@@ -475,99 +558,24 @@ pub(crate) fn redact_all_secrets(input: &[u8], secrets: &[&str]) -> (Vec<u8>, us
     if input.is_empty() || secrets.is_empty() {
         return (input.to_vec(), 0);
     }
-    let mut needle_set: BTreeSet<Vec<u8>> = BTreeSet::new();
-    for &secret in secrets {
-        if secret.is_empty() {
-            continue;
-        }
-        let raw = secret.as_bytes();
-        needle_set.insert(raw.to_vec());
-        needle_set.insert(percent_encode(raw, true, false).into_bytes());
-        needle_set.insert(percent_encode(raw, false, false).into_bytes());
-        if raw.contains(&b' ') {
-            needle_set.insert(percent_encode(raw, true, true).into_bytes());
-            needle_set.insert(percent_encode(raw, false, true).into_bytes());
-        }
-        needle_set.insert(base64_encode(raw, B64_STANDARD, true).into_bytes());
-        needle_set.insert(base64_encode(raw, B64_STANDARD, false).into_bytes());
-        needle_set.insert(base64_encode(raw, B64_URL_SAFE, true).into_bytes());
-        needle_set.insert(base64_encode(raw, B64_URL_SAFE, false).into_bytes());
+    if let Ok(text) = std::str::from_utf8(input) {
+        let (scrubbed, count) =
+            elfin_ir::redact_known_secrets(text, secrets, BROKER_REDACTED_MARKER);
+        return (scrubbed.into_bytes(), count);
     }
-
-    let mut needles: Vec<Vec<u8>> = needle_set.into_iter().filter(|n| !n.is_empty()).collect();
-    needles.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
-
-    let replacement = BROKER_REDACTED_MARKER.as_bytes();
+    // Preserve non-UTF-8 binary spans losslessly while scrubbing every valid UTF-8 span.
     let mut out = Vec::with_capacity(input.len());
-    let mut i = 0usize;
-    let mut count = 0usize;
-
-    while i < input.len() {
-        if let Some(len) = needles
-            .iter()
-            .find_map(|n| input[i..].starts_with(n).then_some(n.len()))
-        {
-            out.extend_from_slice(replacement);
-            i += len;
-            count += 1;
-        } else {
-            out.push(input[i]);
-            i += 1;
+    let mut total = 0usize;
+    for chunk in input.utf8_chunks() {
+        if !chunk.valid().is_empty() {
+            let (scrubbed, count) =
+                elfin_ir::redact_known_secrets(chunk.valid(), secrets, BROKER_REDACTED_MARKER);
+            out.extend_from_slice(scrubbed.as_bytes());
+            total = total.saturating_add(count);
         }
+        out.extend_from_slice(chunk.invalid());
     }
-    (out, count)
-}
-
-pub(crate) fn percent_encode(input: &[u8], upper: bool, space_as_plus: bool) -> String {
-    const UPPER: &[u8; 16] = b"0123456789ABCDEF";
-    const LOWER: &[u8; 16] = b"0123456789abcdef";
-    let hex = if upper { UPPER } else { LOWER };
-    let mut out = String::with_capacity(input.len() * 2);
-    for &b in input {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            out.push(b as char);
-        } else if space_as_plus && b == b' ' {
-            out.push('+');
-        } else {
-            out.push('%');
-            out.push(hex[(b >> 4) as usize] as char);
-            out.push(hex[(b & 0x0f) as usize] as char);
-        }
-    }
-    out
-}
-
-pub(crate) fn base64_encode(input: &[u8], alphabet: &[u8; 64], pad: bool) -> String {
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    let (chunks, rem) = input.as_chunks::<3>();
-    for c in chunks {
-        let n = ((c[0] as u32) << 16) | ((c[1] as u32) << 8) | (c[2] as u32);
-        out.push(alphabet[((n >> 18) & 0x3f) as usize] as char);
-        out.push(alphabet[((n >> 12) & 0x3f) as usize] as char);
-        out.push(alphabet[((n >> 6) & 0x3f) as usize] as char);
-        out.push(alphabet[(n & 0x3f) as usize] as char);
-    }
-    match rem {
-        [a] => {
-            let n = (*a as u32) << 16;
-            out.push(alphabet[((n >> 18) & 0x3f) as usize] as char);
-            out.push(alphabet[((n >> 12) & 0x3f) as usize] as char);
-            if pad {
-                out.push_str("==");
-            }
-        }
-        [a, b] => {
-            let n = ((*a as u32) << 16) | ((*b as u32) << 8);
-            out.push(alphabet[((n >> 18) & 0x3f) as usize] as char);
-            out.push(alphabet[((n >> 12) & 0x3f) as usize] as char);
-            out.push(alphabet[((n >> 6) & 0x3f) as usize] as char);
-            if pad {
-                out.push('=');
-            }
-        }
-        _ => {}
-    }
-    out
+    (out, total)
 }
 
 pub(crate) fn base64_decode(input: &str) -> Option<Vec<u8>> {
@@ -662,30 +670,48 @@ mod tests {
         )
         .is_err());
         assert!(parse_http_head_bytes(b"GET / HTTP/1.1\nHost: x", Vec::new()).is_err());
+        // Duplicate Host headers and control/tab chars in request target must fail closed.
+        assert!(parse_http_head_bytes(
+            b"GET /broker/gh/user HTTP/1.1\r\nHost: a.example\r\nHost: b.example",
+            Vec::new()
+        )
+        .is_err());
+        assert!(parse_http_head_bytes(
+            b"GET /broker/id/.\t./tenant-b/secrets HTTP/1.1\r\nHost: 127.0.0.1",
+            Vec::new()
+        )
+        .is_err());
     }
 
     #[test]
-    fn reflected_secret_redaction_scrubs_raw_percent_and_base64_variants() {
+    fn reflected_secret_redaction_delegates_to_agent_ir_and_scrubs_json_html_b64_pct() {
         let secret = "sk-live/alpha+beta=123!";
-        let pct_u = percent_encode(secret.as_bytes(), true, false);
-        let pct_l = percent_encode(secret.as_bytes(), false, false);
-        let b64_s = base64_encode(secret.as_bytes(), B64_STANDARD, true);
-        let b64_u = base64_encode(secret.as_bytes(), B64_URL_SAFE, false);
-        let payload = format!("raw={secret} u={pct_u} l={pct_l} b={b64_s} bu={b64_u} ok=1");
+        let pct_u = "sk-live%2Falpha%2Bbeta%3D123%21";
+        let pct_l = "sk-live%2falpha%2bbeta%3d123%21";
+        let b64_s = "c2stbGl2ZS9hbHBoYStiZXRhPTEyMyE=";
+        let json_esc = r"sk-live\/alpha+beta=123!";
+        let html_esc = "sk-live&#x2F;alpha+beta=123!";
+        let payload =
+            format!("raw={secret} u={pct_u} l={pct_l} b={b64_s} j={json_esc} h={html_esc} ok=1");
         let (scrubbed, count) = redact_secret_variants(payload.as_bytes(), secret);
         let text = String::from_utf8(scrubbed).unwrap();
-        assert_eq!(count, 5, "{text}");
-        assert!(!text.contains(secret) && !text.contains(&pct_u) && !text.contains(&pct_l));
-        assert!(!text.contains(&b64_s) && !text.contains(&b64_u));
+        assert_eq!(count, 6, "{text}");
+        for leaked in [secret, pct_u, pct_l, b64_s, json_esc, html_esc] {
+            assert!(!text.contains(leaked), "leaked {leaked}: {text}");
+        }
         assert!(text.contains("ok=1"));
-        assert_eq!(text.matches(BROKER_REDACTED_MARKER).count(), 5);
+        assert_eq!(text.matches(BROKER_REDACTED_MARKER).count(), 6);
     }
 
     #[test]
     fn base64_decode_roundtrips_and_rejects_invalid() {
-        let raw = "x-access-token:elfin_broker_0123456789abcdef0123456789abcdef";
-        let enc = base64_encode(raw.as_bytes(), B64_STANDARD, true);
-        assert_eq!(base64_decode(&enc).unwrap(), raw.as_bytes());
+        // Standard base64 of `x-access-token:elfin_broker_0123456789abcdef0123456789abcdef`
+        let enc =
+            "eC1hY2Nlc3MtdG9rZW46ZWxmaW5fYnJva2VyXzAxMjM0NTY3ODlhYmNkZWYwMTIzNDU2Nzg5YWJjZGVm";
+        assert_eq!(
+            base64_decode(enc).unwrap(),
+            b"x-access-token:elfin_broker_0123456789abcdef0123456789abcdef"
+        );
         assert!(base64_decode("!!!invalid!!!").is_none());
     }
 }

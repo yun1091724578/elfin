@@ -1,7 +1,9 @@
-# ADR 0005: Tier-1 `permission@1` Service & Dual-Layer Host Enforcement
+# ADR 0005 (Draft): Tier-1 `permission@1` Service & Dual-Layer Host Enforcement
 
 ## Status
-Accepted
+Superseded by [ADR 0005: `0005-permission-plugin.md`](./0005-permission-plugin.md)
+
+> **Note**: This was an early Phase 3 English draft referencing superseded modes (`ReadOnly` / `AutoApprove`) and the legacy `elfin-engine` `SessionApprovalService` fallback. The single authoritative, accepted ADR 0005 is [`0005-permission-plugin.md`](./0005-permission-plugin.md), which reflects the implemented 3-mode policy engine (`Auto` / `AcceptEdits` / `BypassPermissions`), L1 semantic classifier, and stateless Tier-1 `ApprovalPlugin` (`StatelessApprovalService`) in `elfin-permission`.
 
 ## Context
 Previously, `elfin` enforced tool write permissions through a coarse `SessionApprovalService` (`approval@1`) embedded inside `elfin-engine`, a hand-written `CallAuthHook` in `elfin-cli/src/app.rs`, and an out-of-band `Arc<AtomicBool>` (`auto_approve`) shared between `CliService` and `TerminalApprovalProvider`.

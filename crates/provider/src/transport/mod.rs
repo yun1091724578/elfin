@@ -18,7 +18,6 @@ use futures_util::{Stream, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
-use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
 use std::task::{Context as TaskContext, Poll};
@@ -302,28 +301,6 @@ fn env_blocks_external_egress() -> bool {
         .unwrap_or(false)
 }
 
-/// True iff `url` targets a strictly local loopback host (`127.0.0.0/8`, `::1`,
-/// IPv4-mapped loopback `::ffff:127.0.0.0/8`, or `localhost`).
-pub(crate) fn is_loopback_url(url: &reqwest::Url) -> bool {
-    let Some(host) = url.host_str() else {
-        return false;
-    };
-    if host.eq_ignore_ascii_case("localhost") || host.eq_ignore_ascii_case("localhost.") {
-        return true;
-    }
-    let bare = host
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(host);
-    match bare.parse::<IpAddr>() {
-        Ok(IpAddr::V4(v4)) => v4.is_loopback(),
-        Ok(IpAddr::V6(v6)) => {
-            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
-        }
-        Err(_) => false,
-    }
-}
-
 #[async_trait]
 impl HttpTransport for ReqwestTransport {
     async fn send(&self, request: HttpRequest) -> Result<HttpResponse> {
@@ -335,7 +312,7 @@ impl HttpTransport for ReqwestTransport {
                 format!("invalid HTTP request for {safe_url}: {e}"),
             )
         })?;
-        let target_is_loopback = is_loopback_url(&parsed_url);
+        let target_is_loopback = elfin_ir::net::is_loopback_url(&request.url);
         if enforce_loopback && !target_is_loopback {
             return Err(ProviderError::new(
                 ProviderErrorKind::Network,
@@ -855,8 +832,10 @@ mod tests {
             "http://localhost:3000/v1",
             "http://LOCALHOST./v1",
         ] {
-            let url = reqwest::Url::parse(allowed).unwrap();
-            assert!(is_loopback_url(&url), "expected loopback for {allowed}");
+            assert!(
+                elfin_ir::net::is_loopback_url(allowed),
+                "expected loopback for {allowed}"
+            );
         }
         for blocked in [
             "https://api.openai.com/v1/chat/completions",
@@ -866,9 +845,8 @@ mod tests {
             "http://localhost.evil.com/v1",
             "http://169.254.169.254/latest/meta-data",
         ] {
-            let url = reqwest::Url::parse(blocked).unwrap();
             assert!(
-                !is_loopback_url(&url),
+                !elfin_ir::net::is_loopback_url(blocked),
                 "expected non-loopback for {blocked}"
             );
         }

@@ -39,6 +39,7 @@ fn print_pretty_json<T: serde::Serialize>(val: &T, label: &str) -> Result<(), Ex
 }
 
 struct EvalCliArgs {
+    help: bool,
     json_out: bool,
     rsi_demo: bool,
     rsi_live: bool,
@@ -133,6 +134,7 @@ fn parse_unit_f64<I: Iterator<Item = String>>(args: &mut I, flag: &str) -> Resul
 
 fn parse_eval_args<I: IntoIterator<Item = String>>(iter: I) -> Result<EvalCliArgs, String> {
     let mut cfg = EvalCliArgs {
+        help: false,
         json_out: false,
         rsi_demo: false,
         rsi_live: false,
@@ -166,6 +168,10 @@ fn parse_eval_args<I: IntoIterator<Item = String>>(iter: I) -> Result<EvalCliArg
     let mut args = iter.into_iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "-h" | "--help" => {
+                cfg.help = true;
+                return Ok(cfg);
+            }
             "--json" => cfg.json_out = true,
             "--rsi-demo" => cfg.rsi_demo = true,
             "--rsi-live" => cfg.rsi_live = true,
@@ -278,7 +284,26 @@ fn parse_eval_args<I: IntoIterator<Item = String>>(iter: I) -> Result<EvalCliArg
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    if let Some(bridge_res) =
+        elfin_eval::try_parse_internal_proxy_bridge_os(std::env::args_os().skip(1))
+    {
+        return match bridge_res {
+            Ok(bridge) => match elfin_eval::run_internal_proxy_bridge(&bridge).await {
+                Ok(code) => ExitCode::from(code),
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    ExitCode::FAILURE
+                }
+            },
+            Err(err) => {
+                eprintln!("error: {err}");
+                ExitCode::from(2)
+            }
+        };
+    }
+
     let EvalCliArgs {
+        help,
         json_out,
         rsi_demo,
         rsi_live,
@@ -313,6 +338,11 @@ async fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+
+    if help {
+        print!("{}", elfin_eval::eval_usage_text());
+        return ExitCode::SUCCESS;
+    }
 
     if let Some(path) = swe_strategy_path {
         let raw = match run_blocking_io(CancelToken::new(), move |_| read_text_sync(&path)).await {

@@ -30,6 +30,7 @@ use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 
 pub const ENGINE_SERVICE_KEY: &str = "engine@1";
+const MAX_COMPACTION_USAGE_ENTRIES: usize = 4096;
 
 /// Unified T2 replaceable Agent Engine service exposed on Corin key `"engine@1"`.
 ///
@@ -96,7 +97,7 @@ impl EngineService {
         clock: Arc<dyn Clock>,
         run_id_gen: Arc<dyn RunIdGenerator>,
     ) -> EngineResult<Self> {
-        let policies = EnginePolicies {
+        let mut policies = EnginePolicies {
             tool: crate::policy::build_default_tool_policy(
                 ctx,
                 config.approval_mode,
@@ -104,8 +105,13 @@ impl EngineService {
             ),
             context: crate::policy::resolve_context_policy(ctx, &config)
                 .map_err(EngineError::config)?,
-            ..EnginePolicies::default()
+            observers: Vec::new(),
         };
+        if config.emit_corin_events {
+            policies
+                .observers
+                .push(Arc::new(crate::policy::CorinEventObserver::default()));
+        }
         Self::with_dependencies_and_policies(ctx, config, store, clock, run_id_gen, policies)
     }
 
@@ -226,9 +232,10 @@ impl EngineService {
             || next.require_context_service != guard.require_context_service
             || next.event_channel_capacity != guard.event_channel_capacity
             || next.approval_mode != guard.approval_mode
+            || next.emit_corin_events != guard.emit_corin_events
         {
             return Err(EngineError::config(
-                "session_backend, require_session_service, context_backend, require_context_service, event_channel_capacity, and approval_mode are immutable at runtime",
+                "session_backend, require_session_service, context_backend, require_context_service, event_channel_capacity, approval_mode, and emit_corin_events are immutable at runtime",
             ));
         }
         if let Err(issues) = validate_config(&next) {
@@ -510,9 +517,7 @@ impl EngineService {
         if let Some(prepared) = self.policies.context.compact_context(view).await? {
             if let Some(usage) = &prepared.summarizer_usage {
                 let mut map = self.compaction_usage.lock();
-                map.entry(session_id.to_string())
-                    .or_default()
-                    .saturating_add_assign(usage);
+                record_bounded_compaction_usage(&mut map, session_id, usage);
             }
             let summarizer_degraded = prepared.summarizer_degraded();
             let compaction_event = (prepared.decision.stage != CompactionStage::None
@@ -1003,4 +1008,42 @@ fn opaque_session_cache_key(session_id: &str) -> String {
         0x8422_2325_cbf2_9ce4 ^ 0x9e37_79b9_7f4a_7c15,
     );
     format!("elfin-{hi:016x}{lo:016x}")
+}
+
+fn record_bounded_compaction_usage(
+    map: &mut HashMap<String, Usage>,
+    session_id: &str,
+    usage: &Usage,
+) {
+    if map.len() >= MAX_COMPACTION_USAGE_ENTRIES && !map.contains_key(session_id) {
+        if let Some(victim) = map.keys().next().cloned() {
+            map.remove(&victim);
+        }
+    }
+    map.entry(session_id.to_string())
+        .or_default()
+        .saturating_add_assign(usage);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compaction_usage_map_stays_bounded_at_4096_entries() {
+        let mut map = HashMap::new();
+        let u = Usage {
+            input: 10,
+            output: 5,
+            ..Default::default()
+        };
+        for i in 0..(MAX_COMPACTION_USAGE_ENTRIES + 256) {
+            record_bounded_compaction_usage(&mut map, &format!("s-{i}"), &u);
+        }
+        assert_eq!(map.len(), MAX_COMPACTION_USAGE_ENTRIES);
+        let latest = format!("s-{}", MAX_COMPACTION_USAGE_ENTRIES + 255);
+        record_bounded_compaction_usage(&mut map, &latest, &u);
+        assert_eq!(map.len(), MAX_COMPACTION_USAGE_ENTRIES);
+        assert_eq!(map.get(&latest).map(|v| v.input), Some(20));
+    }
 }

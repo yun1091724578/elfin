@@ -22,10 +22,12 @@ pub use meta_rsi::{
     LongHorizonReport, MetaRsiReport, MetaRsiRoundSummary,
 };
 pub use prod_stack::{
-    apply_prod_stack_engine_defaults, mount_prod_stack_on_app, parse_prod_permission_mode,
-    parse_prod_preset, parse_prod_sandbox_mode, parse_prod_stack_args,
-    summarize_prod_stack_reports, ProdStackCliOptions, ProdStackGuard, ProdStackOptions,
-    ProdStackReport,
+    apply_prod_stack_engine_defaults, eval_usage_text, grant_eval_fail_closed_write_ask_rule,
+    mount_prod_stack_on_app, parse_prod_permission_mode, parse_prod_preset,
+    parse_prod_sandbox_mode, parse_prod_stack_args, run_internal_proxy_bridge,
+    summarize_prod_stack_reports, try_parse_internal_proxy_bridge_os, InternalProxyBridgeArgs,
+    ProdStackCliOptions, ProdStackGuard, ProdStackOptions, ProdStackReport,
+    EVAL_FAIL_CLOSED_WRITE_TOOLS,
 };
 pub use rsi::{
     run_autonomous_rsi_closed_loop, run_live_rsi_closed_loop, LiveRsiConfig, LiveRsiRoundSummary,

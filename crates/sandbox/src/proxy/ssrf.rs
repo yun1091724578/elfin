@@ -1,96 +1,14 @@
 //! Single Source of Truth (SSOT) SSRF public-IP classifier and pluggable DNS/upstream resolver
 //! shared across `proxy::server`, `proxy::broker`, and `fetch`.
 
+pub use elfin_ir::net::{is_public_ip, is_public_ipv4, is_public_ipv6};
 use std::future::Future;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 
 /// Boxed future returned by [`UpstreamResolver::resolve`].
 pub type ResolveFuture<'a> = Pin<Box<dyn Future<Output = io::Result<Vec<SocketAddr>>> + Send + 'a>>;
-
-/// Returns `true` iff `ip` is a globally routable public IPv4 address.
-///
-/// Rejects unspecified (`0.0.0.0/8`), RFC 1918 private (`10/8`, `172.16/12`, `192.168/16`),
-/// RFC 6598 CGNAT (`100.64/10`), loopback (`127/8`), link-local / cloud metadata
-/// (`169.254/16`), IETF protocol / documentation / benchmarking / 6to4 relay ranges, multicast,
-/// reserved, and broadcast (`224.0.0.0/3`).
-pub fn is_public_ipv4(ip: Ipv4Addr) -> bool {
-    let [a, b, c, _] = ip.octets();
-    !matches!(
-        (a, b, c),
-        (0 | 10 | 127, _, _)
-            | (100, 64..=127, _)
-            | (169, 254, _)
-            | (172, 16..=31, _)
-            | (192, 0, 0 | 2)
-            | (192, 88, 99)
-            | (192, 168, _)
-            | (198, 18 | 19, _)
-            | (198, 51, 100)
-            | (203, 0, 113)
-            | (224.., _, _)
-    )
-}
-
-/// Returns `true` iff `ip` is a globally routable public IPv6 address.
-///
-/// Rejects unspecified (`::`), loopback (`::1`), ULA (`fc00::/7`), link-local (`fe80::/10`),
-/// deprecated site-local (`fec0::/10`), multicast (`ff00::/8`), documentation (`2001:db8::/32`),
-/// Teredo (`2001::/32`), benchmarking (`2001:2::/48`), ORCHID (`2001:10::/28`, `2001:20::/28`),
-/// NAT64 (`64:ff9b::/96`, `64:ff9b:1::/48`), IPv4-mapped/compatible addresses with non-public IPv4,
-/// 6to4 (`2002::/16`) embedding non-public IPv4, and any address outside global unicast `2000::/3`.
-pub fn is_public_ipv6(ip: Ipv6Addr) -> bool {
-    if ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() {
-        return false;
-    }
-    if let Some(v4) = ip.to_ipv4_mapped().or_else(|| ip.to_ipv4()) {
-        // Reject all IPv4-mapped / IPv4-compatible IPv6 literals for SSRF defense in depth
-        // unless the embedded IPv4 itself is strictly public — and even for `::ffff:0:0/96`,
-        // fail closed so IPv6-mapped IPv4 bypasses cannot sidestep IPv4 checks.
-        let _ = v4;
-        return false;
-    }
-    let seg = ip.segments();
-    // ULA fc00::/7, link-local fe80::/10, site-local fec0::/10.
-    if (seg[0] & 0xfe00) == 0xfc00 || (seg[0] & 0xffc0) == 0xfe80 || (seg[0] & 0xffc0) == 0xfec0 {
-        return false;
-    }
-    // Only global unicast 2000::/3 is eligible.
-    if (seg[0] & 0xe000) != 0x2000 {
-        return false;
-    }
-    // Documentation 2001:db8::/32, Teredo 2001:0::/32, benchmarking 2001:2::/48,
-    // ORCHID 2001:10::/28 and 2001:20::/28.
-    if seg[0] == 0x2001
-        && (seg[1] == 0x0db8
-            || seg[1] == 0x0000
-            || (seg[1] == 0x0002 && seg[2] == 0x0000)
-            || (seg[1] & 0xfff0) == 0x0010
-            || (seg[1] & 0xfff0) == 0x0020)
-    {
-        return false;
-    }
-    // 6to4 (2002::/16) embeds an IPv4 address in segments 1..2; reject if non-public.
-    if seg[0] == 0x2002 {
-        let embedded = Ipv4Addr::new(
-            (seg[1] >> 8) as u8,
-            (seg[1] & 0xff) as u8,
-            (seg[2] >> 8) as u8,
-            (seg[2] & 0xff) as u8,
-        );
-        return is_public_ipv4(embedded);
-    }
-    true
-}
-
-/// Returns `true` iff `ip` is a globally routable public IPv4 or IPv6 address (SSOT SSRF check).
-pub fn is_public_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => is_public_ipv4(v4),
-        IpAddr::V6(v6) => is_public_ipv6(v6),
-    }
-}
 
 /// Verify that a resolved address set is non-empty and contains **exclusively** public IP addresses.
 ///

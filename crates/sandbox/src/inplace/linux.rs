@@ -7,7 +7,7 @@
 //! sensitive-path masking order are unit-tested even on Windows/macOS CI.
 
 use super::config::InPlaceSandboxConfig;
-use super::policy::{SensitiveTarget, SensitiveTargetKind};
+use super::policy::{SensitiveTarget, SensitiveTargetKind, WorkspaceGitKind};
 use elfin_ir::{SandboxEnforcementLevel, SandboxModeKind, SandboxNetworkMode, SandboxStatusReport};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -22,7 +22,7 @@ pub const BWRAP_PROXY_SOCKET_MOUNT: &str = "/tmp/elfin-proxy.sock";
 #[derive(Debug, Clone)]
 pub struct BwrapLaunchSpec {
     pub workspace_root: PathBuf,
-    pub workspace_git_dir_exists: bool,
+    pub workspace_git: WorkspaceGitKind,
     pub private_tmp: PathBuf,
     pub denied_file_sentinel: PathBuf,
     pub denied_dir_sentinel: PathBuf,
@@ -43,15 +43,17 @@ pub struct BwrapLaunchSpec {
 
 /// Build the security-ordered `/usr/bin/bwrap` argument vector for an in-place workspace launch.
 ///
-/// Mount precedence order (later mounts override earlier mounts in Linux VFS):
+/// Strict mount precedence order (later mounts override earlier mounts in Linux VFS):
 /// 1. Unshare namespaces + `--cap-drop ALL` (prevents `CAP_DAC_OVERRIDE` from bypassing `0o000`);
-/// 2. Optional `--unshare-net` when `SandboxNetworkMode::Disabled`;
-/// 3. `--ro-bind / /`, `--proc /proc`, `--dev /dev`, `--bind <private_tmp> /tmp`;
+/// 2. `--unshare-net` for `Disabled` and `LoopbackProxy`;
+/// 3. Base system: `--ro-bind / /`, `--proc /proc`, `--dev /dev`, `--bind <private_tmp> /tmp`
+///    (and `--bind <proxy_unix_socket> /tmp/elfin-proxy.sock` for `LoopbackProxy`);
 /// 4. `--tmpfs $HOME` (default-deny all home secrets: `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.elfin`);
-/// 5. Selective `--ro-bind` of discovered toolchain directories;
+/// 5. Selective `--ro-bind` of discovered `toolchain_dirs` and `extra_read_dirs`;
 /// 6. `--bind <workspace> <workspace>` (writable workspace, works even inside `$HOME`);
-/// 7. `--ro-bind` for `extra_read_dirs` and `<workspace>/.git`;
-/// 8. LAST: `--ro-bind <0o000 sentinel>` over every scanned sensitive file and directory.
+/// 7. `--ro-bind <proxy_bridge_binary>` (prevents child from overwriting a workspace-local bridge binary);
+/// 8. LAST: `--ro-bind <workspace>/.git` (for regular file or dir; never symlinks) + `--ro-bind <0o000 sentinel>`
+///    over every scanned sensitive file and directory.
 pub fn build_bwrap_args(spec: &BwrapLaunchSpec) -> Vec<OsString> {
     let mut argv: Vec<OsString> = Vec::with_capacity(64);
     let push = |out: &mut Vec<OsString>, s: &str| out.push(OsString::from(s));
@@ -108,17 +110,11 @@ pub fn build_bwrap_args(spec: &BwrapLaunchSpec) -> Vec<OsString> {
         }
     }
 
-    if matches!(spec.network_mode, SandboxNetworkMode::LoopbackProxy { .. }) {
-        if let Some(bridge_bin) = &spec.proxy_bridge_binary {
-            if !is_standard_ro_system_binary(bridge_bin) {
-                push(&mut argv, "--ro-bind");
-                push_path(&mut argv, bridge_bin);
-                push_path(&mut argv, bridge_bin);
-            }
-        }
-    }
-
-    for dir in &spec.toolchain_dirs {
+    for dir in spec
+        .toolchain_dirs
+        .iter()
+        .chain(spec.extra_read_dirs.iter())
+    {
         if is_bwrap_reserved_mount(dir) || is_home_root(dir, spec.home_dir.as_deref()) {
             continue;
         }
@@ -131,20 +127,25 @@ pub fn build_bwrap_args(spec: &BwrapLaunchSpec) -> Vec<OsString> {
     push_path(&mut argv, &spec.workspace_root);
     push_path(&mut argv, &spec.workspace_root);
 
-    for dir in &spec.extra_read_dirs {
-        if is_bwrap_reserved_mount(dir) || is_home_root(dir, spec.home_dir.as_deref()) {
-            continue;
+    if matches!(spec.network_mode, SandboxNetworkMode::LoopbackProxy { .. }) {
+        if let Some(bridge_bin) = &spec.proxy_bridge_binary {
+            if !is_standard_ro_system_binary(bridge_bin) {
+                push(&mut argv, "--ro-bind");
+                push_path(&mut argv, bridge_bin);
+                push_path(&mut argv, bridge_bin);
+            }
         }
-        push(&mut argv, "--ro-bind");
-        push_path(&mut argv, dir);
-        push_path(&mut argv, dir);
     }
 
-    if spec.workspace_git_dir_exists {
-        let git_dir = posix_join(&spec.workspace_root, ".git");
+    // Protect `.git` directory OR regular file (worktree/submodule) read-only; NEVER follow symlinks.
+    if matches!(
+        spec.workspace_git,
+        WorkspaceGitKind::Directory | WorkspaceGitKind::File
+    ) {
+        let git_entry = posix_join(&spec.workspace_root, ".git");
         push(&mut argv, "--ro-bind");
-        argv.push(git_dir.clone());
-        argv.push(git_dir);
+        argv.push(git_entry.clone());
+        argv.push(git_entry);
     }
 
     // Mounted LAST so 0o000 sentinels take highest precedence over the writable workspace bind.
@@ -223,17 +224,29 @@ fn is_home_root(path: &Path, home_dir: Option<&Path>) -> bool {
 
 /// Build the honest [`SandboxStatusReport`] for the Linux `bwrap` backend.
 pub fn status_report_for_config(config: &InPlaceSandboxConfig) -> SandboxStatusReport {
+    status_report_for_config_with_scan(config, false)
+}
+
+/// Build the honest [`SandboxStatusReport`] for the Linux `bwrap` backend including scan truncation.
+pub fn status_report_for_config_with_scan(
+    config: &InPlaceSandboxConfig,
+    scan_truncated: bool,
+) -> SandboxStatusReport {
     let network_isolated = matches!(
         config.network_mode,
         SandboxNetworkMode::Disabled | SandboxNetworkMode::LoopbackProxy { .. }
     );
     let mut gaps = Vec::new();
-    let enforcement = if network_isolated {
+    let mut enforcement = if network_isolated {
         SandboxEnforcementLevel::Full
     } else {
         gaps.push("network_unrestricted".to_string());
         SandboxEnforcementLevel::Partial
     };
+    if scan_truncated {
+        gaps.push("sensitive_scan_truncated".to_string());
+        enforcement = SandboxEnforcementLevel::Partial;
+    }
     SandboxStatusReport {
         mode: SandboxModeKind::InPlaceWorkspace,
         backend: "linux-bwrap".to_string(),
@@ -248,17 +261,22 @@ pub fn status_report_for_config(config: &InPlaceSandboxConfig) -> SandboxStatusR
 
 #[cfg(target_os = "linux")]
 mod runtime {
-    use super::{build_bwrap_args, status_report_for_config, BwrapLaunchSpec, BWRAP_BINARY};
+    use super::{
+        build_bwrap_args, status_report_for_config_with_scan, BwrapLaunchSpec, BWRAP_BINARY,
+    };
+    use crate::error::SandboxError;
     use crate::inplace::config::InPlaceSandboxConfig;
     use crate::inplace::policy::{
-        apply_host_injected_env, build_filtered_child_env, resolve_sandbox_cwd,
-        SensitivePathScanner, ToolchainDiscovery,
+        apply_host_injected_env, build_filtered_child_env, inspect_workspace_git,
+        random_hex_128_unix, resolve_sandbox_cwd, validate_workspace_root, SensitivePathScanner,
+        ToolchainDiscovery, WorkspaceGitKind,
     };
+    use corin::core::sync::RwLock;
     use corin_process::sandbox::{
         launch_managed, DefaultProcessLauncher, SandboxCapabilities, SandboxPolicy,
     };
     use corin_process::{JobLimits, ManagedChild};
-    use elfin_fs::create_private_dir_all;
+    use elfin_fs::{create_private_dir_all, create_unique_private_dir_with_rng, user_home_dir};
     use elfin_ir::{SandboxNetworkMode, SandboxStatusReport};
     use elfin_tools::ShellStdio;
     use std::fs::{self, Permissions};
@@ -266,10 +284,9 @@ mod runtime {
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
 
-    static SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
     const PREFLIGHT_TIMEOUT: Duration = Duration::from_millis(500);
 
     #[derive(Debug)]
@@ -282,39 +299,36 @@ mod runtime {
         denied_dir: PathBuf,
         home_dir: Option<PathBuf>,
         toolchain_dirs: Vec<PathBuf>,
-        sanitized_extra_read_dirs: Vec<PathBuf>,
+        sanitized_extra_read_dirs: RwLock<Vec<PathBuf>>,
         scanner: SensitivePathScanner,
+        scan_truncated: AtomicBool,
     }
 
     impl LinuxInPlaceBackend {
-        pub fn open(config: InPlaceSandboxConfig) -> io::Result<Self> {
+        pub fn open(config: InPlaceSandboxConfig) -> Result<Self, SandboxError> {
             config.validate()?;
             if matches!(
                 config.network_mode,
                 SandboxNetworkMode::LoopbackProxy { .. }
-            ) {
-                if config.proxy_unix_socket.is_none() || config.proxy_bridge_binary.is_none() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "Linux LoopbackProxy requires both proxy_unix_socket and proxy_bridge_binary (fail-closed; never drops --unshare-net)",
-                    ));
-                }
+            ) && (config.proxy_unix_socket.is_none() || config.proxy_bridge_binary.is_none())
+            {
+                return Err(SandboxError::InvalidConfig(
+                    "Linux LoopbackProxy requires both proxy_unix_socket and proxy_bridge_binary (fail-closed; never drops --unshare-net)".into(),
+                ));
             }
-            let canonical_workspace = config.workspace_root.canonicalize()?;
-            if !canonical_workspace.is_dir() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!(
-                        "workspace root is not a directory: {}",
-                        canonical_workspace.display()
-                    ),
+            let canonical_workspace = validate_workspace_root(&config.workspace_root)?;
+            if inspect_workspace_git(&canonical_workspace) == WorkspaceGitKind::Symlink {
+                return Err(SandboxError::InvalidConfig(
+                    "refusing to open sandbox: workspace `.git` is a symlink".into(),
                 ));
             }
             preflight_bwrap()?;
 
-            let seq = SESSION_SEQ.fetch_add(1, Ordering::Relaxed);
-            let runtime_dir =
-                std::env::temp_dir().join(format!("elfin-sbx-linux-{}-{seq}", std::process::id()));
+            let runtime_dir = create_unique_private_dir_with_rng(
+                &std::env::temp_dir(),
+                "elfin-sbx-linux",
+                random_hex_128_unix,
+            )?;
             let private_tmp = runtime_dir.join("tmp");
             let denied_file = runtime_dir.join("denied_file");
             let denied_dir = runtime_dir.join("denied_dir");
@@ -325,7 +339,7 @@ mod runtime {
             fs::set_permissions(&denied_file, Permissions::from_mode(0o000))?;
             fs::set_permissions(&denied_dir, Permissions::from_mode(0o000))?;
 
-            let home_dir = std::env::home_dir().map(|p| p.canonicalize().unwrap_or(p));
+            let home_dir = user_home_dir().map(|p| p.canonicalize().unwrap_or(p));
             let toolchain_dirs = ToolchainDiscovery::discover_default(
                 &canonical_workspace,
                 &[],
@@ -340,8 +354,7 @@ mod runtime {
                 false,
             );
             let scanner = SensitivePathScanner::new(&config.extra_deny_paths);
-            // Initial scan confirms workspace is readable before returning success.
-            let _ = scanner.scan_workspace(&canonical_workspace)?;
+            let initial_scan = scanner.scan(&canonical_workspace)?;
 
             Ok(Self {
                 config,
@@ -352,8 +365,9 @@ mod runtime {
                 denied_dir,
                 home_dir,
                 toolchain_dirs,
-                sanitized_extra_read_dirs,
+                sanitized_extra_read_dirs: RwLock::new(sanitized_extra_read_dirs),
                 scanner,
+                scan_truncated: AtomicBool::new(initial_scan.truncated),
             })
         }
 
@@ -365,8 +379,30 @@ mod runtime {
             &self.config
         }
 
+        pub fn ensure_extra_read_dir(&self, dir: &Path) -> Result<bool, SandboxError> {
+            let safe = ToolchainDiscovery::sanitize_extra_read_dirs(
+                &self.canonical_workspace,
+                &[dir.to_path_buf()],
+                &self.config.extra_deny_paths,
+                self.home_dir.as_deref(),
+                false,
+            );
+            let Some(canon) = safe.into_iter().next() else {
+                return Ok(false);
+            };
+            let mut guard = self.sanitized_extra_read_dirs.write();
+            if !guard.iter().any(|existing| existing == &canon) {
+                guard.push(canon);
+                return Ok(true);
+            }
+            Ok(false)
+        }
+
         pub fn status_report(&self) -> SandboxStatusReport {
-            status_report_for_config(&self.config)
+            status_report_for_config_with_scan(
+                &self.config,
+                self.scan_truncated.load(Ordering::Relaxed),
+            )
         }
 
         pub fn supported_capabilities(&self, policy: &SandboxPolicy) -> SandboxCapabilities {
@@ -397,8 +433,17 @@ mod runtime {
                 .validate_against(caps)
                 .map_err(|e| io::Error::new(io::ErrorKind::Unsupported, e))?;
 
+            let workspace_git = inspect_workspace_git(&self.canonical_workspace);
+            if workspace_git == WorkspaceGitKind::Symlink {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "refusing to launch sandbox: workspace `.git` is a symlink",
+                ));
+            }
+
             let cwd = resolve_sandbox_cwd(cmd, &self.canonical_workspace)?;
-            let sensitive_targets = self.scanner.scan_workspace(&self.canonical_workspace)?;
+            let scan = self.scanner.scan(&self.canonical_workspace)?;
+            self.scan_truncated.store(scan.truncated, Ordering::Relaxed);
             let mut env = build_filtered_child_env(cmd, Path::new("/tmp"));
             apply_host_injected_env(&mut env, &self.config.proxy_env_vars);
 
@@ -414,16 +459,17 @@ mod runtime {
                 ));
             }
 
+            let extra_read_dirs = self.sanitized_extra_read_dirs.read().clone();
             let spec = BwrapLaunchSpec {
                 workspace_root: self.canonical_workspace.clone(),
-                workspace_git_dir_exists: self.canonical_workspace.join(".git").is_dir(),
+                workspace_git,
                 private_tmp: self.private_tmp.clone(),
                 denied_file_sentinel: self.denied_file.clone(),
                 denied_dir_sentinel: self.denied_dir.clone(),
                 home_dir: self.home_dir.clone(),
                 toolchain_dirs: self.toolchain_dirs.clone(),
-                extra_read_dirs: self.sanitized_extra_read_dirs.clone(),
-                sensitive_targets,
+                extra_read_dirs,
+                sensitive_targets: scan.targets,
                 network_mode: self.config.network_mode.clone(),
                 proxy_unix_socket: self.config.proxy_unix_socket.clone(),
                 proxy_bridge_binary: self.config.proxy_bridge_binary.clone(),
@@ -479,11 +525,10 @@ mod runtime {
         }
     }
 
-    fn preflight_bwrap() -> io::Result<()> {
+    fn preflight_bwrap() -> Result<(), SandboxError> {
         if !Path::new(BWRAP_BINARY).is_file() {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "Linux in-place OS sandbox requires `/usr/bin/bwrap` (install bubblewrap or pass `--sandbox-mode off`)",
+            return Err(SandboxError::UnsupportedHost(
+                "Linux in-place OS sandbox requires `/usr/bin/bwrap` (install bubblewrap or pass `--sandbox-mode off`)".into(),
             ));
         }
         let mut probe = Command::new(BWRAP_BINARY);
@@ -510,12 +555,9 @@ mod runtime {
             JobLimits::default(),
         )
         .map_err(|e| {
-            io::Error::new(
-                io::ErrorKind::Unsupported,
-                format!(
-                    "failed to start `/usr/bin/bwrap` preflight probe: {e} (check bubblewrap installation or pass `--sandbox-mode off`)"
-                ),
-            )
+            SandboxError::UnsupportedHost(format!(
+                "failed to start `/usr/bin/bwrap` preflight probe: {e} (check bubblewrap installation or pass `--sandbox-mode off`)"
+            ))
         })?;
 
         let deadline = Instant::now() + PREFLIGHT_TIMEOUT;
@@ -524,18 +566,14 @@ mod runtime {
                 if status.success() {
                     return Ok(());
                 }
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    format!(
-                        "`/usr/bin/bwrap` rootless user-namespace preflight failed ({status}); check `kernel.apparmor_restrict_unprivileged_userns` / WSL1 restrictions or pass `--sandbox-mode off`"
-                    ),
-                ));
+                return Err(SandboxError::UnsupportedHost(format!(
+                    "`/usr/bin/bwrap` rootless user-namespace preflight failed ({status}); check `kernel.apparmor_restrict_unprivileged_userns` / WSL1 restrictions or pass `--sandbox-mode off`"
+                )));
             }
             if Instant::now() >= deadline {
                 child.terminate_and_reap();
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "`/usr/bin/bwrap` preflight probe timed out after 500ms (pass `--sandbox-mode off` if user namespaces are unavailable)",
+                return Err(SandboxError::UnsupportedHost(
+                    "`/usr/bin/bwrap` preflight probe timed out after 500ms (pass `--sandbox-mode off` if user namespaces are unavailable)".into(),
                 ));
             }
             std::thread::sleep(Duration::from_millis(5));
@@ -553,12 +591,12 @@ mod tests {
     fn sample_spec(network_mode: SandboxNetworkMode) -> BwrapLaunchSpec {
         BwrapLaunchSpec {
             workspace_root: PathBuf::from("/home/dev/repo"),
-            workspace_git_dir_exists: true,
+            workspace_git: WorkspaceGitKind::Directory,
             private_tmp: PathBuf::from("/tmp/elfin-sbx-1/tmp"),
             denied_file_sentinel: PathBuf::from("/tmp/elfin-sbx-1/denied_file"),
             denied_dir_sentinel: PathBuf::from("/tmp/elfin-sbx-1/denied_dir"),
             home_dir: Some(PathBuf::from("/home/dev")),
-            toolchain_dirs: vec![PathBuf::from("/home/dev/.cargo")],
+            toolchain_dirs: vec![PathBuf::from("/home/dev/.cargo/bin")],
             extra_read_dirs: vec![PathBuf::from("/opt/sdk")],
             sensitive_targets: vec![
                 SensitiveTarget {
@@ -599,6 +637,10 @@ mod tests {
         let tmpfs_home_pos = argv.iter().position(|a| a == "--tmpfs").unwrap();
         assert_eq!(argv[tmpfs_home_pos + 1], "/home/dev");
 
+        let extra_ro_pos = argv
+            .windows(3)
+            .position(|w| w == ["--ro-bind", "/opt/sdk", "/opt/sdk"])
+            .unwrap();
         let ws_bind_pos = argv
             .windows(3)
             .position(|w| w == ["--bind", "/home/dev/repo", "/home/dev/repo"])
@@ -628,10 +670,39 @@ mod tests {
             })
             .unwrap();
 
-        assert!(tmpfs_home_pos < ws_bind_pos);
+        assert!(tmpfs_home_pos < extra_ro_pos);
+        assert!(extra_ro_pos < ws_bind_pos);
         assert!(ws_bind_pos < git_ro_pos);
         assert!(git_ro_pos < env_mask_pos);
         assert!(env_mask_pos < hooks_mask_pos);
+    }
+
+    #[test]
+    fn bwrap_protects_regular_git_file_refuses_git_symlink_and_reports_truncation() {
+        let mut file_git = sample_spec(SandboxNetworkMode::Disabled);
+        file_git.workspace_git = WorkspaceGitKind::File;
+        let argv_file: Vec<String> = build_bwrap_args(&file_git)
+            .into_iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        assert!(argv_file
+            .windows(3)
+            .any(|w| w == ["--ro-bind", "/home/dev/repo/.git", "/home/dev/repo/.git"]));
+
+        let mut link_git = sample_spec(SandboxNetworkMode::Disabled);
+        link_git.workspace_git = WorkspaceGitKind::Symlink;
+        let argv_link: Vec<String> = build_bwrap_args(&link_git)
+            .into_iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        assert!(!argv_link
+            .windows(3)
+            .any(|w| w == ["--ro-bind", "/home/dev/repo/.git", "/home/dev/repo/.git"]));
+
+        let cfg = InPlaceSandboxConfig::new(PathBuf::from("/home/dev/repo"));
+        let trunc = status_report_for_config_with_scan(&cfg, true);
+        assert_eq!(trunc.enforcement, SandboxEnforcementLevel::Partial);
+        assert!(trunc.gaps.contains(&"sensitive_scan_truncated".to_string()));
     }
 
     #[test]
@@ -712,6 +783,10 @@ mod tests {
             "must bind host proxy.sock into /tmp/elfin-proxy.sock: {argv:?}"
         );
         let tmpfs_home = argv.iter().position(|a| a == "--tmpfs").unwrap();
+        let ws_bind = argv
+            .windows(3)
+            .position(|w| w == ["--bind", "/home/dev/repo", "/home/dev/repo"])
+            .unwrap();
         let bridge_ro = argv
             .windows(3)
             .position(|w| {
@@ -722,9 +797,13 @@ mod tests {
                 ]
             })
             .unwrap();
+        let git_ro = argv
+            .windows(3)
+            .position(|w| w == ["--ro-bind", "/home/dev/repo/.git", "/home/dev/repo/.git"])
+            .unwrap();
         assert!(
-            tmpfs_home < bridge_ro,
-            "bridge binary outside /usr must be ro-bound AFTER --tmpfs $HOME: {argv:?}"
+            tmpfs_home < ws_bind && ws_bind < bridge_ro && bridge_ro < git_ro,
+            "bridge binary must be ro-bound AFTER --bind <workspace> and BEFORE .git/sensitive masks: {argv:?}"
         );
         assert!(
             argv.windows(7).any(|w| {

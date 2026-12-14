@@ -4,13 +4,7 @@ pub(crate) async fn close_on_error<T>(
     result: Result<T, String>,
     app: App,
 ) -> Result<(App, T), String> {
-    match result {
-        Ok(value) => Ok((app, value)),
-        Err(err) => {
-            app.close().await;
-            Err(err)
-        }
-    }
+    elfin_host::close_on_error(app, result).await
 }
 
 #[cfg(test)]

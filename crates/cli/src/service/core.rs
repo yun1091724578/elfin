@@ -319,6 +319,10 @@ impl CliService {
             self.config.show_thinking,
             self.config.show_metrics,
         )
+        .with_sandbox_context(
+            self.config.sandbox_status.clone(),
+            self.config.sandbox_proxy_summary.clone(),
+        )
     }
 
     pub(crate) async fn run_with_renderer(
@@ -518,6 +522,7 @@ impl CliService {
         cancel: CancelToken,
     ) -> CliRunSummary {
         let renderer = self.build_renderer(true);
+        renderer.render_headless_sandbox_warning();
         let mut last = CliRunSummary {
             unconsumed_steers: Vec::new(),
             status: Some(RunStatus::Completed),

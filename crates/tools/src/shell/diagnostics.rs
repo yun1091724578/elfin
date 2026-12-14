@@ -97,12 +97,16 @@ pub(crate) fn sandbox_denial_hint(
         backend
     };
     let combined = format!("{stdout}\n{stderr}").to_lowercase();
-    if report.network_isolated && looks_like_sandbox_network_denial(&combined) {
+    let fs_denial = looks_like_sandbox_fs_denial(&combined);
+    if report.network_isolated
+        && (looks_like_sandbox_network_denial(&combined)
+            || (matches!(exit_code, 6 | 7 | 28) && !fs_denial))
+    {
         return Some(format!(
-            "\n[hint: blocked by OS sandbox ({backend_label}, net=off) — outbound network access is disabled; retry without network or run with `--sandbox-allow-network` if network access is explicitly required]"
+            "\n[hint: blocked by OS sandbox ({backend_label}): outbound network is disabled; pass --sandbox-allow-domain <domain> or --sandbox-allow-preset <rust|node|python|github> to allow specific domains]"
         ));
     }
-    if looks_like_sandbox_fs_denial(&combined) {
+    if fs_denial {
         return Some(format!(
             "\n[hint: blocked by OS sandbox ({backend_label}) — writes are confined to the workspace and sensitive paths (.env*, .git/config, .git/hooks, home secrets) are protected]"
         ));
@@ -112,16 +116,36 @@ pub(crate) fn sandbox_denial_hint(
 
 fn looks_like_sandbox_network_denial(combined_lower: &str) -> bool {
     const NEEDLES: &[&str] = &[
+        "timed out",
+        "etimedout",
+        "wsaetimedout",
         "network is unreachable",
         "enetunreach",
         "host is unreachable",
         "ehostunreach",
         "temporary failure in name resolution",
         "could not resolve host",
+        "could not connect",
+        "failed to connect",
+        "connection refused",
+        "econnrefused",
         "name or service not known",
         "getaddrinfo failed",
         "winerror 10013",
+        "os error 10013",
+        "error 10013",
+        "error: 10013",
+        "code 10013",
+        "(10013)",
+        "[10013]",
         "wsaeacces",
+        "winerror 10060",
+        "os error 10060",
+        "error 10060",
+        "error: 10060",
+        "code 10060",
+        "(10060)",
+        "[10060]",
         "no such host is known",
         "failed to establish a new connection",
         "network access is blocked",
@@ -233,27 +257,102 @@ mod tests {
         }
 
         let net_hint = sandbox_denial_hint(
-            1,
+            6,
             "",
             "curl: (6) Could not resolve host: example.com",
             &active,
         )
         .expect("network denial hint");
-        assert!(net_hint.contains("net=off"), "{net_hint}");
-        assert!(net_hint.contains("windows-appcontainer"), "{net_hint}");
+        assert_eq!(
+            net_hint,
+            "\n[hint: blocked by OS sandbox (windows-appcontainer): outbound network is disabled; pass --sandbox-allow-domain <domain> or --sandbox-allow-preset <rust|node|python|github> to allow specific domains]"
+        );
 
         let mut partial_net_on = active.clone();
         partial_net_on.network_isolated = false;
         partial_net_on.enforcement = SandboxEnforcementLevel::Partial;
+        for (code, err) in [
+            (6, "curl: (6) Could not resolve host: example.com"),
+            (28, "curl: (28) Operation timed out after 5000 milliseconds"),
+            (28, ""),
+            (1, "connect: Network is unreachable"),
+        ] {
+            assert_eq!(
+                sandbox_denial_hint(code, "", err, &partial_net_on),
+                None,
+                "network hint must not fire when network_isolated is false (code={code}, err={err})"
+            );
+        }
+    }
+
+    #[test]
+    fn sandbox_denial_hint_covers_windows_curl_exit_28_and_linux_network_unreachable() {
+        let win_sandbox = SandboxStatusReport {
+            mode: elfin_ir::SandboxModeKind::InPlaceWorkspace,
+            backend: "windows-appcontainer".to_string(),
+            enforcement: SandboxEnforcementLevel::Full,
+            network_isolated: true,
+            sensitive_paths_masked: true,
+            memory_limit_bytes: None,
+            max_processes: None,
+            gaps: Vec::new(),
+        };
+        let linux_sandbox = SandboxStatusReport {
+            backend: "linux-bwrap".to_string(),
+            ..win_sandbox.clone()
+        };
+
+        // Windows AppContainer WFP silent timeout via `curl.exe -s` (exit 28, empty stderr).
+        let silent_timeout = sandbox_denial_hint(28, "", "", &win_sandbox)
+            .expect("curl exit 28 silent timeout must emit network hint");
         assert_eq!(
-            sandbox_denial_hint(
-                1,
-                "",
-                "curl: (6) Could not resolve host: example.com",
-                &partial_net_on
-            ),
-            None,
-            "network hint must not fire when network_isolated is false"
+            silent_timeout,
+            "\n[hint: blocked by OS sandbox (windows-appcontainer): outbound network is disabled; pass --sandbox-allow-domain <domain> or --sandbox-allow-preset <rust|node|python|github> to allow specific domains]"
         );
+
+        // Windows curl/Winsock phrases (exit 1/7/28).
+        for (code, stderr) in [
+            (28, "curl: (28) Operation timed out after 5001 milliseconds"),
+            (7, "curl: (7) Failed to connect to example.com port 443"),
+            (
+                1,
+                "TimeoutError: [WinError 10060] A connection attempt failed",
+            ),
+            (1, "OSError: [WinError 10013] WSAEACCES"),
+            (1, "Error: Could not connect to host (os error 10060)"),
+            (1, "tcp connect error: Connection refused"),
+        ] {
+            let hint = sandbox_denial_hint(code, "", stderr, &win_sandbox).unwrap_or_else(|| {
+                panic!("expected network hint for code={code}, stderr={stderr}")
+            });
+            assert!(
+                hint.contains("--sandbox-allow-domain")
+                    && hint.contains("--sandbox-allow-preset <rust|node|python|github>"),
+                "{hint}"
+            );
+        }
+
+        // Linux bwrap `--unshare-net` failures.
+        for stderr in [
+            "curl: (7) Couldn't connect to server: Network is unreachable",
+            "Temporary failure in name resolution",
+            "connect: Network is unreachable",
+        ] {
+            let hint = sandbox_denial_hint(1, "", stderr, &linux_sandbox)
+                .unwrap_or_else(|| panic!("expected linux network hint for `{stderr}`"));
+            assert_eq!(
+                hint,
+                "\n[hint: blocked by OS sandbox (linux-bwrap): outbound network is disabled; pass --sandbox-allow-domain <domain> or --sandbox-allow-preset <rust|node|python|github> to allow specific domains]"
+            );
+        }
+
+        // No false hint when network_isolated is false (even for Linux/Windows network errors).
+        let mut net_allowed = linux_sandbox;
+        net_allowed.network_isolated = false;
+        assert_eq!(
+            sandbox_denial_hint(1, "", "connect: Network is unreachable", &net_allowed),
+            None
+        );
+        assert_eq!(sandbox_denial_hint(28, "", "", &net_allowed), None);
     }
 }

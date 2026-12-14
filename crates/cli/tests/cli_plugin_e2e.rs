@@ -42,9 +42,8 @@ fn shell_toggle_for(fiber: Arc<corin::core::Fiber>) -> Option<ShellToggleFn> {
     Some(f)
 }
 use elfin_contracts::EngineContractClient;
-use elfin_engine::{
-    EnginePlugin, RunStatus, SessionApprovalPlugin, SessionApprovalService, ENGINE_SERVICE_KEY,
-};
+use elfin_engine::{EnginePlugin, RunStatus, ENGINE_SERVICE_KEY};
+use elfin_permission::ApprovalPlugin;
 use elfin_provider::{
     HttpRequest, HttpResponse, HttpTransport, ProviderPlugin, TapeEntry, TapeReplayTransport,
 };
@@ -317,12 +316,11 @@ async fn cli_service_interactive_repl_commands_and_approval_flow() {
     .unwrap();
 
     let io_for_approval: Arc<dyn TerminalIo> = Arc::clone(&io) as Arc<dyn TerminalIo>;
-    let approval_svc = Arc::new(SessionApprovalService::with_fallback(Arc::new(
-        TerminalApprovalProvider::new(io_for_approval),
-    )));
     app.plugin(
-        Arc::new(SessionApprovalPlugin::new(approval_svc)),
-        json!({}),
+        Arc::new(ApprovalPlugin::new(Arc::new(
+            TerminalApprovalProvider::new(io_for_approval),
+        ))),
+        Value::Null,
     )
     .await
     .unwrap();
@@ -433,8 +431,8 @@ async fn cli_service_settings_hot_updates_provider_and_persists_settings_json() 
         "raw api_key must never appear in terminal output: {out}"
     );
     assert!(
-        out.contains("sk-te...3456"),
-        "redacted api_key expected in output: {out}"
+        out.contains("****3456") && !out.contains("sk-te"),
+        "redacted api_key expected in output without exposing prefix: {out}"
     );
     assert!(
         out.contains("hot settings ok"),

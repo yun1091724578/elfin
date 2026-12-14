@@ -506,7 +506,7 @@ async fn t12b_tool_policy_fail_closed_approval_doom_loop_and_spill() {
 
 #[tokio::test]
 async fn t12c_observer_corin_ctx_emit_lifecycle_and_hung_listener_bound() {
-    // Subcase 1: Default `CorinEventObserver` emits read-only `agent/*` lifecycle events via
+    // Subcase 1: Opt-in `CorinEventObserver` emits read-only `agent/*` lifecycle events via
     //            Corin `ctx.emit`, excludes hot `ModelEvent`, and fires `agent/run_finished`
     //            after `SessionRunGuard` has already been released (`is_running == false`).
     {
@@ -533,7 +533,12 @@ async fn t12c_observer_corin_ctx_emit_lifecycle_and_hung_listener_bound() {
         app.plugin(Arc::new(ContextPlugin::new()), json!({}))
             .await
             .unwrap();
-        let engine = mount_allow_all_engine(&app).await;
+        let engine = common::mount_engine(
+            &app,
+            EnginePlugin::new().with_corin_events(true),
+            allow_all_cfg(),
+        )
+        .await;
 
         let topics = Arc::new(Mutex::new(Vec::<String>::new()));
         let any_seqs = Arc::new(Mutex::new(Vec::<u64>::new()));
@@ -640,9 +645,18 @@ async fn t12c_observer_corin_ctx_emit_lifecycle_and_hung_listener_bound() {
         )
         .await
         .unwrap();
-        let engine = mount_allow_all_engine(&app).await;
-        app.root.on(EVENT_AGENT_RUN_FINISHED, |_| {
-            Box::pin(async {
+        let engine = common::mount_engine(
+            &app,
+            EnginePlugin::new(),
+            json!({ "approval_mode": "allow_all", "emit_corin_events": true }),
+        )
+        .await;
+        let hung_entered = Arc::new(AtomicBool::new(false));
+        let hung_entered_in = Arc::clone(&hung_entered);
+        app.root.on(EVENT_AGENT_RUN_FINISHED, move |_| {
+            let hung_entered_in = Arc::clone(&hung_entered_in);
+            Box::pin(async move {
+                hung_entered_in.store(true, Ordering::SeqCst);
                 std::future::pending::<()>().await;
                 None
             })
@@ -656,6 +670,10 @@ async fn t12c_observer_corin_ctx_emit_lifecycle_and_hung_listener_bound() {
         .expect("hung observer on agent/run_finished must not deadlock run()")
         .unwrap();
         assert_eq!(res.status, RunStatus::Completed);
+        assert!(
+            hung_entered.load(Ordering::SeqCst),
+            "hung listener on agent/run_finished must have been invoked"
+        );
         tokio::time::timeout(Duration::from_secs(2), app.close())
             .await
             .expect("hung observer must not deadlock App::close()");

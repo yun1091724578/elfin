@@ -2,8 +2,8 @@ use crate::config::{
     validate_config, EnginePluginConfig, SessionBackendMode, PROVIDER_SERVICE_KEY,
 };
 use crate::policy::{
-    resolve_context_policy, ContextPolicy, EnginePolicies, RunObserver, ToolPolicy,
-    CONTEXT_SERVICE_KEY,
+    resolve_context_policy, ContextPolicy, CorinEventObserver, EnginePolicies, RunObserver,
+    ToolPolicy, CONTEXT_SERVICE_KEY,
 };
 use crate::service::{EngineService, ENGINE_SERVICE_KEY};
 use crate::session::{
@@ -34,6 +34,8 @@ pub struct EnginePlugin {
     run_prompt: Option<crate::RunPrompt>,
     custom_context_policy: bool,
     custom_tool_policy: bool,
+    custom_observers: bool,
+    emit_corin_events: bool,
     mounted: corin::Mounted<EngineService>,
 }
 
@@ -53,6 +55,8 @@ impl EnginePlugin {
             run_prompt: None,
             custom_context_policy: false,
             custom_tool_policy: false,
+            custom_observers: false,
+            emit_corin_events: false,
             mounted: Default::default(),
         }
     }
@@ -102,16 +106,23 @@ impl EnginePlugin {
         self
     }
 
-    /// Append an additional read-only [`RunObserver`] alongside the default `CorinEventObserver`.
+    /// Opt in to emitting read-only `agent/*` lifecycle events onto Corin `Ctx::emit` via
+    /// [`CorinEventObserver`] (disabled by default to avoid dual-emitting with 0 subscribers).
+    pub fn with_corin_events(mut self, enabled: bool) -> Self {
+        self.emit_corin_events = enabled;
+        self
+    }
+
+    /// Append an additional read-only [`RunObserver`].
     pub fn with_observer(mut self, observer: Arc<dyn RunObserver>) -> Self {
         self.policies.observers.push(observer);
         self
     }
 
-    /// Replace the full list of read-only [`RunObserver`]s (pass empty `Vec` to disable Corin
-    /// `agent/*` event emissions).
+    /// Replace the full list of read-only [`RunObserver`]s.
     pub fn with_observers(mut self, observers: Vec<Arc<dyn RunObserver>>) -> Self {
         self.policies.observers = observers;
+        self.custom_observers = true;
         self
     }
 }
@@ -184,7 +195,8 @@ impl Plugin for EnginePlugin {
                     "enable_soft_budget_notices": { "type": "boolean" },
                     "soft_budget_warn_pct": { "type": "integer", "minimum": 1, "maximum": 99 },
                     "soft_budget_final_pct": { "type": "integer", "minimum": 1, "maximum": 99 },
-                    "spill_dir": { "type": ["string", "null"] }
+                    "spill_dir": { "type": ["string", "null"] },
+                    "emit_corin_events": { "type": "boolean" }
                 }
             })
             .to_string(),
@@ -342,6 +354,8 @@ impl Plugin for EnginePlugin {
         let run_prompt = self.run_prompt.clone();
         let custom_context_policy = self.custom_context_policy;
         let custom_tool_policy = self.custom_tool_policy;
+        let custom_observers = self.custom_observers;
+        let emit_corin_events = self.emit_corin_events;
         let mounted = self.mounted.clone();
         Box::pin(async move {
             let parsed: EnginePluginConfig = if config.is_null() {
@@ -364,6 +378,11 @@ impl Plugin for EnginePlugin {
                     parsed.approval_mode,
                     parsed.spill_dir.as_deref(),
                 );
+            }
+            if !custom_observers && (emit_corin_events || parsed.emit_corin_events) {
+                policies
+                    .observers
+                    .insert(0, Arc::new(CorinEventObserver::default()));
             }
             let store: Arc<dyn SessionStore> = if let Some(ext) = external_store {
                 ext

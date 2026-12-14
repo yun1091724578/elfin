@@ -11,7 +11,7 @@
 启用工作区工具时，Elfin **默认开启原地工作区 OS 沙箱（`--sandbox-mode workspace`）**，由内核边界隔离 `shell`、`proc_start`、T3 工具子进程（`--isolate-tools`）及 MCP 子进程（Windows 使用 AppContainer + Job Object，Linux 使用 Bubblewrap，macOS 使用 Seatbelt）：
 
 - **默认收敛**：仅当前工作区与会话私有临时目录可写，默认禁用网络访问、屏蔽工作区内敏感凭据路径（如 `.env`、私钥与云凭据，保留 `.env.example` 等安全模板），并施加默认 6 GiB 内存 / 128 进程上限（可用 `--sandbox-memory-mb <MB>`、`--sandbox-max-procs <N>` 调整）。
-- **诚实可观测**：启动横幅与 `/settings show` 始终展示真实内核执行状态、代理策略计数与降级缺口（`SandboxStatusReport::summary_badge()`）；使用 `--sandbox-allow-network` 放开网络时将诚实标注为 `partial: network_unrestricted`。
+- **诚实可观测**：启动横幅与 `/settings show` 始终展示真实内核执行状态、代理策略计数与降级缺口（`SandboxStatusReport::summary_badge()`）；使用 `--sandbox-allow-network` 放开网络时将诚实标注为 `partial: network_unrestricted`。无头 `-p` 模式下沙箱处于 `partial` 或 `unconfined` 时向 stderr 输出单行 `[elfin] warning: sandbox=<badge>`，`--json` 模式在 `run_started` 事件中携带 `sandbox_status` 与可选 `sandbox_proxy_summary`。
 - **受控出站代理与零信任凭据代理**：在默认工作区沙箱中可按需启用宿主回环出站白名单代理与零信任凭据注入，子进程仅获占位令牌（`elfin_broker_*`），真实密钥永不进入子进程环境或 CLI 配置：
   - `--sandbox-allow-domain <domain>`（可重复，如 `crates.io` 或 `*.npmjs.org`）与 `--sandbox-allow-preset <rust|node|python|github>`（可重复）配置 HTTPS 出站域名白名单；
   - `--sandbox-credential <spec>`（可重复，支持预设简写 `<preset>@<ENV_VAR>` 如 `github@GITHUB_TOKEN`、`npm@NPM_TOKEN`、`rust@CARGO_REGISTRY_TOKEN`，或显式 `<id>=<https://origin>@<ENV_VAR>[:<header>[:<scheme>]]`）从宿主环境变量读取真实密钥并注入到目标安全 HTTPS 源站；
@@ -114,7 +114,7 @@ $env:DEEPSEEK_API_KEY = "sk-..."
 .\cargo.cmd run --locked --offline -p elfin-cli -- --json -p "总结当前仓库结构"
 ```
 
-> 如需关闭 `shell` 工具、持久化会话、切换 OpenAI/Anthropic 预设、指定模型、权限模式或只读巡检，可加 `--no-shell`、`--session-dir <dir>`、`--provider <deepseek|openai|anthropic>`、`--model <alias>`、`--permission-mode <auto|accept-edits|bypass>`、`--read-only`，或运行 `cargo run --locked -p elfin-cli -- --help`。可通过 `~/.elfin/settings.json`（`--settings <path>`）或在交互式 CLI 中随时执行 `/settings` 持久化配置 `base_url`、`api_key` 与 `model`。
+> 如需关闭 `shell` 工具、持久化会话、切换 OpenAI/Anthropic/OpenRouter/Moonshot 预设、指定模型、权限模式或只读巡检，可加 `--no-shell`、`--session-dir <dir>`、`--provider <deepseek|openai|anthropic|openrouter|moonshot>`、`--model <alias>`、`--permission-mode <auto|accept-edits|bypass>`、`--read-only`，或运行 `cargo run --locked -p elfin-cli -- --help`。可通过 `~/.elfin/settings.json`（`--settings <path>`）或在交互式 CLI 中随时执行 `/settings` 持久化配置 `base_url`、`api_key` 与 `model`。
 
 ## 会话与任务边界
 
@@ -159,6 +159,7 @@ SWE 报告记录 `approval_mode`。内置评测使用 `allow_all`，不能据此
 - **`tools@1`**：统一 `ToolRegistry` / `TypedTool` 工具定义层、工作区路径约束与内置工具（`read_file`、`read_image`、`list_dir`、`search_files`、`write_file`、`edit_file`、`apply_patch`、`delete_file`、`shell`、`proc_start` / `proc_poll` / `proc_kill`、`read_artifact`）；基于 `corin-process` 的 T3 子进程隔离（`RemoteToolsPlugin` + `elfin-tools-worker`）；Stdio MCP Client 与 `CompositeToolsPlugin`；工具流式输出与强类型结果元数据。
 - **`session@1`**：JSONL 增量追加 + OS 排他文件锁 + 乐观锁 CAS + 旁路 Artifact 存储 + `list`/`fork`/`delete`/`repair` 与崩溃孤儿工具调用自动修复。
 - **`engine@1`**：模块化主循环、`optional_inject` 消费 `context@1`（未挂载时退化为 `PassThroughContextPolicy`，支持 `require_context_service` 强约束）、`permission@1` / `approval@1` 治理接入与同块增量无损合并事件信封。
+- **`elfin-host`**：Tier-3 共享宿主编排层，统一 `elfin-cli` 与 `elfin-eval` 的 7 层运行时装配（`mount_host_stack`）、L1 RBAC、`resolve_proxy_policy`、启动错误清理与受管 `JsonlBatchWriter`。
 - **`cli@1`（`elfin-cli`）**：独立 `elfin` 入口插件（基于 `crossterm` 实现跨平台 raw-mode 终端输入），支持 TTY 自适应 ANSI TUI、纯文本 CLI、无头 `--json` NDJSON 流、强类型工具结果展示与无状态交互式审批。
 - **`elfin-eval`**：黄金评测集、T3 高并发压测与 soak、一阶 RSI 闭环、二阶性能/KV 优化与零 Docker DeepSWE Meta-RSI 闭环。
 

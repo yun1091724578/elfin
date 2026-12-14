@@ -6,7 +6,7 @@ use crate::transport::{
 };
 use crate::types::{Api, Model, ModelCost, OpenAiCompat, RetryConfig, StreamLimits, TimeoutConfig};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt;
 
 /// Configuration schema accepted by `ProviderPlugin` via Corin `Config`.
@@ -407,7 +407,8 @@ pub fn validate_config_complete(
 
     for (alias, m) in &cfg.models {
         if let Some(prov) = cfg.providers.get(&m.provider) {
-            let has_creds_or_headers = prov.api_key.is_some() || !prov.headers.is_empty();
+            let has_creds_or_headers =
+                prov.api_key.is_some() || prov.api_key_env.is_some() || !prov.headers.is_empty();
             if has_creds_or_headers {
                 if let Some(override_url) = &m.base_url {
                     let prov_ep = canonical_endpoint(&prov.base_url);
@@ -663,33 +664,70 @@ pub(crate) fn merge_header_layers(
     merged
 }
 
-#[derive(Clone)]
-pub(crate) struct ProviderKeyEntry {
-    pub(crate) secret: Option<SecretString>,
-    pub(crate) env_var: Option<String>,
-    /// Canonical endpoint (`scheme://host:port/path`) bound when configured via `apply_config`.
-    /// `None` only for explicit programmatic `register_api_key`.
+/// Cohesive per-provider registry entry (replacing parallel provider-indexed `BTreeMap`s).
+#[derive(Clone, Default)]
+pub(crate) struct RegisteredProvider {
+    pub(crate) api: Option<Api>,
+    pub(crate) base_url: Option<String>,
+    pub(crate) compat: Option<OpenAiCompat>,
+    /// Lowercased, env-expanded headers configured on this provider.
+    pub(crate) headers: BTreeMap<String, String>,
+    /// Canonical endpoint (`scheme://host:port/path`) for `base_url`.
+    pub(crate) endpoint: Option<String>,
+    /// Resolved secret API key (from expanded `api_key` or programmatic `register_api_key`).
+    pub(crate) api_key: Option<SecretString>,
+    /// Lazy env-var name configured via `api_key_env`.
+    pub(crate) api_key_env: Option<String>,
+    /// Canonical endpoint bound to `api_key` / `api_key_env` (`None` only for explicit
+    /// programmatic `register_api_key` with no endpoint binding).
     pub(crate) bound_endpoint: Option<String>,
+}
+
+impl RegisteredProvider {
+    pub(crate) fn effective_key_endpoint(&self) -> Option<&str> {
+        if self.api_key.is_some() || self.api_key_env.is_some() {
+            self.bound_endpoint.as_deref()
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn effective_headers_endpoint(&self) -> Option<&str> {
+        if !self.headers.is_empty() {
+            self.endpoint.as_deref()
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn effective_credential_or_header_endpoint(&self) -> Option<&str> {
+        self.effective_key_endpoint()
+            .or_else(|| self.effective_headers_endpoint())
+    }
+}
+
+/// Cohesive per-model registry entry (replacing parallel model-indexed `BTreeMap`s).
+#[derive(Clone)]
+pub(crate) struct RegisteredModel {
+    pub(crate) model: Model,
+    /// Model-specific headers declared directly on this alias (excluding global/provider layers).
+    pub(crate) own_headers: BTreeMap<String, String>,
+    /// Model-specific `compat` override (`None` = inherit provider).
+    pub(crate) own_compat: Option<OpenAiCompatOverride>,
+    /// Model-specific `api` override (`None` = inherit provider).
+    pub(crate) own_api: Option<Api>,
+    /// Model-specific `base_url` override (`None` = inherit provider).
+    pub(crate) own_base_url: Option<String>,
 }
 
 pub(crate) struct StagedConfig {
     pub(crate) global_headers: BTreeMap<String, String>,
-    pub(crate) keys: BTreeMap<String, ProviderKeyEntry>,
-    pub(crate) removed_keys: BTreeSet<String>,
-    pub(crate) provider_endpoints: BTreeMap<String, String>,
-    pub(crate) provider_headers: BTreeMap<String, BTreeMap<String, String>>,
-    pub(crate) provider_compat: BTreeMap<String, Option<OpenAiCompat>>,
-    pub(crate) provider_api: BTreeMap<String, Api>,
-    pub(crate) provider_base_urls: BTreeMap<String, String>,
-    pub(crate) models: BTreeMap<String, Model>,
-    pub(crate) model_own_headers: BTreeMap<String, BTreeMap<String, String>>,
-    pub(crate) model_own_compat: BTreeMap<String, Option<OpenAiCompatOverride>>,
-    pub(crate) model_own_api: BTreeMap<String, Option<Api>>,
-    pub(crate) model_own_base_url: BTreeMap<String, Option<String>>,
+    pub(crate) providers: BTreeMap<String, RegisteredProvider>,
+    pub(crate) models: BTreeMap<String, RegisteredModel>,
 }
 
 /// Validate and stage a `ProviderPluginConfig` (expanding `${ENV_VAR}` placeholders) into pure
-/// registry deltas without mutating any live service state.
+/// registry entries without mutating any live service state.
 pub(crate) fn stage_config(cfg: &ProviderPluginConfig) -> Result<StagedConfig> {
     if let Err(issues) = validate_config_static(cfg) {
         return Err(ProviderError::new(
@@ -699,13 +737,7 @@ pub(crate) fn stage_config(cfg: &ProviderPluginConfig) -> Result<StagedConfig> {
     }
     let global_headers =
         expand_and_validate_global_extra_headers(&cfg.extra_headers, "extra_headers")?;
-    let mut keys = BTreeMap::new();
-    let mut removed_keys = BTreeSet::new();
-    let mut provider_endpoints = BTreeMap::new();
-    let mut provider_headers = BTreeMap::new();
-    let mut provider_compat = BTreeMap::new();
-    let mut provider_api = BTreeMap::new();
-    let mut provider_base_urls = BTreeMap::new();
+    let mut providers = BTreeMap::new();
 
     for (prov_name, prov) in &cfg.providers {
         let endpoint = canonical_endpoint(&prov.base_url).ok_or_else(|| {
@@ -714,14 +746,9 @@ pub(crate) fn stage_config(cfg: &ProviderPluginConfig) -> Result<StagedConfig> {
                 format!("provider `{prov_name}` has invalid base_url"),
             )
         })?;
-        provider_endpoints.insert(prov_name.clone(), endpoint.clone());
-        provider_compat.insert(prov_name.clone(), prov.compat.clone());
-        provider_api.insert(prov_name.clone(), prov.api.clone());
-        provider_base_urls.insert(prov_name.clone(), prov.base_url.clone());
         let expanded_headers =
             expand_and_validate_headers(&prov.headers, &format!("provider `{prov_name}`"))?;
-        provider_headers.insert(prov_name.clone(), expanded_headers);
-        let secret = if let Some(raw_key) = &prov.api_key {
+        let api_key = if let Some(raw_key) = &prov.api_key {
             let expanded = expand_env_vars(raw_key)?;
             if reqwest::header::HeaderValue::from_str(&expanded).is_err() {
                 return Err(ProviderError::new(
@@ -735,38 +762,36 @@ pub(crate) fn stage_config(cfg: &ProviderPluginConfig) -> Result<StagedConfig> {
         } else {
             None
         };
-        let env_var = prov
+        let api_key_env = prov
             .api_key_env
             .as_deref()
             .map(str::trim)
             .filter(|v| !v.is_empty())
             .map(str::to_string);
-        if secret.is_some() || env_var.is_some() {
-            keys.insert(
-                prov_name.clone(),
-                ProviderKeyEntry {
-                    secret,
-                    env_var,
-                    bound_endpoint: Some(endpoint),
-                },
-            );
-        } else {
-            removed_keys.insert(prov_name.clone());
-        }
+        let bound_endpoint = (api_key.is_some() || api_key_env.is_some()).then(|| endpoint.clone());
+        providers.insert(
+            prov_name.clone(),
+            RegisteredProvider {
+                api: Some(prov.api.clone()),
+                base_url: Some(prov.base_url.clone()),
+                compat: prov.compat.clone(),
+                headers: expanded_headers,
+                endpoint: Some(endpoint),
+                api_key,
+                api_key_env,
+                bound_endpoint,
+            },
+        );
     }
 
     let mut models = BTreeMap::new();
-    let mut model_own_headers = BTreeMap::new();
-    let mut model_own_compat = BTreeMap::new();
-    let mut model_own_api = BTreeMap::new();
-    let mut model_own_base_url = BTreeMap::new();
 
     for (alias, m) in &cfg.models {
-        let prov = cfg.providers.get(&m.provider);
+        let prov = providers.get(&m.provider);
         let api = m
             .api
             .clone()
-            .or_else(|| prov.map(|p| p.api.clone()))
+            .or_else(|| prov.and_then(|p| p.api.clone()))
             .ok_or_else(|| {
                 ProviderError::new(
                     ProviderErrorKind::Config,
@@ -779,7 +804,7 @@ pub(crate) fn stage_config(cfg: &ProviderPluginConfig) -> Result<StagedConfig> {
         let base_url = m
             .base_url
             .clone()
-            .or_else(|| prov.map(|p| p.base_url.clone()))
+            .or_else(|| prov.and_then(|p| p.base_url.clone()))
             .ok_or_else(|| {
                 ProviderError::new(
                     ProviderErrorKind::Config,
@@ -793,24 +818,25 @@ pub(crate) fn stage_config(cfg: &ProviderPluginConfig) -> Result<StagedConfig> {
         let own_headers = expand_and_validate_headers(&m.headers, &format!("model `{alias}`"))?;
         let headers = merge_header_layers(
             &global_headers,
-            provider_headers.get(&m.provider),
+            prov.map(|p| &p.headers),
             Some(&own_headers),
         );
-        model_own_headers.insert(alias.clone(), own_headers);
-        model_own_compat.insert(alias.clone(), m.compat.clone());
-        model_own_api.insert(alias.clone(), m.api.clone());
-        model_own_base_url.insert(alias.clone(), m.base_url.clone());
 
         let compat =
             OpenAiCompatOverride::resolve(m.compat.as_ref(), prov.and_then(|p| p.compat.as_ref()));
         let wire_id = m.id.clone().unwrap_or_else(|| alias.clone());
         let name = m.name.clone().unwrap_or_else(|| wire_id.clone());
 
-        let default_reasoning = matches!(api, Api::AnthropicMessages);
-        let default_ctx_window = match api {
+        let known = elfin_ir::catalog::lookup_known_model(&wire_id)
+            .or_else(|| elfin_ir::catalog::lookup_known_model(alias));
+        let default_reasoning = known
+            .map(|spec| spec.reasoning)
+            .unwrap_or_else(|| matches!(api, Api::AnthropicMessages));
+        let default_ctx_window = known.map(|spec| spec.context_window).unwrap_or(match api {
             Api::AnthropicMessages => 200_000,
             _ => 128_000,
-        };
+        });
+        let default_max_tokens = known.map(|spec| spec.max_tokens).unwrap_or(8_192);
 
         let model = Model {
             id: wire_id,
@@ -820,28 +846,27 @@ pub(crate) fn stage_config(cfg: &ProviderPluginConfig) -> Result<StagedConfig> {
             base_url,
             reasoning: m.reasoning.unwrap_or(default_reasoning),
             context_window: m.context_window.unwrap_or(default_ctx_window),
-            max_tokens: m.max_tokens.unwrap_or(8_192),
+            max_tokens: m.max_tokens.unwrap_or(default_max_tokens),
             cost: m.cost,
             headers,
             compat,
         };
-        models.insert(alias.clone(), model);
+        models.insert(
+            alias.clone(),
+            RegisteredModel {
+                model,
+                own_headers,
+                own_compat: m.compat.clone(),
+                own_api: m.api.clone(),
+                own_base_url: m.base_url.clone(),
+            },
+        );
     }
 
     Ok(StagedConfig {
         global_headers,
-        keys,
-        removed_keys,
-        provider_endpoints,
-        provider_headers,
-        provider_compat,
-        provider_api,
-        provider_base_urls,
+        providers,
         models,
-        model_own_headers,
-        model_own_compat,
-        model_own_api,
-        model_own_base_url,
     })
 }
 

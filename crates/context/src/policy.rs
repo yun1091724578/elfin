@@ -46,6 +46,8 @@ pub struct ContextView<'a> {
     pub model_alias: Option<&'a str>,
     pub model_context_window: Option<u32>,
     pub model_max_output_tokens: Option<u32>,
+    pub model_reasoning: bool,
+    pub summarizer_model: Option<&'a str>,
     pub system_prompt: Option<&'a str>,
     pub messages: &'a [Message],
     pub compaction_checkpoint: Option<&'a CompactionCheckpoint>,
@@ -53,8 +55,42 @@ pub struct ContextView<'a> {
     pub tool_choice: Option<&'a ToolChoice>,
     pub compaction_level: u32,
     pub usage_checkpoint: Option<&'a UsageCheckpoint>,
+    pub strip_images: bool,
+    pub strip_reasoning: bool,
     pub ctx: &'a Ctx,
     pub cancel: &'a CancelToken,
+}
+
+impl<'a> ContextView<'a> {
+    /// Borrow a [`ContextPrepareRequest`] into a [`ContextView`], forwarding all model
+    /// capabilities, summarizer hints, and strip-aware calibration flags faithfully.
+    pub fn from_request(
+        req: &'a ContextPrepareRequest,
+        ctx: &'a Ctx,
+        cancel: &'a CancelToken,
+    ) -> Self {
+        Self {
+            session_id: &req.session_id,
+            run_id: &req.run_id,
+            turn: req.turn,
+            model_alias: req.model_alias.as_deref(),
+            model_context_window: req.model_context_window,
+            model_max_output_tokens: req.model_max_output_tokens,
+            model_reasoning: req.model_reasoning,
+            summarizer_model: req.summarizer_model.as_deref(),
+            system_prompt: req.system_prompt.as_deref(),
+            messages: &req.messages,
+            compaction_checkpoint: req.compaction_checkpoint.as_ref(),
+            tools: &req.tools,
+            tool_choice: req.tool_choice.as_ref(),
+            compaction_level: req.compaction_level,
+            usage_checkpoint: req.usage_checkpoint.as_ref(),
+            strip_images: req.strip_images,
+            strip_reasoning: req.strip_reasoning,
+            ctx,
+            cancel,
+        }
+    }
 }
 
 /// Decision trait controlling how authoritative session history is projected into the per-turn
@@ -216,6 +252,10 @@ impl DefaultContextPolicy {
         preserve_checkpoint: bool,
     ) -> BoxFuture<ContextResult<PreparedContext>> {
         let emit_artifact_pointers = view.ctx.get(SESSION_SERVICE_KEY).is_some();
+        let estimate_opts = EstimateOptions {
+            strip_images: view.strip_images,
+            strip_reasoning: view.strip_reasoning,
+        };
         let sync_res = sync_project_stage0_and_1(
             &self.config,
             SyncProjectInput {
@@ -230,7 +270,7 @@ impl DefaultContextPolicy {
                 model_alias: view.model_alias,
                 emit_artifact_pointers,
                 preserve_checkpoint,
-                estimate_opts: EstimateOptions::default(),
+                estimate_opts,
             },
         );
         let verbatim_messages = if matches!(
@@ -248,8 +288,8 @@ impl DefaultContextPolicy {
                 run_id: view.run_id.to_string(),
                 model_alias: view.model_alias.map(str::to_string),
                 model_max_output_tokens: view.model_max_output_tokens,
-                model_reasoning: false,
-                summarizer_model: None,
+                model_reasoning: view.model_reasoning,
+                summarizer_model: view.summarizer_model.map(str::to_string),
                 system_prompt: view.system_prompt.map(str::to_string),
                 tools: view.tools.to_vec(),
                 tool_choice: view.tool_choice.cloned(),
@@ -770,12 +810,7 @@ fn sync_project_stage0_and_1(
     };
     let mut cut_at = did_prune.then_some(new_pruned_until);
     if compaction_level >= 1 && !preserve_checkpoint && cur_bytes >= orig_bytes {
-        let mut step_budget = match compaction_level {
-            1 => 1024,
-            2 => 512,
-            3 => 256,
-            _ => 128,
-        };
+        let mut step_budget = initial_overflow_step_budget(compaction_level);
         let before_bytes = cur_bytes;
         let before_tokens = current.tokens;
         loop {
@@ -956,21 +991,37 @@ async fn finish_hard_compact(
                 .saturating_add(overhead_tokens);
         }
     }
+    let mut stage = CompactionStage::HardCompact;
+    let mut cut_at = Some(new_covered_until);
     if compaction_level >= 1 && !env.preserve_checkpoint && compacted_bytes >= orig_bytes {
         persist_cp = None;
-        let step_budget = match compaction_level {
-            1 => 1024,
-            2 => 512,
-            3 => 256,
-            _ => 128,
-        };
-        shrink_extreme_messages(&mut compacted[1..], step_budget);
-        if measure_messages_with_options(&compacted, estimate_opts).bytes >= orig_bytes {
-            shrink_extreme_messages(&mut compacted[..1], step_budget);
+        let mut step_budget = initial_overflow_step_budget(compaction_level);
+        loop {
+            shrink_extreme_messages(&mut compacted[1..], step_budget);
+            let mut after_scan = measure_messages_with_options(&compacted, estimate_opts);
+            if after_scan.bytes >= orig_bytes {
+                shrink_extreme_messages(&mut compacted[..1], step_budget);
+                after_scan = measure_messages_with_options(&compacted, estimate_opts);
+            }
+            let after_tokens = after_scan.tokens.saturating_add(overhead_tokens);
+            let made_byte_progress = after_scan.bytes < orig_bytes;
+            let made_token_progress = after_tokens < tokens_before;
+            if (made_byte_progress && made_token_progress)
+                || (step_budget <= 128 && (made_byte_progress || made_token_progress))
+            {
+                stage = CompactionStage::OverflowShrink;
+                cut_at = None;
+                compacted_tokens = after_tokens;
+                break;
+            }
+            if step_budget <= 128 {
+                stage = CompactionStage::None;
+                cut_at = None;
+                compacted_tokens = after_tokens;
+                break;
+            }
+            step_budget = (step_budget / 2).max(128);
         }
-        compacted_tokens = measure_messages_with_options(&compacted, estimate_opts)
-            .tokens
-            .saturating_add(overhead_tokens);
     }
     // Only spill artifacts for messages that remain folded inside the projected tail.
     pending_artifacts.retain(|art| {
@@ -995,8 +1046,8 @@ async fn finish_hard_compact(
         compacted,
         persist_cp,
         CompactionDecision {
-            stage: CompactionStage::HardCompact,
-            cut_at: Some(new_covered_until),
+            stage,
+            cut_at,
             tokens_before,
             tokens_after: compacted_tokens,
             compaction_level,
@@ -1004,4 +1055,13 @@ async fn finish_hard_compact(
         },
         summarizer_usage,
     ))
+}
+
+fn initial_overflow_step_budget(compaction_level: u32) -> usize {
+    match compaction_level {
+        1 => 1024,
+        2 => 512,
+        3 => 256,
+        _ => 128,
+    }
 }

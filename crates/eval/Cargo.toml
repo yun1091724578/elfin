@@ -21,6 +21,7 @@ elfin-tools.workspace = true
 elfin-session.workspace = true
 elfin-sandbox.workspace = true
 elfin-engine.workspace = true
+elfin-host.workspace = true
 corin.workspace = true
 corin-process.workspace = true
 tokio.workspace = true

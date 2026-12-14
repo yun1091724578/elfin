@@ -99,6 +99,16 @@ impl SessionService {
         self.store.evict_idle(protected_ids)
     }
 
+    /// Drain recorded non-fatal directory scan warnings from the underlying store.
+    pub fn take_scan_warnings(&self) -> Vec<String> {
+        self.store.take_scan_warnings()
+    }
+
+    /// Cumulative count of corrupt/unreadable session files skipped during directory scans.
+    pub fn skipped_corrupt_scans(&self) -> u64 {
+        self.store.skipped_corrupt_scans()
+    }
+
     pub fn delete(&self, session_id: &str) -> SessionStoreResult<bool> {
         self.store.delete(session_id)
     }

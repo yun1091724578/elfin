@@ -18,9 +18,12 @@ pub use config::{
 pub use linux::{build_bwrap_args, BwrapLaunchSpec, BWRAP_BINARY, BWRAP_PROXY_SOCKET_MOUNT};
 pub use macos::{render_sbpl_profile, SeatbeltPolicySpec, SANDBOX_EXEC_BINARY};
 pub use policy::{
-    SensitivePathScanner, SensitiveTarget, SensitiveTargetKind, ToolchainDiscovery,
-    ToolchainDiscoveryInputs,
+    inspect_workspace_git, validate_workspace_root, SensitivePathScanner, SensitiveScanResult,
+    SensitiveTarget, SensitiveTargetKind, ToolchainDiscovery, ToolchainDiscoveryInputs,
+    WorkspaceGitKind,
 };
+
+use crate::error::SandboxError;
 
 use corin::core::sync::Mutex as SyncMutex;
 use corin_process::sandbox::{
@@ -58,7 +61,7 @@ impl InPlaceWorkspaceSandbox {
     ///
     /// Blocking filesystem/preflight/ACL work; async callers should invoke this inside
     /// `corin::core::run_blocking_io` (see [`crate::ToolBoundary::open_in_place`]).
-    pub fn open(config: InPlaceSandboxConfig) -> io::Result<Self> {
+    pub fn open(config: InPlaceSandboxConfig) -> Result<Self, SandboxError> {
         #[cfg(windows)]
         {
             Ok(Self {
@@ -80,10 +83,28 @@ impl InPlaceWorkspaceSandbox {
         #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
         {
             let _ = config;
-            Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "in-place OS sandbox requires Windows, Linux, or macOS (pass `--sandbox-mode off` on unsupported platforms)",
+            Err(SandboxError::UnsupportedHost(
+                "in-place OS sandbox requires Windows, Linux, or macOS (pass `--sandbox-mode off` on unsupported platforms)".into(),
             ))
+        }
+    }
+
+    /// Dynamically register an additional read-only directory (for example, the parent directory
+    /// of `elfin-tools-worker` under `--isolate-tools`) after filtering it through
+    /// [`ToolchainDiscovery::sanitize_extra_read_dirs`].
+    pub fn ensure_extra_read_dir(&self, dir: &Path) -> Result<bool, SandboxError> {
+        match &self.backend {
+            #[cfg(windows)]
+            PlatformBackend::Windows(b) => b.ensure_extra_read_dir(dir),
+            #[cfg(target_os = "linux")]
+            PlatformBackend::Linux(b) => b.ensure_extra_read_dir(dir),
+            #[cfg(target_os = "macos")]
+            PlatformBackend::Macos(b) => b.ensure_extra_read_dir(dir),
+            #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+            PlatformBackend::Unsupported => {
+                let _ = dir;
+                Ok(false)
+            }
         }
     }
 
@@ -274,13 +295,22 @@ impl ShellSandboxLauncher for InPlaceWorkspaceSandbox {
 /// Remove standing per-workspace OS sandbox ACLs (Windows AppContainer SID ACEs).
 /// No-op on Unix backends which do not persist ACLs onto workspace files.
 pub fn cleanup_workspace_acls(workspace: &Path) -> io::Result<()> {
+    cleanup_workspace_acls_with_extra_denies(workspace, &[])
+}
+
+/// Remove standing per-workspace OS sandbox ACLs (Windows AppContainer SID ACEs), including
+/// custom `extra_deny_paths` targets. Never strips pre-existing user `SE_DACL_PROTECTED` flags.
+pub fn cleanup_workspace_acls_with_extra_denies(
+    workspace: &Path,
+    extra_deny_paths: &[String],
+) -> io::Result<()> {
     #[cfg(windows)]
     {
-        windows_acl::cleanup_workspace_acls_windows(workspace)
+        windows_acl::cleanup_workspace_acls_windows_with_extra_denies(workspace, extra_deny_paths)
     }
     #[cfg(not(windows))]
     {
-        let _ = workspace;
+        let _ = (workspace, extra_deny_paths);
         Ok(())
     }
 }
@@ -325,8 +355,8 @@ pub fn is_workspace_loopback_exempt(workspace: &Path) -> io::Result<bool> {
 /// Register the deterministic per-workspace Windows AppContainer SID in the WFP loopback
 /// exemption list so `SandboxNetworkMode::LoopbackProxy` runs with `CapabilityCount = 0` (`Full`
 /// enforcement). Requires Administrator privileges on Windows; returns the registered SID string
-/// or an actionable `PermissionDenied` error containing `CheckNetIsolation LoopbackExempt -a -p=<SID>`.
-pub fn enable_workspace_loopback_exemption(workspace: &Path) -> io::Result<String> {
+/// or [`SandboxError::WindowsLoopbackExemptionRequired`] containing `CheckNetIsolation LoopbackExempt -a -p=<SID>`.
+pub fn enable_workspace_loopback_exemption(workspace: &Path) -> Result<String, SandboxError> {
     #[cfg(windows)]
     {
         windows::enable_workspace_loopback_exemption_windows(workspace)
@@ -334,9 +364,8 @@ pub fn enable_workspace_loopback_exemption(workspace: &Path) -> io::Result<Strin
     #[cfg(not(windows))]
     {
         let _ = workspace;
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "enable_workspace_loopback_exemption is only supported on Windows",
+        Err(SandboxError::UnsupportedHost(
+            "enable_workspace_loopback_exemption is only supported on Windows".into(),
         ))
     }
 }

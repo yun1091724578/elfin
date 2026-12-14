@@ -514,7 +514,12 @@ pub(crate) async fn execute_single_tool_with_deltas(
 
     // Single redaction & trust-boundary choke point strictly BEFORE `ToolPolicy::after_tool`
     // so spill-to-disk and all downstream observers receive already-sanitized outputs.
-    sanitize_tool_output(&call.name, &auth.tool_ctx.annotations, &mut output);
+    sanitize_tool_output(
+        &call.name,
+        Some(auth.tool_ctx.read_only),
+        &auth.tool_ctx.annotations,
+        &mut output,
+    );
 
     // Dedicated 5s grace window for `after_tool` instead of reusing the execution deadline so a
     // tool completing right at its timeout boundary — or cleanly finishing inside `cancel_grace` —
@@ -629,8 +634,16 @@ async fn invoke_tools_service(
     };
 
     let mut final_output: Option<ToolExecutionOutput> = None;
-    let mut stdout_redactor = StreamingDeltaRedactor::new(&call.name);
-    let mut stderr_redactor = StreamingDeltaRedactor::new(&call.name);
+    let mut stdout_redactor = StreamingDeltaRedactor::new(
+        &call.name,
+        Some(tool_ctx.read_only),
+        Some(&tool_ctx.annotations),
+    );
+    let mut stderr_redactor = StreamingDeltaRedactor::new(
+        &call.name,
+        Some(tool_ctx.read_only),
+        Some(&tool_ctx.annotations),
+    );
     let stream_fut = async {
         while let Some(item) = stream.next().await? {
             match decode_tool_stream_item(item) {

@@ -22,9 +22,10 @@ pub const PERMISSION_TOKEN_META_KEY: &str = "permission_token";
 /// - `elfin-engine` → `provider@1`, `tools@1`, `session@1`, `context@1`, `permission@1`, `approval@1`
 /// - `elfin-context` → `provider@1::complete`, `session@1::put_artifact`
 /// - `elfin-tools` / `elfin-composite-tools` / `elfin-tools-remote` → `session@1::read_artifact`
-/// - `elfin-permission` → `approval@1` only
-/// - `elfin-cli` → `engine@1`, `provider@1::list_models`, `permission@1::{list_rules, grant_rule, clear_session_rules}`,
-///   `approval@1::{allow_session_tool, clear_session_rules}` (never `tools@1::execute`)
+/// - `elfin-permission` → `approval@1`, `provider@1::complete`
+/// - `elfin-cli` → `engine@1`, `provider@1::list_models`,
+///   `permission@1::{get_mode, set_mode, cycle_mode, list_rules, grant_rule, clear_session_rules, audit_status}`
+///   (never `tools@1::execute`)
 pub fn build_default_method_allow_list() -> MethodAllowList {
     MethodAllowList::new()
         .allow_plugin_service("elfin-engine", PROVIDER_SERVICE_KEY)
@@ -58,11 +59,6 @@ pub fn build_default_method_allow_list() -> MethodAllowList {
                 "clear_session_rules",
                 "audit_status",
             ],
-        )
-        .allow_plugin_methods(
-            "elfin-cli",
-            APPROVAL_SERVICE_KEY,
-            ["allow_session_tool", "clear_session_rules"],
         )
 }
 

@@ -1,8 +1,8 @@
 //! Language- and media-aware token/byte estimation and `UsageCheckpoint` calibration.
 
 use elfin_ir::{
-    context_request_fingerprint, messages_prefix_fingerprint, ContentBlock, Message,
-    ToolDefinition, UsageCheckpoint, UserContent,
+    context_request_fingerprint, message_content_byte_size, messages_prefix_fingerprint,
+    ContentBlock, Message, ToolDefinition, ToolResultMessage, UsageCheckpoint, UserContent,
 };
 
 /// Fixed conservative token cost per attached image (instead of dividing raw base64 bytes by 4,
@@ -251,7 +251,8 @@ pub(crate) fn resolve_calibrated_tokens(input: &CalibrationInput<'_>) -> usize {
 }
 
 pub(crate) fn message_len_and_tokens(msg: &Message) -> (usize, usize) {
-    message_len_and_tokens_with_options(msg, EstimateOptions::default())
+    let (_, tokens) = message_len_and_tokens_with_options(msg, EstimateOptions::default());
+    (message_content_byte_size(msg), tokens)
 }
 
 pub(crate) fn message_len_and_tokens_with_options(
@@ -323,30 +324,34 @@ pub(crate) fn message_len_and_tokens_with_options(
             }
             (bytes, tokens)
         }
-        Message::ToolResult(tr) => {
-            let mut bytes = tr.tool_name.len();
-            let mut tokens =
-                MESSAGE_FRAMING_TOKENS.saturating_add(estimate_text_tokens(&tr.tool_name));
-            for item in &tr.content {
-                match item {
-                    UserContent::Text { text } => {
-                        bytes = bytes.saturating_add(text.len());
-                        tokens = tokens.saturating_add(estimate_text_tokens(text));
-                    }
-                    UserContent::Image(_) if opts.strip_images => {}
-                    UserContent::Image(img) => {
-                        bytes = bytes.saturating_add(img.data.len());
-                        tokens = tokens.saturating_add(IMAGE_TOKEN_ESTIMATE);
-                    }
-                }
+        Message::ToolResult(tr) => tool_result_len_and_tokens(tr, opts),
+    }
+}
+
+pub(crate) fn tool_result_len_and_tokens(
+    tr: &ToolResultMessage,
+    opts: EstimateOptions,
+) -> (usize, usize) {
+    let mut bytes = tr.tool_name.len();
+    let mut tokens = MESSAGE_FRAMING_TOKENS.saturating_add(estimate_text_tokens(&tr.tool_name));
+    for item in &tr.content {
+        match item {
+            UserContent::Text { text } => {
+                bytes = bytes.saturating_add(text.len());
+                tokens = tokens.saturating_add(estimate_text_tokens(text));
             }
-            for block in &tr.context_blocks {
-                bytes = bytes.saturating_add(block.len());
-                tokens = tokens.saturating_add(estimate_text_tokens(block));
+            UserContent::Image(_) if opts.strip_images => {}
+            UserContent::Image(img) => {
+                bytes = bytes.saturating_add(img.data.len());
+                tokens = tokens.saturating_add(IMAGE_TOKEN_ESTIMATE);
             }
-            (bytes, tokens)
         }
     }
+    for block in &tr.context_blocks {
+        bytes = bytes.saturating_add(block.len());
+        tokens = tokens.saturating_add(estimate_text_tokens(block));
+    }
+    (bytes, tokens)
 }
 
 pub(crate) fn user_content_bytes(content: &[UserContent]) -> usize {

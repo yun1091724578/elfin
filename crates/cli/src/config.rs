@@ -176,18 +176,33 @@ pub enum ProviderPreset {
     DeepSeek,
     OpenAi,
     Anthropic,
+    OpenRouter,
+    Moonshot,
+    /// Any additional provider declared in `catalog/models.json`.
+    Catalog(&'static str),
 }
 
 impl ProviderPreset {
     pub fn parse(raw: &str) -> Result<Self, String> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "deepseek" => Ok(Self::DeepSeek),
-            "openai" => Ok(Self::OpenAi),
-            "anthropic" => Ok(Self::Anthropic),
-            other => Err(format!(
-                "unknown provider `{other}` (expected deepseek, openai, or anthropic)"
-            )),
+        if let Some(spec) = crate::catalog::lookup_provider_preset(raw) {
+            return Ok(match spec.name.as_str() {
+                "deepseek" => Self::DeepSeek,
+                "openai" => Self::OpenAi,
+                "anthropic" => Self::Anthropic,
+                "openrouter" => Self::OpenRouter,
+                "moonshot" => Self::Moonshot,
+                other => Self::Catalog(other),
+            });
         }
+        let allowed: Vec<&str> = crate::catalog::all_provider_presets()
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect();
+        Err(format!(
+            "unknown provider `{}` (expected {})",
+            raw.trim().to_ascii_lowercase(),
+            allowed.join(", ")
+        ))
     }
 
     pub fn name(self) -> &'static str {
@@ -195,29 +210,34 @@ impl ProviderPreset {
             Self::DeepSeek => "deepseek",
             Self::OpenAi => "openai",
             Self::Anthropic => "anthropic",
+            Self::OpenRouter => "openrouter",
+            Self::Moonshot => "moonshot",
+            Self::Catalog(name) => name,
         }
     }
 
-    pub fn default_api(self) -> &'static str {
+    fn spec(self) -> Option<&'static crate::catalog::ProviderPresetSpec> {
         crate::catalog::lookup_provider_preset(self.name())
+    }
+
+    pub fn default_api(self) -> &'static str {
+        self.spec()
             .map(|p| p.default_api.as_str())
             .unwrap_or("openai-completions")
     }
 
     pub fn default_base_url(self) -> &'static str {
-        crate::catalog::lookup_provider_preset(self.name())
+        self.spec()
             .map(|p| p.default_base_url.as_str())
             .unwrap_or("")
     }
 
     pub fn default_model(self) -> &'static str {
-        crate::catalog::lookup_provider_preset(self.name())
-            .map(|p| p.default_model.as_str())
-            .unwrap_or("")
+        self.spec().map(|p| p.default_model.as_str()).unwrap_or("")
     }
 
     pub fn default_api_key_env(self) -> &'static str {
-        crate::catalog::lookup_provider_preset(self.name())
+        self.spec()
             .map(|p| p.default_api_key_env.as_str())
             .unwrap_or("")
     }
@@ -371,7 +391,7 @@ pub fn cli_help_text() -> String {
         "  --trace-jsonl <path>       Append Corin TraceRecord JSONL for every governed RPC\n\n",
         "PROVIDER & MODEL OPTIONS:\n",
         "  --settings <path>          Settings JSON path (default: ~/.elfin/settings.json)\n",
-        "  --provider <name>          deepseek (default) | openai | anthropic\n",
+        "  --provider <name>          deepseek (default) | openai | anthropic | openrouter | moonshot\n",
         "  --api <wire>               openai-completions | openai-responses | anthropic-messages\n",
         "  --base-url <url>           Override provider API base URL\n",
         "  --api-key <key>            API key string or ${ENV_VAR}\n",
@@ -399,13 +419,11 @@ pub fn cli_help_text() -> String {
         "  --sandbox-create DIR PROJECT FILE...     Provision a new workspace and import selected files\n",
         "  --sandbox-status DIR                     Inspect worker, pending changes, conflicts and recovery token\n",
         "  --sandbox-plan DIR [FILE...]             Review selected changes (default all changed tracked files)\n",
-        "  --sandbox-apply DIR TOKEN                Apply a reviewed batch after rechecking every file\n",
-        "  --sandbox-rollback DIR TOKEN             Undo a batch or recover interrupted publication\n",
+        "  --sandbox-apply DIR [FILE] TOKEN         Apply a reviewed batch (or single FILE) after rechecking\n",
+        "  --sandbox-rollback DIR [FILE] TOKEN      Undo a batch / recover publication (or restore single FILE baseline)\n",
         "  --sandbox-accept DIR TOKEN               Keep an applied batch as the new baseline, ending rollback\n",
         "  --sandbox-import DIR PROJECT FILE...     Snapshot explicit relative paths, using / separators\n",
         "  --sandbox-diff DIR [FILE]                List tracked changes or show the replacement hunk and token\n",
-        "  --sandbox-apply DIR FILE TOKEN           Publish the exact reviewed version\n",
-        "  --sandbox-rollback DIR FILE TOKEN        Restore the baseline if the project is unchanged\n",
         "  --sandbox-fetch DIR HTTPS_URL SHA256 FILE  Import one pinned artifact, never overwrite\n",
         "  --isolate-tools            Run tools@1 in an isolated worker subprocess (fault-domain isolation)\n",
         "  --enable-shell             Allow shell tool execution when --workspace is set (default)\n",
@@ -442,6 +460,28 @@ pub fn cli_help_text() -> String {
 fn next_flag_value<I: Iterator<Item = String>>(iter: &mut I, flag: &str) -> Result<String, String> {
     iter.next()
         .ok_or_else(|| format!("option `{flag}` requires a value"))
+}
+
+fn next_non_empty_flag<I: Iterator<Item = String>>(
+    iter: &mut I,
+    flag: &str,
+) -> Result<String, String> {
+    let val = next_flag_value(iter, flag)?;
+    if val.trim().is_empty() {
+        return Err(format!("{flag} must not be empty"));
+    }
+    Ok(val)
+}
+
+fn next_positive_u32<I: Iterator<Item = String>>(iter: &mut I, flag: &str) -> Result<u32, String> {
+    let raw = next_flag_value(iter, flag)?;
+    let n = raw
+        .parse::<u32>()
+        .map_err(|_| format!("invalid `{flag}` `{raw}`"))?;
+    if n == 0 {
+        return Err(format!("{flag} must be >= 1"));
+    }
+    Ok(n)
 }
 
 pub fn validate_api_name(raw: &str) -> Result<(), String> {
@@ -522,11 +562,7 @@ impl CliArgs {
                 "--no-thinking" => args.show_thinking = false,
                 "--no-metrics" => args.show_metrics = false,
                 "--settings" => {
-                    let p = next_flag_value(&mut it, "--settings")?;
-                    if p.trim().is_empty() {
-                        return Err("--settings must not be empty".to_string());
-                    }
-                    args.settings_path = Some(p);
+                    args.settings_path = Some(next_non_empty_flag(&mut it, "--settings")?)
                 }
                 "--provider" => {
                     let raw = next_flag_value(&mut it, "--provider")?;
@@ -543,36 +579,18 @@ impl CliArgs {
                 }
                 "--base-url" => args.base_url = Some(next_flag_value(&mut it, "--base-url")?),
                 "--api-key" => {
-                    let key = next_flag_value(&mut it, "--api-key")?;
-                    if key.trim().is_empty() {
-                        return Err("--api-key must not be empty".to_string());
-                    }
-                    args.api_key = Some(key);
+                    args.api_key = Some(next_non_empty_flag(&mut it, "--api-key")?);
                     args.api_key_env = None;
                     args.api_key_explicit = true;
                 }
                 "--api-key-env" => {
-                    let var = next_flag_value(&mut it, "--api-key-env")?;
-                    if var.trim().is_empty() {
-                        return Err("--api-key-env must not be empty".to_string());
-                    }
-                    args.api_key_env = Some(var);
+                    args.api_key_env = Some(next_non_empty_flag(&mut it, "--api-key-env")?);
                     args.api_key = None;
                     args.api_key_explicit = false;
                 }
-                "--ca-cert" => {
-                    let path = next_flag_value(&mut it, "--ca-cert")?;
-                    if path.trim().is_empty() {
-                        return Err("--ca-cert must not be empty".to_string());
-                    }
-                    args.ca_cert_path = Some(path);
-                }
+                "--ca-cert" => args.ca_cert_path = Some(next_non_empty_flag(&mut it, "--ca-cert")?),
                 "--model" => {
-                    let m = next_flag_value(&mut it, "--model")?;
-                    if m.trim().is_empty() {
-                        return Err("--model must not be empty".to_string());
-                    }
-                    args.model = m;
+                    args.model = next_non_empty_flag(&mut it, "--model")?;
                     args.model_explicit = true;
                 }
                 "--system" => {
@@ -657,27 +675,13 @@ impl CliArgs {
                     sandbox_limits_explicit = true;
                 }
                 "--sandbox-max-procs" => {
-                    let raw = next_flag_value(&mut it, "--sandbox-max-procs")?;
-                    let n = raw
-                        .parse::<u32>()
-                        .map_err(|_| format!("invalid `--sandbox-max-procs` `{raw}`"))?;
-                    if n == 0 {
-                        return Err("--sandbox-max-procs must be >= 1".to_string());
-                    }
-                    args.sandbox_max_procs = n;
+                    args.sandbox_max_procs = next_positive_u32(&mut it, "--sandbox-max-procs")?;
                     sandbox_limits_explicit = true;
                 }
-                "--mcp-repin" => {
-                    return Err(
-                        "--mcp-repin is a standalone command and cannot be combined with other flags"
-                            .into(),
-                    );
-                }
-                "--init-sandbox" => {
-                    return Err(
-                        "--init-sandbox is a standalone command and cannot be combined with other flags"
-                            .into(),
-                    );
+                "--mcp-repin" | "--init-sandbox" => {
+                    return Err(format!(
+                        "{arg} is a standalone command and cannot be combined with other flags"
+                    ));
                 }
                 "--add-read-dir" => args
                     .extra_read_dirs
@@ -703,11 +707,7 @@ impl CliArgs {
                     args.permission_mode = elfin_ir::PermissionMode::AcceptEdits;
                 }
                 "--audit-log" => {
-                    let path = next_flag_value(&mut it, "--audit-log")?;
-                    if path.trim().is_empty() {
-                        return Err("--audit-log must not be empty".to_string());
-                    }
-                    args.audit_log_path = Some(path);
+                    args.audit_log_path = Some(next_non_empty_flag(&mut it, "--audit-log")?);
                     args.no_audit_log = false;
                 }
                 "--no-audit-log" => {
@@ -722,19 +722,9 @@ impl CliArgs {
                 }
                 "--ephemeral" | "--no-session" => args.ephemeral_session = true,
                 "--spill-dir" => {
-                    let dir = next_flag_value(&mut it, "--spill-dir")?;
-                    if dir.trim().is_empty() {
-                        return Err("--spill-dir must not be empty".to_string());
-                    }
-                    args.spill_dir = Some(dir);
+                    args.spill_dir = Some(next_non_empty_flag(&mut it, "--spill-dir")?)
                 }
-                "--session-id" => {
-                    let sid = next_flag_value(&mut it, "--session-id")?;
-                    if sid.trim().is_empty() {
-                        return Err("--session-id must not be empty".to_string());
-                    }
-                    args.session_id = sid;
-                }
+                "--session-id" => args.session_id = next_non_empty_flag(&mut it, "--session-id")?,
                 "--import-legacy-session" => {
                     args.import_legacy_session =
                         Some(next_flag_value(&mut it, "--import-legacy-session")?)
@@ -742,25 +732,9 @@ impl CliArgs {
                 "--repair-session" => args.repair_session = true,
                 "--resume" => args.resume = true,
                 "--continue" | "-c" => args.continue_latest = true,
-                "--max-turns" => {
-                    let raw = next_flag_value(&mut it, "--max-turns")?;
-                    let n = raw
-                        .parse::<u32>()
-                        .map_err(|_| format!("invalid `--max-turns` `{raw}`"))?;
-                    if n == 0 {
-                        return Err("--max-turns must be >= 1".to_string());
-                    }
-                    args.max_turns = Some(n);
-                }
+                "--max-turns" => args.max_turns = Some(next_positive_u32(&mut it, "--max-turns")?),
                 "--max-tool-calls" => {
-                    let raw = next_flag_value(&mut it, "--max-tool-calls")?;
-                    let n = raw
-                        .parse::<u32>()
-                        .map_err(|_| format!("invalid `--max-tool-calls` `{raw}`"))?;
-                    if n == 0 {
-                        return Err("--max-tool-calls must be >= 1".to_string());
-                    }
-                    args.max_tool_calls = Some(n);
+                    args.max_tool_calls = Some(next_positive_u32(&mut it, "--max-tool-calls")?);
                 }
                 "--max-wall-time-ms" => {
                     let raw = next_flag_value(&mut it, "--max-wall-time-ms")?;

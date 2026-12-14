@@ -555,10 +555,7 @@ fn fuzzy_score(query: &str, candidate: &str) -> Option<usize> {
 }
 
 pub fn default_history_path() -> Option<PathBuf> {
-    std::env::var_os("USERPROFILE")
-        .filter(|v| !v.is_empty())
-        .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()))
-        .map(PathBuf::from)
+    elfin_fs::user_home_dir()
         .filter(|p| p.is_absolute())
         .map(|home| home.join(".elfin").join("history"))
 }

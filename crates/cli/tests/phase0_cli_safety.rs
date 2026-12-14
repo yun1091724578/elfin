@@ -9,7 +9,9 @@ use elfin_cli::{
     escape_project_instruction_tags, restore_terminal_state, CliPlugin, CliService, ResolvedUiMode,
     TerminalApprovalProvider, TerminalIo,
 };
-use elfin_engine::{ApprovalDecision, ApprovalProvider, EnginePlugin, ToolCallContext};
+use elfin_contracts::{ApprovalDecision, ApprovalProvider};
+use elfin_engine::EnginePlugin;
+use elfin_ir::ApprovalRequest;
 use elfin_provider::{ProviderPlugin, TapeEntry, TapeReplayTransport};
 use serde_json::json;
 use std::collections::{BTreeMap, VecDeque};
@@ -173,7 +175,7 @@ async fn e2e_sanitizes_prompt_prefix_scripted_echo_and_approval_bidi_osc52() {
     let approval_provider = TerminalApprovalProvider::new(Arc::clone(&io) as Arc<dyn TerminalIo>);
     let decision = approval_provider
         .approve(
-            ToolCallContext {
+            ApprovalRequest {
                 session_id: "s1".to_string(),
                 run_id: "r1".to_string(),
                 turn: 1,

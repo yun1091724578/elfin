@@ -1,26 +1,36 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
-//! Tier-0 pure-`std` filesystem & OS exclusive locking foundation for `elfin`.
+//! Tier-0 pure-`std` filesystem, OS exclusive locking, `PATH`/home helpers, and SHA-256
+//! foundation for `elfin`.
 //!
 //! Provides:
 //! - Private-permission (`0o700` dir / `0o600` file on Unix) creation helpers;
 //! - Crash-safe atomic writes, exclusive atomic creation, and Windows-resilient atomic renames;
 //! - Zero-`unsafe` cross-process OS exclusive file locks via `std::fs::File::try_lock()`;
 //! - Cross-platform Windows verbatim path prefix stripping (`\\?\UNC\...` / `\\?\C:\...`),
-//!   canonical ancestor/symlink containment helpers, and deterministic `.lock` sidecar paths.
+//!   canonical ancestor/symlink containment helpers, and deterministic `.lock` sidecar paths;
+//! - Strict `PATH` entry validation/sanitization, canonical user home-directory resolution, and
+//!   atomic non-recursive unique private directory creation;
+//! - Pure-`std` FIPS 180-4 SHA-256 incremental hasher and streaming/file hex helpers.
 //!
 //! Strictly zero external crate dependencies — enforced by `cargo xtask arch`.
 
 pub mod atomic;
+pub mod env_path;
 pub mod lock;
 pub mod path;
 pub mod private;
+pub mod sha256;
 
 pub use atomic::{
     atomic_rename, atomic_rename_with_cancel, atomic_rename_with_policy, atomic_write_bytes,
     atomic_write_preserving_permissions, atomic_write_with_cancel, create_exclusive_file_atomic,
     sync_parent_dir, AtomicWriteOptions, RenameRetryPolicy,
+};
+pub use env_path::{
+    create_unique_private_dir, create_unique_private_dir_with_rng, is_strict_absolute_path_entry,
+    sanitize_path_env_value, user_home_dir, MAX_UNIQUE_PRIVATE_DIR_RETRIES,
 };
 pub use lock::{FileLockGuard, LockAcquireError};
 pub use path::{
@@ -31,6 +41,7 @@ pub use private::{
     create_private_dir_all, create_private_temp_file, open_private_append, open_private_create_new,
     open_private_read_write,
 };
+pub use sha256::{sha256_bytes_hex, sha256_file_hex, sha256_reader_hex, Sha256};
 
 #[cfg(test)]
 mod tests {

@@ -2,7 +2,7 @@
 
 use elfin_ir::{
     normalize_lexical_path, path_glob_match, wildcard_match, SensitivePathMatchKind,
-    SensitivePathPolicy, SAFE_ENV_TEMPLATE_FILENAMES,
+    SensitivePathPolicy, HOME_SECRET_FILES, HOME_SECRET_SUBDIRS, SAFE_ENV_TEMPLATE_FILENAMES,
 };
 
 #[test]
@@ -286,4 +286,72 @@ fn deny_broad_allow_strict_asymmetry_invariant_holds_across_matrix() {
     // And SensitivePathPolicy specifically enforces deny-broad on `extra_deny_paths`:
     let policy = SensitivePathPolicy::with_extra_deny_paths(vec!["secrets/*".to_string()]);
     assert!(policy.is_sensitive("secrets/a/b.key"));
+}
+
+#[test]
+fn home_secret_constants_and_expanded_builtin_sensitive_paths_are_enforced() {
+    assert_eq!(
+        HOME_SECRET_SUBDIRS,
+        &[
+            ".ssh",
+            ".aws",
+            ".gnupg",
+            ".elfin",
+            ".kube",
+            ".docker",
+            ".config/gh",
+            ".config/gcloud",
+            ".azure",
+        ]
+    );
+    assert_eq!(
+        HOME_SECRET_FILES,
+        &[
+            ".netrc",
+            ".docker/config.json",
+            ".cargo/credentials",
+            ".cargo/credentials.toml",
+            ".poetry/auth.toml",
+            ".npmrc",
+            ".pypirc",
+            ".git-credentials",
+        ]
+    );
+
+    let policy = SensitivePathPolicy::builtin();
+    for blocked in [
+        ".elfin",
+        ".elfin/mcp_pins.json",
+        "home/user/.elfin/settings.json",
+        ".elfin:ads/config",
+        ".kube",
+        ".kube/config",
+        "/home/alice/.kube/config",
+        ".docker/config.json",
+        "home/alice/.docker/config.json",
+        ".docker/config.json::$DATA",
+        ".cargo/credentials",
+        ".cargo/credentials.toml",
+        "home/alice/.cargo/credentials.toml",
+        ".cargo/credentials.toml:ads",
+        ".poetry/auth.toml",
+        "/home/alice/.poetry/auth.toml",
+    ] {
+        let hit = policy
+            .check_path(blocked)
+            .unwrap_or_else(|| panic!("expected `{blocked}` to be blocked"));
+        assert_eq!(hit.kind, SensitivePathMatchKind::Builtin, "{blocked}");
+    }
+
+    // Non-secret files in `.docker/`, `.cargo/`, and `.poetry/` remain allowed in workspaces.
+    for allowed in [
+        ".docker/Dockerfile",
+        ".cargo/config.toml",
+        ".poetry/pyproject.toml",
+    ] {
+        assert!(
+            !policy.is_sensitive(allowed),
+            "expected `{allowed}` to remain allowed"
+        );
+    }
 }

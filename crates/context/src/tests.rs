@@ -46,6 +46,34 @@ fn make_tr(call_id: &str, name: &str, body: String) -> Message {
     ))
 }
 
+fn base_view<'a>(
+    msgs: &'a [Message],
+    ctx: &'a corin::core::Ctx,
+    cancel: &'a CancelToken,
+) -> ContextView<'a> {
+    ContextView {
+        session_id: "s",
+        run_id: "r",
+        turn: 1,
+        model_alias: None,
+        model_context_window: None,
+        model_max_output_tokens: None,
+        model_reasoning: false,
+        summarizer_model: None,
+        system_prompt: None,
+        messages: msgs,
+        compaction_checkpoint: None,
+        tools: &[],
+        tool_choice: None,
+        compaction_level: 0,
+        usage_checkpoint: None,
+        strip_images: false,
+        strip_reasoning: false,
+        ctx,
+        cancel,
+    }
+}
+
 #[test]
 fn safe_compaction_cut_never_splits_tool_call_from_tool_result() {
     let msgs = vec![
@@ -94,6 +122,7 @@ fn deterministic_pruning_keeps_recent_and_folds_older_tool_results() {
     };
     assert!(old_t.starts_with("[pruned old tool_result for `read_file`"));
     assert_eq!(new_t.len(), 4000);
+    assert_eq!(totals.bytes, elfin_ir::messages_content_byte_size(&msgs));
 }
 
 #[test]
@@ -146,6 +175,27 @@ fn token_estimator_uses_fixed_image_cost_and_cjk_weighting() {
         effective_token_thresholds(&custom, Some(1_048_576), Some(8_192));
     assert_eq!(soft_custom, 12_000);
     assert_eq!(hard_custom, 24_000);
+
+    // Some(0) max_output_tokens must fall back to DEFAULT_RESERVED_OUTPUT_TOKENS (same as None),
+    // not collapse reserved output headroom to 0.
+    let (soft_zero_out, hard_zero_out) =
+        effective_token_thresholds(&ContextPolicyConfig::default(), Some(8_192), Some(0));
+    let (soft_none_out, hard_none_out) =
+        effective_token_thresholds(&ContextPolicyConfig::default(), Some(8_192), None);
+    assert_eq!(
+        (soft_zero_out, hard_zero_out),
+        (soft_none_out, hard_none_out)
+    );
+
+    // Tiny windows (< 1024) must never produce thresholds exceeding the window itself.
+    for tiny in [1u32, 2, 64, 512, 1023] {
+        let (soft_tiny, hard_tiny) =
+            effective_token_thresholds(&ContextPolicyConfig::default(), Some(tiny), None);
+        assert!(
+            soft_tiny >= 1 && soft_tiny <= hard_tiny && hard_tiny <= tiny as usize,
+            "tiny={tiny} soft={soft_tiny} hard={hard_tiny}"
+        );
+    }
 }
 
 #[test]
@@ -217,21 +267,8 @@ async fn pinned_pruned_until_watermark_prevents_sliding_window_prefix_churn() {
 
     let p1 = policy
         .prepare_context(ContextView {
-            session_id: "s",
-            run_id: "r",
-            turn: 1,
-            model_alias: None,
-            model_context_window: None,
-            model_max_output_tokens: None,
             system_prompt: Some("sys"),
-            messages: &msgs,
-            compaction_checkpoint: None,
-            tools: &[],
-            tool_choice: None,
-            compaction_level: 0,
-            usage_checkpoint: None,
-            ctx: &app.root,
-            cancel: &cancel,
+            ..base_view(&msgs, &app.root, &cancel)
         })
         .await
         .expect("p1");
@@ -269,21 +306,10 @@ async fn pinned_pruned_until_watermark_prevents_sliding_window_prefix_churn() {
 
         let next = policy
             .prepare_context(ContextView {
-                session_id: "s",
-                run_id: "r",
                 turn: step as u32,
-                model_alias: None,
-                model_context_window: None,
-                model_max_output_tokens: None,
                 system_prompt: Some("sys"),
-                messages: &msgs,
                 compaction_checkpoint: Some(&cp),
-                tools: &[],
-                tool_choice: None,
-                compaction_level: 0,
-                usage_checkpoint: None,
-                ctx: &app.root,
-                cancel: &cancel,
+                ..base_view(&msgs, &app.root, &cancel)
             })
             .await
             .expect("next");
@@ -341,18 +367,10 @@ async fn soft_and_hard_thresholds_include_system_and_tools_with_pinned_watermark
             session_id: "s-overhead",
             run_id: "r-overhead",
             turn: 2,
-            model_alias: None,
-            model_context_window: None,
-            model_max_output_tokens: None,
             system_prompt: Some(&sys_prompt),
-            messages: &msgs,
             compaction_checkpoint: Some(&cp),
             tools: &tools,
-            tool_choice: None,
-            compaction_level: 0,
-            usage_checkpoint: None,
-            ctx: &app.root,
-            cancel: &cancel,
+            ..base_view(&msgs, &app.root, &cancel)
         })
         .await
         .expect("prepare_context");
@@ -409,18 +427,9 @@ async fn usage_checkpoint_positive_calibration_and_sanity_bounds() {
             session_id: "s-cal",
             run_id: "r-cal",
             turn: 2,
-            model_alias: None,
-            model_context_window: None,
-            model_max_output_tokens: None,
             system_prompt: Some("sys"),
-            messages: &full,
-            compaction_checkpoint: None,
-            tools: &[],
-            tool_choice: None,
-            compaction_level: 0,
             usage_checkpoint: Some(&calibrated_uc),
-            ctx: &app.root,
-            cancel: &cancel,
+            ..base_view(&full, &app.root, &cancel)
         })
         .await
         .expect("calibrated prepare");
@@ -450,18 +459,8 @@ async fn usage_checkpoint_positive_calibration_and_sanity_bounds() {
             session_id: "s-dummy",
             run_id: "r-dummy",
             turn: 2,
-            model_alias: None,
-            model_context_window: None,
-            model_max_output_tokens: None,
-            system_prompt: None,
-            messages: &huge_msgs,
-            compaction_checkpoint: None,
-            tools: &[],
-            tool_choice: None,
-            compaction_level: 0,
             usage_checkpoint: Some(&dummy_uc),
-            ctx: &app.root,
-            cancel: &cancel,
+            ..base_view(&huge_msgs, &app.root, &cancel)
         })
         .await
         .expect("dummy prepare");
@@ -963,18 +962,8 @@ async fn calibrated_tokens_trigger_stage2_hard_compaction_when_raw_heuristic_is_
             session_id: "s-stage2-cal",
             run_id: "r-stage2-cal",
             turn: 2,
-            model_alias: None,
-            model_context_window: None,
-            model_max_output_tokens: None,
-            system_prompt: None,
-            messages: &msgs,
-            compaction_checkpoint: None,
-            tools: &[],
-            tool_choice: None,
-            compaction_level: 0,
             usage_checkpoint: Some(&uc),
-            ctx: &app.root,
-            cancel: &cancel,
+            ..base_view(&msgs, &app.root, &cancel)
         })
         .await
         .expect("calibrated hard compact");
@@ -1016,19 +1005,7 @@ async fn compact_context_preserves_checkpoint_without_magic_run_id() {
         .compact_context(ContextView {
             session_id: "s-explicit-compact",
             run_id: "arbitrary-caller-id",
-            turn: 1,
-            model_alias: None,
-            model_context_window: None,
-            model_max_output_tokens: None,
-            system_prompt: None,
-            messages: &msgs,
-            compaction_checkpoint: None,
-            tools: &[],
-            tool_choice: None,
-            compaction_level: 0,
-            usage_checkpoint: None,
-            ctx: &app.root,
-            cancel: &cancel,
+            ..base_view(&msgs, &app.root, &cancel)
         })
         .await
         .expect("compact_context")

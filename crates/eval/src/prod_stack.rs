@@ -1,42 +1,53 @@
 //! Tier-0 production-stack composition for `elfin-eval` (`--prod-stack`).
 //!
-//! Solves eval-vs-production drift as a single class by mounting the exact same security and
-//! runtime stack as `elfin-cli`:
-//! - L1 Corin service/method RBAC (`build_default_method_allow_list()`);
+//! Solves eval-vs-production drift by delegating directly to [`elfin_host::mount_host_stack`] so
+//! `elfin-eval` mounts the exact same 7-layer security and runtime stack as `elfin-cli`:
+//! - L1 Corin service/method RBAC (`elfin_host::install_default_rbac`);
 //! - L2 `permission@1` (`PermissionPlugin`) + host-level `PermissionCallInterceptor`;
-//! - L3 `ToolBoundary` OS sandbox (`InPlaceWorkspaceSandbox` + optional `HostEgressProxy`) wired
-//!   into `ToolsPlugin::with_shell_sandbox`;
-//! - `approval@1` (`SessionApprovalPlugin`), `context@1` (`ContextPlugin`), and optional
-//!   persistent `session@1` (`SessionPlugin`).
+//! - L3 `ToolBoundary` OS sandbox (`InPlaceWorkspaceSandbox` + optional `HostEgressProxy`) +
+//!   `SandboxPlugin` wired into `ToolsPlugin` or `RemoteToolsPlugin` (`--prod-isolate-tools`);
+//! - Tier-1 stateless `approval@1` (`ApprovalPlugin::deny_all` when not pre-mounted),
+//!   `context@1` (`ContextPlugin`), and persistent/ephemeral `session@1` (`SessionPlugin`) with
+//!   async LIFO cleanup on `app.close()`.
 //!
 //! Strictly Tier-0 within `elfin-eval`: zero intra-crate imports so `runner` (Tier 1),
 //! `swe_bench` (Tier 4), and `main` share one composition path with a clean downward DAG.
 
-use corin::core::{
-    run_blocking_io, set_method_allow_list_for, App, CancelToken, Disposable, Plugin,
-};
-use elfin_context::ContextPlugin;
+use corin::core::App;
 use elfin_contracts::PermissionContractClient;
-use elfin_engine::{SessionApprovalPlugin, SessionApprovalService};
+use elfin_host::{
+    mount_host_stack, resolve_proxy_policy, HostSandboxSpec, HostStackConfig, HostStackHandle,
+};
 use elfin_ir::{
     GrantRuleRequest, PermissionMode, PermissionRule, PermissionRuleEffect, PermissionScope,
-    SandboxEnforcementLevel, SandboxModeKind, SandboxStatusReport, APPROVAL_SERVICE_KEY,
-};
-use elfin_permission::{
-    build_default_method_allow_list, PermissionCallInterceptor, PermissionPlugin,
+    SandboxEnforcementLevel, SandboxModeKind, SandboxStatusReport,
 };
 use elfin_sandbox::{
-    CredentialPreset, EgressProxyPolicy, InPlaceSandboxConfig, ProxyStatsSnapshot, ToolBoundary,
+    normalize_allow_domain, parse_allow_preset, run_unix_proxy_bridge, CredentialPreset,
+    InPlaceSandboxConfig, ProxyStatsSnapshot, ToolBoundary,
 };
-use elfin_session::SessionPlugin;
-use elfin_tools::{ToolsPlugin, ToolsPluginConfig};
+use elfin_tools::ToolsPluginConfig;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
 
 static PROD_SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Exact non-read-only built-in tool names gated by [`grant_eval_fail_closed_write_ask_rule`].
+///
+/// Matches `fail_closed_writes` semantics without ever matching read-only tools (`read_file`,
+/// `read_image`, `read_artifact`, `list_dir`, `search_files`, `proc_poll`, `glob`, `grep`).
+pub const EVAL_FAIL_CLOSED_WRITE_TOOLS: &[&str] = &[
+    "write_file",
+    "edit_file",
+    "delete_file",
+    "apply_patch",
+    "shell",
+    "proc_start",
+    "proc_kill",
+];
 
 /// Configuration for running `elfin-eval` against the full production runtime & security stack.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,6 +69,9 @@ pub struct ProdStackOptions {
     /// Explicitly allow Windows advisory proxy fallback when AppContainer loopback exemption is
     /// unavailable (`--prod-allow-advisory-proxy`).
     pub allow_advisory_proxy: bool,
+    /// Run built-in tools out-of-process via `RemoteToolsPlugin` + `boundary.launcher()`
+    /// (`--prod-isolate-tools`).
+    pub isolate_tools: bool,
     /// Require `context@1` on `engine@1` (default `true`).
     pub require_context_service: bool,
     /// Mount persistent `session@1` (default `true`).
@@ -73,6 +87,7 @@ impl Default for ProdStackOptions {
             allow_domains: Vec::new(),
             allow_presets: Vec::new(),
             allow_advisory_proxy: false,
+            isolate_tools: false,
             require_context_service: true,
             enable_session: true,
         }
@@ -113,42 +128,40 @@ impl ProdStackOptions {
             }
         }
         if self.wants_egress_proxy() {
-            let _ = build_egress_policy(self)?;
+            let _ = resolve_proxy_policy(&self.allow_domains, &self.allow_presets, &[])
+                .map_err(|e| format!("invalid prod-stack egress proxy policy: {e}"))?;
         }
         Ok(())
     }
 }
 
-/// Parse `--prod-sandbox-mode` strictly (`workspace` or `off`).
+/// Parse `--prod-sandbox-mode` strictly (`workspace` or `off`) via [`SandboxModeKind::parse_cli`].
 pub fn parse_prod_sandbox_mode(raw: &str) -> Result<SandboxModeKind, String> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "workspace" | "in-place" | "in_place" | "in_place_workspace" | "in-place-workspace" => {
-            Ok(SandboxModeKind::InPlaceWorkspace)
-        }
-        "off" | "none" | "unconfined" => Ok(SandboxModeKind::Off),
-        other => Err(format!(
-            "invalid `--prod-sandbox-mode` value `{other}` (expected `workspace` or `off`)"
+    match SandboxModeKind::parse_cli(raw) {
+        Some(SandboxModeKind::InPlaceWorkspace) => Ok(SandboxModeKind::InPlaceWorkspace),
+        Some(SandboxModeKind::Off) => Ok(SandboxModeKind::Off),
+        Some(SandboxModeKind::OfflineSnapshot) | None => Err(format!(
+            "invalid `--prod-sandbox-mode` value `{}` (expected `workspace` or `off`)",
+            raw.trim()
         )),
     }
 }
 
-/// Parse `--prod-permission-mode` strictly (`auto`, `accept-edits`, or `bypass`).
+/// Parse `--prod-permission-mode` strictly (`auto`, `accept-edits`, or `bypass`) via
+/// [`PermissionMode::parse_cli`].
 pub fn parse_prod_permission_mode(raw: &str) -> Result<PermissionMode, String> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "auto" => Ok(PermissionMode::Auto),
-        "accept-edits" | "accept_edits" => Ok(PermissionMode::AcceptEdits),
-        "bypass" | "bypass-permissions" | "bypass_permissions" => {
-            Ok(PermissionMode::BypassPermissions)
-        }
-        other => Err(format!(
-            "invalid `--prod-permission-mode` value `{other}` (expected `auto`, `accept-edits`, or `bypass`)"
-        )),
-    }
+    PermissionMode::parse_cli(raw).ok_or_else(|| {
+        format!(
+            "invalid `--prod-permission-mode` value `{}` (expected `auto`, `accept-edits`, or `bypass`)",
+            raw.trim()
+        )
+    })
 }
 
-/// Parse `--prod-allow-preset` strictly (`rust`, `node`, `python`, or `github`).
+/// Parse `--prod-allow-preset` strictly (`rust`, `node`, `python`, or `github`) via
+/// [`elfin_sandbox::parse_allow_preset`].
 pub fn parse_prod_preset(raw: &str) -> Result<CredentialPreset, String> {
-    CredentialPreset::parse(raw).ok_or_else(|| {
+    parse_allow_preset(raw).map_err(|_| {
         format!(
             "invalid `--prod-allow-preset` value `{raw}` (expected `rust`, `node`, `python`, or `github`)"
         )
@@ -166,6 +179,7 @@ pub struct ProdStackCliOptions {
     allow_domains: Vec<String>,
     allow_presets: Vec<String>,
     allow_advisory_proxy: bool,
+    isolate_tools: bool,
 }
 
 impl ProdStackCliOptions {
@@ -189,29 +203,16 @@ impl ProdStackCliOptions {
             }
             "--prod-allow-domain" => {
                 let raw = next(args, arg)?;
-                let d = raw.trim().to_ascii_lowercase();
-                if d.is_empty()
-                    || d.starts_with('.')
-                    || d.ends_with('.')
-                    || d.contains('*')
-                    || d.contains("://")
-                    || d.contains('/')
-                    || d.contains(':')
-                    || d.contains('@')
-                    || d == "localhost"
-                    || d.ends_with(".localhost")
-                    || d.parse::<std::net::IpAddr>().is_ok()
-                    || d.chars().any(|c| c.is_whitespace() || c.is_control())
-                {
-                    return Err(format!("invalid `--prod-allow-domain` value `{raw}`"));
-                }
-                self.allow_domains.push(d);
+                let normalized = normalize_allow_domain(&raw)
+                    .map_err(|e| format!("invalid `--prod-allow-domain` value `{raw}`: {e}"))?;
+                self.allow_domains.push(normalized);
             }
             "--prod-allow-preset" => {
                 let preset = parse_prod_preset(&next(args, arg)?)?;
                 self.allow_presets.push(preset.as_str().to_string());
             }
             "--prod-allow-advisory-proxy" => self.allow_advisory_proxy = true,
+            "--prod-isolate-tools" => self.isolate_tools = true,
             _ => return Ok(false),
         }
         Ok(true)
@@ -229,6 +230,7 @@ impl ProdStackCliOptions {
                 (!self.allow_presets.is_empty()).then_some("--prod-allow-preset"),
                 self.allow_advisory_proxy
                     .then_some("--prod-allow-advisory-proxy"),
+                self.isolate_tools.then_some("--prod-isolate-tools"),
             ]
             .into_iter()
             .flatten()
@@ -252,6 +254,7 @@ impl ProdStackCliOptions {
             allow_domains: self.allow_domains,
             allow_presets: self.allow_presets,
             allow_advisory_proxy: self.allow_advisory_proxy,
+            isolate_tools: self.isolate_tools,
             require_context_service: true,
             enable_session: true,
         };
@@ -276,6 +279,117 @@ pub fn parse_prod_stack_args<I: IntoIterator<Item = String>>(
     Ok((opts, rest))
 }
 
+/// Parsed Linux UDS proxy bridge invocation (`--internal-proxy-bridge <unix-sock> -- <program> [args...]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InternalProxyBridgeArgs {
+    pub unix_socket: PathBuf,
+    pub program: OsString,
+    pub args: Vec<OsString>,
+}
+
+/// Early OS-string interceptor for `--internal-proxy-bridge` in `main.rs` so non-UTF-8 Unix child
+/// arguments never panic `std::env::args()` and `current_exe()` (`elfin-eval`) works inside Linux
+/// `bwrap --unshare-net`.
+pub fn try_parse_internal_proxy_bridge_os<I>(
+    iter: I,
+) -> Option<Result<InternalProxyBridgeArgs, String>>
+where
+    I: IntoIterator<Item = OsString>,
+{
+    let mut it = iter.into_iter().peekable();
+    if it.peek().map(OsString::as_os_str) != Some(OsStr::new("--internal-proxy-bridge")) {
+        return None;
+    }
+    let _flag = it.next();
+    let Some(sock) = it.next() else {
+        return Some(Err(
+            "--internal-proxy-bridge requires <unix-socket> -- <program> [args...]".to_string(),
+        ));
+    };
+    if sock.is_empty() || sock == OsStr::new("--") {
+        return Some(Err(
+            "--internal-proxy-bridge requires a non-empty <unix-socket> path".to_string(),
+        ));
+    }
+    let Some(sep) = it.next() else {
+        return Some(Err(
+            "--internal-proxy-bridge requires `-- <program> [args...]`".to_string(),
+        ));
+    };
+    if sep != OsStr::new("--") {
+        return Some(Err(
+            "--internal-proxy-bridge expects `--` separator after <unix-socket>".to_string(),
+        ));
+    }
+    let Some(program) = it.next() else {
+        return Some(Err(
+            "--internal-proxy-bridge requires <program> after `--`".to_string()
+        ));
+    };
+    if program.is_empty() {
+        return Some(Err(
+            "--internal-proxy-bridge <program> must not be empty".to_string()
+        ));
+    }
+    Some(Ok(InternalProxyBridgeArgs {
+        unix_socket: PathBuf::from(sock),
+        program,
+        args: it.collect(),
+    }))
+}
+
+/// Dispatch `--internal-proxy-bridge` via [`elfin_sandbox::run_unix_proxy_bridge`], returning the
+/// child process exit code truncated to `u8` (preserving non-zero failure codes).
+pub async fn run_internal_proxy_bridge(bridge: &InternalProxyBridgeArgs) -> Result<u8, String> {
+    let code = run_unix_proxy_bridge(&bridge.unix_socket, &bridge.program, &bridge.args)
+        .await
+        .map_err(|e| format!("proxy bridge failed: {e}"))?;
+    let exit_u8 = if code == 0 {
+        0
+    } else {
+        let low = (code & 0xff) as u8;
+        if low == 0 {
+            1
+        } else {
+            low
+        }
+    };
+    Ok(exit_u8)
+}
+
+/// Concise CLI usage help text printed for `elfin-eval --help` / `-h`.
+pub fn eval_usage_text() -> &'static str {
+    "elfin-eval — deterministic offline evaluation & benchmark harness for elfin\n\
+\n\
+USAGE:\n\
+  elfin-eval [OPTIONS]\n\
+\n\
+MODES (default: offline golden suite + dispatch benchmark):\n\
+  -h, --help                         Show this help message and exit\n\
+  --json                             Emit structured JSON report\n\
+  --bench-iters <N>                  Dispatch benchmark iterations (default: 20, 0 to skip)\n\
+  --baseline <PATH>                  Compare against a saved baseline JSON report\n\
+  --write-baseline <PATH>            Save current report as a baseline JSON file\n\
+  --long-horizon                     Run long-horizon KV-cache benchmark\n\
+  --head-bench                       Run clean-HEAD context projection & KV benchmark\n\
+  --soak                             Run T3 soak suite (--soak-requests, --soak-concurrency)\n\
+  --swe-eval                         Run SWE-bench evaluation (--swe-split, --swe-tasks, --concurrency)\n\
+  --swe-smoke-cache                  Run DeepSWE cache smoke check\n\
+  --swe-meta-rsi                     Run live SWE Meta-RSI loop\n\
+  --rsi-demo | --rsi-live            Run offline or live RSI closed loop\n\
+  --meta-rsi | --meta-rsi-live       Run offline or live Meta-RSI loop\n\
+  --meta-rsi-head                    Run clean-HEAD Meta-RSI loop\n\
+\n\
+PRODUCTION STACK OPTIONS (parity with elfin-cli via elfin-host):\n\
+  --prod-stack                       Enable full 7-layer production stack (RBAC, permission, OS sandbox)\n\
+  --prod-sandbox-mode <MODE>         OS sandbox mode: `workspace` (default) or `off`\n\
+  --prod-permission-mode <MODE>      Permission mode: `auto`, `accept-edits`, or `bypass` (default)\n\
+  --prod-allow-domain <DOMAIN>       Allow HTTPS egress domain via HostEgressProxy (repeatable, e.g. `*.npmjs.org`)\n\
+  --prod-allow-preset <PRESET>       Allow ecosystem preset: `rust`, `node`, `python`, or `github` (repeatable)\n\
+  --prod-allow-advisory-proxy        Allow Windows advisory proxy fallback when loopback exemption is absent\n\
+  --prod-isolate-tools               Run built-in tools out-of-process via RemoteToolsPlugin + boundary.launcher()\n"
+}
+
 /// Structured runtime verification report recorded on eval outputs when `--prod-stack` is enabled.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProdStackReport {
@@ -289,111 +403,78 @@ pub struct ProdStackReport {
     pub proxy_stats: Option<ProxyStatsSnapshot>,
 }
 
-/// Active production-stack lifecycle guard for an evaluation [`App`].
+/// Active production-stack lifecycle handle for an evaluation [`App`].
 ///
-/// Holds the active [`ToolBoundary`] (including any attached host egress proxy), shuts it down
-/// cooperatively on [`Drop`], and cleans up any ephemeral session directory created on the
-/// caller's behalf.
+/// Wraps [`HostStackHandle`] from `elfin-host`: `SandboxPlugin` and ephemeral `session@1` cleanup
+/// run asynchronously in LIFO order during `app.close().await` (zero synchronous `Drop` I/O on
+/// Tokio worker threads).
 pub struct ProdStackGuard {
-    boundary: Arc<ToolBoundary>,
-    rbac_enforced: bool,
-    permission_mode: PermissionMode,
+    handle: HostStackHandle,
     context_service_required: bool,
-    session_enabled: bool,
-    ephemeral_session_dir: Option<PathBuf>,
 }
 
 impl ProdStackGuard {
     /// Snapshot the current [`ProdStackReport`] including live sandbox status and proxy counters.
     pub fn report(&self) -> ProdStackReport {
+        let host = self.handle.report();
         ProdStackReport {
             enabled: true,
-            rbac_enforced: self.rbac_enforced,
-            permission_mode: self.permission_mode.as_str().to_string(),
+            rbac_enforced: host.rbac_enforced,
+            permission_mode: host.permission_mode.as_str().to_string(),
             context_service_required: self.context_service_required,
-            session_enabled: self.session_enabled,
-            sandbox_status: self.boundary.status_report(),
-            proxy_stats: self.boundary.proxy_stats(),
+            session_enabled: host.session_enabled,
+            sandbox_status: host.sandbox_status,
+            proxy_stats: host.proxy_stats,
         }
     }
 
     /// Snapshot the active [`SandboxStatusReport`].
     pub fn sandbox_status(&self) -> SandboxStatusReport {
-        self.boundary.status_report()
+        self.handle.sandbox_status()
     }
 
     /// Borrow the active [`ToolBoundary`].
     pub fn boundary(&self) -> &ToolBoundary {
-        &self.boundary
+        &self.handle.boundary
+    }
+
+    /// Borrow the underlying [`HostStackHandle`].
+    pub fn host_handle(&self) -> &HostStackHandle {
+        &self.handle
+    }
+
+    /// Idempotently remove the ephemeral session directory off the Tokio executor via
+    /// [`HostStackHandle::cleanup_ephemeral_session`].
+    pub async fn cleanup_ephemeral_session(&self) {
+        self.handle.cleanup_ephemeral_session().await;
     }
 }
 
-impl Drop for ProdStackGuard {
-    fn drop(&mut self) {
-        self.boundary.shutdown();
-        if let Some(dir) = self.ephemeral_session_dir.take() {
-            let _ = std::fs::remove_dir_all(&dir);
-        }
-    }
-}
-
-fn build_egress_policy(options: &ProdStackOptions) -> Result<EgressProxyPolicy, String> {
-    let mut policy = EgressProxyPolicy::new();
-    for raw_preset in &options.allow_presets {
-        let preset = parse_prod_preset(raw_preset)?;
-        policy = policy.with_preset(preset);
-    }
-    policy = policy.with_allowed_domains(options.allow_domains.iter().cloned());
-    policy
-        .validate()
-        .map_err(|e| format!("invalid prod-stack egress proxy policy: {e}"))?;
-    Ok(policy)
-}
-
-fn create_ephemeral_session_dir_sync() -> std::io::Result<PathBuf> {
+fn next_ephemeral_session_dir() -> PathBuf {
     let seq = PROD_SESSION_SEQ.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
+    std::env::temp_dir().join(format!(
         "elfin_eval_prod_sessions_{}_{seq}",
         std::process::id()
-    ));
-    std::fs::create_dir_all(&dir)?;
-    Ok(dir)
+    ))
 }
 
 /// Mount the full production security, sandbox, RBAC, permission, context, and session stack on
-/// `app` with parity to `elfin-cli` (`crates/cli/src/app.rs`).
-///
-/// Layers mounted:
-/// 1. L1 Corin service/method RBAC (`build_default_method_allow_list()`).
-/// 2. L3 `ToolBoundary` OS sandbox (`open_in_place` or `open_in_place_with_proxy` when domains or
-///    presets are configured; `unconfined` when `sandbox_mode == Off`).
-/// 3. Optional persistent `session@1` (`SessionPlugin`) when `options.enable_session` is `true`
-///    (uses `extra_session_dir` if supplied, otherwise creates a temp dir outside `workspace`).
-/// 4. `tools@1` (`ToolsPlugin` wired with `boundary.shell_sandbox()`).
-/// 5. `approval@1` (`SessionApprovalPlugin`, mounted if not already present on `app`).
-/// 6. L2 `permission@1` (`PermissionPlugin`) + host-level `PermissionCallInterceptor`.
-/// 7. `context@1` (`ContextPlugin`).
+/// `app` by delegating directly to [`elfin_host::mount_host_stack`].
 pub async fn mount_prod_stack_on_app(
     app: &App,
     workspace: &Path,
     options: &ProdStackOptions,
-    mut tools_config: ToolsPluginConfig,
+    tools_config: ToolsPluginConfig,
     extra_session_dir: Option<PathBuf>,
 ) -> Result<ProdStackGuard, String> {
     options.validate()?;
 
-    let ws_owned = workspace.to_path_buf();
-    let canonical_ws = run_blocking_io(CancelToken::new(), move |_| {
-        std::fs::canonicalize(&ws_owned).unwrap_or(ws_owned)
-    })
-    .await
-    .map_err(|e| format!("canonicalize prod-stack workspace: {e}"))?;
-    let canonical_ws_str = canonical_ws.to_string_lossy().into_owned();
+    let proxy_policy = resolve_proxy_policy(&options.allow_domains, &options.allow_presets, &[])
+        .map_err(|e| format!("invalid prod-stack egress proxy policy: {e}"))?;
 
-    // L3: Open OS sandbox boundary (with optional fiber-scoped HostEgressProxy).
-    let boundary = match options.sandbox_mode {
+    let sandbox = match options.sandbox_mode {
         SandboxModeKind::InPlaceWorkspace => {
-            let sandbox_cfg = InPlaceSandboxConfig::new(canonical_ws.clone())
+            let sandbox_cfg = InPlaceSandboxConfig::new(workspace.to_path_buf())
                 .with_extra_read_dirs(
                     tools_config
                         .extra_read_roots
@@ -403,111 +484,44 @@ pub async fn mount_prod_stack_on_app(
                 )
                 .with_extra_deny_paths(tools_config.extra_deny_paths.clone())
                 .with_allow_windows_advisory_proxy(options.allow_advisory_proxy);
-            if options.wants_egress_proxy() {
-                let policy = build_egress_policy(options)?;
-                ToolBoundary::open_in_place_with_proxy(sandbox_cfg, policy, app.root_fiber())
-                    .await
-                    .map_err(|e| format!("open prod-stack sandbox with proxy: {e}"))?
-            } else {
-                ToolBoundary::open_in_place(sandbox_cfg)
-                    .await
-                    .map_err(|e| format!("open prod-stack sandbox: {e}"))?
-            }
+            HostSandboxSpec::in_place(sandbox_cfg, proxy_policy)
         }
-        SandboxModeKind::Off => ToolBoundary::unconfined(),
+        SandboxModeKind::Off => HostSandboxSpec::Unconfined,
         SandboxModeKind::OfflineSnapshot => {
             return Err("prod-stack does not support offline_snapshot sandbox mode".to_string());
         }
     };
 
     let (session_dir, ephemeral_session_dir) = if options.enable_session {
-        let is_ephemeral = extra_session_dir.is_none();
-        let dir = run_blocking_io(CancelToken::new(), move |_| match extra_session_dir {
-            Some(dir) => std::fs::create_dir_all(&dir).map(|()| dir),
-            None => create_ephemeral_session_dir_sync(),
-        })
-        .await
-        .map_err(|e| format!("create prod-stack session dir: {e}"))?
-        .map_err(|e| format!("create prod-stack session dir: {e}"))?;
-        let ephem = is_ephemeral.then(|| dir.clone());
-        (Some(dir), ephem)
+        match extra_session_dir {
+            Some(dir) => (Some(dir), false),
+            None => (Some(next_ephemeral_session_dir()), true),
+        }
     } else {
-        (None, None)
+        (None, false)
     };
 
-    let boundary = Arc::new(boundary);
-    let boundary_for_dispose = Arc::clone(&boundary);
-    app.root.effect(move |_| {
-        Disposable::sync(move || {
-            boundary_for_dispose.shutdown();
-        })
-    });
-
-    let guard = ProdStackGuard {
-        boundary,
+    let host_cfg = HostStackConfig {
+        workspace: Some(workspace.to_path_buf()),
+        sandbox,
         rbac_enforced: true,
         permission_mode: options.permission_mode,
-        context_service_required: options.require_context_service,
-        session_enabled: session_dir.is_some(),
+        tools_config: Some(tools_config),
+        isolate_tools: options.isolate_tools,
+        mount_context: true,
+        session_dir,
         ephemeral_session_dir,
+        ..HostStackConfig::default()
     };
 
-    // L1: Default-deny service/method RBAC keyed on unforgeable CallerIdentity (ADR 0005).
-    set_method_allow_list_for(app, Some(build_default_method_allow_list()));
-
-    // Persistent `session@1` when enabled.
-    if let Some(dir) = session_dir {
-        app.plugin(
-            Arc::new(SessionPlugin::new()),
-            json!({ "data_dir": dir.to_string_lossy() }),
-        )
+    let handle = mount_host_stack(app, host_cfg)
         .await
-        .map_err(|e| format!("mount session@1: {e}"))?;
-    }
+        .map_err(|e| format!("mount prod-stack: {e}"))?;
 
-    // L3-wired `tools@1`.
-    tools_config.workspace_root = Some(canonical_ws_str.clone());
-    let mut tools_plugin = ToolsPlugin::new();
-    if let Some(sbx) = guard.boundary.shell_sandbox() {
-        tools_plugin = tools_plugin.with_shell_sandbox(sbx);
-    }
-    let tools_cfg_json = serde_json::to_value(&tools_config)
-        .map_err(|e| format!("serialize tools@1 config: {e}"))?;
-    app.plugin(Arc::new(tools_plugin), tools_cfg_json)
-        .await
-        .map_err(|e| format!("mount tools@1: {e}"))?;
-
-    // Fail-closed `approval@1` if caller did not pre-mount one (e.g. with pre-allowed rules).
-    if app.root.get(APPROVAL_SERVICE_KEY).is_none() {
-        app.plugin(
-            Arc::new(SessionApprovalPlugin::new(Arc::new(
-                SessionApprovalService::new(),
-            ))),
-            json!({}),
-        )
-        .await
-        .map_err(|e| format!("mount approval@1: {e}"))?;
-    }
-
-    // L2: `permission@1` policy plugin + host-level `PermissionCallInterceptor`.
-    let perm_plugin = Arc::new(PermissionPlugin::new());
-    let _ = app.add_call_interceptor(Arc::new(PermissionCallInterceptor::from_handle(
-        perm_plugin.service_handle(),
-    )));
-    let perm_cfg = json!({
-        "mode": options.permission_mode,
-        "workspace_root": canonical_ws_str,
-    });
-    app.plugin(Arc::clone(&perm_plugin) as Arc<dyn Plugin>, perm_cfg)
-        .await
-        .map_err(|e| format!("mount permission@1: {e}"))?;
-
-    // `context@1` context management plugin.
-    app.plugin(Arc::new(ContextPlugin::new()), json!({}))
-        .await
-        .map_err(|e| format!("mount context@1: {e}"))?;
-
-    Ok(guard)
+    Ok(ProdStackGuard {
+        handle,
+        context_service_required: options.require_context_service,
+    })
 }
 
 /// Apply production `engine@1` defaults matching `crates/cli/src/app.rs` when `--prod-stack` is
@@ -540,31 +554,36 @@ pub fn apply_prod_stack_engine_defaults(
     obj.insert("approval_mode".to_string(), json!("fail_closed_writes"));
 }
 
-/// Grant a session-scoped `Ask` rule on `permission@1` so eval cases explicitly testing
-/// `fail_closed_writes` still route write tool calls through `approval@1::decide` under
-/// `--prod-stack`.
+/// Grant session-scoped `Ask` rules on `permission@1` strictly for mutating/write tools
+/// ([`EVAL_FAIL_CLOSED_WRITE_TOOLS`]) so eval cases explicitly testing `fail_closed_writes` route
+/// write tool calls through `approval@1::decide` under `--prod-stack` without ever gating
+/// read-only tools (`read_file`, `search_files`, `list_dir`, `read_image`, `read_artifact`,
+/// `proc_poll`).
 pub async fn grant_eval_fail_closed_write_ask_rule(
     app: &App,
     session_id: &str,
 ) -> Result<(), String> {
-    PermissionContractClient::new(&app.root)
-        .grant_rule(GrantRuleRequest {
-            session_id: Some(session_id.to_string()),
-            rule: PermissionRule {
-                id: "eval-fail-closed-writes".to_string(),
-                effect: PermissionRuleEffect::Ask,
-                scope: PermissionScope::Session,
-                tool_pattern: "*".to_string(),
-                path_glob: None,
-                command_prefix: None,
-                source_pattern: None,
-                domain_glob: None,
-                reason: Some("eval case requires fail-closed write approval".to_string()),
-            },
-        })
-        .await
-        .map(|_| ())
-        .map_err(|e| format!("grant eval fail-closed ask rule: {e}"))
+    let client = PermissionContractClient::new(&app.root);
+    for tool in EVAL_FAIL_CLOSED_WRITE_TOOLS {
+        client
+            .grant_rule(GrantRuleRequest {
+                session_id: Some(session_id.to_string()),
+                rule: PermissionRule {
+                    id: format!("eval-fail-closed-writes-{tool}"),
+                    effect: PermissionRuleEffect::Ask,
+                    scope: PermissionScope::Session,
+                    tool_pattern: (*tool).to_string(),
+                    path_glob: None,
+                    command_prefix: None,
+                    source_pattern: None,
+                    domain_glob: None,
+                    reason: Some("eval case requires fail-closed write approval".to_string()),
+                },
+            })
+            .await
+            .map_err(|e| format!("grant eval fail-closed ask rule for `{tool}`: {e}"))?;
+    }
+    Ok(())
 }
 
 /// Aggregate per-case/per-task [`ProdStackReport`] snapshots into one suite-level summary.

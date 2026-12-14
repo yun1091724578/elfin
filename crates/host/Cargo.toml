@@ -1,0 +1,24 @@
+[package]
+name = "elfin-host"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Shared Tier-3 host composition stack (L1 RBAC, L2 permission/approval, L3 OS sandbox, tools, context, session) for Elfin"
+
+[dependencies]
+elfin-ir.workspace = true
+elfin-fs.workspace = true
+elfin-contracts.workspace = true
+elfin-context.workspace = true
+elfin-permission.workspace = true
+elfin-tools.workspace = true
+elfin-session.workspace = true
+elfin-sandbox.workspace = true
+corin.workspace = true
+corin-process.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

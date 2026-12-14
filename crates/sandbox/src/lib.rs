@@ -6,34 +6,41 @@
 pub mod admin;
 mod batch;
 pub mod command;
+pub mod error;
 mod fetch;
 mod files;
 pub mod inplace;
 mod journal;
+pub mod plugin;
 pub mod proxy;
 mod review;
 mod snapshot;
 mod status;
 mod worker;
 
+pub use error::SandboxError;
 pub use inplace::{
-    build_bwrap_args, cleanup_workspace_acls, enable_workspace_loopback_exemption,
-    is_workspace_loopback_exempt, parse_loopback_listen_addr, render_sbpl_profile,
+    build_bwrap_args, cleanup_workspace_acls, cleanup_workspace_acls_with_extra_denies,
+    enable_workspace_loopback_exemption, inspect_workspace_git, is_workspace_loopback_exempt,
+    parse_loopback_listen_addr, render_sbpl_profile, validate_workspace_root,
     workspace_appcontainer_sid_string, BwrapLaunchSpec, InPlaceSandboxConfig,
-    InPlaceWorkspaceSandbox, SeatbeltPolicySpec, SensitivePathScanner, SensitiveTarget,
-    SensitiveTargetKind, ToolchainDiscovery, ToolchainDiscoveryInputs, BWRAP_BINARY,
-    BWRAP_PROXY_SOCKET_MOUNT, DEFAULT_INPLACE_MAX_PROCESSES, DEFAULT_INPLACE_MEMORY_LIMIT_BYTES,
-    SANDBOX_EXEC_BINARY,
+    InPlaceWorkspaceSandbox, SeatbeltPolicySpec, SensitivePathScanner, SensitiveScanResult,
+    SensitiveTarget, SensitiveTargetKind, ToolchainDiscovery, ToolchainDiscoveryInputs,
+    WorkspaceGitKind, BWRAP_BINARY, BWRAP_PROXY_SOCKET_MOUNT, DEFAULT_INPLACE_MAX_PROCESSES,
+    DEFAULT_INPLACE_MEMORY_LIMIT_BYTES, SANDBOX_EXEC_BINARY,
 };
+pub use plugin::{SandboxPlugin, SANDBOX_PLUGIN_NAME};
 pub use proxy::{
-    build_bridge_child_env, is_public_ip, is_public_ipv4, is_public_ipv6, redact_secret_variants,
-    rewrite_loopback_url_port, run_unix_proxy_bridge, validate_resolved_public_addrs,
+    build_bridge_child_env, is_public_ip, is_public_ipv4, is_public_ipv6, normalize_allow_domain,
+    parse_allow_preset, parse_credential_spec, redact_secret_variants, rewrite_loopback_url_port,
+    run_unix_proxy_bridge, validate_credential_spec, validate_resolved_public_addrs,
     BrokerEnvExport, BrokerEnvValue, BrokerRequest, BrokerResponse, BrokerTransportFuture,
     BrokerUpstreamRequest, BrokerUpstreamResponse, BrokerUpstreamTransport, CredentialBroker,
-    CredentialPreset, CredentialRoute, EgressProxyPolicy, HostEgressProxy, ProductionDnsResolver,
-    ProxyStatsSnapshot, ReqwestHttpsTransport, ResolveFuture, UpstreamResolver,
-    BROKER_LOCAL_HOST_SUFFIX, BROKER_REDACTED_MARKER, DEFAULT_BROKER_MAX_BODY_BYTES,
-    DEFAULT_PROXY_IDLE_TIMEOUT_SECS, DEFAULT_PROXY_MAX_CONCURRENCY, DEFAULT_PROXY_MAX_HEADER_BYTES,
+    CredentialPreset, CredentialRoute, EgressProxyPolicy, HostEgressProxy, ParsedCredentialSpec,
+    ProductionDnsResolver, ProxyStatsSnapshot, ReqwestHttpsTransport, ResolveFuture,
+    UpstreamResolver, BROKER_LOCAL_HOST_SUFFIX, BROKER_REDACTED_MARKER,
+    DEFAULT_BROKER_MAX_BODY_BYTES, DEFAULT_PROXY_IDLE_TIMEOUT_SECS, DEFAULT_PROXY_MAX_CONCURRENCY,
+    DEFAULT_PROXY_MAX_HEADER_BYTES,
 };
 pub use worker::initialize;
 
@@ -45,7 +52,7 @@ use elfin_tools::{
     WORKER_BINARY_NAME,
 };
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 const MAX_PROCESSES: u32 = 32;
@@ -77,7 +84,7 @@ impl ToolBoundary {
 
     /// Backward-compatible constructor: `Some(root)` opens the offline snapshot sandbox,
     /// `None` returns [`ToolBoundary::unconfined`].
-    pub async fn open(root: Option<String>) -> Result<Self, String> {
+    pub async fn open(root: Option<String>) -> Result<Self, SandboxError> {
         match root {
             Some(dir) => Self::open_offline(dir).await,
             None => Ok(Self::unconfined()),
@@ -86,17 +93,15 @@ impl ToolBoundary {
 
     /// Open and preflight the default in-place workspace OS sandbox (`windows-appcontainer` /
     /// `linux-bwrap` / `macos-seatbelt`).
-    pub async fn open_in_place(config: InPlaceSandboxConfig) -> Result<Self, String> {
+    pub async fn open_in_place(config: InPlaceSandboxConfig) -> Result<Self, SandboxError> {
         let sandbox = corin::core::run_blocking_io(
             corin::core::CancelToken::new(),
-            move |_| -> Result<_, String> {
-                InPlaceWorkspaceSandbox::open(config)
-                    .map(Arc::new)
-                    .map_err(|e| format!("cannot open in-place workspace sandbox: {e}"))
+            move |_| -> Result<_, SandboxError> {
+                InPlaceWorkspaceSandbox::open(config).map(Arc::new)
             },
         )
         .await
-        .map_err(|e| e.to_string())??;
+        .map_err(|e| SandboxError::Io(std::io::Error::other(e.to_string())))??;
         Ok(Self {
             backend: BoundaryBackend::InPlace(sandbox),
             proxy: None,
@@ -112,23 +117,43 @@ impl ToolBoundary {
         mut config: InPlaceSandboxConfig,
         proxy_policy: EgressProxyPolicy,
         fiber: Arc<Fiber>,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, SandboxError> {
         #[cfg(unix)]
         let unix_sock_dir = {
-            use std::sync::atomic::{AtomicU64, Ordering};
-            static PROXY_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
-            let seq = PROXY_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
             if config.proxy_bridge_binary.is_none() {
                 config.proxy_bridge_binary = std::env::current_exe().ok();
             }
-            Some(std::env::temp_dir().join(format!("elfin-proxy-{}-{seq}", std::process::id())))
+            let dir = corin::core::run_blocking_io(corin::core::CancelToken::new(), |_| {
+                elfin_fs::create_unique_private_dir_with_rng(
+                    &std::env::temp_dir(),
+                    "elfin-proxy",
+                    inplace::policy::random_hex_128_unix,
+                )
+            })
+            .await
+            .map_err(|e| SandboxError::ProxyStartup(e.to_string()))?
+            .map_err(|e| SandboxError::ProxyStartup(e.to_string()))?;
+            Some(dir)
         };
         #[cfg(not(unix))]
-        let unix_sock_dir: Option<std::path::PathBuf> = None;
+        let unix_sock_dir: Option<PathBuf> = None;
 
-        let proxy = HostEgressProxy::start(proxy_policy, fiber, unix_sock_dir.as_deref())
+        let proxy = match HostEgressProxy::start(proxy_policy, fiber, unix_sock_dir.as_deref())
             .await
-            .map_err(|e| format!("cannot start host egress proxy: {e}"))?;
+        {
+            Ok(p) => p,
+            Err(e) => {
+                #[cfg(unix)]
+                if let Some(dir) = unix_sock_dir {
+                    let _ =
+                        corin::core::run_blocking_io(corin::core::CancelToken::new(), move |_| {
+                            let _ = std::fs::remove_dir_all(&dir);
+                        })
+                        .await;
+                }
+                return Err(SandboxError::ProxyStartup(e.to_string()));
+            }
+        };
 
         config.network_mode = SandboxNetworkMode::LoopbackProxy {
             listen_addr: proxy.listen_addr().to_string(),
@@ -140,14 +165,12 @@ impl ToolBoundary {
 
         let open_res = corin::core::run_blocking_io(
             corin::core::CancelToken::new(),
-            move |_| -> Result<_, String> {
-                InPlaceWorkspaceSandbox::open(config)
-                    .map(Arc::new)
-                    .map_err(|e| format!("cannot open in-place workspace sandbox: {e}"))
+            move |_| -> Result<_, SandboxError> {
+                InPlaceWorkspaceSandbox::open(config).map(Arc::new)
             },
         )
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| SandboxError::Io(std::io::Error::other(e.to_string())))
         .and_then(|inner| inner);
 
         match open_res {
@@ -163,23 +186,33 @@ impl ToolBoundary {
     }
 
     /// Open a pre-initialized offline snapshot sandbox directory.
-    pub async fn open_offline(root: String) -> Result<Self, String> {
+    pub async fn open_offline(root: String) -> Result<Self, SandboxError> {
         let (sandbox, digest) = corin::core::run_blocking_io(
             corin::core::CancelToken::new(),
-            move |_| -> Result<_, String> {
-                let home = OfflineSandbox::open(Path::new(&root))
-                    .map_err(|e| format!("cannot open offline sandbox: {e}"))?;
-                let digest = elfin_tools::remote::wire::sha256_file_hex(&worker::trusted_worker()?)
-                    .map_err(|e| e.to_string())?;
+            move |_| -> Result<_, SandboxError> {
+                let home = OfflineSandbox::open(Path::new(&root)).map_err(|e| {
+                    SandboxError::InvalidConfig(format!("cannot open offline sandbox: {e}"))
+                })?;
+                let worker_path = worker::trusted_worker().map_err(SandboxError::InvalidConfig)?;
+                let digest = elfin_fs::sha256_file_hex(&worker_path)?;
                 Ok((Arc::new(home), digest))
             },
         )
         .await
-        .map_err(|e| e.to_string())??;
+        .map_err(|e| SandboxError::Io(std::io::Error::other(e.to_string())))??;
         Ok(Self {
             backend: BoundaryBackend::Offline { sandbox, digest },
             proxy: None,
         })
+    }
+
+    /// Dynamically register an additional read-only directory for in-place sandboxes (no-op for
+    /// offline or unconfined boundaries).
+    pub fn ensure_extra_read_dir(&self, dir: &Path) -> Result<bool, SandboxError> {
+        match &self.backend {
+            BoundaryBackend::InPlace(sbx) => sbx.ensure_extra_read_dir(dir),
+            BoundaryBackend::Offline { .. } | BoundaryBackend::Unconfined => Ok(false),
+        }
     }
 
     /// Snapshot runtime counters from the attached [`HostEgressProxy`], if active.
@@ -286,6 +319,35 @@ impl ToolBoundary {
                     .iter()
                     .map(|p| p.to_string_lossy().into_owned())
                     .collect();
+                if !sbx.config().proxy_env_vars.is_empty() {
+                    for (k, _) in &sbx.config().proxy_env_vars {
+                        if !config
+                            .tools
+                            .shell_env_allowlist
+                            .iter()
+                            .any(|existing| existing.eq_ignore_ascii_case(k))
+                        {
+                            config.tools.shell_env_allowlist.push(k.clone());
+                        }
+                    }
+                    if !config
+                        .tools
+                        .shell_env_allowlist
+                        .iter()
+                        .any(|existing| existing == "ELFIN_BROKER_*")
+                    {
+                        config
+                            .tools
+                            .shell_env_allowlist
+                            .push("ELFIN_BROKER_*".to_string());
+                    }
+                }
+                if let Some(worker_bin) = resolve_inplace_worker_candidate() {
+                    if let Some(parent) = worker_bin.parent() {
+                        let _ = sbx.ensure_extra_read_dir(parent);
+                    }
+                    config.worker_path = Some(worker_bin.to_string_lossy().into_owned());
+                }
             }
             BoundaryBackend::Unconfined => {}
         }
@@ -349,6 +411,20 @@ impl ToolBoundary {
                         if server.cwd.is_none() {
                             server.cwd = Some(sbx.workspace_root().to_string_lossy().into_owned());
                         }
+                        if let Some(sbx_procs) = sbx.config().active_process_limit {
+                            server.active_process_limit = Some(
+                                server
+                                    .active_process_limit
+                                    .map_or(sbx_procs, |v| v.min(sbx_procs)),
+                            );
+                        }
+                        if let Some(sbx_mem) = sbx.config().memory_limit_bytes {
+                            server.job_memory_limit_bytes = Some(
+                                server
+                                    .job_memory_limit_bytes
+                                    .map_or(sbx_mem, |v| v.min(sbx_mem)),
+                            );
+                        }
                     }
                     McpToolsService::with_launcher(
                         servers,
@@ -369,4 +445,30 @@ impl Drop for ToolBoundary {
     fn drop(&mut self) {
         self.shutdown();
     }
+}
+
+fn resolve_inplace_worker_candidate() -> Option<PathBuf> {
+    for env_key in ["ELFIN_TOOLS_WORKER_BIN", "CORIN_TOOLS_WORKER_BIN"] {
+        if let Some(val) = std::env::var_os(env_key).filter(|v| !v.is_empty()) {
+            let p = PathBuf::from(val);
+            if p.is_file() {
+                return Some(p.canonicalize().unwrap_or(p));
+            }
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let direct = dir.join(WORKER_BINARY_NAME);
+            if direct.is_file() {
+                return Some(direct.canonicalize().unwrap_or(direct));
+            }
+            if let Some(parent) = dir.parent() {
+                let up = parent.join(WORKER_BINARY_NAME);
+                if up.is_file() {
+                    return Some(up.canonicalize().unwrap_or(up));
+                }
+            }
+        }
+    }
+    None
 }

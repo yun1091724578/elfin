@@ -21,6 +21,12 @@ impl FileLockGuard {
     }
 }
 
+/// Outcome of acquiring a bounded-timeout exclusive lock during directory scanning.
+pub(crate) enum BoundedLockOutcome {
+    Acquired(FileLockGuard),
+    TimedOut,
+}
+
 /// Acquire an exclusive cross-process OS lock on `lock_path`, polling cooperatively against
 /// `cancel` when another process or store instance holds the lock.
 pub(crate) fn acquire_exclusive_lock(
@@ -43,6 +49,29 @@ pub(crate) fn acquire_exclusive_lock(
                 path.display()
             )),
         })
+}
+
+/// Acquire an exclusive cross-process OS lock on `lock_path` with a bounded `timeout`, polling
+/// cooperatively against `cancel`.
+///
+/// Returns `Ok(BoundedLockOutcome::TimedOut)` if another owner holds the lock past `timeout`,
+/// allowing directory scans to isolate and skip stalled entries without blocking indefinitely.
+pub(crate) fn acquire_exclusive_lock_bounded(
+    lock_path: &Path,
+    timeout: Duration,
+    cancel: &CancelToken,
+) -> SessionStoreResult<BoundedLockOutcome> {
+    match elfin_fs::FileLockGuard::acquire_blocking(lock_path, timeout, || cancel.is_cancelled()) {
+        Ok(guard) => Ok(BoundedLockOutcome::Acquired(FileLockGuard(guard))),
+        Err(LockAcquireError::Timeout { .. }) => Ok(BoundedLockOutcome::TimedOut),
+        Err(LockAcquireError::Cancelled) => Err(SessionStoreError::Cancelled(
+            "session lock acquisition cancelled".to_string(),
+        )),
+        Err(LockAcquireError::Io { path, source }) => Err(SessionStoreError::Io(format!(
+            "lock session file `{}` failed: {source}",
+            path.display()
+        ))),
+    }
 }
 
 #[cfg(test)]

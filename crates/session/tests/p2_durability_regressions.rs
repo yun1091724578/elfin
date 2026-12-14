@@ -647,3 +647,142 @@ fn recovery_state_persists_across_turns_reloads_vacuums_forks_and_legacy_journal
         .expect("cleared");
     assert!(cleared.recovery.is_empty());
 }
+
+#[test]
+fn lock_wait_honors_cooperative_cancellation() {
+    let dir = TempDir::new("lock_cancel");
+    let cfg = SessionPluginConfig::new(dir.path().to_string_lossy()).with_fsync(false);
+    let (s1, s2) = (
+        JsonlSessionStore::open(&cfg).unwrap(),
+        JsonlSessionStore::open(&cfg).unwrap(),
+    );
+    let lock_path = s1.session_path("held-sess").with_extension("lock");
+    let _held =
+        elfin_fs::FileLockGuard::acquire_blocking(&lock_path, std::time::Duration::MAX, || false)
+            .unwrap();
+    let cancel = CancelToken::new();
+    let trigger = cancel.clone();
+    let handle = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        trigger.cancel();
+    });
+    let err = s2.load_with_cancel("held-sess", &cancel).unwrap_err();
+    handle.join().unwrap();
+    assert!(matches!(err, SessionStoreError::Cancelled(_)), "{err:?}");
+    drop(_held);
+}
+
+#[test]
+fn resilient_directory_scan_isolates_corrupt_and_mismatched_files_while_direct_load_fails_closed() {
+    use std::collections::HashSet;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let dir = TempDir::new("resilient_scan");
+    let cfg = SessionPluginConfig::new(dir.path().to_string_lossy().into_owned()).with_fsync(false);
+    let store = JsonlSessionStore::open(&cfg).expect("open store");
+
+    // 1. Seed 2 healthy sessions with distinct deterministic mtimes.
+    store
+        .append(
+            "healthy-old",
+            0,
+            SessionAppend {
+                messages: vec![elfin_ir::Message::user_text("old")],
+                ..Default::default()
+            },
+        )
+        .expect("append healthy-old");
+    store
+        .append(
+            "healthy-new",
+            0,
+            SessionAppend {
+                messages: vec![elfin_ir::Message::user_text("new")],
+                ..Default::default()
+            },
+        )
+        .expect("append healthy-new");
+    {
+        let old_f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(store.session_path("healthy-old"))
+            .unwrap();
+        old_f
+            .set_modified(UNIX_EPOCH + Duration::from_secs(1_700_000_000))
+            .unwrap();
+        let new_f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(store.session_path("healthy-new"))
+            .unwrap();
+        new_f
+            .set_modified(UNIX_EPOCH + Duration::from_secs(1_700_000_500))
+            .unwrap();
+    }
+
+    // 2. Plant corrupt & mismatched `sess_*.jsonl` files alongside the 2 healthy sessions.
+    std::fs::write(dir.path().join("sess_broken.jsonl"), b"{corrupt-not-jsonl").unwrap();
+    let broken_direct_path = store.session_path("broken");
+    std::fs::write(&broken_direct_path, b"corrupt-header-payload\n").unwrap();
+    let mismatch_path = store.session_path("mismatch-sess");
+    std::fs::write(
+        &mismatch_path,
+        b"{\"kind\":\"header\",\"v\":1,\"session_id\":\"other-id\"}\n",
+    )
+    .unwrap();
+
+    // 3. `list_sessions` and `session_count` keep working for healthy sessions & record diagnostics.
+    let listed = store
+        .list_sessions()
+        .expect("list_sessions must tolerate corrupt files");
+    assert_eq!(
+        listed,
+        vec!["healthy-new".to_string(), "healthy-old".to_string()]
+    );
+    assert_eq!(
+        store
+            .session_count()
+            .expect("session_count must tolerate corrupt files"),
+        2
+    );
+    assert!(
+        store.skipped_corrupt_scans() >= 6,
+        "expected >= 6 skipped corrupt scans across list+count, got {}",
+        store.skipped_corrupt_scans()
+    );
+    let warnings = store.take_scan_warnings();
+    assert!(!warnings.is_empty(), "expected diagnostic scan warnings");
+    assert!(
+        warnings.iter().any(|w| w.contains("sess_broken.jsonl")),
+        "warnings should mention sess_broken.jsonl: {warnings:?}"
+    );
+
+    // 4. `evict_idle` still evicts the oldest unprotected healthy session cleanly.
+    let protected: HashSet<String> = ["healthy-new".to_string()].into_iter().collect();
+    assert!(
+        store
+            .evict_idle(&protected)
+            .expect("evict_idle must tolerate corrupt files"),
+        "expected healthy-old to be evicted"
+    );
+    assert_eq!(
+        store.list_sessions().expect("list after evict"),
+        vec!["healthy-new".to_string()]
+    );
+    assert_eq!(store.session_count().expect("count after evict"), 1);
+
+    // 5. Direct `load` of corrupt / mismatched sessions STILL fails explicitly with `Corrupt`.
+    let err_broken = store
+        .load("broken")
+        .expect_err("direct load of corrupt session must fail closed");
+    assert!(
+        matches!(err_broken, SessionStoreError::Corrupt(_)),
+        "expected Corrupt for `broken`, got {err_broken:?}"
+    );
+    let err_mismatch = store
+        .load("mismatch-sess")
+        .expect_err("direct load of mismatched session must fail closed");
+    assert!(
+        matches!(err_mismatch, SessionStoreError::Corrupt(_)),
+        "expected Corrupt for `mismatch-sess`, got {err_mismatch:?}"
+    );
+}

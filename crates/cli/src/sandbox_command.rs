@@ -1,258 +1,17 @@
 //! Parse CLI flags into typed sandbox operations and validate Phase 3B egress/broker CLI specs.
-use elfin_ir::{
-    extract_safe_https_host, is_safe_https_default_origin, SandboxModeKind, SandboxNetworkMode,
-};
+use elfin_ir::{SandboxModeKind, SandboxNetworkMode};
 pub use elfin_sandbox::command::{Action, SandboxCommand};
 use elfin_sandbox::command::{Group, Operation};
-use elfin_sandbox::{is_public_ip, CredentialPreset};
+pub use elfin_sandbox::{
+    normalize_allow_domain, parse_credential_spec, validate_credential_spec, ParsedCredentialSpec,
+};
+use std::borrow::Cow;
 use std::ffi::{OsStr, OsString};
-use std::net::IpAddr;
 use std::path::PathBuf;
 
-const MAX_ROUTE_ID_LEN: usize = 32;
-
-/// Parsed syntax of one `--sandbox-credential <spec>` argument (holds ONLY the env var name,
-/// never the real secret value).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ParsedCredentialSpec {
-    Preset {
-        preset: CredentialPreset,
-        env_var: String,
-    },
-    Explicit {
-        id: String,
-        origin: String,
-        env_var: String,
-        auth_header: String,
-        auth_prefix: String,
-    },
-}
-
-fn is_valid_hostname_label(label: &str) -> bool {
-    !label.is_empty()
-        && label.len() <= 63
-        && !label.starts_with('-')
-        && !label.ends_with('-')
-        && label
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-}
-
-/// Normalize and validate one `--sandbox-allow-domain <domain>` value.
-///
-/// Accepts exact domains (`crates.io`) and single-leading-wildcard domains (`*.npmjs.org`),
-/// stripping the leading `*.` so the canonical base domain works with `EgressProxyPolicy`
-/// (`host_matches` matches exact host and subdomains without `*`). Rejects malformed,
-/// multi-wildcard, URL-like, or local hostnames fail-closed.
-pub fn normalize_allow_domain(raw: &str) -> Result<String, String> {
-    let trimmed = raw.trim().to_ascii_lowercase();
-    if trimmed.is_empty() {
-        return Err("--sandbox-allow-domain must not be empty".into());
-    }
-    let candidate = trimmed.strip_prefix("*.").unwrap_or(&trimmed);
-    if candidate.is_empty()
-        || candidate.len() > 253
-        || candidate.starts_with('.')
-        || candidate.ends_with('.')
-        || candidate.contains('*')
-        || candidate.contains("://")
-        || candidate.contains('/')
-        || candidate.contains(':')
-        || candidate.contains('@')
-        || candidate
-            .chars()
-            .any(|c| c.is_whitespace() || c.is_control())
-        || !candidate.split('.').all(is_valid_hostname_label)
-    {
-        return Err(format!(
-            "invalid --sandbox-allow-domain `{raw}` (expected domain like `crates.io` or `*.npmjs.org`)"
-        ));
-    }
-    if candidate == "localhost" || candidate.ends_with(".localhost") {
-        return Err(format!(
-            "invalid --sandbox-allow-domain `{raw}`: loopback/local domains are forbidden"
-        ));
-    }
-    if candidate.parse::<IpAddr>().is_ok() {
-        return Err(format!(
-            "invalid --sandbox-allow-domain `{raw}`: raw IP literals are not allowed"
-        ));
-    }
-    Ok(candidate.to_string())
-}
-
-/// Validate and canonicalize one `--sandbox-allow-preset <name>` value.
+/// Validate and canonicalize one `--sandbox-allow-preset <name>` value via `elfin_sandbox`.
 pub fn parse_allow_preset(raw: &str) -> Result<String, String> {
-    CredentialPreset::parse(raw)
-        .map(|p| p.as_str().to_string())
-        .ok_or_else(|| {
-            format!(
-                "invalid --sandbox-allow-preset `{raw}` (expected: rust, node, python, or github)"
-            )
-        })
-}
-
-fn is_valid_route_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= MAX_ROUTE_ID_LEN
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
-}
-
-fn is_valid_env_var_name(name: &str) -> bool {
-    !name.is_empty()
-        && !name.as_bytes()[0].is_ascii_digit()
-        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-}
-
-fn is_http_token_byte(b: u8) -> bool {
-    matches!(
-        b,
-        b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_'
-            | b'`' | b'|' | b'~' | b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z'
-    )
-}
-
-fn validate_auth_header(header: &str) -> Result<(), String> {
-    if header.is_empty() || header.len() > 128 || !header.bytes().all(is_http_token_byte) {
-        return Err(format!("invalid --sandbox-credential header `{header}`"));
-    }
-    let lower = header.to_ascii_lowercase();
-    if matches!(
-        lower.as_str(),
-        "connection"
-            | "keep-alive"
-            | "proxy-authenticate"
-            | "proxy-authorization"
-            | "te"
-            | "trailer"
-            | "transfer-encoding"
-            | "upgrade"
-            | "host"
-            | "content-length"
-    ) {
-        return Err(format!(
-            "invalid --sandbox-credential header `{header}`: hop-by-hop or framing headers are forbidden"
-        ));
-    }
-    Ok(())
-}
-
-pub(crate) fn parse_credential_spec(raw: &str) -> Result<ParsedCredentialSpec, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err("--sandbox-credential must not be empty".into());
-    }
-    if let Some((id_raw, rhs)) = trimmed.split_once('=') {
-        let id = id_raw.trim().to_ascii_lowercase();
-        if !is_valid_route_id(&id) {
-            return Err(format!(
-                "invalid --sandbox-credential route id `{id_raw}` (expected [a-z0-9_-]{{1,32}})"
-            ));
-        }
-        let Some((origin_raw, tail)) = rhs.rsplit_once('@') else {
-            return Err(format!(
-                "invalid --sandbox-credential `{raw}` (expected `<id>=<https://origin>@<ENV_VAR>[:<header>[:<scheme>]]`)"
-            ));
-        };
-        let origin = origin_raw.trim();
-        if origin.contains('?') || origin.contains('#') || !is_safe_https_default_origin(origin) {
-            return Err(format!(
-                "invalid --sandbox-credential origin `{origin}`: must be a safe default https:// origin on port 443 without userinfo, query, fragment, or local host"
-            ));
-        }
-        let host = extract_safe_https_host(origin).ok_or_else(|| {
-            format!(
-                "invalid --sandbox-credential origin `{origin}`: cannot extract safe HTTPS host"
-            )
-        })?;
-        let host_unbracketed = host
-            .strip_prefix('[')
-            .and_then(|s| s.strip_suffix(']'))
-            .unwrap_or(&host);
-        if let Ok(ip) = host_unbracketed.parse::<IpAddr>() {
-            if !is_public_ip(ip) {
-                return Err(format!(
-                    "invalid --sandbox-credential origin `{origin}`: non-public IP literal {ip} is forbidden"
-                ));
-            }
-        }
-
-        let parts: Vec<&str> = tail.split(':').collect();
-        if parts.len() > 3 {
-            return Err(format!(
-                "invalid --sandbox-credential `{raw}`: expected `<ENV_VAR>[:<header>[:<scheme>]]`"
-            ));
-        }
-        let env_var = parts[0].trim();
-        if !is_valid_env_var_name(env_var) {
-            return Err(format!(
-                "invalid --sandbox-credential env var `{env_var}` (expected [A-Za-z_][A-Za-z0-9_]*)"
-            ));
-        }
-        let auth_header = if parts.len() >= 2 {
-            let h = parts[1].trim();
-            validate_auth_header(h)?;
-            h.to_string()
-        } else {
-            "authorization".to_string()
-        };
-        let auth_prefix = if parts.len() == 3 {
-            let scheme = parts[2].trim();
-            if scheme.contains(['\r', '\n', '\0']) {
-                return Err(
-                    "invalid --sandbox-credential scheme: CR, LF, and NUL are forbidden".into(),
-                );
-            }
-            if scheme.is_empty() {
-                String::new()
-            } else {
-                format!("{scheme} ")
-            }
-        } else {
-            "Bearer ".to_string()
-        };
-
-        Ok(ParsedCredentialSpec::Explicit {
-            id,
-            origin: origin.trim_end_matches('/').to_string(),
-            env_var: env_var.to_string(),
-            auth_header,
-            auth_prefix,
-        })
-    } else {
-        let Some((preset_raw, env_raw)) = trimmed.split_once('@') else {
-            return Err(format!(
-                "invalid --sandbox-credential `{raw}` (expected `<preset>@<ENV_VAR>` or `<id>=<https://origin>@<ENV_VAR>[:<header>[:<scheme>]]`)"
-            ));
-        };
-        if env_raw.contains('@') {
-            return Err(format!(
-                "invalid --sandbox-credential `{raw}`: unexpected extra `@`"
-            ));
-        }
-        let preset = CredentialPreset::parse(preset_raw).ok_or_else(|| {
-            format!(
-                "unknown --sandbox-credential preset `{preset_raw}` (expected: rust, node/npm, python/pypi, or github)"
-            )
-        })?;
-        let env_var = env_raw.trim();
-        if !is_valid_env_var_name(env_var) {
-            return Err(format!(
-                "invalid --sandbox-credential env var `{env_var}` (expected [A-Za-z_][A-Za-z0-9_]*)"
-            ));
-        }
-        Ok(ParsedCredentialSpec::Preset {
-            preset,
-            env_var: env_var.to_string(),
-        })
-    }
-}
-
-/// Validate `--sandbox-credential <spec>` syntax at CLI parse time (never reads host secrets yet).
-pub fn validate_credential_spec(raw: &str) -> Result<(), String> {
-    parse_credential_spec(raw).map(|_| ())
+    elfin_sandbox::parse_allow_preset(raw).map(|p| p.as_str().to_string())
 }
 
 /// Fail-closed validation for Phase 3B proxy/credential CLI flag combinations.
@@ -360,12 +119,42 @@ fn escape_terminal_unsafe_json_unicode(json: &str) -> String {
     out
 }
 
+/// Strip Windows verbatim `\\?\` prefixes on display path fields (`project`, `workspace`) in
+/// sandbox admin JSON output (e.g., `--sandbox-status`).
+fn normalize_display_paths(value: &serde_json::Value) -> Cow<'_, serde_json::Value> {
+    let Some(obj) = value.as_object() else {
+        return Cow::Borrowed(value);
+    };
+    let has_verbatim = ["project", "workspace"].iter().any(|key| {
+        obj.get(*key)
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|s| s.starts_with(r"\\?\"))
+    });
+    if !has_verbatim {
+        return Cow::Borrowed(value);
+    }
+    let mut cloned = obj.clone();
+    for key in ["project", "workspace"] {
+        if let Some(s) = cloned.get(key).and_then(serde_json::Value::as_str) {
+            if s.starts_with(r"\\?\") {
+                cloned.insert(
+                    key.to_string(),
+                    serde_json::Value::String(elfin_fs::strip_verbatim_prefix_str(s)),
+                );
+            }
+        }
+    }
+    Cow::Owned(serde_json::Value::Object(cloned))
+}
+
 pub fn format_output(value: &serde_json::Value, pretty: bool) -> String {
+    let normalized = normalize_display_paths(value);
+    let target = normalized.as_ref();
     if pretty {
-        let raw = serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string());
+        let raw = serde_json::to_string_pretty(target).unwrap_or_else(|_| target.to_string());
         escape_terminal_unsafe_json_unicode(&raw)
     } else {
-        value.to_string()
+        target.to_string()
     }
 }
 
@@ -432,9 +221,12 @@ pub(crate) fn parse(args: Vec<String>) -> Result<SandboxCommand, String> {
         operation,
     })
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use elfin_sandbox::CredentialPreset;
+
     #[test]
     fn mutation_requires_an_explicit_file_and_review_token() {
         for input in [
@@ -458,7 +250,7 @@ mod tests {
     }
 
     #[test]
-    fn format_output_pretty_prints_on_tty_and_stays_compact_for_pipes() {
+    fn format_output_pretty_prints_sanitizes_and_strips_windows_verbatim_prefix() {
         let val = serde_json::json!({"revision": 0, "token": "abc"});
         let compact = format_output(&val, false);
         assert!(!compact.contains('\n'));
@@ -474,8 +266,18 @@ mod tests {
             val
         );
 
-        // Terminal output (`pretty = true`) escapes Bidi overrides, Unicode Tags, and C1 controls
-        // as valid JSON `\uXXXX` escapes while remaining lossless JSON.
+        let status = serde_json::json!({
+            "snapshot": "ready",
+            "project": r"\\?\C:\Users\alice\repo",
+            "workspace": r"\\?\UNC\server\share\box\work",
+        });
+        for pretty_mode in [false, true] {
+            let rendered = format_output(&status, pretty_mode);
+            let parsed: serde_json::Value = serde_json::from_str(&rendered).unwrap();
+            assert_eq!(parsed["project"], r"C:\Users\alice\repo");
+            assert_eq!(parsed["workspace"], r"\\server\share\box\work");
+        }
+
         let dirty = serde_json::json!({
             "diff": "safe\u{202E}trojan\u{2066}iso\u{2069}\u{E0041}\u{009B}2J"
         });
@@ -512,38 +314,11 @@ mod tests {
     }
 
     #[test]
-    fn normalize_allow_domain_handles_exact_and_single_leading_wildcard() {
-        assert_eq!(normalize_allow_domain("crates.io").unwrap(), "crates.io");
+    fn delegated_domain_preset_and_credential_parsers_work_via_elfin_sandbox() {
         assert_eq!(normalize_allow_domain("*.npmjs.org").unwrap(), "npmjs.org");
-        assert_eq!(
-            normalize_allow_domain("  API.GitHub.COM ").unwrap(),
-            "api.github.com"
-        );
-        for bad in [
-            "",
-            "   ",
-            "*",
-            "*.",
-            "*.*.npmjs.org",
-            "foo.*.org",
-            ".crates.io",
-            "crates.io.",
-            "https://crates.io",
-            "crates.io:443",
-            "localhost",
-            "sub.localhost",
-            "127.0.0.1",
-            "8.8.8.8",
-        ] {
-            assert!(
-                normalize_allow_domain(bad).is_err(),
-                "expected error for `{bad}`"
-            );
-        }
-    }
-
-    #[test]
-    fn parse_credential_spec_supports_preset_and_explicit_forms() {
+        assert!(normalize_allow_domain("localhost").is_err());
+        assert_eq!(parse_allow_preset("cargo").unwrap(), "rust");
+        assert!(parse_allow_preset("unknown").is_err());
         assert_eq!(
             parse_credential_spec("github@GITHUB_TOKEN").unwrap(),
             ParsedCredentialSpec::Preset {
@@ -551,74 +326,7 @@ mod tests {
                 env_var: "GITHUB_TOKEN".to_string(),
             }
         );
-        assert_eq!(
-            parse_credential_spec("npm@NPM_TOKEN").unwrap(),
-            ParsedCredentialSpec::Preset {
-                preset: CredentialPreset::Node,
-                env_var: "NPM_TOKEN".to_string(),
-            }
-        );
-        assert_eq!(
-            parse_credential_spec("rust@CARGO_REGISTRY_TOKEN").unwrap(),
-            ParsedCredentialSpec::Preset {
-                preset: CredentialPreset::Rust,
-                env_var: "CARGO_REGISTRY_TOKEN".to_string(),
-            }
-        );
-        assert_eq!(
-            parse_credential_spec("custom=https://api.example.com@MY_TOKEN").unwrap(),
-            ParsedCredentialSpec::Explicit {
-                id: "custom".to_string(),
-                origin: "https://api.example.com".to_string(),
-                env_var: "MY_TOKEN".to_string(),
-                auth_header: "authorization".to_string(),
-                auth_prefix: "Bearer ".to_string(),
-            }
-        );
-        assert_eq!(
-            parse_credential_spec("anthropic=https://api.anthropic.com@ANTHROPIC_KEY:x-api-key:")
-                .unwrap(),
-            ParsedCredentialSpec::Explicit {
-                id: "anthropic".to_string(),
-                origin: "https://api.anthropic.com".to_string(),
-                env_var: "ANTHROPIC_KEY".to_string(),
-                auth_header: "x-api-key".to_string(),
-                auth_prefix: String::new(),
-            }
-        );
-        assert_eq!(
-            parse_credential_spec("svc=https://api.example.com:443@TOK:authorization:Token")
-                .unwrap(),
-            ParsedCredentialSpec::Explicit {
-                id: "svc".to_string(),
-                origin: "https://api.example.com:443".to_string(),
-                env_var: "TOK".to_string(),
-                auth_header: "authorization".to_string(),
-                auth_prefix: "Token ".to_string(),
-            }
-        );
-
-        for bad in [
-            "",
-            "unknown@TOK",
-            "github@",
-            "github@1BAD",
-            "bad/id=https://api.example.com@TOK",
-            "custom=http://api.example.com@TOK",
-            "custom=https://localhost@TOK",
-            "custom=https://127.0.0.1@TOK",
-            "custom=https://10.0.0.1@TOK",
-            "custom=https://api.example.com:8443@TOK",
-            "custom=https://user:pass@api.example.com@TOK",
-            "custom=https://api.example.com?x=1@TOK",
-            "custom=https://api.example.com@TOK:host",
-            "custom=https://api.example.com@TOK::Bearer",
-            "custom=https://api.example.com@TOK:a:b:c",
-        ] {
-            assert!(
-                parse_credential_spec(bad).is_err(),
-                "expected error for `{bad}`"
-            );
-        }
+        assert!(validate_credential_spec("custom=https://api.example.com@MY_TOKEN").is_ok());
+        assert!(validate_credential_spec("custom=http://api.example.com@TOK").is_err());
     }
 }

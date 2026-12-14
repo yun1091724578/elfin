@@ -15,6 +15,7 @@ pub mod catalog;
 pub mod context;
 pub mod engine;
 pub mod error;
+pub mod net;
 pub mod path_policy;
 pub mod permission;
 pub mod redact;
@@ -25,8 +26,7 @@ pub mod types;
 
 pub use catalog::{
     all_known_models, all_provider_presets, catalog, default_max_tokens_for_model,
-    extract_safe_https_host, host_matches, is_safe_https_default_origin, lookup_known_model,
-    lookup_provider_by_host, lookup_provider_by_model, lookup_provider_preset,
+    lookup_known_model, lookup_provider_by_host, lookup_provider_by_model, lookup_provider_preset,
     matches_official_host, parse_catalog_json, KnownModelSpec, ModelCatalog, ProviderPresetSpec,
 };
 pub use context::{
@@ -52,12 +52,17 @@ pub use engine::{
     SESSION_SERVICE_KEY, TOOLS_SERVICE_KEY,
 };
 pub use error::{EmptyResponseReason, ProviderError, ProviderErrorKind, Result, TimeoutPhase};
+pub use net::{
+    extract_safe_https_host, host_matches, is_loopback_host, is_loopback_url, is_public_ip,
+    is_public_ipv4, is_public_ipv6, is_safe_https_default_origin, is_valid_hostname,
+    is_valid_hostname_label, normalize_allow_domain,
+};
 pub use path_policy::{
     canonical_json_string, escape_xml_tags, has_ntfs_ads_colon, is_absolute_or_home_like_path,
     is_windows_reserved_device_name, normalize_lexical_path, path_glob_match,
     to_canonical_json_vec, wildcard_match, CanonicalJson, SensitivePathMatch,
     SensitivePathMatchKind, SensitivePathPolicy, BUILTIN_SENSITIVE_PATH_PATTERNS,
-    SAFE_ENV_TEMPLATE_FILENAMES,
+    HOME_SECRET_FILES, HOME_SECRET_SUBDIRS, SAFE_ENV_TEMPLATE_FILENAMES,
 };
 pub use permission::{
     ApprovalRequest, ApprovalResponse, ClearSessionRulesRequest, GrantRuleRequest,
@@ -66,7 +71,8 @@ pub use permission::{
     APPROVAL_SERVICE_KEY, PERMISSION_SERVICE_KEY,
 };
 pub use redact::{
-    redact_headers, redact_high_confidence_secrets, redact_secrets_in_text, redact_url,
+    redact_headers, redact_high_confidence_secrets, redact_known_secrets, redact_secrets_in_text,
+    redact_url,
 };
 pub use sandbox_types::{
     SandboxEnforcementLevel, SandboxModeKind, SandboxNetworkMode, SandboxStatusReport,
@@ -74,11 +80,11 @@ pub use sandbox_types::{
 pub use secret::{serialize_wire_opt, SecretString};
 pub use tool_result::{DeliverySnapshot, TestOutputSignal, ToolResultDetails};
 pub use types::{
-    now_ms, Api, AssistantMessage, AssistantMessageEvent, CacheRetention, ContentBlock, Context,
-    ImageContent, MaxTokensField, Message, Model, ModelCost, ModelRef, OpenAiCompat,
-    ReasoningEffort, RetryConfig, StopReason, ThinkingFormat, TimeoutConfig, ToolChoice,
-    ToolDefinition, ToolResultMessage, Usage, UsageCost, UserContent, WireModelSummary,
-    WireStreamOptions,
+    message_content_byte_size, messages_content_byte_size, now_ms, Api, AssistantMessage,
+    AssistantMessageEvent, CacheRetention, ContentBlock, Context, ImageContent, MaxTokensField,
+    Message, Model, ModelCost, ModelRef, OpenAiCompat, ReasoningEffort, RetryConfig, StopReason,
+    ThinkingFormat, TimeoutConfig, ToolChoice, ToolDefinition, ToolResultMessage, Usage, UsageCost,
+    UserContent, WireModelSummary, WireStreamOptions,
 };
 
 #[cfg(test)]

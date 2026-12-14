@@ -55,7 +55,7 @@ impl Default for EnginePolicies {
         Self {
             context: Arc::new(PassThroughContextPolicy),
             tool: Arc::new(AllowAllToolPolicy),
-            observers: vec![Arc::new(CorinEventObserver::default())],
+            observers: Vec::new(),
         }
     }
 }

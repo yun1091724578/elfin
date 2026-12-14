@@ -5,10 +5,12 @@ use corin_process::sandbox::launch_managed;
 use elfin_fs::{create_private_dir_all, open_private_create_new, strip_verbatim_prefix};
 use elfin_ir::{SandboxEnforcementLevel, SandboxModeKind, SandboxNetworkMode};
 use elfin_sandbox::{
-    build_bwrap_args, cleanup_workspace_acls, render_sbpl_profile, BwrapLaunchSpec,
-    InPlaceSandboxConfig, InPlaceWorkspaceSandbox, SeatbeltPolicySpec, SensitivePathScanner,
+    build_bwrap_args, cleanup_workspace_acls, cleanup_workspace_acls_with_extra_denies,
+    inspect_workspace_git, render_sbpl_profile, BwrapLaunchSpec, InPlaceSandboxConfig,
+    InPlaceWorkspaceSandbox, SandboxError, SeatbeltPolicySpec, SensitivePathScanner,
     SensitiveTarget, SensitiveTargetKind, ToolBoundary, ToolchainDiscovery,
-    ToolchainDiscoveryInputs, DEFAULT_INPLACE_MAX_PROCESSES, DEFAULT_INPLACE_MEMORY_LIMIT_BYTES,
+    ToolchainDiscoveryInputs, WorkspaceGitKind, DEFAULT_INPLACE_MAX_PROCESSES,
+    DEFAULT_INPLACE_MEMORY_LIMIT_BYTES,
 };
 use elfin_tools::ShellStdio;
 use std::ffi::OsString;
@@ -182,38 +184,120 @@ fn cross_platform_policy_scanner_toolchain_bwrap_and_seatbelt_smoke() {
     let fake_home = fixture.parent.join("fake_home");
     let fake_ssh = fake_home.join(".ssh");
     let fake_cargo = fake_home.join(".cargo");
-    create_private_dir_all(&fake_ssh).unwrap();
-    create_private_dir_all(&fake_cargo).unwrap();
+    let fake_cargo_bin = fake_cargo.join("bin");
+    let fake_cargo_registry = fake_cargo.join("registry");
+    let fake_poetry = fake_home.join(".poetry");
+    let fake_poetry_bin = fake_poetry.join("bin");
+    let fake_config = fake_home.join(".config");
+    let fake_appdata = fake_home.join("AppData/Roaming");
+    for d in [
+        &fake_ssh,
+        &fake_cargo_bin,
+        &fake_cargo_registry,
+        &fake_poetry_bin,
+        &fake_config,
+        &fake_appdata,
+    ] {
+        create_private_dir_all(d).unwrap();
+    }
     let discovered = ToolchainDiscovery::discover_from_inputs(ToolchainDiscoveryInputs {
         workspace_root: &fixture.workspace,
-        extra_read_dirs: &[fake_home.clone(), fake_ssh.clone()],
+        extra_read_dirs: &[
+            fixture.parent.clone(),
+            fake_home.clone(),
+            fake_ssh.clone(),
+            fake_cargo.clone(),
+            fake_poetry.clone(),
+            fake_config.clone(),
+            fake_appdata.clone(),
+        ],
         extra_deny_paths: &[],
         home_dir: Some(&fake_home),
         path_env: None,
-        env_roots: vec![fake_cargo.clone()],
+        env_roots: vec![fake_cargo.clone(), fake_poetry.clone()],
         local_app_data: None,
         app_data: None,
         skip_windows_system_roots: false,
     });
-    assert!(discovered
+    let canon = |p: &Path| strip_verbatim_prefix(&p.canonicalize().unwrap());
+    assert!(
+        discovered.contains(&canon(&fake_cargo_bin)),
+        "{discovered:?}"
+    );
+    assert!(
+        discovered.contains(&canon(&fake_cargo_registry)),
+        "{discovered:?}"
+    );
+    assert!(
+        discovered.contains(&canon(&fake_poetry_bin)),
+        "{discovered:?}"
+    );
+    // P1 #4 & #5: home ancestor, home root, .cargo root, .poetry root, .config, AppData, .ssh MUST all be blocked!
+    for forbidden in [
+        &fixture.parent,
+        &fake_home,
+        &fake_ssh,
+        &fake_cargo,
+        &fake_poetry,
+        &fake_config,
+        &fake_appdata,
+    ] {
+        assert!(
+            !discovered.contains(&canon(forbidden)),
+            "must reject {}: {discovered:?}",
+            forbidden.display()
+        );
+    }
+
+    // P1 #9: build/.env, dist/.env, explicit extra_deny_paths inside target/, and truncation flag.
+    create_private_dir_all(&fixture.workspace.join("build")).unwrap();
+    create_private_dir_all(&fixture.workspace.join("dist")).unwrap();
+    create_private_dir_all(&fixture.workspace.join("target/debug")).unwrap();
+    fs::write(fixture.workspace.join("build/.env"), "B=1").unwrap();
+    fs::write(fixture.workspace.join("dist/.env.prod"), "D=1").unwrap();
+    fs::write(fixture.workspace.join("target/debug/.env"), "SKIP=1").unwrap();
+    fs::write(
+        fixture.workspace.join("target/debug/explicit.key"),
+        "EXPLICIT=1",
+    )
+    .unwrap();
+    let deep_scanner = SensitivePathScanner::new(&["target/debug/explicit.key".to_string()]);
+    let full_scan = deep_scanner.scan(&fixture.workspace).unwrap();
+    assert!(!full_scan.truncated);
+    assert!(full_scan
+        .targets
         .iter()
-        .any(|p| p == &strip_verbatim_prefix(&fake_cargo.canonicalize().unwrap())));
-    assert!(!discovered
+        .any(|t| t.lexical_path.ends_with(Path::new("build").join(".env"))));
+    assert!(full_scan.targets.iter().any(|t| t
+        .lexical_path
+        .ends_with(Path::new("dist").join(".env.prod"))));
+    assert!(full_scan
+        .targets
         .iter()
-        .any(|p| p == &strip_verbatim_prefix(&fake_home.canonicalize().unwrap())));
-    assert!(!discovered
+        .any(|t| t.lexical_path.ends_with("explicit.key")));
+    assert!(!full_scan.targets.iter().any(|t| t
+        .lexical_path
+        .ends_with(Path::new("target").join("debug").join(".env"))));
+
+    let capped_scan = deep_scanner
+        .with_limits(12, 2)
+        .scan(&fixture.workspace)
+        .unwrap();
+    assert!(capped_scan.truncated);
+    assert!(capped_scan
+        .targets
         .iter()
-        .any(|p| p == &strip_verbatim_prefix(&fake_ssh.canonicalize().unwrap())));
+        .any(|t| t.lexical_path.ends_with("explicit.key")));
 
     // Verify Linux bwrap argv builder on all OSes.
     let bwrap_argv = build_bwrap_args(&BwrapLaunchSpec {
         workspace_root: PathBuf::from("/home/u/ws"),
-        workspace_git_dir_exists: true,
+        workspace_git: WorkspaceGitKind::Directory,
         private_tmp: PathBuf::from("/tmp/sbx/tmp"),
         denied_file_sentinel: PathBuf::from("/tmp/sbx/denied_file"),
         denied_dir_sentinel: PathBuf::from("/tmp/sbx/denied_dir"),
         home_dir: Some(PathBuf::from("/home/u")),
-        toolchain_dirs: vec![PathBuf::from("/home/u/.cargo")],
+        toolchain_dirs: vec![PathBuf::from("/home/u/.cargo/bin")],
         extra_read_dirs: Vec::new(),
         sensitive_targets: vec![SensitiveTarget {
             lexical_path: PathBuf::from("/home/u/ws/.env"),
@@ -235,7 +319,7 @@ fn cross_platform_policy_scanner_toolchain_bwrap_and_seatbelt_smoke() {
     // Verify macOS Seatbelt SBPL generator on all OSes.
     let sbpl = render_sbpl_profile(&SeatbeltPolicySpec {
         workspace_root: PathBuf::from("/Users/u/ws"),
-        workspace_git_dir_exists: true,
+        workspace_git: WorkspaceGitKind::Directory,
         private_tmp: PathBuf::from("/private/tmp/sbx"),
         home_dir: Some(PathBuf::from("/Users/u")),
         toolchain_dirs: vec![PathBuf::from("/Users/u/.cargo")],
@@ -695,7 +779,7 @@ async fn tool_boundary_open_in_place_and_unconfined_contract() {
     assert!(compat_none.shell_sandbox().is_none());
     assert_eq!(compat_none.status_report().mode, SandboxModeKind::Off);
 
-    // Non-loopback LoopbackProxy addresses must be rejected fail-closed on all platforms.
+    // Non-loopback LoopbackProxy addresses and unsafe workspace roots must fail closed.
     let fixture = TestWorkspace::new("boundary_async");
     let proxy_err = ToolBoundary::open_in_place(
         InPlaceSandboxConfig::new(fixture.workspace.clone()).with_network_mode(
@@ -707,7 +791,25 @@ async fn tool_boundary_open_in_place_and_unconfined_contract() {
     .await
     .err()
     .expect("non-loopback LoopbackProxy must fail closed");
-    assert!(proxy_err.contains("LoopbackProxy"), "{proxy_err}");
+    assert!(matches!(proxy_err, SandboxError::InvalidConfig(_)));
+    assert!(
+        proxy_err.to_string().contains("LoopbackProxy"),
+        "{proxy_err}"
+    );
+
+    // P1 #3: system temp dir and user home dir MUST be rejected with SandboxError::UnsafeWorkspaceRoot.
+    let tmp_err = ToolBoundary::open_in_place(InPlaceSandboxConfig::new(std::env::temp_dir()))
+        .await
+        .err()
+        .expect("system temp dir must be rejected as workspace_root");
+    assert!(tmp_err.is_unsafe_workspace_root(), "{tmp_err:?}");
+    if let Some(home) = elfin_fs::user_home_dir() {
+        let home_err = ToolBoundary::open_in_place(InPlaceSandboxConfig::new(home))
+            .await
+            .err()
+            .expect("user home dir must be rejected as workspace_root");
+        assert!(home_err.is_unsafe_workspace_root(), "{home_err:?}");
+    }
 
     #[cfg(windows)]
     {
@@ -722,6 +824,66 @@ async fn tool_boundary_open_in_place_and_unconfined_contract() {
         assert_eq!(report.backend, "windows-appcontainer");
         assert_eq!(report.enforcement, SandboxEnforcementLevel::Full);
     }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_appcontainer_protects_regular_file_git_worktree_readonly_and_cleans_extra_denies() {
+    let id = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+    let parent = std::env::temp_dir().join(format!(
+        "elfin_p35_win_gitfile_{}_{}",
+        std::process::id(),
+        id
+    ));
+    let _ = fs::remove_dir_all(&parent);
+    let ws = parent.join("worktree_ws");
+    create_private_dir_all(&ws).unwrap();
+    let ws = strip_verbatim_prefix(&ws.canonicalize().unwrap());
+
+    let git_pointer = "gitdir: ../.git/worktrees/feature-branch\n";
+    fs::write(ws.join(".git"), git_pointer).unwrap();
+    fs::write(ws.join("custom_secret.pem"), "PRIVATE_PEM_DATA\n").unwrap();
+    assert_eq!(inspect_workspace_git(&ws), WorkspaceGitKind::File);
+
+    let extra_denies = vec!["custom_secret.pem".to_string()];
+    let cfg = InPlaceSandboxConfig::new(ws.clone()).with_extra_deny_paths(extra_denies.clone());
+    let sandbox = Arc::new(
+        InPlaceWorkspaceSandbox::open(cfg).expect("open Windows AppContainer on worktree repo"),
+    );
+
+    // 1. Reading regular-file `.git` MUST succeed inside AppContainer.
+    let read_git = run_via_shell_boundary(&sandbox, &mut build_cmd(&ws, "type .git"));
+    assert!(
+        read_git.status.success() && read_git.stdout.contains("feature-branch"),
+        "reading regular-file .git must succeed; out={:?} err={:?}",
+        read_git.stdout,
+        read_git.stderr
+    );
+
+    // 2. Overwriting regular-file `.git` MUST fail at OS kernel layer.
+    let write_git = run_via_shell_boundary(&sandbox, &mut build_cmd(&ws, "echo pwned > .git"));
+    assert!(
+        !write_git.status.success(),
+        "overwriting regular-file .git must fail at OS kernel layer; out={:?} err={:?}",
+        write_git.stdout,
+        write_git.stderr
+    );
+    assert_eq!(fs::read_to_string(ws.join(".git")).unwrap(), git_pointer);
+
+    // 3. Reading custom_secret.pem MUST fail at OS kernel layer.
+    let read_pem = run_via_shell_boundary(&sandbox, &mut build_cmd(&ws, "type custom_secret.pem"));
+    assert!(
+        !read_pem.status.success() && !read_pem.stdout.contains("PRIVATE_PEM_DATA"),
+        "custom_secret.pem must be blocked"
+    );
+
+    drop(sandbox);
+    cleanup_workspace_acls_with_extra_denies(&ws, &extra_denies)
+        .expect("cleanup standing AppContainer ACEs including extra_deny_paths and .git file");
+    // Host user retains full write access to both `.git` and `custom_secret.pem`.
+    fs::write(ws.join(".git"), git_pointer).unwrap();
+    fs::write(ws.join("custom_secret.pem"), "UPDATED\n").unwrap();
+    let _ = fs::remove_dir_all(&parent);
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

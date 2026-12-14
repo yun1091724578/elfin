@@ -313,7 +313,7 @@ impl CliService {
             /settings base_url <url>         Set API base URL\n  \
             /settings api_key <key>          Set API key (or ${{ENV_VAR}})\n  \
             /settings model <id>             Set default model\n  \
-            /settings provider <name>        deepseek | openai | anthropic\n  \
+            /settings provider <name>        deepseek | openai | anthropic | openrouter | moonshot\n  \
             /settings api <wire>             openai-completions | openai-responses | anthropic-messages\n  \
             /settings clear_key              Clear saved api_key"
         )

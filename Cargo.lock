@@ -217,6 +217,7 @@ dependencies = [
  "elfin-contracts",
  "elfin-engine",
  "elfin-fs",
+ "elfin-host",
  "elfin-ir",
  "elfin-permission",
  "elfin-provider",
@@ -281,6 +282,7 @@ dependencies = [
  "elfin-context",
  "elfin-contracts",
  "elfin-engine",
+ "elfin-host",
  "elfin-ir",
  "elfin-permission",
  "elfin-provider",
@@ -297,6 +299,26 @@ dependencies = [
 [[package]]
 name = "elfin-fs"
 version = "0.1.0"
+
+[[package]]
+name = "elfin-host"
+version = "0.1.0"
+dependencies = [
+ "corin",
+ "corin-process",
+ "elfin-context",
+ "elfin-contracts",
+ "elfin-fs",
+ "elfin-ir",
+ "elfin-permission",
+ "elfin-sandbox",
+ "elfin-session",
+ "elfin-tools",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+]
 
 [[package]]
 name = "elfin-integration-tests"

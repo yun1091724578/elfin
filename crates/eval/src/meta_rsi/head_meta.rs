@@ -128,6 +128,38 @@ fn build_head_bench_messages() -> Vec<Message> {
     msgs
 }
 
+fn bench_context_view<'a>(
+    run_id: &'a str,
+    turn: u32,
+    sys_prompt: &'a str,
+    messages: &'a [Message],
+    checkpoint: &'a CompactionCheckpoint,
+    tools: &'a [ToolDefinition],
+    runtime: (&'a corin::core::Ctx, &'a CancelToken),
+) -> ContextView<'a> {
+    ContextView {
+        session_id: "head-bench",
+        run_id,
+        turn,
+        model_alias: Some("bench-model"),
+        model_context_window: None,
+        model_max_output_tokens: None,
+        model_reasoning: false,
+        summarizer_model: None,
+        system_prompt: Some(sys_prompt),
+        messages,
+        compaction_checkpoint: Some(checkpoint),
+        tools,
+        tool_choice: None,
+        compaction_level: 0,
+        usage_checkpoint: None,
+        strip_images: false,
+        strip_reasoning: false,
+        ctx: runtime.0,
+        cancel: runtime.1,
+    }
+}
+
 async fn verify_head_bench_semantics(
     policy: &DefaultContextPolicy,
     sys_prompt: &str,
@@ -187,23 +219,15 @@ async fn verify_head_bench_semantics(
     }
 
     let prepared = match policy
-        .prepare_context(ContextView {
-            session_id: "head-bench",
-            run_id: "hb-1",
-            turn: 30,
-            model_alias: Some("bench-model"),
-            model_context_window: None,
-            model_max_output_tokens: None,
-            system_prompt: Some(sys_prompt),
+        .prepare_context(bench_context_view(
+            "hb-1",
+            30,
+            sys_prompt,
             messages,
-            compaction_checkpoint: Some(checkpoint),
+            checkpoint,
             tools,
-            tool_choice: None,
-            compaction_level: 0,
-            usage_checkpoint: None,
-            ctx,
-            cancel,
-        })
+            (ctx, cancel),
+        ))
         .await
     {
         Ok(p) => p,
@@ -298,23 +322,15 @@ async fn verify_head_bench_semantics(
     )));
 
     let next = match policy
-        .prepare_context(ContextView {
-            session_id: "head-bench",
-            run_id: "hb-2",
-            turn: 31,
-            model_alias: Some("bench-model"),
-            model_context_window: None,
-            model_max_output_tokens: None,
-            system_prompt: Some(sys_prompt),
-            messages: &extended,
-            compaction_checkpoint: Some(checkpoint),
+        .prepare_context(bench_context_view(
+            "hb-2",
+            31,
+            sys_prompt,
+            &extended,
+            checkpoint,
             tools,
-            tool_choice: None,
-            compaction_level: 0,
-            usage_checkpoint: None,
-            ctx,
-            cancel,
-        })
+            (ctx, cancel),
+        ))
         .await
     {
         Ok(p) => p,
@@ -379,23 +395,15 @@ pub async fn run_head_benchmark() -> Result<HeadBenchReport, String> {
     for _ in 0..10 {
         std::hint::black_box(estimate_context_tokens(Some(sys_prompt), &messages, &tools));
         let prepared = match policy
-            .prepare_context(ContextView {
-                session_id: "head-bench",
-                run_id: "hb-warm",
-                turn: 30,
-                model_alias: Some("bench-model"),
-                model_context_window: None,
-                model_max_output_tokens: None,
-                system_prompt: Some(sys_prompt),
-                messages: &messages,
-                compaction_checkpoint: Some(&checkpoint),
-                tools: &tools,
-                tool_choice: None,
-                compaction_level: 0,
-                usage_checkpoint: None,
-                ctx: &app.root,
-                cancel: &cancel,
-            })
+            .prepare_context(bench_context_view(
+                "hb-warm",
+                30,
+                sys_prompt,
+                &messages,
+                &checkpoint,
+                &tools,
+                (&app.root, &cancel),
+            ))
             .await
         {
             Ok(prepared) => prepared,
@@ -423,23 +431,15 @@ pub async fn run_head_benchmark() -> Result<HeadBenchReport, String> {
         let t0 = Instant::now();
         for _ in 0..25 {
             let p = match policy
-                .prepare_context(ContextView {
-                    session_id: "head-bench",
-                    run_id: "hb-bench",
-                    turn: 30,
-                    model_alias: Some("bench-model"),
-                    model_context_window: None,
-                    model_max_output_tokens: None,
-                    system_prompt: Some(sys_prompt),
-                    messages: &messages,
-                    compaction_checkpoint: Some(&checkpoint),
-                    tools: &tools,
-                    tool_choice: None,
-                    compaction_level: 0,
-                    usage_checkpoint: None,
-                    ctx: &app.root,
-                    cancel: &cancel,
-                })
+                .prepare_context(bench_context_view(
+                    "hb-bench",
+                    30,
+                    sys_prompt,
+                    &messages,
+                    &checkpoint,
+                    &tools,
+                    (&app.root, &cancel),
+                ))
                 .await
             {
                 Ok(p) => p,
