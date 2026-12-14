@@ -15,6 +15,9 @@ use std::path::{Path, PathBuf};
 /// Pinned Bubblewrap binary path on Linux hosts (never resolved from `PATH`).
 pub const BWRAP_BINARY: &str = "/usr/bin/bwrap";
 
+/// In-sandbox mount path for the host egress proxy Unix domain socket under Linux `LoopbackProxy`.
+pub const BWRAP_PROXY_SOCKET_MOUNT: &str = "/tmp/elfin-proxy.sock";
+
 /// Declarative launch specification translated into `/usr/bin/bwrap` CLI arguments.
 #[derive(Debug, Clone)]
 pub struct BwrapLaunchSpec {
@@ -28,6 +31,10 @@ pub struct BwrapLaunchSpec {
     pub extra_read_dirs: Vec<PathBuf>,
     pub sensitive_targets: Vec<SensitiveTarget>,
     pub network_mode: SandboxNetworkMode,
+    /// Host Unix domain socket path bind-mounted to [`BWRAP_PROXY_SOCKET_MOUNT`] for `LoopbackProxy`.
+    pub proxy_unix_socket: Option<PathBuf>,
+    /// Host `elfin` binary path invoked as `--internal-proxy-bridge` for `LoopbackProxy`.
+    pub proxy_bridge_binary: Option<PathBuf>,
     pub env: Vec<(OsString, OsString)>,
     pub cwd: PathBuf,
     pub program: OsString,
@@ -65,7 +72,10 @@ pub fn build_bwrap_args(spec: &BwrapLaunchSpec) -> Vec<OsString> {
         push(&mut argv, flag);
     }
 
-    if matches!(spec.network_mode, SandboxNetworkMode::Disabled) {
+    if matches!(
+        spec.network_mode,
+        SandboxNetworkMode::Disabled | SandboxNetworkMode::LoopbackProxy { .. }
+    ) {
         push(&mut argv, "--unshare-net");
     }
 
@@ -83,10 +93,28 @@ pub fn build_bwrap_args(spec: &BwrapLaunchSpec) -> Vec<OsString> {
     push_path(&mut argv, &spec.private_tmp);
     push(&mut argv, "/tmp");
 
+    if matches!(spec.network_mode, SandboxNetworkMode::LoopbackProxy { .. }) {
+        if let Some(sock) = &spec.proxy_unix_socket {
+            push(&mut argv, "--bind");
+            push_path(&mut argv, sock);
+            push(&mut argv, BWRAP_PROXY_SOCKET_MOUNT);
+        }
+    }
+
     if let Some(home) = &spec.home_dir {
         if home != Path::new("/") && !home.as_os_str().is_empty() {
             push(&mut argv, "--tmpfs");
             push_path(&mut argv, home);
+        }
+    }
+
+    if matches!(spec.network_mode, SandboxNetworkMode::LoopbackProxy { .. }) {
+        if let Some(bridge_bin) = &spec.proxy_bridge_binary {
+            if !is_standard_ro_system_binary(bridge_bin) {
+                push(&mut argv, "--ro-bind");
+                push_path(&mut argv, bridge_bin);
+                push_path(&mut argv, bridge_bin);
+            }
         }
     }
 
@@ -155,10 +183,24 @@ pub fn build_bwrap_args(spec: &BwrapLaunchSpec) -> Vec<OsString> {
     push_path(&mut argv, &spec.cwd);
 
     push(&mut argv, "--");
+    if matches!(spec.network_mode, SandboxNetworkMode::LoopbackProxy { .. }) {
+        if let Some(bridge_bin) = &spec.proxy_bridge_binary {
+            push_path(&mut argv, bridge_bin);
+            push(&mut argv, "--internal-proxy-bridge");
+            push(&mut argv, BWRAP_PROXY_SOCKET_MOUNT);
+            push(&mut argv, "--");
+        }
+    }
     argv.push(spec.program.clone());
     argv.extend(spec.args.iter().cloned());
 
     argv
+}
+
+fn is_standard_ro_system_binary(path: &Path) -> bool {
+    path.to_str().is_some_and(|s| {
+        s.starts_with("/usr/") || s.starts_with("/bin/") || s.starts_with("/sbin/")
+    })
 }
 
 fn posix_join(base: &Path, child: &str) -> OsString {
@@ -181,7 +223,10 @@ fn is_home_root(path: &Path, home_dir: Option<&Path>) -> bool {
 
 /// Build the honest [`SandboxStatusReport`] for the Linux `bwrap` backend.
 pub fn status_report_for_config(config: &InPlaceSandboxConfig) -> SandboxStatusReport {
-    let network_isolated = matches!(config.network_mode, SandboxNetworkMode::Disabled);
+    let network_isolated = matches!(
+        config.network_mode,
+        SandboxNetworkMode::Disabled | SandboxNetworkMode::LoopbackProxy { .. }
+    );
     let mut gaps = Vec::new();
     let enforcement = if network_isolated {
         SandboxEnforcementLevel::Full
@@ -206,7 +251,8 @@ mod runtime {
     use super::{build_bwrap_args, status_report_for_config, BwrapLaunchSpec, BWRAP_BINARY};
     use crate::inplace::config::InPlaceSandboxConfig;
     use crate::inplace::policy::{
-        build_filtered_child_env, resolve_sandbox_cwd, SensitivePathScanner, ToolchainDiscovery,
+        apply_host_injected_env, build_filtered_child_env, resolve_sandbox_cwd,
+        SensitivePathScanner, ToolchainDiscovery,
     };
     use corin_process::sandbox::{
         launch_managed, DefaultProcessLauncher, SandboxCapabilities, SandboxPolicy,
@@ -243,6 +289,17 @@ mod runtime {
     impl LinuxInPlaceBackend {
         pub fn open(config: InPlaceSandboxConfig) -> io::Result<Self> {
             config.validate()?;
+            if matches!(
+                config.network_mode,
+                SandboxNetworkMode::LoopbackProxy { .. }
+            ) {
+                if config.proxy_unix_socket.is_none() || config.proxy_bridge_binary.is_none() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "Linux LoopbackProxy requires both proxy_unix_socket and proxy_bridge_binary (fail-closed; never drops --unshare-net)",
+                    ));
+                }
+            }
             let canonical_workspace = config.workspace_root.canonicalize()?;
             if !canonical_workspace.is_dir() {
                 return Err(io::Error::new(
@@ -313,7 +370,10 @@ mod runtime {
         }
 
         pub fn supported_capabilities(&self, policy: &SandboxPolicy) -> SandboxCapabilities {
-            let network_isolated = matches!(self.config.network_mode, SandboxNetworkMode::Disabled);
+            let network_isolated = matches!(
+                self.config.network_mode,
+                SandboxNetworkMode::Disabled | SandboxNetworkMode::LoopbackProxy { .. }
+            );
             SandboxCapabilities {
                 env_filtered: true,
                 process_tree_isolated: true,
@@ -339,7 +399,20 @@ mod runtime {
 
             let cwd = resolve_sandbox_cwd(cmd, &self.canonical_workspace)?;
             let sensitive_targets = self.scanner.scan_workspace(&self.canonical_workspace)?;
-            let env = build_filtered_child_env(cmd, Path::new("/tmp"));
+            let mut env = build_filtered_child_env(cmd, Path::new("/tmp"));
+            apply_host_injected_env(&mut env, &self.config.proxy_env_vars);
+
+            if matches!(
+                self.config.network_mode,
+                SandboxNetworkMode::LoopbackProxy { .. }
+            ) && (self.config.proxy_unix_socket.is_none()
+                || self.config.proxy_bridge_binary.is_none())
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Linux LoopbackProxy requires proxy_unix_socket and proxy_bridge_binary",
+                ));
+            }
 
             let spec = BwrapLaunchSpec {
                 workspace_root: self.canonical_workspace.clone(),
@@ -352,6 +425,8 @@ mod runtime {
                 extra_read_dirs: self.sanitized_extra_read_dirs.clone(),
                 sensitive_targets,
                 network_mode: self.config.network_mode.clone(),
+                proxy_unix_socket: self.config.proxy_unix_socket.clone(),
+                proxy_bridge_binary: self.config.proxy_bridge_binary.clone(),
                 env,
                 cwd,
                 program: cmd.get_program().to_os_string(),
@@ -500,6 +575,8 @@ mod tests {
                 },
             ],
             network_mode,
+            proxy_unix_socket: None,
+            proxy_bridge_binary: None,
             env: vec![(OsString::from("TMPDIR"), OsString::from("/tmp"))],
             cwd: PathBuf::from("/home/dev/repo"),
             program: OsString::from("python3"),
@@ -600,5 +677,78 @@ mod tests {
             !argv.iter().any(|a| a.ends_with(".env.dangling")),
             "must skip escaping/dangling symlinks in bwrap --ro-bind: {argv:?}"
         );
+    }
+
+    #[test]
+    fn bwrap_argv_loopback_proxy_keeps_unshare_net_mounts_uds_and_wraps_bridge() {
+        let mut spec = sample_spec(SandboxNetworkMode::LoopbackProxy {
+            listen_addr: "127.0.0.1:41234".into(),
+        });
+        spec.proxy_unix_socket = Some(PathBuf::from("/tmp/elfin-proxy-1/proxy.sock"));
+        spec.proxy_bridge_binary = Some(PathBuf::from("/home/dev/.cargo/bin/elfin"));
+        spec.env.push((
+            OsString::from("HTTP_PROXY"),
+            OsString::from("http://127.0.0.1:41234"),
+        ));
+        spec.env.push((
+            OsString::from("ELFIN_BROKER_TOKEN_GITHUB"),
+            OsString::from("elfin_broker_0123456789abcdef0123456789abcdef"),
+        ));
+
+        let argv: Vec<String> = build_bwrap_args(&spec)
+            .into_iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+
+        assert!(argv.contains(&"--unshare-net".to_string()), "{argv:?}");
+        assert!(
+            argv.windows(3).any(|w| {
+                w == [
+                    "--bind",
+                    "/tmp/elfin-proxy-1/proxy.sock",
+                    "/tmp/elfin-proxy.sock",
+                ]
+            }),
+            "must bind host proxy.sock into /tmp/elfin-proxy.sock: {argv:?}"
+        );
+        let tmpfs_home = argv.iter().position(|a| a == "--tmpfs").unwrap();
+        let bridge_ro = argv
+            .windows(3)
+            .position(|w| {
+                w == [
+                    "--ro-bind",
+                    "/home/dev/.cargo/bin/elfin",
+                    "/home/dev/.cargo/bin/elfin",
+                ]
+            })
+            .unwrap();
+        assert!(
+            tmpfs_home < bridge_ro,
+            "bridge binary outside /usr must be ro-bound AFTER --tmpfs $HOME: {argv:?}"
+        );
+        assert!(
+            argv.windows(7).any(|w| {
+                w == [
+                    "--",
+                    "/home/dev/.cargo/bin/elfin",
+                    "--internal-proxy-bridge",
+                    "/tmp/elfin-proxy.sock",
+                    "--",
+                    "python3",
+                    "-c",
+                ]
+            }),
+            "child command must be wrapped with --internal-proxy-bridge: {argv:?}"
+        );
+
+        let cfg = InPlaceSandboxConfig::new(PathBuf::from("/home/dev/repo")).with_network_mode(
+            SandboxNetworkMode::LoopbackProxy {
+                listen_addr: "127.0.0.1:41234".into(),
+            },
+        );
+        let report = status_report_for_config(&cfg);
+        assert_eq!(report.enforcement, SandboxEnforcementLevel::Full);
+        assert!(report.network_isolated);
+        assert!(report.gaps.is_empty());
     }
 }

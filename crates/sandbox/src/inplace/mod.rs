@@ -9,12 +9,13 @@ pub mod policy;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-mod windows_acl;
+pub(crate) mod windows_acl;
 
 pub use config::{
-    InPlaceSandboxConfig, DEFAULT_INPLACE_MAX_PROCESSES, DEFAULT_INPLACE_MEMORY_LIMIT_BYTES,
+    parse_loopback_listen_addr, InPlaceSandboxConfig, DEFAULT_INPLACE_MAX_PROCESSES,
+    DEFAULT_INPLACE_MEMORY_LIMIT_BYTES,
 };
-pub use linux::{build_bwrap_args, BwrapLaunchSpec, BWRAP_BINARY};
+pub use linux::{build_bwrap_args, BwrapLaunchSpec, BWRAP_BINARY, BWRAP_PROXY_SOCKET_MOUNT};
 pub use macos::{render_sbpl_profile, SeatbeltPolicySpec, SANDBOX_EXEC_BINARY};
 pub use policy::{
     SensitivePathScanner, SensitiveTarget, SensitiveTargetKind, ToolchainDiscovery,
@@ -281,5 +282,61 @@ pub fn cleanup_workspace_acls(workspace: &Path) -> io::Result<()> {
     {
         let _ = workspace;
         Ok(())
+    }
+}
+
+/// Derive the deterministic Windows AppContainer SID string (`S-1-15-2-...`) for `workspace`.
+///
+/// Returns [`io::ErrorKind::Unsupported`] on non-Windows platforms.
+pub fn workspace_appcontainer_sid_string(workspace: &Path) -> io::Result<String> {
+    #[cfg(windows)]
+    {
+        windows::workspace_appcontainer_sid_string_windows(workspace)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = workspace;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "workspace_appcontainer_sid_string is only supported on Windows",
+        ))
+    }
+}
+
+/// Probe whether the deterministic Windows AppContainer SID for `workspace` is registered in the
+/// WFP loopback exemption list.
+///
+/// Returns [`io::ErrorKind::Unsupported`] on non-Windows platforms.
+pub fn is_workspace_loopback_exempt(workspace: &Path) -> io::Result<bool> {
+    #[cfg(windows)]
+    {
+        windows::is_workspace_loopback_exempt_windows(workspace)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = workspace;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "is_workspace_loopback_exempt is only supported on Windows",
+        ))
+    }
+}
+
+/// Register the deterministic per-workspace Windows AppContainer SID in the WFP loopback
+/// exemption list so `SandboxNetworkMode::LoopbackProxy` runs with `CapabilityCount = 0` (`Full`
+/// enforcement). Requires Administrator privileges on Windows; returns the registered SID string
+/// or an actionable `PermissionDenied` error containing `CheckNetIsolation LoopbackExempt -a -p=<SID>`.
+pub fn enable_workspace_loopback_exemption(workspace: &Path) -> io::Result<String> {
+    #[cfg(windows)]
+    {
+        windows::enable_workspace_loopback_exemption_windows(workspace)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = workspace;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "enable_workspace_loopback_exemption is only supported on Windows",
+        ))
     }
 }

@@ -173,6 +173,7 @@ fn report_attribution_summary_splits_compaction_and_timeouts() {
                 compaction_count: cmp,
                 ..Default::default()
             }),
+            prod_stack: None,
             error: None,
         };
     let tasks = vec![
@@ -400,6 +401,8 @@ pub(super) fn report(
             "not_run".into()
         } else if cfg.external_agent.is_some() || cfg.pi_cli.is_some() {
             "external".into()
+        } else if cfg.prod_stack.enabled {
+            "fail_closed_writes".into()
         } else {
             "allow_all".into()
         },
@@ -444,6 +447,9 @@ pub(super) fn report(
         llm_cache_hit_rate: llm_hit,
         total_elapsed_ms: elapsed_ms,
         attribution_summary,
+        prod_stack: crate::prod_stack::summarize_prod_stack_reports(
+            results.iter().filter_map(|t| t.prod_stack.as_ref()),
+        ),
         tasks: results,
     }
 }

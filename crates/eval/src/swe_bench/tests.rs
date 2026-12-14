@@ -38,6 +38,7 @@ fn mock_report(resolved_rate: f64, f2p: f64, p2p_ok: bool) -> SweEvalReport {
         llm_cache_hit_rate: 0.0,
         total_elapsed_ms: 0,
         attribution_summary: None,
+        prod_stack: None,
         tasks: Vec::new(),
     }
 }
@@ -231,6 +232,7 @@ fn test_or_scaffold_paths_are_detected_and_infra_errors_block_promotion() {
         edit_multi_hunk_calls: 0,
         final_assistant_excerpt: None,
         attribution: None,
+        prod_stack: None,
         shell_error_samples: vec![],
         edit_error_samples: vec![],
         error: None,

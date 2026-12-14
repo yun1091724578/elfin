@@ -11,7 +11,12 @@
 启用工作区工具时，Elfin **默认开启原地工作区 OS 沙箱（`--sandbox-mode workspace`）**，由内核边界隔离 `shell`、`proc_start`、T3 工具子进程（`--isolate-tools`）及 MCP 子进程（Windows 使用 AppContainer + Job Object，Linux 使用 Bubblewrap，macOS 使用 Seatbelt）：
 
 - **默认收敛**：仅当前工作区与会话私有临时目录可写，默认禁用网络访问、屏蔽工作区内敏感凭据路径（如 `.env`、私钥与云凭据，保留 `.env.example` 等安全模板），并施加默认 6 GiB 内存 / 128 进程上限（可用 `--sandbox-memory-mb <MB>`、`--sandbox-max-procs <N>` 调整）。
-- **诚实可观测**：启动横幅与 `/settings show` 始终展示真实内核执行状态与降级缺口（`SandboxStatusReport::summary_badge()`）；使用 `--sandbox-allow-network` 放开网络时将诚实标注为 `partial: network_unrestricted`。
+- **诚实可观测**：启动横幅与 `/settings show` 始终展示真实内核执行状态、代理策略计数与降级缺口（`SandboxStatusReport::summary_badge()`）；使用 `--sandbox-allow-network` 放开网络时将诚实标注为 `partial: network_unrestricted`。
+- **受控出站代理与零信任凭据代理**：在默认工作区沙箱中可按需启用宿主回环出站白名单代理与零信任凭据注入，子进程仅获占位令牌（`elfin_broker_*`），真实密钥永不进入子进程环境或 CLI 配置：
+  - `--sandbox-allow-domain <domain>`（可重复，如 `crates.io` 或 `*.npmjs.org`）与 `--sandbox-allow-preset <rust|node|python|github>`（可重复）配置 HTTPS 出站域名白名单；
+  - `--sandbox-credential <spec>`（可重复，支持预设简写 `<preset>@<ENV_VAR>` 如 `github@GITHUB_TOKEN`、`npm@NPM_TOKEN`、`rust@CARGO_REGISTRY_TOKEN`，或显式 `<id>=<https://origin>@<ENV_VAR>[:<header>[:<scheme>]]`）从宿主环境变量读取真实密钥并注入到目标安全 HTTPS 源站；
+  - Windows 非提权环境首次启用代理可先以管理员身份运行 `elfin --sandbox-enable-loopback [dir]` 注册工作区 AppContainer 回环豁免（以保持 `full` 内核执行）；或显式传入 `--sandbox-allow-advisory-proxy` 在无回环豁免时以建议代理模式运行（横幅与 `/settings show` 诚实报告为 `partial` 及缺口）。
+  - 上述代理参数与 `--sandbox <dir>`、`--sandbox-allow-network`、`--no-sandbox` / `--sandbox-mode off` / `--no-tools` 互斥（fail-closed 拒绝）。
 - **Fail-Closed 与显式退出**：宿主不支持 OS 沙箱时直接失败并说明原因，不会静默退化；如需显式关闭 OS 沙箱，必须传入 `--no-sandbox` 或 `--sandbox-mode off`（`--no-tools` 纯对话模式默认关闭）。
 - **MCP Schema Pin 维护**：运行 `elfin --mcp-repin <server>` 可清除持久化 pin 文件中指定 MCP server 的工具摘要记录，供下次连接重新固定。
 

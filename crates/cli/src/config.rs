@@ -67,6 +67,7 @@ pub struct CliPluginConfig {
     pub isolated_tools: bool,
     pub sandboxed: bool,
     pub sandbox_status: elfin_ir::SandboxStatusReport,
+    pub sandbox_proxy_summary: Option<String>,
     pub read_only: bool,
     pub settings_path: Option<String>,
     pub provider: Option<String>,
@@ -91,6 +92,7 @@ impl Default for CliPluginConfig {
             isolated_tools: false,
             sandboxed: false,
             sandbox_status: elfin_ir::SandboxStatusReport::unconfined(),
+            sandbox_proxy_summary: None,
             read_only: false,
             settings_path: None,
             provider: None,
@@ -154,6 +156,7 @@ pub fn cli_config_schema() -> String {
                     "gaps": { "type": "array", "items": { "type": "string" } }
                 }
             },
+            "sandbox_proxy_summary": { "type": ["string", "null"] },
             "read_only": { "type": "boolean" },
             "settings_path": { "type": ["string", "null"] },
             "provider": { "type": ["string", "null"] },
@@ -248,6 +251,10 @@ pub struct CliArgs {
     pub sandbox_network: elfin_ir::SandboxNetworkMode,
     pub sandbox_memory_bytes: usize,
     pub sandbox_max_procs: u32,
+    pub sandbox_allow_domains: Vec<String>,
+    pub sandbox_allow_presets: Vec<String>,
+    pub sandbox_credentials: Vec<String>,
+    pub sandbox_allow_advisory_proxy: bool,
     pub enable_shell: bool,
     pub commit_base: Option<String>,
     pub read_only: bool,
@@ -277,7 +284,17 @@ pub enum CliParseOutcome {
     Help(String),
     Version(String),
     InitSandbox(String),
-    McpRepin { server: String },
+    EnableSandboxLoopback {
+        workspace: std::path::PathBuf,
+    },
+    InternalProxyBridge {
+        unix_socket: std::path::PathBuf,
+        program: std::ffi::OsString,
+        args: Vec<std::ffi::OsString>,
+    },
+    McpRepin {
+        server: String,
+    },
     SandboxCommand(crate::sandbox_command::SandboxCommand),
 }
 
@@ -310,6 +327,10 @@ impl Default for CliArgs {
             sandbox_network: elfin_ir::SandboxNetworkMode::Disabled,
             sandbox_memory_bytes: elfin_sandbox::DEFAULT_INPLACE_MEMORY_LIMIT_BYTES,
             sandbox_max_procs: elfin_sandbox::DEFAULT_INPLACE_MAX_PROCESSES,
+            sandbox_allow_domains: Vec::new(),
+            sandbox_allow_presets: Vec::new(),
+            sandbox_credentials: Vec::new(),
+            sandbox_allow_advisory_proxy: false,
             enable_shell: true,
             commit_base: None,
             read_only: false,
@@ -365,6 +386,11 @@ pub fn cli_help_text() -> String {
         "  --sandbox-mode <mode>      OS sandbox mode: workspace (default) | off\n",
         "  --no-sandbox               Disable OS sandbox (alias for --sandbox-mode off)\n",
         "  --sandbox-allow-network    Allow host network inside workspace sandbox (reported as partial)\n",
+        "  --sandbox-allow-domain <D> Allow HTTPS egress domain/wildcard via host loopback proxy (repeatable)\n",
+        "  --sandbox-allow-preset <P> Allow ecosystem domains via host proxy: rust | node | python | github (repeatable)\n",
+        "  --sandbox-credential <S>   Zero-trust credential broker route: <preset>@<ENV> or <id>=<https://origin>@<ENV>[:<hdr>[:<scheme>]]\n",
+        "  --sandbox-allow-advisory-proxy  Allow advisory proxy mode on unelevated Windows without LoopbackExempt (reported as partial)\n",
+        "  --sandbox-enable-loopback [dir] Register Windows AppContainer loopback exemption for [dir] (default: '.')\n",
         "  --sandbox-memory-mb <MB>   Override workspace sandbox memory limit in MiB (default: 6144)\n",
         "  --sandbox-max-procs <N>    Override workspace sandbox max processes (default: 128)\n",
         "  --mcp-repin <server>       Clear persisted MCP schema pins for <server> so next connect re-pins\n",
@@ -449,6 +475,21 @@ impl CliArgs {
             }
             return Ok(CliParseOutcome::McpRepin {
                 server: trimmed.to_string(),
+            });
+        }
+        if it.peek().is_some_and(|f| f == "--sandbox-enable-loopback") {
+            let workspace = crate::sandbox_command::parse_enable_loopback_workspace(it.collect())?;
+            return Ok(CliParseOutcome::EnableSandboxLoopback { workspace });
+        }
+        if it.peek().is_some_and(|f| f == "--internal-proxy-bridge") {
+            let (unix_socket, program, args) =
+                crate::sandbox_command::parse_internal_proxy_bridge_parts(
+                    it.map(std::ffi::OsString::from),
+                )?;
+            return Ok(CliParseOutcome::InternalProxyBridge {
+                unix_socket,
+                program,
+                args,
             });
         }
         if it
@@ -578,6 +619,27 @@ impl CliArgs {
                 "--sandbox-allow-network" => {
                     args.sandbox_network = elfin_ir::SandboxNetworkMode::HostUnrestricted;
                     sandbox_allow_network_explicit = true;
+                }
+                "--sandbox-allow-domain" => {
+                    let raw = next_flag_value(&mut it, "--sandbox-allow-domain")?;
+                    args.sandbox_allow_domains
+                        .push(crate::sandbox_command::normalize_allow_domain(&raw)?);
+                }
+                "--sandbox-allow-preset" => {
+                    let raw = next_flag_value(&mut it, "--sandbox-allow-preset")?;
+                    args.sandbox_allow_presets
+                        .push(crate::sandbox_command::parse_allow_preset(&raw)?);
+                }
+                "--sandbox-credential" => {
+                    let raw = next_flag_value(&mut it, "--sandbox-credential")?;
+                    crate::sandbox_command::validate_credential_spec(&raw)?;
+                    args.sandbox_credentials.push(raw);
+                }
+                "--sandbox-allow-advisory-proxy" => args.sandbox_allow_advisory_proxy = true,
+                "--sandbox-enable-loopback" | "--internal-proxy-bridge" => {
+                    return Err(format!(
+                        "{arg} is a standalone command and cannot be combined with other flags"
+                    ));
                 }
                 "--sandbox-memory-mb" => {
                     let raw = next_flag_value(&mut it, "--sandbox-memory-mb")?;
@@ -737,12 +799,21 @@ impl CliArgs {
             }
         }
 
+        let has_any_proxy_flags = !args.sandbox_allow_domains.is_empty()
+            || !args.sandbox_allow_presets.is_empty()
+            || !args.sandbox_credentials.is_empty()
+            || args.sandbox_allow_advisory_proxy;
+
         if let Some(root) = args.sandbox_root.as_ref() {
             if workspace_explicit || args.workspace.is_none() || !args.extra_read_dirs.is_empty() {
                 return Err("--sandbox owns its workspace and cannot be combined with --workspace, extra read directories or --no-tools".into());
             }
-            if sandbox_mode_explicit || sandbox_allow_network_explicit || sandbox_limits_explicit {
-                return Err("--sandbox <dir> (offline snapshot) is immutable and cannot be combined with --no-sandbox, --sandbox-mode, --sandbox-allow-network, --sandbox-memory-mb, or --sandbox-max-procs".into());
+            if sandbox_mode_explicit
+                || sandbox_allow_network_explicit
+                || sandbox_limits_explicit
+                || has_any_proxy_flags
+            {
+                return Err("--sandbox <dir> (offline snapshot) is immutable and cannot be combined with --no-sandbox, --sandbox-mode, --sandbox-allow-network, --sandbox-allow-domain, --sandbox-allow-preset, --sandbox-credential, --sandbox-allow-advisory-proxy, --sandbox-memory-mb, or --sandbox-max-procs".into());
             }
             args.workspace = Some(
                 std::path::Path::new(root)
@@ -760,6 +831,12 @@ impl CliArgs {
             }
             args.sandbox_mode = elfin_ir::SandboxModeKind::Off;
         }
+        crate::sandbox_command::validate_proxy_flag_combination(
+            has_any_proxy_flags,
+            sandbox_allow_network_explicit,
+            &args.sandbox_network,
+            args.sandbox_mode,
+        )?;
         if args.commit_base.is_some()
             && (args.workspace.is_none() || !args.enable_shell || args.read_only)
         {
@@ -804,6 +881,7 @@ impl CliArgs {
             isolated_tools: self.isolate_tools,
             sandboxed: self.sandbox_root.is_some(),
             sandbox_status: elfin_ir::SandboxStatusReport::unconfined(),
+            sandbox_proxy_summary: None,
             read_only: self.read_only,
             settings_path: self.settings_path.clone(),
             provider: Some(self.provider.name().to_string()),

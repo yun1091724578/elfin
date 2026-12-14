@@ -164,6 +164,7 @@ fn n3_startup_banner_surfaces_custom_ca_cert_and_source_in_cli_and_tui_modes() {
             read_only: false,
             permission_mode: None,
             sandbox_status: elfin_ir::SandboxStatusReport::unconfined(),
+            sandbox_proxy_summary: None,
             ca_cert: Some((
                 "/etc/ssl/corp-mitm\x1b[31m.pem".to_string(),
                 CaCertSource::SslCertFileEnv,

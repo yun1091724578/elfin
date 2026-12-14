@@ -362,6 +362,13 @@ const INTRA_CRATE_MODULE_TIERS: &[ModuleTierSpec] = &[
     mod_tier("sandbox", "inplace::windows_acl", 2),
     mod_tier("sandbox", "inplace::windows", 3),
     mod_tier("sandbox", "inplace", 4),
+    mod_tier("sandbox", "proxy::config", 0),
+    mod_tier("sandbox", "proxy::http", 1),
+    mod_tier("sandbox", "proxy::ssrf", 1),
+    mod_tier("sandbox", "proxy::bridge", 2),
+    mod_tier("sandbox", "proxy::broker", 3),
+    mod_tier("sandbox", "proxy::server", 4),
+    mod_tier("sandbox", "proxy", 5),
     mod_tier("cli", "io", 1),
     mod_tier("cli", "markdown", 1),
     mod_tier("cli", "tool_display", 1),
@@ -376,6 +383,7 @@ const INTRA_CRATE_MODULE_TIERS: &[ModuleTierSpec] = &[
     // --- eval ---
     mod_tier("eval", "catalog", 0),
     mod_tier("eval", "app", 0),
+    mod_tier("eval", "prod_stack", 0),
     ModuleTierSpec {
         crate_dir: "eval",
         module_prefix: "proc_exec",

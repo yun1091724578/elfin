@@ -6,7 +6,7 @@
 //! SBPL profile generation (`render_sbpl_profile`) is compiled and unit-tested on all platforms so
 //! macOS policy regressions are caught even on Windows/Linux CI.
 
-use super::config::InPlaceSandboxConfig;
+use super::config::{parse_loopback_listen_addr, InPlaceSandboxConfig};
 use super::policy::{SensitiveTarget, SensitiveTargetKind, HOME_SECRET_FILES, HOME_SECRET_SUBDIRS};
 use elfin_ir::{SandboxEnforcementLevel, SandboxModeKind, SandboxNetworkMode, SandboxStatusReport};
 use std::io;
@@ -133,13 +133,15 @@ pub fn render_sbpl_profile(spec: &SeatbeltPolicySpec) -> io::Result<String> {
         out.push_str(&format!("(deny file-write* (subpath \"{git}\"))\n"));
     }
 
-    match spec.network_mode {
+    match &spec.network_mode {
         SandboxNetworkMode::Disabled => out.push_str("(deny network*)\n"),
         SandboxNetworkMode::HostUnrestricted => out.push_str("(allow network*)\n"),
-        SandboxNetworkMode::LoopbackProxy { .. } => {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "SandboxNetworkMode::LoopbackProxy is not supported in Phase 3A",
+        SandboxNetworkMode::LoopbackProxy { listen_addr } => {
+            let addr = parse_loopback_listen_addr(listen_addr)?;
+            out.push_str("(deny network*)\n");
+            out.push_str(&format!(
+                "(allow network-outbound (remote ip \"localhost:{}\"))\n",
+                addr.port()
             ));
         }
     }
@@ -184,7 +186,10 @@ pub fn render_sbpl_profile(spec: &SeatbeltPolicySpec) -> io::Result<String> {
 
 /// Build the honest [`SandboxStatusReport`] for the macOS Seatbelt backend.
 pub fn status_report_for_config(config: &InPlaceSandboxConfig) -> SandboxStatusReport {
-    let network_isolated = matches!(config.network_mode, SandboxNetworkMode::Disabled);
+    let network_isolated = matches!(
+        config.network_mode,
+        SandboxNetworkMode::Disabled | SandboxNetworkMode::LoopbackProxy { .. }
+    );
     let mut gaps = Vec::new();
     let enforcement = if network_isolated {
         SandboxEnforcementLevel::Full
@@ -211,7 +216,8 @@ mod runtime {
     };
     use crate::inplace::config::InPlaceSandboxConfig;
     use crate::inplace::policy::{
-        build_filtered_child_env, resolve_sandbox_cwd, SensitivePathScanner, ToolchainDiscovery,
+        apply_host_injected_env, build_filtered_child_env, resolve_sandbox_cwd,
+        SensitivePathScanner, ToolchainDiscovery,
     };
     use corin_process::sandbox::{
         launch_managed, DefaultProcessLauncher, SandboxCapabilities, SandboxPolicy,
@@ -303,7 +309,10 @@ mod runtime {
         }
 
         pub fn supported_capabilities(&self, policy: &SandboxPolicy) -> SandboxCapabilities {
-            let network_isolated = matches!(self.config.network_mode, SandboxNetworkMode::Disabled);
+            let network_isolated = matches!(
+                self.config.network_mode,
+                SandboxNetworkMode::Disabled | SandboxNetworkMode::LoopbackProxy { .. }
+            );
             SandboxCapabilities {
                 env_filtered: true,
                 process_tree_isolated: true,
@@ -329,7 +338,8 @@ mod runtime {
 
             let cwd = resolve_sandbox_cwd(cmd, &self.canonical_workspace)?;
             let sensitive_targets = self.scanner.scan_workspace(&self.canonical_workspace)?;
-            let env = build_filtered_child_env(cmd, &self.private_tmp);
+            let mut env = build_filtered_child_env(cmd, &self.private_tmp);
+            apply_host_injected_env(&mut env, &self.config.proxy_env_vars);
 
             let profile = render_sbpl_profile(&SeatbeltPolicySpec {
                 workspace_root: self.canonical_workspace.clone(),
@@ -510,16 +520,39 @@ mod tests {
     }
 
     #[test]
-    fn sbpl_profile_supports_host_unrestricted_and_rejects_loopback_proxy() {
+    fn sbpl_profile_supports_host_unrestricted_and_loopback_proxy() {
         let sbpl = render_sbpl_profile(&sample_spec(SandboxNetworkMode::HostUnrestricted)).unwrap();
         assert!(sbpl.contains("(allow network*)"));
         assert!(!sbpl.contains("(deny network*)"));
 
+        let proxy_sbpl = render_sbpl_profile(&sample_spec(SandboxNetworkMode::LoopbackProxy {
+            listen_addr: "127.0.0.1:43210".into(),
+        }))
+        .unwrap();
+        let deny_net = proxy_sbpl.find("(deny network*)").unwrap();
+        let allow_local = proxy_sbpl
+            .find("(allow network-outbound (remote ip \"localhost:43210\"))")
+            .unwrap();
+        let deny_env = proxy_sbpl
+            .find("(deny file-read* file-write* (literal \"/Users/dev/project/.env\"))")
+            .unwrap();
+        assert!(deny_net < allow_local, "{proxy_sbpl}");
+        assert!(allow_local < deny_env, "{proxy_sbpl}");
+
+        let proxy_cfg = InPlaceSandboxConfig::new(PathBuf::from("/Users/dev/project"))
+            .with_network_mode(SandboxNetworkMode::LoopbackProxy {
+                listen_addr: "127.0.0.1:43210".into(),
+            });
+        let report = status_report_for_config(&proxy_cfg);
+        assert_eq!(report.enforcement, SandboxEnforcementLevel::Full);
+        assert!(report.network_isolated);
+        assert!(report.gaps.is_empty());
+
         let err = render_sbpl_profile(&sample_spec(SandboxNetworkMode::LoopbackProxy {
-            listen_addr: "127.0.0.1:8080".into(),
+            listen_addr: "10.0.0.1:8080".into(),
         }))
         .unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
 
     #[test]

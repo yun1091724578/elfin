@@ -222,6 +222,8 @@ fn cross_platform_policy_scanner_toolchain_bwrap_and_seatbelt_smoke() {
             escapes_workspace: false,
         }],
         network_mode: SandboxNetworkMode::Disabled,
+        proxy_unix_socket: None,
+        proxy_bridge_binary: None,
         env: vec![(OsString::from("TMPDIR"), OsString::from("/tmp"))],
         cwd: PathBuf::from("/home/u/ws"),
         program: OsString::from("sh"),
@@ -693,18 +695,18 @@ async fn tool_boundary_open_in_place_and_unconfined_contract() {
     assert!(compat_none.shell_sandbox().is_none());
     assert_eq!(compat_none.status_report().mode, SandboxModeKind::Off);
 
-    // LoopbackProxy must be rejected fail-closed in Phase 3A.
+    // Non-loopback LoopbackProxy addresses must be rejected fail-closed on all platforms.
     let fixture = TestWorkspace::new("boundary_async");
     let proxy_err = ToolBoundary::open_in_place(
         InPlaceSandboxConfig::new(fixture.workspace.clone()).with_network_mode(
             SandboxNetworkMode::LoopbackProxy {
-                listen_addr: "127.0.0.1:9000".into(),
+                listen_addr: "192.168.1.10:9000".into(),
             },
         ),
     )
     .await
     .err()
-    .expect("LoopbackProxy must fail closed in Phase 3A");
+    .expect("non-loopback LoopbackProxy must fail closed");
     assert!(proxy_err.contains("LoopbackProxy"), "{proxy_err}");
 
     #[cfg(windows)]

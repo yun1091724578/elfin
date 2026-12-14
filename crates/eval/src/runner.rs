@@ -4,6 +4,11 @@
 //! so zero blocking I/O occurs on Tokio worker threads.
 
 use crate::app::close_on_error;
+use crate::prod_stack::{
+    apply_prod_stack_engine_defaults, grant_eval_fail_closed_write_ask_rule,
+    mount_prod_stack_on_app, summarize_prod_stack_reports, ProdStackGuard, ProdStackOptions,
+    ProdStackReport,
+};
 use crate::types::{
     percentile_u64, CategorySummary, DispatchBenchResult, EvalAssertion, EvalCase, EvalCaseResult,
     EvalReport, EVAL_REPORT_SCHEMA_VERSION,
@@ -17,11 +22,12 @@ use elfin_engine::{
     ContentBlock, EnginePlugin, Message, RunRequest, RunStatus, SessionApprovalPlugin,
     SessionApprovalService, TurnBudget, UserContent,
 };
+use elfin_ir::PermissionMode;
 use elfin_provider::{
     HttpRequest, HttpResponse, HttpTransport, ProviderError, ProviderErrorKind, ProviderPlugin,
 };
 use elfin_session::SessionPlugin;
-use elfin_tools::ToolsPlugin;
+use elfin_tools::{ToolsPlugin, ToolsPluginConfig};
 use futures_util::stream;
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -106,12 +112,22 @@ fn cleanup_dir_sync(root: &Path) {
     let _ = std::fs::remove_dir_all(root);
 }
 
-#[derive(Default)]
-pub struct EvalRunner;
+#[derive(Debug, Clone, Default)]
+pub struct EvalRunner {
+    prod_stack: ProdStackOptions,
+}
 
 impl EvalRunner {
     pub fn new() -> Self {
-        Self
+        Self::default()
+    }
+
+    pub fn with_prod_stack(prod_stack: ProdStackOptions) -> Self {
+        Self { prod_stack }
+    }
+
+    pub fn prod_stack(&self) -> &ProdStackOptions {
+        &self.prod_stack
     }
 
     pub async fn run_case(&self, case: &EvalCase) -> EvalCaseResult {
@@ -119,7 +135,8 @@ impl EvalRunner {
         let mut failure_reasons = Vec::new();
         let files = case.workspace_files.clone();
         let case_id = case.id.clone();
-        let use_persistent = case.use_persistent_session;
+        let use_persistent = case.use_persistent_session
+            || (self.prod_stack.enabled && self.prod_stack.enable_session);
 
         let (root_dir, ws_dir, session_dir) = match run_blocking_io(CancelToken::new(), move |_| {
             prepare_eval_dirs_sync(&case_id, &files, use_persistent)
@@ -140,6 +157,7 @@ impl EvalRunner {
                     cache_read_tokens: 0,
                     trace_spans: 0,
                     variant_sha256s: Vec::new(),
+                    prod_stack: None,
                     failure_reasons: vec![format!("workspace setup failed: {e}")],
                 };
             }
@@ -156,6 +174,7 @@ impl EvalRunner {
                     cache_read_tokens: 0,
                     trace_spans: 0,
                     variant_sha256s: Vec::new(),
+                    prod_stack: None,
                     failure_reasons: vec![format!("workspace setup blocking error: {e}")],
                 };
             }
@@ -194,31 +213,6 @@ impl EvalRunner {
             failure_reasons.push(format!("mount provider@1 failed: {e}"));
         }
 
-        if let Err(e) = app
-            .plugin(
-                Arc::new(ToolsPlugin::new()),
-                json!({
-                    "workspace_root": ws_dir.to_string_lossy(),
-                    "enable_shell": case.enable_shell
-                }),
-            )
-            .await
-        {
-            failure_reasons.push(format!("mount tools@1 failed: {e}"));
-        }
-
-        if let Some(sd) = session_dir.as_ref() {
-            if let Err(e) = app
-                .plugin(
-                    Arc::new(SessionPlugin::new()),
-                    json!({ "data_dir": sd.to_string_lossy() }),
-                )
-                .await
-            {
-                failure_reasons.push(format!("mount session@1 failed: {e}"));
-            }
-        }
-
         let approval_svc = Arc::new(SessionApprovalService::new());
         for tool in &case.pre_allowed_tools {
             approval_svc.allow_session_tool_sync("eval-session", tool);
@@ -237,8 +231,72 @@ impl EvalRunner {
             "default_model": "eval-model",
             "approval_mode": case.approval_mode
         });
-        if session_dir.is_some() {
-            engine_cfg["session_backend"] = json!("corin_service");
+        let mut prod_guard: Option<ProdStackGuard> = None;
+        if self.prod_stack.enabled {
+            let mut case_prod_opts = self.prod_stack.clone();
+            if case.approval_mode == "fail_closed_writes"
+                && case_prod_opts.permission_mode == PermissionMode::BypassPermissions
+            {
+                case_prod_opts.permission_mode = PermissionMode::AcceptEdits;
+            }
+            let tools_cfg = ToolsPluginConfig {
+                workspace_root: Some(ws_dir.to_string_lossy().into_owned()),
+                enable_shell: case.enable_shell,
+                ..Default::default()
+            };
+            match mount_prod_stack_on_app(
+                &app,
+                &ws_dir,
+                &case_prod_opts,
+                tools_cfg,
+                session_dir.clone(),
+            )
+            .await
+            {
+                Ok(guard) => {
+                    if case.approval_mode == "fail_closed_writes" {
+                        if let Err(e) =
+                            grant_eval_fail_closed_write_ask_rule(&app, "eval-session").await
+                        {
+                            failure_reasons.push(e);
+                        }
+                    }
+                    prod_guard = Some(guard);
+                }
+                Err(e) => {
+                    failure_reasons.push(format!("mount prod-stack failed: {e}"));
+                }
+            }
+            apply_prod_stack_engine_defaults(&mut engine_cfg, &case_prod_opts);
+        } else {
+            if let Err(e) = app
+                .plugin(
+                    Arc::new(ToolsPlugin::new()),
+                    json!({
+                        "workspace_root": ws_dir.to_string_lossy(),
+                        "enable_shell": case.enable_shell
+                    }),
+                )
+                .await
+            {
+                failure_reasons.push(format!("mount tools@1 failed: {e}"));
+            }
+
+            if let Some(sd) = session_dir.as_ref() {
+                if let Err(e) = app
+                    .plugin(
+                        Arc::new(SessionPlugin::new()),
+                        json!({ "data_dir": sd.to_string_lossy() }),
+                    )
+                    .await
+                {
+                    failure_reasons.push(format!("mount session@1 failed: {e}"));
+                }
+            }
+
+            if session_dir.is_some() {
+                engine_cfg["session_backend"] = json!("corin_service");
+            }
         }
         if let Err(e) = app.plugin(Arc::new(EnginePlugin::new()), engine_cfg).await {
             failure_reasons.push(format!("mount engine@1 failed: {e}"));
@@ -443,8 +501,18 @@ impl EvalRunner {
         }
 
         let trace_spans = traces.lock().len();
+        let prod_stack_report: Option<ProdStackReport> =
+            prod_guard.as_ref().map(ProdStackGuard::report);
         app.close().await;
-        let _ = run_blocking_io(CancelToken::new(), move |_| cleanup_dir_sync(&root_dir)).await;
+        drop(prod_guard);
+        let cleanup_acls = self.prod_stack.enabled;
+        let _ = run_blocking_io(CancelToken::new(), move |_| {
+            if cleanup_acls {
+                let _ = elfin_sandbox::cleanup_workspace_acls(&ws_dir);
+            }
+            cleanup_dir_sync(&root_dir);
+        })
+        .await;
 
         EvalCaseResult {
             id: case.id.clone(),
@@ -458,6 +526,7 @@ impl EvalRunner {
             cache_read_tokens,
             trace_spans,
             variant_sha256s: observed_variant_shas.into_iter().collect(),
+            prod_stack: prod_stack_report,
             failure_reasons,
         }
     }
@@ -504,6 +573,8 @@ impl EvalRunner {
             };
         }
 
+        let prod_stack =
+            summarize_prod_stack_reports(results.iter().filter_map(|r| r.prod_stack.as_ref()));
         EvalReport {
             schema_version: EVAL_REPORT_SCHEMA_VERSION,
             total_cases,
@@ -518,6 +589,7 @@ impl EvalRunner {
             by_category,
             cases: results,
             bench: None,
+            prod_stack,
         }
     }
 

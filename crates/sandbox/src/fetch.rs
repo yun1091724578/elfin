@@ -1,33 +1,15 @@
 //! Explicit host-only HTTPS artifact import. No listener or generic worker networking.
 use super::files::{create, digest, reject, relative, resolve, LIMIT};
+use crate::proxy::ssrf::is_public_ip;
 use corin_sandbox::WorkspaceLease;
 use elfin_fs::open_private_append;
 use reqwest::{Client, Url};
 use serde_json::{json, Value};
 use std::{
     io::{self, Write},
-    net::{IpAddr, SocketAddr},
+    net::SocketAddr,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-
-fn public(ip: IpAddr) -> bool {
-    let IpAddr::V4(ip) = ip else { return false };
-    let [a, b, c, _] = ip.octets();
-    !matches!(
-        (a, b, c),
-        (0 | 10 | 127, _, _)
-            | (100, 64..=127, _)
-            | (169, 254, _)
-            | (172, 16..=31, _)
-            | (192, 0, 0 | 2)
-            | (192, 88, 99)
-            | (192, 168, _)
-            | (198, 18 | 19, _)
-            | (198, 51, 100)
-            | (203, 0, 113)
-            | (224.., _, _)
-    )
-}
 
 fn parse(raw: &str) -> io::Result<Url> {
     let url = Url::parse(raw).map_err(|_| reject("invalid artifact URL"))?;
@@ -53,7 +35,7 @@ async fn download(url: Url) -> io::Result<Vec<u8>> {
         .await?
         .filter(SocketAddr::is_ipv4)
         .collect();
-    if addrs.is_empty() || addrs.iter().any(|addr| !public(addr.ip())) {
+    if addrs.is_empty() || addrs.iter().any(|addr| !is_public_ip(addr.ip())) {
         return Err(reject("expected exclusively public IPv4 destinations"));
     }
     let client = Client::builder()
@@ -174,9 +156,9 @@ mod tests {
             "::1",
             "::ffff:127.0.0.1",
         ] {
-            assert!(!public(ip.parse().unwrap()));
+            assert!(!is_public_ip(ip.parse().unwrap()));
         }
-        assert!(public("8.8.8.8".parse().unwrap()));
+        assert!(is_public_ip("8.8.8.8".parse().unwrap()));
         for url in [
             "file:///bad",
             "http://example.org",

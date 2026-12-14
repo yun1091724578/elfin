@@ -1,6 +1,330 @@
-//! Parse CLI flags into typed sandbox operations.
+//! Parse CLI flags into typed sandbox operations and validate Phase 3B egress/broker CLI specs.
+use elfin_ir::{
+    extract_safe_https_host, is_safe_https_default_origin, SandboxModeKind, SandboxNetworkMode,
+};
 pub use elfin_sandbox::command::{Action, SandboxCommand};
 use elfin_sandbox::command::{Group, Operation};
+use elfin_sandbox::{is_public_ip, CredentialPreset};
+use std::ffi::{OsStr, OsString};
+use std::net::IpAddr;
+use std::path::PathBuf;
+
+const MAX_ROUTE_ID_LEN: usize = 32;
+
+/// Parsed syntax of one `--sandbox-credential <spec>` argument (holds ONLY the env var name,
+/// never the real secret value).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ParsedCredentialSpec {
+    Preset {
+        preset: CredentialPreset,
+        env_var: String,
+    },
+    Explicit {
+        id: String,
+        origin: String,
+        env_var: String,
+        auth_header: String,
+        auth_prefix: String,
+    },
+}
+
+fn is_valid_hostname_label(label: &str) -> bool {
+    !label.is_empty()
+        && label.len() <= 63
+        && !label.starts_with('-')
+        && !label.ends_with('-')
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+/// Normalize and validate one `--sandbox-allow-domain <domain>` value.
+///
+/// Accepts exact domains (`crates.io`) and single-leading-wildcard domains (`*.npmjs.org`),
+/// stripping the leading `*.` so the canonical base domain works with `EgressProxyPolicy`
+/// (`host_matches` matches exact host and subdomains without `*`). Rejects malformed,
+/// multi-wildcard, URL-like, or local hostnames fail-closed.
+pub fn normalize_allow_domain(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return Err("--sandbox-allow-domain must not be empty".into());
+    }
+    let candidate = trimmed.strip_prefix("*.").unwrap_or(&trimmed);
+    if candidate.is_empty()
+        || candidate.len() > 253
+        || candidate.starts_with('.')
+        || candidate.ends_with('.')
+        || candidate.contains('*')
+        || candidate.contains("://")
+        || candidate.contains('/')
+        || candidate.contains(':')
+        || candidate.contains('@')
+        || candidate
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+        || !candidate.split('.').all(is_valid_hostname_label)
+    {
+        return Err(format!(
+            "invalid --sandbox-allow-domain `{raw}` (expected domain like `crates.io` or `*.npmjs.org`)"
+        ));
+    }
+    if candidate == "localhost" || candidate.ends_with(".localhost") {
+        return Err(format!(
+            "invalid --sandbox-allow-domain `{raw}`: loopback/local domains are forbidden"
+        ));
+    }
+    if candidate.parse::<IpAddr>().is_ok() {
+        return Err(format!(
+            "invalid --sandbox-allow-domain `{raw}`: raw IP literals are not allowed"
+        ));
+    }
+    Ok(candidate.to_string())
+}
+
+/// Validate and canonicalize one `--sandbox-allow-preset <name>` value.
+pub fn parse_allow_preset(raw: &str) -> Result<String, String> {
+    CredentialPreset::parse(raw)
+        .map(|p| p.as_str().to_string())
+        .ok_or_else(|| {
+            format!(
+                "invalid --sandbox-allow-preset `{raw}` (expected: rust, node, python, or github)"
+            )
+        })
+}
+
+fn is_valid_route_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= MAX_ROUTE_ID_LEN
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+}
+
+fn is_valid_env_var_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.as_bytes()[0].is_ascii_digit()
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn is_http_token_byte(b: u8) -> bool {
+    matches!(
+        b,
+        b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_'
+            | b'`' | b'|' | b'~' | b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z'
+    )
+}
+
+fn validate_auth_header(header: &str) -> Result<(), String> {
+    if header.is_empty() || header.len() > 128 || !header.bytes().all(is_http_token_byte) {
+        return Err(format!("invalid --sandbox-credential header `{header}`"));
+    }
+    let lower = header.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "connection"
+            | "keep-alive"
+            | "proxy-authenticate"
+            | "proxy-authorization"
+            | "te"
+            | "trailer"
+            | "transfer-encoding"
+            | "upgrade"
+            | "host"
+            | "content-length"
+    ) {
+        return Err(format!(
+            "invalid --sandbox-credential header `{header}`: hop-by-hop or framing headers are forbidden"
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn parse_credential_spec(raw: &str) -> Result<ParsedCredentialSpec, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("--sandbox-credential must not be empty".into());
+    }
+    if let Some((id_raw, rhs)) = trimmed.split_once('=') {
+        let id = id_raw.trim().to_ascii_lowercase();
+        if !is_valid_route_id(&id) {
+            return Err(format!(
+                "invalid --sandbox-credential route id `{id_raw}` (expected [a-z0-9_-]{{1,32}})"
+            ));
+        }
+        let Some((origin_raw, tail)) = rhs.rsplit_once('@') else {
+            return Err(format!(
+                "invalid --sandbox-credential `{raw}` (expected `<id>=<https://origin>@<ENV_VAR>[:<header>[:<scheme>]]`)"
+            ));
+        };
+        let origin = origin_raw.trim();
+        if origin.contains('?') || origin.contains('#') || !is_safe_https_default_origin(origin) {
+            return Err(format!(
+                "invalid --sandbox-credential origin `{origin}`: must be a safe default https:// origin on port 443 without userinfo, query, fragment, or local host"
+            ));
+        }
+        let host = extract_safe_https_host(origin).ok_or_else(|| {
+            format!(
+                "invalid --sandbox-credential origin `{origin}`: cannot extract safe HTTPS host"
+            )
+        })?;
+        let host_unbracketed = host
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(&host);
+        if let Ok(ip) = host_unbracketed.parse::<IpAddr>() {
+            if !is_public_ip(ip) {
+                return Err(format!(
+                    "invalid --sandbox-credential origin `{origin}`: non-public IP literal {ip} is forbidden"
+                ));
+            }
+        }
+
+        let parts: Vec<&str> = tail.split(':').collect();
+        if parts.len() > 3 {
+            return Err(format!(
+                "invalid --sandbox-credential `{raw}`: expected `<ENV_VAR>[:<header>[:<scheme>]]`"
+            ));
+        }
+        let env_var = parts[0].trim();
+        if !is_valid_env_var_name(env_var) {
+            return Err(format!(
+                "invalid --sandbox-credential env var `{env_var}` (expected [A-Za-z_][A-Za-z0-9_]*)"
+            ));
+        }
+        let auth_header = if parts.len() >= 2 {
+            let h = parts[1].trim();
+            validate_auth_header(h)?;
+            h.to_string()
+        } else {
+            "authorization".to_string()
+        };
+        let auth_prefix = if parts.len() == 3 {
+            let scheme = parts[2].trim();
+            if scheme.contains(['\r', '\n', '\0']) {
+                return Err(
+                    "invalid --sandbox-credential scheme: CR, LF, and NUL are forbidden".into(),
+                );
+            }
+            if scheme.is_empty() {
+                String::new()
+            } else {
+                format!("{scheme} ")
+            }
+        } else {
+            "Bearer ".to_string()
+        };
+
+        Ok(ParsedCredentialSpec::Explicit {
+            id,
+            origin: origin.trim_end_matches('/').to_string(),
+            env_var: env_var.to_string(),
+            auth_header,
+            auth_prefix,
+        })
+    } else {
+        let Some((preset_raw, env_raw)) = trimmed.split_once('@') else {
+            return Err(format!(
+                "invalid --sandbox-credential `{raw}` (expected `<preset>@<ENV_VAR>` or `<id>=<https://origin>@<ENV_VAR>[:<header>[:<scheme>]]`)"
+            ));
+        };
+        if env_raw.contains('@') {
+            return Err(format!(
+                "invalid --sandbox-credential `{raw}`: unexpected extra `@`"
+            ));
+        }
+        let preset = CredentialPreset::parse(preset_raw).ok_or_else(|| {
+            format!(
+                "unknown --sandbox-credential preset `{preset_raw}` (expected: rust, node/npm, python/pypi, or github)"
+            )
+        })?;
+        let env_var = env_raw.trim();
+        if !is_valid_env_var_name(env_var) {
+            return Err(format!(
+                "invalid --sandbox-credential env var `{env_var}` (expected [A-Za-z_][A-Za-z0-9_]*)"
+            ));
+        }
+        Ok(ParsedCredentialSpec::Preset {
+            preset,
+            env_var: env_var.to_string(),
+        })
+    }
+}
+
+/// Validate `--sandbox-credential <spec>` syntax at CLI parse time (never reads host secrets yet).
+pub fn validate_credential_spec(raw: &str) -> Result<(), String> {
+    parse_credential_spec(raw).map(|_| ())
+}
+
+/// Fail-closed validation for Phase 3B proxy/credential CLI flag combinations.
+pub(crate) fn validate_proxy_flag_combination(
+    has_any_proxy_flags: bool,
+    sandbox_allow_network_explicit: bool,
+    sandbox_network: &SandboxNetworkMode,
+    sandbox_mode: SandboxModeKind,
+) -> Result<(), String> {
+    if !has_any_proxy_flags {
+        return Ok(());
+    }
+    if sandbox_allow_network_explicit || *sandbox_network == SandboxNetworkMode::HostUnrestricted {
+        return Err(
+            "--sandbox-allow-network cannot be combined with --sandbox-allow-domain, --sandbox-allow-preset, --sandbox-credential, or --sandbox-allow-advisory-proxy (choose either unrestricted network or loopback egress proxy)".into(),
+        );
+    }
+    if sandbox_mode == SandboxModeKind::Off {
+        return Err(
+            "--sandbox-allow-domain, --sandbox-allow-preset, --sandbox-credential, and --sandbox-allow-advisory-proxy require the in-place workspace sandbox and cannot be combined with --no-sandbox, --sandbox-mode off, or --no-tools".into(),
+        );
+    }
+    Ok(())
+}
+
+/// Parse standalone `--sandbox-enable-loopback [dir]` arguments into a workspace path.
+pub(crate) fn parse_enable_loopback_workspace(args: Vec<String>) -> Result<PathBuf, String> {
+    match args.as_slice() {
+        [_flag] => Ok(PathBuf::from(".")),
+        [_flag, dir] => {
+            let trimmed = dir.trim();
+            if trimmed.is_empty() || trimmed.starts_with('-') {
+                return Err(
+                    "--sandbox-enable-loopback expects an optional workspace directory (cannot be combined with other flags)".into(),
+                );
+            }
+            Ok(PathBuf::from(dir))
+        }
+        _ => Err("--sandbox-enable-loopback accepts at most one workspace directory".into()),
+    }
+}
+
+/// Parse standalone `--internal-proxy-bridge <unix-socket> -- <program> [args...]` from OS args.
+pub(crate) fn parse_internal_proxy_bridge_parts<I>(
+    iter: I,
+) -> Result<(PathBuf, OsString, Vec<OsString>), String>
+where
+    I: IntoIterator<Item = OsString>,
+{
+    let mut it = iter.into_iter();
+    let _flag = it.next();
+    let Some(sock) = it.next() else {
+        return Err("--internal-proxy-bridge requires <unix-socket> -- <program> [args...]".into());
+    };
+    if sock.is_empty() || sock == OsStr::new("--") {
+        return Err("--internal-proxy-bridge requires a non-empty <unix-socket> path".into());
+    }
+    let Some(sep) = it.next() else {
+        return Err("--internal-proxy-bridge requires `-- <program> [args...]`".into());
+    };
+    if sep != OsStr::new("--") {
+        return Err("--internal-proxy-bridge expects `--` separator after <unix-socket>".into());
+    }
+    let Some(program) = it.next() else {
+        return Err("--internal-proxy-bridge requires <program> after `--`".into());
+    };
+    if program.is_empty() {
+        return Err("--internal-proxy-bridge <program> must not be empty".into());
+    }
+    let args: Vec<OsString> = it.collect();
+    Ok((PathBuf::from(sock), program, args))
+}
 
 fn is_terminal_unsafe_json_unicode(c: char) -> bool {
     let u = c as u32;
@@ -168,5 +492,133 @@ mod tests {
             serde_json::from_str::<serde_json::Value>(&safe_tty).unwrap(),
             dirty
         );
+    }
+
+    #[test]
+    fn phase3b_proxy_and_loopback_flags_are_not_hijacked_as_offline_subcommands() {
+        for flag in [
+            "--sandbox-allow-domain",
+            "--sandbox-allow-preset",
+            "--sandbox-credential",
+            "--sandbox-allow-advisory-proxy",
+            "--sandbox-enable-loopback",
+            "--internal-proxy-bridge",
+        ] {
+            assert!(
+                !is_subcommand(flag),
+                "`{flag}` must not be hijacked by sandbox_command::is_subcommand"
+            );
+        }
+    }
+
+    #[test]
+    fn normalize_allow_domain_handles_exact_and_single_leading_wildcard() {
+        assert_eq!(normalize_allow_domain("crates.io").unwrap(), "crates.io");
+        assert_eq!(normalize_allow_domain("*.npmjs.org").unwrap(), "npmjs.org");
+        assert_eq!(
+            normalize_allow_domain("  API.GitHub.COM ").unwrap(),
+            "api.github.com"
+        );
+        for bad in [
+            "",
+            "   ",
+            "*",
+            "*.",
+            "*.*.npmjs.org",
+            "foo.*.org",
+            ".crates.io",
+            "crates.io.",
+            "https://crates.io",
+            "crates.io:443",
+            "localhost",
+            "sub.localhost",
+            "127.0.0.1",
+            "8.8.8.8",
+        ] {
+            assert!(
+                normalize_allow_domain(bad).is_err(),
+                "expected error for `{bad}`"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_credential_spec_supports_preset_and_explicit_forms() {
+        assert_eq!(
+            parse_credential_spec("github@GITHUB_TOKEN").unwrap(),
+            ParsedCredentialSpec::Preset {
+                preset: CredentialPreset::Github,
+                env_var: "GITHUB_TOKEN".to_string(),
+            }
+        );
+        assert_eq!(
+            parse_credential_spec("npm@NPM_TOKEN").unwrap(),
+            ParsedCredentialSpec::Preset {
+                preset: CredentialPreset::Node,
+                env_var: "NPM_TOKEN".to_string(),
+            }
+        );
+        assert_eq!(
+            parse_credential_spec("rust@CARGO_REGISTRY_TOKEN").unwrap(),
+            ParsedCredentialSpec::Preset {
+                preset: CredentialPreset::Rust,
+                env_var: "CARGO_REGISTRY_TOKEN".to_string(),
+            }
+        );
+        assert_eq!(
+            parse_credential_spec("custom=https://api.example.com@MY_TOKEN").unwrap(),
+            ParsedCredentialSpec::Explicit {
+                id: "custom".to_string(),
+                origin: "https://api.example.com".to_string(),
+                env_var: "MY_TOKEN".to_string(),
+                auth_header: "authorization".to_string(),
+                auth_prefix: "Bearer ".to_string(),
+            }
+        );
+        assert_eq!(
+            parse_credential_spec("anthropic=https://api.anthropic.com@ANTHROPIC_KEY:x-api-key:")
+                .unwrap(),
+            ParsedCredentialSpec::Explicit {
+                id: "anthropic".to_string(),
+                origin: "https://api.anthropic.com".to_string(),
+                env_var: "ANTHROPIC_KEY".to_string(),
+                auth_header: "x-api-key".to_string(),
+                auth_prefix: String::new(),
+            }
+        );
+        assert_eq!(
+            parse_credential_spec("svc=https://api.example.com:443@TOK:authorization:Token")
+                .unwrap(),
+            ParsedCredentialSpec::Explicit {
+                id: "svc".to_string(),
+                origin: "https://api.example.com:443".to_string(),
+                env_var: "TOK".to_string(),
+                auth_header: "authorization".to_string(),
+                auth_prefix: "Token ".to_string(),
+            }
+        );
+
+        for bad in [
+            "",
+            "unknown@TOK",
+            "github@",
+            "github@1BAD",
+            "bad/id=https://api.example.com@TOK",
+            "custom=http://api.example.com@TOK",
+            "custom=https://localhost@TOK",
+            "custom=https://127.0.0.1@TOK",
+            "custom=https://10.0.0.1@TOK",
+            "custom=https://api.example.com:8443@TOK",
+            "custom=https://user:pass@api.example.com@TOK",
+            "custom=https://api.example.com?x=1@TOK",
+            "custom=https://api.example.com@TOK:host",
+            "custom=https://api.example.com@TOK::Bearer",
+            "custom=https://api.example.com@TOK:a:b:c",
+        ] {
+            assert!(
+                parse_credential_spec(bad).is_err(),
+                "expected error for `{bad}`"
+            );
+        }
     }
 }

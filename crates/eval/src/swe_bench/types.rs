@@ -1,3 +1,4 @@
+use crate::prod_stack::{ProdStackOptions, ProdStackReport};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -726,6 +727,7 @@ pub struct SweEvalConfig {
     pub max_wall_time_ms: u64,
     pub concurrency: usize,
     pub strategy: SweStrategyProfile,
+    pub prod_stack: ProdStackOptions,
 }
 
 impl SweEvalConfig {
@@ -759,6 +761,7 @@ impl Default for SweEvalConfig {
             max_wall_time_ms: 900_000,
             concurrency: 1,
             strategy: SweStrategyProfile::default(),
+            prod_stack: ProdStackOptions::default(),
         }
     }
 }
@@ -863,6 +866,8 @@ pub struct SweTaskResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attribution: Option<SweTaskAttribution>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prod_stack: Option<ProdStackReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
 
@@ -917,6 +922,8 @@ pub struct SweEvalReport {
     pub total_elapsed_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attribution_summary: Option<SweReportAttributionSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prod_stack: Option<ProdStackReport>,
     pub tasks: Vec<SweTaskResult>,
 }
 

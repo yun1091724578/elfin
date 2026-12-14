@@ -7,8 +7,8 @@ use elfin_eval::{
     builtin_golden_suite, compare_reports, run_autonomous_rsi_closed_loop, run_head_benchmark,
     run_live_rsi_closed_loop, run_long_horizon_kv_benchmark, run_meta_rsi_demo,
     run_meta_rsi_head_live, run_meta_rsi_live, run_swe_eval, run_swe_meta_rsi_live,
-    run_swe_smoke_cache, run_t3_soak_suite, EvalReport, EvalRunner, LiveRsiConfig, SoakConfig,
-    SweEvalConfig, SweSplit, SweStrategyProfile,
+    run_swe_smoke_cache, run_t3_soak_suite, EvalReport, EvalRunner, LiveRsiConfig,
+    ProdStackCliOptions, ProdStackOptions, SoakConfig, SweEvalConfig, SweSplit, SweStrategyProfile,
 };
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -65,6 +65,7 @@ struct EvalCliArgs {
     bench_iters: usize,
     baseline_path: Option<String>,
     write_baseline_path: Option<String>,
+    prod_stack: ProdStackOptions,
 }
 
 fn next_arg_value<I: Iterator<Item = String>>(args: &mut I, flag: &str) -> Result<String, String> {
@@ -158,7 +159,9 @@ fn parse_eval_args<I: IntoIterator<Item = String>>(iter: I) -> Result<EvalCliArg
         bench_iters: 20,
         baseline_path: None,
         write_baseline_path: None,
+        prod_stack: ProdStackOptions::default(),
     };
+    let mut prod_stack_cli = ProdStackCliOptions::default();
 
     let mut args = iter.into_iter();
     while let Some(arg) = args.next() {
@@ -261,9 +264,15 @@ fn parse_eval_args<I: IntoIterator<Item = String>>(iter: I) -> Result<EvalCliArg
             "--write-baseline" => {
                 cfg.write_baseline_path = Some(next_arg_value(&mut args, "--write-baseline")?);
             }
-            other => return Err(format!("unknown argument: {other}")),
+            other => {
+                if !prod_stack_cli.try_consume_arg(other, &mut args)? {
+                    return Err(format!("unknown argument: {other}"));
+                }
+            }
         }
     }
+    cfg.prod_stack = prod_stack_cli.finalize()?;
+    cfg.swe_cfg.prod_stack = cfg.prod_stack.clone();
     Ok(cfg)
 }
 
@@ -296,6 +305,7 @@ async fn main() -> ExitCode {
         bench_iters,
         baseline_path,
         write_baseline_path,
+        prod_stack,
     } = match parse_eval_args(std::env::args().skip(1)) {
         Ok(parsed) => parsed,
         Err(err) => {
@@ -857,7 +867,7 @@ async fn main() -> ExitCode {
         }
     }
 
-    let runner = EvalRunner::new();
+    let runner = EvalRunner::with_prod_stack(prod_stack);
     let suite = builtin_golden_suite();
     let mut report = runner.run_suite(&suite).await;
     if bench_iters > 0 {
@@ -934,6 +944,17 @@ async fn main() -> ExitCode {
             report.total_input_tokens,
             report.total_output_tokens
         );
+        if let Some(ps) = &report.prod_stack {
+            println!(
+                "prod-stack: rbac={} permission={} sandbox={} ({:?}) context_req={} session={}",
+                ps.rbac_enforced,
+                ps.permission_mode,
+                ps.sandbox_status.backend,
+                ps.sandbox_status.enforcement,
+                ps.context_service_required,
+                ps.session_enabled
+            );
+        }
         if let Some(b) = &report.bench {
             println!(
                 "dispatch bench ({} iters): total={}ms avg={:.1}us p50={}us p95={}us",
@@ -987,5 +1008,20 @@ mod tests {
         assert!(parse_eval_args(["--min-resolved".into(), "1.5".into()]).is_err());
         assert!(parse_eval_args(["--swe-split".into(), "bogus".into()]).is_err());
         assert!(parse_eval_args(["--model".into()]).is_err());
+
+        let prod = parse_eval_args([
+            "--prod-stack".into(),
+            "--prod-sandbox-mode".into(),
+            "workspace".into(),
+            "--prod-permission-mode".into(),
+            "accept-edits".into(),
+            "--prod-allow-domain".into(),
+            "crates.io".into(),
+        ])
+        .expect("valid prod-stack args");
+        assert!(prod.prod_stack.enabled);
+        assert!(prod.swe_cfg.prod_stack.enabled);
+        assert_eq!(prod.prod_stack.allow_domains, vec!["crates.io"]);
+        assert!(parse_eval_args(["--prod-sandbox-mode".into(), "off".into()]).is_err());
     }
 }

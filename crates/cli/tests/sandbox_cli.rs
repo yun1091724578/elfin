@@ -362,6 +362,7 @@ fn startup_banner_displays_honest_sandbox_badge_in_cli_and_tui_modes() {
                 read_only: false,
                 permission_mode: Some(elfin_ir::PermissionMode::Auto),
                 sandbox_status: report.clone(),
+                sandbox_proxy_summary: None,
                 ca_cert: None,
                 total_turns: 0,
                 total_in: 0,
@@ -785,4 +786,330 @@ fn mcp_repin_cli_binary_clears_only_target_server_in_default_pin_store() {
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn phase3b_proxy_and_credential_flags_parse_and_validate() {
+    let CliParseOutcome::Run(parsed) = parse(&[
+        "--sandbox-allow-domain",
+        "crates.io",
+        "--sandbox-allow-domain",
+        "*.npmjs.org",
+        "--sandbox-allow-preset",
+        "rust",
+        "--sandbox-allow-preset",
+        "github",
+        "--sandbox-credential",
+        "github@GITHUB_TOKEN",
+        "--sandbox-credential",
+        "npm@NPM_TOKEN",
+        "--sandbox-credential",
+        "custom=https://api.example.com@MY_CUSTOM_TOK:x-api-key:",
+        "--sandbox-allow-advisory-proxy",
+    ])
+    .expect("parse valid phase3b proxy flags") else {
+        panic!("expected Run outcome");
+    };
+    assert_eq!(parsed.sandbox_allow_domains, vec!["crates.io", "npmjs.org"]);
+    assert_eq!(parsed.sandbox_allow_presets, vec!["rust", "github"]);
+    assert_eq!(
+        parsed.sandbox_credentials,
+        vec![
+            "github@GITHUB_TOKEN",
+            "npm@NPM_TOKEN",
+            "custom=https://api.example.com@MY_CUSTOM_TOK:x-api-key:",
+        ]
+    );
+    assert!(parsed.sandbox_allow_advisory_proxy);
+
+    assert_eq!(
+        parse(&["--sandbox-enable-loopback"]).expect("parse default loopback"),
+        CliParseOutcome::EnableSandboxLoopback {
+            workspace: PathBuf::from(".")
+        }
+    );
+    assert_eq!(
+        parse(&["--sandbox-enable-loopback", "my-repo"]).expect("parse explicit loopback"),
+        CliParseOutcome::EnableSandboxLoopback {
+            workspace: PathBuf::from("my-repo")
+        }
+    );
+
+    assert_eq!(
+        parse(&[
+            "--internal-proxy-bridge",
+            "/tmp/elfin-proxy.sock",
+            "--",
+            "/bin/sh",
+            "-c",
+            "echo hi",
+        ])
+        .expect("parse internal proxy bridge"),
+        CliParseOutcome::InternalProxyBridge {
+            unix_socket: PathBuf::from("/tmp/elfin-proxy.sock"),
+            program: std::ffi::OsString::from("/bin/sh"),
+            args: vec![
+                std::ffi::OsString::from("-c"),
+                std::ffi::OsString::from("echo hi"),
+            ],
+        }
+    );
+
+    let help = cli_help_text();
+    for flag in [
+        "--sandbox-allow-domain",
+        "--sandbox-allow-preset",
+        "--sandbox-credential",
+        "--sandbox-allow-advisory-proxy",
+        "--sandbox-enable-loopback",
+    ] {
+        assert!(help.contains(flag), "--help missing `{flag}`");
+    }
+}
+
+#[test]
+fn phase3b_conflicting_and_invalid_proxy_flags_fail_closed() {
+    for offline_conflict in [
+        &["--sandbox", "boxdir", "--sandbox-allow-domain", "crates.io"][..],
+        &["--sandbox", "boxdir", "--sandbox-allow-preset", "rust"],
+        &[
+            "--sandbox",
+            "boxdir",
+            "--sandbox-credential",
+            "github@GITHUB_TOKEN",
+        ],
+        &["--sandbox", "boxdir", "--sandbox-allow-advisory-proxy"],
+        &["--sandbox", "boxdir", "--sandbox-enable-loopback"],
+        &["--sandbox-enable-loopback", "--sandbox", "boxdir"],
+    ] {
+        assert!(
+            parse(offline_conflict).is_err(),
+            "must reject offline conflict {offline_conflict:?}"
+        );
+    }
+
+    for conflict in [
+        &[
+            "--sandbox-allow-network",
+            "--sandbox-allow-domain",
+            "crates.io",
+        ][..],
+        &["--sandbox-allow-network", "--sandbox-allow-preset", "node"],
+        &[
+            "--sandbox-allow-network",
+            "--sandbox-credential",
+            "github@GITHUB_TOKEN",
+        ],
+        &["--sandbox-allow-network", "--sandbox-allow-advisory-proxy"],
+        &["--no-sandbox", "--sandbox-allow-preset", "rust"],
+        &["--no-sandbox", "--sandbox-allow-domain", "crates.io"],
+        &[
+            "--sandbox-mode",
+            "off",
+            "--sandbox-credential",
+            "github@GITHUB_TOKEN",
+        ],
+        &["--no-tools", "--sandbox-allow-domain", "crates.io"],
+        &["--sandbox-allow-domain", "https://crates.io"],
+        &["--sandbox-allow-domain", "*.*.npmjs.org"],
+        &["--sandbox-allow-domain", "localhost"],
+        &["--sandbox-allow-preset", "unknown"],
+        &[
+            "--sandbox-credential",
+            "custom=http://api.example.com@MY_TOK",
+        ],
+        &["--sandbox-credential", "custom=https://localhost@MY_TOK"],
+        &["--sandbox-credential", "custom=https://127.0.0.1@MY_TOK"],
+        &["--sandbox-credential", "custom=https://10.0.0.1@MY_TOK"],
+        &[
+            "--sandbox-credential",
+            "custom=https://api.example.com:8443@MY_TOK",
+        ],
+        &["--sandbox-credential", "bogus@MY_TOK"],
+        &["--internal-proxy-bridge"],
+        &["--internal-proxy-bridge", "/tmp/p.sock"],
+        &["--internal-proxy-bridge", "/tmp/p.sock", "--"],
+        &[
+            "--no-sandbox",
+            "--internal-proxy-bridge",
+            "/tmp/p.sock",
+            "--",
+            "sh",
+        ],
+        &["--sandbox-enable-loopback", "a", "b"],
+    ] {
+        assert!(parse(conflict).is_err(), "must reject {conflict:?}");
+    }
+
+    // Missing host environment variable must fail closed when building EgressProxyPolicy.
+    let missing_var = "ELFIN_TEST_MISSING_CRED_ENV_99999";
+    std::env::remove_var(missing_var);
+    let CliParseOutcome::Run(args_missing) =
+        parse(&["--sandbox-credential", &format!("github@{missing_var}")])
+            .expect("syntax is valid")
+    else {
+        panic!("expected Run outcome");
+    };
+    let err = elfin_cli::sandbox::build_proxy_policy(&args_missing)
+        .expect_err("missing host env var must fail closed");
+    assert!(
+        err.contains(missing_var),
+        "error should name the missing env var: {err}"
+    );
+}
+
+#[tokio::test]
+async fn phase3b_bootstrap_proxy_and_credential_broker_keep_secrets_host_only_and_shutdown_cleanly()
+{
+    let ws = unique_temp_dir("phase3b_proxy");
+    let secret_env = format!("ELFIN_TEST_P3B_SECRET_{}", std::process::id());
+    let real_secret = "elfin-real-host-secret-never-leak-7742";
+    std::env::set_var(&secret_env, real_secret);
+
+    let raw_args = vec![
+        "--workspace".to_string(),
+        ws.to_string_lossy().into_owned(),
+        "--sandbox-allow-domain".to_string(),
+        "crates.io".to_string(),
+        "--sandbox-allow-advisory-proxy".to_string(),
+        "--sandbox-credential".to_string(),
+        format!("custom=https://api.example.com@{secret_env}"),
+        "--permission-mode".to_string(),
+        "bypass".to_string(),
+        "--cli".to_string(),
+        "--no-color".to_string(),
+        "--ephemeral".to_string(),
+        "--no-audit-log".to_string(),
+    ];
+    let CliParseOutcome::Run(args) = CliArgs::parse_from(raw_args).expect("parse phase3b args")
+    else {
+        std::env::remove_var(&secret_env);
+        panic!("expected Run outcome");
+    };
+
+    let io = Arc::new(ScriptedIo::new(&["/settings show", "/exit"]));
+    let app = bootstrap_app(&args, Arc::clone(&io) as Arc<dyn TerminalIo>)
+        .await
+        .expect("bootstrap_app with loopback proxy + credential broker");
+
+    let cli = CliService::of(&app.root).expect("cli@1 mounted");
+    let cfg_json = serde_json::to_string(cli.config()).expect("serialize CliPluginConfig");
+    assert!(
+        !cfg_json.contains(real_secret),
+        "real secret must NEVER appear in CliPluginConfig: {cfg_json}"
+    );
+    assert_eq!(
+        cli.config().sandbox_proxy_summary.as_deref(),
+        Some("proxy=1 domain, 1 broker route")
+    );
+
+    let status = cli.config().sandbox_status.clone();
+    assert_eq!(status.mode, SandboxModeKind::InPlaceWorkspace);
+    #[cfg(windows)]
+    {
+        let exempt = elfin_sandbox::is_workspace_loopback_exempt(&ws).unwrap_or(false);
+        if exempt {
+            assert_eq!(status.enforcement, SandboxEnforcementLevel::Full);
+        } else {
+            assert_eq!(status.enforcement, SandboxEnforcementLevel::Partial);
+            assert!(
+                status
+                    .gaps
+                    .iter()
+                    .any(|g| g.contains("network_proxy_advisory_only")),
+                "expected advisory gap on unelevated Windows, got: {:?}",
+                status.gaps
+            );
+            assert!(
+                status
+                    .gaps
+                    .iter()
+                    .any(|g| g.contains("windows_loopback_exemption_unavailable")),
+                "expected loopback exemption gap on unelevated Windows, got: {:?}",
+                status.gaps
+            );
+        }
+    }
+
+    // Verify sandboxed child receives loopback HTTPS_PROXY and placeholder broker token, NEVER real secret.
+    let client = ToolsContractClient::new(&app.root);
+    let env_cmd = if cfg!(windows) { "set" } else { "env" };
+    let env_out = client
+        .execute(ToolExecutionRequest {
+            scope: None,
+            tool_call_id: "p3b_env_check".to_string(),
+            name: "shell".to_string(),
+            arguments: json!({ "command": env_cmd }),
+            timeout_ms: None,
+            session_id: None,
+            run_id: None,
+        })
+        .await
+        .expect("shell env rpc succeeds");
+    let env_text = env_out
+        .content
+        .iter()
+        .filter_map(|part| match part {
+            elfin_ir::UserContent::Text { text } => Some(text.as_str()),
+            elfin_ir::UserContent::Image(_) => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !env_out.is_error,
+        "child env inspection must succeed: {env_text}"
+    );
+    assert!(
+        !env_text.contains(real_secret),
+        "real secret must NEVER leak into sandboxed child env: {env_text}"
+    );
+    assert!(
+        env_text.contains("HTTPS_PROXY=http://127.0.0.1:"),
+        "sandboxed child must receive loopback HTTPS_PROXY: {env_text}"
+    );
+    assert!(
+        env_text.contains("ELFIN_BROKER_URL_CUSTOM=http://127.0.0.1:")
+            && env_text.contains("/broker/custom"),
+        "sandboxed child must receive broker URL for custom route: {env_text}"
+    );
+    assert!(
+        env_text.contains("ELFIN_BROKER_TOKEN_CUSTOM=elfin_broker_"),
+        "sandboxed child must receive placeholder elfin_broker_* token: {env_text}"
+    );
+
+    let proxy_addr = env_text
+        .lines()
+        .find_map(|line| line.strip_prefix("HTTPS_PROXY=http://"))
+        .map(str::trim)
+        .expect("extract loopback proxy addr from HTTPS_PROXY")
+        .to_string();
+
+    // Banner and /settings show must surface proxy counts honestly and never leak secrets.
+    assert_eq!(cli.run_interactive(false).await, 0);
+    let out = io.out.lock().expect("lock").clone();
+    assert!(
+        out.contains("proxy=1 domain, 1 broker route"),
+        "banner + /settings show must surface proxy summary:\n{out}"
+    );
+    assert!(
+        !out.contains(real_secret),
+        "real secret must NEVER appear in banner or /settings show"
+    );
+
+    // App::close() must cleanly shut down HostEgressProxy without hanging.
+    tokio::time::timeout(std::time::Duration::from_secs(5), app.close())
+        .await
+        .expect("App::close() must shut down HostEgressProxy promptly without hanging");
+
+    // After App::close(), loopback proxy listener must no longer accept connections.
+    if cfg!(windows) {
+        assert!(
+            tokio::net::TcpStream::connect(&proxy_addr).await.is_err(),
+            "loopback proxy at {proxy_addr} must be closed after App::close()"
+        );
+    }
+
+    std::env::remove_var(&secret_env);
+    let _ = cleanup_workspace_acls(&ws);
+    let _ = std::fs::remove_dir_all(&ws);
 }

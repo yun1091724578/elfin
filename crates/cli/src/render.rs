@@ -108,6 +108,7 @@ pub struct HeaderState {
     pub read_only: bool,
     pub permission_mode: Option<elfin_ir::PermissionMode>,
     pub sandbox_status: elfin_ir::SandboxStatusReport,
+    pub sandbox_proxy_summary: Option<String>,
     pub ca_cert: Option<(String, elfin_provider::CaCertSource)>,
     pub total_turns: u32,
     pub total_in: u64,
@@ -205,7 +206,10 @@ impl Renderer {
                 };
                 let ro = if state.read_only { " | read-only" } else { "" };
                 let perm = state.permission_mode.map_or("unknown", |mode| mode.label());
-                let sandbox_badge = sanitize_terminal_text(&state.sandbox_status.summary_badge());
+                let sandbox_badge = sanitize_terminal_text(&crate::sandbox::format_sandbox_badge(
+                    &state.sandbox_status,
+                    state.sandbox_proxy_summary.as_deref(),
+                ));
                 self.io.write_out(&format!(
                     "elfin cli | model={model} | session={session_id} | perm={perm} | {sandbox_badge} | workspace={ws}{iso}{ro}\n"
                 ));
@@ -250,7 +254,10 @@ impl Renderer {
                     .unwrap_or(usize::MAX);
                 let line1 = crate::tool_display::clamp_banner_line(&line1, max_inner);
                 let sandbox_line = crate::tool_display::clamp_banner_line(
-                    &sanitize_terminal_text(&state.sandbox_status.summary_badge()),
+                    &sanitize_terminal_text(&crate::sandbox::format_sandbox_badge(
+                        &state.sandbox_status,
+                        state.sandbox_proxy_summary.as_deref(),
+                    )),
                     max_inner,
                 );
                 let line2 = crate::tool_display::clamp_banner_line(&line2, max_inner);

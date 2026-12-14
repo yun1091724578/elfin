@@ -7,6 +7,7 @@ mod app;
 pub(crate) mod catalog;
 pub mod meta_rsi;
 pub(crate) mod proc_exec;
+pub mod prod_stack;
 pub mod rsi;
 pub mod runner;
 pub mod soak;
@@ -19,6 +20,12 @@ pub use meta_rsi::{
     run_head_benchmark, run_long_horizon_kv_benchmark, run_meta_rsi_demo, run_meta_rsi_head_live,
     run_meta_rsi_live, HeadBenchReport, HeadMetaRsiReport, HeadMetaRsiRoundSummary,
     LongHorizonReport, MetaRsiReport, MetaRsiRoundSummary,
+};
+pub use prod_stack::{
+    apply_prod_stack_engine_defaults, mount_prod_stack_on_app, parse_prod_permission_mode,
+    parse_prod_preset, parse_prod_sandbox_mode, parse_prod_stack_args,
+    summarize_prod_stack_reports, ProdStackCliOptions, ProdStackGuard, ProdStackOptions,
+    ProdStackReport,
 };
 pub use rsi::{
     run_autonomous_rsi_closed_loop, run_live_rsi_closed_loop, LiveRsiConfig, LiveRsiRoundSummary,

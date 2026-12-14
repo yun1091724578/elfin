@@ -302,7 +302,10 @@ impl CliService {
         let key_desc = sanitize_terminal_text(&key_desc);
         let model = sanitize_terminal_text(&model);
         let ca_desc = sanitize_terminal_text(&Self::format_ca_cert_setting(resolved_ca));
-        let sandbox_desc = sanitize_terminal_text(&self.config.sandbox_status.summary_badge());
+        let sandbox_desc = sanitize_terminal_text(&crate::sandbox::format_sandbox_badge(
+            &self.config.sandbox_status,
+            self.config.sandbox_proxy_summary.as_deref(),
+        ));
         format!(
             "settings ({path}):\n  provider: {provider_name}\n  api:      {api}\n  base_url: {base_url}\n  api_key:  {key_desc}\n  model:    {model}\n  ca_cert:  {ca_desc}\n  {sandbox_desc}\n\n\
             Usage (changes apply immediately and save to settings.json):\n  \
@@ -616,7 +619,11 @@ impl CliService {
                             "ca_cert": ca_cert,
                             "ca_cert_source": ca_cert_source,
                             "sandbox_status": self.config.sandbox_status,
-                            "sandbox_badge": self.config.sandbox_status.summary_badge(),
+                            "sandbox_badge": crate::sandbox::format_sandbox_badge(
+                                &self.config.sandbox_status,
+                                self.config.sandbox_proxy_summary.as_deref(),
+                            ),
+                            "sandbox_proxy_summary": self.config.sandbox_proxy_summary,
                         })
                         .to_string();
                         self.io.write_err(&format!("{line}\n"));

@@ -1,5 +1,6 @@
 //! Pure DTOs and baseline regression comparison logic for `elfin-eval`.
 
+use crate::prod_stack::ProdStackReport;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -48,6 +49,8 @@ pub struct EvalCaseResult {
     pub trace_spans: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub variant_sha256s: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prod_stack: Option<ProdStackReport>,
     pub failure_reasons: Vec<String>,
 }
 
@@ -83,6 +86,8 @@ pub struct EvalReport {
     pub cases: Vec<EvalCaseResult>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bench: Option<DispatchBenchResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prod_stack: Option<ProdStackReport>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

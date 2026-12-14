@@ -89,7 +89,15 @@ async fn run_single_swe_task(
         run_single_swe_task_inner(spec, cfg, api_key_ref, &agent_ws, &verify_ws, started).await;
 
     let rr_c = run_root.clone();
-    let _ = run_blocking_io(CancelToken::new(), move |_| cleanup_dir_sync(&rr_c)).await;
+    let aws_c = agent_ws.clone();
+    let cleanup_acls = cfg.prod_stack.enabled;
+    let _ = run_blocking_io(CancelToken::new(), move |_| {
+        if cleanup_acls {
+            let _ = elfin_sandbox::cleanup_workspace_acls(&aws_c);
+        }
+        cleanup_dir_sync(&rr_c);
+    })
+    .await;
     res
 }
 
@@ -135,6 +143,7 @@ async fn run_single_swe_task_inner(
         edit_error_samples: Vec::new(),
         final_assistant_excerpt: None,
         attribution: None,
+        prod_stack: None,
         error: None,
     };
     let make_err = |msg: String| SweTaskResult {
@@ -269,6 +278,7 @@ async fn run_single_swe_task_inner(
         ..SweTaskAttribution::default()
     };
 
+    let mut prod_stack_report = None;
     let (turns, tool_calls, in_tok, out_tok, cache_tok, run_status, final_excerpt, run_err) =
         if replay.is_some() {
             (0, 0, 0, 0, 0, "replay".to_owned(), None, None)
@@ -378,38 +388,66 @@ async fn run_single_swe_task_inner(
             } else {
                 allow_env.extend(["PYTHONUTF8", "VIRTUAL_ENV"]);
             }
-            let shell_allowlist = json!(allow_env);
-            if let Err(e) = app
-                .plugin(
-                    Arc::new(ToolsPlugin::new()),
-                    json!({
-                        "workspace_root": agent_ws.to_string_lossy(),
-                        "enable_shell": true,
-                        "shell_env_allowlist": shell_allowlist,
-                        "commit_base": cfg.needs_commit().then_some(spec.base_commit),
-                        "default_shell_timeout_ms": cfg.strategy.default_shell_timeout_ms,
-                        "max_shell_timeout_ms": cfg.strategy.max_shell_timeout_ms,
-                        "max_read_lines": cfg.strategy.max_read_lines
-                    }),
+            let tools_cfg = elfin_tools::ToolsPluginConfig {
+                workspace_root: Some(agent_ws.to_string_lossy().into_owned()),
+                enable_shell: true,
+                shell_env_allowlist: allow_env.into_iter().map(String::from).collect(),
+                commit_base: cfg.needs_commit().then(|| spec.base_commit.to_string()),
+                default_shell_timeout_ms: cfg.strategy.default_shell_timeout_ms,
+                max_shell_timeout_ms: cfg.strategy.max_shell_timeout_ms,
+                max_read_lines: cfg.strategy.max_read_lines,
+                ..Default::default()
+            };
+            let prod_guard = if cfg.prod_stack.enabled {
+                let sdir = agent_ws.parent().map(|p| p.join("sessions"));
+                match crate::prod_stack::mount_prod_stack_on_app(
+                    &app,
+                    agent_ws,
+                    &cfg.prod_stack,
+                    tools_cfg,
+                    sdir,
                 )
                 .await
-            {
-                app.close().await;
-                return make_err(format!("mount swe tools: {e}"));
-            }
-
-            if let Err(e) = app
-                .plugin(
-                    Arc::new(SessionApprovalPlugin::new(Arc::new(
-                        SessionApprovalService::new(),
-                    ))),
-                    json!({}),
-                )
-                .await
-            {
-                app.close().await;
-                return make_err(format!("mount swe approval: {e}"));
-            }
+                {
+                    Ok(g) => Some(g),
+                    Err(e) => {
+                        app.close().await;
+                        return make_err(format!("mount swe prod-stack: {e}"));
+                    }
+                }
+            } else {
+                let raw_tools = match serde_json::to_value(&tools_cfg) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        app.close().await;
+                        return make_err(format!("serialize swe tools: {e}"));
+                    }
+                };
+                if let Err(e) = app.plugin(Arc::new(ToolsPlugin::new()), raw_tools).await {
+                    app.close().await;
+                    return make_err(format!("mount swe tools: {e}"));
+                }
+                if let Err(e) = app
+                    .plugin(
+                        Arc::new(SessionApprovalPlugin::new(Arc::new(
+                            SessionApprovalService::new(),
+                        ))),
+                        json!({}),
+                    )
+                    .await
+                {
+                    app.close().await;
+                    return make_err(format!("mount swe approval: {e}"));
+                }
+                if let Err(e) = app
+                    .plugin(Arc::new(elfin_context::ContextPlugin::new()), json!({}))
+                    .await
+                {
+                    app.close().await;
+                    return make_err(format!("mount swe context: {e}"));
+                }
+                None
+            };
 
             let shell_platform = if cfg!(windows) {
                 "Windows (cmd.exe)"
@@ -417,30 +455,17 @@ async fn run_single_swe_task_inner(
                 "Unix (sh)"
             };
             let sys = cfg.strategy.render_system_prompt(shell_platform);
-
-            if let Err(e) = app
-                .plugin(Arc::new(elfin_context::ContextPlugin::new()), json!({}))
-                .await
-            {
-                app.close().await;
-                return make_err(format!("mount swe context: {e}"));
-            }
-
-            if let Err(e) = app
-                .plugin(
-                    Arc::new(EnginePlugin::new()),
-                    json!({
-                        "default_model": "coder",
-                        "approval_mode": "allow_all",
-                        "default_system_prompt": sys,
-                        "default_tool_timeout_ms": cfg.strategy.max_shell_timeout_ms,
-                        "enable_soft_budget_notices": cfg.strategy.enable_soft_budget_notices,
-                        "soft_budget_warn_pct": cfg.strategy.soft_budget_warn_pct,
-                        "soft_budget_final_pct": cfg.strategy.soft_budget_final_pct
-                    }),
-                )
-                .await
-            {
+            let mut engine_cfg = json!({
+                "default_model": "coder",
+                "approval_mode": "allow_all",
+                "default_system_prompt": sys,
+                "default_tool_timeout_ms": cfg.strategy.max_shell_timeout_ms,
+                "enable_soft_budget_notices": cfg.strategy.enable_soft_budget_notices,
+                "soft_budget_warn_pct": cfg.strategy.soft_budget_warn_pct,
+                "soft_budget_final_pct": cfg.strategy.soft_budget_final_pct
+            });
+            crate::prod_stack::apply_prod_stack_engine_defaults(&mut engine_cfg, &cfg.prod_stack);
+            if let Err(e) = app.plugin(Arc::new(EnginePlugin::new()), engine_cfg).await {
                 app.close().await;
                 return make_err(format!("mount swe engine: {e}"));
             }
@@ -681,7 +706,11 @@ async fn run_single_swe_task_inner(
                 }
                 Err(err) => Err(format!("engine.run_stream: {err}")),
             };
+            prod_stack_report = prod_guard
+                .as_ref()
+                .map(crate::prod_stack::ProdStackGuard::report);
             app.close().await;
+            drop(prod_guard);
 
             let (turns, tool_calls, in_tok, out_tok, cache_tok, run_status, final_excerpt, run_err) =
                 match run_res {
@@ -799,6 +828,7 @@ async fn run_single_swe_task_inner(
         edit_error_samples,
         final_assistant_excerpt: final_excerpt,
         attribution: Some(attribution),
+        prod_stack: prod_stack_report,
         error: run_err,
         ..initial()
     };
@@ -860,6 +890,11 @@ pub async fn run_swe_eval(mut cfg: SweEvalConfig) -> Result<SweEvalReport, Strin
         && (cfg.pi_cli.is_some() || cfg.external_agent.is_some() || cfg.artifact_dir.is_some())
     {
         return Err("replay reads existing artifacts and cannot launch another agent or overwrite artifacts".into());
+    }
+    if cfg.prod_stack.enabled
+        && (cfg.replay_dir.is_some() || cfg.external_agent.is_some() || cfg.pi_cli.is_some())
+    {
+        return Err("--prod-stack requires the native Elfin SWE runner".into());
     }
     if cfg.needs_commit()
         && (cfg.replay_dir.is_some() || cfg.external_agent.is_some() || cfg.pi_cli.is_some())

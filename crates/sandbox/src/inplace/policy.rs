@@ -680,6 +680,19 @@ pub fn build_filtered_child_env(cmd: &Command, private_tmp: &Path) -> Vec<(OsStr
     pairs
 }
 
+/// Overlay host-injected proxy and credential-broker environment variables onto `pairs` so
+/// model-supplied command overrides can never tamper with `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`
+/// or `ELFIN_BROKER_*` placeholder bindings.
+pub fn apply_host_injected_env(
+    pairs: &mut Vec<(OsString, OsString)>,
+    host_env: &[(String, String)],
+) {
+    let ci = cfg!(windows);
+    for (k, v) in host_env {
+        upsert_env(pairs, k, OsString::from(v), ci);
+    }
+}
+
 fn is_strict_absolute_path_entry(entry: &Path) -> bool {
     if entry.as_os_str().is_empty() {
         return false;

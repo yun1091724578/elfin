@@ -6,15 +6,16 @@
 //! them to a Corin Win32 Job Object (`ManagedChild::attach_suspended`) with UI restrictions and
 //! configured RAM/process limits, verifies `TokenAppContainerSid`, and resumes via `launch_managed`.
 
-use super::config::InPlaceSandboxConfig;
+use super::config::{build_windows_command_line, encode_windows_env_block, InPlaceSandboxConfig};
 use super::policy::{
-    build_filtered_child_env, resolve_sandbox_cwd, SensitivePathScanner, ToolchainDiscovery,
+    apply_host_injected_env, build_filtered_child_env, resolve_sandbox_cwd, SensitivePathScanner,
+    ToolchainDiscovery,
 };
 use super::windows_acl::{
-    apply_sensitive_deny_aces, apply_toolchain_rx_aces, encode_wide, ensure_allow_ace,
-    ensure_appcontainer_profile, ensure_readonly_carveout_ace, validate_ntfs_fixed_volume,
-    workspace_profile_name, AclRollbackGuard, LocalBuffer, OwnedSid, DIR_INHERIT_FLAGS,
-    WORKSPACE_RWX_MASK,
+    apply_sensitive_deny_aces, apply_toolchain_rx_aces, derive_appcontainer_sid, encode_wide,
+    ensure_allow_ace, ensure_appcontainer_profile, ensure_readonly_carveout_ace,
+    validate_ntfs_fixed_volume, workspace_profile_name, AclRollbackGuard, LocalBuffer, OwnedSid,
+    DIR_INHERIT_FLAGS, WORKSPACE_RWX_MASK,
 };
 use corin_process::os_job::SuspendedChild;
 use corin_process::{JobLimits, ManagedChild, SandboxCapabilities, SandboxPolicy};
@@ -25,7 +26,7 @@ use std::ffi::{c_void, OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::mem::{size_of, zeroed};
-use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::ffi::OsStringExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -33,7 +34,11 @@ use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use windows_sys::Win32::Foundation::{
-    DuplicateHandle, SetHandleInformation, DUPLICATE_SAME_ACCESS, HANDLE, HANDLE_FLAG_INHERIT,
+    DuplicateHandle, SetHandleInformation, DUPLICATE_SAME_ACCESS, ERROR_ACCESS_DENIED,
+    ERROR_SUCCESS, HANDLE, HANDLE_FLAG_INHERIT,
+};
+use windows_sys::Win32::NetworkManagement::WindowsFirewall::{
+    NetworkIsolationGetAppContainerConfig, NetworkIsolationSetAppContainerConfig,
 };
 use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows_sys::Win32::Security::Isolation::GetAppContainerFolderPath;
@@ -63,6 +68,7 @@ pub struct WindowsInPlaceBackend {
     config: InPlaceSandboxConfig,
     canonical_workspace: PathBuf,
     sid: Arc<OwnedSid>,
+    loopback_exempt: bool,
     private_tmp: PathBuf,
     scanner: SensitivePathScanner,
 }
@@ -84,6 +90,28 @@ impl WindowsInPlaceBackend {
         validate_ntfs_fixed_volume(&canonical_workspace)?;
         let profile_name = workspace_profile_name(&canonical_workspace)?;
         let sid = Arc::new(ensure_appcontainer_profile(&profile_name)?);
+
+        let loopback_exempt = if matches!(
+            config.network_mode,
+            SandboxNetworkMode::LoopbackProxy { .. }
+        ) {
+            let mut exempt = is_appcontainer_loopback_exempt(sid.as_psid()).unwrap_or(false);
+            if !exempt && try_add_appcontainer_loopback_exemption(sid.as_psid()).is_ok() {
+                exempt = is_appcontainer_loopback_exempt(sid.as_psid()).unwrap_or(true);
+            }
+            if !exempt && !config.allow_windows_advisory_proxy {
+                let sid_str = sid_to_string(sid.as_psid())?;
+                return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!(
+                            "Windows AppContainer loopback proxy requires one-time loopback exemption for SID {sid_str}; run elevated `CheckNetIsolation LoopbackExempt -a -p={sid_str}` or `--sandbox-enable-loopback`, or opt into advisory mode via `--sandbox-allow-advisory-proxy`"
+                        ),
+                    ));
+            }
+            exempt
+        } else {
+            false
+        };
 
         let mut rollback = AclRollbackGuard::new(sid.as_psid());
 
@@ -151,6 +179,7 @@ impl WindowsInPlaceBackend {
             config,
             canonical_workspace,
             sid,
+            loopback_exempt,
             private_tmp,
             scanner,
         })
@@ -165,13 +194,24 @@ impl WindowsInPlaceBackend {
     }
 
     pub fn status_report(&self) -> SandboxStatusReport {
-        let network_isolated = matches!(self.config.network_mode, SandboxNetworkMode::Disabled);
-        let mut gaps = Vec::new();
-        let enforcement = if network_isolated {
-            SandboxEnforcementLevel::Full
-        } else {
-            gaps.push("network_unrestricted".to_string());
-            SandboxEnforcementLevel::Partial
+        let (enforcement, network_isolated, gaps) = match self.config.network_mode {
+            SandboxNetworkMode::Disabled => (SandboxEnforcementLevel::Full, true, Vec::new()),
+            SandboxNetworkMode::LoopbackProxy { .. } if self.loopback_exempt => {
+                (SandboxEnforcementLevel::Full, true, Vec::new())
+            }
+            SandboxNetworkMode::LoopbackProxy { .. } => (
+                SandboxEnforcementLevel::Partial,
+                false,
+                vec![
+                    "windows_loopback_exemption_unavailable".to_string(),
+                    "network_proxy_advisory_only".to_string(),
+                ],
+            ),
+            SandboxNetworkMode::HostUnrestricted => (
+                SandboxEnforcementLevel::Partial,
+                false,
+                vec!["network_unrestricted".to_string()],
+            ),
         };
         SandboxStatusReport {
             mode: SandboxModeKind::InPlaceWorkspace,
@@ -186,7 +226,11 @@ impl WindowsInPlaceBackend {
     }
 
     pub fn supported_capabilities(&self, policy: &SandboxPolicy) -> SandboxCapabilities {
-        let network_isolated = matches!(self.config.network_mode, SandboxNetworkMode::Disabled);
+        let network_isolated = match self.config.network_mode {
+            SandboxNetworkMode::Disabled => true,
+            SandboxNetworkMode::LoopbackProxy { .. } => self.loopback_exempt,
+            SandboxNetworkMode::HostUnrestricted => false,
+        };
         SandboxCapabilities {
             env_filtered: true,
             process_tree_isolated: true,
@@ -223,11 +267,13 @@ impl WindowsInPlaceBackend {
         apply_sensitive_deny_aces(&sensitive_targets, self.sid.as_psid(), None)?;
 
         let mut env_pairs = build_filtered_child_env(cmd, &self.private_tmp);
+        apply_host_injected_env(&mut env_pairs, &self.config.proxy_env_vars);
         ensure_appcontainer_local_app_data(&mut env_pairs, self.sid.as_psid())?;
         let exe = resolve_windows_executable(cmd.get_program(), &env_pairs)?;
         let suspended = create_appcontainer_process(AppContainerLaunchParams {
             sid: Arc::clone(&self.sid),
             network_mode: &self.config.network_mode,
+            loopback_exempt: self.loopback_exempt,
             exe: &exe,
             cmd,
             cwd: &cwd,
@@ -517,107 +563,6 @@ fn ensure_appcontainer_local_app_data(
     Ok(())
 }
 
-fn encode_env_block(pairs: &[(OsString, OsString)]) -> io::Result<Vec<u16>> {
-    let mut sorted = pairs.to_vec();
-    sorted.sort_by(|(a, _), (b, _)| {
-        a.to_string_lossy()
-            .to_ascii_uppercase()
-            .cmp(&b.to_string_lossy().to_ascii_uppercase())
-    });
-    let mut block = Vec::new();
-    for (k, v) in sorted {
-        let kw: Vec<u16> = k.encode_wide().collect();
-        let vw: Vec<u16> = v.encode_wide().collect();
-        if kw.contains(&0) || vw.contains(&0) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "embedded NUL in child environment variable",
-            ));
-        }
-        block.extend_from_slice(&kw);
-        block.push(b'=' as u16);
-        block.extend_from_slice(&vw);
-        block.push(0);
-    }
-    block.push(0);
-    Ok(block)
-}
-
-fn is_cmd_exe(exe: &Path) -> bool {
-    exe.file_name()
-        .and_then(OsStr::to_str)
-        .is_some_and(|n| n.eq_ignore_ascii_case("cmd.exe") || n.eq_ignore_ascii_case("cmd"))
-}
-
-fn push_msvcrt_quoted_arg(line: &mut Vec<u16>, arg: &OsStr) -> io::Result<()> {
-    line.push(b'"' as u16);
-    let mut slashes = 0usize;
-    for ch in arg.encode_wide() {
-        if ch == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "embedded NUL in child argument",
-            ));
-        }
-        if ch == b'\\' as u16 {
-            slashes += 1;
-            continue;
-        }
-        let count = if ch == b'"' as u16 {
-            slashes * 2 + 1
-        } else {
-            slashes
-        };
-        line.extend(std::iter::repeat_n(b'\\' as u16, count));
-        slashes = 0;
-        line.push(ch);
-    }
-    line.extend(std::iter::repeat_n(b'\\' as u16, slashes * 2));
-    line.push(b'"' as u16);
-    Ok(())
-}
-
-fn build_windows_command_line(exe: &Path, cmd: &Command) -> io::Result<Vec<u16>> {
-    let mut line = Vec::new();
-    push_msvcrt_quoted_arg(&mut line, exe.as_os_str())?;
-    let cmd_mode = is_cmd_exe(exe);
-    let mut after_cmd_exec_flag = false;
-
-    for arg in cmd.get_args() {
-        line.push(b' ' as u16);
-        if cmd_mode && after_cmd_exec_flag {
-            // Preserve `cmd.exe /C` / `/K` raw command payload without MSVCRT `\"` mangling.
-            let wide: Vec<u16> = arg.encode_wide().collect();
-            if wide.contains(&0) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "embedded NUL in cmd.exe argument",
-                ));
-            }
-            line.extend_from_slice(&wide);
-            after_cmd_exec_flag = false;
-            continue;
-        }
-        if cmd_mode {
-            if let Some(s) = arg.to_str() {
-                if s.eq_ignore_ascii_case("/C") || s.eq_ignore_ascii_case("/K") {
-                    line.extend(arg.encode_wide());
-                    after_cmd_exec_flag = true;
-                    continue;
-                }
-                if s.starts_with('/') && !s.contains([' ', '\t', '"']) {
-                    line.extend(arg.encode_wide());
-                    continue;
-                }
-            }
-        }
-        push_msvcrt_quoted_arg(&mut line, arg)?;
-    }
-
-    line.push(0);
-    Ok(line)
-}
-
 fn resolve_windows_executable(
     program: &OsStr,
     env_pairs: &[(OsString, OsString)],
@@ -727,6 +672,7 @@ fn get_token_info(handle: &OwnedHandle, class: TOKEN_INFORMATION_CLASS) -> io::R
 struct AppContainerLaunchParams<'a> {
     sid: Arc<OwnedSid>,
     network_mode: &'a SandboxNetworkMode,
+    loopback_exempt: bool,
     exe: &'a Path,
     cmd: &'a Command,
     cwd: &'a Path,
@@ -738,6 +684,7 @@ fn create_appcontainer_process(params: AppContainerLaunchParams<'_>) -> io::Resu
     let AppContainerLaunchParams {
         sid,
         network_mode,
+        loopback_exempt,
         exe,
         cmd,
         cwd,
@@ -746,26 +693,22 @@ fn create_appcontainer_process(params: AppContainerLaunchParams<'_>) -> io::Resu
     } = params;
     let mut cap_sid_buffers: Vec<Vec<u8>> = Vec::new();
     let mut cap_attrs: Vec<SID_AND_ATTRIBUTES> = Vec::new();
-    match network_mode {
-        SandboxNetworkMode::Disabled => {}
-        SandboxNetworkMode::HostUnrestricted => {
-            let inet = create_well_known_capability_sid(WinCapabilityInternetClientSid)?;
-            let priv_net =
-                create_well_known_capability_sid(WinCapabilityPrivateNetworkClientServerSid)?;
-            cap_sid_buffers.push(inet);
-            cap_sid_buffers.push(priv_net);
-            for buf in &mut cap_sid_buffers {
-                cap_attrs.push(SID_AND_ATTRIBUTES {
-                    Sid: buf.as_mut_ptr().cast(),
-                    Attributes: SE_GROUP_ENABLED,
-                });
-            }
-        }
-        SandboxNetworkMode::LoopbackProxy { .. } => {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "SandboxNetworkMode::LoopbackProxy is not supported in Phase 3A",
-            ));
+    let grant_host_network_caps = match network_mode {
+        SandboxNetworkMode::Disabled => false,
+        SandboxNetworkMode::LoopbackProxy { .. } => !loopback_exempt,
+        SandboxNetworkMode::HostUnrestricted => true,
+    };
+    if grant_host_network_caps {
+        let inet = create_well_known_capability_sid(WinCapabilityInternetClientSid)?;
+        let priv_net =
+            create_well_known_capability_sid(WinCapabilityPrivateNetworkClientServerSid)?;
+        cap_sid_buffers.push(inet);
+        cap_sid_buffers.push(priv_net);
+        for buf in &mut cap_sid_buffers {
+            cap_attrs.push(SID_AND_ATTRIBUTES {
+                Sid: buf.as_mut_ptr().cast(),
+                Attributes: SE_GROUP_ENABLED,
+            });
         }
     }
 
@@ -789,7 +732,7 @@ fn create_appcontainer_process(params: AppContainerLaunchParams<'_>) -> io::Resu
 
     let mut attrs = ProcThreadAttributes::new(2)?;
     let mut line = build_windows_command_line(exe, cmd)?;
-    let env_block = encode_env_block(env_pairs)?;
+    let env_block = encode_windows_env_block(env_pairs)?;
     let wide_cwd = encode_wide(cwd)?;
     let wide_app = encode_wide(exe)?;
 
@@ -861,4 +804,141 @@ fn create_appcontainer_process(params: AppContainerLaunchParams<'_>) -> io::Resu
 
         Ok(child)
     }
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetProcessHeap() -> HANDLE;
+    fn HeapFree(h_heap: HANDLE, dw_flags: u32, lp_mem: *const c_void) -> i32;
+}
+
+/// RAII guard for `NetworkIsolationGetAppContainerConfig` allocations: frees each individual
+/// `Sid` pointer and then the `SID_AND_ATTRIBUTES` array via `HeapFree(GetProcessHeap(), 0, ...)`.
+struct AppContainerConfigGuard {
+    ptr: *mut SID_AND_ATTRIBUTES,
+    count: u32,
+}
+
+impl AppContainerConfigGuard {
+    fn as_slice(&self) -> &[SID_AND_ATTRIBUTES] {
+        if self.ptr.is_null() || self.count == 0 {
+            &[]
+        } else {
+            // SAFETY: `ptr` points to `count` valid `SID_AND_ATTRIBUTES` entries returned by Win32.
+            unsafe { std::slice::from_raw_parts(self.ptr, self.count as usize) }
+        }
+    }
+
+    fn contains_sid(&self, sid: PSID) -> bool {
+        if sid.is_null() {
+            return false;
+        }
+        self.as_slice().iter().any(|entry| {
+            // SAFETY: `entry.Sid` and `sid` are valid Win32 SIDs when non-null.
+            !entry.Sid.is_null() && unsafe { EqualSid(entry.Sid, sid) } != 0
+        })
+    }
+}
+
+impl Drop for AppContainerConfigGuard {
+    fn drop(&mut self) {
+        if self.ptr.is_null() {
+            return;
+        }
+        // SAFETY: `NetworkIsolationGetAppContainerConfig` allocates each `Sid` and the array on
+        // the process heap; each `Sid` must be freed before freeing the array.
+        unsafe {
+            let heap = GetProcessHeap();
+            for entry in std::slice::from_raw_parts(self.ptr, self.count as usize) {
+                if !entry.Sid.is_null() {
+                    HeapFree(heap, 0, entry.Sid.cast());
+                }
+            }
+            HeapFree(heap, 0, self.ptr.cast());
+        }
+        self.ptr = null_mut();
+        self.count = 0;
+    }
+}
+
+fn get_loopback_exempt_config() -> io::Result<AppContainerConfigGuard> {
+    let (mut count, mut ptr) = (0u32, null_mut());
+    // SAFETY: Output pointers are valid; returned memory is owned by `AppContainerConfigGuard`.
+    let status = unsafe { NetworkIsolationGetAppContainerConfig(&mut count, &mut ptr) };
+    if status != ERROR_SUCCESS {
+        return Err(io::Error::from_raw_os_error(status as i32));
+    }
+    Ok(AppContainerConfigGuard { ptr, count })
+}
+
+/// Read-only probe returning `true` iff `sid` is registered in the Windows WFP loopback exemption list.
+pub fn is_appcontainer_loopback_exempt(sid: PSID) -> io::Result<bool> {
+    Ok(get_loopback_exempt_config()?.contains_sid(sid))
+}
+
+fn try_add_appcontainer_loopback_exemption(sid: PSID) -> io::Result<()> {
+    if sid.is_null() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "cannot add null AppContainer SID to loopback exemption list",
+        ));
+    }
+    let guard = get_loopback_exempt_config()?;
+    if guard.contains_sid(sid) {
+        return Ok(());
+    }
+    let existing = guard.as_slice();
+    let mut updated = Vec::with_capacity(existing.len() + 1);
+    updated.extend(existing.iter().copied().filter(|e| !e.Sid.is_null()));
+    updated.push(SID_AND_ATTRIBUTES {
+        Sid: sid,
+        Attributes: 0,
+    });
+    // SAFETY: All `Sid` pointers inside `updated` stay live (`guard` + caller's `sid`) across the call.
+    let status =
+        unsafe { NetworkIsolationSetAppContainerConfig(updated.len() as u32, updated.as_ptr()) };
+    match status {
+        ERROR_SUCCESS => Ok(()),
+        ERROR_ACCESS_DENIED => Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "NetworkIsolationSetAppContainerConfig returned ERROR_ACCESS_DENIED",
+        )),
+        other => Err(io::Error::from_raw_os_error(other as i32)),
+    }
+}
+
+fn derive_workspace_sid(workspace: &Path) -> io::Result<OwnedSid> {
+    let canonical_ws = strip_verbatim_prefix(&workspace.canonicalize()?);
+    derive_appcontainer_sid(&workspace_profile_name(&canonical_ws)?)
+}
+
+/// Derive the deterministic per-workspace Windows AppContainer SID string (`S-1-15-2-...`).
+pub fn workspace_appcontainer_sid_string_windows(workspace: &Path) -> io::Result<String> {
+    sid_to_string(derive_workspace_sid(workspace)?.as_psid())
+}
+
+/// Probe whether the deterministic AppContainer SID for `workspace` is loopback-exempt.
+pub fn is_workspace_loopback_exempt_windows(workspace: &Path) -> io::Result<bool> {
+    is_appcontainer_loopback_exempt(derive_workspace_sid(workspace)?.as_psid())
+}
+
+/// Register the deterministic per-workspace AppContainer SID in Windows WFP loopback exemptions.
+pub fn enable_workspace_loopback_exemption_windows(workspace: &Path) -> io::Result<String> {
+    let canonical_ws = strip_verbatim_prefix(&workspace.canonicalize()?);
+    validate_ntfs_fixed_volume(&canonical_ws)?;
+    let sid = ensure_appcontainer_profile(&workspace_profile_name(&canonical_ws)?)?;
+    let sid_str = sid_to_string(sid.as_psid())?;
+    try_add_appcontainer_loopback_exemption(sid.as_psid()).map_err(|err| {
+        if err.kind() == io::ErrorKind::PermissionDenied {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "enabling Windows AppContainer loopback exemption requires Administrator privileges; re-run elevated or execute: CheckNetIsolation LoopbackExempt -a -p={sid_str}"
+                ),
+            )
+        } else {
+            err
+        }
+    })?;
+    Ok(sid_str)
 }

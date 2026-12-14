@@ -338,7 +338,15 @@ async fn bootstrap_app_inner(
     trust_path: Option<PathBuf>,
     cancel: CancelToken,
 ) -> Result<(), String> {
-    let boundary = crate::sandbox::boundary(args).await?;
+    let opened = crate::sandbox::open_boundary(args, app.root_fiber()).await?;
+    let proxy_summary = opened.proxy_summary;
+    let boundary = Arc::new(opened.boundary);
+    let boundary_for_dispose = Arc::clone(&boundary);
+    app.root.effect(move |_| {
+        Disposable::sync(move || {
+            boundary_for_dispose.shutdown();
+        })
+    });
     if let Some(trace_path) = args.trace_jsonl.as_deref() {
         let sink = JsonlTraceSink::attach(app, trace_path)?;
         app.set_trace_sink(sink);
@@ -648,6 +656,7 @@ async fn bootstrap_app_inner(
 
     let mut plugin_cfg = args.to_plugin_config();
     plugin_cfg.sandbox_status = boundary.status_report();
+    plugin_cfg.sandbox_proxy_summary = proxy_summary;
     let cli_cfg =
         serde_json::to_value(plugin_cfg).map_err(|e| format!("serialize cli@1 config: {e}"))?;
     let runtime_api_key = args

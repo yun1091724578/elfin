@@ -10,27 +10,43 @@ mod fetch;
 mod files;
 pub mod inplace;
 mod journal;
+pub mod proxy;
 mod review;
 mod snapshot;
 mod status;
 mod worker;
 
 pub use inplace::{
-    build_bwrap_args, cleanup_workspace_acls, render_sbpl_profile, BwrapLaunchSpec,
-    InPlaceSandboxConfig, InPlaceWorkspaceSandbox, SeatbeltPolicySpec, SensitivePathScanner,
-    SensitiveTarget, SensitiveTargetKind, ToolchainDiscovery, ToolchainDiscoveryInputs,
-    BWRAP_BINARY, DEFAULT_INPLACE_MAX_PROCESSES, DEFAULT_INPLACE_MEMORY_LIMIT_BYTES,
+    build_bwrap_args, cleanup_workspace_acls, enable_workspace_loopback_exemption,
+    is_workspace_loopback_exempt, parse_loopback_listen_addr, render_sbpl_profile,
+    workspace_appcontainer_sid_string, BwrapLaunchSpec, InPlaceSandboxConfig,
+    InPlaceWorkspaceSandbox, SeatbeltPolicySpec, SensitivePathScanner, SensitiveTarget,
+    SensitiveTargetKind, ToolchainDiscovery, ToolchainDiscoveryInputs, BWRAP_BINARY,
+    BWRAP_PROXY_SOCKET_MOUNT, DEFAULT_INPLACE_MAX_PROCESSES, DEFAULT_INPLACE_MEMORY_LIMIT_BYTES,
     SANDBOX_EXEC_BINARY,
+};
+pub use proxy::{
+    build_bridge_child_env, is_public_ip, is_public_ipv4, is_public_ipv6, redact_secret_variants,
+    rewrite_loopback_url_port, run_unix_proxy_bridge, validate_resolved_public_addrs,
+    BrokerEnvExport, BrokerEnvValue, BrokerRequest, BrokerResponse, BrokerTransportFuture,
+    BrokerUpstreamRequest, BrokerUpstreamResponse, BrokerUpstreamTransport, CredentialBroker,
+    CredentialPreset, CredentialRoute, EgressProxyPolicy, HostEgressProxy, ProductionDnsResolver,
+    ProxyStatsSnapshot, ReqwestHttpsTransport, ResolveFuture, UpstreamResolver,
+    BROKER_LOCAL_HOST_SUFFIX, BROKER_REDACTED_MARKER, DEFAULT_BROKER_MAX_BODY_BYTES,
+    DEFAULT_PROXY_IDLE_TIMEOUT_SECS, DEFAULT_PROXY_MAX_CONCURRENCY, DEFAULT_PROXY_MAX_HEADER_BYTES,
 };
 pub use worker::initialize;
 
+use corin::core::Fiber;
 use corin_sandbox::OfflineSandbox;
-use elfin_ir::{SandboxEnforcementLevel, SandboxModeKind, SandboxStatusReport};
+use elfin_ir::{SandboxEnforcementLevel, SandboxModeKind, SandboxNetworkMode, SandboxStatusReport};
 use elfin_tools::{
     McpToolsService, ProcessLauncher, RemoteToolsConfig, ShellExecutionBoundary, ToolsPluginConfig,
     WORKER_BINARY_NAME,
 };
-use std::{path::Path, sync::Arc};
+use std::net::SocketAddr;
+use std::path::Path;
+use std::sync::Arc;
 
 const MAX_PROCESSES: u32 = 32;
 const MAX_JOB_BYTES: usize = 1024 * 1024 * 1024;
@@ -47,6 +63,7 @@ enum BoundaryBackend {
 /// Active host-side process and shell execution boundary.
 pub struct ToolBoundary {
     backend: BoundaryBackend,
+    proxy: Option<Arc<HostEgressProxy>>,
 }
 
 impl ToolBoundary {
@@ -54,6 +71,7 @@ impl ToolBoundary {
     pub fn unconfined() -> Self {
         Self {
             backend: BoundaryBackend::Unconfined,
+            proxy: None,
         }
     }
 
@@ -81,7 +99,67 @@ impl ToolBoundary {
         .map_err(|e| e.to_string())??;
         Ok(Self {
             backend: BoundaryBackend::InPlace(sandbox),
+            proxy: None,
         })
+    }
+
+    /// Open an in-place workspace OS sandbox paired with a fiber-scoped [`HostEgressProxy`] and
+    /// zero-trust credential broker under [`SandboxNetworkMode::LoopbackProxy`].
+    ///
+    /// If opening the underlying OS sandbox fails, the started proxy is shut down cleanly before
+    /// returning the error.
+    pub async fn open_in_place_with_proxy(
+        mut config: InPlaceSandboxConfig,
+        proxy_policy: EgressProxyPolicy,
+        fiber: Arc<Fiber>,
+    ) -> Result<Self, String> {
+        #[cfg(unix)]
+        let unix_sock_dir = {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static PROXY_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
+            let seq = PROXY_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+            if config.proxy_bridge_binary.is_none() {
+                config.proxy_bridge_binary = std::env::current_exe().ok();
+            }
+            Some(std::env::temp_dir().join(format!("elfin-proxy-{}-{seq}", std::process::id())))
+        };
+        #[cfg(not(unix))]
+        let unix_sock_dir: Option<std::path::PathBuf> = None;
+
+        let proxy = HostEgressProxy::start(proxy_policy, fiber, unix_sock_dir.as_deref())
+            .await
+            .map_err(|e| format!("cannot start host egress proxy: {e}"))?;
+
+        config.network_mode = SandboxNetworkMode::LoopbackProxy {
+            listen_addr: proxy.listen_addr().to_string(),
+        };
+        if let Some(sock) = proxy.unix_socket_path() {
+            config.proxy_unix_socket = Some(sock.to_path_buf());
+        }
+        config.proxy_env_vars = proxy.child_env_vars(&proxy.proxy_url());
+
+        let open_res = corin::core::run_blocking_io(
+            corin::core::CancelToken::new(),
+            move |_| -> Result<_, String> {
+                InPlaceWorkspaceSandbox::open(config)
+                    .map(Arc::new)
+                    .map_err(|e| format!("cannot open in-place workspace sandbox: {e}"))
+            },
+        )
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|inner| inner);
+
+        match open_res {
+            Ok(sandbox) => Ok(Self {
+                backend: BoundaryBackend::InPlace(sandbox),
+                proxy: Some(proxy),
+            }),
+            Err(err) => {
+                proxy.shutdown();
+                Err(err)
+            }
+        }
     }
 
     /// Open a pre-initialized offline snapshot sandbox directory.
@@ -100,7 +178,30 @@ impl ToolBoundary {
         .map_err(|e| e.to_string())??;
         Ok(Self {
             backend: BoundaryBackend::Offline { sandbox, digest },
+            proxy: None,
         })
+    }
+
+    /// Snapshot runtime counters from the attached [`HostEgressProxy`], if active.
+    pub fn proxy_stats(&self) -> Option<ProxyStatsSnapshot> {
+        self.proxy.as_ref().map(|p| p.stats())
+    }
+
+    /// Loopback TCP address of the attached [`HostEgressProxy`], if active.
+    pub fn proxy_addr(&self) -> Option<SocketAddr> {
+        self.proxy.as_ref().map(|p| p.listen_addr())
+    }
+
+    /// Borrow the active [`HostEgressProxy`], if attached.
+    pub fn proxy(&self) -> Option<&Arc<HostEgressProxy>> {
+        self.proxy.as_ref()
+    }
+
+    /// Cooperatively shut down the attached [`HostEgressProxy`], if active.
+    pub fn shutdown(&self) {
+        if let Some(ref proxy) = self.proxy {
+            proxy.shutdown();
+        }
     }
 
     /// Return the underlying [`ProcessLauncher`] for remote workers (`--isolate-tools`) and MCP
@@ -261,5 +362,11 @@ impl ToolBoundary {
         service
             .map(Arc::new)
             .map_err(|e| format!("invalid mcp_servers config: {e}"))
+    }
+}
+
+impl Drop for ToolBoundary {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }

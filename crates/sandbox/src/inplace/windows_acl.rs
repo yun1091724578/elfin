@@ -26,6 +26,9 @@ use windows_sys::Win32::Security::Authorization::{
     GetNamedSecurityInfoW, SetEntriesInAclW, SetNamedSecurityInfoW, DENY_ACCESS, EXPLICIT_ACCESS_W,
     GRANT_ACCESS, SET_ACCESS, SE_FILE_OBJECT, TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
 };
+use windows_sys::Win32::Security::Cryptography::{
+    BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+};
 use windows_sys::Win32::Security::Isolation::{
     CreateAppContainerProfile, DeriveAppContainerSidFromAppContainerName,
 };
@@ -112,6 +115,36 @@ impl Drop for OwnedSid {
             self.0 = null_mut();
         }
     }
+}
+
+/// Fill `buf` with cryptographically secure random bytes from Windows CNG (`BCryptGenRandom`).
+pub fn fill_os_random(buf: &mut [u8]) -> io::Result<()> {
+    if buf.is_empty() {
+        return Ok(());
+    }
+    let len = u32::try_from(buf.len()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "random buffer exceeds u32::MAX",
+        )
+    })?;
+    // SAFETY: `buf` is a valid mutable slice of `len` bytes; null algorithm handle is valid with
+    // `BCRYPT_USE_SYSTEM_PREFERRED_RNG`.
+    let status = unsafe {
+        BCryptGenRandom(
+            null_mut(),
+            buf.as_mut_ptr(),
+            len,
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        )
+    };
+    if status < 0 {
+        return Err(io::Error::other(format!(
+            "BCryptGenRandom failed (NTSTATUS 0x{:08x})",
+            status as u32
+        )));
+    }
+    Ok(())
 }
 
 /// Encode an `OsStr` as NUL-terminated UTF-16, rejecting embedded NUL code units.

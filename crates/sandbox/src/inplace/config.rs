@@ -3,6 +3,7 @@
 use corin_process::{JobLimits, SandboxPolicy};
 use elfin_ir::SandboxNetworkMode;
 use std::io;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 /// Default memory limit for in-place workspace sandbox child processes (6 GiB).
@@ -20,6 +21,14 @@ pub struct InPlaceSandboxConfig {
     pub network_mode: SandboxNetworkMode,
     pub memory_limit_bytes: Option<usize>,
     pub active_process_limit: Option<u32>,
+    /// Host Unix domain socket (`proxy.sock`) bind-mounted into Linux `bwrap --unshare-net`.
+    pub proxy_unix_socket: Option<PathBuf>,
+    /// Host `elfin` binary path used by Linux `bwrap` for `--internal-proxy-bridge`.
+    pub proxy_bridge_binary: Option<PathBuf>,
+    /// Host-injected proxy and credential-broker placeholder environment variables (never overridable by child).
+    pub proxy_env_vars: Vec<(String, String)>,
+    /// Explicitly opt into advisory proxy mode on Windows when AppContainer loopback exemption is unavailable (default `false` — strict fail-closed).
+    pub allow_windows_advisory_proxy: bool,
 }
 
 impl InPlaceSandboxConfig {
@@ -36,6 +45,10 @@ impl InPlaceSandboxConfig {
             network_mode: SandboxNetworkMode::Disabled,
             memory_limit_bytes: Some(DEFAULT_INPLACE_MEMORY_LIMIT_BYTES),
             active_process_limit: Some(DEFAULT_INPLACE_MAX_PROCESSES),
+            proxy_unix_socket: None,
+            proxy_bridge_binary: None,
+            proxy_env_vars: Vec::new(),
+            allow_windows_advisory_proxy: false,
         }
     }
 
@@ -64,6 +77,26 @@ impl InPlaceSandboxConfig {
         self
     }
 
+    pub fn with_proxy_unix_socket(mut self, proxy_unix_socket: Option<PathBuf>) -> Self {
+        self.proxy_unix_socket = proxy_unix_socket;
+        self
+    }
+
+    pub fn with_proxy_bridge_binary(mut self, proxy_bridge_binary: Option<PathBuf>) -> Self {
+        self.proxy_bridge_binary = proxy_bridge_binary;
+        self
+    }
+
+    pub fn with_proxy_env_vars(mut self, proxy_env_vars: Vec<(String, String)>) -> Self {
+        self.proxy_env_vars = proxy_env_vars;
+        self
+    }
+
+    pub fn with_allow_windows_advisory_proxy(mut self, allow: bool) -> Self {
+        self.allow_windows_advisory_proxy = allow;
+        self
+    }
+
     /// Validate configuration invariants before opening any OS sandbox backend.
     pub fn validate(&self) -> io::Result<()> {
         if self.workspace_root.as_os_str().is_empty() {
@@ -72,11 +105,8 @@ impl InPlaceSandboxConfig {
                 "in-place sandbox workspace_root must not be empty",
             ));
         }
-        if matches!(self.network_mode, SandboxNetworkMode::LoopbackProxy { .. }) {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "SandboxNetworkMode::LoopbackProxy is reserved for Phase 3B and is not supported in Phase 3A",
-            ));
+        if let SandboxNetworkMode::LoopbackProxy { listen_addr } = &self.network_mode {
+            let _ = parse_loopback_listen_addr(listen_addr)?;
         }
         if self.memory_limit_bytes == Some(0) {
             return Err(io::Error::new(
@@ -111,6 +141,141 @@ impl InPlaceSandboxConfig {
     }
 }
 
+/// Parse and validate a `SandboxNetworkMode::LoopbackProxy` listen address.
+///
+/// Requires a concrete loopback [`SocketAddr`] (`127.0.0.1:<port>` or `[::1]:<port>`) with a
+/// non-zero TCP port; rejects wildcard, LAN, public, or unparseable addresses fail-closed.
+pub fn parse_loopback_listen_addr(listen_addr: &str) -> io::Result<SocketAddr> {
+    let addr: SocketAddr = listen_addr.trim().parse().map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("SandboxNetworkMode::LoopbackProxy invalid listen_addr `{listen_addr}`"),
+        )
+    })?;
+    if !addr.ip().is_loopback() || addr.port() == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "SandboxNetworkMode::LoopbackProxy requires loopback address with non-zero port, got `{listen_addr}`"
+            ),
+        ));
+    }
+    Ok(addr)
+}
+
+#[cfg(windows)]
+pub(super) fn encode_windows_env_block(
+    pairs: &[(std::ffi::OsString, std::ffi::OsString)],
+) -> io::Result<Vec<u16>> {
+    use std::os::windows::ffi::OsStrExt;
+    let mut sorted = pairs.to_vec();
+    sorted.sort_by(|(a, _), (b, _)| {
+        a.to_string_lossy()
+            .to_ascii_uppercase()
+            .cmp(&b.to_string_lossy().to_ascii_uppercase())
+    });
+    let mut block = Vec::new();
+    for (k, v) in sorted {
+        let kw: Vec<u16> = k.encode_wide().collect();
+        let vw: Vec<u16> = v.encode_wide().collect();
+        if kw.contains(&0) || vw.contains(&0) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "embedded NUL in child environment variable",
+            ));
+        }
+        block.extend_from_slice(&kw);
+        block.push(b'=' as u16);
+        block.extend_from_slice(&vw);
+        block.push(0);
+    }
+    block.push(0);
+    Ok(block)
+}
+
+#[cfg(windows)]
+fn is_cmd_exe(exe: &Path) -> bool {
+    exe.file_name()
+        .and_then(std::ffi::OsStr::to_str)
+        .is_some_and(|n| n.eq_ignore_ascii_case("cmd.exe") || n.eq_ignore_ascii_case("cmd"))
+}
+
+#[cfg(windows)]
+fn push_msvcrt_quoted_arg(line: &mut Vec<u16>, arg: &std::ffi::OsStr) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    line.push(b'"' as u16);
+    let mut slashes = 0usize;
+    for ch in arg.encode_wide() {
+        if ch == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "embedded NUL in child argument",
+            ));
+        }
+        if ch == b'\\' as u16 {
+            slashes += 1;
+            continue;
+        }
+        let count = if ch == b'"' as u16 {
+            slashes * 2 + 1
+        } else {
+            slashes
+        };
+        line.extend(std::iter::repeat_n(b'\\' as u16, count));
+        slashes = 0;
+        line.push(ch);
+    }
+    line.extend(std::iter::repeat_n(b'\\' as u16, slashes * 2));
+    line.push(b'"' as u16);
+    Ok(())
+}
+
+#[cfg(windows)]
+pub(super) fn build_windows_command_line(
+    exe: &Path,
+    cmd: &std::process::Command,
+) -> io::Result<Vec<u16>> {
+    use std::os::windows::ffi::OsStrExt;
+    let mut line = Vec::new();
+    push_msvcrt_quoted_arg(&mut line, exe.as_os_str())?;
+    let cmd_mode = is_cmd_exe(exe);
+    let mut after_cmd_exec_flag = false;
+
+    for arg in cmd.get_args() {
+        line.push(b' ' as u16);
+        if cmd_mode && after_cmd_exec_flag {
+            // Preserve `cmd.exe /C` / `/K` raw command payload without MSVCRT `\"` mangling.
+            let wide: Vec<u16> = arg.encode_wide().collect();
+            if wide.contains(&0) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "embedded NUL in cmd.exe argument",
+                ));
+            }
+            line.extend_from_slice(&wide);
+            after_cmd_exec_flag = false;
+            continue;
+        }
+        if cmd_mode {
+            if let Some(s) = arg.to_str() {
+                if s.eq_ignore_ascii_case("/C") || s.eq_ignore_ascii_case("/K") {
+                    line.extend(arg.encode_wide());
+                    after_cmd_exec_flag = true;
+                    continue;
+                }
+                if s.starts_with('/') && !s.contains([' ', '\t', '"']) {
+                    line.extend(arg.encode_wide());
+                    continue;
+                }
+            }
+        }
+        push_msvcrt_quoted_arg(&mut line, arg)?;
+    }
+
+    line.push(0);
+    Ok(line)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -135,14 +300,38 @@ mod tests {
     }
 
     #[test]
-    fn loopback_proxy_and_zero_limits_are_rejected_fail_closed() {
-        let proxy_cfg = InPlaceSandboxConfig::new(PathBuf::from("/workspace")).with_network_mode(
+    fn loopback_proxy_validates_loopback_and_rejects_non_loopback_or_zero_limits() {
+        let valid_proxy = InPlaceSandboxConfig::new(PathBuf::from("/workspace")).with_network_mode(
             SandboxNetworkMode::LoopbackProxy {
                 listen_addr: "127.0.0.1:8080".into(),
             },
         );
-        let err = proxy_cfg.validate().expect_err("loopback proxy rejected");
-        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+        assert!(valid_proxy.validate().is_ok());
+        assert_eq!(
+            parse_loopback_listen_addr("127.0.0.1:8080").unwrap().port(),
+            8080
+        );
+        assert_eq!(
+            parse_loopback_listen_addr("[::1]:9090").unwrap().port(),
+            9090
+        );
+
+        for bad_addr in [
+            "0.0.0.0:8080",
+            "192.168.1.5:8080",
+            "10.0.0.1:8080",
+            "127.0.0.1:0",
+            "not-an-addr",
+        ] {
+            let proxy_cfg = InPlaceSandboxConfig::new(PathBuf::from("/workspace"))
+                .with_network_mode(SandboxNetworkMode::LoopbackProxy {
+                    listen_addr: bad_addr.into(),
+                });
+            let err = proxy_cfg
+                .validate()
+                .expect_err(&format!("non-loopback `{bad_addr}` must fail closed"));
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        }
 
         let zero_mem =
             InPlaceSandboxConfig::new(PathBuf::from("/workspace")).with_memory_limit_bytes(Some(0));

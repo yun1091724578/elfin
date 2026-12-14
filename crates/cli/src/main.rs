@@ -166,6 +166,33 @@ fn main() -> ExitCode {
 }
 
 async fn async_main() -> ExitCode {
+    if let Some(bridge_res) =
+        elfin_cli::sandbox::try_parse_internal_proxy_bridge_os(std::env::args_os().skip(1))
+    {
+        return match bridge_res {
+            Ok(CliParseOutcome::InternalProxyBridge {
+                unix_socket,
+                program,
+                args,
+            }) => {
+                match elfin_cli::sandbox::run_internal_proxy_bridge(&unix_socket, &program, &args)
+                    .await
+                {
+                    Ok(code) => ExitCode::from(code),
+                    Err(err) => {
+                        eprintln!("error: {}", sanitize_terminal_text(&err));
+                        ExitCode::FAILURE
+                    }
+                }
+            }
+            Err(err) => {
+                eprintln!("error: {}", sanitize_terminal_text(&err));
+                ExitCode::from(2)
+            }
+            _ => ExitCode::from(2),
+        };
+    }
+
     let mut args = match CliArgs::parse_from(std::env::args().skip(1)) {
         Ok(CliParseOutcome::Help(text)) => {
             print!("{text}");
@@ -189,6 +216,40 @@ async fn async_main() -> ExitCode {
                         "Sandbox initialization failed: {}",
                         sanitize_terminal_text(&err)
                     );
+                    ExitCode::FAILURE
+                }
+            };
+        }
+        Ok(CliParseOutcome::EnableSandboxLoopback { workspace }) => {
+            return match elfin_cli::sandbox::run_enable_loopback(&workspace).await {
+                Ok(msg) => {
+                    println!("{}", sanitize_terminal_text(&msg));
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!(
+                        "Sandbox loopback setup failed: {}",
+                        sanitize_terminal_text(&err)
+                    );
+                    ExitCode::FAILURE
+                }
+            };
+        }
+        Ok(CliParseOutcome::InternalProxyBridge {
+            unix_socket,
+            program,
+            args,
+        }) => {
+            return match elfin_cli::sandbox::run_internal_proxy_bridge(
+                &unix_socket,
+                &program,
+                &args,
+            )
+            .await
+            {
+                Ok(code) => ExitCode::from(code),
+                Err(err) => {
+                    eprintln!("error: {}", sanitize_terminal_text(&err));
                     ExitCode::FAILURE
                 }
             };
