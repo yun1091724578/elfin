@@ -17,6 +17,22 @@ members = [
     "crates/integration-tests",
     "xtask",
 ]
+# Default bare `cargo check` / `cargo build` targets core product crates;
+# `--workspace` (and `xtask ci`) continues to build and test all 15 members.
+default-members = [
+    "crates/fs-util",
+    "crates/agent-ir",
+    "crates/contracts",
+    "crates/context",
+    "crates/permission",
+    "crates/provider",
+    "crates/tools",
+    "crates/session",
+    "crates/engine",
+    "crates/sandbox",
+    "crates/host",
+    "crates/cli",
+]
 
 [workspace.package]
 version = "0.1.0"
