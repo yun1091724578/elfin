@@ -81,7 +81,7 @@ pub use sandbox_types::{
 };
 pub use sanitize::escape_xml_tags;
 pub use secret::{serialize_wire_opt, SecretString};
-pub use tool_result::{DeliverySnapshot, TestOutputSignal, ToolResultDetails};
+pub use tool_result::{ContractVerdict, DeliverySnapshot, TestOutputSignal, ToolResultDetails};
 pub use types::{
     message_content_byte_size, messages_content_byte_size, now_ms, Api, AssistantMessage,
     AssistantMessageEvent, CacheRetention, CheckObservation, ContentBlock, Context, ImageContent,

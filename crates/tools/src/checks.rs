@@ -2,8 +2,10 @@
 //! This never grants permission, suppresses execution or certifies correctness.
 use crate::ownership;
 use corin::core::sync::Mutex;
-use elfin_ir::{CheckObservation as C, TestOutputSignal as T};
-use elfin_ir::{DeliverySnapshot, ToolExecutionOutput, ToolResultDetails, UserContent};
+use elfin_ir::{
+    CheckObservation as C, ContractVerdict, DeliverySnapshot, TestOutputSignal as T,
+    ToolExecutionOutput, ToolResultDetails, UserContent,
+};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -80,6 +82,10 @@ struct Observation {
     pending: BTreeSet<String>,
     overflow: bool,
     checks_changed: bool,
+    edited_check_files: BTreeSet<String>,
+    discriminating_revision: Option<u64>,
+    contract_preserved_revision: Option<u64>,
+    regression_revision: Option<u64>,
     delivery: Option<DeliverySnapshot>,
 }
 
@@ -93,15 +99,28 @@ fn likely_check(path: &str) -> bool {
     })
 }
 
-fn changed_checks(details: &ToolResultDetails) -> bool {
+fn changed_check_paths(details: &ToolResultDetails) -> Vec<String> {
     use ToolResultDetails::*;
     match details {
         EditFile { path, .. } | WriteFile { path, .. } | DeleteFile { path, .. } => {
-            likely_check(path)
+            if likely_check(path) {
+                vec![path.clone()]
+            } else {
+                Vec::new()
+            }
         }
-        ApplyPatch { affected_paths, .. } => affected_paths.iter().any(|p| likely_check(p)),
-        _ => false,
+        ApplyPatch { affected_paths, .. } => affected_paths
+            .iter()
+            .filter(|p| likely_check(p))
+            .cloned()
+            .collect(),
+        _ => Vec::new(),
     }
+}
+
+fn comparison_verdict(out: &ToolExecutionOutput) -> Option<ContractVerdict> {
+    let verdict = out.metadata.as_ref()?.get("comparison")?.get("verdict")?;
+    serde_json::from_value(verdict.clone()).ok()
 }
 
 fn note(out: &mut ToolExecutionOutput, text: &str) {
@@ -175,9 +194,20 @@ impl CheckHistory {
             if std::mem::take(&mut state.fresh) {
                 note(out, "[workspace changed after test output. Earlier results predate this edit. Recheck affected behavior before reporting it as verified.]\n");
             }
-            if !state.checks_changed && changed_checks(&details) {
+            let check_paths = changed_check_paths(&details);
+            if !check_paths.is_empty() {
+                let first_time = !state.checks_changed;
                 state.checks_changed = true;
-                note(out, "[Verification files changed. Preserve the original contract or explain the change. Check the public behavior independently of edited expectations.]\n");
+                for path in check_paths {
+                    if state.edited_check_files.len() < MAX_SCOPES {
+                        state.edited_check_files.insert(path);
+                    } else {
+                        state.overflow = true;
+                    }
+                }
+                if first_time {
+                    note(out, "[Verification files changed. Preserve the original contract or explain the change. Check the public behavior independently of edited expectations.]\n");
+                }
             }
         } else if let BackgroundProcess {
             proc_id,
@@ -197,6 +227,20 @@ impl CheckHistory {
                 state.pending.remove(proc_id);
             }
         } else if let Shell { test_signal, .. } = details {
+            let verdict = comparison_verdict(out);
+            match verdict {
+                Some(ContractVerdict::DiscriminatingPass) => {
+                    state.discriminating_revision = Some(state.revision);
+                }
+                Some(ContractVerdict::ContractPreserved) => {
+                    state.contract_preserved_revision = Some(state.revision);
+                }
+                Some(ContractVerdict::Regression) => {
+                    state.regression_revision = Some(state.revision);
+                    note(out, "[Baseline contract regression detected: this probe passed on the baseline commit and failed in the working tree. Restore compatibility or explain the contract change before reporting completion.]\n");
+                }
+                _ => {}
+            }
             if test_signal.is_some() {
                 state.fresh = true;
                 if observed == Some(C::Reported) {
@@ -216,8 +260,23 @@ impl CheckHistory {
                 if !state.unresolved.is_empty() || !state.pending.is_empty() || state.overflow {
                     out.set_check_observation(C::Partial);
                     note(out, "[Other checks remain unresolved or running. Reconcile earlier failures and outstanding work before claiming completion.]\n");
-                } else if state.checks_changed {
-                    note(out,"[Reported tests include only the executed scope. Edited checks alone cannot establish compatibility with previous behavior.]\n");
+                } else if state.checks_changed
+                    && state.contract_preserved_revision != Some(state.revision)
+                {
+                    let edited_list = state
+                        .edited_check_files
+                        .iter()
+                        .take(5)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    if edited_list.is_empty() {
+                        note(out,"[Reported tests include only the executed scope. Edited checks alone cannot establish compatibility with previous behavior; run an unmodified baseline probe via compare_commit or baseline_commit.]\n");
+                    } else {
+                        note(out, &format!(
+                            "[Reported tests include only the executed scope. Edited verification files ({edited_list}) alone cannot establish compatibility with previous behavior; run an unmodified baseline probe via compare_commit or baseline_commit.]\n"
+                        ));
+                    }
                 }
                 let delivery = out
                     .metadata
@@ -233,10 +292,21 @@ impl CheckHistory {
             }
         }
         if let Some(fields) = out.metadata.as_mut().and_then(Value::as_object_mut) {
+            let edited_check_files: Vec<&str> = state
+                .edited_check_files
+                .iter()
+                .map(String::as_str)
+                .collect();
             fields.insert("evidence".into(), json!({
-                "edit_revision": state.revision, "checks_changed":state.checks_changed,
-                "unresolved_scopes":state.unresolved.len(), "pending_processes":state.pending.len(),
-                "tracking_incomplete":state.overflow,
+                "edit_revision": state.revision,
+                "checks_changed": state.checks_changed,
+                "edited_check_files": edited_check_files,
+                "discriminating_checks_current": state.discriminating_revision == Some(state.revision),
+                "contract_preserved_current": state.contract_preserved_revision == Some(state.revision),
+                "regression_detected": state.regression_revision == Some(state.revision),
+                "unresolved_scopes": state.unresolved.len(),
+                "pending_processes": state.pending.len(),
+                "tracking_incomplete": state.overflow,
             }));
         }
     }
@@ -306,5 +376,127 @@ mod tests {
         check("r");
         state.release_session("s");
         assert!(!edit(1, false));
+    }
+
+    #[test]
+    fn check_history_tracks_edited_test_files_contract_verdicts_and_expires_on_new_edits() {
+        let state = CheckHistory::default();
+        let owner = ownership::key("s-vulture", Some(1));
+
+        // 1. Edit existing test file (Vulture class).
+        let mut edit_test =
+            ToolExecutionOutput::ok_text("edited").with_details(&ToolResultDetails::EditFile {
+                path: "tests/test_config.py".into(),
+                hunks_applied: 1,
+                created: false,
+                overwrote: false,
+                old_lines: 10,
+                new_lines: 10,
+                diff_lines: vec![],
+            });
+        state.observe(owner.clone(), "r1".into(), 0, &mut edit_test);
+        let ev1 = &edit_test.metadata.as_ref().unwrap()["evidence"];
+        assert_eq!(ev1["checks_changed"], true);
+        assert_eq!(ev1["edited_check_files"], json!(["tests/test_config.py"]));
+        assert_eq!(ev1["discriminating_checks_current"], false);
+        assert_eq!(ev1["contract_preserved_current"], false);
+
+        // 2. Self-test passes without baseline comparison -> warns about edited test file.
+        let mut self_pass = ToolExecutionOutput::ok_text("1 passed in 0.1s").with_details(
+            &ToolResultDetails::Shell {
+                exit_code: Some(0),
+                timed_out: false,
+                timeout_ms: None,
+                duration_ms: 10,
+                cwd: None,
+                shell_program: Some("direct".into()),
+                truncated: false,
+                test_signal: Some(TestOutputSignal::TestsReported),
+            },
+        );
+        state.observe(owner.clone(), "r1".into(), 11, &mut self_pass);
+        let body = match &self_pass.content[0] {
+            UserContent::Text { text } => text.as_str(),
+            _ => "",
+        };
+        assert!(
+            body.contains("tests/test_config.py") && body.contains("compare_commit"),
+            "must name edited check file and note missing baseline comparison: {body}"
+        );
+
+        // 3. Run discriminating compare_commit -> updates discriminating_checks_current=true.
+        let mut disc = ToolExecutionOutput::ok_text("1 passed in 0.1s").with_details(
+            &ToolResultDetails::Shell {
+                exit_code: Some(0),
+                timed_out: false,
+                timeout_ms: None,
+                duration_ms: 10,
+                cwd: None,
+                shell_program: Some("direct".into()),
+                truncated: false,
+                test_signal: Some(TestOutputSignal::TestsReported),
+            },
+        );
+        disc.metadata.as_mut().unwrap()["comparison"] = json!({
+            "commit": "a".repeat(40),
+            "baseline_exit": 1,
+            "working_exit": 0,
+            "verdict": "discriminating_pass"
+        });
+        state.observe(owner.clone(), "r1".into(), 12, &mut disc);
+        assert_eq!(
+            disc.metadata.as_ref().unwrap()["evidence"]["discriminating_checks_current"],
+            true
+        );
+
+        // 4. Subsequent code edit increments revision and expires discriminating verdict!
+        let mut edit_src =
+            ToolExecutionOutput::ok_text("edited").with_details(&ToolResultDetails::EditFile {
+                path: "vulture/core.py".into(),
+                hunks_applied: 1,
+                created: false,
+                overwrote: false,
+                old_lines: 20,
+                new_lines: 22,
+                diff_lines: vec![],
+            });
+        state.observe(owner.clone(), "r1".into(), 0, &mut edit_src);
+        assert_eq!(
+            edit_src.metadata.as_ref().unwrap()["evidence"]["discriminating_checks_current"],
+            false
+        );
+
+        // 5. Baseline regression verdict sets regression_detected=true and emits regression note.
+        let mut reg = ToolExecutionOutput::err_text("1 failed in 0.1s").with_details(
+            &ToolResultDetails::Shell {
+                exit_code: Some(1),
+                timed_out: false,
+                timeout_ms: None,
+                duration_ms: 10,
+                cwd: None,
+                shell_program: Some("direct".into()),
+                truncated: false,
+                test_signal: Some(TestOutputSignal::FailureSummary),
+            },
+        );
+        reg.metadata.as_mut().unwrap()["comparison"] = json!({
+            "commit": "a".repeat(40),
+            "baseline_exit": 0,
+            "working_exit": 1,
+            "verdict": "regression"
+        });
+        state.observe(owner, "r1".into(), 13, &mut reg);
+        assert_eq!(
+            reg.metadata.as_ref().unwrap()["evidence"]["regression_detected"],
+            true
+        );
+        let reg_body = match &reg.content[0] {
+            UserContent::Text { text } => text.as_str(),
+            _ => "",
+        };
+        assert!(
+            reg_body.contains("Baseline contract regression"),
+            "{reg_body}"
+        );
     }
 }

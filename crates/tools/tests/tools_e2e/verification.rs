@@ -45,6 +45,7 @@ async fn baseline_and_delivery_preserve_staged_unstaged_and_untracked_state() {
     assert_eq!(diff["same_display"], false);
     assert_eq!(diff["baseline_exit"], 0);
     assert_eq!(diff["working_exit"], 0);
+    assert_eq!(diff["verdict"], "contract_preserved");
     assert!(text_of(&paired).contains(&git(&["rev-parse", "HEAD:tracked"])));
     assert!(text_of(&paired).contains(&git(&["hash-object", "tracked"])));
     let same = call(json!({
@@ -52,14 +53,25 @@ async fn baseline_and_delivery_preserve_staged_unstaged_and_untracked_state() {
         "stdin":"repeatable","compare_commit":base
     }))
     .await;
-    assert_eq!(same.metadata.unwrap()["comparison"]["same_display"], true);
+    assert_eq!(
+        same.metadata.as_ref().unwrap()["comparison"]["same_display"],
+        true
+    );
+    assert_eq!(
+        same.metadata.as_ref().unwrap()["comparison"]["verdict"],
+        "contract_preserved"
+    );
     let newly_available =
         call(json!({"command":"git","argv":["hash-object","untracked"],"compare_commit":base}))
             .await;
     assert!(!newly_available.is_error);
     assert_ne!(
-        newly_available.metadata.unwrap()["comparison"]["baseline_exit"],
+        newly_available.metadata.as_ref().unwrap()["comparison"]["baseline_exit"],
         0
+    );
+    assert_eq!(
+        newly_available.metadata.as_ref().unwrap()["comparison"]["verdict"],
+        "discriminating_pass"
     );
     let invalid =
         call(json!({"command":"git","argv":["rm","-f","tracked"],"compare_commit":"0".repeat(40)}))

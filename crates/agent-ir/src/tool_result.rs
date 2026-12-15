@@ -201,6 +201,27 @@ pub enum TestOutputSignal {
     TestsReported,
 }
 
+/// Structured behavioral outcome of comparing an unmodified baseline commit against the live
+/// working tree using the same repeatable direct probe (`compare_commit`).
+///
+/// Strictly describes observed baseline-vs-candidate discrimination for that probe; never
+/// certifies coverage or correctness beyond the executed scope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContractVerdict {
+    /// Baseline failed and working tree passed cleanly: probe discriminates new/fixed behavior.
+    DiscriminatingPass,
+    /// Both baseline and working tree passed cleanly: confirms existing contract preserved on this
+    /// scope, without discriminating new behavior.
+    ContractPreserved,
+    /// Baseline passed and working tree failed: baseline contract regression detected.
+    Regression,
+    /// Both baseline and working tree failed.
+    BothFailed,
+    /// Clipped, timed out, empty (`NoTests`), or missing exit code.
+    Inconclusive,
+}
+
 /// Strongly-typed metadata payload carried inside `ToolExecutionOutput::metadata` and
 /// `AgentEvent::ToolCallFinished::metadata`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

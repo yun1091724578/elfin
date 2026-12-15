@@ -10,6 +10,9 @@ pub(crate) struct RunEvidence {
     last: Option<C>,
     snapshot: Option<DeliverySnapshot>,
     checks_changed: bool,
+    discriminating_current: bool,
+    contract_preserved_current: bool,
+    regression_detected: bool,
     pending: bool,
 }
 
@@ -30,6 +33,9 @@ impl RunEvidence {
         }
         self.edited |= evidence["edit_revision"].as_u64().unwrap_or(0) > 0;
         self.checks_changed |= evidence["checks_changed"] == true;
+        self.discriminating_current = evidence["discriminating_checks_current"] == true;
+        self.contract_preserved_current = evidence["contract_preserved_current"] == true;
+        self.regression_detected = evidence["regression_detected"] == true;
         self.pending = evidence["pending_processes"].as_u64().unwrap_or(0) > 0
             || evidence["unresolved_scopes"].as_u64().unwrap_or(0) > 0
             || evidence["tracking_incomplete"] == true;
@@ -42,6 +48,8 @@ impl RunEvidence {
         if !self.edited
             && !self.commit_expected
             && !self.pending
+            && !self.regression_detected
+            && !self.discriminating_current
             && !matches!(
                 self.last,
                 Some(C::Partial | C::Pending | C::Empty | C::Failed)
@@ -60,8 +68,17 @@ impl RunEvidence {
                 _ => "no current direct test evidence",
             });
         }
+        if self.regression_detected {
+            notes.push("baseline contract regression observed");
+        } else if self.discriminating_current {
+            notes.push("discriminating baseline comparison passed");
+        }
         if self.checks_changed {
-            notes.push("verification files changed");
+            if self.contract_preserved_current {
+                notes.push("verification files changed (baseline contract compared)");
+            } else {
+                notes.push("verification files changed without baseline comparison");
+            }
         }
         if self.commit_expected {
             notes.push(match &self.snapshot {
@@ -101,5 +118,64 @@ mod tests {
         state.observe(&result, Some(&json!({"evidence":{"edit_revision":2}})));
         let summary = state.summary().unwrap();
         assert!(summary.contains("unconfirmed") && summary.contains("no current"));
+    }
+
+    #[test]
+    fn evidence_summary_surfaces_discriminating_verdict_regression_and_uncompared_test_edits() {
+        let mut state = RunEvidence::default();
+        let mut res = ToolResultMessage::new("1", "shell", vec![], false, 1);
+        res.check = Some(C::Reported);
+        state.observe(
+            &res,
+            Some(&json!({
+                "evidence": {
+                    "edit_revision": 1,
+                    "checks_changed": true,
+                    "discriminating_checks_current": false,
+                    "contract_preserved_current": false,
+                    "regression_detected": false
+                }
+            })),
+        );
+        let s1 = state.summary().unwrap();
+        assert!(
+            s1.contains("without baseline comparison"),
+            "must flag edited verification files without baseline comparison: {s1}"
+        );
+
+        state.observe(
+            &res,
+            Some(&json!({
+                "evidence": {
+                    "edit_revision": 1,
+                    "checks_changed": true,
+                    "discriminating_checks_current": true,
+                    "contract_preserved_current": true,
+                    "regression_detected": false
+                }
+            })),
+        );
+        let s2 = state.summary().unwrap();
+        assert!(
+            s2.contains("discriminating baseline comparison passed"),
+            "{s2}"
+        );
+        assert!(!s2.contains("without baseline comparison"), "{s2}");
+
+        res.check = Some(C::Failed);
+        state.observe(
+            &res,
+            Some(&json!({
+                "evidence": {
+                    "edit_revision": 1,
+                    "checks_changed": true,
+                    "discriminating_checks_current": false,
+                    "contract_preserved_current": false,
+                    "regression_detected": true
+                }
+            })),
+        );
+        let s3 = state.summary().unwrap();
+        assert!(s3.contains("baseline contract regression"), "{s3}");
     }
 }
