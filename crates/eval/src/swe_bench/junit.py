@@ -1,4 +1,5 @@
 """Classify native pytest samples by manifest membership, across both reports."""
+import hashlib
 import json
 from pathlib import Path
 import sys
@@ -44,7 +45,8 @@ def classify(config, reports, base):
     def bucket(expected):
         keys = sorted(expected.intersection(seen))
         failures = [f"{k}: {seen[k][1]}" for k in keys if seen[k][0]]
-        return dict(expected=len(expected), total=len(keys), passed=len(keys)-len(failures),
+        identity = hashlib.sha256(json.dumps(keys, separators=(",", ":")).encode()).hexdigest()
+        return dict(selection=identity, expected=len(expected), total=len(keys), passed=len(keys)-len(failures),
                     failed=len(failures), failures=failures[:15])
 
     return bucket(new), bucket(base_ids)

@@ -17,9 +17,23 @@
 
 从仓库根目录构建 `elfin-cli` 后，将当前构建的可执行文件路径传给 `python -B eval-harness/probe_cli.py <elfin 可执行文件>`。测试只需要 Python 标准库。请保留断言，避免使用 `python -O`。
 
-脚本在临时目录启动回环 SSE 服务，驱动真实 CLI、权限服务、文件工具、子进程和会话存储。检查实际发送给模型的消息和工具清单、持久化内容、文件变化与退出状态。命令执行用例只运行脚本中定义的本机 Python 和 echo。部分用例显式选择 bypass 来测试进程执行，另有独立用例检查默认审批。任一断言失败会以非零状态退出。
+脚本在临时目录启动回环 SSE 服务，驱动真实 CLI、权限服务、文件工具、子进程和会话存储。检查实际发送给模型的消息和工具清单、持久化内容、文件变化与退出状态。命令用例使用本机 Python、Git 和系统命令，临时仓库内的提交只用于对照。部分用例显式选择 bypass 来测试进程执行，另有独立用例检查默认审批。任一断言失败会以非零状态退出。
 
 此回归不能测量模型自主解决问题的成功率。做模型对照时使用相同初态和独立工作区，预先指定可观察终态，保留成功、失败、未知和用户中止，单独记录返工、成本和耗时。历史 `first_verify_turn` 只是写入尝试后的首次 Shell 返回，现改名为 `first_shell_after_write_attempt_turn`，旧报告仍可反序列化。`split=all` 的任务产物按 `<split>/<task_id>` 分开存放。
+
+### 工作区证据与 Windows 实测
+
+将配套的 `elfin.exe` 和 `elfin-tools-worker.exe` 放在同一目录。在 Windows 的 PowerShell 中把 $exe 设为前者的完整路径。以下脚本在两种工具模式下执行，均使用本机回环服务。
+
+~~~powershell
+python -B eval-harness/probe_evidence.py $exe
+python -B eval-harness/probe_delivery.py $exe
+python -B eval-harness/probe_runtime.py $exe
+~~~
+
+前两项在专用临时项目关闭系统沙箱，分别核对作用范围、修改后的证据失效和真实 Git 终态。第三项启用 AppContainer，测试解释器启动、项目导入、单元测试、拒绝访问和退出清理。检查安装目录权限时独占测试环境。支持的 Python 运行时副本只包括启动和基础测试所需的标准库子集。请另测依赖第三方包的项目。
+
+工具结果中的 `check` 表示本次观测。`reported` 仅表示直接执行成功且有完整的测试摘要，`partial` 表示其他检查仍在运行或未解决。修改测试文件的提醒依赖路径线索，不能证明原契约已经通过。正常退出、观测到测试和交付必须分开查看。CLI 的 `--commit-base` 指定观测起点，不自动提交。Windows 受限模式仅支持常规 Git 目录、分离的 HEAD 或可读取的本地分支独立引用文件。遇到额外拒绝规则或不支持的布局，Git 状态可能未知。普通文件工具仍不能读取仓库元数据。
 
 ## 验证证据和存量补丁复验
 
@@ -35,8 +49,11 @@ python -B eval-harness/test_swe_junit.py
 - Python 的 agent、验收工作区分别复制依赖环境。验收先应用候选补丁，恢复测试和受保护路径，再离线安装项目并应用测试。生产模块可以以 `_test.py` 结尾，`setup.cfg` 中的插件入口也能生效。
 - 两组 pytest 的结果按任务清单中的节点 ID 归类。重复节点取最差结果，跳过不算通过。缺少必需新增用例、完全没有回归覆盖、收集失败、报告与退出码冲突或验收超时都标成未知。每组验收最多 360 秒，独立于 agent 的运行期限。只有本地选定的路径实际运行，不能代替官方完整镜像。
 - `verification` 区分 `native_sample`、`unknown`、`not_run`。`f2p_expected`、`p2p_expected` 是清单数量，`*_total` 是实际观察数量。未知任务留在总分母，回归未知不计为观察到的回归，也不能获得全组无回归结论。原有按文件分组的分数需要使用同一版本复验后再比较。
-- `resolved` 表示工作区补丁通过本地验收。`run_status` 记录 agent 运行终态。新运行的 `attribution.delivery` 在提取补丁前观察分支、HEAD、相对基线是否变化、工作区是否干净。仅有存量补丁无法恢复这些事实。是否要求提交由用户决定。
+- `resolved` 表示报告中 `patch_source` 所指补丁通过所选范围的验收。`run_status` 记录 agent 运行终态。新运行的 `attribution.delivery` 在提取补丁前观察分支、HEAD、相对基线是否变化、工作区是否干净。仅有存量补丁无法恢复这些事实。是否要求提交由用户决定。
 - `attribution.exit_zero_with_failure_summary` 记录成功退出且输出含失败摘要的次数。该信号来自可见输出，可能包含基线或多段命令。它不改变进程退出状态，也不证明具体测试的成败。
+
+- 在线评测可选择 `--swe-require-commit` 或 `--swe-require-new-branch`。后者还要求分支与初始分支不同。验收只提取初始提交到捕获 HEAD 的差异，检查祖先关系。`tasks_completed_resolved` 统计正常结束且通过的任务。要求提交时，`tasks_delivered` 还要求提交变更、分支条件和工作树干净。此时 `--min-resolved` 按交付率把关。补丁重放无法证明历史交付。
+- Python 的 `--swe-full-manifest` 要求清单覆盖完整。缺失节点或收集异常会留下未知结果。对比报告时先核对 `inputs`、任务输入和两组实际节点的指纹。旧报告缺少字段、样本变化或评估不完整时，先固定环境复跑。不要把补跑和首轮超时混成一次执行。
 
 ## Elfin / Pi 对照评测
 

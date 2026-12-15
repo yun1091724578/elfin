@@ -693,9 +693,9 @@ impl SweStrategyProfile {
                 1. On large files (>300 lines), call `read_file` with `outline: true` first to locate classes/functions, then read targeted `offset`/`limit` ranges; sample definitions, consumers and tests together using search_files with context_lines and max_per_file, batch independent read-only calls in parallel, and avoid re-reading unchanged files.\n\
                 2. On Windows `cmd.exe`, NEVER run Unix utilities (`ls`, `grep`, `cat`, `head`, `sed`, `find`) or bash syntax; use `edit_file` (with `edits` array for multi-hunk) or `apply_patch` for edits, `write_file` for new source/test files, and `shell` with `stdin` (e.g. `command: '<python> -'`, `stdin: '<multi-line script>'`) for quick one-turn verification probes without creating scratch files. The workspace is strictly offline: NEVER run `pip install`, `pip download`, network commands, `git fsck`/reflog archaeology, unrequested linters (`ruff`/`mypy`/`flake8`), or unrelated doc/changelog edits (`CHANGELOG.md`).\n\
                 3. Run focused checks first. For slow suites, identify the failing or stalled scope before repeating costly work. Use explicit test paths and bounded commands (hard cap {}ms).\n\
-                4. Derive expected behavior from the request and callers. Try a small counterexample that distinguishes competing interpretations through the public interface. Prefer direct shell argv for checks and stdin for multiline input. A pipeline exit cannot establish individual results.\n\
+                4. {} Prefer direct shell argv for checks and stdin for multiline input. A pipeline exit cannot establish individual results.\n\
                 5. Recheck affected behavior after changes, remove scratch files and disclose verification gaps. Once targeted tests pass cleanly with no regressions, stop running redundant checks and report your concise final summary. When a commit is requested, confirm the final branch, HEAD, diff and outstanding changes. {}",
-                self.max_shell_timeout_ms, elfin_tools::GIT_CHECK_GUIDANCE
+                self.max_shell_timeout_ms, elfin_tools::CHECK_GUIDANCE, elfin_tools::GIT_CHECK_GUIDANCE
             )
         };
         if let Some(extra) = &self.extra_system_guidance {
@@ -711,6 +711,7 @@ impl SweStrategyProfile {
 
 #[derive(Debug, Clone)]
 pub struct SweEvalConfig {
+    pub full_manifest: bool,
     pub require_commit: bool,
     pub require_new_branch: bool,
     pub pi_cli: Option<PathBuf>,
@@ -745,6 +746,7 @@ impl Default for SweEvalConfig {
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("bench/deep-swe/tasks"));
         Self {
+            full_manifest: false,
             require_commit: false,
             require_new_branch: false,
             pi_cli: None,
@@ -770,6 +772,12 @@ pub use elfin_ir::DeliverySnapshot;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SweTaskAttribution {
+    #[serde(default)]
+    pub task_inputs: String,
+    #[serde(default)]
+    pub f2p_selection: String,
+    #[serde(default)]
+    pub p2p_selection: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial_branches: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -888,6 +896,12 @@ pub struct SweReportAttributionSummary {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SweEvalReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inputs: Option<RunInputs>,
+    #[serde(default)]
+    pub patch_source: String,
+    #[serde(default)]
+    pub tasks_completed_resolved: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub elfin_git_commit: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_os: Option<String>,
@@ -925,6 +939,17 @@ pub struct SweEvalReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prod_stack: Option<ProdStackReport>,
     pub tasks: Vec<SweTaskResult>,
+}
+
+impl SweEvalReport {
+    /// The admission threshold evaluates the declared deliverable. Stored patch
+    /// replay has no observable agent terminal status.
+    pub fn admission_rate(&self) -> f64 {
+        if self.tasks_total == 0 {
+            return 0.0;
+        }
+        self.tasks_delivered.unwrap_or(self.tasks_resolved) as f64 / self.tasks_total as f64
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -978,4 +1003,14 @@ pub(crate) fn compact_excerpt(raw: &str, max_chars: usize) -> String {
         out.push_str("...");
         out
     }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RunInputs {
+    pub concurrency: usize,
+    pub full_manifest: bool,
+    pub strategy_id: String,
+    pub environment_id: String,
+    pub verifier_id: String,
+    pub binary_sha256: String,
 }

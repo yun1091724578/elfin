@@ -215,7 +215,14 @@ pub(super) fn delivery_snapshot(
     };
     let head = git(&["rev-parse", "--verify", "HEAD"])?.trim().to_owned();
     let branch = git(&["branch", "--show-current"])?.trim().to_owned();
-    let clean = git(&["status", "--porcelain", "--untracked-files=normal"])?.is_empty();
+    let clean = git(&[
+        "--no-optional-locks",
+        "status",
+        "--porcelain",
+        "--untracked-files=normal",
+        "--ignore-submodules=none",
+    ])?
+    .is_empty();
     Some(super::types::DeliverySnapshot {
         head_changed: head != base,
         head,
@@ -354,6 +361,7 @@ pub(super) fn summarize_report_attribution(
 
 pub(super) fn report(
     cfg: SweEvalConfig,
+    binary: String,
     mut results: Vec<SweTaskResult>,
     elapsed_ms: u64,
     elfin_git_commit: Option<String>,
@@ -388,6 +396,19 @@ pub(super) fn report(
     let require_commit = cfg.needs_commit();
     let attribution_summary = Some(summarize_report_attribution(&results));
     SweEvalReport {
+        inputs: Some(super::provenance::capture(&cfg, binary)),
+        patch_source: if cfg.replay_dir.is_some() {
+            "replay"
+        } else if require_commit {
+            "commit"
+        } else {
+            "workspace"
+        }
+        .into(),
+        tasks_completed_resolved: results
+            .iter()
+            .filter(|t| t.resolved && t.run_status == "completed" && t.error.is_none())
+            .count(),
         elfin_git_commit,
         host_os: Some(format!(
             "{}/{}",
@@ -431,6 +452,9 @@ pub(super) fn report(
                 .iter()
                 .filter(|t| {
                     t.resolved
+                        && t.run_status == "completed"
+                        && t.error.is_none()
+                        && t.patch_bytes > 0
                         && t.attribution
                             .as_ref()
                             .is_some_and(|a| delivered(a, cfg.require_new_branch))

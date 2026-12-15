@@ -15,6 +15,16 @@ use std::collections::BTreeMap;
 
 fn mock_report(resolved_rate: f64, f2p: f64, p2p_ok: bool) -> SweEvalReport {
     SweEvalReport {
+        inputs: Some(super::RunInputs {
+            concurrency: 1,
+            strategy_id: "s".into(),
+            environment_id: "e".into(),
+            verifier_id: "check".into(),
+            binary_sha256: "a".repeat(64),
+            ..Default::default()
+        }),
+        patch_source: "workspace".into(),
+        tasks_completed_resolved: 0,
         elfin_git_commit: None,
         host_os: None,
         max_turns: None,
@@ -39,7 +49,50 @@ fn mock_report(resolved_rate: f64, f2p: f64, p2p_ok: bool) -> SweEvalReport {
         total_elapsed_ms: 0,
         attribution_summary: None,
         prod_stack: None,
-        tasks: Vec::new(),
+        tasks: (0..2)
+            .map(|idx| SweTaskResult {
+                task_id: format!("fixture-{idx}"),
+                split: "dev".into(),
+                language: "python".into(),
+                resolved: false,
+                f2p_passed: 0,
+                f2p_total: 1,
+                f2p_pass_rate: 0.0,
+                p2p_passed: 1,
+                p2p_total: 1,
+                p2p_regressed: false,
+                verification: "native_sample".into(),
+                f2p_expected: None,
+                p2p_expected: None,
+                agent_turns: 0,
+                agent_tool_calls: 0,
+                input_tokens: 0,
+                output_tokens: 0,
+                cache_read_tokens: 0,
+                llm_cache_hit_rate: 0.0,
+                patch_bytes: 0,
+                elapsed_ms: 0,
+                top_failures: vec![],
+                run_status: "error".into(),
+                failure_category: "completed".into(),
+                tool_calls_by_name: BTreeMap::new(),
+                tool_errors_by_name: BTreeMap::new(),
+                test_command_requests: 0,
+                edit_failures: 0,
+                edit_multi_hunk_calls: 0,
+                final_assistant_excerpt: None,
+                attribution: Some(super::types::SweTaskAttribution {
+                    task_inputs: "recipe".into(),
+                    f2p_selection: "one".into(),
+                    p2p_selection: "two".into(),
+                    ..Default::default()
+                }),
+                prod_stack: None,
+                shell_error_samples: vec![],
+                edit_error_samples: vec![],
+                error: None,
+            })
+            .collect(),
     }
 }
 
@@ -450,4 +503,74 @@ fn patch_extraction_requires_staging_and_lossless_text() {
     assert!(extract_agent_patch_sync(root, "HEAD")
         .unwrap_err()
         .contains("UTF-8"));
+}
+
+#[test]
+fn commit_verification_never_uses_unsubmitted_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let git = |args: &[&str]| {
+        let mut cmd = std::process::Command::new("git");
+        cmd.current_dir(root)
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args);
+        let out = crate::proc_exec::run_command_with_timeout(
+            &mut cmd,
+            std::time::Duration::from_secs(12),
+            "fixture",
+        )
+        .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    git(&["init", "-q", "-b", "main"]);
+    git(&["commit", "--allow-empty", "-qm", "start"]);
+    let base = git(&["rev-parse", "HEAD"]);
+    git(&["switch", "-qc", "feature"]);
+    std::fs::write(root.join("value"), "work in progress\n").unwrap();
+    assert_eq!(verify::submitted_patch(root, &base, &base).unwrap(), "");
+    git(&["add", "value"]);
+    git(&["commit", "-qm", "change"]);
+    let head = git(&["rev-parse", "HEAD"]);
+    std::fs::write(root.join("value"), "not in commit\n").unwrap();
+    std::fs::write(root.join("extra"), "untracked\n").unwrap();
+    let before = git(&["status", "--porcelain"]);
+    let text = verify::submitted_patch(root, &base, &head).unwrap();
+    assert!(
+        text.contains("work in progress")
+            && !text.contains("not in commit")
+            && !text.contains("extra")
+    );
+    assert_eq!(before, git(&["status", "--porcelain"]));
+    assert!(verify::submitted_patch(root, &head, &base).is_err());
+    let mut r = mock_report(1.0, 1.0, true);
+    r.tasks_resolved = 2;
+    r.tasks_delivered = Some(1);
+    assert_eq!(r.admission_rate(), 0.5);
+}
+
+#[test]
+fn reject_drift_in_configuration_or_test_identity() {
+    let a = mock_report(0.5, 0.8, true);
+    let mut b = mock_report(1.0, 0.95, true);
+    b.inputs.as_mut().unwrap().concurrency = 3;
+    assert!(check_swe_dev_improved(&a, &b).is_err());
+    b.inputs = None;
+    assert!(check_swe_dev_improved(&a, &b).is_err());
+    b.inputs = a.inputs.clone();
+    assert!(check_swe_dev_improved(&a, &b).is_ok());
+    b.tasks[0].attribution.as_mut().unwrap().p2p_selection = "other".into();
+    assert!(check_swe_dev_improved(&a, &b).is_err());
+    b.tasks[0] = a.tasks[0].clone();
+    b.tasks.reverse();
+    assert!(check_swe_dev_improved(&a, &b).is_ok());
+    b.tasks.pop();
+    assert!(check_swe_dev_improved(&b, &b).is_err());
 }

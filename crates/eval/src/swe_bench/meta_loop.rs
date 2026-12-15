@@ -62,6 +62,7 @@ fn has_infra_errors(rep: &SweEvalReport) -> bool {
 }
 
 fn check_delivery(base: &SweEvalReport, cand: &SweEvalReport) -> Result<(), String> {
+    super::provenance::comparable(base, cand)?;
     let ids = |r: &SweEvalReport| {
         r.tasks
             .iter()
@@ -170,40 +171,15 @@ struct SweGateOutput {
     failure_summary: Option<String>,
 }
 
-fn run_split(
-    wt: &Path,
-    target: &Path,
-    split: &str,
-    model: &str,
-    url: &str,
-    delivery: Option<&str>,
-) -> Result<String, String> {
-    let mut args = vec![
-        "run",
-        "--locked",
-        "--offline",
-        "-p",
-        "elfin-eval",
-        "--",
-        "--swe-eval",
-        "--swe-split",
-        split,
-        "--model",
-        model,
-        "--base-url",
-        url,
-        "--json",
-    ];
-    args.extend(delivery);
-    run_cargo_in_worktree(wt, target, &args, false, 1800)
-}
+use super::split_plan::run_split;
+use super::types::SweEvalConfig;
 
 fn evaluate_swe_gates_sync(
     host_repo_root: &Path,
     wt: &Path,
     target_dir: &Path,
     cfg: &LiveRsiConfig,
-    delivery: Option<&str>,
+    swe: &SweEvalConfig,
     base_dev: &SweEvalReport,
     base_heldout: &SweEvalReport,
 ) -> SweGateOutput {
@@ -350,7 +326,7 @@ fn evaluate_swe_gates_sync(
         };
     }
 
-    let dev_res = run_split(wt, target_dir, "dev", &cfg.model, &cfg.base_url, delivery);
+    let dev_res = run_split(wt, target_dir, "dev", &cfg.model, &cfg.base_url, swe);
     let dev_eval = dev_res
         .as_ref()
         .ok()
@@ -384,14 +360,7 @@ fn evaluate_swe_gates_sync(
         };
     }
 
-    let held_res = run_split(
-        wt,
-        target_dir,
-        "heldout",
-        &cfg.model,
-        &cfg.base_url,
-        delivery,
-    );
+    let held_res = run_split(wt, target_dir, "heldout", &cfg.model, &cfg.base_url, swe);
     let heldout_eval = held_res
         .as_ref()
         .ok()
@@ -422,6 +391,7 @@ pub async fn run_swe_meta_rsi_live(
     cfg: LiveRsiConfig,
     swe: &super::types::SweEvalConfig,
 ) -> Result<SweMetaRsiReport, String> {
+    super::split_plan::validate(swe)?;
     let api_key_ref = crate::runner::resolve_live_api_key_ref(&cfg.base_url, &cfg.model)?;
     let started = Instant::now();
     let repo_root = run_blocking_io(CancelToken::new(), |_| find_repo_root_sync())
@@ -439,13 +409,8 @@ pub async fn run_swe_meta_rsi_live(
     .await
     .map_err(|e| format!("swe worktree blocking error: {e}"))??;
 
-    let delivery = if swe.require_new_branch {
-        Some("--swe-require-new-branch")
-    } else {
-        swe.require_commit.then_some("--swe-require-commit")
-    };
     let res = run_swe_meta_rsi_in_wt(
-        (&cfg, delivery),
+        (&cfg, swe),
         api_key_ref,
         &repo_root,
         &base_commit,
@@ -471,7 +436,7 @@ pub async fn run_swe_meta_rsi_live(
 }
 
 async fn run_swe_meta_rsi_in_wt(
-    (cfg, delivery): (&LiveRsiConfig, Option<&'static str>),
+    (cfg, swe): (&LiveRsiConfig, &SweEvalConfig),
     api_key_ref: &str,
     host_repo_root: &Path,
     base_commit: &str,
@@ -484,11 +449,12 @@ async fn run_swe_meta_rsi_in_wt(
     let td_b = target_dir.clone();
     let model_b = cfg.model.clone();
     let url_b = cfg.base_url.clone();
+    let baseline_cfg = swe.clone();
     let (base_dev, base_heldout) = run_blocking_io(CancelToken::new(), move |_| {
-        let dev_raw = run_split(&wt_b, &td_b, "dev", &model_b, &url_b, delivery)?;
+        let dev_raw = run_split(&wt_b, &td_b, "dev", &model_b, &url_b, &baseline_cfg)?;
         let dev = serde_json::from_str::<SweEvalReport>(dev_raw.trim())
             .map_err(|e| format!("parse base dev SweEvalReport: {e}"))?;
-        let held_raw = run_split(&wt_b, &td_b, "heldout", &model_b, &url_b, delivery)?;
+        let held_raw = run_split(&wt_b, &td_b, "heldout", &model_b, &url_b, &baseline_cfg)?;
         let held = serde_json::from_str::<SweEvalReport>(held_raw.trim())
             .map_err(|e| format!("parse base heldout SweEvalReport: {e}"))?;
         Ok::<_, String>((dev, held))
@@ -669,10 +635,11 @@ async fn run_swe_meta_rsi_in_wt(
         let wt_g = wt.to_path_buf();
         let td_g = target_dir.clone();
         let cfg_g = cfg.clone();
+        let candidate_cfg = swe.clone();
         let bd_g = base_dev.clone();
         let bh_g = base_heldout.clone();
         let g = match run_blocking_io(CancelToken::new(), move |_| {
-            evaluate_swe_gates_sync(&hr_g, &wt_g, &td_g, &cfg_g, delivery, &bd_g, &bh_g)
+            evaluate_swe_gates_sync(&hr_g, &wt_g, &td_g, &cfg_g, &candidate_cfg, &bd_g, &bh_g)
         })
         .await
         .map_err(|e| format!("swe gate blocking error: {e}"))

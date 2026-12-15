@@ -30,6 +30,4 @@ serde_json.workspace = true
 async-trait.workspace = true
 bytes.workspace = true
 futures-util.workspace = true
-
-[dev-dependencies]
 tempfile = { version = "3", default-features = false }

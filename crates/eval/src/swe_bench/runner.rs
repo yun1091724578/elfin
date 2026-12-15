@@ -9,7 +9,6 @@ use elfin_ir::ToolResultDetails;
 use elfin_provider::ProviderPlugin;
 use elfin_tools::ToolsPlugin;
 use futures_util::stream::StreamExt;
-use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
@@ -29,7 +28,7 @@ use super::verify::{
     cleanup_dir_sync, ensure_task_cache_sync, extract_agent_patch_sync, prepare_isolated_ws_sync,
     read_instruction_sync, swe_run_root_dir, venv_python_path, verify_patch_in_pristine_ws_sync,
 };
-fn select_swe_tasks(cfg: &SweEvalConfig) -> Result<Vec<&'static SweTaskSpec>, String> {
+pub(super) fn select_swe_tasks(cfg: &SweEvalConfig) -> Result<Vec<&'static SweTaskSpec>, String> {
     let mut selected: Vec<&'static SweTaskSpec> = VERIFIED_DEEPSWE_TASKS
         .iter()
         .chain(
@@ -46,6 +45,18 @@ fn select_swe_tasks(cfg: &SweEvalConfig) -> Result<Vec<&'static SweTaskSpec>, St
             cfg.task_filter.is_empty() || cfg.task_filter.iter().any(|f| f == spec.task_id)
         })
         .collect();
+    for requested in &cfg.task_filter {
+        if !VERIFIED_DEEPSWE_TASKS
+            .iter()
+            .chain(super::types::PILOT_TASKS)
+            .any(|task| task.task_id == requested)
+        {
+            return Err(format!("unknown SWE task: {requested}"));
+        }
+    }
+    if cfg.full_manifest && selected.iter().any(|t| t.language != "python") {
+        return Err("full manifest verification requires Python tasks with test IDs".into());
+    }
     if selected.is_empty() {
         return Err("no matching DeepSWE tasks selected".to_string());
     }
@@ -85,9 +96,10 @@ async fn run_single_swe_task(
     let agent_ws = run_root.join("agent");
     let verify_ws = run_root.join("verify");
 
-    let res =
+    let mut res =
         run_single_swe_task_inner(spec, cfg, api_key_ref, &agent_ws, &verify_ws, started).await;
 
+    res.elapsed_ms = started.elapsed().as_millis() as u64;
     let rr_c = run_root.clone();
     let aws_c = agent_ws.clone();
     let cleanup_acls = cfg.prod_stack.enabled;
@@ -152,16 +164,19 @@ async fn run_single_swe_task_inner(
     };
 
     let root = cfg.bench_tasks_root.clone();
-    let (cached_repo, venv_dir) = match run_blocking_io(CancelToken::new(), move |_| {
-        super::verify::validate_sample(spec, &root)?;
-        ensure_task_cache_sync(spec)
-    })
-    .await
-    {
-        Ok(Ok(pair)) => pair,
-        Ok(Err(e)) => return make_err(e),
-        Err(e) => return make_err(format!("cache blocking error: {e}")),
-    };
+    let (cached_repo, venv_dir, task_inputs) =
+        match run_blocking_io(CancelToken::new(), move |_| {
+            super::verify::validate_sample(spec, &root)?;
+            let (repo, env) = ensure_task_cache_sync(spec)?;
+            let inputs = super::provenance::task_inputs(spec, &root, &env)?;
+            Ok((repo, env, inputs))
+        })
+        .await
+        {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(e)) => return make_err(e),
+            Err(e) => return make_err(format!("cache blocking error: {e}")),
+        };
 
     let task_directory = |dir: &Path| match cfg.split {
         SweSplit::All => dir.join(spec.split).join(spec.task_id),
@@ -169,7 +184,7 @@ async fn run_single_swe_task_inner(
     };
     let replay = cfg.replay_dir.as_deref().map(task_directory);
     let cached_env = venv_dir;
-    let new_branch = cfg.require_new_branch;
+    let native = cfg.external_agent.is_none() && cfg.pi_cli.is_none();
     let (venv_dir, initial_branches) = if replay.is_none() {
         let cr = cached_repo.clone();
         let vd = cached_env.clone();
@@ -177,7 +192,7 @@ async fn run_single_swe_task_inner(
         match run_blocking_io(CancelToken::new(), move |_| {
             let env = super::verify::workspace_env(spec.language, &vd, &aws)?;
             prepare_isolated_ws_sync(spec.language, &cr, &env, &aws)?;
-            let branches = new_branch
+            let branches = native
                 .then(|| super::observation::local_branches(&aws))
                 .transpose()?;
             Ok::<_, String>((env, branches))
@@ -273,6 +288,7 @@ async fn run_single_swe_task_inner(
     let mut shell_error_samples: Vec<String> = Vec::new();
     let mut edit_error_samples: Vec<String> = Vec::new();
     let mut attribution = SweTaskAttribution {
+        task_inputs,
         initial_branches,
         setup_ms: started.elapsed().as_millis() as u64,
         ..SweTaskAttribution::default()
@@ -799,10 +815,15 @@ async fn run_single_swe_task_inner(
                 .map_err(|e| format!("read {}: {e}", patch.display()));
         }
         let delivery = super::observation::delivery_snapshot(&aws_p, &base_sha);
-        if require_delivery && delivery.is_none() {
-            return Err("cannot verify final repository state".into());
-        }
-        extract_agent_patch_sync(&aws_p, &base_sha).map(|patch| (patch, delivery))
+        let patch = if require_delivery {
+            let snapshot = delivery
+                .as_ref()
+                .ok_or("cannot verify final repository state")?;
+            super::verify::submitted_patch(&aws_p, &base_sha, &snapshot.head)?
+        } else {
+            extract_agent_patch_sync(&aws_p, &base_sha)?
+        };
+        Ok((patch, delivery))
     })
     .await
     .map_err(|e| format!("extract patch blocking error: {e}"))
@@ -836,10 +857,11 @@ async fn run_single_swe_task_inner(
     let cr_v = cached_repo;
     let vd_v = cached_env;
     let vws = verify_ws.to_path_buf();
+    let full = cfg.full_manifest;
     let patch_c = patch_text;
     let verify_started = Instant::now();
     let verify_res = run_blocking_io(CancelToken::new(), move |_| {
-        verify_patch_in_pristine_ws_sync(spec, &tr_root_v, &cr_v, &vd_v, &vws, &patch_c)
+        verify_patch_in_pristine_ws_sync(spec, &tr_root_v, &cr_v, &vd_v, &vws, &patch_c, full)
     })
     .await;
     if let Some(attr) = result.attribution.as_mut() {
@@ -849,6 +871,19 @@ async fn run_single_swe_task_inner(
         .map_err(|e| format!("verify blocking error: {e}"))
         .and_then(|v| v);
     record_verdict(&mut result, verdict);
+    if full && result.verification == "native_sample" {
+        if result.f2p_expected == Some(result.f2p_total)
+            && result.p2p_expected == Some(result.p2p_total)
+        {
+            result.verification = "manifest_complete".into();
+        } else {
+            result.resolved = false;
+            record_verdict(
+                &mut result,
+                Err("full manifest requested but test IDs were missing".into()),
+            );
+        }
+    }
     result
 }
 
@@ -873,6 +908,10 @@ pub(super) fn record_verdict(
         }
     };
     task.verification = "native_sample".into();
+    if let Some(attr) = &mut task.attribution {
+        attr.f2p_selection = new.selection;
+        attr.p2p_selection = base.selection;
+    }
     task.f2p_expected = new.expected;
     task.p2p_expected = base.expected;
     task.f2p_passed = new.passed;
@@ -961,6 +1000,12 @@ pub async fn run_swe_eval(mut cfg: SweEvalConfig) -> Result<SweEvalReport, Strin
         .buffer_unordered(concurrency)
         .collect()
         .await;
+    let binary = run_blocking_io(CancelToken::new(), |_| {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        corin_process::sha256_file_hex(&exe).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     let elfin_git_commit = run_blocking_io(CancelToken::new(), |_| {
         super::observation::detect_elfin_git_commit_sync()
     })
@@ -969,123 +1014,9 @@ pub async fn run_swe_eval(mut cfg: SweEvalConfig) -> Result<SweEvalReport, Strin
     .flatten();
     Ok(super::observation::report(
         cfg,
+        binary,
         results,
         started.elapsed().as_millis() as u64,
         elfin_git_commit,
     ))
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SweSmokeTaskResult {
-    pub task_id: String,
-    pub split: String,
-    pub language: String,
-    pub ok: bool,
-    pub p2p_passed: usize,
-    pub p2p_total: usize,
-    pub f2p_passed: usize,
-    pub f2p_total: usize,
-    pub elapsed_ms: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SweSmokeReport {
-    pub tasks_total: usize,
-    pub tasks_passed: usize,
-    pub total_elapsed_ms: u64,
-    pub tasks: Vec<SweSmokeTaskResult>,
-}
-
-/// Zero-LLM environment & baseline smoke validator for selected DeepSWE tasks (`--swe-smoke-cache`).
-pub async fn run_swe_smoke_cache(cfg: SweEvalConfig) -> Result<SweSmokeReport, String> {
-    let started = Instant::now();
-    let specs = select_swe_tasks(&cfg)?;
-    let mut results = Vec::with_capacity(specs.len());
-
-    for spec in specs {
-        let t0 = Instant::now();
-        let tr_root = cfg.bench_tasks_root.clone();
-        let res = run_blocking_io(CancelToken::new(), move |_| {
-            super::verify::validate_sample(spec, &tr_root)?;
-            let _instruction = read_instruction_sync(&tr_root, spec.task_id)?;
-            let (cached_repo, env_dir) = ensure_task_cache_sync(spec)?;
-            let run_root = swe_run_root_dir();
-            let verify_ws = run_root.join("verify");
-            let verify_out = verify_patch_in_pristine_ws_sync(
-                spec,
-                &tr_root,
-                &cached_repo,
-                &env_dir,
-                &verify_ws,
-                "",
-            );
-            cleanup_dir_sync(&run_root);
-            verify_out
-        })
-        .await;
-
-        let task_res = match res {
-            Ok(Ok((f2p, p2p))) => {
-                let ok = p2p.total > 0
-                    && p2p.passed == p2p.total
-                    && f2p.total > 0
-                    && f2p.passed < f2p.total;
-                let err = if ok {
-                    None
-                } else {
-                    Some(format!(
-                        "smoke invariant failed: p2p={}/{}, f2p={}/{}, failures={:?}",
-                        p2p.passed, p2p.total, f2p.passed, f2p.total, f2p.failures
-                    ))
-                };
-                SweSmokeTaskResult {
-                    task_id: spec.task_id.to_string(),
-                    split: spec.split.to_string(),
-                    language: spec.language.to_string(),
-                    ok,
-                    p2p_passed: p2p.passed,
-                    p2p_total: p2p.total,
-                    f2p_passed: f2p.passed,
-                    f2p_total: f2p.total,
-                    elapsed_ms: t0.elapsed().as_millis() as u64,
-                    error: err,
-                }
-            }
-            Ok(Err(e)) => SweSmokeTaskResult {
-                task_id: spec.task_id.to_string(),
-                split: spec.split.to_string(),
-                language: spec.language.to_string(),
-                ok: false,
-                p2p_passed: 0,
-                p2p_total: 0,
-                f2p_passed: 0,
-                f2p_total: 0,
-                elapsed_ms: t0.elapsed().as_millis() as u64,
-                error: Some(e),
-            },
-            Err(e) => SweSmokeTaskResult {
-                task_id: spec.task_id.to_string(),
-                split: spec.split.to_string(),
-                language: spec.language.to_string(),
-                ok: false,
-                p2p_passed: 0,
-                p2p_total: 0,
-                f2p_passed: 0,
-                f2p_total: 0,
-                elapsed_ms: t0.elapsed().as_millis() as u64,
-                error: Some(format!("smoke blocking error: {e}")),
-            },
-        };
-        results.push(task_res);
-    }
-
-    let passed = results.iter().filter(|r| r.ok).count();
-    Ok(SweSmokeReport {
-        tasks_total: results.len(),
-        tasks_passed: passed,
-        total_elapsed_ms: started.elapsed().as_millis() as u64,
-        tasks: results,
-    })
 }

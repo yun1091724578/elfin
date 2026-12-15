@@ -181,6 +181,7 @@ fn parse_eval_args<I: IntoIterator<Item = String>>(iter: I) -> Result<EvalCliArg
             "--meta-rsi-live" => cfg.meta_rsi_live = true,
             "--meta-rsi-head" => cfg.meta_rsi_head = true,
             "--swe-eval" => cfg.swe_eval = true,
+            "--swe-full-manifest" => cfg.swe_cfg.full_manifest = true,
             "--swe-require-commit" => cfg.swe_cfg.require_commit = true,
             "--swe-require-new-branch" => cfg.swe_cfg.require_new_branch = true,
             "--swe-pi-cli" => {
@@ -478,6 +479,10 @@ async fn main() -> ExitCode {
                         rep.llm_cache_hit_rate * 100.0,
                         rep.total_elapsed_ms
                     );
+                    println!(
+                        "Verified source={} completed_and_resolved={}",
+                        rep.patch_source, rep.tasks_completed_resolved
+                    );
                     if let Some(n) = rep.tasks_delivered {
                         println!("Verified and committed {n}/{}", rep.tasks_total);
                     }
@@ -508,7 +513,7 @@ async fn main() -> ExitCode {
                         .tasks
                         .iter()
                         .any(|t| t.failure_category == "runtime_error");
-                    if has_infra_err || rep.resolved_rate < min_rate {
+                    if has_infra_err || rep.admission_rate() < min_rate {
                         return ExitCode::from(1);
                     }
                 }

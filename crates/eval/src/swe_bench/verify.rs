@@ -9,6 +9,8 @@ use crate::worktree::tail_lines;
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub(crate) struct JunitSummary {
     #[serde(default)]
+    pub(crate) selection: String,
+    #[serde(default)]
     pub(crate) expected: Option<usize>,
     pub(crate) total: usize,
     pub(crate) passed: usize,
@@ -388,6 +390,39 @@ impl Drop for TempPathspecFile {
     }
 }
 
+/// Use the immutable revision we actually observed. Never stage untracked
+/// files or include changes made after that commit in a delivery verdict.
+pub(super) fn submitted_patch(workspace: &Path, base: &str, head: &str) -> Result<String, String> {
+    let git = |args: &[&str]| {
+        let mut cmd = Command::new("git");
+        cmd.current_dir(workspace)
+            .args(["--no-replace-objects", "--no-optional-locks"])
+            .args(args);
+        let result = crate::proc_exec::run_command_with_timeout(
+            &mut cmd,
+            std::time::Duration::from_secs(60),
+            "git submitted revision",
+        )?;
+        if !result.status.success() {
+            return Err(format!(
+                "cannot verify submitted revision ({})",
+                result.status
+            ));
+        }
+        String::from_utf8(result.stdout).map_err(|err| err.to_string())
+    };
+    git(&["merge-base", "--is-ancestor", base, head])?;
+    git(&[
+        "diff",
+        "--binary",
+        "--no-ext-diff",
+        "--no-textconv",
+        base,
+        head,
+        "--",
+    ])
+}
+
 pub(crate) fn extract_agent_patch_sync(
     agent_ws: &Path,
     base_commit: &str,
@@ -487,6 +522,7 @@ pub(crate) fn extract_patch_target_paths(patch: &str) -> Vec<String> {
 }
 
 pub(crate) fn parse_cargo_test_output(stdout: &str, stderr: &str, exit_ok: bool) -> JunitSummary {
+    let mut collected = Vec::new();
     let mut total = 0usize;
     let mut passed = 0usize;
     let mut failed = 0usize;
@@ -496,10 +532,12 @@ pub(crate) fn parse_cargo_test_output(stdout: &str, stderr: &str, exit_ok: bool)
         let Some(rest) = trimmed.strip_prefix("test ") else {
             continue;
         };
-        if rest.strip_suffix(" ... ok").is_some() {
+        if let Some(name) = rest.strip_suffix(" ... ok") {
+            collected.push(name);
             total += 1;
             passed += 1;
         } else if let Some(name) = rest.strip_suffix(" ... FAILED") {
+            collected.push(name);
             total += 1;
             failed += 1;
             if failures.len() < 15 {
@@ -523,7 +561,12 @@ pub(crate) fn parse_cargo_test_output(stdout: &str, stderr: &str, exit_ok: bool)
             compact_excerpt(&err_tail, 200)
         ));
     }
+    collected.sort_unstable();
     JunitSummary {
+        selection: format!(
+            "fnv64-{:016x}",
+            elfin_ir::ToolExecutionScope::fingerprint(&serde_json::json!(collected).to_string())
+        ),
         expected: None,
         total,
         passed,
@@ -628,6 +671,7 @@ pub(crate) fn verify_patch_in_pristine_ws_sync(
     venv_dir: &Path,
     verify_ws: &Path,
     patch_text: &str,
+    full_manifest: bool,
 ) -> Result<(JunitSummary, JunitSummary), String> {
     clone_workspace(cached_repo, verify_ws)?;
     let env = workspace_env(spec.language, venv_dir, verify_ws)?;
@@ -737,8 +781,10 @@ pub(crate) fn verify_patch_in_pristine_ws_sync(
                 "-p",
                 "no:cacheprovider",
             ])
-            .arg(format!("--junitxml={}", xml.display()))
-            .args(paths);
+            .arg(format!("--junitxml={}", xml.display()));
+        if !(full_manifest && group == "base") {
+            cmd.args(paths);
+        }
         let out = crate::proc_exec::run_command_with_timeout(
             &mut cmd,
             std::time::Duration::from_secs(360),

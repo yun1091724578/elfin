@@ -43,6 +43,15 @@ class NativeVerifier(unittest.TestCase):
         self.assertEqual((0, 1, 2), (base["passed"], base["total"], base["expected"]))
         self.assertEqual(["suite.compat: bad"], base["failures"])
 
+    def test_same_size_different_samples_are_not_equivalent(self):
+        first = self.grade()[1]
+        self.report("base", '<testcase classname="suite" name="unsampled"/>')
+        replacement = self.grade()[1]
+        self.assertEqual(first["total"], replacement["total"])
+        self.assertNotEqual(first["selection"], replacement["selection"])
+        self.report("base", '<testcase classname="suite" name="compat"><skipped/></testcase>')
+        self.assertEqual(self.grade()[1]["selection"], first["selection"])
+
     def test_skip_does_not_pass(self):
         self.report("new", '<testcase classname="suite" name="behavior"><skipped/></testcase>')
         self.assertEqual(1, self.grade()[0]["failed"])
