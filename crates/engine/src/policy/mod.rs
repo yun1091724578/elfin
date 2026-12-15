@@ -8,6 +8,7 @@
 
 pub mod approval;
 pub mod context;
+mod convergence;
 mod doom_loop;
 pub mod observer;
 pub mod tool;
@@ -21,6 +22,10 @@ pub(crate) use context::resolve_context_policy;
 pub use context::{
     CompactionDecision, CompactionStage, ContextPolicy, ContextView, CorinContextPolicy,
     PassThroughContextPolicy, PreparedContext, UsageCheckpoint, CONTEXT_SERVICE_KEY,
+};
+pub use convergence::{
+    detect_convergence_signal, ConvergenceSignal, ConvergenceSignalKind, ConvergenceToolMeta,
+    CONVERGENCE_NOTICE_PREFIX,
 };
 pub use observer::{
     CorinEventObserver, RunObserver, EVENT_AGENT_ANY, EVENT_AGENT_CONTEXT_COMPACTED,

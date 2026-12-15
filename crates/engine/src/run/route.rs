@@ -1,7 +1,7 @@
 //! Pure, zero-async routing matrix for `Done` assistant messages (ADR 0001 §2 Decision 4 +
 //! ADR 0002 §3 `route.rs`):
 //! - Canonicalizes empty or colliding `tool_call_id`s in authoritative history before execution;
-//! - Maps all `8 StopReason × 3 ToolCallShape` combinations deterministically into [`RouteAction`].
+//! - Maps all `8 StopReason × 4 TurnOutputShape` combinations deterministically into [`RouteAction`].
 
 use crate::tools::PendingCall;
 use elfin_ir::{AssistantMessage, ContentBlock, Message, StopReason};
@@ -9,18 +9,20 @@ use std::collections::HashSet;
 
 const SYNTHETIC_TOOL_CALL_ID_MAX_LEN: usize = 40;
 
-/// Pure routing classification of the tool calls present on a `Done` assistant message.
+/// Pure routing classification of the output blocks present on a `Done` assistant message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ToolCallShape {
+pub(crate) enum TurnOutputShape {
     /// At least one closed (`incomplete == false`) `ToolCall` is present.
-    HasComplete,
+    HasCompleteTools,
     /// Zero closed calls, but one or more `incomplete == true` `ToolCall`s are present.
-    IncompleteOnly,
-    /// No `ToolCall` blocks at all.
-    None,
+    IncompleteToolsOnly,
+    /// No `ToolCall` blocks, but non-empty visible `Text` is present.
+    VisibleTextOnly,
+    /// Neither `ToolCall` nor non-empty visible `Text` (e.g., `Thinking`-only or empty).
+    NoVisibleOutput,
 }
 
-/// Pure, side-effect-free routing decision produced from `(StopReason, ToolCallShape)`.
+/// Pure, side-effect-free routing decision produced from `(StopReason, TurnOutputShape)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RouteAction {
     /// Abnormal `StopReason` (`Error`/`Aborted`) or protocol violation (`ToolUse` with no closed calls).
@@ -34,12 +36,17 @@ pub(crate) enum RouteAction {
     /// Do NOT execute tools; strip incomplete calls, synthesize `[TOOL_NOT_STARTED]` for any closed
     /// calls, append `<tool_call_truncated>`, and continue next turn if turn budget remains.
     RecoverTruncatedTools,
+    /// Reasoning model exhausted `max_tokens` during internal `Thinking` before emitting any
+    /// visible text or tool call: withdraw the empty-output turn and retry boundedly with an
+    /// ephemeral conciseness hint instead of falsely settling as `Completed`.
+    RecoverTruncatedThinking,
     /// Strip any trailing incomplete tool calls, commit assistant, and execute closed tool calls.
     ExecuteTools,
 }
 
-/// Pure 8 × 3 `StopReason × ToolCallShape` routing table (ADR 0001 §2 Decision 4).
-pub(crate) fn route_done_message(stop_reason: StopReason, shape: ToolCallShape) -> RouteAction {
+/// Pure 8 × 4 `StopReason × TurnOutputShape` routing table (ADR 0001 §2 Decision 4).
+pub(crate) fn route_done_message(stop_reason: StopReason, shape: TurnOutputShape) -> RouteAction {
+    use TurnOutputShape::*;
     match (stop_reason, shape) {
         (StopReason::Error, _) => RouteAction::ProtocolError(
             "provider@1 returned Done event with abnormal stop_reason `Error`",
@@ -52,42 +59,51 @@ pub(crate) fn route_done_message(stop_reason: StopReason, shape: ToolCallShape) 
             RouteAction::CompleteStrippingAllTools
         }
 
-        (StopReason::Length, ToolCallShape::None) => RouteAction::CompleteDirect,
-        (StopReason::Length, ToolCallShape::HasComplete | ToolCallShape::IncompleteOnly) => {
+        (StopReason::Length, VisibleTextOnly) => RouteAction::CompleteDirect,
+        (StopReason::Length, NoVisibleOutput) => RouteAction::RecoverTruncatedThinking,
+        (StopReason::Length, HasCompleteTools | IncompleteToolsOnly) => {
             RouteAction::RecoverTruncatedTools
         }
 
-        (
-            StopReason::Stop | StopReason::ToolUse | StopReason::PauseTurn,
-            ToolCallShape::HasComplete,
-        ) => RouteAction::ExecuteTools,
+        (StopReason::Stop | StopReason::ToolUse | StopReason::PauseTurn, HasCompleteTools) => {
+            RouteAction::ExecuteTools
+        }
 
-        (StopReason::ToolUse, ToolCallShape::IncompleteOnly) => RouteAction::ProtocolError(
+        (StopReason::ToolUse, IncompleteToolsOnly) => RouteAction::ProtocolError(
             "provider@1 returned StopReason::ToolUse with only incomplete tool calls",
         ),
-        (StopReason::ToolUse, ToolCallShape::None) => RouteAction::ProtocolError(
+        (StopReason::ToolUse, VisibleTextOnly | NoVisibleOutput) => RouteAction::ProtocolError(
             "provider@1 returned StopReason::ToolUse with zero tool calls",
         ),
 
-        (StopReason::Stop | StopReason::PauseTurn, ToolCallShape::IncompleteOnly) => {
+        (StopReason::Stop | StopReason::PauseTurn, IncompleteToolsOnly) => {
             RouteAction::RecoverTruncatedTools
         }
 
-        (StopReason::PauseTurn, ToolCallShape::None) => RouteAction::CompleteDirect,
-        (StopReason::Stop, ToolCallShape::None) => RouteAction::CompleteWithSteerCheckpoint,
+        (StopReason::PauseTurn, VisibleTextOnly | NoVisibleOutput) => RouteAction::CompleteDirect,
+        (StopReason::Stop, VisibleTextOnly | NoVisibleOutput) => {
+            RouteAction::CompleteWithSteerCheckpoint
+        }
     }
 }
 
-pub(crate) fn classify_tool_call_shape(
+pub(crate) fn classify_turn_output_shape(
+    msg: &AssistantMessage,
     complete_calls: &[PendingCall],
     incomplete_names: &[String],
-) -> ToolCallShape {
+) -> TurnOutputShape {
     if !complete_calls.is_empty() {
-        ToolCallShape::HasComplete
+        TurnOutputShape::HasCompleteTools
     } else if !incomplete_names.is_empty() {
-        ToolCallShape::IncompleteOnly
+        TurnOutputShape::IncompleteToolsOnly
+    } else if msg
+        .content
+        .iter()
+        .any(|b| matches!(b, ContentBlock::Text { text, .. } if !text.trim().is_empty()))
+    {
+        TurnOutputShape::VisibleTextOnly
     } else {
-        ToolCallShape::None
+        TurnOutputShape::NoVisibleOutput
     }
 }
 
@@ -199,83 +215,107 @@ pub(crate) fn strip_all_tool_calls(msg: &mut AssistantMessage) {
 mod tests {
     use super::*;
 
-    /// Exhaustive 8 StopReason × 3 ToolCallShape = 24-cell contract table (ADR 0001 Decision 4).
+    /// Exhaustive 8 StopReason × 4 TurnOutputShape = 32-cell contract table (ADR 0001 Decision 4).
     #[test]
-    fn route_done_message_exhaustive_24_cell_matrix() {
+    fn route_done_message_exhaustive_32_cell_matrix() {
         use RouteAction::*;
         use StopReason::*;
-        use ToolCallShape::*;
+        use TurnOutputShape::*;
 
-        let table: &[(StopReason, ToolCallShape, RouteAction)] = &[
+        let table: &[(StopReason, TurnOutputShape, RouteAction)] = &[
             // 1. Stop
-            (Stop, HasComplete, ExecuteTools),
-            (Stop, IncompleteOnly, RecoverTruncatedTools),
-            (Stop, None, CompleteWithSteerCheckpoint),
+            (Stop, HasCompleteTools, ExecuteTools),
+            (Stop, IncompleteToolsOnly, RecoverTruncatedTools),
+            (Stop, VisibleTextOnly, CompleteWithSteerCheckpoint),
+            (Stop, NoVisibleOutput, CompleteWithSteerCheckpoint),
             // 2. ToolUse
-            (ToolUse, HasComplete, ExecuteTools),
+            (ToolUse, HasCompleteTools, ExecuteTools),
             (
                 ToolUse,
-                IncompleteOnly,
+                IncompleteToolsOnly,
                 ProtocolError(
                     "provider@1 returned StopReason::ToolUse with only incomplete tool calls",
                 ),
             ),
             (
                 ToolUse,
-                None,
+                VisibleTextOnly,
+                ProtocolError("provider@1 returned StopReason::ToolUse with zero tool calls"),
+            ),
+            (
+                ToolUse,
+                NoVisibleOutput,
                 ProtocolError("provider@1 returned StopReason::ToolUse with zero tool calls"),
             ),
             // 3. Length
-            (Length, HasComplete, RecoverTruncatedTools),
-            (Length, IncompleteOnly, RecoverTruncatedTools),
-            (Length, None, CompleteDirect),
+            (Length, HasCompleteTools, RecoverTruncatedTools),
+            (Length, IncompleteToolsOnly, RecoverTruncatedTools),
+            (Length, VisibleTextOnly, CompleteDirect),
+            (Length, NoVisibleOutput, RecoverTruncatedThinking),
             // 4. Refusal
-            (Refusal, HasComplete, CompleteStrippingAllTools),
-            (Refusal, IncompleteOnly, CompleteStrippingAllTools),
-            (Refusal, None, CompleteStrippingAllTools),
+            (Refusal, HasCompleteTools, CompleteStrippingAllTools),
+            (Refusal, IncompleteToolsOnly, CompleteStrippingAllTools),
+            (Refusal, VisibleTextOnly, CompleteStrippingAllTools),
+            (Refusal, NoVisibleOutput, CompleteStrippingAllTools),
             // 5. ContentFilter
-            (ContentFilter, HasComplete, CompleteStrippingAllTools),
-            (ContentFilter, IncompleteOnly, CompleteStrippingAllTools),
-            (ContentFilter, None, CompleteStrippingAllTools),
+            (ContentFilter, HasCompleteTools, CompleteStrippingAllTools),
+            (
+                ContentFilter,
+                IncompleteToolsOnly,
+                CompleteStrippingAllTools,
+            ),
+            (ContentFilter, VisibleTextOnly, CompleteStrippingAllTools),
+            (ContentFilter, NoVisibleOutput, CompleteStrippingAllTools),
             // 6. PauseTurn
-            (PauseTurn, HasComplete, ExecuteTools),
-            (PauseTurn, IncompleteOnly, RecoverTruncatedTools),
-            (PauseTurn, None, CompleteDirect),
+            (PauseTurn, HasCompleteTools, ExecuteTools),
+            (PauseTurn, IncompleteToolsOnly, RecoverTruncatedTools),
+            (PauseTurn, VisibleTextOnly, CompleteDirect),
+            (PauseTurn, NoVisibleOutput, CompleteDirect),
             // 7. Error
             (
                 Error,
-                HasComplete,
+                HasCompleteTools,
                 ProtocolError("provider@1 returned Done event with abnormal stop_reason `Error`"),
             ),
             (
                 Error,
-                IncompleteOnly,
+                IncompleteToolsOnly,
                 ProtocolError("provider@1 returned Done event with abnormal stop_reason `Error`"),
             ),
             (
                 Error,
-                None,
+                VisibleTextOnly,
+                ProtocolError("provider@1 returned Done event with abnormal stop_reason `Error`"),
+            ),
+            (
+                Error,
+                NoVisibleOutput,
                 ProtocolError("provider@1 returned Done event with abnormal stop_reason `Error`"),
             ),
             // 8. Aborted
             (
                 Aborted,
-                HasComplete,
+                HasCompleteTools,
                 ProtocolError("provider@1 returned Done event with abnormal stop_reason `Aborted`"),
             ),
             (
                 Aborted,
-                IncompleteOnly,
+                IncompleteToolsOnly,
                 ProtocolError("provider@1 returned Done event with abnormal stop_reason `Aborted`"),
             ),
             (
                 Aborted,
-                None,
+                VisibleTextOnly,
+                ProtocolError("provider@1 returned Done event with abnormal stop_reason `Aborted`"),
+            ),
+            (
+                Aborted,
+                NoVisibleOutput,
                 ProtocolError("provider@1 returned Done event with abnormal stop_reason `Aborted`"),
             ),
         ];
 
-        assert_eq!(table.len(), 24, "must cover all 8 StopReason × 3 shapes");
+        assert_eq!(table.len(), 32, "must cover all 8 StopReason × 4 shapes");
         for &(reason, shape, expected) in table {
             assert_eq!(
                 route_done_message(reason, shape),

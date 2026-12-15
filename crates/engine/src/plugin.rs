@@ -193,6 +193,7 @@ impl Plugin for EnginePlugin {
                     "context_backend": { "type": "string", "enum": ["auto", "passthrough", "corin_service"] },
                     "require_context_service": { "type": "boolean" },
                     "enable_soft_budget_notices": { "type": "boolean" },
+                    "enable_convergence_notices": { "type": "boolean" },
                     "soft_budget_warn_pct": { "type": "integer", "minimum": 1, "maximum": 99 },
                     "soft_budget_final_pct": { "type": "integer", "minimum": 1, "maximum": 99 },
                     "spill_dir": { "type": ["string", "null"] },
@@ -211,6 +212,7 @@ impl Plugin for EnginePlugin {
             "default_budget.max_wall_time_ms".to_string(),
             "default_system_prompt".to_string(),
             "default_tool_timeout_ms".to_string(),
+            "enable_convergence_notices".to_string(),
             "enable_soft_budget_notices".to_string(),
             "max_parallel_tools".to_string(),
             "read_only_mode".to_string(),
@@ -280,6 +282,14 @@ impl Plugin for EnginePlugin {
                             .map_err(|e| {
                                 crate::error::EngineError::config(format!(
                                     "invalid volatile enable_soft_budget_notices: {e}"
+                                ))
+                            })?;
+                    }
+                    "enable_convergence_notices" => {
+                        cfg.enable_convergence_notices = serde_json::from_value(val.clone())
+                            .map_err(|e| {
+                                crate::error::EngineError::config(format!(
+                                    "invalid volatile enable_convergence_notices: {e}"
                                 ))
                             })?;
                     }

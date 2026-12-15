@@ -775,18 +775,27 @@ async fn p0_soft_budget_notices_fire_once_per_threshold_and_preserve_kv_prefix()
     let notices: Vec<&str> = snap
         .messages
         .iter()
-        .filter_map(|m| match m {
+        .flat_map(|m| match m {
+            Message::ToolResult(tr) => tr
+                .context_blocks
+                .iter()
+                .filter(|b| b.contains("<budget_notice"))
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
             Message::User {
                 synthetic: true,
                 content,
                 ..
-            } => match content.first() {
-                Some(UserContent::Text { text }) if text.contains("<budget_notice") => {
-                    Some(text.as_str())
-                }
-                _ => None,
-            },
-            _ => None,
+            } => content
+                .iter()
+                .filter_map(|c| match c {
+                    UserContent::Text { text } if text.contains("<budget_notice") => {
+                        Some(text.as_str())
+                    }
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
         })
         .collect();
     assert_eq!(
@@ -821,5 +830,383 @@ async fn p0_soft_budget_notices_fire_once_per_threshold_and_preserve_kv_prefix()
         prev_msgs = Some(msgs);
     }
 
+    app.close().await;
+}
+
+#[tokio::test]
+async fn p0_reasoning_model_budget_and_convergence_notices_preserve_kv_prefix() {
+    let make_reasoning_tc = |thinking: &str, id: &str, args: Value| {
+        let args = args.to_string();
+        let f1 = format!(
+            "data: {}\n\n",
+            json!({
+                "id": format!("chatcmpl-{id}"),
+                "choices": [{
+                    "index": 0,
+                    "delta": {
+                        "role": "assistant",
+                        "reasoning_content": thinking,
+                        "tool_calls": [{
+                            "index": 0,
+                            "id": id,
+                            "type": "function",
+                            "function": { "name": "read_file", "arguments": args }
+                        }]
+                    }
+                }]
+            })
+        );
+        let f2 = format!(
+            "data: {}\n\n",
+            json!({
+                "id": format!("chatcmpl-{id}"),
+                "choices": [{ "index": 0, "delta": {}, "finish_reason": "tool_calls" }],
+                "usage": { "prompt_tokens": 20, "completion_tokens": 10 }
+            })
+        );
+        sse_tape_entry(&[f1, f2, "data: [DONE]\n\n".to_string()])
+    };
+
+    // 6-turn reasoning run (max_turns=6, warn@80% -> T5 = 83.3%, overlapping repeated_read ALSO
+    // fires on T5!): BOTH `<budget_notice>` AND `<convergence_notice>` collide on the EXACT SAME
+    // turn (T5). Both MUST attach to T5's `ToolResult.context_blocks` (never emitting a mid-loop
+    // wire `role: "user"`), AND every subsequent turn MUST carry non-empty `reasoning_content` on
+    // ALL prior assistant messages with 100% bit-for-bit wire prefix invariance!
+    let replay = Arc::new(TapeReplayTransport::new(vec![
+        make_reasoning_tc(
+            "thought turn 1",
+            "c1",
+            json!({ "path": "same.py", "offset": 0 }),
+        ),
+        make_reasoning_tc(
+            "thought turn 2",
+            "c2",
+            json!({ "path": "same.py", "offset": 10 }),
+        ),
+        make_reasoning_tc(
+            "thought turn 3",
+            "c3",
+            json!({ "path": "same.py", "offset": 20 }),
+        ),
+        make_reasoning_tc(
+            "thought turn 4",
+            "c4",
+            json!({ "path": "same.py", "offset": 0 }),
+        ),
+        make_reasoning_tc(
+            "thought turn 5",
+            "c5",
+            json!({ "path": "same.py", "offset": 10 }),
+        ),
+        openai_text_tape("all done"),
+    ]));
+    let tools = Arc::new(SimpleTools {
+        specs: vec![ToolSpec::read_only_parallel(tool_def("read_file"))],
+        on_exec: Arc::new(|_| Box::pin(async { ToolExecutionOutput::ok_text("file contents") })),
+    });
+    let app = App::new();
+    app.plugin(
+        Arc::new(ProviderPlugin::with_transport(Arc::clone(&replay) as _)),
+        json!({
+            "providers": {
+                "mock": {
+                    "api": "openai-completions",
+                    "base_url": "http://mock.local/v1",
+                    "api_key": "test-key",
+                    "compat": { "thinking_format": "reasoning_content" }
+                }
+            },
+            "models": {
+                "mock-reasoner": {
+                    "provider": "mock",
+                    "id": "mock-reasoner",
+                    "reasoning": true
+                }
+            },
+            "default_model": "mock-reasoner"
+        }),
+    )
+    .await
+    .unwrap();
+    app.plugin(Arc::new(SimpleToolsPlugin(tools)), Config::Null)
+        .await
+        .unwrap();
+    let engine_plugin = Arc::new(EnginePlugin::new());
+    app.plugin(
+        Arc::clone(&engine_plugin) as Arc<dyn Plugin>,
+        json!({
+            "default_model": "mock-reasoner",
+            "approval_mode": "allow_all",
+            "enable_soft_budget_notices": true,
+            "enable_convergence_notices": true,
+            "soft_budget_warn_pct": 80,
+            "soft_budget_final_pct": 95
+        }),
+    )
+    .await
+    .unwrap();
+
+    let engine = engine_plugin.service().unwrap();
+    let mut req = RunRequest::user_text("s-reasoner-kv", "inspect same.py");
+    req.budget = Some(TurnBudget {
+        max_turns: Some(6),
+        max_tool_calls: Some(20),
+        max_wall_time_ms: None,
+        max_cost_usd: None,
+    });
+    let res = engine.run(req, None).await.unwrap();
+    assert_eq!(res.status, RunStatus::Completed);
+    assert_eq!(res.turns, 6);
+
+    let reqs = replay.captured_requests();
+    assert_eq!(reqs.len(), 6);
+    let mut prev_msgs: Option<Vec<Value>> = None;
+    let mut saw_both_in_same_tool_result = false;
+    for (idx, (_, _, body_str)) in reqs.iter().enumerate() {
+        let body: Value = serde_json::from_str(body_str).unwrap();
+        let msgs = body["messages"].as_array().unwrap().clone();
+        // NEVER inject mid-loop wire `role: "user"` (which strips DeepSeek/Moonshot reasoning_content).
+        let wire_user_count = msgs.iter().filter(|m| m["role"] == "user").count();
+        assert_eq!(
+            wire_user_count,
+            1,
+            "turn {} must keep exactly 1 wire user message so reasoning KV-cache stays intact: {msgs:?}",
+            idx + 1
+        );
+        // Explicitly verify every prior assistant message actually carries its non-empty
+        // `reasoning_content` on the wire (proving OpenAI-compat adapter did NOT strip it!).
+        let assistant_reasonings: Vec<&str> = msgs
+            .iter()
+            .filter(|m| m["role"] == "assistant")
+            .map(|m| m["reasoning_content"].as_str().unwrap_or(""))
+            .collect();
+        assert_eq!(
+            assistant_reasonings.len(),
+            idx,
+            "turn {} expected {idx} prior assistant messages",
+            idx + 1
+        );
+        for (a_idx, reasoning) in assistant_reasonings.iter().enumerate() {
+            assert_eq!(
+                *reasoning,
+                format!("thought turn {}", a_idx + 1),
+                "turn {} stripped or altered reasoning_content on assistant #{}: {msgs:?}",
+                idx + 1,
+                a_idx + 1
+            );
+        }
+        if let Some(prev) = prev_msgs {
+            assert_eq!(
+                &msgs[..prev.len()],
+                prev.as_slice(),
+                "turn {} broke reasoning KV-Cache prefix (stripped reasoning_content!)",
+                idx + 1
+            );
+        }
+        for m in &msgs {
+            if m["role"] == "tool" {
+                let text = m["content"].as_str().unwrap_or("");
+                if text.contains("<convergence_notice") && text.contains("<budget_notice") {
+                    saw_both_in_same_tool_result = true;
+                }
+            }
+        }
+        prev_msgs = Some(msgs);
+    }
+    assert!(
+        saw_both_in_same_tool_result,
+        "simultaneous budget_notice and convergence_notice on turn 5 must BOTH attach to role=tool without injecting wire role=user"
+    );
+    app.close().await;
+}
+
+#[tokio::test]
+async fn p0_thinking_only_length_truncation_recovers_boundedly_without_breaking_kv_cache() {
+    let make_thinking_only_length = |thinking: &str, id: &str| {
+        let f1 = format!(
+            "data: {}\n\n",
+            json!({
+                "id": format!("chatcmpl-{id}"),
+                "choices": [{
+                    "index": 0,
+                    "delta": { "role": "assistant", "reasoning_content": thinking }
+                }]
+            })
+        );
+        let f2 = format!(
+            "data: {}\n\n",
+            json!({
+                "id": format!("chatcmpl-{id}"),
+                "choices": [{ "index": 0, "delta": {}, "finish_reason": "length" }],
+                "usage": { "prompt_tokens": 30, "completion_tokens": 16384 }
+            })
+        );
+        sse_tape_entry(&[f1, f2, "data: [DONE]\n\n".to_string()])
+    };
+    let make_reasoning_tc = |thinking: &str, id: &str| {
+        let f1 = format!(
+            "data: {}\n\n",
+            json!({
+                "id": format!("chatcmpl-{id}"),
+                "choices": [{
+                    "index": 0,
+                    "delta": {
+                        "role": "assistant",
+                        "reasoning_content": thinking,
+                        "tool_calls": [{
+                            "index": 0,
+                            "id": id,
+                            "type": "function",
+                            "function": { "name": "read_file", "arguments": r#"{"path":"a.py"}"# }
+                        }]
+                    }
+                }]
+            })
+        );
+        let f2 = format!(
+            "data: {}\n\n",
+            json!({
+                "id": format!("chatcmpl-{id}"),
+                "choices": [{ "index": 0, "delta": {}, "finish_reason": "tool_calls" }],
+                "usage": { "prompt_tokens": 20, "completion_tokens": 10 }
+            })
+        );
+        sse_tape_entry(&[f1, f2, "data: [DONE]\n\n".to_string()])
+    };
+
+    // Scenario A: Turn 1 calls `read_file`; Turn 2 hits `StopReason::Length` with ONLY `Thinking`
+    // (0 visible text, 0 tool calls) -> engine withdraws Turn 2, injects ephemeral
+    // `<thinking_truncated>` onto Turn 1's `ToolResult` (keeping `wire_user_count == 1` and
+    // preserving Turn 1's `reasoning_content`!), and Turn 3 succeeds with final text!
+    let replay = Arc::new(TapeReplayTransport::new(vec![
+        make_reasoning_tc("thought turn 1", "c1"),
+        make_thinking_only_length("long unfinished reasoning...", "len2"),
+        openai_text_tape("concise recovered answer"),
+    ]));
+    let tools = Arc::new(SimpleTools {
+        specs: vec![ToolSpec::read_only_parallel(tool_def("read_file"))],
+        on_exec: Arc::new(|_| Box::pin(async { ToolExecutionOutput::ok_text("file body") })),
+    });
+    let app = App::new();
+    app.plugin(
+        Arc::new(ProviderPlugin::with_transport(Arc::clone(&replay) as _)),
+        json!({
+            "providers": {
+                "mock": {
+                    "api": "openai-completions",
+                    "base_url": "http://mock.local/v1",
+                    "api_key": "test-key",
+                    "compat": { "thinking_format": "reasoning_content" }
+                }
+            },
+            "models": {
+                "mock-reasoner": {
+                    "provider": "mock",
+                    "id": "mock-reasoner",
+                    "reasoning": true
+                }
+            },
+            "default_model": "mock-reasoner"
+        }),
+    )
+    .await
+    .unwrap();
+    app.plugin(Arc::new(SimpleToolsPlugin(tools)), Config::Null)
+        .await
+        .unwrap();
+    let engine_plugin = Arc::new(EnginePlugin::new());
+    app.plugin(
+        Arc::clone(&engine_plugin) as Arc<dyn Plugin>,
+        json!({
+            "default_model": "mock-reasoner",
+            "approval_mode": "allow_all"
+        }),
+    )
+    .await
+    .unwrap();
+
+    let engine = engine_plugin.service().unwrap();
+    let res = engine
+        .run(RunRequest::user_text("s-think-recover", "solve a.py"), None)
+        .await
+        .unwrap();
+    assert_eq!(res.status, RunStatus::Completed);
+    assert_eq!(res.stop_reason, Some(elfin_ir::StopReason::Stop));
+    assert_eq!(res.turns, 3);
+    assert_eq!(
+        res.final_message.as_ref().unwrap().text(),
+        "concise recovered answer"
+    );
+
+    // Inspect Turn 3 wire request: MUST keep `wire_user_count == 1`, preserve Turn 1's
+    // `reasoning_content`, contain ZERO empty-content assistant messages, and carry
+    // `<thinking_truncated>` inside role=tool!
+    let reqs = replay.captured_requests();
+    assert_eq!(reqs.len(), 3);
+    let body3: Value = serde_json::from_str(&reqs[2].2).unwrap();
+    let msgs3 = body3["messages"].as_array().unwrap();
+    assert_eq!(msgs3.iter().filter(|m| m["role"] == "user").count(), 1);
+    let assts3: Vec<&Value> = msgs3.iter().filter(|m| m["role"] == "assistant").collect();
+    assert_eq!(
+        assts3.len(),
+        1,
+        "withdrawn thinking-only turn must NOT pollute history: {msgs3:?}"
+    );
+    assert_eq!(assts3[0]["reasoning_content"], "thought turn 1");
+    assert!(msgs3.iter().any(|m| m["role"] == "tool"
+        && m["content"]
+            .as_str()
+            .unwrap_or("")
+            .contains("<thinking_truncated>")));
+
+    // Scenario B: 3 consecutive thinking-only Length truncations MUST terminate cleanly after
+    // MAX_THINKING_TRUNCATION_RECOVERIES (2) retries with `StopReason::Length` (zero infinite loop).
+    let replay2 = Arc::new(TapeReplayTransport::new(vec![
+        make_thinking_only_length("t1", "b1"),
+        make_thinking_only_length("t2", "b2"),
+        make_thinking_only_length("t3", "b3"),
+    ]));
+    let app2 = App::new();
+    app2.plugin(
+        Arc::new(ProviderPlugin::with_transport(Arc::clone(&replay2) as _)),
+        json!({
+            "providers": {
+                "mock": {
+                    "api": "openai-completions",
+                    "base_url": "http://mock.local/v1",
+                    "api_key": "test-key",
+                    "compat": { "thinking_format": "reasoning_content" }
+                }
+            },
+            "models": {
+                "mock-reasoner": {
+                    "provider": "mock",
+                    "id": "mock-reasoner",
+                    "reasoning": true
+                }
+            },
+            "default_model": "mock-reasoner"
+        }),
+    )
+    .await
+    .unwrap();
+    let engine_plugin2 = Arc::new(EnginePlugin::new());
+    app2.plugin(
+        Arc::clone(&engine_plugin2) as Arc<dyn Plugin>,
+        json!({ "default_model": "mock-reasoner", "approval_mode": "allow_all" }),
+    )
+    .await
+    .unwrap();
+    let res2 = engine_plugin2
+        .service()
+        .unwrap()
+        .run(RunRequest::user_text("s-think-cap", "hard task"), None)
+        .await
+        .unwrap();
+    assert_eq!(res2.status, RunStatus::Completed);
+    assert_eq!(res2.stop_reason, Some(elfin_ir::StopReason::Length));
+    assert_eq!(res2.turns, 3, "must terminate after 2 bounded recoveries");
+
+    app2.close().await;
     app.close().await;
 }

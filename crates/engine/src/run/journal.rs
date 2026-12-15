@@ -288,13 +288,32 @@ impl SessionJournal {
         self.cached_prefix_fp = None;
     }
 
-    /// Stage a synthetic user notice (e.g. tail soft-budget reminder) in memory; persisted
+    /// Stage a synthetic user notice (e.g. non-tool-turn fallback reminder) in memory; persisted
     /// atomically on the turn's next `flush_delta` so subsequent turns preserve prefix identity.
     pub(crate) fn stage_synthetic_user_text(&mut self, text: String, timestamp: u64) {
         self.record
             .messages
             .push(Message::synthetic_user_text(text, timestamp));
         self.cached_prefix_fp = None;
+    }
+
+    /// Attach an internal harness notice (`<budget_notice>`, `<convergence_notice>`) to the
+    /// trailing UNCOMMITTED `ToolResult` (`index >= persisted_len`) BEFORE it is persisted to
+    /// `SessionStore` or sent to `provider@1`.
+    ///
+    /// Keeping runtime reminders on `ToolResult.context_blocks` avoids injecting a mid-loop wire
+    /// `role: "user"` message, which would otherwise advance `last_wire_user_pos`, strip all prior
+    /// `reasoning_content`, and invalidate 100% of DeepSeek/Moonshot KV-Cache prefixes.
+    pub(crate) fn append_context_block_to_staged_tool_result(&mut self, block: String) -> bool {
+        if self.record.messages.len() <= self.persisted_len {
+            return false;
+        }
+        if let Some(Message::ToolResult(tr)) = self.record.messages.last_mut() {
+            tr.context_blocks.push(block);
+            self.cached_prefix_fp = None;
+            return true;
+        }
+        false
     }
 
     /// Commit an assistant message into history and flush all staged deltas to `SessionStore`.

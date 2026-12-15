@@ -345,6 +345,7 @@ impl EngineService {
                 warn_pct: cfg.soft_budget_warn_pct,
                 final_pct: cfg.soft_budget_final_pct,
             },
+            enable_convergence_notices: cfg.enable_convergence_notices,
         };
 
         let (event_tx, event_rx) = mpsc::channel(cfg.event_channel_capacity);

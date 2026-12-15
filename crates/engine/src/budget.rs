@@ -315,7 +315,7 @@ impl BudgetGuard {
             self.warned_soft = true;
             self.warned_final = true;
             return Some(format!(
-                "<budget_notice level=\"final\">Budget ~{max_pct}% consumed (remaining: {rem_turns}, {rem_tools}{wall_suffix}{cost_suffix}{facts_suffix}).</budget_notice>"
+                "<budget_notice level=\"final\">Budget ~{max_pct}% consumed (remaining: {rem_turns}, {rem_tools}{wall_suffix}{cost_suffix}{facts_suffix}). Wrap up immediately and deliver your final response once the requested work is complete.</budget_notice>"
             ));
         }
         if !self.warned_soft && max_pct >= u64::from(self.soft_budget.warn_pct) {
@@ -331,7 +331,7 @@ impl BudgetGuard {
                 .map(|limit| format!("{}/{}", self.tool_calls_executed, limit))
                 .unwrap_or_else(|| format!("{}/unlimited", self.tool_calls_executed));
             return Some(format!(
-                "<budget_notice level=\"warn\">Budget ~{max_pct}% consumed (turns {turns_usage}, tool calls {tools_usage}{wall_suffix}{cost_suffix}{facts_suffix}).</budget_notice>"
+                "<budget_notice level=\"warn\">Budget ~{max_pct}% consumed (turns {turns_usage}, tool calls {tools_usage}{wall_suffix}{cost_suffix}{facts_suffix}). Prioritize essential remaining work and avoid redundant exploration.</budget_notice>"
             ));
         }
         None

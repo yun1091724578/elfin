@@ -97,6 +97,8 @@ impl RunExecution {
             strip_images: false,
             strip_reasoning: false,
             usage_checkpoint: None,
+            consecutive_thinking_truncations: 0,
+            pending_thinking_truncation_hint: None,
         };
         Self {
             plan,
@@ -199,12 +201,6 @@ impl RunExecution {
                         last,
                     ))
                     .await;
-            }
-
-            if let Some(notice) = self.state.budget.next_soft_budget_notice() {
-                self.state
-                    .journal
-                    .stage_synthetic_user_text(notice, self.clock.now_ms());
             }
 
             let directive =

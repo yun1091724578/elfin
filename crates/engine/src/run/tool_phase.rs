@@ -58,6 +58,7 @@ pub(crate) struct ToolPhaseConfig<'a> {
     pub(crate) max_tool_output_bytes: usize,
     pub(crate) max_turn_tool_output_bytes: usize,
     pub(crate) max_tool_image_bytes: usize,
+    pub(crate) enable_convergence_notices: bool,
 }
 
 impl<'a> ToolPhaseConfig<'a> {
@@ -74,6 +75,7 @@ impl<'a> ToolPhaseConfig<'a> {
             max_tool_output_bytes: plan.max_tool_output_bytes,
             max_turn_tool_output_bytes: plan.max_turn_tool_output_bytes,
             max_tool_image_bytes: plan.max_tool_image_bytes,
+            enable_convergence_notices: plan.enable_convergence_notices,
         }
     }
 }
@@ -295,6 +297,31 @@ pub(crate) async fn run_tool_phase(
                 return TurnDirective::from_abort(abort, None);
             }
             let steers = env.coordinator.drain_steers(env.cfg.session_id);
+            if state.budget.can_continue_turn() && steers.is_empty() {
+                // Single authoritative attachment point for runtime notices: attach directly to
+                // the trailing uncommitted `ToolResult.context_blocks` BEFORE `apply_steers`
+                // flushes to `session@1`, so mid-loop notices NEVER emit wire `role: "user"`
+                // messages (which would strip reasoning_content and break provider KV-Cache).
+                if let Some(budget_notice) = state.budget.next_soft_budget_notice() {
+                    let _ = state
+                        .journal
+                        .append_context_block_to_staged_tool_result(budget_notice);
+                }
+                if env.cfg.enable_convergence_notices {
+                    if let Some(sig) =
+                        crate::policy::detect_convergence_signal(state.journal.messages(), |name| {
+                            env.catalog
+                                .get(name)
+                                .map(crate::policy::ConvergenceToolMeta::from)
+                                .unwrap_or_else(crate::policy::ConvergenceToolMeta::open_world_exec)
+                        })
+                    {
+                        let _ = state
+                            .journal
+                            .append_context_block_to_staged_tool_result(sig.message);
+                    }
+                }
+            }
             match state
                 .journal
                 .apply_steers(steers, env.clock.as_ref(), &state.budget)

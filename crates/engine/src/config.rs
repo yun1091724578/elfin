@@ -140,10 +140,15 @@ pub struct EnginePluginConfig {
     /// When `true`, `EnginePlugin::apply()` fails closed unless either a custom `ContextPolicy`
     /// was injected via `EnginePlugin::with_context_policy` or Corin `"context@1"` is mounted.
     pub require_context_service: bool,
-    /// When `true`, injects one-shot synthetic user `<budget_notice>` wrap-up reminders at the
-    /// tail of the prompt when turn, tool-call, wall-time, or cost usage crosses
-    /// `soft_budget_warn_pct` and `soft_budget_final_pct` (default: `false`).
+    /// When `true`, injects one-shot `<budget_notice>` wrap-up reminders onto the trailing staged
+    /// `ToolResult.context_blocks` (preserving reasoning KV-Cache prefixes) when turn, tool-call,
+    /// wall-time, or cost usage crosses `soft_budget_warn_pct` and `soft_budget_final_pct`
+    /// (default: `true`; no notices are ever emitted when no budget limits are configured).
     pub enable_soft_budget_notices: bool,
+    /// When `true`, injects rate-limited `<convergence_notice>` reminders onto the trailing staged
+    /// `ToolResult.context_blocks` when repeated overlapping target re-reads or post-mutation
+    /// trailing all-green spinning is detected (default: `true`).
+    pub enable_convergence_notices: bool,
     /// First soft-budget threshold percentage (`1..=99`, strictly less than
     /// `soft_budget_final_pct`, default: `75`).
     pub soft_budget_warn_pct: u8,
@@ -183,7 +188,8 @@ impl Default for EnginePluginConfig {
             approval_mode: ApprovalMode::FailClosedWrites,
             context_backend: ContextBackendMode::Auto,
             require_context_service: false,
-            enable_soft_budget_notices: false,
+            enable_soft_budget_notices: true,
+            enable_convergence_notices: true,
             soft_budget_warn_pct: DEFAULT_SOFT_BUDGET_WARN_PCT,
             soft_budget_final_pct: DEFAULT_SOFT_BUDGET_FINAL_PCT,
             spill_dir: None,

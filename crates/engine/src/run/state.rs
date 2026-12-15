@@ -38,6 +38,7 @@ pub(crate) struct FrozenRunPlan {
     pub(crate) max_turn_tool_output_bytes: usize,
     pub(crate) max_tool_image_bytes: usize,
     pub(crate) soft_budget: SoftBudgetConfig,
+    pub(crate) enable_convergence_notices: bool,
 }
 
 pub(crate) struct RunState {
@@ -54,6 +55,8 @@ pub(crate) struct RunState {
     pub(crate) strip_images: bool,
     pub(crate) strip_reasoning: bool,
     pub(crate) usage_checkpoint: Option<UsageCheckpoint>,
+    pub(crate) consecutive_thinking_truncations: u32,
+    pub(crate) pending_thinking_truncation_hint: Option<String>,
 }
 
 impl RunState {

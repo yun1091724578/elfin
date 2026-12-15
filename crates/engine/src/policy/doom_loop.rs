@@ -30,7 +30,7 @@ struct PriorToolCall {
     error_signature: Option<String>,
 }
 
-fn is_policy_denial_result(tr: &elfin_ir::ToolResultMessage) -> bool {
+pub(super) fn is_policy_denial_result(tr: &elfin_ir::ToolResultMessage) -> bool {
     tr.is_error
         && tr.content.iter().any(|item| {
             matches!(
@@ -40,7 +40,7 @@ fn is_policy_denial_result(tr: &elfin_ir::ToolResultMessage) -> bool {
         })
 }
 
-fn extract_target_path(args: &Value) -> Option<String> {
+pub(super) fn extract_target_path(args: &Value) -> Option<String> {
     let obj = args.as_object()?;
     for key in ["path", "file_path", "target_file", "filename"] {
         if let Some(raw) = obj.get(key).and_then(Value::as_str) {

@@ -31,16 +31,18 @@ pub use error::{
 pub use plugin::EnginePlugin;
 pub use policy::RunPrompt;
 pub use policy::{
-    build_default_tool_policy, AllowAllToolPolicy, ApprovalContract, ApprovalContractClient,
-    ApprovalContractService, ApprovalDecision, ApprovalProvider, CompactionDecision,
-    CompactionStage, ContextPolicy, ContextView, CorinApprovalProvider, CorinContextPolicy,
+    build_default_tool_policy, detect_convergence_signal, AllowAllToolPolicy, ApprovalContract,
+    ApprovalContractClient, ApprovalContractService, ApprovalDecision, ApprovalProvider,
+    CompactionDecision, CompactionStage, ContextPolicy, ContextView, ConvergenceSignal,
+    ConvergenceSignalKind, ConvergenceToolMeta, CorinApprovalProvider, CorinContextPolicy,
     CorinEventObserver, EnginePolicies, GovernedToolPolicy, PassThroughContextPolicy,
     PreparedContext, RunObserver, SessionApprovalPlugin, SessionApprovalService, ToolCallContext,
-    ToolDecision, ToolPolicy, UsageCheckpoint, CONTEXT_SERVICE_KEY, EVENT_AGENT_ANY,
-    EVENT_AGENT_CONTEXT_COMPACTED, EVENT_AGENT_CONTEXT_OVERFLOW_RETRY, EVENT_AGENT_MODEL_EVENT,
-    EVENT_AGENT_RUN_FINISHED, EVENT_AGENT_RUN_STARTED, EVENT_AGENT_STEER_APPLIED,
-    EVENT_AGENT_TOOL_DELTA, EVENT_AGENT_TOOL_FINISHED, EVENT_AGENT_TOOL_STARTED,
-    EVENT_AGENT_TURN_STARTED, EVENT_AGENT_TURN_WITHDRAWN, TOOL_DENIED_PREFIX,
+    ToolDecision, ToolPolicy, UsageCheckpoint, CONTEXT_SERVICE_KEY, CONVERGENCE_NOTICE_PREFIX,
+    EVENT_AGENT_ANY, EVENT_AGENT_CONTEXT_COMPACTED, EVENT_AGENT_CONTEXT_OVERFLOW_RETRY,
+    EVENT_AGENT_MODEL_EVENT, EVENT_AGENT_RUN_FINISHED, EVENT_AGENT_RUN_STARTED,
+    EVENT_AGENT_STEER_APPLIED, EVENT_AGENT_TOOL_DELTA, EVENT_AGENT_TOOL_FINISHED,
+    EVENT_AGENT_TOOL_STARTED, EVENT_AGENT_TURN_STARTED, EVENT_AGENT_TURN_WITHDRAWN,
+    TOOL_DENIED_PREFIX,
 };
 pub use service::{EngineEventStream, EngineService, ENGINE_SERVICE_KEY};
 pub use session::{

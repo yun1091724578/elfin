@@ -489,8 +489,8 @@ async fn top13_before_tool_decoupled_and_after_tool_has_grace_window() {
     .await
     .unwrap();
 
-    // Tool takes 50ms inside a 65ms effective_timeout; before_tool takes 90ms (exceeds 65ms
-    // effective_timeout!), and after_tool takes 70ms (pushes total well past 65ms!).
+    // Tool takes 50ms inside a 150ms effective_timeout; before_tool takes 200ms (exceeds 150ms
+    // effective_timeout!), and after_tool takes 160ms (pushes total well past 150ms!).
     let tools_svc = Arc::new(MockToolsService {
         specs: vec![ToolSpec::read_only_parallel(tool_def("slow_finish"))],
         list_calls: Arc::new(AtomicUsize::new(0)),
@@ -508,15 +508,15 @@ async fn top13_before_tool_decoupled_and_after_tool_has_grace_window() {
     let engine = mount_engine(
         &app,
         EnginePlugin::new().with_tool_policy(Arc::new(SlowHooksPolicy {
-            before_delay: Duration::from_millis(90),
-            after_delay: Duration::from_millis(70),
+            before_delay: Duration::from_millis(200),
+            after_delay: Duration::from_millis(160),
         })),
         allow_all_cfg(),
     )
     .await;
 
     let mut req = RunRequest::user_text("s-hooks", "run tool");
-    req.tool_timeout_ms = Some(65);
+    req.tool_timeout_ms = Some(150);
     let mut st = engine.run_stream(req, None).await.unwrap();
     let mut tool_text = None;
     while let Some(ev) = st.next().await {

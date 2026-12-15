@@ -9,7 +9,7 @@ use crate::policy::UsageCheckpoint;
 use crate::run::accumulator::PartialAccumulator;
 use crate::run::recovery::{classify_provider_error_recovery, RecoveryDecision, RecoveryInput};
 use crate::run::route::{
-    canonicalize_and_extract_tool_calls_with_used, classify_tool_call_shape, route_done_message,
+    canonicalize_and_extract_tool_calls_with_used, classify_turn_output_shape, route_done_message,
     strip_all_tool_calls, RouteAction,
 };
 use crate::run::settle::TurnDirective;
@@ -32,6 +32,28 @@ use elfin_ir::{
 /// already emitted a terminal `AssistantMessageEvent::Error`. Prevents a broken/stalled provider
 /// from hanging the run indefinitely when neither caller cancel nor wall deadline is configured.
 const ERROR_TRANSPORT_SETTLE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Maximum consecutive recoveries when a reasoning model hits `StopReason::Length` during internal
+/// `Thinking` before emitting any visible `Text` or `ToolCall`.
+const MAX_THINKING_TRUNCATION_RECOVERIES: u32 = 2;
+
+const THINKING_TRUNCATED_RECOVERY_HINT: &str = "<thinking_truncated>Your previous response exhausted the output token limit during internal reasoning before emitting a tool call or visible answer. Keep your reasoning brief and directly emit your next tool call or concise final response.</thinking_truncated>";
+
+fn attach_ephemeral_turn_hint(context: &mut Context, hint: &str) {
+    match context.messages.last_mut() {
+        Some(elfin_ir::Message::ToolResult(tr)) => {
+            tr.context_blocks.push(hint.to_string());
+        }
+        Some(elfin_ir::Message::User { content, .. }) => {
+            content.push(elfin_ir::UserContent::text(format!("\n\n{hint}")));
+        }
+        _ => {
+            context
+                .messages
+                .push(elfin_ir::Message::synthetic_user_text(hint.to_string(), 0));
+        }
+    }
+}
 
 pub(crate) struct ProviderFailure {
     kind: ProviderErrorKind,
@@ -455,10 +477,11 @@ pub(crate) async fn run_one_turn(
         policies: env.policies,
     };
 
+    let ephemeral_turn_hint = state.pending_thinking_truncation_hint.take();
     let (mut context, mut sent_bytes, mut ephemeral_projection) =
         match assemble_context(plan, &ctx_env, turn, state).await {
             ContextStep::Ready(mut prepared) => {
-                let is_ephemeral = prepared.decision.stage != CompactionStage::None
+                let mut is_ephemeral = prepared.decision.stage != CompactionStage::None
                     && prepared.new_checkpoint.is_none();
                 let summarizer_degraded = prepared.summarizer_degraded();
                 if let Some(cp) = prepared.new_checkpoint {
@@ -487,6 +510,10 @@ pub(crate) async fn run_one_turn(
                     state.strip_images,
                     state.strip_reasoning,
                 );
+                if let Some(ref hint) = ephemeral_turn_hint {
+                    attach_ephemeral_turn_hint(&mut prepared.context, hint);
+                    is_ephemeral = true;
+                }
                 let sz = context_byte_size(&prepared.context);
                 (prepared.context, sz, is_ephemeral)
             }
@@ -682,8 +709,13 @@ pub(crate) async fn run_one_turn(
                                         )
                                         .await;
                                 }
+                                let mut next_ctx = prepared.context;
+                                if let Some(ref hint) = ephemeral_turn_hint {
+                                    attach_ephemeral_turn_hint(&mut next_ctx, hint);
+                                    ephemeral_projection = true;
+                                }
                                 sent_bytes = new_bytes;
-                                context = prepared.context;
+                                context = next_ctx;
                                 continue;
                             }
                             ContextStep::Ready(None) => {
@@ -800,7 +832,7 @@ async fn complete_turn(
         turn,
         &mut msg,
     );
-    let shape = classify_tool_call_shape(&complete_calls, &incomplete_names);
+    let shape = classify_turn_output_shape(&msg, &complete_calls, &incomplete_names);
 
     match route_done_message(msg.stop_reason, shape) {
         RouteAction::ProtocolError(text) => TurnDirective::Failed {
@@ -808,6 +840,7 @@ async fn complete_turn(
             partial: Some(msg),
         },
         RouteAction::CompleteStrippingAllTools => {
+            state.consecutive_thinking_truncations = 0;
             strip_all_tool_calls(&mut msg);
             match persist_assistant_if_non_empty(&mut state.journal, &msg, &state.budget).await {
                 Ok(()) => TurnDirective::Complete {
@@ -822,6 +855,7 @@ async fn complete_turn(
             }
         }
         RouteAction::CompleteDirect => {
+            state.consecutive_thinking_truncations = 0;
             match persist_assistant_if_non_empty(&mut state.journal, &msg, &state.budget).await {
                 Ok(()) => TurnDirective::Complete {
                     stop_reason: msg.stop_reason,
@@ -835,6 +869,7 @@ async fn complete_turn(
             }
         }
         RouteAction::CompleteWithSteerCheckpoint => {
+            state.consecutive_thinking_truncations = 0;
             if let Err(error) =
                 persist_assistant_if_non_empty(&mut state.journal, &msg, &state.budget).await
             {
@@ -877,10 +912,47 @@ async fn complete_turn(
                 final_message: msg,
             }
         }
+        RouteAction::RecoverTruncatedThinking => {
+            if state.budget.can_continue_turn()
+                && state.consecutive_thinking_truncations < MAX_THINKING_TRUNCATION_RECOVERIES
+            {
+                state.consecutive_thinking_truncations += 1;
+                let withdrawn_chars: usize = msg
+                    .content
+                    .iter()
+                    .map(|b| match b {
+                        elfin_ir::ContentBlock::Thinking { thinking, .. } => thinking.len(),
+                        elfin_ir::ContentBlock::Text { text, .. } => text.len(),
+                        _ => 0,
+                    })
+                    .sum();
+                emit_turn_withdrawn_if_needed(turn, "thinking_truncated", withdrawn_chars, state)
+                    .await;
+                state.pending_thinking_truncation_hint =
+                    Some(THINKING_TRUNCATED_RECOVERY_HINT.to_string());
+                return TurnDirective::Continue;
+            }
+            state.consecutive_thinking_truncations = 0;
+            match persist_assistant_if_non_empty(&mut state.journal, &msg, &state.budget).await {
+                Ok(()) => TurnDirective::Complete {
+                    stop_reason: msg.stop_reason,
+                    final_message: msg,
+                },
+                Err(error) => {
+                    state
+                        .settle_journal_error(error, Some(msg), env.clock.as_ref())
+                        .await
+                }
+            }
+        }
         RouteAction::RecoverTruncatedTools => {
+            state.consecutive_thinking_truncations = 0;
             recover_truncated_tools(env, turn, msg, &complete_calls, &incomplete_names, state).await
         }
-        RouteAction::ExecuteTools => run_tool_phase(env, turn, msg, complete_calls, state).await,
+        RouteAction::ExecuteTools => {
+            state.consecutive_thinking_truncations = 0;
+            run_tool_phase(env, turn, msg, complete_calls, state).await
+        }
     }
 }
 
