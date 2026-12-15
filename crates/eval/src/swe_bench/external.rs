@@ -164,7 +164,10 @@ impl ExternalRun {
         let dsh_root = std::env::var("ELFIN_SWE_DSH_ROOT")
             .ok()
             .filter(|v| !v.trim().is_empty())
-            .unwrap_or_else(|| r"E:\code\githubProject\deepseek-harness".to_string());
+            .ok_or_else(|| {
+                "external `dsh` runner requires `ELFIN_SWE_DSH_ROOT` to be set to the local deepseek-harness checkout directory"
+                    .to_string()
+            })?;
         let dsh_bin = PathBuf::from(&dsh_root)
             .join("apps")
             .join("cli")

@@ -416,6 +416,21 @@ async fn run_single_swe_task_inner(
                     }
                 }
             } else {
+                // Always mount `session@1` backed by the isolated per-task run directory so
+                // `context@1` externalizes folded tool outputs with `artifact:` pointers
+                // (`emit_artifact_pointers == true`) instead of silently lobotomizing old outputs.
+                if let Some(sdir) = agent_ws.parent().map(|p| p.join("sessions")) {
+                    if let Err(e) = app
+                        .plugin(
+                            Arc::new(elfin_session::SessionPlugin::new()),
+                            json!({ "data_dir": sdir.to_string_lossy() }),
+                        )
+                        .await
+                    {
+                        app.close().await;
+                        return make_err(format!("mount swe session: {e}"));
+                    }
+                }
                 let raw_tools = match serde_json::to_value(&tools_cfg) {
                     Ok(v) => v,
                     Err(e) => {
@@ -712,44 +727,28 @@ async fn run_single_swe_task_inner(
             app.close().await;
             drop(prod_guard);
 
-            let (turns, tool_calls, in_tok, out_tok, cache_tok, run_status, final_excerpt, run_err) =
-                match run_res {
-                    Ok(r) => {
-                        let status_str = format_run_status(&r);
-                        let excerpt = extract_final_excerpt(r.final_message.as_ref(), 240);
-                        let err_str = r.error.as_ref().map(|e| e.to_string());
-                        (
-                            r.turns,
-                            r.tool_calls,
-                            r.usage.input,
-                            r.usage.output,
-                            r.usage.cache_read,
-                            status_str,
-                            excerpt,
-                            err_str,
-                        )
-                    }
-                    Err(e) => (
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                        "error".to_string(),
-                        None,
-                        Some(e.to_string()),
-                    ),
-                };
-            (
-                turns,
-                tool_calls,
-                in_tok,
-                out_tok,
-                cache_tok,
-                run_status,
-                final_excerpt,
-                run_err,
-            )
+            match run_res {
+                Ok(r) => (
+                    r.turns,
+                    r.tool_calls,
+                    r.usage.input,
+                    r.usage.output,
+                    r.usage.cache_read,
+                    format_run_status(&r),
+                    extract_final_excerpt(r.final_message.as_ref(), 240),
+                    r.error.as_ref().map(|e| e.to_string()),
+                ),
+                Err(e) => (
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    "error".to_string(),
+                    None,
+                    Some(e.to_string()),
+                ),
+            }
         };
     let llm_hit = if in_tok + cache_tok == 0 {
         0.0
@@ -757,58 +756,14 @@ async fn run_single_swe_task_inner(
         cache_tok as f64 / (in_tok + cache_tok) as f64
     };
 
-    let require_delivery = cfg.needs_commit();
-    let aws_p = agent_ws.to_path_buf();
-    let base_sha = spec.base_commit.to_string();
-    let (patch_text, delivery) = match run_blocking_io(CancelToken::new(), move |_| {
-        if let Some(dir) = replay {
-            let patch = dir.join("agent.patch");
-            return std::fs::read_to_string(&patch)
-                .map(|patch| (patch, None))
-                .map_err(|e| format!("read {}: {e}", patch.display()));
-        }
-        let delivery = super::observation::delivery_snapshot(&aws_p, &base_sha);
-        if require_delivery && delivery.is_none() {
-            return Err("cannot verify final repository state".into());
-        }
-        extract_agent_patch_sync(&aws_p, &base_sha).map(|patch| (patch, delivery))
-    })
-    .await
-    {
-        Ok(Ok(p)) => p,
-        Ok(Err(e)) => return make_err(e),
-        Err(e) => return make_err(format!("extract patch blocking error: {e}")),
-    };
-    attribution.delivery = delivery;
-    let patch_bytes = patch_text.len();
-    if let Some(dir) = task_artifacts {
-        let patch = patch_text.clone();
-        match run_blocking_io(CancelToken::new(), move |_| -> std::io::Result<()> {
-            std::fs::write(dir.join("agent.patch"), patch)?;
-            if let Some(trace) = trace {
-                std::fs::write(dir.join("events.jsonl"), trace)?;
-            }
-            Ok(())
+    // Persist agent trace BEFORE patch extraction so post-run harness errors never lose
+    // observability, and build `SweTaskResult` upfront so run telemetry is always preserved.
+    if let (Some(dir), Some(trace_bytes)) = (task_artifacts.clone(), trace) {
+        let _ = run_blocking_io(CancelToken::new(), move |_| {
+            std::fs::write(dir.join("events.jsonl"), trace_bytes)
         })
-        .await
-        {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => return make_err(format!("write task artifacts: {e}")),
-            Err(e) => return make_err(format!("write task artifacts: {e}")),
-        }
+        .await;
     }
-
-    let tr_root_v = cfg.bench_tasks_root.clone();
-    let cr_v = cached_repo;
-    let vd_v = cached_env;
-    let vws = verify_ws.to_path_buf();
-    let patch_c = patch_text;
-    let verify_started = Instant::now();
-    let verify_res = run_blocking_io(CancelToken::new(), move |_| {
-        verify_patch_in_pristine_ws_sync(spec, &tr_root_v, &cr_v, &vd_v, &vws, &patch_c)
-    })
-    .await;
-    attribution.verify_ms = verify_started.elapsed().as_millis() as u64;
 
     let mut result = SweTaskResult {
         agent_turns: turns,
@@ -817,7 +772,7 @@ async fn run_single_swe_task_inner(
         output_tokens: out_tok,
         cache_read_tokens: cache_tok,
         llm_cache_hit_rate: llm_hit,
-        patch_bytes,
+        patch_bytes: 0,
         run_status,
         tool_calls_by_name,
         tool_errors_by_name,
@@ -832,6 +787,64 @@ async fn run_single_swe_task_inner(
         error: run_err,
         ..initial()
     };
+
+    let require_delivery = cfg.needs_commit();
+    let aws_p = agent_ws.to_path_buf();
+    let base_sha = spec.base_commit.to_string();
+    let extracted = run_blocking_io(CancelToken::new(), move |_| {
+        if let Some(dir) = replay {
+            let patch = dir.join("agent.patch");
+            return std::fs::read_to_string(&patch)
+                .map(|patch| (patch, None))
+                .map_err(|e| format!("read {}: {e}", patch.display()));
+        }
+        let delivery = super::observation::delivery_snapshot(&aws_p, &base_sha);
+        if require_delivery && delivery.is_none() {
+            return Err("cannot verify final repository state".into());
+        }
+        extract_agent_patch_sync(&aws_p, &base_sha).map(|patch| (patch, delivery))
+    })
+    .await
+    .map_err(|e| format!("extract patch blocking error: {e}"))
+    .and_then(|res| res);
+    let (patch_text, delivery) = match extracted {
+        Ok(p) => p,
+        Err(e) => {
+            record_verdict(&mut result, Err(e));
+            return result;
+        }
+    };
+    if let Some(attr) = result.attribution.as_mut() {
+        attr.delivery = delivery;
+    }
+    result.patch_bytes = patch_text.len();
+    if let Some(dir) = task_artifacts {
+        let patch = patch_text.clone();
+        let wrote = run_blocking_io(CancelToken::new(), move |_| {
+            std::fs::write(dir.join("agent.patch"), patch)
+        })
+        .await
+        .map_err(|e| format!("write task artifacts: {e}"))
+        .and_then(|res| res.map_err(|e| format!("write task artifacts: {e}")));
+        if let Err(e) = wrote {
+            record_verdict(&mut result, Err(e));
+            return result;
+        }
+    }
+
+    let tr_root_v = cfg.bench_tasks_root.clone();
+    let cr_v = cached_repo;
+    let vd_v = cached_env;
+    let vws = verify_ws.to_path_buf();
+    let patch_c = patch_text;
+    let verify_started = Instant::now();
+    let verify_res = run_blocking_io(CancelToken::new(), move |_| {
+        verify_patch_in_pristine_ws_sync(spec, &tr_root_v, &cr_v, &vd_v, &vws, &patch_c)
+    })
+    .await;
+    if let Some(attr) = result.attribution.as_mut() {
+        attr.verify_ms = verify_started.elapsed().as_millis() as u64;
+    }
     let verdict = verify_res
         .map_err(|e| format!("verify blocking error: {e}"))
         .and_then(|v| v);

@@ -370,35 +370,85 @@ pub(crate) fn read_instruction_sync(tasks_root: &Path, task_id: &str) -> Result<
     std::fs::read_to_string(&p).map_err(|e| format!("read {}: {e}", p.display()))
 }
 
+fn is_excluded_patch_artifact(rel_path: &str) -> bool {
+    rel_path.split(['/', '\\']).any(|seg| {
+        matches!(
+            seg,
+            "__pycache__" | ".pytest_cache" | "htmlcov" | "coverage.xml" | "target"
+        ) || seg.ends_with(".pyc")
+            || seg.ends_with(".egg-info")
+    })
+}
+
+struct TempPathspecFile(PathBuf);
+
+impl Drop for TempPathspecFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 pub(crate) fn extract_agent_patch_sync(
     agent_ws: &Path,
     base_commit: &str,
 ) -> Result<String, String> {
-    let mut add_cmd = Command::new("git");
-    add_cmd.current_dir(agent_ws).args([
-        "add",
-        "-N",
-        "--",
-        ".",
-        ":(exclude)*.egg-info",
-        ":(exclude)__pycache__",
-        ":(exclude)*.pyc",
-        ":(exclude).pytest_cache",
-        ":(exclude)htmlcov",
-        ":(exclude)coverage.xml",
-        ":(exclude)target",
-    ]);
-    let staged = crate::proc_exec::run_command_with_timeout(
-        &mut add_cmd,
+    // 1. Discover untracked files respecting `.gitignore` (`--exclude-standard`), so ignored
+    //    directories such as `.pytest_cache` or `__pycache__` NEVER trigger `git add -N` errors.
+    let mut ls_cmd = Command::new("git");
+    ls_cmd
+        .current_dir(agent_ws)
+        .args(["ls-files", "--others", "--exclude-standard", "-z"]);
+    let ls_out = crate::proc_exec::run_command_with_timeout(
+        &mut ls_cmd,
         std::time::Duration::from_secs(60),
-        "git add -N agent_ws",
+        "git ls-files untracked agent_ws",
     )?;
-    if !staged.status.success() {
+    if !ls_out.status.success() {
         return Err(format!(
-            "git add -N failed: {}",
-            String::from_utf8_lossy(&staged.stderr)
+            "git ls-files failed: {}",
+            String::from_utf8_lossy(&ls_out.stderr)
         ));
     }
+
+    // 2. Also filter un-gitignored cache/build artifacts before staging intent-to-add (`-N`).
+    let mut pathspec_nul = Vec::new();
+    for raw_entry in ls_out.stdout.split(|&b| b == 0) {
+        if raw_entry.is_empty() {
+            continue;
+        }
+        let rel = String::from_utf8_lossy(raw_entry);
+        if is_excluded_patch_artifact(&rel) {
+            continue;
+        }
+        pathspec_nul.extend_from_slice(raw_entry);
+        pathspec_nul.push(0);
+    }
+
+    if !pathspec_nul.is_empty() {
+        let seq = super::types::SWE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let spec_file = TempPathspecFile(
+            std::env::temp_dir().join(format!("elfin_swe_addn_{}_{seq}.nul", std::process::id())),
+        );
+        std::fs::write(&spec_file.0, &pathspec_nul)
+            .map_err(|e| format!("write git add -N pathspec: {e}"))?;
+        let mut add_cmd = Command::new("git");
+        add_cmd
+            .current_dir(agent_ws)
+            .args(["add", "-N", "--pathspec-file-nul"])
+            .arg(format!("--pathspec-from-file={}", spec_file.0.display()));
+        let staged = crate::proc_exec::run_command_with_timeout(
+            &mut add_cmd,
+            std::time::Duration::from_secs(60),
+            "git add -N agent_ws",
+        )?;
+        if !staged.status.success() {
+            return Err(format!(
+                "git add -N failed: {}",
+                String::from_utf8_lossy(&staged.stderr)
+            ));
+        }
+    }
+
     let mut diff_cmd = Command::new("git");
     diff_cmd
         .current_dir(agent_ws)

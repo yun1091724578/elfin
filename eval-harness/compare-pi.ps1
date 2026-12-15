@@ -4,7 +4,7 @@ param(
     [ValidateSet('dev', 'heldout', 'all')][string]$Split = 'dev',
     [string]$Tasks,
     [string]$Model = 'deepseek-v4.1-flash',
-    [string]$BaseUrl = 'http://1.95.7.203:3000/v1',
+    [string]$BaseUrl = $(if ($env:ELFIN_BASE_URL) { $env:ELFIN_BASE_URL } elseif ($env:OPENAI_BASE_URL) { $env:OPENAI_BASE_URL } else { 'https://api.deepseek.com/v1' }),
     [string]$BenchRoot,
     [ValidateRange(1, 10000)][int]$MaxTurns = 200,
     [ValidateRange(1, 10000)][int]$MaxToolCalls = 320,

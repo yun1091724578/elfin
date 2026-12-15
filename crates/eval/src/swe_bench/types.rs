@@ -624,7 +624,7 @@ impl Default for SweStrategyProfile {
             name: "default".to_string(),
             system_prompt_template: None,
             extra_system_guidance: None,
-            enable_soft_budget_notices: false,
+            enable_soft_budget_notices: true,
             soft_budget_warn_pct: 75,
             soft_budget_final_pct: 90,
             default_shell_timeout_ms: 30_000,
@@ -694,7 +694,7 @@ impl SweStrategyProfile {
                 2. On Windows `cmd.exe`, NEVER run Unix utilities (`ls`, `grep`, `cat`, `head`, `sed`, `find`) or bash syntax; use `edit_file` (with `edits` array for multi-hunk) or `apply_patch` for edits, `write_file` for new source/test files, and `shell` with `stdin` (e.g. `command: '<python> -'`, `stdin: '<multi-line script>'`) for quick one-turn verification probes without creating scratch files. The workspace is strictly offline: NEVER run `pip install`, `pip download`, network commands, `git fsck`/reflog archaeology, unrequested linters (`ruff`/`mypy`/`flake8`), or unrelated doc/changelog edits (`CHANGELOG.md`).\n\
                 3. Run focused checks first. For slow suites, identify the failing or stalled scope before repeating costly work. Use explicit test paths and bounded commands (hard cap {}ms).\n\
                 4. Derive expected behavior from the request and callers. Try a small counterexample that distinguishes competing interpretations through the public interface. Prefer direct shell argv for checks and stdin for multiline input. A pipeline exit cannot establish individual results.\n\
-                5. Recheck affected behavior after changes, remove scratch files and disclose verification gaps. When a commit is requested, confirm the final branch, HEAD, diff and outstanding changes. {}",
+                5. Recheck affected behavior after changes, remove scratch files and disclose verification gaps. Once targeted tests pass cleanly with no regressions, stop running redundant checks and report your concise final summary. When a commit is requested, confirm the final branch, HEAD, diff and outstanding changes. {}",
                 self.max_shell_timeout_ms, elfin_tools::GIT_CHECK_GUIDANCE
             )
         };
@@ -743,7 +743,7 @@ impl Default for SweEvalConfig {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(r"E:\code\bench\deep-swe\tasks"));
+            .unwrap_or_else(|| PathBuf::from("bench/deep-swe/tasks"));
         Self {
             require_commit: false,
             require_new_branch: false,

@@ -35,13 +35,24 @@ fn create_swe_worktree_sync(repo_root: &Path) -> Result<(PathBuf, String), Strin
     Ok((wt, branch))
 }
 
+const SWE_META_SCOPE_PREFIXES: &[&str] = &[
+    "crates/tools/src/",
+    "crates/engine/src/",
+    "crates/context/src/",
+];
+const SWE_META_COMMIT_PATHS: &[&str] = &[
+    "crates/tools/src",
+    "crates/engine/src",
+    "crates/context/src",
+];
+
 #[cfg(test)]
 pub(crate) fn check_swe_scope_paths(paths: &[String]) -> Result<(), String> {
-    crate::worktree::check_scope_paths(paths, &["crates/tools/src/", "crates/engine/src/"])
+    crate::worktree::check_scope_paths(paths, SWE_META_SCOPE_PREFIXES)
 }
 
 fn check_swe_worktree_scope_sync(wt: &Path) -> Result<Vec<String>, String> {
-    check_worktree_scope_sync(wt, &["crates/tools/src/", "crates/engine/src/"])
+    check_worktree_scope_sync(wt, SWE_META_SCOPE_PREFIXES)
 }
 
 fn has_infra_errors(rep: &SweEvalReport) -> bool {
@@ -145,7 +156,7 @@ pub(crate) fn check_swe_heldout_no_regression(
 
 fn commit_swe_winner_sync(wt: &Path, summary: &str) -> Result<(String, String), String> {
     let msg = format!("perf(agent): autonomous Task-Success Meta-RSI ({summary})");
-    commit_worktree_paths_sync(wt, &["crates/tools/src", "crates/engine/src"], &msg)
+    commit_worktree_paths_sync(wt, SWE_META_COMMIT_PATHS, &msg)
 }
 
 struct SweGateOutput {
@@ -230,6 +241,8 @@ fn evaluate_swe_gates_sync(
             "--locked",
             "--offline",
             "-p",
+            "elfin-context",
+            "-p",
             "elfin-engine",
             "-p",
             "elfin-tools",
@@ -246,7 +259,7 @@ fn evaluate_swe_gates_sync(
             dev_eval: None,
             heldout_eval: None,
             failure_summary: Some(format!(
-                "engine/tools tests failed:\n{}",
+                "context/engine/tools tests failed:\n{}",
                 tail_lines(&e, 25)
             )),
         };
@@ -259,6 +272,8 @@ fn evaluate_swe_gates_sync(
             "clippy",
             "--locked",
             "--offline",
+            "-p",
+            "elfin-context",
             "-p",
             "elfin-engine",
             "-p",
@@ -530,10 +545,10 @@ async fn run_swe_meta_rsi_in_wt(
 
     let sys = "You are an autonomous Rust Agent-Harness Engineer improving `elfin`'s real-world software engineering task success rate.\n\
         Rules:\n\
-        1. Only modify files under `crates/tools/src/` or `crates/engine/src/` (never touch `crates/eval/`, tests, `Cargo.toml`, or `xtask/`).\n\
-        2. Inspect `crates/tools/src/fs_tools/`, `crates/tools/src/shell.rs`, `crates/engine/src/tools.rs`, and `crates/engine/src/run/turn.rs` to diagnose why the agent failed or timed out on Dev tasks (e.g., `read_file` line/byte budget, `edit_file` mismatch feedback, `search_files` ergonomics, tool error recovery, or turn/context guidance).\n\
+        1. Only modify files under `crates/tools/src/`, `crates/engine/src/`, or `crates/context/src/` (never touch `crates/eval/`, tests, `Cargo.toml`, or `xtask/`).\n\
+        2. Inspect `crates/tools/src/fs_tools/`, `crates/tools/src/shell/`, `crates/engine/src/policy/`, `crates/engine/src/run/`, and `crates/context/src/` to diagnose why the agent failed or timed out on Dev tasks (e.g., `read_file` line/byte budget, `edit_file` mismatch feedback, `search_files` ergonomics, tool error recovery, context compaction/pruning, or turn/convergence guidance).\n\
         3. Keep ALL existing tests, `xtask arch` guards, and KV-cache stability intact.\n\
-        4. Verify locally via `shell` with `CARGO_TARGET_DIR` set to the pre-warmed target dir using `cargo test --locked --offline -p elfin-engine -p elfin-tools` and `cargo clippy --locked --offline -p elfin-engine -p elfin-tools --all-targets -- -D warnings` before finishing.";
+        4. Verify locally via `shell` with `CARGO_TARGET_DIR` set to the pre-warmed target dir using `cargo test --locked --offline -p elfin-context -p elfin-engine -p elfin-tools` and `cargo clippy --locked --offline -p elfin-context -p elfin-engine -p elfin-tools --all-targets -- -D warnings` before finishing.";
 
     let (app, _) = close_on_error(
         app.plugin(Arc::new(elfin_context::ContextPlugin::new()), json!({}))
@@ -612,7 +627,7 @@ async fn run_swe_meta_rsi_in_wt(
          {dev_diag}\n\
          - Held-out: resolved={}/{} ({:.1}%), mean_f2p={:.1}%\n\
          Pre-warmed CARGO_TARGET_DIR: `{}`\n\
-         Goal: improve `crates/tools/src/` and/or `crates/engine/src/` so Dev `resolved_rate` increases OR `mean_f2p_pass_rate` increases by >=5% with zero P2P/Held-out/KV-cache regression.",
+         Goal: improve `crates/tools/src/`, `crates/engine/src/`, and/or `crates/context/src/` so Dev `resolved_rate` increases OR `mean_f2p_pass_rate` increases by >=5% with zero P2P/Held-out/KV-cache regression.",
         base_dev.tasks_resolved,
         base_dev.tasks_total,
         base_dev.resolved_rate * 100.0,
@@ -754,7 +769,7 @@ async fn run_swe_meta_rsi_in_wt(
 
         feedback = format!(
             "Round {round} rejected by 6-gate SWE Meta-RSI controller: {reason}\n\
-             Refine your harness improvement under `crates/tools/src/` or `crates/engine/src/` and re-verify."
+             Refine your harness improvement under `crates/tools/src/`, `crates/engine/src/`, or `crates/context/src/` and re-verify."
         );
     }
 

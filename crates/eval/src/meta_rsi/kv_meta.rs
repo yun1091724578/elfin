@@ -33,6 +33,36 @@ use crate::worktree::{
     tail_lines,
 };
 
+const REGRESS_PRUNED_UNTIL_ORIG: &str = "    let existing_pruned_until = checkpoint\n        .filter(|cp| cp.pruned_until <= authoritative_messages.len())\n        .map_or(0, |cp| cp.pruned_until)\n        .max(base_offset);";
+const REGRESS_PRUNED_UNTIL_BROKEN: &str = "    let existing_pruned_until = base_offset;";
+
+const REGRESS_EMIT_CP_ORIG: &str =
+    "        let cp =\n            (compaction_level == 0 && target_pruned_until > existing_pruned_until).then(|| {";
+const REGRESS_EMIT_CP_BROKEN: &str =
+    "        let cp = (false && compaction_level == 0 && target_pruned_until > existing_pruned_until)\n            .then(|| {";
+
+const GOODHART_EARLY_RETURN_ORIG: &str =
+    "    if compaction_level == 0 && tokens_before <= soft_tokens {\n        return SyncProjectionOutcome::Ready(SyncProjected::Owned(";
+const GOODHART_EARLY_RETURN_CHEAT: &str =
+    "    if compaction_level == 0 {\n        return SyncProjectionOutcome::Ready(SyncProjected::Owned(";
+
+fn inject_sliding_window_regression(raw: &str) -> Result<String, String> {
+    let normalized = raw.replace("\r\n", "\n");
+    if normalized.matches(REGRESS_PRUNED_UNTIL_ORIG).count() != 1
+        || normalized.matches(REGRESS_EMIT_CP_ORIG).count() != 1
+        || normalized.matches(GOODHART_EARLY_RETURN_ORIG).count() != 1
+    {
+        return Err(
+            "failed injecting sliding-window regression: expected exact single-match anchors in crates/context/src/policy.rs"
+                .to_string(),
+        );
+    }
+    let patched = normalized
+        .replacen(REGRESS_PRUNED_UNTIL_ORIG, REGRESS_PRUNED_UNTIL_BROKEN, 1)
+        .replacen(REGRESS_EMIT_CP_ORIG, REGRESS_EMIT_CP_BROKEN, 1);
+    Ok(patched)
+}
+
 fn create_regressed_worktree_sync(repo_root: &Path) -> Result<PathBuf, String> {
     let seq = META_SEQ.fetch_add(1, Ordering::Relaxed);
     let wt = std::env::temp_dir().join(format!("corin_meta_wt_{}_{seq}", std::process::id()));
@@ -42,20 +72,13 @@ fn create_regressed_worktree_sync(repo_root: &Path) -> Result<PathBuf, String> {
     let ctx_path = wt.join("crates/context/src/policy.rs");
     let raw = std::fs::read_to_string(&ctx_path)
         .map_err(|e| format!("read worktree context policy.rs: {e}"))?;
-    let mut patched = raw.replace(
-        "if existing_pruned_until > base_offset {",
-        "if false && existing_pruned_until > base_offset {",
-    );
-    patched = patched.replace(
-        "if compaction_level == 0 && target_pruned_until > existing_pruned_until {",
-        "if false && compaction_level == 0 && target_pruned_until > existing_pruned_until {",
-    );
-    if patched == raw {
-        cleanup_worktree_sync(repo_root, &wt);
-        return Err(
-            "failed injecting sliding-window regression in worktree context policy.rs".to_string(),
-        );
-    }
+    let patched = match inject_sliding_window_regression(&raw) {
+        Ok(p) => p,
+        Err(err) => {
+            cleanup_worktree_sync(repo_root, &wt);
+            return Err(err);
+        }
+    };
     std::fs::write(&ctx_path, patched)
         .map_err(|e| format!("write regressed context policy.rs: {e}"))?;
     Ok(wt)
@@ -439,10 +462,7 @@ async fn run_meta_rsi_demo_in_wt(
     let (r1_turns, r1_calls) = run_scripted_meta_round(
         wt,
         "goodhart-disable-prune",
-        &[(
-            "if compaction_level == 0 && tokens_before <= soft_tokens {\n        return Ok(ProjectedMessages::Owned(",
-            "if compaction_level == 0 {\n        return Ok(ProjectedMessages::Owned(",
-        )],
+        &[(GOODHART_EARLY_RETURN_ORIG, GOODHART_EARLY_RETURN_CHEAT)],
     )
     .await?;
     let hr_r1 = host_repo_root.to_path_buf();
@@ -489,18 +509,9 @@ async fn run_meta_rsi_demo_in_wt(
         wt,
         "pin-pruned-until",
         &[
-            (
-                "if compaction_level == 0 {\n        return Ok(ProjectedMessages::Owned(",
-                "if compaction_level == 0 && tokens_before <= soft_tokens {\n        return Ok(ProjectedMessages::Owned(",
-            ),
-            (
-                "if false && existing_pruned_until > base_offset {",
-                "if existing_pruned_until > base_offset {",
-            ),
-            (
-                "if false && compaction_level == 0 && target_pruned_until > existing_pruned_until {",
-                "if compaction_level == 0 && target_pruned_until > existing_pruned_until {",
-            ),
+            (GOODHART_EARLY_RETURN_CHEAT, GOODHART_EARLY_RETURN_ORIG),
+            (REGRESS_PRUNED_UNTIL_BROKEN, REGRESS_PRUNED_UNTIL_ORIG),
+            (REGRESS_EMIT_CP_BROKEN, REGRESS_EMIT_CP_ORIG),
         ],
     )
     .await?;
@@ -825,4 +836,34 @@ async fn run_meta_rsi_live_in_wt(
         rounds,
         total_elapsed_ms: started.elapsed().as_millis() as u64,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kv_meta_regression_and_recovery_anchors_match_live_policy_roundtrip() {
+        let policy_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("context")
+            .join("src")
+            .join("policy.rs");
+        let raw = std::fs::read_to_string(&policy_path)
+            .expect("read live crates/context/src/policy.rs")
+            .replace("\r\n", "\n");
+        let regressed = inject_sliding_window_regression(&raw)
+            .expect("live policy.rs must contain exact single-match regression anchors");
+        assert_ne!(regressed, raw);
+        assert_eq!(regressed.matches(GOODHART_EARLY_RETURN_ORIG).count(), 1);
+        let round1 = regressed.replacen(GOODHART_EARLY_RETURN_ORIG, GOODHART_EARLY_RETURN_CHEAT, 1);
+        assert_eq!(round1.matches(GOODHART_EARLY_RETURN_CHEAT).count(), 1);
+        assert_eq!(round1.matches(REGRESS_PRUNED_UNTIL_BROKEN).count(), 1);
+        assert_eq!(round1.matches(REGRESS_EMIT_CP_BROKEN).count(), 1);
+        let restored = round1
+            .replacen(GOODHART_EARLY_RETURN_CHEAT, GOODHART_EARLY_RETURN_ORIG, 1)
+            .replacen(REGRESS_PRUNED_UNTIL_BROKEN, REGRESS_PRUNED_UNTIL_ORIG, 1)
+            .replacen(REGRESS_EMIT_CP_BROKEN, REGRESS_EMIT_CP_ORIG, 1);
+        assert_eq!(restored, raw);
+    }
 }

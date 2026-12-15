@@ -55,6 +55,7 @@ fn junit_summary_json_and_scope_guards_work() {
 
     assert!(check_swe_scope_paths(&["crates/tools/src/fs_tools.rs".into()]).is_ok());
     assert!(check_swe_scope_paths(&["crates/engine/src/run/turn.rs".into()]).is_ok());
+    assert!(check_swe_scope_paths(&["crates/context/src/prune.rs".into()]).is_ok());
     assert!(check_swe_scope_paths(&["crates/eval/src/swe_bench.rs".into()]).is_err());
     assert!(check_swe_scope_paths(&[]).is_err());
 }
@@ -413,15 +414,38 @@ fn patch_extraction_requires_staging_and_lossless_text() {
         "base",
     ]);
     let lock = root.join(".git/index.lock");
+    std::fs::write(root.join(".gitignore"), b".pytest_cache/\n__pycache__/\n").unwrap();
+    git(&["add", ".gitignore"]);
+    git(&[
+        "-c",
+        "user.name=fixture",
+        "-c",
+        "user.email=test@example.invalid",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "-qm",
+        "ignore cache dirs",
+    ]);
+    // Both `.gitignore`-ignored cache dirs AND un-gitignored cache dirs must NEVER break
+    // `extract_agent_patch_sync` or leak into the extracted patch.
+    std::fs::create_dir_all(root.join(".pytest_cache/v/cache")).unwrap();
+    std::fs::write(root.join(".pytest_cache/v/cache/stepwise"), b"cache").unwrap();
+    std::fs::create_dir_all(root.join("pkg/__pycache__")).unwrap();
+    std::fs::write(root.join("pkg/__pycache__/a.pyc"), b"pyc").unwrap();
+    std::fs::create_dir_all(root.join("nested/htmlcov")).unwrap();
+    std::fs::write(root.join("nested/htmlcov/index.html"), b"<html/>").unwrap();
     std::fs::write(root.join("new.txt"), b"ok\n").unwrap();
     std::fs::write(&lock, []).unwrap();
     assert!(extract_agent_patch_sync(root, "HEAD")
         .unwrap_err()
         .contains("add -N"));
     std::fs::remove_file(lock).unwrap();
-    assert!(extract_agent_patch_sync(root, "HEAD")
-        .unwrap()
-        .contains("new.txt"));
+    let patch = extract_agent_patch_sync(root, "HEAD").unwrap();
+    assert!(patch.contains("new.txt"), "{patch}");
+    assert!(!patch.contains(".pytest_cache"), "{patch}");
+    assert!(!patch.contains("__pycache__"), "{patch}");
+    assert!(!patch.contains("htmlcov"), "{patch}");
     std::fs::write(root.join("new.txt"), [0xff, b'\n']).unwrap();
     assert!(extract_agent_patch_sync(root, "HEAD")
         .unwrap_err()

@@ -197,8 +197,17 @@ fn configure_cargo_env(cmd: &mut Command, target_dir: &Path, block_egress: bool)
     }
     if cfg!(windows) {
         cmd.env("RUSTFLAGS", "-C prefer-dynamic=no");
-        if Path::new("E:\\corin-cache\\cargo-home").is_dir() {
-            cmd.env("CARGO_HOME", "E:\\corin-cache\\cargo-home");
+        if let Some(cargo_home) = std::env::var_os("CARGO_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("CORIN_CACHE_BASE")
+                    .filter(|v| !v.is_empty())
+                    .map(|base| PathBuf::from(base).join("cargo-home"))
+            })
+            .filter(|p| p.is_dir())
+        {
+            cmd.env("CARGO_HOME", cargo_home);
         }
     }
 }
