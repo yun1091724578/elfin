@@ -1,14 +1,25 @@
 //! Domain contract tests for convergence governance (`detect_convergence_signal`) and default
 //! soft-budget reminders in `engine@1`.
 
+mod common;
+
+use common::{
+    mount_allow_all_engine, openai_text_tape, openai_tool_calls_tape, provider_cfg_oai, tool_def,
+    MockToolsPlugin, MockToolsService,
+};
+use corin::core::{App, Config};
 use elfin_engine::{
     detect_convergence_signal, ConvergenceSignalKind, ConvergenceToolMeta, EnginePluginConfig,
-    CONVERGENCE_NOTICE_PREFIX,
+    RunRequest, RunStatus, ToolExecutionOutput, ToolSpec, TurnBudget, CONVERGENCE_NOTICE_PREFIX,
 };
 use elfin_ir::{
     Api, AssistantMessage, ContentBlock, Message, StopReason, ToolResultMessage, Usage, UserContent,
 };
-use serde_json::json;
+use elfin_provider::{ProviderPlugin, TapeReplayTransport};
+use serde_json::{json, Value};
+use std::sync::atomic::AtomicUsize;
+use std::sync::Arc;
+use std::time::Duration;
 
 fn call_and_result(
     id: &str,
@@ -292,4 +303,192 @@ fn engine_config_enables_soft_budget_and_convergence_notices_by_default() {
     let cfg = EnginePluginConfig::default();
     assert!(cfg.enable_soft_budget_notices);
     assert!(cfg.enable_convergence_notices);
+}
+
+#[tokio::test(start_paused = true)]
+async fn latency_aware_budget_wrapup_reproduces_sqlfmt_and_richlog_timelines() {
+    // Timeline A (SQLFmt class): 900s wall-time budget with slow 90s tool cycles.
+    // Under static 75%/90% percentages alone, `final` wouldn't fire until 810s (only 90s left =
+    // barely 1 tool cycle). With latency-aware wrap-up reserve (`2 * (slow_tool + slow_turn)`),
+    // `level="final"` fires early after 720s (180s left, 80% elapsed) reporting observed latency
+    // so the agent can finish committing and reply cleanly with RunStatus::Completed!
+    let replay_sqlfmt = Arc::new(TapeReplayTransport::new(vec![
+        openai_tool_calls_tape(
+            &[("c1", "run_slow", r#"{"step":1}"#)],
+            "tool_calls",
+            100,
+            20,
+        ),
+        openai_tool_calls_tape(
+            &[("c2", "run_slow", r#"{"step":2}"#)],
+            "tool_calls",
+            120,
+            20,
+        ),
+        openai_tool_calls_tape(
+            &[("c3", "run_slow", r#"{"step":3}"#)],
+            "tool_calls",
+            140,
+            20,
+        ),
+        openai_tool_calls_tape(
+            &[("c4", "run_slow", r#"{"step":4}"#)],
+            "tool_calls",
+            160,
+            20,
+        ),
+        openai_text_tape("committed cleanly with headroom", "stop", 180, 40),
+    ]));
+    let tool_idx = Arc::new(AtomicUsize::new(0));
+    let tool_idx_c = Arc::clone(&tool_idx);
+    let tools_svc = Arc::new(MockToolsService {
+        specs: vec![ToolSpec::serial(tool_def("run_slow"))],
+        list_calls: Arc::new(AtomicUsize::new(0)),
+        exec: Arc::new(move |_| {
+            let idx = tool_idx_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async move {
+                // Step virtual clock: 210s + 210s + 210s + 95s = 725s elapsed (80.5% < 90%!),
+                // with observed slow tool latency 210s -> 175s left <= reserve!
+                let secs = if idx < 3 { 210 } else { 95 };
+                tokio::time::sleep(Duration::from_secs(secs)).await;
+                Ok(ToolExecutionOutput::ok_text(format!("slow_done_{idx}")))
+            })
+        }),
+    });
+
+    let app = App::new();
+    app.plugin(
+        Arc::new(ProviderPlugin::with_transport(
+            Arc::clone(&replay_sqlfmt) as _
+        )),
+        provider_cfg_oai(),
+    )
+    .await
+    .unwrap();
+    app.plugin(Arc::new(MockToolsPlugin { svc: tools_svc }), Config::Null)
+        .await
+        .unwrap();
+    let engine = mount_allow_all_engine(&app).await;
+
+    let mut req = RunRequest::user_text("sqlfmt-sim", "implement and commit");
+    req.tool_timeout_ms = Some(300_000);
+    req.budget = Some(TurnBudget {
+        max_turns: None,
+        max_tool_calls: None,
+        max_wall_time_ms: Some(900_000),
+        max_cost_usd: None,
+    });
+    let res = engine.run(req, None).await.unwrap();
+    assert_eq!(res.status, RunStatus::Completed);
+    let snap = engine.get_session("sqlfmt-sim").await.unwrap();
+    let notices: Vec<&str> = snap
+        .messages
+        .iter()
+        .filter_map(|m| match m {
+            Message::ToolResult(tr) => Some(tr.context_blocks.as_slice()),
+            _ => None,
+        })
+        .flatten()
+        .filter(|b| b.contains("<budget_notice"))
+        .map(String::as_str)
+        .collect();
+    assert!(
+        notices.iter().any(|n| n.contains("level=\"final\"")),
+        "latency-aware wrap-up must emit level=\"final\" BEFORE 90% when remaining wall time (~175s) <= observed wrap-up reserve: {notices:?}"
+    );
+    app.close().await;
+
+    // Timeline B (RichLog class): 900s wall-time; agent already committed work and then spends
+    // time waiting until only ~12s remain (inside critical final-reply reserve). Engine must
+    // attach `level="finalize"` AND set `tool_choice="none"` (preserving `tools` array for
+    // KV-cache!) so the final turn produces a clean final assistant summary (`RunStatus::Completed`)
+    // instead of launching another tool and dying with `BudgetExceeded::WallTime`!
+    let replay_richlog = Arc::new(TapeReplayTransport::new(vec![
+        openai_tool_calls_tape(&[("r1", "bg_wait", r#"{"step":1}"#)], "tool_calls", 100, 20),
+        openai_tool_calls_tape(&[("r2", "bg_wait", r#"{"step":2}"#)], "tool_calls", 120, 20),
+        openai_text_tape(
+            "final summary delivered before wall-time cutoff",
+            "stop",
+            140,
+            40,
+        ),
+    ]));
+    let r_idx = Arc::new(AtomicUsize::new(0));
+    let r_idx_c = Arc::clone(&r_idx);
+    let r_tools = Arc::new(MockToolsService {
+        specs: vec![ToolSpec::read_only_parallel(tool_def("bg_wait"))],
+        list_calls: Arc::new(AtomicUsize::new(0)),
+        exec: Arc::new(move |_| {
+            let idx = r_idx_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async move {
+                // 445s + 443s = 888s elapsed -> only 12s left of 900s!
+                let secs = if idx == 0 { 445 } else { 443 };
+                tokio::time::sleep(Duration::from_secs(secs)).await;
+                Ok(ToolExecutionOutput::ok_text("still running"))
+            })
+        }),
+    });
+
+    let app2 = App::new();
+    app2.plugin(
+        Arc::new(ProviderPlugin::with_transport(
+            Arc::clone(&replay_richlog) as _
+        )),
+        provider_cfg_oai(),
+    )
+    .await
+    .unwrap();
+    app2.plugin(Arc::new(MockToolsPlugin { svc: r_tools }), Config::Null)
+        .await
+        .unwrap();
+    let engine2 = mount_allow_all_engine(&app2).await;
+
+    let mut req2 = RunRequest::user_text("richlog-sim", "finish and report");
+    req2.tool_timeout_ms = Some(500_000);
+    req2.budget = Some(TurnBudget {
+        max_turns: None,
+        max_tool_calls: None,
+        max_wall_time_ms: Some(900_000),
+        max_cost_usd: None,
+    });
+    let res2 = engine2.run(req2, None).await.unwrap();
+    assert_eq!(res2.status, RunStatus::Completed);
+    assert!(
+        res2.final_message.is_some(),
+        "richlog-class run must produce a final assistant reply before hard wall-time cutoff"
+    );
+
+    let captured = replay_richlog.captured_requests();
+    assert_eq!(captured.len(), 3);
+    let final_turn_body: Value = serde_json::from_str(&captured[2].2).unwrap();
+    assert_eq!(
+        final_turn_body["tool_choice"],
+        json!("none"),
+        "critical finalize window must set tool_choice=none on the final turn: {final_turn_body}"
+    );
+    assert!(
+        final_turn_body["tools"]
+            .as_array()
+            .is_some_and(|arr| !arr.is_empty()),
+        "critical finalize turn must keep `tools` array intact to preserve KV-cache prefix"
+    );
+
+    let snap2 = engine2.get_session("richlog-sim").await.unwrap();
+    let finalize_notices: Vec<&str> = snap2
+        .messages
+        .iter()
+        .filter_map(|m| match m {
+            Message::ToolResult(tr) => Some(tr.context_blocks.as_slice()),
+            _ => None,
+        })
+        .flatten()
+        .filter(|b| b.contains("level=\"finalize\""))
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        finalize_notices.len(),
+        1,
+        "expected exactly one critical finalize notice: {finalize_notices:?}"
+    );
+    app2.close().await;
 }

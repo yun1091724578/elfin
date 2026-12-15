@@ -9,12 +9,16 @@
 //! shapes (never hardcoding Tier-1 tool names) and ignores prior `[TOOL_DENIED]` errors so
 //! doom-loop / permission denials never cause permanent lockouts.
 
-use elfin_ir::{canonical_json_string, ContentBlock, Message, UserContent};
+use elfin_ir::{canonical_json_string, CheckObservation, ContentBlock, Message, UserContent};
 use serde_json::Value;
 
 pub const TOOL_DENIED_PREFIX: &str = "[TOOL_DENIED]";
 const DOOM_LOOP_WINDOW: usize = 36;
 const DOOM_LOOP_MAX_PERIOD: usize = 6;
+/// Bounded divisor for consecutive identical read-only calls whose prior observations are
+/// `CheckObservation::Pending` (e.g. waiting on a live background build/test): allows up to 8
+/// polls before hitting the default 3-call doom-loop cap on the 9th call.
+const PENDING_POLL_STREAK_DIVISOR: u32 = 3;
 const ERR_SIG_HEAD_BYTES: usize = 128;
 const ERR_SIG_TAIL_BYTES: usize = 384;
 
@@ -27,6 +31,7 @@ struct PriorToolCall {
     succeeded: bool,
     is_error: bool,
     is_policy_denied: bool,
+    is_pending: bool,
     error_signature: Option<String>,
 }
 
@@ -352,6 +357,9 @@ where
                         let is_policy_denied = tr.is_some_and(is_policy_denial_result);
                         let succeeded = tr.is_some_and(|r| !r.is_error);
                         let is_error = tr.is_some_and(|r| r.is_error && !is_policy_denied);
+                        let is_pending = tr.is_some_and(|r| {
+                            !r.is_error && r.check == Some(CheckObservation::Pending)
+                        });
                         rev_prior.push(PriorToolCall {
                             name: name.clone(),
                             canonical_args: canonical_json_string(args),
@@ -361,6 +369,7 @@ where
                             succeeded,
                             is_error,
                             is_policy_denied,
+                            is_pending,
                             error_signature: tr.and_then(normalize_tool_error_signature),
                         });
                         if rev_prior.len() >= DOOM_LOOP_WINDOW {
@@ -385,6 +394,7 @@ where
             continue;
         }
         let mut repeats = 0u32;
+        let mut all_readonly_pending = period == 1 && current_read_only;
         let mut offset = 0usize;
         while offset + period <= rev_prior.len() {
             let matches_pattern = (0..period).all(|j| {
@@ -392,13 +402,21 @@ where
                     && rev_prior[offset + j].canonical_args == rev_prior[j].canonical_args
             });
             if matches_pattern {
+                if all_readonly_pending && !rev_prior[offset].is_pending {
+                    all_readonly_pending = false;
+                }
                 repeats = repeats.saturating_add(1);
                 offset += period;
             } else {
                 break;
             }
         }
-        streak_cycle = streak_cycle.max(repeats);
+        let effective_repeats = if all_readonly_pending && repeats > 0 {
+            repeats / PENDING_POLL_STREAK_DIVISOR
+        } else {
+            repeats
+        };
+        streak_cycle = streak_cycle.max(effective_repeats);
     }
 
     // (b) Repeated failed non-read-only mutations on the same file path without intervening
@@ -921,6 +939,59 @@ mod tests {
             ),
             3,
             "second parallel sibling must NOT bypass doom-loop due to unresolved in-flight call1"
+        );
+    }
+
+    #[test]
+    fn doom_loop_tolerates_bounded_readonly_pending_polls_without_disabling_cap() {
+        let is_ro = |name: &str| name == "poll_bg";
+        let args = json!({ "proc_id": "proc_1", "wait_for_exit": true });
+        let mut history = vec![Message::user_text("wait for background build")];
+        for i in 1..=4 {
+            let cid = format!("p{i}");
+            history.push(tool_asst(&[(&cid, "poll_bg", args.clone())]));
+            let mut tr = elfin_ir::ToolResultMessage::new(
+                cid,
+                "poll_bg".to_string(),
+                vec![UserContent::text(format!(
+                    "proc_id=proc_1 status=running duration_ms={}",
+                    i * 30_000
+                ))],
+                false,
+                i as u64,
+            );
+            tr.check = Some(elfin_ir::CheckObservation::Pending);
+            history.push(Message::ToolResult(tr));
+        }
+        history.push(tool_asst(&[("p5", "poll_bg", args.clone())]));
+        let after_4 =
+            count_consecutive_identical_calls_with_meta(&history, "p5", "poll_bg", &args, is_ro);
+        assert!(
+            after_4 < 3,
+            "4 read-only Pending polls must NOT trip the 3-call doom-loop lockout (got {after_4})"
+        );
+
+        // Replace trailing p5 with completed Pending results up to 9 total -> must still hit >= 3!
+        history.pop();
+        for i in 5..=9 {
+            let cid = format!("p{i}");
+            history.push(tool_asst(&[(&cid, "poll_bg", args.clone())]));
+            let mut tr = elfin_ir::ToolResultMessage::new(
+                cid,
+                "poll_bg".to_string(),
+                vec![UserContent::text("status=running")],
+                false,
+                i as u64,
+            );
+            tr.check = Some(elfin_ir::CheckObservation::Pending);
+            history.push(Message::ToolResult(tr));
+        }
+        history.push(tool_asst(&[("p10", "poll_bg", args.clone())]));
+        let after_9 =
+            count_consecutive_identical_calls_with_meta(&history, "p10", "poll_bg", &args, is_ro);
+        assert!(
+            after_9 >= 3,
+            "runaway Pending polling must remain bounded and trigger doom-loop at 9 polls (got {after_9})"
         );
     }
 }

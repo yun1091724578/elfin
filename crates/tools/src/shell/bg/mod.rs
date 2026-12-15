@@ -1,0 +1,389 @@
+//! Session-isolated, bounded background process management (`proc_start`, `proc_poll`, `proc_kill`).
+//!
+//! Shares the single pinned subprocess launcher, controlled environment allowlist, and
+//! temp-file output capture in `shell::platform`, ensuring:
+//! - Every background child is attached to a [`corin_process::ManagedChild`] (Windows Job Object /
+//!   Unix process group) so `proc_kill`, `App::close()` (`ctx.effect` disposer), or `Drop` always
+//!   reaps the entire OS process tree with zero orphans;
+//! - Per-session isolation (a session cannot poll or kill another session's `proc_id`);
+//! - Bounded process counts and bounded incremental or wait-for-exit output reads with cooperative
+//!   `CancelToken` support.
+
+mod poll;
+mod state;
+
+pub(crate) use poll::{exec_proc_poll, proc_poll_spec};
+pub(crate) use state::{BackgroundProcessRegistry, OUTPUT_SUPERVISOR_INTERVAL};
+
+use super::platform::{
+    build_invocation_command, format_partial_streams, resolve_shell_cwd, resolve_shell_program,
+    validate_shell_invocation, ShellInvocation, TempOutputFiles,
+};
+use super::sandbox_seam::{launch_shell_with_boundary, ShellExecutionBoundary, ShellStdio};
+use crate::config::ToolsPluginConfig;
+use crate::error::ToolExecOutcome;
+use crate::sandbox::WorkspaceSandbox;
+use corin::core::{run_blocking_io, BlockingError, CancelToken};
+use elfin_ir::{ToolDefinition, ToolExecutionOutput, ToolResultDetails, ToolSpec};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use state::{session_key, split_dual_stream_budget, BgProcessEntry};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Instant;
+
+pub(crate) fn proc_start_spec(cfg: &ToolsPluginConfig) -> ToolSpec {
+    let shell_name = resolve_shell_program(cfg);
+    ToolSpec::serial(ToolDefinition {
+        name: "proc_start".to_string(),
+        description: format!(
+            "Start a managed background process (`{shell_name}` or direct argv). Returns `proc_id` for `proc_poll`/`proc_kill`."
+        ),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "command": {
+                    "type": "string",
+                    "description": "Shell command line, or executable name/path when argv is set."
+                },
+                "argv": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Direct exec args (executable in command, never repeated in argv)."
+                },
+                "cwd": {
+                    "type": "string",
+                    "description": "Workspace working directory (default: root)."
+                },
+                "env": {
+                    "type": "object",
+                    "additionalProperties": { "type": "string" },
+                    "description": "Per-call env overrides (protected loader/auth vars blocked)."
+                }
+            },
+            "required": ["command"],
+            "additionalProperties": false
+        }),
+        strict: None,
+    })
+    .with_destructive(true)
+    .with_open_world(true)
+    .with_source("builtin")
+    .with_usage_hint(
+        "Use proc_start / proc_poll(wait_for_exit: true) / proc_kill for long-running dev servers or watchers instead of blocking shell.",
+    )
+}
+
+pub(crate) fn proc_kill_spec() -> ToolSpec {
+    ToolSpec::serial(ToolDefinition {
+        name: "proc_kill".to_string(),
+        description:
+            "Terminate a background process tree started by `proc_start` and return unread output."
+                .to_string(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "proc_id": {
+                    "type": "string",
+                    "description": "Handle from `proc_start` (e.g. `proc_1`)."
+                }
+            },
+            "required": ["proc_id"],
+            "additionalProperties": false
+        }),
+        strict: None,
+    })
+    .with_destructive(true)
+    .with_source("builtin")
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProcStartArgs {
+    command: String,
+    #[serde(default)]
+    argv: Option<Vec<String>>,
+    #[serde(default)]
+    cwd: Option<String>,
+    #[serde(default)]
+    env: BTreeMap<String, String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProcKillArgs {
+    proc_id: String,
+}
+
+pub(crate) async fn exec_proc_start(
+    sandbox: &WorkspaceSandbox,
+    cfg: &ToolsPluginConfig,
+    registry: &Arc<BackgroundProcessRegistry>,
+    shell_sandbox: Option<&ShellExecutionBoundary>,
+    session_id: Option<&str>,
+    args: Value,
+    cancel: &CancelToken,
+) -> ToolExecOutcome {
+    if !cfg.enable_shell {
+        return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(
+            "proc_start is disabled because shell tool is disabled by workspace configuration",
+        ));
+    }
+    let parsed: ProcStartArgs = match serde_json::from_value(args) {
+        Ok(a) => a,
+        Err(e) => {
+            return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(format!(
+                "invalid proc_start arguments: {e}"
+            )));
+        }
+    };
+    let (spawn_cmd, shell_prog) = match validate_shell_invocation(
+        "proc_start",
+        cfg,
+        &parsed.command,
+        parsed.argv.as_deref(),
+        &parsed.env,
+    ) {
+        Ok(v) => v,
+        Err(msg) => return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(msg)),
+    };
+
+    let sess = session_key(session_id);
+    if cancel.is_cancelled() {
+        return ToolExecOutcome::Cancelled {
+            certainty: "not_executed",
+            message: "proc_start cancelled before spawn".to_string(),
+        };
+    }
+
+    let (reservation, evicted) = match registry.reserve_slot(&sess) {
+        Ok(pair) => pair,
+        Err(msg) => return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(msg)),
+    };
+    if !evicted.is_empty() {
+        // Always drop evicted temp files on the blocking I/O pool even if `cancel` fires before spawn.
+        let _ = run_blocking_io(CancelToken::new(), move |_| drop(evicted)).await;
+    }
+
+    let sandbox_owned = sandbox.clone();
+    let shell_sandbox_owned = shell_sandbox.cloned();
+    let cwd_arg = parsed.cwd;
+    let spawn_argv = parsed.argv;
+    let spawn_cfg = cfg.clone();
+    let spawn_env = parsed.env;
+
+    let (temp_files, child, cwd_rel) = match run_blocking_io(cancel.clone(), move |_| {
+        let (spawn_cwd, cwd_rel) = resolve_shell_cwd(&sandbox_owned, cwd_arg.as_deref())?;
+        let (temp_files, out_file, err_file) = TempOutputFiles::create()
+            .map_err(|e| format!("failed creating background process temp files: {e}"))?;
+        let mut cmd = build_invocation_command(
+            ShellInvocation {
+                command: &spawn_cmd,
+                argv: spawn_argv.as_deref(),
+                cwd: &spawn_cwd,
+                env: &spawn_env,
+            },
+            &spawn_cfg,
+        );
+        let stdio = ShellStdio {
+            stdin: None,
+            stdout: out_file,
+            stderr: err_file,
+        };
+        let child = launch_shell_with_boundary(&mut cmd, stdio, shell_sandbox_owned.as_ref())
+            .map_err(|e| format!("failed to spawn background process: {e}"))?;
+        Ok::<_, String>((temp_files, child, cwd_rel))
+    })
+    .await
+    {
+        Ok(Ok(triple)) => triple,
+        Ok(Err(msg)) => return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(msg)),
+        Err(BlockingError::CancelledBeforeStart(msg)) => {
+            return ToolExecOutcome::Cancelled {
+                certainty: "not_executed",
+                message: msg,
+            };
+        }
+        Err(BlockingError::CancelledInFlight(msg)) => {
+            return ToolExecOutcome::Cancelled {
+                certainty: "unknown",
+                message: msg,
+            };
+        }
+        Err(BlockingError::Failed(msg)) => {
+            return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(msg));
+        }
+    };
+
+    let seq = registry.next_seq();
+    let entry = BgProcessEntry {
+        seq,
+        session_key: sess,
+        cwd_display: cwd_rel.clone(),
+        shell_program: shell_prog,
+        started_at: Instant::now(),
+        exited_at: None,
+        exit_code: None,
+        child: Some(child),
+        temp_files,
+        stdout_offset: 0,
+        stderr_offset: 0,
+        disk_cap_exceeded: false,
+    };
+    let proc_id = reservation.commit(entry);
+
+    ToolExecOutcome::Completed(
+        ToolExecutionOutput::ok_text(format!(
+            "started background process `{proc_id}` (shell={shell_prog}, cwd={cwd_rel})"
+        ))
+        .with_details(&ToolResultDetails::BackgroundProcess {
+            proc_id,
+            running: true,
+            killed: false,
+            was_running: None,
+            exit_code: None,
+            duration_ms: None,
+            cwd: Some(cwd_rel),
+            shell_program: Some(shell_prog.to_string()),
+            stdout_bytes: None,
+            stderr_bytes: None,
+            has_more_output: false,
+            disk_cap_exceeded: false,
+        }),
+    )
+}
+
+pub(crate) async fn exec_proc_kill(
+    cfg: &ToolsPluginConfig,
+    registry: &Arc<BackgroundProcessRegistry>,
+    session_id: Option<&str>,
+    args: Value,
+    cancel: &CancelToken,
+) -> ToolExecOutcome {
+    if !cfg.enable_shell {
+        return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(
+            "proc_kill is disabled because shell tool is disabled by workspace configuration",
+        ));
+    }
+    let parsed: ProcKillArgs = match serde_json::from_value(args) {
+        Ok(a) => a,
+        Err(e) => {
+            return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(format!(
+                "invalid proc_kill arguments: {e}"
+            )));
+        }
+    };
+    if cancel.is_cancelled() {
+        return ToolExecOutcome::Cancelled {
+            certainty: "not_executed",
+            message: "proc_kill cancelled before execution".to_string(),
+        };
+    }
+
+    let sess = session_key(session_id);
+    let mut entry = {
+        let mut guard = registry.state.lock();
+        let owned = guard
+            .procs
+            .get(&parsed.proc_id)
+            .is_some_and(|e| e.session_key == sess);
+        if !owned {
+            return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(format!(
+                "background process `{}` not found",
+                parsed.proc_id
+            )));
+        }
+        let Some(entry) = guard.procs.remove(&parsed.proc_id) else {
+            return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(format!(
+                "background process `{}` not found",
+                parsed.proc_id
+            )));
+        };
+        entry
+    };
+
+    entry.refresh_status();
+    let was_running = entry.is_running();
+    let exit_code = entry.exit_code;
+    let duration_ms = entry.duration_ms();
+    let max_bytes = cfg.max_shell_output_bytes;
+
+    // Termination and final output drain MUST finish even if the caller's token cancels mid-kill.
+    let (stdout_str, stderr_str, truncated) = match run_blocking_io(CancelToken::new(), move |_| {
+        if let Some(mut child) = entry.child.take() {
+            if was_running {
+                child.terminate_and_reap();
+            }
+        }
+        let unread_out = std::fs::metadata(&entry.temp_files.stdout_path)
+            .map(|m| m.len().saturating_sub(entry.stdout_offset))
+            .unwrap_or(0);
+        let unread_err = std::fs::metadata(&entry.temp_files.stderr_path)
+            .map(|m| m.len().saturating_sub(entry.stderr_offset))
+            .unwrap_or(0);
+        let (out_budget, err_budget) = split_dual_stream_budget(max_bytes, unread_out, unread_err);
+        let (out_text, out_trunc) = crate::shell::platform::read_bounded_file_from(
+            &entry.temp_files.stdout_path,
+            entry.stdout_offset,
+            out_budget,
+            false,
+        );
+        let (err_text, err_trunc) = crate::shell::platform::read_bounded_file_from(
+            &entry.temp_files.stderr_path,
+            entry.stderr_offset,
+            err_budget,
+            false,
+        );
+        // `entry.temp_files` drops here after the child is reaped and output is read.
+        (out_text, err_text, out_trunc || err_trunc)
+    })
+    .await
+    {
+        Ok(triple) => triple,
+        Err(
+            BlockingError::Failed(m)
+            | BlockingError::CancelledBeforeStart(m)
+            | BlockingError::CancelledInFlight(m),
+        ) => {
+            return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(m));
+        }
+    };
+
+    let header = if was_running {
+        format!(
+            "killed background process `{}` (duration_ms={duration_ms})",
+            parsed.proc_id
+        )
+    } else {
+        format!(
+            "reaped already-exited background process `{}` (exit_code={}, duration_ms={duration_ms})",
+            parsed.proc_id,
+            exit_code.unwrap_or(-1)
+        )
+    };
+    let body = if stdout_str.is_empty() && stderr_str.is_empty() {
+        header
+    } else {
+        format!(
+            "{header}\n{}",
+            format_partial_streams(&stdout_str, &stderr_str)
+        )
+    };
+
+    ToolExecOutcome::Completed(ToolExecutionOutput::ok_text(body).with_details(
+        &ToolResultDetails::BackgroundProcess {
+            proc_id: parsed.proc_id,
+            running: false,
+            killed: was_running,
+            was_running: Some(was_running),
+            exit_code,
+            duration_ms: Some(duration_ms),
+            cwd: None,
+            shell_program: None,
+            stdout_bytes: None,
+            stderr_bytes: None,
+            has_more_output: truncated,
+            disk_cap_exceeded: false,
+        },
+    ))
+}

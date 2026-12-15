@@ -676,6 +676,7 @@ async fn handle_segment_selection(
             );
             if exec.dispatched && !is_context_required {
                 state.budget.record_tool_dispatched();
+                state.budget.record_tool_duration_ms(exec.duration_ms);
                 state.budget.record_tool_outcome(
                     env.catalog
                         .get(&exec.message.tool_name)

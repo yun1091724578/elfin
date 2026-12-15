@@ -249,6 +249,7 @@ pub(crate) struct ExecutedToolResult {
     pub message: ToolResultMessage,
     pub metadata: Option<serde_json::Value>,
     pub dispatched: bool,
+    pub duration_ms: u64,
 }
 
 impl ExecutedToolResult {
@@ -257,14 +258,19 @@ impl ExecutedToolResult {
             message,
             metadata: None,
             dispatched: false,
+            duration_ms: 0,
         }
     }
 
-    pub(crate) fn dispatched_without_metadata(message: ToolResultMessage) -> Self {
+    pub(crate) fn dispatched_without_metadata(
+        message: ToolResultMessage,
+        duration_ms: u64,
+    ) -> Self {
         Self {
             message,
             metadata: None,
             dispatched: true,
+            duration_ms,
         }
     }
 }
@@ -299,7 +305,7 @@ fn deny_before_execution(
         env.max_output_bytes,
         env.max_image_bytes,
     );
-    Box::new(build_tool_result(call, output, env.clock, false))
+    Box::new(build_tool_result(call, output, env.clock, false, 0))
 }
 
 async fn authorize_tool_call(
@@ -314,7 +320,9 @@ async fn authorize_tool_call(
             env.max_output_bytes,
             env.max_image_bytes,
         );
-        return Err(Box::new(build_tool_result(call, output, env.clock, false)));
+        return Err(Box::new(build_tool_result(
+            call, output, env.clock, false, 0,
+        )));
     }
 
     let spec = env.catalog.get(&call.name);
@@ -491,6 +499,7 @@ pub(crate) async fn execute_single_tool_with_deltas(
         None => env.ctx,
     };
 
+    let exec_started = tokio::time::Instant::now();
     let mut output = match invoke_tools_service(
         invoke_ctx,
         call,
@@ -504,13 +513,15 @@ pub(crate) async fn execute_single_tool_with_deltas(
     {
         Ok(out) => out,
         Err((terminal_result, dispatched)) => {
+            let duration_ms = exec_started.elapsed().as_millis() as u64;
             return if dispatched {
-                ExecutedToolResult::dispatched_without_metadata(terminal_result)
+                ExecutedToolResult::dispatched_without_metadata(terminal_result, duration_ms)
             } else {
                 ExecutedToolResult::not_dispatched(terminal_result)
             };
         }
     };
+    let duration_ms = exec_started.elapsed().as_millis() as u64;
 
     // Single redaction & trust-boundary choke point strictly BEFORE `ToolPolicy::after_tool`
     // so spill-to-disk and all downstream observers receive already-sanitized outputs.
@@ -553,7 +564,7 @@ pub(crate) async fn execute_single_tool_with_deltas(
         );
     }
     let output = finalize_tool_output(output, env.max_output_bytes, env.max_image_bytes);
-    build_tool_result(call, output, env.clock, true)
+    build_tool_result(call, output, env.clock, true, duration_ms)
 }
 
 fn find_error_payload<'a>(
@@ -725,6 +736,7 @@ fn build_tool_result(
     output: ToolExecutionOutput,
     clock: &dyn Clock,
     dispatched: bool,
+    duration_ms: u64,
 ) -> ExecutedToolResult {
     let check = output.check_observation();
     let mut message = ToolResultMessage::new(
@@ -740,6 +752,7 @@ fn build_tool_result(
         message,
         metadata: output.metadata,
         dispatched,
+        duration_ms,
     }
 }
 

@@ -1,0 +1,426 @@
+//! Incremental and wait-for-exit polling (`proc_poll`) for managed background processes.
+
+use super::super::platform::{
+    decode_shell_bytes, disk_safety_cap_bytes, format_partial_streams, read_bounded_file_from,
+    read_delta_chunk_with_eof, temp_files_total_bytes,
+};
+use super::state::{session_key, split_dual_stream_budget, BackgroundProcessRegistry};
+use crate::config::ToolsPluginConfig;
+use crate::error::ToolExecOutcome;
+use corin::core::{run_blocking_io, BlockingError, CancelToken};
+use elfin_ir::{ToolDefinition, ToolExecutionOutput, ToolResultDetails, ToolSpec};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const MAX_POLL_WAIT_MS: u64 = 10_000;
+const DEFAULT_WAIT_FOR_EXIT_MS: u64 = 30_000;
+const MAX_WAIT_FOR_EXIT_MS: u64 = 60_000;
+const POLL_STEP: Duration = Duration::from_millis(25);
+
+pub(crate) fn proc_poll_spec() -> ToolSpec {
+    ToolSpec::read_only_parallel(ToolDefinition {
+        name: "proc_poll".to_string(),
+        description: "Poll a background process for status and newly produced stdout/stderr, or block until exit (`wait_for_exit: true`)."
+            .to_string(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "proc_id": {
+                    "type": "string",
+                    "description": "Handle from `proc_start` (e.g. `proc_1`)."
+                },
+                "wait_ms": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": MAX_WAIT_FOR_EXIT_MS,
+                    "description": "Ms to wait (default: 0, max 10000 for incremental poll; default: 30000, max 60000 when `wait_for_exit: true`)."
+                },
+                "wait_for_exit": {
+                    "type": "boolean",
+                    "description": "If true, block until the process exits or `wait_ms` elapses instead of waking on incremental progress output. Use for background tests/builds instead of spinning `proc_poll` or running `shell` sleep."
+                },
+                "max_output_bytes": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Max combined stdout/stderr bytes to read."
+                }
+            },
+            "required": ["proc_id"],
+            "additionalProperties": false
+        }),
+        strict: None,
+    })
+    .with_source("builtin")
+    .with_usage_hint(
+        "Use `proc_poll` with `wait_for_exit: true` to wait cleanly for a background test or build to exit instead of polling repeatedly on progress output or sleeping in `shell`.",
+    )
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProcPollArgs {
+    proc_id: String,
+    #[serde(default)]
+    wait_ms: Option<u64>,
+    #[serde(default)]
+    wait_for_exit: bool,
+    #[serde(default, alias = "max_bytes")]
+    max_output_bytes: Option<usize>,
+}
+
+struct PollSnapshot {
+    running: bool,
+    exit_code: Option<i32>,
+    duration_ms: u64,
+    cwd_rel: String,
+    shell_prog: &'static str,
+    out_path: PathBuf,
+    out_off: u64,
+    err_path: PathBuf,
+    err_off: u64,
+    disk_cap_exceeded: bool,
+}
+
+struct ReadDrain {
+    new_out_off: u64,
+    out_text: String,
+    out_bytes_len: usize,
+    new_err_off: u64,
+    err_text: String,
+    err_bytes_len: usize,
+    unread_out_after: u64,
+    unread_err_after: u64,
+    truncated_tail_mode: bool,
+    exceeded_disk_cap: bool,
+}
+
+fn snapshot_proc(
+    registry: &BackgroundProcessRegistry,
+    proc_id: &str,
+    sess: &str,
+) -> Result<PollSnapshot, String> {
+    let mut guard = registry.state.lock();
+    match guard.procs.get_mut(proc_id) {
+        Some(entry) if entry.session_key == sess => {
+            entry.refresh_status();
+            Ok(PollSnapshot {
+                running: entry.is_running(),
+                exit_code: entry.exit_code,
+                duration_ms: entry.duration_ms(),
+                cwd_rel: entry.cwd_display.clone(),
+                shell_prog: entry.shell_program,
+                out_path: entry.temp_files.stdout_path.clone(),
+                out_off: entry.stdout_offset,
+                err_path: entry.temp_files.stderr_path.clone(),
+                err_off: entry.stderr_offset,
+                disk_cap_exceeded: entry.disk_cap_exceeded,
+            })
+        }
+        _ => Err(format!("background process `{proc_id}` not found")),
+    }
+}
+
+fn drain_unread_sync(
+    snap: &PollSnapshot,
+    max_bytes: usize,
+    max_disk_bytes: u64,
+    bounded_exit_drain: bool,
+) -> ReadDrain {
+    let total_disk = temp_files_total_bytes(&snap.out_path, &snap.err_path);
+    let exceeded_disk_cap = snap.disk_cap_exceeded || total_disk > max_disk_bytes;
+    let pre_out_len = std::fs::metadata(&snap.out_path)
+        .map(|m| m.len())
+        .unwrap_or(snap.out_off);
+    let pre_err_len = std::fs::metadata(&snap.err_path)
+        .map(|m| m.len())
+        .unwrap_or(snap.err_off);
+    let unread_out = pre_out_len.saturating_sub(snap.out_off);
+    let unread_err = pre_err_len.saturating_sub(snap.err_off);
+    let (out_budget, err_budget) = split_dual_stream_budget(max_bytes, unread_out, unread_err);
+
+    if bounded_exit_drain
+        && !exceeded_disk_cap
+        && unread_out.saturating_add(unread_err) > max_bytes as u64
+    {
+        let (out_text, out_trunc) =
+            read_bounded_file_from(&snap.out_path, snap.out_off, out_budget, false);
+        let (err_text, err_trunc) =
+            read_bounded_file_from(&snap.err_path, snap.err_off, err_budget, false);
+        let out_bytes_len = out_text.len();
+        let err_bytes_len = err_text.len();
+        return ReadDrain {
+            new_out_off: pre_out_len,
+            out_text,
+            out_bytes_len,
+            new_err_off: pre_err_len,
+            err_text,
+            err_bytes_len,
+            unread_out_after: 0,
+            unread_err_after: 0,
+            truncated_tail_mode: out_trunc || err_trunc,
+            exceeded_disk_cap: false,
+        };
+    }
+
+    let at_eof = !snap.running;
+    let (o_off, o_bytes) =
+        read_delta_chunk_with_eof(&snap.out_path, snap.out_off, out_budget, at_eof);
+    let (e_off, e_bytes) =
+        read_delta_chunk_with_eof(&snap.err_path, snap.err_off, err_budget, at_eof);
+    let out_len = std::fs::metadata(&snap.out_path)
+        .map(|m| m.len())
+        .unwrap_or(o_off);
+    let err_len = std::fs::metadata(&snap.err_path)
+        .map(|m| m.len())
+        .unwrap_or(e_off);
+    let out_bytes_len = o_bytes.len();
+    let err_bytes_len = e_bytes.len();
+    ReadDrain {
+        new_out_off: o_off,
+        out_text: decode_shell_bytes(&o_bytes),
+        out_bytes_len,
+        new_err_off: e_off,
+        err_text: decode_shell_bytes(&e_bytes),
+        err_bytes_len,
+        unread_out_after: out_len.saturating_sub(o_off),
+        unread_err_after: err_len.saturating_sub(e_off),
+        truncated_tail_mode: false,
+        exceeded_disk_cap,
+    }
+}
+
+pub(crate) async fn exec_proc_poll(
+    cfg: &ToolsPluginConfig,
+    registry: &Arc<BackgroundProcessRegistry>,
+    session_id: Option<&str>,
+    args: Value,
+    cancel: &CancelToken,
+) -> ToolExecOutcome {
+    if !cfg.enable_shell {
+        return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(
+            "proc_poll is disabled because shell tool is disabled by workspace configuration",
+        ));
+    }
+    let parsed: ProcPollArgs = match serde_json::from_value(args) {
+        Ok(a) => a,
+        Err(e) => {
+            return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(format!(
+                "invalid proc_poll arguments: {e}"
+            )));
+        }
+    };
+    let sess = session_key(session_id);
+    let wait_ms = if parsed.wait_for_exit {
+        parsed
+            .wait_ms
+            .unwrap_or(DEFAULT_WAIT_FOR_EXIT_MS)
+            .min(MAX_WAIT_FOR_EXIT_MS)
+    } else {
+        parsed.wait_ms.unwrap_or(0).min(MAX_POLL_WAIT_MS)
+    };
+    let max_bytes = parsed
+        .max_output_bytes
+        .unwrap_or(cfg.max_shell_output_bytes)
+        .clamp(1, cfg.max_shell_output_bytes);
+    let max_disk_bytes = disk_safety_cap_bytes(cfg.max_shell_output_bytes);
+    let deadline = Instant::now() + Duration::from_millis(wait_ms);
+
+    loop {
+        if cancel.is_cancelled() {
+            return ToolExecOutcome::Cancelled {
+                certainty: "not_executed",
+                message: "proc_poll cancelled".to_string(),
+            };
+        }
+
+        let snap = match snapshot_proc(registry, &parsed.proc_id, &sess) {
+            Ok(s) => s,
+            Err(msg) => return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(msg)),
+        };
+
+        // In `wait_for_exit` mode, never wake early on incremental output bytes; sleep cleanly
+        // until exit, disk-cap trip, cancellation, or deadline.
+        if parsed.wait_for_exit
+            && snap.running
+            && !snap.disk_cap_exceeded
+            && Instant::now() < deadline
+        {
+            let out_p = snap.out_path.clone();
+            let err_p = snap.err_path.clone();
+            let disk_exceeded = match run_blocking_io(cancel.clone(), move |_| {
+                temp_files_total_bytes(&out_p, &err_p) > max_disk_bytes
+            })
+            .await
+            {
+                Ok(exceeded) => exceeded,
+                Err(
+                    BlockingError::CancelledBeforeStart(m) | BlockingError::CancelledInFlight(m),
+                ) => {
+                    return ToolExecOutcome::Cancelled {
+                        certainty: "not_executed",
+                        message: m,
+                    };
+                }
+                Err(BlockingError::Failed(m)) => {
+                    return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(m));
+                }
+            };
+            if !disk_exceeded {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                let step = remaining.min(POLL_STEP);
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {
+                        return ToolExecOutcome::Cancelled {
+                            certainty: "not_executed",
+                            message: "proc_poll cancelled while waiting".to_string(),
+                        };
+                    }
+                    _ = tokio::time::sleep(step) => continue,
+                }
+            }
+        }
+
+        let running = snap.running;
+        let exit_code = snap.exit_code;
+        let duration_ms = snap.duration_ms;
+        let cwd_rel = snap.cwd_rel.clone();
+        let shell_prog = snap.shell_prog;
+        let bounded_exit_drain = parsed.wait_for_exit && !running;
+        let drain = match run_blocking_io(cancel.clone(), move |_| {
+            drain_unread_sync(&snap, max_bytes, max_disk_bytes, bounded_exit_drain)
+        })
+        .await
+        {
+            Ok(res) => res,
+            Err(BlockingError::CancelledBeforeStart(m) | BlockingError::CancelledInFlight(m)) => {
+                return ToolExecOutcome::Cancelled {
+                    certainty: "not_executed",
+                    message: m,
+                };
+            }
+            Err(BlockingError::Failed(m)) => {
+                return ToolExecOutcome::Completed(ToolExecutionOutput::err_text(m));
+            }
+        };
+
+        if drain.exceeded_disk_cap {
+            let removed = {
+                let mut guard = registry.state.lock();
+                if guard
+                    .procs
+                    .get(&parsed.proc_id)
+                    .is_some_and(|e| e.session_key == sess)
+                {
+                    guard.procs.remove(&parsed.proc_id)
+                } else {
+                    None
+                }
+            };
+            if let Some(mut entry) = removed {
+                let _ = run_blocking_io(CancelToken::new(), move |_| {
+                    if let Some(mut child) = entry.child.take() {
+                        child.terminate_and_reap();
+                    }
+                    drop(entry);
+                })
+                .await;
+            }
+            return ToolExecOutcome::Completed(
+                ToolExecutionOutput::err_text(format!(
+                    "[background process `{}` output exceeded disk safety cap ({max_disk_bytes} bytes); process killed]\n{}",
+                    parsed.proc_id,
+                    format_partial_streams(&drain.out_text, &drain.err_text)
+                ))
+                .with_details(&ToolResultDetails::BackgroundProcess {
+                    proc_id: parsed.proc_id,
+                    running: false,
+                    killed: true,
+                    was_running: None,
+                    exit_code: None,
+                    duration_ms: Some(duration_ms),
+                    cwd: None,
+                    shell_program: None,
+                    stdout_bytes: None,
+                    stderr_bytes: None,
+                    has_more_output: false,
+                    disk_cap_exceeded: true,
+                }),
+            );
+        }
+
+        let got_output = drain.out_bytes_len > 0 || drain.err_bytes_len > 0;
+        if parsed.wait_for_exit || got_output || !running || Instant::now() >= deadline {
+            if got_output || drain.truncated_tail_mode {
+                let mut guard = registry.state.lock();
+                if let Some(entry) = guard.procs.get_mut(&parsed.proc_id) {
+                    if entry.session_key == sess {
+                        entry.stdout_offset = entry.stdout_offset.max(drain.new_out_off);
+                        entry.stderr_offset = entry.stderr_offset.max(drain.new_err_off);
+                    }
+                }
+            }
+            let has_more = drain.truncated_tail_mode
+                || drain.unread_out_after > 0
+                || drain.unread_err_after > 0;
+            let header = match exit_code {
+                Some(code) => format!(
+                    "proc_id={} status=exited exit_code={} duration_ms={}",
+                    parsed.proc_id, code, duration_ms
+                ),
+                None => format!(
+                    "proc_id={} status=running duration_ms={}",
+                    parsed.proc_id, duration_ms
+                ),
+            };
+            let mut body = if drain.out_text.is_empty() && drain.err_text.is_empty() {
+                format!("{header}\n(no new output)")
+            } else {
+                format!(
+                    "{header}\n{}",
+                    format_partial_streams(&drain.out_text, &drain.err_text)
+                )
+            };
+            if !drain.truncated_tail_mode
+                && (drain.unread_out_after > 0 || drain.unread_err_after > 0)
+            {
+                body.push_str(&format!(
+                    "\n[more unread output remaining: stdout +{}B, stderr +{}B; call proc_poll again]",
+                    drain.unread_out_after, drain.unread_err_after
+                ));
+            }
+            return ToolExecOutcome::Completed(ToolExecutionOutput::ok_text(body).with_details(
+                &ToolResultDetails::BackgroundProcess {
+                    proc_id: parsed.proc_id,
+                    running,
+                    killed: false,
+                    was_running: None,
+                    exit_code,
+                    duration_ms: Some(duration_ms),
+                    cwd: Some(cwd_rel),
+                    shell_program: Some(shell_prog.to_string()),
+                    stdout_bytes: Some(drain.out_bytes_len),
+                    stderr_bytes: Some(drain.err_bytes_len),
+                    has_more_output: has_more,
+                    disk_cap_exceeded: false,
+                },
+            ));
+        }
+
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let step = remaining.min(POLL_STEP);
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                return ToolExecOutcome::Cancelled {
+                    certainty: "not_executed",
+                    message: "proc_poll cancelled while waiting".to_string(),
+                };
+            }
+            _ = tokio::time::sleep(step) => {}
+        }
+    }
+}

@@ -465,6 +465,7 @@ pub(crate) async fn run_one_turn(
     state: &mut RunState,
 ) -> TurnDirective {
     let turn = state.budget.turns() + 1;
+    let turn_started = tokio::time::Instant::now();
     state
         .sink
         .emit(AgentEvent::TurnStarted { turn }, &state.budget)
@@ -513,6 +514,15 @@ pub(crate) async fn run_one_turn(
                 if let Some(ref hint) = ephemeral_turn_hint {
                     attach_ephemeral_turn_hint(&mut prepared.context, hint);
                     is_ephemeral = true;
+                }
+                if state.budget.in_wall_time_finalize_window() {
+                    if let Some(notice) = state.budget.next_finalize_notice_if_critical() {
+                        attach_ephemeral_turn_hint(&mut prepared.context, &notice);
+                        is_ephemeral = true;
+                    }
+                    if plan.tool_choice.is_none() && !prepared.context.tools.is_empty() {
+                        prepared.context.tool_choice = Some(elfin_ir::ToolChoice::None);
+                    }
                 }
                 let sz = context_byte_size(&prepared.context);
                 (prepared.context, sz, is_ephemeral)
@@ -811,6 +821,9 @@ pub(crate) async fn run_one_turn(
                 // completes so a single ephemeral `OverflowShrink` never pins later turns in
                 // forced compaction / 512B truncation mode.
                 state.compaction_level = 0;
+                state
+                    .budget
+                    .record_turn_duration_ms(turn_started.elapsed().as_millis() as u64);
                 state.budget.record_turn_completed();
                 return complete_turn(env, guard, turn, assistant_msg, state).await;
             }

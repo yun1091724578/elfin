@@ -4,8 +4,12 @@
 use crate::error::{EngineError, EngineResult};
 use corin::core::CancelToken;
 use elfin_ir::{BudgetExceededReason, TurnBudget, Usage};
+use std::collections::VecDeque;
 use std::time::Duration;
 use tokio::time::Instant;
+
+const RECENT_LATENCY_WINDOW: usize = 8;
+const MIN_LATENCY_AWARE_WALL_MS: u64 = 10_000;
 
 /// Abort reason reported when cancellation or hard wall-time deadline fires.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,8 +48,11 @@ pub(crate) struct BudgetGuard {
     soft_budget: SoftBudgetConfig,
     warned_soft: bool,
     warned_final: bool,
+    warned_finalize: bool,
     non_read_only_calls: u32,
     failed_tool_calls: u32,
+    recent_tool_ms: VecDeque<u64>,
+    recent_turn_ms: VecDeque<u64>,
 }
 
 impl BudgetGuard {
@@ -83,8 +90,11 @@ impl BudgetGuard {
             soft_budget,
             warned_soft: false,
             warned_final: false,
+            warned_finalize: false,
             non_read_only_calls: 0,
             failed_tool_calls: 0,
+            recent_tool_ms: VecDeque::with_capacity(RECENT_LATENCY_WINDOW),
+            recent_turn_ms: VecDeque::with_capacity(RECENT_LATENCY_WINDOW),
         }
     }
 
@@ -215,6 +225,104 @@ impl BudgetGuard {
         }
     }
 
+    /// Record observed wall duration of a dispatched tool execution for latency-aware wrap-up
+    /// budgeting. Strictly domain-agnostic (depends only on observed milliseconds).
+    pub(crate) fn record_tool_duration_ms(&mut self, duration_ms: u64) {
+        if self.recent_tool_ms.len() >= RECENT_LATENCY_WINDOW {
+            self.recent_tool_ms.pop_front();
+        }
+        self.recent_tool_ms.push_back(duration_ms);
+    }
+
+    /// Record observed wall duration of a completed model turn for final-reply reserve sizing.
+    pub(crate) fn record_turn_duration_ms(&mut self, duration_ms: u64) {
+        if self.recent_turn_ms.len() >= RECENT_LATENCY_WINDOW {
+            self.recent_turn_ms.pop_front();
+        }
+        self.recent_turn_ms.push_back(duration_ms);
+    }
+
+    fn remaining_wall_ms(&self) -> Option<u64> {
+        self.wall_deadline
+            .map(|d| d.saturating_duration_since(Instant::now()).as_millis() as u64)
+    }
+
+    /// Estimate wrap-up reserve from observed slow tool + turn latency when a realistic wall-time
+    /// budget is configured. Returns `None` when no non-zero tool latency has been observed.
+    pub(crate) fn estimated_wrapup_reserve_ms(&self) -> Option<u64> {
+        let max_wall_ms = self
+            .limits
+            .max_wall_time_ms
+            .filter(|&ms| ms >= MIN_LATENCY_AWARE_WALL_MS)?;
+        self.wall_deadline?;
+        let max_tool = self.recent_tool_ms.iter().copied().max().unwrap_or(0);
+        if max_tool == 0 {
+            return None;
+        }
+        let max_turn = self
+            .recent_turn_ms
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(3_000)
+            .min(max_wall_ms / 10);
+        let cycle = max_tool.saturating_add(max_turn);
+        let min_reserve = (max_wall_ms / 10).min(30_000);
+        let max_reserve = max_wall_ms / 3;
+        Some(cycle.saturating_mul(2).clamp(min_reserve, max_reserve))
+    }
+
+    /// Critical reserve window needed to deliver a single final assistant summary turn without
+    /// launching additional tool calls.
+    pub(crate) fn critical_reply_reserve_ms(&self) -> Option<u64> {
+        if !self.soft_budget.enabled || self.turns == 0 {
+            return None;
+        }
+        let max_wall_ms = self
+            .limits
+            .max_wall_time_ms
+            .filter(|&ms| ms >= MIN_LATENCY_AWARE_WALL_MS)?;
+        self.wall_deadline?;
+        let max_turn = self.recent_turn_ms.iter().copied().max().unwrap_or(5_000);
+        let min_reply = 10_000u64.min(max_wall_ms / 10);
+        let max_reply = (max_wall_ms / 15).max(min_reply);
+        Some(
+            max_turn
+                .max(5_000)
+                .saturating_mul(3)
+                .clamp(min_reply, max_reply),
+        )
+    }
+
+    /// True when remaining wall-time is inside the critical final-reply reserve (too short for
+    /// another tool cycle, still enough for one final text summary before hard wall-time cutoff).
+    pub(crate) fn in_wall_time_finalize_window(&self) -> bool {
+        if self.is_aborted() {
+            return false;
+        }
+        matches!(
+            (self.remaining_wall_ms(), self.critical_reply_reserve_ms()),
+            (Some(rem), Some(reserve)) if rem <= reserve
+        )
+    }
+
+    /// Emit the one-shot critical `<budget_notice level="finalize">` if we entered the final-reply
+    /// window outside `run_tool_phase` (e.g. after compaction or steer).
+    pub(crate) fn next_finalize_notice_if_critical(&mut self) -> Option<String> {
+        if self.warned_finalize || !self.in_wall_time_finalize_window() {
+            return None;
+        }
+        let rem_secs = self.remaining_wall_ms().unwrap_or(0) / 1000;
+        let max_tool_s = self.recent_tool_ms.iter().copied().max().unwrap_or(0) / 1000;
+        let max_turn_s = self.recent_turn_ms.iter().copied().max().unwrap_or(0) / 1000;
+        self.warned_soft = true;
+        self.warned_final = true;
+        self.warned_finalize = true;
+        Some(format!(
+            "<budget_notice level=\"finalize\">Critical wall-time reserve (~{rem_secs}s left; recent max tool ~{max_tool_s}s, turn ~{max_turn_s}s). Tool calls are disabled for this final turn — deliver your concise final status and summary immediately.</budget_notice>"
+        ))
+    }
+
     /// Verify tool-call batch budget before committing a tool batch (zero half-batches).
     ///
     /// Turn and cost limits govern whether a *new* LLM turn may start (`can_continue_turn`), so
@@ -311,11 +419,28 @@ impl BudgetGuard {
             facts_suffix.push_str(&format!(", tool errors {}", self.failed_tool_calls));
         }
 
-        if !self.warned_final && max_pct >= u64::from(self.soft_budget.final_pct) {
+        if let Some(notice) = self.next_finalize_notice_if_critical() {
+            return Some(notice);
+        }
+
+        let latency_final_due = matches!(
+            (self.remaining_wall_ms(), self.estimated_wrapup_reserve_ms()),
+            (Some(rem), Some(reserve)) if rem <= reserve
+        );
+
+        if !self.warned_final
+            && (max_pct >= u64::from(self.soft_budget.final_pct) || latency_final_due)
+        {
             self.warned_soft = true;
             self.warned_final = true;
+            let latency_suffix = if latency_final_due {
+                let max_tool_s = self.recent_tool_ms.iter().copied().max().unwrap_or(0) / 1000;
+                format!(", recent max tool ~{max_tool_s}s")
+            } else {
+                String::new()
+            };
             return Some(format!(
-                "<budget_notice level=\"final\">Budget ~{max_pct}% consumed (remaining: {rem_turns}, {rem_tools}{wall_suffix}{cost_suffix}{facts_suffix}). Wrap up immediately and deliver your final response once the requested work is complete.</budget_notice>"
+                "<budget_notice level=\"final\">Budget ~{max_pct}% consumed (remaining: {rem_turns}, {rem_tools}{wall_suffix}{latency_suffix}{cost_suffix}{facts_suffix}). Wrap up immediately, avoid launching long-running commands, and deliver your final response once the requested work is complete.</budget_notice>"
             ));
         }
         if !self.warned_soft && max_pct >= u64::from(self.soft_budget.warn_pct) {
