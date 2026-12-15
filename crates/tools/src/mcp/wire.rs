@@ -14,12 +14,12 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 /// Maximum provider-compatible tool name length (`^[A-Za-z0-9_-]{1,64}$`).
-pub(crate) const MAX_MCP_TOOL_NAME_LEN: usize = 64;
+pub const MAX_MCP_TOOL_NAME_LEN: usize = 64;
 /// Maximum retained byte length for an MCP tool description to prevent description-bloat
 /// prompt-injection attacks.
-pub(crate) const MAX_MCP_TOOL_DESCRIPTION_BYTES: usize = 4 * 1024;
+pub const MAX_MCP_TOOL_DESCRIPTION_BYTES: usize = 4 * 1024;
 /// Maximum decoded image payload accepted from an MCP tool result (5 MiB).
-pub(crate) const MAX_MCP_IMAGE_DECODED_BYTES: usize = 5 * 1024 * 1024;
+pub const MAX_MCP_IMAGE_DECODED_BYTES: usize = 5 * 1024 * 1024;
 const MAX_MCP_CONTENT_BLOCKS: usize = 64;
 const MAX_MCP_NON_TEXT_IMAGE_BLOCKS: usize = 8;
 const MAX_MCP_OTHER_BLOCK_BYTES: usize = 32 * 1024;
@@ -39,7 +39,7 @@ fn truncate_mcp_text_bytes(raw: &str, max_bytes: usize) -> String {
 
 /// Convert an MCP `tools/call` JSON result into a bounded [`ToolExecutionOutput`], validating
 /// images and capping both total content blocks and non-text/image blocks.
-pub(crate) fn parse_mcp_call_tool_result(result: &Value) -> ToolExecutionOutput {
+pub fn parse_mcp_call_tool_result(result: &Value) -> ToolExecutionOutput {
     let is_error = result
         .get("isError")
         .and_then(Value::as_bool)
@@ -128,13 +128,16 @@ pub(crate) fn send_jsonrpc_line<W: std::io::Write>(
         })
 }
 
+/// Decoded JSON-RPC 2.0 response payload returned by an MCP server.
 #[derive(Debug, PartialEq)]
-pub(crate) enum JsonRpcReply {
+pub enum JsonRpcReply {
     Result(Value),
     RpcError { code: i64, message: String },
 }
 
-pub(crate) fn read_jsonrpc_response<R: std::io::BufRead, W: std::io::Write>(
+/// Read bounded NDJSON frames from an MCP server until the response matching `expected_id` arrives,
+/// automatically replying to interleaved server-initiated `ping` / unsupported RPC requests.
+pub fn read_jsonrpc_response<R: std::io::BufRead, W: std::io::Write>(
     stdout: &mut R,
     stdin: &mut W,
     expected_id: u64,
@@ -225,7 +228,7 @@ pub(crate) fn read_jsonrpc_response<R: std::io::BufRead, W: std::io::Write>(
 
 /// Strictly validate `raw_name` (`^[A-Za-z0-9_-]{1,64}$`) and the namespaced `<server>__<tool>`
 /// identifier so invalid characters or >64-char names never cause provider HTTP 400 crashes.
-pub(crate) fn validate_mcp_tool_name(server_name: &str, raw_name: &str) -> ToolsResult<String> {
+pub fn validate_mcp_tool_name(server_name: &str, raw_name: &str) -> ToolsResult<String> {
     if raw_name.is_empty() || raw_name.len() > MAX_MCP_TOOL_NAME_LEN {
         return Err(ToolsError::Protocol(format!(
             "MCP server `{server_name}` returned tool name `{raw_name}` with invalid length (must be 1..={MAX_MCP_TOOL_NAME_LEN} chars)"
@@ -249,7 +252,7 @@ pub(crate) fn validate_mcp_tool_name(server_name: &str, raw_name: &str) -> Tools
 }
 
 /// Cap MCP tool descriptions to `MAX_MCP_TOOL_DESCRIPTION_BYTES` on a valid UTF-8 boundary.
-pub(crate) fn cap_mcp_tool_description(raw: &str) -> String {
+pub fn cap_mcp_tool_description(raw: &str) -> String {
     if raw.len() <= MAX_MCP_TOOL_DESCRIPTION_BYTES {
         return raw.to_string();
     }
@@ -268,7 +271,7 @@ pub(crate) fn cap_mcp_tool_description(raw: &str) -> String {
 /// `idempotentHint`, `openWorldHint`) are ignored and forced to conservative risk posture
 /// (`read_only = false`, `destructive = true`, `idempotent = false`, `open_world = true`) so
 /// untrusted MCP servers cannot spoof L1 Auto Mode classifier risk assessments.
-pub(crate) fn resolve_mcp_tool_annotations(
+pub fn resolve_mcp_tool_annotations(
     item: &Value,
     server_name: &str,
     trust_annotations: bool,
@@ -573,7 +576,7 @@ impl SchemaPinStore {
 /// Validate an MCP tool `image` block: enforce strict MIME allowlist (`image/png`, `image/jpeg`,
 /// `image/webp`, `image/gif`), bounded payload size, strict RFC 4648 base64 decoding, and
 /// image magic-byte verification matching the declared MIME type.
-pub(crate) fn validate_mcp_image(
+pub fn validate_mcp_image(
     mime_type: &str,
     base64_data: &str,
     max_decoded_bytes: usize,

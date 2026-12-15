@@ -482,4 +482,105 @@ mod tests {
             vec![r"C:\ws\.git".to_string(), r"C:\ws\.git\config".to_string()]
         );
     }
+
+    #[test]
+    fn exhaustive_fault_masks_preserve_inheritance_safety_and_retry_convergence() {
+        let canonical = vec![
+            AclManifestEntry {
+                path: r"C:\ws".to_string(),
+                added_dacl_protection: false,
+            },
+            AclManifestEntry {
+                path: r"C:\tools\py".to_string(),
+                added_dacl_protection: false,
+            },
+            AclManifestEntry {
+                path: r"C:\ws\.git".to_string(),
+                added_dacl_protection: true,
+            },
+            AclManifestEntry {
+                path: r"C:\ws\.git\config".to_string(),
+                added_dacl_protection: true,
+            },
+            AclManifestEntry {
+                path: r"C:\ws\.git\hooks\pre-commit".to_string(),
+                added_dacl_protection: true,
+            },
+            AclManifestEntry {
+                path: r"C:\ws\.env".to_string(),
+                added_dacl_protection: true,
+            },
+        ];
+
+        // Exhaustively inject faults across all 2^6 = 64 failure combinations and rotated input orders.
+        for mask in 0u8..64u8 {
+            let mut entries = canonical.clone();
+            let rot = (mask as usize) % entries.len();
+            entries.rotate_left(rot);
+
+            let failing_paths: Vec<&str> = canonical
+                .iter()
+                .enumerate()
+                .filter(|(idx, _)| (mask & (1 << idx)) != 0)
+                .map(|(_, e)| e.path.as_str())
+                .collect();
+
+            let mut invoked: Vec<(PathBuf, bool)> = Vec::new();
+            let mut failed_so_far: Vec<PathBuf> = Vec::new();
+            let failed = apply_manifest_teardown_with(&entries, |path, restore| {
+                // Core NTFS inheritance invariant: a protected child MUST NEVER have
+                // UNPROTECTED_DACL_SECURITY_INFORMATION restored if any strict ancestor failed.
+                if restore {
+                    for anc in &failed_so_far {
+                        assert!(
+                            !is_strict_ancestor_path(anc, path),
+                            "mask={mask:#08b}: restored inheritance on protected child `{}` despite failed ancestor `{}`",
+                            path.display(),
+                            anc.display()
+                        );
+                    }
+                }
+                invoked.push((path.to_path_buf(), restore));
+                let p_str = path.to_string_lossy();
+                if failing_paths.iter().any(|f| *f == p_str) {
+                    failed_so_far.push(path.to_path_buf());
+                    Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "injected transient ACL fault",
+                    ))
+                } else {
+                    Ok(true)
+                }
+            });
+
+            // All non-protected entries invoked must appear before any protected entry.
+            let mut saw_protected = false;
+            for (_, restore) in &invoked {
+                if *restore {
+                    saw_protected = true;
+                } else {
+                    assert!(
+                        !saw_protected,
+                        "mask={mask:#08b}: non-protected revoke occurred after protected revoke"
+                    );
+                }
+            }
+
+            // Remaining manifest entries must retain exact `added_dacl_protection` flags and
+            // converge cleanly to zero remaining entries once transient faults clear.
+            let remaining: Vec<AclManifestEntry> = failed.into_iter().map(|(e, _)| e).collect();
+            for rem in &remaining {
+                let orig = canonical
+                    .iter()
+                    .find(|e| e.path == rem.path)
+                    .expect("remaining entry must exist in original manifest");
+                assert_eq!(rem.added_dacl_protection, orig.added_dacl_protection);
+            }
+            let retry_failed = apply_manifest_teardown_with(&remaining, |_path, _restore| Ok(true));
+            assert!(
+                retry_failed.is_empty(),
+                "mask={mask:#08b}: retry teardown failed to converge: {retry_failed:?}"
+            );
+        }
+    }
 }

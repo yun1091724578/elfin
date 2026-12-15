@@ -101,19 +101,7 @@ fn strip_prefix_ascii_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
     }
 }
 
-/// Lexically normalize a path string into a clean forward-slash representation without performing
-/// any filesystem I/O:
-/// - strips outer whitespace and embedded NUL (`\0`) bytes;
-/// - normalizes `\` separators to `/`;
-/// - strips Windows verbatim/device/NT/UNC prefixes (`\\?\`, `\\.\`, `\??\`, `\\?\UNC\`,
-///   `\\?\GLOBALROOT\`, `\\server\share`);
-/// - strips Windows trailing dots and spaces per path segment (defeating `.git./config.`,
-///   `.netrc. `, `.env. ` canonicalization tricks);
-/// - resolves `.` and `..` without popping past root or drive prefixes (`C:`).
-///
-/// Segment casing is preserved so Unix case-sensitive globs stay accurate; use
-/// [`SensitivePathPolicy`] (or `.to_ascii_lowercase()`) for case-insensitive security matching.
-pub fn normalize_lexical_path(raw: &str) -> String {
+fn normalize_lexical_path_once(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return String::new();
@@ -131,26 +119,48 @@ pub fn normalize_lexical_path(raw: &str) -> String {
     let mut is_abs = false;
     let mut rest = slash_norm.as_str();
 
-    if let Some(after_unc) = strip_prefix_ascii_ci(rest, "//?/unc/")
-        .or_else(|| strip_prefix_ascii_ci(rest, "//./unc/"))
-        .or_else(|| strip_prefix_ascii_ci(rest, "/??/unc/"))
-    {
-        is_abs = true;
-        rest = after_unc;
-    } else if let Some(after_global) = strip_prefix_ascii_ci(rest, "//?/globalroot/")
-        .or_else(|| strip_prefix_ascii_ci(rest, "//./globalroot/"))
-    {
-        is_abs = true;
-        rest = after_global;
-    } else if let Some(after_pfx) = rest
-        .strip_prefix("//?/")
-        .or_else(|| rest.strip_prefix("//./"))
-        .or_else(|| rest.strip_prefix("/??/"))
-    {
-        rest = after_pfx;
-    } else if let Some(after_unc) = rest.strip_prefix("//") {
-        is_abs = true;
-        rest = after_unc;
+    // Strip stacked or slash-prefixed Windows NT/verbatim/UNC/GLOBALROOT prefixes to a fixed point
+    // so inputs like `/\??\GLOBALROOT\...`, `///?/C:/...`, or `//?/UNC/...` normalize identically
+    // on repeated passes.
+    loop {
+        if let Some(after_unc) = strip_prefix_ascii_ci(rest, "//?/unc/")
+            .or_else(|| strip_prefix_ascii_ci(rest, "//./unc/"))
+            .or_else(|| strip_prefix_ascii_ci(rest, "/??/unc/"))
+            .or_else(|| strip_prefix_ascii_ci(rest, "//??/unc/"))
+        {
+            is_abs = true;
+            rest = after_unc;
+            continue;
+        }
+        if let Some(after_global) = strip_prefix_ascii_ci(rest, "//?/globalroot/")
+            .or_else(|| strip_prefix_ascii_ci(rest, "//./globalroot/"))
+            .or_else(|| strip_prefix_ascii_ci(rest, "/??/globalroot/"))
+            .or_else(|| strip_prefix_ascii_ci(rest, "//??/globalroot/"))
+        {
+            is_abs = true;
+            rest = after_global;
+            continue;
+        }
+        if let Some(after_pfx) = rest
+            .strip_prefix("//?/")
+            .or_else(|| rest.strip_prefix("//./"))
+            .or_else(|| rest.strip_prefix("/??/"))
+            .or_else(|| rest.strip_prefix("//??/"))
+        {
+            rest = after_pfx;
+            continue;
+        }
+        if rest.starts_with("///") {
+            is_abs = true;
+            rest = &rest[1..];
+            continue;
+        }
+        if let Some(after_unc) = rest.strip_prefix("//") {
+            is_abs = true;
+            rest = after_unc;
+            continue;
+        }
+        break;
     }
 
     let mut drive: Option<&str> = None;
@@ -207,6 +217,31 @@ pub fn normalize_lexical_path(raw: &str) -> String {
     } else {
         stack.join("/")
     }
+}
+
+/// Lexically normalize a path string into a clean forward-slash representation without performing
+/// any filesystem I/O:
+/// - strips outer whitespace and embedded NUL (`\0`) bytes;
+/// - normalizes `\` separators to `/`;
+/// - strips Windows verbatim/device/NT/UNC prefixes (`\\?\`, `\\.\`, `\??\`, `\\?\UNC\`,
+///   `\\?\GLOBALROOT\`, `\\server\share`) to a fixed point so even `..`-smuggled or stacked
+///   prefixes cannot survive a second normalization pass;
+/// - strips Windows trailing dots and spaces per path segment (defeating `.git./config.`,
+///   `.netrc. `, `.env. ` canonicalization tricks);
+/// - resolves `.` and `..` without popping past root or drive prefixes (`C:`).
+///
+/// Segment casing is preserved so Unix case-sensitive globs stay accurate; use
+/// [`SensitivePathPolicy`] (or `.to_ascii_lowercase()`) for case-insensitive security matching.
+pub fn normalize_lexical_path(raw: &str) -> String {
+    let mut cur = normalize_lexical_path_once(raw);
+    for _ in 0..8 {
+        let next = normalize_lexical_path_once(&cur);
+        if next == cur {
+            break;
+        }
+        cur = next;
+    }
+    cur
 }
 
 /// Returns `true` if `component` resolves to a Windows reserved DOS device name (`CON`, `PRN`,

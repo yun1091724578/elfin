@@ -8,7 +8,7 @@
 //! - Conservative `read_only = false` / `parallel_safe = false` defaults unless explicitly opted in.
 
 mod launch;
-mod wire;
+pub mod wire;
 
 use launch::{spawn_mcp_child, McpExecution};
 pub use launch::{

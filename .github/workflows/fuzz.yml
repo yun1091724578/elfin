@@ -13,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [sse_parser, partial_json, jsonl_session, remote_wire]
+        target: [sse_parser, partial_json, jsonl_session, remote_wire, path_policy, permission_shell, mcp_wire, sandbox_policy]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:

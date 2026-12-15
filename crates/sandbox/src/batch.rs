@@ -328,4 +328,97 @@ mod tests {
         drop(home);
         fs::remove_dir_all(tmp).unwrap();
     }
+
+    #[test]
+    fn exhaustive_crash_injection_at_every_batch_step_restores_exact_baseline_or_fails_closed() {
+        // Test multi-file batch mixing modify (`a`), delete (`b`), and create (`c`),
+        // crashing at EVERY step index `k = 0..=3` in both `in_flight=false` and `in_flight=true`.
+        for crash_at in 0..=3usize {
+            for in_flight in [false, true] {
+                if in_flight && crash_at >= 3 {
+                    continue;
+                }
+                let tmp = std::env::temp_dir().join(format!(
+                    "elfin-batch-crash-{}-{crash_at}-{in_flight}-{}",
+                    std::process::id(),
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_nanos()
+                ));
+                let project = tmp.join("project");
+                fs::create_dir_all(&project).unwrap();
+                let home = WorkspaceLease::provision(&tmp.join("box")).unwrap();
+
+                // Baseline: `a`="v0", `b`="to-delete", `c` absent.
+                fs::write(project.join("a"), b"v0").unwrap();
+                fs::write(project.join("b"), b"to-delete").unwrap();
+                snapshot::import(&home, &project, vec!["a".into(), "b".into(), "c".into()])
+                    .unwrap();
+
+                // Sandbox edits: modify `a`, delete `b`, create `c`.
+                fs::write(home.workspace().join("a"), b"v1").unwrap();
+                fs::remove_file(home.workspace().join("b")).unwrap();
+                fs::write(home.workspace().join("c"), b"created").unwrap();
+
+                let store = snapshot::state(&home);
+                let base = Baseline::load(&store).unwrap();
+                let (mut journal, changes) = capture(&home, &store, &base, vec![]).unwrap();
+                assert_eq!(changes.len(), 3);
+
+                // Publish exact prefix `[..crash_at]` then simulate crash with `in_flight` flag.
+                journal.record(&store, Phase::Applying).unwrap();
+                if crash_at > 0 {
+                    write_group(&store, &mut journal, &changes[..crash_at]).unwrap();
+                }
+                journal.completed = Some(crash_at);
+                journal.in_flight = in_flight;
+                journal.record(&store, Phase::Applying).unwrap();
+
+                // Reload fresh from disk (simulating a restarted host process after crash).
+                let reloaded = Journal::load(&store, &base).unwrap().unwrap();
+                rollback(&store, &base, reloaded).unwrap();
+
+                // Exact baseline MUST be restored unconditionally across all files, and ledger cleared.
+                assert_eq!(
+                    fs::read(project.join("a")).unwrap(),
+                    b"v0",
+                    "crash_at={crash_at} in_flight={in_flight}"
+                );
+                assert_eq!(
+                    fs::read(project.join("b")).unwrap(),
+                    b"to-delete",
+                    "crash_at={crash_at} in_flight={in_flight}"
+                );
+                assert!(
+                    !project.join("c").exists(),
+                    "crash_at={crash_at} in_flight={in_flight}"
+                );
+                assert!(
+                    Journal::load(&store, &base).unwrap().is_none(),
+                    "journal must be cleared after rollback"
+                );
+
+                // After rollback, a fresh plan + apply + accept MUST still succeed cleanly.
+                let planned = plan(&home, &store, &base, vec![]).unwrap();
+                let token = planned["token"].as_str().unwrap().to_string();
+                let j_plan = Journal::load(&store, &base).unwrap().unwrap();
+                assert_eq!(j_plan.token, token);
+                apply(&home, &store, &base, j_plan).unwrap();
+
+                // External modification after apply MUST fail-closed on BOTH accept and rollback.
+                fs::write(project.join("a"), b"external-user-edit").unwrap();
+                let j_applied = Journal::load(&store, &base).unwrap().unwrap();
+                let base_copy = Baseline::load(&store).unwrap();
+                assert!(accept(&store, base_copy, j_applied).is_err());
+                let j_applied2 = Journal::load(&store, &base).unwrap().unwrap();
+                assert!(rollback(&store, &base, j_applied2).is_err());
+                // User's external edit must never be overwritten on fail-closed refusal!
+                assert_eq!(fs::read(project.join("a")).unwrap(), b"external-user-edit");
+
+                drop(home);
+                let _ = fs::remove_dir_all(&tmp);
+            }
+        }
+    }
 }

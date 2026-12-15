@@ -13,7 +13,9 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 elfin-ir = { path = "../crates/agent-ir" }
+elfin-permission = { path = "../crates/permission" }
 elfin-provider = { path = "../crates/provider" }
+elfin-sandbox = { path = "../crates/sandbox" }
 elfin-session = { path = "../crates/session" }
 elfin-tools = { path = "../crates/tools" }
 serde_json = "1"
@@ -42,6 +44,34 @@ bench = false
 [[bin]]
 name = "remote_wire"
 path = "fuzz_targets/remote_wire.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "path_policy"
+path = "fuzz_targets/path_policy.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "permission_shell"
+path = "fuzz_targets/permission_shell.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mcp_wire"
+path = "fuzz_targets/mcp_wire.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sandbox_policy"
+path = "fuzz_targets/sandbox_policy.rs"
 test = false
 doc = false
 bench = false

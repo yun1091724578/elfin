@@ -1,0 +1,3 @@
+\\?\C:\repo\.git.\config.
+*.env*
+a/../.env:hidden::$DATA

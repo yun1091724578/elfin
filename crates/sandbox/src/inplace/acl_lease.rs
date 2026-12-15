@@ -523,4 +523,170 @@ mod tests {
         drop(coord);
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn prop_ordered_teardown_and_multi_session_crash_interleavings_stay_monotonic() {
+        // 1. Verify `ordered_teardown_targets` invariants across 128 deterministic shuffles.
+        let base_entries = vec![
+            AclManifestEntry {
+                path: "/ws".into(),
+                added_dacl_protection: false,
+            },
+            AclManifestEntry {
+                path: "/opt/toolchain".into(),
+                added_dacl_protection: false,
+            },
+            AclManifestEntry {
+                path: "/ws/.git".into(),
+                added_dacl_protection: true,
+            },
+            AclManifestEntry {
+                path: "/ws/.git/config".into(),
+                added_dacl_protection: true,
+            },
+            AclManifestEntry {
+                path: "/ws/.git/hooks/pre-commit".into(),
+                added_dacl_protection: true,
+            },
+            AclManifestEntry {
+                path: "/ws/.env".into(),
+                added_dacl_protection: true,
+            },
+        ];
+
+        let mut state = 0x5EED_AC10_2026_1215u64;
+        let mut next_u64 = || {
+            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        };
+
+        for iter in 0..128 {
+            let mut shuffled = base_entries.clone();
+            for i in (1..shuffled.len()).rev() {
+                let j = (next_u64() as usize) % (i + 1);
+                shuffled.swap(i, j);
+            }
+            let ordered = ordered_teardown_targets(&shuffled);
+            assert_eq!(ordered.len(), shuffled.len());
+
+            // Invariant A: every non-protected target precedes every protected target.
+            let mut in_protected = false;
+            let mut seen_protected: Vec<PathBuf> = Vec::new();
+            for (path, prot) in &ordered {
+                if *prot {
+                    in_protected = true;
+                    // Invariant B: no descendant may appear before its strict ancestor.
+                    for prev in &seen_protected {
+                        assert!(
+                            !prev.starts_with(path) || prev == path,
+                            "iter={iter}: child `{}` appeared before parent `{}`",
+                            prev.display(),
+                            path.display()
+                        );
+                    }
+                    seen_protected.push(path.clone());
+                } else {
+                    assert!(
+                        !in_protected,
+                        "iter={iter}: non-protected `{}` appeared after protected entry",
+                        path.display()
+                    );
+                }
+            }
+        }
+
+        // 2. Randomized multi-session open / crash (Drop without release) / graceful release
+        //    state machine proving: no premature teardown, stale lease reaping, and monotonic
+        //    `added_dacl_protection` persistence.
+        let dir = unique_store_dir("prop_leases");
+        let store = WorkspaceAclLeaseStore::for_dir(dir.clone()).unwrap();
+        let ws = PathBuf::from("/tmp/prop-ws");
+        let ws_id = "ws_prop_sm";
+
+        for round in 0..8 {
+            let mut active: Vec<WorkspaceAclLease> = Vec::new();
+            let mut expected_prot = false;
+            for step in 0..10 {
+                let op = next_u64() % 3;
+                if active.is_empty() || (op == 0 && active.len() < 4) {
+                    let coord = store.acquire_coord_lock(ws_id).unwrap();
+                    let lease = store.acquire_lease(ws_id, &ws, &coord).unwrap();
+                    let set_prot = (next_u64() & 1) == 0;
+                    expected_prot |= set_prot;
+                    store
+                        .merge_manifest(
+                            ws_id,
+                            &ws,
+                            &[(ws.clone(), false), (ws.join(".git"), set_prot)],
+                            &coord,
+                        )
+                        .unwrap();
+                    drop(coord);
+                    active.push(lease);
+                    assert_eq!(
+                        store.claim_cleanup(ws_id).unwrap_err().kind(),
+                        ErrorKind::ResourceBusy,
+                        "round={round} step={step}: cleanup allowed while lease active"
+                    );
+                } else if op == 1 {
+                    // Simulate abrupt process crash: drop lease without invoking `release()`.
+                    let idx = (next_u64() as usize) % active.len();
+                    let crashed = active.remove(idx);
+                    drop(crashed);
+                } else {
+                    let idx = (next_u64() as usize) % active.len();
+                    let mut closing = active.remove(idx);
+                    let outcome = closing.release().unwrap();
+                    if active.is_empty() {
+                        match outcome {
+                            LeaseReleaseOutcome::LastOwner {
+                                manifest,
+                                coord_lock,
+                            } => {
+                                let m = manifest.expect("manifest must survive until last owner");
+                                let git_entry = m
+                                    .entries
+                                    .iter()
+                                    .find(|e| e.path == ws.join(".git").to_string_lossy())
+                                    .expect(".git entry must exist");
+                                assert_eq!(
+                                    git_entry.added_dacl_protection, expected_prot,
+                                    "round={round} step={step}: added_dacl_protection monotonicity broken"
+                                );
+                                closing.clear_manifest(&coord_lock);
+                                expected_prot = false;
+                            }
+                            LeaseReleaseOutcome::StillInUse => {
+                                panic!("round={round} step={step}: last owner saw StillInUse");
+                            }
+                        }
+                    } else {
+                        assert!(
+                            matches!(outcome, LeaseReleaseOutcome::StillInUse),
+                            "round={round} step={step}: premature teardown while {} siblings live",
+                            active.len()
+                        );
+                    }
+                }
+            }
+            // Drop any remaining leases abruptly and verify `claim_cleanup` recovers cleanly.
+            active.clear();
+            let (manifest, coord) = store.claim_cleanup(ws_id).unwrap();
+            if expected_prot {
+                let m = manifest.expect("manifest must persist after abrupt crashes");
+                let git_entry = m
+                    .entries
+                    .iter()
+                    .find(|e| e.path == ws.join(".git").to_string_lossy())
+                    .unwrap();
+                assert!(git_entry.added_dacl_protection);
+            }
+            store.clear_manifest(ws_id, &coord);
+            drop(coord);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
