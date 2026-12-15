@@ -180,7 +180,7 @@ fn prop_wildcard_and_glob_matchers_resist_exponential_backtracking_bombs() {
         &format!("{}/c", "a/".repeat(40))
     ));
 
-    let alphabet = [b'a', b'b', b'/', b'*', b'?', b'.', b'\\'];
+    let alphabet = *b"ab/*?.\\";
     for iter in 0..400 {
         let plen = 1 + rng.gen_range(24);
         let tlen = 1 + rng.gen_range(32);
