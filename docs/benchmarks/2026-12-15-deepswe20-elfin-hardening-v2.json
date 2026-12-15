@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "label": "Elfin (unbounded turns, 900s/task, post-compaction hardening v2)",
+  "label": "Elfin unbounded 900s (hardening v2, 2026-12-15)",
   "source_run": "after-hardening-v2-dsv41-20tasks/elfin.json",
   "agent": "elfin",
   "model": "deepseek-v4.1-flash",
@@ -8,6 +8,7 @@
   "elfin_git_commit": "81d96cd001e6-dirty",
   "host_os": "windows/x86_64",
   "approval_mode": "allow_all",
+  "prod_stack": null,
   "max_turns": 1000,
   "max_tool_calls": 2000,
   "max_wall_time_ms": 900000,
@@ -17,8 +18,11 @@
     "tasks_total": 20,
     "tasks_resolved": 12,
     "resolved_rate": 0.6,
+    "tasks_completed_resolved": 10,
     "mean_f2p_pass_rate": 0.9858,
     "mean_p2p_pass_rate": 0.9812,
+    "f2p_sampled_total": 1273,
+    "p2p_sampled_total": 716,
     "p2p_zero_regression": false,
     "total_input_tokens": 2297742,
     "total_output_tokens": 1821473,
@@ -36,7 +40,12 @@
       "zero_compaction_resolved": 4,
       "compacted_total": 12,
       "compacted_resolved": 8
-    }
+    },
+    "f2p_expected_total": 1273,
+    "f2p_coverage_rate": 1.0,
+    "p2p_expected_total": 44649,
+    "p2p_coverage_rate": 0.016036,
+    "tasks_delivered_approx": 9
   },
   "tasks": [
     {
@@ -60,7 +69,8 @@
       "p2p_expected": 2738,
       "delivery": {
         "head_changed": true,
-        "clean": true
+        "clean": true,
+        "branch": "feature/name-mapping-aliases"
       }
     },
     {
@@ -84,7 +94,8 @@
       "p2p_expected": 275,
       "delivery": {
         "head_changed": true,
-        "clean": true
+        "clean": true,
+        "branch": "feature/incremental-cache-control"
       }
     },
     {
@@ -108,7 +119,8 @@
       "p2p_expected": 293,
       "delivery": {
         "head_changed": true,
-        "clean": true
+        "clean": true,
+        "branch": "feature/interprocedural-taint-checks"
       }
     },
     {
@@ -132,7 +144,8 @@
       "p2p_expected": 282,
       "delivery": {
         "head_changed": true,
-        "clean": true
+        "clean": true,
+        "branch": "nosec-structured-directives"
       }
     },
     {
@@ -156,7 +169,8 @@
       "p2p_expected": 811,
       "delivery": {
         "head_changed": true,
-        "clean": true
+        "clean": true,
+        "branch": "feature/incremental-delivery"
       }
     },
     {
@@ -180,7 +194,8 @@
       "p2p_expected": 1281,
       "delivery": {
         "head_changed": true,
-        "clean": true
+        "clean": true,
+        "branch": "cookie-store"
       }
     },
     {
@@ -204,7 +219,8 @@
       "p2p_expected": 1272,
       "delivery": {
         "head_changed": true,
-        "clean": true
+        "clean": true,
+        "branch": "multipart-response-parsing"
       }
     },
     {
@@ -228,7 +244,8 @@
       "p2p_expected": 29,
       "delivery": {
         "head_changed": true,
-        "clean": true
+        "clean": true,
+        "branch": "session-bundle-replay"
       }
     },
     {
@@ -252,7 +269,8 @@
       "p2p_expected": 1421,
       "delivery": {
         "head_changed": true,
-        "clean": true
+        "clean": true,
+        "branch": "feature/single-active-consumer-priority"
       }
     },
     {
@@ -276,7 +294,8 @@
       "p2p_expected": 1412,
       "delivery": {
         "head_changed": true,
-        "clean": true
+        "clean": true,
+        "branch": "feature/virtual-queue-dead-lettering"
       }
     },
     {
@@ -300,7 +319,8 @@
       "p2p_expected": 30014,
       "delivery": {
         "head_changed": true,
-        "clean": true
+        "clean": true,
+        "branch": "feature/flattened-dataclass-fields"
       }
     },
     {
@@ -324,7 +344,8 @@
       "p2p_expected": 319,
       "delivery": {
         "head_changed": true,
-        "clean": true
+        "clean": true,
+        "branch": "feature/daemon-watch-lifecycle"
       }
     },
     {
@@ -348,7 +369,8 @@
       "p2p_expected": 808,
       "delivery": {
         "head_changed": true,
-        "clean": false
+        "clean": false,
+        "branch": "grouped-test-barriers"
       }
     },
     {
@@ -372,7 +394,8 @@
       "p2p_expected": 61,
       "delivery": {
         "head_changed": true,
-        "clean": true
+        "clean": true,
+        "branch": "validated-container"
       }
     },
     {
@@ -396,7 +419,8 @@
       "p2p_expected": 1273,
       "delivery": {
         "head_changed": false,
-        "clean": false
+        "clean": false,
+        "branch": "main"
       }
     },
     {
@@ -420,7 +444,8 @@
       "p2p_expected": 1038,
       "delivery": {
         "head_changed": true,
-        "clean": true
+        "clean": true,
+        "branch": "safe-import-checkpoints"
       }
     },
     {
@@ -444,7 +469,8 @@
       "p2p_expected": 57,
       "delivery": {
         "head_changed": true,
-        "clean": true
+        "clean": true,
+        "branch": "kitty-key-phases"
       }
     },
     {
@@ -468,7 +494,8 @@
       "p2p_expected": 6,
       "delivery": {
         "head_changed": true,
-        "clean": true
+        "clean": true,
+        "branch": "feature/log-follow-end"
       }
     },
     {
@@ -492,7 +519,8 @@
       "p2p_expected": 964,
       "delivery": {
         "head_changed": true,
-        "clean": true
+        "clean": true,
+        "branch": "feature/table-converters"
       }
     },
     {
@@ -516,9 +544,10 @@
       "p2p_expected": 295,
       "delivery": {
         "head_changed": true,
-        "clean": true
+        "clean": true,
+        "branch": "feature/persistent-analysis-cache"
       }
     }
   ],
-  "notes": "Strict P2P manifest and new-branch commit verification enabled; commit 81d96cd001e6-dirty during Phase 3.5+compaction hardening."
+  "notes": "P2P sampled 716/44649 (1.60%), require_new_branch=false, approval_mode=allow_all, prod_stack=None; not directly comparable with 2026-12-12 raw report due to verifier ruler changes on 15/20 tasks"
 }

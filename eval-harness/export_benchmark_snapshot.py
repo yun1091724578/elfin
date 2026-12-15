@@ -85,11 +85,21 @@ def _scrub_task(raw: dict[str, Any]) -> dict[str, Any]:
         out["error"] = scrub_text(raw["error"])
     delivery = attr.get("delivery")
     if isinstance(delivery, dict):
-        out["delivery"] = {
+        delivery_out: dict[str, Any] = {
             "head_changed": bool(delivery.get("head_changed", False)),
             "clean": bool(delivery.get("clean", False)),
         }
+        if delivery.get("branch") is not None:
+            delivery_out["branch"] = scrub_text(str(delivery["branch"]))
+        out["delivery"] = delivery_out
     return out
+
+
+def _is_non_default_branch(branch: Any) -> bool:
+    if not isinstance(branch, str):
+        return False
+    stripped = branch.strip()
+    return bool(stripped) and stripped not in ("main", "master", "HEAD")
 
 
 def build_snapshot(
@@ -103,13 +113,21 @@ def build_snapshot(
     tasks = sorted((_scrub_task(t) for t in raw_tasks), key=lambda t: t["task_id"])
     tasks_total = len(tasks)
     tasks_resolved = sum(1 for t in tasks if t["resolved"])
+    tasks_completed_resolved = sum(
+        1 for t in tasks if t["resolved"] and t.get("run_status") == "completed"
+    )
+    f2p_sampled_total = sum(int(t["f2p_total"]) for t in tasks)
+    p2p_sampled_total = sum(int(t["p2p_total"]) for t in tasks)
 
     summary: dict[str, Any] = {
         "tasks_total": tasks_total,
         "tasks_resolved": tasks_resolved,
         "resolved_rate": round(tasks_resolved / tasks_total, 4) if tasks_total else 0.0,
+        "tasks_completed_resolved": tasks_completed_resolved,
         "mean_f2p_pass_rate": round(float(raw.get("mean_f2p_pass_rate", 0.0)), 4),
         "mean_p2p_pass_rate": round(float(raw.get("mean_p2p_pass_rate", 0.0)), 4),
+        "f2p_sampled_total": f2p_sampled_total,
+        "p2p_sampled_total": p2p_sampled_total,
         "p2p_zero_regression": bool(raw.get("p2p_zero_regression", False)),
         "total_input_tokens": int(raw.get("total_input_tokens", 0)),
         "total_output_tokens": int(raw.get("total_output_tokens", 0)),
@@ -119,6 +137,35 @@ def build_snapshot(
         "attribution_summary": raw.get("attribution_summary")
         or _compute_attribution_summary(tasks),
     }
+
+    if tasks and all("f2p_expected" in t for t in tasks):
+        f2p_expected_total = sum(int(t["f2p_expected"]) for t in tasks)
+        summary["f2p_expected_total"] = f2p_expected_total
+        summary["f2p_coverage_rate"] = (
+            round(f2p_sampled_total / f2p_expected_total, 6) if f2p_expected_total else 0.0
+        )
+    if tasks and all("p2p_expected" in t for t in tasks):
+        p2p_expected_total = sum(int(t["p2p_expected"]) for t in tasks)
+        summary["p2p_expected_total"] = p2p_expected_total
+        summary["p2p_coverage_rate"] = (
+            round(p2p_sampled_total / p2p_expected_total, 6) if p2p_expected_total else 0.0
+        )
+
+    if any("delivery" in t for t in tasks):
+        summary["tasks_delivered_approx"] = sum(
+            1
+            for t in tasks
+            if t["resolved"]
+            and t.get("run_status") == "completed"
+            and isinstance(t.get("delivery"), dict)
+            and t["delivery"].get("head_changed")
+            and t["delivery"].get("clean")
+            and _is_non_default_branch(t["delivery"].get("branch"))
+        )
+
+    for opt_key in ("tasks_delivered", "self_test_precision", "false_done_rate"):
+        if raw.get(opt_key) is not None:
+            summary[opt_key] = raw[opt_key]
 
     snapshot: dict[str, Any] = {
         "schema_version": 1,
@@ -130,6 +177,7 @@ def build_snapshot(
         "elfin_git_commit": raw.get("elfin_git_commit"),
         "host_os": raw.get("host_os"),
         "approval_mode": raw.get("approval_mode"),
+        "prod_stack": raw.get("prod_stack"),
         "max_turns": raw.get("max_turns"),
         "max_tool_calls": raw.get("max_tool_calls"),
         "max_wall_time_ms": raw.get("max_wall_time_ms"),

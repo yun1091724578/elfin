@@ -70,6 +70,84 @@ class BenchmarkSnapshotExportTests(unittest.TestCase):
         self.assertEqual(attr["compacted_resolved"], 0)
         self.assertEqual(attr["wall_time_timeout_tasks"], 1)
 
+    def test_build_snapshot_derives_coverage_and_delivery_funnel(self):
+        raw = {
+            "agent": "elfin",
+            "model": "deepseek-v4.1-flash",
+            "split": "all",
+            "mean_f2p_pass_rate": 0.9,
+            "mean_p2p_pass_rate": 1.0,
+            "p2p_zero_regression": True,
+            "prod_stack": None,
+            "tasks": [
+                {
+                    "task_id": "t-delivered",
+                    "resolved": True,
+                    "f2p_passed": 10,
+                    "f2p_total": 10,
+                    "f2p_expected": 10,
+                    "p2p_passed": 5,
+                    "p2p_total": 5,
+                    "p2p_expected": 500,
+                    "run_status": "completed",
+                    "attribution": {
+                        "delivery": {
+                            "branch": "feat/fix-1",
+                            "head_changed": True,
+                            "clean": True,
+                        }
+                    },
+                },
+                {
+                    "task_id": "t-main-dirty",
+                    "resolved": True,
+                    "f2p_passed": 8,
+                    "f2p_total": 8,
+                    "f2p_expected": 8,
+                    "p2p_passed": 10,
+                    "p2p_total": 10,
+                    "p2p_expected": 500,
+                    "run_status": "completed",
+                    "attribution": {
+                        "delivery": {
+                            "branch": "main",
+                            "head_changed": True,
+                            "clean": False,
+                        }
+                    },
+                },
+                {
+                    "task_id": "t-timeout-resolved",
+                    "resolved": True,
+                    "f2p_passed": 4,
+                    "f2p_total": 4,
+                    "f2p_expected": 4,
+                    "p2p_passed": 5,
+                    "p2p_total": 5,
+                    "p2p_expected": 1000,
+                    "run_status": "budget_exceeded:wall_time",
+                    "attribution": {
+                        "delivery": {
+                            "branch": "feat/fix-3",
+                            "head_changed": True,
+                            "clean": True,
+                        }
+                    },
+                },
+            ],
+        }
+        snap = build_snapshot(raw, label="funnel-test", source_id="demo/funnel.json")
+        summary = snap["summary"]
+        self.assertEqual(summary["f2p_sampled_total"], 22)
+        self.assertEqual(summary["f2p_expected_total"], 22)
+        self.assertEqual(summary["f2p_coverage_rate"], 1.0)
+        self.assertEqual(summary["p2p_sampled_total"], 20)
+        self.assertEqual(summary["p2p_expected_total"], 2000)
+        self.assertEqual(summary["p2p_coverage_rate"], 0.01)
+        self.assertEqual(summary["tasks_completed_resolved"], 2)
+        self.assertEqual(summary["tasks_delivered_approx"], 1)
+        self.assertEqual(snap["tasks"][0]["delivery"]["branch"], "feat/fix-1")
+
 
 if __name__ == "__main__":
     unittest.main()

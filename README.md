@@ -43,16 +43,15 @@ cargo run --locked -p elfin-cli -- --json -p "总结当前仓库结构"
 
 ## 本地实测快照（DeepSWE 20 题 Python Heldout）
 
-零 Docker 隔离验证环境、`deepseek-v4.1-flash`；全部脱敏原始摘要提交在 [`docs/benchmarks/`](docs/benchmarks/README.md) 可直接核验（20 题样本量偏小、内置评测使用 `allow_all`，仅作公开工程基线而非宣传口径）：
+零 Docker 隔离验证环境、`deepseek-v4.1-flash`；脱敏快照提交在 [`docs/benchmarks/`](docs/benchmarks/README.md) 可直接核验。**当前端到端能力提升标记为 `UNVERIFIED`**（20 题样本偏小、P2P 抽样覆盖 `716/44,649 = 1.60%`、`approval_mode=allow_all`、`prod_stack=None`；12-12 与 12-15 原报有 15/20 题验收分母变化，唯一同口径比较为下表统一判题器重放）：
 
-| 运行配置 | 可核验快照 | Resolved | Mean F2P | Mean P2P | 自然结束 | 超时 | 总耗时 |
-|---|---|---:|---:|---:|---:|---:|---:|
-| Elfin（40 轮上限，12-11） | [elfin-40t.json](docs/benchmarks/2026-12-11-deepswe20-elfin-40t.json) | **11/20 (55.0%)** | 87.9% | 95.0% | 0/20 | 0 | 43.6m |
-| Pi（40 轮上限，12-11） | [pi-40t.json](docs/benchmarks/2026-12-11-deepswe20-pi-40t.json) | **5/20 (25.0%)** | 61.1% | 85.0% | 3/20 | 2 | 66.3m |
-| Elfin（不限轮次 900s，12-12 基线） | [unbounded.json](docs/benchmarks/2026-12-12-deepswe20-elfin-unbounded.json) | **11/20 (55.0%)** | 85.1% | 95.0% | 13/20 | 7 | 91.4m |
-| Elfin（不限轮次 900s，12-15 加固 v2） | [hardening-v2.json](docs/benchmarks/2026-12-15-deepswe20-elfin-hardening-v2.json) | **12/20 (60.0%)** | **98.6%** | **98.1%** | **18/20** | **2** | **68.2m** |
+| 同口径重放 / 原始运行 | 可核验快照 | Patch Resolved | 近似完整交付 | Mean F2P | P2P 覆盖 | 说明 |
+|---|---|---:|---:|---:|---:|---|
+| 12-12 基线补丁（统一判题器重放） | [replay-old.json](docs/benchmarks/2026-12-15-deepswe20-replay-old.json) | 12/20 (60.0%) | — | 98.76% | 1.61% (720/44,649) | 同尺子对照组 |
+| 12-15 v2 补丁（统一判题器重放） | [replay-v2.json](docs/benchmarks/2026-12-15-deepswe20-replay-v2.json) | 14/20 (70.0%) | — | 98.74% | 1.60% (716/44,649) | 胜/负 `4/2`，`p=0.6875`（持平） |
+| Elfin v2 原报（不限轮次 900s） | [hardening-v2.json](docs/benchmarks/2026-12-15-deepswe20-elfin-hardening-v2.json) | 12/20 (60.0%) | **9/20** | 98.58% | 1.60% (716/44,649) | 自然结束 18/20，超时 2（已解仍超时 2） |
 
-- **进展与已知瓶颈**：经压缩与收敛加固后，触发压缩的 12 题解决率由 5/12（41.7%）升至 **8/12（66.7%）**、超时由 7 题降至 2 题；详细逐题归因、剩余超时与未压缩队列波动说明见 [`docs/benchmarks/README.md`](docs/benchmarks/README.md)。
+- **已定位的三大工程瓶颈**：① 自测精度不足（末次编辑后绿灯 17/20，重放仅 12/17 通过，8/8 失败任务仍宣称完成）；② 端到端交付漏斗（自然结束+通过+Git 近似条件仅 9/20）；③ P2P 全量覆盖与跨版本固定尺子门禁；详见 [`docs/benchmarks/README.md`](docs/benchmarks/README.md)。
 
 ---
 
