@@ -340,9 +340,16 @@ fn cross_platform_policy_scanner_toolchain_bwrap_and_seatbelt_smoke() {
 }
 
 #[cfg(windows)]
+fn windows_appcontainer_test_gate() -> &'static tokio::sync::Mutex<()> {
+    static GATE: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    GATE.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+#[cfg(windows)]
 #[test]
 fn windows_appcontainer_blocks_secrets_outside_io_and_network_while_allowing_workspace_and_templates(
 ) {
+    let _gate = windows_appcontainer_test_gate().blocking_lock();
     let fixture = TestWorkspace::new("win_kernel");
     let extra_ro_dir = fixture.parent.join("extra_ro");
     create_private_dir_all(&extra_ro_dir).unwrap();
@@ -813,6 +820,7 @@ async fn tool_boundary_open_in_place_and_unconfined_contract() {
 
     #[cfg(windows)]
     {
+        let _gate = windows_appcontainer_test_gate().lock().await;
         let boundary =
             ToolBoundary::open_in_place(InPlaceSandboxConfig::new(fixture.workspace.clone()))
                 .await
@@ -829,6 +837,7 @@ async fn tool_boundary_open_in_place_and_unconfined_contract() {
 #[cfg(windows)]
 #[test]
 fn windows_appcontainer_protects_regular_file_git_worktree_readonly_and_cleans_extra_denies() {
+    let _gate = windows_appcontainer_test_gate().blocking_lock();
     let id = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
     let parent = std::env::temp_dir().join(format!(
         "elfin_p35_win_gitfile_{}_{}",
@@ -889,6 +898,7 @@ fn windows_appcontainer_protects_regular_file_git_worktree_readonly_and_cleans_e
 #[cfg(windows)]
 #[test]
 fn windows_acl_lease_refcounts_concurrent_handles_blocks_busy_cleanup_and_restores_on_last_drop() {
+    let _gate = windows_appcontainer_test_gate().blocking_lock();
     let fixture = TestWorkspace::new("win_acl_lease");
     let ws = &fixture.workspace;
     let git_dir = ws.join(".git");
@@ -983,6 +993,7 @@ fn windows_acl_lease_refcounts_concurrent_handles_blocks_busy_cleanup_and_restor
 #[cfg(windows)]
 #[test]
 fn windows_acl_restore_preserves_custom_explicit_ace_and_strips_inherited_oi_io_duplicate() {
+    let _gate = windows_appcontainer_test_gate().blocking_lock();
     let fixture = TestWorkspace::new("win_acl_inherit_flags");
     let ws = &fixture.workspace;
     let git_dir = ws.join(".git");
@@ -1060,6 +1071,7 @@ fn windows_acl_lease_child_holder_helper() {
 #[cfg(windows)]
 #[test]
 fn windows_acl_lease_recovers_cleanly_after_child_process_hard_kill() {
+    let _gate = windows_appcontainer_test_gate().blocking_lock();
     let fixture = TestWorkspace::new("win_acl_kill");
     let ws = &fixture.workspace;
     let git_dir = ws.join(".git");
