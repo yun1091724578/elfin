@@ -8,9 +8,20 @@ use super::path::{
     compose_cwd_path, match_sensitive_path_with_workspace, normalize_path_for_match,
 };
 use super::shell_lex::{
-    extract_shell_redirect_targets_with_forced, split_shell_subcommands_with_dialects,
+    extract_shell_redirect_targets_with_forced, split_shell_subcommands_with_dialects_checked,
     tokenize_shell_segment_with_dialect, ShellDialect,
 };
+
+use base64::Engine as _;
+use std::borrow::Cow;
+
+pub(super) const MAX_INTERPRETER_NESTING_DEPTH: u8 = 2;
+
+/// Inline script payload extracted from a nested shell interpreter invocation.
+pub(super) enum ExtractedShellPayload<'a> {
+    Inline(ShellDialect, Cow<'a, str>),
+    UnauditableEncoded(String),
+}
 
 fn normalize_cmd_base(raw_tok: &str) -> String {
     let stripped = raw_tok
@@ -210,10 +221,15 @@ pub(super) fn match_sensitive_arg_token(
             return Some(hit);
         }
     }
-    let stripped_redir = cleaned.trim_start_matches(['<', '>']);
-    if stripped_redir.len() < cleaned.len() {
-        if let Some(hit) = check_candidate(stripped_redir) {
-            return Some(hit);
+    let stripped_fd = cleaned.trim_start_matches(|c: char| c.is_ascii_digit());
+    let after_prefix = stripped_fd.strip_prefix('&').unwrap_or(stripped_fd);
+    let after_angles = after_prefix.trim_start_matches(['<', '>']);
+    if after_angles.len() < after_prefix.len() {
+        let target = after_angles.trim_start_matches(['&', '|']);
+        if !target.is_empty() {
+            if let Some(hit) = check_candidate(target) {
+                return Some(hit);
+            }
         }
     }
     if let Some((_, rhs)) = cleaned.split_once('=') {
@@ -373,41 +389,196 @@ pub(super) fn cmd_stem(raw_tok: &str) -> String {
         .to_string()
 }
 
-/// Extract inline script payloads passed to shell interpreters along with their target dialect
-/// (`sh -c` -> `Posix`, `cmd /c` -> `Cmd`, `pwsh -Command` -> `PowerShell`).
-pub(super) fn extract_shell_interpreter_payloads_with_dialect<'a>(
-    tokens: &'a [&'a str],
-) -> Vec<(ShellDialect, &'a str)> {
-    let idx = unwrap_launcher_prefix(tokens);
-    let Some(&cmd_tok) = tokens.get(idx) else {
-        return Vec::new();
-    };
-    let stem = cmd_stem(cmd_tok);
-    let dialect = match stem.as_str() {
-        "sh" | "bash" | "zsh" | "dash" | "ash" | "ksh" => ShellDialect::Posix,
-        "cmd" => ShellDialect::Cmd,
-        "powershell" | "pwsh" => ShellDialect::PowerShell,
-        _ => return Vec::new(),
-    };
-    let mut payloads = Vec::new();
-    let rest = &tokens[idx + 1..];
+fn decode_powershell_encoded_command(raw: &str) -> Result<String, String> {
+    let cleaned = raw.trim().trim_matches(['"', '\'']).trim();
+    if cleaned.is_empty() {
+        return Err("empty PowerShell -EncodedCommand payload".to_string());
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(cleaned)
+        .map_err(|_| "invalid Base64 in PowerShell -EncodedCommand payload".to_string())?;
+    let (pairs, rem) = bytes.as_chunks::<2>();
+    if pairs.is_empty() || !rem.is_empty() {
+        return Err("odd or empty UTF-16LE byte length in PowerShell -EncodedCommand".to_string());
+    }
+    let u16s: Vec<u16> = pairs
+        .iter()
+        .map(|&chunk| u16::from_le_bytes(chunk))
+        .collect();
+    String::from_utf16(&u16s)
+        .map_err(|_| "invalid UTF-16LE sequence in PowerShell -EncodedCommand".to_string())
+}
+
+fn join_tail_payload<'a>(tail: &'a [&'a str]) -> Option<Cow<'a, str>> {
+    match tail {
+        [] => None,
+        [single] => Some(Cow::Borrowed(single)),
+        many => Some(Cow::Owned(many.join(" "))),
+    }
+}
+
+fn is_ps_flag_prefix(norm_flag: &str, full: &str, min_len: usize) -> bool {
+    norm_flag.len() >= min_len && full.starts_with(norm_flag)
+}
+
+fn extract_posix_interpreter_payload<'a>(rest: &'a [&'a str]) -> Option<ExtractedShellPayload<'a>> {
+    let mut i = 0usize;
+    let mut saw_c = false;
+    while i < rest.len() {
+        let raw = rest[i];
+        if matches!(raw, "--" | "-" | "+") {
+            i += 1;
+            break;
+        }
+        if raw.starts_with("--") {
+            if matches!(raw, "--rcfile" | "--init-file") {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if (raw.starts_with('-') || raw.starts_with('+'))
+            && raw.len() >= 2
+            && raw[1..].bytes().all(|b| b.is_ascii_alphabetic())
+        {
+            let flags = &raw[1..];
+            if raw.starts_with('-') && flags.contains('c') {
+                saw_c = true;
+            }
+            if flags.ends_with('o') {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        break;
+    }
+    if saw_c {
+        rest.get(i).map(|&payload| {
+            ExtractedShellPayload::Inline(ShellDialect::Posix, Cow::Borrowed(payload))
+        })
+    } else {
+        None
+    }
+}
+
+fn extract_cmd_interpreter_payload<'a>(rest: &'a [&'a str]) -> Option<ExtractedShellPayload<'a>> {
     let mut i = 0usize;
     while i < rest.len() {
-        let flag = rest[i].to_ascii_lowercase();
-        let is_payload_flag = matches!(
-            flag.as_str(),
-            "-c" | "-lc" | "/c" | "/k" | "-command" | "-comm" | "-e"
-        );
-        if is_payload_flag {
-            if let Some(&payload) = rest.get(i + 1) {
-                payloads.push((dialect, payload));
+        let raw = rest[i];
+        let lower = raw.to_ascii_lowercase();
+        if matches!(lower.as_str(), "/c" | "/k") {
+            return join_tail_payload(&rest[i + 1..])
+                .map(|p| ExtractedShellPayload::Inline(ShellDialect::Cmd, p));
+        }
+        if (lower.starts_with("/c") || lower.starts_with("/k")) && raw.len() > 2 {
+            let head = &raw[2..];
+            let payload = if i + 1 < rest.len() {
+                let mut joined = head.to_string();
+                for tok in &rest[i + 1..] {
+                    joined.push(' ');
+                    joined.push_str(tok);
+                }
+                Cow::Owned(joined)
+            } else {
+                Cow::Borrowed(head)
+            };
+            return Some(ExtractedShellPayload::Inline(ShellDialect::Cmd, payload));
+        }
+        if lower.starts_with('/') {
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    None
+}
+
+fn extract_powershell_interpreter_payload<'a>(
+    rest: &'a [&'a str],
+) -> Option<ExtractedShellPayload<'a>> {
+    let mut i = 0usize;
+    while i < rest.len() {
+        let raw = rest[i];
+        let lower = raw.to_ascii_lowercase();
+        if lower == "--" {
+            break;
+        }
+        let norm_owned: String;
+        let norm_flag: &str = if lower.starts_with('-') {
+            lower.as_str()
+        } else if let Some(after_slash) = lower.strip_prefix('/') {
+            if after_slash.is_empty() || after_slash.contains('/') {
+                break;
             }
+            norm_owned = format!("-{after_slash}");
+            norm_owned.as_str()
+        } else {
+            break;
+        };
+
+        if is_ps_flag_prefix(norm_flag, "-file", 2) {
+            break;
+        }
+        if norm_flag == "-ec" || is_ps_flag_prefix(norm_flag, "-encodedcommand", 2) {
+            return Some(match rest.get(i + 1) {
+                Some(&payload) => match decode_powershell_encoded_command(payload) {
+                    Ok(decoded) => {
+                        ExtractedShellPayload::Inline(ShellDialect::PowerShell, Cow::Owned(decoded))
+                    }
+                    Err(reason) => ExtractedShellPayload::UnauditableEncoded(reason),
+                },
+                None => ExtractedShellPayload::UnauditableEncoded(
+                    "missing PowerShell -EncodedCommand payload".to_string(),
+                ),
+            });
+        }
+        if is_ps_flag_prefix(norm_flag, "-command", 2) {
+            return join_tail_payload(&rest[i + 1..])
+                .map(|p| ExtractedShellPayload::Inline(ShellDialect::PowerShell, p));
+        }
+        let takes_value = norm_flag == "-ep"
+            || norm_flag == "-wd"
+            || norm_flag == "-if"
+            || norm_flag == "-of"
+            || norm_flag == "-w"
+            || is_ps_flag_prefix(norm_flag, "-executionpolicy", 3)
+            || is_ps_flag_prefix(norm_flag, "-workingdirectory", 3)
+            || is_ps_flag_prefix(norm_flag, "-inputformat", 3)
+            || is_ps_flag_prefix(norm_flag, "-outputformat", 3)
+            || is_ps_flag_prefix(norm_flag, "-windowstyle", 3)
+            || is_ps_flag_prefix(norm_flag, "-settingsfile", 3)
+            || is_ps_flag_prefix(norm_flag, "-configurationname", 3)
+            || is_ps_flag_prefix(norm_flag, "-custompipename", 3)
+            || is_ps_flag_prefix(norm_flag, "-version", 2);
+        if takes_value {
             i += 2;
             continue;
         }
         i += 1;
     }
-    payloads
+    None
+}
+
+/// Extract the single inline script payload passed to a shell interpreter using dialect-accurate
+/// CLI option state machines (`sh -c -e`/`bash -c --` -> `Posix`, `cmd /c ...` -> `Cmd`,
+/// `pwsh -Command ...`/`powershell /ec <b64>` -> `PowerShell`), stopping option parsing once a
+/// payload or `-File`/`--` boundary is reached so downstream arguments are never misclassified.
+pub(super) fn extract_shell_interpreter_payload_with_dialect<'a>(
+    tokens: &'a [&'a str],
+) -> Option<ExtractedShellPayload<'a>> {
+    let idx = unwrap_launcher_prefix(tokens);
+    let &cmd_tok = tokens.get(idx)?;
+    let stem = cmd_stem(cmd_tok);
+    let rest = &tokens[idx + 1..];
+    match stem.as_str() {
+        "sh" | "bash" | "zsh" | "dash" | "ash" | "ksh" => extract_posix_interpreter_payload(rest),
+        "cmd" => extract_cmd_interpreter_payload(rest),
+        "powershell" | "pwsh" => extract_powershell_interpreter_payload(rest),
+        _ => None,
+    }
 }
 
 /// Match tokenized command against a tokenized `command_prefix`.
@@ -464,16 +635,26 @@ pub(crate) fn check_hard_deny_direct_argv(
     {
         return Some(hit);
     }
-    for (dialect, payload) in extract_shell_interpreter_payloads_with_dialect(&tokens) {
-        if let Some(hit) = check_hard_deny_shell_payload(
-            payload,
-            cwd,
-            extra_deny_paths,
-            workspace_root,
-            Some(dialect),
-            0,
-        ) {
-            return Some(hit);
+    if let Some(payload) = extract_shell_interpreter_payload_with_dialect(&tokens) {
+        match payload {
+            ExtractedShellPayload::Inline(dialect, text) => {
+                if let Some(hit) = check_hard_deny_shell_payload(
+                    text.as_ref(),
+                    cwd,
+                    extra_deny_paths,
+                    workspace_root,
+                    Some(dialect),
+                    0,
+                ) {
+                    return Some(hit);
+                }
+            }
+            ExtractedShellPayload::UnauditableEncoded(reason) => {
+                return Some((
+                    "hard_deny.shell".to_string(),
+                    format!("refusing un-auditable encoded shell command: {reason}"),
+                ));
+            }
         }
     }
     None
@@ -502,17 +683,23 @@ fn is_ps_download_head(head_stem: &str) -> bool {
 }
 
 fn token_contains_ps_download(tok: &str) -> bool {
-    let trimmed = tok
-        .trim_matches(|c| matches!(c, '(' | ')' | '{' | '}' | '$' | ';'))
-        .to_ascii_lowercase();
-    matches!(
-        trimmed.as_str(),
-        "irm" | "iwr" | "invoke-restmethod" | "invoke-webrequest"
-    ) || trimmed.starts_with("irm(")
-        || trimmed.starts_with("iwr(")
-        || trimmed.contains("invoke-restmethod")
-        || trimmed.contains("invoke-webrequest")
-        || trimmed.contains("downloadstring")
+    let lower = tok.to_ascii_lowercase();
+    if lower.contains("invoke-restmethod")
+        || lower.contains("invoke-webrequest")
+        || lower.contains("downloadstring")
+        || lower.contains("downloadfile")
+        || lower.contains("downloaddata")
+    {
+        return true;
+    }
+    lower
+        .split(|c: char| {
+            matches!(
+                c,
+                '(' | ')' | '{' | '}' | '$' | ';' | '|' | '&' | ',' | '"' | '\''
+            )
+        })
+        .any(|part| matches!(part, "irm" | "iwr" | "curl" | "wget"))
 }
 
 fn check_hard_deny_shell_payload(
@@ -523,8 +710,13 @@ fn check_hard_deny_shell_payload(
     forced_dialect: Option<ShellDialect>,
     depth: u8,
 ) -> Option<(String, String)> {
-    if depth > 2 {
-        return None;
+    if depth > MAX_INTERPRETER_NESTING_DEPTH {
+        return Some((
+            "hard_deny.shell".to_string(),
+            format!(
+                "nested shell interpreter depth exceeds hard-deny audit limit ({MAX_INTERPRETER_NESTING_DEPTH}); refusing un-auditable nested payload"
+            ),
+        ));
     }
     for target in extract_shell_redirect_targets_with_forced(command, forced_dialect) {
         if let Some(hit) =
@@ -544,7 +736,15 @@ fn check_hard_deny_shell_payload(
         }
     }
 
-    let segments = split_shell_subcommands_with_dialects(command, forced_dialect);
+    let (segments, substitution_depth_exceeded) =
+        split_shell_subcommands_with_dialects_checked(command, forced_dialect);
+    if substitution_depth_exceeded {
+        return Some((
+            "hard_deny.shell".to_string(),
+            "shell command-substitution nesting exceeds hard-deny audit limit; refusing un-auditable payload"
+                .to_string(),
+        ));
+    }
     let tokenized: Vec<Vec<String>> = segments
         .iter()
         .map(|(dialect, seg)| tokenize_shell_segment_with_dialect(seg, *dialect))
@@ -605,17 +805,26 @@ fn check_hard_deny_shell_payload(
         {
             return Some(hit);
         }
-        for (inner_dialect, payload) in extract_shell_interpreter_payloads_with_dialect(&token_refs)
-        {
-            if let Some(hit) = check_hard_deny_shell_payload(
-                payload,
-                cwd,
-                extra_deny_paths,
-                workspace_root,
-                Some(inner_dialect),
-                depth + 1,
-            ) {
-                return Some(hit);
+        if let Some(payload) = extract_shell_interpreter_payload_with_dialect(&token_refs) {
+            match payload {
+                ExtractedShellPayload::Inline(inner_dialect, text) => {
+                    if let Some(hit) = check_hard_deny_shell_payload(
+                        text.as_ref(),
+                        cwd,
+                        extra_deny_paths,
+                        workspace_root,
+                        Some(inner_dialect),
+                        depth + 1,
+                    ) {
+                        return Some(hit);
+                    }
+                }
+                ExtractedShellPayload::UnauditableEncoded(reason) => {
+                    return Some((
+                        "hard_deny.shell".to_string(),
+                        format!("refusing un-auditable encoded shell command: {reason}"),
+                    ));
+                }
             }
         }
     }
@@ -632,6 +841,8 @@ const DOWNLOAD_EXEC_INTERPRETER_SINKS: &[&str] = &[
     "fish",
     "pwsh",
     "powershell",
+    "iex",
+    "invoke-expression",
     "cmd",
     "python",
     "python3",

@@ -112,32 +112,46 @@ pub(super) fn is_inert_single_shell_command(command: &str) -> bool {
     first != "." && !first.starts_with('@')
 }
 
+pub(super) const MAX_SHELL_SUBSTITUTION_DEPTH: usize = 8;
+
 /// Split a shell command into compound sub-command segments on unquoted POSIX shell control
 /// operators (`&&`, `||`, `;`, `|`, `&`, `\n`), extracting inline command substitutions.
 pub fn split_shell_subcommands(command: &str) -> Vec<String> {
-    split_shell_subcommands_with_dialect(command, ShellDialect::Posix)
+    split_shell_subcommands_with_dialect_bounded(command, ShellDialect::Posix, 0).0
 }
 
-/// Split a shell command across all applicable OS shell dialects (`Posix`, `Cmd`, `PowerShell`)
-/// so Deny / Ask / Hard-Deny rules inspect every dialect-specific split.
-pub(super) fn split_shell_subcommands_with_dialects(
+/// Dialect-aware shell subcommand splitter that ALSO reports `depth_exceeded = true` when
+/// command-substitution nesting exceeds [`MAX_SHELL_SUBSTITUTION_DEPTH`] so security callers
+/// fail closed instead of silently truncating un-auditable nested payloads.
+pub(super) fn split_shell_subcommands_with_dialects_checked(
     command: &str,
     forced: Option<ShellDialect>,
-) -> Vec<(ShellDialect, String)> {
+) -> (Vec<(ShellDialect, String)>, bool) {
     let mut out: Vec<(ShellDialect, String)> = Vec::new();
+    let mut depth_exceeded = false;
     for dialect in active_dialects(command, forced) {
-        for seg in split_shell_subcommands_with_dialect(command, dialect) {
+        let (segs, exceeded) = split_shell_subcommands_with_dialect_bounded(command, dialect, 0);
+        depth_exceeded |= exceeded;
+        for seg in segs {
             if !out.iter().any(|(d, s)| *d == dialect && s == &seg) {
                 out.push((dialect, seg));
             }
         }
     }
-    out
+    (out, depth_exceeded)
 }
 
-fn split_shell_subcommands_with_dialect(command: &str, dialect: ShellDialect) -> Vec<String> {
+fn split_shell_subcommands_with_dialect_bounded(
+    command: &str,
+    dialect: ShellDialect,
+    rec_depth: usize,
+) -> (Vec<String>, bool) {
+    if rec_depth > MAX_SHELL_SUBSTITUTION_DEPTH {
+        return (Vec::new(), true);
+    }
     let mut segments = Vec::new();
     let mut current = String::new();
+    let mut depth_exceeded = false;
     let chars: Vec<char> = command.chars().collect();
     let mut i = 0usize;
     let mut in_single = false;
@@ -187,12 +201,12 @@ fn split_shell_subcommands_with_dialect(command: &str, dialect: ShellDialect) ->
             continue;
         }
         if dialect != ShellDialect::Cmd && ch == '$' && i + 1 < chars.len() && chars[i + 1] == '(' {
-            let mut depth = 1usize;
+            let mut paren_depth = 1usize;
             let mut j = i + 2;
             let mut inner = String::new();
             let mut sub_single = false;
             let mut sub_double = false;
-            while j < chars.len() && depth > 0 {
+            while j < chars.len() && paren_depth > 0 {
                 let c = chars[j];
                 if sub_single {
                     if c == '\'' {
@@ -223,11 +237,11 @@ fn split_shell_subcommands_with_dialect(command: &str, dialect: ShellDialect) ->
                     continue;
                 }
                 if !sub_double && c == '(' {
-                    depth += 1;
+                    paren_depth += 1;
                     inner.push('(');
                 } else if !sub_double && c == ')' {
-                    depth -= 1;
-                    if depth > 0 {
+                    paren_depth -= 1;
+                    if paren_depth > 0 {
                         inner.push(')');
                     }
                 } else {
@@ -235,9 +249,10 @@ fn split_shell_subcommands_with_dialect(command: &str, dialect: ShellDialect) ->
                 }
                 j += 1;
             }
-            for sub in split_shell_subcommands_with_dialect(&inner, dialect) {
-                segments.push(sub);
-            }
+            let (subs, exceeded) =
+                split_shell_subcommands_with_dialect_bounded(&inner, dialect, rec_depth + 1);
+            depth_exceeded |= exceeded;
+            segments.extend(subs);
             current.push(' ');
             i = j;
             continue;
@@ -245,13 +260,29 @@ fn split_shell_subcommands_with_dialect(command: &str, dialect: ShellDialect) ->
         if dialect == ShellDialect::Posix && ch == '`' {
             let mut j = i + 1;
             let mut inner = String::new();
-            while j < chars.len() && chars[j] != '`' {
-                inner.push(chars[j]);
+            while j < chars.len() {
+                let c = chars[j];
+                if c == '\\' && j + 1 < chars.len() {
+                    let next = chars[j + 1];
+                    if matches!(next, '`' | '\\' | '$') || (in_double && next == '"') {
+                        inner.push(next);
+                        j += 2;
+                        continue;
+                    }
+                }
+                if c == '`' {
+                    break;
+                }
+                inner.push(c);
                 j += 1;
             }
-            for sub in split_shell_subcommands_with_dialect(&inner, ShellDialect::Posix) {
-                segments.push(sub);
-            }
+            let (subs, exceeded) = split_shell_subcommands_with_dialect_bounded(
+                &inner,
+                ShellDialect::Posix,
+                rec_depth + 1,
+            );
+            depth_exceeded |= exceeded;
+            segments.extend(subs);
             current.push(' ');
             i = if j < chars.len() { j + 1 } else { j };
             continue;
@@ -278,16 +309,19 @@ fn split_shell_subcommands_with_dialect(command: &str, dialect: ShellDialect) ->
                 }
             }
             if ch == '|' {
-                push_trimmed(&mut segments, &mut current);
-                i += 1;
-                continue;
+                let prev = current.chars().last();
+                if prev != Some('>') {
+                    push_trimmed(&mut segments, &mut current);
+                    i += 1;
+                    continue;
+                }
             }
         }
         current.push(ch);
         i += 1;
     }
     push_trimmed(&mut segments, &mut current);
-    segments
+    (segments, depth_exceeded)
 }
 
 fn push_trimmed(out: &mut Vec<String>, buf: &mut String) {
@@ -312,6 +346,16 @@ pub(super) fn extract_shell_redirect_targets_with_forced(
     let mut out = Vec::new();
     for dialect in active_dialects(command, forced) {
         for t in extract_shell_redirect_targets_with_dialect(command, dialect) {
+            if !out.contains(&t) {
+                out.push(t);
+            }
+        }
+    }
+    // Also inspect every extracted subcommand segment (including `$(...)` and backticks nested
+    // inside double quotes such as `echo "$(echo SECRET 1>>.env)"` or `echo "$(cat 0<.env)"`).
+    let (segments, _) = split_shell_subcommands_with_dialects_checked(command, forced);
+    for (dialect, seg) in segments {
+        for t in extract_shell_redirect_targets_with_dialect(&seg, dialect) {
             if !out.contains(&t) {
                 out.push(t);
             }
@@ -373,15 +417,25 @@ fn extract_shell_redirect_targets_with_dialect(
                 }
                 continue;
             }
-            if !is_input && i < chars.len() && chars[i] == '>' {
+            if is_input && i < chars.len() && chars[i] == '>' {
+                // POSIX read-write redirection `<>file`
+                i += 1;
+            } else if !is_input && i < chars.len() && matches!(chars[i], '>' | '|') {
+                // Append `>>` or POSIX noclobber `>|`
                 i += 1;
             }
             if i < chars.len() && chars[i] == '&' {
-                i += 1;
-                while i < chars.len() && chars[i].is_ascii_digit() {
+                let next = chars.get(i + 1).copied();
+                if next.is_some_and(|c| c.is_ascii_digit() || c == '-') {
                     i += 1;
+                    while i < chars.len() && (chars[i].is_ascii_digit() || chars[i] == '-') {
+                        i += 1;
+                    }
+                    continue;
                 }
-                continue;
+                // Bash/Zsh `>&word` (where `word` does not start with a digit or `-`) redirects
+                // stdout+stderr to the file `word`, so advance past `&` and extract the target.
+                i += 1;
             }
             while i < chars.len() && chars[i].is_whitespace() {
                 i += 1;

@@ -26,12 +26,13 @@ use path::{
 use serde_json::Value;
 use shell::{
     check_hard_deny_direct_argv, check_hard_deny_shell_command,
-    extract_shell_interpreter_payloads_with_dialect, matches_command_prefix_tokens,
+    extract_shell_interpreter_payload_with_dialect, matches_command_prefix_tokens,
+    ExtractedShellPayload, MAX_INTERPRETER_NESTING_DEPTH,
 };
 use shell_lex::{
-    extract_shell_argv, is_inert_single_shell_command, split_shell_subcommands_with_dialects,
-    strip_trailing_fd_dup, tokenize_shell_segment, tokenize_shell_segment_with_dialect,
-    ShellDialect,
+    extract_shell_argv, is_inert_single_shell_command,
+    split_shell_subcommands_with_dialects_checked, strip_trailing_fd_dup, tokenize_shell_segment,
+    tokenize_shell_segment_with_dialect, ShellDialect,
 };
 
 /// Check non-bypassable Hard Deny rules (sensitive paths + destructive/privilege-escalating shell
@@ -420,11 +421,22 @@ pub fn rule_matches_with_workspace(
                     return true;
                 }
                 if !is_allow {
-                    for (dialect, payload) in
-                        extract_shell_interpreter_payloads_with_dialect(&tokens)
-                    {
-                        if shell_payload_matches_prefix_any(payload, &want, Some(dialect), 0) {
-                            return true;
+                    if let Some(payload) = extract_shell_interpreter_payload_with_dialect(&tokens) {
+                        match payload {
+                            ExtractedShellPayload::Inline(dialect, text) => {
+                                if shell_payload_matches_prefix_any(
+                                    text.as_ref(),
+                                    &want,
+                                    Some(dialect),
+                                    0,
+                                    true,
+                                ) {
+                                    return true;
+                                }
+                            }
+                            ExtractedShellPayload::UnauditableEncoded(_) => {
+                                return true;
+                            }
                         }
                     }
                 }
@@ -444,7 +456,7 @@ pub fn rule_matches_with_workspace(
                 matches_command_prefix_tokens(&refs, &want, false)
             }
         } else {
-            shell_payload_matches_prefix_any(cmd, &want, None, 0)
+            shell_payload_matches_prefix_any(cmd, &want, None, 0, true)
         };
         if !matched {
             return false;
@@ -458,19 +470,40 @@ fn shell_payload_matches_prefix_any(
     want: &[&str],
     forced_dialect: Option<ShellDialect>,
     depth: u8,
+    fail_closed_on_depth: bool,
 ) -> bool {
-    if depth > 2 {
-        return false;
+    if depth > MAX_INTERPRETER_NESTING_DEPTH {
+        return fail_closed_on_depth;
     }
-    for (dialect, seg) in split_shell_subcommands_with_dialects(command, forced_dialect) {
+    let (segments, depth_exceeded) =
+        split_shell_subcommands_with_dialects_checked(command, forced_dialect);
+    if depth_exceeded {
+        return fail_closed_on_depth;
+    }
+    for (dialect, seg) in segments {
         let toks = tokenize_shell_segment_with_dialect(&seg, dialect);
         let refs: Vec<&str> = toks.iter().map(String::as_str).collect();
         if matches_command_prefix_tokens(&refs, want, true) {
             return true;
         }
-        for (inner_dialect, payload) in extract_shell_interpreter_payloads_with_dialect(&refs) {
-            if shell_payload_matches_prefix_any(payload, want, Some(inner_dialect), depth + 1) {
-                return true;
+        if let Some(payload) = extract_shell_interpreter_payload_with_dialect(&refs) {
+            match payload {
+                ExtractedShellPayload::Inline(inner_dialect, text) => {
+                    if shell_payload_matches_prefix_any(
+                        text.as_ref(),
+                        want,
+                        Some(inner_dialect),
+                        depth + 1,
+                        fail_closed_on_depth,
+                    ) {
+                        return true;
+                    }
+                }
+                ExtractedShellPayload::UnauditableEncoded(_) => {
+                    if fail_closed_on_depth {
+                        return true;
+                    }
+                }
             }
         }
     }
