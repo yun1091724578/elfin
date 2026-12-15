@@ -37,7 +37,7 @@ cargo build --release --locked -p elfin-tools --bin elfin-tools-worker
 
 ## 3. Windows 候选包与升级
 
-在源码目录使用 `elfin.cmd` 时，启动器会先用锁定依赖增量构建 release 版 CLI 与工具进程，构建失败即停止。日常使用可直接解压发布包，将 `elfin.exe` 与 `elfin-tools-worker.exe` 放在同一目录，运行 `elfin.exe --version` 验证版本。
+在源码目录使用 `elfin.cmd` 时，启动器默认使用锁定依赖（本地缓存预热后自动追加 `--offline`）增量构建 `dev` 版 CLI 并实时输出构建进度，仅在传入 `--isolate-tools` / `--sandbox-root`（或设置 `ELFIN_BUILD_WORKER=1`）时顺带构建工具子进程；如需 release 构建可设置 `ELFIN_BUILD_PROFILE=release`，已构建完成时可设置 `ELFIN_NO_BUILD=1` 跳过 Cargo 直接启动。日常使用可直接解压发布包，将 `elfin.exe` 与 `elfin-tools-worker.exe` 放在同一目录，运行 `elfin.exe --version` 验证版本。
 
 升级时解压到新目录再切换启动路径，保留旧目录以便回退。沿用原工作区与会话目录时，请先备份会话再用 `--resume` 验证（注意该选项会发起模型调用，后续每个 `-p` 也会分别发起请求）。
 
