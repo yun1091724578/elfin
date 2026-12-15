@@ -77,6 +77,9 @@ pub struct WindowsInPlaceBackend {
     scanner: SensitivePathScanner,
     scan_truncated: AtomicBool,
     acl_lease: Option<WorkspaceAclLease>,
+    runtime_roots: Vec<PathBuf>,
+    snapshots: std::sync::OnceLock<Option<super::windows_runtime::Snapshot>>,
+    worker: std::sync::OnceLock<PathBuf>,
 }
 
 impl WindowsInPlaceBackend {
@@ -137,12 +140,17 @@ impl WindowsInPlaceBackend {
             &config.extra_deny_paths,
             true,
         );
-        let toolchain_targets = select_toolchain_rx_targets(
-            &discovered_toolchains,
-            sid.as_psid(),
-            scanner.policy(),
-            true,
-        );
+        let ordinary: Vec<_> = discovered_toolchains
+            .iter()
+            .filter(|root| {
+                !super::windows_runtime::installation(root)
+                    && !super::windows_runtime::git_shim(root)
+                    && !root.ends_with("Programs/Python")
+            })
+            .cloned()
+            .collect();
+        let toolchain_targets =
+            select_toolchain_rx_targets(&ordinary, sid.as_psid(), scanner.policy(), true);
         let explicit_read_targets = if !config.extra_read_dirs.is_empty() {
             let home = user_home_dir();
             let explicit_reads = ToolchainDiscovery::sanitize_extra_read_dirs(
@@ -208,7 +216,39 @@ impl WindowsInPlaceBackend {
             scanner,
             scan_truncated: AtomicBool::new(scan.truncated),
             acl_lease: Some(acl_lease),
+            runtime_roots: discovered_toolchains
+                .into_iter()
+                .filter(|root| {
+                    !toolchain_targets
+                        .iter()
+                        .chain(&explicit_read_targets)
+                        .any(|p| root.starts_with(p))
+                })
+                .collect(),
+            snapshots: std::sync::OnceLock::new(),
+            worker: std::sync::OnceLock::new(),
         })
+    }
+
+    fn runtime(&self) -> super::windows_runtime::Runtime<'_> {
+        super::windows_runtime::Runtime {
+            sid: self.sid.as_psid(),
+            workspace: &self.canonical_workspace,
+            policy: self.scanner.policy(),
+            roots: &self.runtime_roots,
+            deny: &self.config.extra_deny_paths,
+            worker: &self.worker,
+            snapshots: &self.snapshots,
+            temp: &self.private_tmp,
+        }
+    }
+
+    pub(super) fn allow_worker(&self, worker: &Path) -> io::Result<()> {
+        self.runtime().allow_worker(worker)
+    }
+
+    pub(super) fn verification_parent(&self) -> &Path {
+        &self.private_tmp
     }
 
     pub fn canonical_workspace(&self) -> &Path {
@@ -315,6 +355,7 @@ impl WindowsInPlaceBackend {
         &self,
         cmd: &Command,
         stdio: Option<ShellStdio>,
+        verification: Option<&Path>,
         policy: &SandboxPolicy,
         limits: JobLimits,
     ) -> io::Result<(ManagedChild, SandboxCapabilities)> {
@@ -323,11 +364,19 @@ impl WindowsInPlaceBackend {
             .validate_against(caps)
             .map_err(|e| io::Error::new(io::ErrorKind::Unsupported, e))?;
 
-        let cwd = resolve_sandbox_cwd(cmd, &self.canonical_workspace)?;
+        let cwd = match verification {
+            None => resolve_sandbox_cwd(cmd, &self.canonical_workspace)?,
+            Some(root) => super::windows_runtime::verification_cwd(cmd, &self.private_tmp, root)?,
+        };
         let sid = self.sid.as_psid();
         let fast_git =
             check_pending_git_carveout(&self.canonical_workspace, sid, self.scanner.policy())?;
-        let scan = self.scanner.scan(&self.canonical_workspace)?;
+        let mut scan = self.scanner.scan(&self.canonical_workspace)?;
+        if let Some(root) = verification {
+            let extra = self.scanner.scan(root)?;
+            scan.targets.extend(extra.targets);
+            scan.truncated |= extra.truncated;
+        }
         self.scan_truncated.store(scan.truncated, Ordering::Relaxed);
         let fast_denies = collect_pending_deny_targets(&scan.targets, sid)?;
         if fast_git.is_some() || !fast_denies.is_empty() {
@@ -370,6 +419,7 @@ impl WindowsInPlaceBackend {
         apply_host_injected_env(&mut env_pairs, &self.config.proxy_env_vars);
         ensure_appcontainer_local_app_data(&mut env_pairs, self.sid.as_psid())?;
         let exe = resolve_windows_executable(cmd.get_program(), &env_pairs)?;
+        let exe = self.runtime().prepare_runtime(exe, cmd, &mut env_pairs);
         let suspended = create_appcontainer_process(AppContainerLaunchParams {
             sid: Arc::clone(&self.sid),
             network_mode: &self.config.network_mode,

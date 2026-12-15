@@ -5,6 +5,12 @@ use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 use std::process::Command;
 
+pub const WORKER_BINARY_NAME: &str = if cfg!(windows) {
+    "elfin-tools-worker.exe"
+} else {
+    "elfin-tools-worker"
+};
+
 pub const DEFAULT_MAX_FILE_BYTES: usize = 2 * 1024 * 1024;
 pub const DEFAULT_MAX_READ_LINES: usize = 500;
 pub const DEFAULT_MAX_SEARCH_RESULTS: usize = 100;

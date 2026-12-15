@@ -13,6 +13,8 @@ mod windows;
 pub(crate) mod windows_acl;
 #[cfg(windows)]
 mod windows_acl_plan;
+#[cfg(windows)]
+mod windows_runtime;
 
 pub use config::{
     parse_loopback_listen_addr, InPlaceSandboxConfig, DEFAULT_INPLACE_MAX_PROCESSES,
@@ -111,6 +113,12 @@ impl InPlaceWorkspaceSandbox {
         }
     }
 
+    #[cfg(windows)]
+    pub(crate) fn allow_worker(&self, worker: &Path) -> std::io::Result<()> {
+        let PlatformBackend::Windows(b) = &self.backend;
+        b.allow_worker(worker)
+    }
+
     pub fn workspace_root(&self) -> &Path {
         match &self.backend {
             #[cfg(windows)]
@@ -171,12 +179,15 @@ impl InPlaceWorkspaceSandbox {
         &self,
         cmd: &Command,
         stdio: Option<ShellStdio>,
+        #[cfg(windows)] verification: Option<&Path>,
         policy: &SandboxPolicy,
         limits: JobLimits,
     ) -> io::Result<(ManagedChild, SandboxCapabilities)> {
         match &self.backend {
             #[cfg(windows)]
-            PlatformBackend::Windows(b) => b.launch_child_suspended(cmd, stdio, policy, limits),
+            PlatformBackend::Windows(b) => {
+                b.launch_child_suspended(cmd, stdio, verification, policy, limits)
+            }
             #[cfg(target_os = "linux")]
             PlatformBackend::Linux(b) => b.launch_child(cmd, stdio, policy, limits),
             #[cfg(target_os = "macos")]
@@ -236,7 +247,14 @@ impl ProcessLauncher for InPlaceWorkspaceSandbox {
         policy: &SandboxPolicy,
         limits: JobLimits,
     ) -> io::Result<(ManagedChild, SandboxCapabilities)> {
-        self.launch_with_stdio(cmd, None, policy, limits)
+        self.launch_with_stdio(
+            cmd,
+            None,
+            #[cfg(windows)]
+            None,
+            policy,
+            limits,
+        )
     }
 }
 
@@ -246,6 +264,8 @@ impl ProcessLauncher for InPlaceWorkspaceSandbox {
 struct ShellStdioAdapter<'a> {
     sandbox: &'a InPlaceWorkspaceSandbox,
     stdio: SyncMutex<Option<ShellStdio>>,
+    #[cfg(windows)]
+    verification: Option<&'a Path>,
 }
 
 impl ProcessLauncher for ShellStdioAdapter<'_> {
@@ -271,11 +291,40 @@ impl ProcessLauncher for ShellStdioAdapter<'_> {
         limits: JobLimits,
     ) -> io::Result<(ManagedChild, SandboxCapabilities)> {
         let stdio = self.stdio.lock().take();
-        self.sandbox.launch_with_stdio(cmd, stdio, policy, limits)
+        self.sandbox.launch_with_stdio(
+            cmd,
+            stdio,
+            #[cfg(windows)]
+            self.verification,
+            policy,
+            limits,
+        )
     }
 }
 
 impl ShellSandboxLauncher for InPlaceWorkspaceSandbox {
+    #[cfg(windows)]
+    fn verification_parent(&self) -> Option<std::path::PathBuf> {
+        let PlatformBackend::Windows(b) = &self.backend;
+        Some(b.verification_parent().to_owned())
+    }
+    #[cfg(windows)]
+    fn spawn_verification(
+        &self,
+        cmd: &mut Command,
+        stdio: ShellStdio,
+        policy: &SandboxPolicy,
+        limits: &JobLimits,
+        root: &Path,
+    ) -> io::Result<ManagedChild> {
+        let adapter = ShellStdioAdapter {
+            sandbox: self,
+            stdio: SyncMutex::new(Some(stdio)),
+            verification: Some(root),
+        };
+        launch_managed(cmd, &adapter, policy, *limits).map(|(child, _)| child)
+    }
+
     fn spawn_shell(
         &self,
         cmd: &mut Command,
@@ -286,6 +335,8 @@ impl ShellSandboxLauncher for InPlaceWorkspaceSandbox {
         let adapter = ShellStdioAdapter {
             sandbox: self,
             stdio: SyncMutex::new(Some(stdio)),
+            #[cfg(windows)]
+            verification: None,
         };
         launch_managed(cmd, &adapter, policy, *limits).map(|(child, _)| child)
     }

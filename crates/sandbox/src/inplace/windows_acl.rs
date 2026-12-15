@@ -1045,3 +1045,49 @@ fn dacl_has_explicit_deny(dacl: *const ACL, sid: PSID, required_inherit: u8) -> 
     }
     false
 }
+
+pub(super) fn single_link_file(file: &std::fs::File) -> bool {
+    file_identity(file).is_some_and(|(_, links)| links == 1)
+}
+
+/// Match the volume and file index, never just the number of directory entries.
+pub(super) fn file_identity(file: &std::fs::File) -> Option<([u32; 3], u32)> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+    };
+    // SAFETY: the file owns the handle through this call. Read the output only on success.
+    unsafe {
+        let mut info: BY_HANDLE_FILE_INFORMATION = zeroed();
+        (GetFileInformationByHandle(file.as_raw_handle() as _, &mut info) != 0).then_some((
+            [
+                info.dwVolumeSerialNumber,
+                info.nFileIndexHigh,
+                info.nFileIndexLow,
+            ],
+            info.nNumberOfLinks,
+        ))
+    }
+}
+
+// Reject a changed parent, junction or alias after opening and before reading.
+pub(super) fn same_file_path(file: &std::fs::File, requested: &Path, root: &Path) -> bool {
+    use std::os::windows::{ffi::OsStringExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
+    let mut path = vec![0u16; 32768];
+    // SAFETY: file owns a valid handle, path is writable for its full length.
+    let n = unsafe {
+        GetFinalPathNameByHandleW(
+            file.as_raw_handle() as _,
+            path.as_mut_ptr(),
+            path.len() as u32,
+            0,
+        )
+    } as usize;
+    if n == 0 || n >= path.len() {
+        return false;
+    }
+    let raw = std::ffi::OsString::from_wide(&path[..n]);
+    let actual = strip_verbatim_prefix(Path::new(&raw));
+    actual.starts_with(root) && actual == requested
+}

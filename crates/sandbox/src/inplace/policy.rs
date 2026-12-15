@@ -442,7 +442,7 @@ fn is_skipped_heavy_dir(name: &str) -> bool {
         .any(|skip| name.eq_ignore_ascii_case(skip))
 }
 
-fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
+pub(super) fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;

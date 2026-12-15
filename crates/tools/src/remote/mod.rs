@@ -43,11 +43,7 @@ pub const ERROR_CODE_UNAVAILABLE: &str = "tools.unavailable";
 pub const ERROR_CODE_DISCONNECTED: &str = "tools.disconnected";
 pub const ERROR_CODE_PROTOCOL: &str = "tools.protocol";
 
-pub const WORKER_BINARY_NAME: &str = if cfg!(windows) {
-    "elfin-tools-worker.exe"
-} else {
-    "elfin-tools-worker"
-};
+pub use crate::config::WORKER_BINARY_NAME;
 pub const ENV_WORKER_BIN: &str = "ELFIN_TOOLS_WORKER_BIN";
 pub const LEGACY_ENV_WORKER_BIN: &str = "CORIN_TOOLS_WORKER_BIN";
 

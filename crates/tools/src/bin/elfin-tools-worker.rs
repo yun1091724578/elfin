@@ -63,6 +63,30 @@ struct WorkerToolsService {
     service: RwLock<Option<Arc<ToolsService>>>,
 }
 
+/// Apply only mappings the host injected at process creation. A command's
+/// environment or shell text cannot select an alternate host program.
+fn resolve_runtime(req: ToolExecutionRequest) -> ToolExecutionRequest {
+    #[cfg(windows)]
+    if req.name == "shell" && req.arguments["argv"].is_array() {
+        if let (Some(command), Ok(data)) = (
+            req.arguments["command"].as_str(),
+            std::env::var("ELFIN_WORKER_RUNTIME_PATHS"),
+        ) {
+            if let Ok(paths) = serde_json::from_str::<Vec<(String, String)>>(&data) {
+                if let Some((_, target)) = paths.into_iter().find(|(path, _)| {
+                    path.replace('/', "\\")
+                        .eq_ignore_ascii_case(&command.replace('/', "\\"))
+                }) {
+                    let mut updated = req;
+                    updated.arguments["command"] = Value::String(target);
+                    return updated;
+                }
+            }
+        }
+    }
+    req
+}
+
 impl WorkerToolsService {
     #[allow(clippy::result_large_err)] // Corin contract errors intentionally retain full payloads.
     fn get_service(&self) -> Result<Arc<ToolsService>, ErrorPayload> {
@@ -119,7 +143,7 @@ impl ToolsContract for WorkerToolsService {
         req: ToolExecutionRequest,
     ) -> Result<ToolExecutionOutput, ErrorPayload> {
         let service = self.get_service()?;
-        ToolsContract::execute(service.as_ref(), call_ctx, req).await
+        ToolsContract::execute(service.as_ref(), call_ctx, resolve_runtime(req)).await
     }
 
     async fn execute_stream(
@@ -129,7 +153,7 @@ impl ToolsContract for WorkerToolsService {
         sink: StreamSink,
     ) -> Result<(), ErrorPayload> {
         let service = self.get_service()?;
-        ToolsContract::execute_stream(service.as_ref(), call_ctx, req, sink).await
+        ToolsContract::execute_stream(service.as_ref(), call_ctx, resolve_runtime(req), sink).await
     }
 }
 

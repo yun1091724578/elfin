@@ -345,6 +345,9 @@ impl ToolBoundary {
                     }
                 }
                 if let Some(worker_bin) = resolve_inplace_worker_candidate() {
+                    #[cfg(windows)]
+                    let _ = sbx.allow_worker(&worker_bin);
+                    #[cfg(not(windows))]
                     if let Some(parent) = worker_bin.parent() {
                         let _ = sbx.ensure_extra_read_dir(parent);
                     }

@@ -42,6 +42,27 @@ pub trait ShellSandboxLauncher: ProcessLauncher + Send + Sync {
         limits: &JobLimits,
     ) -> io::Result<ManagedChild>;
 
+    /// Host-only capability for a disposable checkout. Ordinary shell
+    /// invocations do not receive this directory or launch method.
+    #[cfg(windows)]
+    fn verification_parent(&self) -> Option<std::path::PathBuf> {
+        None
+    }
+    #[cfg(windows)]
+    fn spawn_verification(
+        &self,
+        _cmd: &mut Command,
+        _stdio: ShellStdio,
+        _policy: &SandboxPolicy,
+        _limits: &JobLimits,
+        _root: &std::path::Path,
+    ) -> io::Result<ManagedChild> {
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "disposable checkout is not supported by this sandbox",
+        ))
+    }
+
     /// Report the active OS sandbox backend, enforcement level, and any containment gaps.
     fn enforcement_report(&self) -> SandboxStatusReport;
 }
@@ -53,6 +74,8 @@ pub struct ShellExecutionBoundary {
     pub launcher: Arc<dyn ShellSandboxLauncher>,
     pub policy: SandboxPolicy,
     pub limits: JobLimits,
+    #[cfg(windows)]
+    pub(crate) verification: Option<std::path::PathBuf>,
 }
 
 impl ShellExecutionBoundary {
@@ -65,10 +88,18 @@ impl ShellExecutionBoundary {
             launcher,
             policy,
             limits,
+            #[cfg(windows)]
+            verification: None,
         }
     }
 
     pub fn spawn_shell(&self, cmd: &mut Command, stdio: ShellStdio) -> io::Result<ManagedChild> {
+        #[cfg(windows)]
+        if let Some(root) = &self.verification {
+            return self
+                .launcher
+                .spawn_verification(cmd, stdio, &self.policy, &self.limits, root);
+        }
         self.launcher
             .spawn_shell(cmd, stdio, &self.policy, &self.limits)
     }
