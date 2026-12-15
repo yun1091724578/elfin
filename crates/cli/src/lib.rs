@@ -8,6 +8,7 @@ pub mod catalog;
 pub mod commands;
 pub mod config;
 pub mod editor;
+mod evidence;
 pub mod fold;
 pub mod io;
 pub mod markdown;

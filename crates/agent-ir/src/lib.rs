@@ -84,10 +84,10 @@ pub use secret::{serialize_wire_opt, SecretString};
 pub use tool_result::{DeliverySnapshot, TestOutputSignal, ToolResultDetails};
 pub use types::{
     message_content_byte_size, messages_content_byte_size, now_ms, Api, AssistantMessage,
-    AssistantMessageEvent, CacheRetention, ContentBlock, Context, ImageContent, MaxTokensField,
-    Message, Model, ModelCost, ModelRef, OpenAiCompat, ReasoningEffort, RetryConfig, StopReason,
-    ThinkingFormat, TimeoutConfig, ToolChoice, ToolDefinition, ToolResultMessage, Usage, UsageCost,
-    UserContent, WireModelSummary, WireStreamOptions,
+    AssistantMessageEvent, CacheRetention, CheckObservation, ContentBlock, Context, ImageContent,
+    MaxTokensField, Message, Model, ModelCost, ModelRef, OpenAiCompat, ReasoningEffort,
+    RetryConfig, StopReason, ThinkingFormat, TimeoutConfig, ToolChoice, ToolDefinition,
+    ToolResultMessage, Usage, UsageCost, UserContent, WireModelSummary, WireStreamOptions,
 };
 
 #[cfg(test)]
@@ -104,6 +104,7 @@ mod tests {
                 &[
                     Message::user_text(&block),
                     Message::ToolResult(ToolResultMessage {
+                        check: None,
                         tool_call_id: "call".into(),
                         tool_name: "read_file".into(),
                         content: vec![UserContent::text(content_body)],

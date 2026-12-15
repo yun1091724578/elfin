@@ -227,8 +227,30 @@ fn convergence_handles_pathless_patches_early_transient_errors_and_duplicate_ids
             json!({ "command": format!("pytest -k suite_{i}") }),
             false,
         );
+        let mut tr = tr;
+        if let Message::ToolResult(result) = &mut tr {
+            result.check = Some(elfin_ir::CheckObservation::Reported);
+        }
         early_err_then_spin.push(a);
         early_err_then_spin.push(tr);
+    }
+    for observation in [
+        None,
+        Some(elfin_ir::CheckObservation::Empty),
+        Some(elfin_ir::CheckObservation::Failed),
+        Some(elfin_ir::CheckObservation::Incomplete),
+        Some(elfin_ir::CheckObservation::Pending),
+        Some(elfin_ir::CheckObservation::Unverified),
+        Some(elfin_ir::CheckObservation::Baseline),
+    ] {
+        let mut unclear = early_err_then_spin.clone();
+        if let Some(Message::ToolResult(result)) = unclear.last_mut() {
+            result.check = observation;
+        }
+        assert!(
+            detect_convergence_signal(&unclear, sample_meta).is_none(),
+            "{observation:?}"
+        );
     }
     let sig = detect_convergence_signal(&early_err_then_spin, sample_meta)
         .expect("trailing 4 green execs after an early typo must still trigger AllGreenSpin");

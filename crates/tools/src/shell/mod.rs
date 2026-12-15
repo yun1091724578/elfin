@@ -404,7 +404,11 @@ pub(crate) async fn execute_shell_with_internal_env(
             match launch_shell_with_boundary(&mut cmd, stdio, shell_sandbox_owned.as_ref()) {
                 Ok(g) => g,
                 Err(e) => {
-                    return SpawnOutcome::Failed(format!("failed to spawn shell command: {e}"))
+                    let hint = if parsed.argv.is_some() && e.kind() == std::io::ErrorKind::NotFound
+                        && cmd_owned.contains(char::is_whitespace) {
+                        " With argv, command must be a single executable name or full path. Put each argument in argv without repeating the executable."
+                    } else { "" };
+                    return SpawnOutcome::Failed(format!("failed to spawn shell command: {e}{hint}"))
                 }
             };
         if task_cancel.is_cancelled() {

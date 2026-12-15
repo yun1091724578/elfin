@@ -404,6 +404,7 @@ mod tests {
 
     fn mk_result(name: &str, is_error: bool, text: &str) -> ToolResultMessage {
         ToolResultMessage {
+            check: None,
             tool_call_id: "tc1".to_string(),
             tool_name: name.to_string(),
             content: vec![UserContent::text(text)],

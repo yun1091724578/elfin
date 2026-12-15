@@ -113,6 +113,7 @@ fn turn_renderer_folds_thinking_and_tools_hides_results_and_shows_conclusions() 
         event: AgentEvent::ToolCallFinished {
             turn: 1,
             result: elfin_ir::ToolResultMessage {
+                check: None,
                 tool_call_id: "tc1".to_string(),
                 tool_name: "read_file".to_string(),
                 content: vec![elfin_ir::UserContent::text("not found inside workspace")],
@@ -204,6 +205,7 @@ fn tui_renders_typed_edit_diff_preview_and_fold_details() {
         event: AgentEvent::ToolCallFinished {
             turn: 1,
             result: elfin_ir::ToolResultMessage {
+                check: None,
                 tool_call_id: "tc_edit".to_string(),
                 tool_name: "edit_file".to_string(),
                 content: vec![elfin_ir::UserContent::text("raw text hidden")],

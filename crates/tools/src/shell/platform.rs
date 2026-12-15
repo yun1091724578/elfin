@@ -234,7 +234,7 @@ pub(crate) fn validate_shell_command_and_env(
     let shell_prog = resolve_shell_program(cfg);
     if shell_prog == "cmd" && (command_text.contains('\r') || command_text.contains('\n')) {
         return Err(format!(
-            "Windows cmd.exe {tool_name} commands must be single-line; chain commands with `&&` or configure `shell_program: \"pwsh\"` for multi-line commands."
+            "Windows cmd.exe {tool_name} commands must be single-line. For a script, put the interpreter alone in command, its flags in argv and the script in stdin. Avoid shell heredocs."
         ));
     }
     validate_shell_env_overrides(env, &cfg.shell_env_override_allowlist)?;

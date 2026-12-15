@@ -44,7 +44,7 @@ if hasattr(sys.stdout, "reconfigure"):
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 METRICS_RE = re.compile(
     r"\[ok \| ttft=(\d+)ms total=(\d+)ms tps=([0-9.]+) tok/s \| "
-    r"turns=(\d+) \| in=(\d+) out=(\d+) cache_read=(\d+)(?: cache_hit=([0-9.]+)%)?\]"
+    r"turns=(\d+) \| in=(\d+) out=(\d+) cache_read=(\d+)(?: cache_hit=(?:([0-9.]+)%|n/a))?\]"
 )
 
 
@@ -190,7 +190,8 @@ class CaseRunner:
         self.dir = os.path.join(CASES_DIR, name)
         shutil.rmtree(self.dir, ignore_errors=True)
         os.makedirs(self.dir, exist_ok=True)
-        self.home_dir = os.path.join(self.dir, "home")
+        self.home_dir = os.path.join(OUT, "homes", name)
+        shutil.rmtree(self.home_dir, ignore_errors=True)
         os.makedirs(self.home_dir, exist_ok=True)
         self.settings_path = os.path.join(self.home_dir, ".elfin", "settings.json")
         self.checks = Checker()
@@ -842,8 +843,11 @@ def case_tools_edit():
         "tool_delete_denied_n", "n\n", ["--permission-mode", "accept-edits", "--no-color"],
         False, True))
     out.append(_delete_approval_case(
-        "tool_delete_approved_y", "y\n", ["--permission-mode", "accept-edits", "--no-color"],
-        True, True))
+        "tool_delete_denied_piped_y", "y\n", ["--permission-mode", "accept-edits", "--no-color"],
+        False, True))
+    out.append(_delete_approval_case(
+        "tool_delete_explicit_grant", None, ["--permission-mode", "bypass", "--no-color"],
+        True, False))
     # Default PermissionMode::Auto auto-approves workspace edit_file without prompting.
     out.append(_edit_case("tool_edit_auto_default", None, ["--no-color"], True, False))
     out.append(_edit_case("tool_edit_allow_all", None, ["--dangerously-allow-all", "--no-color"],
@@ -948,8 +952,10 @@ def case_shell():
     os.makedirs(ws, exist_ok=True)
     steps = [tool_step("shell", {"command": "echo elfin-shell-ok"}),
              text_steps(1, content=("ran",))[0]]
-    r = c.run(["--workspace", ws, "--permission-mode", "accept-edits", "-p", "shell"], steps=steps,
-              stdin_text="y\n")
+    denied = c.run(["--workspace", ws, "--permission-mode", "accept-edits", "-p", "shell"],
+                   steps=steps, stdin_text="y\n")
+    c.checks.contains(denied["stdout"], "[tool err] shell", "piped y cannot grant shell access")
+    r = c.run(["--workspace", ws, "--permission-mode", "bypass", "-p", "shell"], steps=steps)
     tools = r["requests"][0]["tool_names"] if r["requests"] else []
     second = json.dumps(r["requests"][1]["body"]["messages"]) if len(r["requests"]) > 1 else ""
     c.checks.eq(r["exit"], 0, "exit code 0")
@@ -1011,7 +1017,7 @@ def case_session_persist():
     r = c.run(["--session-dir", sdir, "--session-id", "eval1", "-p", "remember alpha"],
               steps=text_steps(1, content=("alpha remembered",),
                                prompt_tokens=50, completion_tokens=5))
-    files = glob.glob(os.path.join(sdir, "sess_*.jsonl"))
+    files = glob.glob(os.path.join(sdir, "workspaces", "*", "sess_*.jsonl"))
     c.checks.eq(r["exit"], 0, "exit code 0")
     c.checks.eq(len(files), 1, "one session JSONL file created")
     lines = []
@@ -1040,7 +1046,7 @@ def case_session_resume():
                                 prompt_tokens=80, completion_tokens=6))
     c.checks.eq(r1["exit"], 0, "first run exit 0")
     c.checks.eq(r2["exit"], 0, "resumed run exit 0")
-    c.checks.ok(len(r2["requests"]) >= 2, "resume run: history call + prompted call",
+    c.checks.ok(len(r2["requests"]) == 1, "settled resume sends one prompted call",
                 f"requests={len(r2['requests'])}")
     body = r2["requests"][-1]["body"] if r2["requests"] else {"messages": []}
     msgs = body.get("messages", [])
@@ -1049,9 +1055,13 @@ def case_session_resume():
     c.checks.contains(blob, "first question", "prior user turn replayed")
     c.checks.contains(blob, "first answer", "prior assistant turn replayed")
     c.checks.contains(blob, "second question", "new user turn appended")
-    files = glob.glob(os.path.join(sdir, "sess_*.jsonl"))
+    files = glob.glob(os.path.join(sdir, "workspaces", "*", "sess_*.jsonl"))
     total_lines = len(open(files[0], encoding="utf-8").read().splitlines()) if files else 0
-    c.checks.ok(total_lines >= 4, "JSONL grew across runs", f"n={total_lines}")
+    # A header plus two committed turns. Validate content, not one line per message.
+    saved = open(files[0], encoding="utf-8").read() if len(files) == 1 else ""
+    c.checks.ok(total_lines >= 3 and all(text in saved for text in
+        ("first question", "first answer", "second question", "second answer")),
+        "JSONL grew across runs and contains both turns", f"n={total_lines}")
     c.artifacts = {"n_messages_replayed": len(msgs), "session_lines": total_lines}
     return c.save("PASS" if c.checks.passed else "FAIL", wall_ms=r2["wall_ms"])
 
@@ -1061,7 +1071,7 @@ def case_session_repair():
     sdir = os.path.join(c.dir, "sessions")
     r1 = c.run(["--session-dir", sdir, "--session-id", "eval1", "-p", "seed"],
                steps=text_steps(1, content=("seed answer",)))
-    files = glob.glob(os.path.join(sdir, "sess_*.jsonl"))
+    files = glob.glob(os.path.join(sdir, "workspaces", "*", "sess_*.jsonl"))
     c.checks.eq(r1["exit"], 0, "seed run exit 0")
     c.checks.eq(len(files), 1, "seed session file exists")
     truncated_bytes = 0
@@ -1124,7 +1134,7 @@ def case_repl_sessions():
     c.checks.contains(out, "sessions: [", "/sessions lists session ids")
     c.checks.contains(out, "forked `eval1` -> `forked`", "/fork creates a branch")
     c.checks.contains(out, "delete `forked`: deleted=true", "/delete removes the branch")
-    files = glob.glob(os.path.join(sdir, "sess_*.jsonl"))
+    files = glob.glob(os.path.join(sdir, "workspaces", "*", "sess_*.jsonl"))
     c.checks.ok(len(files) >= 1, "original session file kept")
     return c.save(c.status(), wall_ms=r2["wall_ms"], n_sessions=len(files))
 
@@ -1181,9 +1191,10 @@ def case_sse_exhausted():
     c = CaseRunner("resilience_sse_exhausted", "resilience")
     steps = [{"name": f"err{i}", "kind": "error_sse",
               "error": {"type": "server_error", "message": "upstream exploded"}}
-             for i in range(4)]
+             for i in range(32)]
     r = c.run(["-p", "boom"], steps=steps, timeout=90)
     err = strip_ansi(r["stderr"])
+    c.checks.ok(1 < len(r["requests"]) < len(steps), "bounded retries before fixture exhaustion")
     c.checks.eq(r["exit"], 1, "exhausted retries surface as run failure")
     c.checks.ok("failed" in err.lower() or "error" in err.lower(), "error surfaced")
     c.checks.not_contains(err, "panicked", "no panic")
@@ -1445,7 +1456,7 @@ def case_live_session():
                      "What is my favorite color? Reply with exactly one word."],
                     timeout=300)
     out2 = r2["stdout"].lower()
-    files = glob.glob(os.path.join(sdir, "sess_*.jsonl"))
+    files = glob.glob(os.path.join(sdir, "workspaces", "*", "sess_*.jsonl"))
     replayed = json.dumps(r2["requests"][-1]["body"].get("messages", [])) if r2["requests"] else ""
     c.checks.eq(r1["exit"], 0, "first run exit 0")
     c.checks.eq(r2["exit"], 0, "resumed run exit 0")

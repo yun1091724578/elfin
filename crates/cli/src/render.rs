@@ -432,6 +432,7 @@ impl Renderer {
             started: Instant::now(),
             ttft: None,
             stats: TurnStats::default(),
+            evidence: Default::default(),
             current_thinking: String::new(),
             in_thinking_inline: false,
             live_status_active: false,
@@ -479,6 +480,7 @@ pub struct TurnRenderer<'a> {
     started: Instant,
     ttft: Option<std::time::Duration>,
     stats: TurnStats,
+    pub(crate) evidence: crate::evidence::RunEvidence,
     current_thinking: String,
     in_thinking_inline: bool,
     live_status_active: bool,
@@ -733,6 +735,7 @@ impl<'a> TurnRenderer<'a> {
             AgentEvent::ToolCallFinished {
                 result, metadata, ..
             } => {
+                self.evidence.observe(result, metadata.as_ref());
                 self.finish_thinking_block();
                 self.clear_live_status();
                 let (args_preview, args_pretty) = self
@@ -941,6 +944,13 @@ impl<'a> TurnRenderer<'a> {
         if self.renderer.mode != ResolvedUiMode::Json {
             self.flush_output_before_block();
             self.renderer.io.flush();
+        }
+        if let Some(summary) = self.evidence.summary() {
+            if self.renderer.mode == ResolvedUiMode::Json {
+                self.renderer.io.write_err(&format!("[{summary}]\n"));
+            } else {
+                self.renderer.render_info(&summary);
+            }
         }
         (self.assistant_text, self.stats, self.last_error)
     }

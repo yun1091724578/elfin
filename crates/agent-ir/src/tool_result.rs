@@ -5,7 +5,7 @@
 //! while allowing frontends (CLI/TUI, Web UI, IDE plugins, eval harnesses) to render rich diffs,
 //! search summaries, and command statuses without regex-parsing human prose.
 
-use crate::types::{Message, UserContent};
+use crate::types::{CheckObservation, Message, UserContent};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -113,6 +113,17 @@ pub enum ToolStreamFrame {
 }
 
 impl ToolExecutionOutput {
+    pub fn check_observation(&self) -> Option<CheckObservation> {
+        let value = self.metadata.as_ref()?.get("check_observation")?;
+        serde_json::from_value(value.clone()).ok()
+    }
+
+    pub fn set_check_observation(&mut self, observation: CheckObservation) {
+        if let Some(fields) = self.metadata.as_mut().and_then(Value::as_object_mut) {
+            fields.insert("check_observation".into(), serde_json::json!(observation));
+        }
+    }
+
     pub fn new(content: Vec<UserContent>, is_error: bool) -> Self {
         Self {
             content,

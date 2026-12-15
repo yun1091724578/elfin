@@ -10,11 +10,13 @@
 //!    counts after a prior notice so obeying a notice stops spam);
 //! 2. **All-green spinning**: after prior successful workspace mutations (including multi-file
 //!    pathless patch tools with `read_only = false, open_world = false`), executing a trailing
-//!    error-free streak of repeated open-world executions with zero new mutations (recovering even
+//!    streak of directly reported checks (recovering even
 //!    if an earlier transient error occurred before the trailing green streak).
 
 use super::doom_loop::{extract_target_path, is_policy_denial_result};
-use elfin_ir::{canonical_json_string, ContentBlock, Message, ToolSpec, UserContent};
+use elfin_ir::{
+    canonical_json_string, CheckObservation, ContentBlock, Message, ToolSpec, UserContent,
+};
 use serde_json::{Map, Value};
 
 pub const CONVERGENCE_NOTICE_PREFIX: &str = "<convergence_notice";
@@ -218,11 +220,14 @@ where
                 let target_path = extract_target_path(arguments);
                 let is_policy_denied = is_policy_denial_result(tr);
                 let succeeded = !tr.is_error;
-                let is_error = tr.is_error && !is_policy_denied;
+                // Reading a successful exit from an open-world tool proves neither
+                // test success nor lack of side effects. Legacy results are unknown.
+                let reported = tr.check == Some(CheckObservation::Reported);
+                let is_error =
+                    tr.is_error || (!reported && (meta.open_world || tr.check.is_some()));
                 let is_workspace_mutation =
-                    !meta.read_only && (!meta.open_world || target_path.is_some());
-                let is_open_world_exec =
-                    !meta.read_only && meta.open_world && target_path.is_none();
+                    !meta.read_only && !meta.open_world && tr.check.is_none();
+                let is_open_world_exec = meta.open_world && reported;
                 calls.push(ObservedCall {
                     read_only: meta.read_only,
                     is_workspace_mutation,
@@ -324,7 +329,7 @@ where
             return Some(ConvergenceSignal {
                 kind: ConvergenceSignalKind::AllGreenSpin,
                 message: format!(
-                    "<convergence_notice kind=\"all_green_spin\">{green_total} consecutive tool calls ({green_execs} non-mutating executions) have succeeded with zero errors since the last file modification. If all requested objectives are already satisfied, stop running redundant checks and deliver your final response now.</convergence_notice>"
+                    "<convergence_notice kind=\"all_green_spin\">{green_execs} of the last {green_total} calls directly reported tests. Avoid redundant reruns. Check for uncovered requirements, later changes and outstanding work before concluding. These observations do not establish coverage or delivery.</convergence_notice>"
                 ),
             });
         }

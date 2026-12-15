@@ -76,12 +76,15 @@ def probe(exe, server, root):
     session = ["--plain", "--chat-only", "--session-id", "upgrade"]
     check(text, *session, "-p", "remember-817")
     exe = installed / exe.name
-    # Resume itself runs a turn before processing the explicit prompt.
-    check(text, *session, "--resume", "-p", "continue", calls=2)
+    # A settled resume restores history without a synthetic provider turn.
+    check(text, *session, "--resume", "-p", "continue", calls=1)
+    assert "continue" in json.dumps(server.calls[0]["messages"][-1])
     assert all("remember-817" in json.dumps(call["messages"]) for call in server.calls)
 
-    (root / "a.txt").write_text("ok")
-    cap = ["--plain", "--workspace", root, "--read-only", "--max-cost-usd", "0.000001", "-p", "read"]
+    ws = root / "project"
+    ws.mkdir()
+    (ws / "a.txt").write_text("ok")
+    cap = ["--plain", "--workspace", ws, "--read-only", "--max-cost-usd", "0.000001", "-p", "read"]
     read = tool("read_file", path="a.txt")
     assert "pricing" in check(read, *cap, calls=0, code=1)
     assert "usage" in check(read, *cap, model="deepseek-flash", code=1)
@@ -89,10 +92,10 @@ def probe(exe, server, root):
 
     patch = "*** Begin Patch\n*** Add File: alpha\n+one\n*** Add File: alpha/bravo\n+two\n*** End Patch"
     for flags in [[], ["--isolate-tools"]]:
-        check(tool("apply_patch", patch=patch), "--workspace", root, "--permission-mode", "bypass",
+        check(tool("apply_patch", patch=patch), "--workspace", ws, "--permission-mode", "bypass",
               *flags, "-p", "apply", calls=2)
         assert "overlapping patch paths" in json.dumps(server.calls[-1]), server.calls[-1]["messages"][-1]
-        assert not (root / "alpha").exists()
+        assert not (ws / "alpha").exists()
     print("PASS terminal reasons, split usage, cost admission and patch conflicts (T1 + T3)")
 
 

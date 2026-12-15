@@ -78,6 +78,8 @@ def probe(exe, root, server, *, isolate=False):
         steps=None,
         reject=False,
         watch=None,
+        trust=True,
+        classifier_calls=0,
     ):
         server.requests = []
         server.watch = watch
@@ -93,6 +95,10 @@ def probe(exe, root, server, *, isolate=False):
         env.update(
             HOME=str(root), USERPROFILE=str(root), NO_PROXY="127.0.0.1,localhost"
         )
+        # Only this fresh fixture is trusted. Never consult the operator's store.
+        store = root / "probe-trust.json"
+        store.write_text(json.dumps({"version": 1, "trusted_paths": [str(ws.resolve())] if trust else []}), encoding="utf8")
+        env["ELFIN_TRUST_PATH"] = str(store)
         cmd = [
             str(exe),
             "--settings",
@@ -131,7 +137,7 @@ def probe(exe, root, server, *, isolate=False):
         if reject:
             assert p.returncode and not server.requests, (label, p.returncode)
             return
-        if p.returncode or len(server.requests) != server.read_count + 1:
+        if p.returncode or len(server.requests) != server.read_count + 1 + classifier_calls:
             raise RuntimeError(
                 (
                     label,
@@ -160,6 +166,11 @@ def probe(exe, root, server, *, isolate=False):
             return [str(m["content"]) for m in msg if m["role"] == "tool"]
         return {
             "case": label,
+            "current_guidance": [token for token in ("RULE_BRAVO","RULE_CHANGED")
+                                 if token in str(next((m["content"] for m in reversed(msg)
+                                                       if m["role"]=="user"), ""))],
+            "system_has_repo_rules": any(token in sysmsg for token in
+                                         ("RULE_BRAVO","RULE_CHANGED","RULE_ALPHA","RULE_CHILD")),
             "root_correct": ws.name in sysmsg,
             "rules": [
                 s
@@ -181,10 +192,12 @@ def probe(exe, root, server, *, isolate=False):
             "tool_edit": "edit_file" in tools,
             "pending_marker": "PENDING_SIDE" in full,
             "sessions_with_saved_marker": sorted(saved_to),
-            "budget_notice": "<budget_notice" in full,
+            "budget_notice": [m["role"] for m in msg if "<budget_notice" in str(m["content"])],
             "reserves_turns": "reserve the final 2-3 turns" in full,
         }
 
+    untrusted = run("untrusted", b, "inspect", "--session-id", "untrusted", read=True, trust=False)
+    assert untrusted["read_bravo"] and not untrusted["rules"], untrusted
     out = [run("A_default", a, "ALPHA_PRIVATE")]
     out.append(run("B_default_read", b, "BRAVO_REQUEST", read=True))
     out.append(
@@ -201,6 +214,11 @@ def probe(exe, root, server, *, isolate=False):
     out.append(run("B_clean_normal", b, "inspect", "--session-id", "normal", read=True))
     (b / "AGENTS.md").write_text("RULE_CHANGED", encoding="utf-8")
     out.append(run("B_rules_changed", b, "inspect", "--session-id", "normal"))
+    (b / "AGENTS.md").write_text("RULE_BRAVO", encoding="utf-8")
+    restored = run("B_rules_restored", b, "inspect", "--session-id", "normal")
+    assert restored["current_guidance"] == ["RULE_BRAVO"] and not restored["system_has_repo_rules"]
+    out.append(restored)
+    (b / "AGENTS.md").write_text("RULE_CHANGED", encoding="utf-8")
     out.append(
         run(
             "B_new_system",
@@ -283,8 +301,12 @@ def probe(exe, root, server, *, isolate=False):
     )
     results = {r["case"]: r for r in out}
     for r in out:
+        assert not r["system_has_repo_rules"], r
         assert not (r["pending_marker"] or r["sessions_with_saved_marker"]), r
-        assert not (r["budget_notice"] or r["reserves_turns"]), r
+        # A short explicit budget carries one tool-scoped reminder. No user
+        # turn may be injected, nor any pressure added to an unbounded run.
+        expected = ["tool"] if r["case"] == "B_bounded_readonly" else []
+        assert r["budget_notice"] == expected and not r["reserves_turns"], r
         if r["case"] != "A_default":
             assert not r["prior_alpha_user"] and "RULE_ALPHA" not in r["rules"], r
         if "MANUAL_SYSTEM" not in r["rules"]:
@@ -298,7 +320,9 @@ def probe(exe, root, server, *, isolate=False):
     assert "RULE_BRAVO" in results["B_default_read"]["rules"]
     assert "RULE_END" in results["B_long_root"]["rules"]
     assert "RULE_CHANGED" in results["B_rules_changed"]["rules"]
-    assert "RULE_BRAVO" not in results["B_rules_changed"]["rules"]
+    # Untrusted repository data in an earlier user message stays immutable.
+    # Only the newest request can carry the refreshed file.
+    assert results["B_rules_changed"]["current_guidance"] == ["RULE_CHANGED"]
     assert "MANUAL_SYSTEM" in results["B_new_system"]["rules"]
     assert results["B_new_session_manual"]["rules"] == ["MANUAL_SYSTEM"]
     assert not results["shell_toggle"]["tool_shell"]
@@ -517,7 +541,9 @@ def probe(exe, root, server, *, isolate=False):
             "stdin": "from pathlib import Path\nPath('out file.txt').write_text('done')\n",
         },
     )
-    run("denied", b, "inspect", "--session-id", "denied", steps=[create])
+    # Auto consults the risk classifier. The stub returns no approval.
+    denied = run("denied", b, "inspect", "--session-id", "denied", steps=[create], classifier_calls=1)
+    assert len(denied)==1 and "[TOOL_DENIED]" in denied[0], denied
     assert not (b / "sub/out file.txt").exists()
     report = scripted("allowed", [create])
     assert (

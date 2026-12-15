@@ -15,6 +15,9 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use tokio::time::{Duration, Instant};
 
+/// One verification contract for interactive, headless and evaluation hosts.
+pub const CHECK_GUIDANCE: &str = "Check each changed public behavior against the request and its callers. Use a discriminating boundary case. If expectations changed, compare against the old contract separately and explain why. Recheck after edits and distinguish observed results from untested scope.";
+
 /// Shared usage guidance for Git workspaces when the shell tool is enabled.
 pub const GIT_CHECK_GUIDANCE: &str = "For Git comparisons record the initial full SHA. Use shell argv with baseline_commit (disposable clone, never stash/checkout) or delivery_base (requested commit check), relative paths, and verified import origins. Commit scoped verified work before extra exploration, preserve unrelated edits, and recheck status after changes.";
 
@@ -93,6 +96,57 @@ impl Check<'_> {
         }
     }
 
+    #[cfg(windows)]
+    async fn read_reference(
+        &self,
+        ws: &WorkspaceSandbox,
+        path: &str,
+    ) -> Result<String, ToolExecOutcome> {
+        // Allow no caller-supplied command, options or redirection. The path
+        // is either HEAD or the validated branch from HEAD, never a user path.
+        let lookup = path.to_owned();
+        let source = ws.clone();
+        // T3 runs *inside* the AppContainer. Read there under its token.
+        // In T1 the host must only validate the selector and leave the
+        // actual read to a child using the existing sandbox launcher.
+        let in_worker = self.shell_sandbox.is_none();
+        let content = run_blocking_io(self.cancel.clone(), move |_| {
+            let validated = crate::git_view::source(&source, &lookup)?;
+            if in_worker {
+                crate::git_view::read_in_worker(&validated).map(Some)
+            } else {
+                Ok(None)
+            }
+        })
+        .await
+        .map_err(|e| fail(e.to_string()))?
+        .map_err(|e| fail(e.to_string()))?;
+        if let Some(content) = content {
+            return Ok(content);
+        }
+        let cmd = std::path::PathBuf::from(
+            std::env::var_os("SystemRoot").ok_or_else(|| fail("no Windows root"))?,
+        )
+        .join("System32/cmd.exe");
+        let args = json!({"command":cmd,"argv":["/d","/c","type",path.replace('/',"\\")]});
+        let result = execute_shell_with_internal_env(
+            self.shell_ctx(ws),
+            args,
+            &BTreeMap::new(),
+            Some(self.remaining()?),
+            ShellOutput::Stdout,
+        )
+        .await;
+        if let ToolExecOutcome::Completed(out) = result {
+            if let Some(UserContent::Text { text }) = out.content.first() {
+                if !out.is_error && text.len() <= 1024 && text.lines().count() == 1 {
+                    return Ok(text.trim_end().into());
+                }
+            }
+        }
+        Err(fail("Git reference unavailable"))
+    }
+
     async fn git(
         &self,
         ws: &WorkspaceSandbox,
@@ -102,6 +156,48 @@ impl Check<'_> {
         let remaining = self.remaining()?;
         let args = json!({"command":"git","argv":argv,"timeout_ms":remaining});
         let git_env = hardened_git_env();
+        #[cfg(windows)]
+        let mut git_env = git_env;
+        #[cfg(windows)]
+        let _view = if argv.contains(&"status") {
+            if let Some(parent) = self.private_parent() {
+                let head = self.read_reference(ws, ".git/HEAD").await?;
+                let reference =
+                    match crate::git_view::branch(&head).map_err(|e| fail(e.to_string()))? {
+                        Some(name) => Some(
+                            self.read_reference(ws, &format!(".git/refs/heads/{name}"))
+                                .await?,
+                        ),
+                        None => None,
+                    };
+                let source = ws.clone();
+                let (dir, index) = run_blocking_io(self.cancel.clone(), move |_| {
+                    crate::git_view::status_view(&source, &parent, &head, reference.as_deref())
+                })
+                .await
+                .map_err(|e| fail(e.to_string()))?
+                .map_err(|e| fail(e.to_string()))?;
+                for (key, path) in [
+                    ("GIT_DIR", dir.path().join(".git")),
+                    ("GIT_INDEX_FILE", index),
+                    ("GIT_WORK_TREE", ws.root().to_owned()),
+                ] {
+                    let plain = elfin_fs::strip_verbatim_prefix(&path);
+                    git_env.insert(
+                        key.to_owned(),
+                        plain
+                            .to_str()
+                            .ok_or_else(|| fail("non-UTF8 Git path"))?
+                            .to_owned(),
+                    );
+                }
+                Some(dir)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         match execute_shell_with_internal_env(
             self.shell_ctx(ws),
             args,
@@ -116,6 +212,13 @@ impl Check<'_> {
         }
     }
 
+    #[cfg(windows)]
+    fn private_parent(&self) -> Option<std::path::PathBuf> {
+        self.shell_sandbox
+            .and_then(|b| b.launcher.verification_parent())
+            .or_else(crate::git_view::worker_parent)
+    }
+
     async fn baseline(
         &self,
         source: &WorkspaceSandbox,
@@ -124,17 +227,35 @@ impl Check<'_> {
         sink: Option<&StreamSink>,
     ) -> Result<ToolExecOutcome, ToolExecOutcome> {
         let root = source.root().to_owned();
+        #[cfg(windows)]
+        let parent = self.private_parent();
+        #[cfg(windows)]
+        let source_clone = source.clone();
+        #[cfg(windows)]
+        let selected = hash.to_owned();
+        #[cfg(not(windows))]
+        let parent: Option<std::path::PathBuf> = None;
+        let parent_copy = parent.clone();
+        let private = parent.is_some();
         let (dir, copy) = run_blocking_io(self.cancel.clone(), move |_| {
             if !root.join(".git").exists() {
                 return Err("baseline requires a Git workspace root".to_owned());
             }
-            let dir = tempfile::Builder::new()
-                .prefix("elfin-check-")
-                .tempdir()
-                .map_err(|e| e.to_string())?;
+            let mut builder = tempfile::Builder::new();
+            builder.prefix("elfin-check-");
+            let dir = match parent_copy {
+                Some(base) => builder.tempdir_in(base),
+                None => builder.tempdir(),
+            }
+            .map_err(|e| e.to_string())?;
             let copy = WorkspaceSandbox::new(dir.path()).map_err(|e| e.to_string())?;
             if copy.root().starts_with(root) {
                 return Err("verification directory inside workspace".to_owned());
+            }
+            #[cfg(windows)]
+            if private {
+                crate::git_view::init(&source_clone, dir.path(), &selected, None)
+                    .map_err(|e| e.to_string())?;
             }
             Ok((dir, copy))
         })
@@ -157,8 +278,10 @@ impl Check<'_> {
                 ".",
                 dst,
             ]);
-            self.git(source, &clone_argv, ShellOutput::Display(None))
-                .await?;
+            if !private {
+                self.git(source, &clone_argv, ShellOutput::Display(None))
+                    .await?;
+            }
             let checkout_argv = hardened_git_argv(&[
                 "checkout",
                 "--quiet",
@@ -167,11 +290,39 @@ impl Check<'_> {
                 hash,
                 "--",
             ]);
-            self.git(&copy, &checkout_argv, ShellOutput::Display(None))
-                .await?;
-            let result =
-                exec_shell_with_sink(self.shell_ctx(&copy), args, Some(self.remaining()?), sink)
-                    .await;
+            #[cfg(windows)]
+            let scoped = self.shell_sandbox.cloned().map(|mut boundary| {
+                if parent.is_some() {
+                    boundary.verification = Some(dir.path().to_owned());
+                }
+                boundary
+            });
+            let isolated = Check {
+                #[cfg(windows)]
+                shell_sandbox: scoped.as_ref(),
+                ..*self
+            };
+            if private {
+                for argv in [
+                    hardened_git_argv(&["read-tree", hash]),
+                    hardened_git_argv(&["checkout-index", "--all"]),
+                ] {
+                    isolated
+                        .git(&copy, &argv, ShellOutput::Display(None))
+                        .await?;
+                }
+            } else {
+                isolated
+                    .git(&copy, &checkout_argv, ShellOutput::Display(None))
+                    .await?;
+            }
+            let result = exec_shell_with_sink(
+                isolated.shell_ctx(&copy),
+                args,
+                Some(self.remaining()?),
+                sink,
+            )
+            .await;
             Ok(result)
         }
         .await;
@@ -347,7 +498,10 @@ pub(crate) async fn execute(
         if let (Some(base), ToolExecOutcome::Completed(out)) =
             (cfg.commit_base.as_deref(), &mut result)
         {
-            if !redirected && observed_tests(out) {
+            if !redirected
+                && (observed_tests(out)
+                    || crate::checks::classify(out) == Some(elfin_ir::CheckObservation::Unverified))
+            {
                 check.attach_delivery(ws, base, out).await;
             }
         }
@@ -406,16 +560,7 @@ pub(crate) async fn execute(
 }
 
 fn observed_tests(out: &ToolExecutionOutput) -> bool {
-    !out.is_error
-        && matches!(
-            elfin_ir::ToolResultDetails::from_metadata(out.metadata.as_ref()),
-            Some(elfin_ir::ToolResultDetails::Shell {
-                exit_code: Some(0),
-                timed_out: false,
-                test_signal: Some(elfin_ir::TestOutputSignal::TestsReported),
-                ..
-            })
-        )
+    crate::checks::classify(out) == Some(elfin_ir::CheckObservation::Reported)
 }
 
 #[cfg(test)]

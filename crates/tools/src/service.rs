@@ -290,12 +290,19 @@ impl ToolsService {
             timeout_ms: req.timeout_ms,
             sink,
         };
-        let scope = (!spec.read_only)
-            .then(|| hctx.resource_owner().zip(hctx.run_id.clone()))
-            .flatten();
+        // Read-only polls can settle a previously started process.
+        let scope = hctx.resource_owner().zip(hctx.run_id.clone());
+        let check_key = crate::checks::scope_key(&req.arguments);
         let mut outcome = handler.execute(hctx, req.arguments, cancel).await;
-        if let (Some((owner, run)), ToolExecOutcome::Completed(out)) = (scope, &mut outcome) {
-            self.checks.observe(owner, run, out);
+        if let ToolExecOutcome::Completed(out) = &mut outcome {
+            if let Some(observation) = crate::checks::classify(out) {
+                out.set_check_observation(observation);
+            }
+            if !spec.read_only || out.check_observation().is_some() {
+                if let Some((owner, run)) = scope {
+                    self.checks.observe(owner, run, check_key, out);
+                }
+            }
         }
         outcome
     }

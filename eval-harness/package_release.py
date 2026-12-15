@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import shutil
 import sys
 from tempfile import TemporaryDirectory
 from zipfile import ZipFile, ZIP_DEFLATED
@@ -46,14 +47,25 @@ def sha(path):
 
 def smoke(directory, fixture):
     exe = directory / "elfin.exe"
-    for script, args in [("probe_failures", []), ("probe_cli", []),
+    env = os.environ.copy()
+    # Reproducible discovery. The probes need only the host test interpreter,
+    # Git and Windows tools, never every developer tool on the build machine.
+    if os.name == "nt":
+        git = shutil.which("git")
+        if not git:
+            raise SystemExit("Windows package validation requires Git")
+        win = Path(os.environ["SystemRoot"])
+        env["PATH"] = os.pathsep.join(map(str, [Path(sys.executable).parent, Path(git).parent,
+                                                win / "System32", win / "System32/WindowsPowerShell/v1.0", win]))
+    for script, args in [("probe_failures", []), ("probe_evidence", []),
+                         ("probe_delivery", []), ("probe_runtime", []), ("probe_cli", []),
                          ("probe_cli", ["--isolate-tools"]), ("probe_review", []),
                          ("probe_batch", ["--interrupt"])]:
         subprocess.run([sys.executable, "-B", "-X", "utf8", ROOT / "eval-harness" / (script + ".py"),
-                        exe, *args], cwd=directory, check=True)
+                        exe, *args], cwd=directory, env=env, check=True)
     if fixture:
         subprocess.run([sys.executable, "-B", "-X", "utf8", ROOT / "eval-harness/probe_sandbox.py",
-                        exe, "--mcp-fixture", fixture.resolve()], cwd=directory, check=True)
+                        exe, "--mcp-fixture", fixture.resolve()], cwd=directory, env=env, check=True)
 
 
 def main():

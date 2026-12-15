@@ -574,6 +574,16 @@ impl SensitivePathPolicy {
         None
     }
 
+    /// Check administrator-specified restrictions even when a built-in
+    /// file-tool rule would otherwise be the first matching pattern.
+    pub fn explicitly_denied(&self, path: &str) -> bool {
+        let normalized = normalize_lexical_path(path).to_ascii_lowercase();
+        self.extra_deny_paths.iter().any(|p| {
+            let rule = normalize_lexical_path(p).to_ascii_lowercase();
+            !rule.is_empty() && wildcard_match(&rule, &normalized)
+        })
+    }
+
     /// Returns `true` if `raw_path` matches any built-in or configured deny rule.
     pub fn is_sensitive(&self, raw_path: &str) -> bool {
         self.check_path(raw_path).is_some()

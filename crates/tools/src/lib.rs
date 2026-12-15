@@ -29,6 +29,8 @@ mod gitignore;
 mod instructions;
 mod ownership;
 pub use instructions::project_guidance;
+#[cfg(windows)]
+mod git_view;
 pub mod mcp;
 mod patch;
 pub mod plugin;
@@ -42,7 +44,7 @@ pub use shell::run_terminal_command;
 pub use shell::sandbox_seam::{
     DefaultShellLauncher, ShellExecutionBoundary, ShellSandboxLauncher, ShellStdio,
 };
-pub use verification::GIT_CHECK_GUIDANCE;
+pub use verification::{CHECK_GUIDANCE, GIT_CHECK_GUIDANCE};
 pub(crate) mod wire_dispatch;
 mod write_tool;
 

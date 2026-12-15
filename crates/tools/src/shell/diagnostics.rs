@@ -13,7 +13,37 @@ pub(crate) fn summary_excerpt(output: &str) -> Option<String> {
 /// Preserve an observed failure over any later successful sub-suite.
 fn strongest<'a>(lines: impl Iterator<Item = &'a str>) -> Option<(TestOutputSignal, &'a str)> {
     let mut observed = None;
+    let mut unittest_count = None;
     for line in lines.map(|s| s.trim().trim_matches('=').trim()) {
+        if line.is_empty() {
+            continue;
+        }
+        // "Ran N" counts skipped cases too. Only the following status
+        // distinguishes a tested suite from an entirely skipped suite.
+        if let Some(n) = unittest_count.take() {
+            if line
+                .strip_prefix("OK (skipped=")
+                .and_then(|v| v.strip_suffix(')'))
+                .and_then(|v| v.parse::<u64>().ok())
+                == Some(n)
+            {
+                if observed.is_none() {
+                    observed = Some((NoTests, line));
+                }
+                continue;
+            }
+            if line == "OK" || line.starts_with("OK (") {
+                observed = Some((TestsReported, line));
+                continue;
+            }
+        }
+        if line.starts_with("Ran ") && summary(line) == Some(TestsReported) {
+            unittest_count = line
+                .split_whitespace()
+                .nth(1)
+                .and_then(|v| v.parse::<u64>().ok());
+            continue;
+        }
         match summary(line) {
             Some(FailureSummary) => return Some((FailureSummary, line)),
             Some(TestsReported) => observed = Some((TestsReported, line)),
@@ -40,9 +70,23 @@ fn summary(line: &str) -> Option<TestOutputSignal> {
     }
     // pytest summaries start with a sequence of counts. Don't flag unrelated
     // prose such as "3 failed login attempts" or expected failures (xfail).
-    if line.starts_with("test result: ok. ")
-        || (line.starts_with("Ran ") && line.contains(" tests in "))
-    {
+    if let Some(stats) = line.strip_prefix("Ran ") {
+        let mut words = stats.split_whitespace();
+        let n = words.next()?.parse::<u64>().ok()?;
+        if !matches!(words.next(), Some("test" | "tests"))
+            || words.next() != Some("in")
+            || !words
+                .next()?
+                .strip_suffix('s')?
+                .parse::<f64>()
+                .ok()?
+                .is_finite()
+        {
+            return None;
+        }
+        return Some(if n == 0 { NoTests } else { TestsReported });
+    }
+    if line.starts_with("test result: ok. ") {
         return Some(TestsReported);
     }
     let mut observed = None;
@@ -67,6 +111,13 @@ fn summary(line: &str) -> Option<TestOutputSignal> {
         }
         if fields.next().is_some_and(|s| s != "in") {
             return None;
+        }
+        if n > 0
+            && matches!(kind, "skipped" | "deselected" | "xfailed")
+            && line.contains(" in ")
+            && observed.is_none()
+        {
+            observed = Some(NoTests);
         }
         if n > 0 && kind == "passed" && line.contains(" in ") {
             observed = Some(TestsReported);
@@ -202,6 +253,22 @@ mod tests {
             );
         }
         assert_eq!(observe("", "no tests collected in 0.01s"), Some(NoTests));
+        assert_eq!(observe("", "Ran 1 test in 0.005s\nOK"), Some(TestsReported));
+        assert_eq!(observe("", "Ran many tests in the past"), None);
+        assert_eq!(
+            observe("", "Ran 1 test in 0.1s\n\nOK (skipped=1)"),
+            Some(NoTests)
+        );
+        assert_eq!(
+            observe("", "Ran 2 tests in 0.1s\nOK (skipped=1)"),
+            Some(TestsReported)
+        );
+        assert_eq!(observe("", "Ran 3 tests in 0.1s"), None);
+        assert_eq!(observe("", "2 skipped in 1.2s"), Some(NoTests));
+        assert_eq!(
+            observe("", "Ran 1 test in 0.001s\nFAILED (errors=1)"),
+            Some(FailureSummary)
+        );
         assert_eq!(
             observe("test result: ok. 12 passed; 0 failed;", ""),
             Some(TestsReported)

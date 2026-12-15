@@ -347,6 +347,10 @@ pub fn messages_prefix_fingerprint(messages: &[Message]) -> u64 {
                 h.write_bytes(&[3, u8::from(tr.is_error)]);
                 h.write_str(&tr.tool_call_id);
                 h.write_str(&tr.tool_name);
+                if let Some(check) = tr.check {
+                    h.write_bytes(&[4]);
+                    h.write_json(&serde_json::json!(check));
+                }
                 h.write_u64(tr.content.len() as u64);
                 for item in &tr.content {
                     match item {

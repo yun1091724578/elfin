@@ -509,6 +509,9 @@ impl AssistantMessage {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolResultMessage {
+    /// Compact control-plane observation preserved independently of the text budget.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check: Option<CheckObservation>,
     pub tool_call_id: String,
     pub tool_name: String,
     pub content: Vec<UserContent>,
@@ -532,6 +535,7 @@ impl ToolResultMessage {
         timestamp: u64,
     ) -> Self {
         Self {
+            check: None,
             tool_call_id: tool_call_id.into(),
             tool_name: tool_name.into(),
             content,
@@ -619,6 +623,7 @@ impl Message {
         is_error: bool,
     ) -> Self {
         Self::ToolResult(ToolResultMessage {
+            check: None,
             tool_call_id: tool_call_id.into(),
             tool_name: tool_name.into(),
             content: vec![UserContent::text(text)],
@@ -1006,4 +1011,23 @@ pub fn messages_content_byte_size(msgs: &[Message]) -> usize {
     msgs.iter()
         .map(message_content_byte_size)
         .fold(0usize, usize::saturating_add)
+}
+
+/// A tool's observation of a particular check. It cannot certify task completion.
+/// Kept out of textual content so replay, clipping and provider formatting cannot
+/// turn arbitrary stdout into a control signal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckObservation {
+    /// A complete, directly observed invocation reported tests with exit zero.
+    Reported,
+    /// A direct report with other checks still unsettled.
+    Partial,
+    Failed,
+    Empty,
+    Incomplete,
+    Pending,
+    Baseline,
+    /// Opaque execution, including commands with unknown side effects.
+    Unverified,
 }

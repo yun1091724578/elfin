@@ -726,7 +726,8 @@ fn build_tool_result(
     clock: &dyn Clock,
     dispatched: bool,
 ) -> ExecutedToolResult {
-    let message = ToolResultMessage::new(
+    let check = output.check_observation();
+    let mut message = ToolResultMessage::new(
         call.id.clone(),
         call.name.clone(),
         output.content,
@@ -734,6 +735,7 @@ fn build_tool_result(
         clock.now_ms(),
     )
     .with_context_blocks(output.context_blocks);
+    message.check = check;
     ExecutedToolResult {
         message,
         metadata: output.metadata,

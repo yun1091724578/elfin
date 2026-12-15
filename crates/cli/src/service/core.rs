@@ -384,6 +384,7 @@ impl CliService {
         };
 
         let mut turn_renderer = renderer.start_turn();
+        turn_renderer.evidence.commit_expected = self.config.commit_expected;
         let result = if renderer.mode() != ResolvedUiMode::Json && self.io.is_tty() {
             struct StopFlagGuard(Arc<AtomicBool>);
             impl Drop for StopFlagGuard {
@@ -500,12 +501,18 @@ impl CliService {
             .await
             .map_err(|e| engine_error_message(&e))?;
         if let Some(guidance) = self.root_project_guidance.as_deref() {
-            let already_present = snap.messages.iter().any(|msg| match msg {
-                Message::User { content, .. } => content
-                    .iter()
-                    .any(|part| matches!(part, UserContent::Text { text } if text == guidance)),
-                _ => false,
+            // Preserve immutable history. Deduplicate against the latest
+            // guidance, so switching A -> B -> A delivers A again.
+            let latest = snap.messages.iter().rev().find_map(|msg| match msg {
+                Message::User { content, .. } => content.iter().find_map(|part| match part {
+                    UserContent::Text { text } if crate::prompt::is_root_guidance(text) => {
+                        Some(text.as_str())
+                    }
+                    _ => None,
+                }),
+                _ => None,
             });
+            let already_present = latest == Some(guidance);
             if already_present {
                 self.delivered_guidance_sessions
                     .lock()
@@ -696,6 +703,7 @@ mod tests {
         let trailing_tool_result = vec![
             Message::user_text("hi"),
             Message::ToolResult(ToolResultMessage {
+                check: None,
                 tool_call_id: "c1".into(),
                 tool_name: "read_file".into(),
                 content: vec![UserContent::text("ok")],

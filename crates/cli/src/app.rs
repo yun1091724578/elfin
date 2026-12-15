@@ -409,12 +409,23 @@ async fn bootstrap_app_inner(
     if let Some(sdir) = args.session_dir.as_deref() {
         if let Some(source) = args.import_legacy_session.clone() {
             let base = sdir.to_owned();
-            let delta = run_blocking_io(CancelToken::new(), move |_| {
+            let mut delta = run_blocking_io(CancelToken::new(), move |_| {
                 elfin_session::workspace::legacy_text(&base, &source)
             })
             .await
             .map_err(|e| e.to_string())?
             .map_err(|e| format!("read legacy session: {e}"))?;
+            // The legacy format flattened root guidance into the first
+            // content block. Import conversation text, never the old repo's rules.
+            for msg in &mut delta.messages {
+                if let elfin_ir::Message::User { content, .. } = msg {
+                    if content.len() > 1
+                        && matches!(content.first(),Some(elfin_ir::UserContent::Text{text}) if crate::prompt::is_root_guidance(text))
+                    {
+                        content.remove(0);
+                    }
+                }
+            }
             SessionContractClient::new(&app.root)
                 .append(SessionAppendRequest {
                     session_id: args.session_id.clone(),
