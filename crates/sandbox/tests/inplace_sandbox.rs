@@ -886,6 +886,278 @@ fn windows_appcontainer_protects_regular_file_git_worktree_readonly_and_cleans_e
     let _ = fs::remove_dir_all(&parent);
 }
 
+#[cfg(windows)]
+#[test]
+fn windows_acl_lease_refcounts_concurrent_handles_blocks_busy_cleanup_and_restores_on_last_drop() {
+    let fixture = TestWorkspace::new("win_acl_lease");
+    let ws = &fixture.workspace;
+    let git_dir = ws.join(".git");
+    let git_cfg = git_dir.join("config");
+    let env_file = ws.join(".env");
+
+    // Record exact pre-sandbox Win32 NTFS DACL baselines before Elfin touches anything.
+    let base_ws = elfin_sandbox::audit_workspace_path_dacl(ws, ws).expect("audit baseline ws");
+    let base_git =
+        elfin_sandbox::audit_workspace_path_dacl(ws, &git_dir).expect("audit baseline .git");
+    let base_git_cfg =
+        elfin_sandbox::audit_workspace_path_dacl(ws, &git_cfg).expect("audit baseline .git/config");
+    let base_env =
+        elfin_sandbox::audit_workspace_path_dacl(ws, &env_file).expect("audit baseline .env");
+    assert!(!base_ws.has_appcontainer_ace);
+    assert!(!base_git.has_appcontainer_ace);
+    assert!(!base_git_cfg.has_appcontainer_ace);
+    assert!(!base_env.has_appcontainer_ace);
+
+    let cfg_a = InPlaceSandboxConfig::new(ws.clone());
+    let cfg_b = InPlaceSandboxConfig::new(ws.clone());
+
+    let sbx_a = Arc::new(InPlaceWorkspaceSandbox::open(cfg_a).expect("open sandbox A"));
+    let sbx_b = Arc::new(InPlaceWorkspaceSandbox::open(cfg_b).expect("open sandbox B"));
+
+    let active_ws = elfin_sandbox::audit_workspace_path_dacl(ws, ws).expect("audit active ws");
+    let active_git =
+        elfin_sandbox::audit_workspace_path_dacl(ws, &git_dir).expect("audit active .git");
+    let active_env =
+        elfin_sandbox::audit_workspace_path_dacl(ws, &env_file).expect("audit active .env");
+    assert!(active_ws.has_appcontainer_ace);
+    assert!(active_git.has_appcontainer_ace && active_git.dacl_protected);
+    assert!(active_env.has_appcontainer_ace && active_env.dacl_protected);
+
+    // While sessions are active, explicit CLI cleanup must refuse with ResourceBusy.
+    let busy_err = elfin_sandbox::cleanup_workspace_acls(ws)
+        .expect_err("cleanup must refuse while active leases exist");
+    assert_eq!(busy_err.kind(), std::io::ErrorKind::ResourceBusy);
+
+    // Dropping the first handle must NOT strip ACLs while handle B is still active.
+    drop(sbx_a);
+    let still_busy = elfin_sandbox::cleanup_workspace_acls(ws)
+        .expect_err("cleanup must still refuse while handle B holds a lease");
+    assert_eq!(still_busy.kind(), std::io::ErrorKind::ResourceBusy);
+
+    let still_ok = run_via_shell_boundary(&sbx_b, &mut build_cmd(ws, "type .env.example"));
+    assert!(
+        still_ok.status.success() && still_ok.stdout.contains("replace_me_example"),
+        "handle B must keep working after handle A drops; stderr={:?}",
+        still_ok.stderr
+    );
+    let env_still_blocked = run_via_shell_boundary(&sbx_b, &mut build_cmd(ws, "type .env"));
+    assert!(
+        !env_still_blocked.status.success(),
+        ".env must remain kernel-blocked while handle B is live"
+    );
+
+    // Dropping the last handle triggers automatic lease-guarded ACL teardown — verify real NTFS
+    // DACL restoration BEFORE calling explicit `cleanup_workspace_acls`!
+    drop(sbx_b);
+    for (label, path, base) in [
+        ("workspace", ws.as_path(), base_ws),
+        (".git", git_dir.as_path(), base_git),
+        (".git/config", git_cfg.as_path(), base_git_cfg),
+        (".env", env_file.as_path(), base_env),
+    ] {
+        let after = elfin_sandbox::audit_workspace_path_dacl(ws, path)
+            .unwrap_or_else(|e| panic!("audit {label} after drop: {e}"));
+        assert!(
+            !after.has_appcontainer_ace,
+            "{label} still has leftover AppContainer ACE after last Drop: {after:?}"
+        );
+        assert_eq!(
+            after.dacl_protected, base.dacl_protected,
+            "{label} SE_DACL_PROTECTED was not restored to baseline ({base:?} vs {after:?})"
+        );
+        assert_eq!(
+            after.explicit_ace_count, base.explicit_ace_count,
+            "{label} accumulated duplicated explicit host ACEs ({base:?} vs {after:?})"
+        );
+    }
+
+    // Subsequent explicit cleanup succeeds idempotently and host keeps full access to `.git` & `.env`.
+    elfin_sandbox::cleanup_workspace_acls(ws)
+        .expect("explicit cleanup succeeds idempotently after last session exits");
+    fs::write(&git_cfg, "[core]\n\trepositoryformatversion = 0\n")
+        .expect("host retains full .git write access after teardown");
+    fs::write(&env_file, "RESTORED=1\n")
+        .expect("host retains full .env write access after teardown");
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_acl_restore_preserves_custom_explicit_ace_and_strips_inherited_oi_io_duplicate() {
+    let fixture = TestWorkspace::new("win_acl_inherit_flags");
+    let ws = &fixture.workspace;
+    let git_dir = ws.join(".git");
+
+    // 1. Add BOTH:
+    //    - A real parent "Files only" (`OI|IO`) ACE on `workspace` (`*S-1-5-11`) so `.git`
+    //      inherits `(OI)(IO)(R)`;
+    //    - A parent `(CI)(R)` ACE on `workspace` (`*S-1-1-0`) PLUS a custom explicit `(OI)(CI)(R)`
+    //      ACE for the SAME SID (`*S-1-1-0`) directly on `.git` (must NOT be stripped as a parent
+    //      duplicate because its inheritance flags `OI|CI` differ from parent's `CI`!).
+    let s1 = Command::new("icacls")
+        .arg(ws)
+        .args(["/grant", "*S-1-5-11:(OI)(IO)(R)"])
+        .status()
+        .expect("icacls grant OI|IO on workspace");
+    assert!(s1.success(), "icacls OI|IO on workspace must succeed");
+    let s1b = Command::new("icacls")
+        .arg(ws)
+        .args(["/grant", "*S-1-1-0:(CI)(R)"])
+        .status()
+        .expect("icacls grant CI on workspace");
+    assert!(s1b.success(), "icacls CI on workspace must succeed");
+    let s2 = Command::new("icacls")
+        .arg(&git_dir)
+        .args(["/grant", "*S-1-1-0:(OI)(CI)(R)"])
+        .status()
+        .expect("icacls grant custom explicit OI|CI ACE on .git");
+    assert!(
+        s2.success(),
+        "icacls custom explicit ACE on .git must succeed"
+    );
+
+    let base_git =
+        elfin_sandbox::audit_workspace_path_dacl(ws, &git_dir).expect("baseline .git audit");
+    assert!(
+        !base_git.dacl_protected && base_git.explicit_ace_count >= 1,
+        "expected custom explicit ACE on unprotected .git before sandbox open: {base_git:?}"
+    );
+
+    let sbx = InPlaceWorkspaceSandbox::open(InPlaceSandboxConfig::new(ws.clone()))
+        .expect("open sandbox on workspace with OI|IO + custom explicit ACE");
+    let active_git =
+        elfin_sandbox::audit_workspace_path_dacl(ws, &git_dir).expect("active .git audit");
+    assert!(active_git.has_appcontainer_ace && active_git.dacl_protected);
+    drop(sbx);
+
+    // After Drop:
+    // - `OI|IO` inherited ACE copied during protection MUST be stripped (no duplicate explicit ACE);
+    // - Custom explicit `*S-1-1-0:(OI)(CI)(R)` ACE MUST remain preserved (`explicit_ace_count == base_git.explicit_ace_count`)!
+    let after_git =
+        elfin_sandbox::audit_workspace_path_dacl(ws, &git_dir).expect("post-drop .git audit");
+    assert!(!after_git.has_appcontainer_ace);
+    assert_eq!(after_git.dacl_protected, base_git.dacl_protected);
+    assert_eq!(
+        after_git.explicit_ace_count, base_git.explicit_ace_count,
+        "must strip copied OI|IO parent duplicate while preserving custom explicit ACE ({base_git:?} vs {after_git:?})"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_acl_lease_child_holder_helper() {
+    let Ok(ws) = std::env::var("ELFIN_TEST_HOLD_LEASE_WS") else {
+        return;
+    };
+    let ready = std::env::var("ELFIN_TEST_HOLD_LEASE_READY").expect("ready marker env var");
+    let _sbx = InPlaceWorkspaceSandbox::open(InPlaceSandboxConfig::new(PathBuf::from(ws)))
+        .expect("child open sandbox");
+    fs::write(ready, "READY").expect("write ready marker");
+    loop {
+        std::thread::sleep(Duration::from_secs(60));
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_acl_lease_recovers_cleanly_after_child_process_hard_kill() {
+    let fixture = TestWorkspace::new("win_acl_kill");
+    let ws = &fixture.workspace;
+    let git_dir = ws.join(".git");
+    let git_cfg = git_dir.join("config");
+    let env_file = ws.join(".env");
+    let ready_file = fixture.parent.join("child_ready.txt");
+
+    let base_ws = elfin_sandbox::audit_workspace_path_dacl(ws, ws).expect("baseline ws");
+    let base_git = elfin_sandbox::audit_workspace_path_dacl(ws, &git_dir).expect("baseline .git");
+    let base_git_cfg =
+        elfin_sandbox::audit_workspace_path_dacl(ws, &git_cfg).expect("baseline .git/config");
+    let base_env = elfin_sandbox::audit_workspace_path_dacl(ws, &env_file).expect("baseline .env");
+
+    struct KillOnDrop(Option<std::process::Child>);
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            if let Some(mut c) = self.0.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
+    }
+
+    let current_exe = std::env::current_exe().expect("current test binary");
+    let mut child = KillOnDrop(Some(
+        Command::new(current_exe)
+            .args([
+                "--exact",
+                "windows_acl_lease_child_holder_helper",
+                "--nocapture",
+            ])
+            .env("ELFIN_TEST_HOLD_LEASE_WS", ws)
+            .env("ELFIN_TEST_HOLD_LEASE_READY", &ready_file)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn lease-holder child"),
+    ));
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while !ready_file.exists() {
+        if let Some(status) = child
+            .0
+            .as_mut()
+            .expect("child")
+            .try_wait()
+            .expect("poll child")
+        {
+            panic!("lease-holder child exited unexpectedly before ready: {status}");
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for child lease holder"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // While child holds the OS kernel lease lock, cleanup MUST refuse with ResourceBusy.
+    let busy = elfin_sandbox::cleanup_workspace_acls(ws)
+        .expect_err("cleanup must refuse while live child process holds OS lease lock");
+    assert_eq!(busy.kind(), std::io::ErrorKind::ResourceBusy);
+
+    let active_env = elfin_sandbox::audit_workspace_path_dacl(ws, &env_file).expect("active .env");
+    assert!(active_env.has_appcontainer_ace && active_env.dacl_protected);
+
+    // Hard-kill the child via TerminateProcess (NO Drop runs in child!).
+    let mut proc = child.0.take().expect("child");
+    proc.kill().expect("hard-kill child process");
+    let _ = proc.wait();
+
+    // OS kernel automatically releases the dead child's exclusive FileLockGuard, allowing
+    // `cleanup_workspace_acls` to replay the WAL manifest and restore exact baseline DACLs.
+    elfin_sandbox::cleanup_workspace_acls(ws)
+        .expect("cleanup must recover cleanly immediately after hard-killed child");
+
+    for (label, path, base) in [
+        ("workspace", ws.as_path(), base_ws),
+        (".git", git_dir.as_path(), base_git),
+        (".git/config", git_cfg.as_path(), base_git_cfg),
+        (".env", env_file.as_path(), base_env),
+    ] {
+        let after = elfin_sandbox::audit_workspace_path_dacl(ws, path)
+            .unwrap_or_else(|e| panic!("audit {label} after kill+cleanup: {e}"));
+        assert!(
+            !after.has_appcontainer_ace,
+            "{label} still has AppContainer ACE after kill+cleanup: {after:?}"
+        );
+        assert_eq!(
+            after.dacl_protected, base.dacl_protected,
+            "{label} SE_DACL_PROTECTED not restored after kill+cleanup ({base:?} vs {after:?})"
+        );
+        assert_eq!(
+            after.explicit_ace_count, base.explicit_ace_count,
+            "{label} accumulated duplicated explicit host ACEs ({base:?} vs {after:?})"
+        );
+    }
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn unix_inplace_sandbox_blocks_secrets_outside_io_and_network() {

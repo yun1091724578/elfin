@@ -9,20 +9,17 @@
 //!   FILE_DELETE_CHILD` so sandboxed children cannot alter ACLs to remove explicit Deny ACEs).
 //! - Explicitly checks existing DACLs before mutating so repeated runs take an O(1) fast-path skip.
 
-use super::policy::{
-    encode_hex_lower, inspect_workspace_git, is_drive_or_fs_root, is_sensitive_or_home_secret,
-    is_user_home_root, is_windows_system_root, workspace_identity_hex, SensitivePathScanner,
-    SensitiveTarget, SensitiveTargetKind, WorkspaceGitKind,
-};
-use elfin_fs::{strip_verbatim_prefix, user_home_dir};
-use elfin_ir::SensitivePathPolicy;
+use super::policy::{encode_hex_lower, is_drive_or_fs_root, workspace_identity_hex};
+use elfin_fs::strip_verbatim_prefix;
 use std::ffi::{c_void, OsStr};
 use std::io;
 use std::mem::{size_of, zeroed};
 use std::os::windows::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::ptr::{null, null_mut};
-use windows_sys::Win32::Foundation::{LocalFree, ERROR_SUCCESS, GENERIC_ALL};
+use windows_sys::Win32::Foundation::{
+    LocalFree, ERROR_SUCCESS, GENERIC_ALL, GENERIC_EXECUTE, GENERIC_READ, GENERIC_WRITE,
+};
 use windows_sys::Win32::Security::Authorization::{
     GetNamedSecurityInfoW, SetEntriesInAclW, SetNamedSecurityInfoW, DENY_ACCESS, EXPLICIT_ACCESS_W,
     GRANT_ACCESS, SET_ACCESS, SE_FILE_OBJECT, TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
@@ -37,8 +34,8 @@ use windows_sys::Win32::Security::{
     AclSizeInformation, CreateWellKnownSid, DeleteAce, EqualSid, FreeSid, GetAce,
     GetAclInformation, GetSecurityDescriptorControl, WinBuiltinAnyPackageSid, ACCESS_ALLOWED_ACE,
     ACCESS_DENIED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, CONTAINER_INHERIT_ACE,
-    DACL_SECURITY_INFORMATION, INHERITED_ACE, OBJECT_INHERIT_ACE,
-    PROTECTED_DACL_SECURITY_INFORMATION, PSID, SE_DACL_PROTECTED,
+    DACL_SECURITY_INFORMATION, INHERITED_ACE, INHERIT_ONLY_ACE, NO_PROPAGATE_INHERIT_ACE,
+    OBJECT_INHERIT_ACE, PROTECTED_DACL_SECURITY_INFORMATION, PSID, SE_DACL_PROTECTED,
     UNPROTECTED_DACL_SECURITY_INFORMATION,
 };
 use windows_sys::Win32::Storage::FileSystem::{
@@ -52,12 +49,6 @@ const HRESULT_ALREADY_EXISTS: i32 = 0x8007_00B7_u32 as i32;
 const DRIVE_FIXED: u32 = 3;
 const FILE_PERSISTENT_ACLS: u32 = 8;
 const MAX_WELL_KNOWN_SID_SIZE: usize = 68;
-
-/// Upper bound on directory entries walked before skipping synchronous NTFS `OICI` ACL
-/// propagation on auto-discovered global toolchain directories (avoids multi-minute startup hangs
-/// on 200k-file trees such as Anaconda or full Cargo registry caches; callers can still opt in
-/// specific directories via `extra_read_dirs`).
-const MAX_AUTO_TOOLCHAIN_ACL_ENTRIES: usize = 1_500;
 
 /// Standard NTFS Modify mask (RWX + DELETE), intentionally excluding `FILE_DELETE_CHILD`
 /// (so parent-directory rights can never override explicit Deny ACEs on protected children like
@@ -278,46 +269,83 @@ pub struct AclMutation {
     pub added_dacl_protection: bool,
 }
 
-/// Tracks newly added ACEs during setup and rolls them back in reverse order unless committed.
-pub struct AclRollbackGuard {
+/// Snapshot of a path's Win32 NTFS DACL state for verifying lossless AppContainer cleanup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PathDaclAudit {
+    pub has_appcontainer_ace: bool,
+    pub dacl_protected: bool,
+    pub explicit_ace_count: usize,
+}
+
+/// Inspect whether `path` currently carries `SE_DACL_PROTECTED` (used for WAL pre-recording before
+/// modifying a target DACL).
+pub fn is_path_dacl_protected(path: &Path) -> io::Result<bool> {
+    let wide_path = encode_wide(strip_verbatim_prefix(path))?;
+    let (_dacl, sd_guard) = query_file_dacl(&wide_path)?;
+    Ok(is_sd_dacl_protected(sd_guard.0))
+}
+
+/// O(1) read-only check whether `path` still needs an explicit Allow ACE for `sid`.
+pub fn path_needs_allow_ace(
+    path: &Path,
     sid: PSID,
-    touched: Vec<(PathBuf, bool)>,
-    committed: bool,
+    mask: u32,
+    inheritance: u32,
+) -> io::Result<bool> {
+    if is_drive_or_fs_root(path) {
+        return Ok(false);
+    }
+    let wide_path = encode_wide(strip_verbatim_prefix(path))?;
+    let (dacl, _sd_guard) = query_file_dacl(&wide_path)?;
+    Ok(!dacl_has_explicit_allow(dacl, sid, mask, inheritance as u8))
 }
 
-impl AclRollbackGuard {
-    pub fn new(sid: PSID) -> Self {
-        Self {
-            sid,
-            touched: Vec::new(),
-            committed: false,
-        }
-    }
-
-    pub fn record(&mut self, path: PathBuf) {
-        self.touched.push((path, false));
-    }
-
-    pub fn record_mutation(&mut self, path: PathBuf, mutation: AclMutation) {
-        if mutation.modified {
-            self.touched.push((path, mutation.added_dacl_protection));
-        }
-    }
-
-    pub fn commit(mut self) {
-        self.committed = true;
-    }
+/// O(1) read-only check whether `path` still needs a protected RX carve-out ACE for `sid`.
+pub fn path_needs_readonly_carveout(path: &Path, sid: PSID, is_dir: bool) -> io::Result<bool> {
+    let inherit = if is_dir { DIR_INHERIT_FLAGS } else { 0 };
+    let wide_path = encode_wide(strip_verbatim_prefix(path))?;
+    let (dacl, sd_guard) = query_file_dacl(&wide_path)?;
+    let already_ok = is_sd_dacl_protected(sd_guard.0)
+        && dacl_has_explicit_allow(dacl, sid, TOOLCHAIN_RX_MASK, inherit as u8)
+        && !dacl_has_write_or_delete_allow_for_sid(dacl, sid);
+    Ok(!already_ok)
 }
 
-impl Drop for AclRollbackGuard {
-    fn drop(&mut self) {
-        if self.committed {
-            return;
-        }
-        for (path, restore_unprotected) in self.touched.iter().rev() {
-            let _ = revoke_sid_aces_with_protection(path, self.sid, *restore_unprotected);
+/// O(1) read-only check whether `path` still needs a protected Deny ACE for `sid`.
+pub fn path_needs_deny_ace(path: &Path, sid: PSID, is_dir: bool) -> io::Result<bool> {
+    let inherit = if is_dir { DIR_INHERIT_FLAGS } else { 0 };
+    let wide_path = encode_wide(strip_verbatim_prefix(path))?;
+    let (dacl, sd_guard) = query_file_dacl(&wide_path)?;
+    let already_ok = is_sd_dacl_protected(sd_guard.0)
+        && !dacl_has_any_allow_for_sid(dacl, sid)
+        && dacl_has_explicit_deny(dacl, sid, inherit as u8);
+    Ok(!already_ok)
+}
+
+/// Inspect the real Win32 NTFS DACL on `path` relative to `sid` (checking any AppContainer ACE,
+/// `SE_DACL_PROTECTED`, and count of non-inherited explicit ACEs).
+pub fn audit_path_appcontainer_dacl(path: &Path, sid: PSID) -> io::Result<PathDaclAudit> {
+    let wide_path = encode_wide(strip_verbatim_prefix(path))?;
+    let (dacl, sd_guard) = query_file_dacl(&wide_path)?;
+    let dacl_protected = is_sd_dacl_protected(sd_guard.0);
+    let mut has_appcontainer_ace = false;
+    let mut explicit_ace_count = 0usize;
+    if !dacl.is_null() {
+        let count = get_acl_ace_count(dacl);
+        for idx in 0..count {
+            if ace_matches_sid(dacl, idx, sid, true) {
+                has_appcontainer_ace = true;
+            }
+            if !ace_is_inherited(dacl, idx) {
+                explicit_ace_count += 1;
+            }
         }
     }
+    Ok(PathDaclAudit {
+        has_appcontainer_ace,
+        dacl_protected,
+        explicit_ace_count,
+    })
 }
 
 fn query_file_dacl(wide_path: &[u16]) -> io::Result<(*mut ACL, LocalBuffer)> {
@@ -504,83 +532,7 @@ pub fn ensure_deny_ace(path: &Path, sid: PSID, is_dir: bool) -> io::Result<AclMu
     })
 }
 
-/// Apply explicit Deny ACEs for `AppContainerSid` on all scanned workspace sensitive targets.
-pub fn apply_sensitive_deny_aces(
-    targets: &[SensitiveTarget],
-    sid: PSID,
-    rollback: Option<&mut AclRollbackGuard>,
-) -> io::Result<()> {
-    let mut rollback = rollback;
-    for target in targets {
-        let is_dir = target.kind == SensitiveTargetKind::Directory;
-        if let Some(canon) = &target.canonical_path {
-            let mut_res = ensure_deny_ace(canon, sid, is_dir)?;
-            if let Some(rb) = rollback.as_deref_mut() {
-                rb.record_mutation(canon.clone(), mut_res);
-            }
-        }
-        if !target.escapes_workspace
-            && target
-                .canonical_path
-                .as_ref()
-                .is_none_or(|c| c != &target.lexical_path)
-        {
-            let mut_res = ensure_deny_ace(&target.lexical_path, sid, is_dir)?;
-            if let Some(rb) = rollback.as_deref_mut() {
-                rb.record_mutation(target.lexical_path.clone(), mut_res);
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Apply idempotent RX ACEs for `AppContainerSid` on validated read-only directories.
-/// Never touches `%USERPROFILE%` root, drive roots, Windows system roots, or sensitive paths.
-///
-/// When `enforce_entry_budget` is `true` (auto-discovered global toolchain dirs), directories
-/// exceeding `MAX_AUTO_TOOLCHAIN_ACL_ENTRIES` or already granting `ALL APPLICATION PACKAGES` RX
-/// are skipped so startup stays bounded in milliseconds. Explicit `extra_read_dirs` pass
-/// `enforce_entry_budget = false`.
-pub fn apply_toolchain_rx_aces(
-    dirs: &[PathBuf],
-    sid: PSID,
-    policy: &SensitivePathPolicy,
-    enforce_entry_budget: bool,
-    rollback: &mut AclRollbackGuard,
-) {
-    let home = user_home_dir();
-    let app_pkg_sid = create_all_app_packages_sid().ok();
-    for dir in dirs {
-        if !dir.is_dir()
-            || is_drive_or_fs_root(dir)
-            || is_user_home_root(dir, home.as_deref())
-            || is_windows_system_root(dir)
-            || is_sensitive_or_home_secret(dir, home.as_deref(), policy)
-        {
-            continue;
-        }
-        if enforce_entry_budget {
-            if let Some(ref pkg_buf) = app_pkg_sid {
-                if path_already_has_rx_for_sid(dir, pkg_buf.as_ptr() as PSID, true) {
-                    continue;
-                }
-            }
-            if path_already_has_rx_for_sid(dir, sid, false) {
-                continue;
-            }
-            if !dir_entries_within_budget(dir, MAX_AUTO_TOOLCHAIN_ACL_ENTRIES) {
-                continue;
-            }
-        }
-        // Best-effort for read-only/admin-owned user toolchain dirs (some dirs outside Program Files
-        // may already grant Everyone/Users RX or be owned by TrustedInstaller).
-        if let Ok(true) = ensure_allow_ace(dir, sid, TOOLCHAIN_RX_MASK, DIR_INHERIT_FLAGS) {
-            rollback.record(dir.clone());
-        }
-    }
-}
-
-fn create_all_app_packages_sid() -> io::Result<Vec<u8>> {
+pub fn create_all_app_packages_sid() -> io::Result<Vec<u8>> {
     let mut buf = vec![0u8; MAX_WELL_KNOWN_SID_SIZE];
     let mut size = buf.len() as u32;
     // SAFETY: `buf` is sized to hold `WinBuiltinAnyPackageSid` (`S-1-15-2-1`).
@@ -596,7 +548,7 @@ fn create_all_app_packages_sid() -> io::Result<Vec<u8>> {
     Ok(buf)
 }
 
-fn path_already_has_rx_for_sid(path: &Path, sid: PSID, allow_inherited: bool) -> bool {
+pub fn path_already_has_rx_for_sid(path: &Path, sid: PSID, allow_inherited: bool) -> bool {
     let Ok(wide_path) = encode_wide(strip_verbatim_prefix(path)) else {
         return false;
     };
@@ -612,28 +564,6 @@ fn path_already_has_rx_for_sid(path: &Path, sid: PSID, allow_inherited: bool) ->
     )
 }
 
-fn dir_entries_within_budget(root: &Path, budget: usize) -> bool {
-    let mut stack = vec![root.to_path_buf()];
-    let mut count = 0usize;
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            count += 1;
-            if count > budget {
-                return false;
-            }
-            if let Ok(ft) = entry.file_type() {
-                if ft.is_dir() && !ft.is_symlink() {
-                    stack.push(entry.path());
-                }
-            }
-        }
-    }
-    true
-}
-
 /// Remove ALL explicit (non-inherited) Allow and Deny ACEs for `sid` from `path`, leaving every
 /// other trustee (Owner, Users, Administrators, SYSTEM, Everyone) AND any pre-existing
 /// `SE_DACL_PROTECTED` protection state untouched.
@@ -641,7 +571,7 @@ pub fn revoke_sid_aces(path: &Path, sid: PSID) -> io::Result<bool> {
     revoke_sid_aces_with_protection(path, sid, false)
 }
 
-fn revoke_sid_aces_with_protection(
+pub fn revoke_sid_aces_with_protection(
     path: &Path,
     sid: PSID,
     restore_unprotected: bool,
@@ -668,6 +598,32 @@ fn revoke_sid_aces_with_protection(
         return Ok(false);
     }
     let was_protected = is_sd_dacl_protected(sd_guard.0);
+    let restore_parent_inheritance = restore_unprotected && was_protected;
+    // When restoring an unprotected DACL that Elfin itself froze into explicit ACEs via
+    // `clear_inherited_flag_on_ace`, also strip any explicit host ACE that is an exact duplicate
+    // of an inheritable ACE on `path.parent()` so `UNPROTECTED_DACL_SECURITY_INFORMATION` restores
+    // clean parent inheritance without doubling host ACEs (while preserving any custom explicit
+    // ACEs unique to `path`).
+    if restore_parent_inheritance {
+        let is_dir = path.is_dir();
+        if let Some(parent) = path.parent() {
+            if let Ok(parent_wide) = encode_wide(strip_verbatim_prefix(parent)) {
+                if let Ok((parent_dacl, _parent_sd)) = query_file_dacl(&parent_wide) {
+                    if !parent_dacl.is_null() {
+                        for idx in 0..ace_count {
+                            if indices_to_delete.contains(&idx) || ace_is_inherited(dacl, idx) {
+                                continue;
+                            }
+                            if ace_covered_by_parent_inheritance(dacl, idx, parent_dacl, is_dir) {
+                                indices_to_delete.push(idx);
+                            }
+                        }
+                        indices_to_delete.sort_unstable();
+                    }
+                }
+            }
+        }
+    }
 
     // Delete in reverse index order so earlier indices remain valid.
     for idx in indices_to_delete.into_iter().rev() {
@@ -677,10 +633,10 @@ fn revoke_sid_aces_with_protection(
         }
     }
 
-    // Only clear `SE_DACL_PROTECTED` when an in-flight rollback explicitly knows Elfin itself
+    // Only clear `SE_DACL_PROTECTED` when rollback/manifest explicitly knows Elfin itself
     // transitioned the DACL from unprotected -> protected; standalone cleanup preserves existing
     // `SE_DACL_PROTECTED` (host user/Admin/SYSTEM ACEs remain explicit and intact).
-    let sec_info = if restore_unprotected && was_protected {
+    let sec_info = if restore_parent_inheritance {
         DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION
     } else {
         DACL_SECURITY_INFORMATION
@@ -702,38 +658,6 @@ fn revoke_sid_aces_with_protection(
         return Err(io::Error::from_raw_os_error(set_status as i32));
     }
     Ok(true)
-}
-
-/// Remove standing `AppContainerSid` ACEs from `workspace`, its `.git` entry (dir or regular file),
-/// and all scanned sensitive files/dirs including `extra_deny_paths`.
-pub fn cleanup_workspace_acls_windows_with_extra_denies(
-    workspace: &Path,
-    extra_deny_paths: &[String],
-) -> io::Result<()> {
-    let canonical_ws = strip_verbatim_prefix(&workspace.canonicalize()?);
-    validate_ntfs_fixed_volume(&canonical_ws)?;
-    let profile_name = workspace_profile_name(&canonical_ws)?;
-    let sid = derive_appcontainer_sid(&profile_name)?;
-
-    let scanner = SensitivePathScanner::new(extra_deny_paths);
-    if let Ok(targets) = scanner.scan_workspace(&canonical_ws) {
-        for target in targets {
-            if let Some(canon) = &target.canonical_path {
-                let _ = revoke_sid_aces(canon, sid.as_psid());
-            }
-            if !target.escapes_workspace {
-                let _ = revoke_sid_aces(&target.lexical_path, sid.as_psid());
-            }
-        }
-    }
-    if matches!(
-        inspect_workspace_git(&canonical_ws),
-        WorkspaceGitKind::Directory | WorkspaceGitKind::File
-    ) {
-        let _ = revoke_sid_aces(&canonical_ws.join(".git"), sid.as_psid());
-    }
-    let _ = revoke_sid_aces(&canonical_ws, sid.as_psid())?;
-    Ok(())
 }
 
 fn build_explicit_access(sid: PSID, mask: u32, mode: i32, inheritance: u32) -> EXPLICIT_ACCESS_W {
@@ -860,6 +784,141 @@ fn get_acl_ace_count(dacl: *const ACL) -> u32 {
     } else {
         info.AceCount
     }
+}
+
+fn ace_is_inherited(dacl: *const ACL, index: u32) -> bool {
+    let mut ace_ptr: *mut c_void = null_mut();
+    // SAFETY: `index < AceCount` on valid `dacl`.
+    if unsafe { GetAce(dacl, index, &mut ace_ptr) } == 0 || ace_ptr.is_null() {
+        return false;
+    }
+    // SAFETY: Every ACE starts with `ACE_HEADER`.
+    unsafe { ((*ace_ptr.cast::<ACE_HEADER>()).AceFlags & (INHERITED_ACE as u8)) != 0 }
+}
+
+fn normalize_file_rights_mask(mut mask: u32) -> u32 {
+    if (mask & GENERIC_ALL) != 0 {
+        mask = (mask & !GENERIC_ALL) | FILE_ALL_ACCESS;
+    }
+    if (mask & GENERIC_READ) != 0 {
+        mask = (mask & !GENERIC_READ) | FILE_GENERIC_READ;
+    }
+    if (mask & GENERIC_WRITE) != 0 {
+        mask = (mask & !GENERIC_WRITE) | FILE_GENERIC_WRITE;
+    }
+    if (mask & GENERIC_EXECUTE) != 0 {
+        mask = (mask & !GENERIC_EXECUTE) | FILE_GENERIC_EXECUTE;
+    }
+    mask
+}
+
+fn extract_ace_fields(dacl: *const ACL, index: u32) -> Option<(u8, u8, u32, PSID)> {
+    let mut ace_ptr: *mut c_void = null_mut();
+    // SAFETY: `index < AceCount` on valid `dacl`.
+    if unsafe { GetAce(dacl, index, &mut ace_ptr) } == 0 || ace_ptr.is_null() {
+        return None;
+    }
+    // SAFETY: Allow and Deny ACEs share identical `Header`, `Mask`, and `SidStart` layout.
+    unsafe {
+        let header = &*ace_ptr.cast::<ACE_HEADER>();
+        match header.AceType {
+            ACCESS_ALLOWED_ACE_TYPE => {
+                let ace = ace_ptr.cast::<ACCESS_ALLOWED_ACE>();
+                Some((
+                    header.AceType,
+                    header.AceFlags,
+                    (*ace).Mask,
+                    std::ptr::addr_of!((*ace).SidStart) as PSID,
+                ))
+            }
+            ACCESS_DENIED_ACE_TYPE => {
+                let ace = ace_ptr.cast::<ACCESS_DENIED_ACE>();
+                Some((
+                    header.AceType,
+                    header.AceFlags,
+                    (*ace).Mask,
+                    std::ptr::addr_of!((*ace).SidStart) as PSID,
+                ))
+            }
+            _ => None,
+        }
+    }
+}
+
+const ACE_INHERIT_MASK: u8 =
+    (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE | NO_PROPAGATE_INHERIT_ACE | INHERIT_ONLY_ACE)
+        as u8;
+const GENERIC_RIGHTS_MASK: u32 = GENERIC_ALL | GENERIC_READ | GENERIC_WRITE | GENERIC_EXECUTE;
+
+/// Return `true` iff a parent ACE `(parent_flags, parent_mask)` can produce a child ACE with
+/// `child_flags` (inheritance bits only, with `INHERITED_ACE` already cleared) under Win32 NTFS
+/// inheritance rules (`SetNamedSecurityInfo` / `RtlNewSecurityObjectEx`), including Windows'
+/// split-ACE propagation for `INHERIT_ONLY_ACE` / `GENERIC_*` parent ACEs (standard on drive roots).
+pub(crate) fn parent_ace_projects_to_child_flags(
+    parent_flags: u8,
+    parent_mask: u32,
+    child_flags: u8,
+    child_is_dir: bool,
+) -> bool {
+    let oi = OBJECT_INHERIT_ACE as u8;
+    let ci = CONTAINER_INHERIT_ACE as u8;
+    let np = NO_PROPAGATE_INHERIT_ACE as u8;
+    let io = INHERIT_ONLY_ACE as u8;
+    let has_oi = (parent_flags & oi) != 0;
+    let has_ci = (parent_flags & ci) != 0;
+    let has_np = (parent_flags & np) != 0;
+    let has_io = (parent_flags & io) != 0;
+    let c_inherit = child_flags & ACE_INHERIT_MASK;
+
+    if !child_is_dir {
+        return has_oi && c_inherit == 0;
+    }
+    match (has_ci, has_oi, has_np) {
+        (true, _, false) => {
+            let prop_bits = parent_flags & (oi | ci);
+            if c_inherit == prop_bits {
+                return true;
+            }
+            if has_io || (parent_mask & GENERIC_RIGHTS_MASK) != 0 {
+                c_inherit == 0 || c_inherit == (prop_bits | io)
+            } else {
+                false
+            }
+        }
+        (true, _, true) => c_inherit == 0,
+        (false, true, false) => c_inherit == (oi | io),
+        _ => false,
+    }
+}
+
+fn ace_covered_by_parent_inheritance(
+    child_dacl: *const ACL,
+    child_index: u32,
+    parent_dacl: *const ACL,
+    child_is_dir: bool,
+) -> bool {
+    let Some((c_type, c_flags, c_mask, c_sid)) = extract_ace_fields(child_dacl, child_index) else {
+        return false;
+    };
+    let norm_child = normalize_file_rights_mask(c_mask);
+    let p_count = get_acl_ace_count(parent_dacl);
+    for p_idx in 0..p_count {
+        let Some((p_type, p_flags, p_mask, p_sid)) = extract_ace_fields(parent_dacl, p_idx) else {
+            continue;
+        };
+        if p_type != c_type
+            || !parent_ace_projects_to_child_flags(p_flags, p_mask, c_flags, child_is_dir)
+        {
+            continue;
+        }
+        // SAFETY: Both `p_sid` and `c_sid` point to valid SID buffers inside live security descriptors.
+        if unsafe { EqualSid(p_sid, c_sid) } != 0
+            && normalize_file_rights_mask(p_mask) == norm_child
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn ace_matches_sid(dacl: *const ACL, index: u32, sid: PSID, include_inherited: bool) -> bool {

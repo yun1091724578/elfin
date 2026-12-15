@@ -8,6 +8,7 @@ publish = false
 description = "Offline tool isolation and host-side workspace transactions for Elfin"
 
 [dependencies]
+base64.workspace = true
 corin.workspace = true
 corin-process.workspace = true
 corin-sandbox.workspace = true

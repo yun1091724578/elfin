@@ -579,48 +579,20 @@ pub(crate) fn redact_all_secrets(input: &[u8], secrets: &[&str]) -> (Vec<u8>, us
 }
 
 pub(crate) fn base64_decode(input: &str) -> Option<Vec<u8>> {
-    let mut vals = Vec::with_capacity(input.len());
-    let mut padding = 0usize;
-    for b in input.bytes() {
-        if b == b'=' {
-            padding += 1;
-            continue;
-        }
-        if padding > 0 {
-            return None;
-        }
-        let v = match b {
-            b'A'..=b'Z' => b - b'A',
-            b'a'..=b'z' => b - b'a' + 26,
-            b'0'..=b'9' => b - b'0' + 52,
-            b'+' | b'-' => 62,
-            b'/' | b'_' => 63,
-            _ => return None,
-        };
-        vals.push(v);
+    use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
+    use base64::Engine as _;
+
+    if input.contains(['-', '_']) {
+        URL_SAFE
+            .decode(input)
+            .or_else(|_| URL_SAFE_NO_PAD.decode(input))
+            .ok()
+    } else {
+        STANDARD
+            .decode(input)
+            .or_else(|_| STANDARD_NO_PAD.decode(input))
+            .ok()
     }
-    if padding > 2 || vals.len() % 4 == 1 {
-        return None;
-    }
-    let mut out = Vec::with_capacity((vals.len() * 3) / 4);
-    let (chunks, rem) = vals.as_chunks::<4>();
-    for c in chunks {
-        let n =
-            ((c[0] as u32) << 18) | ((c[1] as u32) << 12) | ((c[2] as u32) << 6) | (c[3] as u32);
-        out.push(((n >> 16) & 0xff) as u8);
-        out.push(((n >> 8) & 0xff) as u8);
-        out.push((n & 0xff) as u8);
-    }
-    match rem {
-        [a, b] => out.push((((*a as u32) << 18 | (*b as u32) << 12) >> 16) as u8),
-        [a, b, c] => {
-            let n = ((*a as u32) << 18) | ((*b as u32) << 12) | ((*c as u32) << 6);
-            out.push(((n >> 16) & 0xff) as u8);
-            out.push(((n >> 8) & 0xff) as u8);
-        }
-        _ => {}
-    }
-    Some(out)
 }
 
 #[cfg(test)]

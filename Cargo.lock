@@ -386,6 +386,7 @@ dependencies = [
 name = "elfin-sandbox"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "corin",
  "corin-process",
  "corin-sandbox",

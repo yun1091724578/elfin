@@ -19,6 +19,8 @@ mod status;
 mod worker;
 
 pub use error::SandboxError;
+#[cfg(windows)]
+pub use inplace::{audit_workspace_path_dacl, PathDaclAudit};
 pub use inplace::{
     build_bwrap_args, cleanup_workspace_acls, cleanup_workspace_acls_with_extra_denies,
     enable_workspace_loopback_exemption, inspect_workspace_git, is_workspace_loopback_exempt,

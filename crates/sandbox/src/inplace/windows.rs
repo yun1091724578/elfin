@@ -6,17 +6,21 @@
 //! them to a Corin Win32 Job Object (`ManagedChild::attach_suspended`) with UI restrictions and
 //! configured RAM/process limits, verifies `TokenAppContainerSid`, and resumes via `launch_managed`.
 
+use super::acl_lease::{LeaseReleaseOutcome, WorkspaceAclLease, WorkspaceAclLeaseStore};
 use super::config::{build_windows_command_line, encode_windows_env_block, InPlaceSandboxConfig};
 use super::policy::{
-    apply_host_injected_env, build_filtered_child_env, inspect_workspace_git, resolve_sandbox_cwd,
-    validate_workspace_root, SensitivePathScanner, ToolchainDiscovery, WorkspaceGitKind,
+    apply_host_injected_env, build_filtered_child_env, resolve_sandbox_cwd,
+    validate_workspace_root, workspace_identity_hex, SensitivePathScanner, ToolchainDiscovery,
 };
 use super::windows_acl::{
-    apply_sensitive_deny_aces, apply_toolchain_rx_aces, derive_appcontainer_sid, encode_wide,
-    ensure_allow_ace, ensure_appcontainer_profile, ensure_readonly_carveout_ace,
-    ensure_readonly_file_carveout_ace, random_hex_128, validate_ntfs_fixed_volume,
-    workspace_profile_name, AclRollbackGuard, LocalBuffer, OwnedSid, DIR_INHERIT_FLAGS,
-    TOOLCHAIN_RX_MASK, WORKSPACE_RWX_MASK,
+    derive_appcontainer_sid, encode_wide, ensure_allow_ace, ensure_appcontainer_profile,
+    path_needs_allow_ace, random_hex_128, validate_ntfs_fixed_volume, workspace_profile_name,
+    LocalBuffer, OwnedSid, DIR_INHERIT_FLAGS, TOOLCHAIN_RX_MASK, WORKSPACE_RWX_MASK,
+};
+use super::windows_acl_plan::{
+    apply_manifest_teardown, apply_pending_deny_targets, apply_pending_git_carveout,
+    apply_selected_toolchain_rx_aces, check_pending_git_carveout, collect_pending_deny_targets,
+    select_toolchain_rx_targets, AclRollbackGuard,
 };
 use crate::error::SandboxError;
 use corin_process::os_job::SuspendedChild;
@@ -72,6 +76,7 @@ pub struct WindowsInPlaceBackend {
     private_tmp: PathBuf,
     scanner: SensitivePathScanner,
     scan_truncated: AtomicBool,
+    acl_lease: Option<WorkspaceAclLease>,
 }
 
 impl WindowsInPlaceBackend {
@@ -86,6 +91,12 @@ impl WindowsInPlaceBackend {
                 SandboxError::Io(err)
             }
         })?;
+        let ws_id = workspace_identity_hex(&canonical_workspace)?;
+        let lease_store = WorkspaceAclLeaseStore::default_store()?;
+        // Serialize BOTH AppContainer profile creation (Win32 `CreateAppContainerProfile` returns
+        // `E_UNEXPECTED` 0x8000ffff under concurrent creation of the same profile name) AND NTFS
+        // ACL mutations for this workspace behind the per-workspace OS coordination lock.
+        let coord_lock = lease_store.acquire_coord_lock(&ws_id)?;
         let profile_name = workspace_profile_name(&canonical_workspace)?;
         let sid = Arc::new(ensure_appcontainer_profile(&profile_name)?);
 
@@ -111,46 +122,28 @@ impl WindowsInPlaceBackend {
             false
         };
 
-        let mut rollback = AclRollbackGuard::new(sid.as_psid());
+        let acl_lease = lease_store.acquire_lease(&ws_id, &canonical_workspace, &coord_lock)?;
 
-        // 1. Standing inheritable Modify (RWX + DELETE, no WRITE_DAC/WRITE_OWNER) on workspace root.
-        if ensure_allow_ace(
-            &canonical_workspace,
-            sid.as_psid(),
-            WORKSPACE_RWX_MASK,
-            DIR_INHERIT_FLAGS,
-        )? {
-            rollback.record(canonical_workspace.clone());
-        }
-
-        // 2. Read-only carve-out on `.git` (dir OR regular file; refuse symlinks) followed by
-        // explicit Deny ACEs on every scanned sensitive path.
+        // Phase 1 (WAL planning — zero NTFS mutations yet): inspect `.git`, scan sensitive paths,
+        // select toolchain / extra read dirs, and capture pre-mutation `SE_DACL_PROTECTED` state.
         let scanner = SensitivePathScanner::new(&config.extra_deny_paths);
-        protect_git_entry_readonly(
-            &canonical_workspace,
-            sid.as_psid(),
-            scanner.policy(),
-            Some(&mut rollback),
-        )?;
+        let pending_git =
+            check_pending_git_carveout(&canonical_workspace, sid.as_psid(), scanner.policy())?;
         let scan = scanner.scan(&canonical_workspace)?;
-        apply_sensitive_deny_aces(&scan.targets, sid.as_psid(), Some(&mut rollback))?;
-
-        // 3. Idempotent RX ACEs on discovered user-profile toolchain roots (bounded by entry
-        // budget so giant SDK trees never stall startup) and explicit `extra_read_dirs`.
+        let pending_denies = collect_pending_deny_targets(&scan.targets, sid.as_psid())?;
         let discovered_toolchains = ToolchainDiscovery::discover_default(
             &canonical_workspace,
             &[],
             &config.extra_deny_paths,
             true,
         );
-        apply_toolchain_rx_aces(
+        let toolchain_targets = select_toolchain_rx_targets(
             &discovered_toolchains,
             sid.as_psid(),
             scanner.policy(),
             true,
-            &mut rollback,
         );
-        if !config.extra_read_dirs.is_empty() {
+        let explicit_read_targets = if !config.extra_read_dirs.is_empty() {
             let home = user_home_dir();
             let explicit_reads = ToolchainDiscovery::sanitize_extra_read_dirs(
                 &canonical_workspace,
@@ -159,19 +152,52 @@ impl WindowsInPlaceBackend {
                 home.as_deref(),
                 true,
             );
-            apply_toolchain_rx_aces(
-                &explicit_reads,
-                sid.as_psid(),
-                scanner.policy(),
-                false,
-                &mut rollback,
-            );
+            select_toolchain_rx_targets(&explicit_reads, sid.as_psid(), scanner.policy(), false)
+        } else {
+            Vec::new()
+        };
+
+        // Phase 2 (WAL durability): persist EVERY planned mutation to the host ledger BEFORE
+        // calling `SetNamedSecurityInfoW`, so even a hard `TerminateProcess` mid-setup leaves an
+        // authoritative teardown record for `elfin sandbox cleanup`.
+        let mut wal_entries: Vec<(PathBuf, bool)> = Vec::with_capacity(
+            1 + usize::from(pending_git.is_some())
+                + pending_denies.len()
+                + toolchain_targets.len()
+                + explicit_read_targets.len(),
+        );
+        wal_entries.push((canonical_workspace.clone(), false));
+        if let Some((ref git_path, _, added_prot)) = pending_git {
+            wal_entries.push((git_path.clone(), added_prot));
         }
+        for (path, _, added_prot) in &pending_denies {
+            wal_entries.push((path.clone(), *added_prot));
+        }
+        for dir in toolchain_targets.iter().chain(explicit_read_targets.iter()) {
+            wal_entries.push((dir.clone(), false));
+        }
+        lease_store.merge_manifest(&ws_id, &canonical_workspace, &wal_entries, &coord_lock)?;
+
+        // Phase 3 (NTFS mutation under `coord_lock` + safe-ordered rollback guard).
+        let mut rollback = AclRollbackGuard::new(sid.as_psid());
+        if ensure_allow_ace(
+            &canonical_workspace,
+            sid.as_psid(),
+            WORKSPACE_RWX_MASK,
+            DIR_INHERIT_FLAGS,
+        )? {
+            rollback.record(canonical_workspace.clone());
+        }
+        apply_pending_git_carveout(pending_git.as_ref(), sid.as_psid(), &mut rollback)?;
+        apply_pending_deny_targets(&pending_denies, sid.as_psid(), &mut rollback)?;
+        apply_selected_toolchain_rx_aces(&toolchain_targets, sid.as_psid(), &mut rollback);
+        apply_selected_toolchain_rx_aces(&explicit_read_targets, sid.as_psid(), &mut rollback);
 
         // 4. Atomic CSPRNG private per-session temp directory granted RWX for AppContainerSid.
         let private_tmp = create_private_session_temp(&sid)?;
 
         rollback.commit();
+        drop(coord_lock);
 
         Ok(Self {
             config,
@@ -181,6 +207,7 @@ impl WindowsInPlaceBackend {
             private_tmp,
             scanner,
             scan_truncated: AtomicBool::new(scan.truncated),
+            acl_lease: Some(acl_lease),
         })
     }
 
@@ -204,12 +231,27 @@ impl WindowsInPlaceBackend {
         let Some(canon) = safe.into_iter().next() else {
             return Ok(false);
         };
-        Ok(ensure_allow_ace(
+        if !path_needs_allow_ace(
             &canon,
             self.sid.as_psid(),
             TOOLCHAIN_RX_MASK,
             DIR_INHERIT_FLAGS,
-        )?)
+        )? {
+            return Ok(false);
+        }
+        let sid = self.sid.as_psid();
+        let modified = if let Some(ref lease) = self.acl_lease {
+            lease.with_coord_lock(|coord| {
+                if !path_needs_allow_ace(&canon, sid, TOOLCHAIN_RX_MASK, DIR_INHERIT_FLAGS)? {
+                    return Ok(false);
+                }
+                lease.merge_manifest_with_coord(&[(canon.clone(), false)], coord)?;
+                ensure_allow_ace(&canon, sid, TOOLCHAIN_RX_MASK, DIR_INHERIT_FLAGS)
+            })?
+        } else {
+            ensure_allow_ace(&canon, sid, TOOLCHAIN_RX_MASK, DIR_INHERIT_FLAGS)?
+        };
+        Ok(modified)
     }
 
     pub fn status_report(&self) -> SandboxStatusReport {
@@ -282,15 +324,47 @@ impl WindowsInPlaceBackend {
             .map_err(|e| io::Error::new(io::ErrorKind::Unsupported, e))?;
 
         let cwd = resolve_sandbox_cwd(cmd, &self.canonical_workspace)?;
-        protect_git_entry_readonly(
-            &self.canonical_workspace,
-            self.sid.as_psid(),
-            self.scanner.policy(),
-            None,
-        )?;
+        let sid = self.sid.as_psid();
+        let fast_git =
+            check_pending_git_carveout(&self.canonical_workspace, sid, self.scanner.policy())?;
         let scan = self.scanner.scan(&self.canonical_workspace)?;
         self.scan_truncated.store(scan.truncated, Ordering::Relaxed);
-        apply_sensitive_deny_aces(&scan.targets, self.sid.as_psid(), None)?;
+        let fast_denies = collect_pending_deny_targets(&scan.targets, sid)?;
+        if fast_git.is_some() || !fast_denies.is_empty() {
+            let apply_dyn = |coord: Option<&elfin_fs::FileLockGuard>| -> io::Result<()> {
+                let pending_git = check_pending_git_carveout(
+                    &self.canonical_workspace,
+                    sid,
+                    self.scanner.policy(),
+                )?;
+                let pending_denies = collect_pending_deny_targets(&scan.targets, sid)?;
+                if pending_git.is_none() && pending_denies.is_empty() {
+                    return Ok(());
+                }
+                if let (Some(lease), Some(c)) = (&self.acl_lease, coord) {
+                    let mut wal = Vec::with_capacity(
+                        usize::from(pending_git.is_some()) + pending_denies.len(),
+                    );
+                    if let Some((ref git_path, _, added)) = pending_git {
+                        wal.push((git_path.clone(), added));
+                    }
+                    for (path, _, added) in &pending_denies {
+                        wal.push((path.clone(), *added));
+                    }
+                    lease.merge_manifest_with_coord(&wal, c)?;
+                }
+                let mut dyn_guard = AclRollbackGuard::new(sid);
+                apply_pending_git_carveout(pending_git.as_ref(), sid, &mut dyn_guard)?;
+                apply_pending_deny_targets(&pending_denies, sid, &mut dyn_guard)?;
+                dyn_guard.commit();
+                Ok(())
+            };
+            if let Some(ref lease) = self.acl_lease {
+                lease.with_coord_lock(|coord| apply_dyn(Some(coord)))?;
+            } else {
+                apply_dyn(None)?;
+            }
+        }
 
         let mut env_pairs = build_filtered_child_env(cmd, &self.private_tmp);
         apply_host_injected_env(&mut env_pairs, &self.config.proxy_env_vars);
@@ -314,44 +388,22 @@ impl WindowsInPlaceBackend {
 impl Drop for WindowsInPlaceBackend {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.private_tmp);
-    }
-}
-
-fn protect_git_entry_readonly(
-    canonical_workspace: &Path,
-    sid: PSID,
-    policy: &elfin_ir::SensitivePathPolicy,
-    rollback: Option<&mut AclRollbackGuard>,
-) -> io::Result<()> {
-    // If `.git` itself is explicitly denied by `extra_deny_paths`, let `apply_sensitive_deny_aces`
-    // apply full Deny instead of read-only RX.
-    if policy
-        .check_path(".git")
-        .is_some_and(|hit| hit.kind == elfin_ir::SensitivePathMatchKind::ExtraDeny)
-    {
-        return Ok(());
-    }
-    let git_path = canonical_workspace.join(".git");
-    match inspect_workspace_git(canonical_workspace) {
-        WorkspaceGitKind::Absent => Ok(()),
-        WorkspaceGitKind::Directory => {
-            let mut_res = ensure_readonly_carveout_ace(&git_path, sid)?;
-            if let Some(rb) = rollback {
-                rb.record_mutation(git_path, mut_res);
+        if let Some(mut lease) = self.acl_lease.take() {
+            if let Ok(LeaseReleaseOutcome::LastOwner {
+                manifest,
+                coord_lock,
+            }) = lease.release()
+            {
+                if let Some(m) = manifest {
+                    let failed = apply_manifest_teardown(&m.entries, self.sid.as_psid());
+                    let remaining: Vec<_> = failed.into_iter().map(|(entry, _)| entry).collect();
+                    let _ = lease.replace_manifest(&remaining, &coord_lock);
+                } else {
+                    lease.clear_manifest(&coord_lock);
+                }
+                drop(coord_lock);
             }
-            Ok(())
         }
-        WorkspaceGitKind::File => {
-            let mut_res = ensure_readonly_file_carveout_ace(&git_path, sid)?;
-            if let Some(rb) = rollback {
-                rb.record_mutation(git_path, mut_res);
-            }
-            Ok(())
-        }
-        WorkspaceGitKind::Symlink => Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "refusing to protect or follow workspace `.git` symlink/reparse point",
-        )),
     }
 }
 
@@ -963,6 +1015,9 @@ pub fn enable_workspace_loopback_exemption_windows(
             SandboxError::Io(err)
         }
     })?;
+    let ws_id = workspace_identity_hex(&canonical_ws)?;
+    let lease_store = WorkspaceAclLeaseStore::default_store()?;
+    let _coord_lock = lease_store.acquire_coord_lock(&ws_id)?;
     let sid = ensure_appcontainer_profile(&workspace_profile_name(&canonical_ws)?)?;
     let sid_str = sid_to_string(sid.as_psid())?;
     try_add_appcontainer_loopback_exemption(sid.as_psid()).map_err(|err| {

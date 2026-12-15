@@ -8,54 +8,51 @@ use corin_sandbox::WorkspaceLease;
 use serde_json::{json, Value};
 use std::{fs, io, path::Path};
 
-impl SnapshotFile {
-    fn rollback(self, token: &str) -> io::Result<Value> {
-        let (approved, after): (String, Option<String>) =
-            serde_json::from_slice(&required(&self.receipt)?)?;
-        if approved != token {
-            return Err(reject("incorrect rollback token"));
-        }
-        let host = read(&self.target)?;
-        if host != self.before {
-            if hash(&host)? != after {
-                return Err(reject("project changed after apply"));
-            }
-            publish(&self.target, host.as_deref(), self.before.as_deref())?;
-        }
-        fs::remove_file(&self.receipt)?;
-        Ok(json!({"restored":self.name}))
+fn rollback_snapshot_file(file: SnapshotFile, token: &str) -> io::Result<Value> {
+    let (approved, after): (String, Option<String>) =
+        serde_json::from_slice(&required(&file.receipt)?)?;
+    if approved != token {
+        return Err(reject("incorrect rollback token"));
     }
+    let host = read(&file.target)?;
+    if host != file.before {
+        if hash(&host)? != after {
+            return Err(reject("project changed after apply"));
+        }
+        publish(&file.target, host.as_deref(), file.before.as_deref())?;
+    }
+    fs::remove_file(&file.receipt)?;
+    Ok(json!({"restored":file.name}))
 }
-impl Change {
-    fn apply(self, token: &str) -> io::Result<Value> {
-        if self.token != token || self.file.before == self.after {
-            return Err(reject("stale review or unchanged file"));
-        }
-        self.validate_target()?;
-        let receipt = serde_json::to_vec(&(token, hash(&self.after)?))?;
-        let created_receipt = if let Some(previous) = read(&self.file.receipt)? {
-            if previous != receipt {
-                return Err(reject(
-                    "different pending approval, inspect the project before retrying",
-                ));
-            }
-            false
-        } else {
-            save(&self.file.receipt, &receipt)?;
-            true
-        };
-        if let Err(err) = publish(
-            &self.file.target,
-            self.file.before.as_deref(),
-            self.after.as_deref(),
-        ) {
-            if created_receipt && read(&self.file.target).ok().flatten() == self.file.before {
-                let _ = fs::remove_file(&self.file.receipt);
-            }
-            return Err(err);
-        }
-        Ok(json!({"applied":self.file.name,"token":token}))
+
+fn apply_change(change: Change, token: &str) -> io::Result<Value> {
+    if change.token != token || change.file.before == change.after {
+        return Err(reject("stale review or unchanged file"));
     }
+    change.validate_target()?;
+    let receipt = serde_json::to_vec(&(token, hash(&change.after)?))?;
+    let created_receipt = if let Some(previous) = read(&change.file.receipt)? {
+        if previous != receipt {
+            return Err(reject(
+                "different pending approval, inspect the project before retrying",
+            ));
+        }
+        false
+    } else {
+        save(&change.file.receipt, &receipt)?;
+        true
+    };
+    if let Err(err) = publish(
+        &change.file.target,
+        change.file.before.as_deref(),
+        change.after.as_deref(),
+    ) {
+        if created_receipt && read(&change.file.target).ok().flatten() == change.file.before {
+            let _ = fs::remove_file(&change.file.receipt);
+        }
+        return Err(err);
+    }
+    Ok(json!({"applied":change.file.name,"token":token}))
 }
 
 pub(super) fn run(
@@ -78,7 +75,7 @@ pub(super) fn run(
             Ok(Value::Array(out))
         }
         Action::Diff(Some(name)) => capture(&name)?.preview(true),
-        Action::Apply(name, token) => capture(&name)?.apply(&token),
-        Action::Rollback(name, token) => load(&name)?.rollback(&token),
+        Action::Apply(name, token) => apply_change(capture(&name)?, &token),
+        Action::Rollback(name, token) => rollback_snapshot_file(load(&name)?, &token),
     }
 }

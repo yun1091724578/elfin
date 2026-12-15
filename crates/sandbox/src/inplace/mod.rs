@@ -2,6 +2,7 @@
 //! `windows-appcontainer`) implementing both Corin [`ProcessLauncher`] and `elfin-tools`
 //! [`ShellSandboxLauncher`].
 
+pub(crate) mod acl_lease;
 pub mod config;
 pub mod linux;
 pub mod macos;
@@ -10,6 +11,8 @@ pub mod policy;
 mod windows;
 #[cfg(windows)]
 pub(crate) mod windows_acl;
+#[cfg(windows)]
+mod windows_acl_plan;
 
 pub use config::{
     parse_loopback_listen_addr, InPlaceSandboxConfig, DEFAULT_INPLACE_MAX_PROCESSES,
@@ -292,6 +295,20 @@ impl ShellSandboxLauncher for InPlaceWorkspaceSandbox {
     }
 }
 
+#[cfg(windows)]
+pub use windows_acl::PathDaclAudit;
+
+/// Inspect the real Windows NTFS DACL on `target` relative to `workspace`'s deterministic
+/// AppContainer SID (verifying zero leftover AppContainer ACEs, restored inheritance, and zero
+/// duplicated explicit host ACEs after teardown).
+#[cfg(windows)]
+pub fn audit_workspace_path_dacl(workspace: &Path, target: &Path) -> io::Result<PathDaclAudit> {
+    let canonical_ws = elfin_fs::strip_verbatim_prefix(&workspace.canonicalize()?);
+    let profile_name = windows_acl::workspace_profile_name(&canonical_ws)?;
+    let sid = windows_acl::derive_appcontainer_sid(&profile_name)?;
+    windows_acl::audit_path_appcontainer_dacl(target, sid.as_psid())
+}
+
 /// Remove standing per-workspace OS sandbox ACLs (Windows AppContainer SID ACEs).
 /// No-op on Unix backends which do not persist ACLs onto workspace files.
 pub fn cleanup_workspace_acls(workspace: &Path) -> io::Result<()> {
@@ -306,7 +323,10 @@ pub fn cleanup_workspace_acls_with_extra_denies(
 ) -> io::Result<()> {
     #[cfg(windows)]
     {
-        windows_acl::cleanup_workspace_acls_windows_with_extra_denies(workspace, extra_deny_paths)
+        windows_acl_plan::cleanup_workspace_acls_windows_with_extra_denies(
+            workspace,
+            extra_deny_paths,
+        )
     }
     #[cfg(not(windows))]
     {
