@@ -346,6 +346,8 @@ pub fn check_repo(repo_root: &Path) -> Vec<String> {
     violations.extend(crate::arch_hygiene::check_readme_corin_version_sync(
         repo_root,
     ));
+    violations.extend(crate::arch_hygiene::check_adr_numbering_unique(repo_root));
+    violations.extend(crate::arch_hygiene::check_readme_doc_links(repo_root));
     violations.extend(crate::arch_hygiene::check_contributing_governance_sync(
         repo_root,
     ));

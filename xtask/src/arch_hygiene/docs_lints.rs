@@ -10,6 +10,7 @@
 //!    code stays panic-free without breaking helper assertions in integration `tests/`.
 
 use super::ParsedCrateSources;
+use std::collections::BTreeMap;
 use std::path::Path;
 use syn::Attribute;
 
@@ -202,6 +203,149 @@ pub(crate) fn check_root_unwrap_deny_lint(
     violations
 }
 
+// ============================================================================
+// ADR Numbering Uniqueness & README Local Doc-Link Integrity Guards
+// ============================================================================
+
+pub(crate) fn check_adr_numbering_unique_entries(file_names: &[String]) -> Vec<String> {
+    let mut violations = Vec::new();
+    let mut by_num: BTreeMap<String, Vec<&str>> = BTreeMap::new();
+    for name in file_names {
+        if !name.ends_with(".md") {
+            continue;
+        }
+        let Some((prefix, _)) = name.split_once('-') else {
+            continue;
+        };
+        if !prefix.is_empty() && prefix.bytes().all(|b| b.is_ascii_digit()) {
+            by_num.entry(prefix.to_string()).or_default().push(name);
+        }
+    }
+    for (num, files) in by_num {
+        if files.len() > 1 {
+            violations.push(format!(
+                "docs/adr/: ADR 编号 `{num}` 存在重复文件（{}）。Fix: 将已废弃草案迁入 `docs/adr/archive/` 或重新编号，保持活跃 ADR 编号唯一",
+                files.join(", ")
+            ));
+        }
+    }
+    violations
+}
+
+pub(crate) fn check_adr_numbering_unique(repo_root: &Path) -> Vec<String> {
+    let adr_dir = repo_root.join("docs").join("adr");
+    let entries = match std::fs::read_dir(&adr_dir) {
+        Ok(entries) => entries,
+        Err(err) => return vec![format!("无法读取 docs/adr/ 以校验 ADR 编号唯一性: {err}")],
+    };
+    let mut names = Vec::new();
+    for entry in entries.flatten() {
+        if entry.path().is_file() {
+            if let Some(name) = entry.file_name().to_str() {
+                names.push(name.to_string());
+            }
+        }
+    }
+    names.sort();
+    check_adr_numbering_unique_entries(&names)
+}
+
+const IGNORED_DOC_LINK_PREFIXES: &[&str] = &["eval-out/", "tmp-sessions/", "target/"];
+
+fn extract_markdown_link_targets(line: &str) -> Vec<&str> {
+    let mut targets = Vec::new();
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b']' && bytes.get(i + 1) == Some(&b'(') {
+            let start = i + 2;
+            if let Some(rel_end) = line[start..].find(')') {
+                let raw = line[start..start + rel_end].trim();
+                let target = raw
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .trim_matches(|c| c == '<' || c == '>');
+                if !target.is_empty() {
+                    targets.push(target);
+                }
+                i = start + rel_end + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    targets
+}
+
+pub(crate) fn check_readme_doc_links_str(
+    readme_md: &str,
+    mut path_exists: impl FnMut(&str) -> bool,
+) -> Vec<String> {
+    let mut violations = Vec::new();
+    let mut in_fence = false;
+    for (idx, line) in readme_md.lines().enumerate() {
+        let line_no = idx + 1;
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+
+        // 1. Validate local markdown link targets resolve to real, tracked files.
+        for target in extract_markdown_link_targets(line) {
+            if target.starts_with("http://")
+                || target.starts_with("https://")
+                || target.starts_with("mailto:")
+                || target.starts_with('#')
+            {
+                continue;
+            }
+            let rel_path = target
+                .split('#')
+                .next()
+                .unwrap_or("")
+                .trim_start_matches("./");
+            if rel_path.is_empty() {
+                continue;
+            }
+            if IGNORED_DOC_LINK_PREFIXES
+                .iter()
+                .any(|pfx| rel_path.starts_with(pfx))
+            {
+                violations.push(format!(
+                    "README.md:{line_no}: 本地链接 `{rel_path}` 指向 gitignore 临时产物目录。Fix: 将脱敏基准/文档提交到 `docs/` 后再引用"
+                ));
+                continue;
+            }
+            if !path_exists(rel_path) {
+                violations.push(format!(
+                    "README.md:{line_no}: 本地文档链接 `{rel_path}` 不存在。Fix: 修正路径或补齐目标文档"
+                ));
+            }
+        }
+
+        // 2. Reject Markdown table cells citing gitignored `eval-out/` paths as verifiable reports.
+        if trimmed.starts_with('|') && line.contains("`eval-out/") {
+            violations.push(format!(
+                "README.md:{line_no}: 评测表格直接引用了 gitignore 目录 `eval-out/`，外部读者无法核验。Fix: 导出脱敏快照到 `docs/benchmarks/` 并链接到该文件"
+            ));
+        }
+    }
+    violations
+}
+
+pub(crate) fn check_readme_doc_links(repo_root: &Path) -> Vec<String> {
+    let readme_md = match std::fs::read_to_string(repo_root.join("README.md")) {
+        Ok(s) => s,
+        Err(err) => return vec![format!("读取 README.md 失败: {err}")],
+    };
+    check_readme_doc_links_str(&readme_md, |rel| repo_root.join(rel).exists())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -247,5 +391,41 @@ mod tests {
             .attrs
             .iter()
             .any(attr_has_non_test_unwrap_expect_deny));
+    }
+
+    #[test]
+    fn adr_numbering_guard_catches_duplicates_and_accepts_unique_series() {
+        let dup = check_adr_numbering_unique_entries(&[
+            "0004-context.md".to_string(),
+            "0005-permission-plugin.md".to_string(),
+            "0005-permission-draft.md".to_string(),
+        ]);
+        assert!(
+            dup.iter().any(|m| m.contains("0005")),
+            "duplicate ADR 0005 must fail: {dup:?}"
+        );
+
+        let clean = check_adr_numbering_unique_entries(&[
+            "0004-context.md".to_string(),
+            "0005-permission-plugin.md".to_string(),
+            "0006-sandbox.md".to_string(),
+        ]);
+        assert!(clean.is_empty(), "unique ADRs must pass: {clean:?}");
+    }
+
+    #[test]
+    fn readme_doc_links_guard_rejects_broken_and_gitignored_report_refs() {
+        let bad = "\
+See [guide](docs/missing.md) and [raw](eval-out/run/elfin.json).\n\
+| Run | `eval-out/run/elfin.json` |\n\
+```\n\
+[ignored-in-code](does/not/exist.md)\n\
+```\n";
+        let v = check_readme_doc_links_str(bad, |p| p == "docs/architecture.md");
+        assert_eq!(v.len(), 3, "expected 3 violations: {v:?}");
+
+        let ok = "See [arch](docs/architecture.md#layers) and [ext](https://example.com).\n";
+        let v_ok = check_readme_doc_links_str(ok, |p| p == "docs/architecture.md");
+        assert!(v_ok.is_empty(), "valid links must pass: {v_ok:?}");
     }
 }
